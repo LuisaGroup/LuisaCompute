@@ -98,6 +98,11 @@ if has_config("lc_vk_backend") or has_config("lc_dx_backend") then
         add_deps("lc-hlsl-codegen", "spirv-tools")
     end)
 end
+if has_config("lc_enable_dxil_builder") then
+    test_proj("test_dxil_builder", "unit/ext/test_dxil_builder.cpp", false, function()
+        add_deps("lc-dxil-builder")
+    end)
+end
 
 if has_config("lc_vk_backend") and
    (has_config("lc_vk_backend_use_xir_spirv") or

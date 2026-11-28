@@ -13,7 +13,12 @@ SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
 # Git submodules are not recursively listed by git ls-files. These are the
 # additional vendored sources; do not exempt all src/ext (it also has our glue).
 VENDORED_DIRECTORIES = ("src/ext/BTree/", "src/ext/half/", "src/ext/liblmdb/",
-                        "src/ext/stb/", "src/ext/volk/")
+                        "src/ext/stb/", "src/ext/volk/",
+                        # The vendored DXC / LLVM 3.7 subset of the DXIL builder: its
+                        # internals throw hlsl::Exception (IFT).  Only vendor/ is exempt;
+                        # include/ and src/ stay scanned, so the public luisa::dxil API keeps
+                        # its no-throw boundary.
+                        "src/ext/dxil_builder/vendor/")
 VENDORED_FILES = {
     "examples/extension/clangcxx_compiler/simplecpp.cpp",
     "examples/extension/clangcxx_compiler/simplecpp.h",

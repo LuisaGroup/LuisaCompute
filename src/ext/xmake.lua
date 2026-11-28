@@ -350,4 +350,12 @@ if lc_tvm_enabled and os.exists(path.join(lc_tvm_root, "CMakeLists.txt")) then
     target_end()
 end
 
+-- Lightweight cross-platform DXIL builder (vendored DXC / LLVM 3.7 subset +
+-- C++20 luisa::dxil::Builder facade).  Included while the `lc-rename-ext`
+-- rule is still active; its two targets opt out of the automatic
+-- "luisa-ext-lc-*" basename and set their own names in on_load.
+if has_config("lc_enable_dxil_builder") then
+    includes("dxil_builder")
+end
+
 table.remove(_config_rules, rename_rule_idx)

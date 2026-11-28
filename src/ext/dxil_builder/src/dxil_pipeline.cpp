@@ -1,0 +1,599 @@
+// dxil_pipeline.cpp - low-level DXIL pass pipeline, diagnostics plumbing and
+// one-time DXC/LLVM runtime initialization for luisa::dxil.
+//
+// Every pass-ordering decision below mirrors the vendored DXC revision of
+// lib/Transforms/IPO/PassManagerBuilder.cpp (addHLSLPasses L295-L332,
+// populateModulePassManager L340-L759) and lib/HLSL/DxilAggressiveOptimize.cpp,
+// as summarised by plans/03_low_level_pipeline_and_passes.md sections 3.1-3.5.
+//
+// Hard-failure contract: all entry points are noexcept. DXC and LLVM 3.7 report
+// unrecoverable failures by raising hlsl::Exception (or std::exception), which is
+// converted into luisa::dxil::Diagnostics at this boundary; nothing escapes.
+
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+
+#include <luisa/core/logging.h>
+#include <luisa/core/stl/memory.h>
+#include <luisa/core/stl/string.h>// also provides luisa::string_view
+#include <luisa/core/stl/vector.h>
+
+#include "dxil_internal.h"
+
+// DXC support layer must precede the DXIL/LLVM headers (see upstream
+// tools/clang/tools/dxcompiler/dxcdisassembler.cpp include order).
+#include "dxc/Support/Global.h"
+#include "dxc/Support/WinIncludes.h"
+
+#include "dxc/DXIL/DxilModule.h"
+#include "dxc/DXIL/DxilShaderModel.h"
+#include "dxc/HLSL/ComputeViewIdState.h"
+#include "dxc/HLSL/DxilAggressiveOptimize.h"
+#include "dxc/HLSL/DxilGenerationPass.h"
+
+#include "llvm/ADT/Triple.h"
+#include "llvm/Analysis/Passes.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/DiagnosticPrinter.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/Module.h"
+#include "llvm/InitializePasses.h"
+#include "llvm/PassRegistry.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/IPO.h"
+#include "llvm/Transforms/Scalar.h"
+
+namespace luisa::dxil {
+
+namespace {
+
+// DxcInitThreadMalloc() must run exactly once per process before any
+// AbstractMemoryStream / DXC helper allocates through the thread allocator.
+std::once_flag g_runtime_init_once;
+// Whether DxcInitThreadMalloc() succeeded; read by ScopedThreadMalloc so that it
+// never touches the TLS slot of a half-initialized runtime.
+std::atomic_bool g_thread_malloc_ready{false};
+
+[[nodiscard]] luisa::string_view view_of(const char *text) noexcept {
+    return text == nullptr ? luisa::string_view{} : luisa::string_view{text};
+}
+
+// Allocation-free HRESULT formatting so that error reporting inside a handler
+// never needs a second allocation.
+void append_hr_diag(Diagnostics &diags, DiagnosticSeverity severity,
+                    const char *prefix, long hr) noexcept {
+    char buffer[256];
+    auto written = std::snprintf(buffer, sizeof(buffer), "%s (HRESULT=0x%08lX)",
+                                prefix == nullptr ? "DXIL failure" : prefix,
+                                static_cast<unsigned long>(hr));
+    if (written < 0) {
+        detail::append_diag(diags, severity, view_of(prefix));
+        return;
+    }
+    auto length = static_cast<size_t>(written) < sizeof(buffer)
+                      ? static_cast<size_t>(written)
+                      : sizeof(buffer) - 1u;
+    detail::append_diag(diags, severity, luisa::string_view{buffer, length});
+}
+
+// Translates an LLVM/DXIL DiagnosticInfo into our DiagnosticMessage list.
+void dxil_llvm_diagnostic_handler(const llvm::DiagnosticInfo *info,
+                                  void *context) noexcept {
+    if (info == nullptr || context == nullptr) { return; }
+    auto &diags = *static_cast<Diagnostics *>(context);
+    auto severity = DiagnosticSeverity::Error;
+    switch (info->getSeverity()) {
+        case llvm::DS_Error: severity = DiagnosticSeverity::Error; break;
+        case llvm::DS_Warning: severity = DiagnosticSeverity::Warning; break;
+        case llvm::DS_Remark:
+        case llvm::DS_Note:
+        default: severity = DiagnosticSeverity::Info; break;
+    }
+    try {
+        std::string text;
+        {
+            llvm::raw_string_ostream stream{text};
+            llvm::DiagnosticPrinterRawOStream printer{stream};
+            info->print(printer);
+            stream.flush();
+        }
+        if (!text.empty()) {
+            detail::append_diag(diags, severity,
+                                luisa::string_view{text.data(), text.size()});
+        }
+    } catch (...) {
+        // Diagnostics must never propagate out of an LLVM callback.
+        detail::append_diag(diags, severity, "LLVM diagnostic (message unavailable)");
+    }
+}
+
+// Installs dxil_llvm_diagnostic_handler on a context and restores the previous
+// handler (plus its context) on destruction.
+class ScopedLlvmDiagnosticHandler {
+
+private:
+    llvm::LLVMContext &_context;
+    llvm::LLVMContext::DiagnosticHandlerTy _previous_handler{nullptr};
+    void *_previous_context{nullptr};
+
+public:
+    ScopedLlvmDiagnosticHandler(llvm::LLVMContext &context, Diagnostics &diags) noexcept
+        : _context{context},
+          _previous_handler{context.getDiagnosticHandler()},
+          _previous_context{context.getDiagnosticContext()} {
+        _context.setDiagnosticHandler(&dxil_llvm_diagnostic_handler, &diags);
+    }
+
+    ~ScopedLlvmDiagnosticHandler() noexcept {
+        _context.setDiagnosticHandler(_previous_handler, _previous_context);
+    }
+
+    ScopedLlvmDiagnosticHandler(const ScopedLlvmDiagnosticHandler &) = delete;
+    ScopedLlvmDiagnosticHandler &operator=(const ScopedLlvmDiagnosticHandler &) = delete;
+};
+
+// One-time registration of every LLVM 3.7 and lib/HLSL pass used by the
+// pipeline. LLVM 3.7 pass constructors call initialize<Name>Pass() themselves,
+// so this is idempotent, but registering eagerly keeps the very first pipeline
+// run deterministic and avoids lazy registration races on worker threads.
+void initialize_pass_registry() noexcept {
+    llvm::PassRegistry &registry = *llvm::PassRegistry::getPassRegistry();
+    // Core LLVM pass groups.
+    // NOTE: llvm::initializeCore() lives in lib/IR/Core.cpp, which is not part of
+    // the vendored translation-unit list (sources.cmake) and therefore has no
+    // definition in this library. The five registrations it performs are inlined
+    // here instead so that behaviour matches upstream PassRegistry setup without
+    // introducing an undefined symbol.
+    llvm::initializeDominatorTreeWrapperPassPass(registry);
+    llvm::initializePrintModulePassWrapperPass(registry);
+    llvm::initializePrintFunctionPassWrapperPass(registry);
+    llvm::initializePrintBasicBlockPassPass(registry);
+    llvm::initializeVerifierLegacyPassPass(registry);
+    llvm::initializeScalarOpts(registry);
+    llvm::initializeIPO(registry);
+    llvm::initializeAnalysis(registry);
+    llvm::initializeIPA(registry);
+    llvm::initializeTransformUtils(registry);
+    llvm::initializeInstCombine(registry);
+    // lib/HLSL (DXIL) passes kept by this extension.
+    llvm::initializeDxilPrecisePropagatePassPass(registry);
+    llvm::initializeSimplifyInstPass(registry);
+    llvm::initializeDxilConvergentClearPass(registry);
+    llvm::initializeDxilSimpleGVNEliminateRegionPass(registry);
+    llvm::initializeDxilSimpleGVNHoistPass(registry);
+    llvm::initializeDxilMutateResourceToHandlePass(registry);
+    llvm::initializeDxilCleanupDynamicResourceHandlePass(registry);
+    llvm::initializeDxilLowerCreateHandleForLibPass(registry);
+    llvm::initializeDxilTranslateRawBufferPass(registry);
+    llvm::initializeDxilLegalizeSampleOffsetPassPass(registry);
+    llvm::initializeDxilNoOptLegalizePass(registry);
+    llvm::initializeDxilNoOptSimplifyInstructionsPass(registry);
+    llvm::initializeDxilFinalizeModulePass(registry);
+    llvm::initializeComputeViewIdStatePass(registry);
+    llvm::initializeDxilDeadFunctionEliminationPass(registry);
+    llvm::initializeDxilDeleteRedundantDebugValuesPass(registry);
+    llvm::initializeNoPausePassesPass(registry);
+    llvm::initializeDxilValidateWaveSensitivityPass(registry);
+    llvm::initializeDxilEmitMetadataPass(registry);
+    llvm::initializeDxilAggressiveOptimizePass(registry);
+    llvm::initializeDxilLoopDeletionPass(registry);
+    llvm::initializeDxilExpandTrigIntrinsicsPass(registry);
+    llvm::initializeDxilEliminateOutputDynamicIndexingPass(registry);
+    llvm::initializeDxilFinalizePreservesPass(registry);
+    llvm::initializeDxilPreserveToSelectPass(registry);
+    llvm::initializeMultiDimArrayToOneDimArrayPass(registry);
+    llvm::initializeDxilEraseDeadRegionPass(registry);
+    llvm::initializeDxilRemoveDeadBlocksPass(registry);
+    llvm::initializeDxilEliminateVectorPass(registry);
+    llvm::initializeDxilFixConstArrayInitializerPass(registry);
+    llvm::initializeDxilLoopUnrollPass(registry);
+    llvm::initializeDxilConditionalMem2RegPass(registry);
+    llvm::initializeDynamicIndexingVectorToArrayPass(registry);
+    llvm::initializeHoistConstantArrayPass(registry);
+    llvm::initializeScalarizerPass(registry);
+    llvm::initializeLoopRotatePass(registry);
+    llvm::initializeLoopUnrollPass(registry);
+    llvm::initializeBarrierNoopPass(registry);
+    llvm::initializeCFGSimplifyPassPass(registry);
+    llvm::initializeSROAPass(registry);
+    llvm::initializeGVNPass(registry);
+    llvm::initializeSCCPPass(registry);
+    llvm::initializeIPSCCPPass(registry);
+}
+
+}// namespace
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+bool Diagnostics::has_errors() const noexcept {
+    for (auto &message : messages) {
+        if (message.severity == DiagnosticSeverity::Error) { return true; }
+    }
+    return false;
+}
+
+luisa::string Diagnostics::format_all() const noexcept {
+    try {
+        luisa::string result;
+        for (auto &message : messages) {
+            const char *prefix = "note";
+            switch (message.severity) {
+                case DiagnosticSeverity::Error: prefix = "error"; break;
+                case DiagnosticSeverity::Warning: prefix = "warning"; break;
+                case DiagnosticSeverity::Info:
+                default: prefix = "info"; break;
+            }
+            result.append(prefix);
+            result.append(": ");
+            result.append(message.message.data(), message.message.size());
+            result.append("\n");
+        }
+        return result;
+    } catch (...) {
+        return {};
+    }
+}
+
+namespace detail {
+
+void append_diag(Diagnostics &diags, DiagnosticSeverity severity,
+                 luisa::string_view msg) noexcept {
+    try {
+        diags.messages.emplace_back(
+            DiagnosticMessage{severity, luisa::string{msg.data(), msg.size()}});
+    } catch (...) {
+        // Recording a diagnostic must never fault the caller.
+    }
+    try {
+        if (severity == DiagnosticSeverity::Error) {
+            LUISA_WARNING("dxil: {}", msg);
+        } else {
+            LUISA_VERBOSE("dxil: {}", msg);
+        }
+    } catch (...) {
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread allocator and one-time runtime initialization
+// ---------------------------------------------------------------------------
+
+void ensure_dxil_runtime_initialized() noexcept {
+    std::call_once(g_runtime_init_once, []() noexcept {
+        // Step 1: default IMalloc used by hlsl::CreateMemoryStream and by every
+        // DXC helper that allocates through DxcGetThreadMallocNoRef().
+        HRESULT hr = ::DxcInitThreadMalloc();
+        if (FAILED(hr)) {
+            LUISA_WARNING("dxil: DxcInitThreadMalloc() failed with HRESULT 0x{:08X}.",
+                          static_cast<unsigned>(hr));
+            return;
+        }
+        g_thread_malloc_ready.store(true, std::memory_order_release);
+        // Step 2: global LLVM 3.7 pass registry (ManagedStatic backed).
+        try {
+            initialize_pass_registry();
+        } catch (const hlsl::Exception &e) {
+            LUISA_WARNING("dxil: pass registry initialization failed (HRESULT 0x{:08X}): {}",
+                          static_cast<unsigned>(e.hr), view_of(e.what()));
+        } catch (const std::exception &e) {
+            LUISA_WARNING("dxil: pass registry initialization failed: {}", view_of(e.what()));
+        } catch (...) {
+            LUISA_WARNING("dxil: pass registry initialization failed with an unknown native exception.");
+        }
+    });
+}
+
+ScopedThreadMalloc::ScopedThreadMalloc() noexcept {
+    ensure_dxil_runtime_initialized();
+    if (!g_thread_malloc_ready.load(std::memory_order_acquire)) { return; }
+    auto *current = ::DxcGetThreadMallocNoRef();
+    if (current != nullptr) {
+        // Somebody (another build() invocation or a caller-provided scope) already
+        // installed an allocator for this thread; leave it untouched.
+        _prev_malloc = current;
+        return;
+    }
+    // DxcSetThreadMallocToDefault() AddRef()s the process-wide default allocator
+    // and stores it in the thread-local slot; the destructor balances it through
+    // DxcClearThreadMalloc(). _prev_malloc stays null to mark "installed here".
+    ::DxcSetThreadMallocToDefault();
+}
+
+ScopedThreadMalloc::~ScopedThreadMalloc() noexcept {
+    if (!g_thread_malloc_ready.load(std::memory_order_acquire)) { return; }
+    if (_prev_malloc == nullptr) { ::DxcClearThreadMalloc(); }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level pipeline
+// ---------------------------------------------------------------------------
+
+bool run_dxil_low_level_pipeline(llvm::Module &module, const BuildOptions &options,
+                                 Diagnostics &diags) noexcept {
+    ensure_dxil_runtime_initialized();
+    try {
+        if (!module.HasDxilModule()) {
+            append_diag(diags, DiagnosticSeverity::Error,
+                        "DXIL pipeline requires a module carrying DxilModule metadata "
+                        "(run DxilGenerationPass first).");
+            return false;
+        }
+        hlsl::DxilModule &dxil_module = module.GetOrCreateDxilModule();
+        auto opt_level = options.skip_optimization
+                             ? 0u
+                             : static_cast<unsigned>(options.opt_level);
+        // Mirrors DxilGenerationPass / DxilModule bookkeeping: O0 modules carry the
+        // "disable optimization" shader flag, which the validator cross-checks.
+        dxil_module.SetDisableOptimization(opt_level == 0u);
+
+        LUISA_VERBOSE("dxil: running low-level pipeline (opt_level={}, mem2reg_pre_canon={}).",
+                      opt_level, options.run_mem2reg_before_canon);
+
+        // Capture LLVM/DXIL diagnostics (verifier complaints, emitted warnings,
+        // poisoned values) while the legacy pass managers run.
+        ScopedLlvmDiagnosticHandler diagnostic_handler{module.getContext(), diags};
+
+        // The DXIL target has no library functions: disable all of them so that
+        // passes such as InstCombine/SimplifyLibCalls never introduce libcalls.
+        llvm::TargetLibraryInfoImpl tli_impl{llvm::Triple{module.getTargetTriple()}};
+        tli_impl.disableAllFunctions();
+
+        // ------------------------------------------------------------------
+        // Optional pre-canonicalization helper (plan 3.1, trailing note).
+        // Mirrors the head of PassManagerBuilder::addHLSLPasses so that callers
+        // may freely emit alloca-based mutable locals and let SROA/mem2reg
+        // promote them, exactly like OpVariable(Function) users of SpvBuilder.
+        // ------------------------------------------------------------------
+        if (options.run_mem2reg_before_canon) {
+            llvm::legacy::PassManager pm;
+            pm.add(llvm::createDynamicIndexingVectorToArrayPass(/*ReplaceAllVector=*/false));
+            // Rotate loops before mem2reg; promotion otherwise loses dbg.value flow.
+            pm.add(llvm::createLoopRotatePass());
+            pm.add(llvm::createDxilConditionalMem2RegPass(opt_level == 0u));
+            pm.run(module);
+            if (diags.has_errors()) { return false; }
+        }
+
+        // ------------------------------------------------------------------
+        // Phase A: immediate post-generation canonicalization (all opt levels).
+        // PassManagerBuilder::addHLSLPasses L295-L332.
+        // ------------------------------------------------------------------
+        {
+            llvm::legacy::PassManager pm;
+            // NOTE: plans/03 lists a "createDXILTargetTransformInfoWrapperPass"
+            // here, but that factory does not exist in this DXC revision: DxilTTIImpl
+            // (vendor/lib/HLSL/DxilTargetTransformInfo.h) is never wrapped into a
+            // TargetTransformInfoWrapperPass by upstream PassManagerBuilder either,
+            // so the DXIL TTI cost model is not registered. Adding a plain
+            // TargetLibraryInfoWrapperPass keeps the library-function queries
+            // well-defined for the LLVM passes below without inventing a cost model.
+            pm.add(new llvm::TargetLibraryInfoWrapperPass(tli_impl));
+            pm.add(llvm::createDxilPrecisePropagatePass());
+            if (opt_level > 0u) { pm.add(llvm::createSimplifyInstPass()); }
+            // AllowFolding tracks !NoOpt in upstream (createScalarizerPass(!NoOpt)).
+            pm.add(llvm::createScalarizerPass(opt_level > 0u));
+            pm.add(llvm::createDxilEliminateVectorPass());
+            // (1024, OnlyWarnOnUnrollFail, StructurizeLoopExits, UnrollCountIsHint):
+            // upstream defaults the two middle flags to false/false here.
+            pm.add(llvm::createDxilLoopUnrollPass(1024u,
+                                                 /*OnlyWarnOnFail=*/false,
+                                                 options.structurize_loop_exits,
+                                                 /*UnrollCountIsHint=*/false));
+            if (opt_level > 2u) {
+                // Early aggressive unrolling for O3, identical to upstream.
+                pm.add(llvm::createLoopUnrollPass(-1, -1, -1, -1,
+                                                 options.structurize_loop_exits));
+            }
+            if (opt_level > 0u) { pm.add(llvm::createSimplifyInstPass()); }
+            if (opt_level > 0u) { pm.add(llvm::createCFGSimplificationPass()); }
+            // Upstream runs DCE unconditionally at this point (L328).
+            pm.add(llvm::createDeadCodeEliminationPass());
+            if (opt_level > 0u) { pm.add(llvm::createDxilFixConstArrayInitializerPass()); }
+            pm.run(module);
+            if (diags.has_errors()) { return false; }
+        }
+
+        if (opt_level == 0u) {
+            // --------------------------------------------------------------
+            // Phase B-0: O0 tail. PassManagerBuilder L375-L392.
+            // --------------------------------------------------------------
+            llvm::legacy::PassManager pm;
+            // Only alwaysinline callees (helpers emitted by the builder) are inlined.
+            pm.add(llvm::createAlwaysInlinerPass());
+            // Resets the implicit CGSCC pass manager created by the inliner.
+            pm.add(llvm::createBarrierNoopPass());
+            pm.add(llvm::createDxilConvergentClearPass());
+            pm.add(llvm::createDxilSimpleGVNEliminateRegionPass());
+            pm.add(llvm::createDeadCodeEliminationPass());
+            pm.add(llvm::createDxilRemoveDeadBlocksPass());
+            pm.add(llvm::createDxilEraseDeadRegionPass());
+            pm.add(llvm::createDxilNoOptSimplifyInstructionsPass());
+            pm.add(llvm::createGlobalOptimizerPass());
+            pm.add(llvm::createMultiDimArrayToOneDimArrayPass());
+            pm.add(llvm::createDeadCodeEliminationPass());
+            pm.add(llvm::createGlobalDCEPass());
+            pm.add(llvm::createDxilMutateResourceToHandlePass());
+            pm.add(llvm::createDxilCleanupDynamicResourceHandlePass());
+            pm.add(llvm::createDxilLowerCreateHandleForLibPass());
+            pm.add(llvm::createDxilTranslateRawBuffer());
+            pm.add(llvm::createDxilLegalizeSampleOffsetPass());
+            pm.add(llvm::createDxilNoOptLegalizePass());
+            pm.add(llvm::createDxilFinalizePreservesPass());
+            pm.run(module);
+            if (diags.has_errors()) { return false; }
+        } else {
+            // --------------------------------------------------------------
+            // Phase B-Opt: generic LLVM + DXIL-aware optimization.
+            // PassManagerBuilder::populateModulePassManager L420-L729.
+            // --------------------------------------------------------------
+            llvm::legacy::PassManager pm;
+            // Stage 0: TargetLibraryInfo + initial alias analyses
+            // (addInitialAliasAnalysisPasses, L173-L183).
+            pm.add(new llvm::TargetLibraryInfoWrapperPass(tli_impl));
+            pm.add(llvm::createTypeBasedAliasAnalysisPass());
+            pm.add(llvm::createScopedNoAliasAAPass());
+            pm.add(llvm::createBasicAliasAnalysisPass());
+            // Stage 1: interprocedural (L426-L437).
+            pm.add(llvm::createIPSCCPPass());
+            pm.add(llvm::createGlobalOptimizerPass());
+            pm.add(llvm::createDeadArgEliminationPass());
+            pm.add(llvm::createInstructionCombiningPass(options.no_sink));
+            pm.add(llvm::createCFGSimplificationPass());
+            // Stage 2: call-graph SCC (L439-L447). ArgumentPromotion is not
+            // scheduled here, matching DXC.
+            pm.add(llvm::createPruneEHPass());
+            pm.add(llvm::createFunctionInliningPass(opt_level, /*SizeOptLevel=*/0u));
+            pm.add(llvm::createFunctionAttrsPass());
+            // Stage 3: scalar and CFG (L454-L475). EarlyCSE/JumpThreading/
+            // TailCallElim are intentionally absent (DXC rationale in comments).
+            pm.add(llvm::createSROAPass(/*RequiresDomTree=*/false));
+            pm.add(llvm::createCorrelatedValuePropagationPass());
+            pm.add(llvm::createCFGSimplificationPass());
+            pm.add(llvm::createInstructionCombiningPass(options.no_sink));
+            pm.add(llvm::createCFGSimplificationPass());
+            pm.add(llvm::createReassociatePass(options.enable_aggressive_reassociation));
+            // Stage 4: loops (L475-L492). LICM/LoopUnswitch/LoopIdiom stay out:
+            // register pressure, barrier safety and no memcpy/memset insertion.
+            pm.add(llvm::createLoopRotatePass());
+            pm.add(llvm::createInstructionCombiningPass(options.no_sink));
+            pm.add(llvm::createIndVarSimplifyPass());
+            pm.add(llvm::createLoopDeletionPass());
+            pm.add(llvm::createSimpleLoopUnrollPass());
+            // Stage 5: O2+ redundancy elimination and resource passes (L494-L523).
+            if (opt_level > 1u) {
+                pm.add(llvm::createMergedLoadStoreMotionPass());
+                pm.add(llvm::createGVNPass(options.disable_gvn_load_pre));
+                // Respect DxilModule's ResMayAlias flag (mirrors PassManagerBuilder L501).
+                if (!dxil_module.GetResMayAlias()) {
+                    pm.add(llvm::createDxilSimpleGVNHoistPass());
+                    pm.add(llvm::createGVNHoistPass());
+                }
+                pm.add(llvm::createInferAlignmentPass());
+                pm.add(llvm::createInferAddressSpacesPass());
+                pm.add(llvm::createLowerConstantIntrinsicsPass());
+            }
+            // A second reassociation round: GVN exposes new factoring chances (L518).
+            if (options.enable_aggressive_reassociation) {
+                pm.add(llvm::createReassociatePass(/*HLSLEnableAggressiveReassociation=*/true));
+                pm.add(llvm::createGVNPass(options.disable_gvn_load_pre));
+            }
+            pm.add(llvm::createDxilSimpleGVNEliminateRegionPass());
+            pm.add(llvm::createCalledValuePropagationPass());
+            // Stage 6: scalar cleanup (L532-L545). MemCpyOpt is never scheduled.
+            pm.add(llvm::createSCCPPass());
+            pm.add(llvm::createBitTrackingDCEPass());
+            pm.add(llvm::createInstructionCombiningPass(options.no_sink));
+            pm.add(llvm::createCorrelatedValuePropagationPass());
+            pm.add(llvm::createDeadStoreEliminationPass(/*ScanLimit=*/0u));
+            // Stage 7: late canonicalization (L577-L582). Vectorizers are compiled
+            // out of this build (HLSL_VECTORIZATION_ENABLED == 0).
+            pm.add(llvm::createHoistConstantArrayPass());
+            pm.add(llvm::createAggressiveDCEPass());
+            pm.add(llvm::createCFGSimplificationPass());
+            pm.add(llvm::createInstructionCombiningPass(options.no_sink));
+            // Stage 8: O3 interprocedural passes (L586-L591).
+            if (opt_level > 2u) {
+                pm.add(llvm::createFunctionSpecializationPass());
+                pm.add(llvm::createAttributorPass());
+            }
+            // Stage 9: late loops and globals (L597-L707).
+            pm.add(llvm::createBarrierNoopPass());
+            pm.add(llvm::createFloat2IntPass());
+            pm.add(llvm::createLoopRotatePass());
+            pm.add(llvm::createInstructionCombiningPass(options.no_sink));
+            pm.add(llvm::createCFGSimplificationPass());
+            pm.add(llvm::createDxilLoopDeletionPass(options.no_sink));
+            pm.add(llvm::createLoopUnrollPass(-1, -1, -1, -1,
+                                             options.structurize_loop_exits));
+            pm.add(llvm::createInstructionCombiningPass(options.no_sink));
+            pm.add(llvm::createAlignmentFromAssumptionsPass());
+            pm.add(llvm::createStripDeadPrototypesPass());
+            if (opt_level > 1u) {
+                pm.add(llvm::createEliminateAvailableExternallyPass());
+                pm.add(llvm::createGlobalDCEPass());
+                pm.add(llvm::createConstantMergePass());
+            }
+            // Stage 10: O3 fixed-point optimization (L712-L729).
+            if (opt_level > 2u) {
+                hlsl::DxilAggressiveOptimizeOpts aggressive_opts;
+                aggressive_opts.MaxIterations = options.aggressive_opt_max_iterations;
+                aggressive_opts.PrintEach = false;
+                aggressive_opts.ValidateEach = false;
+                aggressive_opts.EnableAggressiveReassociation =
+                    options.enable_aggressive_reassociation;
+                aggressive_opts.NoSink = options.no_sink;
+                pm.add(llvm::createDxilAggressiveOptimizePass(aggressive_opts));
+            }
+            pm.run(module);
+            if (diags.has_errors()) { return false; }
+        }
+
+        if (opt_level > 0u) {
+            // --------------------------------------------------------------
+            // Phase C: resource, binding and handle legalization tail.
+            // PassManagerBuilder L732-L749 (eleven passes, exact order).
+            // --------------------------------------------------------------
+            llvm::legacy::PassManager pm;
+            pm.add(llvm::createDxilEraseDeadRegionPass());
+            pm.add(llvm::createDxilConvergentClearPass());
+            // DCE must precede CreateHandleForLib so dead resources are dropped and
+            // cannot be re-added to the DxilModule during lowering.
+            pm.add(llvm::createDeadCodeEliminationPass());
+            pm.add(llvm::createMultiDimArrayToOneDimArrayPass());
+            pm.add(llvm::createDxilRemoveDeadBlocksPass());
+            pm.add(llvm::createDeadCodeEliminationPass());
+            pm.add(llvm::createGlobalDCEPass());
+            pm.add(llvm::createDxilMutateResourceToHandlePass());
+            pm.add(llvm::createDxilCleanupDynamicResourceHandlePass());
+            pm.add(llvm::createDxilLowerCreateHandleForLibPass());
+            pm.add(llvm::createDxilTranslateRawBuffer());
+            pm.add(llvm::createDxilLegalizeSampleOffsetPass());
+            pm.run(module);
+            if (diags.has_errors()) { return false; }
+        }
+
+        // ------------------------------------------------------------------
+        // Phase D: finalization, ViewID state and metadata emission (all levels).
+        // PassManagerBuilder L393-L398 (O0) and L750-L756 (O1+).
+        // ------------------------------------------------------------------
+        {
+            llvm::legacy::PassManager pm;
+            pm.add(llvm::createDxilFinalizeModulePass());
+            pm.add(llvm::createComputeViewIdStatePass());
+            pm.add(llvm::createDxilDeadFunctionEliminationPass());
+            pm.add(llvm::createDxilDeleteRedundantDebugValuesPass());
+            pm.add(llvm::createNoPausePassesPass());
+            if (opt_level > 0u) {
+                pm.add(llvm::createDxilValidateWaveSensitivityPass());
+            }
+            pm.add(llvm::createDxilEmitMetadataPass());
+            pm.run(module);
+        }
+        return !diags.has_errors();
+    } catch (const hlsl::Exception &e) {
+        append_hr_diag(diags, DiagnosticSeverity::Error,
+                       "DXIL low-level pipeline failed", e.hr);
+        if (!e.msg.empty()) {
+            append_diag(diags, DiagnosticSeverity::Error, view_of(e.msg.c_str()));
+        }
+        return false;
+    } catch (const std::exception &e) {
+        append_diag(diags, DiagnosticSeverity::Error,
+                    "DXIL low-level pipeline failed: ");
+        append_diag(diags, DiagnosticSeverity::Error, view_of(e.what()));
+        return false;
+    } catch (...) {
+        append_diag(diags, DiagnosticSeverity::Error,
+                    "DXIL low-level pipeline failed with an unknown native exception.");
+        return false;
+    }
+}
+
+}// namespace detail
+
+}// namespace luisa::dxil

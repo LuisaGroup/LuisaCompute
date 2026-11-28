@@ -96,6 +96,14 @@ option("lc_enable_osl", {default = true})
 option("lc_enable_dsl", {default = true})
 -- enable clang C++ module
 option("lc_enable_clangcxx", {default = false})
+-- enable the lightweight cross-platform DXIL builder (vendored DXC / LLVM 3.7
+-- subset + C++20 luisa::dxil::Builder facade, src/ext/dxil_builder). Works on
+-- Windows and Linux, unlike lc_dx_backend which is Windows-only.
+option("lc_enable_dxil_builder", {
+    default = false,
+    description = "Enable the lightweight cross-platform DXIL builder (src/ext/dxil_builder).",
+    showmenu = true
+})
 -- enable GUI module
 option("lc_enable_gui", {default = true})
 -- enable ImGui integration for GUI

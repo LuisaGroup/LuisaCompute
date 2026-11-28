@@ -1,0 +1,7 @@
+{
+  global:
+    _ZN5luisa4dxil*;
+    _ZNK5luisa4dxil*;
+  local:
+    *;
+};

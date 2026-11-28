@@ -478,6 +478,10 @@ luisa_compute_add_test(test_glslang_spirv unit/ext/test_glslang_spirv.cpp LABELS
 # glslang is linked explicitly: the old luisa-compute-ext INTERFACE edge that
 # leaked it into every compute consumer is gone (see src/ext/CMakeLists.txt).
 target_link_libraries(test_glslang_spirv PRIVATE glslang glslang-default-resource-limits)
+if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER)
+    luisa_compute_add_test(test_dxil_builder unit/ext/test_dxil_builder.cpp LABELS "unit;unit_ext")
+    target_link_libraries(test_dxil_builder PRIVATE luisa-compute-ext-dxil-builder)
+endif ()
 luisa_compute_add_test(test_native_shader_reflection unit/ext/test_native_shader_reflection.cpp LABELS "unit;unit_ext")
 target_include_directories(test_native_shader_reflection PRIVATE ../backends/common)
 target_link_libraries(test_native_shader_reflection PRIVATE glslang glslang-default-resource-limits)

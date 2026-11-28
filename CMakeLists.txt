@@ -70,6 +70,11 @@ else ()
     option(LUISA_COMPUTE_ENABLE_FALLBACK "Enable Fallback backend" ${_LUISA_COMPUTE_DEFAULT_DEVELOPER_FEATURES})
     option(LUISA_COMPUTE_ENABLE_GUI "Enable GUI support" ON)
     option(LUISA_COMPUTE_ENABLE_CLANG_CXX "Enable ClangTooling-based C++ shading language" OFF)
+    # Lightweight cross-platform DXIL builder: a pruned, vendored DXC / LLVM 3.7
+    # subset behind a C++20 luisa::dxil::Builder facade. Works on Windows and Linux
+    # (offline DXIL compilation/optimization/validation/disassembly without DXC).
+    option(LUISA_COMPUTE_ENABLE_DXIL_BUILDER
+           "Enable lightweight cross-platform DXIL builder (src/ext/dxil_builder)" OFF)
     option(LUISA_COMPUTE_BUILD_TESTS "Build tests for LuisaCompute" ${_LUISA_COMPUTE_DEFAULT_BUILD_TESTS})
     option(LUISA_COMPUTE_ENABLE_SAFE_MODE "Enable safe mode for runtime" OFF)
 endif ()

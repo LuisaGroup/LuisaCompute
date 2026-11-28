@@ -798,3 +798,14 @@ if (LUISA_COMPUTE_ENABLE_VULKAN OR
     (LUISA_COMPUTE_ENABLE_SIMD AND LUISA_COMPUTE_ENABLE_GUI AND NOT APPLE))
     add_subdirectory(volk)
 endif ()
+
+# Lightweight cross-platform DXIL builder (vendored DXC / LLVM 3.7 subset +
+# C++20 luisa::dxil::Builder facade).  Deliberately NOT attached to the
+# luisa-compute-ext INTERFACE target: luisa-compute-core links that umbrella,
+# while luisa-ext-dxil-builder links luisa-compute-core PUBLIC, which would be a
+# cycle (same reasoning as glslang above).  Consumers link it explicitly.
+if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER)
+    add_subdirectory(dxil_builder)
+    luisa_compute_install_extension(luisa-compute-ext-dxil-builder
+            INCLUDE dxil_builder/include/dxil_builder)
+endif ()
