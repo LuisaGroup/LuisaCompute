@@ -48,7 +48,7 @@ int main(int argc, char *argv[]) {
         if (!result.properties.empty()) {
             auto &&sampler = result.properties.front();
             expect(sampler.type ==
-                   lc::hlsl::ShaderVariableType::SamplerHeap);
+                   lc::shader_abi::ShaderVariableType::SamplerHeap);
             expect(eq(sampler.space_index, 1u));
             expect(eq(sampler.register_index, 0u));
             expect(eq(sampler.array_size, 16u));

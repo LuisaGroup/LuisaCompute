@@ -55,7 +55,7 @@ struct CompiledSpirv {
     std::string text;
     std::vector<uint32_t> words;
     lc::spirv::SpirvTargetFeatureMask required_features{};
-    std::vector<lc::hlsl::ShaderVariableType> property_types;
+    std::vector<lc::shader_abi::ShaderVariableType> property_types;
     vstd::vector<Usage> argument_usages;
     vstd::vector<lc::spirv::SpirvKernelArgumentRoleMask> argument_roles;
 };
@@ -136,7 +136,7 @@ template<typename Kernel>
     expect(tools.Disassemble(
         result.spv_bin.data(), result.spv_bin.size(), &text))
         << "failed to disassemble target-feature SPIR-V fixture";
-    std::vector<lc::hlsl::ShaderVariableType> property_types;
+    std::vector<lc::shader_abi::ShaderVariableType> property_types;
     property_types.reserve(result.properties.size());
     for (auto property : result.properties) {
         property_types.emplace_back(property.type);
@@ -175,7 +175,7 @@ template<typename Kernel>
 
 [[nodiscard]] size_t count_property(
     const CompiledSpirv &compiled,
-    lc::hlsl::ShaderVariableType type) noexcept {
+    lc::shader_abi::ShaderVariableType type) noexcept {
     return static_cast<size_t>(std::ranges::count(
         compiled.property_types, type));
 }
@@ -1576,11 +1576,11 @@ int main(int argc, char *argv[]) {
                      "OpExtension \"SPV_KHR_opacity_micromap\""));
         expect(contains(compiled.text, "OpRayQueryInitializeKHR"));
         expect(eq(count_property(
-                      compiled, lc::hlsl::ShaderVariableType::SPIRVAccel),
+                      compiled, lc::shader_abi::ShaderVariableType::SPIRVAccel),
                   1u));
         expect(eq(count_property(
                       compiled,
-                      lc::hlsl::ShaderVariableType::SPIRVAccelInstance),
+                      lc::shader_abi::ShaderVariableType::SPIRVAccelInstance),
                   0u));
         expect(!compiled.argument_roles.empty());
         expect(eq(
@@ -1616,7 +1616,7 @@ int main(int argc, char *argv[]) {
         expect(eq(dead.required_features, 0u));
         expect(!contains(dead.text, "OpCapability RayQueryKHR"));
         expect(eq(count_property(
-                      dead, lc::hlsl::ShaderVariableType::SPIRVAccel),
+                      dead, lc::shader_abi::ShaderVariableType::SPIRVAccel),
                   0u));
         expect(!dead.argument_roles.empty());
         expect(eq(
@@ -1634,11 +1634,11 @@ int main(int argc, char *argv[]) {
             unused_accel, no_optional_features);
         expect(eq(unused.required_features, 0u));
         expect(eq(count_property(
-                      unused, lc::hlsl::ShaderVariableType::SPIRVAccel),
+                      unused, lc::shader_abi::ShaderVariableType::SPIRVAccel),
                   0u));
         expect(eq(count_property(
                       unused,
-                      lc::hlsl::ShaderVariableType::SPIRVAccelInstance),
+                      lc::shader_abi::ShaderVariableType::SPIRVAccelInstance),
                   0u));
         expect(!unused.argument_roles.empty());
         expect(eq(
@@ -1658,11 +1658,11 @@ int main(int argc, char *argv[]) {
         expect(!contains(read.text, "OpCapability RayQueryKHR"));
         expect(!contains(read.text, "OpTypeAccelerationStructureKHR"));
         expect(eq(count_property(
-                      read, lc::hlsl::ShaderVariableType::SPIRVAccel),
+                      read, lc::shader_abi::ShaderVariableType::SPIRVAccel),
                   0u));
         expect(eq(count_property(
                       read,
-                      lc::hlsl::ShaderVariableType::SPIRVAccelInstance),
+                      lc::shader_abi::ShaderVariableType::SPIRVAccelInstance),
                   1u));
         expect(!read.argument_roles.empty());
         expect(eq(
@@ -1680,11 +1680,11 @@ int main(int argc, char *argv[]) {
         expect(!contains(write.text, "OpCapability RayQueryKHR"));
         expect(!contains(write.text, "OpTypeAccelerationStructureKHR"));
         expect(eq(count_property(
-                      write, lc::hlsl::ShaderVariableType::SPIRVAccel),
+                      write, lc::shader_abi::ShaderVariableType::SPIRVAccel),
                   0u));
         expect(eq(count_property(
                       write,
-                      lc::hlsl::ShaderVariableType::SPIRVAccelInstanceRW),
+                      lc::shader_abi::ShaderVariableType::SPIRVAccelInstanceRW),
                   1u));
         expect(!write.argument_roles.empty());
         expect(eq(

@@ -193,28 +193,28 @@ void replace_compute_header(
     return header;
 }
 
-[[nodiscard]] constexpr lc::hlsl::Property sampler_property() noexcept {
+[[nodiscard]] constexpr lc::shader_abi::Property sampler_property() noexcept {
     return {
-        lc::hlsl::ShaderVariableType::SamplerHeap, 1u, 0u,
+        lc::shader_abi::ShaderVariableType::SamplerHeap, 1u, 0u,
         lc::vk::detail::descriptor_interface_sampler_count};
 }
 
-[[nodiscard]] std::array<lc::hlsl::Property, 5u>
+[[nodiscard]] std::array<lc::shader_abi::Property, 5u>
 compute_round_trip_properties() noexcept {
     return {
-        lc::hlsl::Property{lc::hlsl::ShaderVariableType::StructuredBuffer, 0u, 0u, 1u},
-        lc::hlsl::Property{lc::hlsl::ShaderVariableType::ConstantBuffer, 0u, 1u, 1u},
-        lc::hlsl::Property{lc::hlsl::ShaderVariableType::RWStructuredBuffer, 0u, 2u, 1u},
-        lc::hlsl::Property{lc::hlsl::ShaderVariableType::RWStructuredBuffer, 0u, 3u, 1u},
+        lc::shader_abi::Property{lc::shader_abi::ShaderVariableType::StructuredBuffer, 0u, 0u, 1u},
+        lc::shader_abi::Property{lc::shader_abi::ShaderVariableType::ConstantBuffer, 0u, 1u, 1u},
+        lc::shader_abi::Property{lc::shader_abi::ShaderVariableType::RWStructuredBuffer, 0u, 2u, 1u},
+        lc::shader_abi::Property{lc::shader_abi::ShaderVariableType::RWStructuredBuffer, 0u, 3u, 1u},
         sampler_property()};
 }
 
-[[nodiscard]] std::array<lc::hlsl::Property, 4u>
+[[nodiscard]] std::array<lc::shader_abi::Property, 4u>
 compute_printer_properties() noexcept {
     return {
-        lc::hlsl::Property{lc::hlsl::ShaderVariableType::StructuredBuffer, 0u, 0u, 1u},
-        lc::hlsl::Property{lc::hlsl::ShaderVariableType::RWStructuredBuffer, 0u, 1u, 1u},
-        lc::hlsl::Property{lc::hlsl::ShaderVariableType::RWStructuredBuffer, 0u, 2u, 1u},
+        lc::shader_abi::Property{lc::shader_abi::ShaderVariableType::StructuredBuffer, 0u, 0u, 1u},
+        lc::shader_abi::Property{lc::shader_abi::ShaderVariableType::RWStructuredBuffer, 0u, 1u, 1u},
+        lc::shader_abi::Property{lc::shader_abi::ShaderVariableType::RWStructuredBuffer, 0u, 2u, 1u},
         sampler_property()};
 }
 
@@ -301,8 +301,8 @@ int main(int argc, char *argv[]) {
     "vk_native_bindless_metadata_is_an_exact_optional_argument_role"_test = [] {
         using namespace lc::vk;
         using namespace lc::vk::detail;
-        using lc::hlsl::Property;
-        using lc::hlsl::ShaderVariableType;
+        using lc::shader_abi::Property;
+        using lc::shader_abi::ShaderVariableType;
         constexpr auto unbounded =
             std::numeric_limits<uint32_t>::max();
         auto bindless_argument = SavedArgument{};
@@ -610,8 +610,8 @@ int main(int argc, char *argv[]) {
     };
 
     "vk_shader_binary_has_at_most_one_native_indirect_descriptor"_test = [] {
-        using lc::hlsl::Property;
-        using lc::hlsl::ShaderVariableType;
+        using lc::shader_abi::Property;
+        using lc::shader_abi::ShaderVariableType;
         constexpr Property ordinary{
             ShaderVariableType::StructuredBuffer, 0u, 0u, 1u};
         constexpr Property indirect_1{
@@ -755,11 +755,11 @@ int main(int argc, char *argv[]) {
             ShaderArtifactSpirvStage::COMPUTE);
         std::array properties{
             sampler_property(),
-            lc::hlsl::Property{
-                lc::hlsl::ShaderVariableType::SPIRVAccelInstance,
+            lc::shader_abi::Property{
+                lc::shader_abi::ShaderVariableType::SPIRVAccelInstance,
                 0u, 0u, 1u},
-            lc::hlsl::Property{
-                lc::hlsl::ShaderVariableType::SPIRVIndirectDispatch,
+            lc::shader_abi::Property{
+                lc::shader_abi::ShaderVariableType::SPIRVIndirectDispatch,
                 0u, 1u, 1u}};
         std::array<SavedArgument, 1u> arguments{};
         arguments[0u].tag = luisa::compute::Type::Tag::ACCEL;
@@ -795,7 +795,7 @@ int main(int argc, char *argv[]) {
             ShaderArtifactSpirvStage::COMPUTE);
         auto round_trip_args = [&](size_t buffer_arg_count, size_t total_arg_count,
                                    luisa::string_view label) {
-            luisa::vector<lc::hlsl::Property> properties;
+            luisa::vector<lc::shader_abi::Property> properties;
             luisa::vector<SavedArgument> arguments;
             arguments.reserve(total_arg_count);
             uint32_t reg = 0u;
@@ -803,7 +803,7 @@ int main(int argc, char *argv[]) {
             const bool need_arg_buf = has_uniform || buffer_arg_count > 0u;
             if (need_arg_buf) {
                 properties.push_back(
-                    {lc::hlsl::ShaderVariableType::StructuredBuffer, 0u, reg++, 1u});
+                    {lc::shader_abi::ShaderVariableType::StructuredBuffer, 0u, reg++, 1u});
             }
             for (size_t i = 0u; i < buffer_arg_count; ++i) {
                 SavedArgument arg{};
@@ -813,13 +813,13 @@ int main(int argc, char *argv[]) {
                 arg.set_buffer_metadata_index(static_cast<uint32_t>(i));
                 arguments.push_back(arg);
                 properties.push_back(
-                    {lc::hlsl::ShaderVariableType::StructuredBuffer, 0u, reg++, 1u});
+                    {lc::shader_abi::ShaderVariableType::StructuredBuffer, 0u, reg++, 1u});
             }
             for (size_t i = buffer_arg_count; i < total_arg_count; ++i) {
                 arguments.push_back(uniform_int_argument());
             }
             properties.push_back(
-                {lc::hlsl::ShaderVariableType::SPIRVIndirectDispatch, 0u, reg++, 1u});
+                {lc::shader_abi::ShaderVariableType::SPIRVIndirectDispatch, 0u, reg++, 1u});
             properties.push_back(sampler_property());
 
             auto shader_md5 = test_md5(label);
@@ -983,8 +983,8 @@ int main(int argc, char *argv[]) {
             ShaderArtifactSpirvStage::COMPUTE);
         std::array properties{
             sampler_property(),
-            lc::hlsl::Property{
-                lc::hlsl::ShaderVariableType::SPIRVIndirectDispatch,
+            lc::shader_abi::Property{
+                lc::shader_abi::ShaderVariableType::SPIRVIndirectDispatch,
                 0u, 0u, 1u}};
         auto bytes = encode_compute_shader_artifact(
             {.properties = properties,
@@ -995,7 +995,7 @@ int main(int argc, char *argv[]) {
              .codegen_dialect = ShaderCodegenDialect::XIR_SPIRV});
         auto header = compute_header(bytes);
         auto spirv_offset = sizeof(ShaderSerHeader) +
-                            header.property_size * sizeof(lc::hlsl::Property) +
+                            header.property_size * sizeof(lc::shader_abi::Property) +
                             header.kernel_arg_count * sizeof(lc::vk::SavedArgument);
         // Keep instruction framing and the compute "main" entry point intact,
         // but make every declared result id exceed the module id bound. This
@@ -1039,7 +1039,7 @@ int main(int argc, char *argv[]) {
              .codegen_dialect = ShaderCodegenDialect::HLSL_SPIRV});
         auto header = compute_header(bytes);
         auto printer_offset = sizeof(ShaderSerHeader) +
-                              header.property_size * sizeof(lc::hlsl::Property) +
+                              header.property_size * sizeof(lc::shader_abi::Property) +
                               header.kernel_arg_count * sizeof(lc::vk::SavedArgument) +
                               header.spv_byte_size;
         constexpr auto format = "value={}"sv;
@@ -1132,8 +1132,8 @@ int main(int argc, char *argv[]) {
             ShaderArtifactSpirvStage::COMPUTE,
             "OpCapability Int64\n");
         std::array native_properties{
-            lc::hlsl::Property{
-                lc::hlsl::ShaderVariableType::SPIRVIndirectDispatch,
+            lc::shader_abi::Property{
+                lc::shader_abi::ShaderVariableType::SPIRVIndirectDispatch,
                 0u, 0u, 1u},
             sampler_property()};
         constexpr auto native_requirements =

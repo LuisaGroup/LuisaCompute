@@ -1409,9 +1409,9 @@ check(mismatches == 0u)
           // byte a one-byte store must never clobber. The signed, unsigned and vector
           // results are accumulated into 32-bit outputs so the exact 8-bit value is
           // checked without a widening ambiguity.
-          Kernel1D kernel = [](BufferVar<int8_t> bytes, BufferVar<uint8_t> ubytes,
-                               BufferVar<int8_t> out, BufferVar<int> wide,
-                               BufferVar<int8_t> vector_source, BufferVar<int8_t> vector_out) noexcept {
+          Kernel1D kernel = [count](BufferVar<int8_t> bytes, BufferVar<uint8_t> ubytes,
+                                    BufferVar<int8_t> out, BufferVar<int> wide,
+                                    BufferVar<int8_t> vector_source, BufferVar<int8_t> vector_out) noexcept {
               auto i = dispatch_x();
               auto a = bytes.read(i * 2u);
               auto b = bytes.read(i * 2u + 1u);
@@ -1817,7 +1817,7 @@ check(mismatches == 0u)
           // Record layout: `float` at byte 0, the 32-byte `M2bInner` at byte 16
           // (16-byte aligned, as the structure requires) and one `bool` at byte
           // 48, whose one-byte write must leave its neighbours intact.
-          Kernel1D kernel = [](ByteBufferVar bytes) noexcept {
+          Kernel1D kernel = [stride](ByteBufferVar bytes) noexcept {
               auto i = dispatch_x();
               auto base = i * stride;
               auto scalar = bytes.read<float>(base);
