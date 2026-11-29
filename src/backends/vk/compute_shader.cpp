@@ -2,14 +2,25 @@
 #include "submit_profile.h"
 #include "device.h"
 #include "log.h"
+// The compatibility HLSL-to-SPIR-V route (codegen + DXC) is compiled out of a
+// strict XIR build: none of its headers may be reachable here.
+#ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/hlsl_codegen.h"
+#endif
 #include "../common/env_flag.h"
 #include <luisa/core/stl/filesystem.h>
 #include "shader_serializer.h"
+// Denormal-mode sanitizing is pure SPIR-V manipulation and is required on
+// every route, including the native XIR one.
+#include "spirv_denorm_modes.h"
+#ifndef LC_NO_HLSL_BUILTIN
 #include "hlsl_spirv_opt.h"
+#endif
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
+#ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/shader_compiler.h"
+#endif
 #include <cstdlib>
 
 namespace lc::vk {
@@ -17,7 +28,7 @@ namespace lc::vk {
 ComputeShader::ComputeShader(
     Device *device,
     uint3 block_size,
-    vstd::span<hlsl::Property const> binds,
+    vstd::span<shader_abi::Property const> binds,
     vstd::vector<SavedArgument> &&saved_args,
     vstd::span<uint const> spv_code,
     vstd::vector<Argument> &&captured,
@@ -123,6 +134,7 @@ ComputeShader::~ComputeShader() {
         _pipeline_ref->release();
     }
 }
+#ifndef LC_NO_HLSL_BUILTIN
 ComputeShader *ComputeShader::compile(
     BinaryIO const *bin_io,
     Device *device,
@@ -321,5 +333,6 @@ ComputeShader *ComputeShader::compile(
     }
     return static_cast<ComputeShader *>(result.shader);
 }
+#endif// LC_NO_HLSL_BUILTIN
 
 }// namespace lc::vk

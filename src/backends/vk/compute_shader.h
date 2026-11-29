@@ -10,10 +10,14 @@
 namespace luisa {
 class BinaryIO;
 }// namespace luisa
+#ifndef LC_NO_HLSL_BUILTIN
+// These are the return/parameter types of the compatibility HLSL-to-SPIR-V
+// compile route only; a strict XIR build has neither the type nor the route.
 namespace lc::hlsl {
 struct CodegenResult;
 struct SpirvShaderCapabilities;
 }// namespace lc::hlsl
+#endif
 namespace lc::vk {
 using namespace luisa;
 using namespace luisa::compute;
@@ -50,7 +54,7 @@ public:
     ComputeShader(
         Device *device,
         uint3 block_size,
-        vstd::span<hlsl::Property const> binds,
+        vstd::span<shader_abi::Property const> binds,
         vstd::vector<SavedArgument> &&saved_args,
 vstd::span<uint const> spv_code,
           vstd::vector<Argument> &&captured,
@@ -69,6 +73,8 @@ detail::ShaderCodegenDialect codegen_dialect =
           // allocate and bind their own set outside the command encoder).
           bool allow_push_descriptors = true);
     ~ComputeShader();
+#ifndef LC_NO_HLSL_BUILTIN
+    // Legacy HLSL-to-SPIR-V compile route (compatibility builds only).
     static ComputeShader *compile(
         BinaryIO const *bin_io,
         Device *device,
@@ -96,5 +102,6 @@ detail::ShaderCodegenDialect codegen_dialect =
             detail::ShaderCodegenDialect::HLSL_SPIRV,
         bool enable_driver_optimization = true,
         vstd::string_view dump_name_override = {});
+#endif
 };
 }// namespace lc::vk

@@ -38,10 +38,14 @@
 #include "saved_argument_contract.h"
 #include "serde_type.h"
 #include "shader_interface_plan.h"
-#include "../common/hlsl/shader_property.h"
+// The binding metadata is target-neutral: it lives in `common/shader_abi`,
+// not in the legacy HLSL codegen module.
+#include "../common/shader_abi/shader_property.h"
+#ifndef LC_NO_HLSL_BUILTIN
 namespace lc::hlsl {
 class ShaderCompiler;
 }// namespace lc::hlsl
+#endif
 namespace lc::vk {
 namespace detail {
 struct PreparedComputeShader {
@@ -64,7 +68,7 @@ struct PreparedComputeShader {
 
     // ---- construction inputs (Kind::READY) ------------------------------------
     luisa::uint3 block_size{};
-    vstd::vector<hlsl::Property> properties;
+    vstd::vector<shader_abi::Property> properties;
     vstd::vector<SavedArgument> saved_arguments;
     vstd::vector<luisa::compute::Argument> captured;
     std::vector<uint32_t> spirv;

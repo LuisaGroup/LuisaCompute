@@ -303,7 +303,7 @@ template<typename T>
 }
 
 [[nodiscard]] vstd::MD5 shader_property_md5(
-    luisa::span<const hlsl::Property> properties) noexcept {
+    luisa::span<const shader_abi::Property> properties) noexcept {
     struct Record {
         uint32_t type;
         uint32_t space;
@@ -320,7 +320,7 @@ template<typename T>
     return binary_md5(luisa::span<const Record>{records});
 }
 
-// `hlsl::Property` stores a `uint8_t`-sized enumeration followed by three
+// `shader_abi::Property` stores a `uint8_t`-sized enumeration followed by three
 // `uint32_t` fields, so three of its sixteen bytes are padding. Appending the
 // struct byte-wise would write those *uninitialised* bytes into the artifact and
 // make two compilations of the same kernel differ byte for byte (measured before
@@ -331,12 +331,12 @@ template<typename T>
 // before this change still decodes: the reader recomputes `property_md5` from the
 // file's own bytes, and `shader_property_md5` has always hashed the four fields,
 // never the struct.
-[[nodiscard]] luisa::vector<hlsl::Property> canonical_properties(
-    luisa::span<const hlsl::Property> properties) {
-    luisa::vector<hlsl::Property> canonical;
+[[nodiscard]] luisa::vector<shader_abi::Property> canonical_properties(
+    luisa::span<const shader_abi::Property> properties) {
+    luisa::vector<shader_abi::Property> canonical;
     canonical.reserve(properties.size());
     for (auto property : properties) {
-        hlsl::Property zeroed;
+        shader_abi::Property zeroed;
         std::memset(&zeroed, 0, sizeof(zeroed));
         zeroed.type = property.type;
         zeroed.space_index = property.space_index;
@@ -701,7 +701,7 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
     uint64_t argument_bytes;
     LUISA_ASSERT(
         checked_binary_product(
-            header.property_size, sizeof(hlsl::Property), property_bytes) &&
+            header.property_size, sizeof(shader_abi::Property), property_bytes) &&
             checked_binary_product(
                 header.kernel_arg_count, sizeof(SavedArgument), argument_bytes),
         "Vulkan compute shader table size overflow during serialization.");
@@ -713,7 +713,7 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
     auto *dst = artifact.data();
     auto canonical = canonical_properties(info.properties);
     append_value(dst, header);
-    append_bytes(dst, luisa::span<const hlsl::Property>{canonical});
+    append_bytes(dst, luisa::span<const shader_abi::Property>{canonical});
     append_bytes(dst, info.arguments);
     append_bytes(dst, info.spirv);
     append_bytes(dst, luisa::span<const std::byte>{printer_payload});
@@ -799,7 +799,7 @@ luisa::vector<std::byte> encode_raster_shader_artifact(
     uint64_t argument_bytes;
     LUISA_ASSERT(
         checked_binary_product(
-            header.property_size, sizeof(hlsl::Property), property_bytes) &&
+            header.property_size, sizeof(shader_abi::Property), property_bytes) &&
             checked_binary_product(
                 header.kernel_arg_count, sizeof(SavedArgument), argument_bytes),
         "Vulkan raster shader table size overflow during serialization.");
@@ -811,7 +811,7 @@ luisa::vector<std::byte> encode_raster_shader_artifact(
     auto *dst = artifact.data();
     auto canonical = canonical_properties(info.properties);
     append_value(dst, header);
-    append_bytes(dst, luisa::span<const hlsl::Property>{canonical});
+    append_bytes(dst, luisa::span<const shader_abi::Property>{canonical});
     append_bytes(dst, info.arguments);
     append_bytes(dst, info.vertex_spirv);
     append_bytes(dst, info.pixel_spirv);
@@ -880,7 +880,7 @@ ComputeShaderArtifactDecodeResult decode_compute_shader_artifact(
             header.constant_ubo_size,
             std::numeric_limits<uint64_t>::max()) ||
         !checked_binary_product(
-            header.property_size, sizeof(hlsl::Property), property_bytes) ||
+            header.property_size, sizeof(shader_abi::Property), property_bytes) ||
         !checked_binary_product(
             header.kernel_arg_count, sizeof(SavedArgument), argument_bytes) ||
         !checked_binary_total(
@@ -1006,7 +1006,7 @@ RasterShaderArtifactDecodeResult decode_raster_shader_artifact(
         !valid_spirv_byte_size(header.vert_spv_byte_size) ||
         !valid_spirv_byte_size(header.pixel_spv_byte_size) ||
         !checked_binary_product(
-            header.property_size, sizeof(hlsl::Property), property_bytes) ||
+            header.property_size, sizeof(shader_abi::Property), property_bytes) ||
         !checked_binary_product(
             header.kernel_arg_count, sizeof(SavedArgument), argument_bytes) ||
         !checked_binary_total(

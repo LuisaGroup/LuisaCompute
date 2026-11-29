@@ -19,7 +19,9 @@
 // SPIR-V specific LLVM intrinsics (llvm.spv.thread.id, etc.)
 #include <llvm/IR/IntrinsicsSPIRV.h>
 
-#include "../hlsl/shader_property.h"
+// Target-neutral binding metadata (shared with the HLSL codegen and the DX
+// root-signature layout): this native code generator never includes `common/hlsl`.
+#include "../shader_abi/shader_property.h"
 
 #include <luisa/ast/variable.h>
 #include <luisa/ast/usage.h>

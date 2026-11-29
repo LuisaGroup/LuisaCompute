@@ -28,9 +28,13 @@
 #include "../common/rtx/fallback_rtx.h"
 #include <atomic>
 #include <limits>
+// The compatibility DXC compiler wrapper only exists in builds that still
+// carry the legacy HLSL-to-SPIR-V route (see LC_NO_HLSL_BUILTIN).
+#ifndef LC_NO_HLSL_BUILTIN
 namespace lc::hlsl {
 class ShaderCompiler;
 }// namespace lc::hlsl
+#endif
 namespace lc::vk {
 static constexpr uint kShaderModel = 65u;
 static constexpr uint kHighShaderModel = 66u;
@@ -821,7 +825,9 @@ public:
     }
     [[nodiscard]] luisa::string query(
         luisa::string_view property) noexcept override;
+#ifndef LC_NO_HLSL_BUILTIN
     static hlsl::ShaderCompiler *compiler();
+#endif
     static VkAllocationCallbacks *alloc_callbacks();
     [[nodiscard]] VkInstance instance() const noexcept;
     uint compute_warp_size() const noexcept override;

@@ -3,7 +3,9 @@
 #include <DXRuntime/Device.h>
 #include <Resource/Buffer.h>
 #include <Shader/ComputeShader.h>
+#ifndef LUISA_ENABLE_XIR
 #include <Shader/RasterShader.h>
+#endif
 #include <Resource/SparseTexture.h>
 #include <luisa/core/logging.h>
 namespace lc::dx {

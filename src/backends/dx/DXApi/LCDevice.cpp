@@ -5,7 +5,9 @@
 #include <Resource/DepthBuffer.h>
 #include <Resource/BindlessArray.h>
 #include <Shader/ComputeShader.h>
+#ifndef LUISA_ENABLE_XIR
 #include <Shader/RasterShader.h>
+#endif
 #include <DXApi/LCCmdBuffer.h>
 #include <DXApi/LCEvent.h>
 #include <luisa/vstl/md5.h>
@@ -15,10 +17,17 @@
 #include <Resource/TopAccel.h>
 #include <DXApi/LCSwapChain.h>
 #include <DXApi/dx_hdr_ext.hpp>
+// `AccelArchiveExt` is part of both profiles (its checksum kernel is native on the
+// strict XIR profile), so its declaration is always needed here - a unity build
+// must not be what makes the name visible.
 #include <DXApi/dx_accel_archive_ext.h>
+#ifndef LUISA_ENABLE_XIR
 #include <DXApi/native_shader_ext.h>
+#endif
 #include "ext.h"
+#ifndef LUISA_ENABLE_XIR
 #include "../../common/hlsl/hlsl_codegen.h"
+#endif
 #include <luisa/ast/function_builder.h>
 #include <Resource/DepthBuffer.h>
 #include <luisa/core/clock.h>
@@ -29,7 +38,9 @@
 #include <Resource/ExternalBuffer.h>
 #include <luisa/runtime/dispatch_buffer.h>
 #include <luisa/runtime/rtx/aabb.h>
+#ifndef LUISA_ENABLE_XIR
 #include "../../common/hlsl/binding_to_arg.h"
+#endif
 #include <luisa/runtime/context.h>
 #include <DXRuntime/DStorageCommandQueue.h>
 #include <DXApi/TypeCheck.h>
@@ -47,6 +58,7 @@
 
 namespace lc::dx {
 using namespace lc::dx;
+#ifndef LUISA_ENABLE_XIR
 static constexpr uint kShaderModel = 65u;
 static constexpr uint kHighShaderModel = 66u;
 static constexpr uint kTensorShaderModel = 69u;
@@ -58,6 +70,7 @@ static constexpr uint kTensorShaderModel = 69u;
 // (`CodegenUtility::Codegen(..., bf16_fallback)`), and the device answers
 // `query("shader_bfloat16")` with true: BF16 kernels run here, in software.
 static constexpr bool kEmulateBfloat16 = true;
+#endif
 LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
     : DeviceInterface(std::move(ctx)),
       native_device(Context{_ctx_impl}, settings) {
@@ -100,6 +113,7 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
                 delete static_cast<DXOidnDenoiserExt *>(ext);
             });
 #endif
+#ifndef LUISA_ENABLE_XIR
         exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
             luisa::string{TexCompressExt::name},
@@ -112,6 +126,7 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
             [](DeviceExtension *ext) {
                 delete static_cast<DxTexCompressExt *>(ext);
             });
+#endif
         exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
             luisa::string{NativeResourceExt::name},
@@ -188,6 +203,7 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
             });
     }
 
+#ifndef LUISA_ENABLE_XIR
     exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
         luisa::string{NativeShaderExt::name},
@@ -213,7 +229,12 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
         [](DeviceExtension *ext) {
             delete static_cast<DxRasterExt *>(ext);
         });
+#endif// !LUISA_ENABLE_XIR
 
+    // `AccelArchiveExt` is available in both profiles. Its only shader is the
+    // archive-content checksum kernel, which the strict native profile produces
+    // with the XIR -> DXIL builtin `build_native_builtin_accel_archive_checksum`
+    // (`dx_accel_archive_ext.cpp`), so nothing about it depends on HLSL or DXC.
     exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
         luisa::string{AccelArchiveExt::name},
@@ -407,6 +428,7 @@ void LCDevice::set_stream_log_callback(uint64_t stream_handle,
     queue->log_callback = callback;
 }
 
+#ifndef LUISA_ENABLE_XIR
 namespace {
 
 [[nodiscard]] vstd::MD5 compute_dx_ast_cache_md5(
@@ -461,7 +483,9 @@ namespace {
 }
 
 }// namespace
+#endif
 
+#ifndef LUISA_ENABLE_XIR
 ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
     LUISA_ASSERT(Device::compiler(), "Shader compiler not loaded.");
     if (kernel.requires_autodiff()) {
@@ -656,6 +680,7 @@ ShaderCreationInfo LCDevice::load_shader(
     }
     return info;
 }
+#endif
 Usage LCDevice::shader_argument_usage(uint64_t handle, size_t index) noexcept {
     auto shader = reinterpret_cast<Shader *>(handle);
     return shader->args()[index].var_usage;
@@ -828,6 +853,7 @@ void LCDevice::present_display_in_stream(uint64 stream_handle, uint64 swapchain_
             reinterpret_cast<LCSwapChain *>(swapchain_handle),
             reinterpret_cast<TextureBase *>(image_handle), 0, native_device.max_allocator_count);
 }
+#ifndef LUISA_ENABLE_XIR
 ResourceCreationInfo DxRasterExt::create_raster_shader(
     [[maybe_unused]] const MeshFormat &mesh_format,
     Function vert,
@@ -914,6 +940,7 @@ ResourceCreationInfo DxRasterExt::load_raster_shader(
 void DxRasterExt::destroy_raster_shader(uint64_t handle) noexcept {
     delete reinterpret_cast<RasterShader *>(handle);
 }
+#endif
 ResourceCreationInfo DxRasterExt::create_depth_buffer(DepthFormat format, uint width, uint height) noexcept {
     ResourceCreationInfo info{};
     auto res = new DepthBuffer(
@@ -1157,15 +1184,16 @@ luisa::string LCDevice::query(luisa::string_view property) noexcept {
         return "true";
     }
     if (property == "shader_bfloat16") {
-        // Software BF16 (builtin/bfloat16_fallback.bytes): the backend serves
-        // BF16 storage, arithmetic and conversions on any DirectX device, in
-        // binary32 with a single rounding back to BF16 per operation.
-#ifdef LC_NO_HLSL_BUILTIN
-        // Without the bundled HLSL compiler the shaders carry no header at all.
-        return "false";
-#else
+        // M4d-2: the native XIR-to-DXIL compiler serves BF16 in software on top of
+        // the 16-bit register the payload already uses (`i16`, widened to binary32 for
+        // every arithmetic/math operation and narrowed back once), so it needs nothing
+        // but the SM 6.2+ 16-bit capability every target here has.
+    #ifdef LC_NO_HLSL_BUILTIN
+        return native_device.feature_check.native_16bit_supported() ? "true"
+                                                                   : "false";
+    #else
         return "true";
-#endif
+    #endif
     }
     LUISA_WARNING_WITH_LOCATION("Unknown device property '{}'.", property);
     return {};

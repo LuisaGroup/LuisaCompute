@@ -481,6 +481,10 @@ target_link_libraries(test_glslang_spirv PRIVATE glslang glslang-default-resourc
 if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER)
     luisa_compute_add_test(test_dxil_builder unit/ext/test_dxil_builder.cpp LABELS "unit;unit_ext")
     target_link_libraries(test_dxil_builder PRIVATE luisa-compute-ext-dxil-builder)
+    if (TARGET luisa-compute-dxil-codegen)
+        luisa_compute_add_test(test_dxil_xir_dialect unit/ext/test_dxil_xir_dialect.cpp LABELS "unit;unit_ext;dxil;xir")
+        target_link_libraries(test_dxil_xir_dialect PRIVATE luisa-compute-dxil-codegen)
+    endif ()
 endif ()
 luisa_compute_add_test(test_native_shader_reflection unit/ext/test_native_shader_reflection.cpp LABELS "unit;unit_ext")
 target_include_directories(test_native_shader_reflection PRIVATE ../backends/common)
@@ -829,10 +833,115 @@ if (TARGET luisa-compute-hlsl-codegen)
     target_link_libraries(test_hlsl_spirv_capabilities PRIVATE
             luisa-compute-hlsl-codegen
             SPIRV-Tools-opt)
-    luisa_compute_add_test(test_dx_root_sig_spill unit/ext/test_dx_root_sig_spill.cpp LABELS "unit;unit_ext;hlsl;dx")
-    target_include_directories(test_dx_root_sig_spill PRIVATE ../backends/common/hlsl ../backends/dx)
-    target_link_libraries(test_dx_root_sig_spill PRIVATE
-            luisa-compute-hlsl-codegen)
+endif ()
+
+# DX root-signature descriptor-table spill. The layout and the spill planner are
+# header-only (`src/backends/dx/Shader/RootSigLayout.h`) and consume the
+# target-neutral `shader_abi` metadata, so every `RootSigLayout` case of this test
+# is a strict-XIR host test: it needs no HLSL codegen and no DXC.
+if (TARGET luisa-compute-shader-abi)
+    luisa_compute_add_test(test_dx_root_sig_spill unit/ext/test_dx_root_sig_spill.cpp LABELS "unit;unit_ext;dx")
+    target_include_directories(test_dx_root_sig_spill PRIVATE ../backends/dx)
+    target_link_libraries(test_dx_root_sig_spill PRIVATE luisa-compute-shader-abi)
+endif ()
+
+# Native XIR -> DXIL compute code generator (plan 06 §2): a host-only test, so it
+# compiles shaders without a D3D12 device, without DXC and without HLSL.
+if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER AND TARGET luisa-compute-dxil-codegen)
+    luisa_compute_add_test(test_dxil_xir_codegen_core unit/ext/test_dxil_xir_codegen_core.cpp LABELS "unit;unit_ext;dxil;xir")
+    target_link_libraries(test_dxil_xir_codegen_core PRIVATE
+            luisa-compute-dxil-codegen
+            luisa-compute-dsl
+            luisa-compute-ext-dxil-builder
+            luisa-compute-runtime
+            luisa-compute-shader-abi
+            luisa-compute-xir)
+    if (MSVC)
+        target_compile_options(test_dxil_xir_codegen_core PRIVATE /bigobj)
+    endif ()
+    # Raw CFG, switch, native PHIs and outlined callables (M2a, plan 07 §4): a
+    # host-only test, so it needs no D3D12 device, no DXC and no HLSL.
+    luisa_compute_add_test(test_dxil_xir_layout_and_memory unit/ext/test_dxil_xir_layout_and_memory.cpp LABELS "unit;unit_ext;dxil;xir")
+    target_link_libraries(test_dxil_xir_layout_and_memory PRIVATE
+            luisa-compute-dxil-codegen
+            luisa-compute-shader-abi
+            luisa-compute-ext-dxil-builder
+            luisa-compute-dsl
+            luisa-compute-runtime)
+    if (MSVC)
+        target_compile_options(test_dxil_xir_layout_and_memory PRIVATE /bigobj)
+    endif ()
+
+    luisa_compute_add_test(test_dxil_xir_codegen_cfg unit/ext/test_dxil_xir_codegen_cfg.cpp LABELS "unit;unit_ext;dxil;xir")
+    target_link_libraries(test_dxil_xir_codegen_cfg PRIVATE
+            luisa-compute-dxil-codegen
+            luisa-compute-dsl
+            luisa-compute-ext-dxil-builder
+            luisa-compute-runtime
+            luisa-compute-shader-abi
+            luisa-compute-xir)
+    if (MSVC)
+        target_compile_options(test_dxil_xir_codegen_cfg PRIVATE /bigobj)
+    endif ()
+      # M2c: the complete math/rounding/transcendental, vector geometry, matrix and
+      # mixed/integer-dot surface (host only).
+      luisa_compute_add_test(test_dxil_xir_codegen_math unit/ext/test_dxil_xir_codegen_math.cpp LABELS "unit;unit_ext;dxil;xir")
+      target_link_libraries(test_dxil_xir_codegen_math PRIVATE
+              luisa-compute-dxil-codegen
+              luisa-compute-dsl
+              luisa-compute-ext-dxil-builder
+              luisa-compute-runtime
+              luisa-compute-shader-abi
+              luisa-compute-xir)
+if (MSVC)
+            target_compile_options(test_dxil_xir_codegen_math PRIVATE /bigobj)
+        endif ()
+        # M3a: direct textures, the 16-entry sampler heap, bindless arrays (mixed and
+        # typed slot tables) and the native `bindless_upload` internal builtin
+        # (host only: no D3D12 device, no DXC, no HLSL).
+        luisa_compute_add_test(test_dxil_xir_codegen_resources unit/ext/test_dxil_xir_codegen_resources.cpp LABELS "unit;unit_ext;dxil;xir")
+        target_link_libraries(test_dxil_xir_codegen_resources PRIVATE
+                luisa-compute-dxil-codegen
+                luisa-compute-dsl
+                luisa-compute-ext-dxil-builder
+                luisa-compute-runtime
+                luisa-compute-shader-abi
+                luisa-compute-xir)
+        if (MSVC)
+            target_compile_options(test_dxil_xir_codegen_resources PRIVATE /bigobj)
+        endif ()
+        # M3b: buffer/shared-memory atomics (32-bit, SM 6.6 64-bit, float bit proxies,
+        # CAS loops and masked sub-word updates), the complete wave surface plus
+        # WARP_LANE_ID/WARP_SIZE and `allowed_warp_size`, barriers, clocks and quad
+        # derivatives (host only: no D3D12 device, no DXC, no HLSL).
+        luisa_compute_add_test(test_dxil_xir_codegen_advanced unit/ext/test_dxil_xir_codegen_advanced.cpp LABELS "unit;unit_ext;dxil;xir")
+        target_link_libraries(test_dxil_xir_codegen_advanced PRIVATE
+                luisa-compute-dxil-codegen
+                luisa-compute-dsl
+                luisa-compute-ext-dxil-builder
+                luisa-compute-runtime
+                luisa-compute-shader-abi
+                luisa-compute-xir)
+        if (MSVC)
+            target_compile_options(test_dxil_xir_codegen_advanced PRIVATE /bigobj)
+        endif ()
+    if (TARGET luisa-compute-backend-dx)
+        luisa_compute_add_test(test_dxil_shader_artifact unit/ext/test_dxil_shader_artifact.cpp LABELS "unit;unit_ext;dxil;xir")
+        target_sources(test_dxil_shader_artifact PRIVATE
+                ../backends/dx/Shader/NativeShaderArtifact.cpp)
+        target_include_directories(test_dxil_shader_artifact PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/../backends/dx
+                ${CMAKE_CURRENT_SOURCE_DIR}/../backends/common/dxil)
+        target_link_libraries(test_dxil_shader_artifact PRIVATE
+                luisa-compute-dxil-codegen
+                luisa-compute-dsl
+                luisa-compute-runtime
+                luisa-compute-shader-abi
+                luisa-compute-xir)
+        if (MSVC)
+            target_compile_options(test_dxil_shader_artifact PRIVATE /bigobj)
+        endif ()
+    endif ()
 endif ()
 if (TARGET luisa-compute-spirv)
     luisa_compute_add_test(test_spirv_buffer_layout unit/ext/test_spirv_buffer_layout.cpp LABELS "unit;unit_ext;spirv")
@@ -1006,15 +1115,10 @@ luisa_compute_add_test(benchmark_tile_xir_gpu benchmark/benchmark_tile_xir_gpu.c
 target_link_libraries(benchmark_tile_xir_gpu PRIVATE luisa::tile-xir)
 # Native Tile HLSL on DX/VK versus explicit CUDA native/TIRx/DSL GEMM routes.
 # Manual benchmark only; never register noisy performance numbers with CTest.
-luisa_compute_add_test(benchmark_tile_hlsl_comparison
-        benchmark/benchmark_tile_hlsl_comparison.cpp)
-target_link_libraries(benchmark_tile_hlsl_comparison PRIVATE luisa-compute-tile)
-foreach (_tile_hlsl_benchmark_backend IN ITEMS cuda dx vk)
-    if (TARGET luisa-compute-backend-${_tile_hlsl_benchmark_backend})
-        add_dependencies(benchmark_tile_hlsl_comparison
-                luisa-compute-backend-${_tile_hlsl_benchmark_backend})
-    endif ()
-endforeach ()
+# `benchmark_tile_hlsl_comparison` is deliberately not registered: it compares the
+# native Tile *HLSL* route on DX/VK, which the strict XIR profile does not have (every
+# shader of this tree is generated natively by XIR -> SPIR-V / XIR -> DXIL). The
+# source stays in the tree for the compatibility configuration.
 luisa_compute_add_test(benchmark_tile_workloads benchmark/benchmark_tile_workloads.cpp)
 target_link_libraries(benchmark_tile_workloads PRIVATE luisa-compute-tile)
 luisa_compute_add_test(test_tile_primitives unit/tile/test_tile_primitives.cpp LABELS "unit;unit_tile" ARGS host)
@@ -1927,13 +2031,59 @@ endif ()
 # GPU verification of the DX cluster-record converter does not require DXR
 # support, so it runs even on devices where test_rtx_cluster skips.
 if (LUISA_COMPUTE_ENABLE_DX)
- luisa_compute_add_test(test_dx_cluster_convert integration/runtime/test_dx_cluster_convert.cpp
-  LABELS "integration;integration_runtime;integration_dx" ARGS dx)
- set_tests_properties(test_dx_cluster_convert PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
- target_link_libraries(test_dx_cluster_convert PRIVATE luisa-compute-hlsl-codegen)
- target_include_directories(test_dx_cluster_convert PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/../backends/common/hlsl)
+    # The converter itself is native, but this test resolves its built-in payload
+    # through `lc::hlsl::CodegenUtility::ReadInternalHLSLFile`, so it only exists in
+    # the compatibility configuration that still builds the HLSL codegen module.
+    if (TARGET luisa-compute-hlsl-codegen)
+     luisa_compute_add_test(test_dx_cluster_convert integration/runtime/test_dx_cluster_convert.cpp
+      LABELS "integration;integration_runtime;integration_dx" ARGS dx)
+     set_tests_properties(test_dx_cluster_convert PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+     target_link_libraries(test_dx_cluster_convert PRIVATE luisa-compute-hlsl-codegen)
+     target_include_directories(test_dx_cluster_convert PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/../backends/common/hlsl)
+    endif ()
 endif ()
+
+# Native DX XIR -> DXIL codegen path, the DirectX counterpart of
+# `test_vk_spirv_codegen_path` (plan 06 §2). The milestone that adds the test source
+# also owns its exact linkage; registering on existence lets the two changes land
+# independently, and the orchestrator aligns the final dependency set.
+foreach (_dx_codegen_path_source IN ITEMS
+        unit/runtime/test_dx_xir_codegen_path.cpp
+        integration/runtime/test_dx_xir_codegen_path.cpp)
+    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_dx_codegen_path_source}")
+        luisa_compute_add_test(test_dx_xir_codegen_path ${_dx_codegen_path_source}
+                LABELS "unit;unit_runtime;dx")
+        target_include_directories(test_dx_xir_codegen_path PRIVATE
+                ../backends/common ../backends/dx)
+        target_link_libraries(test_dx_xir_codegen_path PRIVATE
+                luisa-compute-shader-abi
+                luisa-compute-xir)
+        if (TARGET luisa-compute-dxil-codegen)
+            target_link_libraries(test_dx_xir_codegen_path PRIVATE luisa-compute-dxil-codegen)
+        endif ()
+        if (MSVC)
+            target_compile_options(test_dx_xir_codegen_path PRIVATE /bigobj)
+        endif ()
+        break()
+    endif ()
+endforeach ()
+unset(_dx_codegen_path_source)
+  # M2c: real-GPU host-oracle differential coverage of the math, matrix and
+  # mixed/integer-dot surface of the native XIR -> DXIL path.
+  luisa_compute_add_test(test_dx_xir_math_oracle unit/runtime/test_dx_xir_math_oracle.cpp LABELS "unit;unit_runtime;dx")
+  target_include_directories(test_dx_xir_math_oracle PRIVATE ../backends/common ../backends/dx)
+  target_link_libraries(test_dx_xir_math_oracle PRIVATE
+          luisa-compute-dsl
+          luisa-compute-runtime
+          luisa-compute-shader-abi
+          luisa-compute-xir)
+  if (TARGET luisa-compute-dxil-codegen)
+      target_link_libraries(test_dx_xir_math_oracle PRIVATE luisa-compute-dxil-codegen)
+  endif ()
+  if (MSVC)
+      target_compile_options(test_dx_xir_math_oracle PRIVATE /bigobj)
+  endif ()
 # Native raster shader injection: dx and vk implement compile_raster/load_raster; every
 # other backend inherits the fail-closed default, so unlike the cluster test above this
 # one always runs and checks that default where the feature is unavailable. The test

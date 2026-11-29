@@ -66,14 +66,14 @@ namespace native_shader_ext_detail {
     }
 }
 
-[[nodiscard]] hlsl::ShaderVariableType map_property_type(
+[[nodiscard]] shader_abi::ShaderVariableType map_property_type(
     NativeShaderResourceKind kind) noexcept {
     switch (kind) {
-        case NativeShaderResourceKind::ConstantBuffer: return hlsl::ShaderVariableType::ConstantBuffer;
+        case NativeShaderResourceKind::ConstantBuffer: return shader_abi::ShaderVariableType::ConstantBuffer;
         case NativeShaderResourceKind::RWStructuredBuffer:
         case NativeShaderResourceKind::RWByteAddressBuffer:
-            return hlsl::ShaderVariableType::RWStructuredBuffer;
-        default: return hlsl::ShaderVariableType::StructuredBuffer;
+            return shader_abi::ShaderVariableType::RWStructuredBuffer;
+        default: return shader_abi::ShaderVariableType::StructuredBuffer;
     }
 }
 
@@ -832,10 +832,10 @@ NativeShaderMetadata DxNativeShaderExt::load(
         metadata.bindings.erase(uniform_binding);
     }
 
-    vstd::vector<hlsl::Property> properties;
+    vstd::vector<shader_abi::Property> properties;
     properties.reserve(metadata.bindings.size() + 1u);
     for (auto &&binding : metadata.bindings) {
-        hlsl::Property property{
+        shader_abi::Property property{
             map_property_type(binding.kind),
             binding.space_index,
             binding.register_index,
@@ -848,8 +848,8 @@ NativeShaderMetadata DxNativeShaderExt::load(
         uniform_property_index = static_cast<uint32_t>(properties.size());
         // `SerializeRootSig` reads `space_index` as the 32-bit value count and
         // `register_index` as the shader register (see the ConstantValue case).
-        hlsl::Property uniform_property{
-            hlsl::ShaderVariableType::ConstantValue,
+        shader_abi::Property uniform_property{
+            shader_abi::ShaderVariableType::ConstantValue,
             value_count,
             0u,
             1u};
@@ -1216,10 +1216,10 @@ NativeShaderMetadata DxNativeShaderExt::load_raster(
     // One root parameter per binding, in the merged table's order, plus the
     // root-constant block (whose `space_index` is its 32-bit word count and whose
     // `register_index` is the b-register — the serializer's documented inversion).
-    vstd::vector<hlsl::Property> properties;
+    vstd::vector<shader_abi::Property> properties;
     properties.reserve(metadata.bindings.size() + 1u);
     for (auto &&binding : metadata.bindings) {
-        properties.emplace_back(hlsl::Property{
+        properties.emplace_back(shader_abi::Property{
             map_property_type(binding.kind),
             binding.space_index,
             binding.register_index,
@@ -1238,8 +1238,8 @@ NativeShaderMetadata DxNativeShaderExt::load_raster(
             return metadata;
         }
         uniform_property_index = static_cast<uint32_t>(properties.size());
-        properties.emplace_back(hlsl::Property{
-            hlsl::ShaderVariableType::ConstantValue,
+        properties.emplace_back(shader_abi::Property{
+            shader_abi::ShaderVariableType::ConstantValue,
             uniform_dwords,
             0u,
             1u});

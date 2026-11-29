@@ -2,7 +2,9 @@
 #include <luisa/vstl/common.h>
 #include <Windows.h>
 #include <d3dx12.h>
-#include "../../common/hlsl/shader_property.h"
+// The binding metadata is target-neutral: it lives in `common/shader_abi`,
+// not in the legacy HLSL codegen module.
+#include "../../common/shader_abi/shader_property.h"
 namespace lc::dx {
 
 enum class HitGroupFunctionType : uint8_t {
@@ -24,14 +26,14 @@ struct DXRHitGroup {
 };
 struct ShaderVariable {
     vstd::string name;
-    hlsl::ShaderVariableType type;
+    shader_abi::ShaderVariableType type;
     uint table_size;
     uint register_pos;
     uint space;
     ShaderVariable() = default;
     ShaderVariable(
         const vstd::string &name,
-        hlsl::ShaderVariableType type,
+        shader_abi::ShaderVariableType type,
         uint table_size,
         uint register_pos,
         uint space)

@@ -390,7 +390,16 @@ if (LUISA_COMPUTE_ENABLE_CUDA OR
             OUTPUT_NAME luisa-vulkan-swapchain)
 endif ()
 
-add_subdirectory(hlsl)
+# Target-neutral shader binding metadata (ShaderVariableType/Property, AST ->
+# runtime-argument conversion, artifact type identity).  It is shared by the
+# native SPIR-V code generators and the native DX root-signature layout, so it
+# has to be configured before any of them.
+add_subdirectory(shader_abi)
+# Strict XIR closure (plans 06/08): a CMake build lowers every shader with the
+# native code generators (XIR -> SPIR-V, XIR -> DXIL) and never with HLSL, so
+# `common/hlsl` is not configured at all. No target may include, build or link
+# `luisa-compute-hlsl-codegen`; the remaining `if (TARGET ...)` guards in the
+# tests are therefore inert.
 
 # The software ray-tracing fallback (src/backends/common/rtx): built whenever a
 # backend that can be asked to fall back (or that has no hardware ray tracing) is
@@ -407,4 +416,7 @@ endif ()
 if (LUISA_COMPUTE_ENABLE_VULKAN AND
         LUISA_COMPUTE_ENABLE_VK_AST_LLVM_SPIRV)
     add_subdirectory(spirv_llvm)
+endif ()
+if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER)
+    add_subdirectory(dxil)
 endif ()

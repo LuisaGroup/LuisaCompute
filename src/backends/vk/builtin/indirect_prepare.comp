@@ -1,0 +1,101 @@
+#version 450
+
+// Vulkan built-in: indirect-dispatch command preparation.
+//
+// Native GLSL 450 port of the retired `indirect_prepare.comp.hlsl` (plan
+// 08 §5: the glslang HLSL front end is forbidden for internal builtins).
+// The ABI below is bit-for-bit identical to the module the HLSL source used
+// to produce, because `builtin_kernel.cpp` and `vulkan_builtin_contract.h`
+// hand-write the matching descriptor set/ push-constant layout:
+//
+//   * set = 0, binding = 0 : `StructuredBuffer<uint>  : register(t0)`
+//   * set = 0, binding = 1 : `RWStructuredBuffer<uint> : register(u1)`
+//   * push constants        : 12 x uint (48 bytes), `IndirectPrepareConstants`
+//   * local size            : (LC_INDIRECT_PREPARE_BLOCK_SIZE, 1, 1)
+//
+// The constants come from the same single-source-of-truth .def file the host
+// layout header expands, so the shader and `indirect_dispatch_layout.h`
+// can never drift apart.
+
+#extension GL_GOOGLE_include_directive : require
+
+#define LC_INDIRECT_LAYOUT(shader_name, cpp_name, value) \
+    const uint LC_INDIRECT_##shader_name = value;
+#include "indirect_dispatch_layout.def"
+#undef LC_INDIRECT_LAYOUT
+
+layout(local_size_x = LC_INDIRECT_PREPARE_BLOCK_SIZE,
+       local_size_y = 1u,
+       local_size_z = 1u) in;
+
+layout(push_constant) uniform IndirectPrepareConstants {
+    uint command_count;
+    uint source_record_offset;
+    uint target_block_size_x;
+    uint target_block_size_y;
+    uint target_block_size_z;
+    uint max_group_count_x;
+    uint max_group_count_y;
+    uint max_group_count_z;
+    uint command_base;
+    uint reserved_0;
+    uint reserved_1;
+    uint reserved_2;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer SourceRecords {
+    uint source_records[];
+};
+
+layout(std430, set = 0, binding = 1) buffer Commands {
+    uint commands[];
+};
+
+uint ceil_div(uint value, uint divisor) {
+    return value / divisor + (value % divisor != 0u ? 1u : 0u);
+}
+
+void main() {
+    uint thread_id = gl_GlobalInvocationID.x;
+    // uint arithmetic wraps exactly like the HLSL original.
+    uint remaining = pc.command_count - pc.command_base;
+    if (thread_id >= remaining) { return; }
+    uint command_index = pc.command_base + thread_id;
+    uvec3 group_count = uvec3(0u);
+    uint source_index = pc.source_record_offset + command_index;
+    if (command_index < source_records[0u]) {
+        uint logical_word = LC_INDIRECT_HEADER_WORDS +
+                            source_index * LC_INDIRECT_RECORD_WORDS +
+                            LC_INDIRECT_LOGICAL_WORD;
+        uvec3 logical_size = uvec3(
+            source_records[logical_word],
+            source_records[logical_word + 1u],
+            source_records[logical_word + 2u]);
+        uvec3 block_size = uvec3(
+            pc.target_block_size_x,
+            pc.target_block_size_y,
+            pc.target_block_size_z);
+        uint group_word = LC_INDIRECT_HEADER_WORDS +
+                          source_index * LC_INDIRECT_RECORD_WORDS +
+                          LC_INDIRECT_GROUP_WORD;
+        uvec3 authored_group_count = uvec3(
+            source_records[group_word],
+            source_records[group_word + 1u],
+            source_records[group_word + 2u]);
+        if (all(notEqual(authored_group_count, uvec3(0u)))) {
+            group_count = uvec3(
+                ceil_div(logical_size.x, block_size.x),
+                ceil_div(logical_size.y, block_size.y),
+                ceil_div(logical_size.z, block_size.z));
+        }
+        if (group_count.x > pc.max_group_count_x ||
+            group_count.y > pc.max_group_count_y ||
+            group_count.z > pc.max_group_count_z) {
+            group_count = uvec3(0u);
+        }
+    }
+    uint command_word = command_index * LC_INDIRECT_COMMAND_WORDS;
+    commands[command_word] = group_count.x;
+    commands[command_word + 1u] = group_count.y;
+    commands[command_word + 2u] = group_count.z;
+}

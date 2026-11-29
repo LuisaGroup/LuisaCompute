@@ -2,14 +2,22 @@
 #include <Shader/ShaderSerializer.h>
 #include <Resource/BindlessArray.h>
 #include <Resource/TopAccel.h>
+#ifndef LUISA_ENABLE_XIR
 #include "../../common/hlsl/hlsl_codegen.h"
 #include "../../common/hlsl/shader_compiler.h"
+#endif
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
 #include <luisa/vstl/md5.h>
 #include "../../common/backend_print_code.h"
 #include "../../common/env_flag.h"
+#ifdef LUISA_ENABLE_XIR
+#include "../../common/shader_abi/type_md5.h"
+#include <DXRuntime/Device.h>
+#include <Resource/FeatureCheck.h>
+#endif
 namespace lc::dx {
+#ifndef LUISA_ENABLE_XIR
 class StringViewBinaryStream : public BinaryStream {
 
 public:
@@ -25,6 +33,7 @@ public:
     }
     ~StringViewBinaryStream() noexcept = default;
 };
+#endif// LUISA_ENABLE_XIR
 
 luisa::unique_ptr<luisa::BinaryStream> read_binary_io(CacheType type, luisa::BinaryIO const *binIo, luisa::string_view name) {
     switch (type) {
@@ -36,15 +45,306 @@ luisa::unique_ptr<luisa::BinaryStream> read_binary_io(CacheType type, luisa::Bin
             if (auto cached = binIo->read_internal_shader(name)) {
                 return cached;
             }
+#ifndef LUISA_ENABLE_XIR
             auto internal_data = hlsl::CodegenUtility::ReadInternalHLSLFile(name);
             if (!internal_data.empty()) {
                 return luisa::make_unique<StringViewBinaryStream>(internal_data);
             }
+#endif
+            // The native profile has no embedded HLSL source to fall back to: an
+            // internal shader must exist as a prebuilt native artifact.
             return {};
         }
     }
     return luisa::unique_ptr<luisa::BinaryStream>{};
 }
+#ifdef LUISA_ENABLE_XIR
+// ===========================================================================
+// Native XIR -> DXIL compute shader
+// ===========================================================================
+namespace {
+
+/// `SavedArgument` vector for a native compile.
+///
+/// The native compiler reports the exact `(Variable, Usage)` pair of every kernel
+/// argument, so the runtime synchronization table is built from the compiler's own
+/// ABI view instead of re-deriving it from the AST. When the compiler reports
+/// nothing (a shader synthesized without an AST kernel, e.g. a hand-written XIR
+/// module) the AST fallback keeps the runtime table well-formed.
+[[nodiscard]] vstd::vector<SavedArgument> native_saved_arguments(
+    Function kernel, lc::dxil::DxilResult const &result) {
+    if (!result.argument_usages.empty()) {
+        vstd::vector<SavedArgument> args;
+        args.reserve(result.argument_usages.size());
+        for (auto &&usage_and_var : result.argument_usages) {
+            args.emplace_back(usage_and_var.second, usage_and_var.first);
+        }
+        return args;
+    }
+    if (kernel.builder() == nullptr) {
+        return {};
+    }
+    return ShaderSerializer::SerializeKernel(kernel);
+}
+
+/// The target requirements recorded in the artifact for one compile result.
+[[nodiscard]] NativeShaderArtifactMetadata native_artifact_metadata(
+    lc::dxil::DxilResult const &result) noexcept {
+    auto shader_model = result.shader_model;
+    auto required_model = shader_model.is_valid() ?
+                              shader_model_to_header_value(shader_model.major, shader_model.minor) :
+                              shader_model_to_header_value(6u, 5u);
+    return NativeShaderArtifactMetadata{
+        .codegen_abi_version = result.codegen_abi_version,
+        .required_shader_model = required_model,
+        .required_target_features = static_cast<uint64_t>(result.required_target_features)};
+}
+
+/// Number of bindless descriptor tables the dispatch path has to push.
+[[nodiscard]] uint native_bindless_table_count(lc::dxil::DxilResult const &result) noexcept {
+    uint count = 0u;
+    if (result.use_buffer_bindless) { count++; }
+    if (result.use_tex2d_bindless) { count++; }
+    if (result.use_tex3d_bindless) { count++; }
+    return count;
+}
+
+}// namespace
+
+ComputeShader *ComputeShader::load_preset_compute(
+    BinaryIO const *file_io,
+    luisa::compute::Profiler *profiler,
+    Device *device,
+    vstd::span<Type const *const> types,
+    vstd::string_view fileName) {
+    auto pso_name = Shader::pso_name(device, fileName);
+    bool old_deleted = false;
+    // A preset is always bytecode: it was written by `save_native_dxil` (AOT) and
+    // carries its own compile key, so no MD5 has to be supplied here. The argument
+    // type identity still has to match, because the caller reconstructs the
+    // argument list from its own types.
+    auto result = ShaderSerializer::DeSerializeNative(
+        fileName,
+        pso_name,
+        CacheType::ByteCode,
+        device,
+        *file_io,
+        profiler,
+        {},
+        lc::shader_abi::get_type_md5(types),
+        {},
+        old_deleted);
+    if (result && old_deleted) {
+        result->_save_pso(result->pso(), pso_name, file_io, device);
+    }
+    return result;
+}
+
+ComputeShader *ComputeShader::compile_native_dxil(
+    BinaryIO const *file_io,
+    luisa::compute::Profiler *profiler,
+    Device *device,
+    Function kernel,
+    vstd::function<lc::dxil::DxilResult()> const &codegen,
+    vstd::optional<vstd::MD5> const &checkMD5,
+    vstd::vector<luisa::compute::Argument> &&bindings,
+    uint3 blockSize,
+    vstd::string_view fileName,
+    CacheType cacheType) {
+    const bool profile_compile = lc::dxil::is_compilation_profiling_enabled();
+    auto label = [&]() -> luisa::string {
+        if (!fileName.empty()) { return luisa::string{fileName}; }
+        if (!kernel.name().empty()) { return luisa::string{kernel.name()}; }
+        return luisa::format("{:x}", kernel.hash());
+    };
+    if (!fileName.empty()) {
+        // Cached path: the artifact is validated against the device's shader model
+        // and feature mask, so an artifact built for a newer target is rejected
+        // here (and rebuilt) instead of being handed to `CreateComputePipelineState`.
+        vstd::string pso_name = Shader::pso_name(device, fileName);
+        bool old_deleted = false;
+        Clock deserialize_clock;
+        // The cache probe gets its own copy of the bindings: a miss has to build the
+        // shader with the *original* list, and a moved-from vector would silently
+        // disable the fast bind path of a freshly compiled shader.
+        auto probe_bindings = bindings;
+        auto cached = ShaderSerializer::DeSerializeNative(
+            fileName,
+            pso_name,
+            cacheType,
+            device,
+            *file_io,
+            profiler,
+            checkMD5,
+            {},
+            std::move(probe_bindings),
+            old_deleted);
+        if (cached != nullptr) {
+            if (profile_compile) {
+                LUISA_INFO("DX native DXIL cache hit '{}' ({}): {:.3f} ms",
+                           label(), fileName, deserialize_clock.toc());
+            }
+            if (old_deleted) {
+                cached->_save_pso(cached->pso(), pso_name, file_io, device);
+            }
+            return cached;
+        }
+    }
+    // Miss (or uncached): run the native compiler exactly once.
+    Clock codegen_clock;
+    auto result = codegen();
+    if (!result.succeeded()) {
+        LUISA_ERROR("Native XIR-to-DXIL compilation failed:\n{}", result.format_diagnostics());
+    }
+    if (profile_compile) {
+        LUISA_INFO("DX native XIR->DXIL '{}' ({} B): {:.3f} ms",
+                   label(), result.dxil_container.size(), codegen_clock.toc());
+    }
+    auto kernel_args = native_saved_arguments(kernel, result);
+    auto bindless_count = native_bindless_table_count(result);
+    auto validation_count = result.validation_count;
+    auto metadata = native_artifact_metadata(result);
+
+    // Root signature: serialized once, reused for the PSO and for the artifact.
+    vstd::vector<std::byte> root_sig_bytes;
+    if (!fileName.empty()) {
+        // `SerializeNative` produces the artifact and hands back the exact
+        // root-signature bytes it embedded.
+        auto serialized = ShaderSerializer::SerializeNative(
+            metadata,
+            result.properties,
+            kernel_args,
+            {reinterpret_cast<std::byte const *>(result.dxil_container.data()),
+             luisa::size_bytes(result.dxil_container)},
+            checkMD5.value_or(vstd::MD5{}),
+            result.type_md5,
+            bindless_count,
+            validation_count,
+            blockSize,
+            result.printers,
+            &root_sig_bytes);
+        if (profile_compile) {
+            auto label_text = label();
+            LUISA_INFO("DX native DXIL artifact '{}': {} B (dxil {} B)",
+                       label_text, serialized.size(), result.dxil_container.size());
+        }
+        auto bytes = luisa::span<std::byte const>{
+            reinterpret_cast<std::byte const *>(serialized.data()),
+            luisa::size_bytes(serialized)};
+        switch (cacheType) {
+            case CacheType::ByteCode:
+                static_cast<void>(file_io->write_shader_bytecode(fileName, bytes));
+                break;
+            case CacheType::Cache:
+                static_cast<void>(file_io->write_shader_cache(fileName, bytes));
+                break;
+            case CacheType::Internal:
+                static_cast<void>(file_io->write_internal_shader(fileName, bytes));
+                break;
+        }
+    } else {
+        auto root_sig_blob = ShaderSerializer::SerializeRootSig(result.properties, false);
+        root_sig_bytes.clear();
+        vstd::push_back_all(
+            root_sig_bytes,
+            {reinterpret_cast<std::byte const *>(root_sig_blob->GetBufferPointer()),
+             root_sig_blob->GetBufferSize()});
+    }
+    if (profiler) [[unlikely]] {
+        profiler->before_compile_shader_cache(fileName, fileName);
+    }
+    Clock pso_clock;
+    ComPtr<ID3D12RootSignature> root_sig;
+    ThrowIfFailed(device->device->CreateRootSignature(
+        0,
+        root_sig_bytes.data(),
+        root_sig_bytes.size(),
+        IID_PPV_ARGS(root_sig.GetAddressOf())));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc = {};
+    pso_desc.NodeMask = 0;
+    pso_desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+    if (device->feature_check.cluster_acceleration_structure_supported() &&
+        device->raytracing2) {
+        pso_desc.Flags |= D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS;
+    }
+    pso_desc.pRootSignature = root_sig.Get();
+    pso_desc.CS.pShaderBytecode = result.dxil_container.data();
+    pso_desc.CS.BytecodeLength = luisa::size_bytes(result.dxil_container);
+    ComPtr<ID3D12PipelineState> pso;
+    ThrowIfFailed(device->device->CreateComputePipelineState(
+        &pso_desc, IID_PPV_ARGS(pso.GetAddressOf())));
+    if (profiler) [[unlikely]] {
+        profiler->after_compile_shader_cache(fileName, fileName);
+    }
+    if (profile_compile) {
+        LUISA_INFO("DX native CreateComputePipelineState '{}' (dxil={} B): {:.3f} ms",
+                   label(), result.dxil_container.size(), pso_clock.toc());
+    }
+    auto cs = new ComputeShader(
+        blockSize,
+        device,
+        std::move(result.properties),
+        std::move(kernel_args),
+        std::move(bindings),
+        std::move(result.printers),
+        std::move(root_sig),
+        std::move(pso),
+        validation_count);
+    cs->_bindless_count = bindless_count;
+    if (!fileName.empty()) {
+        vstd::string pso_name = Shader::pso_name(device, fileName);
+        cs->_save_pso(cs->pso(), pso_name, file_io, device);
+    }
+    return cs;
+}
+
+bool ComputeShader::save_native_dxil(
+    BinaryIO const *file_io,
+    luisa::compute::Profiler *profiler,
+    Function kernel,
+    lc::dxil::DxilResult const &result,
+    vstd::MD5 const &checkMD5,
+    vstd::string_view fileName) {
+    if (!result.succeeded()) {
+        LUISA_WARNING("Native XIR-to-DXIL compilation for '{}' failed; no artifact written.\n{}",
+                      fileName, result.format_diagnostics());
+        return false;
+    }
+    // An existing artifact with the same compile key is already correct: the key
+    // covers the kernel, the target policy and every option that changes the
+    // emitted module, so re-writing it would only touch the filesystem.
+    if (ShaderSerializer::CheckNativeMD5(fileName, checkMD5, *file_io)) {
+        LUISA_VERBOSE("Native DXIL artifact '{}' is up to date; skipping the write.", fileName);
+        return true;
+    }
+    if (profiler) [[unlikely]] {
+        profiler->before_compile_shader_bytecode(fileName);
+    }
+    auto kernel_args = native_saved_arguments(kernel, result);
+    auto metadata = native_artifact_metadata(result);
+    auto serialized = ShaderSerializer::SerializeNative(
+        metadata,
+        result.properties,
+        kernel_args,
+        {reinterpret_cast<std::byte const *>(result.dxil_container.data()),
+         luisa::size_bytes(result.dxil_container)},
+        checkMD5,
+        result.type_md5,
+        native_bindless_table_count(result),
+        result.validation_count,
+        result.block_size,
+        result.printers);
+    static_cast<void>(file_io->write_shader_bytecode(
+        fileName,
+        {reinterpret_cast<std::byte const *>(serialized.data()), luisa::size_bytes(serialized)}));
+    if (profiler) [[unlikely]] {
+        profiler->after_compile_shader_bytecode(fileName);
+    }
+    LUISA_VERBOSE("Wrote native DXIL artifact '{}' ({} B, dxil {} B).",
+                  fileName, serialized.size(), result.dxil_container.size());
+    return true;
+}
+#else// LUISA_ENABLE_XIR
 ComputeShader *ComputeShader::load_preset_compute(
     BinaryIO const *file_io,
     luisa::compute::Profiler *profiler,
@@ -379,6 +679,8 @@ bool ComputeShader::save_compute(
     }
     return true;
 }
+#endif// LUISA_ENABLE_XIR
+
 ID3D12CommandSignature *ComputeShader::cmd_sig() const {
     std::lock_guard lck(_cmd_sig_mtx);
     if (_cmd_sig) return _cmd_sig.Get();
@@ -400,7 +702,7 @@ ID3D12CommandSignature *ComputeShader::cmd_sig() const {
 
 ComputeShader::ComputeShader(
     uint3 blockSize,
-    vstd::vector<hlsl::Property> &&prop,
+    vstd::vector<shader_abi::Property> &&prop,
     vstd::vector<SavedArgument> &&args,
     vstd::span<std::byte const> binData,
     vstd::vector<luisa::compute::Argument> &&bindings,
@@ -426,7 +728,7 @@ ComputeShader::ComputeShader(
 ComputeShader::ComputeShader(
     uint3 blockSize,
     Device *device,
-    vstd::vector<hlsl::Property> &&prop,
+    vstd::vector<shader_abi::Property> &&prop,
     vstd::vector<SavedArgument> &&args,
     vstd::vector<luisa::compute::Argument> &&bindings,
     vstd::vector<std::pair<vstd::string, Type const *>> &&printers,

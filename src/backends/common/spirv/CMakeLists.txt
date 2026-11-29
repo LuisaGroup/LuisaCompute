@@ -13,6 +13,7 @@ target_include_directories(luisa-compute-spirv PUBLIC
 target_link_libraries(luisa-compute-spirv PUBLIC
         luisa-compute-runtime
         luisa-compute-xir
+        luisa-compute-shader-abi
         glslang
         SPIRV-Tools-opt)
 if (NOT WIN32)

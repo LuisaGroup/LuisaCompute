@@ -240,12 +240,12 @@ struct TextureDescriptorBindings {
 [[nodiscard]] static TextureDescriptorBindings
 consume_texture_descriptor_bindings(
     const Shader *shader,
-    vstd::span<const hlsl::Property> bindings,
+    vstd::span<const shader_abi::Property> bindings,
     uint32_t &descriptor_index, Usage usage,
     const char *phase) noexcept {
     auto descriptor_roles = detail::texture_descriptor_roles(usage);
     auto result = TextureDescriptorBindings{};
-    auto consume = [&](hlsl::ShaderVariableType expected,
+    auto consume = [&](shader_abi::ShaderVariableType expected,
                        uint32_t &role_binding,
                        const char *role_name) noexcept {
         auto index = descriptor_index;
@@ -268,11 +268,11 @@ consume_texture_descriptor_bindings(
         ++descriptor_index;
     };
     if (descriptor_roles.sampled) {
-        consume(hlsl::ShaderVariableType::SRVTextureHeap,
+        consume(shader_abi::ShaderVariableType::SRVTextureHeap,
                 result.sampled, "sampled-image");
     }
     if (descriptor_roles.storage) {
-        consume(hlsl::ShaderVariableType::UAVTextureHeap,
+        consume(shader_abi::ShaderVariableType::UAVTextureHeap,
                 result.storage, "storage-image");
     }
     return result;
@@ -745,9 +745,9 @@ struct FallbackAccelRoles {
 // its type is then the RW one - which is what tells the two cases apart.
 [[nodiscard]] static FallbackAccelRoles consume_fallback_accel_roles(
     const Shader *shader,
-    vstd::span<const hlsl::Property> bindings,
+    vstd::span<const shader_abi::Property> bindings,
     uint32_t &descriptor_index) noexcept {
-    using hlsl::ShaderVariableType;
+    using shader_abi::ShaderVariableType;
     FallbackAccelRoles roles;
     auto lookup = [&](uint32_t index) noexcept {
         return shader != nullptr ?
@@ -789,7 +789,7 @@ struct ResourceBarrierVisitor {
     ResourceBarrier::Usage uav_usage;
     ResourceBarrier::Usage read_usage;
     ResourceBarrier::Usage accel_read_usage;
-    vstd::span<const hlsl::Property> bindings;
+    vstd::span<const shader_abi::Property> bindings;
     const Shader *shader{nullptr};
     // The device the buffered commands belong to.  Only the fallback path
     // needs it (to resolve its acceleration-structure binding); it is set by
@@ -798,13 +798,13 @@ struct ResourceBarrierVisitor {
     uint32_t descriptor_index{};
     detail::ShaderCodegenDialect codegen_dialect{
         detail::ShaderCodegenDialect::HLSL_SPIRV};
-    [[nodiscard]] const hlsl::Property *binding_at(
+    [[nodiscard]] const shader_abi::Property *binding_at(
         uint32_t index) const noexcept {
         return shader != nullptr ?
                    shader->local_descriptor_property(index) :
                    detail::find_local_descriptor_property(bindings, index);
     }
-    [[nodiscard]] const hlsl::Property *consume_binding() noexcept {
+    [[nodiscard]] const shader_abi::Property *consume_binding() noexcept {
         auto *property = binding_at(descriptor_index);
         if (property != nullptr) { ++descriptor_index; }
         return property;
@@ -846,7 +846,7 @@ struct ResourceBarrierVisitor {
         vstd::vector<uint32_t> *validation_values,
         ShaderDispatchCommandBase const &cmd,
         bool is_raster,
-        vstd::span<const hlsl::Property> bindings,
+        vstd::span<const shader_abi::Property> bindings,
         uint32_t resource_binding_offset,
         detail::ShaderCodegenDialect codegen_dialect)
         : barrier(barrier), arguments(saved_arguments),
@@ -874,9 +874,9 @@ struct ResourceBarrierVisitor {
         LUISA_ASSERT(
             property != nullptr &&
                 (property->type ==
-                     hlsl::ShaderVariableType::StructuredBuffer ||
+                     shader_abi::ShaderVariableType::StructuredBuffer ||
                  property->type ==
-                     hlsl::ShaderVariableType::RWStructuredBuffer),
+                     shader_abi::ShaderVariableType::RWStructuredBuffer),
             "Vulkan barrier preprocessing found no buffer descriptor at binding {}.",
             property_index);
         LUISA_ASSERT(bf.handle != 0u,
@@ -969,13 +969,13 @@ struct ResourceBarrierVisitor {
         auto *property = consume_binding();
         LUISA_ASSERT(
             property != nullptr && property->type ==
-                                       hlsl::ShaderVariableType::StructuredBuffer,
+                                       shader_abi::ShaderVariableType::StructuredBuffer,
             "Vulkan barrier preprocessing found no bindless index descriptor at binding {}.",
             property_index);
         auto uses_metadata = false;
         if (auto *metadata = binding_at(descriptor_index);
             metadata != nullptr && metadata->type ==
-                                       hlsl::ShaderVariableType::SPIRVBindlessBufferMetadata) {
+                                       shader_abi::ShaderVariableType::SPIRVBindlessBufferMetadata) {
             ++descriptor_index;
             uses_metadata = true;
         }
@@ -1101,7 +1101,7 @@ struct ResourceBarrierVisitor {
                 LUISA_ASSERT(
                     property != nullptr &&
                         property->type ==
-                            hlsl::ShaderVariableType::SPIRVAccel,
+                            shader_abi::ShaderVariableType::SPIRVAccel,
                     "Native Vulkan accel traversal role has no descriptor at binding {}.",
                     descriptor_index);
                 ++descriptor_index;
@@ -1109,8 +1109,8 @@ struct ResourceBarrierVisitor {
             if (instance) {
                 auto *property = binding_at(descriptor_index);
                 auto expected = writes ?
-                                    hlsl::ShaderVariableType::SPIRVAccelInstanceRW :
-                                    hlsl::ShaderVariableType::SPIRVAccelInstance;
+                                    shader_abi::ShaderVariableType::SPIRVAccelInstanceRW :
+                                    shader_abi::ShaderVariableType::SPIRVAccelInstance;
                 LUISA_ASSERT(
                     property != nullptr && property->type == expected,
                     "Native Vulkan accel instance role has no matching descriptor at binding {}.",
@@ -1123,17 +1123,17 @@ struct ResourceBarrierVisitor {
             auto *property = binding_at(descriptor_index);
             traversal = property != nullptr &&
                         property->type ==
-                            hlsl::ShaderVariableType::SPIRVAccel;
+                            shader_abi::ShaderVariableType::SPIRVAccel;
             if (traversal) {
                 ++descriptor_index;
                 property = binding_at(descriptor_index);
             }
             instance_read = property != nullptr &&
                             property->type ==
-                                hlsl::ShaderVariableType::SPIRVAccelInstance;
+                                shader_abi::ShaderVariableType::SPIRVAccelInstance;
             instance_write = property != nullptr &&
                              property->type ==
-                                 hlsl::ShaderVariableType::SPIRVAccelInstanceRW;
+                                 shader_abi::ShaderVariableType::SPIRVAccelInstanceRW;
             if (instance_read || instance_write) { ++descriptor_index; }
         }
         auto instance = instance_read || instance_write;
@@ -1170,7 +1170,7 @@ struct BindPropVisitor {
     uint desc_index;
     vstd::vector<VkImageView> *img_views;
     SavedArgumentCursor arguments;
-    vstd::span<const hlsl::Property> bindings;
+    vstd::span<const shader_abi::Property> bindings;
     const Shader *shader{nullptr};
     // The device the descriptors belong to; only the fallback path needs it
     // (to resolve its acceleration-structure binding).  Set by the caller.
@@ -1184,7 +1184,7 @@ struct BindPropVisitor {
         detail::ShaderCodegenDialect::HLSL_SPIRV};
     ResourceBarrier::Usage uav_usage;
     bool pending_captured_cache_commit{false};
-    [[nodiscard]] const hlsl::Property *binding_at(uint index) const noexcept {
+    [[nodiscard]] const shader_abi::Property *binding_at(uint index) const noexcept {
         return shader != nullptr ?
                    shader->local_descriptor_property(index) :
                    detail::find_local_descriptor_property(bindings, index);
@@ -1196,8 +1196,8 @@ struct BindPropVisitor {
         auto *binding = binding_at(desc_index);
         LUISA_ASSERT(
             binding != nullptr &&
-                (binding->type == hlsl::ShaderVariableType::StructuredBuffer ||
-                 binding->type == hlsl::ShaderVariableType::RWStructuredBuffer),
+                (binding->type == shader_abi::ShaderVariableType::StructuredBuffer ||
+                 binding->type == shader_abi::ShaderVariableType::RWStructuredBuffer),
             "Buffer argument at binding {} has no explicit storage-buffer descriptor.",
             desc_index);
         auto idx = desc_index++;
@@ -1339,7 +1339,7 @@ struct BindPropVisitor {
         auto index_binding = binding_at(desc_index);
         LUISA_ASSERT(index_binding != nullptr &&
                          index_binding->type ==
-                             hlsl::ShaderVariableType::StructuredBuffer,
+                             shader_abi::ShaderVariableType::StructuredBuffer,
                      "Bindless array at binding {} has no explicit index-buffer descriptor.",
                      desc_index);
         auto idx = desc_index++;
@@ -1362,7 +1362,7 @@ struct BindPropVisitor {
         if (auto metadata_binding = binding_at(desc_index);
             metadata_binding != nullptr &&
             metadata_binding->type ==
-                hlsl::ShaderVariableType::SPIRVBindlessBufferMetadata) {
+                shader_abi::ShaderVariableType::SPIRVBindlessBufferMetadata) {
             auto metadata = bindless->buffer_metadata();
             LUISA_ASSERT(metadata != nullptr,
                          "A shader uses bindless buffers, but the bound "
@@ -1465,7 +1465,7 @@ struct BindPropVisitor {
             LUISA_ASSERT(
                 binding != nullptr &&
                     binding->type ==
-                        hlsl::ShaderVariableType::SPIRVAccel,
+                        shader_abi::ShaderVariableType::SPIRVAccel,
                 "Missing Vulkan acceleration-structure descriptor at binding {}.",
                 desc_index);
             LUISA_ASSERT(reads,
@@ -1496,8 +1496,8 @@ struct BindPropVisitor {
         auto bind_instance = [&](bool writable) {
             auto *binding = binding_at(desc_index);
             auto expected = writable ?
-                                hlsl::ShaderVariableType::SPIRVAccelInstanceRW :
-                                hlsl::ShaderVariableType::SPIRVAccelInstance;
+                                shader_abi::ShaderVariableType::SPIRVAccelInstanceRW :
+                                shader_abi::ShaderVariableType::SPIRVAccelInstance;
             LUISA_ASSERT(
                 binding != nullptr && binding->type == expected,
                 "Missing Vulkan accel instance descriptor at binding {} "
@@ -1555,9 +1555,9 @@ struct BindPropVisitor {
         auto has_instance =
             next != nullptr &&
             (next->type ==
-                 hlsl::ShaderVariableType::SPIRVAccelInstance ||
+                 shader_abi::ShaderVariableType::SPIRVAccelInstance ||
              next->type ==
-                 hlsl::ShaderVariableType::SPIRVAccelInstanceRW);
+                 shader_abi::ShaderVariableType::SPIRVAccelInstanceRW);
         if (has_instance) {
             bind_instance(writes);
         } else {
@@ -4651,7 +4651,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
             auto *binding = visitor.binding_at(visitor.desc_index);
             LUISA_ASSERT(
                 binding != nullptr &&
-                    binding->type == hlsl::ShaderVariableType::SPIRVIndirectDispatch,
+                    binding->type == shader_abi::ShaderVariableType::SPIRVIndirectDispatch,
                 "Vulkan native SPIR-V shader is missing its indirect "
                 "metadata descriptor at binding {}.",
                 visitor.desc_index);

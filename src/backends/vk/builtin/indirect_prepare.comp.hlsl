@@ -1,3 +1,8 @@
+// LEGACY (plan 08 §5, M1b): this HLSL source is NO LONGER BUILT. Both build
+// systems compile the native GLSL 450 sibling `indirect_prepare.comp` with the
+// glslang GLSL front end (no `-D`) and validate it with spirv-val. Kept only
+// because `src/backends/tools/main.cpp` and `scripts/verify_compile_builtin.py`
+// still reference the path; do not re-enable the HLSL route for built-ins.
 #define LC_INDIRECT_LAYOUT(shader_name, cpp_name, value) \
     static const uint LC_INDIRECT_##shader_name = value;
 #include "indirect_dispatch_layout.def"

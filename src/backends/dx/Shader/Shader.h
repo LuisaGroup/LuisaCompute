@@ -43,21 +43,21 @@ public:
     };
     using RootSigBinding = lc::dx::RootSigBinding;
     [[nodiscard]] static bool needs_descriptor_table_spill(
-        vstd::span<hlsl::Property const> properties,
+        vstd::span<shader_abi::Property const> properties,
         bool append_object_id = false) noexcept {
         return lc::dx::needs_descriptor_table_spill(properties, append_object_id);
     }
-    [[nodiscard]] static bool is_spilled_srv(hlsl::Property const &var) noexcept {
+    [[nodiscard]] static bool is_spilled_srv(shader_abi::Property const &var) noexcept {
         return lc::dx::is_spilled_srv(var);
     }
-    [[nodiscard]] static bool is_spilled_uav(hlsl::Property const &var) noexcept {
+    [[nodiscard]] static bool is_spilled_uav(shader_abi::Property const &var) noexcept {
         return lc::dx::is_spilled_uav(var);
     }
     virtual Tag get_tag() const = 0;
 
 protected:
     Microsoft::WRL::ComPtr<ID3D12RootSignature> _root_sig;
-    vstd::vector<hlsl::Property> _properties;
+    vstd::vector<shader_abi::Property> _properties;
     vstd::vector<SavedArgument> _kernel_arguments;
     vstd::vector<std::pair<vstd::string, Type const *>> _printers;
     // Number of bindless descriptor tables the draw/dispatch path pushes. Neither
@@ -84,17 +84,17 @@ public:
     uint bindless_count() const { return _bindless_count; }
     uint validation_count() const { return _validation_count; }
     [[nodiscard]] uint64_t uid() const noexcept { return _shader_uid; }
-    vstd::span<hlsl::Property const> properties() const { return _properties; }
+    vstd::span<shader_abi::Property const> properties() const { return _properties; }
     vstd::span<SavedArgument const> args() const { return _kernel_arguments; }
     Shader(
-        vstd::vector<hlsl::Property> &&properties,
+        vstd::vector<shader_abi::Property> &&properties,
         vstd::vector<SavedArgument> &&args,
         ID3D12Device *device,
         vstd::vector<std::pair<vstd::string, Type const *>> &&printers,
         uint validation_count,
         bool isRaster);
     Shader(
-        vstd::vector<hlsl::Property> &&properties,
+        vstd::vector<shader_abi::Property> &&properties,
         vstd::vector<SavedArgument> &&args,
         ComPtr<ID3D12RootSignature> &&root_sig,
         vstd::vector<std::pair<vstd::string, Type const *>> &&printers,

@@ -137,6 +137,10 @@ function on_install_sdk(target, rule_name)
         return nil
     end
     local libnames = target:extraconf("rules", rule_name, "libnames")
+    -- Optional deployment allowlist: `{ sdk_name = {"file.dll", ...} }` at rule
+    -- level, or `file_allowlist = {...}` on a per-SDK table entry.
+    local rule_file_allowlist =
+        target:extraconf("rules", rule_name, "file_allowlist")
     if type(libnames) == "string" or (type(libnames) == "table" and type(libnames["name"]) == "string") then
         libnames = {libnames}
     end
@@ -237,12 +241,51 @@ function on_install_sdk(target, rule_name)
                 print("Package " .. sdk_name .. " hash mismatch, extracting.")
                 unzip()
             end
+            -- Allowlist mode (`file_allowlist`, plan 08 §2): a strict XIR build
+            -- deploys only the named runtime redistributables of an SDK, never a
+            -- source compiler (`dxcompiler.dll`, `dxil.dll`, `libdxcompiler.so`).
+            local file_allowlist
+            if type(lib) == "table" then
+                file_allowlist = lib["file_allowlist"]
+            end
+            if not file_allowlist and type(rule_file_allowlist) == "table" then
+                file_allowlist = rule_file_allowlist[lib]
+            end
+            local function allowlisted(name)
+                if not file_allowlist then
+                    return true
+                end
+                for _, allowed in ipairs(file_allowlist) do
+                    if allowed == name then
+                        return true
+                    end
+                end
+                return false
+            end
             if #copy_dir > 0 then
+                if file_allowlist then
+                    -- A previous configuration may have deployed the compilers;
+                    -- remove them so the output directory keeps matching the
+                    -- allowlist instead of carrying a stale DXC runtime.
+                    for _, forbidden in ipairs({'dxcompiler.dll', 'dxil.dll',
+                                                       'libdxcompiler.so', 'dxc.exe'}) do
+                        local stale = path.join(copy_dir, forbidden)
+                        if os.isfile(stale) then
+                            print("[sdk] removing stale compiler '" .. forbidden .. "' from " .. copy_dir)
+                            os.rm(stale)
+                        end
+                    end
+                end
                 for _, filepath in ipairs(os.filedirs(path.join(extract_dir, "*"))) do
-                    os.cp(filepath, path.join(copy_dir, path.filename(filepath)), {
-                        copy_if_different = true,
-                        async = true
-                    })
+                    local name = path.filename(filepath)
+                    if allowlisted(name) then
+                        os.cp(filepath, path.join(copy_dir, name), {
+                            copy_if_different = true,
+                            async = true
+                        })
+                    else
+                        print("[sdk] skipping non-allowlisted file '" .. name .. "'")
+                    end
                 end
             end
         end)

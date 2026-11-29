@@ -4,7 +4,12 @@
 #include "sampler_anisotropy.h"
 #include "user_compute_codegen_route.h"
 #include "bfloat16_requirement.h"
+// The software ray-tracing fallback codegen and the legacy HLSL/DXC compiler are
+// part of the compatibility route only: a strict XIR build (LC_NO_HLSL_BUILTIN)
+// must not see any of these headers.
+#ifndef LC_NO_HLSL_BUILTIN
 #include "fallback_rtx_hlsl_codegen.h"
+#endif
 #include "../common/env_flag.h"
 #include <luisa/ast/op.h>
 #include <luisa/core/clock.h>
@@ -14,14 +19,23 @@
 #include <luisa/vstl/config.h>
 #include <luisa/core/binary_file_stream.h>
 #include "compute_shader.h"
+#ifndef LC_NO_HLSL_BUILTIN
 #include "hlsl_spirv_opt.h"
+#endif
 #include "native_shader_ext.h"
 #include "vk_accel_archive_ext.h"
+#ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/hlsl_codegen.h"
+#endif
 #include "serde_type.h"
-#include "../common/hlsl/binding_to_arg.h"
+// Target-neutral binding metadata and type identity: they live in
+// `common/shader_abi`, not in the legacy HLSL codegen module.
+#include "../common/shader_abi/binding_to_arg.h"
+#include "../common/shader_abi/type_md5.h"
 #include <luisa/runtime/context.h>
+#ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/shader_compiler.h"
+#endif
 #include "../common/backend_print_code.h"
 #include "../common/spirv/spirv_codegen/target_feature_mask.h"
 #include "builtin_kernel.h"
@@ -46,7 +60,12 @@
 #include "sparse_buffer.h"
 #include "sparse_heap.h"
 #include "pinned_memory_ext.h"
+// `vk_raster_ext.cpp` is a compatibility-only translation unit (it lowers raster
+// shaders through the HLSL codegen), so a strict XIR build excludes it and must
+// not register its extension either.
+#ifndef LC_NO_HLSL_BUILTIN
 #include "vk_raster_ext.h"
+#endif
 #include "vk_native_res_ext.h"
 #include "dstorage_ext.h"
 #include <luisa/backends/ext/raster_ext_interface.h>
@@ -1152,20 +1171,31 @@ Device::Device(Context &&ctx_arg, DeviceConfig const *configs)
         static_cast<void>(_indirect_dispatch_dummy->flush_host());
     }
 
-    if (_config_ext) {
-        _config_ext->init_volk(vkGetInstanceProcAddr);
-        hlsl::ShaderCompiler *dxc = nullptr;
-        if (load_dxc_for_config_readback) {
-            dxc = Device::compiler();
-        }
-        _config_ext->readback_vulkan_device(
-            instance(), physical_device(), logic_device(), alloc_callbacks(),
-            _pso_header, _graphics_queue, _compute_queue, _copy_queue,
-            graphics_queue_index(), compute_queue_index(), copy_queue_index(),
-            dxc == nullptr ? nullptr : dxc->compiler(),
-            dxc == nullptr ? nullptr : dxc->library(),
-            dxc == nullptr ? nullptr : dxc->utils());
-    }
+if (_config_ext) {
+          _config_ext->init_volk(vkGetInstanceProcAddr);
+#ifndef LC_NO_HLSL_BUILTIN
+          hlsl::ShaderCompiler *dxc = nullptr;
+          if (load_dxc_for_config_readback) {
+              dxc = Device::compiler();
+          }
+          _config_ext->readback_vulkan_device(
+              instance(), physical_device(), logic_device(), alloc_callbacks(),
+              _pso_header, _graphics_queue, _compute_queue, _copy_queue,
+              graphics_queue_index(), compute_queue_index(), copy_queue_index(),
+              dxc == nullptr ? nullptr : dxc->compiler(),
+              dxc == nullptr ? nullptr : dxc->library(),
+              dxc == nullptr ? nullptr : dxc->utils());
+#else
+          // A strict XIR build never loads DXC, so the compatibility handles are
+          // unconditionally absent and `load_dxc()` is reported as unavailable.
+          static_cast<void>(load_dxc_for_config_readback);
+          _config_ext->readback_vulkan_device(
+              instance(), physical_device(), logic_device(), alloc_callbacks(),
+              _pso_header, _graphics_queue, _compute_queue, _copy_queue,
+              graphics_queue_index(), compute_queue_index(), copy_queue_index(),
+              nullptr, nullptr, nullptr);
+#endif
+      }
     _exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
         luisa::string{PinnedMemoryExt::name},
@@ -1178,18 +1208,20 @@ Device::Device(Context &&ctx_arg, DeviceConfig const *configs)
         [](DeviceExtension *ext) {
             delete static_cast<VkPinnedMemoryExt *>(ext);
         });
-    _exts.try_emplace(
+#ifndef LC_NO_HLSL_BUILTIN
+      _exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
-        luisa::string{RasterExt::name},
+          luisa::string{RasterExt::name},
 #else
-        RasterExt::name,
+          RasterExt::name,
 #endif
-        [](Device *device) -> DeviceExtension * {
-            return new VkRasterExt(device);
-        },
-        [](DeviceExtension *ext) {
-            delete static_cast<VkRasterExt *>(ext);
-        });
+          [](Device *device) -> DeviceExtension * {
+              return new VkRasterExt(device);
+          },
+          [](DeviceExtension *ext) {
+              delete static_cast<VkRasterExt *>(ext);
+          });
+#endif
     _exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
         luisa::string{NativeResourceExt::name},
@@ -4897,8 +4929,8 @@ ShaderCreationInfo Device::_create_shader_hlsl(
     // word, so its marker count is what sizes the block.
     auto push_constant_marker_count = static_cast<uint32_t>(std::count_if(
         code.properties.begin(), code.properties.end(),
-        [](const hlsl::Property &property) noexcept {
-            return property.type == hlsl::ShaderVariableType::ConstantValue;
+        [](const shader_abi::Property &property) noexcept {
+            return property.type == shader_abi::ShaderVariableType::ConstantValue;
         }));
     auto push_constant_size = static_cast<uint32_t>(
         sizeof(IndirectDispatchPushConstants) +
@@ -4939,7 +4971,7 @@ ShaderCreationInfo Device::_create_shader_hlsl(
              .codegen_dialect =
                  detail::ShaderCodegenDialect::HLSL_SPIRV,
              .required_subgroup_size = required_subgroup_size},
-            hlsl::binding_to_arg(kernel.bound_arguments()),
+            shader_abi::binding_to_arg(kernel.bound_arguments()),
             option.name,
             SerdeType::kByteCode,
             _binary_io,
@@ -5017,7 +5049,7 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             [&]() { return std::move(code); },
             check_md5,
             code.typeMD5,
-            hlsl::binding_to_arg(kernel.bound_arguments()),
+            shader_abi::binding_to_arg(kernel.bound_arguments()),
             kernel.block_size(),
             file_name,
             serde_type,
@@ -5220,7 +5252,7 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     auto shader_md5 = vk_device_detail_2::compute_shader_cache_md5(
         kernel, option, target_features, required_subgroup_size);
     auto require_print_code = print_code();
-    auto type_md5 = hlsl::CodegenUtility::GetTypeMD5(kernel);
+    auto type_md5 = shader_abi::get_type_md5(kernel);
     auto uses_user_path = !option.name.empty();
     auto serde_type = (option.compile_only || uses_user_path) ? SerdeType::kByteCode : SerdeType::kCache;
     auto use_binary_io = option.compile_only || uses_user_path || option.enable_cache;
@@ -5274,7 +5306,7 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
             prepared.reported_block_size = load.block_size;
             prepared.properties = std::move(load.properties);
             prepared.saved_arguments = std::move(load.arguments);
-            prepared.captured = hlsl::binding_to_arg(kernel.bound_arguments());
+            prepared.captured = shader_abi::binding_to_arg(kernel.bound_arguments());
             prepared.spirv = std::move(load.spirv);
             prepared.use_tex2d_bindless = load.use_tex2d_bindless;
             prepared.use_tex3d_bindless = load.use_tex3d_bindless;
@@ -5347,7 +5379,7 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         }
         prepared.properties = std::move(spv_result->properties);
         prepared.saved_arguments = std::move(saved_args);
-        prepared.captured = hlsl::binding_to_arg(kernel.bound_arguments());
+        prepared.captured = shader_abi::binding_to_arg(kernel.bound_arguments());
         prepared.spirv = std::move(spv_result->spv_bin);
         prepared.use_tex2d_bindless = spv_result->useTex2DBindless;
         prepared.use_tex3d_bindless = spv_result->useTex3DBindless;
@@ -5448,7 +5480,7 @@ ShaderCreationInfo Device::_create_shader_serial(
             vstd::MD5{vstd::span<const uint8_t>(
                 reinterpret_cast<const uint8_t *>(llvm_result.spv_bin.data()),
                 llvm_result.spv_bin.size() * sizeof(uint32_t))},
-            hlsl::CodegenUtility::GetTypeMD5(kernel),
+            shader_abi::get_type_md5(kernel),
             kernel.block_size(),
             option.name,
             llvm_result.spv_bin,
@@ -5472,7 +5504,7 @@ ShaderCreationInfo Device::_create_shader_serial(
             ShaderSerializer::serialize_saved_args(kernel),
             {reinterpret_cast<const uint *>(llvm_result.spv_bin.data()),
              llvm_result.spv_bin.size()},
-            hlsl::binding_to_arg(kernel.bound_arguments()),
+            shader_abi::binding_to_arg(kernel.bound_arguments()),
             llvm_result.useTex2DBindless,
             llvm_result.useTex3DBindless,
             llvm_result.useBufferBindless,
@@ -5581,7 +5613,7 @@ ShaderCreationInfo Device::load_shader(luisa::string_view name, luisa::span<cons
     if (vk_device_detail::require_native_xir_spirv()) {
         required_dialect = detail::ShaderCodegenDialect::XIR_SPIRV;
     }
-    auto type_md5 = hlsl::CodegenUtility::GetTypeMD5(arg_types);
+    auto type_md5 = shader_abi::get_type_md5(arg_types);
     // AOT load: `try_deser_compute` locks `_shader_cache_mtx` narrowly around the
     // artifact read, leaving pipeline creation outside the cache lock.
     auto deser_result = ShaderSerializer::try_deser_compute(
@@ -5692,8 +5724,8 @@ LUISA_EXPORT_API void backend_device_names(luisa::vector<luisa::string> &r) {
     }
 }
 
-hlsl::ShaderCompiler *Device::compiler() {
 #ifndef LC_NO_HLSL_BUILTIN
+hlsl::ShaderCompiler *Device::compiler() {
     std::lock_guard lck(vk_device_detail_2::g_dxc_mutex);
     if (!vk_device_detail_2::g_dxc_compiler_initialized) {
         if (vk_device_detail_2::g_dxc_runtime_directory.empty()) [[unlikely]] {
@@ -5703,13 +5735,8 @@ hlsl::ShaderCompiler *Device::compiler() {
         vk_device_detail_2::g_dxc_compiler_initialized = true;
     }
     return vk_device_detail_2::g_dxc_compiler.ptr();
-#else
-    LUISA_ERROR(
-        "Vulkan DXC compatibility was disabled at build time. This path "
-        "requires the legacy HLSL-to-SPIR-V compiler.");
-    return nullptr;
-#endif
 }
+#endif
 
 VkInstance Device::instance() const noexcept {
     return _instance;

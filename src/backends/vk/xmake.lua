@@ -97,15 +97,38 @@ _config_project({
 -- glslang (`glslang_compiler.cpp`), so the backend links the glslang library
 -- that the StandAlone tool already depends on.
 add_deps("lc-glslang")
-add_deps("lc-runtime", "lc-vstl", "lc-hlsl-codegen",
+-- `lc-shader-abi` owns the target-neutral binding metadata used by the
+-- descriptor interface plan and the shader serializer.
+add_deps("lc-runtime", "lc-vstl", "lc-shader-abi",
          "lc-glslang-standalone", "lc-vk-validate-spirv",
            "lc-vk-embed-device-lib", "lc-tile")
+-- Strict XIR closure (plans 06/08): the legacy HLSL/DXC codegen module is only
+-- part of the compatibility configuration. An XIR build must not create, build
+-- or link it, so the dependency, the HLSL-only translation units and their
+-- include paths exist only when DXC compatibility is explicitly still on.
+local vk_no_hlsl_builtin =
+    has_config("lc_enable_xir") or
+    not has_config("lc_vk_backend_enable_dxc_compatibility")
+if vk_no_hlsl_builtin then
+    add_defines("LC_NO_HLSL_BUILTIN")
+else
+    add_deps("lc-hlsl-codegen")
+end
 add_headerfiles("*.h")
 add_files("*.cpp")
+if vk_no_hlsl_builtin then
+    -- `hlsl_spirv_opt.cpp` is the DXC compile/legalize entry point and
+    -- `vk_raster_ext.cpp` lowers raster shaders through the HLSL codegen; both
+    -- are compatibility-only. Their shared pure-SPIR-V helper (denormal-mode
+    -- stripping) lives in `spirv_denorm_modes.cpp`, which stays compiled.
+    remove_files("hlsl_spirv_opt.cpp", "vk_raster_ext.cpp")
+end
 lc_set_pcxxheader("lc_vk_pch.h")
 
 on_load(function(target)
-    if not has_config('lc_vk_backend_enable_dxc_compatibility') and
+    -- Whenever the compatibility HLSL/DXC route is compiled out, a native
+    -- SPIR-V code generator has to be there instead.
+    if vk_no_hlsl_builtin and
        not has_config('lc_vk_backend_use_xir_spirv') and
        not has_config('lc_vk_backend_use_ast_llvm_spirv') then
         raise("The Vulkan backend needs a native SPIR-V codegen route " ..
@@ -184,10 +207,10 @@ before_build(function(target)
     local common_dir = path.normalize(path.join(vk_xmake_dir, "../common"))
     local builtin_dir = path.join(vk_xmake_dir, "builtin")
     local sources = {
-        path.join(builtin_dir, "indirect_prepare.comp.hlsl"),
-        path.join(builtin_dir, "accel_process.comp.hlsl"),
-        path.join(builtin_dir, "bindless_upload.comp.hlsl"),
-        path.join(builtin_dir, "accel_archive_checksum.comp.hlsl")
+        path.join(builtin_dir, "indirect_prepare.comp"),
+        path.join(builtin_dir, "accel_process.comp"),
+        path.join(builtin_dir, "bindless_upload.comp"),
+        path.join(builtin_dir, "accel_archive_checksum.comp")
     }
     local outputs = {
         path.join(generated_dir, "indirect_prepare.spv"),
@@ -219,8 +242,11 @@ before_build(function(target)
     depend.on_changed(function()
         os.mkdir(generated_dir)
         for index, source in ipairs(sources) do
+            -- No `-D`: the built-ins are native GLSL 450 (`*.comp`), not
+            -- HLSL. glslang's HLSL front end is forbidden for Vulkan
+            -- built-ins (plan 08 §5).
             os.vrunv(glslang, {
-                "-D", "-V", "--target-env", "vulkan1.2",
+                "-V", "--target-env", "vulkan1.2",
                 "-S", "comp", "-e", "main", "-I" .. common_dir,
                 "-o", outputs[index], source
             })
@@ -252,7 +278,6 @@ if has_config('lc_vk_backend_use_ast_llvm_spirv') then
     add_deps('lc-spirv-llvm')
     add_defines('LUISA_AST_LLVM_TO_SPIRV')
 end
-if not has_config('lc_vk_backend_enable_dxc_compatibility') then
-    add_defines('LC_NO_HLSL_BUILTIN')
-end
+-- `LC_NO_HLSL_BUILTIN` is decided once, before `add_files`, because it also
+-- selects the translation units (see `vk_no_hlsl_builtin`).
 target_end()

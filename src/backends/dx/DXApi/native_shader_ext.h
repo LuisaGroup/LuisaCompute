@@ -31,7 +31,7 @@ class ComputeShader;
 // same pattern one level up: each stage is compiled to DXIL by
 // `hlsl::ShaderCompiler::compile_graphics_stage` (`vs_<sm>` / `ps_<sm>`), the two
 // modules' DXIL reflections are merged by (space, register) into one binding
-// table, and `load_raster()` turns that table into the `hlsl::Property` vector the
+// table, and `load_raster()` turns that table into the `shader_abi::Property` vector the
 // existing root-signature serializer consumes. The instance is a
 // `lc::dx::RasterShader` built by `RasterShader::create_native_raster_shader`, so
 // the draw path (`LCCmdBuffer`) reuses its PSO cache, input layout and

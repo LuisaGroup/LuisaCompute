@@ -33,10 +33,12 @@
 #include "dxc/HLSL/DxilGenerationPass.h"
 
 #include "llvm/ADT/Triple.h"
+#include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/Passes.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
@@ -59,6 +61,83 @@ std::atomic_bool g_thread_malloc_ready{false};
 
 [[nodiscard]] luisa::string_view view_of(const char *text) noexcept {
     return text == nullptr ? luisa::string_view{} : luisa::string_view{text};
+}
+
+// DXIL forbids `insertvalue` and non-builtin-struct `extractvalue` in final
+// bitcode. At O1-O3 `SimplifyInst` + `InstCombine` fold SSA aggregate chains
+// produced by SSA frontends (such as XIR-to-DXIL); at O0 those passes are
+// skipped, so fold SSA aggregate `extractvalue`/`insertvalue` (and push
+// `extractvalue` through aggregate `select`/`phi`) without touching arithmetic
+// or control-flow semantics.
+void legalize_ssa_aggregates_for_o0(llvm::Module &module) {
+    const llvm::DataLayout &dl = module.getDataLayout();
+    for (unsigned iteration = 0u; iteration < 32u; ++iteration) {
+        bool changed = false;
+        for (llvm::Function &fn : module) {
+            if (fn.isDeclaration()) { continue; }
+            for (llvm::BasicBlock &bb : fn) {
+                for (auto it = bb.begin(), end = bb.end(); it != end;) {
+                    llvm::Instruction *inst = &*(it++);
+                    auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(inst);
+                    if (ev == nullptr) { continue; }
+                    llvm::Value *agg = ev->getAggregateOperand();
+                    if (llvm::Value *folded = llvm::SimplifyExtractValueInst(
+                            agg, ev->getIndices(), dl)) {
+                        ev->replaceAllUsesWith(folded);
+                        ev->eraseFromParent();
+                        changed = true;
+                        continue;
+                    }
+                    if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(agg)) {
+                        auto *t_ev = llvm::ExtractValueInst::Create(
+                            sel->getTrueValue(), ev->getIndices(), "", ev);
+                        auto *f_ev = llvm::ExtractValueInst::Create(
+                            sel->getFalseValue(), ev->getIndices(), "", ev);
+                        auto *new_sel = llvm::SelectInst::Create(
+                            sel->getCondition(), t_ev, f_ev, "", ev);
+                        ev->replaceAllUsesWith(new_sel);
+                        ev->eraseFromParent();
+                        changed = true;
+                        continue;
+                    }
+                    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(agg)) {
+                        auto *new_phi = llvm::PHINode::Create(
+                            ev->getType(), phi->getNumIncomingValues(), "", phi);
+                        for (unsigned i = 0u, n = phi->getNumIncomingValues(); i < n; ++i) {
+                            auto *pred = phi->getIncomingBlock(i);
+                            auto *val = phi->getIncomingValue(i);
+                            llvm::Value *inc = (val == phi) ?
+                                static_cast<llvm::Value *>(new_phi) :
+                                static_cast<llvm::Value *>(llvm::ExtractValueInst::Create(
+                                    val, ev->getIndices(), "", pred->getTerminator()));
+                            new_phi->addIncoming(inc, pred);
+                        }
+                        ev->replaceAllUsesWith(new_phi);
+                        ev->eraseFromParent();
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            // Sweep now-dead aggregate SSA producers in reverse order so chains
+            // of `insertvalue` collapse within the same iteration.
+            for (llvm::BasicBlock &bb : fn) {
+                for (auto it = bb.end(); it != bb.begin();) {
+                    llvm::Instruction *inst = &*(--it);
+                    if (!inst->use_empty()) { continue; }
+                    if (llvm::isa<llvm::InsertValueInst>(inst) ||
+                        llvm::isa<llvm::ExtractValueInst>(inst) ||
+                        ((llvm::isa<llvm::SelectInst>(inst) ||
+                          llvm::isa<llvm::PHINode>(inst)) &&
+                         inst->getType()->isAggregateType())) {
+                        it = inst->eraseFromParent();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (!changed) { break; }
+    }
 }
 
 // Allocation-free HRESULT formatting so that error reporting inside a handler
@@ -357,6 +436,10 @@ bool run_dxil_low_level_pipeline(llvm::Module &module, const BuildOptions &optio
             pm.add(llvm::createDxilConditionalMem2RegPass(opt_level == 0u));
             pm.run(module);
             if (diags.has_errors()) { return false; }
+        }
+
+        if (opt_level == 0u) {
+            legalize_ssa_aggregates_for_o0(module);
         }
 
         // ------------------------------------------------------------------

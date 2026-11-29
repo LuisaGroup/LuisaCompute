@@ -4192,6 +4192,7 @@ template<typename OperandSpan>
         case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER:
         case ResourceQueryOp::BINDLESS_BUFFER_DEVICE_ADDRESS:
             return resource_argument_valid(base_value) && base->is_bindless_array();
+        case ResourceQueryOp::ACCEL_SIZE:
         case ResourceQueryOp::RAY_TRACING_INSTANCE_TRANSFORM:
         case ResourceQueryOp::RAY_TRACING_INSTANCE_USER_ID:
         case ResourceQueryOp::RAY_TRACING_INSTANCE_VISIBILITY_MASK:
@@ -4250,6 +4251,7 @@ template<typename OperandSpan>
         case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_LEVEL_SAMPLER:
         case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_SAMPLER:
         case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER: return float_vector_type(type, 4u);
+        case ResourceQueryOp::ACCEL_SIZE: return type->is_uint32() || type->is_uint64();
         case ResourceQueryOp::RAY_TRACING_INSTANCE_USER_ID:
         case ResourceQueryOp::RAY_TRACING_INSTANCE_VISIBILITY_MASK: return type->is_uint32();
         case ResourceQueryOp::RAY_TRACING_INSTANCE_TRANSFORM:
@@ -4334,6 +4336,7 @@ template<typename OperandSpan>
         case ResourceQueryOp::TEXTURE2D_SIZE:
         case ResourceQueryOp::TEXTURE3D_SIZE:
         case ResourceQueryOp::BUFFER_DEVICE_ADDRESS: return true;
+        case ResourceQueryOp::ACCEL_SIZE: return true;
         case ResourceQueryOp::BINDLESS_BUFFER_SIZE: return index32_at(1u) && uint_at(2u);
         case ResourceQueryOp::BINDLESS_BYTE_BUFFER_SIZE:
         case ResourceQueryOp::BINDLESS_TEXTURE2D_SIZE:

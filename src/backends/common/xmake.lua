@@ -1,5 +1,20 @@
-if has_config("lc_vk_backend") or has_config("lc_dx_backend") then
+-- Target-neutral shader binding metadata (ShaderVariableType/Property, AST ->
+-- runtime-argument conversion, artifact type identity).  It is shared by the
+-- HLSL codegen, the native SPIR-V code generators and the native DX root-signature
+-- layout, so it is included first and unconditionally: it depends only on the
+-- runtime and vstl.
+includes("shader_abi")
+
+-- The legacy HLSL/DXC code generator is only needed by the backends that still
+-- have an HLSL route, and only in a non-XIR build: a strict XIR build generates
+-- every shader natively (XIR -> SPIR-V, XIR -> DXIL), so `lc-hlsl-codegen` is
+-- neither created nor linked there (plans 06/08).
+if not has_config("lc_enable_xir") and
+   (has_config("lc_vk_backend") or has_config("lc_dx_backend")) then
     includes("hlsl")
+end
+if has_config("lc_enable_dxil_builder") and has_config("lc_enable_xir") then
+    includes("dxil")
 end
 
 -- The software ray-tracing fallback (src/backends/common/rtx) is what a backend

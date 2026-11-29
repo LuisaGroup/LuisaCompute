@@ -16,9 +16,11 @@
 namespace luisa {
 class BinaryIO;
 }// namespace luisa
+#ifndef LUISA_ENABLE_XIR
 namespace lc::hlsl {
 class ShaderCompiler;
 }// namespace lc::hlsl
+#endif
 namespace luisa::compute {
 class Context;
 }// namespace luisa::compute
@@ -110,7 +112,9 @@ public:
     Device(Device &&) = delete;
     ~Device();
     void wait_fence(ID3D12Fence *fence, uint64 fenceIndex);
+#ifndef LUISA_ENABLE_XIR
     static hlsl::ShaderCompiler *compiler();
+#endif
     // On variable-wave architectures that support native Wave32 (e.g., AMD RDNA
     // with WaveLaneCountMin == 32 < WaveLaneCountMax == 64) and SM 6.6+
     // ([WaveSize(32)]), prefer Wave32 as the default compute warp size so

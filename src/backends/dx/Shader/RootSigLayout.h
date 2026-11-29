@@ -6,7 +6,9 @@
 #include <limits>
 #include <luisa/vstl/common.h>
 #include <luisa/ast/function.h>
-#include "../../common/hlsl/shader_property.h"
+// The binding metadata is target-neutral: it lives in `common/shader_abi`,
+// not in the legacy HLSL codegen module.
+#include "../../common/shader_abi/shader_property.h"
 
 namespace lc::dx {
 
@@ -68,25 +70,25 @@ struct RootSigLayout {
 };
 
 [[nodiscard]] inline bool needs_descriptor_table_spill(
-    vstd::span<hlsl::Property const> properties,
+    vstd::span<shader_abi::Property const> properties,
     bool append_object_id = false) noexcept {
     uint dwords = append_object_id ? 1u : 0u;
     for (auto &&var : properties) {
         switch (var.type) {
-            case hlsl::ShaderVariableType::ConstantValue:
+            case shader_abi::ShaderVariableType::ConstantValue:
                 dwords += std::max<uint>(var.space_index, 1u);
                 break;
-            case hlsl::ShaderVariableType::ConstantBuffer:
-            case hlsl::ShaderVariableType::StructuredBuffer:
-            case hlsl::ShaderVariableType::RWStructuredBuffer:
+            case shader_abi::ShaderVariableType::ConstantBuffer:
+            case shader_abi::ShaderVariableType::StructuredBuffer:
+            case shader_abi::ShaderVariableType::RWStructuredBuffer:
                 dwords += 2u;
                 break;
-            case hlsl::ShaderVariableType::SRVTextureHeap:
-            case hlsl::ShaderVariableType::UAVTextureHeap:
-            case hlsl::ShaderVariableType::SRVBufferHeap:
-            case hlsl::ShaderVariableType::UAVBufferHeap:
-            case hlsl::ShaderVariableType::CBVBufferHeap:
-            case hlsl::ShaderVariableType::SamplerHeap:
+            case shader_abi::ShaderVariableType::SRVTextureHeap:
+            case shader_abi::ShaderVariableType::UAVTextureHeap:
+            case shader_abi::ShaderVariableType::SRVBufferHeap:
+            case shader_abi::ShaderVariableType::UAVBufferHeap:
+            case shader_abi::ShaderVariableType::CBVBufferHeap:
+            case shader_abi::ShaderVariableType::SamplerHeap:
                 dwords += 1u;
                 break;
             default:
@@ -104,27 +106,27 @@ struct RootSigLayout {
 // agreement without needing _kernel_arguments during root-sig serialization.
 // Single textures stay direct 1-DWORD descriptor tables (avoiding illegal
 // CopyDescriptorsSimple from shader-visible global_heap).
-[[nodiscard]] inline bool is_spilled_srv(hlsl::Property const &var) noexcept {
+[[nodiscard]] inline bool is_spilled_srv(shader_abi::Property const &var) noexcept {
     return var.space_index == 0u &&
-           var.type == hlsl::ShaderVariableType::StructuredBuffer &&
+           var.type == shader_abi::ShaderVariableType::StructuredBuffer &&
            var.register_index != 0u;
 }
 
-[[nodiscard]] inline bool is_spilled_uav(hlsl::Property const &var) noexcept {
+[[nodiscard]] inline bool is_spilled_uav(shader_abi::Property const &var) noexcept {
     return var.space_index == 0u &&
-           var.type == hlsl::ShaderVariableType::RWStructuredBuffer;
+           var.type == shader_abi::ShaderVariableType::RWStructuredBuffer;
 }
 
 namespace detail {
 
-[[nodiscard]] inline bool is_uniform_arg_buffer_prop(hlsl::Property const &p) noexcept {
-    return p.type == hlsl::ShaderVariableType::StructuredBuffer &&
+[[nodiscard]] inline bool is_uniform_arg_buffer_prop(shader_abi::Property const &p) noexcept {
+    return p.type == shader_abi::ShaderVariableType::StructuredBuffer &&
            p.space_index == 0u &&
            p.register_index == 0u &&
            p.array_size == 1u;
 }
 
-[[nodiscard]] inline bool is_bindless_heap_prop(hlsl::Property const &p) noexcept {
+[[nodiscard]] inline bool is_bindless_heap_prop(shader_abi::Property const &p) noexcept {
     return p.array_size == std::numeric_limits<uint>::max();
 }
 
@@ -132,7 +134,7 @@ namespace detail {
 // `prop_idx` in exact CodegenProperties order. Returns the ending property
 // index, or `~size_t{0}` on mismatch/overflow.
 [[nodiscard]] inline size_t map_kernel_arg_properties(
-    vstd::span<hlsl::Property const> properties,
+    vstd::span<shader_abi::Property const> properties,
     size_t prop_idx,
     vstd::span<SavedArgument const> kernel_arguments,
     bool has_printers,
@@ -143,8 +145,8 @@ namespace detail {
             case Type::Tag::BUFFER: {
                 if (prop_idx >= n) { return ~size_t{0}; }
                 auto const t = properties[prop_idx].type;
-                if (t != hlsl::ShaderVariableType::StructuredBuffer &&
-                    t != hlsl::ShaderVariableType::RWStructuredBuffer) {
+                if (t != shader_abi::ShaderVariableType::StructuredBuffer &&
+                    t != shader_abi::ShaderVariableType::RWStructuredBuffer) {
                     return ~size_t{0};
                 }
                 if (out_bindings != nullptr) {
@@ -156,15 +158,15 @@ namespace detail {
             case Type::Tag::TEXTURE: {
                 if (prop_idx >= n) { return ~size_t{0}; }
                 auto const t = properties[prop_idx].type;
-                if (t != hlsl::ShaderVariableType::SRVTextureHeap &&
-                    t != hlsl::ShaderVariableType::UAVTextureHeap) {
+                if (t != shader_abi::ShaderVariableType::SRVTextureHeap &&
+                    t != shader_abi::ShaderVariableType::UAVTextureHeap) {
                     return ~size_t{0};
                 }
                 ++prop_idx;
             } break;
             case Type::Tag::BINDLESS_ARRAY: {
                 if (prop_idx >= n) { return ~size_t{0}; }
-                if (properties[prop_idx].type != hlsl::ShaderVariableType::StructuredBuffer) {
+                if (properties[prop_idx].type != shader_abi::ShaderVariableType::StructuredBuffer) {
                     return ~size_t{0};
                 }
                 if (out_bindings != nullptr) {
@@ -178,12 +180,12 @@ namespace detail {
                                        luisa::to_underlying(Usage::WRITE)) != 0u;
                 if (writable) {
                     if (prop_idx >= n) { return ~size_t{0}; }
-                    if (properties[prop_idx].type != hlsl::ShaderVariableType::RWStructuredBuffer) {
+                    if (properties[prop_idx].type != shader_abi::ShaderVariableType::RWStructuredBuffer) {
                         return ~size_t{0};
                     }
                     const bool is_fallback =
                         (prop_idx + 1u < n) &&
-                        properties[prop_idx + 1u].type == hlsl::ShaderVariableType::ConstantValue;
+                        properties[prop_idx + 1u].type == shader_abi::ShaderVariableType::ConstantValue;
                     if (out_bindings != nullptr) {
                         out_bindings[prop_idx].element_stride = is_fallback ? 16u : 64u;
                         out_bindings[prop_idx].force_raw = false;
@@ -191,13 +193,13 @@ namespace detail {
                     prop_idx += is_fallback ? 2u : 1u;
                 } else {
                     if (prop_idx + 1u >= n) { return ~size_t{0}; }
-                    if (properties[prop_idx].type != hlsl::ShaderVariableType::StructuredBuffer ||
-                        properties[prop_idx + 1u].type != hlsl::ShaderVariableType::StructuredBuffer) {
+                    if (properties[prop_idx].type != shader_abi::ShaderVariableType::StructuredBuffer ||
+                        properties[prop_idx + 1u].type != shader_abi::ShaderVariableType::StructuredBuffer) {
                         return ~size_t{0};
                     }
                     const bool is_fallback =
                         (prop_idx + 2u < n) &&
-                        properties[prop_idx + 2u].type == hlsl::ShaderVariableType::ConstantValue;
+                        properties[prop_idx + 2u].type == shader_abi::ShaderVariableType::ConstantValue;
                     if (is_fallback) {
                         if (out_bindings != nullptr) {
                             out_bindings[prop_idx].element_stride = 4u;
@@ -220,8 +222,8 @@ namespace detail {
             } break;
             case Type::Tag::CUSTOM: {
                 if (prop_idx < n &&
-                    (properties[prop_idx].type == hlsl::ShaderVariableType::RWStructuredBuffer ||
-                     properties[prop_idx].type == hlsl::ShaderVariableType::StructuredBuffer)) {
+                    (properties[prop_idx].type == shader_abi::ShaderVariableType::RWStructuredBuffer ||
+                     properties[prop_idx].type == shader_abi::ShaderVariableType::StructuredBuffer)) {
                     if (out_bindings != nullptr) {
                         out_bindings[prop_idx].element_stride = 4u;
                         out_bindings[prop_idx].force_raw = false;
@@ -235,8 +237,8 @@ namespace detail {
     }
     if (has_printers) {
         if (prop_idx + 1u >= n) { return ~size_t{0}; }
-        if (properties[prop_idx].type != hlsl::ShaderVariableType::RWStructuredBuffer ||
-            properties[prop_idx + 1u].type != hlsl::ShaderVariableType::RWStructuredBuffer) {
+        if (properties[prop_idx].type != shader_abi::ShaderVariableType::RWStructuredBuffer ||
+            properties[prop_idx + 1u].type != shader_abi::ShaderVariableType::RWStructuredBuffer) {
             return ~size_t{0};
         }
         if (out_bindings != nullptr) {
@@ -256,18 +258,18 @@ namespace detail {
 // resource bindings begin, skipping the PreprocessCodegenProperties prefix:
 //   [ConstantValue (dsp_c)] [SamplerHeap] [StructuredBuffer _Global (t0,s0)] [bindless heaps...]
 [[nodiscard]] inline size_t find_kernel_arg_property_offset(
-    vstd::span<hlsl::Property const> properties,
+    vstd::span<shader_abi::Property const> properties,
     vstd::span<SavedArgument const> kernel_arguments,
     bool has_printers) noexcept {
     const size_t n = properties.size();
     size_t prop_idx = 0u;
-    if (prop_idx < n && properties[prop_idx].type == hlsl::ShaderVariableType::ConstantValue) {
+    if (prop_idx < n && properties[prop_idx].type == shader_abi::ShaderVariableType::ConstantValue) {
         ++prop_idx;
     }
-    if (prop_idx < n && properties[prop_idx].type == hlsl::ShaderVariableType::SamplerHeap) {
+    if (prop_idx < n && properties[prop_idx].type == shader_abi::ShaderVariableType::SamplerHeap) {
         ++prop_idx;
     }
-    if (prop_idx < n && properties[prop_idx].type == hlsl::ShaderVariableType::ConstantBuffer) {
+    if (prop_idx < n && properties[prop_idx].type == shader_abi::ShaderVariableType::ConstantBuffer) {
         ++prop_idx;
     }
     if (prop_idx < n && detail::is_uniform_arg_buffer_prop(properties[prop_idx])) {
@@ -295,7 +297,7 @@ namespace detail {
 }
 
 [[nodiscard]] inline RootSigLayout build_root_sig_layout(
-    vstd::span<hlsl::Property const> properties,
+    vstd::span<shader_abi::Property const> properties,
     vstd::span<SavedArgument const> kernel_arguments,
     bool has_printers,
     bool append_object_id = false) {

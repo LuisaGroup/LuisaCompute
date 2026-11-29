@@ -1,8 +1,21 @@
 if (LUISA_COMPUTE_ENABLE_VULKAN)
     message(STATUS "Build with Vulkan backend")
-      file(GLOB LUISA_COMPUTE_VK_SOURCES CONFIGURE_DEPENDS *.cpp *.h)
+file(GLOB LUISA_COMPUTE_VK_SOURCES CONFIGURE_DEPENDS *.cpp *.h)
+# Strict XIR closure (plans 06/08): the legacy HLSL/DXC compatibility route is
+# not part of any CMake build, so the DXC compile/legalize entry point and the
+# HLSL-lowered raster extension are not translation units of this backend. The
+# pure-SPIR-V denormal helper they used to own lives in spirv_denorm_modes.cpp
+# and stays compiled. `LUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY` is
+# rejected below, so this filter is not conditional on it.
+list(REMOVE_ITEM LUISA_COMPUTE_VK_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/hlsl_spirv_opt.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/vk_raster_ext.cpp")
       luisa_compute_add_backend(vk SOURCES ${LUISA_COMPUTE_VK_SOURCES} ../common/default_binary_io.cpp)
-      target_link_libraries(luisa-compute-backend-vk PRIVATE luisa-compute-ext-volk luisa-compute-hlsl-codegen luisa::tile-xir)
+      # `luisa-compute-shader-abi` owns the target-neutral binding metadata
+      # (ShaderVariableType/Property, binding_to_arg, artifact type identity).
+# `luisa-compute-hlsl-codegen` is deliberately absent: a strict XIR build
+# generates every module natively and never links the HLSL/DXC module.
+target_link_libraries(luisa-compute-backend-vk PRIVATE luisa-compute-ext-volk luisa-compute-shader-abi luisa::tile-xir)
       # The native shader extension (native_shader_ext.cpp / glslang_compiler.cpp)
       # compiles GLSL at runtime through the bundled glslang and needs its
       # default resource limits, exactly like the standalone glslang tool.
@@ -41,15 +54,24 @@ endif ()
             message(STATUS "CUDAToolkit not found; Vulkan CUDA interop disabled.")
         endif ()
     endif ()
-    if (NOT LUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY)
-        target_compile_definitions(
-                luisa-compute-backend-vk PRIVATE LC_NO_HLSL_BUILTIN=1)
-        if (NOT LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV AND
-                NOT LUISA_COMPUTE_ENABLE_VK_AST_LLVM_SPIRV)
-            message(FATAL_ERROR
-                    "The Vulkan backend needs a native SPIR-V codegen route "
-                    "when DXC compatibility is disabled.")
-        endif ()
+    # Strict XIR closure (plans 06/08): this backend has one codegen family, the
+    # native SPIR-V routes below. The legacy HLSL/DXC compatibility route is not
+    # compiled in and its runtime is not downloaded or installed, so the option
+    # that would ask for it is a configuration error instead of a silent no-op.
+    if (LUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY)
+        message(FATAL_ERROR
+                "LUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY is not supported: "
+                "a strict XIR build lowers every Vulkan shader with the native "
+                "SPIR-V code generator and links no HLSL/DXC module. Configure "
+                "with -DLUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY=OFF.")
+    endif ()
+    target_compile_definitions(
+            luisa-compute-backend-vk PRIVATE LC_NO_HLSL_BUILTIN=1)
+    if (NOT LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV AND
+            NOT LUISA_COMPUTE_ENABLE_VK_AST_LLVM_SPIRV)
+        message(FATAL_ERROR
+                "The Vulkan backend needs a native SPIR-V codegen route "
+                "when DXC compatibility is disabled.")
     endif ()
 
     # Compile backend-private kernels with the bundled, version-pinned
@@ -65,9 +87,11 @@ endif ()
     set(_vk_builtin_layout_definitions
             "${CMAKE_CURRENT_LIST_DIR}/../common/indirect_dispatch_layout.def"
             "${_vk_builtin_source_dir}/vulkan_accel_update_layout.def")
+    # Only the native GLSL built-ins of this backend: the HLSL built-in
+    # directory of the removed compatibility route is not part of a strict XIR
+    # build any more, so it is not even watched here.
     file(GLOB _vk_checked_in_spirv CONFIGURE_DEPENDS
-            "${_vk_builtin_source_dir}/*.spv"
-            "${CMAKE_CURRENT_LIST_DIR}/../common/hlsl/builtin/*.spv")
+            "${_vk_builtin_source_dir}/*.spv")
     if (_vk_checked_in_spirv)
         message(FATAL_ERROR
                 "Vulkan built-in SPIR-V must be generated in the build tree, "
@@ -81,8 +105,11 @@ endif ()
                 OUTPUT "${_output}"
                 COMMAND ${CMAKE_COMMAND} -E make_directory
                         "${_vk_builtin_binary_dir}"
+                # No `-D`: the built-ins are native GLSL 450 (`*.comp`), not
+                # HLSL. glslang's HLSL front end is forbidden for Vulkan
+                # built-ins (plan 08 §5).
                 COMMAND $<TARGET_FILE:glslang-standalone>
-                        -D -V --target-env vulkan1.2 -S comp -e main
+                        -V --target-env vulkan1.2 -S comp -e main
                         "-I${CMAKE_CURRENT_LIST_DIR}/../common"
                         -o "${_output}" "${_source}"
                 COMMAND $<TARGET_FILE:luisa_validate_spirv> "${_output}"
@@ -95,13 +122,13 @@ endif ()
     endfunction()
 
     _luisa_compute_compile_vulkan_builtin(
-            indirect_prepare.comp.hlsl indirect_prepare.spv)
+            indirect_prepare.comp indirect_prepare.spv)
     _luisa_compute_compile_vulkan_builtin(
-            accel_process.comp.hlsl accel_process.spv)
+            accel_process.comp accel_process.spv)
     _luisa_compute_compile_vulkan_builtin(
-            bindless_upload.comp.hlsl bindless_upload.spv)
+            bindless_upload.comp bindless_upload.spv)
     _luisa_compute_compile_vulkan_builtin(
-            accel_archive_checksum.comp.hlsl accel_archive_checksum.spv)
+            accel_archive_checksum.comp accel_archive_checksum.spv)
 
     set(_vk_builtin_embedded_cpp
             "${_vk_builtin_binary_dir}/vulkan_builtin_spirv_embedded.cpp")
@@ -177,54 +204,7 @@ endif ()
         luisa_compute_link_wayland_if_enabled(luisa-compute-backend-vk)
     endif ()
 
-    # Install the optional DXC compatibility runtime. Native XIR/LLVM SPIR-V
-    # builds do not load or deploy it when compatibility is disabled.
-    if (LUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY AND
-            UNIX AND NOT APPLE AND NOT ANDROID AND
-            (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64"))
-        option(LUISA_COMPUTE_VK_SDK_DIR "The directory of Vulkan(DXC) SDK" "")
-        if (LUISA_COMPUTE_VK_SDK_DIR)
-            cmake_path(IS_RELATIVE LUISA_COMPUTE_VK_SDK_DIR LUISA_COMPUTE_VK_SDK_DIR_is_relative)
-            if (LUISA_COMPUTE_VK_SDK_DIR_is_relative)
-                set(LUISA_COMPUTE_VK_SDK_DIR
-                        "${PROJECT_SOURCE_DIR}/${LUISA_COMPUTE_VK_SDK_DIR}")
-            endif ()
-            cmake_path(NORMAL_PATH LUISA_COMPUTE_VK_SDK_DIR OUTPUT_VARIABLE LUISA_COMPUTE_VK_SDK_DIR)
-            message(STATUS "Vulkan(DXC) SDK directory: ${LUISA_COMPUTE_VK_SDK_DIR}")
-        endif ()
-        if (NOT LUISA_COMPUTE_VK_SDK_DIR OR NOT EXISTS "${LUISA_COMPUTE_VK_SDK_DIR}")
-            # Keep this archive in step with scripts/find_sdk.lua (the xmake route);
-            # pack_dxsdk.py rewrites the DX SDK entries of scripts/sdks.cmake and
-            # scripts/find_sdk.lua, while this one is maintained by hand.
-            # The 20261113 Linux archive requires GLIBC_2.43 and cannot load on
-            # Ubuntu 24.04. Keep the Linux runtime on the GLIBC_2.34 baseline.
-            set(LUISA_COMPUTE_VK_SDK_DOWNLOAD_URL "https://github.com/LuisaGroup/SDKs/releases/download/sdk/linux_dxc_20261102_x86_64.zip")
-            set(LUISA_COMPUTE_VK_SDK_SHA256 "2bc2ae483b5167f5d47d3d60b44442ed707450926e1464e459573eb2f4026ad8")
-            message(STATUS "Downloading Vulkan(DXC) SDK from ${LUISA_COMPUTE_VK_SDK_DOWNLOAD_URL}")
-            include(FetchContent)
-            FetchContent_Declare(luisa_compute_vk_sdk
-                    URL ${LUISA_COMPUTE_VK_SDK_DOWNLOAD_URL}
-                    URL_HASH SHA256=${LUISA_COMPUTE_VK_SDK_SHA256})
-            FetchContent_MakeAvailable(luisa_compute_vk_sdk)
-            FetchContent_GetProperties(luisa_compute_vk_sdk)
-            set(LUISA_COMPUTE_VK_SDK_DIR ${luisa_compute_vk_sdk_SOURCE_DIR})
-        endif ()
-        # check if the SDK files exist
-        set(LUISA_COMPUTE_VK_SDK_FILES
-                libdxcompiler.so)
-        foreach (file ${LUISA_COMPUTE_VK_SDK_FILES})
-            if (NOT EXISTS "${LUISA_COMPUTE_VK_SDK_DIR}/${file}")
-                message(FATAL_ERROR "The required file ${file} is missing in the Vulkan(DXC) SDK directory (${LUISA_COMPUTE_VK_SDK_DIR}). \
-                You can either manually download the SDK from ${LUISA_COMPUTE_VK_SDK_DOWNLOAD_URL} and extract it to the specified directory, \
-                or set LUISA_COMPUTE_VK_SDK_DIR to an empty string to let the build script download the SDK for you.")
-            endif ()
-        endforeach ()
-        # Copy DXC library to runtime output directory
-        add_custom_command(TARGET luisa-compute-backend-vk POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${LUISA_COMPUTE_VK_SDK_DIR}/libdxcompiler.so"
-                "$<TARGET_FILE_DIR:luisa-compute-backend-vk>")
-        install(FILES "${LUISA_COMPUTE_VK_SDK_DIR}/libdxcompiler.so"
-                DESTINATION ${CMAKE_INSTALL_BINDIR})
-    endif ()
+    # The optional DXC compatibility runtime that used to be downloaded here
+    # (`libdxcompiler.so` from the Linux Vulkan(DXC) SDK) is gone with the legacy
+    # route: a strict XIR build neither fetches nor deploys a source compiler.
 endif ()

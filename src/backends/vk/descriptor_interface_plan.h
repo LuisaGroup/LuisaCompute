@@ -7,7 +7,9 @@
 
 #include <luisa/core/stl/memory.h>
 
-#include "../common/hlsl/shader_property.h"
+// The binding metadata is target-neutral: it lives in `common/shader_abi`,
+// not in the legacy HLSL codegen module.
+#include "../common/shader_abi/shader_property.h"
 
 namespace lc::vk::detail {
 
@@ -273,7 +275,7 @@ descriptor_interface_limits_from(
 }
 
 struct DescriptorInterfaceRequest {
-    luisa::span<const hlsl::Property> properties{};
+    luisa::span<const shader_abi::Property> properties{};
     DescriptorInterfaceStageMask stage_mask{};
     uint32_t bindless_heap_capacity{};
     bool use_buffer_bindless{};
@@ -314,12 +316,12 @@ struct DescriptorInterfacePlan {
 // ConstantValue describes push-constant bytes and never owns a Vulkan
 // descriptor. Keep local descriptor lookup on the same property
 // interpretation as layout planning, independent of persisted table order.
-[[nodiscard]] inline const hlsl::Property *find_local_descriptor_property(
-    luisa::span<const hlsl::Property> properties,
+[[nodiscard]] inline const shader_abi::Property *find_local_descriptor_property(
+    luisa::span<const shader_abi::Property> properties,
     uint32_t binding) noexcept {
     for (auto i = properties.size(); i != 0u; --i) {
         auto &property = properties[i - 1u];
-        if (property.type != hlsl::ShaderVariableType::ConstantValue &&
+        if (property.type != shader_abi::ShaderVariableType::ConstantValue &&
             property.space_index == 0u &&
             property.register_index == binding) {
             return &property;
@@ -361,34 +363,34 @@ enum class GlobalHeapRole : uint8_t { NONE,
 }
 
 [[nodiscard]] constexpr DescriptorInterfaceCounts descriptor_counts(
-    hlsl::ShaderVariableType type, uint32_t count,
+    shader_abi::ShaderVariableType type, uint32_t count,
     bool fallback_rtx = false) noexcept {
     auto result = DescriptorInterfaceCounts{};
     switch (type) {
-        case hlsl::ShaderVariableType::ConstantBuffer:
-        case hlsl::ShaderVariableType::CBVBufferHeap:
+        case shader_abi::ShaderVariableType::ConstantBuffer:
+        case shader_abi::ShaderVariableType::CBVBufferHeap:
             result.uniform_buffers = count;
             break;
-        case hlsl::ShaderVariableType::SRVTextureHeap:
+        case shader_abi::ShaderVariableType::SRVTextureHeap:
             result.sampled_images = count;
             break;
-        case hlsl::ShaderVariableType::UAVTextureHeap:
+        case shader_abi::ShaderVariableType::UAVTextureHeap:
             result.storage_images = count;
             break;
-        case hlsl::ShaderVariableType::StructuredBuffer:
-        case hlsl::ShaderVariableType::RWStructuredBuffer:
-        case hlsl::ShaderVariableType::SRVBufferHeap:
-        case hlsl::ShaderVariableType::UAVBufferHeap:
-        case hlsl::ShaderVariableType::SPIRVAccelInstance:
-        case hlsl::ShaderVariableType::SPIRVAccelInstanceRW:
-        case hlsl::ShaderVariableType::SPIRVBindlessBufferMetadata:
-        case hlsl::ShaderVariableType::SPIRVIndirectDispatch:
+        case shader_abi::ShaderVariableType::StructuredBuffer:
+        case shader_abi::ShaderVariableType::RWStructuredBuffer:
+        case shader_abi::ShaderVariableType::SRVBufferHeap:
+        case shader_abi::ShaderVariableType::UAVBufferHeap:
+        case shader_abi::ShaderVariableType::SPIRVAccelInstance:
+        case shader_abi::ShaderVariableType::SPIRVAccelInstanceRW:
+        case shader_abi::ShaderVariableType::SPIRVBindlessBufferMetadata:
+        case shader_abi::ShaderVariableType::SPIRVIndirectDispatch:
             result.storage_buffers = count;
             break;
-        case hlsl::ShaderVariableType::SamplerHeap:
+        case shader_abi::ShaderVariableType::SamplerHeap:
             result.samplers = count;
             break;
-        case hlsl::ShaderVariableType::SPIRVAccel:
+        case shader_abi::ShaderVariableType::SPIRVAccel:
             // The acceleration-structure slot of a device that runs the
             // software fallback is the fallback's shared acceleration buffer
             // (`StructuredBuffer<uint4>`, src/backends/common/rtx/fallback_rtx.h):
@@ -400,7 +402,7 @@ enum class GlobalHeapRole : uint8_t { NONE,
                 result.acceleration_structures = count;
             }
             break;
-        case hlsl::ShaderVariableType::ConstantValue: break;
+        case shader_abi::ShaderVariableType::ConstantValue: break;
     }
     return result;
 }
@@ -575,10 +577,10 @@ check_update_after_bind_limits(
     for (auto property : request.properties) {
         if (luisa::to_underlying(property.type) >
             luisa::to_underlying(
-                hlsl::ShaderVariableType::SPIRVIndirectDispatch)) {
+                shader_abi::ShaderVariableType::SPIRVIndirectDispatch)) {
             return fail(DescriptorInterfaceError::INVALID_PROPERTY_TYPE);
         }
-        if (property.type == hlsl::ShaderVariableType::ConstantValue) {
+        if (property.type == shader_abi::ShaderVariableType::ConstantValue) {
             if (property.space_index != 0u ||
                 property.register_index != 0u || property.array_size != 1u) {
                 return fail(
@@ -600,7 +602,7 @@ check_update_after_bind_limits(
             }
             continue;
         }
-        if (property.type == hlsl::ShaderVariableType::SamplerHeap) {
+        if (property.type == shader_abi::ShaderVariableType::SamplerHeap) {
             if (property.space_index != 1u ||
                 property.register_index != 0u ||
                 property.array_size != descriptor_interface_sampler_count) {
@@ -630,7 +632,7 @@ check_update_after_bind_limits(
             switch (role) {
                 case GlobalHeapRole::BUFFER:
                     if (property.type !=
-                        hlsl::ShaderVariableType::SRVBufferHeap) {
+                        shader_abi::ShaderVariableType::SRVBufferHeap) {
                         return fail(
                             DescriptorInterfaceError::NONCANONICAL_GLOBAL_HEAP);
                     }
@@ -638,7 +640,7 @@ check_update_after_bind_limits(
                     break;
                 case GlobalHeapRole::TEXTURE_2D:
                     if (property.type !=
-                        hlsl::ShaderVariableType::SRVTextureHeap) {
+                        shader_abi::ShaderVariableType::SRVTextureHeap) {
                         return fail(
                             DescriptorInterfaceError::NONCANONICAL_GLOBAL_HEAP);
                     }
@@ -646,7 +648,7 @@ check_update_after_bind_limits(
                     break;
                 case GlobalHeapRole::TEXTURE_3D:
                     if (property.type !=
-                        hlsl::ShaderVariableType::SRVTextureHeap) {
+                        shader_abi::ShaderVariableType::SRVTextureHeap) {
                         return fail(
                             DescriptorInterfaceError::NONCANONICAL_GLOBAL_HEAP);
                     }
@@ -683,11 +685,11 @@ check_update_after_bind_limits(
                 property.register_index;
         has_local_binding = true;
 
-        if (property.type == hlsl::ShaderVariableType::ConstantBuffer) {
+        if (property.type == shader_abi::ShaderVariableType::ConstantBuffer) {
             ++constant_ubo_count;
         }
         if (property.type ==
-            hlsl::ShaderVariableType::SPIRVIndirectDispatch) {
+            shader_abi::ShaderVariableType::SPIRVIndirectDispatch) {
             if (request.stage_mask !=
                 DescriptorInterfaceStageMask::COMPUTE) {
                 return fail(
@@ -698,7 +700,7 @@ check_update_after_bind_limits(
                     DescriptorInterfaceError::DUPLICATE_INDIRECT_DISPATCH);
             }
         }
-        if (property.type == hlsl::ShaderVariableType::SPIRVAccel) {
+        if (property.type == shader_abi::ShaderVariableType::SPIRVAccel) {
             if (!request.acceleration_structure_available &&
                 !request.fallback_rtx) {
                 return fail(
@@ -779,7 +781,7 @@ check_update_after_bind_limits(
 // unconstraining numeric limits while retaining every ABI-shape check above.
 [[nodiscard]] constexpr DescriptorInterfacePlan
 plan_persisted_descriptor_interface(
-    luisa::span<const hlsl::Property> properties,
+    luisa::span<const shader_abi::Property> properties,
     DescriptorInterfaceStageMask stage_mask,
     bool use_buffer_bindless, bool use_tex2d_bindless,
     bool use_tex3d_bindless,

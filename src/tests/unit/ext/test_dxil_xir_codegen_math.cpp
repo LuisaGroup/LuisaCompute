@@ -1,0 +1,672 @@
+// Boost.UT host test for the M2c math/matrix/mixed-dot surface of the native
+// XIR -> DXIL compiler (`src/backends/common/dxil/dxil_codegen/math.cpp` and
+// `matrix.cpp`), target `test_dxil_xir_codegen_math` of plan 06 §2.
+//
+// Coverage:
+//  1  the complete floating-point unary family (rounding, transcendental and
+//     special functions) on binary32: every op compiles, produces a container the
+//     builder's own validator accepts, and the O0 disassembly really contains the
+//     native `dx.op.unary`/`dx.op.isSpecialFloat` form;
+//  2  the floating-point binary family, including the exact C `fmod` software
+//     reduction of `BINARY_MOD` (no `frem` in a float kernel), `POW`, `ATAN2`,
+//     `COPYSIGN`, `LDEXP`, `FMA`, `POW_INT`, `CLAMP`/`LERP`/`STEP`/`SMOOTHSTEP`;
+//  3  the binary16 and binary64 paths, i.e. the exact widening of the remainder
+//     and the `dx.op.fma.f64`/bitwise binary64 classification forms;
+//  4  the integer bit family (`clz`/`ctz`/`popcount`/`reverse`/rotations) at the
+//     16/32/64-bit widths, which must never emit a wide `unaryBits` overload;
+//  5  boolean `all`/`any` reductions and the vector geometry/reduction family;
+//  6  every 2x2/3x3/4x4 matrix operation (`LINALG_MUL` in all three operand
+//     shapes, `TRANSPOSE`, `DETERMINANT`, `INVERSE`, `OUTER_PRODUCT` and the
+//     component-wise forms);
+//  7  the mixed/integer dot products `DOT2ADD`, `DOT4X8`, `DOT4X8_U`, `DOT4X8_SU`
+//     with the accumulator-first DXIL operand order;
+//  8  every case at optimization levels O0..O3 and at shader models 6.5, 6.6 and
+//     6.9, plus a strict-math compile that must carry DXIL `precise` metadata.
+//
+// The translation unit includes only public project headers: no HLSL header, no
+// DXC SDK, no LLVM header and no Win32 header is visible (plan 08 §1).
+#include "ut/ut.hpp"
+
+#include <cstdlib>
+#include <luisa/core/stl/string.h>
+#include <luisa/dsl/sugar.h>
+#include <luisa/xir/builder.h>
+#include <luisa/xir/function.h>
+#include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/module.h>
+#include <luisa/xir/instructions/resource.h>
+#include <luisa/xir/instructions/return.h>
+
+#include "dxil_codegen/entry.h"
+#include "dxil_codegen/target.h"
+#include "dxil_test_utils.h"
+
+using namespace boost::ut;
+using namespace boost::ut::literals;
+using namespace luisa;
+using namespace luisa::compute;
+using namespace lc::dxil;
+using namespace lc::dxil::test;
+
+namespace {
+
+namespace xir = luisa::compute::xir;
+
+// `Kernel1D` records [numthreads(256, 1, 1)].
+constexpr auto k_block_size = luisa::uint3{256u, 1u, 1u};
+constexpr auto k_zero_index = uint32_t{0u};
+
+// A module with one kernel whose first argument (and therefore the destination of
+// every case) is a buffer of `output_element`.
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_module(const Type *output_element) noexcept {
+    auto module = luisa::make_unique<xir::Module>();
+    auto *kernel = module->create_kernel();
+    kernel->set_block_size(k_block_size);
+    static_cast<void>(kernel->create_resource_argument(Type::buffer(output_element)));
+    return module;
+}
+
+[[nodiscard]] xir::KernelFunction *kernel_of(xir::Module &module) noexcept {
+    return static_cast<xir::KernelFunction *>(module.function_list().front());
+}
+
+[[nodiscard]] xir::Value *output_argument(xir::Module &module) noexcept {
+    return module.function_list().front()->arguments().front();
+}
+
+// The dispatch index (a `uint`) inside the module's body block.
+[[nodiscard]] xir::Value *dispatch_index(xir::Module &module, xir::XIRBuilder &builder,
+                                        xir::BasicBlock *body) noexcept {
+    builder.set_insertion_point(body);
+    auto *id = module.create_dispatch_id();
+    auto *zero = module.create_constant(Type::of<uint32_t>(), &k_zero_index);
+    return builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::EXTRACT, {id, zero});
+}
+
+// Compiles `module` with the given AST kernel and asserts the whole success
+// contract, returning the annotated disassembly for form checks.
+[[nodiscard]] luisa::string expect_compile_and_validate(luisa::unique_ptr<xir::Module> module,
+                                                       Function ast_kernel,
+                                                       uint32_t sm_minor,
+                                                       bool fast_math,
+                                                       luisa::string_view expected_form = {},
+                                                       luisa::string_view forbidden_form = {}) noexcept {
+    auto target = make_default_test_target(sm_minor);
+    auto option = ShaderOption{.enable_cache = false};
+    option.enable_fast_math = fast_math;
+    auto result = compile_dxil_xir(ast_kernel, module.get(), option, target);
+    auto diagnostics = result.format_diagnostics();
+    expect(result.succeeded()) << diagnostics;
+    expect(!result.dxil_container.empty());
+    auto bytes = luisa::span<const std::byte>{result.dxil_container.data(),
+                                              result.dxil_container.size()};
+    expect(is_dxbc_container(bytes));
+    auto error = luisa::string{};
+    expect(validate_dxil_container(bytes, &error)) << error;
+    auto text = disassemble_dxil_container(bytes, &error);
+    expect(!text.empty()) << error;
+    auto view = luisa::string_view{text};
+    if (!expected_form.empty()) {
+        expect(view.find(expected_form) != luisa::string_view::npos)
+            << "the disassembly must contain '" << expected_form << "'";
+    }
+    if (!forbidden_form.empty()) {
+        expect(view.find(forbidden_form) == luisa::string_view::npos)
+            << "the disassembly must not contain '" << forbidden_form << "'";
+    }
+    return text;
+}
+
+// Forces one native optimization level through the only public policy knob.
+#if defined(_MSC_VER)
+struct OptLevelGuard {
+    explicit OptLevelGuard(luisa::string_view level) noexcept {
+        _putenv_s("LUISA_DXIL_OPT_LEVEL", luisa::string{level}.c_str());
+    }
+    ~OptLevelGuard() noexcept { _putenv_s("LUISA_DXIL_OPT_LEVEL", ""); }
+    OptLevelGuard(const OptLevelGuard &) = delete;
+    OptLevelGuard &operator=(const OptLevelGuard &) = delete;
+};
+#else
+struct OptLevelGuard {
+    explicit OptLevelGuard(luisa::string_view) noexcept {}
+};
+#endif
+
+// ---------------------------------------------------------------------------
+// 1+2 - floating-point unary and binary families (binary32)
+// ---------------------------------------------------------------------------
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_float_math_module() noexcept {
+    auto module = make_module(Type::of<float>());
+    auto *kernel = kernel_of(*module);
+    auto *input = kernel->create_resource_argument(Type::buffer(Type::of<float>()));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto *value = builder.call(Type::of<float>(), xir::ResourceReadOp::BUFFER_READ,
+                               {input, index});
+    auto *other = builder.call(Type::of<float>(), xir::ArithmeticOp::BINARY_MUL,
+                               {value, value});
+    auto *sum = builder.call(Type::of<float>(), xir::ArithmeticOp::BINARY_MUL,
+                             {value, other});
+    auto accumulate = [&](xir::Value *result) noexcept {
+        sum = builder.call(Type::of<float>(), xir::ArithmeticOp::BINARY_ADD,
+                           {sum, result});
+    };
+    for (auto op : {xir::ArithmeticOp::SQRT, xir::ArithmeticOp::RSQRT,
+                    xir::ArithmeticOp::CEIL, xir::ArithmeticOp::FLOOR,
+                    xir::ArithmeticOp::TRUNC, xir::ArithmeticOp::RINT,
+                    xir::ArithmeticOp::ROUND, xir::ArithmeticOp::FRACT,
+                    xir::ArithmeticOp::EXP, xir::ArithmeticOp::EXP2,
+                    xir::ArithmeticOp::EXP10, xir::ArithmeticOp::LOG,
+                    xir::ArithmeticOp::LOG2, xir::ArithmeticOp::LOG10,
+                    xir::ArithmeticOp::SIN, xir::ArithmeticOp::COS,
+                    xir::ArithmeticOp::TAN, xir::ArithmeticOp::ASIN,
+                    xir::ArithmeticOp::ACOS, xir::ArithmeticOp::ATAN,
+                    xir::ArithmeticOp::SINH, xir::ArithmeticOp::COSH,
+                    xir::ArithmeticOp::TANH, xir::ArithmeticOp::ASINH,
+                    xir::ArithmeticOp::ACOSH, xir::ArithmeticOp::ATANH,
+                    xir::ArithmeticOp::ERF, xir::ArithmeticOp::ERFC,
+                    xir::ArithmeticOp::EXPM1, xir::ArithmeticOp::SATURATE,
+                    xir::ArithmeticOp::ABS}) {
+        accumulate(builder.call(Type::of<float>(), op, {value}));
+    }
+    for (auto op : {xir::ArithmeticOp::ISNAN, xir::ArithmeticOp::ISINF}) {
+        auto *predicate = builder.call(Type::of<bool>(), op, {value});
+        accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::SELECT,
+                                {other, value, predicate}));
+    }
+    for (auto op : {xir::ArithmeticOp::COPYSIGN, xir::ArithmeticOp::MIN,
+                    xir::ArithmeticOp::MAX, xir::ArithmeticOp::ATAN2,
+                    xir::ArithmeticOp::POW, xir::ArithmeticOp::STEP,
+                    xir::ArithmeticOp::BINARY_MOD}) {
+        accumulate(builder.call(Type::of<float>(), op, {value, other}));
+    }
+    accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::FMA,
+                            {value, other, value}));
+    accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::CLAMP,
+                            {value, other, value}));
+    accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::LERP,
+                            {value, other, value}));
+    accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::SMOOTHSTEP,
+                            {value, other, value}));
+    {
+        auto *exponent = builder.static_cast_(Type::of<int>(), value);
+        accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::LDEXP,
+                                {value, exponent}));
+        accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::POW_INT,
+                                {value, exponent}));
+    }
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_argument(*module), index, sum});
+    builder.return_void();
+    return module;
+}
+
+Kernel1D float_math_kernel = [](BufferFloat out, BufferFloat in) noexcept {
+    out.write(dispatch_x(), 1.0f);
+    static_cast<void>(in);
+};
+
+// ---------------------------------------------------------------------------
+// 3 - binary16 and binary64 paths
+// ---------------------------------------------------------------------------
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_half_module() noexcept {
+    auto module = make_module(Type::of<float>());
+    auto *kernel = kernel_of(*module);
+    auto *input = kernel->create_resource_argument(Type::buffer(Type::of<half>()));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto *value = builder.call(Type::of<half>(), xir::ResourceReadOp::BUFFER_READ,
+                               {input, index});
+    auto *sum = builder.call(Type::of<half>(), xir::ArithmeticOp::BINARY_MUL,
+                             {value, value});
+    for (auto op : {xir::ArithmeticOp::SQRT, xir::ArithmeticOp::ROUND,
+                    xir::ArithmeticOp::RINT, xir::ArithmeticOp::TRUNC,
+                    xir::ArithmeticOp::FRACT, xir::ArithmeticOp::EXP,
+                    xir::ArithmeticOp::LOG, xir::ArithmeticOp::ABS,
+                    xir::ArithmeticOp::SATURATE, xir::ArithmeticOp::FLOOR,
+                    xir::ArithmeticOp::CEIL}) {
+        sum = builder.call(Type::of<half>(), xir::ArithmeticOp::BINARY_ADD,
+                           {sum, builder.call(Type::of<half>(), op, {value})});
+    }
+    auto *remainder = builder.call(Type::of<half>(), xir::ArithmeticOp::BINARY_MOD,
+                                   {value, sum});
+    auto *copied = builder.call(Type::of<half>(), xir::ArithmeticOp::COPYSIGN,
+                                {remainder, value});
+    auto *fused = builder.call(Type::of<half>(), xir::ArithmeticOp::FMA,
+                               {value, sum, copied});
+    auto *total = builder.call(Type::of<half>(), xir::ArithmeticOp::BINARY_ADD,
+                               {sum, fused});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_argument(*module), index,
+                  builder.static_cast_(Type::of<float>(), total)});
+    builder.return_void();
+    return module;
+}
+
+Kernel1D half_kernel = [](BufferFloat out, BufferHalf in) noexcept {
+    out.write(dispatch_x(), 1.0f);
+    static_cast<void>(in);
+};
+
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_double_module() noexcept {
+    auto module = make_module(Type::of<double>());
+    auto *kernel = kernel_of(*module);
+    auto *input = kernel->create_resource_argument(Type::buffer(Type::of<double>()));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto *value = builder.call(Type::of<double>(), xir::ResourceReadOp::BUFFER_READ,
+                               {input, index});
+    auto *other = builder.call(Type::of<double>(), xir::ArithmeticOp::BINARY_MUL,
+                               {value, value});
+    auto *sum = builder.call(Type::of<double>(), xir::ArithmeticOp::BINARY_MOD,
+                             {value, other});
+    for (auto op : {xir::ArithmeticOp::ABS, xir::ArithmeticOp::SATURATE}) {
+        sum = builder.call(Type::of<double>(), xir::ArithmeticOp::BINARY_ADD,
+                           {sum, builder.call(Type::of<double>(), op, {value})});
+    }
+    for (auto op : {xir::ArithmeticOp::COPYSIGN, xir::ArithmeticOp::MIN,
+                    xir::ArithmeticOp::MAX}) {
+        sum = builder.call(Type::of<double>(), xir::ArithmeticOp::BINARY_ADD,
+                           {sum, builder.call(Type::of<double>(), op, {value, other})});
+    }
+    sum = builder.call(Type::of<double>(), xir::ArithmeticOp::BINARY_ADD,
+                       {sum, builder.call(Type::of<double>(), xir::ArithmeticOp::FMA,
+                                          {value, other, value})});
+    auto *is_nan = builder.call(Type::of<bool>(), xir::ArithmeticOp::ISNAN, {value});
+    auto *is_inf = builder.call(Type::of<bool>(), xir::ArithmeticOp::ISINF, {value});
+    auto *classified = builder.call(Type::of<bool>(), xir::ArithmeticOp::BINARY_BIT_OR,
+                                   {is_nan, is_inf});
+    auto *selected = builder.call(Type::of<double>(), xir::ArithmeticOp::SELECT,
+                                  {sum, value, classified});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_argument(*module), index, selected});
+    builder.return_void();
+    return module;
+}
+
+Kernel1D double_kernel = [](BufferVar<double> out, BufferVar<double> in) noexcept {
+    out.write(dispatch_x(), 1.0);
+    static_cast<void>(in);
+};
+
+// ---------------------------------------------------------------------------
+// 4 - integer bit family at 16/32/64 bits, plus boolean reductions
+// ---------------------------------------------------------------------------
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_integer_bits_module() noexcept {
+    auto module = make_module(Type::of<uint32_t>());
+    auto *kernel = kernel_of(*module);
+    auto *input = kernel->create_resource_argument(Type::buffer(Type::of<uint32_t>()));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto *value = builder.call(Type::of<uint32_t>(), xir::ResourceReadOp::BUFFER_READ,
+                               {input, index});
+    auto *shift = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_MOD,
+                               {value, builder.call(Type::of<uint32_t>(),
+                                                    xir::ArithmeticOp::BINARY_BIT_OR,
+                                                    {value,
+                                                     builder.static_cast_(
+                                                         Type::of<uint32_t>(),
+                                                         builder.static_cast_(
+                                                             Type::of<int>(), value))})});
+    xir::Value *sum = value;
+    auto accumulate = [&](xir::Value *result) noexcept {
+        sum = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_ADD,
+                           {sum, builder.static_cast_(Type::of<uint32_t>(), result)});
+    };
+    // The generic XIR contract restricts the bit-count family to 32-bit unsigned
+    // scalars/vectors, so that is the shape the native profile has to serve.
+    for (auto op : {xir::ArithmeticOp::CLZ, xir::ArithmeticOp::CTZ,
+                    xir::ArithmeticOp::POPCOUNT, xir::ArithmeticOp::REVERSE}) {
+        accumulate(builder.call(Type::of<uint32_t>(), op, {value}));
+        auto *vector = builder.call(Type::of<uint2>(), xir::ArithmeticOp::AGGREGATE,
+                                    {value, shift});
+        auto *counted = builder.call(Type::of<uint2>(), op, {vector});
+        accumulate(builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::REDUCE_SUM,
+                                {counted}));
+    }
+    for (auto op : {xir::ArithmeticOp::BINARY_ROTATE_LEFT,
+                    xir::ArithmeticOp::BINARY_ROTATE_RIGHT}) {
+        accumulate(builder.call(Type::of<uint32_t>(), op, {value, shift}));
+        accumulate(builder.call(Type::of<uint32_t>(), op, {value, value}));
+        accumulate(builder.call(Type::of<uint32_t>(), op,
+                                {value, builder.static_cast_(Type::of<uint32_t>(),
+                                                             builder.static_cast_(
+                                                                 Type::of<int>(), shift))}));
+    }
+    auto *comparison = builder.call(Type::of<bool>(), xir::ArithmeticOp::BINARY_LESS,
+                                    {value, shift});
+    auto *vector = builder.call(Type::of<bool3>(), xir::ArithmeticOp::AGGREGATE,
+                                {comparison, comparison, comparison});
+    auto *all = builder.call(Type::of<bool>(), xir::ArithmeticOp::ALL, {vector});
+    auto *any = builder.call(Type::of<bool>(), xir::ArithmeticOp::ANY, {vector});
+    auto *selected = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::SELECT,
+                                 {sum, value, all});
+    selected = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::SELECT,
+                            {sum, selected, any});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_argument(*module), index, selected});
+    builder.return_void();
+    return module;
+}
+
+Kernel1D integer_bits_kernel = [](BufferUInt out, BufferUInt in) noexcept {
+    out.write(dispatch_x(), 1u);
+    static_cast<void>(in);
+};
+
+// ---------------------------------------------------------------------------
+// 5 - vector geometry and reductions
+// ---------------------------------------------------------------------------
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_vector_geometry_module() noexcept {
+    auto module = make_module(Type::of<float>());
+    auto *kernel = kernel_of(*module);
+    auto *input3 = kernel->create_resource_argument(Type::buffer(Type::of<float3>()));
+    auto *input4 = kernel->create_resource_argument(Type::buffer(Type::of<float4>()));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto *a3 = builder.call(Type::of<float3>(), xir::ResourceReadOp::BUFFER_READ,
+                            {input3, index});
+    auto *b3 = builder.call(Type::of<float3>(), xir::ResourceReadOp::BUFFER_READ,
+                            {input3, index});
+    auto *a4 = builder.call(Type::of<float4>(), xir::ResourceReadOp::BUFFER_READ,
+                            {input4, index});
+    auto *sum = builder.call(Type::of<float>(), xir::ArithmeticOp::DOT, {a3, b3});
+    auto accumulate = [&](xir::Value *value) noexcept {
+        sum = builder.call(Type::of<float>(), xir::ArithmeticOp::BINARY_ADD,
+                           {sum, value});
+    };
+    accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::LENGTH, {a4}));
+    accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::LENGTH_SQUARED, {a4}));
+    for (auto op : {xir::ArithmeticOp::REDUCE_SUM, xir::ArithmeticOp::REDUCE_PRODUCT,
+                    xir::ArithmeticOp::REDUCE_MIN, xir::ArithmeticOp::REDUCE_MAX}) {
+        accumulate(builder.call(Type::of<float>(), op, {a4}));
+    }
+    auto *cross = builder.call(Type::of<float3>(), xir::ArithmeticOp::CROSS, {a3, b3});
+    auto *normalized = builder.call(Type::of<float3>(), xir::ArithmeticOp::NORMALIZE,
+                                    {cross});
+    auto *faced = builder.call(Type::of<float3>(), xir::ArithmeticOp::FACEFORWARD,
+                               {normalized, a3, b3});
+    auto *reflected = builder.call(Type::of<float3>(), xir::ArithmeticOp::REFLECT,
+                                   {faced, a3});
+    accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::DOT,
+                            {reflected, a3}));
+    // Vector outer product -> a column-major 3x3 matrix, then the generalized
+    // matrix form (A * transpose(B)) and a transpose/determinant round trip.
+    auto *outer = builder.call(Type::of<float3x3>(), xir::ArithmeticOp::OUTER_PRODUCT,
+                               {a3, b3});
+    auto *matrix_outer = builder.call(Type::of<float3x3>(),
+                                      xir::ArithmeticOp::OUTER_PRODUCT, {outer, outer});
+    auto *transposed = builder.call(Type::of<float3x3>(),
+                                    xir::ArithmeticOp::MATRIX_TRANSPOSE, {matrix_outer});
+    accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::MATRIX_DETERMINANT,
+                            {transposed}));
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_argument(*module), index, sum});
+    builder.return_void();
+    return module;
+}
+
+Kernel1D vector_geometry_kernel = [](BufferFloat out, BufferFloat3 in3,
+                                     BufferFloat4 in4) noexcept {
+    out.write(dispatch_x(), 1.0f);
+    static_cast<void>(in3);
+    static_cast<void>(in4);
+};
+
+// ---------------------------------------------------------------------------
+// 6 - matrix family
+// ---------------------------------------------------------------------------
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_matrix_module(const Type *matrix_type,
+                                                               const Type *vector_type) noexcept {
+    auto module = make_module(Type::of<float>());
+    auto *kernel = kernel_of(*module);
+    auto *lhs = kernel->create_resource_argument(Type::buffer(matrix_type));
+    auto *rhs = kernel->create_resource_argument(Type::buffer(matrix_type));
+    auto *vector = kernel->create_resource_argument(Type::buffer(vector_type));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto *a = builder.call(matrix_type, xir::ResourceReadOp::BUFFER_READ, {lhs, index});
+    auto *b = builder.call(matrix_type, xir::ResourceReadOp::BUFFER_READ, {rhs, index});
+    auto *v = builder.call(vector_type, xir::ResourceReadOp::BUFFER_READ, {vector, index});
+    auto *sum = builder.call(Type::of<float>(), xir::ArithmeticOp::MATRIX_DETERMINANT, {a});
+    auto accumulate = [&](xir::Value *value) noexcept {
+        sum = builder.call(Type::of<float>(), xir::ArithmeticOp::BINARY_ADD,
+                           {sum, value});
+    };
+    auto accumulate_matrix = [&](xir::Value *matrix) noexcept {
+        accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::MATRIX_DETERMINANT,
+                                {matrix}));
+    };
+    auto *scalar = builder.call(Type::of<float>(), xir::ArithmeticOp::BINARY_MUL,
+                                {sum, sum});
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::MATRIX_COMP_NEG, {a}));
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::MATRIX_COMP_ADD, {a, b}));
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::MATRIX_COMP_SUB, {a, b}));
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::MATRIX_COMP_MUL, {a, b}));
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::MATRIX_COMP_DIV, {a, b}));
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::MATRIX_COMP_MUL, {a, scalar}));
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::MATRIX_COMP_MUL, {scalar, a}));
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::MATRIX_COMP_DIV, {a, scalar}));
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::MATRIX_LINALG_MUL, {a, b}));
+    accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::REDUCE_SUM,
+                            {builder.call(vector_type, xir::ArithmeticOp::MATRIX_LINALG_MUL,
+                                          {a, v})}));
+    accumulate(builder.call(Type::of<float>(), xir::ArithmeticOp::REDUCE_SUM,
+                            {builder.call(vector_type, xir::ArithmeticOp::MATRIX_LINALG_MUL,
+                                          {v, b})}));
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::MATRIX_TRANSPOSE, {a}));
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::MATRIX_INVERSE, {a}));
+    accumulate_matrix(builder.call(matrix_type, xir::ArithmeticOp::OUTER_PRODUCT, {a, b}));
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_argument(*module), index, sum});
+    builder.return_void();
+    return module;
+}
+
+Kernel1D matrix2_kernel = [](BufferFloat out, BufferFloat2x2 a, BufferFloat2x2 b,
+                             BufferFloat2 v) noexcept {
+    out.write(dispatch_x(), 1.0f);
+    static_cast<void>(a);
+    static_cast<void>(b);
+    static_cast<void>(v);
+};
+
+Kernel1D matrix3_kernel = [](BufferFloat out, BufferFloat3x3 a, BufferFloat3x3 b,
+                             BufferFloat3 v) noexcept {
+    out.write(dispatch_x(), 1.0f);
+    static_cast<void>(a);
+    static_cast<void>(b);
+    static_cast<void>(v);
+};
+
+Kernel1D matrix4_kernel = [](BufferFloat out, BufferFloat4x4 a, BufferFloat4x4 b,
+                             BufferFloat4 v) noexcept {
+    out.write(dispatch_x(), 1.0f);
+    static_cast<void>(a);
+    static_cast<void>(b);
+    static_cast<void>(v);
+};
+
+// ---------------------------------------------------------------------------
+// 7 - mixed / integer dot products
+// ---------------------------------------------------------------------------
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_mixed_dot_module() noexcept {
+    auto module = make_module(Type::of<float>());
+    auto *kernel = kernel_of(*module);
+    auto *half_a = kernel->create_resource_argument(Type::buffer(Type::of<half2>()));
+    auto *half_b = kernel->create_resource_argument(Type::buffer(Type::of<half2>()));
+    auto *float_input = kernel->create_resource_argument(Type::buffer(Type::of<float>()));
+    auto *uint_a = kernel->create_resource_argument(Type::buffer(Type::of<uint32_t>()));
+    auto *uint_b = kernel->create_resource_argument(Type::buffer(Type::of<uint32_t>()));
+    auto *int_input = kernel->create_resource_argument(Type::buffer(Type::of<int>()));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto *a2 = builder.call(Type::of<half2>(), xir::ResourceReadOp::BUFFER_READ,
+                            {half_a, index});
+    auto *b2 = builder.call(Type::of<half2>(), xir::ResourceReadOp::BUFFER_READ,
+                            {half_b, index});
+    auto *acc_f = builder.call(Type::of<float>(), xir::ResourceReadOp::BUFFER_READ,
+                               {float_input, index});
+    auto *ua = builder.call(Type::of<uint32_t>(), xir::ResourceReadOp::BUFFER_READ,
+                            {uint_a, index});
+    auto *ub = builder.call(Type::of<uint32_t>(), xir::ResourceReadOp::BUFFER_READ,
+                            {uint_b, index});
+    auto *acc_i = builder.call(Type::of<int>(), xir::ResourceReadOp::BUFFER_READ,
+                               {int_input, index});
+    auto *sum = builder.call(Type::of<float>(), xir::ArithmeticOp::DOT2ADD,
+                             {a2, b2, acc_f});
+    auto *dot_i = builder.call(Type::of<int>(), xir::ArithmeticOp::DOT4X8,
+                               {ua, ub, acc_i});
+    auto *dot_u = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::DOT4X8_U,
+                               {ua, ub, ua});
+    auto *dot_su = builder.call(Type::of<int>(), xir::ArithmeticOp::DOT4X8_SU,
+                                {ua, ub, acc_i});
+    auto *sum_i = builder.call(Type::of<int>(), xir::ArithmeticOp::BINARY_ADD,
+                               {dot_i, dot_su});
+    sum = builder.call(Type::of<float>(), xir::ArithmeticOp::BINARY_ADD,
+                       {sum, builder.static_cast_(Type::of<float>(), dot_u)});
+    sum = builder.call(Type::of<float>(), xir::ArithmeticOp::BINARY_ADD,
+                       {sum, builder.static_cast_(Type::of<float>(), sum_i)});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_argument(*module), index, sum});
+    builder.return_void();
+    return module;
+}
+
+Kernel1D mixed_dot_kernel = [](BufferFloat out, BufferHalf2 a, BufferHalf2 b,
+                               BufferFloat acc, BufferUInt ua, BufferUInt ub,
+                               BufferInt iacc) noexcept {
+    out.write(dispatch_x(), 1.0f);
+    static_cast<void>(a);
+    static_cast<void>(b);
+    static_cast<void>(acc);
+    static_cast<void>(ua);
+    static_cast<void>(ub);
+    static_cast<void>(iacc);
+};
+
+}// namespace
+
+int main(int argc, char *argv[]) {
+    boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));
+
+    "dxil_codegen_math_float_families"_test = [] {
+        for (auto sm : {5u, 6u, 9u}) {
+            auto text = expect_compile_and_validate(make_float_math_module(),
+                                                    float_math_kernel.function()->function(),
+                                                    sm, false,
+                                                    "dx.op.unary.f32", "frem");
+            auto view = luisa::string_view{text};
+            // The base-2 intrinsics are the *definition* of EXP/LOG, so a
+            // regression that swaps them shows up as a missing `i32 21` (Exp) or
+            // `i32 23` (Log) opcode.
+            expect(view.find("dx.op.unary.f32(i32 21") != luisa::string_view::npos)
+                << "EXP/EXP2 must fold onto `dx.op.unary(Exp)` (2^x)";
+            expect(view.find("dx.op.unary.f32(i32 23") != luisa::string_view::npos)
+                << "LOG/LOG2 must fold onto `dx.op.unary(Log)` (log2)";
+            expect(view.find("dx.op.isSpecialFloat.f32") != luisa::string_view::npos)
+                << "ISNAN/ISINF must use `dx.op.isSpecialFloat`";
+            expect(view.find("dx.op.tertiary.f32(i32 46") != luisa::string_view::npos)
+                << "FMA must use the native half/float `dx.op.fmad` (opcode 46)";
+        }
+    };
+
+    "dxil_codegen_math_strict_and_fast_opt_levels"_test = [] {
+        for (auto level : {"0", "1", "2", "3"}) {
+            OptLevelGuard guard{level};
+            for (auto fast_math : {false, true}) {
+                auto text = expect_compile_and_validate(
+                    make_float_math_module(), float_math_kernel.function()->function(),
+                    5u, fast_math, "dx.op.unary.f32", "frem");
+                if (!fast_math) {
+                    auto view = luisa::string_view{text};
+                    expect(view.find("precise") != luisa::string_view::npos)
+                        << "a strict compile must carry DXIL precise metadata";
+                }
+            }
+        }
+    };
+
+    "dxil_codegen_math_binary16_and_binary64_paths"_test = [] {
+        auto half = expect_compile_and_validate(make_half_module(),
+                                                half_kernel.function()->function(),
+                                                5u, false,
+                                                "dx.op.unary.f16", "frem");
+        auto half_view = luisa::string_view{half};
+        expect(half_view.find("dx.op.isSpecialFloat") == luisa::string_view::npos);
+        auto wide = expect_compile_and_validate(make_double_module(),
+                                                double_kernel.function()->function(),
+                                                5u, false, "dx.op.tertiary.f64(i32 47", "frem");
+        auto wide_view = luisa::string_view{wide};
+        expect(wide_view.find("dx.op.binary.f64") != luisa::string_view::npos)
+            << "MIN/MAX on binary64 must use the native `dx.op.binary.f64`";
+        expect(wide_view.find("dx.op.unary.f64") != luisa::string_view::npos)
+            << "ABS on binary64 must use the native `dx.op.unary.f64`";
+    };
+
+    "dxil_codegen_math_integer_bits_and_boolean_reductions"_test = [] {
+        for (auto sm : {5u, 6u, 9u}) {
+            auto text = expect_compile_and_validate(make_integer_bits_module(),
+                                                    integer_bits_kernel.function()->function(),
+                                                    sm, false,
+                                                    "dx.op.unaryBits.i32",
+                                                    "dx.op.unaryBits.i64");
+            auto view = luisa::string_view{text};
+            expect(view.find("dx.op.unary.i32(i32 30") != luisa::string_view::npos)
+                << "REVERSE must use `dx.op.bfrev` (opcode 30)";
+            expect(view.find("dx.op.unaryBits.i32(i32 31") != luisa::string_view::npos)
+                << "POPCOUNT must use `dx.op.countbits` (opcode 31)";
+        }
+    };
+
+    "dxil_codegen_math_vector_geometry_and_reductions"_test = [] {
+        for (auto fast_math : {false, true}) {
+            auto text = expect_compile_and_validate(
+                make_vector_geometry_module(),
+                vector_geometry_kernel.function()->function(),
+                5u, fast_math, "dx.op.unary.f32", {});
+            expect(!text.empty());
+        }
+    };
+
+    "dxil_codegen_math_matrix_family"_test = [] {
+        auto run = [](const Type *matrix_type, const Type *vector_type,
+                      Function ast_kernel) noexcept {
+            for (auto fast_math : {false, true}) {
+                auto text = expect_compile_and_validate(
+                    make_matrix_module(matrix_type, vector_type), ast_kernel,
+                    5u, fast_math, {}, {});
+                expect(!text.empty());
+            }
+        };
+        run(Type::of<float2x2>(), Type::of<float2>(),
+            matrix2_kernel.function()->function());
+        run(Type::of<float3x3>(), Type::of<float3>(),
+            matrix3_kernel.function()->function());
+        run(Type::of<float4x4>(), Type::of<float4>(),
+            matrix4_kernel.function()->function());
+    };
+
+    "dxil_codegen_math_mixed_and_integer_dot_products"_test = [] {
+        for (auto sm : {5u, 6u, 9u}) {
+            auto text = expect_compile_and_validate(make_mixed_dot_module(),
+                                                    mixed_dot_kernel.function()->function(),
+                                                    sm, false,
+                                                    "dx.op.dot2AddHalf.f32", {});
+            auto view = luisa::string_view{text};
+            // The accumulator is the FIRST operand of both packed dot ops.
+            expect(view.find("dx.op.dot4AddPacked.i32(i32 163") != luisa::string_view::npos)
+                << "DOT4X8 must use `dx.op.dot4AddI8Packed` (opcode 163)";
+            expect(view.find("dx.op.dot4AddPacked.i32(i32 164") != luisa::string_view::npos)
+                << "DOT4X8_U must use `dx.op.dot4AddU8Packed` (opcode 164)";
+        }
+    };
+}

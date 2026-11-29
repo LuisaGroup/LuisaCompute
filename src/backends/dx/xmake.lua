@@ -4,8 +4,34 @@ _config_project({
     project_kind = "shared",
     batch_size = 8
 })
-add_deps("lc-runtime", "lc-vstl", "lc-hlsl-codegen", "lc-tile")
+-- `lc-shader-abi` owns the target-neutral binding metadata used by the DX
+-- root-signature layout and the shader serializer.
+--
+-- With `lc_enable_xir` the backend is built in the strict native profile: every
+-- shader comes from `lc-dxil-codegen` (native XIR -> DXIL), and the HLSL codegen
+-- module is not a dependency at all, so no `lc::hlsl`/DXC symbol can be linked.
+if has_config("lc_enable_xir") then
+    add_deps("lc-runtime", "lc-vstl", "lc-shader-abi", "lc-dxil-codegen", "lc-tile")
+    add_defines("LUISA_XIR_TO_DXIL=1", "LC_NO_HLSL_BUILTIN=1")
+    -- Export the native artifact entry points so a host test can link the
+    -- module and exercise the on-disk format without a device.
+    add_defines("LC_DX_ARTIFACT_EXPORTS=1")
+else
+    add_deps("lc-runtime", "lc-vstl", "lc-shader-abi", "lc-hlsl-codegen", "lc-tile")
+end
 add_files("**.cpp")
+if has_config("lc_enable_xir") then
+    -- HLSL-only translation units: the HLSL raster codegen and the hand-written
+    -- native shader (HLSL) route. `DXApi/dx_accel_archive_ext.cpp` is part of the
+    -- module: its archive-checksum kernel comes from the native XIR -> DXIL
+    -- builtin `build_native_builtin_accel_archive_checksum`.
+    remove_files(
+        "Shader/RasterShader.cpp",
+        "DXApi/native_shader_ext.cpp")
+else
+    -- `LCDeviceXIR.cpp` defines `LCDevice::create_shader` for the native profile.
+    remove_files("DXApi/LCDeviceXIR.cpp")
+end
 add_headerfiles("**.h")
 add_includedirs("./")
 add_syslinks("dxgi")

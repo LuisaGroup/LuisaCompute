@@ -84,7 +84,7 @@ enum class ShaderInterfaceError : uint8_t {
 }
 
 struct ShaderInterfaceRequest {
-    luisa::span<const hlsl::Property> properties{};
+    luisa::span<const shader_abi::Property> properties{};
     luisa::span<const SavedArgument> arguments{};
     DescriptorInterfaceStageMask stage_mask{};
     ShaderCodegenDialect dialect{};
@@ -140,10 +140,10 @@ namespace shader_interface_detail {
 }
 
 [[nodiscard]] constexpr bool is_unsupported_local_buffer_role(
-    hlsl::ShaderVariableType type) noexcept {
-    return type == hlsl::ShaderVariableType::SRVBufferHeap ||
-           type == hlsl::ShaderVariableType::UAVBufferHeap ||
-           type == hlsl::ShaderVariableType::CBVBufferHeap;
+    shader_abi::ShaderVariableType type) noexcept {
+    return type == shader_abi::ShaderVariableType::SRVBufferHeap ||
+           type == shader_abi::ShaderVariableType::UAVBufferHeap ||
+           type == shader_abi::ShaderVariableType::CBVBufferHeap;
 }
 
 }// namespace shader_interface_detail
@@ -204,9 +204,9 @@ struct TextureDescriptorRoles {
     // the fallback shape (shader_artifact_codec.cpp).
     auto table_declares_hardware_accel_roles = false;
     for (auto property : request.properties) {
-        if (property.type == hlsl::ShaderVariableType::SPIRVAccel ||
-            property.type == hlsl::ShaderVariableType::SPIRVAccelInstance ||
-            property.type == hlsl::ShaderVariableType::SPIRVAccelInstanceRW) {
+        if (property.type == shader_abi::ShaderVariableType::SPIRVAccel ||
+            property.type == shader_abi::ShaderVariableType::SPIRVAccelInstance ||
+            property.type == shader_abi::ShaderVariableType::SPIRVAccelInstanceRW) {
             table_declares_hardware_accel_roles = true;
             break;
         }
@@ -296,8 +296,8 @@ struct TextureDescriptorRoles {
         auto *output = find_local_descriptor_property(
             request.properties, 1u);
         if (input == nullptr || output == nullptr ||
-            input->type != hlsl::ShaderVariableType::StructuredBuffer ||
-            output->type != hlsl::ShaderVariableType::RWStructuredBuffer) {
+            input->type != shader_abi::ShaderVariableType::StructuredBuffer ||
+            output->type != shader_abi::ShaderVariableType::RWStructuredBuffer) {
             return fail(ShaderInterfaceError::BUILTIN_INTERFACE_MISMATCH);
         }
         plan.resource_binding_count = 2u;
@@ -350,12 +350,12 @@ struct TextureDescriptorRoles {
             continue;
         }
         switch (property.type) {
-            case hlsl::ShaderVariableType::SPIRVAccel:
-            case hlsl::ShaderVariableType::SPIRVAccelInstance:
-            case hlsl::ShaderVariableType::SPIRVAccelInstanceRW:
+            case shader_abi::ShaderVariableType::SPIRVAccel:
+            case shader_abi::ShaderVariableType::SPIRVAccelInstance:
+            case shader_abi::ShaderVariableType::SPIRVAccelInstanceRW:
                 ++argument_descriptor_count;
                 break;
-            case hlsl::ShaderVariableType::SPIRVBindlessBufferMetadata:
+            case shader_abi::ShaderVariableType::SPIRVBindlessBufferMetadata:
                 ++argument_descriptor_count;
                 ++persisted_native_bindless_metadata_count;
                 break;
@@ -415,7 +415,7 @@ struct TextureDescriptorRoles {
             request.properties, expected_indirect_binding);
         if (indirect == nullptr ||
             indirect->type !=
-                hlsl::ShaderVariableType::SPIRVIndirectDispatch) {
+                shader_abi::ShaderVariableType::SPIRVIndirectDispatch) {
             return fail(ShaderInterfaceError::INDIRECT_BINDING_MISMATCH);
         }
     }
@@ -426,14 +426,14 @@ struct TextureDescriptorRoles {
         auto *constant = find_local_descriptor_property(
             request.properties, expected_constant_binding);
         if (constant == nullptr ||
-            constant->type != hlsl::ShaderVariableType::ConstantBuffer) {
+            constant->type != shader_abi::ShaderVariableType::ConstantBuffer) {
             return fail(
                 ShaderInterfaceError::CONSTANT_UBO_BINDING_MISMATCH);
         }
     }
 
     auto binding = uint32_t{};
-    auto expect_binding = [&](hlsl::ShaderVariableType expected,
+    auto expect_binding = [&](shader_abi::ShaderVariableType expected,
                               ShaderInterfaceError mismatch) noexcept {
         auto *property = find_local_descriptor_property(
             request.properties, binding);
@@ -444,7 +444,7 @@ struct TextureDescriptorRoles {
                     ShaderInterfaceError::UNSUPPORTED_LOCAL_BUFFER_ROLE;
             } else if (property != nullptr &&
                        property->type ==
-                           hlsl::ShaderVariableType::SPIRVIndirectDispatch) {
+                           shader_abi::ShaderVariableType::SPIRVIndirectDispatch) {
                 plan.error = ShaderInterfaceError::INDIRECT_BINDING_MISMATCH;
             } else {
                 plan.error = mismatch;
@@ -457,13 +457,13 @@ struct TextureDescriptorRoles {
 
     if (has_argument_buffer &&
         !expect_binding(
-            hlsl::ShaderVariableType::StructuredBuffer,
+            shader_abi::ShaderVariableType::StructuredBuffer,
             ShaderInterfaceError::ARGUMENT_BUFFER_BINDING_MISMATCH)) {
         return plan;
     }
     if (request.has_constant_ubo_payload &&
         !expect_binding(
-            hlsl::ShaderVariableType::ConstantBuffer,
+            shader_abi::ShaderVariableType::ConstantBuffer,
             ShaderInterfaceError::CONSTANT_UBO_BINDING_MISMATCH)) {
         return plan;
     }
@@ -477,8 +477,8 @@ struct TextureDescriptorRoles {
             case Type::Tag::CUSTOM:
                 if (!expect_binding(
                         writes ?
-                            hlsl::ShaderVariableType::RWStructuredBuffer :
-                            hlsl::ShaderVariableType::StructuredBuffer,
+                            shader_abi::ShaderVariableType::RWStructuredBuffer :
+                            shader_abi::ShaderVariableType::StructuredBuffer,
                         ShaderInterfaceError::RESOURCE_BINDING_MISMATCH)) {
                     return plan;
                 }
@@ -487,21 +487,21 @@ struct TextureDescriptorRoles {
                 if (auto roles = texture_descriptor_roles(argument.var_usage);
                     roles.sampled &&
                     !expect_binding(
-                        hlsl::ShaderVariableType::SRVTextureHeap,
+                        shader_abi::ShaderVariableType::SRVTextureHeap,
                         ShaderInterfaceError::RESOURCE_BINDING_MISMATCH)) {
                     return plan;
                 }
                 if (auto roles = texture_descriptor_roles(argument.var_usage);
                     roles.storage &&
                     !expect_binding(
-                        hlsl::ShaderVariableType::UAVTextureHeap,
+                        shader_abi::ShaderVariableType::UAVTextureHeap,
                         ShaderInterfaceError::RESOURCE_BINDING_MISMATCH)) {
                     return plan;
                 }
                 break;
             case Type::Tag::BINDLESS_ARRAY:
                 if (!expect_binding(
-                        hlsl::ShaderVariableType::StructuredBuffer,
+                        shader_abi::ShaderVariableType::StructuredBuffer,
                         ShaderInterfaceError::RESOURCE_BINDING_MISMATCH)) {
                     return plan;
                 }
@@ -509,7 +509,7 @@ struct TextureDescriptorRoles {
                     if (auto *property = find_local_descriptor_property(
                             request.properties, binding);
                         property != nullptr &&
-                        property->type == hlsl::ShaderVariableType::SPIRVBindlessBufferMetadata) {
+                        property->type == shader_abi::ShaderVariableType::SPIRVBindlessBufferMetadata) {
                         ++binding;
                         ++native_bindless_metadata_role_count;
                     }
@@ -523,13 +523,13 @@ struct TextureDescriptorRoles {
                     // role subsets.
                     if (argument.native_accel_uses_traversal() &&
                         !expect_binding(
-                            hlsl::ShaderVariableType::SPIRVAccel,
+                            shader_abi::ShaderVariableType::SPIRVAccel,
                             ShaderInterfaceError::RESOURCE_BINDING_MISMATCH)) {
                         return plan;
                     }
                     auto expected_instance = writes ?
-                                                 hlsl::ShaderVariableType::SPIRVAccelInstanceRW :
-                                                 hlsl::ShaderVariableType::SPIRVAccelInstance;
+                                                 shader_abi::ShaderVariableType::SPIRVAccelInstanceRW :
+                                                 shader_abi::ShaderVariableType::SPIRVAccelInstance;
                     if (argument.native_accel_uses_instance_buffer() &&
                         !expect_binding(
                             expected_instance,
@@ -544,14 +544,14 @@ struct TextureDescriptorRoles {
                     // buffers (fallback_rtx_header.bytes).
                     if (reads && !writes &&
                         !expect_binding(
-                            hlsl::ShaderVariableType::StructuredBuffer,
+                            shader_abi::ShaderVariableType::StructuredBuffer,
                             ShaderInterfaceError::RESOURCE_BINDING_MISMATCH)) {
                         return plan;
                     }
                     if (!expect_binding(
                             writes ?
-                                hlsl::ShaderVariableType::RWStructuredBuffer :
-                                hlsl::ShaderVariableType::StructuredBuffer,
+                                shader_abi::ShaderVariableType::RWStructuredBuffer :
+                                shader_abi::ShaderVariableType::StructuredBuffer,
                             ShaderInterfaceError::RESOURCE_BINDING_MISMATCH)) {
                         return plan;
                     }
@@ -561,13 +561,13 @@ struct TextureDescriptorRoles {
                     // buffer; LLVM currently exposes only the AS descriptor.
                     if (reads &&
                         !expect_binding(
-                            hlsl::ShaderVariableType::SPIRVAccel,
+                            shader_abi::ShaderVariableType::SPIRVAccel,
                             ShaderInterfaceError::RESOURCE_BINDING_MISMATCH)) {
                         return plan;
                     }
                     auto expected_instance = writes ?
-                                                 hlsl::ShaderVariableType::SPIRVAccelInstanceRW :
-                                                 hlsl::ShaderVariableType::SPIRVAccelInstance;
+                                                 shader_abi::ShaderVariableType::SPIRVAccelInstanceRW :
+                                                 shader_abi::ShaderVariableType::SPIRVAccelInstance;
                     if (auto *property = find_local_descriptor_property(
                             request.properties, binding);
                         property != nullptr &&
@@ -591,16 +591,16 @@ struct TextureDescriptorRoles {
 
     if (plan.indirect_binding_count != 0u &&
         !expect_binding(
-            hlsl::ShaderVariableType::SPIRVIndirectDispatch,
+            shader_abi::ShaderVariableType::SPIRVIndirectDispatch,
             ShaderInterfaceError::INDIRECT_BINDING_MISMATCH)) {
         return plan;
     }
     if (request.printer_count != 0u) {
         if (!expect_binding(
-                hlsl::ShaderVariableType::RWStructuredBuffer,
+                shader_abi::ShaderVariableType::RWStructuredBuffer,
                 ShaderInterfaceError::PRINTER_TAIL_MISMATCH) ||
             !expect_binding(
-                hlsl::ShaderVariableType::RWStructuredBuffer,
+                shader_abi::ShaderVariableType::RWStructuredBuffer,
                 ShaderInterfaceError::PRINTER_TAIL_MISMATCH)) {
             return plan;
         }

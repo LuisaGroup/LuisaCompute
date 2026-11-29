@@ -63,7 +63,7 @@ validate_spirv_artifact_modules(
     luisa::span<const ShaderArtifactSpirvStage> stages);
 
 struct ComputeShaderArtifactEncodeInfo {
-    luisa::span<const hlsl::Property> properties{};
+    luisa::span<const shader_abi::Property> properties{};
     luisa::span<const SavedArgument> arguments{};
     vstd::MD5 shader_md5{};
     vstd::MD5 type_md5{};
@@ -81,7 +81,7 @@ struct ComputeShaderArtifactEncodeInfo {
 };
 
 struct RasterShaderArtifactEncodeInfo {
-    luisa::span<const hlsl::Property> properties{};
+    luisa::span<const shader_abi::Property> properties{};
     luisa::span<const SavedArgument> arguments{};
     vstd::MD5 shader_md5{};
     vstd::MD5 type_md5{};
@@ -98,7 +98,7 @@ struct RasterShaderArtifactEncodeInfo {
 
 struct ComputeShaderArtifact {
     ShaderSerHeader header{};
-    luisa::vector<hlsl::Property> properties;
+    luisa::vector<shader_abi::Property> properties;
     luisa::vector<SavedArgument> arguments;
     luisa::vector<uint32_t> spirv;
     luisa::vector<std::pair<luisa::string, luisa::compute::Type const *>> printers;
@@ -107,7 +107,7 @@ struct ComputeShaderArtifact {
 
 struct RasterShaderArtifact {
     RasterSerHeader header{};
-    luisa::vector<hlsl::Property> properties;
+    luisa::vector<shader_abi::Property> properties;
     luisa::vector<SavedArgument> arguments;
     luisa::vector<uint32_t> vertex_spirv;
     luisa::vector<uint32_t> pixel_spirv;

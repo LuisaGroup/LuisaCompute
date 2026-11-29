@@ -1,8 +1,15 @@
 #include "shader_serializer.h"
 #include "pipeline_cache.h"
 #include "shader.h"
-#include "../common/hlsl/shader_property.h"
+// The binding metadata is target-neutral: it lives in `common/shader_abi`,
+// not in the legacy HLSL codegen module.
+#include "../common/shader_abi/shader_property.h"
+// Internal built-in shader blobs are embedded as SPIR-V
+// (`vulkan_builtin_spirv_embedded.h`) in every Vulkan build, so the legacy
+// HLSL built-in reader is only reachable in compatibility builds.
+#ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/hlsl_codegen.h"
+#endif
 #include "compute_shader.h"
 #include "raster_shader.h"
 #include "shader_artifact_codec.h"
@@ -53,7 +60,7 @@ private:
 namespace {
 
 [[nodiscard]] bool valid_shader_properties(
-    const Device *device, luisa::span<const hlsl::Property> properties,
+    const Device *device, luisa::span<const shader_abi::Property> properties,
     detail::DescriptorInterfaceStageMask stage_mask,
     bool has_constant_ubo_payload, bool use_buffer_bindless,
     bool use_tex2d_bindless, bool use_tex3d_bindless) noexcept {
@@ -113,10 +120,14 @@ luisa::unique_ptr<luisa::BinaryStream> read_binary_io(SerdeType type, luisa::Bin
         case SerdeType::kCache:
             return bin_io->read_shader_cache(file_name);
         case SerdeType::kBuiltin: {
+            #ifndef LC_NO_HLSL_BUILTIN
+            // Compatibility builds still resolve a built-in by its HLSL blob
+            // name; the native route has no HLSL built-ins at all.
             auto internal_data = hlsl::CodegenUtility::ReadInternalHLSLFile(file_name);
             if (!internal_data.empty()) {
                 return luisa::make_unique<StringViewBinaryStream>(internal_data);
             }
+            #endif
             return bin_io->read_internal_shader(file_name);
         }
         case SerdeType::kByteCode:
@@ -125,7 +136,7 @@ luisa::unique_ptr<luisa::BinaryStream> read_binary_io(SerdeType type, luisa::Bin
     return luisa::unique_ptr<luisa::BinaryStream>{};
 }
 void ShaderSerializer::serialize_raster(
-    vstd::span<const hlsl::Property> binds,
+    vstd::span<const shader_abi::Property> binds,
     vstd::span<const SavedArgument> saved_args,
     vstd::MD5 shader_md5,
     vstd::MD5 type_md5,
@@ -222,7 +233,7 @@ bool ShaderSerializer::require_recompile_raster(
         *read_stream, shader_md5, type_md5);
 }
 luisa::vector<std::byte> ShaderSerializer::encode_bytecode_artifact(
-    vstd::span<const hlsl::Property> binds,
+    vstd::span<const shader_abi::Property> binds,
     vstd::span<const SavedArgument> saved_args,
     vstd::MD5 shader_md5,
     vstd::MD5 type_md5,
@@ -273,7 +284,7 @@ void ShaderSerializer::write_bytecode_artifact(
 }
 
 void ShaderSerializer::serialize_bytecode(
-    vstd::span<const hlsl::Property> binds,
+    vstd::span<const shader_abi::Property> binds,
     vstd::span<const SavedArgument> saved_args,
     vstd::MD5 shader_md5,
     vstd::MD5 type_md5,

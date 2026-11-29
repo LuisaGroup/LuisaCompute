@@ -206,7 +206,11 @@ public:
     }
 
     bool UseDRED() const noexcept override { return false; }
-    bool LoadDXC() const noexcept override { return true; }
+#ifndef LUISA_ENABLE_XIR
+        // A strict XIR device owns no DXC instance, so its configuration extension
+        // has no `LoadDXC()` to override (see `dx_config_ext.h`).
+        bool LoadDXC() const noexcept override { return true; }
+#endif
 
     void GetDefragmentFunction(luisa::move_only_function<void()> &&func) override {
         native->defrag_called = true;

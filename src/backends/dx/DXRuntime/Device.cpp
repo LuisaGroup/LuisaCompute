@@ -4,7 +4,9 @@
 #include <DXRuntime/GlobalSamplers.h>
 #include <Resource/GpuAllocator.h>
 #include <Shader/BuiltinKernel.h>
+#ifndef LUISA_ENABLE_XIR
 #include "../../common/hlsl/shader_compiler.h"
+#endif
 #include <Shader/ComputeShader.h>
 #include <luisa/core/intrin.h>
 #include <luisa/core/logging.h>
@@ -43,20 +45,24 @@ DirectXHeap DXAllocatorImpl::allocate_texture_heap(
 void DXAllocatorImpl::deallocate_heap(uint64_t handle) const noexcept {
     device->default_allocator->Release(handle);
 }
+#ifndef LUISA_ENABLE_XIR
 static luisa::spin_mutex g_dxc_mutex;
 static vstd::StackObject<hlsl::ShaderCompiler, false> g_dxc_compiler;
 static int32 g_dxc_ref_count = 0;
+#endif
 
 Device::LazyLoadShader::~LazyLoadShader() {}
 LUISA_EXPORT_API void backend_device_names(luisa::vector<luisa::string> &r);
 Device::LazyLoadShader::LazyLoadShader(LoadFunc load_func) : _load_func(load_func) {}
 Device::~Device() {
     //lcmdSig.destroy();
+#ifndef LUISA_ENABLE_XIR
 #ifndef LC_NO_HLSL_BUILTIN
     std::lock_guard lck(g_dxc_mutex);
     if (--g_dxc_ref_count == 0) {
         g_dxc_compiler.destroy();
     }
+#endif
 #endif
 }
 
@@ -138,9 +144,11 @@ bool Device::LazyLoadShader::check(Device *self) {
     return false;
 }
 
+#ifndef LUISA_ENABLE_XIR
 hlsl::ShaderCompiler *Device::compiler() {
     return g_dxc_compiler ? g_dxc_compiler.ptr() : nullptr;
 }
+#endif
 Device::Device(Context &&ctx, DeviceConfig const *settings)
     : set_bindless_kernel(BuiltinKernel::load_bindless_set_kernel),
       set_accel_kernel(BuiltinKernel::load_accel_set_kernel),
@@ -179,6 +187,7 @@ Device::Device(Context &&ctx, DeviceConfig const *settings)
     // still be flipped later through CommandReorderExt, and
     // LUISA_DISABLE_COMMAND_REORDER=1 wins over both.
     _command_reorder.seed(device_settings ? device_settings->EnableCommandReorder() : true);
+#ifndef LUISA_ENABLE_XIR
 #ifndef LC_NO_HLSL_BUILTIN
     if (!device_settings || device_settings->LoadDXC()) {
         std::lock_guard lck(g_dxc_mutex);
@@ -187,6 +196,7 @@ Device::Device(Context &&ctx, DeviceConfig const *settings)
         }
         g_dxc_ref_count++;
     }
+#endif
 #endif
     if (file_io == nullptr) {
         ser_visitor = vstd::make_unique<DefaultBinaryIO>(std::move(ctx), headless, use_lmdb);
@@ -474,6 +484,18 @@ Device::Device(Context &&ctx, DeviceConfig const *settings)
                 samplers[i], i);
         }
         if (device_settings) {
+#ifdef LUISA_ENABLE_XIR
+            // Native profile: the device owns no DXC instance, so the callback
+            // receives the file-IO and descriptor-heap handles only.
+            device_settings->ReadbackDX12Device(
+                device,
+                adapter,
+                dxgi_factory,
+                &allocator_interface,
+                file_io,
+                global_heap->GetHeap(),
+                sampler_heap->GetHeap());
+#else
             device_settings->ReadbackDX12Device(
                 device,
                 adapter,
@@ -485,6 +507,7 @@ Device::Device(Context &&ctx, DeviceConfig const *settings)
                 g_dxc_compiler->utils(),
                 global_heap->GetHeap(),
                 sampler_heap->GetHeap());
+#endif
         }
         feature_check.check(this);
         if (feature_check.cluster_acceleration_structure_supported()) {
@@ -499,6 +522,18 @@ Device::Device(Context &&ctx, DeviceConfig const *settings)
         }
     } else {
         if (device_settings) {
+#ifdef LUISA_ENABLE_XIR
+            // Native profile: no DXC instance exists, so only the two native
+            // descriptor heaps are reported (always null on this path).
+            device_settings->ReadbackDX12Device(
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                file_io,
+                nullptr,
+                nullptr);
+#else
             if (g_dxc_compiler) {
                 device_settings->ReadbackDX12Device(
                     nullptr,
@@ -524,6 +559,7 @@ Device::Device(Context &&ctx, DeviceConfig const *settings)
                     nullptr,
                     nullptr);
             }
+#endif
         }
     }
     last_device_handle = device.Get();

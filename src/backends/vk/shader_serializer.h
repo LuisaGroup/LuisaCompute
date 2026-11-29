@@ -2,7 +2,9 @@
 #include <luisa/vstl/md5.h>
 #include <luisa/vstl/common.h>
 #include <luisa/vstl/functional.h>
-#include "../common/hlsl/shader_property.h"
+// The binding metadata is target-neutral: it lives in `common/shader_abi`,
+// not in the legacy HLSL codegen module.
+#include "../common/shader_abi/shader_property.h"
 #include "../common/spirv/spirv_codegen/kernel_argument_role.h"
 #include "../common/spirv/spirv_codegen/target_feature_mask.h"
 #include "device.h"
@@ -43,7 +45,7 @@ class ShaderSerializer {
     ~ShaderSerializer() = delete;
 public:
     static void serialize_raster(
-        vstd::span<const hlsl::Property> binds,
+        vstd::span<const shader_abi::Property> binds,
         vstd::span<const SavedArgument> saved_args,
         vstd::MD5 shader_md5,
         vstd::MD5 type_md5,
@@ -61,7 +63,7 @@ public:
         detail::ShaderCodegenDialect codegen_dialect =
             detail::ShaderCodegenDialect::HLSL_SPIRV);
     static void serialize_bytecode(
-        vstd::span<const hlsl::Property> binds,
+        vstd::span<const shader_abi::Property> binds,
         vstd::span<const SavedArgument> saved_args,
         vstd::MD5 shader_md5,
         vstd::MD5 type_md5,
@@ -115,7 +117,7 @@ public:
         bool use_tex2d_bindless{false};
         bool use_tex3d_bindless{false};
         bool use_buffer_bindless{false};
-        vstd::vector<hlsl::Property> properties;
+        vstd::vector<shader_abi::Property> properties;
         vstd::vector<SavedArgument> arguments;
         std::vector<uint32_t> spirv;
         vstd::vector<std::pair<luisa::string, luisa::compute::Type const *>> printers;
@@ -167,7 +169,7 @@ public:
     // BinaryIO for the same arguments, so a batch can encode on a worker thread and
     // write on the publishing thread without changing a single byte.
     [[nodiscard]] static luisa::vector<std::byte> encode_bytecode_artifact(
-        vstd::span<const hlsl::Property> binds,
+        vstd::span<const shader_abi::Property> binds,
         vstd::span<const SavedArgument> saved_args,
         vstd::MD5 shader_md5,
         vstd::MD5 type_md5,

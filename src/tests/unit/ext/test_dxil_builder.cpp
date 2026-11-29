@@ -13,8 +13,16 @@
 //   9  disassemble_roundtrip_annotations        - annotated text + raw bitcode
 //  10  invalid_ir_diagnostics_no_throw          - hard-failure contract
 //  11  parallel_fiber_and_thread_safety         - byte identical concurrent builds
-//  12  external_dxil_dll_oracle                 - Microsoft dxil.dll (@Windows)
-//  13  gpu_native_shader_dx_smoke               - D3D12 NativeShaderExt (--gpu)
+//  12  exact_float_bits_constants               - bit-exact f16/f32/f64 payloads
+//  13  external_dxil_dll_oracle                 - Microsoft dxil.dll (@Windows,
+//                                                 disabled in LUISA_ENABLE_XIR
+//                                                 builds: internal validation is
+//                                                 used instead of any dxil.dll)
+//  14  gpu_native_shader_dx_smoke               - D3D12 NativeShaderExt (--gpu;
+//                                                 HLSL-tagged path excluded in
+//                                                 LUISA_ENABLE_XIR builds, where
+//                                                 the same container is verified
+//                                                 with validate + retail hashing)
 //
 // The translation unit only includes public headers: no LLVM, DXC or Win32
 // header is visible, and the whole file stays inside the project's no-throw
@@ -36,7 +44,6 @@
 
 #include <luisa/core/basic_types.h>
 #include <luisa/core/clock.h>
-#include <luisa/core/dynamic_module.h>
 #include <luisa/core/fiber.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/filesystem.h>
@@ -47,7 +54,14 @@
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/stl/vector.h>
 #include <luisa/vstl/hash_map.h>
-#if defined(_WIN32)
+// The external dxil.dll oracle is the only consumer of DynamicModule, and it is
+// compiled out in strict XIR builds, so the header is not pulled in there.
+#if defined(_WIN32) && !defined(LUISA_ENABLE_XIR)
+#include <luisa/core/dynamic_module.h>
+#endif
+// The HLSL-tagged NativeShaderExt / D3D12 smoke test is excluded from strict XIR
+// builds (LUISA_ENABLE_XIR), so none of its runtime headers are included then.
+#if defined(_WIN32) && !defined(LUISA_ENABLE_XIR)
 #include <luisa/backends/ext/native_shader_ext.h>
 #include <luisa/runtime/buffer.h>
 #include <luisa/runtime/command_list.h>
@@ -188,6 +202,45 @@ container_hash_bytes(luisa::span<const std::byte> bytes) noexcept {
     while ((pos = text.find(needle, pos)) != luisa::string_view::npos) {
         count++;
         pos += needle.size();
+    }
+    return count;
+}
+
+// APInt-style signed decimal, i.e. how LLVM 3.7 prints an integer constant.
+[[nodiscard]] int32_t as_signed_i32(uint32_t bits) noexcept {
+    return bits <= 0x7FFFFFFFu ? static_cast<int32_t>(bits)
+                               : -static_cast<int32_t>(~bits) - 1;
+}
+
+// Zero padded uppercase hexadecimal, for diagnostic messages.
+[[nodiscard]] luisa::string hex_bits(uint64_t value, uint32_t digits) noexcept {
+    constexpr std::string_view kDigits = "0123456789ABCDEF";
+    luisa::string result(digits, '0');
+    for (auto i = 0u; i < digits; i++) {
+        result[digits - 1u - i] = kDigits[static_cast<size_t>((value >> (4u * i)) & 0xFu)];
+    }
+    return result;
+}
+
+// True if the textual DXIL keeps the UAV store that was emitted. Optimizing
+// pipelines may lower `dx.op.rawBufferStore` to the equivalent typed
+// `dx.op.bufferStore`, so both spellings are accepted.
+[[nodiscard]] bool contains_uav_store(luisa::string_view text) noexcept {
+    return contains(text, "dx.op.rawBufferStore") ||
+           contains(text, "dx.op.bufferStore");
+}
+
+// Counts `literal` occurrences that are *not* a prefix of a longer decimal, so
+// "i32 1" never matches the prefix of "i32 16".
+[[nodiscard]] size_t count_exact_literals(luisa::string_view text,
+                                          luisa::string_view literal) noexcept {
+    if (literal.empty()) { return 0u; }
+    size_t count = 0u;
+    size_t pos = 0u;
+    while ((pos = text.find(literal, pos)) != luisa::string_view::npos) {
+        auto end = pos + literal.size();
+        if (end >= text.size() || text[end] < '0' || text[end] > '9') { count++; }
+        pos = end;
     }
     return count;
 }
@@ -869,6 +922,157 @@ luisa::filesystem::path g_executable_directory;
     return builder.build();
 }
 
+// ---- Test 12: bit-exact IEEE-754 constant constructors -------------------
+//
+// The encodings that a host FPU round trip (or APFloat(float)/APFloat(double))
+// would destroy: -0.0, +/-inf, a quiet NaN with a specific payload and the
+// smallest positive subnormal, for all three widths.
+//
+// The shader bitcasts every constant to an integer and stores it into a
+// RWByteAddressBuffer.  ConstantFold::FoldBitCast folds the cast (and the
+// i64 -> i32 hi/lo split), so the decimal integer literal in the IR dump *is*
+// the IEEE-754 payload, which makes the assertion independent of the
+// assembler's floating point notation.  Every constant additionally feeds a
+// non-foldable FP consumer (fadd/select) so the textual float literal
+// (-0.000000e+00, 0x7FF0000000000000, 0xH8000, ...) is checked as well.
+
+struct HalfBitsCase {
+    const char *label;
+    uint16_t bits;
+    const char *fp_literal;// literal printed for the f16-typed (select) use
+};
+
+constexpr std::array<HalfBitsCase, 5u> kHalfBitsCases{{
+    {"negative_zero", 0x8000u, "0xH8000"},
+    {"positive_infinity", 0x7C00u, "0xH7C00"},
+    {"negative_infinity", 0xFC00u, "0xHFC00"},
+    {"quiet_nan_payload", 0x7E12u, "0xH7E12"},
+    {"smallest_subnormal", 0x0001u, "0xH0001"},
+}};
+
+struct FloatBitsCase {
+    const char *label;
+    uint32_t bits;
+    const char *fp_literal;// literal printed for the f32-typed (fadd) use
+};
+
+constexpr std::array<FloatBitsCase, 5u> kFloatBitsCases{{
+    {"negative_zero", 0x80000000u, "-0.000000e+00"},
+    {"positive_infinity", 0x7F800000u, "0x7FF0000000000000"},
+    {"negative_infinity", 0xFF800000u, "0xFFF0000000000000"},
+    // binary32 -> binary64 widening keeps the NaN payload: the 23-bit fraction
+    // 0x401234 is shifted left by 29 bits -> 0x7FF8024680000000.
+    {"quiet_nan_payload", 0x7FC01234u, "0x7FF8024680000000"},
+    {"smallest_subnormal", 0x00000001u, "0x36A0000000000000"},
+}};
+
+struct DoubleBitsCase {
+    const char *label;
+    uint64_t bits;
+    const char *fp_literal;// literal printed for the f64-typed (fadd) use
+};
+
+constexpr std::array<DoubleBitsCase, 5u> kDoubleBitsCases{{
+    {"negative_zero", 0x8000000000000000ull, "-0.000000e+00"},
+    {"positive_infinity", 0x7FF0000000000000ull, "0x7FF0000000000000"},
+    {"negative_infinity", 0xFFF0000000000000ull, "0xFFF0000000000000"},
+    {"quiet_nan_payload", 0x7FF8000000001234ull, "0x7FF8000000001234"},
+    // The only binary64 subnormal in the 4.94e-324 decade: the assembler prints
+    // it in %e form because re-parsing that literal yields the same bit pattern.
+    {"smallest_subnormal", 0x0000000000000001ull, "4.940656e-324"},
+}};
+
+// Payloads that only reach the builder through the value-passing constructors.
+constexpr uint32_t kFloatValueNanBits = 0x7FC0DEADu;
+constexpr uint64_t kDoubleValueNanBits = 0x7FF800000000BEEFull;
+
+[[nodiscard]] BuildResult build_exact_bits_shader(OptLevel opt_level,
+                                                 luisa::string *out_pre_opt_ir) noexcept {
+    Builder builder{ShaderModel::cs(6u, 2u), "exact_float_bits"};
+    builder.set_use_min_precision(false);// native f16, mirrors test 5
+    BlockId entry{};
+    auto function = add_entry_function(builder, "main", entry);
+    auto u32 = builder.make_int_type(32u);
+    auto i16 = builder.make_int_type(16u);
+    auto i64 = builder.make_int_type(64u);
+    auto f32 = builder.make_float_type(32u);
+    auto f64 = builder.make_float_type(64u);
+
+    auto resource = add_raw_uav(builder, "bits", 0u);
+    auto handle = builder.create_resource_handle(resource);
+    auto tid = builder.create_thread_id(0u);
+
+    uint32_t next_slot = 0u;
+    auto store_payload = [&](ValueId value) {
+        builder.create_raw_buffer_store(
+            handle, builder.make_int_constant(32u, 4u * next_slot++), ValueId{},
+            std::array<ValueId, 4u>{value, ValueId{}, ValueId{}, ValueId{}},
+            0x1u, 4u, u32);
+    };
+
+    // 16-bit payloads survive as half -> i16 -> i32 (zero extended).
+    auto is_thread_zero = builder.create_cmp(CmpPred::ICmpEQ, tid,
+                                             builder.make_int_constant(32u, 0u));
+    auto half_zero = builder.make_float16_bits_constant(0x0000u);
+    for (const auto &test_case : kHalfBitsCases) {
+        auto value = builder.make_float16_bits_constant(test_case.bits);
+        store_payload(builder.create_cast(
+            CastOp::ZExt, builder.create_cast(CastOp::BitCast, value, i16), u32));
+        // Runtime-dependent (never folded) use that keeps the f16 literal alive.
+        (void)builder.create_select(is_thread_zero, value, half_zero);
+    }
+
+    // 32-bit payloads are a single bitcast.
+    auto tid_f32 = builder.create_cast(CastOp::UIToFP, tid, f32);
+    for (const auto &test_case : kFloatBitsCases) {
+        auto value = builder.make_float32_bits_constant(test_case.bits);
+        store_payload(builder.create_cast(CastOp::BitCast, value, u32));
+        (void)builder.create_bin_op(BinaryOp::FAdd, tid_f32, value);
+    }
+
+    // 64-bit payloads are split into their low/high 32-bit halves.
+    auto tid_f64 = builder.create_cast(CastOp::UIToFP, tid, f64);
+    auto high_shift = builder.make_int_constant(64u, 32u);
+    auto store_bits64 = [&](ValueId bits) {
+        store_payload(builder.create_cast(CastOp::Trunc, bits, u32));
+        store_payload(builder.create_cast(
+            CastOp::Trunc,
+            builder.create_bin_op(BinaryOp::LShr, bits, high_shift), u32));
+    };
+    for (const auto &test_case : kDoubleBitsCases) {
+        auto value = builder.make_float64_bits_constant(test_case.bits);
+        store_bits64(builder.create_cast(CastOp::BitCast, value, i64));
+        (void)builder.create_bin_op(BinaryOp::FAdd, tid_f64, value);
+    }
+
+    // The value-passing constructors (make_float_constant/make_double_constant)
+    // must be bit-exact as well: a host NaN payload and the sign of -0.0 have to
+    // survive the float/double parameter round trip (std::memcpy path).
+    auto nan32_bits = kFloatValueNanBits;
+    float nan32 = 0.0f;
+    std::memcpy(&nan32, &nan32_bits, sizeof(nan32));
+    store_payload(builder.create_cast(CastOp::BitCast,
+                                     builder.make_float_constant(nan32), u32));
+    store_payload(builder.create_cast(CastOp::BitCast,
+                                     builder.make_float_constant(-0.0f), u32));
+
+    auto nan64_bits = kDoubleValueNanBits;
+    double nan64 = 0.0;
+    std::memcpy(&nan64, &nan64_bits, sizeof(nan64));
+    store_bits64(builder.create_cast(CastOp::BitCast,
+                                     builder.make_double_constant(nan64), i64));
+    store_bits64(builder.create_cast(CastOp::BitCast,
+                                     builder.make_double_constant(-0.0), i64));
+
+    builder.create_return();
+    builder.set_entry_function(function, "main");
+    builder.set_compute_props(64u, 1u, 1u);
+    if (out_pre_opt_ir != nullptr) { *out_pre_opt_ir = builder.dump_pre_opt_ir(); }
+    BuildOptions options;
+    options.opt_level = opt_level;
+    return builder.build(options);
+}
+
 }// namespace
 
 // ===========================================================================
@@ -1425,10 +1629,160 @@ void register_parallel_builds() {
 }
 
 // ===========================================================================
-// 12 - external Microsoft dxil.dll oracle (Windows only)
+// 12 - exact_float_bits_constants
 // ===========================================================================
 
-#ifdef _WIN32
+void register_exact_float_bits() {
+
+    "exact_float_bits_constants"_test = [] {
+        // ---- (a) pre-optimization IR: the folded integer literals are the
+        //          exact IEEE-754 payloads of the constructors -------------
+        luisa::string pre_opt_ir;
+        auto o0_result = build_exact_bits_shader(OptLevel::O0, &pre_opt_ir);
+        expect(o0_result.ok()) << o0_result.diagnostics.format_all().c_str();
+        if (!o0_result.ok()) { return; }
+        publish_sample("exact_float_bits_O0", o0_result.container_bytes);
+
+        expect(!pre_opt_ir.empty()) << "dump_pre_opt_ir must publish the emitted IR";
+        if (pre_opt_ir.empty()) { return; }
+        auto ir = view_of(pre_opt_ir);
+
+        // Every constructor emits the payload verbatim: the integer literals
+        // below are produced by ConstantFold::FoldBitCast from the APFloat bits,
+        // so they can only match if the constant was built bit-exactly.
+        // (Some payloads coincide across widths - 0x0001 and 0x8000'0000 are
+        // shared - hence "at least once" here and exact counts below.)
+        for (const auto &test_case : kHalfBitsCases) {
+            auto literal = luisa::format("i32 {}", as_signed_i32(test_case.bits));
+            expect(count_exact_literals(ir, view_of(literal)) >= 1u)
+                << test_case.label << ": half payload 0x"
+                << hex_bits(test_case.bits, 4u).c_str() << " is not in the pre-opt IR";
+            expect(contains(ir, test_case.fp_literal))
+                << test_case.label << ": f16 literal " << test_case.fp_literal << " missing";
+        }
+
+        for (const auto &test_case : kFloatBitsCases) {
+            auto literal = luisa::format("i32 {}", as_signed_i32(test_case.bits));
+            expect(count_exact_literals(ir, view_of(literal)) >= 1u)
+                << test_case.label << ": float32 payload 0x"
+                << hex_bits(test_case.bits, 8u).c_str() << " is not in the pre-opt IR";
+            expect(contains(ir, test_case.fp_literal))
+                << test_case.label << ": f32 literal " << test_case.fp_literal << " missing";
+        }
+
+        // double -> i64 bitcast -> (lo, hi): two literals per constant.
+        for (const auto &test_case : kDoubleBitsCases) {
+            auto low = luisa::format("i32 {}", as_signed_i32(static_cast<uint32_t>(test_case.bits)));
+            auto high = luisa::format("i32 {}", as_signed_i32(static_cast<uint32_t>(test_case.bits >> 32u)));
+            expect(count_exact_literals(ir, view_of(low)) >= 1u)
+                << test_case.label << ": low half of 0x"
+                << hex_bits(test_case.bits, 16u).c_str() << " is not in the pre-opt IR";
+            expect(count_exact_literals(ir, view_of(high)) >= 1u)
+                << test_case.label << ": high half of 0x"
+                << hex_bits(test_case.bits, 16u).c_str() << " is not in the pre-opt IR";
+            expect(contains(ir, test_case.fp_literal))
+                << test_case.label << ": f64 literal " << test_case.fp_literal << " missing";
+        }
+
+        // A NaN payload is unique to its constructor call, so an exact count also
+        // proves the payload was not collapsed onto the canonical quiet NaN
+        // (which would print a zero payload instead).
+        expect(count_exact_literals(ir, "i32 32274") == 1u)// 0x7E12
+            << "the f16 quiet NaN payload must survive verbatim";
+        expect(count_exact_literals(ir, "i32 2143294004") == 1u)// 0x7FC01234
+            << "the f32 quiet NaN payload must survive verbatim";
+        expect(count_exact_literals(ir, "i32 4660") == 1u)// low half of 0x7FF8000000001234
+            << "the f64 quiet NaN payload must survive verbatim";
+
+        // -0.0 keeps its sign bit through the decimal notation, and +-inf are
+        // widened to the IEEE-754 binary64 hex form (float and double variants
+        // share the same literal, hence the count of two).
+        expect(count_occurrences(ir, "-0.000000e+00") == 2u)
+            << "-0.0 must print with its sign for both float and double";
+        expect(count_occurrences(ir, "0x7FF0000000000000") == 2u)
+            << "+inf must print exactly";
+        expect(count_occurrences(ir, "0xFFF0000000000000") == 2u)
+            << "-inf must print exactly";
+
+        // ---- (b) the value-passing constructors are bit-exact as well ------
+        auto nan32_literal = luisa::format("i32 {}", as_signed_i32(kFloatValueNanBits));
+        expect(count_exact_literals(ir, view_of(nan32_literal)) == 1u)
+            << "make_float_constant must forward the NaN payload 0x"
+            << hex_bits(kFloatValueNanBits, 8u).c_str() << " verbatim";
+        auto nan64_low = luisa::format("i32 {}", as_signed_i32(static_cast<uint32_t>(kDoubleValueNanBits)));
+        auto nan64_high = luisa::format("i32 {}", as_signed_i32(static_cast<uint32_t>(kDoubleValueNanBits >> 32u)));
+        expect(count_exact_literals(ir, view_of(nan64_low)) == 1u)
+            << "make_double_constant must forward the NaN payload 0x"
+            << hex_bits(kDoubleValueNanBits, 16u).c_str() << " verbatim";
+        // 0x7FF80000 also appears as the high half of 0x7FF8000000001234.
+        expect(count_exact_literals(ir, view_of(nan64_high)) >= 2u)
+            << "make_double_constant must forward the NaN payload 0x"
+            << hex_bits(kDoubleValueNanBits, 16u).c_str() << " verbatim";
+        // make_float_constant(-0.0f) / make_double_constant(-0.0): 0x8000'0000
+        // and 0x8000'0000'0000'0000 add two more "-2147483648" halves on top of
+        // the bit-constructor cases of 0x80000000 and 0x8000000000000000.
+        expect(count_exact_literals(ir, "i32 -2147483648") == 4u)
+            << "the sign of -0.0 must survive the float/double value paths";
+
+        // ---- (c) the O0 container keeps the payloads after legalization ----
+        auto o0_validation = Builder::validate(o0_result.container_bytes);
+        expect(o0_validation.ok()) << o0_validation.diagnostics.format_all().c_str();
+        auto o0_disassembly = Builder::disassemble(o0_result.container_bytes);
+        expect(o0_disassembly.ok()) << o0_disassembly.diagnostics.format_all().c_str();
+        if (!o0_disassembly.ok()) { return; }
+        auto o0_text = text_of(o0_disassembly);
+        expect(contains_uav_store(o0_text))
+            << "the payload stores must survive O0 legalization";
+        expect(contains(o0_text, "NumThreads=(64,1,1)"));
+        for (const auto &test_case : kFloatBitsCases) {
+            auto literal = luisa::format("i32 {}", as_signed_i32(test_case.bits));
+            expect(count_exact_literals(o0_text, view_of(literal)) >= 1u)
+                << test_case.label << ": float32 payload lost at O0";
+        }
+        for (const auto &test_case : kDoubleBitsCases) {
+            auto high = luisa::format("i32 {}", as_signed_i32(static_cast<uint32_t>(test_case.bits >> 32u)));
+            expect(count_exact_literals(o0_text, view_of(high)) >= 1u)
+                << test_case.label << ": high half of a double payload lost at O0";
+        }
+
+        // ---- (d) O2 must neither canonicalize a NaN nor drop a -0.0 --------
+        auto o2_result = build_exact_bits_shader(OptLevel::O2, nullptr);
+        expect(o2_result.ok()) << o2_result.diagnostics.format_all().c_str();
+        if (!o2_result.ok()) { return; }
+        publish_sample("exact_float_bits_O2", o2_result.container_bytes);
+        auto o2_validation = Builder::validate(o2_result.container_bytes);
+        expect(o2_validation.ok()) << o2_validation.diagnostics.format_all().c_str();
+        auto o2_disassembly = Builder::disassemble(o2_result.container_bytes);
+        expect(o2_disassembly.ok()) << o2_disassembly.diagnostics.format_all().c_str();
+        if (!o2_disassembly.ok()) { return; }
+        auto o2_text = text_of(o2_disassembly);
+        expect(contains_uav_store(o2_text))
+            << "the payload stores must survive O2 optimization";
+        for (const auto &test_case : kFloatBitsCases) {
+            auto literal = luisa::format("i32 {}", as_signed_i32(test_case.bits));
+            expect(count_exact_literals(o2_text, view_of(literal)) >= 1u)
+                << test_case.label << ": float32 payload changed at O2";
+        }
+        for (const auto &test_case : kDoubleBitsCases) {
+            auto low = luisa::format("i32 {}", as_signed_i32(static_cast<uint32_t>(test_case.bits)));
+            auto high = luisa::format("i32 {}", as_signed_i32(static_cast<uint32_t>(test_case.bits >> 32u)));
+            expect(count_exact_literals(o2_text, view_of(low)) >= 1u)
+                << test_case.label << ": low half of a double payload changed at O2";
+            expect(count_exact_literals(o2_text, view_of(high)) >= 1u)
+                << test_case.label << ": high half of a double payload changed at O2";
+        }
+    };
+}
+
+// ===========================================================================
+// 13 - external Microsoft dxil.dll oracle (Windows only, never in XIR builds)
+// ===========================================================================
+
+// Strict XIR builds (LUISA_ENABLE_XIR) must never look for, load or call an
+// external Microsoft dxil.dll: the oracle namespace - and with it every
+// DynamicModule / COM ABI declaration below - is compiled out entirely and the
+// test falls back to the in-tree Builder::validate() path.
+#if defined(_WIN32) && !defined(LUISA_ENABLE_XIR)
 namespace oracle {
 
 // Minimal COM ABI. Only the vtable slots we actually call are described; this
@@ -1660,7 +2014,27 @@ struct validate_outcome {
 void register_external_oracle() {
 
     "external_dxil_dll_oracle"_test = [] {
-#ifdef _WIN32
+#if defined(LUISA_ENABLE_XIR)
+        // Strict XIR builds are self-contained: no external dxil.dll probing of
+        // any kind (no file search, no DynamicModule::load_exact, no COM call).
+        // The very same samples are re-checked with the in-tree validator.
+        LUISA_INFO("dxil: external dxil.dll probing is disabled in strict XIR builds "
+                   "(LUISA_ENABLE_XIR); validating {} sample(s) with Builder::validate instead.",
+                   g_oracle_samples.size());
+        if (g_oracle_samples.empty()) {
+            auto fallback = build_worked_example();
+            if (fallback.ok()) { publish_sample("oracle_fallback", fallback.container_bytes); }
+        }
+        expect(!g_oracle_samples.empty());
+        if (g_oracle_samples.empty()) { return; }
+        for (const auto &sample : g_oracle_samples) {
+            auto validation = Builder::validate(sample.container);
+            expect(validation.ok())
+                << sample.label.c_str() << ": " << validation.diagnostics.format_all().c_str();
+            expect(!Builder::sign_retail_hash(sample.container).empty())
+                << sample.label.c_str() << ": the retail hasher must sign the container";
+        }
+#elif defined(_WIN32)
         auto module_path = oracle::find_dxil_dll();
         if (module_path.empty()) {
             LUISA_WARNING("dxil: no Microsoft dxil.dll found; the external oracle is skipped.");
@@ -1704,53 +2078,104 @@ void register_external_oracle() {
 }
 
 // ===========================================================================
-// Test 13: Optional DirectX 12 GPU execution smoke test (--gpu on Windows)
+// Test 14: Optional DirectX 12 GPU execution smoke test (--gpu on Windows)
 // ===========================================================================
+//
+// The `gpu_smoke` container is built on every platform so that the very same
+// DXIL is available to the D3D12 NativeShaderExt path (Windows, non-XIR builds)
+// and to the host-side validation fallback (strict XIR builds).
+
+// Builds a cs_6_0 RWByteAddressBuffer compute shader:
+//   RWByteAddressBuffer output : register(u0);
+//   [numthreads(64, 1, 1)]
+//   void main(uint3 tid : SV_DispatchThreadID) {
+//       output.Store(tid.x * 4, asuint((float)tid.x * 2.0f));
+//   }
+[[nodiscard]] BuildResult build_gpu_smoke_shader() noexcept {
+    Builder builder{ShaderModel::cs(6u, 0u), "gpu_smoke"};
+    auto i32 = builder.make_int_type(32u);
+    auto f32 = builder.make_float_type(32u);
+    auto fn = builder.make_function(
+        builder.make_function_type(builder.make_void_type(), {}), "main");
+    auto entry = builder.make_block(fn, "entry");
+    builder.set_build_point(entry);
+    builder.set_entry_function(fn, "main");
+    builder.set_compute_props(64u, 1u, 1u);
+
+    UAVDesc uav_desc;
+    uav_desc.name = "output";
+    uav_desc.kind = ResourceKind::RawBuffer;
+    uav_desc.comp_type = CompType::I32;
+    uav_desc.reg_slot = 0u;
+    uav_desc.reg_space = 0u;
+    auto uav = builder.add_uav(uav_desc);
+
+    auto handle = builder.create_resource_handle(uav);
+    auto tid_x = builder.create_thread_id(0u);
+    auto byte_offset = builder.create_bin_op(BinaryOp::Mul, tid_x, builder.make_int_constant(32u, 4u));
+    auto tid_f = builder.create_cast(CastOp::UIToFP, tid_x, f32);
+    auto doubled = builder.create_bin_op(BinaryOp::FMul, tid_f, builder.make_float_constant(2.0f));
+    auto bits = builder.create_cast(CastOp::BitCast, doubled, i32);
+    builder.create_raw_buffer_store(
+        handle, byte_offset, ValueId{},
+        {bits, ValueId{}, ValueId{}, ValueId{}}, 0x1u, 4u, i32);
+    builder.create_return();
+
+    return builder.build();
+}
 
 void register_gpu_native_shader_smoke(bool enable_gpu, const char *program_path) {
     "gpu_native_shader_dx_smoke"_test = [enable_gpu, program_path] {
-#if defined(_WIN32)
+#if defined(LUISA_ENABLE_XIR)
+        // Strict XIR builds never touch the HLSL-tagged NativeShaderExt path
+        // (its header is not even included), so the smoke test degrades to
+        // host-side verification of the identical `gpu_smoke` container.
+        (void)program_path;
+        if (enable_gpu) {
+            LUISA_WARNING("dxil: HLSL-tagged NativeShaderExt is excluded in strict XIR builds "
+                          "(LUISA_ENABLE_XIR); D3D12 GPU execution is skipped and the gpu_smoke "
+                          "container is verified on the host instead (the native binary path "
+                          "will replace it once available).");
+        } else {
+            LUISA_INFO("dxil: GPU smoke test skipped (pass --gpu to run on D3D12); verifying the "
+                       "gpu_smoke container on the host instead.");
+        }
+
+        auto build_res = build_gpu_smoke_shader();
+        expect(build_res.ok()) << build_res.diagnostics.format_all().c_str();
+        if (!build_res.ok()) { return; }
+        publish_sample("gpu_smoke", build_res.container_bytes);
+
+        auto validation = Builder::validate(build_res.container_bytes);
+        expect(validation.ok()) << validation.diagnostics.format_all().c_str();
+        auto bytes = luisa::span<const std::byte>{build_res.container_bytes};
+        expect(is_dxbc_container(bytes));
+        expect(container_has_part(bytes, "DXIL"));
+        expect(container_hash_is_non_zero(bytes))
+            << "the retail hasher must fill DxilContainerHeader::Hash";
+        auto resigned = Builder::sign_retail_hash(bytes);
+        expect(!resigned.empty()) << "the retail hasher must accept the container";
+        expect(same_bytes(resigned, build_res.container_bytes))
+            << "retail hashing must be idempotent";
+        auto disassembly = Builder::disassemble(build_res.container_bytes);
+        expect(disassembly.ok()) << disassembly.diagnostics.format_all().c_str();
+        if (disassembly.ok()) {
+            auto text = text_of(disassembly);
+            expect(contains_uav_store(text))
+                << "the gpu_smoke UAV store must survive legalization";
+            expect(contains(text, "NumThreads=(64,1,1)"));
+        }
+        LUISA_INFO("dxil: LUISA_ENABLE_XIR build - gpu_smoke container verified on the host "
+                   "({} bytes, hash {}).",
+                   build_res.container_bytes.size(),
+                   build_res.shader_hash.to_string().c_str());
+#elif defined(_WIN32)
         if (!enable_gpu) {
             LUISA_INFO("dxil: GPU smoke test skipped (pass --gpu to run on D3D12).");
             expect(true);
             return;
         }
-        // Build a cs_6_0 RWByteAddressBuffer compute shader:
-        //   RWByteAddressBuffer output : register(u0);
-        //   [numthreads(64, 1, 1)]
-        //   void main(uint3 tid : SV_DispatchThreadID) {
-        //       output.Store(tid.x * 4, asuint((float)tid.x * 2.0f));
-        //   }
-        Builder builder{ShaderModel::cs(6u, 0u), "gpu_smoke"};
-        auto i32 = builder.make_int_type(32u);
-        auto f32 = builder.make_float_type(32u);
-        auto fn = builder.make_function(
-            builder.make_function_type(builder.make_void_type(), {}), "main");
-        auto entry = builder.make_block(fn, "entry");
-        builder.set_build_point(entry);
-        builder.set_entry_function(fn, "main");
-        builder.set_compute_props(64u, 1u, 1u);
-
-        UAVDesc uav_desc;
-        uav_desc.name = "output";
-        uav_desc.kind = ResourceKind::RawBuffer;
-        uav_desc.comp_type = CompType::I32;
-        uav_desc.reg_slot = 0u;
-        uav_desc.reg_space = 0u;
-        auto uav = builder.add_uav(uav_desc);
-
-        auto handle = builder.create_resource_handle(uav);
-        auto tid_x = builder.create_thread_id(0u);
-        auto byte_offset = builder.create_bin_op(BinaryOp::Mul, tid_x, builder.make_int_constant(32u, 4u));
-        auto tid_f = builder.create_cast(CastOp::UIToFP, tid_x, f32);
-        auto doubled = builder.create_bin_op(BinaryOp::FMul, tid_f, builder.make_float_constant(2.0f));
-        auto bits = builder.create_cast(CastOp::BitCast, doubled, i32);
-        builder.create_raw_buffer_store(
-            handle, byte_offset, ValueId{},
-            {bits, ValueId{}, ValueId{}, ValueId{}}, 0x1u, 4u, i32);
-        builder.create_return();
-
-        auto build_res = builder.build();
+        auto build_res = build_gpu_smoke_shader();
         expect(build_res.ok()) << build_res.diagnostics.format_all().c_str();
         if (!build_res.ok()) { return; }
 
@@ -1844,6 +2269,7 @@ int main(int argc, char *argv[]) {
     register_disassemble_roundtrip();
     register_invalid_ir();
     register_parallel_builds();
+    register_exact_float_bits();
     register_external_oracle();
     register_gpu_native_shader_smoke(enable_gpu, argc > 0 ? argv[0] : nullptr);
     return 0;

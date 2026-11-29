@@ -2,11 +2,15 @@
 #include "submit_profile.h"
 #include "device.h"
 #include "log.h"
+#ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/hlsl_codegen.h"
+#endif
 #include <luisa/core/stl/filesystem.h>
 #include "shader_serializer.h"
 #include <luisa/core/logging.h>
+#ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/shader_compiler.h"
+#endif
 #include "vk_allocator.h"
 #include "spirv_motion_patch.h"
 #include "rt_extension_plan.h"
@@ -16,7 +20,7 @@ namespace lc::vk {
 RayTracingShader::RayTracingShader(
     Device *device,
     uint3 block_size,
-    vstd::span<hlsl::Property const> binds,
+    vstd::span<shader_abi::Property const> binds,
     vstd::vector<SavedArgument> &&saved_args,
     vstd::span<uint const> spv_code,
     vstd::vector<Argument> &&captured,
@@ -220,6 +224,7 @@ RayTracingShader::~RayTracingShader() {
     }
 }
 
+#ifndef LC_NO_HLSL_BUILTIN
 RayTracingShader *RayTracingShader::compile(
     BinaryIO const *bin_io,
     Device *device,
@@ -290,5 +295,6 @@ RayTracingShader *RayTracingShader::compile(
             return nullptr;
         });
 }
+#endif// LC_NO_HLSL_BUILTIN
 
 }// namespace lc::vk

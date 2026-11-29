@@ -4,7 +4,9 @@ _config_project({
     project_kind = "static",
     batch_size = 2
 })
-add_deps("lc-vstl", "lc-tile")
+-- `lc-shader-abi` owns the target-neutral binding metadata that the `lc::hlsl`
+-- names forward to (single source of truth).
+add_deps("lc-vstl", "lc-tile", "lc-shader-abi")
 on_load(function(target)
     if not target:is_plat("windows") then
         target:add("cxflags", "-fms-extensions", {

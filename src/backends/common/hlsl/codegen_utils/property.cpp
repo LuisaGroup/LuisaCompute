@@ -14,10 +14,10 @@ class Type;
 
 namespace lc::hlsl {
 struct CodegenResult;
-struct Property;
 struct RegisterIndexer;
 class CodegenStackData;
-enum class ShaderVariableType : uint8_t;
+// `Property` and `ShaderVariableType` are aliases of the target-neutral
+// `lc::shader_abi` definitions, so they can no longer be forward-declared here.
 }// namespace lc::hlsl
 
 namespace lc::hlsl {

@@ -13,9 +13,11 @@
 namespace luisa {
 class BinaryIO;
 }// namespace luisa
+#ifndef LC_NO_HLSL_BUILTIN
 namespace lc::hlsl {
 struct CodegenResult;
 }// namespace lc::hlsl
+#endif
 namespace lc::vk {
 using namespace luisa;
 using namespace luisa::compute;
@@ -46,7 +48,7 @@ public:
     RayTracingShader(
         Device *device,
         uint3 block_size,
-        vstd::span<hlsl::Property const> binds,
+        vstd::span<shader_abi::Property const> binds,
         vstd::vector<SavedArgument> &&saved_args,
         vstd::span<uint const> spv_code,
         vstd::vector<Argument> &&captured,
@@ -56,6 +58,9 @@ public:
         vstd::vector<std::pair<luisa::string, luisa::compute::Type const *>> &&printers);
     ~RayTracingShader();
 
+#ifndef LC_NO_HLSL_BUILTIN
+    // Legacy HLSL-to-SPIR-V route (compatibility builds only): the ray-tracing
+    // pipeline is emitted as HLSL and patched for motion blur after DXC.
     static RayTracingShader *compile(
         BinaryIO const *bin_io,
         Device *device,
@@ -69,5 +74,6 @@ public:
         uint shader_model,
         bool unsafe_math,
         bool debug = false);
+#endif
 };
 }// namespace lc::vk

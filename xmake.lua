@@ -62,11 +62,12 @@ option("lc_vk_min_api_version", {default = "auto",
 -- The runtime DXC/HLSL route below is then only the compatibility fallback for
 -- shader features the native codegen cannot express.
 option("lc_vk_backend_use_xir_spirv", {default = true})
--- Keep the legacy runtime DXC route available for unsupported Vulkan shader
--- features. Projects that require a native-only Vulkan build can disable it;
--- the backend then fails at configuration time unless a native SPIR-V route
--- is enabled.
-option("lc_vk_backend_enable_dxc_compatibility", {default = true})
+-- Legacy runtime DXC/HLSL compatibility route for the Vulkan backend.
+-- The XIR → SPIR-V route above is the only codegen of a strict XIR build, so
+-- this defaults to `false`: a Vulkan backend keeps no HLSL/DXC path, no
+-- `lc-hlsl-codegen` dependency and no DXC runtime next to the binary
+-- (scripts/xmake_func.lua force-disables it whenever `lc_enable_xir` is on).
+option("lc_vk_backend_enable_dxc_compatibility", {default = false})
 -- enable NVIDIA-CUDA backend
 option("lc_cuda_backend", {default = true})
 -- enable NVIDIA-CUDA Extension CUB, default false, because of long compile time

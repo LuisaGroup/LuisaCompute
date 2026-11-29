@@ -1,9 +1,16 @@
 #pragma once
 #include <Shader/Shader.h>
 #include <luisa/core/binary_io.h>
+#ifdef LUISA_ENABLE_XIR
+// Native XIR -> DXIL compile result. `entry.h` carries the target
+// contract and the target-neutral `lc::shader_abi::Property`, and never an
+// HLSL header.
+#include <dxil_codegen/entry.h>
+#else
 namespace lc::hlsl {
 struct CodegenResult;
 }// namespace lc::hlsl
+#endif
 namespace lc::dx {
 class ShaderSerializer;
 class BindlessArray;
@@ -35,7 +42,7 @@ private:
     ComputeShader(
         uint3 blockSize,
         Device *device,
-        vstd::vector<hlsl::Property> &&prop,
+        vstd::vector<shader_abi::Property> &&prop,
         vstd::vector<SavedArgument> &&args,
         vstd::vector<luisa::compute::Argument> &&bindings,
         vstd::vector<std::pair<vstd::string, Type const *>> &&printers,
@@ -45,6 +52,7 @@ private:
 
     mutable ComPtr<ID3D12CommandSignature> _cmd_sig;
     mutable std::mutex _cmd_sig_mtx;
+    #ifndef LUISA_ENABLE_XIR
     static ComputeShader *_compile_compute_impl(
         luisa::BinaryIO const *file_io,
         luisa::compute::Profiler *profiler,
@@ -60,6 +68,7 @@ private:
         bool enableUnsafeMath,
         bool debug,
         vstd::optional<uint> explicit_validation_count);
+    #endif
 
 public:
     static constexpr uint64_t kDispatchIndirectStride = 28;
@@ -79,6 +88,47 @@ public:
     Device *get_device() const { return _device; }
     Tag get_tag() const { return Tag::ComputeShader; }
     uint3 block_size() const { return _block_size; }
+    #ifdef LUISA_ENABLE_XIR
+    // ---------------------------------------------------------------------
+    // Native XIR -> DXIL JIT
+    // ---------------------------------------------------------------------
+    // `codegen` runs the native compiler (`lc::dxil::compile_dxil`) lazily, so a
+    // cache hit never wastes a compile. On a miss the result supplies the DXIL
+    // container, the root-signature properties, the argument usages and the
+    // target requirements that are persisted in the artifact.
+    static ComputeShader *compile_native_dxil(
+        luisa::BinaryIO const *file_io,
+        luisa::compute::Profiler *profiler,
+        Device *device,
+        Function kernel,
+        vstd::function<lc::dxil::DxilResult()> const &codegen,
+        vstd::optional<vstd::MD5> const &checkMD5,
+        vstd::vector<luisa::compute::Argument> &&bindings,
+        uint3 blockSize,
+        vstd::string_view fileName,
+        CacheType cacheType);
+    // ---------------------------------------------------------------------
+    // Native XIR -> DXIL AOT
+    // ---------------------------------------------------------------------
+    // Writes the v8 `XIR_DXIL` artifact for an already compiled result. Returns
+    // true when the artifact exists after the call (freshly written or already up
+    // to date) and false when the compile failed or the write was rejected.
+    // Nothing here touches DXC or a shader compiler: the file is produced purely
+    // from the result, so AOT works in a process that never loads `dxcompiler`.
+    static bool save_native_dxil(
+        luisa::BinaryIO const *file_io,
+        luisa::compute::Profiler *profiler,
+        Function kernel,
+        lc::dxil::DxilResult const &result,
+        vstd::MD5 const &checkMD5,
+        vstd::string_view fileName);
+    static ComputeShader *load_preset_compute(
+        luisa::BinaryIO const *file_io,
+        luisa::compute::Profiler *profiler,
+        Device *device,
+        vstd::span<Type const *const> types,
+        vstd::string_view fileName);
+    #else
     static ComputeShader *compile_compute(
         luisa::BinaryIO const *file_io,
         luisa::compute::Profiler *profiler,
@@ -127,9 +177,10 @@ public:
         Device *device,
         vstd::span<Type const *const> types,
         vstd::string_view fileName);
+    #endif
     ComputeShader(
         uint3 blockSize,
-        vstd::vector<hlsl::Property> &&properties,
+        vstd::vector<shader_abi::Property> &&properties,
         vstd::vector<SavedArgument> &&args,
         vstd::span<std::byte const> binData,
         vstd::vector<luisa::compute::Argument> &&bindings,

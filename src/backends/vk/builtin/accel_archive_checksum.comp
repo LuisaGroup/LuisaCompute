@@ -1,0 +1,99 @@
+#version 450
+
+// Vulkan built-in: acceleration-archive checksum reduction.
+//
+// Native GLSL 450 port of the retired `accel_archive_checksum.comp.hlsl`
+// (plan 08 §5: the glslang HLSL front end is forbidden for internal
+// builtins). `VkAccelArchiveExt::_ensure_checksum_pipeline` hand-writes the
+// matching layout, so this module keeps that ABI bit-for-bit:
+//
+//   * set = 0, binding = 0 : `ByteAddressBuffer  _Src : register(t0)`
+//   * set = 0, binding = 1 : `RWByteAddressBuffer _Out : register(u1)`
+//   * push constants        : 5 x uint (20 bytes)
+//   * workgroup size        : (256, 1, 1) with 4 x 256 uint shared reduction
+//
+// Byte-address loads become word-index loads (`byte >> 2`), exactly what the
+// HLSL front end emitted for `ByteAddressBuffer.Load`, and the `Interlocked*`
+// outputs become the matching `atomicAdd`/`atomicXor` on words 0..3 of the
+// output buffer.
+
+layout(local_size_x = 256u, local_size_y = 1u, local_size_z = 1u) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SourceBytes {
+    uint source_words[];
+};
+
+layout(std430, set = 0, binding = 1) buffer OutputWords {
+    uint output_words[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint total_words;
+    uint tail_mask;
+    uint base_byte_offset;
+    uint start_word;
+    uint grid_stride;
+} pc;
+
+shared uint s0[256];
+shared uint s1[256];
+shared uint s2[256];
+shared uint s3[256];
+
+void main() {
+    uint a0 = 0u;
+    uint a1 = 0u;
+    uint a2 = 0u;
+    uint a3 = 0u;
+    for (uint idx = pc.start_word + gl_GlobalInvocationID.x;
+         idx < pc.total_words;
+         idx += pc.grid_stride) {
+        uint w = source_words[(pc.base_byte_offset + idx * 4u) >> 2u];
+        if (idx + 1u == pc.total_words) {
+            w &= pc.tail_mask;
+        }
+        uint x = w ^ (idx * 0x9E3779B1u + 0x85EBCA6Bu);
+        x ^= (x >> 16u);
+        x *= 0x7FEB352Du;
+        x ^= (x >> 15u);
+        x *= 0x846CA68Bu;
+        x ^= (x >> 16u);
+
+        uint y = (w + 0x27D4EB2Du) ^ ((idx ^ 0xA5A55A5Au) * 0xC2B2AE35u);
+        y ^= (y >> 16u);
+        y *= 0x85EBCA6Bu;
+        y ^= (y >> 13u);
+        y *= 0xC2B2AE35u;
+        y ^= (y >> 16u);
+
+        a0 += x;
+        a1 ^= x;
+        a2 += y;
+        a3 ^= y;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    s0[tid] = a0;
+    s1[tid] = a1;
+    s2[tid] = a2;
+    s3[tid] = a3;
+    // `GroupMemoryBarrierWithGroupSync()`: shared-memory visibility plus a
+    // workgroup-wide barrier.
+    memoryBarrierShared();
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s0[tid] += s0[tid + stride];
+            s1[tid] ^= s1[tid + stride];
+            s2[tid] += s2[tid + stride];
+            s3[tid] ^= s3[tid + stride];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (tid == 0u) {
+        atomicAdd(output_words[0u], s0[0u]);
+        atomicXor(output_words[1u], s1[0u]);
+        atomicAdd(output_words[2u], s2[0u]);
+        atomicXor(output_words[3u], s3[0u]);
+    }
+}

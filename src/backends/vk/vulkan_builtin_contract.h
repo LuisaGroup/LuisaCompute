@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "../common/hlsl/shader_property.h"
+// The binding metadata is target-neutral: it lives in `common/shader_abi`,
+// not in the legacy HLSL codegen module.
+#include "../common/shader_abi/shader_property.h"
 #include "../common/indirect_dispatch_layout.h"
 
 namespace lc::vk::detail {
@@ -96,11 +98,11 @@ vulkan_builtin_kernel_contract(VulkanBuiltinKernel kernel) noexcept {
 }
 
 inline constexpr std::array vulkan_builtin_buffer_properties{
-    hlsl::Property{hlsl::ShaderVariableType::StructuredBuffer,
+    shader_abi::Property{shader_abi::ShaderVariableType::StructuredBuffer,
                    0u, 0u, 1u},
-    hlsl::Property{hlsl::ShaderVariableType::RWStructuredBuffer,
+    shader_abi::Property{shader_abi::ShaderVariableType::RWStructuredBuffer,
                    0u, 1u, 1u},
-    hlsl::Property{hlsl::ShaderVariableType::SamplerHeap,
+    shader_abi::Property{shader_abi::ShaderVariableType::SamplerHeap,
                    1u, 0u, 16u}};
 
 }// namespace lc::vk::detail

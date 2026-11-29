@@ -1,6 +1,14 @@
 #pragma once
 #include <Shader/ComputeShader.h>
 namespace lc::dx {
+#ifdef LUISA_ENABLE_XIR
+namespace detail {
+// The exact native DXIL target snapshot the user-compute path uses, so an
+// internal builtin is produced for the same device/feature policy (defined in
+// `DXApi/LCDeviceXIR.cpp`).
+[[nodiscard]] lc::dxil::DxilTarget native_dxil_target(Device *device) noexcept;
+}// namespace detail
+#endif
 class BuiltinKernel {
 public:
     static ComputeShader *load_bindless_set_kernel(Device *device);

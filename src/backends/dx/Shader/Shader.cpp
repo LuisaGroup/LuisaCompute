@@ -39,7 +39,7 @@ void Shader::_init_root_sig_layout(bool append_object_id) {
 }
 
 Shader::Shader(
-    vstd::vector<hlsl::Property> &&prop,
+    vstd::vector<shader_abi::Property> &&prop,
     vstd::vector<SavedArgument> &&args,
     ComPtr<ID3D12RootSignature> &&root_sig,
     vstd::vector<std::pair<vstd::string, Type const *>> &&printers,
@@ -53,7 +53,7 @@ Shader::Shader(
 }
 
 Shader::Shader(
-    vstd::vector<hlsl::Property> &&prop,
+    vstd::vector<shader_abi::Property> &&prop,
     vstd::vector<SavedArgument> &&args,
     ID3D12Device *device,
     vstd::vector<std::pair<vstd::string, Type const *>> &&printers,
@@ -81,17 +81,17 @@ void Shader::set_compute_resource(
     auto cmd_list = cb->get_cb()->cmd_list();
     auto &&var = _properties[property_name];
     switch (var.type) {
-        case hlsl::ShaderVariableType::ConstantBuffer: {
+        case shader_abi::ShaderVariableType::ConstantBuffer: {
             cmd_list->SetComputeRootConstantBufferView(
                 property_name,
                 buffer.buffer->GetAddress() + buffer.offset);
         } break;
-        case hlsl::ShaderVariableType::StructuredBuffer: {
+        case shader_abi::ShaderVariableType::StructuredBuffer: {
             cmd_list->SetComputeRootShaderResourceView(
                 property_name,
                 buffer.buffer->GetAddress() + buffer.offset);
         } break;
-        case hlsl::ShaderVariableType::RWStructuredBuffer: {
+        case shader_abi::ShaderVariableType::RWStructuredBuffer: {
             cmd_list->SetComputeRootUnorderedAccessView(
                 property_name,
                 buffer.buffer->GetAddress() + buffer.offset);
@@ -112,12 +112,12 @@ void Shader::set_compute_resource(
     auto cmd_list = cb->get_cb()->cmd_list();
     auto &&var = _properties[property_name];
     switch (var.type) {
-        case hlsl::ShaderVariableType::UAVBufferHeap:
-        case hlsl::ShaderVariableType::UAVTextureHeap:
-        case hlsl::ShaderVariableType::CBVBufferHeap:
-        case hlsl::ShaderVariableType::SamplerHeap:
-        case hlsl::ShaderVariableType::SRVBufferHeap:
-        case hlsl::ShaderVariableType::SRVTextureHeap: {
+        case shader_abi::ShaderVariableType::UAVBufferHeap:
+        case shader_abi::ShaderVariableType::UAVTextureHeap:
+        case shader_abi::ShaderVariableType::CBVBufferHeap:
+        case shader_abi::ShaderVariableType::SamplerHeap:
+        case shader_abi::ShaderVariableType::SRVBufferHeap:
+        case shader_abi::ShaderVariableType::SRVTextureHeap: {
             cmd_list->SetComputeRootDescriptorTable(
                 property_name,
                 view.heap->hGPU(view.index));
@@ -130,7 +130,7 @@ void Shader::set_compute_resource(
     CommandBufferBuilder *cb,
     std::pair<uint, uint4> const &const_value) const {
     auto cmd_list = cb->get_cb()->cmd_list();
-    LUISA_ASSUME(_properties[property_name].type == hlsl::ShaderVariableType::ConstantValue);
+    LUISA_ASSUME(_properties[property_name].type == shader_abi::ShaderVariableType::ConstantValue);
     cmd_list->SetComputeRoot32BitConstants(property_name, const_value.first, &const_value.second, 0);
 }
 void Shader::set_compute_resource(
@@ -149,17 +149,17 @@ void Shader::set_raster_resource(
     auto cmd_list = cb->get_cb()->cmd_list();
     auto &&var = _properties[property_name];
     switch (var.type) {
-        case hlsl::ShaderVariableType::ConstantBuffer: {
+        case shader_abi::ShaderVariableType::ConstantBuffer: {
             cmd_list->SetGraphicsRootConstantBufferView(
                 property_name,
                 buffer.buffer->GetAddress() + buffer.offset);
         } break;
-        case hlsl::ShaderVariableType::StructuredBuffer: {
+        case shader_abi::ShaderVariableType::StructuredBuffer: {
             cmd_list->SetGraphicsRootShaderResourceView(
                 property_name,
                 buffer.buffer->GetAddress() + buffer.offset);
         } break;
-        case hlsl::ShaderVariableType::RWStructuredBuffer: {
+        case shader_abi::ShaderVariableType::RWStructuredBuffer: {
             cmd_list->SetGraphicsRootUnorderedAccessView(
                 property_name,
                 buffer.buffer->GetAddress() + buffer.offset);
@@ -174,12 +174,12 @@ void Shader::set_raster_resource(
     auto cmd_list = cb->get_cb()->cmd_list();
     auto &&var = _properties[property_name];
     switch (var.type) {
-        case hlsl::ShaderVariableType::UAVBufferHeap:
-        case hlsl::ShaderVariableType::UAVTextureHeap:
-        case hlsl::ShaderVariableType::CBVBufferHeap:
-        case hlsl::ShaderVariableType::SamplerHeap:
-        case hlsl::ShaderVariableType::SRVBufferHeap:
-        case hlsl::ShaderVariableType::SRVTextureHeap: {
+        case shader_abi::ShaderVariableType::UAVBufferHeap:
+        case shader_abi::ShaderVariableType::UAVTextureHeap:
+        case shader_abi::ShaderVariableType::CBVBufferHeap:
+        case shader_abi::ShaderVariableType::SamplerHeap:
+        case shader_abi::ShaderVariableType::SRVBufferHeap:
+        case shader_abi::ShaderVariableType::SRVTextureHeap: {
             cmd_list->SetGraphicsRootDescriptorTable(
                 property_name,
                 view.heap->hGPU(view.index));
@@ -201,7 +201,7 @@ void Shader::set_raster_resource(
     CommandBufferBuilder *cb,
     std::pair<uint, uint4> const &const_value) const {
     auto cmd_list = cb->get_cb()->cmd_list();
-    LUISA_ASSUME(_properties[property_name].type == hlsl::ShaderVariableType::ConstantValue);
+    LUISA_ASSUME(_properties[property_name].type == shader_abi::ShaderVariableType::ConstantValue);
     cmd_list->SetGraphicsRoot32BitConstants(property_name, const_value.first, &const_value.second, 0);
 }
 namespace {
@@ -388,13 +388,13 @@ void Shader::bind_compute_resources(
                 resources[i].visit([&]<typename T>(T const &b) {
                     if constexpr (std::is_same_v<T, BufferView>) {
                         switch (var.type) {
-                            case hlsl::ShaderVariableType::ConstantBuffer:
+                            case shader_abi::ShaderVariableType::ConstantBuffer:
                                 cmd_list->SetComputeRootConstantBufferView(root_idx, b.buffer->GetAddress() + b.offset);
                                 break;
-                            case hlsl::ShaderVariableType::StructuredBuffer:
+                            case shader_abi::ShaderVariableType::StructuredBuffer:
                                 cmd_list->SetComputeRootShaderResourceView(root_idx, b.buffer->GetAddress() + b.offset);
                                 break;
-                            case hlsl::ShaderVariableType::RWStructuredBuffer:
+                            case shader_abi::ShaderVariableType::RWStructuredBuffer:
                                 cmd_list->SetComputeRootUnorderedAccessView(root_idx, b.buffer->GetAddress() + b.offset);
                                 break;
                             default: LUISA_ASSUME(false); break;
@@ -490,13 +490,13 @@ void Shader::bind_raster_resources(
                 resources[i].visit([&]<typename T>(T const &b) {
                     if constexpr (std::is_same_v<T, BufferView>) {
                         switch (var.type) {
-                            case hlsl::ShaderVariableType::ConstantBuffer:
+                            case shader_abi::ShaderVariableType::ConstantBuffer:
                                 cmd_list->SetGraphicsRootConstantBufferView(root_idx, b.buffer->GetAddress() + b.offset);
                                 break;
-                            case hlsl::ShaderVariableType::StructuredBuffer:
+                            case shader_abi::ShaderVariableType::StructuredBuffer:
                                 cmd_list->SetGraphicsRootShaderResourceView(root_idx, b.buffer->GetAddress() + b.offset);
                                 break;
-                            case hlsl::ShaderVariableType::RWStructuredBuffer:
+                            case shader_abi::ShaderVariableType::RWStructuredBuffer:
                                 cmd_list->SetGraphicsRootUnorderedAccessView(root_idx, b.buffer->GetAddress() + b.offset);
                                 break;
                             default: LUISA_ASSUME(false); break;

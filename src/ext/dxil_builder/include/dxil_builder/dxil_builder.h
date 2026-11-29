@@ -107,6 +107,13 @@ public:
     [[nodiscard]] ValueId make_int_constant(uint32_t bit_width, uint64_t value, bool is_signed = false) noexcept;
     [[nodiscard]] ValueId make_float16_constant(luisa::half value) noexcept;
     [[nodiscard]] ValueId make_float16_bits_constant(uint16_t ieee754_bits) noexcept;
+    // Bit-exact IEEE-754 constant constructors: the sign of -0.0, the +/-inf
+    // exponents and the *payload* of a quiet/signalling NaN are preserved
+    // verbatim (no host FPU round trip, no NaN canonicalization).
+    [[nodiscard]] ValueId make_float32_bits_constant(uint32_t ieee754_bits) noexcept;
+    [[nodiscard]] ValueId make_float64_bits_constant(uint64_t ieee754_bits) noexcept;
+    // Value-passing variants; they reinterpret the host bits with std::memcpy,
+    // so they are bit-exact as well (NaN payloads / -0.0 survive).
     [[nodiscard]] ValueId make_float_constant(float value) noexcept;
     [[nodiscard]] ValueId make_double_constant(double value) noexcept;
     [[nodiscard]] ValueId make_undef(TypeId type) noexcept;

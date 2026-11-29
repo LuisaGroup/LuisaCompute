@@ -14,8 +14,13 @@
 #include <limits>
 #include <luisa/core/stl/filesystem.h>
 #include <luisa/dsl/sugar.h>
+// The legacy HLSL source generator and the DXC wrapper it drives are
+// compatibility-route headers: a strict XIR build has neither (and links neither),
+// so only the cases guarded by `#ifndef LUISA_ENABLE_XIR` below include them.
+#ifndef LUISA_ENABLE_XIR
 #include "hlsl_codegen.h"
 #include "shader_compiler.h"
+#endif
 #include "Shader/RootSigLayout.h"
 
 using namespace luisa;
@@ -63,8 +68,11 @@ namespace {
 
 using lc::dx::RootSigBinding;
 using lc::dx::SavedArgument;
-using lc::hlsl::Property;
-using lc::hlsl::ShaderVariableType;
+// The property table is target-neutral (`common/shader_abi`) and `lc::hlsl` only
+// aliases it, so the layout cases below use the owning namespace directly and stay
+// available in a strict XIR build.
+using lc::shader_abi::Property;
+using lc::shader_abi::ShaderVariableType;
 
 constexpr uint kUnbounded = std::numeric_limits<uint>::max();
 
@@ -312,6 +320,11 @@ int main(int argc, char **argv) {
         expect(layout.bindings[n - 1u].kind == RootSigBinding::Kind::SpilledUAV);
         expect(layout.bindings[n - 1u].force_raw);
     };
+
+#ifndef LUISA_ENABLE_XIR
+// From here on every case drives `lc::hlsl::CodegenUtility`/`ShaderCompiler`
+// to produce the property table (and, in several cases, to compile the result);
+// all of that is compatibility-route code that an XIR build does not have.
 
     "real_hlsl_codegen_output_maps_cleanly_over_64_dwords"_test = [] {
         // Drive actual HLSL CodegenUtility::Codegen on a >64-DWORD compute kernel
@@ -940,6 +953,8 @@ int main(int argc, char **argv) {
         expect(src.find("=13579246u;") == std::string_view::npos);
     };
 
+#endif// LUISA_ENABLE_XIR
+
     "function_builder_current_scope_tracks_nested_scopes"_test = [&] {
         const luisa::compute::ScopeStmt *root_scope = nullptr;
         const luisa::compute::ScopeStmt *inner_scope = nullptr;
@@ -960,6 +975,10 @@ int main(int argc, char **argv) {
         expect(after_scope == root_scope);
     };
 
+// The remaining cases drive the compatibility HLSL source generator and the
+// DXC wrapper it needs; a strict XIR build has neither.
+
+#ifndef LUISA_ENABLE_XIR
 #ifdef _WIN32
     "dxil_fast_optimizer_pipeline_produces_validated_dxbc"_test = [&] {
         auto const runtime_directory = luisa::filesystem::path{argv[0]}.parent_path();
@@ -1167,6 +1186,8 @@ int main(int argc, char **argv) {
         const auto strict_main = strict_hlsl.substr(strict_main_pos);
         expect(strict_main.find("_lc_fmod(") != std::string_view::npos);
     };
+
+#endif// LUISA_ENABLE_XIR
 
     return 0;
 }

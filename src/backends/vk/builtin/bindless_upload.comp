@@ -1,0 +1,53 @@
+#version 450
+
+// Vulkan built-in: bindless-heap slot upload.
+//
+// Native GLSL 450 port of the retired `bindless_upload.comp.hlsl` (plan 08 §5:
+// the glslang HLSL front end is forbidden for internal builtins). The ABI
+// below is bit-for-bit identical to the module the HLSL source used to
+// produce, because `builtin_kernel.cpp` and `vulkan_builtin_contract.h`
+// hand-write the matching descriptor set/ push-constant layout:
+//
+//   * set = 0, binding = 0 : `StructuredBuffer<Source>    : register(t0)`
+//   * set = 0, binding = 1 : `RWStructuredBuffer<Element> : register(u1)`
+//   * push constants        : 1 x uint (4 bytes): count
+//   * local size            : (256, 1, 1)
+//
+// `Source` is 16 bytes ({ slot, element }) and `Element` is 12 bytes
+// ({ buffer, texture2d, texture3d }), matching the host-side `uint4` cache
+// entries written by `BindlessArray::update` (slot in `.x`, the 12-byte
+// `BindlessStruct` in `.yzw`). std430 packs both structs exactly that way.
+// The member `buffer` of the HLSL source is renamed here because `buffer` is a
+// reserved keyword in GLSL; the offsets are unchanged.
+
+layout(local_size_x = 256u, local_size_y = 1u, local_size_z = 1u) in;
+
+struct Element {
+    uint buffer_index;
+    uint texture_2d;
+    uint texture_3d;
+};
+
+struct Source {
+    uint index;
+    Element element;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer SourceBuffer {
+    Source source[];
+};
+
+layout(std430, set = 0, binding = 1) buffer DestinationBuffer {
+    Element destination[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint count;
+} pc;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.count) { return; }
+    Source value = source[id];
+    destination[value.index] = value.element;
+}

@@ -1,0 +1,613 @@
+// Boost.UT host test for the M1 executable compute vertical slice of the native
+// XIR -> DXIL compiler (`src/backends/common/dxil/dxil_codegen`), target
+// `test_dxil_xir_codegen_core` of plan 06 §2.
+//
+// Coverage:
+//  1  exact-XIR `out[i] = i * scale + bias` (float32 and uint32) through the
+//     no-normalization entry `compile_dxil_xir`, including a full container
+//     validation with the builder's own validator;
+//  2  the same kernels through the AST entry `compile_dxil`, which is the whole
+//     AST -> XIR -> normalized XIR -> DXIL pipeline;
+//  3  element-wise vector kernels (`float4`, `uint3`, `int2`) reading a vector
+//     buffer and adding a vector uniform, i.e. the `rawBufferLoad` mask/lane
+//     assembly path plus the vector uniform load from `_Global`;
+//  4  dispatch-bounds guard and raw buffer access verification through the
+//     O0 disassembly (`threadId`, `cbufferLoadLegacy`, `icmp uge`, `br`,
+//     `rawBufferLoad`, `rawBufferStore`);
+//  5  container validation at every optimization level O0..O3;
+//  6  a parallel determinism test: 16 threads compiling the same kernel must
+//     produce byte-identical containers and identical 16-byte hashes.
+//
+// The translation unit includes only public project headers: no HLSL header, no
+// DXC SDK, no LLVM header and no Win32 header is visible (plan 08 §1).
+#include "ut/ut.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstdlib>
+#include <thread>
+#include <vector>
+
+#include <luisa/core/stl/string.h>
+#include <luisa/dsl/sugar.h>
+#include <luisa/xir/builder.h>
+#include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/instructions/resource.h>
+#include <luisa/xir/instructions/return.h>
+
+#include "dxil_codegen/entry.h"
+#include "dxil_codegen/layout.h"
+#include "dxil_codegen/resource_plan.h"
+#include "dxil_codegen/target.h"
+#include "dxil_test_utils.h"
+
+using namespace boost::ut;
+using namespace boost::ut::literals;
+using namespace luisa;
+using namespace luisa::compute;
+using namespace lc::dxil;
+using namespace lc::dxil::test;
+
+namespace {
+
+// `Kernel1D` records [numthreads(256, 1, 1)], so every hand-written XIR module
+// that is compiled together with a `Kernel1D` must agree with that block size.
+constexpr auto k_kernel_block_size = luisa::uint3{256u, 1u, 1u};
+
+[[nodiscard]] luisa::uint3 kernel_block_size() noexcept {
+    return k_kernel_block_size;
+}
+
+[[nodiscard]] const Type *scalar_type_of(bool is_float) noexcept {
+    return is_float ? Type::of<float>() : Type::of<uint32_t>();
+}
+
+// Exact XIR for `out[i] = i * scale + bias` (or the uint32 form, which needs no
+// int-to-float cast). This is exactly the raw-CFG shape the AST path produces
+// after normalization, which makes it a real handoff fixture instead of a
+// hand-written "easier" module.
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_scale_bias_module(bool is_float) noexcept {
+    auto module = luisa::make_unique<xir::Module>();
+    auto *kernel = module->create_kernel();
+    kernel->set_block_size(kernel_block_size());
+    auto *scalar = scalar_type_of(is_float);
+    auto *buffer_arg = kernel->create_resource_argument(Type::buffer(scalar));
+    auto *scale_arg = kernel->create_value_argument(scalar);
+    auto *bias_arg = kernel->create_value_argument(scalar);
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    builder.set_insertion_point(body);
+    auto *dispatch_id = module->create_dispatch_id();
+    auto zero_value = uint32_t{0u};
+    auto *zero = module->create_constant(Type::of<uint32_t>(), &zero_value);
+    auto *index = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::EXTRACT,
+                               {dispatch_id, zero});
+    luisa::compute::xir::Value *coerced = index;
+    if (is_float) { coerced = builder.static_cast_(Type::of<float>(), index); }
+    auto *product = builder.call(scalar, xir::ArithmeticOp::BINARY_MUL,
+                                 {coerced, scale_arg});
+    auto *sum = builder.call(scalar, xir::ArithmeticOp::BINARY_ADD,
+                             {product, bias_arg});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE, {buffer_arg, index, sum});
+    builder.return_void();
+    return module;
+}
+
+// Exact XIR for `out[i] = in[i] + uniform` with a vector element type.
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_vector_add_module(const Type *vector) noexcept {
+    auto module = luisa::make_unique<xir::Module>();
+    auto *kernel = module->create_kernel();
+    kernel->set_block_size(kernel_block_size());
+    auto *output_arg = kernel->create_resource_argument(Type::buffer(vector));
+    auto *input_arg = kernel->create_resource_argument(Type::buffer(vector));
+    auto *uniform_arg = kernel->create_value_argument(vector);
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    builder.set_insertion_point(body);
+    auto *dispatch_id = module->create_dispatch_id();
+    auto zero_value = uint32_t{0u};
+    auto *zero = module->create_constant(Type::of<uint32_t>(), &zero_value);
+    auto *index = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::EXTRACT,
+                               {dispatch_id, zero});
+    auto *loaded = builder.call(vector, xir::ResourceReadOp::BUFFER_READ,
+                                {input_arg, index});
+    auto *sum = builder.call(vector, xir::ArithmeticOp::BINARY_ADD,
+                             {loaded, uniform_arg});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE, {output_arg, index, sum});
+    builder.return_void();
+    return module;
+}
+
+[[nodiscard]] bool contains_case_insensitive(luisa::string_view haystack,
+                                            luisa::string_view needle) noexcept {
+    if (needle.empty()) { return true; }
+    auto lowercase = [](char c) noexcept {
+        return static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+    };
+    for (auto i = size_t{0u}; i + needle.size() <= haystack.size(); ++i) {
+        auto matched = true;
+        for (auto j = size_t{0u}; j < needle.size(); ++j) {
+            if (lowercase(haystack[i + j]) != lowercase(needle[j])) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) { return true; }
+    }
+    return false;
+}
+
+// Compiles an exact-XIR module and asserts the complete success contract.
+void expect_exact_xir_success(luisa::unique_ptr<xir::Module> module,
+                              Function ast_kernel,
+                              bool expect_uniform_block) noexcept {
+    auto target = make_default_test_target(5u);
+    auto result = compile_dxil_xir(ast_kernel, module.get(),
+                                   ShaderOption{.enable_cache = false}, target);
+    expect(result.succeeded()) << result.format_diagnostics().c_str();
+    expect(!result.dxil_container.empty());
+    expect(is_dxbc_container(luisa::span<const std::byte>{result.dxil_container.data(),
+                                                         result.dxil_container.size()}));
+    auto error = luisa::string{};
+    expect(validate_dxil_container(
+        luisa::span<const std::byte>{result.dxil_container.data(),
+                                     result.dxil_container.size()},
+        &error))
+        << error.c_str();
+            expect(result.validation_count == 0u);
+    expect(result.shader_model == target.max_shader_model);
+    expect(result.block_size.x == kernel_block_size().x);
+    expect(result.block_size.y == kernel_block_size().y);
+    expect(result.block_size.z == kernel_block_size().z);
+    // Property [0] is the dispatch metadata root constant, [1] is the sampler
+    // heap, [2] (optional) is `_Global`, then one entry per buffer argument.
+    expect(result.properties.size() >= 2u);
+    if (result.properties.size() >= 2u) {
+        expect(result.properties[0].type ==
+               lc::shader_abi::ShaderVariableType::ConstantValue);
+        expect(result.properties[0].space_index == 4u)
+            << "space_index holds the root-constant dword count";
+        expect(result.properties[0].register_index == 0u);
+        expect(result.properties[1].type ==
+               lc::shader_abi::ShaderVariableType::SamplerHeap);
+        expect(result.properties[1].space_index == 1u);
+        expect(result.properties[1].array_size == 16u);
+    }
+    auto has_uniform_block = result.properties.size() >= 3u &&
+                             result.properties[2].type ==
+                                 lc::shader_abi::ShaderVariableType::StructuredBuffer &&
+                             result.properties[2].space_index == 0u &&
+                             result.properties[2].register_index == 0u;
+    expect(has_uniform_block == expect_uniform_block)
+        << "the `_Global` property must be present only when the argument block "
+           "carries bytes";
+    // The argument usage table is parallel to the AST arguments.
+    expect(result.argument_usages.size() == ast_kernel.arguments().size());
+    auto hash_is_zero = true;
+    for (auto byte : result.shader_hash) {
+        if (byte != 0u) {
+            hash_is_zero = false;
+            break;
+        }
+    }
+    expect(!hash_is_zero) << "a validated container must carry a HASH digest";
+}
+
+// Compiles an AST kernel and asserts the complete success contract.
+void expect_ast_success(Function ast_kernel, bool expect_uniform_block) noexcept {
+    auto target = make_default_test_target(5u);
+    auto result = compile_dxil(ast_kernel, ShaderOption{.enable_cache = false}, target);
+    expect(result.succeeded()) << result.format_diagnostics().c_str();
+    expect(!result.dxil_container.empty());
+    auto error = luisa::string{};
+    expect(validate_dxil_container(
+        luisa::span<const std::byte>{result.dxil_container.data(),
+                                     result.dxil_container.size()},
+        &error))
+        << error.c_str();
+    expect(result.properties.size() >= 2u);
+    auto has_uniform_block = result.properties.size() >= 3u &&
+                             result.properties[2].type ==
+                                 lc::shader_abi::ShaderVariableType::StructuredBuffer;
+    expect(has_uniform_block == expect_uniform_block);
+    expect(result.argument_usages.size() == ast_kernel.arguments().size());
+}
+
+// Disassembles a produced container through the public facade.
+[[nodiscard]] luisa::string disassemble(const DxilResult &result) noexcept {
+    auto error = luisa::string{};
+    auto text = disassemble_dxil_container(
+        luisa::span<const std::byte>{result.dxil_container.data(),
+                                     result.dxil_container.size()},
+        &error);
+    (void)error;
+    return text;
+}
+
+#if defined(_MSC_VER)
+// Sets/clears `LUISA_DXIL_OPT_LEVEL` for the current process (the native opt
+// level is an environment policy, so this is the only public way to force it).
+struct DxilOptLevelGuard {
+    explicit DxilOptLevelGuard(luisa::string_view level) noexcept {
+        _putenv_s("LUISA_DXIL_OPT_LEVEL", luisa::string{level}.c_str());
+    }
+    ~DxilOptLevelGuard() noexcept { _putenv_s("LUISA_DXIL_OPT_LEVEL", ""); }
+    DxilOptLevelGuard(const DxilOptLevelGuard &) = delete;
+    DxilOptLevelGuard &operator=(const DxilOptLevelGuard &) = delete;
+};
+#else
+struct DxilOptLevelGuard {
+    explicit DxilOptLevelGuard(luisa::string_view) noexcept {}
+};
+#endif
+
+}// namespace
+
+int main(int argc, char *argv[]) {
+
+    boost::ut::detail::cfg::parse_arg_with_fallback(
+        argc, const_cast<const char **>(argv));
+
+    // -----------------------------------------------------------------------
+    // Plan/ABI unit checks that must not depend on a full compile.
+    // -----------------------------------------------------------------------
+    "dxil_argument_block_layout_places_scalars_and_vectors"_test = [] {
+        Kernel1D kernel = [](BufferFloat out, Float scale, Float3 offset) noexcept {
+            auto i = dispatch_x();
+            out.write(i, scale + offset.x);
+        };
+        auto plan = plan_argument_block(kernel.function()->function());
+        expect(plan.valid);
+        expect(plan.placements.size() == 2u)
+            << "a resource argument must not occupy argument-block bytes";
+        expect(plan.placements[0].ast_arg_index == 1u);
+        expect(plan.placements[0].byte_offset == 0u);
+        expect(plan.placements[0].type == Type::of<float>());
+        expect(plan.placements[1].ast_arg_index == 2u);
+        expect(plan.placements[1].byte_offset == 16u)
+            << "float3 is 16-byte aligned and 16 bytes wide in the Luisa layout";
+        expect(plan.total_size_bytes == 32u);
+        // A kernel without uniform arguments must not reserve an SRV slot.
+        Kernel1D resource_only = [](BufferFloat out) noexcept {
+            out.write(dispatch_x(), 1.0f);
+        };
+        auto empty_plan = plan_argument_block(resource_only.function()->function());
+        expect(empty_plan.valid);
+        expect(empty_plan.empty());
+        expect(empty_plan.total_size_bytes == 0u);
+    };
+
+    "dxil_resource_plan_matches_the_dx_register_contract"_test = [] {
+        Kernel1D kernel = [](BufferFloat out, BufferFloat in, Float scale) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i) * scale);
+        };
+        auto uniforms = plan_argument_block(kernel.function()->function());
+        expect(uniforms.valid);
+        expect(uniforms.total_size_bytes == 4u);
+        auto plan = plan_resources(kernel.function()->function(), nullptr, uniforms,
+                                   make_default_test_target(5u));
+        expect(plan.valid);
+        // ConstantValue, SamplerHeap, `_Global`, read-only SRV, write UAV.
+        expect(plan.properties.size() == 5u);
+        expect(static_cast<uint32_t>(plan.properties[0].type) ==
+               static_cast<uint32_t>(lc::shader_abi::ShaderVariableType::ConstantValue));
+        expect(static_cast<uint32_t>(plan.properties[1].type) ==
+               static_cast<uint32_t>(lc::shader_abi::ShaderVariableType::SamplerHeap));
+        expect(static_cast<uint32_t>(plan.properties[2].type) ==
+               static_cast<uint32_t>(lc::shader_abi::ShaderVariableType::StructuredBuffer));
+        // Properties follow the AST argument order: `out` (written) is the first
+        // kernel buffer, so it owns u0, while `_Global` already owns t0 and the
+        // read-only `in` buffer therefore starts at t1.
+        expect(static_cast<uint32_t>(plan.properties[3].type) ==
+               static_cast<uint32_t>(lc::shader_abi::ShaderVariableType::RWStructuredBuffer));
+        expect(plan.properties[3].register_index == 0u);
+        expect(static_cast<uint32_t>(plan.properties[4].type) ==
+               static_cast<uint32_t>(lc::shader_abi::ShaderVariableType::StructuredBuffer));
+        expect(plan.properties[4].register_index == 1u);
+        expect(plan.srv_count == 2u);
+        expect(plan.uav_count == 1u);
+        // The write-only argument is a UAV even though it is never read.
+        expect(plan.argument_usages.size() == 3u);
+    };
+
+    // -----------------------------------------------------------------------
+    // 1. Exact-XIR vertical slice
+    // -----------------------------------------------------------------------
+    "dxil_exact_xir_float32_scale_bias_compiles"_test = [] {
+        Kernel1D ast = [](BufferFloat out, Float scale, Float bias) noexcept {
+            auto i = dispatch_x();
+            out.write(i, i.cast<float>() * scale + bias);
+        };
+        expect_exact_xir_success(make_scale_bias_module(true),
+                                 ast.function()->function(), true);
+    };
+
+    "dxil_exact_xir_uint32_scale_bias_compiles"_test = [] {
+        Kernel1D ast = [](BufferUInt out, UInt scale, UInt bias) noexcept {
+            auto i = dispatch_x();
+            out.write(i, i * scale + bias);
+        };
+        expect_exact_xir_success(make_scale_bias_module(false),
+                                 ast.function()->function(), true);
+    };
+
+    // -----------------------------------------------------------------------
+    // 2. AST-driven vertical slice (full pipeline)
+    // -----------------------------------------------------------------------
+    "dxil_ast_float32_scale_bias_compiles"_test = [] {
+        Kernel1D ast = [](BufferFloat out, Float scale, Float bias) noexcept {
+            auto i = dispatch_x();
+            out.write(i, i.cast<float>() * scale + bias);
+        };
+        expect_ast_success(ast.function()->function(), true);
+    };
+
+    "dxil_ast_uint32_scale_bias_compiles"_test = [] {
+        Kernel1D ast = [](BufferUInt out, UInt scale, UInt bias) noexcept {
+            auto i = dispatch_x();
+            out.write(i, i * scale + bias);
+        };
+        expect_ast_success(ast.function()->function(), true);
+    };
+
+    "dxil_ast_if_else_raw_cfg_compiles"_test = [] {
+        // Branch + PHI through the normalizer: the M1 slice supports raw
+        // conditional branches, so a simple if/else must already work.
+        Kernel1D ast = [](BufferFloat out, Float scale) noexcept {
+            auto i = dispatch_x();
+            auto value = def<float>(0.0f);
+            $if(i % 2u == 0u) {
+                value = scale;
+            }
+            $else {
+                value = -scale;
+            };
+            out.write(i, value);
+        };
+        expect_ast_success(ast.function()->function(), true);
+    };
+
+    // -----------------------------------------------------------------------
+    // 3. Vector buffers and vector uniforms
+    // -----------------------------------------------------------------------
+    "dxil_exact_xir_float4_buffer_and_uniform_compiles"_test = [] {
+        Kernel1D ast = [](BufferFloat4 out, BufferFloat4 in, Float4 offset) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i) + offset);
+        };
+        expect_exact_xir_success(make_vector_add_module(Type::of<float4>()),
+                                 ast.function()->function(), true);
+    };
+
+    "dxil_ast_float4_buffer_and_uniform_compiles"_test = [] {
+        Kernel1D ast = [](BufferFloat4 out, BufferFloat4 in, Float4 offset) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i) + offset);
+        };
+        expect_ast_success(ast.function()->function(), true);
+    };
+
+    "dxil_ast_uint3_buffer_and_uniform_compiles"_test = [] {
+        Kernel1D ast = [](BufferUInt3 out, BufferUInt3 in, UInt3 offset) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i) + offset);
+        };
+        expect_ast_success(ast.function()->function(), true);
+    };
+
+    "dxil_ast_int2_buffer_and_uniform_compiles"_test = [] {
+        Kernel1D ast = [](BufferInt2 out, BufferInt2 in, Int2 offset) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i) * offset);
+        };
+        expect_ast_success(ast.function()->function(), true);
+    };
+
+    "dxil_exact_xir_scalar_buffer_read_compiles"_test = [] {
+        Kernel1D ast = [](BufferFloat out, BufferUInt in) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i).cast<float>());
+        };
+        auto module = luisa::make_unique<xir::Module>();
+        auto *kernel = module->create_kernel();
+        kernel->set_block_size(kernel_block_size());
+        auto *output_arg = kernel->create_resource_argument(Type::buffer(Type::of<float>()));
+        auto *input_arg = kernel->create_resource_argument(Type::buffer(Type::of<uint32_t>()));
+        auto *body = kernel->create_body_block();
+        xir::XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *dispatch_id = module->create_dispatch_id();
+        auto zero_value = uint32_t{0u};
+        auto *zero = module->create_constant(Type::of<uint32_t>(), &zero_value);
+        auto *index = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::EXTRACT,
+                                   {dispatch_id, zero});
+        auto *loaded = builder.call(Type::of<uint32_t>(), xir::ResourceReadOp::BUFFER_READ,
+                                    {input_arg, index});
+        auto *converted = builder.static_cast_(Type::of<float>(), loaded);
+        builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                     {output_arg, index, converted});
+        builder.return_void();
+        expect_exact_xir_success(std::move(module), ast.function()->function(), false);
+    };
+
+    // -----------------------------------------------------------------------
+    // 4. Prologue/instruction verification through the O0 disassembly
+    // -----------------------------------------------------------------------
+    "dxil_o0_disassembly_contains_the_dispatch_guard_and_raw_buffer_access"_test = [] {
+        Kernel1D ast = [](BufferFloat out, BufferFloat in, Float scale) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i) * scale);
+        };
+        auto option = ShaderOption{.enable_cache = false,
+                                   .enable_driver_optimization = false};// O0
+        auto result = compile_dxil(ast.function()->function(), option,
+                                   make_default_test_target(5u));
+        expect(result.succeeded());
+        auto text = disassemble(result);
+        expect(!text.empty());
+        // Dispatch metadata + bounds guard.
+        expect(contains_case_insensitive(text, "threadId"))
+            << "the prologue must materialize the global thread id";
+        expect(contains_case_insensitive(text, "cbufferLoadLegacy"))
+            << "dsp_c must be read through cbufferLoadLegacy";
+        expect(contains_case_insensitive(text, "icmp uge"))
+            << "the bounds guard must compare with an unsigned >=";
+        expect(contains_case_insensitive(text, "br i1"))
+            << "the bounds guard must be a conditional branch";
+        // Buffer access.
+        expect(contains_case_insensitive(text, "rawBufferLoad"))
+            << "structured buffer reads lower to dx.op.rawBufferLoad";
+        expect(contains_case_insensitive(text, "rawBufferStore"))
+            << "structured buffer writes lower to dx.op.rawBufferStore";
+        // Every declared resource (dsp_c, `_Global`, the kernel buffers) must be
+        // materialized through a createHandle call.
+        expect(contains_case_insensitive(text, "createHandle"))
+            << "each declared resource must be materialized with dx.op.createHandle";
+    };
+
+    "dxil_vector_kernel_disassembly_shows_masked_lane_access"_test = [] {
+        Kernel1D ast = [](BufferFloat4 out, BufferFloat4 in, Float4 offset) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i) + offset);
+        };
+        auto option = ShaderOption{.enable_cache = false,
+                                   .enable_driver_optimization = false};
+        auto result = compile_dxil(ast.function()->function(), option,
+                                   make_default_test_target(5u));
+        expect(result.succeeded()) << result.format_diagnostics().c_str();
+        auto text = disassemble(result);
+        expect(!text.empty());
+        expect(contains_case_insensitive(text, "rawBufferLoad"));
+        expect(contains_case_insensitive(text, "rawBufferStore"));
+        // A 4-lane access must use the full write mask and a 16-byte alignment.
+        expect(contains_case_insensitive(text, "i8 15"))
+            << "a float4 store must use the full 0b1111 write mask";
+        expect(contains_case_insensitive(text, "i32 16"))
+            << "a float4 access must be 16-byte aligned";
+    };
+
+    // -----------------------------------------------------------------------
+    // 5. Validation at every optimization level
+    // -----------------------------------------------------------------------
+    "dxil_container_validates_at_all_optimization_levels"_test = [] {
+        Kernel1D ast = [](BufferFloat out, BufferFloat in, Float scale) noexcept {
+            auto i = dispatch_x();
+            auto value = in.read(i) * scale + 1.5f;
+            $if(value > 0.0f) {
+                value = value * 2.0f;
+            };
+            out.write(i, value);
+        };
+        auto target = make_default_test_target(5u);
+        // O0 through the explicit bounded-compilation option.
+        auto o0 = compile_dxil(ast.function()->function(),
+                               ShaderOption{.enable_cache = false,
+                                            .enable_driver_optimization = false},
+                               target);
+        expect(o0.succeeded()) << o0.format_diagnostics().c_str();
+        expect(validate_dxil_container(
+            luisa::span<const std::byte>{o0.dxil_container.data(),
+                                         o0.dxil_container.size()}));
+        for (auto level : {1u, 2u, 3u}) {
+            DxilOptLevelGuard guard{luisa::format("{}", level)};
+            auto result = compile_dxil(ast.function()->function(),
+                                       ShaderOption{.enable_cache = false}, target);
+            expect(result.succeeded()) << "optimization level O" << level;
+            auto error = luisa::string{};
+            expect(validate_dxil_container(
+                luisa::span<const std::byte>{result.dxil_container.data(),
+                                             result.dxil_container.size()},
+                &error))
+                << error.c_str();
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // 6. SM 6.6 and SM 6.9 handle annotation (`createHandleFromBinding` + `annotateHandle`)
+    // -----------------------------------------------------------------------
+    "dxil_sm66_and_sm69_annotate_handles_and_validate"_test = [] {
+        Kernel1D ast = [](BufferFloat out, BufferFloat in, Float scale, Float bias) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i) * scale + bias);
+        };
+        auto kernel = ast.function()->function();
+        for (uint32_t minor : {6u, 9u}) {
+            auto target = make_default_test_target(minor);
+            target.enable_bindless = false;
+            auto result = compile_dxil(kernel,
+                                       ShaderOption{.enable_cache = false,
+                                                    .enable_driver_optimization = false},
+                                       target);
+            expect(result.succeeded()) << result.format_diagnostics().c_str();
+            luisa::string error;
+            expect(validate_dxil_container(
+                luisa::span<const std::byte>{result.dxil_container.data(),
+                                             result.dxil_container.size()},
+                &error))
+                << error.c_str();
+            auto disasm = disassemble_dxil_container(
+                luisa::span<const std::byte>{result.dxil_container.data(),
+                                             result.dxil_container.size()},
+                &error);
+            expect(!disasm.empty()) << error.c_str();
+            expect(luisa::string_view{disasm}.find("createHandleFromBinding") !=
+                   luisa::string_view::npos);
+            expect(luisa::string_view{disasm}.find("annotateHandle") !=
+                   luisa::string_view::npos);
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // 7. Parallel determinism
+    // -----------------------------------------------------------------------
+    "dxil_parallel_compilation_is_deterministic"_test = [] {
+        Kernel1D ast = [](BufferFloat out, BufferFloat in, Float scale) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i) * scale + 1.0f);
+        };
+        auto kernel = ast.function()->function();
+        auto target = make_default_test_target(5u);
+        constexpr auto thread_count = 16u;
+        std::vector<DxilResult> results(thread_count);
+        std::vector<std::thread> threads;
+        threads.reserve(thread_count);
+        std::atomic<uint32_t> failed{0u};
+        for (auto i = 0u; i < thread_count; ++i) {
+            threads.emplace_back([&, i] {
+                results[i] = compile_dxil(kernel,
+                                          ShaderOption{.enable_cache = false},
+                                          target);
+                if (!results[i].succeeded()) { failed.fetch_add(1u); }
+            });
+        }
+        for (auto &thread : threads) { thread.join(); }
+        expect(failed.load() == 0u) << "every parallel compile must succeed";
+        auto &first = results.front();
+        for (auto i = 1u; i < thread_count; ++i) {
+            // `std::byte` is not stream-insertable, so containers are compared
+            // byte by byte and only a plain bool reaches the assertion reporter.
+            auto identical = results[i].dxil_container.size() ==
+                             first.dxil_container.size();
+            if (identical) {
+                for (auto b = size_t{0u}; b < first.dxil_container.size(); ++b) {
+                    if (results[i].dxil_container[b] != first.dxil_container[b]) {
+                        identical = false;
+                        break;
+                    }
+                }
+            }
+            expect(identical) << "containers must be byte-identical";
+            auto hash_identical = true;
+            for (auto b = 0u; b < first.shader_hash.size(); ++b) {
+                if (results[i].shader_hash[b] != first.shader_hash[b]) {
+                    hash_identical = false;
+                    break;
+                }
+            }
+            expect(hash_identical) << "hashes must be identical";
+        }
+    };
+
+    return 0;
+}

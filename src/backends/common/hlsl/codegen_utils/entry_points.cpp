@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <luisa/dsl/raster/raster_interpolation.h>
+#include "../../shader_abi/type_md5.h"
 
 #ifndef LC_NO_HLSL_BUILTIN
 #include "../builtin/hlsl_builtin.hpp"
@@ -26,51 +27,19 @@ vstd::string_view CodegenUtility::ReadInternalHLSLFile(vstd::string_view name) {
     auto data = lc_hlsl::get_hlsl_builtin(name);
     return {static_cast<char const *>(data.ptr), data.size};
 }
+// The artifact type identity is target-neutral and lives in `common/shader_abi`;
+// these are thin forwards so the legacy `lc::hlsl::CodegenUtility::GetTypeMD5`
+// API keeps working with exactly one implementation.
 vstd::MD5 CodegenUtility::GetTypeMD5(vstd::span<Type const *const> types) {
-    vstd::vector<uint64_t> typeDescs;
-    typeDescs.reserve(types.size());
-    for (auto &&i : types) {
-        if ((i->is_buffer() || i->is_texture()) && !i->member_attributes().empty())
-            if (i->is_buffer())
-                typeDescs.emplace_back(Type::buffer(i->element())->hash());
-            else
-                typeDescs.emplace_back(Type::texture(i->element(), i->dimension())->hash());
-        else
-            typeDescs.emplace_back(i->hash());
-    }
-    return {vstd::span<uint8_t const>(reinterpret_cast<uint8_t const *>(typeDescs.data()), luisa::size_bytes(typeDescs))};
+    return lc::shader_abi::get_type_md5(types);
 }
+
 vstd::MD5 CodegenUtility::GetTypeMD5(std::initializer_list<vstd::IRange<Variable> *> f) {
-    vstd::vector<uint64_t> typeDescs;
-    for (auto &&rg : f) {
-        for (auto &&i : *rg) {
-            auto type = i.type();
-            if ((type->is_buffer() || type->is_texture()) && !type->member_attributes().empty())
-                if (type->is_buffer())
-                    typeDescs.emplace_back(Type::buffer(type->element())->hash());
-                else
-                    typeDescs.emplace_back(Type::texture(type->element(), type->dimension())->hash());
-            else
-                typeDescs.emplace_back(type->hash());
-        }
-    }
-    return {vstd::span<uint8_t const>(reinterpret_cast<uint8_t const *>(typeDescs.data()), luisa::size_bytes(typeDescs))};
+    return lc::shader_abi::get_type_md5(f);
 }
+
 vstd::MD5 CodegenUtility::GetTypeMD5(Function func) {
-    vstd::vector<uint64_t> typeDescs;
-    auto args = func.arguments();
-    typeDescs.reserve(args.size());
-    for (auto &&i : args) {
-        auto type = i.type();
-        if ((type->is_buffer() || type->is_texture()) && !type->member_attributes().empty())
-            if (type->is_buffer())
-                typeDescs.emplace_back(Type::buffer(type->element())->hash());
-            else
-                typeDescs.emplace_back(Type::texture(type->element(), type->dimension())->hash());
-        else
-            typeDescs.emplace_back(type->hash());
-    }
-    return {vstd::span<uint8_t const>(reinterpret_cast<uint8_t const *>(typeDescs.data()), luisa::size_bytes(typeDescs))};
+    return lc::shader_abi::get_type_md5(std::move(func));
 }
 
 namespace detail {

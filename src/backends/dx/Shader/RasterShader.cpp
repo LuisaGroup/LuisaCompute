@@ -36,7 +36,7 @@ static vstd::vector<SavedArgument> GetKernelArgs(Function vertexKernel, Function
 RasterShader::RasterShader(
     Device *device,
     vstd::MD5 md5,
-    vstd::vector<hlsl::Property> &&prop,
+    vstd::vector<shader_abi::Property> &&prop,
     vstd::vector<SavedArgument> &&args,
     ComPtr<ID3D12RootSignature> &&root_sig,
     vstd::vector<std::pair<vstd::string, Type const *>> &&printers,
@@ -84,7 +84,7 @@ void RasterShader::get_mesh_format_state(
 RasterShader::RasterShader(
     Device *device,
     vstd::MD5 md5,
-    vstd::vector<hlsl::Property> &&prop,
+    vstd::vector<shader_abi::Property> &&prop,
     vstd::vector<SavedArgument> &&args,
     vstd::vector<std::pair<vstd::string, Type const *>> &&printers,
     vstd::vector<std::byte> &&vert_bin_data,
@@ -98,7 +98,7 @@ RasterShader::~RasterShader() {}
 RasterShader *RasterShader::create_native_raster_shader(
     Device *device,
     vstd::MD5 md5,
-    vstd::vector<hlsl::Property> &&prop,
+    vstd::vector<shader_abi::Property> &&prop,
     ComPtr<ID3D12RootSignature> &&root_sig,
     vstd::vector<std::byte> &&vert_bin_data,
     vstd::vector<std::byte> &&pixel_bin_data) {

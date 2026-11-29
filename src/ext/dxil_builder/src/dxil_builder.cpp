@@ -96,11 +96,68 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/Support/FileSystem.h>// GetFileSystemTlsStatus / SetupPerThreadFileSystem
 #include <llvm/Support/raw_ostream.h>
+#if defined(_WIN32)
+#include <llvm/Support/MSFileSystem.h>// CreateMSFileSystemForDisk
+#endif
 
 #include "dxil_internal.h"
 
 namespace luisa::dxil {
+
+namespace {
+
+// The vendored DXC tree keeps LLVM's file-system access behind a *per-thread*
+// MSFileSystem (vendor/lib/Support/Windows/MSFileSystem.inc.cpp) that asserts
+// with "otherwise, TLS not initialized" when a legacy code path queries it
+// before the calling thread has been set up. DxcInitThreadMalloc() in the full
+// DXC performs that setup next to the task allocator; the pruned subset vendors
+// only the allocator half, so the facade installs the file system itself.
+// Without it, disassembling a foreign or corrupt buffer trips a DXASSERT
+// (-> __debugbreak) in a debug build instead of reporting a diagnostic, which
+// would break the fail-closed contract of the public API.
+#if defined(_WIN32)
+// The TLS slot is process wide: set it up exactly once and never release it,
+// because CleanupPerThreadFileSystem() would pull the slot out from under other
+// threads that are still using it.
+[[nodiscard]] bool ensure_file_system_tls() noexcept {
+    static const bool ready = []() noexcept {
+        if (!llvm::sys::fs::GetFileSystemTlsStatus()) { return true; }// already installed
+        return !llvm::sys::fs::SetupPerThreadFileSystem();
+    }();
+    return ready;
+}
+
+// Owns the MSFileSystem of the calling thread and unhooks it before the object
+// dies at thread exit; the TLS slot itself outlives every thread.
+struct ThreadFileSystem {
+    std::unique_ptr<llvm::sys::fs::MSFileSystem> file_system;
+    ~ThreadFileSystem() noexcept {
+        if (file_system != nullptr) {
+            (void)llvm::sys::fs::SetCurrentThreadFileSystem(nullptr);
+        }
+    }
+};
+
+void ensure_thread_file_system() noexcept {
+    if (!ensure_file_system_tls()) { return; }
+    thread_local ThreadFileSystem holder;
+    if (holder.file_system != nullptr) { return; }
+    if (llvm::sys::fs::GetCurrentThreadFileSystem() != nullptr) { return; }// installed elsewhere
+    llvm::sys::fs::MSFileSystem *file_system = nullptr;
+    if (::CreateMSFileSystemForDisk(&file_system) != S_OK || file_system == nullptr) { return; }
+    if (llvm::sys::fs::SetCurrentThreadFileSystem(file_system)) {
+        delete file_system;// somebody raced us to it; ours is redundant
+        return;
+    }
+    holder.file_system.reset(file_system);
+}
+#else
+void ensure_thread_file_system() noexcept {}// the MSFileSystem TLS is Windows only
+#endif
+
+}// namespace
 
 // ===========================================================================
 // Compile-time verification of the public <-> DXC enum correspondence
@@ -2142,7 +2199,16 @@ ValueId Builder::make_float16_bits_constant(uint16_t ieee754_bits) noexcept {
 ValueId Builder::make_float_constant(float value) noexcept {
     return guarded_value<ValueId>(_impl->diagnostics, "Builder::make_float_constant", ValueId{},
                                   [this, value] {
-                                      auto ap = llvm::APFloat{value};
+                                      // Reinterpret the host bits instead of letting
+                                      // APFloat(float) widen the value: the widening
+                                      // path may canonicalize NaN payloads and is an
+                                      // extra (inexact) host FPU round trip.
+                                      static_assert(sizeof(float) == sizeof(uint32_t),
+                                                    "float must be an IEEE-754 binary32 value");
+                                      uint32_t bits = 0u;
+                                      std::memcpy(&bits, &value, sizeof(bits));
+                                      auto ap = llvm::APFloat{llvm::APFloat::IEEEsingle,
+                                                              llvm::APInt{32u, bits}};
                                       return _impl->push_value(
                                           llvm::ConstantFP::get(*_impl->context, ap));
                                   });
@@ -2151,7 +2217,34 @@ ValueId Builder::make_float_constant(float value) noexcept {
 ValueId Builder::make_double_constant(double value) noexcept {
     return guarded_value<ValueId>(_impl->diagnostics, "Builder::make_double_constant", ValueId{},
                                   [this, value] {
-                                      auto ap = llvm::APFloat{value};
+                                      // See make_float_constant: memcpy keeps the exact
+                                      // IEEE-754 encoding of -0.0 and of NaN payloads.
+                                      static_assert(sizeof(double) == sizeof(uint64_t),
+                                                    "double must be an IEEE-754 binary64 value");
+                                      uint64_t bits = 0u;
+                                      std::memcpy(&bits, &value, sizeof(bits));
+                                      auto ap = llvm::APFloat{llvm::APFloat::IEEEdouble,
+                                                              llvm::APInt{64u, bits}};
+                                      return _impl->push_value(
+                                          llvm::ConstantFP::get(*_impl->context, ap));
+                                  });
+}
+
+ValueId Builder::make_float32_bits_constant(uint32_t ieee754_bits) noexcept {
+    return guarded_value<ValueId>(_impl->diagnostics, "Builder::make_float32_bits_constant", ValueId{},
+                                  [this, ieee754_bits] {
+                                      auto ap = llvm::APFloat{llvm::APFloat::IEEEsingle,
+                                                              llvm::APInt{32u, ieee754_bits}};
+                                      return _impl->push_value(
+                                          llvm::ConstantFP::get(*_impl->context, ap));
+                                  });
+}
+
+ValueId Builder::make_float64_bits_constant(uint64_t ieee754_bits) noexcept {
+    return guarded_value<ValueId>(_impl->diagnostics, "Builder::make_float64_bits_constant", ValueId{},
+                                  [this, ieee754_bits] {
+                                      auto ap = llvm::APFloat{llvm::APFloat::IEEEdouble,
+                                                              llvm::APInt{64u, ieee754_bits}};
                                       return _impl->push_value(
                                           llvm::ConstantFP::get(*_impl->context, ap));
                                   });
@@ -3093,13 +3186,20 @@ bool Builder::pack_signatures() noexcept {
         if (!_impl->require_module("Builder::pack_signatures")) { return false; }
         // DXIL::PackingStrategy::PrefixStable mirrors the DXC default and keeps
         // already packed locations stable when elements are appended later.
-        auto pack = [](hlsl::DxilEntrySignature &signature) noexcept {
-            hlsl::PackDxilSignature(signature.InputSignature,
-                                    hlsl::DXIL::PackingStrategy::PrefixStable);
-            hlsl::PackDxilSignature(signature.OutputSignature,
-                                    hlsl::DXIL::PackingStrategy::PrefixStable);
-            hlsl::PackDxilSignature(signature.PatchConstOrPrimSignature,
-                                    hlsl::DXIL::PackingStrategy::PrefixStable);
+        // Signatures that declare no element are skipped: an unused signature
+        // (PatchConstOrPrim on vs/ps, or both signatures of a compute entry) has
+        // DXIL::SigPointKind::Invalid, and DxilPackSignatureElement.cpp trips its
+        // "unexpected PackingKind" DXASSERT for that kind. DXC only ever packs
+        // the signatures the entry point actually declares, so this is a no-op.
+        auto pack_one = [](hlsl::DxilSignature &signature) noexcept {
+            if (signature.GetElements().empty()) { return; }
+            (void)hlsl::PackDxilSignature(signature,
+                                          hlsl::DXIL::PackingStrategy::PrefixStable);
+        };
+        auto pack = [&pack_one](hlsl::DxilEntrySignature &signature) noexcept {
+            pack_one(signature.InputSignature);
+            pack_one(signature.OutputSignature);
+            pack_one(signature.PatchConstOrPrimSignature);
         };
         auto *dm = _impl->dxil;
         if (_impl->is_library()) {
@@ -3135,6 +3235,7 @@ bool Builder::set_root_signature(const RootSignatureDesc &desc) noexcept {
     // (DxilRootSignatureSerializer.cpp: CDxcMallocHeapPtr), so it must be
     // installed even though this call runs outside build().
     detail::ScopedThreadMalloc thread_malloc;
+    ensure_thread_file_system();
     return guarded_value<bool>(_impl->diagnostics, "Builder::set_root_signature", false, [this, &desc] {
         if (!_impl->require_module("Builder::set_root_signature")) { return false; }
         if (!desc.is_valid()) {
@@ -5021,6 +5122,7 @@ BuildResult Builder::build(const BuildOptions &options) noexcept {
         }
     }
     detail::ScopedThreadMalloc thread_malloc;
+    ensure_thread_file_system();
     auto ok = guarded_value<bool>(result.diagnostics, "Builder::build", false, [&] {
         // `llvm.used` must exist before the passes run: it pins the resource and
         // groupshared symbols that would otherwise be removed as dead globals.
@@ -5049,16 +5151,19 @@ luisa::string Builder::dump_pre_opt_ir() const noexcept {
 ValidationResult Builder::validate(luisa::span<const std::byte> container_bytes,
                                    bool update_hash_in_place) noexcept {
     detail::ScopedThreadMalloc thread_malloc;
+    ensure_thread_file_system();
     return detail::validate_dxil_container_bytes(container_bytes, update_hash_in_place);
 }
 
 luisa::vector<std::byte> Builder::sign_retail_hash(luisa::span<const std::byte> container_bytes) noexcept {
     detail::ScopedThreadMalloc thread_malloc;
+    ensure_thread_file_system();
     return detail::sign_dxil_container_retail_hash(container_bytes);
 }
 
 DisassembleResult Builder::disassemble(luisa::span<const std::byte> container_or_bitcode_bytes) noexcept {
     detail::ScopedThreadMalloc thread_malloc;
+    ensure_thread_file_system();
     return detail::disassemble_dxil_bytes(container_or_bitcode_bytes);
 }
 

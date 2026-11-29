@@ -73,8 +73,22 @@ else ()
     # Lightweight cross-platform DXIL builder: a pruned, vendored DXC / LLVM 3.7
     # subset behind a C++20 luisa::dxil::Builder facade. Works on Windows and Linux
     # (offline DXIL compilation/optimization/validation/disassembly without DXC).
+    # Auto-enabled when the DirectX backend is selected on Windows.
+    set(_LUISA_COMPUTE_DEFAULT_DXIL_BUILDER OFF)
+    if (WIN32 AND LUISA_COMPUTE_ENABLE_DX)
+        set(_LUISA_COMPUTE_DEFAULT_DXIL_BUILDER ON)
+    endif ()
     option(LUISA_COMPUTE_ENABLE_DXIL_BUILDER
-           "Enable lightweight cross-platform DXIL builder (src/ext/dxil_builder)" OFF)
+           "Enable lightweight cross-platform DXIL builder (src/ext/dxil_builder)" ${_LUISA_COMPUTE_DEFAULT_DXIL_BUILDER})
+# Strict XIR closure (plans 06/08): the DirectX backend on Windows lowers every
+# shader through XIR -> DXIL, so the DXIL builder is a required dependency there and
+# an explicit OFF is a configuration error instead of a broken build.
+if (WIN32 AND LUISA_COMPUTE_ENABLE_DX AND NOT LUISA_COMPUTE_ENABLE_DXIL_BUILDER)
+    message(FATAL_ERROR
+            "LUISA_COMPUTE_ENABLE_DXIL_BUILDER cannot be OFF while the DirectX "
+            "backend is enabled on Windows: the strict XIR profile lowers every DX "
+            "shader through the native DXIL builder and links no DXC runtime.")
+endif ()
     option(LUISA_COMPUTE_BUILD_TESTS "Build tests for LuisaCompute" ${_LUISA_COMPUTE_DEFAULT_BUILD_TESTS})
     option(LUISA_COMPUTE_ENABLE_SAFE_MODE "Enable safe mode for runtime" OFF)
 endif ()
@@ -123,8 +137,18 @@ endif ()
 
 option(LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV "Enable XIR to SPIR-V code generation for Vulkan backend" ON)
 option(LUISA_COMPUTE_ENABLE_VK_AST_LLVM_SPIRV "Use AST LLVM codegen for Vulkan backend SPIR-V generation" OFF)
+# Strict XIR closure (plans 06/08): the Vulkan backend lowers every shader with the
+# native XIR -> SPIR-V code generator and links no HLSL/DXC module, so the legacy
+# HLSL-to-SPIR-V compatibility route is off and asking for it is a configuration
+# error (see src/backends/vk/CMakeLists.txt).
 option(LUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY
-        "Enable legacy Vulkan HLSL-to-SPIR-V compatibility through DXC" ON)
+        "Enable legacy Vulkan HLSL-to-SPIR-V compatibility through DXC (unsupported: strict XIR)" OFF)
+if (LUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY)
+    message(FATAL_ERROR
+            "LUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY is not supported: the "
+            "strict XIR Vulkan backend has one codegen family (native SPIR-V) and "
+            "never links the HLSL/DXC module nor deploys a DXC runtime.")
+endif ()
 if (LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV AND LUISA_COMPUTE_ENABLE_VK_AST_LLVM_SPIRV)
     message(FATAL_ERROR "Vulkan compute shader codegen options are mutually exclusive. "
             "Use LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV for the default native SPIR-V path, "
@@ -291,6 +315,13 @@ endif ()
 
 if (LUISA_COMPUTE_ENABLE_DSL)
     target_compile_definitions(luisa-compute-include INTERFACE LUISA_ENABLE_DSL=1)
+
+# Strict XIR closure: XIR is the single intermediate representation of every backend
+# in this tree and no AST-only code path is left, so a CMake build is always a strict
+# XIR build. The umbrella header (`include/luisa/luisa-compute.h`), the device
+# configuration extensions (`dx_config_ext.h`) and the tests switch on this
+# definition, and `cmake/tests/package/main.cpp` asserts that it is exported.
+target_compile_definitions(luisa-compute-include INTERFACE LUISA_ENABLE_XIR=1)
 endif ()
 
 install(TARGETS luisa-compute-include

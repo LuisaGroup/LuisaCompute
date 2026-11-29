@@ -1532,7 +1532,6 @@ struct TransformAdScope {
             auto intrinsic = static_cast<AutodiffIntrinsicInst *>(inst);
             if (intrinsic->op() == AutodiffIntrinsicOp::AUTODIFF_DETACH) {
                 detached.emplace(intrinsic);
-                intrinsic->replace_all_uses_with(intrinsic->operand(0));
                 removable_intrinsics.emplace_back(intrinsic);
                 return;
             }
@@ -2349,10 +2348,12 @@ struct TransformAdScope {
         luisa::sort(removable_intrinsics.begin(), removable_intrinsics.end());
         removable_intrinsics.erase(std::unique(removable_intrinsics.begin(), removable_intrinsics.end()), removable_intrinsics.end());
         for (auto inst : removable_intrinsics) {
-            if (inst->is_linked()) {
-                inst->remove_self();
-                changed_count++;
+            if (!inst->is_linked()) { continue; }
+            if (inst->op() == AutodiffIntrinsicOp::AUTODIFF_DETACH) {
+                inst->replace_all_uses_with(inst->operand(0));
             }
+            inst->remove_self();
+            changed_count++;
         }
     }
 

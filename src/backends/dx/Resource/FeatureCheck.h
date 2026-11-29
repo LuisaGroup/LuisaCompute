@@ -27,6 +27,22 @@ public:
         bool mesh_shader_supported : 1;
         // Work graph support (D3D12_OPTIONS21)
         bool work_graph_supported : 1;
+        // 64-bit integer atomics (`Int64ShaderOps`, SM 6.6+). The bit already
+        // carries the shader-model requirement of the DXIL 64-bit atomic forms.
+        bool int64_atomics_supported : 1;
+        // 64-bit integer atomics on group-shared (TGSM) memory
+        // (`AtomicInt64OnGroupSharedSupported`, SM 6.6+). Implies
+        // `int64_atomics_supported`.
+        bool int64_group_shared_atomics_supported : 1;
+        // M4d-1: native 16-bit shader operations
+        // (`D3D12_FEATURE_DATA_D3D12_OPTIONS4::Native16BitShaderOpsSupported`). The
+        // DXIL `half`/`i16` arithmetic (and therefore every `Native16Bit` artifact)
+        // needs it.
+        bool native_16bit_supported : 1;
+        // M4d-1: hardware double-precision shader operations
+        // (`D3D12_FEATURE_DATA_D3D12_OPTIONS::DoublePrecisionFloatShaderOps`), i.e.
+        // the `Float64` artifact requirement.
+        bool float64_supported : 1;
         // Optional: additional flags for future expansion
     };
 
@@ -37,6 +53,10 @@ private:
     D3D12_RAYTRACING_TIER _raytracing_tier{D3D12_RAYTRACING_TIER_NOT_SUPPORTED};
     D3D12_WORK_GRAPHS_TIER _work_graphs_tier{D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED};
     D3D_SHADER_MODEL _highest_shader_model{D3D_SHADER_MODEL_6_5};
+    // Raw capability bits, resolved against the probed shader model at the end of
+    // `check()`.
+    bool _int64_shader_ops{false};
+    bool _int64_group_shared_atomics{false};
 
 public:
     /// Constructor - initializes and queries all feature support from the device
@@ -92,6 +112,54 @@ public:
     /// Whether Shader Model 6.6 (64-bit integer atomics) is supported
     bool shader_model_6_6_supported() const noexcept {
         return static_cast<uint>(_highest_shader_model) >= 0x66u;
+    }
+    /// Whether Shader Model 6.4 (the packed/half dot-product forms) is supported
+    bool shader_model_6_4_supported() const noexcept {
+        return static_cast<uint>(_highest_shader_model) >= 0x64u;
+    }
+
+    // -----------------------------------------------------------------------
+    // M4d-1: exact artifact-feature reconciliation
+    //
+    // Every predicate below answers "can this device run a module that recorded the
+    // matching `DxilTargetFeatureMask` bit?", so `ShaderSerializer` can reconcile a
+    // persisted artifact against the active device without guessing.
+    // -----------------------------------------------------------------------
+
+    /// Native 8-bit integer scalar/buffer types (`Native8Bit`, SM 6.9+).
+    [[nodiscard]] bool native_8bit_supported() const noexcept {
+        return shader_model_6_9_supported();
+    }
+    /// Native 16-bit shader operations (`Native16Bit`).
+    [[nodiscard]] bool native_16bit_supported() const noexcept {
+        return _flags.native_16bit_supported;
+    }
+    /// Hardware double precision (`Float64`).
+    [[nodiscard]] bool float64_supported() const noexcept {
+        return _flags.float64_supported;
+    }
+    /// `dx.op.dot2AddHalf` (`Dot2AddHalf`): the SM 6.4 binary16 dot product. There is
+    /// no dedicated D3D12 capability bit (verified against `d3d12.h`), so the shader
+    /// model is the exact gate.
+    [[nodiscard]] bool dot2_add_half_supported() const noexcept {
+        return shader_model_6_4_supported();
+    }
+    /// `dx.op.dot4Add{I8,U8}Packed` (`Dot4AddPacked`): the SM 6.4 packed integer dot
+    /// product, gated on the shader model for the same reason.
+    [[nodiscard]] bool dot4_add_packed_supported() const noexcept {
+        return shader_model_6_4_supported();
+    }
+
+    /// Whether SM 6.6 64-bit integer atomics on UAV memory are supported
+    /// (`D3D12_FEATURE_DATA_D3D12_OPTIONS1::Int64ShaderOps` *and* SM 6.6).
+    [[nodiscard]] bool int64_atomics_supported() const noexcept {
+        return _flags.int64_atomics_supported;
+    }
+
+    /// Whether 64-bit integer atomics on group-shared (TGSM) memory are supported
+    /// (`D3D12_FEATURE_DATA_D3D12_OPTIONS9::AtomicInt64OnGroupSharedSupported`).
+    [[nodiscard]] bool int64_group_shared_atomics_supported() const noexcept {
+        return _flags.int64_group_shared_atomics_supported;
     }
 
     /// Get minimum wave lane count

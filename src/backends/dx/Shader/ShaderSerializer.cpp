@@ -1,10 +1,21 @@
 #include <Shader/ShaderSerializer.h>
 #include <Shader/ComputeShader.h>
+#ifndef LUISA_ENABLE_XIR
 #include <Shader/RasterShader.h>
+#endif
 #include <DXRuntime/GlobalSamplers.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/stl/hash.h>
+#include <luisa/ast/type.h>
+#ifdef LUISA_ENABLE_XIR
+#include <DXRuntime/Device.h>
+#include <Resource/FeatureCheck.h>
+#include <dxil_codegen/target.h>
+#endif
+
 namespace lc::dx {
 namespace shader_ser {
+#ifndef LUISA_ENABLE_XIR
 struct Header {
     uint64 headerVersion;
     vstd::MD5 md5;
@@ -31,7 +42,13 @@ struct RasterHeader {
     uint printerCount;
     uint validationCount;
 };
+#endif
 }// namespace shader_ser
+// The printer table of the legacy (v7 HLSL) artifact format. The native
+// `XIR_DXIL` reader owns its own bounds-checked printer parser
+// (`NativeShaderArtifact.cpp`), so these helpers are not compiled at all in a
+// strict XIR build.
+#ifndef LUISA_ENABLE_XIR
 namespace detail {
 void SerPrinterSize(std::pair<vstd::string, Type const *> const &printer, vstd::vector<std::byte> &vec) {
     std::pair<size_t, size_t> strAndTypeSize{printer.first.size(), printer.second->description().size()};
@@ -55,19 +72,247 @@ std::pair<vstd::string, Type const *> DeserPrinterSize(BinaryStream *streamer) {
     return r;
 }
 }// namespace detail
+#endif// LUISA_ENABLE_XIR
+#ifndef LUISA_ENABLE_XIR
 static constexpr size_t kRootSigReserveSize = 16384;
 static constexpr uint64 kHeaderVersion = 7ull;// version 7: keep uniform t0/space0 direct and skip uniform+bindless prefix in spill layout
-vstd::vector<std::byte>
-ShaderSerializer::Serialize(
-    vstd::span<hlsl::Property const> properties,
+#endif
+
+#ifdef LUISA_ENABLE_XIR
+// ===========================================================================
+// Native (XIR -> DXIL) device-dependent artifact helpers
+// (Device-free SerializeNativeRaw / ParseNativeArtifact / CheckNativeMD5 live
+// in NativeShaderArtifact.cpp so host-only tests can compile/link them without
+// a D3D12 device or backend MODULE_LIBRARY dependency.)
+// ===========================================================================
+
+uint32_t native_device_max_shader_model(Device const &device) noexcept {
+    auto &feature_check = const_cast<Device &>(device).feature_check;
+    if (feature_check.shader_model_6_9_supported()) {
+        return shader_model_to_header_value(6u, 9u);
+    }
+    if (feature_check.shader_model_6_6_supported()) {
+        return shader_model_to_header_value(6u, 6u);
+    }
+    return shader_model_to_header_value(6u, 5u);
+}
+
+uint64_t native_device_supported_target_features(Device const &device) noexcept {
+    using lc::dxil::DxilTargetFeatureMask;
+    auto &feature_check = const_cast<Device &>(device).feature_check;
+    uint64_t mask = 0ull;
+    if (feature_check.wave_operation_supported()) {
+        mask |= static_cast<uint64_t>(DxilTargetFeatureMask::WaveOps);
+    }
+    if (feature_check.shader_model_6_6_supported()) {
+        // `[WaveSize]`/wave-size metadata became valid in Shader Model 6.6.
+        mask |= static_cast<uint64_t>(DxilTargetFeatureMask::WaveSizeControl);
+    }
+    if (feature_check.bindless_binding_supported()) {
+        mask |= static_cast<uint64_t>(DxilTargetFeatureMask::Bindless);
+    }
+    // M3b: the SM 6.6 64-bit atomic forms a kernel may require. A 64-bit atomic
+    // kernel persists this bit in its artifact, so a device that cannot run it must
+    // reject the cached container instead of binding it.
+    if (feature_check.int64_atomics_supported()) {
+        mask |= static_cast<uint64_t>(DxilTargetFeatureMask::Int64Atomics);
+    }
+    if (feature_check.raytracing_supported()) {
+        mask |= static_cast<uint64_t>(DxilTargetFeatureMask::InlineRayQuery);
+    }
+    // M4d-1: the exact device-side answer for the remaining artifact requirements,
+    // so a persisted `Native8Bit` / `Native16Bit` / `Float64` / `Dot2AddHalf` /
+    // `Dot4AddPacked` module is only bound to a device that can really run it.
+    if (feature_check.native_8bit_supported()) {
+        mask |= static_cast<uint64_t>(DxilTargetFeatureMask::Native8Bit);
+    }
+    if (feature_check.native_16bit_supported()) {
+        mask |= static_cast<uint64_t>(DxilTargetFeatureMask::Native16Bit);
+    }
+    if (feature_check.float64_supported()) {
+        mask |= static_cast<uint64_t>(DxilTargetFeatureMask::Float64);
+    }
+    if (feature_check.dot2_add_half_supported()) {
+        mask |= static_cast<uint64_t>(DxilTargetFeatureMask::Dot2AddHalf);
+    }
+    if (feature_check.dot4_add_packed_supported()) {
+        mask |= static_cast<uint64_t>(DxilTargetFeatureMask::Dot4AddPacked);
+    }
+    return mask;
+}
+
+vstd::vector<std::byte> ShaderSerializer::SerializeNative(
+    NativeShaderArtifactMetadata metadata,
+    vstd::span<shader_abi::Property const> properties,
     vstd::span<SavedArgument const> kernelArgs,
-    vstd::span<std::byte const> binByte,
+    vstd::span<std::byte const> codeBytes,
     vstd::MD5 const &checkMD5,
     vstd::MD5 const &typeMD5,
-    uint bindless_count,
-    uint validation_count,
+    uint bindlessCount,
+    uint validationCount,
     uint3 blockSize,
-    vstd::span<std::pair<vstd::string, Type const *> const> printers) {
+    vstd::span<std::pair<vstd::string, Type const *> const> printers,
+    vstd::vector<std::byte> *outRootSig) {
+    auto root_sig_blob = SerializeRootSig(properties, false);
+    vstd::span<std::byte const> root_sig{
+        reinterpret_cast<std::byte const *>(root_sig_blob->GetBufferPointer()),
+        root_sig_blob->GetBufferSize()};
+    if (outRootSig != nullptr) {
+        outRootSig->clear();
+        vstd::push_back_all(*outRootSig, root_sig);
+    }
+    return SerializeNativeRaw(
+        metadata, properties, kernelArgs, root_sig, codeBytes,
+        checkMD5, typeMD5, bindlessCount, validationCount, blockSize, printers);
+}
+
+ComputeShader *ShaderSerializer::DeSerializeNative(
+    vstd::string_view name,
+    luisa::string_view psoName,
+    CacheType cacheType,
+    Device *device,
+    luisa::BinaryIO const &streamFunc,
+    luisa::compute::Profiler *profiler,
+    vstd::optional<vstd::MD5> const &checkMD5,
+    vstd::optional<vstd::MD5> const &typeMD5,
+    vstd::vector<luisa::compute::Argument> &&bindings,
+    bool &clearCache) {
+    if (profiler) [[unlikely]] {
+        profiler->before_load_shader_bytecode(name);
+    }
+    auto binStream = read_binary_io(cacheType, &streamFunc, name);
+    if (binStream == nullptr) {
+        if (profiler) [[unlikely]] {
+            profiler->after_load_shader_bytecode(name, false);
+        }
+        return nullptr;
+    }
+    // Read the artifact in one go so parsing works on a flat, immutable buffer
+    // (the section views handed to `CreateRootSignature`/the PSO description point
+    // into it and must stay alive until the pipeline state exists).
+    auto blob = binStream->read(binStream->length());
+    ParsedNativeArtifact parsed;
+    vstd::string parse_error;
+    if (!ParseNativeArtifact(
+            {reinterpret_cast<std::byte const *>(blob.data()), blob.size()},
+            checkMD5,
+            typeMD5,
+            native_device_max_shader_model(*device),
+            native_device_supported_target_features(*device),
+            parsed,
+            &parse_error)) {
+        LUISA_VERBOSE("Native DXIL artifact '{}' rejected: {}", name, parse_error);
+        if (profiler) [[unlikely]] {
+            profiler->after_load_shader_bytecode(name, false);
+        }
+        return nullptr;
+    }
+    auto root_sig = DeSerializeRootSig(device->device, parsed.root_sig_bytes);
+    if (root_sig == nullptr) {
+        if (profiler) [[unlikely]] {
+            profiler->after_load_shader_bytecode(name, false);
+        }
+        return nullptr;
+    }
+    if (profiler) [[unlikely]] {
+        profiler->after_load_shader_bytecode(name, true);
+        profiler->before_load_shader_cache(name, psoName);
+    }
+    auto psoCode = [&] {
+        auto psoStream = streamFunc.read_shader_cache(psoName);
+        if (psoStream != nullptr && psoStream->length() > 0) {
+            return psoStream->read(~0ull);
+        }
+        return BinaryBlob{};
+    }();
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc = {};
+    psoDesc.NodeMask = 0;
+    psoDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+    if (device->feature_check.cluster_acceleration_structure_supported() &&
+        device->raytracing2) {
+        psoDesc.Flags |= D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS;
+    }
+    psoDesc.pRootSignature = root_sig.Get();
+    psoDesc.CS.pShaderBytecode = parsed.code_bytes.data();
+    psoDesc.CS.BytecodeLength = parsed.code_bytes.size_bytes();
+    psoDesc.CachedPSO.CachedBlobSizeInBytes = psoCode.size();
+    ComPtr<ID3D12PipelineState> pso;
+    auto create_pipe = [&] {
+        return device->device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
+    };
+    if (psoCode.empty()) {
+        clearCache = true;
+        psoDesc.CachedPSO.pCachedBlob = nullptr;
+        psoDesc.CachedPSO.CachedBlobSizeInBytes = 0;
+        if (profiler) [[unlikely]] {
+            profiler->after_load_shader_cache(name, psoName, false);
+            profiler->before_compile_shader_cache(name, psoName);
+        }
+        if (FAILED(create_pipe())) {
+            if (profiler) [[unlikely]] {
+                profiler->after_compile_shader_cache(name, psoName);
+            }
+            LUISA_WARNING("Native DXIL artifact '{}' cannot create a compute pipeline state.", name);
+            return nullptr;
+        }
+        if (profiler) [[unlikely]] {
+            profiler->after_compile_shader_cache(name, psoName);
+        }
+    } else {
+        psoDesc.CachedPSO.pCachedBlob = psoCode.data();
+        psoDesc.CachedPSO.CachedBlobSizeInBytes = psoCode.size();
+        auto pso_gen_result = create_pipe();
+        if (pso_gen_result != S_OK) {
+            if (profiler) [[unlikely]] {
+                profiler->after_load_shader_cache(name, psoName, false);
+                profiler->before_compile_shader_cache(name, psoName);
+            }
+            // PSO cache miss (driver/hardware mismatch): discard and rebuild.
+            clearCache = true;
+            LUISA_VERBOSE("{} pipeline cache illegal, discarded.", name);
+            psoDesc.CachedPSO.CachedBlobSizeInBytes = 0;
+            psoDesc.CachedPSO.pCachedBlob = nullptr;
+            if (FAILED(create_pipe())) {
+                if (profiler) [[unlikely]] {
+                    profiler->after_compile_shader_cache(name, psoName);
+                }
+                LUISA_WARNING("Native DXIL artifact '{}' cannot create a compute pipeline state.", name);
+                return nullptr;
+            }
+            if (profiler) [[unlikely]] {
+                profiler->after_compile_shader_cache(name, psoName);
+            }
+        } else if (profiler) [[unlikely]] {
+            profiler->after_load_shader_cache(name, psoName, true);
+        }
+    }
+    auto cs = new ComputeShader(
+        parsed.block_size,
+        device,
+        std::move(parsed.properties),
+        std::move(parsed.kernel_args),
+        std::move(bindings),
+        std::move(parsed.printers),
+        std::move(root_sig),
+        std::move(pso),
+        parsed.validation_count);
+    cs->_bindless_count = parsed.bindless_count;
+    return cs;
+}
+#endif// LUISA_ENABLE_XIR
+
+#ifndef LUISA_ENABLE_XIR
+vstd::vector<std::byte>
+    ShaderSerializer::Serialize(
+        vstd::span<shader_abi::Property const> properties,
+        vstd::span<SavedArgument const> kernelArgs,
+        vstd::span<std::byte const> binByte,
+        vstd::MD5 const &checkMD5,
+        vstd::MD5 const &typeMD5,
+        uint bindless_count,
+        uint validation_count,
+        uint3 blockSize,
+        vstd::span<std::pair<vstd::string, Type const *> const> printers) {
     using namespace shader_ser;
     vstd::vector<std::byte> result;
     result.reserve(sizeof(Header) + binByte.size_bytes() + properties.size_bytes() + kernelArgs.size_bytes() + kRootSigReserveSize);
@@ -100,7 +345,7 @@ ShaderSerializer::Serialize(
     return result;
 }
 vstd::vector<std::byte> ShaderSerializer::RasterSerialize(
-    vstd::span<hlsl::Property const> properties,
+    vstd::span<shader_abi::Property const> properties,
     vstd::span<SavedArgument const> kernelArgs,
     vstd::span<std::byte const> vertBin,
     vstd::span<std::byte const> pixelBin,
@@ -194,7 +439,7 @@ ComputeShader *ShaderSerializer::DeSerialize(
     size_t targetSize =
         header.rootSigBytes +
         header.codeBytes +
-        header.propertyCount * sizeof(hlsl::Property) +
+        header.propertyCount * sizeof(shader_abi::Property) +
         header.kernelArgCount * sizeof(SavedArgument);
     if (typeMD5 && (*typeMD5 != header.typeMD5)) [[unlikely]] {
         LUISA_WARNING("Shader {} arguments unmatch to requirement!", name);
@@ -270,7 +515,7 @@ ComputeShader *ShaderSerializer::DeSerialize(
             }
         }
     }
-    vstd::vector<hlsl::Property> properties;
+    vstd::vector<shader_abi::Property> properties;
     vstd::vector<SavedArgument> kernelArgs;
     luisa::enlarge_by(properties, header.propertyCount);
     luisa::enlarge_by(kernelArgs, header.kernelArgCount);
@@ -323,7 +568,7 @@ RasterShader *ShaderSerializer::RasterDeSerialize(
         header.rootSigBytes +
         header.vertCodeBytes +
         header.pixelCodeBytes +
-        header.propertyCount * sizeof(hlsl::Property) +
+        header.propertyCount * sizeof(shader_abi::Property) +
         header.kernelArgCount * sizeof(SavedArgument);
     if (typeMD5 && (*typeMD5 != header.typeMD5)) [[unlikely]] {
         LUISA_WARNING("Shader {} arguments unmatch to requirement!", name);
@@ -331,27 +576,10 @@ RasterShader *ShaderSerializer::RasterDeSerialize(
     }
     BinaryBlob binCode = binStream->read(targetSize);
     auto binPtr = binCode.data();
-    // auto psoDesc = RasterShader::get_state(
-    //     elements,
-    //     meshFormat,
-    //     state,
-    //     rtv,
-    //     dsv);
-
-    // vstd::vector<D3D12_INPUT_ELEMENT_DESC> elements;
-    // auto psoStream = streamFunc.read_shader_cache(psoName);
-    // if (psoStream != nullptr && psoStream->length() > 0) {
-    //     psoCode.push_back_uninitialized(psoStream->length());
-    //     psoStream->read({psoCode.data(), psoCode.size()});
-    //     psoDesc.CachedPSO = {
-    //         .pCachedBlob = psoCode.data(),
-    //         .CachedBlobSizeInBytes = psoCode.size()};
-    // }
     auto rootSig = DeSerializeRootSig(
         device->device,
         {reinterpret_cast<std::byte const *>(binPtr), header.rootSigBytes});
     binPtr += header.rootSigBytes;
-    // psoDesc.pRootSignature = rootSig.Get();
     vstd::vector<std::byte> vertBin;
     luisa::enlarge_by(vertBin, header.vertCodeBytes);
     std::memcpy(vertBin.data(), binPtr, header.vertCodeBytes);
@@ -360,31 +588,7 @@ RasterShader *ShaderSerializer::RasterDeSerialize(
     luisa::enlarge_by(pixelBin, header.pixelCodeBytes);
     std::memcpy(pixelBin.data(), binPtr, header.pixelCodeBytes);
     binPtr += header.pixelCodeBytes;
-    // ComPtr<ID3D12PipelineState> pso;
-    // auto createPipe = [&] {
-    //     return device->device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
-    // };
-
-    // use PSO cache
-    // if (psoCode.empty()) {
-    //     // No PSO
-    //     clearCache = true;
-    //     psoDesc.CachedPSO.pCachedBlob = nullptr;
-    //     ThrowIfFailed(createPipe());
-    // } else {
-    //     auto psoGenSuccess = createPipe();
-    //     if (psoGenSuccess != S_OK) {
-    //         // PSO cache miss(probably driver's version or hardware transformed), discard cache
-    //         clearCache = true;
-    //         LUISA_VERBOSE("{} pipeline cache illegal, discarded.", name);
-    //         if (pso == nullptr) {
-    //             psoDesc.CachedPSO.CachedBlobSizeInBytes = 0;
-    //             psoDesc.CachedPSO.pCachedBlob = nullptr;
-    //             ThrowIfFailed(createPipe());
-    //         }
-    //     }
-    // }
-    vstd::vector<hlsl::Property> properties;
+    vstd::vector<shader_abi::Property> properties;
     vstd::vector<SavedArgument> kernelArgs;
     luisa::enlarge_by(properties, header.propertyCount);
     luisa::enlarge_by(kernelArgs, header.kernelArgCount);
@@ -404,8 +608,10 @@ RasterShader *ShaderSerializer::RasterDeSerialize(
     s->_bindless_count = header.bindless_count;
     return s;
 }
+#endif// LUISA_ENABLE_XIR
+
 ComPtr<ID3DBlob> ShaderSerializer::SerializeRootSig(
-    vstd::span<hlsl::Property const> properties, bool isRasterShader,
+    vstd::span<shader_abi::Property const> properties, bool isRasterShader,
     bool append_object_id) {
     // The object-id parameter belongs to the raster path: a compute root signature
     // never had it, so the flag can only ever *remove* it (which is what a native
@@ -420,12 +626,12 @@ ComPtr<ID3DBlob> ShaderSerializer::SerializeRootSig(
     if (!spill) {
         for (auto &&var : properties) {
             switch (var.type) {
-                case hlsl::ShaderVariableType::UAVBufferHeap:
-                case hlsl::ShaderVariableType::UAVTextureHeap:
-                case hlsl::ShaderVariableType::CBVBufferHeap:
-                case hlsl::ShaderVariableType::SamplerHeap:
-                case hlsl::ShaderVariableType::SRVBufferHeap:
-                case hlsl::ShaderVariableType::SRVTextureHeap: {
+                case shader_abi::ShaderVariableType::UAVBufferHeap:
+                case shader_abi::ShaderVariableType::UAVTextureHeap:
+                case shader_abi::ShaderVariableType::CBVBufferHeap:
+                case shader_abi::ShaderVariableType::SamplerHeap:
+                case shader_abi::ShaderVariableType::SRVBufferHeap:
+                case shader_abi::ShaderVariableType::SRVTextureHeap: {
                     allRange.emplace_back();
                 } break;
                 default:
@@ -444,12 +650,12 @@ ComPtr<ID3DBlob> ShaderSerializer::SerializeRootSig(
                 spilledUavRanges.emplace_back(range);
             } else {
                 switch (var.type) {
-                    case hlsl::ShaderVariableType::UAVBufferHeap:
-                    case hlsl::ShaderVariableType::UAVTextureHeap:
-                    case hlsl::ShaderVariableType::CBVBufferHeap:
-                    case hlsl::ShaderVariableType::SamplerHeap:
-                    case hlsl::ShaderVariableType::SRVBufferHeap:
-                    case hlsl::ShaderVariableType::SRVTextureHeap: {
+                    case shader_abi::ShaderVariableType::UAVBufferHeap:
+                    case shader_abi::ShaderVariableType::UAVTextureHeap:
+                    case shader_abi::ShaderVariableType::CBVBufferHeap:
+                    case shader_abi::ShaderVariableType::SamplerHeap:
+                    case shader_abi::ShaderVariableType::SRVBufferHeap:
+                    case shader_abi::ShaderVariableType::SRVTextureHeap: {
                         allRange.emplace_back();
                     } break;
                     default:
@@ -464,42 +670,42 @@ ComPtr<ID3DBlob> ShaderSerializer::SerializeRootSig(
             continue;
         }
         switch (var.type) {
-            case hlsl::ShaderVariableType::SRVTextureHeap:
-            case hlsl::ShaderVariableType::SRVBufferHeap: {
+            case shader_abi::ShaderVariableType::SRVTextureHeap:
+            case shader_abi::ShaderVariableType::SRVBufferHeap: {
                 CD3DX12_DESCRIPTOR_RANGE &range = allRange[offset];
                 offset++;
                 range.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, var.array_size, var.register_index, var.space_index);
                 allParameter.emplace_back().InitAsDescriptorTable(1, &range);
             } break;
-            case hlsl::ShaderVariableType::CBVBufferHeap: {
+            case shader_abi::ShaderVariableType::CBVBufferHeap: {
                 CD3DX12_DESCRIPTOR_RANGE &range = allRange[offset];
                 offset++;
                 range.Init(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, var.array_size, var.register_index, var.space_index);
                 allParameter.emplace_back().InitAsDescriptorTable(1, &range);
             } break;
-            case hlsl::ShaderVariableType::SamplerHeap: {
+            case shader_abi::ShaderVariableType::SamplerHeap: {
                 CD3DX12_DESCRIPTOR_RANGE &range = allRange[offset];
                 offset++;
                 range.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, var.array_size, var.register_index, var.space_index);
                 allParameter.emplace_back().InitAsDescriptorTable(1, &range);
             } break;
-            case hlsl::ShaderVariableType::UAVTextureHeap:
-            case hlsl::ShaderVariableType::UAVBufferHeap: {
+            case shader_abi::ShaderVariableType::UAVTextureHeap:
+            case shader_abi::ShaderVariableType::UAVBufferHeap: {
                 CD3DX12_DESCRIPTOR_RANGE &range = allRange[offset];
                 offset++;
                 range.Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, var.array_size, var.register_index, var.space_index);
                 allParameter.emplace_back().InitAsDescriptorTable(1, &range);
             } break;
-            case hlsl::ShaderVariableType::ConstantBuffer:
+            case shader_abi::ShaderVariableType::ConstantBuffer:
                 allParameter.emplace_back().InitAsConstantBufferView(var.register_index, var.space_index);
                 break;
-            case hlsl::ShaderVariableType::ConstantValue:
+            case shader_abi::ShaderVariableType::ConstantValue:
                 allParameter.emplace_back().InitAsConstants(var.space_index, var.register_index);
                 break;
-            case hlsl::ShaderVariableType::StructuredBuffer:
+            case shader_abi::ShaderVariableType::StructuredBuffer:
                 allParameter.emplace_back().InitAsShaderResourceView(var.register_index, var.space_index);
                 break;
-            case hlsl::ShaderVariableType::RWStructuredBuffer:
+            case shader_abi::ShaderVariableType::RWStructuredBuffer:
                 allParameter.emplace_back().InitAsUnorderedAccessView(var.register_index, var.space_index);
                 break;
             default: LUISA_ASSUME(false); break;
@@ -531,7 +737,7 @@ ComPtr<ID3DBlob> ShaderSerializer::SerializeRootSig(
     return serializedRootSig;
 }
 size_t ShaderSerializer::SerializeRootSig(
-    vstd::span<hlsl::Property const> properties,
+    vstd::span<shader_abi::Property const> properties,
     vstd::vector<std::byte> &result,
     bool isRasterShader,
     bool append_object_id) {

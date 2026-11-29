@@ -15,7 +15,9 @@
 #include <luisa/core/stl/vector.h>
 #include <luisa/vstl/md5.h>
 
-#include "../common/hlsl/shader_property.h"
+// The binding metadata is target-neutral: it lives in `common/shader_abi`,
+// not in the legacy HLSL codegen module.
+#include "../common/shader_abi/shader_property.h"
 #include "../common/spirv/spirv_codegen/target_feature_mask.h"
 
 namespace lc::vk::detail {
@@ -352,12 +354,12 @@ inline constexpr size_t pipeline_cache_header_version_one_byte_size =
 }
 
 [[nodiscard]] inline bool valid_indirect_dispatch_property_contract(
-    luisa::span<const hlsl::Property> properties,
+    luisa::span<const shader_abi::Property> properties,
     bool allow_indirect_dispatch) noexcept {
     auto count = uint32_t{0u};
     for (auto property : properties) {
         if (property.type !=
-            hlsl::ShaderVariableType::SPIRVIndirectDispatch) {
+            shader_abi::ShaderVariableType::SPIRVIndirectDispatch) {
             continue;
         }
         if (!allow_indirect_dispatch || ++count > 1u) { return false; }

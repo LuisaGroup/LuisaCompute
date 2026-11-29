@@ -30,9 +30,9 @@ namespace {
     return spirv;
 }
 
-[[nodiscard]] vstd::vector<hlsl::Property>
+[[nodiscard]] vstd::vector<shader_abi::Property>
 builtin_buffer_properties() noexcept {
-    vstd::vector<hlsl::Property> properties;
+    vstd::vector<shader_abi::Property> properties;
     properties.reserve(detail::vulkan_builtin_buffer_properties.size());
     for (auto property : detail::vulkan_builtin_buffer_properties) {
         properties.emplace_back(property);

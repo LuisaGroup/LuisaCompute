@@ -31,7 +31,7 @@ int main(int argc, char *argv[]) {
     };
 
     "vk_builtin_pipeline_contract_is_explicit"_test = [] {
-        using lc::hlsl::ShaderVariableType;
+        using lc::shader_abi::ShaderVariableType;
         using lc::vk::detail::VulkanBuiltinKernel;
         using lc::vk::detail::vulkan_builtin_buffer_properties;
         using lc::vk::detail::vulkan_builtin_kernel_contract;

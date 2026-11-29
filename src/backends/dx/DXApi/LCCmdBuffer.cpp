@@ -8,7 +8,9 @@
 #include <Resource/ClusterAccel.h>
 #include <DXApi/LCSwapChain.h>
 #include "../../common/command_reorder_visitor.h"
+#ifndef LUISA_ENABLE_XIR
 #include <Shader/RasterShader.h>
+#endif// LUISA_ENABLE_XIR
 #include <luisa/core/stl/variant.h>
 #include <luisa/core/stl/hash.h>
 #include <luisa/runtime/buffer.h>
@@ -20,7 +22,9 @@
 #include <luisa/runtime/swapchain.h>
 #include <Resource/SparseTexture.h>
 #include <luisa/backends/ext/dx_custom_cmd.h>
+#ifndef LUISA_ENABLE_XIR
 #include <DXApi/native_shader_ext.h>
+#endif// LUISA_ENABLE_XIR
 #include "../../common/shader_print_formatter.h"
 #ifdef LCDX_ENABLE_WINPIX
 #include <WinPixEventRuntime/pix3.h>
@@ -196,10 +200,17 @@ public:
         }
         void operator()(Argument::Buffer const &bf) {
             auto res = reinterpret_cast<Buffer const *>(bf.handle);
+            // A custom-tag buffer argument (`IndirectDispatchBuffer`) carries its
+            // *slot capacity* in `bf.size` rather than a byte count, so the
+            // barrier range must use the real byte size of the resource.
+            const size_t view_bytes =
+                arg->tag == Type::Tag::CUSTOM ?
+                    res->GetByteSize() - bf.offset :
+                    static_cast<size_t>(bf.size);
             if (((uint)arg->var_usage & (uint)Usage::WRITE) != 0) {
                 LUISA_ASSERT(is_device_buffer(res), "Unordered access buffer can not be host-buffer.");
                 self->state_tracker->Record(
-                    BufferView{res, bf.offset, bf.size},
+                    BufferView{res, bf.offset, view_bytes},
                     uav_usage);
                 // self->state_tracker->RecordState(
                 //     res,
@@ -208,7 +219,7 @@ public:
             } else {
                 if (is_device_buffer(res))
                     self->state_tracker->Record(
-                        BufferView{res, bf.offset, bf.size},
+                        BufferView{res, bf.offset, view_bytes},
                         read_usage);
                 else {
                     LUISA_ASSERT(res->get_tag() == Resource::Tag::UploadBuffer, "Only upload-buffer allowed as shader's resource.");
@@ -665,15 +676,18 @@ public:
             case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
                 visit(static_cast<DXCustomCmd const *>(cmd));
                 break;
+#ifndef LUISA_ENABLE_XIR
             case to_underlying(CustomCommandUUID::NATIVE_SHADER_DISPATCH):
                 preprocess_native_shader_dispatch(
                     static_cast<NativeShaderDispatchCommand const *>(cmd));
                 break;
+#endif// LUISA_ENABLE_XIR
             default:
                 LUISA_ERROR("Custom command not supported by this queue.");
         }
     }
 
+#ifndef LUISA_ENABLE_XIR
     // Native shader dispatch: record the declared resource states so that the
     // enhanced-barrier tracker inserts the right transitions. The declared
     // usages are the same contract the command-reorder pass relies on. Only
@@ -778,62 +792,11 @@ public:
         }
     }
 
+#endif// LUISA_ENABLE_XIR
     void visit(const DrawRasterSceneCommand *cmd) noexcept {
-        auto rtvs = cmd->rtv_texs();
-        auto dsv = cmd->dsv_tex();
-        if (cmd->is_native_shader()) {
-            // No `RasterShader` saved-argument table and no `_Args` block: the
-            // uniforms travel as root 32-bit constants, which the encoding pass
-            // writes from the launcher's argument buffer directly. Neither the
-            // staging buffer nor the `arg_vecs`/`buffer_vec` cursor pair is
-            // touched, and the encoding pass skips its matching `buffer_vec++`
-            // (see `LCCmdVisitor::visit(DrawRasterSceneCommand const *)`).
-            preprocess_native_raster_usages(cmd);
-        } else {
-            auto cs = reinterpret_cast<RasterShader *>(cmd->handle());
-            uniform_align(32);
-            size_t beforeSize = arg_buffer->size();
-            pending_validations.clear();
-            decode_cmd(cmd->arguments(), Visitor{this, cs->args().data(), *cmd, true, cs->validation_count()});
-            // `_validate_*` fields trail all uniform fields in `_Args`
-            // (see GenerateCBuffer): append the collected bounds last.
-            for (auto bound : pending_validations) {
-                emplace_data(bound, /*alignment=*/4);
-            }
-            size_t afterSize = arg_buffer->size();
-            if (!state_only) {
-                arg_vecs->emplace_back(beforeSize, afterSize - beforeSize);
-            }
-        }
-
-        for (auto &&mesh : cmd->scene()) {
-            for (auto &&v : mesh.vertex_buffers()) {
-                state_tracker->Record(
-                    BufferView(reinterpret_cast<Buffer *>(v.handle()), v.offset(), v.size()),
-                    EnhancedBarrierTracker::Usage::VertexRead);
-            }
-            auto &&i = mesh.index();
-            if (i.index() == 0) {
-                auto &&idx = luisa::get<0>(i);
-                state_tracker->Record(
-                    BufferView(reinterpret_cast<Buffer *>(idx.handle()), idx.offset_bytes(), idx.size_bytes()),
-                    EnhancedBarrierTracker::Usage::IndexRead);
-            }
-        }
-        for (auto &&i : rtvs) {
-            state_tracker->Record(
-                EnhancedBarrierTracker::TexView(
-                    reinterpret_cast<TextureBase *>(i.handle),
-                    i.level),
-                EnhancedBarrierTracker::Usage::RenderTarget);
-        }
-        if (dsv.handle != ~0ull) {
-            state_tracker->Record(
-                EnhancedBarrierTracker::TexView(
-                    reinterpret_cast<TextureBase *>(dsv.handle),
-                    dsv.level),
-                EnhancedBarrierTracker::Usage::DepthWrite);
-        }
+        static_cast<void>(cmd);
+        LUISA_ERROR("DirectX raster shaders are not enabled in the native "
+                    "XIR-to-DXIL profile yet.");
     }
 };
 #ifdef LCDX_ENABLE_WINPIX
@@ -1026,8 +989,14 @@ public:
 
         void operator()(Argument::Buffer const &bf) {
             auto res = reinterpret_cast<Buffer const *>(bf.handle);
+            // A custom-tag buffer (`IndirectDispatchBuffer`) stores its slot
+            // capacity in `bf.size`, so the bound UAV view must span the whole
+            // buffer in bytes (1 + 7 * capacity elements), never `capacity / 4`.
             const uint64 byte_size =
-                bf.size > 0u ? bf.size : (res->GetByteSize() - bf.offset);
+                arg->tag == Type::Tag::CUSTOM ?
+                    (res->GetByteSize() - bf.offset) :
+                    (bf.size > 0u ? bf.size :
+                                    (res->GetByteSize() - bf.offset));
             self->bind_props->emplace_back(
                 BufferView(res, bf.offset, byte_size));
             ++arg;
@@ -1180,7 +1149,7 @@ public:
                     BufferView(count_buffer.buffer, count_buffer.offset, count_buffer.byteSize),
                     EnhancedBarrierTracker::Usage::ComputeUAV);
                 state_tracker->Record(
-                    BufferView(data_buffer.buffer, count_buffer.offset, count_buffer.byteSize),
+                    BufferView(data_buffer.buffer, data_buffer.offset, data_buffer.byteSize),
                     EnhancedBarrierTracker::Usage::ComputeUAV);
                 state_tracker->UpdateState(&barrier_callback);
                 bind_props->emplace_back(count_buffer);
@@ -1225,7 +1194,7 @@ public:
                 BufferView(count_buffer.buffer, count_buffer.offset, count_buffer.byteSize),
                 EnhancedBarrierTracker::Usage::CopySource);
             state_tracker->Record(
-                BufferView(data_buffer.buffer, count_buffer.offset, count_buffer.byteSize),
+                BufferView(data_buffer.buffer, data_buffer.offset, data_buffer.byteSize),
                 EnhancedBarrierTracker::Usage::CopySource);
             state_tracker->UpdateState(&barrier_callback);
             bd->copy_buffer(count_buffer.buffer, readback_count_buffer.buffer, count_buffer.offset, readback_count_buffer.offset, sizeof(uint));
@@ -1247,15 +1216,17 @@ public:
                 size_t offset = 0;
                 const auto ptr = data.data();
                 const auto end = data.size();
-                while (offset < end) {
+                while (offset + sizeof(uint32_t) <= end) {
                     uint flagTypeIdx = *reinterpret_cast<uint32_t *>(ptr + offset);
+                    if (flagTypeIdx >= printers.size()) { break; }
                     auto &type = printers[flagTypeIdx];
-                    ShaderPrintFormatter formatter{type.first, type.second, false};
-                    luisa::string result;
                     auto align = std::max<size_t>(4, type.second->alignment());
-                    formatter(result, {ptr + offset + align, type.second->size()});
                     size_t ele_size = align + type.second->size();
                     ele_size = ((ele_size + 15ull) & (~15ull));
+                    if (ele_size == 0u || offset + ele_size > end) { break; }
+                    ShaderPrintFormatter formatter{type.first, type.second, false};
+                    luisa::string result;
+                    formatter(result, {ptr + offset + align, type.second->size()});
                     offset += ele_size;
                     (*logger)(result);
                 }
@@ -1559,178 +1530,21 @@ public:
             case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
                 visit(static_cast<DXCustomCmd const *>(cmd));
                 break;
+#ifndef LUISA_ENABLE_XIR
             case to_underlying(CustomCommandUUID::NATIVE_SHADER_DISPATCH):
                 encode_native_shader_dispatch(
                     lc_device, bd,
                     static_cast<NativeShaderDispatchCommand const *>(cmd));
                 break;
+#endif// LUISA_ENABLE_XIR
             default:
                 LUISA_ERROR("Custom command not supported by this queue.");
         }
     }
     void visit(const DrawRasterSceneCommand *cmd) noexcept {
-#ifdef LCDX_ENABLE_WINPIX
-        PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(), "Draw raster command");
-        auto dispose_pix = vstd::scope_exit([&]() {
-            PIXEndEvent(bd->get_cb()->cmd_list());
-        });
-#endif
-        bind_props->clear();
-        auto cmdList = bd->get_cb()->cmd_list();
-        auto rtvs = cmd->rtv_texs();
-        auto dsv = cmd->dsv_tex();
-        DepthFormat dsvFormat{DepthFormat::None};
-        // TODO:Set render target
-        // Set viewport
-        auto alloc = bd->get_cb()->get_alloc();
-        {
-            D3D12_VIEWPORT view;
-            auto &&viewport = cmd->viewport();
-            view.MinDepth = 0;
-            view.MaxDepth = 1;
-            view.TopLeftX = static_cast<FLOAT>(viewport.start.x);
-            view.TopLeftY = static_cast<FLOAT>(viewport.start.y);
-            view.Width = static_cast<FLOAT>(viewport.size.x);
-            view.Height = static_cast<FLOAT>(viewport.size.y);
-            cmdList->RSSetViewports(1, &view);
-            RECT rect{
-                .left = static_cast<int>(view.TopLeftX + 0.4999f),
-                .top = static_cast<int>(view.TopLeftY + 0.4999f),
-                .right = static_cast<int>(view.TopLeftX + view.Width + 0.4999f),
-                .bottom = static_cast<int>(view.TopLeftY + view.Height + 0.4999f)};
-            cmdList->RSSetScissorRects(1, &rect);
-        }
-        GFXFormat rtvFormats[8];
-        {
-
-            D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle;
-            D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle;
-            D3D12_CPU_DESCRIPTOR_HANDLE *dsvHandlePtr = nullptr;
-            if (!rtvs.empty()) {
-                auto chunk = alloc->rtv_allocator.allocate(rtvs.size());
-                auto descHeap = reinterpret_cast<DescriptorHeap *>(chunk.handle);
-                rtvHandle = descHeap->hCPU(chunk.offset);
-                for (auto i : vstd::range(static_cast<int64>(rtvs.size()))) {
-                    auto &&rtv = rtvs[i];
-                    auto tex = reinterpret_cast<TextureBase *>(rtv.handle);
-                    rtvFormats[i] = tex->Format();
-                    D3D12_RENDER_TARGET_VIEW_DESC viewDesc{
-                        .Format = static_cast<DXGI_FORMAT>(rtvFormats[i]),
-                        .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D};
-                    viewDesc.Texture2D = {
-                        .MipSlice = rtv.level,
-                        .PlaneSlice = 0};
-                    descHeap->CreateRTV(tex->GetResource(), viewDesc, chunk.offset + i);
-                }
-            }
-            if (dsv.handle != ~0ull) {
-                dsvHandlePtr = &dsvHandle;
-                auto chunk = alloc->dsv_allocator.allocate(1);
-                auto descHeap = reinterpret_cast<DescriptorHeap *>(chunk.handle);
-                dsvHandle = descHeap->hCPU(chunk.offset);
-                auto tex = reinterpret_cast<TextureBase *>(dsv.handle);
-                D3D12_DEPTH_STENCIL_VIEW_DESC viewDesc{
-                    .Format = static_cast<DXGI_FORMAT>(tex->Format()),
-                    .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D,
-                    .Flags = D3D12_DSV_FLAG_NONE};
-                viewDesc.Texture2D.MipSlice = dsv.level;
-                device->device->CreateDepthStencilView(tex->GetResource(), &viewDesc, dsvHandle);
-                dsvFormat = DepthBuffer::GFXFormatToDepth(tex->Format());
-            }
-            cmdList->OMSetRenderTargets(rtvs.size(), &rtvHandle, true, dsvHandlePtr);
-        }
-        RasterShader *shader = nullptr;
-        if (cmd->is_native_shader()) {
-            // Resolve the handle through the extension's registry *before*
-            // dereferencing it: a native raster handle is an instance the
-            // extension owns, so an unregistered one must be reported instead of
-            // being cast to a `RasterShader`.
-            NativeRasterShaderState state;
-            if (!find_native_raster_shader(lc_device, cmd->handle(), state)) { return; }
-            shader = state.shader;
-        } else {
-            shader = reinterpret_cast<RasterShader *>(cmd->handle());
-        }
-        auto rasterState = cmd->raster_state();
-        auto pso = shader->get_pso({rtvFormats, rtvs.size()}, cmd->mesh_format(), dsvFormat, rasterState);
-        if (cmd->is_native_shader()) {
-            // The native route binds its own root signature, pipeline state, one
-            // root resource view per reflected binding, and the launcher's uniform
-            // blob as root 32-bit constants. It has no `_Args` staging buffer, no
-            // sampler heap and no bindless tables, so it consumes no `arg_vecs`
-            // entry here - the preprocessing pass skipped creating one.
-            if (!encode_native_raster_draw(lc_device, bd, cmd, pso)) { return; }
-        } else {
-            auto &&tempBuffer = *buffer_vec;
-            buffer_vec++;
-            bind_props->emplace_back(DescriptorHeapView(device->sampler_heap.get()));
-            if (tempBuffer.second > 0) {
-                bind_props->emplace_back(BufferView(arg_buffer.buffer, arg_buffer.offset + tempBuffer.first, tempBuffer.second));
-            }
-            auto global_heapView = DescriptorHeapView(device->global_heap.get());
-            vstd::push_back_func(*bind_props, shader->bindless_count(), [&] { return global_heapView; });
-            decode_cmd(cmd->arguments(), Visitor{this, shader->args().data()});
-            bd->set_raster_shader(shader, pso, *bind_props);
-        }
-        if (rasterState.stencil_state.enable_stencil) {
-            cmdList->OMSetStencilRef(
-                rasterState.stencil_state.reference);
-        }
-        cmdList->IASetPrimitiveTopology([&] {
-            switch (rasterState.topology) {
-                case TopologyType::Line:
-                    return D3D_PRIMITIVE_TOPOLOGY_LINELIST;
-                case TopologyType::Point:
-                    return D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
-                default:
-                    return D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-            }
-        }());
-        auto &&meshes = cmd->scene();
-        auto propCount = shader->properties().size();
-        for (auto idx : vstd::range(static_cast<int64>(meshes.size()))) {
-            auto &&mesh = meshes[idx];
-            if (cmd->is_native_shader()) {
-                // A native raster shader reads the object id from the dword it
-                // reserved at the front of its own root-constant block, and only
-                // when it reserved one (the DSL path's separate appended parameter
-                // does not exist here).
-                encode_native_raster_object_id(lc_device, bd, cmd, mesh.object_id());
-            } else {
-                cmdList->SetGraphicsRoot32BitConstant(propCount, mesh.object_id(), 0);
-            }
-            vbv->clear();
-            auto src = mesh.vertex_buffers();
-            vstd::push_back_func(
-                *vbv,
-                src.size(),
-                [&](size_t i) {
-                    auto &e = src[i];
-                    auto bf = reinterpret_cast<Buffer *>(e.handle());
-                    return D3D12_VERTEX_BUFFER_VIEW{
-                        .BufferLocation = bf->GetAddress() + e.offset(),
-                        .SizeInBytes = static_cast<uint>(e.size()),
-                        .StrideInBytes = static_cast<uint>(e.stride())};
-                });
-            cmdList->IASetVertexBuffers(0, vbv->size(), vbv->data());
-            auto const &i = mesh.index();
-
-            luisa::visit(
-                [&]<typename T>(T const &i) {
-                    if constexpr (std::is_same_v<T, uint>) {
-                        cmdList->DrawInstanced(i, mesh.instance_count(), mesh.vertex_offset(), mesh.base_instance());
-                    } else {
-                        auto bf = reinterpret_cast<Buffer *>(i.handle());
-                        D3D12_INDEX_BUFFER_VIEW idx{
-                            .BufferLocation = bf->GetAddress() + i.offset_bytes(),
-                            .SizeInBytes = static_cast<uint>(i.size_bytes()),
-                            .Format = DXGI_FORMAT_R32_UINT};
-                        cmdList->IASetIndexBuffer(&idx);
-                        cmdList->DrawIndexedInstanced(i.size_bytes() / sizeof(uint), mesh.instance_count(), 0, mesh.vertex_offset(), mesh.base_instance());
-                    }
-                },
-                i);
-        }
+        static_cast<void>(cmd);
+        LUISA_ERROR("DirectX raster shaders are not enabled in the native "
+                    "XIR-to-DXIL profile yet.");
     }
 };
 
@@ -1967,6 +1781,7 @@ void LCCmdBuffer::_execute_chunk(
                         // constants, so it stages no `_Args`/uniform bytes at all
                         // (and has no `_validate_*` payload): its only cost is the
                         // size it does not add here.
+#ifndef LUISA_ENABLE_XIR
                         if (!c->is_native_shader()) {
                             auto rs = reinterpret_cast<RasterShader *>(c->handle());
                             uniform_size = CalcAlign(uniform_size, 32);
@@ -1977,6 +1792,7 @@ void LCCmdBuffer::_execute_chunk(
                                 uniform_size += rs->validation_count() * sizeof(uint);
                             }
                         }
+#endif// LUISA_ENABLE_XIR
                     }
                 } break;
             }

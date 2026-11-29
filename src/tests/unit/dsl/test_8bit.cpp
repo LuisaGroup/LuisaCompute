@@ -7,11 +7,13 @@
 #include <luisa/runtime/stream.h>
 #include <luisa/runtime/buffer.h>
 #include <luisa/dsl/sugar.h>
-#ifdef _WIN32
-// see note in DX backend `Device.cpp` and `src/tests/integration/runtime/test_work_graph.cpp`
-extern "C" __declspec(dllexport) const uint32_t D3D12SDKVersion = 619;
-extern "C" __declspec(dllexport) const char *D3D12SDKPath = ".\\D3D12\\";
-#endif
+// M4d-1: this test does not pin an app-local D3D12 Agility SDK. Exporting
+// `D3D12SDKVersion` from the executable makes `D3D12CreateDevice` load a matching
+// `D3D12Core.dll` from the app-local path and fail when it is not deployed, which is a
+// machine-deployment detail rather than a property of the 8-bit contract under test.
+// The 8-bit module itself is an emulated `cs_6_5` module here and an SM 6.9
+// requirement on an SM 6.9 device (`one_byte_is_structured`), so the inbox runtime
+// covers every case this test exercises.
 
 using namespace luisa;
 using namespace luisa::compute;

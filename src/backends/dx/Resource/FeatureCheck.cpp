@@ -17,9 +17,22 @@ void FeatureCheck::check(Device const *device) {
         HRESULT hr = d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
         if (SUCCEEDED(hr)) {
             _flags.bindless_binding_supported = (options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3);
+            // M4d-1: hardware double precision, which is exactly what a `Float64`
+            // DXIL artifact depends on.
+            _flags.float64_supported = options.DoublePrecisionFloatShaderOps != FALSE;
         } else {
             _flags.bindless_binding_supported = false;
+            _flags.float64_supported = false;
         }
+    }
+    // M4d-1: native 16-bit shader operations (D3D12_OPTIONS4). A `Native16Bit`
+    // artifact (half/i16 arithmetic) cannot run without it.
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS4 options4 = {};
+        HRESULT hr = d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4,
+                                                    &options4, sizeof(options4));
+        _flags.native_16bit_supported =
+            SUCCEEDED(hr) && options4.Native16BitShaderOpsSupported != FALSE;
     }
 
     // Check Ray-Tracing support (Tier 1.0 for accel structure, Tier 1.1 for ray query)
@@ -60,10 +73,29 @@ void FeatureCheck::check(Device const *device) {
             _wave_lane_count_min = options1.WaveLaneCountMin;
             _wave_lane_count_max = options1.WaveLaneCountMax;
             _flags.wave_operation_supported = (options1.WaveLaneCountMax > 0);
+            // OPTIONS1 also reports whether 64-bit integer atomic operations are
+            // available. The hardware bit alone is not enough: the DXIL 64-bit
+            // atomic forms are Shader Model 6.6, so the capability is only
+            // reported when the device also exposes that model (the shader-model
+            // probe below runs afterwards, so the final value is resolved at the
+            // end of `check`).
+            _int64_shader_ops = options1.Int64ShaderOps != FALSE;
         } else {
             _wave_lane_count_min = 0;
             _wave_lane_count_max = 0;
             _flags.wave_operation_supported = false;
+            _int64_shader_ops = false;
+        }
+    }
+
+    // Check 64-bit integer atomics on group-shared memory (D3D12_OPTIONS9)
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS9 options9 = {};
+        HRESULT hr = d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &options9, sizeof(options9));
+        if (SUCCEEDED(hr)) {
+            _int64_group_shared_atomics = options9.AtomicInt64OnGroupSharedSupported != FALSE;
+        } else {
+            _int64_group_shared_atomics = false;
         }
     }
 
@@ -116,6 +148,14 @@ void FeatureCheck::check(Device const *device) {
             }
         }
     }
+
+    // Resolve the 64-bit atomic capabilities against the shader model that was
+    // just probed: both the hardware bits and SM 6.6 are required, and a
+    // group-shared (TGSM) 64-bit atomic also needs the plain 64-bit atomic form.
+    _flags.int64_atomics_supported =
+        _int64_shader_ops && shader_model_6_6_supported();
+    _flags.int64_group_shared_atomics_supported =
+        _flags.int64_atomics_supported && _int64_group_shared_atomics;
 }
 
 }// namespace lc::dx

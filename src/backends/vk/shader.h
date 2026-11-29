@@ -6,7 +6,9 @@
 #include "layout_intern.h"
 #include "descriptor_update_template.h"
 #include <volk.h>
-#include "../common/hlsl/shader_property.h"
+// The binding metadata is target-neutral: it lives in `common/shader_abi`,
+// not in the legacy HLSL codegen module.
+#include "../common/shader_abi/shader_property.h"
 #include <luisa/ast/type_registry.h>
 #include <luisa/runtime/rhi/argument.h>
 #include "buffer.h"
@@ -63,7 +65,7 @@ protected:
     // PSO/blob cache key out of the structure instead of an address.
     vstd::vector<detail::InternedLayout> _desc_set_layout_interned;
     detail::InternedLayout _pipeline_layout_interned;
-    vstd::vector<hlsl::Property> _binds;
+    vstd::vector<shader_abi::Property> _binds;
     vstd::vector<Argument> _captured;
     vstd::vector<SavedArgument> _saved_arguments;
     vstd::vector<std::pair<luisa::string, luisa::compute::Type const *>> _printers;
@@ -99,7 +101,7 @@ protected:
     uint32_t _local_descriptor_binding_count{};
     uint32_t _resource_argument_binding_offset{};
     size_t _buffer_metadata_count{0u};
-    vstd::vector<const hlsl::Property *> _local_descriptor_properties;
+    vstd::vector<const shader_abi::Property *> _local_descriptor_properties;
     detail::ShaderCodegenDialect _codegen_dialect{
         detail::ShaderCodegenDialect::HLSL_SPIRV};
     // Plan P2.2: the descriptor-update templates of this shader's set 0, keyed
@@ -145,7 +147,7 @@ public:
     // names the pre-P1.3 per-shader blob that is read as an add-only seed; the
     // cache itself is device-scoped now, so nothing serializes per shader.
     [[nodiscard]] virtual uint64_t pipeline_cache_identity() const noexcept { return 0u; }
-    auto binds() const { return vstd::span<const hlsl::Property>{_binds}; }
+    auto binds() const { return vstd::span<const shader_abi::Property>{_binds}; }
     auto captured() const { return vstd::span<const Argument>{_captured}; }
     auto desc_set_layout() const { return vstd::span{_desc_set_layout}; }
     auto saved_arguments() const { return vstd::span{_saved_arguments}; }
@@ -218,7 +220,7 @@ public:
     [[nodiscard]] size_t buffer_metadata_count() const noexcept {
         return _buffer_metadata_count;
     }
-    [[nodiscard]] const hlsl::Property *local_descriptor_property(
+    [[nodiscard]] const shader_abi::Property *local_descriptor_property(
         uint32_t binding) const noexcept {
         return binding < _local_descriptor_properties.size() ?
                    _local_descriptor_properties[binding] :
@@ -233,7 +235,7 @@ public:
         ShaderTag tag,
         vstd::vector<Argument> &&captured,
         vstd::vector<SavedArgument> &&saved_arguments,
-        vstd::span<hlsl::Property const> binds,
+        vstd::span<shader_abi::Property const> binds,
         bool use_tex2d_bindless,
         bool use_tex3d_bindless,
         bool use_buffer_bindless,

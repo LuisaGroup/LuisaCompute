@@ -1,0 +1,111 @@
+#version 450
+
+// Vulkan built-in: acceleration-structure instance update.
+//
+// Native GLSL 450 port of the retired `accel_process.comp.hlsl` (plan 08 §5:
+// the glslang HLSL front end is forbidden for internal builtins). The ABI
+// below is bit-for-bit identical to the module the HLSL source used to
+// produce, because `builtin_kernel.cpp` and `vulkan_builtin_contract.h`
+// hand-write the matching descriptor set/ push-constant layout:
+//
+//   * set = 0, binding = 0 : `StructuredBuffer<InputInst>   : register(t0)`
+//   * set = 0, binding = 1 : `RWStructuredBuffer<MeshInst>  : register(u1)`
+//   * push constants        : 2 x uint (8 bytes): dispatch_count, instance_count
+//   * local size            : (LC_VULKAN_ACCEL_BLOCK_SIZE, 1, 1)
+//
+// `InputInst` is 64 bytes (offsets 0/16/32/48/56/60, mirroring the host-side
+// `VulkanAccelUpdateInput` static_asserts) and `MeshInst` is 64 bytes
+// (offsets 0/16/32/48/52/56). std430 keeps exactly that packing, so no 64-bit
+// arithmetic type is needed: the device address stays a pair of 32-bit words.
+
+#extension GL_GOOGLE_include_directive : require
+
+// Keep packed field masks and update flags synchronized with the host ABI.
+#define LC_VULKAN_ACCEL_UPDATE_LAYOUT(shader_name, cpp_name, value) \
+    const uint LC_VULKAN_ACCEL_##shader_name = value;
+#include "vulkan_accel_update_layout.def"
+#undef LC_VULKAN_ACCEL_UPDATE_LAYOUT
+
+const uint LC_VULKAN_ACCEL_FLAG_OPAQUE =
+    LC_VULKAN_ACCEL_FLAG_OPAQUE_ON |
+    LC_VULKAN_ACCEL_FLAG_OPAQUE_OFF;
+
+layout(local_size_x = LC_VULKAN_ACCEL_BLOCK_SIZE,
+       local_size_y = 1u,
+       local_size_z = 1u) in;
+
+struct MeshInst {
+    vec4 p0;
+    vec4 p1;
+    vec4 p2;
+    uint instance_id_mask;
+    uint contribution_offset_flags;
+    uvec2 accel_struct_ptr;
+};
+
+struct InputInst {
+    vec4 p0;
+    vec4 p1;
+    vec4 p2;
+    uvec2 mesh;
+    uint index_visibility;
+    uint user_id_flags;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer SetBuffer {
+    InputInst set_buffer[];
+};
+
+layout(std430, set = 0, binding = 1) buffer InstBuffer {
+    MeshInst inst_buffer[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint dispatch_count;
+    uint instance_count;
+} pc;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.dispatch_count) { return; }
+    InputInst value = set_buffer[id];
+    uint index = value.index_visibility & LC_VULKAN_ACCEL_INDEX_MASK;
+    if (index >= pc.instance_count) { return; }
+    uint visibility =
+        (value.index_visibility >> LC_VULKAN_ACCEL_HIGH_BYTE_SHIFT) &
+        LC_VULKAN_ACCEL_BYTE_MASK;
+    uint user_id = value.user_id_flags & LC_VULKAN_ACCEL_INDEX_MASK;
+    uint flags =
+        (value.user_id_flags >> LC_VULKAN_ACCEL_HIGH_BYTE_SHIFT) &
+        LC_VULKAN_ACCEL_BYTE_MASK;
+    if ((flags & LC_VULKAN_ACCEL_FLAG_TRANSFORM) != 0u) {
+        inst_buffer[index].p0 = value.p0;
+        inst_buffer[index].p1 = value.p1;
+        inst_buffer[index].p2 = value.p2;
+    }
+    if ((flags & LC_VULKAN_ACCEL_FLAG_VISIBILITY) != 0u) {
+        uint packed = inst_buffer[index].instance_id_mask;
+        inst_buffer[index].instance_id_mask =
+            (packed & LC_VULKAN_ACCEL_INDEX_MASK) |
+            (visibility << LC_VULKAN_ACCEL_HIGH_BYTE_SHIFT);
+    }
+    if ((flags & LC_VULKAN_ACCEL_FLAG_USER_ID) != 0u) {
+        uint packed = inst_buffer[index].instance_id_mask;
+        inst_buffer[index].instance_id_mask =
+            (packed & LC_VULKAN_ACCEL_HIGH_BYTE_MASK) | user_id;
+    }
+    uint contribution_flags =
+        inst_buffer[index].contribution_offset_flags &
+        LC_VULKAN_ACCEL_HIGH_BYTE_MASK;
+    if ((flags & LC_VULKAN_ACCEL_FLAG_OPAQUE) != 0u) {
+        contribution_flags =
+            ((flags & LC_VULKAN_ACCEL_FLAG_OPAQUE_ON) != 0u ?
+                 LC_VULKAN_ACCEL_INSTANCE_FORCE_OPAQUE :
+                 LC_VULKAN_ACCEL_INSTANCE_FORCE_NO_OPAQUE) <<
+            LC_VULKAN_ACCEL_HIGH_BYTE_SHIFT;
+    }
+    inst_buffer[index].contribution_offset_flags = contribution_flags;
+    if ((flags & LC_VULKAN_ACCEL_FLAG_MESH) != 0u) {
+        inst_buffer[index].accel_struct_ptr = value.mesh;
+    }
+}

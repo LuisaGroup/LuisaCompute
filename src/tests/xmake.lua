@@ -88,20 +88,94 @@ test_proj("test_vk_cuda_command_owns_blob", "unit/ext/test_vk_cuda_command_owns_
 if has_config("lc_vk_cuda_interop") and has_config("lc_cuda_backend") then
     test_proj("test_vk_cuda_kernel_launch", "integration/runtime/test_vk_cuda_kernel_launch.cpp")
 end
-if has_config("lc_vk_backend") or has_config("lc_dx_backend") then
+-- Strict XIR closure (plans 06/08): an XIR build creates no `lc-hlsl-codegen`
+-- target, so the HLSL source-generator tests below are only configured for the
+-- legacy compatibility route.
+if not has_config("lc_enable_xir") and
+   (has_config("lc_vk_backend") or has_config("lc_dx_backend")) then
     test_proj("test_hlsl_validation_codegen", "unit/ext/test_hlsl_validation_codegen.cpp", false, function()
         add_includedirs("../backends/common/hlsl")
         add_deps("lc-hlsl-codegen", "spirv-tools")
     end)
     test_proj("test_hlsl_spirv_capabilities", "unit/ext/test_hlsl_spirv_capabilities.cpp", false, function()
-        add_includedirs("../backends/common/hlsl")
         add_deps("lc-hlsl-codegen", "spirv-tools")
     end)
 end
-if has_config("lc_enable_dxil_builder") then
-    test_proj("test_dxil_builder", "unit/ext/test_dxil_builder.cpp", false, function()
-        add_deps("lc-dxil-builder")
+
+-- DX >64-DWORD root-signature descriptor-table spill. The layout and the spill
+-- planner are header-only (`src/backends/dx/Shader/RootSigLayout.h`) and consume
+-- the target-neutral `shader_abi` metadata, so every `RootSigLayout` case of this
+-- test is a strict-XIR host test: no HLSL codegen and no DXC.
+if has_config("lc_dx_backend") then
+    test_proj("test_dx_root_sig_spill", "unit/ext/test_dx_root_sig_spill.cpp", false, function()
+        add_includedirs("../backends/dx")
+        add_deps("lc-shader-abi")
     end)
+end
+if has_config("lc_enable_dxil_builder") then
+test_proj("test_dxil_builder", "unit/ext/test_dxil_builder.cpp", false, function()
+          add_deps("lc-dxil-builder")
+      end)
+    if has_config("lc_enable_xir") then
+        test_proj("test_dxil_xir_dialect", "unit/ext/test_dxil_xir_dialect.cpp", false, function()
+            add_deps("lc-dxil-codegen")
+        end)
+        -- Native XIR -> DXIL compute code generator (plan 06 §2): a host-only test,
+        -- so it compiles shaders without a D3D12 device, without DXC and without HLSL.
+          test_proj("test_dxil_xir_codegen_core", "unit/ext/test_dxil_xir_codegen_core.cpp", false, function()
+              add_deps("lc-dxil-codegen", "lc-dsl", "lc-runtime", "lc-shader-abi")
+              add_cxxflags("/bigobj", {tools = "cl"})
+          end)
+          -- Raw CFG, switch, native PHIs and outlined callables (M2a, plan 07 §4):
+          -- M2b: recursive type/layout plans, local/thread-group memory, aggregate
+          -- indexing, buffer chunking and the resource-size trailer (host only).
+          test_proj("test_dxil_xir_layout_and_memory", "unit/ext/test_dxil_xir_layout_and_memory.cpp", false, function()
+              add_deps("lc-dxil-codegen", "lc-dsl", "lc-runtime", "lc-shader-abi")
+              add_cxxflags("/bigobj", {tools = "cl"})
+          end)
+          -- a host-only test, so it needs no D3D12 device, no DXC and no HLSL.
+          test_proj("test_dxil_xir_codegen_cfg", "unit/ext/test_dxil_xir_codegen_cfg.cpp", false, function()
+              add_deps("lc-dxil-codegen", "lc-dsl", "lc-runtime", "lc-shader-abi")
+              add_cxxflags("/bigobj", {tools = "cl"})
+          end)
+            -- M2c: the complete math/rounding/transcendental, vector geometry,
+            -- matrix and mixed/integer-dot surface (host only).
+test_proj("test_dxil_xir_codegen_math", "unit/ext/test_dxil_xir_codegen_math.cpp", false, function()
+                  add_deps("lc-dxil-codegen", "lc-dsl", "lc-runtime", "lc-shader-abi")
+                  add_cxxflags("/bigobj", {tools = "cl"})
+              end)
+              -- M3a: direct textures, the 16-entry sampler heap, bindless arrays
+              -- (mixed and typed slot tables) and the native `bindless_upload`
+              -- internal builtin (host only, no D3D12 device, no DXC).
+              test_proj("test_dxil_xir_codegen_resources", "unit/ext/test_dxil_xir_codegen_resources.cpp", false, function()
+                  add_deps("lc-dxil-codegen", "lc-dsl", "lc-runtime", "lc-shader-abi")
+                  add_cxxflags("/bigobj", {tools = "cl"})
+              end)
+              -- M3b: buffer/shared-memory atomics (32-bit, SM 6.6 64-bit, float bit
+              -- proxies, CAS loops and masked sub-word updates), the complete wave
+              -- surface + WARP_LANE_ID/WARP_SIZE + allowed_warp_size, barriers,
+              -- clocks and quad derivatives (host only, no device, no DXC).
+              test_proj("test_dxil_xir_codegen_advanced", "unit/ext/test_dxil_xir_codegen_advanced.cpp", false, function()
+                  add_deps("lc-dxil-codegen", "lc-dsl", "lc-runtime", "lc-shader-abi")
+                  add_cxxflags("/bigobj", {tools = "cl"})
+              end)
+
+        if has_config("lc_dx_backend") then
+            test_proj("test_dxil_shader_artifact", "unit/ext/test_dxil_shader_artifact.cpp", false, function()
+                add_includedirs("../backends/dx", "../backends/common/dxil")
+                add_deps("lc-backend-dx", "lc-dxil-codegen", "lc-shader-abi")
+                add_cxxflags("/bigobj", {tools = "cl"})
+            end)
+            test_proj("test_dx_xir_codegen_path", "unit/runtime/test_dx_xir_codegen_path.cpp", false, function()
+                add_deps("lc-shader-abi")
+            end)
+            -- M2c: real-GPU host-oracle differential coverage of the math, matrix
+            -- and mixed/integer-dot surface of the native XIR -> DXIL path.
+            test_proj("test_dx_xir_math_oracle", "unit/runtime/test_dx_xir_math_oracle.cpp", false, function()
+                add_deps("lc-shader-abi")
+            end)
+        end
+    end
 end
 
 if has_config("lc_vk_backend") and
@@ -509,9 +583,13 @@ end)
 -- Native Tile HLSL on DX/VK versus explicit CUDA native/TIRx/DSL GEMM routes.
 -- Example: xmake run benchmark_tile_hlsl_comparison dx 512 512 64 32 32 7 50 200 native
 -- CUDA on toolchains without native Tile IR can use the explicit dsl baseline.
-test_proj("benchmark_tile_hlsl_comparison", "benchmark/benchmark_tile_hlsl_comparison.cpp", false, function()
- add_deps("lc-tile")
-end)
+-- The whole comparison is native Tile HLSL on DX/VK, so it has no meaning in a
+-- strict XIR build (and `lc-hlsl-codegen` does not even exist there).
+if not has_config("lc_enable_xir") then
+    test_proj("benchmark_tile_hlsl_comparison", "benchmark/benchmark_tile_hlsl_comparison.cpp", false, function()
+     add_deps("lc-tile")
+    end)
+end
 test_proj("benchmark_tile_workloads", "benchmark/benchmark_tile_workloads.cpp", false, function()
     add_deps("lc-tile")
     -- CUDA timing needs the CMake driver-linked build; otherwise CUDA
@@ -544,12 +622,16 @@ if has_config("lc_metal_backend") and is_plat("macosx") then
     end)
 end
 if has_config("lc_dx_backend") or has_config("lc_vk_backend") then
-    test_proj("test_tile_native_codegen_hlsl", "unit/tile/test_tile_native_codegen.cpp", false, function()
-        add_deps("lc-tile")
-        add_files("../backends/common/hlsl/tile_codegen.cpp")
-        add_includedirs("../backends/common/hlsl")
-        add_defines("LUISA_TILE_TEST_HLSL=1")
-    end)
+-- The HLSL Tile codegen is a compatibility-route translation unit.
+if not has_config("lc_enable_xir") and
+   (has_config("lc_dx_backend") or has_config("lc_vk_backend")) then
+        test_proj("test_tile_native_codegen_hlsl", "unit/tile/test_tile_native_codegen.cpp", false, function()
+            add_deps("lc-tile")
+            add_files("../backends/common/hlsl/tile_codegen.cpp")
+            add_includedirs("../backends/common/hlsl")
+            add_defines("LUISA_TILE_TEST_HLSL=1")
+        end)
+end
 end
 if has_config("lc_dx_backend") or
         (has_config("lc_vk_backend") and has_config("lc_vk_backend_enable_dxc_compatibility")) then
@@ -584,7 +666,11 @@ test_proj("test_polymorphic", "unit/dsl/test_polymorphic.cpp")
 test_proj("test_dsl_autodiff", "unit/dsl/test_autodiff.cpp")
 
 -- unit/runtime
-  test_proj("test_accel_build_modes", "unit/runtime/test_accel_build_modes.cpp")
+test_proj("test_accel_build_modes", "unit/runtime/test_accel_build_modes.cpp")
+-- Archive export/import of a bottom-level acceleration structure through
+-- `AccelArchiveExt` (the process re-spawns itself in export/import mode per
+-- backend), so the archive content checksum kernel is exercised on the device.
+test_proj("test_accel_archive", "integration/runtime/test_accel_archive.cpp")
   test_proj("test_accel_blas_lifetime", "unit/runtime/test_accel_blas_lifetime.cpp")
   test_proj("test_accel_tlas_instances", "unit/runtime/test_accel_tlas_instances.cpp")
   test_proj("test_accel_visibility", "unit/runtime/test_accel_visibility.cpp")
@@ -887,10 +973,15 @@ test_proj("test_rtx_cluster", "integration/runtime/test_rtx_cluster.cpp", false,
     end
 end)
 if has_config("lc_dx_backend") then
-    test_proj("test_dx_cluster_convert", "integration/runtime/test_dx_cluster_convert.cpp", false, function()
-        add_deps("lc-hlsl-codegen")
-        add_includedirs("../backends/common/hlsl")
+-- The converter is native, but the test resolves its built-in payload through
+-- `lc::hlsl::CodegenUtility::ReadInternalHLSLFile`, so it only exists in the
+-- compatibility configuration that still builds the HLSL codegen module.
+if has_config("lc_dx_backend") and not has_config("lc_enable_xir") then
+        test_proj("test_dx_cluster_convert", "integration/runtime/test_dx_cluster_convert.cpp", false, function()
+            add_deps("lc-hlsl-codegen")
+            add_includedirs("../backends/common/hlsl")
     end)
+    end
 end
 -- Native raster shader injection: the dx and vk backends implement the raster route,
 -- every other backend inherits the fail-closed default, so the test decides at runtime

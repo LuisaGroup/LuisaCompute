@@ -46,7 +46,7 @@ public:
         Device *device,
         vstd::vector<Argument> &&captured,
         vstd::vector<SavedArgument> &&saved_arguments,
-        vstd::span<hlsl::Property const> binds,
+        vstd::span<shader_abi::Property const> binds,
         vstd::vector<uint> &&vertex_spv_code,
         vstd::vector<uint> &&pixel_spv_code,
         bool use_tex2d_bindless,

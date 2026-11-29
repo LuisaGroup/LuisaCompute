@@ -1,7 +1,9 @@
 #include "device.h"
 
 #include "../common/tile_xir_kernel.h"
+#ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/tile_codegen.h"
+#endif
 
 #include <algorithm>
 

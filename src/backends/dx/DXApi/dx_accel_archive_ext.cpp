@@ -1,6 +1,15 @@
 #include <DXApi/dx_accel_archive_ext.h>
 
+#ifdef LUISA_ENABLE_XIR
+// Strict native profile: the archive checksum kernel is produced by the native
+// XIR -> DXIL producer, so this translation unit includes no HLSL codegen, no DXC
+// compiler wrapper and never calls `Device::compiler()`.
+#include <Shader/BuiltinKernel.h>
+#include <dxil_codegen/builtins.h>
+#include <dxil_codegen/target.h>
+#else
 #include "../../common/hlsl/shader_compiler.h"
+#endif
 #include <DXApi/LCCmdBuffer.h>
 #include <DXApi/LCDevice.h>
 #include <DXRuntime/CommandAllocator.h>
@@ -527,8 +536,26 @@ struct DxAccelArchiveExt::Impl {
         std::lock_guard init_lck{csum_init_mtx};
         if (csum_attempted) return csum_ready;
         csum_attempted = true;
+        if (dev == nullptr || dev->device == nullptr) {
+            return false;
+        }
+        // The DXIL container of `main` (numthreads(256,1,1), the 5-word constant
+        // block, the raw source SRV and the raw hash UAV). Only the producer
+        // differs between the two profiles; the root signature, the PSO and the
+        // buffers below are identical.
+        void const *code = nullptr;
+        SIZE_T code_size = 0u;
+#ifdef LUISA_ENABLE_XIR
+        auto target = detail::native_dxil_target(dev);
+        auto built = lc::dxil::build_native_builtin_accel_archive_checksum(target);
+        if (!built.succeeded() || built.dxil_bytes.empty()) {
+            return false;
+        }
+        code = built.dxil_bytes.data();
+        code_size = built.dxil_bytes.size();
+#else
         auto *comp = Device::compiler();
-        if (comp == nullptr || dev == nullptr || dev->device == nullptr) {
+        if (comp == nullptr) {
             return false;
         }
         static constexpr vstd::string_view kHlsl = R"(
@@ -620,6 +647,9 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
         if (!compile_ok || !dxil_blob) {
             return false;
         }
+        code = dxil_blob->GetBufferPointer();
+        code_size = dxil_blob->GetBufferSize();
+#endif// LUISA_ENABLE_XIR
 
         D3D12_ROOT_PARAMETER root_params[3]{};
         root_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -659,8 +689,8 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
 
         D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
         pso_desc.pRootSignature = csum_rs.Get();
-        pso_desc.CS.pShaderBytecode = dxil_blob->GetBufferPointer();
-        pso_desc.CS.BytecodeLength = dxil_blob->GetBufferSize();
+        pso_desc.CS.pShaderBytecode = code;
+        pso_desc.CS.BytecodeLength = code_size;
         if (FAILED(dev->device->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&csum_pso))) ||
             !csum_pso) {
             csum_rs.Reset();

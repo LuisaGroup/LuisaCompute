@@ -9,7 +9,9 @@
 #include <luisa/vstl/common.h>
 #include <luisa/vstl/vector.h>
 
-#include "../hlsl/shader_property.h"
+// Target-neutral binding metadata (shared with the HLSL codegen and the DX
+// root-signature layout): this native code generator never includes `common/hlsl`.
+#include "../shader_abi/shader_property.h"
 
 namespace lc::llvm_codegen {
 
@@ -35,7 +37,7 @@ struct LLVMVulkanBindingPropertyRequest {
 };
 
 struct LLVMVulkanBindingPropertyPlan {
-    vstd::vector<hlsl::Property> properties;
+    vstd::vector<shader_abi::Property> properties;
     uint32_t local_binding_count{};
     bool has_argument_buffer{};
 };
@@ -77,35 +79,35 @@ plan_llvm_vulkan_binding_properties(
     }
 
     auto local_binding = uint32_t{};
-    auto add_local = [&](hlsl::ShaderVariableType type) {
-        plan.properties.emplace_back(hlsl::Property{
+    auto add_local = [&](shader_abi::ShaderVariableType type) {
+        plan.properties.emplace_back(shader_abi::Property{
             type, 0u, local_binding++, 1u});
     };
-    auto add_global = [&](hlsl::ShaderVariableType type,
+    auto add_global = [&](shader_abi::ShaderVariableType type,
                           uint32_t set) {
-        plan.properties.emplace_back(hlsl::Property{
+        plan.properties.emplace_back(shader_abi::Property{
             type, set, 0u, std::numeric_limits<uint32_t>::max()});
     };
 
     // Set 1 exists for every Vulkan shader, even when no sample instruction
     // survives optimization. The runtime binds the immutable sampler table
     // unconditionally.
-    plan.properties.emplace_back(hlsl::Property{
-        hlsl::ShaderVariableType::SamplerHeap,
+    plan.properties.emplace_back(shader_abi::Property{
+        shader_abi::ShaderVariableType::SamplerHeap,
         1u, 0u, llvm_vulkan_sampler_count});
 
     if (plan.has_argument_buffer) {
-        add_local(hlsl::ShaderVariableType::StructuredBuffer);
+        add_local(shader_abi::ShaderVariableType::StructuredBuffer);
     }
     auto global_set = 2u;
     if (request.use_buffer_bindless) {
-        add_global(hlsl::ShaderVariableType::SRVBufferHeap, global_set++);
+        add_global(shader_abi::ShaderVariableType::SRVBufferHeap, global_set++);
     }
     if (request.use_tex2d_bindless) {
-        add_global(hlsl::ShaderVariableType::SRVTextureHeap, global_set++);
+        add_global(shader_abi::ShaderVariableType::SRVTextureHeap, global_set++);
     }
     if (request.use_tex3d_bindless) {
-        add_global(hlsl::ShaderVariableType::SRVTextureHeap, global_set++);
+        add_global(shader_abi::ShaderVariableType::SRVTextureHeap, global_set++);
     }
 
     for (auto argument : request.arguments) {
@@ -114,41 +116,41 @@ plan_llvm_vulkan_binding_properties(
         switch (argument.tag) {
             case Type::Tag::BUFFER:
                 add_local(writes ?
-                              hlsl::ShaderVariableType::RWStructuredBuffer :
-                              hlsl::ShaderVariableType::StructuredBuffer);
+                              shader_abi::ShaderVariableType::RWStructuredBuffer :
+                              shader_abi::ShaderVariableType::StructuredBuffer);
                 break;
             case Type::Tag::CUSTOM:
                 if (argument.indirect_dispatch_buffer) {
                     add_local(writes ?
-                                  hlsl::ShaderVariableType::RWStructuredBuffer :
-                                  hlsl::ShaderVariableType::StructuredBuffer);
+                                  shader_abi::ShaderVariableType::RWStructuredBuffer :
+                                  shader_abi::ShaderVariableType::StructuredBuffer);
                 }
                 break;
             case Type::Tag::TEXTURE:
                 if (reads) {
-                    add_local(hlsl::ShaderVariableType::SRVTextureHeap);
+                    add_local(shader_abi::ShaderVariableType::SRVTextureHeap);
                 }
                 if (writes) {
-                    add_local(hlsl::ShaderVariableType::UAVTextureHeap);
+                    add_local(shader_abi::ShaderVariableType::UAVTextureHeap);
                 }
                 break;
             case Type::Tag::BINDLESS_ARRAY:
-                add_local(hlsl::ShaderVariableType::StructuredBuffer);
+                add_local(shader_abi::ShaderVariableType::StructuredBuffer);
                 break;
             case Type::Tag::ACCEL:
                 if (reads) {
-                    add_local(hlsl::ShaderVariableType::SPIRVAccel);
+                    add_local(shader_abi::ShaderVariableType::SPIRVAccel);
                 }
                 add_local(writes ?
-                              hlsl::ShaderVariableType::SPIRVAccelInstanceRW :
-                              hlsl::ShaderVariableType::SPIRVAccelInstance);
+                              shader_abi::ShaderVariableType::SPIRVAccelInstanceRW :
+                              shader_abi::ShaderVariableType::SPIRVAccelInstance);
                 break;
             default: break;
         }
     }
     if (request.printer_count != 0u) {
-        add_local(hlsl::ShaderVariableType::RWStructuredBuffer);
-        add_local(hlsl::ShaderVariableType::RWStructuredBuffer);
+        add_local(shader_abi::ShaderVariableType::RWStructuredBuffer);
+        add_local(shader_abi::ShaderVariableType::RWStructuredBuffer);
     }
     plan.local_binding_count = local_binding;
     return plan;

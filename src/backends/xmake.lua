@@ -2,16 +2,36 @@ includes("common")
 target("lc_backend_sdk")
 do
     set_kind("phony")
+    -- SDK allowlist (plan 08 §2): a strict XIR build deploys runtime
+    -- redistributables only. DXC (`dxcompiler.dll`/`dxil.dll`) and the Linux
+    -- `libdxcompiler.so` are source compilers, so they are never installed and
+    -- never fetched by an XIR build.
+    local strict_xir = has_config("lc_enable_xir")
     local libnames = {}
-    if os.host() == "windows" and (has_config("lc_dx_backend") or has_config("lc_vk_backend")) then
+    -- Per-SDK deployment allowlist, keyed by the SDK name used in `libnames`.
+    local file_allowlists = {}
+    if os.host() == "windows" and has_config("lc_dx_backend") then
         table.insert(libnames, 'dx_sdk')
+        if strict_xir then
+            -- `dstorage.dll` / `dstoragecore.dll` are the DirectStorage runtime
+            -- libraries the DX backend loads; they are not compilers. The DXC
+            -- entries of the same archive (`dxcompiler.dll`, `dxil.dll`) are
+            -- never deployed by an XIR build.
+            file_allowlists.dx_sdk = {'dstorage.dll', 'dstoragecore.dll'}
+        end
     end
-    if os.host() == "linux" and os.arch() == "x86_64" and has_config("lc_vk_backend") then
+    -- `vk_sdk` is the Linux DXC runtime (`libdxcompiler.so`) of the legacy
+    -- Vulkan HLSL compatibility route. It has no consumer in an XIR build, so it
+    -- is neither fetched nor installed there.
+    if not strict_xir and
+       os.host() == "linux" and os.arch() == "x86_64" and
+       has_config("lc_vk_backend") then
         table.insert(libnames, 'vk_sdk')
     end
     if #libnames > 0 then
         add_rules('lc_install_sdk', {
-            libnames = libnames
+            libnames = libnames,
+            file_allowlist = file_allowlists
         })
     end
 end
@@ -35,9 +55,13 @@ end
 includes("validation")
 
 -- Builtin shader compilation tool (AOT-compile raw HLSL builtins to the DX/VK
--- bytecode artifacts). It links the shared HLSL codegen/dxc wrapper, so it is
--- only available when one of those backends is configured.
-if has_config("lc_dx_backend") or has_config("lc_vk_backend") then
+-- bytecode artifacts). It links the shared HLSL codegen/dxc wrapper, so it only
+-- exists in the legacy (non-XIR) configuration: a strict XIR build has no HLSL
+-- source to compile and must not create the `lc_compile_builtin` target at all.
+if not has_config("lc_enable_xir") and
+   (has_config("lc_dx_backend") or
+    (has_config("lc_vk_backend") and
+     has_config("lc_vk_backend_enable_dxc_compatibility"))) then
     includes("tools")
 end
 

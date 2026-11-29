@@ -13,9 +13,14 @@
 #include <luisa/runtime/rhi/device_interface.h>
 #include <luisa/backends/ext/dx_custom_cmd.h>
 
+#ifndef LUISA_ENABLE_XIR
+// DXC is only reachable from the legacy HLSL code path. The strict native
+// XIR-to-DXIL profile rejects every `lc::hlsl`/DXC symbol at compile time, so the
+// frontend interface types must not even be named there.
 struct IDxcCompiler3;
 struct IDxcLibrary;
 struct IDxcUtils;
+#endif
 namespace luisa::compute {
 struct DirectXHeap {
     uint64_t handle{};
@@ -53,7 +58,9 @@ struct DirectXDeviceConfigExt : public DeviceConfigExt {
     [[nodiscard]] virtual luisa::optional<ExternalDevice> CreateExternalDevice() noexcept { return {}; }
     [[nodiscard]] virtual luisa::optional<GPUAllocatorSettings> GetGPUAllocatorSettings() noexcept { return {}; }
     virtual bool UseDRED() const noexcept { return false; }
+#ifndef LUISA_ENABLE_XIR
     virtual bool LoadDXC() const noexcept { return true; }
+#endif
     virtual bool UseEnhancedBarrier() const noexcept { return false; }
     virtual bool UseExperimental() const noexcept { return false; }
     // Opt into D3D12RaytracingPreview before creating a backend-owned device.
@@ -92,6 +99,20 @@ struct DirectXDeviceConfigExt : public DeviceConfigExt {
     [[nodiscard]] virtual bool use_fallback_rtx() const noexcept { return false; }
 
     // Called during create_device
+#ifdef LUISA_ENABLE_XIR
+    // Strict native profile: the device owns no DXC instance, so the callback
+    // receives the file-IO and descriptor-heap handles only. A configuration that
+    // reads shader compiler objects here would be reading an object the device
+    // never creates; the legacy 10-argument form is therefore not even declared.
+    virtual void ReadbackDX12Device(
+        ID3D12Device *device,
+        IDXGIAdapter1 *adapter,
+        IDXGIFactory2 *factory,
+        DirectXFuncTable const *funcTable,
+        luisa::BinaryIO const *shaderIo,
+        ID3D12DescriptorHeap *shaderDescriptor,
+        ID3D12DescriptorHeap *samplerDescriptor) noexcept {}
+#else
     virtual void ReadbackDX12Device(
         ID3D12Device *device,
         IDXGIAdapter1 *adapter,
@@ -103,6 +124,7 @@ struct DirectXDeviceConfigExt : public DeviceConfigExt {
         IDxcUtils *dxcUtils,
         ID3D12DescriptorHeap *shaderDescriptor,
         ID3D12DescriptorHeap *samplerDescriptor) noexcept {}
+#endif
     virtual void GetDefragmentFunction(luisa::move_only_function<void()> &&defragment_func) {}
     // plugin resources
     virtual ID3D12CommandQueue *CreateQueue(D3D12_COMMAND_LIST_TYPE type) noexcept { return nullptr; }

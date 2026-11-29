@@ -41,7 +41,7 @@ Shader::Shader(
     ShaderTag tag,
     vstd::vector<Argument> &&captured,
     vstd::vector<SavedArgument> &&saved_arguments,
-    vstd::span<hlsl::Property const> binds,
+    vstd::span<shader_abi::Property const> binds,
     bool use_tex2d_bindless,
     bool use_tex3d_bindless,
     bool use_buffer_bindless,
@@ -219,7 +219,7 @@ Shader::Shader(
     for (auto &&i : binds) {
         // ConstantValue is the legacy HLSL push-constant marker. It never
         // owns a Vulkan descriptor binding, even when set 0 is otherwise empty.
-        if (i.type == hlsl::ShaderVariableType::ConstantValue) { continue; }
+        if (i.type == shader_abi::ShaderVariableType::ConstantValue) { continue; }
         auto &vec = bindings[i.space_index];
         vec.resize(std::max<size_t>(vec.size(), i.register_index + 1));
         auto &flags = binding_flags[i.space_index];
@@ -228,34 +228,34 @@ Shader::Shader(
         v.pImmutableSamplers = nullptr;
         v.binding = i.register_index;
         switch (i.type) {
-            case hlsl::ShaderVariableType::ConstantBuffer:
-            case hlsl::ShaderVariableType::ConstantValue:
-            case hlsl::ShaderVariableType::CBVBufferHeap:
+            case shader_abi::ShaderVariableType::ConstantBuffer:
+            case shader_abi::ShaderVariableType::ConstantValue:
+            case shader_abi::ShaderVariableType::CBVBufferHeap:
                 v.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
                 break;
-            case hlsl::ShaderVariableType::SRVTextureHeap:
+            case shader_abi::ShaderVariableType::SRVTextureHeap:
                 v.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                 break;
-            case hlsl::ShaderVariableType::UAVTextureHeap:
+            case shader_abi::ShaderVariableType::UAVTextureHeap:
                 v.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                 break;
-            case hlsl::ShaderVariableType::StructuredBuffer:
-            case hlsl::ShaderVariableType::RWStructuredBuffer:
-            case hlsl::ShaderVariableType::SPIRVAccelInstance:
-            case hlsl::ShaderVariableType::SPIRVAccelInstanceRW:
-            case hlsl::ShaderVariableType::SPIRVBindlessBufferMetadata:
-            case hlsl::ShaderVariableType::SPIRVIndirectDispatch:
-            case hlsl::ShaderVariableType::UAVBufferHeap:
-            case hlsl::ShaderVariableType::SRVBufferHeap:
+            case shader_abi::ShaderVariableType::StructuredBuffer:
+            case shader_abi::ShaderVariableType::RWStructuredBuffer:
+            case shader_abi::ShaderVariableType::SPIRVAccelInstance:
+            case shader_abi::ShaderVariableType::SPIRVAccelInstanceRW:
+            case shader_abi::ShaderVariableType::SPIRVBindlessBufferMetadata:
+            case shader_abi::ShaderVariableType::SPIRVIndirectDispatch:
+            case shader_abi::ShaderVariableType::UAVBufferHeap:
+            case shader_abi::ShaderVariableType::SRVBufferHeap:
                 v.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 break;
-            case hlsl::ShaderVariableType::SPIRVAccel:
+            case shader_abi::ShaderVariableType::SPIRVAccel:
                 v.descriptorType =
                     device->use_fallback_rtx() ?
                         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
                         VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
                 break;
-            case hlsl::ShaderVariableType::SamplerHeap:
+            case shader_abi::ShaderVariableType::SamplerHeap:
                 v.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
                 v.pImmutableSamplers = device->samplers().data();
                 break;
@@ -294,7 +294,7 @@ vstd::push_back_all(_binds, binds);
     }
     uint32_t max_local_register_plus_one = 0u;
     for (auto const &property : _binds) {
-        if (property.type != hlsl::ShaderVariableType::ConstantValue &&
+        if (property.type != shader_abi::ShaderVariableType::ConstantValue &&
             property.space_index == 0u) {
             max_local_register_plus_one = std::max(
                 max_local_register_plus_one,
@@ -303,7 +303,7 @@ vstd::push_back_all(_binds, binds);
     }
     _local_descriptor_properties.resize(max_local_register_plus_one, nullptr);
     for (auto const &property : _binds) {
-        if (property.type != hlsl::ShaderVariableType::ConstantValue &&
+        if (property.type != shader_abi::ShaderVariableType::ConstantValue &&
             property.space_index == 0u) {
             _local_descriptor_properties[property.register_index] = &property;
         }
@@ -554,8 +554,8 @@ vstd::push_back_all(_binds, binds);
                     }
                     auto const *prop = local_descriptor_property(desc_idx++);
                     if (prop == nullptr ||
-                        (prop->type != hlsl::ShaderVariableType::StructuredBuffer &&
-                         prop->type != hlsl::ShaderVariableType::RWStructuredBuffer)) {
+                        (prop->type != shader_abi::ShaderVariableType::StructuredBuffer &&
+                         prop->type != shader_abi::ShaderVariableType::RWStructuredBuffer)) {
                         can_fast = false;
                         break;
                     }
@@ -606,7 +606,7 @@ vstd::push_back_all(_binds, binds);
                     }
                     auto const *prop = local_descriptor_property(desc_idx++);
                     if (prop == nullptr ||
-                        prop->type != hlsl::ShaderVariableType::StructuredBuffer) {
+                        prop->type != shader_abi::ShaderVariableType::StructuredBuffer) {
                         can_fast = false;
                         break;
                     }
@@ -614,7 +614,7 @@ vstd::push_back_all(_binds, binds);
                     if (auto const *meta_prop = local_descriptor_property(desc_idx);
                         meta_prop != nullptr &&
                         meta_prop->type ==
-                            hlsl::ShaderVariableType::SPIRVBindlessBufferMetadata) {
+                            shader_abi::ShaderVariableType::SPIRVBindlessBufferMetadata) {
                         ++desc_idx;
                         uses_metadata = true;
                     }
@@ -681,7 +681,7 @@ vstd::push_back_all(_binds, binds);
                         if (traversal) {
                             auto const *prop = local_descriptor_property(desc_idx);
                             if (prop == nullptr ||
-                                prop->type != hlsl::ShaderVariableType::SPIRVAccel) {
+                                prop->type != shader_abi::ShaderVariableType::SPIRVAccel) {
                                 can_fast = false;
                                 break;
                             }
@@ -690,8 +690,8 @@ vstd::push_back_all(_binds, binds);
                         if (inst) {
                             auto const *prop = local_descriptor_property(desc_idx);
                             auto const expected =
-                                writes ? hlsl::ShaderVariableType::SPIRVAccelInstanceRW :
-                                         hlsl::ShaderVariableType::SPIRVAccelInstance;
+                                writes ? shader_abi::ShaderVariableType::SPIRVAccelInstanceRW :
+                                         shader_abi::ShaderVariableType::SPIRVAccelInstance;
                             if (prop == nullptr || prop->type != expected) {
                                 can_fast = false;
                                 break;
@@ -704,17 +704,17 @@ vstd::push_back_all(_binds, binds);
                         auto const *prop = local_descriptor_property(desc_idx);
                         traversal =
                             prop != nullptr &&
-                            prop->type == hlsl::ShaderVariableType::SPIRVAccel;
+                            prop->type == shader_abi::ShaderVariableType::SPIRVAccel;
                         if (traversal) {
                             ++desc_idx;
                             prop = local_descriptor_property(desc_idx);
                         }
                         instance_read =
                             prop != nullptr &&
-                            prop->type == hlsl::ShaderVariableType::SPIRVAccelInstance;
+                            prop->type == shader_abi::ShaderVariableType::SPIRVAccelInstance;
                         instance_write =
                             prop != nullptr &&
-                            prop->type == hlsl::ShaderVariableType::SPIRVAccelInstanceRW;
+                            prop->type == shader_abi::ShaderVariableType::SPIRVAccelInstanceRW;
                         if (instance_read || instance_write) { ++desc_idx; }
                     }
                     bool const instance = instance_read || instance_write;
