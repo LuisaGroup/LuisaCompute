@@ -160,6 +160,34 @@ before_check(function(option)
               "generates every Vulkan module natively and keeps no HLSL/DXC route.")
     end
 
+    -- Graceful route-conflict resolution: with the DXC compatibility route
+    -- compiled out, the Vulkan backend still needs a native SPIR-V codegen
+    -- route. Resolve the conflict here instead of erroring out in
+    -- src/backends/vk/xmake.lua: an XIR build falls back to the native
+    -- XIR -> SPIR-V route (keeping DXC compatibility disabled), while a
+    -- non-XIR build has no native route and keeps the legacy HLSL/DXC route.
+    if option:dep("lc_vk_backend"):enabled() and
+        not lc_vk_backend_enable_dxc_compatibility:enabled() then
+        if lc_enable_xir:enabled() then
+            if not lc_vk_backend_use_xir_spirv:enabled() and
+                not lc_vk_backend_use_ast_llvm_spirv:enabled() then
+                lc_vk_backend_use_xir_spirv:enable(true, {
+                    force = true
+                })
+                print("[xmake] lc_vk_backend_use_xir_spirv=true: DXC compatibility " ..
+                      "is disabled, so the Vulkan backend requires the native " ..
+                      "XIR -> SPIR-V route; the request to disable it is overridden.")
+            end
+        else
+            lc_vk_backend_enable_dxc_compatibility:enable(true, {
+                force = true
+            })
+            print("[xmake] lc_vk_backend_enable_dxc_compatibility=true: without " ..
+                  "XIR there is no native SPIR-V codegen route, so the Vulkan " ..
+                  "backend keeps the legacy HLSL/DXC route.")
+        end
+    end
+
     -- Auto-enable DXIL builder when DirectX + XIR are both enabled on Windows.
     local lc_dx_backend = option:dep("lc_dx_backend")
     local lc_enable_dxil_builder = option:dep("lc_enable_dxil_builder")
