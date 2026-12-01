@@ -64,14 +64,20 @@ std::atomic_bool g_thread_malloc_ready{false};
 }
 
 // DXIL forbids `insertvalue` and non-builtin-struct `extractvalue` in final
-// bitcode. At O1-O3 `SimplifyInst` + `InstCombine` fold SSA aggregate chains
-// produced by SSA frontends (such as XIR-to-DXIL); at O0 those passes are
-// skipped, so fold SSA aggregate `extractvalue`/`insertvalue` (and push
-// `extractvalue` through aggregate `select`/`phi`) without touching arithmetic
-// or control-flow semantics.
-void legalize_ssa_aggregates_for_o0(llvm::Module &module) {
+// bitcode, so no `extractvalue` may survive on an SSA aggregate that is not a
+// builtin DXIL struct. At O0 no simplifier runs at all; at O1-O3 `InstCombine`
+// folds most chains, but it never pushes `ExtractValueInst` through a
+// `SelectInst` (which is exactly what `dxil_codegen` emits for a dynamic
+// `EXTRACT` of an aggregate constant: a chain of selects), and a dynamic index
+// into a 64-element constant array produces 63 chained selects, i.e. more
+// pushes than a small fixed budget covers. Therefore this runs at every opt
+// level, folding `extractvalue`/`insertvalue` and pushing `extractvalue`
+// through aggregate `select`/`phi` without touching arithmetic or control flow.
+void legalize_ssa_aggregates(llvm::Module &module) {
     const llvm::DataLayout &dl = module.getDataLayout();
-    for (unsigned iteration = 0u; iteration < 32u; ++iteration) {
+    // Each iteration pushes an `extractvalue` at most one aggregate level down,
+    // so the bound must exceed the deepest select/phi chain we may generate.
+    for (unsigned iteration = 0u; iteration < 1024u; ++iteration) {
         bool changed = false;
         for (llvm::Function &fn : module) {
             if (fn.isDeclaration()) { continue; }
@@ -439,7 +445,8 @@ bool run_dxil_low_level_pipeline(llvm::Module &module, const BuildOptions &optio
         }
 
         if (opt_level == 0u) {
-            legalize_ssa_aggregates_for_o0(module);
+            legalize_ssa_aggregates(module);
+            if (diags.has_errors()) { return false; }
         }
 
         // ------------------------------------------------------------------
@@ -621,6 +628,12 @@ bool run_dxil_low_level_pipeline(llvm::Module &module, const BuildOptions &optio
             // Phase C: resource, binding and handle legalization tail.
             // PassManagerBuilder L732-L749 (eleven passes, exact order).
             // --------------------------------------------------------------
+            // InstCombine never folds `extractvalue` through `select`, so fold
+            // any residual SSA aggregate chain before handle legalization and
+            // DXIL finalization (the validator rejects `extractvalue` on
+            // non-dxil-struct aggregates).
+            legalize_ssa_aggregates(module);
+            if (diags.has_errors()) { return false; }
             llvm::legacy::PassManager pm;
             pm.add(llvm::createDxilEraseDeadRegionPass());
             pm.add(llvm::createDxilConvergentClearPass());

@@ -302,6 +302,8 @@ bool is_dxil_switch_selector_type(const Type *type) noexcept {
 uint32_t dxil_switch_selector_bit_width(const Type *type) noexcept {
     if (type == nullptr || !type->is_scalar()) { return 0u; }
     switch (type->tag()) {
+        case Type::Tag::INT8:
+        case Type::Tag::UINT8: return 8u;
         case Type::Tag::INT16:
         case Type::Tag::UINT16: return 16u;
         case Type::Tag::INT32:
@@ -314,7 +316,8 @@ uint32_t dxil_switch_selector_bit_width(const Type *type) noexcept {
 
 bool is_dxil_switch_selector_signed(const Type *type) noexcept {
     if (type == nullptr || !type->is_scalar()) { return false; }
-    return type->tag() == Type::Tag::INT16 ||
+    return type->tag() == Type::Tag::INT8 ||
+           type->tag() == Type::Tag::INT16 ||
            type->tag() == Type::Tag::INT32 ||
            type->tag() == Type::Tag::INT64;
 }

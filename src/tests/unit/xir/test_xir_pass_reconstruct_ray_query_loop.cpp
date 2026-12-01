@@ -1121,6 +1121,95 @@ void register_tests() {
         expect(xir_verify_module(module.get()).succeeded());
     };
 
+    // `local-store-forward` forwards the stored guard subexpression to the load
+    // that read it and deletes the load, but keeps the store. The store then feeds
+    // a local temporary nothing ever loads, and `dead-store-elimination` only
+    // removes overwritten stores, so the shell survives into ray-query
+    // reconstruction. Both frontend loop shapes (`$while (rq.proceed())` and
+    // `$loop { $if (!rq.proceed()) { $break; }; ... }`) must reconstruct through it.
+    "frontend_dsl_dead_guard_store_still_reconstructs"_test = [] {
+        auto expect_reconstruct_after_store_forward = [](luisa::compute::Function fn) {
+            auto module = ast_to_xir_translate(fn, {});
+            expect(module != nullptr);
+            if (module == nullptr) { return; }
+            auto *kernel = find_kernel(module.get());
+            expect(kernel != nullptr);
+            if (kernel == nullptr) { return; }
+            auto *definition = kernel->definition();
+            expect(xir_verify_module(module.get()).succeeded());
+            auto forwarded = local_store_forward_pass_run_on_module(module.get());
+            expect(forwarded.removed_load_count != 0u)
+                << "the guard shell must be forwarded for this regression to bite";
+            auto rec = reconstruct_ray_query_loop_pass_run_on_function(kernel);
+            expect(rec.succeeded())
+                << "a dead write-only guard store must not reject the loop";
+            expect(rec.error_count == 0u);
+            expect(rec.reconstructed_ray_query_loop_count == 1u);
+            expect(count_terminators(
+                       definition,
+                       DerivedInstructionTag::RAY_QUERY_LOOP) == 1u);
+            expect(count_terminators(
+                       definition,
+                       DerivedInstructionTag::SIMPLE_LOOP) == 0u);
+            expect(xir_verify_module(module.get()).succeeded());
+        };
+        // Triangle-only `$while (rq.proceed())` without a candidate-kind split.
+        Kernel1D tri_only = [](AccelVar accel, BufferUInt4 results) noexcept {
+            auto index = dispatch_x();
+            auto target = index & 1u;
+            auto ray = make_ray(
+                make_float3(0.0f, 0.0f, 1.0f),
+                make_float3(0.0f, 0.0f, -1.0f), 0.0f, 10.0f);
+            auto rq = accel.query(ray, {});
+            UInt visited = 0u;
+            $while (rq.proceed()) {
+                visited += 1u;
+                auto candidate = rq.surface_candidate();
+                $if (candidate.hit()->inst == target) {
+                    candidate.commit();
+                };
+            };
+            auto hit = rq.committed_hit();
+            results.write(
+                index, make_uint4(hit->hit_type, hit->inst, hit->prim, visited));
+        };
+        expect_reconstruct_after_store_forward(tri_only.function()->function());
+        // Mixed surface/procedural manual `$loop` with shared pre/post state,
+        // a stored predicate, `$continue`, and `$break`.
+        Kernel1D mixed_stateful = [](AccelVar accel, BufferUInt4 results) noexcept {
+            auto index = dispatch_x();
+            auto commit_surface = (index & 1u) == 0u;
+            auto ray = make_ray(
+                make_float3(0.0f, 0.0f, 1.0f),
+                make_float3(0.0f, 0.0f, -1.0f), 0.0f, 10.0f);
+            auto rq = accel.query(ray, {});
+            UInt visited = 0u;
+            UInt post = 0u;
+            $loop {
+                $if (!rq.proceed()) { $break; };
+                visited += 1u;
+                Bool is_surf = rq.is_surface_candidate();
+                $if (!is_surf) {
+                    auto proc = rq.procedural_candidate();
+                    $if (!commit_surface) {
+                        proc.commit(3.0f);
+                    };
+                    $continue;
+                };
+                auto surf = rq.surface_candidate();
+                $if (commit_surface) {
+                    surf.commit();
+                    $break;
+                };
+                post += 1u;
+            };
+            auto hit = rq.committed_hit();
+            results.write(
+                index, make_uint4(hit->hit_type, hit->inst, visited, post));
+        };
+        expect_reconstruct_after_store_forward(mixed_stateful.function()->function());
+    };
+
     "frontend_dsl_stateful_inline_query_triangle_procedural_break_continue_and_manual_loop"_test = [] {
         // Triangle-only loop (no is_surface_candidate check) collapses procedural arm.
         {

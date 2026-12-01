@@ -155,6 +155,32 @@ LC_VK_OPTIONAL_EXTENSION_SWITCH(shader_expect_assume, enable_shader_expect_assum
 #endif
 }
 
+// Gate value for every feature structure type that was added *after* Vulkan
+// 1.4.321 (the Vulkan SDK 1.4.321.1 headers, which the Khronos validation layer
+// on this platform is built against). Those structures are declared by the
+// VK_HEADER_VERSION 368 headers this backend compiles with, but a validation
+// layer older than that header set does not know their sType and fails
+// VUID-VkDeviceCreateInfo-pNext-pNext for the whole chain - which the backend's
+// debug messenger escalates into a fatal error. Entries whose structure is
+// newer than 1.4.321 are therefore tagged with this value and skipped when the
+// active layer is older. It is deliberately the *header* version rather than a
+// guessed per-extension introduction version: fail-closed is the only safe
+// direction, because probing an unknown sType aborts device creation.
+static_assert(VK_HEADER_VERSION >= 368u,
+              "the post-Vulkan-1.4.321 gate below assumes the 1.4.368 headers");
+inline constexpr uint32_t kPost_1_4_321LayerVersion =
+    VK_MAKE_API_VERSION(0, 1, 4, 368);
+
+// The validation layer must know the sType the entry would really chain: an
+// alias spelling that reuses the primary's structure type inherits its gate.
+[[nodiscard]] constexpr uint32_t required_validation_layer_version(
+    const OptionalExtensionDescriptor &desc, bool alias_spelling) noexcept {
+    if (!alias_spelling) { return desc.min_validation_layer_version; }
+    return desc.alias_feature_structure_type == VK_STRUCTURE_TYPE_MAX_ENUM ?
+               desc.min_validation_layer_version :
+               desc.alias_min_validation_layer_version;
+}
+
 // VK_EXT_external_memory_metal only has a macro in the Apple platform header.
 #if defined(__APPLE__)
 inline constexpr char external_memory_metal_extension_name[] =
@@ -174,7 +200,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceDescriptorHeapFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceDescriptorHeapFeaturesEXT,
-                      &VkPhysicalDeviceDescriptorHeapFeaturesEXT::descriptorHeap>},
+                      &VkPhysicalDeviceDescriptorHeapFeaturesEXT::descriptorHeap>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::DEVICE_ADDRESS_COMMANDS,
      VK_KHR_DEVICE_ADDRESS_COMMANDS_EXTENSION_NAME, nullptr, nullptr,
      requested_device_address_commands,
@@ -182,7 +210,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceDeviceAddressCommandsFeaturesKHR,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_ADDRESS_COMMANDS_FEATURES_KHR>,
      check_single_bit<VkPhysicalDeviceDeviceAddressCommandsFeaturesKHR,
-                      &VkPhysicalDeviceDeviceAddressCommandsFeaturesKHR::deviceAddressCommands>},
+                      &VkPhysicalDeviceDeviceAddressCommandsFeaturesKHR::deviceAddressCommands>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::UNIFIED_IMAGE_LAYOUTS,
      VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME, nullptr, nullptr,
      requested_unified_image_layouts,
@@ -200,7 +230,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_FEATURES_KHR>,
      check_single_bit<VkPhysicalDeviceCopyMemoryIndirectFeaturesKHR,
                       &VkPhysicalDeviceCopyMemoryIndirectFeaturesKHR::indirectMemoryCopy>,
-     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_FEATURES_NV},
+     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_FEATURES_NV,
+     false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::MEMORY_DECOMPRESSION,
      VK_EXT_MEMORY_DECOMPRESSION_EXTENSION_NAME,
      VK_NV_MEMORY_DECOMPRESSION_EXTENSION_NAME, nullptr,
@@ -209,7 +241,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceMemoryDecompressionFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_DECOMPRESSION_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceMemoryDecompressionFeaturesEXT,
-                      &VkPhysicalDeviceMemoryDecompressionFeaturesEXT::memoryDecompression>},
+                      &VkPhysicalDeviceMemoryDecompressionFeaturesEXT::memoryDecompression>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::ZERO_INITIALIZE_DEVICE_MEMORY,
      VK_EXT_ZERO_INITIALIZE_DEVICE_MEMORY_EXTENSION_NAME, nullptr, nullptr,
      requested_zero_initialize_device_memory,
@@ -225,7 +259,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR>,
      check_single_bit<VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR,
-                      &VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR::internallySynchronizedQueues>},
+                      &VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR::internallySynchronizedQueues>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::EXTENDED_FLAGS,
      VK_KHR_EXTENDED_FLAGS_EXTENSION_NAME, nullptr, nullptr,
      requested_extended_flags,
@@ -233,7 +269,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceExtendedFlagsFeaturesKHR,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_FLAGS_FEATURES_KHR>,
      check_single_bit<VkPhysicalDeviceExtendedFlagsFeaturesKHR,
-                      &VkPhysicalDeviceExtendedFlagsFeaturesKHR::extendedFlags>},
+                      &VkPhysicalDeviceExtendedFlagsFeaturesKHR::extendedFlags>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::IMAGE_TILING_CONTROL,
      VK_EXT_IMAGE_TILING_CONTROL_EXTENSION_NAME, nullptr, nullptr,
      requested_image_tiling_control,
@@ -241,7 +279,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceImageTilingControlFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_TILING_CONTROL_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceImageTilingControlFeaturesEXT,
-                      &VkPhysicalDeviceImageTilingControlFeaturesEXT::imageTilingControl>},
+                      &VkPhysicalDeviceImageTilingControlFeaturesEXT::imageTilingControl>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
 
     // ---- presentation, low latency, frame pacing ------------------------
     {OptionalExtension::PRESENT_ID2,
@@ -304,7 +344,8 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      check_single_bit<VkPhysicalDevicePresentTimingFeaturesEXT,
                       &VkPhysicalDevicePresentTimingFeaturesEXT::presentTiming>,
      VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0,
-     VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME},
+     VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::MULTISAMPLED_RENDER_TO_SWAPCHAIN,
      VK_EXT_MULTISAMPLED_RENDER_TO_SWAPCHAIN_EXTENSION_NAME, nullptr, nullptr,
      requested_multisampled_render_to_swapchain,
@@ -312,7 +353,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceMultisampledRenderToSwapchainFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTISAMPLED_RENDER_TO_SWAPCHAIN_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceMultisampledRenderToSwapchainFeaturesEXT,
-                      &VkPhysicalDeviceMultisampledRenderToSwapchainFeaturesEXT::multisampledRenderToSwapchain>},
+                      &VkPhysicalDeviceMultisampledRenderToSwapchainFeaturesEXT::multisampledRenderToSwapchain>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
 
     // ---- shader capability ----------------------------------------------
     {OptionalExtension::SHADER_FMA,
@@ -322,7 +365,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceShaderFmaFeaturesKHR,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR>,
      check_single_bit<VkPhysicalDeviceShaderFmaFeaturesKHR,
-                      &VkPhysicalDeviceShaderFmaFeaturesKHR::shaderFmaFloat32>},
+                      &VkPhysicalDeviceShaderFmaFeaturesKHR::shaderFmaFloat32>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::SHADER_64BIT_INDEXING,
      VK_EXT_SHADER_64BIT_INDEXING_EXTENSION_NAME, nullptr, nullptr,
      requested_shader_64bit_indexing,
@@ -330,7 +375,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceShader64BitIndexingFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_64_BIT_INDEXING_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceShader64BitIndexingFeaturesEXT,
-                      &VkPhysicalDeviceShader64BitIndexingFeaturesEXT::shader64BitIndexing>},
+                      &VkPhysicalDeviceShader64BitIndexingFeaturesEXT::shader64BitIndexing>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY,
      VK_EXT_SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY_EXTENSION_NAME, nullptr, nullptr,
      requested_shader_uniform_buffer_unsized_array,
@@ -338,7 +385,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceShaderUniformBufferUnsizedArrayFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceShaderUniformBufferUnsizedArrayFeaturesEXT,
-                      &VkPhysicalDeviceShaderUniformBufferUnsizedArrayFeaturesEXT::shaderUniformBufferUnsizedArray>},
+                      &VkPhysicalDeviceShaderUniformBufferUnsizedArrayFeaturesEXT::shaderUniformBufferUnsizedArray>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::SHADER_LONG_VECTOR,
      VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME, nullptr, nullptr,
      requested_shader_long_vector,
@@ -346,7 +395,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceShaderLongVectorFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_LONG_VECTOR_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceShaderLongVectorFeaturesEXT,
-                      &VkPhysicalDeviceShaderLongVectorFeaturesEXT::longVector>},
+                      &VkPhysicalDeviceShaderLongVectorFeaturesEXT::longVector>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::SHADER_SUBGROUP_PARTITIONED,
      VK_EXT_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME,
      VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME, nullptr,
@@ -355,7 +406,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_PARTITIONED_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT,
-                      &VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT::shaderSubgroupPartitioned>},
+                      &VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT::shaderSubgroupPartitioned>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::SHADER_SPLIT_BARRIER,
      VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME, nullptr, nullptr,
      requested_shader_split_barrier,
@@ -363,7 +416,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceShaderSplitBarrierFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceShaderSplitBarrierFeaturesEXT,
-                      &VkPhysicalDeviceShaderSplitBarrierFeaturesEXT::shaderSplitBarrier>},
+                      &VkPhysicalDeviceShaderSplitBarrierFeaturesEXT::shaderSplitBarrier>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::SHADER_OCP_MICROSCALING_TYPES,
      VK_EXT_SHADER_OCP_MICROSCALING_TYPES_EXTENSION_NAME, nullptr, nullptr,
      requested_shader_ocp_microscaling_types,
@@ -374,7 +429,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
                     &VkPhysicalDeviceShaderOCPMicroscalingTypesFeaturesEXT::shaderFloat4,
                     &VkPhysicalDeviceShaderOCPMicroscalingTypesFeaturesEXT::shaderFloat6,
                     &VkPhysicalDeviceShaderOCPMicroscalingTypesFeaturesEXT::shaderFloat8UnsignedE8M0,
-                    &VkPhysicalDeviceShaderOCPMicroscalingTypesFeaturesEXT::shaderMXInt8>},
+                    &VkPhysicalDeviceShaderOCPMicroscalingTypesFeaturesEXT::shaderMXInt8>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::SHADER_CONSTANT_DATA,
      VK_KHR_SHADER_CONSTANT_DATA_EXTENSION_NAME, nullptr, nullptr,
      requested_shader_constant_data,
@@ -382,7 +439,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceShaderConstantDataFeaturesKHR,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CONSTANT_DATA_FEATURES_KHR>,
      check_single_bit<VkPhysicalDeviceShaderConstantDataFeaturesKHR,
-                      &VkPhysicalDeviceShaderConstantDataFeaturesKHR::shaderConstantData>},
+                      &VkPhysicalDeviceShaderConstantDataFeaturesKHR::shaderConstantData>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     // VK_KHR_shader_abort requires VK_KHR_device_fault (the abort message is
     // reported through the device fault query); enabling the name alone is
     // VUID-vkCreateDevice-ppEnabledExtensionNames-01387. Device enables the
@@ -397,7 +456,8 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      check_single_bit<VkPhysicalDeviceShaderAbortFeaturesKHR,
                       &VkPhysicalDeviceShaderAbortFeaturesKHR::shaderAbort>,
      VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0,
-     VK_KHR_DEVICE_FAULT_EXTENSION_NAME},
+     VK_KHR_DEVICE_FAULT_EXTENSION_NAME,
+     kPost_1_4_321LayerVersion},
 
     // ---- ray tracing and rendering --------------------------------------
     {OptionalExtension::RAY_TRACING_INVOCATION_REORDER,
@@ -409,7 +469,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT,
                       &VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT::rayTracingInvocationReorder>,
-     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV},
+     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV,
+     false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::OPACITY_MICROMAP,
      VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME,
      VK_KHR_OPACITY_MICROMAP_EXTENSION_NAME, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
@@ -419,7 +481,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceOpacityMicromapFeaturesEXT,
                       &VkPhysicalDeviceOpacityMicromapFeaturesEXT::micromap>,
-     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_KHR},
+     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_KHR,
+     false, VK_API_VERSION_1_0, nullptr,
+     0u, kPost_1_4_321LayerVersion},
     {OptionalExtension::CUSTOM_RESOLVE,
      VK_EXT_CUSTOM_RESOLVE_EXTENSION_NAME, nullptr, nullptr,
      requested_custom_resolve,
@@ -427,7 +491,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceCustomResolveFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_RESOLVE_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceCustomResolveFeaturesEXT,
-                      &VkPhysicalDeviceCustomResolveFeaturesEXT::customResolve>},
+                      &VkPhysicalDeviceCustomResolveFeaturesEXT::customResolve>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::FRAGMENT_DENSITY_MAP_OFFSET,
      VK_EXT_FRAGMENT_DENSITY_MAP_OFFSET_EXTENSION_NAME,
      VK_QCOM_FRAGMENT_DENSITY_MAP_OFFSET_EXTENSION_NAME, nullptr,
@@ -444,7 +510,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDevicePrimitiveRestartIndexFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_RESTART_INDEX_FEATURES_EXT>,
      check_single_bit<VkPhysicalDevicePrimitiveRestartIndexFeaturesEXT,
-                      &VkPhysicalDevicePrimitiveRestartIndexFeaturesEXT::primitiveRestartIndex>},
+                      &VkPhysicalDevicePrimitiveRestartIndexFeaturesEXT::primitiveRestartIndex>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::TEXTURE_COMPRESSION_ASTC_3D,
      VK_EXT_TEXTURE_COMPRESSION_ASTC_3D_EXTENSION_NAME, nullptr, nullptr,
      requested_texture_compression_astc_3d,
@@ -452,7 +520,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceTextureCompressionASTC3DFeaturesEXT,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_3D_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceTextureCompressionASTC3DFeaturesEXT,
-                      &VkPhysicalDeviceTextureCompressionASTC3DFeaturesEXT::textureCompressionASTC_3D>},
+                      &VkPhysicalDeviceTextureCompressionASTC3DFeaturesEXT::textureCompressionASTC_3D>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     // VK_EXT/VK_KHR_pipeline_library_group_handles may only be enabled together
     // with VK_KHR_pipeline_library: enabling the group-handle name alone is
     // VUID-vkCreateDevice-ppEnabledExtensionNames-01387 (group handles are only
@@ -472,7 +542,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDevicePipelineLibraryGroupHandlesFeaturesKHR,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES_KHR>,
      check_single_bit<VkPhysicalDevicePipelineLibraryGroupHandlesFeaturesKHR,
-                      &VkPhysicalDevicePipelineLibraryGroupHandlesFeaturesKHR::pipelineLibraryGroupHandles>},
+                      &VkPhysicalDevicePipelineLibraryGroupHandlesFeaturesKHR::pipelineLibraryGroupHandles>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::EXTERNAL_MEMORY_METAL,
      external_memory_metal_extension_name, nullptr, nullptr,
      requested_external_memory_metal_platform,
@@ -511,7 +583,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceMaintenance10FeaturesKHR,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_10_FEATURES_KHR>,
      check_single_bit<VkPhysicalDeviceMaintenance10FeaturesKHR,
-                      &VkPhysicalDeviceMaintenance10FeaturesKHR::maintenance10>},
+                      &VkPhysicalDeviceMaintenance10FeaturesKHR::maintenance10>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::MAINTENANCE11,
      VK_KHR_MAINTENANCE_11_EXTENSION_NAME, nullptr, nullptr,
      requested_maintenance11,
@@ -519,7 +593,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceMaintenance11FeaturesKHR,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_11_FEATURES_KHR>,
      check_single_bit<VkPhysicalDeviceMaintenance11FeaturesKHR,
-                      &VkPhysicalDeviceMaintenance11FeaturesKHR::maintenance11>},
+                      &VkPhysicalDeviceMaintenance11FeaturesKHR::maintenance11>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::MAINTENANCE12,
      VK_KHR_MAINTENANCE_12_EXTENSION_NAME, nullptr, nullptr,
      requested_maintenance12,
@@ -527,7 +603,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceMaintenance12FeaturesKHR,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_12_FEATURES_KHR>,
      check_single_bit<VkPhysicalDeviceMaintenance12FeaturesKHR,
-                      &VkPhysicalDeviceMaintenance12FeaturesKHR::maintenance12>},
+                      &VkPhysicalDeviceMaintenance12FeaturesKHR::maintenance12>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     {OptionalExtension::ROBUSTNESS2,
      VK_KHR_ROBUSTNESS_2_EXTENSION_NAME,
      VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, nullptr,
@@ -595,7 +673,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      make_feature_of<VkPhysicalDeviceDenseGeometryFormatFeaturesAMDX,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DENSE_GEOMETRY_FORMAT_FEATURES_AMDX>,
      check_single_bit<VkPhysicalDeviceDenseGeometryFormatFeaturesAMDX,
-                      &VkPhysicalDeviceDenseGeometryFormatFeaturesAMDX::denseGeometryFormat>},
+                      &VkPhysicalDeviceDenseGeometryFormatFeaturesAMDX::denseGeometryFormat>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
 #endif
     {OptionalExtension::SHADER_MIXED_FLOAT_DOT_PRODUCT,
      VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME, nullptr, nullptr,
@@ -606,7 +686,9 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      // Only the FP16-input/FP32-accumulator pair is negotiated: it is the only
      // shape HLSL's `dot2add` can express.
      check_single_bit<VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE,
-                      &VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE::shaderMixedFloatDotProductFloat16AccFloat32>},
+                      &VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE::shaderMixedFloatDotProductFloat16AccFloat32>,
+     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+     kPost_1_4_321LayerVersion},
     // ---- descriptors (plan P2.2) ---------------------------------------------
     // Per-dispatch set-0 descriptor updates through a cached
     // VkDescriptorUpdateTemplate. VK_KHR_descriptor_update_template was promoted
@@ -708,13 +790,16 @@ void OptionalExtensionRegistry::select(
     luisa::span<const luisa::string> enabled_instance_extensions,
     const luisa::compute::VulkanDeviceConfigExt *config,
     bool imported_device,
-    uint32_t device_api_version) noexcept {
+    uint32_t device_api_version,
+    uint32_t validation_layer_version) noexcept {
     _supported_bits = 0u;
     _requested_bits = 0u;
     _enabled_bits = 0u;
     _enabled_names.clear();
     _query_head = nullptr;
     _device_head = nullptr;
+    _validation_layer_version = validation_layer_version;
+    _validation_suppressed_count = 0u;
     for (auto &entry : _entries) {
         auto const &desc = entry.desc;
         // An imported logical device cannot attest which extensions or feature
@@ -727,15 +812,34 @@ void OptionalExtensionRegistry::select(
             auto const &candidate_names = desc.instance_level ?
                                               enabled_instance_extensions :
                                               supported_device_extensions;
-            for (auto const &name : candidate_names) {
-                if (optional_extension_detail::name_matches(name, desc.name)) {
-                    matched_name = desc.name;
-                    break;
+            auto exposed = [&candidate_names](const char *candidate) noexcept {
+                if (candidate == nullptr) { return false; }
+                for (auto const &name : candidate_names) {
+                    if (optional_extension_detail::name_matches(name, candidate)) {
+                        return true;
+                    }
                 }
-                if (matched_name == nullptr &&
-                    optional_extension_detail::name_matches(name, desc.alias_name)) {
-                    matched_name = desc.alias_name;
-                }
+                return false;
+            };
+            auto known_to_layer = [validation_layer_version, &desc](bool alias) noexcept {
+                return validation_layer_version >=
+                       optional_extension_detail::required_validation_layer_version(desc, alias);
+            };
+            // The primary spelling wins over the alias (the backend's codegen
+            // paths are written against it), but a spelling whose feature
+            // structure is newer than the active validation layer is skipped
+            // instead of probed: the layer would reject the sType and the debug
+            // messenger turns that into a failed device creation. Skipping only
+            // the primary lets a post-1.4.321 twin downgrade to an older alias
+            // spelling the same driver exposes.
+            if (exposed(desc.name) && known_to_layer(false)) {
+                matched_name = desc.name;
+            } else if (exposed(desc.alias_name) && known_to_layer(true)) {
+                matched_name = desc.alias_name;
+            }
+            if (matched_name == nullptr &&
+                (exposed(desc.name) || exposed(desc.alias_name))) {
+                ++_validation_suppressed_count;
             }
         }
         // A promoted extension is usable through Vulkan core even when the
@@ -762,17 +866,24 @@ void OptionalExtensionRegistry::select(
     }
     // Chain the feature structures of the candidates for one probe call. A
     // structure is only chained when its extension is exposed by the physical
-    // device, so an unknown sType can never reach the driver.
+    // device *and* its sType is known to the active validation layer, so an
+    // unknown sType can never reach the driver or the layer.
     void *head = nullptr;
     for (auto &entry : _entries) {
         auto const &desc = entry.desc;
         if (!entry.requested || desc.make_feature == nullptr) { continue; }
+        auto using_alias = desc.alias_name != nullptr && entry.name != nullptr &&
+                           std::strcmp(entry.name, desc.alias_name) == 0;
+        if (validation_layer_version <
+            optional_extension_detail::required_validation_layer_version(
+                desc, using_alias)) {
+            continue;
+        }
         entry.feature = desc.make_feature(entry.storage);
         // A KHR/EXT twin that defines its own sType value must be probed with
         // the spelling the physical device actually exposes.
         if (desc.alias_feature_structure_type != VK_STRUCTURE_TYPE_MAX_ENUM &&
-            desc.alias_name != nullptr && entry.name != nullptr &&
-            std::strcmp(entry.name, desc.alias_name) == 0) {
+            using_alias) {
             static_cast<VkBaseOutStructure *>(entry.feature)->sType =
                 desc.alias_feature_structure_type;
         }

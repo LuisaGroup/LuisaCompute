@@ -7,8 +7,8 @@
 //  1  multi-branch if/else-if/else diamond with PHI merges (exact-XIR + AST);
 //  2  nested loops with loop-carried PHIs plus `break` and `continue`
 //     (exact-XIR + AST);
-//  3  multi-way switch with a shared target, a default target, and 32-bit and
-//     64-bit discriminants (exact-XIR + AST);
+//  3  multi-way switch with a shared target, a default target, and 32-bit, 64-bit
+//     constant and 64-bit *runtime* discriminants (exact-XIR + AST);
 //  4  early return from nested branches and loops (AST);
 //  5  `unreachable` as a raw-CFG terminator (exact-XIR);
 //  6  scalar and vector `select`;
@@ -37,6 +37,7 @@
 #include <luisa/xir/instructions/arithmetic.h>
 #include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/instructions/call.h>
+#include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/indexed_branch.h>
 #include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/phi.h>
@@ -271,6 +272,49 @@ constexpr auto k_kernel_block_size = luisa::uint3{256u, 1u, 1u};
         branch->add_case(1u, case_a);
         branch->add_case(2u, case_b);
     }
+    builder.set_insertion_point(case_a);
+    auto *value_a = make_float_constant(*module, 1.0f);
+    builder.br(merge);
+    builder.set_insertion_point(case_b);
+    auto *value_b = make_float_constant(*module, 2.0f);
+    builder.br(merge);
+    builder.set_insertion_point(fallback);
+    auto *value_default = make_float_constant(*module, 3.0f);
+    builder.br(merge);
+    builder.set_insertion_point(merge);
+    auto *value = builder.phi(Type::of<float>(), {{value_a, case_a},
+                                                  {value_b, case_b},
+                                                  {value_default, fallback}});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE, {buffer, index, value});
+    builder.return_void();
+    return module;
+}
+
+// Exact XIR for the same multi-way branch shape, but with a discriminant that is
+// *computed at runtime*: the dispatch index widened to 64 bits. No simplifier can
+// fold it away, so the emitter must really branch on a 64-bit value at every opt
+// level (an exact constant selector, by contrast, is folded by `InstCombine`).
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_dynamic_switch_module(bool use_uint64) noexcept {
+    auto module = luisa::make_unique<xir::Module>();
+    auto *kernel = module->create_kernel();
+    kernel->set_block_size(kernel_block_size());
+    auto *buffer = kernel->create_resource_argument(Type::buffer(Type::of<float>()));
+    auto *body = kernel->create_body_block();
+    auto *case_a = kernel->create_basic_block();
+    auto *case_b = kernel->create_basic_block();
+    auto *fallback = kernel->create_basic_block();
+    auto *merge = kernel->create_basic_block();
+    xir::XIRBuilder builder;
+    builder.set_insertion_point(body);
+    auto *index = make_dispatch_index(*module, builder);
+    auto *selector_type = use_uint64 ? Type::of<uint64_t>() : Type::of<int64_t>();
+    auto *selector = static_cast<xir::Value *>(
+        builder.static_cast_(selector_type, index));
+    auto *branch = builder.indexed_branch(selector);
+    branch->set_default_block(fallback);
+    branch->add_case(0u, case_a);
+    branch->add_case(1u, case_b);
+    branch->add_case(2u, case_b);
     builder.set_insertion_point(case_a);
     auto *value_a = make_float_constant(*module, 1.0f);
     builder.br(merge);
@@ -806,6 +850,39 @@ int main(int argc, char *argv[]) {
             << "a 64-bit discriminant must never be narrowed to an i32 switch";
     };
 
+    "dxil_exact_xir_switch_dynamic_wide_discriminant_compiles"_test = [] {
+        // A *runtime* 64-bit discriminant must lower instead of being rejected:
+        // the selector is the dispatch index widened to i64/u64, which no
+        // simplifier can fold, and every case label must stay 64-bit wide. Both
+        // opt levels are covered, because O0 keeps the raw switch while O1+ runs
+        // the full optimizer over it.
+        Kernel1D ast = [](BufferFloat out) noexcept {
+            auto i = dispatch_x();
+            auto value = def<float>(0.0f);
+            $switch(i % 3u) {
+                $case(0u) { value = 1.0f; };
+                $case(1u) { value = 2.0f; };
+                $default { value = 3.0f; };
+            };
+            out.write(i, value);
+        };
+        auto target = make_default_test_target(5u);
+        for (auto use_uint64 : {false, true}) {
+            for (auto obeys_driver : {false, true}) {
+                auto module = make_dynamic_switch_module(use_uint64);
+                auto result = compile_dxil_xir(
+                    ast.function()->function(), module.get(),
+                    ShaderOption{.enable_cache = false,
+                                 .enable_driver_optimization = obeys_driver},
+                    target);
+                expect_success(result);
+                auto view = luisa::string_view{disassemble(result)};
+                expect(view.find("switch i32") == luisa::string_view::npos)
+                    << "a 64-bit discriminant must never be narrowed to an i32 switch";
+            }
+        }
+    };
+
     "dxil_ast_switch_with_shared_and_default_targets_compiles"_test = [] {
         Kernel1D ast = [](BufferFloat out) noexcept {
             auto i = dispatch_x();
@@ -819,6 +896,52 @@ int main(int argc, char *argv[]) {
             out.write(i, value);
         };
         expect_ast_success(ast.function()->function());
+    };
+
+    "dxil_ast_switch_narrow_selectors_widen_to_i32"_test = [] {
+        // Signed/unsigned 8-bit and 16-bit discriminants (including negative
+        // signed labels) must widen cleanly to an i32 switch.
+        auto check_switch = [](Function fn) {
+            auto result = compile_dxil(
+                fn, ShaderOption{.enable_cache = false, .enable_driver_optimization = false},
+                make_default_test_target(5u));
+            expect_success(result);
+            auto view = luisa::string_view{disassemble(result)};
+            expect(view.find("switch i8") == luisa::string_view::npos);
+            expect(view.find("switch i16") == luisa::string_view::npos);
+        };
+        Kernel1D k_i8 = [](BufferVar<int8_t> in, BufferFloat out) noexcept {
+            auto i = dispatch_x();
+            auto value = def<float>(0.0f);
+            $switch(in.read(i)) {
+                $case(-1) { value = 1.0f; };
+                $case(2) { value = 2.0f; };
+                $default { value = 3.0f; };
+            };
+            out.write(i, value);
+        };
+        Kernel1D k_u8 = [](BufferVar<uint8_t> in, BufferFloat out) noexcept {
+            auto i = dispatch_x();
+            auto value = def<float>(0.0f);
+            $switch(in.read(i)) {
+                $case(200u) { value = 1.0f; };
+                $default { value = 2.0f; };
+            };
+            out.write(i, value);
+        };
+        Kernel1D k_i16 = [](BufferVar<int16_t> in, BufferFloat out) noexcept {
+            auto i = dispatch_x();
+            auto value = def<float>(0.0f);
+            $switch(in.read(i)) {
+                $case(-12) { value = 1.0f; };
+                $case(42) { value = 2.0f; };
+                $default { value = 3.0f; };
+            };
+            out.write(i, value);
+        };
+        check_switch(k_i8.function()->function());
+        check_switch(k_u8.function()->function());
+        check_switch(k_i16.function()->function());
     };
 
     // -----------------------------------------------------------------------

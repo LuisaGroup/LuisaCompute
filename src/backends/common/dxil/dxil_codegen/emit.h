@@ -241,6 +241,9 @@ public:
     // outer product (plan 04 §3.4).
     [[nodiscard]] static bool is_matrix_arithmetic_op(xir::ArithmeticOp op) noexcept;
     [[nodiscard]] luisa::dxil::ValueId emit_matrix_arithmetic(const xir::Instruction *instruction) noexcept;
+    // Column-wise `select` between two matrices (an SSA aggregate cannot be
+    // selected by a scalar `select`).
+    [[nodiscard]] luisa::dxil::ValueId emit_matrix_select(const xir::Instruction *instruction) noexcept;
     [[nodiscard]] luisa::dxil::ValueId emit_aggregate_op(const xir::Instruction *instruction) noexcept;
     [[nodiscard]] luisa::dxil::ValueId emit_cast(const xir::Instruction *instruction) noexcept;
     [[nodiscard]] luisa::dxil::ValueId emit_call(const xir::Instruction *instruction) noexcept;
@@ -601,6 +604,9 @@ public:
     [[nodiscard]] DxilTargetFeatureMask required_target_features() const noexcept {
         return _required_features;
     }
+    // Records that the module contains a `dx.op.unary` `Exp`/`Log`, which forces
+    // the float32 denorm mode to `Any` (see `emit()` for the driver reason).
+    void mark_uses_exp_or_log() noexcept { _uses_exp_or_log = true; }
 
     // -----------------------------------------------------------------------
     // Strict versus fast math policy (plan 04 §4)
@@ -755,6 +761,9 @@ private:
     FunctionScope *_current_scope{nullptr};
 
     bool _succeeded{false};
+    // Set by `MathEmit::unary` whenever the module gains a `dx.op.unary`
+    // `Exp`/`Log`; the denorm mode is decided after all bodies are emitted.
+    bool _uses_exp_or_log{false};
 };
 
 }// namespace lc::dxil

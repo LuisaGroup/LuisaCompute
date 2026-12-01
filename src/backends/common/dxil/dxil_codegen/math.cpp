@@ -189,8 +189,14 @@ struct MathIntShape {
 // ---------------------------------------------------------------------------
 struct MathEmit {
     Builder &b;
+    // Optional owner: when present, `Exp`/`Log` are reported so that the module
+    // can drop `fp32-denorm-mode="preserve"` (see `DxilCodegenContext::emit()`).
+    DxilCodegenContext *context{nullptr};
 
     [[nodiscard]] Value unary(OpCode op, TypeId overload, Value x) const noexcept {
+        if (context != nullptr && (op == OpCode::Exp || op == OpCode::Log)) {
+            context->mark_uses_exp_or_log();
+        }
         return b.create_dxil_op(op, overload, math_span_of(&x, 1u));
     }
     [[nodiscard]] Value binary(OpCode op, TypeId overload, Value x, Value y) const noexcept {
@@ -566,7 +572,7 @@ private:
                          });
     }
 
-    [[nodiscard]] MathEmit helper() noexcept { return MathEmit{_context.builder()}; }
+    [[nodiscard]] MathEmit helper() noexcept { return MathEmit{_context.builder(), &_context}; }
 
     // Reports a non-representable request and returns an empty handle.
     [[nodiscard]] Value fail(luisa::string message) noexcept {
@@ -2213,7 +2219,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_float_remainder(
         add_error_at(instruction, "failed to widen a bfloat16 remainder operand");
         return {};
     }
-    auto e = MathEmit{_builder};
+    auto e = MathEmit{_builder, this};
     auto emit_scalar = [&](Value x, Value y) noexcept -> Value {
         if (shape.bits == 16u) {
             // A binary16 value and the exact remainder of two of them are both

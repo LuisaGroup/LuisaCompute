@@ -185,6 +185,25 @@ static void test_native_shader(Device &device) {
     auto is_vk = backend == "vk";
     auto is_cuda = backend == "cuda";
 
+    // A Vulkan build can be configured without the bundled DXC compiler
+    // (LC_NO_HLSL_BUILTIN). The HLSL route then fails every compile with one
+    // fixed diagnostic, so the HLSL-only expectations below skip instead of
+    // reporting a facility this build never had - while the feature-requirement
+    // checks still run through their GLSL twin.
+    auto vk_supports_hlsl = false;
+    if (is_vk) {
+        NativeShaderCompileInfo probe;
+        probe.language = NativeShaderLanguage::HLSL;
+        probe.source = hlsl_source;
+        probe.entry_point = "CSMain";
+        probe.push_constant_size = 2u * sizeof(float);
+        auto probe_result = ext->compile(probe);
+        vk_supports_hlsl =
+            probe_result.ok() ||
+            probe_result.error.find("without DXC compatibility") ==
+                luisa::string::npos;
+    }
+
     // ---- compile + reflection -------------------------------------------
     if (is_dx) {
         "native_shader_dx_hlsl_reflection"_test = [&] {
@@ -272,6 +291,15 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             info.source = source;
             info.entry_point = "CSMain";
             auto result = ext->compile(info);
+            if (!vk_supports_hlsl) {
+                // Without DXC the HLSL route fails closed with one fixed
+                // diagnostic; there is no register table to check.
+                expect(!result.ok());
+                expect(result.error.find("without DXC compatibility") !=
+                       luisa::string::npos)
+                    << result.error.c_str();
+                return;
+            }
             expect(result.ok()) << result.error.c_str();
             expect(result.block_size.x == 32u && result.block_size.y == 1u &&
                    result.block_size.z == 1u);
@@ -339,10 +367,27 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     b[tid.x] = 0x123456789ull;
 }
 )";
+            // GLSL twin of the module above: a build without DXC still has to
+            // exercise the shaderInt64 requirement path through the GLSL route.
+            constexpr auto glsl_int64_source = R"(
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer B { uint64_t b[]; };
+void main() {
+    b[gl_GlobalInvocationID.x] = 0x123456789ul;
+}
+)";
             NativeShaderCompileInfo info;
-            info.language = NativeShaderLanguage::HLSL;
-            info.source = source;
-            info.entry_point = "CSMain";
+            if (vk_supports_hlsl) {
+                info.language = NativeShaderLanguage::HLSL;
+                info.source = source;
+                info.entry_point = "CSMain";
+            } else {
+                info.language = NativeShaderLanguage::GLSL;
+                info.source = glsl_int64_source;
+                info.entry_point = "main";
+            }
             auto result = ext->compile(info);
             if (!result.ok()) {
                 expect(result.error.find("shaderInt64") != luisa::string::npos)
@@ -366,6 +411,13 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             info.entry_point = "CSMain";
             info.push_constant_size = 2u * sizeof(float);
             auto result = ext->compile(info);
+            if (!vk_supports_hlsl) {
+                expect(!result.ok());
+                expect(result.error.find("without DXC compatibility") !=
+                       luisa::string::npos)
+                    << result.error.c_str();
+                return;
+            }
             expect(result.ok()) << result.error.c_str();
             expect(!result.binary.empty());
             expect(result.bindings.size() == 2u) << result.bindings.size();

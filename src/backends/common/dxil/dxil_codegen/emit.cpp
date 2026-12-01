@@ -215,6 +215,16 @@ bool DxilCodegenContext::emit() noexcept {
     }
     _current_scope = nullptr;
     _emission_order.clear();
+    // The float32 denorm mode is decided once every body (kernel and reachable
+    // callables) has been emitted. NVIDIA D3D12 drivers (e.g. 596.13) reject
+    // `CreateComputePipelineState` with E_OUTOFMEMORY for a shader that combines
+    // `fp32-denorm-mode="preserve"` with a `dx.op.unary` `Exp`/`Log`, so such a
+    // module uses `Any` (DXC's default). Shaders without `Exp`/`Log` keep the
+    // `Preserve` mode installed by the constructor, i.e. binary32 subnormals stay
+    // intact for `fmod`, `ldexp`, and IEEE-754 boundary behavior on SM 6.2+.
+    if (_uses_exp_or_log) {
+        _builder.set_denorm_mode(luisa::dxil::DenormMode::Any);
+    }
     _succeeded = !has_errors();
     return _succeeded;
 }

@@ -109,6 +109,57 @@ collect_instructions(BasicBlock *block) noexcept {
     return first_count == 1u && second_count == 1u;
 }
 
+// `local-store-forward` forwards a stored SSA value to the load that read it and
+// then deletes that load, which leaves the feeding StoreInst behind: a store to a
+// local AllocaInst that nothing ever loads (the AST's `_reg_*` guard temporaries
+// are exactly such shells). `dead-store-elimination` only drops *overwritten*
+// stores, so the leftover survives into this pass and must not be read as a
+// guard/shell escape, otherwise every frontend ray-query loop whose DSL guard
+// went through a temporary would be rejected.
+[[nodiscard]] static bool is_dead_write_only_local_store(
+    Instruction *inst) noexcept {
+    if (inst == nullptr || !inst->isa<StoreInst>()) { return false; }
+    auto *store = static_cast<StoreInst *>(inst);
+    auto *variable = store->variable();
+    if (variable == nullptr || !variable->isa<AllocaInst>()) { return false; }
+    // Only a private local alloca is a pure register shell; a shared/group one
+    // is observable from other threads.
+    if (!static_cast<AllocaInst *>(variable)->is_local()) { return false; }
+    for (auto *use : variable->use_list()) {
+        if (use->user() == nullptr || !use->user()->isa<Instruction>()) {
+            return false;
+        }
+        auto *user = static_cast<Instruction *>(use->user());
+        if (!user->isa<StoreInst>() ||
+            static_cast<StoreInst *>(user)->variable() != variable) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// `has_exactly_one_use_by` for shells that may still carry dead write-only
+// stores of `value`: those uses have no observable effect, so they do not let
+// the value escape the shell.
+[[nodiscard]] static bool has_exactly_one_semantic_use_by(
+    Value *value, Instruction *expected_user) noexcept {
+    auto expected_count = 0u;
+    for (auto *use : value->use_list()) {
+        if (use->user() == expected_user) {
+            ++expected_count;
+            continue;
+        }
+        if (use->user() == nullptr || !use->user()->isa<Instruction>()) { return false; }
+        auto *user = static_cast<Instruction *>(use->user());
+        if (is_dead_write_only_local_store(user) &&
+            static_cast<StoreInst *>(user)->value() == value) {
+            continue;
+        }
+        return false;
+    }
+    return expected_count == 1u;
+}
+
 struct ReconstructHandlerRegion {
     luisa::unordered_set<BasicBlock *> blocks;
     luisa::vector<BranchInst *> exits;
@@ -902,6 +953,14 @@ match_frontend_inline_ray_query_loop(
     auto not_count = 0u;
     auto has_interleaved_temp = false;
     while (guard_value_index + 1u < loop_body_instructions.size()) {
+        // A forwarded guard temporary leaves a store nothing reads; it carries no
+        // guard semantics and must not end the shell walk.
+        if (auto *maybe_store = loop_body_instructions[guard_value_index];
+            is_dead_write_only_local_store(maybe_store) &&
+            static_cast<StoreInst *>(maybe_store)->value() == guard_value) {
+            ++guard_value_index;
+            continue;
+        }
         if (loop_body_instructions[guard_value_index]->isa<ArithmeticInst>()) {
             auto *not_inst = static_cast<ArithmeticInst *>(
                 loop_body_instructions[guard_value_index]);
@@ -909,7 +968,7 @@ match_frontend_inline_ray_query_loop(
                 not_inst->operand_count() != 1u ||
                 not_inst->operand(0u) != guard_value ||
                 not_inst->type() != Type::of<bool>() ||
-                !has_exactly_one_use_by(guard_value, not_inst)) {
+                !has_exactly_one_semantic_use_by(guard_value, not_inst)) {
                 break;
             }
             guard_value = not_inst;
@@ -927,7 +986,7 @@ match_frontend_inline_ray_query_loop(
             if (store->value() != guard_value ||
                 load->variable() != store->variable() ||
                 load->type() != Type::of<bool>() ||
-                !has_exactly_one_use_by(guard_value, store) ||
+                !has_exactly_one_semantic_use_by(guard_value, store) ||
                 !has_exactly_two_uses_by(
                     store->variable(), store, load)) {
                 return reject("frontend ray-query loop guard temporary escapes its shell");
@@ -942,6 +1001,14 @@ match_frontend_inline_ray_query_loop(
     if (not_count != 0u && not_count != 2u) {
         return reject("frontend ray-query loop termination test is not canonical");
     }
+    // Dead forwarded stores may also trail the guard condition, so locate the
+    // branch across them instead of insisting on the last body instruction.
+    while (guard_value_index + 1u < loop_body_instructions.size() &&
+           is_dead_write_only_local_store(loop_body_instructions[guard_value_index]) &&
+           static_cast<StoreInst *>(loop_body_instructions[guard_value_index])
+                   ->value() == guard_value) {
+        ++guard_value_index;
+    }
     if (guard_value_index + 1u != loop_body_instructions.size() ||
         !loop_body_instructions[guard_value_index]->isa<IfInst>()) {
         return reject("frontend ray-query loop termination test is not canonical");
@@ -949,7 +1016,7 @@ match_frontend_inline_ray_query_loop(
     auto *guard_if = static_cast<IfInst *>(
         loop_body_instructions[guard_value_index]);
     if (guard_if->condition() != guard_value ||
-        !has_exactly_one_use_by(guard_value, guard_if)) {
+        !has_exactly_one_semantic_use_by(guard_value, guard_if)) {
         return reject("frontend ray-query loop guard condition escapes its shell");
     }
 

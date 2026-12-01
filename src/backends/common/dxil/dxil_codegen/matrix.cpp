@@ -749,6 +749,69 @@ bool DxilCodegenContext::is_matrix_arithmetic_op(xir::ArithmeticOp op) noexcept 
     }
 }
 
+// A matrix `select` is column-wise: a matrix is an SSA aggregate, so the scalar
+// `select` lowering cannot represent it. `ite` between two matrices (the
+// debug-guarded instance-transform write is exactly that shape) selects whole
+// columns, and the condition may be a scalar or one predicate per column.
+luisa::dxil::ValueId DxilCodegenContext::emit_matrix_select(
+    const xir::Instruction *instruction) noexcept {
+    auto *arith = static_cast<const xir::ArithmeticInst *>(instruction);
+    auto *matrix_type = arith->type();
+    if (matrix_type == nullptr || !matrix_type->is_matrix()) { return {}; }
+    if (arith->operand_count() < 3u) {
+        add_error_at(instruction, "a matrix select needs two values and a condition");
+        return {};
+    }
+    auto *condition_type = arith->operand(2u) == nullptr ?
+                               nullptr :
+                               arith->operand(2u)->type();
+    auto false_value = emit_value(arith->operand(0u));
+    auto true_value = emit_value(arith->operand(1u));
+    auto condition = emit_value(arith->operand(2u));
+    if (!false_value || !true_value || !condition) {
+        add_error_at(instruction, "the matrix select operand is not available");
+        return {};
+    }
+    auto matrix_id = _types.register_type(matrix_type);
+    if (!matrix_id) {
+        add_error_at(instruction,
+                     luisa::format("matrix type '{}' is not representable: {}",
+                                   matrix_type->description(),
+                                   dxil_type_rejection_reason(matrix_type)));
+        return {};
+    }
+    auto dimension = matrix_type->dimension();
+    auto condition_lanes = dxil_lane_count(condition_type);
+    luisa::vector<luisa::dxil::ValueId> columns;
+    columns.reserve(dimension);
+    for (auto i = uint32_t{0u}; i < dimension; ++i) {
+        auto lane_condition = condition;
+        if (condition_lanes > 1u) {
+            lane_condition = _builder.create_extract_element(
+                condition, _builder.make_int_constant(32u, i));
+            if (!lane_condition) {
+                add_error_at(instruction, "failed to extract a matrix select condition");
+                return {};
+            }
+        }
+        auto lane_true = extract_value_at(true_value, i);
+        auto lane_false = extract_value_at(false_value, i);
+        if (!lane_true || !lane_false) {
+            add_error_at(instruction, "failed to extract a matrix select column");
+            return {};
+        }
+        auto column = _builder.create_select(lane_condition, lane_true, lane_false);
+        if (!column) {
+            add_error_at(instruction, "failed to emit a matrix select column");
+            return {};
+        }
+        columns.emplace_back(column);
+    }
+    return assemble_matrix(*this, matrix_id,
+                           luisa::span<const luisa::dxil::ValueId>{
+                               columns.data(), columns.size()});
+}
+
 luisa::dxil::ValueId DxilCodegenContext::emit_matrix_arithmetic(
     const xir::Instruction *instruction) noexcept {
     if (instruction == nullptr) { return {}; }

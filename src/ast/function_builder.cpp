@@ -434,7 +434,7 @@ const CallExpr *FunctionBuilder::make_vector(const Type *type, luisa::span<const
                     return CallOp::MAKE_BOOL2;
             }
         }()) +
-        elem->dimension() - 2);
+          type->dimension() - 2);
     return call(type, op, args);
 }
 

@@ -17,13 +17,16 @@
 // Backend coverage: these ops are native on cuda (both codegen routes), hip,
 // metal, metal4, fallback and simd; `ldexp` is also native on the HLSL route (dx
 // and the Vulkan compatibility route) and on the native XIR-to-SPIR-V route.
-// Those two routes have no erf/erfc/expm1 instruction and reject them while
-// generating code, so the three unary ops are skipped on dx/vk instead of being
-// attempted (the rejection is process-fatal; see the TODO below).
+// A dx build in native XIR-to-DXIL mode (`LUISA_ENABLE_XIR`) implements
+// erf/erfc/expm1 in software, so it exercises them here; the legacy HLSL route
+// and the native XIR-to-SPIR-V route (vk) have no such instruction and reject
+// them while generating code, so the three unary ops are skipped on those
+// instead of being attempted (the rejection is process-fatal; see the TODO below).
 //
-// The fail-closed rejection of erf/erfc/expm1 on dx and on the native Vulkan
-// SPIR-V route is asserted in test_backend_fatal_rejections (separate process,
-// because LuisaCompute reports it through LUISA_ERROR: log + abort).
+// The fail-closed rejection of erf/erfc/expm1 on the vk native SPIR-V route (and,
+// without `LUISA_ENABLE_XIR`, on the dx HLSL route) is asserted in
+// test_backend_fatal_rejections (separate process, because LuisaCompute reports it
+// through LUISA_ERROR: log + abort).
 //
 // TODO(platform): metal, metal4, hip, simd and the fallback backend are not built
 // in the reference configuration, so their lowering of these four ops is
@@ -91,9 +94,15 @@ constexpr auto kRelativeEps = 1e-4f;
 }
 
 /// The three unary ops are unavailable on the HLSL route and on the native
-/// XIR-to-SPIR-V route (both fail closed at code-generation time).
+/// XIR-to-SPIR-V route (both fail closed at code-generation time). A dx build in
+/// native XIR-to-DXIL mode implements all three in software
+/// (`dxil_codegen/math.cpp`), so only `vk` rejects them there.
 [[nodiscard]] bool supports_unary_special_functions(luisa::string_view backend) noexcept {
+#ifdef LUISA_ENABLE_XIR
+    return backend != "vk";
+#else
     return backend != "dx" && backend != "vk";
+#endif
 }
 
 /// Measured denormal behaviour of the reference platform (RTX 4060, driver 13020,

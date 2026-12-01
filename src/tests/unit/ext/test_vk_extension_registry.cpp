@@ -141,7 +141,8 @@ void select_names(OptionalExtensionRegistry &registry,
                   const luisa::vector<luisa::string> &names,
                   const VulkanDeviceConfigExt &config,
                   bool imported_device = false,
-                  uint32_t device_api_version = 0u) {
+                  uint32_t device_api_version = 0u,
+                  uint32_t validation_layer_version = ~0u) {
     luisa::vector<luisa::string> device_names;
     luisa::vector<luisa::string> instance_names;
     for (auto const &name : names) {
@@ -153,7 +154,8 @@ void select_names(OptionalExtensionRegistry &registry,
     }
     registry.select(luisa::span<const luisa::string>{device_names},
                     luisa::span<const luisa::string>{instance_names},
-                    &config, imported_device, device_api_version);
+                    &config, imported_device, device_api_version,
+                    validation_layer_version);
 }
 
 // Mirrors the epilogue of Device::_init_device for the
@@ -765,4 +767,106 @@ int main(int argc, char *argv[]) {
                luisa::string_view{VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME})
             << "EXT spelling must take precedence over KHR alias when both are supported";
     };
+
+    // A Khronos validation layer rejects any pNext chain that carries an sType it
+    // does not know (VUID-VkDeviceCreateInfo-pNext-pNext, also for
+    // vkGetPhysicalDeviceFeatures2), and the backend's debug messenger escalates
+    // that into a failed device creation. Vulkan 1.4.321 is the oldest header set
+    // this backend accepts, so every feature structure added after it is gated on
+    // the active layer's spec version.
+    "vk_optional_extension_validation_layer_version_gates_new_structures"_test = [] {
+        AllEnabledConfig config;
+        auto supported = names({"VK_KHR_shader_fma"});
+        auto probe_fma = [](OptionalExtensionRegistry &registry) noexcept {
+            return static_cast<VkPhysicalDeviceShaderFmaFeaturesKHR *>(
+                find_feature(registry.feature_query_chain(),
+                             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR));
+        };
+        {
+            // VK_KHR_shader_fma's feature structure postdates 1.4.321: it must
+            // neither be probed nor declared, and the skip is reported so the
+            // device log can explain the missing optimization.
+            OptionalExtensionRegistry registry;
+            select_names(registry, supported, config, false, 0u,
+                         VK_MAKE_API_VERSION(0, 1, 4, 321));
+            expect(registry.validation_layer_version() ==
+                   VK_MAKE_API_VERSION(0, 1, 4, 321));
+            expect(probe_fma(registry) == nullptr)
+                << "a structure newer than the validation layer must not be probed";
+            expect(!registry.supported(OptionalExtension::SHADER_FMA));
+            expect(registry.validation_suppressed_extension_count() == 1u)
+                << "the suppressed extension must be reported to the device log";
+            registry.resolve();
+            expect(!registry.enabled(OptionalExtension::SHADER_FMA));
+            expect(registry.enabled_extension_names().empty())
+                << "neither the name nor the structure may reach vkCreateDevice";
+        }
+        {
+            // The vendored headers this backend compiles against (1.4.368) know
+            // the structure, so a layer at that version restores the extension.
+            OptionalExtensionRegistry registry;
+            select_names(registry, supported, config, false, 0u,
+                         VK_MAKE_API_VERSION(0, 1, 4, 368));
+            auto *fma = probe_fma(registry);
+            expect(fma != nullptr);
+            expect(registry.validation_suppressed_extension_count() == 0u);
+            fma->shaderFmaFloat32 = VK_TRUE;
+            registry.resolve();
+            expect(registry.enabled(OptionalExtension::SHADER_FMA));
+        }
+        {
+            // ~0u means "no validation layer can reject anything" (validation off).
+            OptionalExtensionRegistry registry;
+            select_names(registry, supported, config, false, 0u, ~0u);
+            expect(probe_fma(registry) != nullptr);
+            expect(registry.validation_suppressed_extension_count() == 0u);
+        }
+        // A post-1.4.321 primary spelling with a pre-1.4.321 twin still
+        // negotiates: VK_KHR_copy_memory_indirect arrived after 1.4.321 while
+        // VK_NV_copy_memory_indirect defines its own, older sType.
+        {
+            auto both = names({VK_KHR_COPY_MEMORY_INDIRECT_EXTENSION_NAME,
+                               VK_NV_COPY_MEMORY_INDIRECT_EXTENSION_NAME});
+            OptionalExtensionRegistry registry;
+            select_names(registry, both, config, false, 0u,
+                         VK_MAKE_API_VERSION(0, 1, 4, 321));
+            expect(registry.supported(OptionalExtension::COPY_MEMORY_INDIRECT));
+            expect(luisa::string_view{
+                       registry.state(OptionalExtension::COPY_MEMORY_INDIRECT).name} ==
+                   "VK_NV_copy_memory_indirect")
+                << "the older twin spelling is the one the layer can validate";
+            auto *feature = find_feature(
+                registry.feature_query_chain(),
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_FEATURES_NV);
+            expect(feature != nullptr)
+                << "the downgraded spelling must be probed with its own sType";
+            // The NV spelling shares the KHR layout (sType/pNext/bool), which is
+            // why the registry can drive it through the KHR structure type.
+            static_cast<VkPhysicalDeviceCopyMemoryIndirectFeaturesKHR *>(feature)
+                ->indirectMemoryCopy = VK_TRUE;
+            registry.resolve();
+            expect(registry.enabled(OptionalExtension::COPY_MEMORY_INDIRECT));
+            auto declared = false;
+            for (auto name : registry.enabled_extension_names()) {
+                if (luisa::string_view{name} == "VK_NV_copy_memory_indirect") {
+                    declared = true;
+                }
+            }
+            expect(declared);
+        }
+        {
+            // Only the newer spelling exposed: the entry fails closed instead of
+            // probing an sType the layer does not know.
+            auto newer_only = names({VK_KHR_COPY_MEMORY_INDIRECT_EXTENSION_NAME});
+            OptionalExtensionRegistry registry;
+            select_names(registry, newer_only, config, false, 0u,
+                         VK_MAKE_API_VERSION(0, 1, 4, 321));
+            expect(!registry.supported(OptionalExtension::COPY_MEMORY_INDIRECT));
+            expect(registry.feature_query_chain() == nullptr);
+            expect(registry.validation_suppressed_extension_count() == 1u);
+            registry.resolve();
+            expect(registry.enabled_extension_names().empty());
+        }
+    };
+
 }

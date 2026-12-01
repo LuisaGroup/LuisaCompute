@@ -182,6 +182,18 @@ struct OptionalExtensionDescriptor {
     // them is missing from ppEnabledExtensionNames, so the entry fails closed
     // unless every prerequisite is really enabled.
     const char *requires_extension2{nullptr};
+    // Minimum `VK_LAYER_KHRONOS_validation` spec version that knows this entry's
+    // `feature_structure_type`, or 0 when every Vulkan header this backend is
+    // built against already declares it. The validation layer rejects a
+    // vkGetPhysicalDeviceFeatures2/vkCreateDevice chain that carries an sType it
+    // does not know (VUID-VkDeviceCreateInfo-pNext-pNext), and the backend's
+    // debug messenger escalates that into a fatal error, so `select()` must
+    // neither probe nor declare a structure newer than the active layer.
+    uint32_t min_validation_layer_version{0u};
+    // Same gate for the structure of `alias_name` when the twin defines its own
+    // sType (see alias_feature_structure_type). Entries whose alias reuses
+    // `feature_structure_type` are governed by the field above.
+    uint32_t alias_min_validation_layer_version{0u};
 };
 
 // Negotiates the optional device extensions of the Vulkan backend.
@@ -218,15 +230,17 @@ public:
                 luisa::span<const luisa::string> enabled_instance_extensions,
                 const luisa::compute::VulkanDeviceConfigExt *config,
                 bool imported_device,
-                uint32_t device_api_version = 0u) noexcept;
+                uint32_t device_api_version = 0u,
+                uint32_t validation_layer_version = ~0u) noexcept;
     // Convenience overload for a device-only naming set (host tests, imported
     // devices): instance-level entries then stay unsupported.
     void select(luisa::span<const luisa::string> supported_device_extensions,
                 const luisa::compute::VulkanDeviceConfigExt *config,
                 bool imported_device,
-                uint32_t device_api_version = 0u) noexcept {
+                uint32_t device_api_version = 0u,
+                uint32_t validation_layer_version = ~0u) noexcept {
         select(supported_device_extensions, {}, config, imported_device,
-               device_api_version);
+               device_api_version, validation_layer_version);
     }
 
     // Head of the pNext chain handed to vkGetPhysicalDeviceFeatures2. Only
@@ -259,6 +273,17 @@ public:
 
     [[nodiscard]] OptionalExtensionState const &state(OptionalExtension ext) const noexcept;
     [[nodiscard]] luisa::span<const OptionalExtensionState> states() const noexcept;
+
+    // The `VK_LAYER_KHRONOS_validation` spec version `select()` negotiated
+    // against (~0u when validation is off) and the number of extensions the
+    // physical device exposes but `select()` had to skip because the active
+    // layer predates their feature structure type.
+    [[nodiscard]] uint32_t validation_layer_version() const noexcept {
+        return _validation_layer_version;
+    }
+    [[nodiscard]] uint32_t validation_suppressed_extension_count() const noexcept {
+        return _validation_suppressed_count;
+    }
 
     // Enables an extension the backend needs unconditionally, provided the
     // negotiation can prove the device supports it: the entry must be exposed by
@@ -300,6 +325,8 @@ private:
     uint64_t _supported_bits{0u};
     uint64_t _requested_bits{0u};
     uint64_t _enabled_bits{0u};
+    uint32_t _validation_layer_version{~0u};
+    uint32_t _validation_suppressed_count{0u};
     void *_query_head{nullptr};
     void *_device_head{nullptr};
 

@@ -447,6 +447,12 @@ luisa::dxil::ValueId DxilCodegenContext::emit_arithmetic(
     // the scalar-representability check because a matrix result is intentionally
     // outside it.
     if (is_matrix_arithmetic_op(op)) { return emit_matrix_arithmetic(instruction); }
+    // A matrix `select` stays outside the scalar-representability gate below: the
+    // matrix is an SSA aggregate and is selected column by column.
+    if (op == xir::ArithmeticOp::SELECT &&
+        arith->type() != nullptr && arith->type()->is_matrix()) {
+        return emit_matrix_select(instruction);
+    }
     if (is_math_arithmetic_op(op)) { return emit_math_arithmetic(instruction); }
     auto *type = arith->type();
     auto *element = dxil_scalar_element(type);
@@ -2154,22 +2160,56 @@ luisa::dxil::ValueId DxilCodegenContext::emit_indexed_branch(
     auto *branch = static_cast<const xir::IndexedBranchInst *>(instruction);
     auto *selector = branch->value();
     auto *selector_type = selector == nullptr ? nullptr : selector->type();
+    auto *selector_element = dxil_scalar_element(selector_type);
     auto bit_width = dxil_scalar_bit_width(selector_type);
-    if (bit_width != 32u && bit_width != 64u) {
+    if (bit_width != 8u && bit_width != 16u &&
+        bit_width != 32u && bit_width != 64u) {
         add_error_at(instruction,
-                     luisa::format("the multi-way branch selector '{}' is not a 32-bit "
-                                   "or 64-bit integer",
+                     luisa::format("the multi-way branch selector '{}' is not an "
+                                   "8/16/32/64-bit integer",
                                    selector_type == nullptr ?
                                        luisa::string_view{"<null>"} :
                                        luisa::string_view{selector_type->description()}));
         return {};
     }
+    auto signed_selector = selector_element != nullptr && selector_element->is_int();
+    // Case labels are stored masked to the selector width
+    // (`IndexedBranchInst::canonicalize_case_value`), so a selector that gets
+    // widened below must widen every label with the same signedness.
+    auto narrow_width = bit_width < 32u ? bit_width : 0u;
+    auto widen_label = [narrow_width, signed_selector](uint64_t label) noexcept {
+        if (narrow_width == 0u) { return label; }
+        if (signed_selector) {
+            if (narrow_width == 8u) {
+                return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(label)));
+            }
+            return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(label)));
+        }
+        return label;
+    };
     auto selector_value = emit_value(selector);
     auto default_block = block_id(branch->default_block());
     if (!selector_value || !default_block) {
         add_error_at(instruction,
                      "the multi-way branch selector or default target is not available");
         return {};
+    }
+    // A narrow (i8/i16) discriminator gains nothing: the D3D12 driver only
+    // lowers word-wide switches, so the selector is widened here instead of
+    // emitting an i8/i16 `switch`. Under `emulate_8bit`, 8-bit registers already
+    // live in a canonical sign/zero-extended `i32`, so only physically narrow
+    // registers (`i8` in native-8bit mode, `i16`) need an explicit cast.
+    if (narrow_width != 0u) {
+        if (_types.register_bit_width(selector_type) < 32u) {
+            selector_value = _builder.create_cast(
+                signed_selector ? luisa::dxil::CastOp::SExt : luisa::dxil::CastOp::ZExt,
+                selector_value, _builder.make_int_type(32u));
+            if (!selector_value) {
+                add_error_at(instruction, "failed to widen the multi-way branch selector");
+                return {};
+            }
+        }
+        bit_width = 32u;
     }
     auto switch_value = _builder.create_switch(
         selector_value, default_block,
@@ -2179,7 +2219,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_indexed_branch(
         return {};
     }
     for (auto i = size_t{0u}; i < branch->case_count(); ++i) {
-        auto label = branch->case_value(i);
+        auto label = widen_label(branch->case_value(i));
         auto target = block_id(branch->case_block(i));
         if (!target) {
             add_error_at(instruction,
@@ -2188,8 +2228,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_indexed_branch(
                                        i));
             continue;
         }
-        auto case_value = _builder.make_int_constant(bit_width, label,
-                                                     dxil_scalar_bit_width(selector_type) == 0u);
+        auto case_value = _builder.make_int_constant(bit_width, label, signed_selector);
         if (!case_value) {
             add_error_at(instruction, "failed to build a switch case value");
             continue;

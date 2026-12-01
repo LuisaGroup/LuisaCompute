@@ -60,16 +60,17 @@ namespace test_backend_fatal_rejections_detail {
 constexpr std::string_view erf_probe = "--erf-probe";
 constexpr std::string_view ldexp_probe = "--ldexp-probe";
 
-/// Compiles `erf(x)`; the backend must reject it while generating code.
+/// Compiles `erf(x)`. A backend that cannot implement it aborts while generating
+/// code (non-zero status); the native XIR-to-DXIL route implements it in software
+/// and returns 0.
 [[nodiscard]] int run_erf_probe(int argc, char *argv[]) noexcept {
     auto dc = luisa::test::create_device(argc, argv);
     Kernel1D kernel = [](BufferFloat input, BufferFloat output) noexcept {
         output.write(0u, erf(input.read(0u)));
     };
     static_cast<void>(dc.device.compile(kernel));
-    LUISA_WARNING("The erf probe unexpectedly returned: the backend accepted an "
-                  "operation it cannot implement.");
-    return 3;
+    LUISA_INFO("The erf probe compiled successfully.");
+    return 0;
 }
 
 /// Compiles `ldexp(x, n)`, which both backends do support: the harness control.
@@ -179,6 +180,23 @@ int main(int argc, char *argv[]) {
     };
 
     if (backend == "dx") {
+#ifdef LUISA_ENABLE_XIR
+        // The native XIR-to-DXIL route implements erf/erfc/expm1 in software
+        // (`dxil_codegen/math.cpp`), so the probe must compile instead of aborting.
+        "dx_erf_compiles_on_the_native_xir_dxil_route"_test = [&] {
+            auto log_path = log_directory / "dx_erf.log";
+            auto result = run_child(executable_path, backend, erf_probe, log_path);
+            expect(result.status == 0)
+                << "erf on dx must compile on the native XIR-to-DXIL route; child "
+                   "output:\n"
+                << result.text;
+            // A silent fallback to the HLSL route must show up as this failure.
+            expect(result.text.find("Unsupported builtin") == std::string::npos)
+                << "dx reported the HLSL-route rejection instead of compiling erf; "
+                   "child output:\n"
+                << result.text;
+        };
+#else
         "dx_erf_fails_closed_with_the_hlsl_diagnostic"_test = [&] {
             auto log_path = log_directory / "dx_erf.log";
             auto result = run_child(executable_path, backend, erf_probe, log_path);
@@ -194,6 +212,7 @@ int main(int argc, char *argv[]) {
                 << "the diagnostic must say what still works; child output:\n"
                 << result.text;
         };
+#endif
     } else {
         "vk_erf_fails_closed_on_the_native_spirv_route"_test = [&] {
             auto log_path = log_directory / "vk_erf.log";

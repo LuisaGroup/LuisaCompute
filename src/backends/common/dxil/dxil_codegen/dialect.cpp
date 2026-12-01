@@ -2410,19 +2410,12 @@ if ((dxil_contains_bool(element) || dxil_contains_byte_scalar(element)) &&
         auto *selector_type = selector == nullptr ? nullptr : selector->type();
         if (!is_dxil_switch_selector_type(selector_type)) {
             _error(function, block, instruction,
-                   luisa::format("the multi-way branch selector must be an int32/uint32 "
-                                 "or int64/uint64 scalar, not '{}'",
+                   luisa::format("the multi-way branch selector must be an "
+                                 "8/16/32/64-bit integer scalar, not '{}'",
                                  selector_type == nullptr ?
                                      "<null>" :
                                      selector_type->description()));
             return;
-        }
-        if (dxil_switch_selector_bit_width(selector_type) == 64u &&
-            !selector->isa<xir::Constant>()) {
-            _error(function, block, instruction,
-                   "a 64-bit multi-way branch discriminant is only supported as an "
-                   "exact constant: a dynamic 64-bit selector needs a 64-bit value "
-                   "path that is not part of the selector contract");
         }
         if (instruction->default_block() == nullptr) {
             _error(function, block, instruction,
@@ -4354,7 +4347,7 @@ auto *constant = static_cast<const xir::Constant *>(operand);
                   if (!is_dxil_switch_selector_type(constant->type())) {
                       _error(function, block, instruction,
                              luisa::format("the multi-way branch selector constant "
-                                           "has type '{}', not a 32-bit or 64-bit "
+                                           "has type '{}', not an 8/16/32/64-bit "
                                            "integer",
                                            constant->type() == nullptr ?
                                                "<null>" :

@@ -434,9 +434,18 @@ static void collect_ray_query_loop_basic_blocks_post_order(BasicBlock *block, co
     // get query object from dispatch block
     auto dispatch_inst = dispatch_block->terminator();
     LUISA_DEBUG_ASSERT(dispatch_inst != nullptr &&
-                           dispatch_inst == dispatch_block->instructions().front() &&
-                           dispatch_inst->isa<RayQueryDispatchInst>(),
-                       "Invalid ray query loop dispatch instruction.");
+         dispatch_inst->isa<RayQueryDispatchInst>(),
+         "Invalid ray query loop dispatch instruction.");
+    // mem2reg may hoist loop-carried PHIs into the header block, where they
+    // sit in front of the dispatch. They are ordinary captures for the
+    // callback lowering below, but anything *else* in front of the dispatch
+    // would be emitted before the query object is dispatched, so keep that
+    // invariant instead of requiring an empty prologue.
+    for (auto *inst : dispatch_block->instructions()) {
+        if (inst == dispatch_inst) { break; }
+        LUISA_DEBUG_ASSERT(inst->isa<PhiInst>(),
+             "Invalid ray query loop dispatch block prologue.");
+    }
     auto query_object = static_cast<RayQueryDispatchInst *>(dispatch_inst)->query_object();
     LUISA_DEBUG_ASSERT(query_object != nullptr, "Invalid ray query loop query object.");
     auto loop_merge = loop->control_flow_merge();

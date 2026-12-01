@@ -15,6 +15,8 @@
 //  5  thread-group memory (`ALLOCA SHARED`), including the 32 KiB overflow;
 //  6  `AGGREGATE`/`EXTRACT`/`INSERT`/`SHUFFLE`, multi-width `STATIC_CAST`, and
 //     bit-exact `f16`/`f32`/`f64` constants (-0.0/inf/NaN payloads);
+//  6b SSA aggregate legalization: a dynamically indexed `Constant<Struct>` array
+//     (chained `select` + `extractvalue`) at O0 and at O3;
 //  7  buffer chunking for `half`/`short`/`double`/`int64`/`bool`/`float3`/
 //     `float3x3`/nested structures, `ByteBuffer`, and volatile/coherent UAVs;
 //  8  `BUFFER_SIZE`/`BYTE_BUFFER_SIZE` trailer words and `validation_count`.
@@ -57,6 +59,15 @@ using namespace lc::dxil;
 using namespace lc::dxil::test;
 
 namespace xir = luisa::compute::xir;
+
+// Element of the dynamically indexed `Constant` array of the SSA-aggregate test.
+// A struct (not a scalar) is what keeps the aggregate `select`/`extractvalue`
+// path alive in the emitted XIR.
+struct ConstantTableEntry {
+    uint32_t key;
+    float payload;
+};
+LUISA_STRUCT(ConstantTableEntry, key, payload) {};
 
 namespace {
 
@@ -479,6 +490,39 @@ int main(int argc, char *argv[]) {
                                    ShaderOption{.enable_cache = false},
                                    make_default_test_target(5u));
         expect(succeeded(result));
+    };
+
+    // -----------------------------------------------------------------------
+    // 6b. SSA aggregate legalization at every opt level
+    // -----------------------------------------------------------------------
+    "dxil_ssa_aggregates_fold_dynamic_constant_extract"_test = [] {
+        // `Constant<Struct>[dynamic_index]` becomes a chain of `select`s over the
+        // constant's aggregates followed by `extractvalue`. DXIL rejects
+        // `extractvalue` on a non-dxil-struct aggregate, and `InstCombine` never
+        // pushes it through a `select`, so the pipeline must fold those SSA
+        // aggregates itself - at O0 and at O3 alike.
+        for (auto obeys_driver : {false, true}) {
+            Kernel1D kernel = [](BufferVar<ConstantTableEntry> result) noexcept {
+                ConstantTableEntry table[4]{
+                    {1u, 2.0f}, {3u, 4.0f}, {5u, 6.0f}, {7u, 8.0f}};
+                Constant<ConstantTableEntry> constants{table, 4u};
+                auto index = (dispatch_x() * 3u + 1u) % 4u;
+                result.write(dispatch_x(), constants.read(index));
+            };
+            auto result = compile_dxil(
+                kernel.function()->function(),
+                ShaderOption{.enable_cache = false,
+                             .enable_driver_optimization = obeys_driver},
+                make_default_test_target(5u));
+            expect(succeeded(result))
+                << (obeys_driver ? "O3" : "O0") << " must legalize the SSA aggregates";
+            auto error = luisa::string{};
+            expect(validate_dxil_container(result.dxil_container, &error))
+                << error;
+            auto view = luisa::string_view{disassemble(result)};
+            expect(view.find("extractvalue") == luisa::string_view::npos)
+                << "no extractvalue may reach the final DXIL";
+        }
     };
 
     // -----------------------------------------------------------------------

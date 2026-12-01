@@ -248,8 +248,41 @@ int main(int argc, char *argv[]) {
         // rather than to the shader capability table iterated above.
         expect(eq(lc::spirv::target_feature::ray_tracing_opacity_micromap, 0x0010000000000000ull));
         expect(eq(lc::spirv::target_feature::shader_expect_assume, 0x0080000000000000ull));
-      expect(eq(lc::spirv::target_feature::known_mask, 0x00ffffffffffffffull));
+      // `known_mask` covers every bit above plus the ray tracing opacity
+        // micromap, replicated-composite, expect/assume, denormal-mode,
+        // integer-dot-product, cooperative-matrix and float64-atomic bits, i.e.
+        // bits 0..61 of the persistent ABI. Keep this literal exact: a bit that
+        // disappears from `known_mask` makes an artifact requirement unknowable at
+        // load time (the reflection path fails closed instead of loading).
+        expect(eq(lc::spirv::target_feature::known_mask, 0x3fffffffffffffffull));
         expect(eq(lc::spirv::target_feature::known_mask & seen, seen));
+        // The newest bits are a contiguous run above shader_expect_assume; the
+        // names below are the diagnostic spelling `spirv_target_feature_name`
+        // must report so a fail-closed rejection names the real requirement.
+        expect(eq(lc::spirv::target_feature::denorm_preserve_float32, 0x0100000000000000ull));
+        expect(eq(lc::spirv::target_feature::denorm_flush_float32, 0x0200000000000000ull));
+        expect(eq(lc::spirv::target_feature::shader_integer_dot_product, 0x0400000000000000ull));
+        expect(eq(lc::spirv::target_feature::cooperative_matrix, 0x0800000000000000ull));
+        expect(eq(lc::spirv::target_feature::shader_buffer_float64_atomics, 0x1000000000000000ull));
+        expect(eq(lc::spirv::target_feature::shader_buffer_float64_atomic_add, 0x2000000000000000ull));
+        expect(lc::spirv::spirv_target_feature_name(
+                   lc::spirv::target_feature::denorm_preserve_float32) ==
+               luisa::string_view{"shaderDenormPreserveFloat32"});
+        expect(lc::spirv::spirv_target_feature_name(
+                   lc::spirv::target_feature::denorm_flush_float32) ==
+               luisa::string_view{"shaderDenormFlushToZeroFloat32"});
+        expect(lc::spirv::spirv_target_feature_name(
+                   lc::spirv::target_feature::shader_integer_dot_product) ==
+               luisa::string_view{"shaderIntegerDotProduct"});
+        expect(lc::spirv::spirv_target_feature_name(
+                   lc::spirv::target_feature::cooperative_matrix) ==
+               luisa::string_view{"cooperativeMatrix"});
+        expect(lc::spirv::spirv_target_feature_name(
+                   lc::spirv::target_feature::shader_buffer_float64_atomics) ==
+               luisa::string_view{"shaderBufferFloat64Atomics"});
+        expect(lc::spirv::spirv_target_feature_name(
+                   lc::spirv::target_feature::shader_buffer_float64_atomic_add) ==
+               luisa::string_view{"shaderBufferFloat64AtomicAdd"});
     };
 
     "vk_shader_capability_declarations_map_to_the_negotiated_extensions"_test = [] {

@@ -163,7 +163,10 @@ namespace vk_device_detail {
         detail::UserComputeHlslFallbackReason::ASYNC_COPY,
         detail::UserComputeHlslFallbackReason::MOTION_BLUR,
         detail::UserComputeHlslFallbackReason::ACCEL_SIZE,
-        detail::UserComputeHlslFallbackReason::BFLOAT16};
+        detail::UserComputeHlslFallbackReason::BFLOAT16,
+        // Omitting a reason silently prints an empty list, which makes a
+        // fallback route look unsupported for no stated cause.
+        detail::UserComputeHlslFallbackReason::RAY_QUERY_CLUSTER_ID};
     luisa::string description;
     for (auto reason : reasons) {
         if (!route.contains(reason)) { continue; }
@@ -291,15 +294,19 @@ static Settings settings{};
 static PFN_vkCreateDebugUtilsMessengerEXT vk_create_debug_utils_messenger_ext;
 
 }  // namespace vk_device_detail_3
-// VK_KHR_shader_untyped_pointers was released in Vulkan 1.4.325. Validation
-// layers built against older headers do not know the extension's device
-// feature structure type and reject a vkCreateDevice pNext chain that
-// contains it (VUID-VkDeviceCreateInfo-pNext-pNext); the backend's debug
-// messenger escalates that into a fatal error and device creation fails.
-// Only enable the extension when the active Khronos validation layer is new
-// enough to recognize the structure type, or when validation is disabled.
-[[nodiscard]] bool validation_layer_supports_shader_untyped_pointers() noexcept {
-    if (!vk_device_detail_3::settings.validation) { return true; }
+// A validation layer only recognises the device feature structures that exist in
+// the Vulkan headers it was built against; an unknown sType anywhere in a
+// vkGetPhysicalDeviceFeatures2/vkCreateDevice pNext chain is
+// VUID-VkDeviceCreateInfo-pNext-pNext, and the backend's debug messenger
+// escalates that into a failed device creation. Everything post-Vulkan-1.4.321
+// (the headers the Khronos layer is built with here) is therefore gated on the
+// spec version below instead of being chained unconditionally.
+//
+// Returns ~0u when validation is off (nothing can reject the chain), the layer's
+// specVersion when VK_LAYER_KHRONOS_validation is present, and 0u - fail closed -
+// when validation claims to be active but the layer cannot be found.
+[[nodiscard]] uint32_t validation_layer_spec_version() noexcept {
+    if (!vk_device_detail_3::settings.validation) { return ~0u; }
     // settings.validation is only true when VK_LAYER_KHRONOS_validation was
     // enabled at instance creation (see create_instance); query the API
     // version the layer was built against.
@@ -310,17 +317,24 @@ static PFN_vkCreateDebugUtilsMessengerEXT vk_create_debug_utils_messenger_ext;
     if (layer_count != 0u) {
         vkEnumerateInstanceLayerProperties(&layer_count, layers.data());
     }
-    constexpr auto untyped_pointers_validation_version =
-        VK_MAKE_API_VERSION(0, 1, 4, 325);
     for (auto const &layer : layers) {
         if (luisa::string_view{layer.layerName} ==
             "VK_LAYER_KHRONOS_validation") {
-            return layer.specVersion >= untyped_pointers_validation_version;
+            return layer.specVersion;
         }
     }
-    // Fail closed: validation claims to be active but the Khronos layer's
-    // version is unknown, so do not assume it understands the structure type.
-    return false;
+    return 0u;
+}
+
+// VK_KHR_shader_untyped_pointers was released in Vulkan 1.4.325, which is below
+// the 1.4.368 gate the optional-extension registry uses for post-1.4.321
+// structures, so it keeps its own explicit gate.
+[[nodiscard]] bool validation_layer_supports_shader_untyped_pointers() noexcept {
+    // The extension ships with Vulkan 1.4.325.
+    constexpr auto untyped_pointers_validation_version =
+        VK_MAKE_API_VERSION(0, 1, 4, 325);
+    auto version = validation_layer_spec_version();
+    return version == ~0u || version >= untyped_pointers_validation_version;
 }
 namespace vk_device_detail_3 {
 static PFN_vkDestroyDebugUtilsMessengerEXT vk_destroy_debug_utils_messenger_ext;
@@ -1497,13 +1511,28 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
         // The physical device's API version lets the registry accept an
         // extension that Vulkan has promoted to core even when the driver no
         // longer lists its name (plan P2.2, VK_KHR_descriptor_update_template).
+        // The active validation layer's spec version gates every feature
+        // structure newer than the headers that layer was built with: an sType
+        // it does not know rejects the whole vkCreateDevice chain.
+        auto validation_layer_version = detail::validation_layer_spec_version();
         _optional_extensions.select(
             luisa::span<const luisa::string>{supported_extension_names.data(),
                                              supported_extension_names.size()},
             luisa::span<const luisa::string>{instance_extension_names.data(),
                                              instance_extension_names.size()},
             _config_ext.get(), external_device != VK_NULL_HANDLE,
-            _vk_device->properties.apiVersion);
+            _vk_device->properties.apiVersion, validation_layer_version);
+        if (auto suppressed =
+                _optional_extensions.validation_suppressed_extension_count();
+            suppressed != 0u) {
+            LUISA_INFO(
+                "Vulkan: {} optional extension(s) the device exposes stay off "
+                "because the active VK_LAYER_KHRONOS_validation layer "
+                "(specVersion {}.{}.{}) predates their feature structure type.",
+                suppressed, VK_API_VERSION_MAJOR(validation_layer_version),
+                VK_API_VERSION_MINOR(validation_layer_version),
+                VK_API_VERSION_PATCH(validation_layer_version));
+        }
         // One query over every candidate's feature structure. Only extensions
         // the physical device exposes are chained, so an unknown sType is
         // never handed to the driver.

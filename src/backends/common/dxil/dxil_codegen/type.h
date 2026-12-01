@@ -113,12 +113,13 @@ struct DxilTypeLayout {
 // `float16`/`float32`/`float64`, never for the software BF16 payload.
 [[nodiscard]] bool dxil_has_float_register(const luisa::compute::Type *type) noexcept;
 
-// A legal `switch`/`indexed_branch` selector: a 16/32/64-bit integer scalar.
+// A legal `switch`/`indexed_branch` selector: an 8/16/32/64-bit integer scalar.
 // This is deliberately *not* part of the value contract - a 64-bit selector may
 // be an exact constant even though the arithmetic on it is M2-wide - so the wider
 // selector type never leaks into a general value rule.
 [[nodiscard]] bool is_dxil_switch_selector_type(const luisa::compute::Type *type) noexcept;
-// 16, 32 or 64; zero for a type that is not a legal selector.
+// 8, 16, 32 or 64; zero for a type that is not a legal selector. A selector
+// narrower than 32 bits is widened to a word-wide discriminator by the emitter.
 [[nodiscard]] uint32_t dxil_switch_selector_bit_width(const luisa::compute::Type *type) noexcept;
 [[nodiscard]] bool is_dxil_switch_selector_signed(const luisa::compute::Type *type) noexcept;
 
