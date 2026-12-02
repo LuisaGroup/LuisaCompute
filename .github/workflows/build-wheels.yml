@@ -74,7 +74,20 @@ jobs:
           source .wheel-test/bin/activate
           python -m pip install --upgrade pip
           LUISA_WHEEL_PYTHON_TAG="$(python -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")')"
-          python -m pip install wheelhouse/*-"${LUISA_WHEEL_PYTHON_TAG}"-"${LUISA_WHEEL_PYTHON_TAG}"-manylinux_2_34_x86_64.whl
+          # auditwheel can emit a dot-separated set of platform tags.
+          shopt -s nullglob
+          wheels=()
+          for wheel in wheelhouse/*-"${LUISA_WHEEL_PYTHON_TAG}"-"${LUISA_WHEEL_PYTHON_TAG}"-*.whl; do
+            platform_tags=${wheel##*-}
+            if [[ ".${platform_tags%.whl}." == *.manylinux_2_34_x86_64.* ]]; then
+              wheels+=("$wheel")
+            fi
+          done
+          if (( ${#wheels[@]} != 1 )); then
+            echo "Expected one ${LUISA_WHEEL_PYTHON_TAG} manylinux_2_34_x86_64 wheel, found ${#wheels[@]}" >&2
+            exit 1
+          fi
+          python -m pip install "${wheels[0]}"
           python scripts/test_wheel.py
 
   test-cpu-wheel:
