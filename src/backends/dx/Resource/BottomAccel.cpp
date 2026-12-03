@@ -140,10 +140,6 @@ size_t BottomAccel::PreProcessStates(
     device->device->GetRaytracingAccelerationStructurePrebuildInfo(
         &bottomInput,
         &bottomLevelPrebuildInfo);
-    // workaround driver bug
-    if (RequireCompact() && device->gpu_type == Device::GpuType::NVIDIA) {
-        bottomLevelPrebuildInfo.ResultDataMaxSizeInBytes += 65536;
-    }
     auto SetAccelBuffer = [&] {
         accelBuffer = vstd::create_unique(new DefaultBuffer(
             device,

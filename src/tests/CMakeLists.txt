@@ -2532,3 +2532,22 @@ if (TARGET luisa-compute-osl AND TARGET luisa-compute-xir)
     luisa_compute_add_test(test_osl_diagnostics_fail_closed unit/osl/test_osl_diagnostics_fail_closed.cpp
             LABELS "unit;unit_osl;unit_xir")
 endif ()
+
+# --- src/tests/repro: raw-D3D12 NVIDIA driver bug repro tests ---
+# These bypass every Luisa layer (the workarounds under test live in those
+# layers), load the unpatched SDK dxcompiler.dll themselves and self-skip when
+# no NVIDIA adapter is present, so they are built but never CTest-registered.
+if (WIN32)
+    foreach (_repro_test IN ITEMS
+            test_repro_nv_undef_const_array
+            test_repro_nv_rayquery_pso)
+        luisa_compute_add_test(${_repro_test} repro/${_repro_test}.cpp)
+        target_include_directories(${_repro_test} PRIVATE ../backends/common/hlsl)
+        target_link_libraries(${_repro_test} PRIVATE d3d12 dxgi dxguid)
+    endforeach ()
+    unset(_repro_test)
+    # End-to-end DSL companion of the RayQuery PSO repro (takes a backend arg).
+    if (LUISA_COMPUTE_ENABLE_DX)
+        luisa_compute_add_test(test_repro_nv_rayquery_dsl repro/test_repro_nv_rayquery_dsl.cpp)
+    endif ()
+endif ()

@@ -1389,3 +1389,22 @@ if has_config("lc_enable_xir") then
         add_deps("lc-coro")
     end)
 end
+
+-- src/tests/repro: raw-D3D12 NVIDIA driver bug repro tests. They bypass every
+-- Luisa layer (the workarounds under test live in those layers), load the
+-- unpatched SDK dxcompiler.dll themselves and self-skip when no NVIDIA
+-- adapter is present, so they take no backend argument.
+if is_plat("windows") then
+    for _, name in ipairs({
+        "test_repro_nv_undef_const_array",
+        "test_repro_nv_rayquery_pso"
+    }) do
+        test_proj(name, "repro/" .. name .. ".cpp", false, function()
+            add_includedirs("../backends/common/hlsl")
+            add_links("d3d12", "dxgi", "dxguid")
+        end)
+    end
+    -- End-to-end DSL companion of the RayQuery PSO repro: runs through the dx
+    -- backend (takes a backend argument like any other device test).
+    test_proj("test_repro_nv_rayquery_dsl", "repro/test_repro_nv_rayquery_dsl.cpp")
+end
