@@ -200,6 +200,24 @@ ComputeShader *ComputeShader::compile_native_dxil(
         LUISA_INFO("DX native XIR->DXIL '{}' ({} B): {:.3f} ms",
                    label(), result.dxil_container.size(), codegen_clock.toc());
     }
+    if (lc::dxil::is_dxil_dump_enabled() && file_io != nullptr) {
+        auto dump_stem = label();
+        if (!result.dxil_container.empty()) {
+            auto raw_name = luisa::format("{}.dump.dxil", dump_stem);
+            static_cast<void>(file_io->write_shader_cache(
+                raw_name,
+                {reinterpret_cast<std::byte const *>(result.dxil_container.data()),
+                 luisa::size_bytes(result.dxil_container)}));
+        }
+        if (!result.disassembly.empty()) {
+            auto ll_name = luisa::format("{}.dump.ll", dump_stem);
+            static_cast<void>(file_io->write_shader_cache(
+                ll_name,
+                {reinterpret_cast<std::byte const *>(result.disassembly.data()),
+                 result.disassembly.size()}));
+            LUISA_INFO("DX native DXIL dump written: {} ({} B)", ll_name, result.disassembly.size());
+        }
+    }
     auto kernel_args = native_saved_arguments(kernel, result);
     auto bindless_count = native_bindless_table_count(result);
     auto validation_count = result.validation_count;

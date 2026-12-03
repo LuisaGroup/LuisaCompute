@@ -241,6 +241,92 @@ struct DxilOptLevelGuard {
 };
 #endif
 
+// Exact XIR for `out[i] = in[i][(i & 3u)]`, i.e. a *dynamic* vector-lane
+// extract. DXIL forbids surviving vector instructions and LLVM's Scalarizer
+// cannot scalarize a dynamic `extractelement` index, so the emitter has to lower
+// the lane selection to a bounded constant-index extract + select chain.
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_dynamic_lane_extract_module() noexcept {
+    auto module = luisa::make_unique<xir::Module>();
+    auto *kernel = module->create_kernel();
+    kernel->set_block_size(kernel_block_size());
+    auto *output = kernel->create_resource_argument(Type::buffer(Type::of<float>()));
+    auto *input = kernel->create_resource_argument(Type::buffer(Type::of<float4>()));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    builder.set_insertion_point(body);
+    auto *dispatch_id = module->create_dispatch_id();
+    auto zero_value = uint32_t{0u};
+    auto three_value = uint32_t{3u};
+    auto *zero = module->create_constant(Type::of<uint32_t>(), &zero_value);
+    auto *three = module->create_constant(Type::of<uint32_t>(), &three_value);
+    auto *index = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::EXTRACT,
+                               {dispatch_id, zero});
+    auto *vector = builder.call(Type::of<float4>(), xir::ResourceReadOp::BUFFER_READ,
+                                {input, index});
+    auto *lane = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_BIT_AND,
+                              {index, three});
+    auto *value = builder.call(Type::of<float>(), xir::ArithmeticOp::EXTRACT,
+                               {vector, lane});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE, {output, index, value});
+    builder.return_void();
+    return module;
+}
+
+// Exact XIR with a local that is only assigned on one branch and a `float3`
+// local whose fourth (padding) word is never written. DXIL validation rejects
+// both `Assignment of undefined values to UAV.` and
+// `Instructions should not read uninitialized value.`, so every local alloca
+// word is zero-initialized in the function prologue.
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_partially_initialized_local_module() noexcept {
+    auto module = luisa::make_unique<xir::Module>();
+    auto *kernel = module->create_kernel();
+    kernel->set_block_size(kernel_block_size());
+    auto *output_vector = kernel->create_resource_argument(
+        Type::buffer(Type::of<float3>()));
+    auto *output_scalar = kernel->create_resource_argument(
+        Type::buffer(Type::of<float>()));
+    auto *input = kernel->create_resource_argument(Type::buffer(Type::of<float>()));
+    auto *body = kernel->create_body_block();
+    auto *taken = kernel->create_basic_block();
+    auto *merge = kernel->create_basic_block();
+    xir::XIRBuilder builder;
+    builder.set_insertion_point(body);
+    auto *dispatch_id = module->create_dispatch_id();
+    auto zero_value = uint32_t{0u};
+    auto *zero = module->create_constant(Type::of<uint32_t>(), &zero_value);
+    auto *index = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::EXTRACT,
+                               {dispatch_id, zero});
+    auto *loaded = builder.call(Type::of<float>(), xir::ResourceReadOp::BUFFER_READ,
+                                {input, index});
+    // `scalar` is written by exactly one branch; `vector` is written in full but
+    // its padding word (bytes 12..15) never is.
+    auto *scalar = builder.alloca_local(Type::of<float>());
+    auto *vector = builder.alloca_local(Type::of<float3>());
+    auto one_value_uint = uint32_t{1u};
+    auto *one_uint = module->create_constant(Type::of<uint32_t>(), &one_value_uint);
+    auto *condition = builder.call(Type::of<bool>(),
+                                   xir::ArithmeticOp::BINARY_GREATER,
+                                   {index, one_uint});
+    builder.cond_br(condition, taken, merge);
+    builder.set_insertion_point(taken);
+    auto one_value = float{1.5f};
+    auto *one = module->create_constant(Type::of<float>(), &one_value);
+    builder.store(scalar, one);
+    auto *packed = builder.call(Type::of<float3>(), xir::ArithmeticOp::AGGREGATE,
+                                {one, one, one});
+    builder.store(vector, packed);
+    builder.br(merge);
+    builder.set_insertion_point(merge);
+    auto *scalar_value = builder.load(Type::of<float>(), scalar);
+    auto *vector_value = builder.load(Type::of<float3>(), vector);
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_scalar, index, scalar_value});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_vector, index, vector_value});
+    builder.return_void();
+    return module;
+}
+
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -606,6 +692,125 @@ int main(int argc, char *argv[]) {
                 }
             }
             expect(hash_identical) << "hashes must be identical";
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // 8. Register-independent DXIL contracts: dynamic lane extracts, vector call
+    //    ABI inlining and partially initialized locals
+    // -----------------------------------------------------------------------
+    "dxil_dynamic_vector_lane_extract_compiles"_test = [] {
+        Kernel1D ast = [](BufferFloat out, BufferFloat4 in) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i).x);
+        };
+        auto target = make_default_test_target(5u);
+        for (auto level : {0u, 3u}) {
+            DxilOptLevelGuard guard{luisa::format("{}", level)};
+            auto module = make_dynamic_lane_extract_module();
+            auto result = compile_dxil_xir(
+                ast.function()->function(), module.get(),
+                ShaderOption{.enable_cache = false,
+                             .enable_driver_optimization = level != 0u},
+                target);
+            expect(result.succeeded())
+                << "O" << level << ": " << result.format_diagnostics().c_str();
+            if (!result.succeeded()) { continue; }
+            auto error = luisa::string{};
+            // A validated container is already proof that no vector instruction
+            // survived: DXIL validation rejects `<4 x float>` operations in a
+            // body ("Instructions must be of an allowed type"). The printed
+            // resource-global *type* (`%class.srv_0 = type { <4 x float> }`) is
+            // metadata, so the instruction spellings are checked separately.
+            expect(validate_dxil_container(
+                luisa::span<const std::byte>{result.dxil_container.data(),
+                                             result.dxil_container.size()},
+                &error))
+                << "O" << level << ": " << error.c_str();
+            auto text = disassemble(result);
+            expect(!text.empty());
+            auto view = luisa::string_view{text};
+            expect(view.find("extractelement") == luisa::string_view::npos)
+                << "O" << level
+                << ": a dynamic vector lane must lower to a constant-index extract "
+                   "plus a select chain";
+            expect(view.find("insertelement") == luisa::string_view::npos)
+                << "O" << level << ": no vector insert may survive into the DXIL";
+            expect(view.find("<4 x float> undef") == luisa::string_view::npos)
+                << "O" << level << ": no vector value may survive into the DXIL";
+        }
+    };
+
+    "dxil_vector_callable_is_forced_inline"_test = [] {
+        // A `float4` value parameter and return type have no DXIL register
+        // representation on an internal function, so the normalizer has to inline
+        // the callable into the kernel at every optimization level.
+        Callable<float4(float4)> doubled = [](Float4 v) noexcept { return v + v; };
+        Kernel1D ast = [&](BufferFloat4 out, BufferFloat4 in) noexcept {
+            auto i = dispatch_x();
+            out.write(i, doubled(in.read(i)));
+        };
+        auto target = make_default_test_target(5u);
+        for (auto level : {0u, 3u}) {
+            DxilOptLevelGuard guard{luisa::format("{}", level)};
+            auto result = compile_dxil(
+                ast.function()->function(),
+                ShaderOption{.enable_cache = false,
+                             .enable_driver_optimization = level != 0u},
+                target);
+            expect(result.succeeded())
+                << "O" << level << ": " << result.format_diagnostics().c_str();
+            if (!result.succeeded()) { continue; }
+            auto error = luisa::string{};
+            expect(validate_dxil_container(
+                luisa::span<const std::byte>{result.dxil_container.data(),
+                                             result.dxil_container.size()},
+                &error))
+                << "O" << level << ": " << error.c_str();
+            auto text = disassemble(result);
+            expect(!text.empty());
+            auto view = luisa::string_view{text};
+            // Only the entry point may remain: a `float4` parameter or return type
+            // cannot be passed to or returned from an internal DXIL function.
+            expect(view.find("\ndefine ") == view.rfind("\ndefine "))
+                << "O" << level << ": the vector-ABI callable must be inlined";
+            expect(view.find("insertelement <4 x float> undef") ==
+                   luisa::string_view::npos)
+                << "O" << level << ": no vector value may survive into the DXIL";
+        }
+    };
+
+    "dxil_partially_initialized_locals_validate"_test = [] {
+        Kernel1D ast = [](BufferFloat3 out_vector, BufferFloat out_scalar,
+                          BufferFloat in) noexcept {
+            auto i = dispatch_x();
+            out_vector.write(i, make_float3(in.read(i)));
+            out_scalar.write(i, in.read(i));
+        };
+        auto target = make_default_test_target(5u);
+        for (auto level : {0u, 3u}) {
+            DxilOptLevelGuard guard{luisa::format("{}", level)};
+            auto module = make_partially_initialized_local_module();
+            auto result = compile_dxil_xir(
+                ast.function()->function(), module.get(),
+                ShaderOption{.enable_cache = false,
+                             .enable_driver_optimization = level != 0u},
+                target);
+            expect(result.succeeded())
+                << "O" << level << ": " << result.format_diagnostics().c_str();
+            if (!result.succeeded()) { continue; }
+            auto error = luisa::string{};
+            expect(validate_dxil_container(
+                luisa::span<const std::byte>{result.dxil_container.data(),
+                                             result.dxil_container.size()},
+                &error))
+                << "O" << level << ": " << error.c_str();
+            expect(!has_diagnostic_containing(
+                       result, "Assignment of undefined values to UAV."))
+                << "O" << level << ": a partially written local must be zero-filled";
+            expect(!has_diagnostic_containing(
+                       result, "Instructions should not read uninitialized value."))
+                << "O" << level << ": a conditionally initialized local must be zero-filled";
         }
     };
 

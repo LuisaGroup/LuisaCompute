@@ -252,12 +252,7 @@ static Constant *ConstantFoldTernaryFPIntrinsic(OP::OpCode opcode, Type *Ty,
   switch (opcode) {
   default:
     break;
-  case OP::OpCode::FMad: {
-    APFloat result(C1);
-    result.multiply(C2, roundingMode);
-    result.add(C3, roundingMode);
-    return ConstantFP::get(Ty->getContext(), result);
-  }
+  case OP::OpCode::FMad:
   case OP::OpCode::Fma: {
     APFloat result(C1);
     result.fusedMultiplyAdd(C2, C3, roundingMode);

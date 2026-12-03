@@ -7,6 +7,8 @@
 #include <luisa/core/stl/format.h>
 #include <luisa/xir/constant.h>
 #include <luisa/xir/instructions/alloca.h>
+#include <luisa/xir/instructions/branch.h>
+#include <luisa/xir/instructions/indexed_branch.h>
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/special_register.h>
 #include <luisa/xir/undefined.h>
@@ -53,9 +55,12 @@ DxilCodegenContext::DxilCodegenContext(luisa::compute::Function ast_kernel,
     _builder.set_validator_version(target.validator_major, validator_minor);
     // The native profile never relies on min-precision float conversions.
     _builder.set_use_min_precision(false);
-    // Preserve binary32 subnormals on SM 6.2+ (matches DX/Vulkan denormal
-    // contract for ldexp, fmod, and IEEE-754 boundary behavior).
-    if (target.max_shader_model.at_least(6u, 2u)) {
+    // Preserve binary32 subnormals on SM 6.2+ for strict (non-fast-math)
+    // shaders (matches IEEE-754 boundary behavior for ldexp/fmod). Fast-math
+    // shaders use `Any` (DXC's default) consistently across all kernels so a
+    // device's fast-math denorm behavior does not flip depending on whether a
+    // kernel happens to emit SFU/transcendental unary ops.
+    if (!option.enable_fast_math && target.max_shader_model.at_least(6u, 2u)) {
         _builder.set_denorm_mode(luisa::dxil::DenormMode::Preserve);
     }
     // Distinct buffer arguments may bind overlapping views of one resource, and a
@@ -216,12 +221,13 @@ bool DxilCodegenContext::emit() noexcept {
     _current_scope = nullptr;
     _emission_order.clear();
     // The float32 denorm mode is decided once every body (kernel and reachable
-    // callables) has been emitted. NVIDIA D3D12 drivers (e.g. 596.13) reject
+    // callables) has been emitted. NVIDIA D3D12 drivers reject
     // `CreateComputePipelineState` with E_OUTOFMEMORY for a shader that combines
-    // `fp32-denorm-mode="preserve"` with a `dx.op.unary` `Exp`/`Log`, so such a
-    // module uses `Any` (DXC's default). Shaders without `Exp`/`Log` keep the
-    // `Preserve` mode installed by the constructor, i.e. binary32 subnormals stay
-    // intact for `fmod`, `ldexp`, and IEEE-754 boundary behavior on SM 6.2+.
+    // `fp32-denorm-mode="preserve"` with SFU/transcendental `dx.op.unary` ops
+    // (`Exp`, `Log`, `Sqrt`, `Rsqrt`, trig/hyperbolic), so such a module uses
+    // `Any` (DXC's default). Shaders without those ops keep the `Preserve` mode
+    // installed by the constructor, i.e. binary32 subnormals stay intact for
+    // `fmod`, `ldexp`, and IEEE-754 boundary behavior on SM 6.2+.
     if (_uses_exp_or_log) {
         _builder.set_denorm_mode(luisa::dxil::DenormMode::Any);
     }
@@ -391,6 +397,32 @@ void DxilCodegenContext::emit_block(const xir::BasicBlock *block) noexcept {
 }
 
 void DxilCodegenContext::patch_phi_incoming() noexcept {
+    // Counts how many LLVM CFG edges `pred_block` emitted to `target_block`.
+    // XIR stores one PhiIncoming per unique predecessor block, while LLVM IR
+    // requires one incoming entry per CFG edge (e.g. two distinct switch cases
+    // targeting the same non-default block).
+    auto emitted_edge_count = [](const xir::BasicBlock *pred_block,
+                                 const xir::BasicBlock *target_block) noexcept -> size_t {
+        if (pred_block == nullptr || target_block == nullptr) { return 1u; }
+        auto *term = pred_block->terminator();
+        if (term == nullptr) { return 1u; }
+        switch (term->derived_instruction_tag()) {
+            case xir::DerivedInstructionTag::INDEXED_BRANCH: {
+                auto *br = static_cast<const xir::IndexedBranchTerminatorInstruction *>(term);
+                if (br->default_block() == target_block) {
+                    // Cases targeting `default_block` are omitted during emission.
+                    return 1u;
+                }
+                auto count = size_t{0u};
+                for (auto i = size_t{0u}; i < br->case_count(); ++i) {
+                    if (br->case_block(i) == target_block) { ++count; }
+                }
+                return count > 0u ? count : 1u;
+            }
+            default:
+                return 1u;
+        }
+    };
     for (auto *block : _emission_order) {
         for (auto *instruction : block->instructions()) {
             if (instruction->derived_instruction_tag() !=
@@ -413,7 +445,18 @@ void DxilCodegenContext::patch_phi_incoming() noexcept {
                                                i));
                     continue;
                 }
-                _builder.add_phi_incoming(value_it->second, value, predecessor);
+                auto phi_entries_for_pred = size_t{0u};
+                for (auto j = size_t{0u}; j < phi->incoming_count(); ++j) {
+                    if (phi->incoming(j).block == incoming.block) {
+                        ++phi_entries_for_pred;
+                    }
+                }
+                auto repeat = phi_entries_for_pred == 1u ?
+                                  emitted_edge_count(incoming.block, block) :
+                                  size_t{1u};
+                for (auto r = size_t{0u}; r < repeat; ++r) {
+                    _builder.add_phi_incoming(value_it->second, value, predecessor);
+                }
             }
         }
     }
@@ -486,7 +529,12 @@ luisa::dxil::ValueId DxilCodegenContext::emit_value(const xir::Value *value) noe
                                         dxil_type_rejection_reason(value->type())));
                 break;
             }
-            result = _builder.make_undef(type);
+            // DXIL validation forbids reading uninitialized values (`undef`) in
+            // arithmetic/select instructions (`InstrNoReadingUninitialized`) and
+            // storing `undef` into UAVs (`InstrUndefinedValueForUAVStore`), and
+            // LLVM O1 can fold `undef` loop-exit branches into dead loops.
+            // Materialize XIR `Undefined` as a typed zero constant instead.
+            result = _builder.make_null_constant(type);
             break;
         }
         case xir::DerivedValueTag::SPECIAL_REGISTER: {

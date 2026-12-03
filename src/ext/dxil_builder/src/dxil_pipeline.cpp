@@ -27,15 +27,18 @@
 #include "dxc/Support/WinIncludes.h"
 
 #include "dxc/DXIL/DxilModule.h"
+#include "dxc/DXIL/DxilOperations.h"
 #include "dxc/DXIL/DxilShaderModel.h"
 #include "dxc/HLSL/ComputeViewIdState.h"
 #include "dxc/HLSL/DxilAggressiveOptimize.h"
 #include "dxc/HLSL/DxilGenerationPass.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/Passes.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/Instructions.h"
@@ -444,10 +447,11 @@ bool run_dxil_low_level_pipeline(llvm::Module &module, const BuildOptions &optio
             if (diags.has_errors()) { return false; }
         }
 
-        if (opt_level == 0u) {
-            legalize_ssa_aggregates(module);
-            if (diags.has_errors()) { return false; }
-        }
+        // Fold SSA aggregate select/phi chains before Phase A at *every* opt
+        // level so that Scalarizer and DxilEliminateVector can see through
+        // aggregate selects/PHIs (e.g. float4x4) and eliminate vector values.
+        legalize_ssa_aggregates(module);
+        if (diags.has_errors()) { return false; }
 
         // ------------------------------------------------------------------
         // Phase A: immediate post-generation canonicalization (all opt levels).
@@ -635,6 +639,10 @@ bool run_dxil_low_level_pipeline(llvm::Module &module, const BuildOptions &optio
             legalize_ssa_aggregates(module);
             if (diags.has_errors()) { return false; }
             llvm::legacy::PassManager pm;
+            // Any aggregate select/phi folded above may expose vector values
+            // created during Phase B-Opt; scalarize them before finalization.
+            pm.add(llvm::createScalarizerPass(true));
+            pm.add(llvm::createDxilEliminateVectorPass());
             pm.add(llvm::createDxilEraseDeadRegionPass());
             pm.add(llvm::createDxilConvergentClearPass());
             // DCE must precede CreateHandleForLib so dead resources are dropped and
@@ -657,6 +665,98 @@ bool run_dxil_low_level_pipeline(llvm::Module &module, const BuildOptions &optio
         // Phase D: finalization, ViewID state and metadata emission (all levels).
         // PassManagerBuilder L393-L398 (O0) and L750-L756 (O1+).
         // ------------------------------------------------------------------
+        // NVIDIA D3D12/Vulkan shader compilers fail PSO creation (E_OUTOFMEMORY
+        // on D3D12, access violation on Vulkan) when a RayQuery handle reads
+        // both CandidateObjectRayOrigin and CandidateObjectRayDirection while
+        // TraceRayInline receives a compile-time constant 0.0f origin component
+        // along an axis whose direction component is not literal 0.0f.
+        // Materializing an opaque runtime +0.0f (select(tid == ~0u, 1.0f, 0.0f)
+        // in compute shaders, or -0.0f fallback otherwise) preserves exact
+        // +0.0f semantics while avoiding the driver's buggy constant-folding
+        // path across all three axes (X, Y, Z) at O0-O3.
+        {
+            hlsl::DxilModule *dm =
+                module.HasDxilModule() ? &module.GetDxilModule() : nullptr;
+            bool is_cs = dm != nullptr && dm->GetShaderModel() != nullptr &&
+                         dm->GetShaderModel()->IsCS();
+            for (llvm::Function &fn : module) {
+                if (fn.isDeclaration()) { continue; }
+                llvm::SmallPtrSet<llvm::Value *, 4> has_obj_origin;
+                llvm::SmallPtrSet<llvm::Value *, 4> has_obj_dir;
+                llvm::SmallVector<llvm::CallInst *, 4> trace_calls;
+                llvm::CallInst *existing_tid = nullptr;
+                for (llvm::BasicBlock &bb : fn) {
+                    for (llvm::Instruction &inst : bb) {
+                        auto *ci = llvm::dyn_cast<llvm::CallInst>(&inst);
+                        if (ci == nullptr || ci->getNumArgOperands() < 2u) { continue; }
+                        auto *callee = ci->getCalledFunction();
+                        if (callee == nullptr || !hlsl::OP::IsDxilOpFunc(callee)) { continue; }
+                        auto *op_const = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(0u));
+                        if (op_const == nullptr) { continue; }
+                        auto op = static_cast<hlsl::OP::OpCode>(op_const->getZExtValue());
+                        if (op == hlsl::OP::OpCode::RayQuery_CandidateObjectRayOrigin) {
+                            has_obj_origin.insert(ci->getArgOperand(1u));
+                        } else if (op == hlsl::OP::OpCode::RayQuery_CandidateObjectRayDirection) {
+                            has_obj_dir.insert(ci->getArgOperand(1u));
+                        } else if (op == hlsl::OP::OpCode::RayQuery_TraceRayInline &&
+                                   ci->getNumArgOperands() >= 12u) {
+                            trace_calls.push_back(ci);
+                        } else if (op == hlsl::OP::OpCode::ThreadId &&
+                                   existing_tid == nullptr &&
+                                   &bb == &fn.getEntryBlock()) {
+                            existing_tid = ci;
+                        }
+                    }
+                }
+                llvm::Value *opaque_zero_f32 = nullptr;
+                auto get_opaque_zero = [&](llvm::Type *fp_ty) -> llvm::Value * {
+                    if (!is_cs || !fp_ty->isFloatTy()) {
+                        return llvm::ConstantFP::getNegativeZero(fp_ty);
+                    }
+                    if (opaque_zero_f32 != nullptr) { return opaque_zero_f32; }
+                    llvm::LLVMContext &ctx = module.getContext();
+                    llvm::Type *i32_ty = llvm::Type::getInt32Ty(ctx);
+                    llvm::Instruction *insert_pt = nullptr;
+                    llvm::Value *tid_val = existing_tid;
+                    if (tid_val == nullptr) {
+                        llvm::BasicBlock &entry = fn.getEntryBlock();
+                        insert_pt = entry.getFirstInsertionPt();
+                        llvm::Function *tid_fn =
+                            dm->GetOP()->GetOpFunc(hlsl::OP::OpCode::ThreadId, i32_ty);
+                        llvm::Value *tid_args[2] = {
+                            llvm::ConstantInt::get(
+                                i32_ty,
+                                static_cast<uint32_t>(hlsl::OP::OpCode::ThreadId)),
+                            llvm::ConstantInt::get(i32_ty, 0u)};
+                        tid_val = llvm::CallInst::Create(tid_fn, tid_args, "rq_tid", insert_pt);
+                    } else {
+                        insert_pt = existing_tid->getNextNode();
+                    }
+                    auto *cmp = new llvm::ICmpInst(
+                        insert_pt, llvm::CmpInst::ICMP_EQ, tid_val,
+                        llvm::ConstantInt::get(i32_ty, ~0u), "rq_zero_cond");
+                    opaque_zero_f32 = llvm::SelectInst::Create(
+                        cmp,
+                        llvm::ConstantFP::get(fp_ty, 1.0),
+                        llvm::ConstantFP::get(fp_ty, 0.0),
+                        "rq_zero", insert_pt);
+                    return opaque_zero_f32;
+                };
+                for (llvm::CallInst *ci : trace_calls) {
+                    llvm::Value *handle = ci->getArgOperand(1u);
+                    if (!has_obj_origin.count(handle) || !has_obj_dir.count(handle)) {
+                        continue;
+                    }
+                    // Replace any compile-time constant 0.0f in origin (args 5..7)
+                    // or direction (args 9..11) with an opaque runtime +0.0f.
+                    for (unsigned idx : {5u, 6u, 7u, 9u, 10u, 11u}) {
+                        auto *fp = llvm::dyn_cast<llvm::ConstantFP>(ci->getArgOperand(idx));
+                        if (fp == nullptr || !fp->isZero()) { continue; }
+                        ci->setArgOperand(idx, get_opaque_zero(fp->getType()));
+                    }
+                }
+            }
+        }
         {
             llvm::legacy::PassManager pm;
             pm.add(llvm::createDxilFinalizeModulePass());

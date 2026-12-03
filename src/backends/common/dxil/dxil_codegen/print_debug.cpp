@@ -735,7 +735,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_assert(
                                                             _current_scope->function->type();
             return_type != nullptr) {
             if (auto type_id = _types.register_type(return_type); type_id) {
-                return_value = _builder.make_undef(type_id);
+                return_value = _builder.make_null_constant(type_id);
             }
         }
         if (!_builder.is_current_block_terminated()) {

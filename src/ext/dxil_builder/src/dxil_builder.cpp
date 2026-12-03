@@ -3777,13 +3777,20 @@ void Builder::mark_precise(ValueId value) noexcept {
             _impl->error("Builder::mark_precise: invalid value handle");
             return;
         }
-        if (!llvm::isa<llvm::Instruction>(target)) {
-            _impl->error("Builder::mark_precise: only instructions can be marked precise");
-            return;
-        }
         auto *type = target->getType();
         if (type->isVoidTy() || type->isAggregateType()) {
             _impl->error("Builder::mark_precise: unsupported value type");
+            return;
+        }
+        if (!llvm::isa<llvm::Instruction>(target)) {
+            // Constants and function arguments cannot be reassociated or
+            // contracted, so marking them precise is a mathematical no-op
+            // (IRBuilder constant folding can return a ConstantFP for ops like
+            // FAdd/FMul on constant operands).
+            if (llvm::isa<llvm::Constant>(target) || llvm::isa<llvm::Argument>(target)) {
+                return;
+            }
+            _impl->error("Builder::mark_precise: only instructions can be marked precise");
             return;
         }
         if (!_impl->require_open_block("Builder::mark_precise")) { return; }

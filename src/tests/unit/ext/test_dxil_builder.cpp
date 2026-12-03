@@ -23,6 +23,10 @@
 //                                                 LUISA_ENABLE_XIR builds, where
 //                                                 the same container is verified
 //                                                 with validate + retail hashing)
+//  15  builder_regressions - precise-on-constant is a no-op, fused FMad
+// constant folding, zero-filled hoisted constant
+// arrays, a conditional self-loop, and inline-ray-query
+// constant origin/direction operands
 //
 // The translation unit only includes public headers: no LLVM, DXC or Win32
 // header is visible, and the whole file stays inside the project's no-throw
@@ -2234,6 +2238,464 @@ void register_gpu_native_shader_smoke(bool enable_gpu, const char *program_path)
 }
 
 // ===========================================================================
+// 15 - builder/pipeline regression fixes (registered last)
+//
+// Each shader below reproduces one construct that used to be rejected by the
+// builder itself (a diagnostic instead of a container) or produced DXIL the
+// validator rejects, so the test only has to assert "builds and validates".
+// ===========================================================================
+
+// `-1 * 2^-46`: the exact fused result of
+// FMad(1 + 2^-23, 1 - 2^-23, -1). The unfused (multiply, then add) evaluation
+// rounds 1 - 2^-46 to 1.0f and folds the whole expression to +0.0f instead.
+constexpr uint32_t kFmadFoldedBits = 0xA8800000u;
+
+// `Builder::mark_precise` must accept a value that IRBuilder already folded into
+// a constant (`make_float_constant`, or an FAdd of two constants): a constant and
+// a function argument can never be reassociated or contracted, so the marker is a
+// mathematical no-op instead of a hard error.
+[[nodiscard]] BuildResult build_precise_constant_shader(OptLevel opt_level) noexcept {
+    Builder builder{ShaderModel::cs(6u, 0u), "precise_constant"};
+    BlockId entry{};
+    auto function = add_entry_function(builder, "main", entry);
+    auto f32 = builder.make_float_type(32u);
+    auto u32 = builder.make_int_type(32u);
+    auto uav = add_raw_uav(builder, "output", 0u);
+    auto handle = builder.create_resource_handle(uav);
+    auto tid = builder.create_thread_id(0u);
+    auto literal = builder.make_float_constant(1.5f);
+    auto folded = builder.create_bin_op(BinaryOp::FAdd, literal,
+                                        builder.make_float_constant(2.0f));
+    builder.mark_precise(literal);
+    builder.mark_precise(folded);
+    auto bits = builder.create_cast(CastOp::BitCast, folded, u32);
+    builder.create_raw_buffer_store(
+        handle, tid, ValueId{},
+        std::array<ValueId, 4u>{bits, ValueId{}, ValueId{}, ValueId{}},
+        0x1u, 4u, u32);
+    builder.create_return();
+    builder.set_entry_function(function, "main");
+    builder.set_compute_props(64u, 1u, 1u);
+    BuildOptions options;
+    options.opt_level = opt_level;
+    return builder.build(options);
+}
+
+// `out[i] = FMad(1 + 2^-23, 1 - 2^-23, -1)`: the constant folding of the native
+// `dx.op.fmad` (opcode 46) must be *fused*, otherwise the value folds to +0.0f.
+[[nodiscard]] BuildResult build_fmad_fold_shader(OptLevel opt_level) noexcept {
+    Builder builder{ShaderModel::cs(6u, 0u), "fmad_fold"};
+    BlockId entry{};
+    auto function = add_entry_function(builder, "main", entry);
+    auto f32 = builder.make_float_type(32u);
+    auto u32 = builder.make_int_type(32u);
+    auto uav = add_raw_uav(builder, "output", 0u);
+    auto handle = builder.create_resource_handle(uav);
+    auto tid = builder.create_thread_id(0u);
+    auto a = builder.make_float_constant(1.0f + 0x1p-23f);
+    auto b = builder.make_float_constant(1.0f - 0x1p-23f);
+    auto c = builder.make_float_constant(-1.0f);
+    auto product = builder.create_dxil_op(
+        DxilOpCode::FMad, f32, span_of(std::array<ValueId, 3u>{a, b, c}));
+    auto bits = builder.create_cast(CastOp::BitCast, product, u32);
+    builder.create_raw_buffer_store(
+        handle, tid, ValueId{},
+        std::array<ValueId, 4u>{bits, ValueId{}, ValueId{}, ValueId{}},
+        0x1u, 4u, u32);
+    builder.create_return();
+    builder.set_entry_function(function, "main");
+    builder.set_compute_props(64u, 1u, 1u);
+    BuildOptions options;
+    options.opt_level = opt_level;
+    return builder.build(options);
+}
+
+// A local constant array whose slots 1 and 3 are never written. `HoistConstantArray`
+// turns it into a global constant initializer; the unwritten slots must be
+// zero-filled instead of staying `undef` (a driver-hostile constant array).
+[[nodiscard]] BuildResult build_hoisted_constant_array_shader(OptLevel opt_level) noexcept {
+    Builder builder{ShaderModel::cs(6u, 0u), "hoisted_constant_array"};
+    BlockId entry{};
+    auto function = add_entry_function(builder, "main", entry);
+    auto f32 = builder.make_float_type(32u);
+    auto i32 = builder.make_int_type(32u);
+    auto uav = add_raw_uav(builder, "output", 0u);
+    auto handle = builder.create_resource_handle(uav);
+    auto tid = builder.create_thread_id(0u);
+    auto array_type = builder.make_array_type(f32, 4u);
+    auto table = builder.create_alloca(array_type, ValueId{}, 16u, "table");
+    auto zero_index = builder.make_int_constant(32u, 0u);
+    auto write_slot = [&](uint32_t slot, float value) noexcept {
+        std::array<ValueId, 2u> indices{zero_index,
+                                        builder.make_int_constant(32u, slot)};
+        auto element = builder.create_gep(array_type, table, span_of(indices));
+        builder.create_store(builder.make_float_constant(value), element, 4u);
+    };
+    write_slot(0u, 1.0f);
+    write_slot(2u, 3.0f);
+    // A dynamic index keeps the alloca alive (no mem2reg/SROA promotion), which is
+    // exactly the frontend shape the hoisting pass was written for.
+    auto mask = builder.make_int_constant(32u, 3u);
+    auto index = builder.create_bin_op(BinaryOp::And, tid, mask);
+    std::array<ValueId, 2u> read_indices{zero_index, index};
+    auto element = builder.create_gep(array_type, table, span_of(read_indices));
+    auto value = builder.create_load(element, 4u);
+    auto bits = builder.create_cast(CastOp::BitCast, value, i32);
+    builder.create_raw_buffer_store(
+        handle, tid, ValueId{},
+        std::array<ValueId, 4u>{bits, ValueId{}, ValueId{}, ValueId{}},
+        0x1u, 4u, i32);
+    builder.create_return();
+    builder.set_entry_function(function, "main");
+    builder.set_compute_props(64u, 1u, 1u);
+    BuildOptions options;
+    options.opt_level = opt_level;
+    return builder.build(options);
+}
+
+// The `OtherDest == BB` shape of `SimplifyCondBranchToCondBranch`: `entry` branches
+// to `spin`/`common` and the block `spin` holds only `br cond, common, spin`, i.e.
+// a conditional self-loop. Folding that to one branch used to synthesize an
+// exitless `infloop: br label %infloop` block, which DXIL validation rejects with
+// "Loop must have break.".
+[[nodiscard]] BuildResult build_conditional_self_loop_shader(OptLevel opt_level) noexcept {
+    Builder builder{ShaderModel::cs(6u, 0u), "conditional_self_loop"};
+    BlockId entry{};
+    auto function = add_entry_function(builder, "main", entry);
+    auto i32 = builder.make_int_type(32u);
+    auto uav = add_raw_uav(builder, "output", 0u);
+    auto handle = builder.create_resource_handle(uav);
+    auto tid = builder.create_thread_id(0u);
+    auto loaded = builder.create_raw_buffer_load(handle, tid, ValueId{},
+                                                 0x1u, 4u, i32);
+    std::array<uint32_t, 1u> lane{0u};
+    auto input = builder.create_extract_value(loaded, span_of(lane));
+    auto low = builder.create_cmp(CmpPred::ICmpULT, input,
+                                  builder.make_int_constant(32u, 5u));
+    auto high = builder.create_cmp(CmpPred::ICmpULT, input,
+                                   builder.make_int_constant(32u, 10u));
+    auto common = builder.make_block(function, "common");
+    auto spin = builder.make_block(function, "spin");
+    builder.create_cond_branch(low, common, spin);
+    // `spin` holds nothing but its conditional branch: one edge keeps looping.
+    builder.set_build_point(spin);
+    builder.create_cond_branch(high, common, spin);
+    builder.set_build_point(common);
+    auto value = builder.create_bin_op(BinaryOp::Add, tid,
+                                       builder.make_int_constant(32u, 1u));
+    builder.create_raw_buffer_store(
+        handle, tid, ValueId{},
+        std::array<ValueId, 4u>{value, ValueId{}, ValueId{}, ValueId{}},
+        0x1u, 4u, i32);
+    builder.create_return();
+    builder.set_entry_function(function, "main");
+    builder.set_compute_props(64u, 1u, 1u);
+    BuildOptions options;
+    options.opt_level = opt_level;
+    return builder.build(options);
+}
+
+// One inline ray query in a cs_6_5 shader. The `TraceRayInline` origin is the
+// compile-time constant +0.0f on all three axes and the direction has two literal
+// zeros, which is the argument pattern NVIDIA's driver compilers mis-handle when
+// the same query handle also reads *both* `CandidateObjectRayOrigin` and
+// `CandidateObjectRayDirection`.
+[[nodiscard]] BuildResult build_inline_ray_query_shader(OptLevel opt_level,
+                                                       bool read_object_origin,
+                                                       bool read_object_direction) noexcept {
+    Builder builder{ShaderModel::cs(6u, 5u), "inline_ray_query"};
+    BlockId entry{};
+    auto function = add_entry_function(builder, "main", entry);
+    auto f32 = builder.make_float_type(32u);
+    auto i32 = builder.make_int_type(32u);
+    auto uav = add_raw_uav(builder, "output", 0u);
+    auto output_handle = builder.create_resource_handle(uav);
+    SRVDesc tlas;
+    tlas.name = "scene";
+    tlas.kind = ResourceKind::RTAccelerationStructure;
+    // The validator rejects an `RTAccelerationStructure` descriptor whose
+    // component type is `Invalid`, so the unused channel is pinned to i32.
+    tlas.comp_type = CompType::I32;
+    tlas.reg_slot = 0u;
+    tlas.range_size = 1u;
+    auto scene = builder.create_resource_handle(builder.add_srv(tlas));
+    auto tid = builder.create_thread_id(0u);
+    auto flags = builder.make_int_constant(32u, 0u);// RAY_FLAG_NONE (RayQueryAll)
+    auto mask = builder.make_int_constant(32u, 0xffu);
+    auto zero = builder.make_float_constant(0.0f);
+    auto one = builder.make_float_constant(1.0f);
+    auto query = builder.create_dxil_op(
+        DxilOpCode::AllocateRayQuery, TypeId{},
+        span_of(std::array<ValueId, 1u>{flags}));
+    std::array<ValueId, 12u> trace{query, scene, flags, mask,
+                                   zero, zero, zero,// origin: compile-time +0.0f
+                                   zero,            // t_min
+                                   one, zero, zero, // direction: (1, 0, 0)
+                                   one};            // t_max
+    builder.create_dxil_op(DxilOpCode::RayQuery_TraceRayInline, TypeId{},
+                           span_of(trace));
+    auto sum = zero;
+    auto accumulate = [&](DxilOpCode op) noexcept {
+        for (auto lane = 0u; lane < 3u; ++lane) {
+            auto component = builder.create_dxil_op(
+                op, f32,
+                span_of(std::array<ValueId, 2u>{
+                    query, builder.make_int_constant(8u, lane)}));
+            sum = builder.create_bin_op(BinaryOp::FAdd, sum, component);
+        }
+    };
+    if (read_object_origin) {
+        accumulate(DxilOpCode::RayQuery_CandidateObjectRayOrigin);
+    }
+    if (read_object_direction) {
+        accumulate(DxilOpCode::RayQuery_CandidateObjectRayDirection);
+    }
+    auto bits = builder.create_cast(CastOp::BitCast, sum, i32);
+    builder.create_raw_buffer_store(
+        output_handle, tid, ValueId{},
+        std::array<ValueId, 4u>{bits, ValueId{}, ValueId{}, ValueId{}},
+        0x1u, 4u, i32);
+    builder.create_return();
+    builder.set_entry_function(function, "main");
+    builder.set_compute_props(64u, 1u, 1u);
+    BuildOptions options;
+    options.opt_level = opt_level;
+    return builder.build(options);
+}
+
+// The textual `dx.op.rayQuery_TraceRayInline` *call* (not its declaration),
+// arguments included: the opcode constant `i32 179` only appears at a call site.
+[[nodiscard]] luisa::string_view trace_ray_inline_call(luisa::string_view text) noexcept {
+    auto position = size_t{0u};
+    while (position < text.size()) {
+        auto end = text.find('\n', position);
+        if (end == luisa::string_view::npos) { end = text.size(); }
+        auto line = text.substr(position, end - position);
+        if (line.find("dx.op.rayQuery_TraceRayInline") != luisa::string_view::npos &&
+            line.find("i32 179") != luisa::string_view::npos) {
+            return line;
+        }
+        position = end + 1u;
+    }
+    return {};
+}
+
+// Splits the operand list of a printed DXIL call (`name(op0, op1, ...)`), so a
+// test can assert on one argument position instead of the whole line.
+[[nodiscard]] luisa::vector<luisa::string_view>
+call_operands(luisa::string_view call) noexcept {
+    luisa::vector<luisa::string_view> operands;
+    auto open = call.find('(');
+    if (open == luisa::string_view::npos) { return operands; }
+    auto depth = 1u;
+    auto begin = open + 1u;
+    for (auto i = begin; i < call.size(); ++i) {
+        if (call[i] == '(') {
+            ++depth;
+        } else if (call[i] == ')') {
+            if (--depth == 0u) {
+                operands.emplace_back(call.substr(begin, i - begin));
+                break;
+            }
+        } else if (call[i] == ',' && depth == 1u) {
+            operands.emplace_back(call.substr(begin, i - begin));
+            begin = i + 1u;
+        }
+    }
+    for (auto &operand : operands) {
+        while (!operand.empty() && operand.front() == ' ') {
+            operand.remove_prefix(1u);
+        }
+        while (!operand.empty() && operand.back() == ' ') {
+            operand.remove_suffix(1u);
+        }
+    }
+    return operands;
+}
+
+// The origin (5..7) and direction (9..11) operand slots of the printed
+// `dx.op.rayQuery_TraceRayInline` call, i.e. exactly the operands the driver
+// workaround rewrites. Operand 0 is the i32 opcode, 1 the query handle, 2 the
+// acceleration structure, 3 the ray flags, 4 the instance mask, 8 tMin and 12
+// tMax are deliberately not included.
+constexpr std::array<uint32_t, 6u> kRayInlineOriginAndDirectionOperands{
+    5u, 6u, 7u, 9u, 10u, 11u};
+
+void register_builder_regressions() {
+
+    "precise_constant_operand_is_accepted_as_a_noop"_test = [] {
+        for (auto level : {OptLevel::O0, OptLevel::O3}) {
+            auto result = build_precise_constant_shader(level);
+            // `mark_precise` on a folded constant used to record an error
+            // diagnostic, so `build()` failed and produced no container.
+            expect(result.ok()) << result.diagnostics.format_all().c_str();
+            if (!result.ok()) { continue; }
+            publish_sample("precise_constant", result.container_bytes);
+            auto validation = Builder::validate(result.container_bytes);
+            expect(validation.ok()) << validation.diagnostics.format_all().c_str();
+            auto disassembly = Builder::disassemble(result.container_bytes);
+            expect(disassembly.ok()) << disassembly.diagnostics.format_all().c_str();
+            if (!disassembly.ok()) { continue; }
+            expect(contains_uav_store(text_of(disassembly)))
+                << "the folded constant must still reach the UAV store";
+        }
+    };
+
+    "fmad_constant_folds_with_fused_multiply_add"_test = [] {
+        // The builder folds a constant `dx.op.fmad` at every optimization level, so
+        // both levels must land on the *fused* result: `1 - 2^-46` is not
+        // representable, which makes the product round to 1.0f and the unfused
+        // `multiply, then add` evaluation collapse to +0.0f.
+        auto expected = luisa::format("i32 {}", as_signed_i32(kFmadFoldedBits));
+        for (auto level : {OptLevel::O0, OptLevel::O3}) {
+            auto result = build_fmad_fold_shader(level);
+            expect(result.ok()) << result.diagnostics.format_all().c_str();
+            if (!result.ok()) { continue; }
+            auto validation = Builder::validate(result.container_bytes);
+            expect(validation.ok()) << validation.diagnostics.format_all().c_str();
+            auto disassembly = Builder::disassemble(result.container_bytes);
+            expect(disassembly.ok()) << disassembly.diagnostics.format_all().c_str();
+            if (!disassembly.ok()) { continue; }
+            if (level == OptLevel::O3) {
+                publish_sample("fmad_fold", result.container_bytes);
+            }
+            auto text = text_of(disassembly);
+            expect(count_exact_literals(text, view_of(expected)) >= 1u)
+                << "FMad must fold to -2^-46 (bits 0xA8800000), not to +0.0f:\n"
+                << luisa::string{text}.c_str();
+            expect(!contains(text, "dx.op.tertiary.f32(i32 46") &&
+                   !contains(text, "dx.op.fmad.f32"))
+                << "the constant `dx.op.fmad` must be folded away";
+        }
+    };
+
+    "hoisted_constant_array_zero_fills_unwritten_slots"_test = [] {
+        for (auto level : {OptLevel::O0, OptLevel::O3}) {
+            auto result = build_hoisted_constant_array_shader(level);
+            expect(result.ok()) << result.diagnostics.format_all().c_str();
+            if (!result.ok()) { continue; }
+            auto validation = Builder::validate(result.container_bytes);
+            expect(validation.ok()) << validation.diagnostics.format_all().c_str();
+            auto disassembly = Builder::disassemble(result.container_bytes);
+            expect(disassembly.ok()) << disassembly.diagnostics.format_all().c_str();
+            if (!disassembly.ok()) { continue; }
+            auto text = text_of(disassembly);
+            auto position = text.find(".hca");
+            if (level == OptLevel::O0) {
+                // Hoisting is an optimizing-level transformation; at O0 the local
+                // array (and its unwritten slots) must simply still validate.
+                expect(contains(text, "alloca")) << "O0 must keep the local array";
+                continue;
+            }
+            expect(position != luisa::string_view::npos)
+                << "O3 must hoist the constant array into a global initializer";
+            if (position == luisa::string_view::npos) { continue; }
+            publish_sample("hoisted_constant_array", result.container_bytes);
+            auto end = text.find('\n', position);
+            if (end == luisa::string_view::npos) { end = text.size(); }
+            auto initializer = luisa::string_view{text}.substr(position, end - position);
+            expect(!contains(initializer, "undef"))
+                << "an unwritten array slot must be zero-filled, not `undef`: "
+                << luisa::string{initializer}.c_str();
+            expect(count_occurrences(initializer, "float 0.000000e+00") == 2u)
+                << "the two unwritten slots must both be zero-filled: "
+                << luisa::string{initializer}.c_str();
+        }
+    };
+
+    "simplify_cfg_keeps_a_conditional_self_loop_valid"_test = [] {
+        for (auto level : {OptLevel::O0, OptLevel::O3}) {
+            auto result = build_conditional_self_loop_shader(level);
+            expect(result.ok()) << result.diagnostics.format_all().c_str();
+            if (!result.ok()) { continue; }
+            auto validation = Builder::validate(result.container_bytes);
+            // The rejected form is ValidationRule::FlowDeadLoop ("Loop must have
+            // break.") on the synthesized exitless `infloop` block.
+            expect(validation.ok()) << validation.diagnostics.format_all().c_str();
+        }
+        auto o3 = build_conditional_self_loop_shader(OptLevel::O3);
+        if (o3.ok()) {
+            publish_sample("conditional_self_loop", o3.container_bytes);
+            auto disassembly = Builder::disassemble(o3.container_bytes);
+            expect(disassembly.ok()) << disassembly.diagnostics.format_all().c_str();
+            if (!disassembly.ok()) { return; }
+            auto text = text_of(disassembly);
+            expect(!contains(text, "infloop"))
+                << "the fold must be declined instead of synthesizing an exitless loop";
+        }
+    };
+
+    "inline_ray_query_zero_operands_become_opaque"_test = [] {
+        for (auto level : {OptLevel::O0, OptLevel::O3}) {
+            // Both candidate-object ray components are read: the compile-time
+            // +0.0f operands must be replaced by an opaque runtime zero.
+            auto guarded = build_inline_ray_query_shader(level, true, true);
+            expect(guarded.ok()) << guarded.diagnostics.format_all().c_str();
+            if (!guarded.ok()) { continue; }
+            publish_sample("inline_ray_query", guarded.container_bytes);
+            auto validation = Builder::validate(guarded.container_bytes);
+            expect(validation.ok()) << validation.diagnostics.format_all().c_str();
+            auto disassembly = Builder::disassemble(guarded.container_bytes);
+            expect(disassembly.ok()) << disassembly.diagnostics.format_all().c_str();
+            if (!disassembly.ok()) { continue; }
+            auto text = text_of(disassembly);
+            expect(contains(text, "dx.op.rayQuery_TraceRayInline"))
+                << "the inline trace must survive:\n"
+                << luisa::string{text}.c_str();
+            // DXIL names both vector state getters `rayQuery_StateVector` and
+            // distinguishes them by opcode: 205 origin, 206 direction.
+            expect(contains(text, "i32 205"))
+                << "the query must read the candidate object-space ray origin";
+            expect(contains(text, "i32 206"))
+                << "the query must read the candidate object-space ray direction";
+            auto call = trace_ray_inline_call(text);
+            expect(!call.empty());
+            auto operands = call_operands(call);
+            expect(operands.size() == 13u)
+                << "the trace call must keep its 12 operands (plus the opcode), got "
+                << operands.size() << ":\n"
+                << luisa::string{call}.c_str();
+            for (auto index : kRayInlineOriginAndDirectionOperands) {
+                if (index >= operands.size()) { continue; }
+                expect(operands[index] != "float 0.000000e+00")
+                    << "operand " << index
+                    << " must become an opaque runtime zero, got '"
+                    << luisa::string{operands[index]}.c_str() << "'";
+            }
+
+            // Reading only the origin is not the driver-hostile combination, so the
+            // literal +0.0f operands are left untouched.
+            auto plain = build_inline_ray_query_shader(level, true, false);
+            expect(plain.ok()) << plain.diagnostics.format_all().c_str();
+            if (!plain.ok()) { continue; }
+            auto plain_validation = Builder::validate(plain.container_bytes);
+            expect(plain_validation.ok())
+                << plain_validation.diagnostics.format_all().c_str();
+            auto plain_disassembly = Builder::disassemble(plain.container_bytes);
+            expect(plain_disassembly.ok())
+                << plain_disassembly.diagnostics.format_all().c_str();
+            if (!plain_disassembly.ok()) { continue; }
+            auto plain_text = text_of(plain_disassembly);
+            auto plain_call = trace_ray_inline_call(plain_text);
+            expect(!plain_call.empty());
+            auto plain_operands = call_operands(plain_call);
+            expect(plain_operands.size() == 13u);
+            auto literal_zeros = size_t{0u};
+            for (auto index : kRayInlineOriginAndDirectionOperands) {
+                if (index < plain_operands.size() &&
+                    plain_operands[index] == "float 0.000000e+00") {
+                    ++literal_zeros;
+                }
+            }
+            expect(literal_zeros == 5u)
+                << "without both candidate-object ray reads the literal +0.0f "
+                   "operands must all stay (3 origin + 2 direction), got "
+                << literal_zeros << ": " << luisa::string{plain_call}.c_str();
+        }
+    };
+}
+
+// ===========================================================================
 // main
 // ===========================================================================
 
@@ -2270,6 +2732,7 @@ int main(int argc, char *argv[]) {
     register_invalid_ir();
     register_parallel_builds();
     register_exact_float_bits();
+    register_builder_regressions();
     register_external_oracle();
     register_gpu_native_shader_smoke(enable_gpu, argc > 0 ? argv[0] : nullptr);
     return 0;

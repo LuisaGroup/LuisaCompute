@@ -553,6 +553,47 @@ Kernel1D mixed_dot_kernel = [](BufferFloat out, BufferHalf2 a, BufferHalf2 b,
     static_cast<void>(iacc);
 };
 
+// A kernel whose only floating-point operations are a multiply (and optionally a
+// single SFU unary), so the emitted float32 denorm policy is decided by
+// `ShaderOption::enable_fast_math` and by the presence of SFU ops alone.
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_denorm_module(bool with_sfu) noexcept {
+    auto module = make_module(Type::of<float>());
+    auto *kernel = kernel_of(*module);
+    auto *input = kernel->create_resource_argument(Type::buffer(Type::of<float>()));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto *value = builder.call(Type::of<float>(), xir::ResourceReadOp::BUFFER_READ,
+                               {input, index});
+    auto *product = builder.call(Type::of<float>(), xir::ArithmeticOp::BINARY_MUL,
+                                 {value, value});
+    auto *result = with_sfu ?
+                       builder.call(Type::of<float>(), xir::ArithmeticOp::SQRT,
+                                    {product}) :
+                       product;
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_argument(*module), index, result});
+    builder.return_void();
+    return module;
+}
+
+Kernel1D denorm_kernel = [](BufferFloat out, BufferFloat in) noexcept {
+    out.write(dispatch_x(), in.read(dispatch_x()) * in.read(dispatch_x()));
+};
+
+// The `fp32-denorm-mode` function attribute value carried by `text`, or an empty
+// view when the module does not spell the attribute out at all (DXIL's default
+// float32 denorm mode is `any`).
+[[nodiscard]] luisa::string_view denorm_mode_of(luisa::string_view text) noexcept {
+    constexpr luisa::string_view prefix = "\"fp32-denorm-mode\"=\"";
+    auto at = text.find(prefix);
+    if (at == luisa::string_view::npos) { return {}; }
+    at += prefix.size();
+    auto end = text.find('"', at);
+    if (end == luisa::string_view::npos) { return {}; }
+    return text.substr(at, end - at);
+}
+
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -653,6 +694,81 @@ int main(int argc, char *argv[]) {
             matrix3_kernel.function()->function());
         run(Type::of<float4x4>(), Type::of<float4>(),
             matrix4_kernel.function()->function());
+    };
+
+    "dxil_codegen_math_float32_denorm_policy"_test = [] {
+        // Fast math keeps DXIL's default (`any`) whether or not the kernel emits an
+        // SFU op; a strict compile preserves binary32 subnormals, except when an
+        // SFU/transcendental unary op is present, where the module falls back to
+        // `any` (drivers reject `preserve` combined with those ops).
+        struct Case {
+            bool fast_math;
+            bool with_sfu;
+            bool preserve;
+        };
+        for (auto test_case : {Case{true, false, false},
+                              Case{true, true, false},
+                              Case{false, false, true},
+                              Case{false, true, false}}) {
+            auto target = make_default_test_target(5u);
+            auto option = ShaderOption{.enable_cache = false};
+            option.enable_fast_math = test_case.fast_math;
+            auto module = make_denorm_module(test_case.with_sfu);
+            auto result = compile_dxil_xir(denorm_kernel.function()->function(),
+                                          module.get(), option, target);
+            expect(result.succeeded()) << result.format_diagnostics().c_str();
+            if (!result.succeeded()) { continue; }
+            auto error = luisa::string{};
+            auto bytes = luisa::span<const std::byte>{result.dxil_container.data(),
+                                                     result.dxil_container.size()};
+            expect(validate_dxil_container(bytes, &error)) << error;
+            auto text = disassemble_dxil_container(bytes, &error);
+            expect(!text.empty()) << error;
+            if (!test_case.with_sfu) {
+                // The `any` fallback must not be reachable through an SFU op in
+                // this case: the kernel only multiplies.
+                expect(luisa::string_view{text}.find("dx.op.unary") ==
+                       luisa::string_view::npos)
+                    << "the SFU-free case must not emit a `dx.op.unary`";
+            }
+            auto mode = denorm_mode_of(luisa::string_view{text});
+            auto label = luisa::format("fast_math={}, sfu={}: ",
+                                       test_case.fast_math, test_case.with_sfu);
+            if (test_case.preserve) {
+                expect(mode == "preserve")
+                    << label << "a strict shader without SFU ops must preserve "
+                    << "binary32 subnormals, got '" << luisa::string{mode}.c_str() << "'";
+            } else {
+                // `any` is DXIL's default, so the module may either spell it out or
+                // omit the attribute; what must never appear is `preserve`.
+                expect(mode.empty() || mode == "any")
+                    << label << "the denorm mode must fall back to `any`, got '"
+                    << luisa::string{mode}.c_str() << "'";
+            }
+        }
+    };
+
+    "dxil_codegen_math_4x4_inverse_compiles"_test = [] {
+        // `inverse` of a 4x4 matrix is a 16-lane cofactor expansion, which must
+        // compile (and validate) for both math policies.
+        // `matrix4_kernel` matches the four arguments `make_matrix_module`
+        // declares (output, lhs, rhs, vector).
+        auto ast_kernel = matrix4_kernel.function()->function();
+        auto target = make_default_test_target(5u);
+        for (auto fast_math : {false, true}) {
+            auto module = make_matrix_module(Type::of<float4x4>(), Type::of<float4>());
+            auto option = ShaderOption{.enable_cache = false};
+            option.enable_fast_math = fast_math;
+            auto result = compile_dxil_xir(ast_kernel, module.get(), option, target);
+            expect(result.succeeded()) << result.format_diagnostics().c_str();
+            if (!result.succeeded()) { continue; }
+            auto error = luisa::string{};
+            auto value = luisa::span<const std::byte>{result.dxil_container.data(),
+                                                     result.dxil_container.size()};
+            expect(validate_dxil_container(value, &error)) << error;
+            auto text = disassemble_dxil_container(value, &error);
+            expect(!text.empty()) << error;
+        }
     };
 
     "dxil_codegen_math_mixed_and_integer_dot_products"_test = [] {

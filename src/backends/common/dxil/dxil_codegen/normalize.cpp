@@ -484,16 +484,17 @@ function_definition(const xir::Function *function) noexcept {
                                            "DXIL register representation: {}",
                                            i, type->description(),
                                            dxil_type_rejection_reason(type));
-                } else if (type->is_matrix() || type->is_array() ||
-                           type->is_structure()) {
-                    // DXIL validator rule `DeclFnFlattenParam` forbids aggregate
-                    // parameters on internal functions: a matrix/array/structure
+                } else if (type->is_vector() || type->is_matrix() ||
+                           type->is_array() || type->is_structure()) {
+                    // DXIL validator forbids vector and aggregate parameters on
+                    // internal functions (`Instructions must be of an allowed
+                    // type` / `DeclFnFlattenParam`): a vector/matrix/array/struct
                     // value parameter has no DXIL call ABI and must be specialized
                     // into its call site.
                     must_inline = true;
                     reason = luisa::format(
-                        "call argument {} has the aggregate type '{}'; DXIL cannot "
-                        "pass an aggregate value to an internal function",
+                        "call argument {} has the non-scalar type '{}'; DXIL cannot "
+                        "pass a vector or aggregate value to an internal function",
                         i, type->description());
                 }
                 break;
@@ -507,14 +508,15 @@ function_definition(const xir::Function *function) noexcept {
                 reason = luisa::format(
                     "the callable returns type '{}', which has no DXIL register representation: {}",
                     ret_type->description(), dxil_type_rejection_reason(ret_type));
-            } else if (ret_type->is_matrix() || ret_type->is_array() ||
-                       ret_type->is_structure()) {
-                // DXIL forbids aggregate return types on internal functions; inline
-                // the call into its caller so the aggregate stays local.
+            } else if (ret_type->is_vector() || ret_type->is_matrix() ||
+                       ret_type->is_array() || ret_type->is_structure()) {
+                // DXIL forbids vector and aggregate return types on internal
+                // functions; inline the call into its caller so the value stays
+                // local and can be scalarized.
                 must_inline = true;
                 reason = luisa::format(
-                    "the callable returns the aggregate type '{}'; DXIL cannot return "
-                    "an aggregate from an internal function",
+                    "the callable returns the non-scalar type '{}'; DXIL cannot return "
+                    "a vector or aggregate from an internal function",
                     ret_type->description());
             }
         }

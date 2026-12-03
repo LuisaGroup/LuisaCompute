@@ -465,7 +465,9 @@ struct InlineFunctionSummary {
     bool can_inline_single_block{false};
     bool return_shape_is_valid{false};
     bool has_return_metadata{false};
+    bool has_semantic_return_metadata{false};
     bool has_single_body_metadata{false};
+    bool has_semantic_single_body_metadata{false};
     bool contains_barrier_disallow_autodiff{false};
     bool contains_barrier_allow_autodiff{false};
     bool can_exit_early{false};
@@ -474,6 +476,33 @@ struct InlineFunctionSummary {
     size_t instruction_count{0u};
     size_t local_value_count{0u};
 };
+
+[[nodiscard]] static bool is_call_site_diagnostic_metadata(
+    const Metadata *metadata) noexcept {
+    if (metadata == nullptr) { return false; }
+    switch (metadata->derived_metadata_tag()) {
+        case DerivedMetadataTag::NAME:
+        case DerivedMetadataTag::LOCATION:
+        case DerivedMetadataTag::COMMENT: return true;
+        case DerivedMetadataTag::CURVE_BASIS:
+        case DerivedMetadataTag::SIGNATURE_CONSTRAINT:
+        case DerivedMetadataTag::REG2MEM_SPILL:
+        case DerivedMetadataTag::NO_INLINE:
+        case DerivedMetadataTag::STRIDED_MMA:
+        case DerivedMetadataTag::CONTIGUOUS_COPY: return false;
+    }
+    return false;
+}
+
+[[nodiscard]] static bool has_semantic_inline_metadata(
+    const MetadataList &metadata_list) noexcept {
+    for (auto *metadata : metadata_list) {
+        if (!is_call_site_diagnostic_metadata(metadata)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 [[nodiscard]] static InlineFunctionSummary summarize_inline_function(
     Function *function, size_t &summary_function_count,
@@ -518,6 +547,8 @@ struct InlineFunctionSummary {
                  return_value->type() == function->type());
             summary.has_return_metadata |=
                 !inst->metadata_list().empty();
+            summary.has_semantic_return_metadata |=
+                has_semantic_inline_metadata(inst->metadata_list());
             last_return_block = block;
             ++return_count;
         }
@@ -544,6 +575,8 @@ struct InlineFunctionSummary {
         auto *body = definition->body_block();
         summary.has_single_body_metadata =
             !body->metadata_list().empty();
+        summary.has_semantic_single_body_metadata =
+            has_semantic_inline_metadata(body->metadata_list());
         summary.can_inline_single_block =
             body->is_terminated() &&
             body->terminator()->isa<ReturnInst>() &&
@@ -743,33 +776,21 @@ public:
     return true;
 }
 
-[[nodiscard]] static bool is_call_site_diagnostic_metadata(
-    const Metadata *metadata) noexcept {
-    if (metadata == nullptr) { return false; }
-    switch (metadata->derived_metadata_tag()) {
-        case DerivedMetadataTag::NAME:
-        case DerivedMetadataTag::LOCATION:
-        case DerivedMetadataTag::COMMENT: return true;
-        case DerivedMetadataTag::CURVE_BASIS:
-        case DerivedMetadataTag::SIGNATURE_CONSTRAINT:
-        case DerivedMetadataTag::REG2MEM_SPILL:
-        case DerivedMetadataTag::NO_INLINE:
-        case DerivedMetadataTag::STRIDED_MMA:
-        case DerivedMetadataTag::CONTIGUOUS_COPY: return false;
-    }
-    return false;
-}
-
-[[nodiscard]] static bool has_unconsumable_call_site_metadata(
-    const CallInst *call, InlineOptions options) noexcept {
-    if (call == nullptr) { return true; }
-    for (auto *metadata : call->metadata_list()) {
+[[nodiscard]] static bool has_unconsumable_metadata(
+    const MetadataList &metadata_list, InlineOptions options) noexcept {
+    for (auto *metadata : metadata_list) {
         if (!options.consume_call_site_diagnostic_metadata ||
             !is_call_site_diagnostic_metadata(metadata)) {
             return true;
         }
     }
     return false;
+}
+
+[[nodiscard]] static bool has_unconsumable_call_site_metadata(
+    const CallInst *call, InlineOptions options) noexcept {
+    return call == nullptr ||
+           has_unconsumable_metadata(call->metadata_list(), options);
 }
 
 [[nodiscard]] static size_t consume_call_site_diagnostic_metadata(
@@ -795,17 +816,22 @@ public:
 [[nodiscard]] static bool has_unmappable_inline_metadata(
     CallInst *call, const InlineFunctionSummary &summary,
     InlineOptions options) noexcept {
+    auto return_blocked = options.consume_call_site_diagnostic_metadata ?
+                              summary.has_semantic_return_metadata :
+                              summary.has_return_metadata;
     if (call == nullptr || !summary.has_valid_definition ||
         has_unconsumable_call_site_metadata(call, options) ||
-        summary.has_return_metadata) {
+        return_blocked) {
         return true;
     }
     if (summary.has_single_block) {
-        return summary.has_single_body_metadata;
+        return options.consume_call_site_diagnostic_metadata ?
+                   summary.has_semantic_single_body_metadata :
+                   summary.has_single_body_metadata;
     }
     auto *call_block = call->parent_block();
     return call_block == nullptr ||
-           !call_block->metadata_list().empty();
+           has_unconsumable_metadata(call_block->metadata_list(), options);
 }
 
 [[nodiscard]] static bool validate_call_shape(CallInst *call,
@@ -848,20 +874,21 @@ public:
         // replacement, and merging its metadata into the caller block can
         // create duplicate metadata kinds or change the annotation's scope.
         if (auto *body = callee_def->body_block();
-            body != nullptr && !body->metadata_list().empty()) {
+            body != nullptr &&
+            has_unconsumable_metadata(body->metadata_list(), options)) {
             return true;
         }
     } else {
         auto *call_block = call->parent_block();
         if (call_block == nullptr ||
-            !call_block->metadata_list().empty()) {
+            has_unconsumable_metadata(call_block->metadata_list(), options)) {
             return true;
         }
     }
     for (auto *block : callee_def->basic_blocks()) {
         for (auto *inst : block->instructions()) {
             if (inst->isa<ReturnInst>() &&
-                !inst->metadata_list().empty()) {
+                has_unconsumable_metadata(inst->metadata_list(), options)) {
                 return true;
             }
         }

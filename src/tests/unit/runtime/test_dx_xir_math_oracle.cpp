@@ -656,6 +656,59 @@ int main(int argc, char *argv[]) {
     }
 
     // -----------------------------------------------------------------------
+    // 6b. 4x4 `inverse` must invert, it must not transpose
+    // -----------------------------------------------------------------------
+    {
+        // `inverse` builds its result from cofactors, and the adjugate entry
+        // (column c, row r) is the cofactor of (row c, column r). An adjugate
+        // that is built in the wrong order still looks like an inverse (same
+        // determinant), so the only oracle that catches it is the element-wise
+        // product `inverse(M) * M == I` on a matrix that is *not* symmetric and
+        // whose off-diagonal entries are all non-zero.
+        auto m = make_float4x4(make_float4(2.0f, 1.0f, 0.5f, -1.0f),
+                               make_float4(0.25f, 3.0f, 1.0f, 2.0f),
+                               make_float4(-1.5f, 0.75f, 4.0f, 0.5f),
+                               make_float4(1.0f, -2.0f, 0.25f, 5.0f));
+        std::vector<float4x4> input{m};
+        auto buffer = device.create_buffer<float4x4>(1u);
+        auto output = device.create_buffer<float>(16u);
+        // The DSL matrix is column major: `identity[c]` is the c-th column.
+        Kernel1D kernel = [](BufferFloat out, BufferFloat4x4 source) noexcept {
+            auto a = source.read(0u);
+            auto identity = inverse(a) * a;
+            for (auto column = 0u; column < 4u; ++column) {
+                auto lanes = identity[column];
+                out.write(column * 4u + 0u, lanes.x);
+                out.write(column * 4u + 1u, lanes.y);
+                out.write(column * 4u + 2u, lanes.z);
+                out.write(column * 4u + 3u, lanes.w);
+            }
+        };
+        auto shader = device.compile(kernel);
+        std::vector<float> host(16u, 0.0f);
+        stream << buffer.copy_from(luisa::span{input})
+               << shader(output, buffer).dispatch(1u)
+               << output.copy_to(luisa::span{host})
+               << synchronize();
+        auto mismatches = 0u;
+        for (auto column = 0u; column < 4u; ++column) {
+            for (auto row = 0u; row < 4u; ++row) {
+                auto actual = host[column * 4u + row];
+                auto expected = row == column ? 1.0f : 0.0f;
+                if (close_enough(actual, expected, 2e-5f, 1e-5f)) { continue; }
+                ++mismatches;
+                if (mismatches <= 6u) {
+                    std::fprintf(stderr, "  inverse4x4[%u][%u]: actual=%g expected=%g\n",
+                                 row, column, static_cast<double>(actual),
+                                 static_cast<double>(expected));
+                }
+            }
+        }
+        check(mismatches == 0u) << luisa::format("{} inverse(a) * a entries differ from the identity",
+                                                 mismatches);
+    }
+
+    // -----------------------------------------------------------------------
     // 7. dot2add / dot4x8 / dot4x8_u / dot4x8_su against exact host oracles
     // -----------------------------------------------------------------------
     {

@@ -174,12 +174,26 @@ CandidateArray::CandidateArray(AllocaInst *AI)
 // Only valid to call if the array has been analyzed as a constant array.
 GlobalVariable *CandidateArray::GetGlobalArray() const {
   assert(IsConstArray());
-  Constant *initializer = ConstantArray::get(m_ArrayType, m_Values);
+  // Replace unwritten slots (`UndefValue`, e.g. padding words of float3 array
+  // elements) with zero constants before materializing the global constant
+  // array: D3D12 drivers (e.g. NVIDIA) can mis-lay-out or compact constant
+  // global arrays that contain `undef` elements.
+  std::vector<Constant *> values = m_Values;
+  Constant *zero = Constant::getNullValue(m_ArrayType->getElementType());
+  for (Constant *&v : values) {
+    if (isa<UndefValue>(v)) {
+      v = zero;
+    }
+  }
+  Constant *initializer = ConstantArray::get(m_ArrayType, values);
   Module *M = m_Alloca->getModule();
   GlobalVariable *GV = new GlobalVariable(
       *M, m_ArrayType, true, GlobalVariable::LinkageTypes::InternalLinkage,
       initializer, Twine(m_Alloca->getName()) + ".hca");
   GV->setUnnamedAddr(true);
+  if (unsigned align = m_Alloca->getAlignment()) {
+    GV->setAlignment(align);
+  }
   return GV;
 }
 

@@ -2516,12 +2516,11 @@ static bool SimplifyCondBranchToCondBranch(BranchInst *PBI, BranchInst *BI) {
   // done) that the block *is* infinite if reached, we just make it an obviously
   // infinite loop with no cond branch.
   if (OtherDest == BB) {
-    // Insert it at the end of the function, because it's either code,
-    // or it won't matter if it's hot. :)
-    BasicBlock *InfLoopBlock = BasicBlock::Create(BB->getContext(),
-                                                  "infloop", BB->getParent());
-    BranchInst::Create(InfLoopBlock, InfLoopBlock);
-    OtherDest = InfLoopBlock;
+    // HLSL/DXIL Change: DXIL validation rejects exitless loops
+    // (ValidationRule::FlowDeadLoop: "Loop must have break."). Synthesizing an
+    // unconditional `infloop: br label %infloop` block breaks DXIL validation,
+    // so decline the fold and preserve the original conditional self-loop.
+    return false;
   }
 
   DEBUG(dbgs() << *PBI->getParent()->getParent());

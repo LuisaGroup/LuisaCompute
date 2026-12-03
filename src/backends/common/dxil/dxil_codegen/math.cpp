@@ -194,8 +194,25 @@ struct MathEmit {
     DxilCodegenContext *context{nullptr};
 
     [[nodiscard]] Value unary(OpCode op, TypeId overload, Value x) const noexcept {
-        if (context != nullptr && (op == OpCode::Exp || op == OpCode::Log)) {
-            context->mark_uses_exp_or_log();
+        if (context != nullptr) {
+            switch (op) {
+                case OpCode::Cos:
+                case OpCode::Sin:
+                case OpCode::Tan:
+                case OpCode::Acos:
+                case OpCode::Asin:
+                case OpCode::Atan:
+                case OpCode::Hcos:
+                case OpCode::Hsin:
+                case OpCode::Htan:
+                case OpCode::Exp:
+                case OpCode::Log:
+                case OpCode::Sqrt:
+                case OpCode::Rsqrt:
+                    context->mark_uses_exp_or_log();
+                    break;
+                default: break;
+            }
         }
         return b.create_dxil_op(op, overload, math_span_of(&x, 1u));
     }

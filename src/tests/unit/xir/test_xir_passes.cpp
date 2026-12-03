@@ -8350,6 +8350,72 @@ void reg_inline() {
         expect(xir_verify_module(&m).succeeded());
     };
 
+    // A mandatory legalization pass may consume source-diagnostic metadata on
+    // the *callee* (its body block and its return), not only on the call site:
+    // once the region is spliced, neither the block nor the return has a
+    // one-to-one replacement. Semantic metadata stays an inline barrier.
+    "inline_pass_consumes_diagnostic_callee_block_and_return_metadata"_test = [] {
+        auto run = [](bool consume, bool semantic) noexcept {
+            Module m;
+            auto *callee = m.create_callable(Type::of<int>());
+            auto *callee_body = callee->create_body_block();
+            callee_body->set_name("diagnostic_callee_body");
+            callee_body->set_location("diagnostic_callee.cpp", 12);
+            callee_body->add_comment("source-only body annotation");
+            XIRBuilder b;
+            b.set_insertion_point(callee_body);
+            auto *callee_return =
+                b.return_(m.create_constant_one(Type::of<int>()));
+            callee_return->set_name("diagnostic_callee_return");
+            callee_return->set_location("diagnostic_callee.cpp", 13);
+            callee_return->add_comment("source-only return annotation");
+            if (semantic) {
+                callee_return->metadata_list().push_front(
+                    luisa::make_managed<Reg2MemSpillMD>(
+                        Reg2MemSpillKind::CROSS_BLOCK));
+            }
+
+            BasicBlock *body;
+            auto *caller = make_kernel_with_body(m, body);
+            b.set_insertion_point(body);
+            auto *storage = b.alloca_local(Type::of<int>());
+            auto *call = b.call(Type::of<int>(), callee, {});
+            b.store(storage, call);
+            b.return_void();
+            auto before = xir_to_text_translate(&m, true);
+
+            auto info = inline_pass_run_on_module(
+                &m, InlineOptions{.consume_call_site_diagnostic_metadata = consume});
+            auto after = xir_to_text_translate(&m, true);
+            if (consume && !semantic) {
+                expect(info.changed());
+                expect(eq(info.inlined_call_count, 1u));
+                expect(eq(info.skipped_metadata_call_count, 0u));
+                expect(eq(info.removed_callable_count, 1u));
+                expect(eq(count_reachable_insts(
+                              caller, DerivedInstructionTag::CALL),
+                          0u));
+                expect(eq(count_reachable_insts(
+                              caller, DerivedInstructionTag::RETURN),
+                          1u));
+                expect(before != after);
+            } else {
+                expect(!info.changed());
+                expect(eq(info.inlined_call_count, 0u));
+                expect(eq(info.skipped_metadata_call_count, 1u));
+                expect(before == after);
+                expect(call->is_linked());
+                expect(eq(count_reachable_insts(
+                              caller, DerivedInstructionTag::CALL),
+                          1u));
+            }
+            expect(xir_verify_module(&m).succeeded());
+        };
+        run(true, false);
+        run(false, false);
+        run(true, true);
+    };
+
     "inline_multiblock_clones_basic_block_metadata"_test = [] {
         Module m;
         auto *callee = m.create_callable(Type::of<int>());

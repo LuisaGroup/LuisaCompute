@@ -624,7 +624,8 @@ Value MatrixEmitter::emit_inverse() noexcept {
         luisa::vector<Value> lanes;
         lanes.reserve(4u);
         for (auto r = uint32_t{0u}; r < 4u; ++r) {
-            lanes.emplace_back(cofactor(r, c));
+            // Column `c`, row `r` of the adjugate is `cofactor(row = c, column = r)`.
+            lanes.emplace_back(cofactor(c, r));
         }
         auto column = _context.assemble_lanes(
             column_type, luisa::span<const Value>{lanes.data(), lanes.size()});

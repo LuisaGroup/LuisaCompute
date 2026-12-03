@@ -713,6 +713,54 @@ struct DxilOptLevelGuard {
 };
 #endif
 
+// Exact XIR for a multi-way branch whose case labels share a non-default target
+// *and* whose default target is also a case label:
+//
+//   switch (i % 4) { case 0: case 1: -> join; case 2: case 3: default -> fallback; }
+//   join:     v = phi({(float)i, <switch block>}, {2.0f, fallback}); out[i] = v;
+//   fallback: -> join
+//
+// `join` therefore has three CFG edges from two distinct predecessor blocks, and
+// its PHI has exactly one incoming entry per unique XIR predecessor. LLVM needs
+// one incoming entry per *edge*, so the emitter has to repeat the value for the
+// switch block; otherwise the module fails the PHI/dominance verification.
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_switch_shared_default_phi_module() noexcept {
+    auto module = luisa::make_unique<xir::Module>();
+    auto *kernel = module->create_kernel();
+    kernel->set_block_size(kernel_block_size());
+    auto *buffer = kernel->create_resource_argument(Type::buffer(Type::of<float>()));
+    auto *body = kernel->create_body_block();
+    auto *join = kernel->create_basic_block();
+    auto *fallback = kernel->create_basic_block();
+    auto *done = kernel->create_basic_block();
+    xir::XIRBuilder builder;
+    builder.set_insertion_point(body);
+    auto *index = make_dispatch_index(*module, builder);
+    auto *four = make_uint_constant(*module, 4u);
+    auto *selector = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_MOD,
+                                  {index, four});
+    auto *from_switch = builder.static_cast_(Type::of<float>(), index);
+    auto *branch = builder.indexed_branch(selector);
+    branch->set_default_block(fallback);
+    // Two non-default labels share `join`; the last two labels target the default
+    // block, which the emitter must drop instead of duplicating the edge.
+    branch->add_case(0u, join);
+    branch->add_case(1u, join);
+    branch->add_case(2u, fallback);
+    branch->add_case(3u, fallback);
+    builder.set_insertion_point(fallback);
+    auto *from_fallback = make_float_constant(*module, 2.0f);
+    builder.br(join);
+    builder.set_insertion_point(join);
+    auto *value = builder.phi(Type::of<float>(), {{from_switch, body},
+                                                  {from_fallback, fallback}});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE, {buffer, index, value});
+    builder.br(done);
+    builder.set_insertion_point(done);
+    builder.return_void();
+    return module;
+}
+
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -1324,6 +1372,75 @@ int main(int argc, char *argv[]) {
                                        ShaderOption{.enable_cache = false},
                                        make_default_test_target(5u));
         expect_failure(result, {"structured control flow", "destructure_cfg"});
+    };
+
+    // -----------------------------------------------------------------------
+    // 10. Multi-way branch with a shared non-default target and a default target
+    //     that is also a case label
+    // -----------------------------------------------------------------------
+    "dxil_exact_xir_switch_shared_default_and_phi_validate_at_o0_and_o3"_test = [] {
+        Kernel1D ast = [](BufferFloat out) noexcept {
+            auto i = dispatch_x();
+            auto value = def<float>(0.0f);
+            $switch(i % 4u) {
+                $case(0u) { value = 1.0f; };
+                $case(1u) { value = 1.0f; };
+                $default { value = 2.0f; };
+            };
+            out.write(i, value);
+        };
+        auto target = make_default_test_target(5u);
+        for (auto level : {0u, 3u}) {
+            DxilOptLevelGuard guard{luisa::format("{}", level)};
+            auto module = make_switch_shared_default_phi_module();
+            auto result = compile_dxil_xir(
+                ast.function()->function(), module.get(),
+                ShaderOption{.enable_cache = false,
+                             .enable_driver_optimization = level != 0u},
+                target);
+            expect(result.succeeded())
+                << "O" << level << ": " << result.format_diagnostics().c_str();
+            if (!result.succeeded()) { continue; }
+            auto error = luisa::string{};
+            // A PHI whose XIR predecessor block has two CFG edges (two case labels
+            // of the same switch) needs one LLVM incoming entry per *edge*; a
+            // mismatch is rejected here as a PHI/dominance verification error.
+            expect(validate_dxil_container(
+                luisa::span<const std::byte>{result.dxil_container.data(),
+                                             result.dxil_container.size()},
+                &error))
+                << "O" << level << ": " << error.c_str();
+            auto text = disassemble(result);
+            expect(!text.empty());
+            if (level == 0u) {
+                // O0 keeps the raw multi-way branch, so its shape is observable.
+                auto view = luisa::string_view{text};
+                expect(view.find("switch i32") != luisa::string_view::npos)
+                    << "O0 must keep the multi-way branch";
+                // The shared target must list one `phi` incoming entry per CFG
+                // edge (three edges over the two distinct predecessor blocks).
+                auto phi = view.find("phi float");
+                expect(phi != luisa::string_view::npos)
+                    << "the shared target must keep its PHI";
+                if (phi != luisa::string_view::npos) {
+                    auto line_begin = view.rfind('\n', phi);
+                    line_begin = line_begin == luisa::string_view::npos ?
+                                     0u : line_begin + 1u;
+                    auto line_end = view.find('\n', phi);
+                    line_end = line_end == luisa::string_view::npos ?
+                                   view.size() : line_end;
+                    auto line = view.substr(line_begin, line_end - line_begin);
+                    auto entries = size_t{1u};
+                    for (auto at = line.find("], ["); at != luisa::string_view::npos;
+                         at = line.find("], [", at + 1u)) {
+                        ++entries;
+                    }
+                    expect(entries == 3u)
+                        << "the PHI must have one incoming entry per CFG edge: "
+                        << luisa::string{line}.c_str();
+                }
+            }
+        }
     };
 
     return 0;

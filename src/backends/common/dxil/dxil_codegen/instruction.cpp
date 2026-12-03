@@ -373,6 +373,10 @@ case xir::ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER:
                              "the conditional branch operand or target is not available");
                 return {};
             }
+            if (branch->true_block() == branch->false_block()) {
+                _builder.create_branch(true_block);
+                return {};
+            }
             _builder.create_cond_branch(condition, true_block, false_block);
             return {};
         }
@@ -1208,7 +1212,33 @@ index_value = to_gep_index(_builder, index_value, step.index_value->type(),
                              kDxOobKindPrivateArray);
           }
           if (step.kind == DxilAggregateStepKind::VectorLane) {
-            current = _builder.create_extract_element(current, index_value);
+            // DXIL forbids surviving vector instructions, and LLVM's Scalarizer /
+            // DxilEliminateVector cannot scalarize a dynamic `extractelement` index.
+            // Lower dynamic vector lane extraction to a bounded constant-index
+            // extractelement + select chain (2..4 lanes) that scalarizes cleanly.
+            auto count = step.level->dimension();
+            auto result = luisa::dxil::ValueId{};
+            for (auto i = 0u; i < count; ++i) {
+                auto candidate = _builder.create_extract_element(
+                    current, _builder.make_int_constant(32u, i));
+                if (!candidate) {
+                    add_error_at(instruction, "failed to extract a vector lane");
+                    return {};
+                }
+                if (!result) {
+                    result = candidate;
+                    continue;
+                }
+                auto matches = _builder.create_cmp(
+                    luisa::dxil::CmpPred::ICmpEQ, index_value,
+                    _builder.make_int_constant(32u, i));
+                result = _builder.create_select(matches, candidate, result);
+                if (!result) {
+                    add_error_at(instruction, "failed to select a vector lane");
+                    return {};
+                }
+            }
+            current = result;
             current_type = step.element;
         } else {
             // Array or matrix column: a bounded select chain over small SSA
@@ -2152,7 +2182,9 @@ void DxilCodegenContext::emit_unreachable(const xir::Instruction *instruction) n
         _builder.create_return();
         return;
     }
-    _builder.create_return(_builder.make_undef(type));
+    // DXIL forbids returning `undef` (`InstrNoReadingUninitialized`) or
+    // propagating `undef` into UAV stores after inlining.
+    _builder.create_return(_builder.make_null_constant(type));
 }
 
 luisa::dxil::ValueId DxilCodegenContext::emit_indexed_branch(
@@ -2211,14 +2243,14 @@ luisa::dxil::ValueId DxilCodegenContext::emit_indexed_branch(
         }
         bit_width = 32u;
     }
-    auto switch_value = _builder.create_switch(
-        selector_value, default_block,
-        static_cast<uint32_t>(branch->case_count()));
-    if (!switch_value) {
-        add_error_at(instruction, "failed to emit the multi-way branch");
-        return {};
-    }
+    luisa::vector<std::pair<uint64_t, luisa::dxil::BlockId>> distinct_cases;
+    distinct_cases.reserve(branch->case_count());
     for (auto i = size_t{0u}; i < branch->case_count(); ++i) {
+        if (branch->case_block(i) == branch->default_block()) {
+            // A switch case that jumps to the default target is redundant and
+            // would create a duplicate predecessor edge for LLVM PHI nodes.
+            continue;
+        }
         auto label = widen_label(branch->case_value(i));
         auto target = block_id(branch->case_block(i));
         if (!target) {
@@ -2228,6 +2260,20 @@ luisa::dxil::ValueId DxilCodegenContext::emit_indexed_branch(
                                        i));
             continue;
         }
+        distinct_cases.emplace_back(label, target);
+    }
+    if (distinct_cases.empty()) {
+        _builder.create_branch(default_block);
+        return {};
+    }
+    auto switch_value = _builder.create_switch(
+        selector_value, default_block,
+        static_cast<uint32_t>(distinct_cases.size()));
+    if (!switch_value) {
+        add_error_at(instruction, "failed to emit the multi-way branch");
+        return {};
+    }
+    for (auto &&[label, target] : distinct_cases) {
         auto case_value = _builder.make_int_constant(bit_width, label, signed_selector);
         if (!case_value) {
             add_error_at(instruction, "failed to build a switch case value");

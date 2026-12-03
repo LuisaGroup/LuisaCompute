@@ -774,6 +774,10 @@ void DxilCodegenContext::declare_allocas() noexcept {
         return;
     }
     _builder.set_build_point(entry);
+    // The LOCAL allocas of *this* function, zero-initialized at the end of the
+    // prologue. `_allocas` accumulates across functions (it is keyed by XIR
+    // value identity), so the prologue keeps its own per-function list.
+    luisa::vector<DxilAddress> local_allocas;
     for (auto *block : _emission_order) {
         for (auto *instruction : block->instructions()) {
             if (instruction->derived_instruction_tag() !=
@@ -861,6 +865,7 @@ auto *alloca = static_cast<const xir::AllocaInst *>(instruction);
             _values.emplace(instruction, pointer);
             _addresses.emplace(instruction, address);
             _allocas.emplace(instruction, address);
+            local_allocas.emplace_back(address);
         }
         // Predeclare entry-block scratch allocas for large (>64-element) dynamic
         // aggregate EXTRACT instructions so emit_aggregate_op never has to append
@@ -998,6 +1003,19 @@ _extract_scratch_allocas.emplace(instruction, address);
     if (has_errors()) { return; }
     if (is_kernel) {
         _builder.set_build_point(_body_block);
+    }
+    // Zero-initialize every LOCAL alloca word so partially-written aggregates
+    // (e.g. float3 padding slots) and conditionally-initialized DSL locals
+    // never promote to LLVM `undef` and trigger DXIL uninitialized-read or
+    // undefined-UAV-store validation failures. Overwritten words are removed
+    // by SROA/DSE at O1+.
+    if (!local_allocas.empty()) {
+        auto zero = _builder.make_int_constant(32u, 0u);
+        for (auto &&addr : local_allocas) {
+            for (uint32_t w = 0u; w < addr.object_words; ++w) {
+                emit_store_word(addr, w * 4u, zero);
+            }
+        }
     }
 }
 
