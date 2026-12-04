@@ -29,7 +29,18 @@ jobs:
           submodules: recursive
       - name: "Install Dependencies"
         run: |
-          sudo apt-get update
+          # Ubuntu Ports can briefly serve package indexes out of sync with InRelease.
+          for attempt in 1 2 3 4; do
+            if sudo apt-get -o APT::Update::Error-Mode=any update; then
+              break
+            fi
+            if (( attempt == 4 )); then
+              exit 100
+            fi
+            delay=$((15 << (attempt - 1)))
+            echo "apt-get update failed; retrying in ${delay}s" >&2
+            sleep "$delay"
+          done
           wget https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           sudo ./llvm.sh 20 all
