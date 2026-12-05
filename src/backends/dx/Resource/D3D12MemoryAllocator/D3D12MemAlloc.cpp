@@ -1,5 +1,5 @@
 //
-// Copyright (c) 2019-2024 Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2019-2026 Advanced Micro Devices, Inc. All rights reserved.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
@@ -34,6 +34,26 @@
 #include <shared_mutex>
 #endif
 
+// On older mingw versions, using the Agility SDK will cause linker errors unless dxguids.h is included.
+// But on newer mingw versions, the includes aren't necessary thus no need to grab DirectX-Headers.
+// Release cycles are slow for LTS distros on Linux, so this codeblock will need to stay for a few years.
+#if defined(__MINGW64_VERSION_MAJOR) && defined(__MINGW64_VERSION_MINOR) && \
+    defined(__MINGW64_VERSION_BUGFIX) && defined(__ID3D12Device8_INTERFACE_DEFINED__)
+#define D3D12MA_MAKE_MINGW_VERSION(x, y, z) ((x << 20u) | (y << 10u) | (z))
+#if D3D12MA_MAKE_MINGW_VERSION(__MINGW64_VERSION_MAJOR, __MINGW64_VERSION_MINOR, \
+                               __MINGW64_VERSION_BUGFIX) <= D3D12MA_MAKE_MINGW_VERSION(11, 0, 1)
+#if defined(__has_include)
+#if !__has_include(<dxguids.h>)
+#error "mingw or gcc detected. dxguids.h is needed. You can grab it from https://github.com/microsoft/DirectX-Headers or if you're on Ubuntu just run sudo apt install directx-headers-dev"
+#endif
+#endif
+#include <guiddef.h>
+// // guiddef.h must be included first.
+#include <dxguids.h>
+#endif
+#undef D3D12MA_MAKE_MINGW_VERSION
+#endif
+
 ////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////
 //
@@ -42,6 +62,14 @@
 ////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////
 #ifndef _D3D12MA_CONFIGURATION
+
+#if !defined(D3D12MA_CPP20)
+#if __cplusplus >= 202002L || _MSVC_LANG >= 202002L// C++20
+#define D3D12MA_CPP20 1
+#else
+#define D3D12MA_CPP20 0
+#endif
+#endif
 
 #ifdef _WIN32
 #if !defined(WINVER) || WINVER < 0x0600
@@ -66,6 +94,10 @@
 #define D3D12MA_ASSERT(cond) LUISA_ASSUME(cond)
 #endif
 
+#if D3D12MA_CPP20
+#include <bit>
+#endif
+
 // Assert that will be called very often, like inside data structures e.g. operator[].
 // Making it non-empty can make program slow.
 #ifndef D3D12MA_HEAVY_ASSERT
@@ -74,6 +106,14 @@
 #else
 #define D3D12MA_HEAVY_ASSERT(expr)
 #endif
+#endif
+
+#ifndef D3D12MA_DEFAULT_ALIGNMENT
+/*
+    Default alignment of allocations in default pools and custom pools with MinAllocationAlignment == 0.
+    Can be lowered for custom pools by specifying custom MinAllocationAlignment > 0.
+    */
+#define D3D12MA_DEFAULT_ALIGNMENT D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT
 #endif
 
 #ifndef D3D12MA_DEBUG_ALIGNMENT
@@ -109,6 +149,30 @@ especially to test compatibility with D3D12_RESOURCE_HEAP_TIER_1 on modern GPUs.
 #define D3D12MA_DEFAULT_BLOCK_SIZE (64ull * 1024 * 1024)
 #endif
 
+#ifndef D3D12MA_TIGHT_ALIGNMENT_SUPPORTED
+#if D3D12_SDK_VERSION >= 618
+#define D3D12MA_TIGHT_ALIGNMENT_SUPPORTED 1
+#else
+#define D3D12MA_TIGHT_ALIGNMENT_SUPPORTED 0
+#endif
+#endif
+
+#ifndef D3D12MA_OPTIONS16_SUPPORTED
+#if D3D12_SDK_VERSION >= 610
+#define D3D12MA_OPTIONS16_SUPPORTED 1
+#else
+#define D3D12MA_OPTIONS16_SUPPORTED 0
+#endif
+#endif
+
+#ifndef D3D12MA_OPTIONS4_SUPPORTED
+#ifdef __ID3D12Device5_INTERFACE_DEFINED__
+#define D3D12MA_OPTIONS4_SUPPORTED 1
+#else
+#define D3D12MA_OPTIONS4_SUPPORTED 0
+#endif
+#endif
+
 #ifndef D3D12MA_DEBUG_LOG
 #define D3D12MA_DEBUG_LOG(format, ...)
 /*
@@ -128,11 +192,30 @@ especially to test compatibility with D3D12_RESOURCE_HEAP_TIER_1 on modern GPUs.
 ////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////
 
-#define D3D12MA_IID_PPV_ARGS(ppType) __uuidof(**(ppType)), reinterpret_cast<void **>(ppType)
-
-#ifdef __ID3D12Device8_INTERFACE_DEFINED__
-#define D3D12MA_CREATE_NOT_ZEROED_AVAILABLE 1
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wswitch"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#pragma GCC diagnostic ignored "-Wunused-function"
 #endif
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+
+#if defined(__clang__)
+#pragma GCC diagnostic ignored "-Wtautological-undefined-compare"
+#endif
+
+#if defined(__GNUC__) && !defined(_M_ARM64)
+#pragma GCC diagnostic ignored "-Wnonnull-compare"
+#endif
+
+#define D3D12MA_IID_PPV_ARGS(ppType) __uuidof(**(ppType)), reinterpret_cast<void **>(ppType)
 
 namespace D3D12MA {
 static constexpr UINT HEAP_TYPE_COUNT = 5;
@@ -164,6 +247,7 @@ static const D3D12_HEAP_FLAGS RESOURCE_CLASS_HEAP_FLAGS =
 static const D3D12_RESIDENCY_PRIORITY D3D12_RESIDENCY_PRIORITY_NONE = D3D12_RESIDENCY_PRIORITY(0);
 
 static const D3D12_HEAP_TYPE D3D12_HEAP_TYPE_GPU_UPLOAD_COPY = (D3D12_HEAP_TYPE)5;
+static const D3D12_RESOURCE_FLAGS D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT_COPY = (D3D12_RESOURCE_FLAGS)0x400;
 
 #ifndef _D3D12MA_ENUM_DECLARATIONS
 
@@ -289,6 +373,10 @@ static UINT8 BitScanLSB(UINT64 mask) {
     if (_BitScanForward64(&pos, mask))
         return static_cast<UINT8>(pos);
     return UINT8_MAX;
+#elif D3D12MA_CPP20
+    if (mask != 0)
+        return static_cast<uint8_t>(std::countr_zero(mask));
+    return UINT8_MAX;
 #elif defined __GNUC__ || defined __clang__
     return static_cast<UINT8>(__builtin_ffsll(mask)) - 1U;
 #else
@@ -308,6 +396,10 @@ static UINT8 BitScanLSB(UINT32 mask) {
     unsigned long pos;
     if (_BitScanForward(&pos, mask))
         return static_cast<UINT8>(pos);
+    return UINT8_MAX;
+#elif D3D12MA_CPP20
+    if (mask != 0)
+        return static_cast<uint8_t>(std::countr_zero(mask));
     return UINT8_MAX;
 #elif defined __GNUC__ || defined __clang__
     return static_cast<UINT8>(__builtin_ffs(mask)) - 1U;
@@ -329,6 +421,9 @@ static UINT8 BitScanMSB(UINT64 mask) {
     unsigned long pos;
     if (_BitScanReverse64(&pos, mask))
         return static_cast<UINT8>(pos);
+#elif D3D12MA_CPP20
+    if (mask != 0)
+        return 63 - static_cast<uint8_t>(std::countl_zero(mask));
 #elif defined __GNUC__ || defined __clang__
     if (mask)
         return 63 - static_cast<UINT8>(__builtin_clzll(mask));
@@ -349,6 +444,9 @@ static UINT8 BitScanMSB(UINT32 mask) {
     unsigned long pos;
     if (_BitScanReverse(&pos, mask))
         return static_cast<UINT8>(pos);
+#elif D3D12MA_CPP20
+    if (mask != 0)
+        return 31 - static_cast<uint8_t>(std::countl_zero(mask));
 #elif defined __GNUC__ || defined __clang__
     if (mask)
         return 31 - static_cast<UINT8>(__builtin_clz(mask));
@@ -605,6 +703,13 @@ static UINT GetBitsPerPixel(DXGI_FORMAT format) {
         case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
         case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
             return 32;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+            return 32;
         case DXGI_FORMAT_R8G8_TYPELESS:
         case DXGI_FORMAT_R8G8_UNORM:
         case DXGI_FORMAT_R8G8_UINT:
@@ -618,6 +723,9 @@ static UINT GetBitsPerPixel(DXGI_FORMAT format) {
         case DXGI_FORMAT_R16_UINT:
         case DXGI_FORMAT_R16_SNORM:
         case DXGI_FORMAT_R16_SINT:
+            return 16;
+        case DXGI_FORMAT_B5G6R5_UNORM:
+        case DXGI_FORMAT_B5G5R5A1_UNORM:
             return 16;
         case DXGI_FORMAT_R8_TYPELESS:
         case DXGI_FORMAT_R8_UNORM:
@@ -669,57 +777,157 @@ static ResourceClass ResourceDescToResourceClass(const D3D12_RESOURCE_DESC_T &re
     return isRenderTargetOrDepthStencil ? ResourceClass::RT_DS_Texture : ResourceClass::Non_RT_DS_Texture;
 }
 
-// This algorithm is overly conservative.
+static bool ResourceDimensionIsTexture(D3D12_RESOURCE_DIMENSION dimension) {
+    return dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+           dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+           dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+}
+
+static bool ResourceFlagsContainRenderTargetOrDepthStencil(D3D12_RESOURCE_FLAGS flags) {
+    return (flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+}
+
+struct SmallAlignmentTileShape {
+    UINT Width;
+    UINT Height;
+    UINT Depth;
+};
+
+static bool GetSmallAlignmentTileShape(
+    D3D12_RESOURCE_DIMENSION dimension,
+    bool isMsaa,
+    UINT bitsPerUnit,
+    SmallAlignmentTileShape &outTileShape) {
+    if (isMsaa) {
+        if (dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+            return false;
+
+        switch (bitsPerUnit) {
+            case 8: outTileShape = {256, 256, 1}; return true;
+            case 16: outTileShape = {256, 128, 1}; return true;
+            case 32: outTileShape = {128, 128, 1}; return true;
+            case 64: outTileShape = {128, 64, 1}; return true;
+            case 128: outTileShape = {64, 64, 1}; return true;
+            case 256: outTileShape = {64, 32, 1}; return true;
+            case 512: outTileShape = {32, 32, 1}; return true;
+            case 1024: outTileShape = {32, 16, 1}; return true;
+            case 2048: outTileShape = {16, 16, 1}; return true;
+            default: return false;
+        }
+    }
+
+    switch (dimension) {
+        case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+            switch (bitsPerUnit) {
+                case 8: outTileShape = {4096, 1, 1}; return true;
+                case 16: outTileShape = {2048, 1, 1}; return true;
+                case 32: outTileShape = {1024, 1, 1}; return true;
+                case 64: outTileShape = {512, 1, 1}; return true;
+                case 128: outTileShape = {256, 1, 1}; return true;
+                default: return false;
+            }
+
+        case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+            switch (bitsPerUnit) {
+                case 8: outTileShape = {64, 64, 1}; return true;
+                case 16: outTileShape = {64, 32, 1}; return true;
+                case 32: outTileShape = {32, 32, 1}; return true;
+                case 64: outTileShape = {32, 16, 1}; return true;
+                case 128: outTileShape = {16, 16, 1}; return true;
+                default: return false;
+            }
+
+        case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+            // 4 KB counterparts of the documented 64 KB volume-tile shapes.
+            switch (bitsPerUnit) {
+                case 8: outTileShape = {16, 16, 16}; return true;
+                case 16: outTileShape = {16, 16, 8}; return true;
+                case 32: outTileShape = {16, 8, 8}; return true;
+                case 64: outTileShape = {8, 8, 8}; return true;
+                case 128: outTileShape = {8, 8, 4}; return true;
+                default: return false;
+            }
+
+        default:
+            return false;
+    }
+}
+
+// This algorithm is overly conservative and applies only to the legacy small-alignment heuristic path.
 template<typename D3D12_RESOURCE_DESC_T>
 static bool CanUseSmallAlignment(const D3D12_RESOURCE_DESC_T &resourceDesc) {
-    if (resourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+    if (resourceDesc.SampleDesc.Count == 0 ||
+        resourceDesc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+        resourceDesc.Width > UINT_MAX) {
         return false;
-    if ((resourceDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0)
+    }
+
+    const bool isMsaa = resourceDesc.SampleDesc.Count > 1;
+    const bool isRtDs = ResourceFlagsContainRenderTargetOrDepthStencil(resourceDesc.Flags);
+    if (isMsaa && !isRtDs) {
         return false;
-    if (resourceDesc.SampleDesc.Count > 1)
+    }
+    if (!isMsaa &&
+        isRtDs) {
         return false;
-    if (resourceDesc.DepthOrArraySize != 1)
-        return false;
+    }
 
     UINT sizeX = (UINT)resourceDesc.Width;
-    UINT sizeY = resourceDesc.Height;
-    UINT bitsPerPixel = GetBitsPerPixel(resourceDesc.Format);
-    if (bitsPerPixel == 0)
+    UINT sizeY = 1;
+    UINT sizeZ = 1;
+    UINT bitsPerUnit = GetBitsPerPixel(resourceDesc.Format);
+    if (bitsPerUnit == 0)
         return false;
 
-    if (IsFormatCompressed(resourceDesc.Format)) {
-        sizeX = DivideRoundingUp(sizeX, 4u);
-        sizeY = DivideRoundingUp(sizeY, 4u);
-        bitsPerPixel *= 16;
+    switch (resourceDesc.Dimension) {
+        case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+            if (isMsaa)
+                return false;
+            // For 1D arrays, small-alignment eligibility depends on the mip0 slice size, not array size.
+            if (IsFormatCompressed(resourceDesc.Format))
+                return false;
+            break;
+
+        case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+            // For 2D arrays, small-alignment eligibility depends on mip0 width/height, not array size.
+            sizeY = resourceDesc.Height;
+            if (isMsaa && IsFormatCompressed(resourceDesc.Format))
+                return false;
+            if (IsFormatCompressed(resourceDesc.Format)) {
+                sizeX = DivideRoundingUp(sizeX, 4u);
+                sizeY = DivideRoundingUp(sizeY, 4u);
+                bitsPerUnit *= 16;
+            }
+            break;
+
+        case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+            if (isMsaa)
+                return false;
+            sizeY = resourceDesc.Height;
+            sizeZ = resourceDesc.DepthOrArraySize;
+            if (IsFormatCompressed(resourceDesc.Format)) {
+                sizeX = DivideRoundingUp(sizeX, 4u);
+                sizeY = DivideRoundingUp(sizeY, 4u);
+                bitsPerUnit *= 16;
+            }
+            break;
+
+        default:
+            return false;
     }
 
-    UINT tileSizeX = 0, tileSizeY = 0;
-    switch (bitsPerPixel) {
-        case 8:
-            tileSizeX = 64;
-            tileSizeY = 64;
-            break;
-        case 16:
-            tileSizeX = 64;
-            tileSizeY = 32;
-            break;
-        case 32:
-            tileSizeX = 32;
-            tileSizeY = 32;
-            break;
-        case 64:
-            tileSizeX = 32;
-            tileSizeY = 16;
-            break;
-        case 128:
-            tileSizeX = 16;
-            tileSizeY = 16;
-            break;
-        default: return false;
-    }
+    bitsPerUnit *= resourceDesc.SampleDesc.Count;
 
-    const UINT tileCount = DivideRoundingUp(sizeX, tileSizeX) * DivideRoundingUp(sizeY, tileSizeY);
-    return tileCount <= 16;
+    SmallAlignmentTileShape tileShape = {};
+    if (!GetSmallAlignmentTileShape(resourceDesc.Dimension, isMsaa, bitsPerUnit, tileShape))
+        return false;
+
+    const UINT64 tileCount =
+        UINT64(DivideRoundingUp(sizeX, tileShape.Width)) *
+        UINT64(DivideRoundingUp(sizeY, tileShape.Height)) *
+        UINT64(DivideRoundingUp(sizeZ, tileShape.Depth));
+    // Non-MSAA compares 64 KB against 4 KB tiles => 16 pages. MSAA compares 4 MB against 64 KB tiles => 64 pages.
+    return tileCount <= (isMsaa ? 64 : 16);
 }
 
 static bool ValidateAllocateMemoryParameters(
@@ -729,11 +937,9 @@ static bool ValidateAllocateMemoryParameters(
     return pAllocDesc &&
            pAllocInfo &&
            ppAllocation &&
-           (pAllocInfo->Alignment == 0 ||
-            pAllocInfo->Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT ||
-            pAllocInfo->Alignment == D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT) &&
-           pAllocInfo->SizeInBytes != 0 &&
-           pAllocInfo->SizeInBytes % (64ull * 1024) == 0;
+           IsPow2(pAllocInfo->Alignment) &&
+           pAllocInfo->SizeInBytes > 0 &&
+           pAllocInfo->SizeInBytes % 4 == 0;
 }
 
 #endif// _D3D12MA_FUNCTIONS
@@ -2728,8 +2934,10 @@ void BlockMetadata::DebugLogAllocation(UINT64 offset, UINT64 size, void *private
         Allocation *allocation = reinterpret_cast<Allocation *>(privateData);
 
         privateData = allocation->GetPrivateData();
+        LPCWSTR name = allocation->GetName();
+
         D3D12MA_DEBUG_LOG(L"UNFREED ALLOCATION; Offset: %llu; Size: %llu; PrivateData: %p; Name: %s",
-                          offset, size, privateData, allocation->GetName() ? allocation->GetName() : L"D3D12MA_Empty");
+                          offset, size, privateData, name ? name : L"");
     }
 }
 
@@ -4549,7 +4757,7 @@ void BlockMetadata_TLSF::WriteAllocationInfoToJson(JsonWriter &json) const {
     }
     D3D12MA_ASSERT(i == 0);
 
-    PrintDetailedMap_Begin(json, GetSumFreeSize(), GetAllocationCount(), m_BlocksFreeCount + static_cast<bool>(m_NullBlock->size));
+    PrintDetailedMap_Begin(json, GetSumFreeSize(), GetAllocationCount(), m_BlocksFreeCount + (m_NullBlock->size > 0 ? 1 : 0));
     for (; i < blockCount; ++i) {
         Block *block = blockList[i];
         if (block->IsFree())
@@ -4877,8 +5085,19 @@ struct CREATE_RESOURCE_PARAMS {
         D3D12_BARRIER_LAYOUT InitialLayout,
         const D3D12_CLEAR_VALUE *pOptimizedClearValue,
         UINT32 NumCastableFormats,
-        DXGI_FORMAT *pCastableFormats)
+        const DXGI_FORMAT *pCastableFormats)
         : Variant(VARIANT_WITH_LAYOUT), pResourceDesc1(pResourceDesc), InitialLayout(InitialLayout), pOptimizedClearValue(pOptimizedClearValue), NumCastableFormats(NumCastableFormats), pCastableFormats(pCastableFormats) {
+    }
+#endif
+
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    CREATE_RESOURCE_PARAMS(
+        const D3D12_RESOURCE_DESC2 *pResourceDesc,
+        D3D12_BARRIER_LAYOUT InitialLayout,
+        const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+        UINT32 NumCastableFormats,
+        const DXGI_FORMAT *pCastableFormats)
+        : Variant(VARIANT_WITH_LAYOUT_AND_DESC2), pResourceDesc2(pResourceDesc), InitialLayout(InitialLayout), pOptimizedClearValue(pOptimizedClearValue), NumCastableFormats(NumCastableFormats), pCastableFormats(pCastableFormats) {
     }
 #endif
 
@@ -4886,7 +5105,8 @@ struct CREATE_RESOURCE_PARAMS {
         VARIANT_INVALID = 0,
         VARIANT_WITH_STATE,
         VARIANT_WITH_STATE_AND_DESC1,
-        VARIANT_WITH_LAYOUT
+        VARIANT_WITH_LAYOUT,
+        VARIANT_WITH_LAYOUT_AND_DESC2
     };
 
     VARIANT Variant = VARIANT_INVALID;
@@ -4900,7 +5120,15 @@ struct CREATE_RESOURCE_PARAMS {
         return pResourceDesc;
     }
     const D3D12_RESOURCE_DESC *GetBaseResourceDesc() const {
-        // D3D12_RESOURCE_DESC1 can be cast to D3D12_RESOURCE_DESC by discarding the new members at the end.
+        // Only common fields are read through this view. Native queries and creation always use the full descriptor.
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+        if (Variant == VARIANT_WITH_LAYOUT_AND_DESC2)
+            return reinterpret_cast<const D3D12_RESOURCE_DESC *>(pResourceDesc2);
+#endif
+#ifdef __ID3D12Device8_INTERFACE_DEFINED__
+        if (Variant == VARIANT_WITH_STATE_AND_DESC1 || Variant == VARIANT_WITH_LAYOUT)
+            return reinterpret_cast<const D3D12_RESOURCE_DESC *>(pResourceDesc1);
+#endif
         return pResourceDesc;
     }
     D3D12_RESOURCE_STATES GetInitialResourceState() const {
@@ -4913,11 +5141,11 @@ struct CREATE_RESOURCE_PARAMS {
 
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
     const D3D12_RESOURCE_DESC1 *GetResourceDesc1() const {
-        D3D12MA_ASSERT(Variant >= VARIANT_WITH_STATE_AND_DESC1);
+        D3D12MA_ASSERT(Variant == VARIANT_WITH_STATE_AND_DESC1 || Variant == VARIANT_WITH_LAYOUT);
         return pResourceDesc1;
     }
     const D3D12_RESOURCE_DESC1 *&AccessResourceDesc1() {
-        D3D12MA_ASSERT(Variant >= VARIANT_WITH_STATE_AND_DESC1);
+        D3D12MA_ASSERT(Variant == VARIANT_WITH_STATE_AND_DESC1 || Variant == VARIANT_WITH_LAYOUT);
         return pResourceDesc1;
     }
 #endif
@@ -4931,9 +5159,20 @@ struct CREATE_RESOURCE_PARAMS {
         D3D12MA_ASSERT(Variant >= VARIANT_WITH_LAYOUT);
         return NumCastableFormats;
     }
-    DXGI_FORMAT *GetCastableFormats() const {
+    const DXGI_FORMAT *GetCastableFormats() const {
         D3D12MA_ASSERT(Variant >= VARIANT_WITH_LAYOUT);
         return pCastableFormats;
+    }
+#endif
+
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    const D3D12_RESOURCE_DESC2 *GetResourceDesc2() const {
+        D3D12MA_ASSERT(Variant == VARIANT_WITH_LAYOUT_AND_DESC2);
+        return pResourceDesc2;
+    }
+    const D3D12_RESOURCE_DESC2 *&AccessResourceDesc2() {
+        D3D12MA_ASSERT(Variant == VARIANT_WITH_LAYOUT_AND_DESC2);
+        return pResourceDesc2;
     }
 #endif
 
@@ -4942,6 +5181,9 @@ private:
         const D3D12_RESOURCE_DESC *pResourceDesc;
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
         const D3D12_RESOURCE_DESC1 *pResourceDesc1;
+#endif
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+        const D3D12_RESOURCE_DESC2 *pResourceDesc2;
 #endif
     };
     union {
@@ -4953,7 +5195,7 @@ private:
     const D3D12_CLEAR_VALUE *pOptimizedClearValue;
 #ifdef __ID3D12Device10_INTERFACE_DEFINED__
     UINT32 NumCastableFormats;
-    DXGI_FORMAT *pCastableFormats;
+    const DXGI_FORMAT *pCastableFormats;
 #endif
 };
 
@@ -4980,7 +5222,8 @@ public:
         UINT32 algorithm,
         bool denyMsaaTextures,
         ID3D12ProtectedResourceSession *pProtectedSession,
-        D3D12_RESIDENCY_PRIORITY residencyPriority);
+        D3D12_RESIDENCY_PRIORITY residencyPriority,
+        PoolPimpl *pool = NULL);
     ~BlockVector();
     D3D12_RESIDENCY_PRIORITY GetResidencyPriority() const { return m_ResidencyPriority; }
 
@@ -4989,6 +5232,7 @@ public:
     UINT64 GetPreferredBlockSize() const { return m_PreferredBlockSize; }
     UINT32 GetAlgorithm() const { return m_Algorithm; }
     bool DeniesMsaaTextures() const { return m_DenyMsaaTextures; }
+    PoolPimpl *GetPool() const { return m_Pool; }
     // To be used only while the m_Mutex is locked. Used during defragmentation.
     size_t GetBlockCount() const { return m_Blocks.size(); }
     // To be used only while the m_Mutex is locked. Used during defragmentation.
@@ -5034,6 +5278,7 @@ private:
     const bool m_DenyMsaaTextures;
     ID3D12ProtectedResourceSession *const m_ProtectedSession;
     const D3D12_RESIDENCY_PRIORITY m_ResidencyPriority;
+    PoolPimpl *const m_Pool;
     /* There can be at most one allocation that is completely empty - a
     hysteresis to avoid pessimistic case of alternating creation and destruction
     of a ID3D12Heap. */
@@ -5163,26 +5408,29 @@ HRESULT CurrentBudgetData::UpdateBudget(IDXGIAdapter3 *adapter3, bool useMutex) 
     DXGI_QUERY_VIDEO_MEMORY_INFO infoLocal = {};
     DXGI_QUERY_VIDEO_MEMORY_INFO infoNonLocal = {};
     const HRESULT hrLocal = adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &infoLocal);
+    if (FAILED(hrLocal)) {
+        return hrLocal;
+    }
     const HRESULT hrNonLocal = adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &infoNonLocal);
+    if (FAILED(hrNonLocal)) {
+        return hrNonLocal;
+    }
 
-    if (SUCCEEDED(hrLocal) || SUCCEEDED(hrNonLocal)) {
+    {
         MutexLockWrite lockWrite(m_BudgetMutex, useMutex);
 
-        if (SUCCEEDED(hrLocal)) {
-            m_D3D12Usage[0] = infoLocal.CurrentUsage;
-            m_D3D12Budget[0] = infoLocal.Budget;
-        }
-        if (SUCCEEDED(hrNonLocal)) {
-            m_D3D12Usage[1] = infoNonLocal.CurrentUsage;
-            m_D3D12Budget[1] = infoNonLocal.Budget;
-        }
+        m_D3D12Usage[0] = infoLocal.CurrentUsage;
+        m_D3D12Budget[0] = infoLocal.Budget;
+
+        m_D3D12Usage[1] = infoNonLocal.CurrentUsage;
+        m_D3D12Budget[1] = infoNonLocal.Budget;
 
         m_BlockBytesAtD3D12Fetch[0] = m_BlockBytes[0];
         m_BlockBytesAtD3D12Fetch[1] = m_BlockBytes[1];
         m_OperationsSinceBudgetFetch = 0;
     }
 
-    return FAILED(hrLocal) ? hrLocal : hrNonLocal;
+    return S_OK;
 }
 #endif// #if D3D12MA_DXGI_1_4
 
@@ -5294,6 +5542,7 @@ public:
 
     AllocatorPimpl *GetAllocator() const { return m_Allocator; }
     const POOL_DESC &GetDesc() const { return m_Desc; }
+    bool AlwaysCommitted() const { return (m_Desc.Flags & POOL_FLAG_ALWAYS_COMMITTED) != 0; }
     bool SupportsCommittedAllocations() const { return m_Desc.BlockSize == 0; }
     LPCWSTR GetName() const { return m_Name; }
 
@@ -5348,6 +5597,12 @@ public:
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
     ID3D12Device8 *GetDevice8() const { return m_Device8; }
 #endif
+#ifdef __ID3D12Device10_INTERFACE_DEFINED__
+    ID3D12Device10 *GetDevice10() const { return m_Device10; }
+#endif
+#ifdef __ID3D12Device12_INTERFACE_DEFINED__
+    ID3D12Device12 *GetDevice12() const { return m_Device12; }
+#endif
     // Shortcut for "Allocation Callbacks", because this function is called so often.
     const ALLOCATION_CALLBACKS &GetAllocs() const { return m_AllocationCallbacks; }
     const D3D12_FEATURE_DATA_D3D12_OPTIONS &GetD3D12Options() const { return m_D3D12Options; }
@@ -5355,6 +5610,9 @@ public:
     BOOL IsCacheCoherentUMA() const { return m_D3D12Architecture.CacheCoherentUMA; }
     bool SupportsResourceHeapTier2() const { return m_D3D12Options.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2; }
     bool IsGPUUploadHeapSupported() const { return m_GPUUploadHeapSupported != FALSE; }
+    bool IsMsaa64KBAlignedTextureSupported() const { return m_MSAA64KBAlignedTextureSupported != FALSE; }
+    bool IsTightAlignmentSupported() const { return m_TightAlignmentSupported != FALSE; }
+    bool IsTightAlignmentEnabled() const { return IsTightAlignmentSupported() && m_UseTightAlignment; }
     bool UseMutex() const { return m_UseMutex; }
     AllocationObjectAllocator &GetAllocationObjectAllocator() { return m_AllocationObjectAllocator; }
     UINT GetCurrentFrameIndex() const { return m_CurrentFrameIndex.load(); }
@@ -5430,7 +5688,7 @@ public:
     void CalculateStatistics(TotalStatistics &outStats, DetailedStatistics outCustomHeaps[2] = NULL);
 
     void GetBudget(Budget *outLocalBudget, Budget *outNonLocalBudget);
-    void GetBudgetForHeapType(Budget &outBudget, D3D12_HEAP_TYPE heapType);
+    void GetBudgetForHeapProperties(Budget &outBudget, const D3D12_HEAP_PROPERTIES &heapProps);
 
     void BuildStatsString(WCHAR **ppStatsString, BOOL detailedMap);
     void FreeStatsString(WCHAR *pStatsString);
@@ -5438,10 +5696,13 @@ public:
 private:
     using PoolList = IntrusiveLinkedList<PoolListItemTraits>;
 
+    HRESULT CheckFeatureSupport(D3D12_FEATURE feature, void *featureSupportData, UINT featureSupportDataSize) const;
+
     const bool m_UseMutex;
     const bool m_AlwaysCommitted;
     const bool m_MsaaAlwaysCommitted;
     const bool m_PreferSmallBuffersCommitted;
+    const bool m_UseTightAlignment;
     bool m_DefaultPoolsNotZeroed = false;
     ID3D12Device *m_Device;// AddRef
 #ifdef __ID3D12Device1_INTERFACE_DEFINED__
@@ -5456,6 +5717,13 @@ private:
 #ifdef __ID3D12Device10_INTERFACE_DEFINED__
     ID3D12Device10 *m_Device10 = NULL;// AddRef, optional
 #endif
+#ifdef __ID3D12Device12_INTERFACE_DEFINED__
+    ID3D12Device12 *m_Device12 = NULL;// AddRef, optional
+#endif
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    ID3D12Device16 *m_Device16 = NULL;// AddRef, optional
+    UINT m_SDKVersion = 0;            // 0 selects legacy feature queries.
+#endif
     IDXGIAdapter *m_Adapter;// AddRef
 #if D3D12MA_DXGI_1_4
     IDXGIAdapter3 *m_Adapter3 = NULL;// AddRef, optional
@@ -5466,6 +5734,8 @@ private:
     DXGI_ADAPTER_DESC m_AdapterDesc;
     D3D12_FEATURE_DATA_D3D12_OPTIONS m_D3D12Options;
     BOOL m_GPUUploadHeapSupported = FALSE;
+    BOOL m_MSAA64KBAlignedTextureSupported = FALSE;
+    BOOL m_TightAlignmentSupported = FALSE;
     D3D12_FEATURE_DATA_ARCHITECTURE m_D3D12Architecture;
     AllocationObjectAllocator m_AllocationObjectAllocator;
 
@@ -5481,7 +5751,7 @@ private:
     */
     template<typename D3D12_RESOURCE_DESC_T>
     bool PrefersCommittedAllocation(const D3D12_RESOURCE_DESC_T &resourceDesc,
-                                    ALLOCATION_FLAGS strategy);
+                                    ALLOCATION_FLAGS strategy, bool useTightAlignment) const;
 
     // Allocates and registers new committed resource with implicit heap, as dedicated allocation.
     // Creates and returns Allocation object and optionally D3D12 resource.
@@ -5490,7 +5760,10 @@ private:
         UINT64 resourceSize, bool withinBudget, void *pPrivateData,
         const CREATE_RESOURCE_PARAMS &createParams,
         Allocation **ppAllocation, REFIID riidResource, void **ppvResource);
-
+    HRESULT CreateCommittedResourceWrap(
+        const CommittedAllocationParameters &committedAllocParams,
+        const CREATE_RESOURCE_PARAMS &createParams,
+        ID3D12Resource **ppResource);
     // Allocates and registers new heap without any resources placed in it, as dedicated allocation.
     // Creates and returns Allocation object.
     HRESULT AllocateHeap(
@@ -5501,7 +5774,11 @@ private:
     template<typename D3D12_RESOURCE_DESC_T>
     HRESULT CalcAllocationParams(const ALLOCATION_DESC &allocDesc, UINT64 allocSize,
                                  const D3D12_RESOURCE_DESC_T *resDesc,// Optional
+                                 bool useTightAlignment,
                                  BlockVector *&outBlockVector, CommittedAllocationParameters &outCommittedAllocationParams, bool &outPreferCommitted);
+    bool PrefersCommittedAllocationOverBudget(
+        const CommittedAllocationParameters &committedAllocParams,
+        UINT64 allocSize);
 
     // Returns UINT32_MAX if index cannot be calculcated.
     UINT CalcDefaultPoolIndex(const ALLOCATION_DESC &allocDesc, ResourceClass resourceClass) const;
@@ -5515,14 +5792,38 @@ private:
     HRESULT UpdateD3D12Budget();
 
     D3D12_RESOURCE_ALLOCATION_INFO GetResourceAllocationInfoNative(const D3D12_RESOURCE_DESC &resourceDesc) const;
+    HRESULT GetResourceAllocationInfoMiddle(D3D12_RESOURCE_DESC &inOutResourceDesc,
+                                            UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats,
+                                            D3D12_RESOURCE_ALLOCATION_INFO &outAllocInfo) const;
+
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
-    D3D12_RESOURCE_ALLOCATION_INFO GetResourceAllocationInfoNative(const D3D12_RESOURCE_DESC1 &resourceDesc) const;
+    D3D12_RESOURCE_ALLOCATION_INFO GetResourceAllocationInfo2Native(const D3D12_RESOURCE_DESC1 &resourceDesc) const;
+    HRESULT GetResourceAllocationInfoMiddle(D3D12_RESOURCE_DESC1 &inOutResourceDesc,
+                                            UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats,
+                                            D3D12_RESOURCE_ALLOCATION_INFO &outAllocInfo) const;
+#endif
+
+#ifdef __ID3D12Device12_INTERFACE_DEFINED__
+    D3D12_RESOURCE_ALLOCATION_INFO GetResourceAllocationInfo3Native(const D3D12_RESOURCE_DESC1 &resourceDesc,
+                                                                    UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats) const;
+#endif
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    D3D12_RESOURCE_ALLOCATION_INFO GetResourceAllocationInfo4Native(const D3D12_RESOURCE_DESC2 &resourceDesc,
+                                                                    UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats) const;
+    HRESULT GetResourceAllocationInfoMiddle(D3D12_RESOURCE_DESC2 &inOutResourceDesc,
+                                            UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats,
+                                            D3D12_RESOURCE_ALLOCATION_INFO &outAllocInfo) const;
 #endif
 
     template<typename D3D12_RESOURCE_DESC_T>
-    D3D12_RESOURCE_ALLOCATION_INFO GetResourceAllocationInfo(D3D12_RESOURCE_DESC_T &inOutResourceDesc) const;
+    HRESULT GetResourceAllocationInfo(D3D12_RESOURCE_DESC_T &inOutResourceDesc,
+                                      UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats,
+                                      D3D12_RESOURCE_ALLOCATION_INFO &outAllocInfo,
+                                      bool useTightAlignment) const;
 
-    bool NewAllocationWithinBudget(D3D12_HEAP_TYPE heapType, UINT64 size);
+    bool IsTightAlignmentEnabled(const ALLOCATION_DESC &allocDesc) const;
+
+    bool NewAllocationWithinBudget(const D3D12_HEAP_PROPERTIES &heapProps, UINT64 size);
 
     // Writes object { } with data of given budget.
     static void WriteBudgetToJson(JsonWriter &json, const Budget &budget);
@@ -5534,6 +5835,7 @@ AllocatorPimpl::AllocatorPimpl(const ALLOCATION_CALLBACKS &allocationCallbacks, 
       m_AlwaysCommitted((desc.Flags & ALLOCATOR_FLAG_ALWAYS_COMMITTED) != 0),
       m_MsaaAlwaysCommitted((desc.Flags & ALLOCATOR_FLAG_MSAA_TEXTURES_ALWAYS_COMMITTED) != 0),
       m_PreferSmallBuffersCommitted((desc.Flags & ALLOCATOR_FLAG_DONT_PREFER_SMALL_BUFFERS_COMMITTED) == 0),
+      m_UseTightAlignment((desc.Flags & ALLOCATOR_FLAG_DONT_USE_TIGHT_ALIGNMENT) == 0),
       m_Device(desc.pDevice),
       m_Adapter(desc.pAdapter),
       m_PreferredBlockSize(desc.PreferredBlockSize != 0 ? desc.PreferredBlockSize : D3D12MA_DEFAULT_BLOCK_SIZE),
@@ -5559,6 +5861,17 @@ AllocatorPimpl::AllocatorPimpl(const ALLOCATION_CALLBACKS &allocationCallbacks, 
 }
 
 HRESULT AllocatorPimpl::Init(const ALLOCATOR_DESC &desc) {
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    m_Device->QueryInterface(D3D12MA_IID_PPV_ARGS(&m_Device16));
+#ifdef __ID3D12DeviceConfiguration_INTERFACE_DEFINED__
+    ID3D12DeviceConfiguration *deviceConfiguration = NULL;
+    if (SUCCEEDED(m_Device->QueryInterface(D3D12MA_IID_PPV_ARGS(&deviceConfiguration)))) {
+        m_SDKVersion = deviceConfiguration->GetDesc().SDKVersion;
+        deviceConfiguration->Release();
+    }
+#endif// #ifdef __ID3D12DeviceConfiguration_INTERFACE_DEFINED__
+#endif// #ifdef __ID3D12Device16_INTERFACE_DEFINED__
+
 #if D3D12MA_DXGI_1_4
     desc.pAdapter->QueryInterface(D3D12MA_IID_PPV_ARGS(&m_Adapter3));
 #endif
@@ -5576,7 +5889,7 @@ HRESULT AllocatorPimpl::Init(const ALLOCATOR_DESC &desc) {
 
     if ((desc.Flags & ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED) != 0) {
         D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7 = {};
-        if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7)))) {
+        if (SUCCEEDED(CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7)))) {
             // DEFAULT_POOLS_NOT_ZEROED both supported and enabled by the user.
             m_DefaultPoolsNotZeroed = true;
         }
@@ -5587,12 +5900,16 @@ HRESULT AllocatorPimpl::Init(const ALLOCATOR_DESC &desc) {
     m_Device->QueryInterface(D3D12MA_IID_PPV_ARGS(&m_Device10));
 #endif
 
+#ifdef __ID3D12Device12_INTERFACE_DEFINED__
+    m_Device->QueryInterface(D3D12MA_IID_PPV_ARGS(&m_Device12));
+#endif
+
     HRESULT hr = m_Adapter->GetDesc(&m_AdapterDesc);
     if (FAILED(hr)) {
         return hr;
     }
 
-    hr = m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &m_D3D12Options, sizeof(m_D3D12Options));
+    hr = CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &m_D3D12Options, sizeof(m_D3D12Options));
     if (FAILED(hr)) {
         return hr;
     }
@@ -5600,20 +5917,37 @@ HRESULT AllocatorPimpl::Init(const ALLOCATOR_DESC &desc) {
     m_D3D12Options.ResourceHeapTier = (D3D12MA_FORCE_RESOURCE_HEAP_TIER);
 #endif
 
-// You must define this macro to like `#define D3D12MA_OPTIONS16_SUPPORTED 1` to enable GPU Upload Heaps!
-// Unfortunately there is no way to programmatically check if the included <LCAgilitySDK/d3d12.h> defines D3D12_FEATURE_DATA_D3D12_OPTIONS16 or not.
-// Main interfaces have respective macros like __ID3D12Device4_INTERFACE_DEFINED__, but structures like this do not.
 #if D3D12MA_OPTIONS16_SUPPORTED
     {
         D3D12_FEATURE_DATA_D3D12_OPTIONS16 options16 = {};
-        hr = m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &options16, sizeof(options16));
+        hr = CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &options16, sizeof(options16));
         if (SUCCEEDED(hr)) {
             m_GPUUploadHeapSupported = options16.GPUUploadHeapSupported;
         }
     }
-#endif
+#endif// #if D3D12MA_OPTIONS16_SUPPORTED
 
-    hr = m_Device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &m_D3D12Architecture, sizeof(m_D3D12Architecture));
+#if D3D12MA_OPTIONS4_SUPPORTED
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS4 options4 = {};
+        hr = CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &options4, sizeof(options4));
+        if (SUCCEEDED(hr)) {
+            m_MSAA64KBAlignedTextureSupported = options4.MSAA64KBAlignedTextureSupported;
+        }
+    }
+#endif// #if D3D12MA_OPTIONS4_SUPPORTED
+
+#if D3D12MA_TIGHT_ALIGNMENT_SUPPORTED
+    {
+        D3D12_FEATURE_DATA_TIGHT_ALIGNMENT tightAlignment = {};
+        hr = CheckFeatureSupport(D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT, &tightAlignment, sizeof(tightAlignment));
+        if (SUCCEEDED(hr)) {
+            m_TightAlignmentSupported = tightAlignment.SupportTier >= D3D12_TIGHT_ALIGNMENT_TIER_1;
+        }
+    }
+#endif// #if D3D12MA_TIGHT_ALIGNMENT_SUPPORTED
+
+    hr = CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &m_D3D12Architecture, sizeof(m_D3D12Architecture));
     if (FAILED(hr)) {
         m_D3D12Architecture.UMA = FALSE;
         m_D3D12Architecture.CacheCoherentUMA = FALSE;
@@ -5636,11 +5970,11 @@ HRESULT AllocatorPimpl::Init(const ALLOCATOR_DESC &desc) {
             heapProps,// heapType
             heapFlags,// heapFlags
             m_PreferredBlockSize,
-            0,                      // minBlockCount
-            SIZE_MAX,               // maxBlockCount
-            false,                  // explicitBlockSize
-            D3D12MA_DEBUG_ALIGNMENT,// minAllocationAlignment
-            0,                      // Default algorithm,
+            0,                                // minBlockCount
+            SIZE_MAX,                         // maxBlockCount
+            false,                            // explicitBlockSize
+            (UINT64)D3D12MA_DEFAULT_ALIGNMENT,// minAllocationAlignment
+            0,                                // Default algorithm,
             m_MsaaAlwaysCommitted,
             NULL,                          // pProtectedSession
             D3D12_RESIDENCY_PRIORITY_NONE);// residencyPriority
@@ -5655,6 +5989,12 @@ HRESULT AllocatorPimpl::Init(const ALLOCATOR_DESC &desc) {
 }
 
 AllocatorPimpl::~AllocatorPimpl() {
+#ifdef __ID3D12Device12_INTERFACE_DEFINED__
+    SAFE_RELEASE(m_Device12);
+#endif
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    SAFE_RELEASE(m_Device16);
+#endif
 #ifdef __ID3D12Device10_INTERFACE_DEFINED__
     SAFE_RELEASE(m_Device10);
 #endif
@@ -5682,6 +6022,15 @@ AllocatorPimpl::~AllocatorPimpl() {
             D3D12MA_ASSERT(0 && "Unfreed pools found!");
         }
     }
+}
+
+HRESULT AllocatorPimpl::CheckFeatureSupport(D3D12_FEATURE feature, void *featureSupportData, UINT featureSupportDataSize) const {
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    if (m_Device16 != NULL && m_SDKVersion != 0) {
+        return m_Device16->CheckFeatureSupport1(feature, featureSupportData, featureSupportDataSize, m_SDKVersion);
+    }
+#endif
+    return m_Device->CheckFeatureSupport(feature, featureSupportData, featureSupportDataSize);
 }
 
 bool AllocatorPimpl::HeapFlagsFulfillResourceHeapTier(D3D12_HEAP_FLAGS flags) const {
@@ -5735,35 +6084,49 @@ HRESULT AllocatorPimpl::CreatePlacedResourceWrap(
     const CREATE_RESOURCE_PARAMS &createParams,
     REFIID riidResource,
     void **ppvResource) {
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_LAYOUT_AND_DESC2) {
+        if (!m_Device16)
+            return E_NOINTERFACE;
+        return m_Device16->CreatePlacedResource3(pHeap, HeapOffset,
+                                                 createParams.GetResourceDesc2(), createParams.GetInitialLayout(),
+                                                 createParams.GetOptimizedClearValue(), createParams.GetNumCastableFormats(),
+                                                 createParams.GetCastableFormats(), riidResource, ppvResource);
+    }
+#endif
 #ifdef __ID3D12Device10_INTERFACE_DEFINED__
     if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_LAYOUT) {
         if (!m_Device10) {
             return E_NOINTERFACE;
         }
+        // Microsoft defined pCastableFormats parameter as pointer to non-const and only fixed it in later Agility SDK,
+        // thus we need const_cast.
         return m_Device10->CreatePlacedResource2(pHeap, HeapOffset,
                                                  createParams.GetResourceDesc1(), createParams.GetInitialLayout(),
                                                  createParams.GetOptimizedClearValue(), createParams.GetNumCastableFormats(),
-                                                 createParams.GetCastableFormats(), riidResource, ppvResource);
-    } else
+                                                 const_cast<DXGI_FORMAT *>(createParams.GetCastableFormats()), riidResource, ppvResource);
+    }
 #endif
+
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
-        if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_STATE_AND_DESC1) {
+    if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_STATE_AND_DESC1) {
         if (!m_Device8) {
             return E_NOINTERFACE;
         }
         return m_Device8->CreatePlacedResource1(pHeap, HeapOffset,
                                                 createParams.GetResourceDesc1(), createParams.GetInitialResourceState(),
                                                 createParams.GetOptimizedClearValue(), riidResource, ppvResource);
-    } else
+    }
 #endif
-        if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_STATE) {
+
+    if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_STATE) {
         return m_Device->CreatePlacedResource(pHeap, HeapOffset,
                                               createParams.GetResourceDesc(), createParams.GetInitialResourceState(),
                                               createParams.GetOptimizedClearValue(), riidResource, ppvResource);
-    } else {
-        D3D12MA_ASSERT(0);
-        return E_INVALIDARG;
     }
+
+    D3D12MA_ASSERT(0);
+    return E_INVALIDARG;
 }
 
 HRESULT AllocatorPimpl::CreateResource(
@@ -5779,59 +6142,86 @@ HRESULT AllocatorPimpl::CreateResource(
         *ppvResource = NULL;
     }
 
+    HRESULT hr = E_NOINTERFACE;
+    const bool useTightAlignment = IsTightAlignmentEnabled(*pAllocDesc);
     CREATE_RESOURCE_PARAMS finalCreateParams = createParams;
     D3D12_RESOURCE_DESC finalResourceDesc;
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
     D3D12_RESOURCE_DESC1 finalResourceDesc1;
 #endif
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    D3D12_RESOURCE_DESC2 finalResourceDesc2;
+#endif
     D3D12_RESOURCE_ALLOCATION_INFO resAllocInfo;
     if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_STATE) {
         finalResourceDesc = *createParams.GetResourceDesc();
         finalCreateParams.AccessResourceDesc() = &finalResourceDesc;
-        resAllocInfo = GetResourceAllocationInfo(finalResourceDesc);
+        hr = GetResourceAllocationInfo(finalResourceDesc, 0, NULL, resAllocInfo, useTightAlignment);
     }
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
     else if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_STATE_AND_DESC1) {
-        if (!m_Device8) {
-            return E_NOINTERFACE;
+        if (m_Device8 != NULL) {
+            finalResourceDesc1 = *createParams.GetResourceDesc1();
+            finalCreateParams.AccessResourceDesc1() = &finalResourceDesc1;
+            hr = GetResourceAllocationInfo(finalResourceDesc1, 0, NULL, resAllocInfo, useTightAlignment);
         }
-        finalResourceDesc1 = *createParams.GetResourceDesc1();
-        finalCreateParams.AccessResourceDesc1() = &finalResourceDesc1;
-        resAllocInfo = GetResourceAllocationInfo(finalResourceDesc1);
     }
 #endif
 #ifdef __ID3D12Device10_INTERFACE_DEFINED__
     else if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_LAYOUT) {
-        if (!m_Device10) {
-            return E_NOINTERFACE;
+        if (m_Device10 != NULL) {
+            finalResourceDesc1 = *createParams.GetResourceDesc1();
+            finalCreateParams.AccessResourceDesc1() = &finalResourceDesc1;
+            hr = GetResourceAllocationInfo(finalResourceDesc1,
+                                           createParams.GetNumCastableFormats(), createParams.GetCastableFormats(), resAllocInfo, useTightAlignment);
         }
-        finalResourceDesc1 = *createParams.GetResourceDesc1();
-        finalCreateParams.AccessResourceDesc1() = &finalResourceDesc1;
-        resAllocInfo = GetResourceAllocationInfo(finalResourceDesc1);
+    }
+#endif
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    else if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_LAYOUT_AND_DESC2) {
+        if (m_Device16 != NULL) {
+            finalResourceDesc2 = *createParams.GetResourceDesc2();
+            finalCreateParams.AccessResourceDesc2() = &finalResourceDesc2;
+            hr = GetResourceAllocationInfo(finalResourceDesc2,
+                                           createParams.GetNumCastableFormats(), createParams.GetCastableFormats(), resAllocInfo, useTightAlignment);
+        }
     }
 #endif
     else {
         D3D12MA_ASSERT(0);
-        return E_INVALIDARG;
+        hr = E_INVALIDARG;
     }
+
+    if (FAILED(hr))
+        return hr;
+
     D3D12MA_ASSERT(IsPow2(resAllocInfo.Alignment));
+    // We've seen UINT64_MAX returned when the call to GetResourceAllocationInfo was invalid.
+    D3D12MA_ASSERT(resAllocInfo.SizeInBytes != UINT64_MAX);
     D3D12MA_ASSERT(resAllocInfo.SizeInBytes > 0);
 
     BlockVector *blockVector = NULL;
     CommittedAllocationParameters committedAllocationParams = {};
     bool preferCommitted = false;
 
-    HRESULT hr;
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_LAYOUT_AND_DESC2) {
+        hr = CalcAllocationParams<D3D12_RESOURCE_DESC2>(*pAllocDesc, resAllocInfo.SizeInBytes,
+                                                        finalCreateParams.GetResourceDesc2(), useTightAlignment,
+                                                        blockVector, committedAllocationParams, preferCommitted);
+    } else
+#endif
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
-    if (createParams.Variant >= CREATE_RESOURCE_PARAMS::VARIANT_WITH_STATE_AND_DESC1) {
+        if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_STATE_AND_DESC1 ||
+            createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_LAYOUT) {
         hr = CalcAllocationParams<D3D12_RESOURCE_DESC1>(*pAllocDesc, resAllocInfo.SizeInBytes,
-                                                        createParams.GetResourceDesc1(),
+                                                        createParams.GetResourceDesc1(), useTightAlignment,
                                                         blockVector, committedAllocationParams, preferCommitted);
     } else
 #endif
     {
         hr = CalcAllocationParams<D3D12_RESOURCE_DESC>(*pAllocDesc, resAllocInfo.SizeInBytes,
-                                                       createParams.GetResourceDesc(),
+                                                       createParams.GetResourceDesc(), useTightAlignment,
                                                        blockVector, committedAllocationParams, preferCommitted);
     }
     if (FAILED(hr))
@@ -5873,7 +6263,8 @@ HRESULT AllocatorPimpl::AllocateMemory(
     CommittedAllocationParameters committedAllocationParams = {};
     bool preferCommitted = false;
     HRESULT hr = CalcAllocationParams<D3D12_RESOURCE_DESC>(*pAllocDesc, pAllocInfo->SizeInBytes,
-                                                           NULL,// pResDesc
+                                                           NULL, // pResDesc
+                                                           false,// useTightAlignment - irrelevant for AllocateMemory
                                                            blockVector, committedAllocationParams, preferCommitted);
     if (FAILED(hr))
         return hr;
@@ -5907,41 +6298,64 @@ HRESULT AllocatorPimpl::CreateAliasingResource(
     void **ppvResource) {
     *ppvResource = NULL;
 
+    bool useTightAlignment = IsTightAlignmentEnabled();
+    NormalBlock *block = pAllocation->GetBlock();
+    PoolPimpl *pool = block ? block->GetBlockVector()->GetPool() : pAllocation->m_Committed.list->GetPool();
+    if (pool && (pool->GetDesc().Flags & POOL_FLAG_DONT_USE_TIGHT_ALIGNMENT) != 0)
+        useTightAlignment = false;
+
+    HRESULT hr = E_NOINTERFACE;
     CREATE_RESOURCE_PARAMS finalCreateParams = createParams;
     D3D12_RESOURCE_DESC finalResourceDesc;
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
     D3D12_RESOURCE_DESC1 finalResourceDesc1;
 #endif
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    D3D12_RESOURCE_DESC2 finalResourceDesc2;
+#endif
     D3D12_RESOURCE_ALLOCATION_INFO resAllocInfo;
     if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_STATE) {
         finalResourceDesc = *createParams.GetResourceDesc();
         finalCreateParams.AccessResourceDesc() = &finalResourceDesc;
-        resAllocInfo = GetResourceAllocationInfo(finalResourceDesc);
+        hr = GetResourceAllocationInfo(finalResourceDesc, 0, NULL, resAllocInfo, useTightAlignment);
     }
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
     else if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_STATE_AND_DESC1) {
-        if (!m_Device8) {
-            return E_NOINTERFACE;
+        if (m_Device8 != NULL) {
+            finalResourceDesc1 = *createParams.GetResourceDesc1();
+            finalCreateParams.AccessResourceDesc1() = &finalResourceDesc1;
+            hr = GetResourceAllocationInfo(finalResourceDesc1, 0, NULL, resAllocInfo, useTightAlignment);
         }
-        finalResourceDesc1 = *createParams.GetResourceDesc1();
-        finalCreateParams.AccessResourceDesc1() = &finalResourceDesc1;
-        resAllocInfo = GetResourceAllocationInfo(finalResourceDesc1);
     }
 #endif
 #ifdef __ID3D12Device10_INTERFACE_DEFINED__
     else if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_LAYOUT) {
-        if (!m_Device10) {
-            return E_NOINTERFACE;
+        if (m_Device10 != NULL) {
+            finalResourceDesc1 = *createParams.GetResourceDesc1();
+            finalCreateParams.AccessResourceDesc1() = &finalResourceDesc1;
+            hr = GetResourceAllocationInfo(finalResourceDesc1,
+                                           createParams.GetNumCastableFormats(), createParams.GetCastableFormats(), resAllocInfo, useTightAlignment);
         }
-        finalResourceDesc1 = *createParams.GetResourceDesc1();
-        finalCreateParams.AccessResourceDesc1() = &finalResourceDesc1;
-        resAllocInfo = GetResourceAllocationInfo(finalResourceDesc1);
+    }
+#endif
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    else if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_LAYOUT_AND_DESC2) {
+        if (m_Device16 != NULL) {
+            finalResourceDesc2 = *createParams.GetResourceDesc2();
+            finalCreateParams.AccessResourceDesc2() = &finalResourceDesc2;
+            hr = GetResourceAllocationInfo(finalResourceDesc2,
+                                           createParams.GetNumCastableFormats(), createParams.GetCastableFormats(), resAllocInfo, useTightAlignment);
+        }
     }
 #endif
     else {
         D3D12MA_ASSERT(0);
-        return E_INVALIDARG;
+        hr = E_INVALIDARG;
     }
+
+    if (FAILED(hr))
+        return hr;
+
     D3D12MA_ASSERT(IsPow2(resAllocInfo.Alignment));
     D3D12MA_ASSERT(resAllocInfo.SizeInBytes > 0);
 
@@ -5951,7 +6365,9 @@ HRESULT AllocatorPimpl::CreateAliasingResource(
     const UINT64 newOffset = existingOffset + AllocationLocalOffset;
 
     if (existingHeap == NULL ||
-        AllocationLocalOffset + resAllocInfo.SizeInBytes > existingSize ||
+        AllocationLocalOffset > existingSize ||
+        resAllocInfo.SizeInBytes > existingSize - AllocationLocalOffset ||
+        AllocationLocalOffset > UINT64_MAX - existingOffset ||
         newOffset % resAllocInfo.Alignment != 0) {
         return E_INVALIDARG;
     }
@@ -6143,35 +6559,34 @@ void AllocatorPimpl::GetBudget(Budget *outLocalBudget, Budget *outNonLocalBudget
                                outLocalBudget ? &outLocalBudget->BudgetBytes : NULL,
                                outNonLocalBudget ? &outNonLocalBudget->UsageBytes : NULL,
                                outNonLocalBudget ? &outNonLocalBudget->BudgetBytes : NULL);
-        } else {
-            UpdateD3D12Budget();
-            GetBudget(outLocalBudget, outNonLocalBudget);// Recursion
+            return;
         }
-    } else
+
+        if (SUCCEEDED(UpdateD3D12Budget())) {
+            GetBudget(outLocalBudget, outNonLocalBudget);// Recursion.
+            return;
+        }
+    }
 #endif
-    {
-        if (outLocalBudget) {
-            outLocalBudget->UsageBytes = outLocalBudget->Stats.BlockBytes;
-            outLocalBudget->BudgetBytes = GetMemoryCapacity(DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY) * 8 / 10;// 80% heuristics.
-        }
-        if (outNonLocalBudget) {
-            outNonLocalBudget->UsageBytes = outNonLocalBudget->Stats.BlockBytes;
-            outNonLocalBudget->BudgetBytes = GetMemoryCapacity(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL_COPY) * 8 / 10;// 80% heuristics.
-        }
+
+    // Fallback path - manual calculation, not real budget.
+    if (outLocalBudget) {
+        outLocalBudget->UsageBytes = outLocalBudget->Stats.BlockBytes;
+        outLocalBudget->BudgetBytes = GetMemoryCapacity(DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY) * 8 / 10;// 80% heuristics.
+    }
+    if (outNonLocalBudget) {
+        outNonLocalBudget->UsageBytes = outNonLocalBudget->Stats.BlockBytes;
+        outNonLocalBudget->BudgetBytes = GetMemoryCapacity(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL_COPY) * 8 / 10;// 80% heuristics.
     }
 }
 
-void AllocatorPimpl::GetBudgetForHeapType(Budget &outBudget, D3D12_HEAP_TYPE heapType) {
-    switch (heapType) {
-        case D3D12_HEAP_TYPE_DEFAULT:
-        case D3D12_HEAP_TYPE_GPU_UPLOAD_COPY:
-            GetBudget(&outBudget, NULL);
-            break;
-        case D3D12_HEAP_TYPE_UPLOAD:
-        case D3D12_HEAP_TYPE_READBACK:
-            GetBudget(NULL, &outBudget);
-            break;
-        default: D3D12MA_ASSERT(0);
+void AllocatorPimpl::GetBudgetForHeapProperties(Budget &outBudget, const D3D12_HEAP_PROPERTIES &heapProps) {
+    const bool isLocal = HeapPropertiesToMemorySegmentGroup(heapProps) ==
+                         DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY;
+    if (isLocal) {
+        GetBudget(&outBudget, NULL);
+    } else {
+        GetBudget(NULL, &outBudget);
     }
 }
 
@@ -6223,6 +6638,9 @@ void AllocatorPimpl::BuildStatsString(WCHAR **ppStatsString, BOOL detailedMap) {
 
                 json.WriteString(L"GPUUploadHeapSupported");
                 json.WriteBool(m_GPUUploadHeapSupported != FALSE);
+
+                json.WriteString(L"TightAlignmentSupported");
+                json.WriteBool(m_TightAlignmentSupported != FALSE);
             }
             json.EndObject();
         }
@@ -6504,12 +6922,13 @@ void AllocatorPimpl::FreeStatsString(WCHAR *pStatsString) {
 
 template<typename D3D12_RESOURCE_DESC_T>
 bool AllocatorPimpl::PrefersCommittedAllocation(const D3D12_RESOURCE_DESC_T &resourceDesc,
-                                                ALLOCATION_FLAGS strategy) {
+                                                ALLOCATION_FLAGS strategy, bool useTightAlignment) const {
     // Prefer creating small buffers <= 32 KB as committed, because drivers pack them better,
     // while placed buffers require 64 KB alignment.
     if (resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
         resourceDesc.Width <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT / 2 &&
         strategy != ALLOCATION_FLAG_STRATEGY_MIN_TIME &&// Creating as committed would be slower.
+        !useTightAlignment &&
         m_PreferSmallBuffersCommitted) {
         return true;
     }
@@ -6531,7 +6950,8 @@ HRESULT AllocatorPimpl::AllocateCommittedResource(
     if (committedAllocParams.m_CanAlias) {
         D3D12_RESOURCE_ALLOCATION_INFO heapAllocInfo = {};
         heapAllocInfo.SizeInBytes = resourceSize;
-        heapAllocInfo.Alignment = HeapFlagsToAlignment(committedAllocParams.m_HeapFlags, m_MsaaAlwaysCommitted);
+        // Aliasing uses an explicit heap even for MSAA resources normally created as committed.
+        heapAllocInfo.Alignment = HeapFlagsToAlignment(committedAllocParams.m_HeapFlags, false);
         hr = AllocateHeap(committedAllocParams, heapAllocInfo, withinBudget, pPrivateData, ppAllocation);
         if (SUCCEEDED(hr)) {
             hr = CreatePlacedResourceWrap((*ppAllocation)->GetHeap(), 0,
@@ -6545,15 +6965,53 @@ HRESULT AllocatorPimpl::AllocateCommittedResource(
                 }
                 res->Release();
             }
-            FreeHeapMemory(*ppAllocation);
+            // Release the allocation object as well as its heap, and clear the failed output.
+            (*ppAllocation)->ReleaseThis();
+            *ppAllocation = NULL;
         }
         return hr;
     }
 
     if (withinBudget &&
-        !NewAllocationWithinBudget(committedAllocParams.m_HeapProperties.Type, resourceSize)) {
+        !NewAllocationWithinBudget(committedAllocParams.m_HeapProperties, resourceSize)) {
         return E_OUTOFMEMORY;
     }
+
+    hr = CreateCommittedResourceWrap(committedAllocParams, createParams, &res);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    SetResidencyPriority(res, committedAllocParams.m_ResidencyPriority);
+
+    if (ppvResource != NULL) {
+        hr = res->QueryInterface(riidResource, ppvResource);
+    }
+    if (SUCCEEDED(hr)) {
+        Allocation *alloc = m_AllocationObjectAllocator.Allocate(
+            this, resourceSize, createParams.GetBaseResourceDesc()->Alignment);
+        alloc->InitCommitted(committedAllocParams.m_List);
+        alloc->SetResourcePointer(res, createParams.GetBaseResourceDesc());
+        alloc->SetPrivateData(pPrivateData);
+
+        *ppAllocation = alloc;
+
+        committedAllocParams.m_List->Register(alloc);
+
+        const UINT memSegmentGroup = HeapPropertiesToMemorySegmentGroup(committedAllocParams.m_HeapProperties);
+        m_Budget.AddBlock(memSegmentGroup, resourceSize);
+        m_Budget.AddAllocation(memSegmentGroup, resourceSize);
+    } else {
+        res->Release();
+    }
+    return hr;
+}
+
+HRESULT AllocatorPimpl::CreateCommittedResourceWrap(
+    const CommittedAllocationParameters &committedAllocParams,
+    const CREATE_RESOURCE_PARAMS &createParams,
+    ID3D12Resource **ppResource) {
+    *ppResource = NULL;
 
     /* D3D12 ERROR:
      * ID3D12Device::CreateCommittedResource:
@@ -6564,20 +7022,37 @@ HRESULT AllocatorPimpl::AllocateCommittedResource(
      * These flags will be set automatically to correspond with the committed resource type.
      *
      * [ STATE_CREATION ERROR #640: CREATERESOURCEANDHEAP_INVALIDHEAPMISCFLAGS]
-    */
+     */
 
+    HRESULT hr;
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+    if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_LAYOUT_AND_DESC2) {
+        if (!m_Device16)
+            return E_NOINTERFACE;
+        hr = m_Device16->CreateCommittedResource4(
+            &committedAllocParams.m_HeapProperties,
+            committedAllocParams.m_HeapFlags & ~RESOURCE_CLASS_HEAP_FLAGS,
+            createParams.GetResourceDesc2(), createParams.GetInitialLayout(),
+            createParams.GetOptimizedClearValue(), committedAllocParams.m_ProtectedSession,
+            createParams.GetNumCastableFormats(), createParams.GetCastableFormats(),
+            D3D12MA_IID_PPV_ARGS(ppResource));
+    } else
+#endif
 #ifdef __ID3D12Device10_INTERFACE_DEFINED__
-    if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_LAYOUT) {
+        if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_LAYOUT) {
         if (!m_Device10) {
             return E_NOINTERFACE;
         }
+
+        // Microsoft defined pCastableFormats parameter as pointer to non-const and only fixed it in later Agility SDK,
+        // thus we need const_cast.
         hr = m_Device10->CreateCommittedResource3(
             &committedAllocParams.m_HeapProperties,
             committedAllocParams.m_HeapFlags & ~RESOURCE_CLASS_HEAP_FLAGS,
             createParams.GetResourceDesc1(), createParams.GetInitialLayout(),
             createParams.GetOptimizedClearValue(), committedAllocParams.m_ProtectedSession,
-            createParams.GetNumCastableFormats(), createParams.GetCastableFormats(),
-            D3D12MA_IID_PPV_ARGS(&res));
+            createParams.GetNumCastableFormats(), const_cast<DXGI_FORMAT *>(createParams.GetCastableFormats()),
+            D3D12MA_IID_PPV_ARGS(ppResource));
     } else
 #endif
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
@@ -6590,7 +7065,7 @@ HRESULT AllocatorPimpl::AllocateCommittedResource(
             committedAllocParams.m_HeapFlags & ~RESOURCE_CLASS_HEAP_FLAGS,
             createParams.GetResourceDesc1(), createParams.GetInitialResourceState(),
             createParams.GetOptimizedClearValue(), committedAllocParams.m_ProtectedSession,
-            D3D12MA_IID_PPV_ARGS(&res));
+            D3D12MA_IID_PPV_ARGS(ppResource));
     } else
 #endif
         if (createParams.Variant == CREATE_RESOURCE_PARAMS::VARIANT_WITH_STATE) {
@@ -6601,7 +7076,7 @@ HRESULT AllocatorPimpl::AllocateCommittedResource(
                 committedAllocParams.m_HeapFlags & ~RESOURCE_CLASS_HEAP_FLAGS,
                 createParams.GetResourceDesc(), createParams.GetInitialResourceState(),
                 createParams.GetOptimizedClearValue(), committedAllocParams.m_ProtectedSession,
-                D3D12MA_IID_PPV_ARGS(&res));
+                D3D12MA_IID_PPV_ARGS(ppResource));
         } else
 #endif
         {
@@ -6610,38 +7085,13 @@ HRESULT AllocatorPimpl::AllocateCommittedResource(
                     &committedAllocParams.m_HeapProperties,
                     committedAllocParams.m_HeapFlags & ~RESOURCE_CLASS_HEAP_FLAGS,
                     createParams.GetResourceDesc(), createParams.GetInitialResourceState(),
-                    createParams.GetOptimizedClearValue(), D3D12MA_IID_PPV_ARGS(&res));
+                    createParams.GetOptimizedClearValue(), D3D12MA_IID_PPV_ARGS(ppResource));
             } else
                 hr = E_NOINTERFACE;
         }
     } else {
         D3D12MA_ASSERT(0);
         return E_INVALIDARG;
-    }
-
-    if (SUCCEEDED(hr)) {
-        SetResidencyPriority(res, committedAllocParams.m_ResidencyPriority);
-
-        if (ppvResource != NULL) {
-            hr = res->QueryInterface(riidResource, ppvResource);
-        }
-        if (SUCCEEDED(hr)) {
-            Allocation *alloc = m_AllocationObjectAllocator.Allocate(
-                this, resourceSize, createParams.GetBaseResourceDesc()->Alignment);
-            alloc->InitCommitted(committedAllocParams.m_List);
-            alloc->SetResourcePointer(res, createParams.GetBaseResourceDesc());
-            alloc->SetPrivateData(pPrivateData);
-
-            *ppAllocation = alloc;
-
-            committedAllocParams.m_List->Register(alloc);
-
-            const UINT memSegmentGroup = HeapPropertiesToMemorySegmentGroup(committedAllocParams.m_HeapProperties);
-            m_Budget.AddBlock(memSegmentGroup, resourceSize);
-            m_Budget.AddAllocation(memSegmentGroup, resourceSize);
-        } else {
-            res->Release();
-        }
     }
     return hr;
 }
@@ -6655,14 +7105,15 @@ HRESULT AllocatorPimpl::AllocateHeap(
     *ppAllocation = nullptr;
 
     if (withinBudget &&
-        !NewAllocationWithinBudget(committedAllocParams.m_HeapProperties.Type, allocInfo.SizeInBytes)) {
+        !NewAllocationWithinBudget(committedAllocParams.m_HeapProperties, allocInfo.SizeInBytes)) {
         return E_OUTOFMEMORY;
     }
 
     D3D12_HEAP_DESC heapDesc = {};
     heapDesc.SizeInBytes = allocInfo.SizeInBytes;
     heapDesc.Properties = committedAllocParams.m_HeapProperties;
-    heapDesc.Alignment = allocInfo.Alignment;
+    // Resource placement alignment may be smaller than the required heap alignment.
+    heapDesc.Alignment = HeapFlagsToAlignment(committedAllocParams.m_HeapFlags, false);
     heapDesc.Flags = committedAllocParams.m_HeapFlags;
 
     HRESULT hr;
@@ -6695,21 +7146,22 @@ HRESULT AllocatorPimpl::AllocateHeap(
 
 template<typename D3D12_RESOURCE_DESC_T>
 HRESULT AllocatorPimpl::CalcAllocationParams(const ALLOCATION_DESC &allocDesc, UINT64 allocSize,
-                                             const D3D12_RESOURCE_DESC_T *resDesc,
+                                             const D3D12_RESOURCE_DESC_T *resDesc, bool useTightAlignment,
                                              BlockVector *&outBlockVector, CommittedAllocationParameters &outCommittedAllocationParams, bool &outPreferCommitted) {
     outBlockVector = NULL;
     outCommittedAllocationParams = CommittedAllocationParameters();
     outPreferCommitted = false;
 
-    D3D12MA_ASSERT((allocDesc.HeapType != D3D12_HEAP_TYPE_GPU_UPLOAD_COPY || IsGPUUploadHeapSupported()) &&
-                   "Trying to allocate from D3D12_HEAP_TYPE_GPU_UPLOAD while GPUUploadHeapSupported == FALSE or D3D12MA_OPTIONS16_SUPPORTED macro was not defined when compiling D3D12MA library.");
+    if (allocDesc.HeapType == D3D12_HEAP_TYPE_GPU_UPLOAD_COPY && !IsGPUUploadHeapSupported())
+        return E_NOTIMPL;
 
     bool msaaAlwaysCommitted;
     if (allocDesc.CustomPool != NULL) {
         PoolPimpl *const pool = allocDesc.CustomPool->m_Pimpl;
 
         msaaAlwaysCommitted = pool->GetBlockVector()->DeniesMsaaTextures();
-        outBlockVector = pool->GetBlockVector();
+        if (!pool->AlwaysCommitted())
+            outBlockVector = pool->GetBlockVector();
 
         const auto &desc = pool->GetDesc();
         outCommittedAllocationParams.m_ProtectedSession = desc.pProtectedSession;
@@ -6734,19 +7186,25 @@ HRESULT AllocatorPimpl::CalcAllocationParams(const ALLOCATION_DESC &allocDesc, U
         const UINT defaultPoolIndex = CalcDefaultPoolIndex(allocDesc, resourceClass);
         if (defaultPoolIndex != UINT32_MAX) {
             outBlockVector = m_BlockVectors[defaultPoolIndex];
-            const UINT64 preferredBlockSize = outBlockVector->GetPreferredBlockSize();
-            if (allocSize > preferredBlockSize) {
-                outBlockVector = NULL;
-            } else if (allocSize > preferredBlockSize / 2) {
-                // Heuristics: Allocate committed memory if requested size if greater than half of preferred block size.
-                outPreferCommitted = true;
-            }
         }
+    }
 
-        const D3D12_HEAP_FLAGS extraHeapFlags = allocDesc.ExtraHeapFlags & ~RESOURCE_CLASS_HEAP_FLAGS;
-        if (outBlockVector != NULL && extraHeapFlags != 0) {
+    if (outBlockVector != NULL && outCommittedAllocationParams.m_List != NULL) {
+        const UINT64 preferredBlockSize = outBlockVector->GetPreferredBlockSize();
+        if (allocSize > preferredBlockSize) {
             outBlockVector = NULL;
+        } else if (allocSize > preferredBlockSize / 2) {
+            // Heuristics: Allocate committed memory if requested size if greater than half of preferred block size.
+            outPreferCommitted = true;
         }
+    }
+
+    if (!outPreferCommitted &&
+        outBlockVector != NULL &&
+        outCommittedAllocationParams.m_List != NULL &&
+        PrefersCommittedAllocationOverBudget(outCommittedAllocationParams, allocSize)) {
+        // Prefer committed allocation over creating a new placed block that would exceed current budget.
+        outPreferCommitted = true;
     }
 
     if ((allocDesc.Flags & ALLOCATION_FLAG_COMMITTED) != 0 ||
@@ -6761,7 +7219,7 @@ HRESULT AllocatorPimpl::CalcAllocationParams(const ALLOCATION_DESC &allocDesc, U
     if (resDesc != NULL) {
         if (resDesc->SampleDesc.Count > 1 && msaaAlwaysCommitted)
             outBlockVector = NULL;
-        if (!outPreferCommitted && PrefersCommittedAllocation(*resDesc, allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK))
+        if (!outPreferCommitted && PrefersCommittedAllocation(*resDesc, allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK, useTightAlignment))
             outPreferCommitted = true;
     }
 
@@ -6772,11 +7230,7 @@ UINT AllocatorPimpl::CalcDefaultPoolIndex(const ALLOCATION_DESC &allocDesc, Reso
     D3D12_HEAP_FLAGS extraHeapFlags = allocDesc.ExtraHeapFlags & ~RESOURCE_CLASS_HEAP_FLAGS;
 
 #if D3D12MA_CREATE_NOT_ZEROED_AVAILABLE
-    // If allocator was created with ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED, also ignore
-    // D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.
-    if (m_DefaultPoolsNotZeroed) {
-        extraHeapFlags &= ~D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
-    }
+    extraHeapFlags &= ~D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
 #endif
 
     if (extraHeapFlags != 0) {
@@ -6883,7 +7337,7 @@ D3D12_RESOURCE_ALLOCATION_INFO AllocatorPimpl::GetResourceAllocationInfoNative(c
 }
 
 #ifdef __ID3D12Device8_INTERFACE_DEFINED__
-D3D12_RESOURCE_ALLOCATION_INFO AllocatorPimpl::GetResourceAllocationInfoNative(const D3D12_RESOURCE_DESC1 &resourceDesc) const {
+D3D12_RESOURCE_ALLOCATION_INFO AllocatorPimpl::GetResourceAllocationInfo2Native(const D3D12_RESOURCE_DESC1 &resourceDesc) const {
     D3D12MA_ASSERT(m_Device8 != NULL);
     D3D12_RESOURCE_ALLOCATION_INFO1 info1Unused;
 
@@ -6898,11 +7352,118 @@ D3D12_RESOURCE_ALLOCATION_INFO AllocatorPimpl::GetResourceAllocationInfoNative(c
 }
 #endif// #ifdef __ID3D12Device8_INTERFACE_DEFINED__
 
+#ifdef __ID3D12Device12_INTERFACE_DEFINED__
+D3D12_RESOURCE_ALLOCATION_INFO AllocatorPimpl::GetResourceAllocationInfo3Native(const D3D12_RESOURCE_DESC1 &resourceDesc,
+                                                                                UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats) const {
+    D3D12MA_ASSERT(m_Device12 != NULL);
+    D3D12_RESOURCE_ALLOCATION_INFO1 info1Unused;
+
+    // This is how new D3D12 headers define GetResourceAllocationInfo function -
+    // different signature depending on these macros.
+#if defined(_MSC_VER) || !defined(_WIN32)
+    return m_Device12->GetResourceAllocationInfo3(0, 1, &resourceDesc,
+                                                  &NumCastableFormats, &pCastableFormats, &info1Unused);
+#else
+    D3D12_RESOURCE_ALLOCATION_INFO retVal;
+    return *m_Device12->GetResourceAllocationInfo3(&retVal, 0, 1, &resourceDesc,
+                                                   &NumCastableFormats, &pCastableFormats, &info1Unused);
+#endif
+}
+#endif// #ifdef __ID3D12Device12_INTERFACE_DEFINED__
+
+HRESULT AllocatorPimpl::GetResourceAllocationInfoMiddle(
+    D3D12_RESOURCE_DESC &inOutResourceDesc,
+    UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats,
+    D3D12_RESOURCE_ALLOCATION_INFO &outAllocInfo) const {
+    if (NumCastableFormats > 0) {
+        return E_NOTIMPL;
+    }
+
+    outAllocInfo = GetResourceAllocationInfoNative(inOutResourceDesc);
+    return outAllocInfo.SizeInBytes != UINT64_MAX ? S_OK : E_INVALIDARG;
+}
+
+#ifdef __ID3D12Device8_INTERFACE_DEFINED__
+
+HRESULT AllocatorPimpl::GetResourceAllocationInfoMiddle(
+    D3D12_RESOURCE_DESC1 &inOutResourceDesc,
+    UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats,
+    D3D12_RESOURCE_ALLOCATION_INFO &outAllocInfo) const {
+    if (NumCastableFormats > 0) {
+#ifdef __ID3D12Device12_INTERFACE_DEFINED__
+        if (m_Device12 != NULL) {
+            outAllocInfo = GetResourceAllocationInfo3Native(inOutResourceDesc, NumCastableFormats, pCastableFormats);
+            return outAllocInfo.SizeInBytes != UINT64_MAX ? S_OK : E_INVALIDARG;
+        }
+#else
+        return E_NOTIMPL;
+#endif
+    }
+
+    outAllocInfo = GetResourceAllocationInfo2Native(inOutResourceDesc);
+    return outAllocInfo.SizeInBytes != UINT64_MAX ? S_OK : E_INVALIDARG;
+}
+
+#endif// #ifdef __ID3D12Device8_INTERFACE_DEFINED__
+
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+D3D12_RESOURCE_ALLOCATION_INFO AllocatorPimpl::GetResourceAllocationInfo4Native(
+    const D3D12_RESOURCE_DESC2 &resourceDesc,
+    UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats) const {
+    D3D12MA_ASSERT(m_Device16 != NULL);
+    D3D12_RESOURCE_ALLOCATION_INFO1 info1Unused;
+#if defined(_MSC_VER) || !defined(_WIN32)
+    return m_Device16->GetResourceAllocationInfo4(0, 1, &resourceDesc,
+                                                  &NumCastableFormats, &pCastableFormats, &info1Unused);
+#else
+    D3D12_RESOURCE_ALLOCATION_INFO retVal;
+    return *m_Device16->GetResourceAllocationInfo4(&retVal, 0, 1, &resourceDesc,
+                                                   &NumCastableFormats, &pCastableFormats, &info1Unused);
+#endif
+}
+
+HRESULT AllocatorPimpl::GetResourceAllocationInfoMiddle(
+    D3D12_RESOURCE_DESC2 &inOutResourceDesc,
+    UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats,
+    D3D12_RESOURCE_ALLOCATION_INFO &outAllocInfo) const {
+    outAllocInfo = GetResourceAllocationInfo4Native(inOutResourceDesc, NumCastableFormats, pCastableFormats);
+    // The query may report the native minimum even when creation requires the caller's alignment floor.
+    if (outAllocInfo.SizeInBytes != UINT64_MAX && outAllocInfo.Alignment != 0 &&
+        (inOutResourceDesc.Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT_COPY) != 0 &&
+        inOutResourceDesc.Alignment != 0 && IsPow2(inOutResourceDesc.Alignment))
+        outAllocInfo.Alignment = D3D12MA_MAX(outAllocInfo.Alignment, inOutResourceDesc.Alignment);
+    return outAllocInfo.SizeInBytes != UINT64_MAX ? S_OK : E_INVALIDARG;
+}
+#endif// #ifdef __ID3D12Device16_INTERFACE_DEFINED__
+
 template<typename D3D12_RESOURCE_DESC_T>
-D3D12_RESOURCE_ALLOCATION_INFO AllocatorPimpl::GetResourceAllocationInfo(D3D12_RESOURCE_DESC_T &inOutResourceDesc) const {
+HRESULT AllocatorPimpl::GetResourceAllocationInfo(
+    D3D12_RESOURCE_DESC_T &inOutResourceDesc,
+    UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats,
+    D3D12_RESOURCE_ALLOCATION_INFO &outAllocInfo,
+    bool useTightAlignment) const {
 #ifdef __ID3D12Device1_INTERFACE_DEFINED__
-    /* Optional optimization: Microsoft documentation says:
-    https://docs.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getresourceallocationinfo
+
+#if D3D12MA_TIGHT_ALIGNMENT_SUPPORTED
+    // Older tight-alignment runtimes require Alignment == 0 (see issue #101).
+    if (useTightAlignment && inOutResourceDesc.Alignment == 0) {
+        // Don't allow USE_TIGHT_ALIGNMENT together with ALLOW_CROSS_ADAPTER as there is a D3D Debug Layer error:
+        // D3D12 ERROR: ID3D12Device::GetResourceAllocationInfo: D3D12_RESOURCE_DESC::Flag D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT will be ignored since D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER is set. [ STATE_CREATION ERROR #599: CREATERESOURCE_INVALIDMISCFLAGS]
+        // Also don't allow it together with D3D12_TEXTURE_LAYOUT_64KB_*_SWIZZLE, as there is this error (see issue #86):
+        // D3D12 ERROR: ID3D12Device::GetResourceAllocationInfo: D3D12_RESOURCE_DESC::Flag D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT is not valid when the layout is either D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE or D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE (...). [ STATE_CREATION ERROR #599: CREATERESOURCE_INVALIDMISCFLAGS]
+        if ((inOutResourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER) == 0 && (inOutResourceDesc.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE && inOutResourceDesc.Layout != D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+            // GUID layouts retain their native alignment; don't automatically add tight alignment.
+            && inOutResourceDesc.Layout != D3D12_TEXTURE_LAYOUT_GUID
+#endif
+        ) {
+            inOutResourceDesc.Flags |= D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
+        }
+    }
+#endif// #if D3D12MA_TIGHT_ALIGNMENT_SUPPORTED
+
+    /* Optional optimization: Microsoft documentation of the ID3D12Device::
+    GetResourceAllocationInfo function says:
 
     Your application can forgo using GetResourceAllocationInfo for buffer resources
     (D3D12_RESOURCE_DIMENSION_BUFFER). Buffers have the same size on all adapters,
@@ -6910,21 +7471,38 @@ D3D12_RESOURCE_ALLOCATION_INFO AllocatorPimpl::GetResourceAllocationInfo(D3D12_R
     D3D12_RESOURCE_DESC::Width.
     */
     if (inOutResourceDesc.Alignment == 0 &&
-        inOutResourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        return {
+        inOutResourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        !useTightAlignment) {
+        outAllocInfo = {
             AlignUp<UINT64>(inOutResourceDesc.Width, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),// SizeInBytes
             D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};                                         // Alignment
+        return S_OK;
     }
+
 #endif// #ifdef __ID3D12Device1_INTERFACE_DEFINED__
 
+    HRESULT hr = S_OK;
+
 #if D3D12MA_USE_SMALL_RESOURCE_PLACEMENT_ALIGNMENT
-    if (inOutResourceDesc.Alignment == 0 &&
-        inOutResourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-        (inOutResourceDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == 0
+    bool trySmallAlignment = false;
+
+    if (inOutResourceDesc.Alignment == 0 && (inOutResourceDesc.Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT_COPY) == 0 && inOutResourceDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN && ResourceDimensionIsTexture(inOutResourceDesc.Dimension)) {
+        // MSAA texture.
+        if (inOutResourceDesc.SampleDesc.Count > 1) {
+            trySmallAlignment = IsMsaa64KBAlignedTextureSupported() && ResourceFlagsContainRenderTargetOrDepthStencil(inOutResourceDesc.Flags) && inOutResourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        }
+        // Non-MSAA texture.
+        else {
+            trySmallAlignment = !ResourceFlagsContainRenderTargetOrDepthStencil(inOutResourceDesc.Flags);
+        }
+    }
+
 #if D3D12MA_USE_SMALL_RESOURCE_PLACEMENT_ALIGNMENT == 1
-        && CanUseSmallAlignment(inOutResourceDesc)
+    if (trySmallAlignment)
+        trySmallAlignment = CanUseSmallAlignment(inOutResourceDesc);
 #endif
-    ) {
+
+    if (trySmallAlignment) {
         /*
         The algorithm here is based on Microsoft sample: "Small Resources Sample"
         https://github.com/microsoft/DirectX-Graphics-Samples/tree/master/Samples/Desktop/D3D12SmallResources
@@ -6933,21 +7511,41 @@ D3D12_RESOURCE_ALLOCATION_INFO AllocatorPimpl::GetResourceAllocationInfo(D3D12_R
                                                D3D12_SMALL_MSAA_RESOURCE_PLACEMENT_ALIGNMENT :
                                                D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
         inOutResourceDesc.Alignment = smallAlignmentToTry;
-        const D3D12_RESOURCE_ALLOCATION_INFO smallAllocInfo = GetResourceAllocationInfoNative(inOutResourceDesc);
+        hr = GetResourceAllocationInfoMiddle(
+            inOutResourceDesc, NumCastableFormats, pCastableFormats, outAllocInfo);
         // Check if alignment requested has been granted.
-        if (smallAllocInfo.Alignment == smallAlignmentToTry) {
-            return smallAllocInfo;
+        if (SUCCEEDED(hr) && outAllocInfo.Alignment == smallAlignmentToTry) {
+            return S_OK;
         }
         inOutResourceDesc.Alignment = 0;// Restore original
     }
 #endif// #if D3D12MA_USE_SMALL_RESOURCE_PLACEMENT_ALIGNMENT
 
-    return GetResourceAllocationInfoNative(inOutResourceDesc);
+    return GetResourceAllocationInfoMiddle(
+        inOutResourceDesc, NumCastableFormats, pCastableFormats, outAllocInfo);
 }
 
-bool AllocatorPimpl::NewAllocationWithinBudget(D3D12_HEAP_TYPE heapType, UINT64 size) {
+bool AllocatorPimpl::IsTightAlignmentEnabled(const ALLOCATION_DESC &allocDesc) const {
+    if (!IsTightAlignmentEnabled())
+        return false;
+
+    if (allocDesc.CustomPool != NULL &&
+        (allocDesc.CustomPool->m_Pimpl->GetDesc().Flags & POOL_FLAG_DONT_USE_TIGHT_ALIGNMENT) != 0) {
+        return false;
+    }
+
+    return true;
+}
+
+bool AllocatorPimpl::PrefersCommittedAllocationOverBudget(
+    const CommittedAllocationParameters &committedAllocParams,
+    UINT64 allocSize) {
+    return !NewAllocationWithinBudget(committedAllocParams.m_HeapProperties, allocSize);
+}
+
+bool AllocatorPimpl::NewAllocationWithinBudget(const D3D12_HEAP_PROPERTIES &heapProps, UINT64 size) {
     Budget budget = {};
-    GetBudgetForHeapType(budget, heapType);
+    GetBudgetForHeapProperties(budget, heapProps);
     return budget.UsageBytes + size <= budget.BudgetBytes;
 }
 
@@ -7186,7 +7784,8 @@ BlockVector::BlockVector(
     UINT32 algorithm,
     bool denyMsaaTextures,
     ID3D12ProtectedResourceSession *pProtectedSession,
-    D3D12_RESIDENCY_PRIORITY residencyPriority)
+    D3D12_RESIDENCY_PRIORITY residencyPriority,
+    PoolPimpl *pool)
     : m_hAllocator(hAllocator),
       m_HeapProps(heapProps),
       m_HeapFlags(heapFlags),
@@ -7194,11 +7793,12 @@ BlockVector::BlockVector(
       m_MinBlockCount(minBlockCount),
       m_MaxBlockCount(maxBlockCount),
       m_ExplicitBlockSize(explicitBlockSize),
-      m_MinAllocationAlignment(minAllocationAlignment),
+      m_MinAllocationAlignment(D3D12MA_MAX(minAllocationAlignment, (UINT64)D3D12MA_DEBUG_ALIGNMENT)),
       m_Algorithm(algorithm),
       m_DenyMsaaTextures(denyMsaaTextures),
       m_ProtectedSession(pProtectedSession),
       m_ResidencyPriority(residencyPriority),
+      m_Pool(pool),
       m_HasEmptyBlock(false),
       m_Blocks(hAllocator->GetAllocs()),
       m_NextBlockId(0) {}
@@ -7264,7 +7864,7 @@ void BlockVector::Free(Allocation *hAllocation) {
     bool budgetExceeded = false;
     if (IsHeapTypeStandard(m_HeapProps.Type)) {
         Budget budget = {};
-        m_hAllocator->GetBudgetForHeapType(budget, m_HeapProps.Type);
+        m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
         budgetExceeded = budget.UsageBytes >= budget.BudgetBytes;
     }
 
@@ -7321,26 +7921,28 @@ HRESULT BlockVector::CreateResource(
     REFIID riidResource,
     void **ppvResource) {
     HRESULT hr = Allocate(size, alignment, allocDesc, 1, ppAllocation);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    ID3D12Resource *res = NULL;
+    hr = m_hAllocator->CreatePlacedResourceWrap(
+        (*ppAllocation)->m_Placed.block->GetHeap(),
+        (*ppAllocation)->GetOffset(),
+        createParams,
+        D3D12MA_IID_PPV_ARGS(&res));
     if (SUCCEEDED(hr)) {
-        ID3D12Resource *res = NULL;
-        hr = m_hAllocator->CreatePlacedResourceWrap(
-            (*ppAllocation)->m_Placed.block->GetHeap(),
-            (*ppAllocation)->GetOffset(),
-            createParams,
-            D3D12MA_IID_PPV_ARGS(&res));
+        if (ppvResource != NULL) {
+            hr = res->QueryInterface(riidResource, ppvResource);
+        }
         if (SUCCEEDED(hr)) {
-            if (ppvResource != NULL) {
-                hr = res->QueryInterface(riidResource, ppvResource);
-            }
-            if (SUCCEEDED(hr)) {
-                (*ppAllocation)->SetResourcePointer(res, createParams.GetBaseResourceDesc());
-            } else {
-                res->Release();
-                SAFE_RELEASE(*ppAllocation);
-            }
+            (*ppAllocation)->SetResourcePointer(res, createParams.GetBaseResourceDesc());
         } else {
+            res->Release();
             SAFE_RELEASE(*ppAllocation);
         }
+    } else {
+        SAFE_RELEASE(*ppAllocation);
     }
     return hr;
 }
@@ -7447,19 +8049,17 @@ HRESULT BlockVector::AllocatePage(
     }
 
     UINT64 freeMemory = UINT64_MAX;
-    if (IsHeapTypeStandard(m_HeapProps.Type)) {
+    {
         Budget budget = {};
-        m_hAllocator->GetBudgetForHeapType(budget, m_HeapProps.Type);
+        m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
         freeMemory = (budget.UsageBytes < budget.BudgetBytes) ? (budget.BudgetBytes - budget.UsageBytes) : 0;
     }
 
+    const bool canExceedFreeMemory = (allocDesc.Flags & ALLOCATION_FLAG_WITHIN_BUDGET) == 0;
+
     const bool canCreateNewBlock =
         ((allocDesc.Flags & ALLOCATION_FLAG_NEVER_ALLOCATE) == 0) &&
-        (m_Blocks.size() < m_MaxBlockCount) &&
-        // Even if we don't have to stay within budget with this allocation, when the
-        // budget would be exceeded, we don't want to allocate new blocks, but always
-        // create resources as committed.
-        freeMemory >= size;
+        (m_Blocks.size() < m_MaxBlockCount);
 
     // 1. Search existing allocations
     {
@@ -7501,22 +8101,23 @@ HRESULT BlockVector::AllocatePage(
             }
         }
 
-        size_t newBlockIndex = 0;
-        HRESULT hr = newBlockSize <= freeMemory ?
-                         CreateBlock(newBlockSize, &newBlockIndex) :
-                         E_OUTOFMEMORY;
+        size_t newBlockIndex = SIZE_MAX;
+        HRESULT hr = E_OUTOFMEMORY;
+        if (newBlockSize <= freeMemory || canExceedFreeMemory) {
+            hr = CreateBlock(newBlockSize, &newBlockIndex);
+        }
         // Allocation of this size failed? Try 1/2, 1/4, 1/8 of m_PreferredBlockSize.
         if (!m_ExplicitBlockSize) {
             while (FAILED(hr) && newBlockSizeShift < NEW_BLOCK_SIZE_SHIFT_MAX) {
                 const UINT64 smallerNewBlockSize = newBlockSize / 2;
-                if (smallerNewBlockSize >= size) {
-                    newBlockSize = smallerNewBlockSize;
-                    ++newBlockSizeShift;
-                    hr = newBlockSize <= freeMemory ?
-                             CreateBlock(newBlockSize, &newBlockIndex) :
-                             E_OUTOFMEMORY;
-                } else {
+                if (smallerNewBlockSize < size) {
                     break;
+                }
+
+                newBlockSize = smallerNewBlockSize;
+                ++newBlockSizeShift;
+                if (newBlockSize <= freeMemory || canExceedFreeMemory) {
+                    hr = CreateBlock(newBlockSize, &newBlockIndex);
                 }
             }
         }
@@ -8180,16 +8781,18 @@ PoolPimpl::PoolPimpl(AllocatorPimpl *allocator, const POOL_DESC &desc)
     D3D12MA_ASSERT(m_Desc.pProtectedSession == NULL);
 #endif
 
+    const UINT64 minAlignment = desc.MinAllocationAlignment > 0 ? desc.MinAllocationAlignment : D3D12MA_DEFAULT_ALIGNMENT;
+
     m_BlockVector = D3D12MA_NEW(allocator->GetAllocs(), BlockVector)(
         allocator, desc.HeapProperties, desc.HeapFlags,
         preferredBlockSize,
         desc.MinBlockCount, maxBlockCount,
         explicitBlockSize,
-        D3D12MA_MAX(desc.MinAllocationAlignment, (UINT64)D3D12MA_DEBUG_ALIGNMENT),
+        minAlignment,
         (desc.Flags & POOL_FLAG_ALGORITHM_MASK) != 0,
         (desc.Flags & POOL_FLAG_MSAA_TEXTURES_ALWAYS_COMMITTED) != 0,
         desc.pProtectedSession,
-        desc.ResidencyPriority);
+        desc.ResidencyPriority, this);
 }
 
 PoolPimpl::~PoolPimpl() {
@@ -8547,6 +9150,8 @@ HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC *pDesc, Defragment
     // Check for support
     if (m_Pimpl->GetBlockVector()->GetAlgorithm() & POOL_FLAG_ALGORITHM_LINEAR)
         return E_NOINTERFACE;
+    if (m_Pimpl->AlwaysCommitted())
+        return E_NOINTERFACE;
 
     AllocatorPimpl *allocator = m_Pimpl->GetAllocator();
     *ppContext = D3D12MA_NEW(allocator->GetAllocs(), DefragmentationContext)(allocator, *pDesc, m_Pimpl->GetBlockVector());
@@ -8582,6 +9187,10 @@ BOOL Allocator::IsCacheCoherentUMA() const {
 
 BOOL Allocator::IsGPUUploadHeapSupported() const {
     return m_Pimpl->IsGPUUploadHeapSupported();
+}
+
+BOOL Allocator::IsTightAlignmentSupported() const {
+    return m_Pimpl->IsTightAlignmentSupported();
 }
 
 UINT64 Allocator::GetMemoryCapacity(UINT memorySegmentGroup) const {
@@ -8639,7 +9248,7 @@ HRESULT Allocator::CreateResource3(
     D3D12_BARRIER_LAYOUT InitialLayout,
     const D3D12_CLEAR_VALUE *pOptimizedClearValue,
     UINT32 NumCastableFormats,
-    DXGI_FORMAT *pCastableFormats,
+    const DXGI_FORMAT *pCastableFormats,
     Allocation **ppAllocation,
     REFIID riidResource,
     void **ppvResource) {
@@ -8656,6 +9265,28 @@ HRESULT Allocator::CreateResource3(
         ppvResource);
 }
 #endif// #ifdef __ID3D12Device10_INTERFACE_DEFINED__
+
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+HRESULT Allocator::CreateResource4(
+    const ALLOCATION_DESC *pAllocDesc,
+    const D3D12_RESOURCE_DESC2 *pResourceDesc,
+    D3D12_BARRIER_LAYOUT InitialLayout,
+    const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+    UINT32 NumCastableFormats,
+    const DXGI_FORMAT *pCastableFormats,
+    Allocation **ppAllocation,
+    REFIID riidResource,
+    void **ppvResource) {
+    if (ppAllocation) *ppAllocation = NULL;
+    if (ppvResource) *ppvResource = NULL;
+    if (!pAllocDesc || !pResourceDesc || !ppAllocation || (NumCastableFormats != 0 && !pCastableFormats))
+        return E_INVALIDARG;
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->CreateResource(pAllocDesc,
+                                   CREATE_RESOURCE_PARAMS(pResourceDesc, InitialLayout, pOptimizedClearValue, NumCastableFormats, pCastableFormats),
+                                   ppAllocation, riidResource, ppvResource);
+}
+#endif// #ifdef __ID3D12Device16_INTERFACE_DEFINED__
 
 HRESULT Allocator::AllocateMemory(
     const ALLOCATION_DESC *pAllocDesc,
@@ -8721,7 +9352,7 @@ HRESULT Allocator::CreateAliasingResource2(
     D3D12_BARRIER_LAYOUT InitialLayout,
     const D3D12_CLEAR_VALUE *pOptimizedClearValue,
     UINT32 NumCastableFormats,
-    DXGI_FORMAT *pCastableFormats,
+    const DXGI_FORMAT *pCastableFormats,
     REFIID riidResource,
     void **ppvResource) {
     if (!pAllocation || !pResourceDesc || !ppvResource) {
@@ -8738,6 +9369,27 @@ HRESULT Allocator::CreateAliasingResource2(
 }
 #endif// #ifdef __ID3D12Device10_INTERFACE_DEFINED__
 
+#ifdef __ID3D12Device16_INTERFACE_DEFINED__
+HRESULT Allocator::CreateAliasingResource3(
+    Allocation *pAllocation,
+    UINT64 AllocationLocalOffset,
+    const D3D12_RESOURCE_DESC2 *pResourceDesc,
+    D3D12_BARRIER_LAYOUT InitialLayout,
+    const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+    UINT32 NumCastableFormats,
+    const DXGI_FORMAT *pCastableFormats,
+    REFIID riidResource,
+    void **ppvResource) {
+    if (ppvResource) *ppvResource = NULL;
+    if (!pAllocation || !pResourceDesc || !ppvResource || (NumCastableFormats != 0 && !pCastableFormats))
+        return E_INVALIDARG;
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->CreateAliasingResource(pAllocation, AllocationLocalOffset,
+                                           CREATE_RESOURCE_PARAMS(pResourceDesc, InitialLayout, pOptimizedClearValue, NumCastableFormats, pCastableFormats),
+                                           riidResource, ppvResource);
+}
+#endif// #ifdef __ID3D12Device16_INTERFACE_DEFINED__
+
 HRESULT Allocator::CreatePool(
     const POOL_DESC *pPoolDesc,
     Pool **ppPool) {
@@ -8745,6 +9397,11 @@ HRESULT Allocator::CreatePool(
         (pPoolDesc->MaxBlockCount > 0 && pPoolDesc->MaxBlockCount < pPoolDesc->MinBlockCount) ||
         (pPoolDesc->MinAllocationAlignment > 0 && !IsPow2(pPoolDesc->MinAllocationAlignment))) {
         D3D12MA_ASSERT(0 && "Invalid arguments passed to Allocator::CreatePool.");
+        return E_INVALIDARG;
+    }
+    if ((pPoolDesc->Flags & POOL_FLAG_ALWAYS_COMMITTED) != 0 &&
+        (pPoolDesc->BlockSize != 0 || pPoolDesc->MinBlockCount > 0)) {
+        D3D12MA_ASSERT(0 && "Invalid arguments passed to Allocator::CreatePool while POOL_FLAG_ALWAYS_COMMITTED is specified.");
         return E_INVALIDARG;
     }
     if (!m_Pimpl->HeapFlagsFulfillResourceHeapTier(pPoolDesc->HeapFlags)) {
@@ -8947,3 +9604,7 @@ VirtualBlock::~VirtualBlock() {
 #endif// _D3D12MA_VIRTUAL_BLOCK_FUNCTIONS
 #endif// _D3D12MA_PUBLIC_INTERFACE
 }// namespace D3D12MA
+
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif

@@ -1,5 +1,5 @@
 //
-// Copyright (c) 2017-2025 Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2017-2026 Advanced Micro Devices, Inc. All rights reserved.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
@@ -25,11 +25,11 @@
 
 /** \mainpage Vulkan Memory Allocator
 
-<b>Version 3.3.0</b>
+<b>Version 3.5.0</b>
 
-Copyright (c) 2017-2025 Advanced Micro Devices, Inc. All rights reserved. \n
+Copyright (c) 2017-2026 Advanced Micro Devices, Inc. All rights reserved. \n
 License: MIT \n
-See also: [product page on GPUOpen](https://gpuopen.com/gaming-product/vulkan-memory-allocator/),
+See also: [product page on GPUOpen](https://gpuopen.com/vulkan-memory-allocator/),
 [repository on GitHub](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator)
 
 
@@ -79,6 +79,8 @@ See also: [product page on GPUOpen](https://gpuopen.com/gaming-product/vulkan-me
   - [Corruption detection](@ref debugging_memory_usage_corruption_detection)
   - [Leak detection features](@ref debugging_memory_usage_leak_detection)
 - \subpage other_api_interop
+  - [Exporting memory](@ref other_api_interop_exporting_memory)
+  - [Importing memory](@ref other_api_interop_importing_memory)
 - \subpage usage_patterns
     - [GPU-only resource](@ref usage_patterns_gpu_only)
     - [Staging copy for upload](@ref usage_patterns_staging_copy_upload)
@@ -95,7 +97,6 @@ See also: [product page on GPUOpen](https://gpuopen.com/gaming-product/vulkan-me
     - \subpage enabling_buffer_device_address
     - \subpage vk_ext_memory_priority
     - \subpage vk_amd_device_coherent_memory
-    - \subpage vk_khr_external_memory_win32
 - \subpage general_considerations
   - [Thread safety](@ref general_considerations_thread_safety)
   - [Versioning and compatibility](@ref general_considerations_versioning_and_compatibility)
@@ -128,9 +129,13 @@ See documentation chapter: \ref statistics.
 extern "C" {
 #endif
 
-#if !defined(VULKAN_H_)
-#include <vulkan/vulkan.h>
+#ifndef VMA_VULKAN_HEADERS_ALREADY_INCLUDED
+    #if !defined(VULKAN_H_)
+        #include <vulkan/vulkan.h>
+    #endif
 #endif
+
+#define VMA_VERSION (VK_MAKE_VERSION(3, 5, 0))
 
 #if !defined(VMA_VULKAN_VERSION)
     #if defined(VK_VERSION_1_4)
@@ -191,8 +196,16 @@ extern "C" {
     #endif
 #endif
 
+#if !defined(VMA_GET_PHYSICAL_DEVICE_PROPERTIES2)
+    #if VK_KHR_get_physical_device_properties2 || VMA_VULKAN_VERSION >= 1001000
+        #define VMA_GET_PHYSICAL_DEVICE_PROPERTIES2 1
+    #else
+        #define VMA_GET_PHYSICAL_DEVICE_PROPERTIES2 0
+    #endif
+#endif
+
 #if !defined(VMA_MEMORY_BUDGET)
-    #if VK_EXT_memory_budget && (VK_KHR_get_physical_device_properties2 || VMA_VULKAN_VERSION >= 1001000)
+    #if VK_EXT_memory_budget && VMA_GET_PHYSICAL_DEVICE_PROPERTIES2
         #define VMA_MEMORY_BUDGET 1
     #else
         #define VMA_MEMORY_BUDGET 0
@@ -235,6 +248,14 @@ extern "C" {
     #endif
 #endif
 
+// Defined to 1 when VK_KHR_extended_flags device extension is defined in Vulkan headers.
+#if !defined(VMA_KHR_EXTENDED_FLAGS)
+    #if VK_KHR_extended_flags
+        #define VMA_KHR_EXTENDED_FLAGS 1
+    #else
+        #define VMA_KHR_EXTENDED_FLAGS 0
+    #endif
+#endif
 
 // Defined to 1 when VK_KHR_external_memory device extension is defined in Vulkan headers.
 #if !defined(VMA_EXTERNAL_MEMORY)
@@ -287,14 +308,6 @@ extern "C" {
     #define VMA_LEN_IF_NOT_NULL(len)
 #endif
 
-#ifndef _Nullable
-#define _Nullable
-#endif
-
-#ifndef _Nonnull
-#define _Nonnull
-#endif
-
 // The VMA_NULLABLE macro is defined to be _Nullable when compiling with Clang.
 // see: https://clang.llvm.org/docs/AttributeReference.html#nullable
 #ifndef VMA_NULLABLE
@@ -318,7 +331,7 @@ extern "C" {
 // If non-dispatchable handles are represented as pointers then we can give
 // then nullability annotations
 #ifndef VMA_NOT_NULL_NON_DISPATCHABLE
-    #if defined(__LP64__) || defined(_WIN64) || (defined(__x86_64__) && !defined(__ILP32__) ) || defined(_M_X64) || defined(__ia64) || defined (_M_IA64) || defined(__aarch64__) || defined(__powerpc64__)
+    #if defined(__LP64__) || defined(_WIN64) || (defined(__x86_64__) && !defined(__ILP32__) ) || defined(_M_X64) || defined(__ia64) || defined (_M_IA64) || defined(__aarch64__) || defined(__powerpc64__) || defined(__loongarch_lp64)
         #define VMA_NOT_NULL_NON_DISPATCHABLE VMA_NOT_NULL
     #else
         #define VMA_NOT_NULL_NON_DISPATCHABLE
@@ -326,7 +339,7 @@ extern "C" {
 #endif
 
 #ifndef VMA_NULLABLE_NON_DISPATCHABLE
-    #if defined(__LP64__) || defined(_WIN64) || (defined(__x86_64__) && !defined(__ILP32__) ) || defined(_M_X64) || defined(__ia64) || defined (_M_IA64) || defined(__aarch64__) || defined(__powerpc64__)
+    #if defined(__LP64__) || defined(_WIN64) || (defined(__x86_64__) && !defined(__ILP32__) ) || defined(_M_X64) || defined(__ia64) || defined (_M_IA64) || defined(__aarch64__) || defined(__powerpc64__) || defined(__loongarch_lp64)
         #define VMA_NULLABLE_NON_DISPATCHABLE VMA_NULLABLE
     #else
         #define VMA_NULLABLE_NON_DISPATCHABLE
@@ -433,7 +446,8 @@ typedef enum VmaAllocatorCreateFlagBits
     VMA_ALLOCATOR_CREATE_AMD_DEVICE_COHERENT_MEMORY_BIT = 0x00000010,
     /**
     Enables usage of "buffer device address" feature, which allows you to use function
-    `vkGetBufferDeviceAddress*` to get raw GPU pointer to a buffer and pass it for usage inside a shader.
+    `vkGetBufferDeviceAddress*` to get raw GPU pointer to a buffer and use it in shaders,
+    acceleration structure operations, or device-address-based commands.
 
     You may set this flag only if you:
 
@@ -470,25 +484,55 @@ typedef enum VmaAllocatorCreateFlagBits
     Enables usage of VK_KHR_maintenance4 extension in the library.
 
     You may set this flag only if you found available and enabled this device extension,
+    along with `VkPhysicalDeviceMaintenance4FeaturesKHR::maintenance4 == VK_TRUE`,
     while creating Vulkan device passed as VmaAllocatorCreateInfo::device.
+
+    When this flag is set, the library may use `vkGetDeviceBufferMemoryRequirementsKHR`
+    and `vkGetDeviceImageMemoryRequirementsKHR`, avoiding temporary resource creation.
+
+    The flag is not needed when VmaAllocatorCreateInfo::vulkanApiVersion `>= VK_API_VERSION_1_3`,
+    because equivalent functionality is used from core Vulkan 1.3.
     */
     VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE4_BIT = 0x00000080,
     /**
     Enables usage of VK_KHR_maintenance5 extension in the library.
 
-    You should set this flag if you found available and enabled this device extension,
-    while creating Vulkan device passed as VmaAllocatorCreateInfo::device.
+    You should set this flag only if the maintenance5 feature was enabled while creating
+    Vulkan device passed as VmaAllocatorCreateInfo::device, either via core Vulkan 1.4
+    with `VkPhysicalDeviceVulkan14Features::maintenance5 == VK_TRUE`, or via
+    VK_KHR_maintenance5 extension with
+    `VkPhysicalDeviceMaintenance5FeaturesKHR::maintenance5 == VK_TRUE`.
+
+    When this flag is set, the library uses extended buffer usage flags provided via
+    `VkBufferUsageFlags2CreateInfoKHR` in the `pNext` chain of `VkBufferCreateInfo`.
+    The same behavior can alternatively be enabled with #VMA_ALLOCATOR_CREATE_KHR_EXTENDED_FLAGS_BIT.
     */
     VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE5_BIT = 0x00000100,
-
     /**
     Enables usage of VK_KHR_external_memory_win32 extension in the library.
 
     You should set this flag if you found available and enabled this device extension,
     while creating Vulkan device passed as VmaAllocatorCreateInfo::device.
-    For more information, see \ref vk_khr_external_memory_win32.
+
+    When this flag is set, the library imports `vkGetMemoryWin32HandleKHR` for use by
+    vmaGetMemoryWin32Handle() and vmaGetMemoryWin32Handle2().
+
+    For more information, see \ref other_api_interop.
     */
     VMA_ALLOCATOR_CREATE_KHR_EXTERNAL_MEMORY_WIN32_BIT = 0x00000200,
+    /**
+    Enables usage of VK_KHR_extended_flags extension in the library.
+
+    You should set this flag only if you found available and enabled this device extension,
+    along with `VkPhysicalDeviceExtendedFlagsFeaturesKHR::extendedFlags == VK_TRUE`,
+    while creating Vulkan device passed as VmaAllocatorCreateInfo::device.
+
+    When this flag is set, the library uses extended buffer and image flags provided via
+    `VkBufferUsageFlags2CreateInfoKHR`, `VkImageCreateFlags2CreateInfoKHR`, and
+    `VkImageUsageFlags2CreateInfoKHR`. For `VkBufferUsageFlags2CreateInfoKHR`, this flag
+    can be used as an alternative to #VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE5_BIT.
+    */
+    VMA_ALLOCATOR_CREATE_KHR_EXTENDED_FLAGS_BIT = 0x00000400,
 
     VMA_ALLOCATOR_CREATE_FLAG_BITS_MAX_ENUM = 0x7FFFFFFF
 } VmaAllocatorCreateFlagBits;
@@ -1054,7 +1098,7 @@ typedef struct VmaVulkanFunctions
     /// Fetch "vkBindImageMemory2" on Vulkan >= 1.1, fetch "vkBindImageMemory2KHR" when using VK_KHR_bind_memory2 extension.
     PFN_vkBindImageMemory2KHR VMA_NULLABLE vkBindImageMemory2KHR;
 #endif
-#if VMA_MEMORY_BUDGET || VMA_VULKAN_VERSION >= 1001000
+#if VMA_GET_PHYSICAL_DEVICE_PROPERTIES2
     /// Fetch from "vkGetPhysicalDeviceMemoryProperties2" on Vulkan >= 1.1, but you can also fetch it from "vkGetPhysicalDeviceMemoryProperties2KHR" if you enabled extension VK_KHR_get_physical_device_properties2.
     PFN_vkGetPhysicalDeviceMemoryProperties2KHR VMA_NULLABLE vkGetPhysicalDeviceMemoryProperties2KHR;
 #endif
@@ -1068,6 +1112,10 @@ typedef struct VmaVulkanFunctions
     PFN_vkGetMemoryWin32HandleKHR VMA_NULLABLE vkGetMemoryWin32HandleKHR;
 #else
     void* VMA_NULLABLE vkGetMemoryWin32HandleKHR;
+#endif
+#if VMA_GET_PHYSICAL_DEVICE_PROPERTIES2
+    /// Fetch from "vkGetPhysicalDeviceProperties2" on Vulkan >= 1.1, but you can also fetch it from "vkGetPhysicalDeviceProperties2KHR" if you enabled extension VK_KHR_get_physical_device_properties2.
+    PFN_vkGetPhysicalDeviceProperties2KHR VMA_NULLABLE vkGetPhysicalDeviceProperties2KHR;
 #endif
 } VmaVulkanFunctions;
 
@@ -1343,6 +1391,19 @@ typedef struct VmaAllocationCreateInfo
     Otherwise, it has the priority of a memory block where it is placed and this variable is ignored.
     */
     float priority;
+    /** \brief Additional minimum alignment to be used for this allocation. Can be 0.
+
+    Leave 0 (default) not to impose any additional alignment. If not 0, it must be a power of two.
+    
+    When creating a buffer or an image, specifying a custom alignment is not needed in most cases,
+    because Vulkan implementation inspects the `CreateInfo` structure (including intended usage flags)
+    and returns required alignment through functions like `vkGetBufferMemoryRequirements2`, which VMA automatically
+    uses and respects.
+    Extra alignment may be needed in some cases, like when using a buffer for acceleration structure scratch
+    (`VkPhysicalDeviceAccelerationStructurePropertiesKHR::minAccelerationStructureScratchOffsetAlignment`, see also issue #523)
+    or when doing interop with OpenGL.
+    */
+    VkDeviceSize minAlignment;
 } VmaAllocationCreateInfo;
 
 /// Describes parameter of created #VmaPool.
@@ -1386,8 +1447,14 @@ typedef struct VmaPoolCreateInfo
     /** \brief Additional minimum alignment to be used for all allocations created from this pool. Can be 0.
 
     Leave 0 (default) not to impose any additional alignment. If not 0, it must be a power of two.
-    It can be useful in cases where alignment returned by Vulkan by functions like `vkGetBufferMemoryRequirements` is not enough,
-    e.g. when doing interop with OpenGL.
+
+    When creating a buffer or an image, specifying a custom alignment is not needed in most cases,
+    because Vulkan implementation inspects the `CreateInfo` structure (including intended usage flags)
+    and returns required alignment through functions like `vkGetBufferMemoryRequirements2`, which VMA automatically
+    uses and respects.
+    Extra alignment may be needed in some cases, like when using a buffer for acceleration structure scratch
+    (`VkPhysicalDeviceAccelerationStructurePropertiesKHR::minAccelerationStructureScratchOffsetAlignment`, see also issue #523)
+    or when doing interop with OpenGL.
     */
     VkDeviceSize minAllocationAlignment;
     /** \brief Additional `pNext` chain to be attached to `VkMemoryAllocateInfo` used for every allocation made by this pool. Optional.
@@ -1473,7 +1540,7 @@ typedef struct VmaAllocationInfo
     const char* VMA_NULLABLE pName;
 } VmaAllocationInfo;
 
-/// Extended parameters of a #VmaAllocation object that can be retrieved using function vmaget_allocation_info2().
+/// Extended parameters of a #VmaAllocation object that can be retrieved using function vmaGetAllocationInfo2().
 typedef struct VmaAllocationInfo2
 {
     /** \brief Basic parameters of the allocation.
@@ -1565,7 +1632,7 @@ typedef struct VmaDefragmentationPassMoveInfo
     1. Create a new buffer/image in the place pointed by VmaDefragmentationMove::dstMemory + VmaDefragmentationMove::dstOffset.
     2. Copy data from the VmaDefragmentationMove::srcAllocation e.g. using `vkCmdCopyBuffer`, `vkCmdCopyImage`.
     3. Make sure these commands finished executing on the GPU.
-    4. destroy the old buffer/image.
+    4. Destroy the old buffer/image.
 
     Only then you can finish defragmentation pass by calling vmaEndDefragmentationPass().
     After this call, the allocation will point to the new place in memory.
@@ -1574,7 +1641,7 @@ typedef struct VmaDefragmentationPassMoveInfo
 
     Alternatively, if you decide you want to completely remove the allocation:
 
-    1. destroy its buffer/image.
+    1. Destroy its buffer/image.
     2. Set VmaDefragmentationMove::operation to #VMA_DEFRAGMENTATION_MOVE_OPERATION_DESTROY.
 
     Then, after vmaEndDefragmentationPass() the allocation will be freed.
@@ -1687,11 +1754,9 @@ To use this function properly:
 
 -# Initialize volk and Vulkan:
    -# Call `volkInitialize()`
-   -# Create `VkInstance` object
-   -# Call `volkLoadInstance()`
-   -# Create `VkDevice` object
-   -# Call `volkLoadDevice()`
+   -# Create `VkInstance` and `VkDevice` object
 -# Fill in structure #VmaAllocatorCreateInfo, especially members:
+   - VmaAllocatorCreateInfo::instance
    - VmaAllocatorCreateInfo::device
    - VmaAllocatorCreateInfo::vulkanApiVersion
    - VmaAllocatorCreateInfo::flags - set appropriate flags for the Vulkan extensions you enabled
@@ -1725,9 +1790,9 @@ res = vmaCreateAllocator(&allocatorCreateInfo, &allocator);
 // Check res...
 \endcode
 
-Internally in this function, pointers to functions related to the entire Vulkan instance are fetched using global function definitions,
-while pointers to functions related to the Vulkan device are fetched using `volkLoadDeviceTable()` for given `pAllocatorCreateInfo->device`.
- */
+Internally in this function, pointers to functions related to the Vulkan instance and Vulkan device are fetched using
+functions `volkLoadInstanceTable()`, `volkLoadDeviceTable()` for given `pAllocatorCreateInfo->instance`, `pAllocatorCreateInfo->device`.
+*/
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaImportVulkanFunctionsFromVolk(
     const VmaAllocatorCreateInfo* VMA_NOT_NULL pAllocatorCreateInfo,
     VmaVulkanFunctions* VMA_NOT_NULL pDstVulkanFunctions);
@@ -1970,21 +2035,46 @@ VMA_CALL_PRE void VMA_CALL_POST vmaSetPoolName(
 
 /** \brief General purpose memory allocation.
 
-\param allocator
-\param pVkMemoryRequirements
-\param pCreateInfo
+\param allocator The main allocator object.
+\param pVkMemoryRequirements Requirements for the allocated memory.
+\param pCreateInfo Allocation creation parameters.
 \param[out] pAllocation Handle to allocated memory.
-\param[out] pAllocationInfo Optional. Information about allocated memory. It can be later fetched using function vmaGetAllocationInfo().
+\param[out] pAllocationInfo Optional, can be null. Information about allocated memory. It can be also fetched later using vmaGetAllocationInfo().
 
-You should free the memory using vmaFreeMemory() or vmaFreeMemoryPages().
+The function creates a #VmaAllocation object without creating a buffer or an image together with it.
 
-It is recommended to use vmaAllocateMemoryForBuffer(), vmaAllocateMemoryForImage(),
-vmaCreateBuffer(), vmaCreateImage() instead whenever possible.
+- It is recommended to use vmaAllocateMemoryForBuffer(), vmaAllocateMemoryForImage(),
+  vmaCreateBuffer(), vmaCreateImage() instead whenever possible.
+- You can also create a buffer or an image later in an existing allocation using
+  vmaCreateAliasingBuffer2(), vmaCreateAliasingImage2().
+- You can also create a buffer or an image on your own and bind it to an existing allocation
+  using vmaBindBufferMemory2(), vmaBindImageMemory2().
+
+You must free the returned allocation object using vmaFreeMemory() or vmaFreeMemoryPages().
+
+There is also extended version of this function: vmaAllocateDedicatedMemory()
+that offers additional parameter `pMemoryAllocateNext`.
 */
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateMemory(
     VmaAllocator VMA_NOT_NULL allocator,
     const VkMemoryRequirements* VMA_NOT_NULL pVkMemoryRequirements,
     const VmaAllocationCreateInfo* VMA_NOT_NULL pCreateInfo,
+    VmaAllocation VMA_NULLABLE* VMA_NOT_NULL pAllocation,
+    VmaAllocationInfo* VMA_NULLABLE pAllocationInfo);
+
+/** \brief General purpose allocation of a dedicated memory.
+
+This function is similar vmaAllocateMemory(), but
+it always allocates dedicated memory - flag #VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT is implied.
+It offers additional parameter `pMemoryAllocateNext`,
+which can be used to attach `pNext` chain to the `VkMemoryAllocateInfo` structure.
+It can be useful for importing external memory. For more information, see \ref other_api_interop.
+*/
+VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateDedicatedMemory(
+    VmaAllocator VMA_NOT_NULL allocator,
+    const VkMemoryRequirements* VMA_NOT_NULL pVkMemoryRequirements,
+    const VmaAllocationCreateInfo* VMA_NOT_NULL pCreateInfo,
+    void* VMA_NULLABLE VMA_EXTENDS_VK_STRUCT(VkMemoryAllocateInfo) pMemoryAllocateNext,
     VmaAllocation VMA_NULLABLE* VMA_NOT_NULL pAllocation,
     VmaAllocationInfo* VMA_NULLABLE pAllocationInfo);
 
@@ -2090,7 +2180,7 @@ You can retrieve same VmaAllocationInfo structure while creating your resource, 
 vmaCreateBuffer(), vmaCreateImage(). You can remember it if you are sure parameters don't change
 (e.g. due to defragmentation).
 
-There is also a new function vmaget_allocation_info2() that offers extended information
+There is also a new function vmaGetAllocationInfo2() that offers extended information
 about the allocation, returned using new structure #VmaAllocationInfo2.
 */
 VMA_CALL_PRE void VMA_CALL_POST vmaGetAllocationInfo(
@@ -2105,7 +2195,7 @@ Extended parameters in structure #VmaAllocationInfo2 include memory block size
 and a flag telling whether the allocation has dedicated memory.
 It can be useful e.g. for interop with OpenGL.
 */
-VMA_CALL_PRE void VMA_CALL_POST vmaget_allocation_info2(
+VMA_CALL_PRE void VMA_CALL_POST vmaGetAllocationInfo2(
     VmaAllocator VMA_NOT_NULL allocator,
     VmaAllocation VMA_NOT_NULL allocation,
     VmaAllocationInfo2* VMA_NOT_NULL pAllocationInfo);
@@ -2150,13 +2240,16 @@ VMA_CALL_PRE void VMA_CALL_POST vmaGetAllocationMemoryProperties(
 /**
 \brief Given an allocation, returns Win32 handle that may be imported by other processes or APIs.
 
-\param hTargetProcess Must be a valid handle to target process or null. If it's null, the function returns
+\param allocator The main allocator object.
+\param allocation Allocation.
+\param hTargetProcess A valid handle to target process or null. If it's null, the function returns
     handle for the current process.
 \param[out] pHandle Output parameter that returns the handle.
 
 The function fills `pHandle` with handle that can be used in target process.
 The handle is fetched using function `vkGetMemoryWin32HandleKHR`.
-When no longer needed, you must close it using:
+
+Each call to this function creates a new handle that must be closed using:
 
 \code
 CloseHandle(handle);
@@ -2169,14 +2262,76 @@ Note the handle is returned for the entire `VkDeviceMemory` block that the alloc
 If the allocation is sub-allocated from a larger block, you may need to consider the offset of the allocation
 (VmaAllocationInfo::offset).
 
+This function always uses `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT`.
+An extended version of this function is available as vmaGetMemoryWin32Handle2()
+that allows using other handle type.
+
+This function is available compile-time only when VK_KHR_external_memory_win32 extension is available.
+It can be manually disabled by predefining `VMA_EXTERNAL_MEMORY_WIN32=0` macro.
+
 If the function fails with `VK_ERROR_FEATURE_NOT_PRESENT` error code, please double-check
-that VmaVulkanFunctions::vkGetMemoryWin32HandleKHR function pointer is set, e.g. either by using `VMA_DYNAMIC_VULKAN_FUNCTIONS`
+that VmaVulkanFunctions::vkGetMemoryWin32HandleKHR function pointer is set, e.g.
+either by using macro `VMA_DYNAMIC_VULKAN_FUNCTIONS`
 or by manually passing it through VmaAllocatorCreateInfo::pVulkanFunctions.
 
-For more information, see chapter \ref vk_khr_external_memory_win32.
+For more information, see chapter \ref other_api_interop.
 */
-VMA_CALL_PRE VkResult VMA_CALL_POST vmaGetMemoryWin32Handle(VmaAllocator VMA_NOT_NULL allocator,
-    VmaAllocation VMA_NOT_NULL allocation, HANDLE VMA_NULLABLE hTargetProcess, HANDLE _Nullable * _Nonnull pHandle);
+VMA_CALL_PRE VkResult VMA_CALL_POST vmaGetMemoryWin32Handle(
+    VmaAllocator VMA_NOT_NULL allocator,
+    VmaAllocation VMA_NOT_NULL allocation, 
+    HANDLE hTargetProcess, 
+    HANDLE* VMA_NOT_NULL pHandle);
+
+/**
+\brief Given an allocation, returns Win32 handle that may be imported by other processes or APIs.
+
+\param allocator The main allocator object.
+\param allocation Allocation.
+\param handleType Type of handle to be exported. It should be one of:
+    - `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR`
+    - `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT_KHR`
+    - `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT_KHR`
+    - `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT_KHR`
+    - `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT_KHR`
+    - `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT_KHR`
+\param hTargetProcess A valid handle to target process or null. If it's null, the function returns
+    handle for the current process.
+\param[out] pHandle Output parameter that returns the handle.
+
+The function fills `pHandle` with handle that can be used in target process.
+The handle is fetched using function `vkGetMemoryWin32HandleKHR`.
+
+If `handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR`,
+or other NT handle types,
+each call to this function creates a new handle that must be closed using:
+
+\code
+CloseHandle(handle);
+\endcode
+
+You can close it any time, before or after destroying the allocation object.
+It is reference-counted internally by Windows.
+
+Note the handle is returned for the entire `VkDeviceMemory` block that the allocation belongs to.
+If the allocation is sub-allocated from a larger block, you may need to consider the offset of the allocation
+(VmaAllocationInfo::offset).
+
+This function is available compile-time only when VK_KHR_external_memory_win32 extension is available.
+It can be manually disabled by predefining `VMA_EXTERNAL_MEMORY_WIN32=0` macro.
+
+If the function fails with `VK_ERROR_FEATURE_NOT_PRESENT` error code, please double-check
+that VmaVulkanFunctions::vkGetMemoryWin32HandleKHR function pointer is set, e.g.
+either by using macro `VMA_DYNAMIC_VULKAN_FUNCTIONS`
+or by manually passing it through VmaAllocatorCreateInfo::pVulkanFunctions.
+
+For more information, see chapter \ref other_api_interop.
+*/
+VMA_CALL_PRE VkResult VMA_CALL_POST vmaGetMemoryWin32Handle2(
+    VmaAllocator VMA_NOT_NULL allocator,
+    VmaAllocation VMA_NOT_NULL allocation, 
+    VkExternalMemoryHandleTypeFlagBits handleType, 
+    HANDLE hTargetProcess, 
+    HANDLE* VMA_NOT_NULL pHandle);
 #endif // VMA_EXTERNAL_MEMORY_WIN32
 
 /** \brief Maps memory represented by given allocation and returns pointer to it.
@@ -2237,7 +2392,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaUnmapMemory(
 
 Calls `vkFlushMappedMemoryRanges()` for memory associated with given range of given allocation.
 It needs to be called after writing to a mapped memory for memory types that are not `HOST_COHERENT`.
-unmap operation doesn't do that automatically.
+Unmap operation doesn't do that automatically.
 
 - `offset` must be relative to the beginning of allocation.
 - `size` can be `VK_WHOLE_SIZE`. It means all memory from `offset` the the end of given allocation.
@@ -2549,12 +2704,13 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaBindImageMemory2(
 
 /** \brief Creates a new `VkBuffer`, allocates and binds memory for it.
 
-\param allocator
-\param pBufferCreateInfo
-\param pAllocationCreateInfo
+\param allocator The main allocator object.
+\param pBufferCreateInfo Buffer creation parameters.
+\param pAllocationCreateInfo Allocation creation parameters.
 \param[out] pBuffer Buffer that was created.
 \param[out] pAllocation Allocation that was created.
-\param[out] pAllocationInfo Optional. Information about allocated memory. It can be later fetched using function vmaGetAllocationInfo().
+\param[out] pAllocationInfo Optional, can be null. Information about allocated memory.
+    It can be also fetched later using vmaGetAllocationInfo().
 
 This function automatically:
 
@@ -2563,14 +2719,14 @@ This function automatically:
 -# Binds the buffer with the memory.
 
 If any of these operations fail, buffer and allocation are not created,
-returned value is negative error code, `*pBuffer` and `*pAllocation` are null.
+returned value is negative error code, `*pBuffer` and `*pAllocation` are returned as null.
 
 If the function succeeded, you must destroy both buffer and allocation when you
 no longer need them using either convenience function vmaDestroyBuffer() or
 separately, using `vkDestroyBuffer()` and vmaFreeMemory().
 
-If #VMA_ALLOCATOR_CREATE_KHR_DEDICATED_ALLOCATION_BIT flag was used,
-VK_KHR_dedicated_allocation extension is used internally to query driver whether
+If VK_KHR_dedicated_allocation extenion or Vulkan version >= 1.1 is used,
+the function queries the driver whether
 it requires or prefers the new buffer to have dedicated allocation. If yes,
 and if dedicated allocation is possible
 (#VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT is not used), it creates dedicated
@@ -2580,6 +2736,9 @@ allocation for this buffer, just like when using
 \note This function creates a new `VkBuffer`. Sub-allocation of parts of one large buffer,
 although recommended as a good practice, is out of scope of this library and could be implemented
 by the user as a higher-level logic on top of VMA.
+
+There is also an extended versions of this function available with additional parameter `pMemoryAllocateNext` -
+see vmaCreateDedicatedBuffer().
 */
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateBuffer(
     VmaAllocator VMA_NOT_NULL allocator,
@@ -2594,12 +2753,33 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateBuffer(
 Similar to vmaCreateBuffer() but provides additional parameter `minAlignment` which allows to specify custom,
 minimum alignment to be used when placing the buffer inside a larger memory block, which may be needed e.g.
 for interop with OpenGL.
+
+\deprecated
+This function in obsolete since new VmaAllocationCreateInfo::minAlignment member allows specifying custom
+alignment while using any allocation function, like the standard vmaCreateBuffer().
 */
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateBufferWithAlignment(
     VmaAllocator VMA_NOT_NULL allocator,
     const VkBufferCreateInfo* VMA_NOT_NULL pBufferCreateInfo,
     const VmaAllocationCreateInfo* VMA_NOT_NULL pAllocationCreateInfo,
     VkDeviceSize minAlignment,
+    VkBuffer VMA_NULLABLE_NON_DISPATCHABLE* VMA_NOT_NULL pBuffer,
+    VmaAllocation VMA_NULLABLE* VMA_NOT_NULL pAllocation,
+    VmaAllocationInfo* VMA_NULLABLE pAllocationInfo);
+
+/** \brief Creates a dedicated buffer while offering extra parameter `pMemoryAllocateNext`.
+
+This function is similar vmaCreateBuffer(), but
+it always allocates dedicated memory for the buffer - flag #VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT is implied.
+It offers additional parameter `pMemoryAllocateNext`,
+which can be used to attach `pNext` chain to the `VkMemoryAllocateInfo` structure.
+It can be useful for importing external memory. For more information, see \ref other_api_interop.
+*/
+VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateDedicatedBuffer(
+    VmaAllocator VMA_NOT_NULL allocator,
+    const VkBufferCreateInfo* VMA_NOT_NULL pBufferCreateInfo,
+    const VmaAllocationCreateInfo* VMA_NOT_NULL pAllocationCreateInfo,
+    void* VMA_NULLABLE VMA_EXTENDS_VK_STRUCT(VkMemoryAllocateInfo) pMemoryAllocateNext,
     VkBuffer VMA_NULLABLE_NON_DISPATCHABLE* VMA_NOT_NULL pBuffer,
     VmaAllocation VMA_NULLABLE* VMA_NOT_NULL pAllocation,
     VmaAllocationInfo* VMA_NULLABLE pAllocationInfo);
@@ -2676,11 +2856,32 @@ VMA_CALL_PRE void VMA_CALL_POST vmaDestroyBuffer(
     VkBuffer VMA_NULLABLE_NON_DISPATCHABLE buffer,
     VmaAllocation VMA_NULLABLE allocation);
 
-/// Function similar to vmaCreateBuffer().
+/** \brief Function similar to vmaCreateBuffer() but for images.
+
+There is also an extended version of this function available: vmaCreateDedicatedImage()
+which offers additional parameter `pMemoryAllocateNext`.
+*/
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateImage(
     VmaAllocator VMA_NOT_NULL allocator,
     const VkImageCreateInfo* VMA_NOT_NULL pImageCreateInfo,
     const VmaAllocationCreateInfo* VMA_NOT_NULL pAllocationCreateInfo,
+    VkImage VMA_NULLABLE_NON_DISPATCHABLE* VMA_NOT_NULL pImage,
+    VmaAllocation VMA_NULLABLE* VMA_NOT_NULL pAllocation,
+    VmaAllocationInfo* VMA_NULLABLE pAllocationInfo);
+
+/** \brief Function similar to vmaCreateDedicatedBuffer() but for images.
+
+This function is similar vmaCreateImage(), but
+it always allocates dedicated memory for the image - flag #VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT is implied.
+It offers additional parameter `pMemoryAllocateNext`,
+which can be used to attach `pNext` chain to the `VkMemoryAllocateInfo` structure.
+It can be useful for importing external memory. For more information, see \ref other_api_interop.
+*/
+VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateDedicatedImage(
+    VmaAllocator VMA_NOT_NULL allocator,
+    const VkImageCreateInfo* VMA_NOT_NULL pImageCreateInfo,
+    const VmaAllocationCreateInfo* VMA_NOT_NULL pAllocationCreateInfo,
+    void* VMA_NULLABLE VMA_EXTENDS_VK_STRUCT(VkMemoryAllocateInfo) pMemoryAllocateNext,
     VkImage VMA_NULLABLE_NON_DISPATCHABLE* VMA_NOT_NULL pImage,
     VmaAllocation VMA_NULLABLE* VMA_NOT_NULL pAllocation,
     VmaAllocationInfo* VMA_NULLABLE pAllocationInfo);
@@ -2975,7 +3176,7 @@ remove them if not needed.
 */
 #if !defined(VMA_CONFIGURATION_USER_INCLUDES_H)
     #include <cassert> // for assert
-    #include <algorithm> // for min, max, swap
+    #include <algorithm> // for min, max, swap, sort
     #include <mutex>
 #else
     #include VMA_CONFIGURATION_USER_INCLUDES_H
@@ -3025,7 +3226,9 @@ remove them if not needed.
 
 #if defined(__ANDROID_API__) && (__ANDROID_API__ < 16)
 #include <cstdlib>
-static void* vma_aligned_alloc(size_t alignment, size_t size)
+namespace
+{
+void* vma_aligned_alloc(size_t alignment, size_t size)
 {
     // alignment must be >= sizeof(void*)
     if(alignment < sizeof(void*))
@@ -3035,6 +3238,7 @@ static void* vma_aligned_alloc(size_t alignment, size_t size)
 
     return memalign(alignment, size);
 }
+} // namespace
 #elif defined(__APPLE__) || defined(__ANDROID__) || (defined(__linux__) && defined(__GLIBCXX__) && !defined(_GLIBCXX_HAVE_ALIGNED_ALLOC))
 #include <cstdlib>
 
@@ -3042,7 +3246,9 @@ static void* vma_aligned_alloc(size_t alignment, size_t size)
 #include <AvailabilityMacros.h>
 #endif
 
-static void* vma_aligned_alloc(size_t alignment, size_t size)
+namespace
+{
+void* vma_aligned_alloc(size_t alignment, size_t size)
 {
     // Unfortunately, aligned_alloc causes VMA to crash due to it returning null pointers. (At least under 11.4)
     // Therefore, for now disable this specific exception until a proper solution is found.
@@ -3070,35 +3276,46 @@ static void* vma_aligned_alloc(size_t alignment, size_t size)
         return pointer;
     return VMA_NULL;
 }
+} // namespace
 #elif defined(_WIN32)
-static void* _Nullable vma_aligned_alloc(size_t alignment, size_t size)
+namespace {
+void* vma_aligned_alloc(size_t alignment, size_t size)
 {
     return _aligned_malloc(size, alignment);
 }
+} // namespace
 #elif __cplusplus >= 201703L || _MSVC_LANG >= 201703L // C++17
-static void* _Nullable vma_aligned_alloc(size_t alignment, size_t size)
+namespace {
+void* vma_aligned_alloc(size_t alignment, size_t size)
 {
     return aligned_alloc(alignment, size);
 }
+} // namespace
 #else
-static void* vma_aligned_alloc(size_t alignment, size_t size)
+namespace
+{
+void* vma_aligned_alloc(size_t alignment, size_t size)
 {
     VMA_ASSERT(0 && "Could not implement aligned_alloc automatically. Please enable C++17 or later in your compiler or provide custom implementation of macro VMA_SYSTEM_ALIGNED_MALLOC (and VMA_SYSTEM_ALIGNED_FREE if needed) using the API of your system.");
     return VMA_NULL;
 }
+} // namespace
 #endif
 
+namespace
+{
 #if defined(_WIN32)
-static void vma_aligned_free(void* VMA_NULLABLE ptr)
+void vma_aligned_free(void* ptr)
 {
     _aligned_free(ptr);
 }
 #else
-static void vma_aligned_free(void* VMA_NULLABLE ptr)
+void vma_aligned_free(void* VMA_NULLABLE ptr)
 {
     free(ptr);
 }
 #endif
+} // namespace
 
 #ifndef VMA_ALIGN_OF
    #define VMA_ALIGN_OF(type)       (alignof(type))
@@ -3179,18 +3396,20 @@ static void vma_aligned_free(void* VMA_NULLABLE ptr)
 
 // Define this macro to 1 to enable functions: vmaBuildStatsString, vmaFreeStatsString.
 #if VMA_STATS_STRING_ENABLED
-    static inline void VmaUint32ToStr(char* VMA_NOT_NULL outStr, size_t strLen, uint32_t num)
+namespace {
+    inline void VmaUint32ToStr(char* VMA_NOT_NULL outStr, size_t strLen, uint32_t num)
     {
         snprintf(outStr, strLen, "%" PRIu32, num);
     }
-    static inline void VmaUint64ToStr(char* VMA_NOT_NULL outStr, size_t strLen, uint64_t num)
+    inline void VmaUint64ToStr(char* VMA_NOT_NULL outStr, size_t strLen, uint64_t num)
     {
         snprintf(outStr, strLen, "%" PRIu64, num);
     }
-    static inline void VmaPtrToStr(char* VMA_NOT_NULL outStr, size_t strLen, const void* VMA_NULLABLE ptr)
+    inline void VmaPtrToStr(char* VMA_NOT_NULL outStr, size_t strLen, const void* ptr)
     {
         snprintf(outStr, strLen, "%p", ptr);
     }
+} // namespace
 #endif
 
 #ifndef VMA_MUTEX
@@ -3199,11 +3418,11 @@ static void vma_aligned_free(void* VMA_NULLABLE ptr)
     VMA_CLASS_NO_COPY_NO_MOVE(VmaMutex)
     public:
         VmaMutex() = default;
-        void lock() { _mutex.lock(); }
-        void unlock() { _mutex.unlock(); }
-        bool try_lock() { return _mutex.try_lock(); }
+        void Lock() { m_Mutex.lock(); }
+        void Unlock() { m_Mutex.unlock(); }
+        bool TryLock() { return m_Mutex.try_lock(); }
     private:
-        std::mutex _mutex;
+        std::mutex m_Mutex;
     };
     #define VMA_MUTEX VmaMutex
 #endif
@@ -3216,14 +3435,14 @@ static void vma_aligned_free(void* VMA_NULLABLE ptr)
         class VmaRWMutex
         {
         public:
-            void lock_read() { _mutex.lock_shared(); }
-            void unlock_read() { _mutex.unlock_shared(); }
-            bool try_lock_read() { return _mutex.try_lock_shared(); }
-            void lock_write() { _mutex.lock(); }
-            void unlock_write() { _mutex.unlock(); }
-            bool try_lock_write() { return _mutex.try_lock(); }
+            void LockRead() { m_Mutex.lock_shared(); }
+            void UnlockRead() { m_Mutex.unlock_shared(); }
+            bool TryLockRead() { return m_Mutex.try_lock_shared(); }
+            void LockWrite() { m_Mutex.lock(); }
+            void UnlockWrite() { m_Mutex.unlock(); }
+            bool TryLockWrite() { return m_Mutex.try_lock(); }
         private:
-            std::shared_mutex _mutex;
+            std::shared_mutex m_Mutex;
         };
         #define VMA_RW_MUTEX VmaRWMutex
     #elif defined(_WIN32) && defined(WINVER) && defined(SRWLOCK_INIT) && WINVER >= 0x0600
@@ -3232,15 +3451,15 @@ static void vma_aligned_free(void* VMA_NULLABLE ptr)
         class VmaRWMutex
         {
         public:
-            VmaRWMutex() { InitializeSRWLock(&_lock); }
-            void lock_read() { AcquireSRWLockShared(&_lock); }
-            void unlock_read() { ReleaseSRWLockShared(&_lock); }
-            bool try_lock_read() { return TryAcquireSRWLockShared(&_lock) != FALSE; }
-            void lock_write() { AcquireSRWLockExclusive(&_lock); }
-            void unlock_write() { ReleaseSRWLockExclusive(&_lock); }
-            bool try_lock_write() { return TryAcquireSRWLockExclusive(&_lock) != FALSE; }
+            VmaRWMutex() { InitializeSRWLock(&m_Lock); }
+            void LockRead() { AcquireSRWLockShared(&m_Lock); }
+            void UnlockRead() { ReleaseSRWLockShared(&m_Lock); }
+            bool TryLockRead() { return TryAcquireSRWLockShared(&m_Lock) != FALSE; }
+            void LockWrite() { AcquireSRWLockExclusive(&m_Lock); }
+            void UnlockWrite() { ReleaseSRWLockExclusive(&m_Lock); }
+            bool TryLockWrite() { return TryAcquireSRWLockExclusive(&m_Lock) != FALSE; }
         private:
-            SRWLOCK _lock;
+            SRWLOCK m_Lock;
         };
         #define VMA_RW_MUTEX VmaRWMutex
     #else
@@ -3248,14 +3467,14 @@ static void vma_aligned_free(void* VMA_NULLABLE ptr)
         class VmaRWMutex
         {
         public:
-            void lock_read() { _mutex.lock(); }
-            void unlock_read() { _mutex.unlock(); }
-            bool try_lock_read() { return _mutex.try_lock(); }
-            void lock_write() { _mutex.lock(); }
-            void unlock_write() { _mutex.unlock(); }
-            bool try_lock_write() { return _mutex.try_lock(); }
+            void LockRead() { m_Mutex.Lock(); }
+            void UnlockRead() { m_Mutex.Unlock(); }
+            bool TryLockRead() { return m_Mutex.TryLock(); }
+            void LockWrite() { m_Mutex.Lock(); }
+            void UnlockWrite() { m_Mutex.Unlock(); }
+            bool TryLockWrite() { return m_Mutex.TryLock(); }
         private:
-            VMA_MUTEX _mutex;
+            VMA_MUTEX m_Mutex;
         };
         #define VMA_RW_MUTEX VmaRWMutex
     #endif // #if VMA_USE_STL_SHARED_MUTEX
@@ -3272,6 +3491,11 @@ If providing your own implementation, you need to implement a subset of std::ato
 #ifndef VMA_ATOMIC_UINT64
     #include <atomic>
     #define VMA_ATOMIC_UINT64 std::atomic<uint64_t>
+#endif
+
+#ifndef VMA_ATOMIC_BOOL
+    #include <atomic>
+    #define VMA_ATOMIC_BOOL std::atomic<bool>
 #endif
 
 #ifndef VMA_DEBUG_ALWAYS_DEDICATED_MEMORY
@@ -3385,31 +3609,33 @@ END OF CONFIGURATION
 */
 #endif // _VMA_CONFIGURATION
 
-
-static const uint8_t VMA_ALLOCATION_FILL_PATTERN_CREATED = 0xDC;
-static const uint8_t VMA_ALLOCATION_FILL_PATTERN_DESTROYED = 0xEF;
+namespace
+{
+constexpr uint8_t VMA_ALLOCATION_FILL_PATTERN_CREATED = 0xDC;
+constexpr uint8_t VMA_ALLOCATION_FILL_PATTERN_DESTROYED = 0xEF;
 // Decimal 2139416166, float NaN, little-endian binary 66 E6 84 7F.
-static const uint32_t VMA_CORRUPTION_DETECTION_MAGIC_VALUE = 0x7F84E666;
+constexpr uint32_t VMA_CORRUPTION_DETECTION_MAGIC_VALUE = 0x7F84E666;
 
 // Copy of some Vulkan definitions so we don't need to check their existence just to handle few constants.
-static const uint32_t VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD_COPY = 0x00000040;
-static const uint32_t VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD_COPY = 0x00000080;
-static const uint32_t VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_COPY = 0x00020000;
-static const uint32_t VK_IMAGE_CREATE_DISJOINT_BIT_COPY = 0x00000200;
-static const int32_t VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT_COPY = 1000158000;
-static const uint32_t VMA_ALLOCATION_INTERNAL_STRATEGY_MIN_OFFSET = 0x10000000U;
-static const uint32_t VMA_ALLOCATION_TRY_COUNT = 32;
-static const uint32_t VMA_VENDOR_ID_AMD = 4098;
+constexpr uint32_t VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD_COPY = 0x00000040;
+constexpr uint32_t VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD_COPY = 0x00000080;
+constexpr uint32_t VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_COPY = 0x00020000;
+constexpr uint32_t VK_IMAGE_CREATE_DISJOINT_BIT_COPY = 0x00000200;
+constexpr int32_t VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT_COPY = 1000158000;
+constexpr uint32_t VMA_ALLOCATION_INTERNAL_STRATEGY_MIN_OFFSET = 0x10000000U;
+constexpr uint32_t VMA_ALLOCATION_TRY_COUNT = 32;
+constexpr uint32_t VMA_VENDOR_ID_AMD = 4098;
 
 // This one is tricky. Vulkan specification defines this code as available since
 // Vulkan 1.0, but doesn't actually define it in Vulkan SDK earlier than 1.2.131.
 // See pull request #207.
 #define VK_ERROR_UNKNOWN_COPY ((VkResult)-13)
+} // namespace
 
 
 #if VMA_STATS_STRING_ENABLED
 // Correspond to values of enum VmaSuballocationType.
-static const char* _Nonnull const VMA_SUBALLOCATION_TYPE_NAMES[] =
+const char* const VMA_SUBALLOCATION_TYPE_NAMES[] =
 {
     "FREE",
     "UNKNOWN",
@@ -3420,7 +3646,7 @@ static const char* _Nonnull const VMA_SUBALLOCATION_TYPE_NAMES[] =
 };
 #endif
 
-static const VkAllocationCallbacks VmaEmptyAllocationCallbacks =
+const VkAllocationCallbacks VmaEmptyAllocationCallbacks =
     { VMA_NULL, VMA_NULL, VMA_NULL, VMA_NULL, VMA_NULL, VMA_NULL };
 
 
@@ -3458,6 +3684,8 @@ enum class VmaAllocationRequestType
 #ifndef _VMA_FORWARD_DECLARATIONS
 // Opaque handle used by allocation algorithms to identify single allocation in any conforming way.
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VmaAllocHandle);
+
+struct VmaBufferImageUsage;
 
 struct VmaMutexLock;
 struct VmaMutexLockRead;
@@ -3523,8 +3751,124 @@ class VmaAllocationObjectAllocator;
 
 #endif // _VMA_FORWARD_DECLARATIONS
 
+#ifndef _VMA_BUFFER_IMAGE_USAGE
+
+// Finds structure with s->sType == sType in mainStruct->pNext chain.
+// Returns pointer to it. If not found, returns null.
+template<typename FindT, typename MainT>
+inline const FindT* VmaPnextChainFind(const MainT* mainStruct, VkStructureType sType)
+{
+    for(const VkBaseInStructure* s = (const VkBaseInStructure*)mainStruct->pNext;
+        s != VMA_NULL; s = s->pNext)
+    {
+        if(s->sType == sType)
+        {
+            return (const FindT*)s;
+        }
+    }
+    return VMA_NULL;
+}
+
+// An abstraction over buffer or image `usage` flags, depending on available extensions.
+struct VmaBufferImageUsage
+{
+#if VMA_KHR_MAINTENANCE5 || VMA_KHR_EXTENDED_FLAGS
+    typedef uint64_t BaseType; // VkFlags64
+#else
+    typedef uint32_t BaseType; // VkFlags32
+#endif
+
+    static const VmaBufferImageUsage UNKNOWN;
+
+    BaseType Value;
+
+    VmaBufferImageUsage() { *this = UNKNOWN; }
+    explicit VmaBufferImageUsage(BaseType usage) : Value(usage) { }
+    VmaBufferImageUsage(const VkBufferCreateInfo &createInfo, bool useKhrMaintenance5OrExtendedFlags);
+    VmaBufferImageUsage(const VkImageCreateInfo &createInfo, bool useKhrExtendedFlags);
+
+    bool operator==(const VmaBufferImageUsage& rhs) const { return Value == rhs.Value; }
+    bool operator!=(const VmaBufferImageUsage& rhs) const { return Value != rhs.Value; }
+
+    bool Contains(BaseType flag) const { return (Value & flag) != 0; }
+    bool ContainsDeviceAccess() const
+    {
+        // This relies on values of VK_IMAGE_USAGE_TRANSFER* being the same as VK_BUFFER_IMAGE_TRANSFER*.
+        return (Value & ~BaseType(VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) != 0;
+    }
+};
+
+const VmaBufferImageUsage VmaBufferImageUsage::UNKNOWN = VmaBufferImageUsage(0);
+
+VmaBufferImageUsage::VmaBufferImageUsage(const VkBufferCreateInfo &createInfo,
+    bool useKhrMaintenance5OrExtendedFlags)
+{
+#if VMA_KHR_MAINTENANCE5 || VMA_KHR_EXTENDED_FLAGS
+    if(useKhrMaintenance5OrExtendedFlags)
+    {
+        // If VkBufferCreateInfo::pNext chain contains VkBufferUsageFlags2CreateInfoKHR,
+        // take usage from it and ignore VkBufferCreateInfo::usage, per specification
+        // of the VK_KHR_maintenance5/VK_KHR_extended_flags extension.
+        const VkBufferUsageFlags2CreateInfoKHR* const usageFlags2 =
+            VmaPnextChainFind<VkBufferUsageFlags2CreateInfoKHR>(&createInfo, VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR);
+        if(usageFlags2 != VMA_NULL)
+        {
+            this->Value = usageFlags2->usage;
+            return;
+        }
+    }
+#endif
+
+    this->Value = (BaseType)createInfo.usage;
+}
+
+VmaBufferImageUsage::VmaBufferImageUsage(const VkImageCreateInfo &createInfo, bool useKhrExtendedFlags)
+{
+#if VMA_KHR_EXTENDED_FLAGS
+    if(useKhrExtendedFlags)
+    {
+        // If VkImageCreateInfo::pNext chain contains VkImageUsageFlags2CreateInfoKHR,
+        // take usage from it and ignore VkImageCreateInfo::usage, per specification
+        // of the VK_KHR_extended_flags extension.
+        const VkImageUsageFlags2CreateInfoKHR* const usageFlags2 =
+            VmaPnextChainFind<VkImageUsageFlags2CreateInfoKHR>(&createInfo, VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
+        if(usageFlags2 != VMA_NULL)
+        {
+            this->Value = usageFlags2->usage;
+            return;
+        }
+    }
+#endif
+
+    this->Value = (BaseType)createInfo.usage;
+}
+
+inline uint64_t VmaGetImageCreateFlags(const VkImageCreateInfo &createInfo, bool useKhrExtendedFlags)
+{
+#if VMA_KHR_EXTENDED_FLAGS
+    if(useKhrExtendedFlags)
+    {
+        // If VkImageCreateInfo::pNext chain contains VkImageCreateFlags2CreateInfoKHR,
+        // take flags from it and ignore VkImageCreateInfo::flags, per specification
+        // of the VK_KHR_extended_flags extension.
+        const VkImageCreateFlags2CreateInfoKHR* const createFlags2 =
+            VmaPnextChainFind<VkImageCreateFlags2CreateInfoKHR>(&createInfo, VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR);
+        if(createFlags2 != VMA_NULL)
+        {
+            return createFlags2->flags;
+        }
+    }
+#endif
+
+    return (uint64_t)createInfo.flags;
+}
+
+#endif // _VMA_BUFFER_IMAGE_USAGE
 
 #ifndef _VMA_FUNCTIONS
+
+namespace
+{
 
 /*
 Returns number of bits set to 1 in (v).
@@ -3539,7 +3883,7 @@ GCC, Clang:
 Define macro VMA_COUNT_BITS_SET to provide your optimized implementation.
 But you need to check in runtime whether user's CPU supports these, as some old processors don't.
 */
-static inline uint32_t VmaCountBitsSet(uint32_t v)
+inline uint32_t VmaCountBitsSet(uint32_t v)
 {
 #if VMA_CPP20
     return std::popcount(v);
@@ -3553,7 +3897,7 @@ static inline uint32_t VmaCountBitsSet(uint32_t v)
 #endif
 }
 
-static inline uint8_t VmaBitScanLSB(uint64_t mask)
+inline uint8_t VmaBitScanLSB(uint64_t mask)
 {
 #if defined(_MSC_VER) && defined(_WIN64)
     unsigned long pos;
@@ -3579,7 +3923,7 @@ static inline uint8_t VmaBitScanLSB(uint64_t mask)
 #endif
 }
 
-static inline uint8_t VmaBitScanLSB(uint32_t mask)
+inline uint8_t VmaBitScanLSB(uint32_t mask)
 {
 #ifdef _MSC_VER
     unsigned long pos;
@@ -3605,7 +3949,7 @@ static inline uint8_t VmaBitScanLSB(uint32_t mask)
 #endif
 }
 
-static inline uint8_t VmaBitScanMSB(uint64_t mask)
+inline uint8_t VmaBitScanMSB(uint64_t mask)
 {
 #if defined(_MSC_VER) && defined(_WIN64)
     unsigned long pos;
@@ -3630,7 +3974,7 @@ static inline uint8_t VmaBitScanMSB(uint64_t mask)
     return UINT8_MAX;
 }
 
-static inline uint8_t VmaBitScanMSB(uint32_t mask)
+inline uint8_t VmaBitScanMSB(uint32_t mask)
 {
 #ifdef _MSC_VER
     unsigned long pos;
@@ -3669,7 +4013,7 @@ inline bool VmaIsPow2(T x)
 // Aligns given value up to nearest multiply of align value. For example: VmaAlignUp(11, 8) = 16.
 // Use types like uint32_t, uint64_t as T.
 template <typename T>
-static inline T VmaAlignUp(T val, T alignment)
+inline T VmaAlignUp(T val, T alignment)
 {
     VMA_HEAVY_ASSERT(VmaIsPow2(alignment));
     return (val + alignment - 1) & ~(alignment - 1);
@@ -3678,7 +4022,7 @@ static inline T VmaAlignUp(T val, T alignment)
 // Aligns given value down to nearest multiply of align value. For example: VmaAlignDown(11, 8) = 8.
 // Use types like uint32_t, uint64_t as T.
 template <typename T>
-static inline T VmaAlignDown(T val, T alignment)
+inline T VmaAlignDown(T val, T alignment)
 {
     VMA_HEAVY_ASSERT(VmaIsPow2(alignment));
     return val & ~(alignment - 1);
@@ -3686,20 +4030,20 @@ static inline T VmaAlignDown(T val, T alignment)
 
 // Division with mathematical rounding to nearest number.
 template <typename T>
-static inline T VmaRoundDiv(T x, T y)
+inline T VmaRoundDiv(T x, T y)
 {
     return (x + (y / (T)2)) / y;
 }
 
 // Divide by 'y' and round up to nearest integer.
 template <typename T>
-static inline T VmaDivideRoundingUp(T x, T y)
+inline T VmaDivideRoundingUp(T x, T y)
 {
     return (x + y - (T)1) / y;
 }
 
 // Returns smallest power of 2 greater or equal to v.
-static inline uint32_t VmaNextPow2(uint32_t v)
+inline uint32_t VmaNextPow2(uint32_t v)
 {
     v--;
     v |= v >> 1;
@@ -3711,7 +4055,7 @@ static inline uint32_t VmaNextPow2(uint32_t v)
     return v;
 }
 
-static inline uint64_t VmaNextPow2(uint64_t v)
+inline uint64_t VmaNextPow2(uint64_t v)
 {
     v--;
     v |= v >> 1;
@@ -3725,7 +4069,7 @@ static inline uint64_t VmaNextPow2(uint64_t v)
 }
 
 // Returns largest power of 2 less or equal to v.
-static inline uint32_t VmaPrevPow2(uint32_t v)
+inline uint32_t VmaPrevPow2(uint32_t v)
 {
     v |= v >> 1;
     v |= v >> 2;
@@ -3736,7 +4080,7 @@ static inline uint32_t VmaPrevPow2(uint32_t v)
     return v;
 }
 
-static inline uint64_t VmaPrevPow2(uint64_t v)
+inline uint64_t VmaPrevPow2(uint64_t v)
 {
     v |= v >> 1;
     v |= v >> 2;
@@ -3748,7 +4092,7 @@ static inline uint64_t VmaPrevPow2(uint64_t v)
     return v;
 }
 
-static inline bool VmaStrIsEmpty(const char* VMA_NULLABLE pStr)
+inline bool VmaStrIsEmpty(const char* pStr)
 {
     return pStr == VMA_NULL || *pStr == '\0';
 }
@@ -3760,7 +4104,7 @@ ResourceA must be in less memory offset than ResourceB.
 Algorithm is based on "Vulkan 1.0.39 - A Specification (with all registered Vulkan extensions)"
 chapter 11.6 "Resource Memory Association", paragraph "Buffer-Image Granularity".
 */
-static inline bool VmaBlocksOnSamePage(
+inline bool VmaBlocksOnSamePage(
     VkDeviceSize resourceAOffset,
     VkDeviceSize resourceASize,
     VkDeviceSize resourceBOffset,
@@ -3780,7 +4124,7 @@ VkPhysicalDeviceLimits::bufferImageGranularity. They conflict if one is buffer
 or linear image and another one is optimal image. If type is unknown, behave
 conservatively.
 */
-static inline bool VmaIsBufferImageGranularityConflict(
+inline bool VmaIsBufferImageGranularityConflict(
     VmaSuballocationType suballocType1,
     VmaSuballocationType suballocType2)
 {
@@ -3815,7 +4159,7 @@ static inline bool VmaIsBufferImageGranularityConflict(
     }
 }
 
-static void VmaWriteMagicValue(void* VMA_NOT_NULL pData, VkDeviceSize offset)
+void VmaWriteMagicValue(void* pData, VkDeviceSize offset)
 {
 #if VMA_DEBUG_MARGIN > 0 && VMA_DEBUG_DETECT_CORRUPTION
     uint32_t* pDst = (uint32_t*)((char*)pData + offset);
@@ -3829,7 +4173,7 @@ static void VmaWriteMagicValue(void* VMA_NOT_NULL pData, VkDeviceSize offset)
 #endif
 }
 
-static bool VmaValidateMagicValue(const void* VMA_NOT_NULL pData, VkDeviceSize offset)
+bool VmaValidateMagicValue(const void* pData, VkDeviceSize offset)
 {
 #if VMA_DEBUG_MARGIN > 0 && VMA_DEBUG_DETECT_CORRUPTION
     const uint32_t* pSrc = (const uint32_t*)((const char*)pData + offset);
@@ -3849,7 +4193,7 @@ static bool VmaValidateMagicValue(const void* VMA_NOT_NULL pData, VkDeviceSize o
 Fills structure with parameters of an example buffer to be used for transfers
 during GPU memory defragmentation.
 */
-static void VmaFillGpuDefragmentationBufferCreateInfo(VkBufferCreateInfo& outBufCreateInfo)
+void VmaFillGpuDefragmentationBufferCreateInfo(VkBufferCreateInfo& outBufCreateInfo)
 {
     memset(&outBufCreateInfo, 0, sizeof(outBufCreateInfo));
     outBufCreateInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -3868,7 +4212,7 @@ Returned value is the found element, if present in the collection or place where
 new element with value (key) should be inserted.
 */
 template <typename CmpLess, typename IterT, typename KeyT>
-static IterT VmaBinaryFindFirstNotLess(IterT beg, IterT end, const KeyT& key, const CmpLess& cmp)
+IterT VmaBinaryFindFirstNotLess(IterT beg, IterT end, const KeyT& key, const CmpLess& cmp)
 {
     size_t down = 0;
     size_t up = size_t(end - beg);
@@ -3906,7 +4250,7 @@ Warning! O(n^2) complexity. Use only inside VMA_HEAVY_ASSERT.
 T must be pointer type, e.g. VmaAllocation, VmaPool.
 */
 template<typename T>
-static bool VmaValidatePointerArray(uint32_t count, const T* VMA_NULLABLE arr)
+bool VmaValidatePointerArray(uint32_t count, const T* arr)
 {
     for (uint32_t i = 0; i < count; ++i)
     {
@@ -3927,90 +4271,15 @@ static bool VmaValidatePointerArray(uint32_t count, const T* VMA_NULLABLE arr)
 }
 
 template<typename MainT, typename NewT>
-static inline void VmaPnextChainPushFront(MainT* VMA_NOT_NULL mainStruct, NewT* VMA_NOT_NULL newStruct)
+inline void VmaPnextChainPushFront(MainT* mainStruct, NewT* newStruct)
 {
     newStruct->pNext = mainStruct->pNext;
     mainStruct->pNext = newStruct;
 }
-// Finds structure with s->sType == sType in mainStruct->pNext chain.
-// Returns pointer to it. If not found, returns null.
-template<typename FindT, typename MainT>
-static inline const FindT* VMA_NULLABLE VmaPnextChainFind(const MainT* VMA_NOT_NULL mainStruct, VkStructureType sType)
-{
-    for(const VkBaseInStructure* s = (const VkBaseInStructure*)mainStruct->pNext;
-        s != VMA_NULL; s = s->pNext)
-    {
-        if(s->sType == sType)
-        {
-            return (const FindT*)s;
-        }
-    }
-    return VMA_NULL;
-}
-
-// An abstraction over buffer or image `usage` flags, depending on available extensions.
-struct VmaBufferImageUsage
-{
-#if VMA_KHR_MAINTENANCE5
-    typedef uint64_t BaseType; // VkFlags64
-#else
-    typedef uint32_t BaseType; // VkFlags32
-#endif
-
-    static const VmaBufferImageUsage UNKNOWN;
-
-    BaseType Value;
-
-    VmaBufferImageUsage() { *this = UNKNOWN; }
-    explicit VmaBufferImageUsage(BaseType usage) : Value(usage) { }
-    VmaBufferImageUsage(const VkBufferCreateInfo &createInfo, bool useKhrMaintenance5);
-    explicit VmaBufferImageUsage(const VkImageCreateInfo &createInfo);
-
-    bool operator==(const VmaBufferImageUsage& rhs) const { return Value == rhs.Value; }
-    bool operator!=(const VmaBufferImageUsage& rhs) const { return Value != rhs.Value; }
-
-    bool Contains(BaseType flag) const { return (Value & flag) != 0; }
-    bool contains_device_access() const
-    {
-        // This relies on values of VK_IMAGE_USAGE_TRANSFER* being the same as VK_BUFFER_IMAGE_TRANSFER*.
-        return (Value & ~BaseType(VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) != 0;
-    }
-};
-
-const VmaBufferImageUsage VmaBufferImageUsage::UNKNOWN = VmaBufferImageUsage(0);
-
-VmaBufferImageUsage::VmaBufferImageUsage(const VkBufferCreateInfo &createInfo,
-    bool useKhrMaintenance5)
-{
-#if VMA_KHR_MAINTENANCE5
-    if(useKhrMaintenance5)
-    {
-        // If VkBufferCreateInfo::pNext chain contains VkBufferUsageFlags2CreateInfoKHR,
-        // take usage from it and ignore VkBufferCreateInfo::usage, per specification
-        // of the VK_KHR_maintenance5 extension.
-        const VkBufferUsageFlags2CreateInfoKHR* const usageFlags2 =
-            VmaPnextChainFind<VkBufferUsageFlags2CreateInfoKHR>(&createInfo, VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR);
-        if(usageFlags2 != VMA_NULL)
-        {
-            this->Value = usageFlags2->usage;
-            return;
-        }
-    }
-#endif
-
-    this->Value = (BaseType)createInfo.usage;
-}
-
-VmaBufferImageUsage::VmaBufferImageUsage(const VkImageCreateInfo &createInfo)
-    : Value((BaseType)createInfo.usage)
-{
-    // Maybe in the future there will be VK_KHR_maintenanceN extension with structure
-    // VkImageUsageFlags2CreateInfoKHR, like the one for buffers...
-}
 
 // This is the main algorithm that guides the selection of a memory type best for an allocation -
 // converts usage to required/preferred/not preferred flags.
-static bool FindMemoryPreferences(
+bool FindMemoryPreferences(
     bool isIntegratedGPU,
     const VmaAllocationCreateInfo& allocCreateInfo,
     VmaBufferImageUsage bufImgUsage,
@@ -4059,11 +4328,11 @@ static bool FindMemoryPreferences(
         if(bufImgUsage == VmaBufferImageUsage::UNKNOWN)
         {
             VMA_ASSERT(0 && "VMA_MEMORY_USAGE_AUTO* values can only be used with functions like vmaCreateBuffer, vmaCreateImage so that the details of the created resource are known."
-                " Maybe you use VkBufferUsageFlags2CreateInfoKHR but forgot to use VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE5_BIT?" );
+                " Maybe you use VkBufferUsageFlags2CreateInfoKHR or VkImageUsageFlags2CreateInfoKHR but forgot to use VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE5_BIT or VMA_ALLOCATOR_CREATE_KHR_EXTENDED_FLAGS_BIT?" );
             return false;
         }
 
-        const bool deviceAccess = bufImgUsage.contains_device_access();
+        const bool deviceAccess = bufImgUsage.ContainsDeviceAccess();
         const bool hostAccessSequentialWrite = (allocCreateInfo.flags & VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT) != 0;
         const bool hostAccessRandom = (allocCreateInfo.flags & VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT) != 0;
         const bool hostAccessAllowTransferInstead = (allocCreateInfo.flags & VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT) != 0;
@@ -4086,8 +4355,11 @@ static bool FindMemoryPreferences(
             }
             else
             {
-                // Always CPU memory.
-                outRequiredFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+                if(hostAccessAllowTransferInstead)
+                    outPreferredFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+                else
+                    // Always CPU memory.
+                    outRequiredFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
             }
         }
         // CPU sequential write - may be CPU or host-visible GPU memory, uncached and write-combined.
@@ -4102,7 +4374,12 @@ static bool FindMemoryPreferences(
             }
             else
             {
-                outRequiredFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+                if(hostAccessAllowTransferInstead)
+                    outPreferredFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+                else
+                    // Always CPU memory.
+                    outRequiredFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+
                 // Direct GPU access, CPU sequential write (e.g. a dynamic uniform buffer updated every frame)
                 if(deviceAccess)
                 {
@@ -4162,7 +4439,7 @@ static bool FindMemoryPreferences(
 ////////////////////////////////////////////////////////////////////////////////
 // Memory allocation
 
-static void* VMA_NULLABLE VmaMalloc(const VkAllocationCallbacks* VMA_NULLABLE pAllocationCallbacks, size_t size, size_t alignment)
+inline void* VmaMalloc(const VkAllocationCallbacks* pAllocationCallbacks, size_t size, size_t alignment)
 {
     void* result = VMA_NULL;
     if ((pAllocationCallbacks != VMA_NULL) &&
@@ -4182,7 +4459,7 @@ static void* VMA_NULLABLE VmaMalloc(const VkAllocationCallbacks* VMA_NULLABLE pA
     return result;
 }
 
-static void VmaFree(const VkAllocationCallbacks* VMA_NULLABLE pAllocationCallbacks, void* VMA_NULLABLE ptr)
+inline void VmaFree(const VkAllocationCallbacks* pAllocationCallbacks, void* ptr)
 {
     if ((pAllocationCallbacks != VMA_NULL) &&
         (pAllocationCallbacks->pfnFree != VMA_NULL))
@@ -4196,13 +4473,13 @@ static void VmaFree(const VkAllocationCallbacks* VMA_NULLABLE pAllocationCallbac
 }
 
 template<typename T>
-static T* VMA_NULLABLE VmaAllocate(const VkAllocationCallbacks* VMA_NULLABLE pAllocationCallbacks)
+T* VmaAllocate(const VkAllocationCallbacks* pAllocationCallbacks)
 {
     return (T*)VmaMalloc(pAllocationCallbacks, sizeof(T), VMA_ALIGN_OF(T));
 }
 
 template<typename T>
-static T* VMA_NULLABLE VmaAllocateArray(const VkAllocationCallbacks* VMA_NULLABLE pAllocationCallbacks, size_t count)
+T* VmaAllocateArray(const VkAllocationCallbacks* pAllocationCallbacks, size_t count)
 {
     return (T*)VmaMalloc(pAllocationCallbacks, sizeof(T) * count, VMA_ALIGN_OF(T));
 }
@@ -4212,14 +4489,14 @@ static T* VMA_NULLABLE VmaAllocateArray(const VkAllocationCallbacks* VMA_NULLABL
 #define vma_new_array(allocator, type, count)   new(VmaAllocateArray<type>((allocator), (count)))(type)
 
 template<typename T>
-static void vma_delete(const VkAllocationCallbacks* VMA_NULLABLE pAllocationCallbacks, T* VMA_NULLABLE ptr)
+void vma_delete(const VkAllocationCallbacks* pAllocationCallbacks, T* ptr)
 {
     ptr->~T();
     VmaFree(pAllocationCallbacks, ptr);
 }
 
 template<typename T>
-static void vma_delete_array(const VkAllocationCallbacks* VMA_NULLABLE pAllocationCallbacks, T* VMA_NULLABLE ptr, size_t count)
+void vma_delete_array(const VkAllocationCallbacks* pAllocationCallbacks, T* ptr, size_t count)
 {
     if (ptr != VMA_NULL)
     {
@@ -4231,7 +4508,7 @@ static void vma_delete_array(const VkAllocationCallbacks* VMA_NULLABLE pAllocati
     }
 }
 
-static char* VMA_NULLABLE VmaCreateStringCopy(const VkAllocationCallbacks* VMA_NULLABLE allocs, const char* VMA_NULLABLE srcStr)
+char* VmaCreateStringCopy(const VkAllocationCallbacks* allocs, const char* srcStr)
 {
     if (srcStr != VMA_NULL)
     {
@@ -4244,7 +4521,7 @@ static char* VMA_NULLABLE VmaCreateStringCopy(const VkAllocationCallbacks* VMA_N
 }
 
 #if VMA_STATS_STRING_ENABLED
-static char* VMA_NULLABLE VmaCreateStringCopy(const VkAllocationCallbacks* VMA_NULLABLE allocs, const char* VMA_NULLABLE srcStr, size_t strLen)
+char* VmaCreateStringCopy(const VkAllocationCallbacks* allocs, const char* srcStr, size_t strLen)
 {
     if (srcStr != VMA_NULL)
     {
@@ -4257,7 +4534,7 @@ static char* VMA_NULLABLE VmaCreateStringCopy(const VkAllocationCallbacks* VMA_N
 }
 #endif // VMA_STATS_STRING_ENABLED
 
-static void VmaFreeString(const VkAllocationCallbacks* VMA_NULLABLE allocs, char* VMA_NULLABLE str)
+void VmaFreeString(const VkAllocationCallbacks* allocs, char* str)
 {
     if (str != VMA_NULL)
     {
@@ -4295,11 +4572,17 @@ bool VmaVectorRemoveSorted(VectorT& vector, const typename VectorT::value_type& 
     }
     return false;
 }
+
+} // namespace
+
 #endif // _VMA_FUNCTIONS
 
 #ifndef _VMA_STATISTICS_FUNCTIONS
 
-static void VmaClearStatistics(VmaStatistics& outStats)
+namespace
+{
+
+void VmaClearStatistics(VmaStatistics& outStats)
 {
     outStats.blockCount = 0;
     outStats.allocationCount = 0;
@@ -4307,7 +4590,7 @@ static void VmaClearStatistics(VmaStatistics& outStats)
     outStats.allocationBytes = 0;
 }
 
-static void VmaAddStatistics(VmaStatistics& inoutStats, const VmaStatistics& src)
+void VmaAddStatistics(VmaStatistics& inoutStats, const VmaStatistics& src)
 {
     inoutStats.blockCount += src.blockCount;
     inoutStats.allocationCount += src.allocationCount;
@@ -4315,7 +4598,7 @@ static void VmaAddStatistics(VmaStatistics& inoutStats, const VmaStatistics& src
     inoutStats.allocationBytes += src.allocationBytes;
 }
 
-static void VmaClearDetailedStatistics(VmaDetailedStatistics& outStats)
+void VmaClearDetailedStatistics(VmaDetailedStatistics& outStats)
 {
     VmaClearStatistics(outStats.statistics);
     outStats.unusedRangeCount = 0;
@@ -4325,7 +4608,7 @@ static void VmaClearDetailedStatistics(VmaDetailedStatistics& outStats)
     outStats.unusedRangeSizeMax = 0;
 }
 
-static void VmaAddDetailedStatisticsAllocation(VmaDetailedStatistics& inoutStats, VkDeviceSize size)
+void VmaAddDetailedStatisticsAllocation(VmaDetailedStatistics& inoutStats, VkDeviceSize size)
 {
     inoutStats.statistics.allocationCount++;
     inoutStats.statistics.allocationBytes += size;
@@ -4333,14 +4616,14 @@ static void VmaAddDetailedStatisticsAllocation(VmaDetailedStatistics& inoutStats
     inoutStats.allocationSizeMax = VMA_MAX(inoutStats.allocationSizeMax, size);
 }
 
-static void VmaAddDetailedStatisticsUnusedRange(VmaDetailedStatistics& inoutStats, VkDeviceSize size)
+void VmaAddDetailedStatisticsUnusedRange(VmaDetailedStatistics& inoutStats, VkDeviceSize size)
 {
     inoutStats.unusedRangeCount++;
     inoutStats.unusedRangeSizeMin = VMA_MIN(inoutStats.unusedRangeSizeMin, size);
     inoutStats.unusedRangeSizeMax = VMA_MAX(inoutStats.unusedRangeSizeMax, size);
 }
 
-static void VmaAddDetailedStatistics(VmaDetailedStatistics& inoutStats, const VmaDetailedStatistics& src)
+void VmaAddDetailedStatistics(VmaDetailedStatistics& inoutStats, const VmaDetailedStatistics& src)
 {
     VmaAddStatistics(inoutStats.statistics, src.statistics);
     inoutStats.unusedRangeCount += src.unusedRangeCount;
@@ -4349,6 +4632,8 @@ static void VmaAddDetailedStatistics(VmaDetailedStatistics& inoutStats, const Vm
     inoutStats.unusedRangeSizeMin = VMA_MIN(inoutStats.unusedRangeSizeMin, src.unusedRangeSizeMin);
     inoutStats.unusedRangeSizeMax = VMA_MAX(inoutStats.unusedRangeSizeMax, src.unusedRangeSizeMax);
 }
+
+} // namespace
 
 #endif // _VMA_STATISTICS_FUNCTIONS
 
@@ -4359,14 +4644,14 @@ struct VmaMutexLock
     VMA_CLASS_NO_COPY_NO_MOVE(VmaMutexLock)
 public:
     explicit VmaMutexLock(VMA_MUTEX& mutex, bool useMutex = true) :
-        _p_mutex(useMutex ? &mutex : VMA_NULL)
+        m_pMutex(useMutex ? &mutex : VMA_NULL)
     {
-        if (_p_mutex) { _p_mutex->lock(); }
+        if (m_pMutex) { m_pMutex->Lock(); }
     }
-    ~VmaMutexLock() {  if (_p_mutex) { _p_mutex->unlock(); } }
+    ~VmaMutexLock() {  if (m_pMutex) { m_pMutex->Unlock(); } }
 
 private:
-    VMA_MUTEX* _Nullable _p_mutex;
+    VMA_MUTEX* m_pMutex;
 };
 
 // Helper RAII class to lock a RW mutex in constructor and unlock it in destructor (at the end of scope), for reading.
@@ -4375,14 +4660,14 @@ struct VmaMutexLockRead
     VMA_CLASS_NO_COPY_NO_MOVE(VmaMutexLockRead)
 public:
     VmaMutexLockRead(VMA_RW_MUTEX& mutex, bool useMutex) :
-        _p_mutex(useMutex ? &mutex : VMA_NULL)
+        m_pMutex(useMutex ? &mutex : VMA_NULL)
     {
-        if (_p_mutex) { _p_mutex->lock_read(); }
+        if (m_pMutex) { m_pMutex->LockRead(); }
     }
-    ~VmaMutexLockRead() { if (_p_mutex) { _p_mutex->unlock_read(); } }
+    ~VmaMutexLockRead() { if (m_pMutex) { m_pMutex->UnlockRead(); } }
 
 private:
-    VMA_RW_MUTEX* _Nullable _p_mutex;
+    VMA_RW_MUTEX* m_pMutex;
 };
 
 // Helper RAII class to lock a RW mutex in constructor and unlock it in destructor (at the end of scope), for writing.
@@ -4391,14 +4676,14 @@ struct VmaMutexLockWrite
     VMA_CLASS_NO_COPY_NO_MOVE(VmaMutexLockWrite)
 public:
     VmaMutexLockWrite(VMA_RW_MUTEX& mutex, bool useMutex)
-        : _p_mutex(useMutex ? &mutex : VMA_NULL)
+        : m_pMutex(useMutex ? &mutex : VMA_NULL)
     {
-        if (_p_mutex) { _p_mutex->lock_write(); }
+        if (m_pMutex) { m_pMutex->LockWrite(); }
     }
-    ~VmaMutexLockWrite() { if (_p_mutex) { _p_mutex->unlock_write(); } }
+    ~VmaMutexLockWrite() { if (m_pMutex) { m_pMutex->UnlockWrite(); } }
 
 private:
-    VMA_RW_MUTEX* _Nullable _p_mutex;
+    VMA_RW_MUTEX* m_pMutex;
 };
 
 #if VMA_DEBUG_GLOBAL_MUTEX
@@ -4410,7 +4695,7 @@ private:
 #endif // _VMA_MUTEX_LOCK
 
 #ifndef _VMA_ATOMIC_TRANSACTIONAL_INCREMENT
-// An object that increments given atomic but decrements it back in the destructor unless commit() is called.
+// An object that increments given atomic but decrements it back in the destructor unless Commit() is called.
 template<typename AtomicT>
 struct AtomicTransactionalIncrement
 {
@@ -4419,19 +4704,19 @@ public:
 
     ~AtomicTransactionalIncrement()
     {
-        if(_atomic)
-            --(*_atomic);
+        if(m_Atomic)
+            --(*m_Atomic);
     }
 
-    void commit() { _atomic = VMA_NULL; }
-    T Increment(AtomicT* VMA_NOT_NULL atomic)
+    void Commit() { m_Atomic = VMA_NULL; }
+    T Increment(AtomicT* atomic)
     {
-        _atomic = atomic;
-        return _atomic->fetch_add(1);
+        m_Atomic = atomic;
+        return m_Atomic->fetch_add(1);
     }
 
 private:
-    AtomicT* _Nullable _atomic = VMA_NULL;
+    AtomicT* m_Atomic = VMA_NULL;
 };
 #endif // _VMA_ATOMIC_TRANSACTIONAL_INCREMENT
 
@@ -4440,29 +4725,35 @@ private:
 template<typename T>
 struct VmaStlAllocator
 {
-    const VkAllocationCallbacks* _Nullable const _p_callbacks;
+    const VkAllocationCallbacks* const m_pCallbacks;
     typedef T value_type;
 
-    explicit VmaStlAllocator(const VkAllocationCallbacks* VMA_NULLABLE pCallbacks) : _p_callbacks(pCallbacks) {}
+    explicit VmaStlAllocator(const VkAllocationCallbacks* pCallbacks) : m_pCallbacks(pCallbacks) {}
     template<typename U>
-    explicit VmaStlAllocator(const VmaStlAllocator<U>& src) : _p_callbacks(src._p_callbacks) {}
+    explicit VmaStlAllocator(const VmaStlAllocator<U>& src) : m_pCallbacks(src.m_pCallbacks) {}
     VmaStlAllocator(const VmaStlAllocator&) = default;
     VmaStlAllocator& operator=(const VmaStlAllocator&) = delete;
 
-    T* VMA_NULLABLE allocate(size_t n) { return VmaAllocateArray<T>(_p_callbacks, n); }
-    void deallocate(T* VMA_NULLABLE p, size_t n) { VmaFree(_p_callbacks, p); }
+    T* allocate(size_t n);
+    void deallocate(T* p, size_t n);
 
     template<typename U>
     bool operator==(const VmaStlAllocator<U>& rhs) const
     {
-        return _p_callbacks == rhs._p_callbacks;
+        return m_pCallbacks == rhs.m_pCallbacks;
     }
     template<typename U>
     bool operator!=(const VmaStlAllocator<U>& rhs) const
     {
-        return _p_callbacks != rhs._p_callbacks;
+        return m_pCallbacks != rhs.m_pCallbacks;
     }
 };
+
+template<typename T>
+T* VmaStlAllocator<T>::allocate(size_t n) { return VmaAllocateArray<T>(m_pCallbacks, n); }
+
+template<typename T>
+void VmaStlAllocator<T>::deallocate(T* p, size_t n) { VmaFree(m_pCallbacks, p); }
 #endif // _VMA_STL_ALLOCATOR
 
 #ifndef _VMA_VECTOR
@@ -4474,8 +4765,8 @@ class VmaVector
 {
 public:
     typedef T value_type;
-    typedef T* _Nullable iterator;
-    typedef const T* _Nullable const_iterator;
+    typedef T* iterator;
+    typedef const T* const_iterator;
 
     explicit VmaVector(const AllocatorT& allocator);
     VmaVector(size_t count, const AllocatorT& allocator);
@@ -4484,26 +4775,26 @@ public:
     VmaVector(size_t count, const T& value, const AllocatorT& allocator) : VmaVector(count, allocator) {}
     VmaVector(const VmaVector<T, AllocatorT>& src);
     VmaVector& operator=(const VmaVector& rhs);
-    ~VmaVector() { VmaFree(_allocator._p_callbacks, _p_array); }
+    ~VmaVector();
 
-    bool empty() const { return _count == 0; }
-    size_t size() const { return _count; }
-    T* _Nullable data() { return _p_array; }
-    T& front() { VMA_HEAVY_ASSERT(_count > 0); return _p_array[0]; }
-    T& back() { VMA_HEAVY_ASSERT(_count > 0); return _p_array[_count - 1]; }
-    const T* _Nullable data() const { return _p_array; }
-    const T& front() const { VMA_HEAVY_ASSERT(_count > 0); return _p_array[0]; }
-    const T& back() const { VMA_HEAVY_ASSERT(_count > 0); return _p_array[_count - 1]; }
+    bool empty() const { return m_Count == 0; }
+    size_t size() const { return m_Count; }
+    T* data() { return m_pArray; }
+    T& front() { VMA_HEAVY_ASSERT(m_Count > 0); return m_pArray[0]; }
+    T& back() { VMA_HEAVY_ASSERT(m_Count > 0); return m_pArray[m_Count - 1]; }
+    const T* data() const { return m_pArray; }
+    const T& front() const { VMA_HEAVY_ASSERT(m_Count > 0); return m_pArray[0]; }
+    const T& back() const { VMA_HEAVY_ASSERT(m_Count > 0); return m_pArray[m_Count - 1]; }
 
-    iterator begin() { return _p_array; }
-    iterator end() { return _p_array + _count; }
-    const_iterator cbegin() const { return _p_array; }
-    const_iterator cend() const { return _p_array + _count; }
+    iterator begin() { return m_pArray; }
+    iterator end() { return m_pArray + m_Count; }
+    const_iterator cbegin() const { return m_pArray; }
+    const_iterator cend() const { return m_pArray + m_Count; }
     const_iterator begin() const { return cbegin(); }
     const_iterator end() const { return cend(); }
 
-    void pop_front() { VMA_HEAVY_ASSERT(_count > 0); remove(0); }
-    void pop_back() { VMA_HEAVY_ASSERT(_count > 0); resize(size() - 1); }
+    void pop_front() { VMA_HEAVY_ASSERT(m_Count > 0); remove(0); }
+    void pop_back() { VMA_HEAVY_ASSERT(m_Count > 0); resize(size() - 1); }
     void push_front(const T& src) { insert(0, src); }
 
     void push_back(const T& src);
@@ -4514,41 +4805,44 @@ public:
     void insert(size_t index, const T& src);
     void remove(size_t index);
 
-    T& operator[](size_t index) { VMA_HEAVY_ASSERT(index < _count); return _p_array[index]; }
-    const T& operator[](size_t index) const { VMA_HEAVY_ASSERT(index < _count); return _p_array[index]; }
+    T& operator[](size_t index) { VMA_HEAVY_ASSERT(index < m_Count); return m_pArray[index]; }
+    const T& operator[](size_t index) const { VMA_HEAVY_ASSERT(index < m_Count); return m_pArray[index]; }
 
 private:
-    AllocatorT _allocator;
-    T* _Nullable _p_array;
-    size_t _count;
-    size_t _capacity;
+    AllocatorT m_Allocator;
+    T* m_pArray;
+    size_t m_Count;
+    size_t m_Capacity;
 };
 
 #ifndef _VMA_VECTOR_FUNCTIONS
 template<typename T, typename AllocatorT>
+VmaVector<T, AllocatorT>::~VmaVector() { VmaFree(m_Allocator.m_pCallbacks, m_pArray); }
+
+template<typename T, typename AllocatorT>
 VmaVector<T, AllocatorT>::VmaVector(const AllocatorT& allocator)
-    : _allocator(allocator),
-    _p_array(VMA_NULL),
-    _count(0),
-    _capacity(0) {}
+    : m_Allocator(allocator),
+    m_pArray(VMA_NULL),
+    m_Count(0),
+    m_Capacity(0) {}
 
 template<typename T, typename AllocatorT>
 VmaVector<T, AllocatorT>::VmaVector(size_t count, const AllocatorT& allocator)
-    : _allocator(allocator),
-    _p_array(count ? (T*)VmaAllocateArray<T>(allocator._p_callbacks, count) : VMA_NULL),
-    _count(count),
-    _capacity(count) {}
+    : m_Allocator(allocator),
+    m_pArray(count ? (T*)VmaAllocateArray<T>(allocator.m_pCallbacks, count) : VMA_NULL),
+    m_Count(count),
+    m_Capacity(count) {}
 
 template<typename T, typename AllocatorT>
 VmaVector<T, AllocatorT>::VmaVector(const VmaVector& src)
-    : _allocator(src._allocator),
-    _p_array(src._count ? (T*)VmaAllocateArray<T>(src._allocator._p_callbacks, src._count) : VMA_NULL),
-    _count(src._count),
-    _capacity(src._count)
+    : m_Allocator(src.m_Allocator),
+    m_pArray(src.m_Count ? (T*)VmaAllocateArray<T>(src.m_Allocator.m_pCallbacks, src.m_Count) : VMA_NULL),
+    m_Count(src.m_Count),
+    m_Capacity(src.m_Count)
 {
-    if (_count != 0)
+    if (m_Count != 0)
     {
-        memcpy(_p_array, src._p_array, _count * sizeof(T));
+        memcpy(m_pArray, src.m_pArray, m_Count * sizeof(T));
     }
 }
 
@@ -4557,10 +4851,10 @@ VmaVector<T, AllocatorT>& VmaVector<T, AllocatorT>::operator=(const VmaVector& r
 {
     if (&rhs != this)
     {
-        resize(rhs._count);
-        if (_count != 0)
+        resize(rhs.m_Count);
+        if (m_Count != 0)
         {
-            memcpy(_p_array, rhs._p_array, _count * sizeof(T));
+            memcpy(m_pArray, rhs.m_pArray, m_Count * sizeof(T));
         }
     }
     return *this;
@@ -4571,111 +4865,118 @@ void VmaVector<T, AllocatorT>::push_back(const T& src)
 {
     const size_t newIndex = size();
     resize(newIndex + 1);
-    _p_array[newIndex] = src;
+    m_pArray[newIndex] = src;
 }
 
 template<typename T, typename AllocatorT>
 void VmaVector<T, AllocatorT>::reserve(size_t newCapacity, bool freeMemory)
 {
-    newCapacity = VMA_MAX(newCapacity, _count);
+    newCapacity = VMA_MAX(newCapacity, m_Count);
 
-    if ((newCapacity < _capacity) && !freeMemory)
+    if ((newCapacity < m_Capacity) && !freeMemory)
     {
-        newCapacity = _capacity;
+        newCapacity = m_Capacity;
     }
 
-    if (newCapacity != _capacity)
+    if (newCapacity != m_Capacity)
     {
-        T* const newArray = newCapacity ? VmaAllocateArray<T>(_allocator, newCapacity) : VMA_NULL;
-        if (_count != 0)
+        T* const newArray = newCapacity ? VmaAllocateArray<T>(m_Allocator, newCapacity) : VMA_NULL;
+        if (m_Count != 0)
         {
-            memcpy(newArray, _p_array, _count * sizeof(T));
+            memcpy(newArray, m_pArray, m_Count * sizeof(T));
         }
-        VmaFree(_allocator._p_callbacks, _p_array);
-        _capacity = newCapacity;
-        _p_array = newArray;
+        VmaFree(m_Allocator.m_pCallbacks, m_pArray);
+        m_Capacity = newCapacity;
+        m_pArray = newArray;
     }
 }
 
 template<typename T, typename AllocatorT>
 void VmaVector<T, AllocatorT>::resize(size_t newCount)
 {
-    size_t newCapacity = _capacity;
-    if (newCount > _capacity)
+    size_t newCapacity = m_Capacity;
+    if (newCount > m_Capacity)
     {
-        newCapacity = VMA_MAX(newCount, VMA_MAX(_capacity * 3 / 2, (size_t)8));
+        newCapacity = VMA_MAX(newCount, VMA_MAX(m_Capacity * 3 / 2, (size_t)8));
     }
 
-    if (newCapacity != _capacity)
+    if (newCapacity != m_Capacity)
     {
-        T* const newArray = newCapacity ? VmaAllocateArray<T>(_allocator._p_callbacks, newCapacity) : VMA_NULL;
-        const size_t elementsToCopy = VMA_MIN(_count, newCount);
+        VMA_HEAVY_ASSERT(newCapacity > 0);
+        T* const newArray = VmaAllocateArray<T>(m_Allocator.m_pCallbacks, newCapacity);
+        const size_t elementsToCopy = VMA_MIN(m_Count, newCount);
         if (elementsToCopy != 0)
         {
-            memcpy(newArray, _p_array, elementsToCopy * sizeof(T));
+            memcpy(newArray, m_pArray, elementsToCopy * sizeof(T));
         }
-        VmaFree(_allocator._p_callbacks, _p_array);
-        _capacity = newCapacity;
-        _p_array = newArray;
+        VmaFree(m_Allocator.m_pCallbacks, m_pArray);
+        m_Capacity = newCapacity;
+        m_pArray = newArray;
     }
 
-    _count = newCount;
+    m_Count = newCount;
 }
 
 template<typename T, typename AllocatorT>
 void VmaVector<T, AllocatorT>::shrink_to_fit()
 {
-    if (_capacity > _count)
+    if (m_Capacity > m_Count)
     {
         T* newArray = VMA_NULL;
-        if (_count > 0)
+        if (m_Count > 0)
         {
-            newArray = VmaAllocateArray<T>(_allocator._p_callbacks, _count);
-            memcpy(newArray, _p_array, _count * sizeof(T));
+            newArray = VmaAllocateArray<T>(m_Allocator.m_pCallbacks, m_Count);
+            memcpy(newArray, m_pArray, m_Count * sizeof(T));
         }
-        VmaFree(_allocator._p_callbacks, _p_array);
-        _capacity = _count;
-        _p_array = newArray;
+        VmaFree(m_Allocator.m_pCallbacks, m_pArray);
+        m_Capacity = m_Count;
+        m_pArray = newArray;
     }
 }
 
 template<typename T, typename AllocatorT>
 void VmaVector<T, AllocatorT>::insert(size_t index, const T& src)
 {
-    VMA_HEAVY_ASSERT(index <= _count);
+    VMA_HEAVY_ASSERT(index <= m_Count);
     const size_t oldCount = size();
     resize(oldCount + 1);
     if (index < oldCount)
     {
-        memmove(_p_array + (index + 1), _p_array + index, (oldCount - index) * sizeof(T));
+        memmove(m_pArray + (index + 1), m_pArray + index, (oldCount - index) * sizeof(T));
     }
-    _p_array[index] = src;
+    m_pArray[index] = src;
 }
 
 template<typename T, typename AllocatorT>
 void VmaVector<T, AllocatorT>::remove(size_t index)
 {
-    VMA_HEAVY_ASSERT(index < _count);
+    VMA_HEAVY_ASSERT(index < m_Count);
     const size_t oldCount = size();
     if (index < oldCount - 1)
     {
-        memmove(_p_array + index, _p_array + (index + 1), (oldCount - index - 1) * sizeof(T));
+        memmove(m_pArray + index, m_pArray + (index + 1), (oldCount - index - 1) * sizeof(T));
     }
     resize(oldCount - 1);
 }
 #endif // _VMA_VECTOR_FUNCTIONS
 
+namespace
+{
+
 template<typename T, typename allocatorT>
-static void VmaVectorInsert(VmaVector<T, allocatorT>& vec, size_t index, const T& item)
+void VmaVectorInsert(VmaVector<T, allocatorT>& vec, size_t index, const T& item)
 {
     vec.insert(index, item);
 }
 
 template<typename T, typename allocatorT>
-static void VmaVectorRemove(VmaVector<T, allocatorT>& vec, size_t index)
+void VmaVectorRemove(VmaVector<T, allocatorT>& vec, size_t index)
 {
     vec.remove(index);
 }
+
+} // namespace
+
 #endif // _VMA_VECTOR
 
 #ifndef _VMA_SMALL_VECTOR
@@ -4691,7 +4992,7 @@ class VmaSmallVector
 {
 public:
     typedef T value_type;
-    typedef T* _Nullable iterator;
+    typedef T* iterator;
 
     explicit VmaSmallVector(const AllocatorT& allocator);
     VmaSmallVector(size_t count, const AllocatorT& allocator);
@@ -4701,20 +5002,20 @@ public:
     VmaSmallVector<T, AllocatorT, N>& operator=(const VmaSmallVector<SrcT, SrcAllocatorT, SrcN>&) = delete;
     ~VmaSmallVector() = default;
 
-    bool empty() const { return _count == 0; }
-    size_t size() const { return _count; }
-    T* _Nullable data() { return _count > N ? _dynamic_array.data() : _static_array; }
-    T& front() { VMA_HEAVY_ASSERT(_count > 0); return data()[0]; }
-    T& back() { VMA_HEAVY_ASSERT(_count > 0); return data()[_count - 1]; }
-    const T* _Nullable data() const { return _count > N ? _dynamic_array.data() : _static_array; }
-    const T& front() const { VMA_HEAVY_ASSERT(_count > 0); return data()[0]; }
-    const T& back() const { VMA_HEAVY_ASSERT(_count > 0); return data()[_count - 1]; }
+    bool empty() const { return m_Count == 0; }
+    size_t size() const { return m_Count; }
+    T* data() { return m_Count > N ? m_DynamicArray.data() : m_StaticArray; }
+    T& front() { VMA_HEAVY_ASSERT(m_Count > 0); return data()[0]; }
+    T& back() { VMA_HEAVY_ASSERT(m_Count > 0); return data()[m_Count - 1]; }
+    const T* data() const { return m_Count > N ? m_DynamicArray.data() : m_StaticArray; }
+    const T& front() const { VMA_HEAVY_ASSERT(m_Count > 0); return data()[0]; }
+    const T& back() const { VMA_HEAVY_ASSERT(m_Count > 0); return data()[m_Count - 1]; }
 
     iterator begin() { return data(); }
-    iterator end() { return data() + _count; }
+    iterator end() { return data() + m_Count; }
 
-    void pop_front() { VMA_HEAVY_ASSERT(_count > 0); remove(0); }
-    void pop_back() { VMA_HEAVY_ASSERT(_count > 0); resize(size() - 1); }
+    void pop_front() { VMA_HEAVY_ASSERT(m_Count > 0); remove(0); }
+    void pop_back() { VMA_HEAVY_ASSERT(m_Count > 0); resize(size() - 1); }
     void push_front(const T& src) { insert(0, src); }
 
     void push_back(const T& src);
@@ -4723,25 +5024,25 @@ public:
     void insert(size_t index, const T& src);
     void remove(size_t index);
 
-    T& operator[](size_t index) { VMA_HEAVY_ASSERT(index < _count); return data()[index]; }
-    const T& operator[](size_t index) const { VMA_HEAVY_ASSERT(index < _count); return data()[index]; }
+    T& operator[](size_t index) { VMA_HEAVY_ASSERT(index < m_Count); return data()[index]; }
+    const T& operator[](size_t index) const { VMA_HEAVY_ASSERT(index < m_Count); return data()[index]; }
 
 private:
-    size_t _count;
-    T _static_array[N]; // Used when _size <= N
-    VmaVector<T, AllocatorT> _dynamic_array; // Used when _size > N
+    size_t m_Count;
+    T m_StaticArray[N]; // Used when m_Size <= N
+    VmaVector<T, AllocatorT> m_DynamicArray; // Used when m_Size > N
 };
 
 #ifndef _VMA_SMALL_VECTOR_FUNCTIONS
 template<typename T, typename AllocatorT, size_t N>
 VmaSmallVector<T, AllocatorT, N>::VmaSmallVector(const AllocatorT& allocator)
-    : _count(0),
-    _dynamic_array(allocator) {}
+    : m_Count(0),
+    m_DynamicArray(allocator) {}
 
 template<typename T, typename AllocatorT, size_t N>
 VmaSmallVector<T, AllocatorT, N>::VmaSmallVector(size_t count, const AllocatorT& allocator)
-    : _count(count),
-    _dynamic_array(count > N ? count : 0, allocator) {}
+    : m_Count(count),
+    m_DynamicArray(count > N ? count : 0, allocator) {}
 
 template<typename T, typename AllocatorT, size_t N>
 void VmaSmallVector<T, AllocatorT, N>::push_back(const T& src)
@@ -4754,65 +5055,65 @@ void VmaSmallVector<T, AllocatorT, N>::push_back(const T& src)
 template<typename T, typename AllocatorT, size_t N>
 void VmaSmallVector<T, AllocatorT, N>::resize(size_t newCount, bool freeMemory)
 {
-    if (newCount > N && _count > N)
+    if (newCount > N && m_Count > N)
     {
-        // Any direction, staying in _dynamic_array
-        _dynamic_array.resize(newCount);
+        // Any direction, staying in m_DynamicArray
+        m_DynamicArray.resize(newCount);
         if (freeMemory)
         {
-            _dynamic_array.shrink_to_fit();
+            m_DynamicArray.shrink_to_fit();
         }
     }
-    else if (newCount > N && _count <= N)
+    else if (newCount > N && m_Count <= N)
     {
-        // Growing, moving from _static_array to _dynamic_array
-        _dynamic_array.resize(newCount);
-        if (_count > 0)
+        // Growing, moving from m_StaticArray to m_DynamicArray
+        m_DynamicArray.resize(newCount);
+        if (m_Count > 0)
         {
-            memcpy(_dynamic_array.data(), _static_array, _count * sizeof(T));
+            memcpy(m_DynamicArray.data(), m_StaticArray, m_Count * sizeof(T));
         }
     }
-    else if (newCount <= N && _count > N)
+    else if (newCount <= N && m_Count > N)
     {
-        // Shrinking, moving from _dynamic_array to _static_array
+        // Shrinking, moving from m_DynamicArray to m_StaticArray
         if (newCount > 0)
         {
-            memcpy(_static_array, _dynamic_array.data(), newCount * sizeof(T));
+            memcpy(m_StaticArray, m_DynamicArray.data(), newCount * sizeof(T));
         }
-        _dynamic_array.resize(0);
+        m_DynamicArray.resize(0);
         if (freeMemory)
         {
-            _dynamic_array.shrink_to_fit();
+            m_DynamicArray.shrink_to_fit();
         }
     }
     else
     {
-        // Any direction, staying in _static_array - nothing to do here
+        // Any direction, staying in m_StaticArray - nothing to do here
     }
-    _count = newCount;
+    m_Count = newCount;
 }
 
 template<typename T, typename AllocatorT, size_t N>
 void VmaSmallVector<T, AllocatorT, N>::clear(bool freeMemory)
 {
-    _dynamic_array.clear();
+    m_DynamicArray.clear();
     if (freeMemory)
     {
-        _dynamic_array.shrink_to_fit();
+        m_DynamicArray.shrink_to_fit();
     }
-    _count = 0;
+    m_Count = 0;
 }
 
 template<typename T, typename AllocatorT, size_t N>
 void VmaSmallVector<T, AllocatorT, N>::insert(size_t index, const T& src)
 {
-    VMA_HEAVY_ASSERT(index <= _count);
+    VMA_HEAVY_ASSERT(index <= m_Count);
     const size_t oldCount = size();
     resize(oldCount + 1);
     T* const dataPtr = data();
     if (index < oldCount)
     {
-        //  I know, this could be more optimal for case where memmove can be memcpy directly from _static_array to _dynamic_array.
+        //  I know, this could be more optimal for case where memmove can be memcpy directly from m_StaticArray to m_DynamicArray.
         memmove(dataPtr + (index + 1), dataPtr + index, (oldCount - index) * sizeof(T));
     }
     dataPtr[index] = src;
@@ -4821,11 +5122,11 @@ void VmaSmallVector<T, AllocatorT, N>::insert(size_t index, const T& src)
 template<typename T, typename AllocatorT, size_t N>
 void VmaSmallVector<T, AllocatorT, N>::remove(size_t index)
 {
-    VMA_HEAVY_ASSERT(index < _count);
+    VMA_HEAVY_ASSERT(index < m_Count);
     const size_t oldCount = size();
     if (index < oldCount - 1)
     {
-        //  I know, this could be more optimal for case where memmove can be memcpy directly from _dynamic_array to _static_array.
+        //  I know, this could be more optimal for case where memmove can be memcpy directly from m_DynamicArray to m_StaticArray.
         T* const dataPtr = data();
         memmove(dataPtr + index, dataPtr + (index + 1), (oldCount - index - 1) * sizeof(T));
     }
@@ -4847,8 +5148,8 @@ class VmaPoolAllocator
 public:
     VmaPoolAllocator(const VkAllocationCallbacks* pAllocationCallbacks, uint32_t firstBlockCapacity);
     ~VmaPoolAllocator();
-    template<typename... Types> T* alloc(Types&&... args);
-    void free(T* ptr);
+    template<typename... Types> T* Alloc(Types&&... args);
+    void Free(T* ptr);
 
 private:
     union Item
@@ -4863,37 +5164,37 @@ private:
         uint32_t FirstFreeIndex;
     };
 
-    const VkAllocationCallbacks* _p_allocation_callbacks;
-    const uint32_t _first_block_capacity;
-    VmaVector<ItemBlock, VmaStlAllocator<ItemBlock>> _item_blocks;
+    const VkAllocationCallbacks* m_pAllocationCallbacks;
+    const uint32_t m_FirstBlockCapacity;
+    VmaVector<ItemBlock, VmaStlAllocator<ItemBlock>> m_ItemBlocks;
 
-    ItemBlock& create_new_block();
+    ItemBlock& CreateNewBlock();
 };
 
 #ifndef _VMA_POOL_ALLOCATOR_FUNCTIONS
 template<typename T>
 VmaPoolAllocator<T>::VmaPoolAllocator(const VkAllocationCallbacks* pAllocationCallbacks, uint32_t firstBlockCapacity)
-    : _p_allocation_callbacks(pAllocationCallbacks),
-    _first_block_capacity(firstBlockCapacity),
-    _item_blocks(VmaStlAllocator<ItemBlock>(pAllocationCallbacks))
+    : m_pAllocationCallbacks(pAllocationCallbacks),
+    m_FirstBlockCapacity(firstBlockCapacity),
+    m_ItemBlocks(VmaStlAllocator<ItemBlock>(pAllocationCallbacks))
 {
-    VMA_ASSERT(_first_block_capacity > 1);
+    VMA_ASSERT(m_FirstBlockCapacity > 1);
 }
 
 template<typename T>
 VmaPoolAllocator<T>::~VmaPoolAllocator()
 {
-    for (size_t i = _item_blocks.size(); i--;)
-        vma_delete_array(_p_allocation_callbacks, _item_blocks[i].pItems, _item_blocks[i].Capacity);
-    _item_blocks.clear();
+    for (size_t i = m_ItemBlocks.size(); i--;)
+        vma_delete_array(m_pAllocationCallbacks, m_ItemBlocks[i].pItems, m_ItemBlocks[i].Capacity);
+    m_ItemBlocks.clear();
 }
 
 template<typename T>
-template<typename... Types> T* VmaPoolAllocator<T>::alloc(Types&&... args)
+template<typename... Types> T* VmaPoolAllocator<T>::Alloc(Types&&... args)
 {
-    for (size_t i = _item_blocks.size(); i--; )
+    for (size_t i = m_ItemBlocks.size(); i--; )
     {
-        ItemBlock& block = _item_blocks[i];
+        ItemBlock& block = m_ItemBlocks[i];
         // This block has some free items: Use first one.
         if (block.FirstFreeIndex != UINT32_MAX)
         {
@@ -4906,7 +5207,7 @@ template<typename... Types> T* VmaPoolAllocator<T>::alloc(Types&&... args)
     }
 
     // No block has free item: Create new one and use it.
-    ItemBlock& newBlock = create_new_block();
+    ItemBlock& newBlock = CreateNewBlock();
     Item* const pItem = &newBlock.pItems[0];
     newBlock.FirstFreeIndex = pItem->NextFreeIndex;
     T* result = (T*)&pItem->Value;
@@ -4915,12 +5216,12 @@ template<typename... Types> T* VmaPoolAllocator<T>::alloc(Types&&... args)
 }
 
 template<typename T>
-void VmaPoolAllocator<T>::free(T* ptr)
+void VmaPoolAllocator<T>::Free(T* ptr)
 {
     // Search all memory blocks to find ptr.
-    for (size_t i = _item_blocks.size(); i--; )
+    for (size_t i = m_ItemBlocks.size(); i--; )
     {
-        ItemBlock& block = _item_blocks[i];
+        ItemBlock& block = m_ItemBlocks[i];
 
         // Casting to union.
         Item* pItemPtr = VMA_NULL;
@@ -4940,25 +5241,25 @@ void VmaPoolAllocator<T>::free(T* ptr)
 }
 
 template<typename T>
-typename VmaPoolAllocator<T>::ItemBlock& VmaPoolAllocator<T>::create_new_block()
+typename VmaPoolAllocator<T>::ItemBlock& VmaPoolAllocator<T>::CreateNewBlock()
 {
-    const uint32_t newBlockCapacity = _item_blocks.empty() ?
-        _first_block_capacity : _item_blocks.back().Capacity * 3 / 2;
+    const uint32_t newBlockCapacity = m_ItemBlocks.empty() ?
+        m_FirstBlockCapacity : m_ItemBlocks.back().Capacity * 3 / 2;
 
     const ItemBlock newBlock =
     {
-        vma_new_array(_p_allocation_callbacks, Item, newBlockCapacity),
+        vma_new_array(m_pAllocationCallbacks, Item, newBlockCapacity),
         newBlockCapacity,
         0
     };
 
-    _item_blocks.push_back(newBlock);
+    m_ItemBlocks.push_back(newBlock);
 
     // Setup singly-linked list of all free items in this block.
     for (uint32_t i = 0; i < newBlockCapacity - 1; ++i)
         newBlock.pItems[i].NextFreeIndex = i + 1;
     newBlock.pItems[newBlockCapacity - 1].NextFreeIndex = UINT32_MAX;
-    return _item_blocks.back();
+    return m_ItemBlocks.back();
 }
 #endif // _VMA_POOL_ALLOCATOR_FUNCTIONS
 #endif // _VMA_POOL_ALLOCATOR
@@ -4982,164 +5283,164 @@ public:
 
     explicit VmaRawList(const VkAllocationCallbacks* pAllocationCallbacks);
     // Intentionally not calling Clear, because that would be unnecessary
-    // computations to return all items to _item_allocator as free.
+    // computations to return all items to m_ItemAllocator as free.
     ~VmaRawList() = default;
 
-    size_t get_count() const { return _count; }
-    bool is_empty() const { return _count == 0; }
+    size_t GetCount() const { return m_Count; }
+    bool IsEmpty() const { return m_Count == 0; }
 
-    ItemType* front() { return _p_front; }
-    ItemType* back() { return _p_back; }
-    const ItemType* front() const { return _p_front; }
-    const ItemType* back() const { return _p_back; }
+    ItemType* Front() { return m_pFront; }
+    ItemType* Back() { return m_pBack; }
+    const ItemType* Front() const { return m_pFront; }
+    const ItemType* Back() const { return m_pBack; }
 
-    ItemType* push_front();
-    ItemType* push_back();
-    ItemType* push_front(const T& value);
-    ItemType* push_back(const T& value);
-    void pop_front();
-    void pop_back();
+    ItemType* PushFront();
+    ItemType* PushBack();
+    ItemType* PushFront(const T& value);
+    ItemType* PushBack(const T& value);
+    void PopFront();
+    void PopBack();
 
     // Item can be null - it means PushBack.
-    ItemType* insert_before(ItemType* pItem);
+    ItemType* InsertBefore(ItemType* pItem);
     // Item can be null - it means PushFront.
-    ItemType* insert_after(ItemType* pItem);
-    ItemType* insert_before(ItemType* pItem, const T& value);
-    ItemType* insert_after(ItemType* pItem, const T& value);
+    ItemType* InsertAfter(ItemType* pItem);
+    ItemType* InsertBefore(ItemType* pItem, const T& value);
+    ItemType* InsertAfter(ItemType* pItem, const T& value);
 
-    void clear();
-    void remove(ItemType* pItem);
+    void Clear();
+    void Remove(ItemType* pItem);
 
 private:
-    const VkAllocationCallbacks* const _p_allocation_callbacks;
-    VmaPoolAllocator<ItemType> _item_allocator;
-    ItemType* _p_front;
-    ItemType* _p_back;
-    size_t _count;
+    const VkAllocationCallbacks* const m_pAllocationCallbacks;
+    VmaPoolAllocator<ItemType> m_ItemAllocator;
+    ItemType* m_pFront;
+    ItemType* m_pBack;
+    size_t m_Count;
 };
 
 #ifndef _VMA_RAW_LIST_FUNCTIONS
 template<typename T>
 VmaRawList<T>::VmaRawList(const VkAllocationCallbacks* pAllocationCallbacks)
-    : _p_allocation_callbacks(pAllocationCallbacks),
-    _item_allocator(pAllocationCallbacks, 128),
-    _p_front(VMA_NULL),
-    _p_back(VMA_NULL),
-    _count(0) {}
+    : m_pAllocationCallbacks(pAllocationCallbacks),
+    m_ItemAllocator(pAllocationCallbacks, 128),
+    m_pFront(VMA_NULL),
+    m_pBack(VMA_NULL),
+    m_Count(0) {}
 
 template<typename T>
-VmaListItem<T>* VmaRawList<T>::push_front()
+VmaListItem<T>* VmaRawList<T>::PushFront()
 {
-    ItemType* const pNewItem = _item_allocator.alloc();
+    ItemType* const pNewItem = m_ItemAllocator.Alloc();
     pNewItem->pPrev = VMA_NULL;
-    if (is_empty())
+    if (IsEmpty())
     {
         pNewItem->pNext = VMA_NULL;
-        _p_front = pNewItem;
-        _p_back = pNewItem;
-        _count = 1;
+        m_pFront = pNewItem;
+        m_pBack = pNewItem;
+        m_Count = 1;
     }
     else
     {
-        pNewItem->pNext = _p_front;
-        _p_front->pPrev = pNewItem;
-        _p_front = pNewItem;
-        ++_count;
+        pNewItem->pNext = m_pFront;
+        m_pFront->pPrev = pNewItem;
+        m_pFront = pNewItem;
+        ++m_Count;
     }
     return pNewItem;
 }
 
 template<typename T>
-VmaListItem<T>* VmaRawList<T>::push_back()
+VmaListItem<T>* VmaRawList<T>::PushBack()
 {
-    ItemType* const pNewItem = _item_allocator.alloc();
+    ItemType* const pNewItem = m_ItemAllocator.Alloc();
     pNewItem->pNext = VMA_NULL;
-    if(is_empty())
+    if(IsEmpty())
     {
         pNewItem->pPrev = VMA_NULL;
-        _p_front = pNewItem;
-        _p_back = pNewItem;
-        _count = 1;
+        m_pFront = pNewItem;
+        m_pBack = pNewItem;
+        m_Count = 1;
     }
     else
     {
-        pNewItem->pPrev = _p_back;
-        _p_back->pNext = pNewItem;
-        _p_back = pNewItem;
-        ++_count;
+        pNewItem->pPrev = m_pBack;
+        m_pBack->pNext = pNewItem;
+        m_pBack = pNewItem;
+        ++m_Count;
     }
     return pNewItem;
 }
 
 template<typename T>
-VmaListItem<T>* VmaRawList<T>::push_front(const T& value)
+VmaListItem<T>* VmaRawList<T>::PushFront(const T& value)
 {
-    ItemType* const pNewItem = push_front();
+    ItemType* const pNewItem = PushFront();
     pNewItem->Value = value;
     return pNewItem;
 }
 
 template<typename T>
-VmaListItem<T>* VmaRawList<T>::push_back(const T& value)
+VmaListItem<T>* VmaRawList<T>::PushBack(const T& value)
 {
-    ItemType* const pNewItem = push_back();
+    ItemType* const pNewItem = PushBack();
     pNewItem->Value = value;
     return pNewItem;
 }
 
 template<typename T>
-void VmaRawList<T>::pop_front()
+void VmaRawList<T>::PopFront()
 {
-    VMA_HEAVY_ASSERT(_count > 0);
-    ItemType* const pFrontItem = _p_front;
+    VMA_HEAVY_ASSERT(m_Count > 0);
+    ItemType* const pFrontItem = m_pFront;
     ItemType* const pNextItem = pFrontItem->pNext;
     if (pNextItem != VMA_NULL)
     {
         pNextItem->pPrev = VMA_NULL;
     }
-    _p_front = pNextItem;
-    _item_allocator.free(pFrontItem);
-    --_count;
+    m_pFront = pNextItem;
+    m_ItemAllocator.Free(pFrontItem);
+    --m_Count;
 }
 
 template<typename T>
-void VmaRawList<T>::pop_back()
+void VmaRawList<T>::PopBack()
 {
-    VMA_HEAVY_ASSERT(_count > 0);
-    ItemType* const pBackItem = _p_back;
+    VMA_HEAVY_ASSERT(m_Count > 0);
+    ItemType* const pBackItem = m_pBack;
     ItemType* const pPrevItem = pBackItem->pPrev;
     if(pPrevItem != VMA_NULL)
     {
         pPrevItem->pNext = VMA_NULL;
     }
-    _p_back = pPrevItem;
-    _item_allocator.free(pBackItem);
-    --_count;
+    m_pBack = pPrevItem;
+    m_ItemAllocator.Free(pBackItem);
+    --m_Count;
 }
 
 template<typename T>
-void VmaRawList<T>::clear()
+void VmaRawList<T>::Clear()
 {
-    if (!is_empty())
+    if (!IsEmpty())
     {
-        ItemType* pItem = _p_back;
+        ItemType* pItem = m_pBack;
         while (pItem != VMA_NULL)
         {
             ItemType* const pPrevItem = pItem->pPrev;
-            _item_allocator.free(pItem);
+            m_ItemAllocator.Free(pItem);
             pItem = pPrevItem;
         }
-        _p_front = VMA_NULL;
-        _p_back = VMA_NULL;
-        _count = 0;
+        m_pFront = VMA_NULL;
+        m_pBack = VMA_NULL;
+        m_Count = 0;
     }
 }
 
 template<typename T>
-void VmaRawList<T>::remove(ItemType* pItem)
+void VmaRawList<T>::Remove(ItemType* pItem)
 {
     VMA_HEAVY_ASSERT(pItem != VMA_NULL);
-    VMA_HEAVY_ASSERT(_count > 0);
+    VMA_HEAVY_ASSERT(m_Count > 0);
 
     if(pItem->pPrev != VMA_NULL)
     {
@@ -5147,8 +5448,8 @@ void VmaRawList<T>::remove(ItemType* pItem)
     }
     else
     {
-        VMA_HEAVY_ASSERT(_p_front == pItem);
-        _p_front = pItem->pNext;
+        VMA_HEAVY_ASSERT(m_pFront == pItem);
+        m_pFront = pItem->pNext;
     }
 
     if(pItem->pNext != VMA_NULL)
@@ -5157,21 +5458,21 @@ void VmaRawList<T>::remove(ItemType* pItem)
     }
     else
     {
-        VMA_HEAVY_ASSERT(_p_back == pItem);
-        _p_back = pItem->pPrev;
+        VMA_HEAVY_ASSERT(m_pBack == pItem);
+        m_pBack = pItem->pPrev;
     }
 
-    _item_allocator.free(pItem);
-    --_count;
+    m_ItemAllocator.Free(pItem);
+    --m_Count;
 }
 
 template<typename T>
-VmaListItem<T>* VmaRawList<T>::insert_before(ItemType* pItem)
+VmaListItem<T>* VmaRawList<T>::InsertBefore(ItemType* pItem)
 {
     if(pItem != VMA_NULL)
     {
         ItemType* const prevItem = pItem->pPrev;
-        ItemType* const newItem = _item_allocator.alloc();
+        ItemType* const newItem = m_ItemAllocator.Alloc();
         newItem->pPrev = prevItem;
         newItem->pNext = pItem;
         pItem->pPrev = newItem;
@@ -5181,22 +5482,22 @@ VmaListItem<T>* VmaRawList<T>::insert_before(ItemType* pItem)
         }
         else
         {
-            VMA_HEAVY_ASSERT(_p_front == pItem);
-            _p_front = newItem;
+            VMA_HEAVY_ASSERT(m_pFront == pItem);
+            m_pFront = newItem;
         }
-        ++_count;
+        ++m_Count;
         return newItem;
     }
-    return push_back();
+    return PushBack();
 }
 
 template<typename T>
-VmaListItem<T>* VmaRawList<T>::insert_after(ItemType* pItem)
+VmaListItem<T>* VmaRawList<T>::InsertAfter(ItemType* pItem)
 {
     if(pItem != VMA_NULL)
     {
         ItemType* const nextItem = pItem->pNext;
-        ItemType* const newItem = _item_allocator.alloc();
+        ItemType* const newItem = m_ItemAllocator.Alloc();
         newItem->pNext = nextItem;
         newItem->pPrev = pItem;
         pItem->pNext = newItem;
@@ -5206,27 +5507,27 @@ VmaListItem<T>* VmaRawList<T>::insert_after(ItemType* pItem)
         }
         else
         {
-            VMA_HEAVY_ASSERT(_p_back == pItem);
-            _p_back = newItem;
+            VMA_HEAVY_ASSERT(m_pBack == pItem);
+            m_pBack = newItem;
         }
-        ++_count;
+        ++m_Count;
         return newItem;
     }
-    return push_front();
+    return PushFront();
 }
 
 template<typename T>
-VmaListItem<T>* VmaRawList<T>::insert_before(ItemType* pItem, const T& value)
+VmaListItem<T>* VmaRawList<T>::InsertBefore(ItemType* pItem, const T& value)
 {
-    ItemType* const newItem = insert_before(pItem);
+    ItemType* const newItem = InsertBefore(pItem);
     newItem->Value = value;
     return newItem;
 }
 
 template<typename T>
-VmaListItem<T>* VmaRawList<T>::insert_after(ItemType* pItem, const T& value)
+VmaListItem<T>* VmaRawList<T>::InsertAfter(ItemType* pItem, const T& value)
 {
-    ItemType* const newItem = insert_after(pItem);
+    ItemType* const newItem = InsertAfter(pItem);
     newItem->Value = value;
     return newItem;
 }
@@ -5248,155 +5549,155 @@ public:
         friend class const_iterator;
         friend class VmaList<T, AllocatorT>;
     public:
-        iterator() :  _p_list(VMA_NULL), _p_item(VMA_NULL) {}
-        explicit iterator(const reverse_iterator& src) : _p_list(src._p_list), _p_item(src._p_item) {}
+        iterator() :  m_pList(VMA_NULL), m_pItem(VMA_NULL) {}
+        explicit iterator(const reverse_iterator& src) : m_pList(src.m_pList), m_pItem(src.m_pItem) {}
 
-        T& operator*() const { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); return _p_item->Value; }
-        T* operator->() const { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); return &_p_item->Value; }
+        T& operator*() const { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); return m_pItem->Value; }
+        T* operator->() const { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); return &m_pItem->Value; }
 
-        bool operator==(const iterator& rhs) const { VMA_HEAVY_ASSERT(_p_list == rhs._p_list); return _p_item == rhs._p_item; }
-        bool operator!=(const iterator& rhs) const { VMA_HEAVY_ASSERT(_p_list == rhs._p_list); return _p_item != rhs._p_item; }
+        bool operator==(const iterator& rhs) const { VMA_HEAVY_ASSERT(m_pList == rhs.m_pList); return m_pItem == rhs.m_pItem; }
+        bool operator!=(const iterator& rhs) const { VMA_HEAVY_ASSERT(m_pList == rhs.m_pList); return m_pItem != rhs.m_pItem; }
 
         const iterator operator++(int) { iterator result = *this; ++*this; return result; }
         const iterator operator--(int) { iterator result = *this; --*this; return result; }
 
-        iterator& operator++() { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); _p_item = _p_item->pNext; return *this; }
+        iterator& operator++() { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); m_pItem = m_pItem->pNext; return *this; }
         iterator& operator--();
 
     private:
-        VmaRawList<T>* _p_list;
-        VmaListItem<T>* _p_item;
+        VmaRawList<T>* m_pList;
+        VmaListItem<T>* m_pItem;
 
-        iterator(VmaRawList<T>* pList, VmaListItem<T>* pItem) : _p_list(pList),  _p_item(pItem) {}
+        iterator(VmaRawList<T>* pList, VmaListItem<T>* pItem) : m_pList(pList),  m_pItem(pItem) {}
     };
     class reverse_iterator
     {
         friend class const_reverse_iterator;
         friend class VmaList<T, AllocatorT>;
     public:
-        reverse_iterator() : _p_list(VMA_NULL), _p_item(VMA_NULL) {}
-        explicit reverse_iterator(const iterator& src) : _p_list(src._p_list), _p_item(src._p_item) {}
+        reverse_iterator() : m_pList(VMA_NULL), m_pItem(VMA_NULL) {}
+        explicit reverse_iterator(const iterator& src) : m_pList(src.m_pList), m_pItem(src.m_pItem) {}
 
-        T& operator*() const { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); return _p_item->Value; }
-        T* operator->() const { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); return &_p_item->Value; }
+        T& operator*() const { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); return m_pItem->Value; }
+        T* operator->() const { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); return &m_pItem->Value; }
 
-        bool operator==(const reverse_iterator& rhs) const { VMA_HEAVY_ASSERT(_p_list == rhs._p_list); return _p_item == rhs._p_item; }
-        bool operator!=(const reverse_iterator& rhs) const { VMA_HEAVY_ASSERT(_p_list == rhs._p_list); return _p_item != rhs._p_item; }
+        bool operator==(const reverse_iterator& rhs) const { VMA_HEAVY_ASSERT(m_pList == rhs.m_pList); return m_pItem == rhs.m_pItem; }
+        bool operator!=(const reverse_iterator& rhs) const { VMA_HEAVY_ASSERT(m_pList == rhs.m_pList); return m_pItem != rhs.m_pItem; }
 
         const reverse_iterator operator++(int) { reverse_iterator result = *this; ++* this; return result; }
         const reverse_iterator operator--(int) { reverse_iterator result = *this; --* this; return result; }
 
-        reverse_iterator& operator++() { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); _p_item = _p_item->pPrev; return *this; }
+        reverse_iterator& operator++() { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); m_pItem = m_pItem->pPrev; return *this; }
         reverse_iterator& operator--();
 
     private:
-        VmaRawList<T>* _p_list;
-        VmaListItem<T>* _p_item;
+        VmaRawList<T>* m_pList;
+        VmaListItem<T>* m_pItem;
 
-        reverse_iterator(VmaRawList<T>* pList, VmaListItem<T>* pItem) : _p_list(pList),  _p_item(pItem) {}
+        reverse_iterator(VmaRawList<T>* pList, VmaListItem<T>* pItem) : m_pList(pList),  m_pItem(pItem) {}
     };
     class const_iterator
     {
         friend class VmaList<T, AllocatorT>;
     public:
-        const_iterator() : _p_list(VMA_NULL), _p_item(VMA_NULL) {}
-        explicit const_iterator(const iterator& src) : _p_list(src._p_list), _p_item(src._p_item) {}
-        explicit const_iterator(const reverse_iterator& src) : _p_list(src._p_list), _p_item(src._p_item) {}
+        const_iterator() : m_pList(VMA_NULL), m_pItem(VMA_NULL) {}
+        explicit const_iterator(const iterator& src) : m_pList(src.m_pList), m_pItem(src.m_pItem) {}
+        explicit const_iterator(const reverse_iterator& src) : m_pList(src.m_pList), m_pItem(src.m_pItem) {}
 
-        iterator drop_const() { return { const_cast<VmaRawList<T>*>(_p_list), const_cast<VmaListItem<T>*>(_p_item) }; }
+        iterator drop_const() { return { const_cast<VmaRawList<T>*>(m_pList), const_cast<VmaListItem<T>*>(m_pItem) }; }
 
-        const T& operator*() const { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); return _p_item->Value; }
-        const T* operator->() const { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); return &_p_item->Value; }
+        const T& operator*() const { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); return m_pItem->Value; }
+        const T* operator->() const { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); return &m_pItem->Value; }
 
-        bool operator==(const const_iterator& rhs) const { VMA_HEAVY_ASSERT(_p_list == rhs._p_list); return _p_item == rhs._p_item; }
-        bool operator!=(const const_iterator& rhs) const { VMA_HEAVY_ASSERT(_p_list == rhs._p_list); return _p_item != rhs._p_item; }
+        bool operator==(const const_iterator& rhs) const { VMA_HEAVY_ASSERT(m_pList == rhs.m_pList); return m_pItem == rhs.m_pItem; }
+        bool operator!=(const const_iterator& rhs) const { VMA_HEAVY_ASSERT(m_pList == rhs.m_pList); return m_pItem != rhs.m_pItem; }
 
         const const_iterator operator++(int) { const_iterator result = *this; ++* this; return result; }
         const const_iterator operator--(int) { const_iterator result = *this; --* this; return result; }
 
-        const_iterator& operator++() { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); _p_item = _p_item->pNext; return *this; }
+        const_iterator& operator++() { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); m_pItem = m_pItem->pNext; return *this; }
         const_iterator& operator--();
 
     private:
-        const VmaRawList<T>* _p_list;
-        const VmaListItem<T>* _p_item;
+        const VmaRawList<T>* m_pList;
+        const VmaListItem<T>* m_pItem;
 
-        const_iterator(const VmaRawList<T>* pList, const VmaListItem<T>* pItem) : _p_list(pList), _p_item(pItem) {}
+        const_iterator(const VmaRawList<T>* pList, const VmaListItem<T>* pItem) : m_pList(pList), m_pItem(pItem) {}
     };
     class const_reverse_iterator
     {
         friend class VmaList<T, AllocatorT>;
     public:
-        const_reverse_iterator() : _p_list(VMA_NULL), _p_item(VMA_NULL) {}
-        explicit const_reverse_iterator(const reverse_iterator& src) : _p_list(src._p_list), _p_item(src._p_item) {}
-        explicit const_reverse_iterator(const iterator& src) : _p_list(src._p_list), _p_item(src._p_item) {}
+        const_reverse_iterator() : m_pList(VMA_NULL), m_pItem(VMA_NULL) {}
+        explicit const_reverse_iterator(const reverse_iterator& src) : m_pList(src.m_pList), m_pItem(src.m_pItem) {}
+        explicit const_reverse_iterator(const iterator& src) : m_pList(src.m_pList), m_pItem(src.m_pItem) {}
 
-        reverse_iterator drop_const() { return { const_cast<VmaRawList<T>*>(_p_list), const_cast<VmaListItem<T>*>(_p_item) }; }
+        reverse_iterator drop_const() { return { const_cast<VmaRawList<T>*>(m_pList), const_cast<VmaListItem<T>*>(m_pItem) }; }
 
-        const T& operator*() const { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); return _p_item->Value; }
-        const T* operator->() const { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); return &_p_item->Value; }
+        const T& operator*() const { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); return m_pItem->Value; }
+        const T* operator->() const { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); return &m_pItem->Value; }
 
-        bool operator==(const const_reverse_iterator& rhs) const { VMA_HEAVY_ASSERT(_p_list == rhs._p_list); return _p_item == rhs._p_item; }
-        bool operator!=(const const_reverse_iterator& rhs) const { VMA_HEAVY_ASSERT(_p_list == rhs._p_list); return _p_item != rhs._p_item; }
+        bool operator==(const const_reverse_iterator& rhs) const { VMA_HEAVY_ASSERT(m_pList == rhs.m_pList); return m_pItem == rhs.m_pItem; }
+        bool operator!=(const const_reverse_iterator& rhs) const { VMA_HEAVY_ASSERT(m_pList == rhs.m_pList); return m_pItem != rhs.m_pItem; }
 
         const const_reverse_iterator operator++(int) { const_reverse_iterator result = *this; ++* this; return result; }
         const const_reverse_iterator operator--(int) { const_reverse_iterator result = *this; --* this; return result; }
 
-        const_reverse_iterator& operator++() { VMA_HEAVY_ASSERT(_p_item != VMA_NULL); _p_item = _p_item->pPrev; return *this; }
+        const_reverse_iterator& operator++() { VMA_HEAVY_ASSERT(m_pItem != VMA_NULL); m_pItem = m_pItem->pPrev; return *this; }
         const_reverse_iterator& operator--();
 
     private:
-        const VmaRawList<T>* _p_list;
-        const VmaListItem<T>* _p_item;
+        const VmaRawList<T>* m_pList;
+        const VmaListItem<T>* m_pItem;
 
-        const_reverse_iterator(const VmaRawList<T>* pList, const VmaListItem<T>* pItem) : _p_list(pList), _p_item(pItem) {}
+        const_reverse_iterator(const VmaRawList<T>* pList, const VmaListItem<T>* pItem) : m_pList(pList), m_pItem(pItem) {}
     };
 
-    explicit VmaList(const AllocatorT& allocator) : _raw_list(allocator._p_callbacks) {}
+    explicit VmaList(const AllocatorT& allocator) : m_RawList(allocator.m_pCallbacks) {}
 
-    bool empty() const { return _raw_list.is_empty(); }
-    size_t size() const { return _raw_list.get_count(); }
+    bool empty() const { return m_RawList.IsEmpty(); }
+    size_t size() const { return m_RawList.GetCount(); }
 
-    iterator begin() { return iterator(&_raw_list, _raw_list.front()); }
-    iterator end() { return iterator(&_raw_list, VMA_NULL); }
+    iterator begin() { return iterator(&m_RawList, m_RawList.Front()); }
+    iterator end() { return iterator(&m_RawList, VMA_NULL); }
 
-    const_iterator cbegin() const { return const_iterator(&_raw_list, _raw_list.front()); }
-    const_iterator cend() const { return const_iterator(&_raw_list, VMA_NULL); }
+    const_iterator cbegin() const { return const_iterator(&m_RawList, m_RawList.Front()); }
+    const_iterator cend() const { return const_iterator(&m_RawList, VMA_NULL); }
 
     const_iterator begin() const { return cbegin(); }
     const_iterator end() const { return cend(); }
 
-    reverse_iterator rbegin() { return reverse_iterator(&_raw_list, _raw_list.back()); }
-    reverse_iterator rend() { return reverse_iterator(&_raw_list, VMA_NULL); }
+    reverse_iterator rbegin() { return reverse_iterator(&m_RawList, m_RawList.Back()); }
+    reverse_iterator rend() { return reverse_iterator(&m_RawList, VMA_NULL); }
 
-    const_reverse_iterator crbegin() const { return const_reverse_iterator(&_raw_list, _raw_list.back()); }
-    const_reverse_iterator crend() const { return const_reverse_iterator(&_raw_list, VMA_NULL); }
+    const_reverse_iterator crbegin() const { return const_reverse_iterator(&m_RawList, m_RawList.Back()); }
+    const_reverse_iterator crend() const { return const_reverse_iterator(&m_RawList, VMA_NULL); }
 
     const_reverse_iterator rbegin() const { return crbegin(); }
     const_reverse_iterator rend() const { return crend(); }
 
-    void push_back(const T& value) { _raw_list.push_back(value); }
-    iterator insert(iterator it, const T& value) { return iterator(&_raw_list, _raw_list.insert_before(it._p_item, value)); }
+    void push_back(const T& value) { m_RawList.PushBack(value); }
+    iterator insert(iterator it, const T& value) { return iterator(&m_RawList, m_RawList.InsertBefore(it.m_pItem, value)); }
 
-    void clear() { _raw_list.clear(); }
-    void erase(iterator it) { _raw_list.remove(it._p_item); }
+    void clear() { m_RawList.Clear(); }
+    void erase(iterator it) { m_RawList.Remove(it.m_pItem); }
 
 private:
-    VmaRawList<T> _raw_list;
+    VmaRawList<T> m_RawList;
 };
 
 #ifndef _VMA_LIST_FUNCTIONS
 template<typename T, typename AllocatorT>
 typename VmaList<T, AllocatorT>::iterator& VmaList<T, AllocatorT>::iterator::operator--()
 {
-    if (_p_item != VMA_NULL)
+    if (m_pItem != VMA_NULL)
     {
-        _p_item = _p_item->pPrev;
+        m_pItem = m_pItem->pPrev;
     }
     else
     {
-        VMA_HEAVY_ASSERT(!_p_list->is_empty());
-        _p_item = _p_list->back();
+        VMA_HEAVY_ASSERT(!m_pList->IsEmpty());
+        m_pItem = m_pList->Back();
     }
     return *this;
 }
@@ -5404,14 +5705,14 @@ typename VmaList<T, AllocatorT>::iterator& VmaList<T, AllocatorT>::iterator::ope
 template<typename T, typename AllocatorT>
 typename VmaList<T, AllocatorT>::reverse_iterator& VmaList<T, AllocatorT>::reverse_iterator::operator--()
 {
-    if (_p_item != VMA_NULL)
+    if (m_pItem != VMA_NULL)
     {
-        _p_item = _p_item->pNext;
+        m_pItem = m_pItem->pNext;
     }
     else
     {
-        VMA_HEAVY_ASSERT(!_p_list->is_empty());
-        _p_item = _p_list->front();
+        VMA_HEAVY_ASSERT(!m_pList->IsEmpty());
+        m_pItem = m_pList->Front();
     }
     return *this;
 }
@@ -5419,14 +5720,14 @@ typename VmaList<T, AllocatorT>::reverse_iterator& VmaList<T, AllocatorT>::rever
 template<typename T, typename AllocatorT>
 typename VmaList<T, AllocatorT>::const_iterator& VmaList<T, AllocatorT>::const_iterator::operator--()
 {
-    if (_p_item != VMA_NULL)
+    if (m_pItem != VMA_NULL)
     {
-        _p_item = _p_item->pPrev;
+        m_pItem = m_pItem->pPrev;
     }
     else
     {
-        VMA_HEAVY_ASSERT(!_p_list->is_empty());
-        _p_item = _p_list->back();
+        VMA_HEAVY_ASSERT(!m_pList->IsEmpty());
+        m_pItem = m_pList->Back();
     }
     return *this;
 }
@@ -5434,14 +5735,14 @@ typename VmaList<T, AllocatorT>::const_iterator& VmaList<T, AllocatorT>::const_i
 template<typename T, typename AllocatorT>
 typename VmaList<T, AllocatorT>::const_reverse_iterator& VmaList<T, AllocatorT>::const_reverse_iterator::operator--()
 {
-    if (_p_item != VMA_NULL)
+    if (m_pItem != VMA_NULL)
     {
-        _p_item = _p_item->pNext;
+        m_pItem = m_pItem->pNext;
     }
     else
     {
-        VMA_HEAVY_ASSERT(!_p_list->is_empty());
-        _p_item = _p_list->back();
+        VMA_HEAVY_ASSERT(!m_pList->IsEmpty());
+        m_pItem = m_pList->Back();
     }
     return *this;
 }
@@ -5454,10 +5755,10 @@ Expected interface of ItemTypeTraits:
 struct MyItemTypeTraits
 {
     typedef MyItem ItemType;
-    static ItemType* get_prev(const ItemType* item) { return item->myPrevPtr; }
-    static ItemType* get_next(const ItemType* item) { return item->myNextPtr; }
-    static ItemType*& access_prev(ItemType* item) { return item->myPrevPtr; }
-    static ItemType*& access_next(ItemType* item) { return item->myNextPtr; }
+    static ItemType* GetPrev(const ItemType* item) { return item->myPrevPtr; }
+    static ItemType* GetNext(const ItemType* item) { return item->myNextPtr; }
+    static ItemType*& AccessPrev(ItemType* item) { return item->myPrevPtr; }
+    static ItemType*& AccessNext(ItemType* item) { return item->myNextPtr; }
 };
 */
 template<typename ItemTypeTraits>
@@ -5465,8 +5766,8 @@ class VmaIntrusiveLinkedList
 {
 public:
     typedef typename ItemTypeTraits::ItemType ItemType;
-    static ItemType* get_prev(const ItemType* item) { return ItemTypeTraits::get_prev(item); }
-    static ItemType* get_next(const ItemType* item) { return ItemTypeTraits::get_next(item); }
+    static ItemType* GetPrev(const ItemType* item) { return ItemTypeTraits::GetPrev(item); }
+    static ItemType* GetNext(const ItemType* item) { return ItemTypeTraits::GetNext(item); }
 
     // Movable, not copyable.
     VmaIntrusiveLinkedList() = default;
@@ -5474,40 +5775,40 @@ public:
     VmaIntrusiveLinkedList(const VmaIntrusiveLinkedList&) = delete;
     VmaIntrusiveLinkedList& operator=(VmaIntrusiveLinkedList&& src) noexcept;
     VmaIntrusiveLinkedList& operator=(const VmaIntrusiveLinkedList&) = delete;
-    ~VmaIntrusiveLinkedList() { VMA_HEAVY_ASSERT(is_empty()); }
+    ~VmaIntrusiveLinkedList() { VMA_HEAVY_ASSERT(IsEmpty()); }
 
-    size_t get_count() const { return _count; }
-    bool is_empty() const { return _count == 0; }
-    ItemType* front() { return _front; }
-    ItemType* back() { return _back; }
-    const ItemType* front() const { return _front; }
-    const ItemType* back() const { return _back; }
+    size_t GetCount() const { return m_Count; }
+    bool IsEmpty() const { return m_Count == 0; }
+    ItemType* Front() { return m_Front; }
+    ItemType* Back() { return m_Back; }
+    const ItemType* Front() const { return m_Front; }
+    const ItemType* Back() const { return m_Back; }
 
-    void push_back(ItemType* item);
-    void push_front(ItemType* item);
-    ItemType* pop_back();
-    ItemType* pop_front();
+    void PushBack(ItemType* item);
+    void PushFront(ItemType* item);
+    ItemType* PopBack();
+    ItemType* PopFront();
 
     // MyItem can be null - it means PushBack.
-    void insert_before(ItemType* existingItem, ItemType* newItem);
+    void InsertBefore(ItemType* existingItem, ItemType* newItem);
     // MyItem can be null - it means PushFront.
-    void insert_after(ItemType* existingItem, ItemType* newItem);
-    void remove(ItemType* item);
-    void remove_all();
+    void InsertAfter(ItemType* existingItem, ItemType* newItem);
+    void Remove(ItemType* item);
+    void RemoveAll();
 
 private:
-    ItemType* _front = VMA_NULL;
-    ItemType* _back = VMA_NULL;
-    size_t _count = 0;
+    ItemType* m_Front = VMA_NULL;
+    ItemType* m_Back = VMA_NULL;
+    size_t m_Count = 0;
 };
 
 #ifndef _VMA_INTRUSIVE_LINKED_LIST_FUNCTIONS
 template<typename ItemTypeTraits>
 VmaIntrusiveLinkedList<ItemTypeTraits>::VmaIntrusiveLinkedList(VmaIntrusiveLinkedList&& src) noexcept
-    : _front(src._front), _back(src._back), _count(src._count)
+    : m_Front(src.m_Front), m_Back(src.m_Back), m_Count(src.m_Count)
 {
-    src._front = src._back = VMA_NULL;
-    src._count = 0;
+    src.m_Front = src.m_Back = VMA_NULL;
+    src.m_Count = 0;
 }
 
 template<typename ItemTypeTraits>
@@ -5515,182 +5816,182 @@ VmaIntrusiveLinkedList<ItemTypeTraits>& VmaIntrusiveLinkedList<ItemTypeTraits>::
 {
     if (&src != this)
     {
-        VMA_HEAVY_ASSERT(is_empty());
-        _front = src._front;
-        _back = src._back;
-        _count = src._count;
-        src._front = src._back = VMA_NULL;
-        src._count = 0;
+        VMA_HEAVY_ASSERT(IsEmpty());
+        m_Front = src.m_Front;
+        m_Back = src.m_Back;
+        m_Count = src.m_Count;
+        src.m_Front = src.m_Back = VMA_NULL;
+        src.m_Count = 0;
     }
     return *this;
 }
 
 template<typename ItemTypeTraits>
-void VmaIntrusiveLinkedList<ItemTypeTraits>::push_back(ItemType* item)
+void VmaIntrusiveLinkedList<ItemTypeTraits>::PushBack(ItemType* item)
 {
-    VMA_HEAVY_ASSERT(ItemTypeTraits::get_prev(item) == VMA_NULL && ItemTypeTraits::get_next(item) == VMA_NULL);
-    if (is_empty())
+    VMA_HEAVY_ASSERT(ItemTypeTraits::GetPrev(item) == VMA_NULL && ItemTypeTraits::GetNext(item) == VMA_NULL);
+    if (IsEmpty())
     {
-        _front = item;
-        _back = item;
-        _count = 1;
+        m_Front = item;
+        m_Back = item;
+        m_Count = 1;
     }
     else
     {
-        ItemTypeTraits::access_prev(item) = _back;
-        ItemTypeTraits::access_next(_back) = item;
-        _back = item;
-        ++_count;
+        ItemTypeTraits::AccessPrev(item) = m_Back;
+        ItemTypeTraits::AccessNext(m_Back) = item;
+        m_Back = item;
+        ++m_Count;
     }
 }
 
 template<typename ItemTypeTraits>
-void VmaIntrusiveLinkedList<ItemTypeTraits>::push_front(ItemType* item)
+void VmaIntrusiveLinkedList<ItemTypeTraits>::PushFront(ItemType* item)
 {
-    VMA_HEAVY_ASSERT(ItemTypeTraits::get_prev(item) == VMA_NULL && ItemTypeTraits::get_next(item) == VMA_NULL);
-    if (is_empty())
+    VMA_HEAVY_ASSERT(ItemTypeTraits::GetPrev(item) == VMA_NULL && ItemTypeTraits::GetNext(item) == VMA_NULL);
+    if (IsEmpty())
     {
-        _front = item;
-        _back = item;
-        _count = 1;
+        m_Front = item;
+        m_Back = item;
+        m_Count = 1;
     }
     else
     {
-        ItemTypeTraits::access_next(item) = _front;
-        ItemTypeTraits::access_prev(_front) = item;
-        _front = item;
-        ++_count;
+        ItemTypeTraits::AccessNext(item) = m_Front;
+        ItemTypeTraits::AccessPrev(m_Front) = item;
+        m_Front = item;
+        ++m_Count;
     }
 }
 
 template<typename ItemTypeTraits>
-typename VmaIntrusiveLinkedList<ItemTypeTraits>::ItemType* VmaIntrusiveLinkedList<ItemTypeTraits>::pop_back()
+typename VmaIntrusiveLinkedList<ItemTypeTraits>::ItemType* VmaIntrusiveLinkedList<ItemTypeTraits>::PopBack()
 {
-    VMA_HEAVY_ASSERT(_count > 0);
-    ItemType* const backItem = _back;
-    ItemType* const prevItem = ItemTypeTraits::get_prev(backItem);
+    VMA_HEAVY_ASSERT(m_Count > 0);
+    ItemType* const backItem = m_Back;
+    ItemType* const prevItem = ItemTypeTraits::GetPrev(backItem);
     if (prevItem != VMA_NULL)
     {
-        ItemTypeTraits::access_next(prevItem) = VMA_NULL;
+        ItemTypeTraits::AccessNext(prevItem) = VMA_NULL;
     }
-    _back = prevItem;
-    --_count;
-    ItemTypeTraits::access_prev(backItem) = VMA_NULL;
-    ItemTypeTraits::access_next(backItem) = VMA_NULL;
+    m_Back = prevItem;
+    --m_Count;
+    ItemTypeTraits::AccessPrev(backItem) = VMA_NULL;
+    ItemTypeTraits::AccessNext(backItem) = VMA_NULL;
     return backItem;
 }
 
 template<typename ItemTypeTraits>
-typename VmaIntrusiveLinkedList<ItemTypeTraits>::ItemType* VmaIntrusiveLinkedList<ItemTypeTraits>::pop_front()
+typename VmaIntrusiveLinkedList<ItemTypeTraits>::ItemType* VmaIntrusiveLinkedList<ItemTypeTraits>::PopFront()
 {
-    VMA_HEAVY_ASSERT(_count > 0);
-    ItemType* const frontItem = _front;
-    ItemType* const nextItem = ItemTypeTraits::get_next(frontItem);
+    VMA_HEAVY_ASSERT(m_Count > 0);
+    ItemType* const frontItem = m_Front;
+    ItemType* const nextItem = ItemTypeTraits::GetNext(frontItem);
     if (nextItem != VMA_NULL)
     {
-        ItemTypeTraits::access_prev(nextItem) = VMA_NULL;
+        ItemTypeTraits::AccessPrev(nextItem) = VMA_NULL;
     }
-    _front = nextItem;
-    --_count;
-    ItemTypeTraits::access_prev(frontItem) = VMA_NULL;
-    ItemTypeTraits::access_next(frontItem) = VMA_NULL;
+    m_Front = nextItem;
+    --m_Count;
+    ItemTypeTraits::AccessPrev(frontItem) = VMA_NULL;
+    ItemTypeTraits::AccessNext(frontItem) = VMA_NULL;
     return frontItem;
 }
 
 template<typename ItemTypeTraits>
-void VmaIntrusiveLinkedList<ItemTypeTraits>::insert_before(ItemType* existingItem, ItemType* newItem)
+void VmaIntrusiveLinkedList<ItemTypeTraits>::InsertBefore(ItemType* existingItem, ItemType* newItem)
 {
-    VMA_HEAVY_ASSERT(newItem != VMA_NULL && ItemTypeTraits::get_prev(newItem) == VMA_NULL && ItemTypeTraits::get_next(newItem) == VMA_NULL);
+    VMA_HEAVY_ASSERT(newItem != VMA_NULL && ItemTypeTraits::GetPrev(newItem) == VMA_NULL && ItemTypeTraits::GetNext(newItem) == VMA_NULL);
     if (existingItem != VMA_NULL)
     {
-        ItemType* const prevItem = ItemTypeTraits::get_prev(existingItem);
-        ItemTypeTraits::access_prev(newItem) = prevItem;
-        ItemTypeTraits::access_next(newItem) = existingItem;
-        ItemTypeTraits::access_prev(existingItem) = newItem;
+        ItemType* const prevItem = ItemTypeTraits::GetPrev(existingItem);
+        ItemTypeTraits::AccessPrev(newItem) = prevItem;
+        ItemTypeTraits::AccessNext(newItem) = existingItem;
+        ItemTypeTraits::AccessPrev(existingItem) = newItem;
         if (prevItem != VMA_NULL)
         {
-            ItemTypeTraits::access_next(prevItem) = newItem;
+            ItemTypeTraits::AccessNext(prevItem) = newItem;
         }
         else
         {
-            VMA_HEAVY_ASSERT(_front == existingItem);
-            _front = newItem;
+            VMA_HEAVY_ASSERT(m_Front == existingItem);
+            m_Front = newItem;
         }
-        ++_count;
+        ++m_Count;
     }
     else
-        push_back(newItem);
+        PushBack(newItem);
 }
 
 template<typename ItemTypeTraits>
-void VmaIntrusiveLinkedList<ItemTypeTraits>::insert_after(ItemType* existingItem, ItemType* newItem)
+void VmaIntrusiveLinkedList<ItemTypeTraits>::InsertAfter(ItemType* existingItem, ItemType* newItem)
 {
-    VMA_HEAVY_ASSERT(newItem != VMA_NULL && ItemTypeTraits::get_prev(newItem) == VMA_NULL && ItemTypeTraits::get_next(newItem) == VMA_NULL);
+    VMA_HEAVY_ASSERT(newItem != VMA_NULL && ItemTypeTraits::GetPrev(newItem) == VMA_NULL && ItemTypeTraits::GetNext(newItem) == VMA_NULL);
     if (existingItem != VMA_NULL)
     {
-        ItemType* const nextItem = ItemTypeTraits::get_next(existingItem);
-        ItemTypeTraits::access_next(newItem) = nextItem;
-        ItemTypeTraits::access_prev(newItem) = existingItem;
-        ItemTypeTraits::access_next(existingItem) = newItem;
+        ItemType* const nextItem = ItemTypeTraits::GetNext(existingItem);
+        ItemTypeTraits::AccessNext(newItem) = nextItem;
+        ItemTypeTraits::AccessPrev(newItem) = existingItem;
+        ItemTypeTraits::AccessNext(existingItem) = newItem;
         if (nextItem != VMA_NULL)
         {
-            ItemTypeTraits::access_prev(nextItem) = newItem;
+            ItemTypeTraits::AccessPrev(nextItem) = newItem;
         }
         else
         {
-            VMA_HEAVY_ASSERT(_back == existingItem);
-            _back = newItem;
+            VMA_HEAVY_ASSERT(m_Back == existingItem);
+            m_Back = newItem;
         }
-        ++_count;
+        ++m_Count;
     }
     else
-        return push_front(newItem);
+        return PushFront(newItem);
 }
 
 template<typename ItemTypeTraits>
-void VmaIntrusiveLinkedList<ItemTypeTraits>::remove(ItemType* item)
+void VmaIntrusiveLinkedList<ItemTypeTraits>::Remove(ItemType* item)
 {
-    VMA_HEAVY_ASSERT(item != VMA_NULL && _count > 0);
-    if (ItemTypeTraits::get_prev(item) != VMA_NULL)
+    VMA_HEAVY_ASSERT(item != VMA_NULL && m_Count > 0);
+    if (ItemTypeTraits::GetPrev(item) != VMA_NULL)
     {
-        ItemTypeTraits::access_next(ItemTypeTraits::access_prev(item)) = ItemTypeTraits::get_next(item);
+        ItemTypeTraits::AccessNext(ItemTypeTraits::AccessPrev(item)) = ItemTypeTraits::GetNext(item);
     }
     else
     {
-        VMA_HEAVY_ASSERT(_front == item);
-        _front = ItemTypeTraits::get_next(item);
+        VMA_HEAVY_ASSERT(m_Front == item);
+        m_Front = ItemTypeTraits::GetNext(item);
     }
 
-    if (ItemTypeTraits::get_next(item) != VMA_NULL)
+    if (ItemTypeTraits::GetNext(item) != VMA_NULL)
     {
-        ItemTypeTraits::access_prev(ItemTypeTraits::access_next(item)) = ItemTypeTraits::get_prev(item);
+        ItemTypeTraits::AccessPrev(ItemTypeTraits::AccessNext(item)) = ItemTypeTraits::GetPrev(item);
     }
     else
     {
-        VMA_HEAVY_ASSERT(_back == item);
-        _back = ItemTypeTraits::get_prev(item);
+        VMA_HEAVY_ASSERT(m_Back == item);
+        m_Back = ItemTypeTraits::GetPrev(item);
     }
-    ItemTypeTraits::access_prev(item) = VMA_NULL;
-    ItemTypeTraits::access_next(item) = VMA_NULL;
-    --_count;
+    ItemTypeTraits::AccessPrev(item) = VMA_NULL;
+    ItemTypeTraits::AccessNext(item) = VMA_NULL;
+    --m_Count;
 }
 
 template<typename ItemTypeTraits>
-void VmaIntrusiveLinkedList<ItemTypeTraits>::remove_all()
+void VmaIntrusiveLinkedList<ItemTypeTraits>::RemoveAll()
 {
-    if (!is_empty())
+    if (!IsEmpty())
     {
-        ItemType* item = _back;
+        ItemType* item = m_Back;
         while (item != VMA_NULL)
         {
-            ItemType* const prevItem = ItemTypeTraits::access_prev(item);
-            ItemTypeTraits::access_prev(item) = VMA_NULL;
-            ItemTypeTraits::access_next(item) = VMA_NULL;
+            ItemType* const prevItem = ItemTypeTraits::AccessPrev(item);
+            ItemTypeTraits::AccessPrev(item) = VMA_NULL;
+            ItemTypeTraits::AccessNext(item) = VMA_NULL;
             item = prevItem;
         }
-        _front = VMA_NULL;
-        _back = VMA_NULL;
-        _count = 0;
+        m_Front = VMA_NULL;
+        m_Back = VMA_NULL;
+        m_Count = 0;
     }
 }
 #endif // _VMA_INTRUSIVE_LINKED_LIST_FUNCTIONS
@@ -5700,37 +6001,37 @@ void VmaIntrusiveLinkedList<ItemTypeTraits>::remove_all()
 class VmaStringBuilder
 {
 public:
-    explicit VmaStringBuilder(const VkAllocationCallbacks* allocationCallbacks) : _data(VmaStlAllocator<char>(allocationCallbacks)) {}
+    explicit VmaStringBuilder(const VkAllocationCallbacks* allocationCallbacks) : m_Data(VmaStlAllocator<char>(allocationCallbacks)) {}
     ~VmaStringBuilder() = default;
 
-    size_t get_length() const { return _data.size(); }
+    size_t GetLength() const { return m_Data.size(); }
     // Returned string is not null-terminated!
-    const char* get_data() const { return _data.data(); }
-    void add_new_line() { add('\n'); }
-    void add(char ch) { _data.push_back(ch); }
+    const char* GetData() const { return m_Data.data(); }
+    void AddNewLine() { Add('\n'); }
+    void Add(char ch) { m_Data.push_back(ch); }
 
-    void add(const char* pStr);
-    void add_number(uint32_t num);
-    void add_number(uint64_t num);
-    void add_pointer(const void* ptr);
+    void Add(const char* pStr);
+    void AddNumber(uint32_t num);
+    void AddNumber(uint64_t num);
+    void AddPointer(const void* ptr);
 
 private:
-    VmaVector<char, VmaStlAllocator<char>> _data;
+    VmaVector<char, VmaStlAllocator<char>> m_Data;
 };
 
 #ifndef _VMA_STRING_BUILDER_FUNCTIONS
-void VmaStringBuilder::add(const char* pStr)
+void VmaStringBuilder::Add(const char* pStr)
 {
     const size_t strLen = strlen(pStr);
     if (strLen > 0)
     {
-        const size_t oldCount = _data.size();
-        _data.resize(oldCount + strLen);
-        memcpy(_data.data() + oldCount, pStr, strLen);
+        const size_t oldCount = m_Data.size();
+        m_Data.resize(oldCount + strLen);
+        memcpy(m_Data.data() + oldCount, pStr, strLen);
     }
 }
 
-void VmaStringBuilder::add_number(uint32_t num)
+void VmaStringBuilder::AddNumber(uint32_t num)
 {
     char buf[11];
     buf[10] = '\0';
@@ -5740,10 +6041,10 @@ void VmaStringBuilder::add_number(uint32_t num)
         *--p = '0' + (char)(num % 10);
         num /= 10;
     } while (num);
-    add(p);
+    Add(p);
 }
 
-void VmaStringBuilder::add_number(uint64_t num)
+void VmaStringBuilder::AddNumber(uint64_t num)
 {
     char buf[21];
     buf[20] = '\0';
@@ -5753,14 +6054,14 @@ void VmaStringBuilder::add_number(uint64_t num)
         *--p = '0' + (char)(num % 10);
         num /= 10;
     } while (num);
-    add(p);
+    Add(p);
 }
 
-void VmaStringBuilder::add_pointer(const void* ptr)
+void VmaStringBuilder::AddPointer(const void* ptr)
 {
     char buf[21];
     VmaPtrToStr(buf, sizeof(buf), ptr);
-    add(buf);
+    Add(buf);
 }
 #endif //_VMA_STRING_BUILDER_FUNCTIONS
 #endif // _VMA_STRING_BUILDER
@@ -5779,46 +6080,46 @@ public:
     ~VmaJsonWriter();
 
     // Begins object by writing "{".
-    // Inside an object, you must call pairs of write_string and a value, e.g.:
-    // j.begin_object(true); j.write_string("A"); j.write_number(1); j.write_string("B"); j.write_number(2); j.end_object();
+    // Inside an object, you must call pairs of WriteString and a value, e.g.:
+    // j.BeginObject(true); j.WriteString("A"); j.WriteNumber(1); j.WriteString("B"); j.WriteNumber(2); j.EndObject();
     // Will write: { "A": 1, "B": 2 }
-    void begin_object(bool singleLine = false);
+    void BeginObject(bool singleLine = false);
     // Ends object by writing "}".
-    void end_object();
+    void EndObject();
 
     // Begins array by writing "[".
     // Inside an array, you can write a sequence of any values.
-    void begin_array(bool singleLine = false);
+    void BeginArray(bool singleLine = false);
     // Ends array by writing "[".
-    void end_array();
+    void EndArray();
 
     // Writes a string value inside "".
     // pStr can contain any ANSI characters, including '"', new line etc. - they will be properly escaped.
-    void write_string(const char* pStr);
+    void WriteString(const char* pStr);
 
     // Begins writing a string value.
-    // Call begin_string, continue_string, continue_string, ..., end_string instead of
-    // write_string to conveniently build the string content incrementally, made of
+    // Call BeginString, ContinueString, ContinueString, ..., EndString instead of
+    // WriteString to conveniently build the string content incrementally, made of
     // parts including numbers.
-    void begin_string(const char* pStr = VMA_NULL);
+    void BeginString(const char* pStr = VMA_NULL);
     // Posts next part of an open string.
-    void continue_string(const char* pStr);
+    void ContinueString(const char* pStr);
     // Posts next part of an open string. The number is converted to decimal characters.
-    void continue_string(uint32_t n);
-    void continue_string(uint64_t n);
+    void ContinueString(uint32_t n);
+    void ContinueString(uint64_t n);
     // Posts next part of an open string. Pointer value is converted to characters
     // using "%p" formatting - shown as hexadecimal number, e.g.: 000000081276Ad00
-    void continue_string_pointer(const void* ptr);
+    void ContinueString_Pointer(const void* ptr);
     // Ends writing a string value by writing '"'.
-    void end_string(const char* pStr = VMA_NULL);
+    void EndString(const char* pStr = VMA_NULL);
 
     // Writes a number value.
-    void write_number(uint32_t n);
-    void write_number(uint64_t n);
+    void WriteNumber(uint32_t n);
+    void WriteNumber(uint64_t n);
     // Writes a boolean value - false or true.
-    void write_bool(bool b);
+    void WriteBool(bool b);
     // Writes a null value.
-    void write_null();
+    void WriteNull();
 
 private:
     enum COLLECTION_TYPE
@@ -5835,99 +6136,99 @@ private:
 
     static const char* const INDENT;
 
-    VmaStringBuilder& _sb;
-    VmaVector< StackItem, VmaStlAllocator<StackItem> > _stack;
-    bool _inside_string;
+    VmaStringBuilder& m_SB;
+    VmaVector< StackItem, VmaStlAllocator<StackItem> > m_Stack;
+    bool m_InsideString;
 
-    void begin_value(bool isString);
-    void write_indent(bool oneLess = false);
+    void BeginValue(bool isString);
+    void WriteIndent(bool oneLess = false);
 };
 const char* const VmaJsonWriter::INDENT = "  ";
 
 #ifndef _VMA_JSON_WRITER_FUNCTIONS
 VmaJsonWriter::VmaJsonWriter(const VkAllocationCallbacks* pAllocationCallbacks, VmaStringBuilder& sb)
-    : _sb(sb),
-    _stack(VmaStlAllocator<StackItem>(pAllocationCallbacks)),
-    _inside_string(false) {}
+    : m_SB(sb),
+    m_Stack(VmaStlAllocator<StackItem>(pAllocationCallbacks)),
+    m_InsideString(false) {}
 
 VmaJsonWriter::~VmaJsonWriter()
 {
-    VMA_ASSERT(!_inside_string);
-    VMA_ASSERT(_stack.empty());
+    VMA_ASSERT(!m_InsideString);
+    VMA_ASSERT(m_Stack.empty());
 }
 
-void VmaJsonWriter::begin_object(bool singleLine)
+void VmaJsonWriter::BeginObject(bool singleLine)
 {
-    VMA_ASSERT(!_inside_string);
+    VMA_ASSERT(!m_InsideString);
 
-    begin_value(false);
-    _sb.add('{');
+    BeginValue(false);
+    m_SB.Add('{');
 
     StackItem item;
     item.type = COLLECTION_TYPE_OBJECT;
     item.valueCount = 0;
     item.singleLineMode = singleLine;
-    _stack.push_back(item);
+    m_Stack.push_back(item);
 }
 
-void VmaJsonWriter::end_object()
+void VmaJsonWriter::EndObject()
 {
-    VMA_ASSERT(!_inside_string);
+    VMA_ASSERT(!m_InsideString);
 
-    write_indent(true);
-    _sb.add('}');
+    WriteIndent(true);
+    m_SB.Add('}');
 
-    VMA_ASSERT(!_stack.empty() && _stack.back().type == COLLECTION_TYPE_OBJECT);
-    _stack.pop_back();
+    VMA_ASSERT(!m_Stack.empty() && m_Stack.back().type == COLLECTION_TYPE_OBJECT);
+    m_Stack.pop_back();
 }
 
-void VmaJsonWriter::begin_array(bool singleLine)
+void VmaJsonWriter::BeginArray(bool singleLine)
 {
-    VMA_ASSERT(!_inside_string);
+    VMA_ASSERT(!m_InsideString);
 
-    begin_value(false);
-    _sb.add('[');
+    BeginValue(false);
+    m_SB.Add('[');
 
     StackItem item;
     item.type = COLLECTION_TYPE_ARRAY;
     item.valueCount = 0;
     item.singleLineMode = singleLine;
-    _stack.push_back(item);
+    m_Stack.push_back(item);
 }
 
-void VmaJsonWriter::end_array()
+void VmaJsonWriter::EndArray()
 {
-    VMA_ASSERT(!_inside_string);
+    VMA_ASSERT(!m_InsideString);
 
-    write_indent(true);
-    _sb.add(']');
+    WriteIndent(true);
+    m_SB.Add(']');
 
-    VMA_ASSERT(!_stack.empty() && _stack.back().type == COLLECTION_TYPE_ARRAY);
-    _stack.pop_back();
+    VMA_ASSERT(!m_Stack.empty() && m_Stack.back().type == COLLECTION_TYPE_ARRAY);
+    m_Stack.pop_back();
 }
 
-void VmaJsonWriter::write_string(const char* pStr)
+void VmaJsonWriter::WriteString(const char* pStr)
 {
-    begin_string(pStr);
-    end_string();
+    BeginString(pStr);
+    EndString();
 }
 
-void VmaJsonWriter::begin_string(const char* pStr)
+void VmaJsonWriter::BeginString(const char* pStr)
 {
-    VMA_ASSERT(!_inside_string);
+    VMA_ASSERT(!m_InsideString);
 
-    begin_value(true);
-    _sb.add('"');
-    _inside_string = true;
+    BeginValue(true);
+    m_SB.Add('"');
+    m_InsideString = true;
     if (pStr != VMA_NULL && pStr[0] != '\0')
     {
-        continue_string(pStr);
+        ContinueString(pStr);
     }
 }
 
-void VmaJsonWriter::continue_string(const char* pStr)
+void VmaJsonWriter::ContinueString(const char* pStr)
 {
-    VMA_ASSERT(_inside_string);
+    VMA_ASSERT(m_InsideString);
 
     const size_t strLen = strlen(pStr);
     for (size_t i = 0; i < strLen; ++i)
@@ -5935,32 +6236,32 @@ void VmaJsonWriter::continue_string(const char* pStr)
         char ch = pStr[i];
         if (ch == '\\')
         {
-            _sb.add("\\\\");
+            m_SB.Add("\\\\");
         }
         else if (ch == '"')
         {
-            _sb.add("\\\"");
+            m_SB.Add("\\\"");
         }
         else if ((uint8_t)ch >= 32)
         {
-            _sb.add(ch);
+            m_SB.Add(ch);
         }
         else switch (ch)
         {
         case '\b':
-            _sb.add("\\b");
+            m_SB.Add("\\b");
             break;
         case '\f':
-            _sb.add("\\f");
+            m_SB.Add("\\f");
             break;
         case '\n':
-            _sb.add("\\n");
+            m_SB.Add("\\n");
             break;
         case '\r':
-            _sb.add("\\r");
+            m_SB.Add("\\r");
             break;
         case '\t':
-            _sb.add("\\t");
+            m_SB.Add("\\t");
             break;
         default:
             VMA_ASSERT(0 && "Character not currently supported.");
@@ -5968,68 +6269,68 @@ void VmaJsonWriter::continue_string(const char* pStr)
     }
 }
 
-void VmaJsonWriter::continue_string(uint32_t n)
+void VmaJsonWriter::ContinueString(uint32_t n)
 {
-    VMA_ASSERT(_inside_string);
-    _sb.add_number(n);
+    VMA_ASSERT(m_InsideString);
+    m_SB.AddNumber(n);
 }
 
-void VmaJsonWriter::continue_string(uint64_t n)
+void VmaJsonWriter::ContinueString(uint64_t n)
 {
-    VMA_ASSERT(_inside_string);
-    _sb.add_number(n);
+    VMA_ASSERT(m_InsideString);
+    m_SB.AddNumber(n);
 }
 
-void VmaJsonWriter::continue_string_pointer(const void* ptr)
+void VmaJsonWriter::ContinueString_Pointer(const void* ptr)
 {
-    VMA_ASSERT(_inside_string);
-    _sb.add_pointer(ptr);
+    VMA_ASSERT(m_InsideString);
+    m_SB.AddPointer(ptr);
 }
 
-void VmaJsonWriter::end_string(const char* pStr)
+void VmaJsonWriter::EndString(const char* pStr)
 {
-    VMA_ASSERT(_inside_string);
+    VMA_ASSERT(m_InsideString);
     if (pStr != VMA_NULL && pStr[0] != '\0')
     {
-        continue_string(pStr);
+        ContinueString(pStr);
     }
-    _sb.add('"');
-    _inside_string = false;
+    m_SB.Add('"');
+    m_InsideString = false;
 }
 
-void VmaJsonWriter::write_number(uint32_t n)
+void VmaJsonWriter::WriteNumber(uint32_t n)
 {
-    VMA_ASSERT(!_inside_string);
-    begin_value(false);
-    _sb.add_number(n);
+    VMA_ASSERT(!m_InsideString);
+    BeginValue(false);
+    m_SB.AddNumber(n);
 }
 
-void VmaJsonWriter::write_number(uint64_t n)
+void VmaJsonWriter::WriteNumber(uint64_t n)
 {
-    VMA_ASSERT(!_inside_string);
-    begin_value(false);
-    _sb.add_number(n);
+    VMA_ASSERT(!m_InsideString);
+    BeginValue(false);
+    m_SB.AddNumber(n);
 }
 
-void VmaJsonWriter::write_bool(bool b)
+void VmaJsonWriter::WriteBool(bool b)
 {
-    VMA_ASSERT(!_inside_string);
-    begin_value(false);
-    _sb.add(b ? "true" : "false");
+    VMA_ASSERT(!m_InsideString);
+    BeginValue(false);
+    m_SB.Add(b ? "true" : "false");
 }
 
-void VmaJsonWriter::write_null()
+void VmaJsonWriter::WriteNull()
 {
-    VMA_ASSERT(!_inside_string);
-    begin_value(false);
-    _sb.add("null");
+    VMA_ASSERT(!m_InsideString);
+    BeginValue(false);
+    m_SB.Add("null");
 }
 
-void VmaJsonWriter::begin_value(bool isString)
+void VmaJsonWriter::BeginValue(bool isString)
 {
-    if (!_stack.empty())
+    if (!m_Stack.empty())
     {
-        StackItem& currItem = _stack.back();
+        StackItem& currItem = m_Stack.back();
         if (currItem.type == COLLECTION_TYPE_OBJECT &&
             currItem.valueCount % 2 == 0)
         {
@@ -6039,71 +6340,77 @@ void VmaJsonWriter::begin_value(bool isString)
         if (currItem.type == COLLECTION_TYPE_OBJECT &&
             currItem.valueCount % 2 != 0)
         {
-            _sb.add(": ");
+            m_SB.Add(": ");
         }
         else if (currItem.valueCount > 0)
         {
-            _sb.add(", ");
-            write_indent();
+            m_SB.Add(", ");
+            WriteIndent();
         }
         else
         {
-            write_indent();
+            WriteIndent();
         }
         ++currItem.valueCount;
     }
 }
 
-void VmaJsonWriter::write_indent(bool oneLess)
+void VmaJsonWriter::WriteIndent(bool oneLess)
 {
-    if (!_stack.empty() && !_stack.back().singleLineMode)
+    if (!m_Stack.empty() && !m_Stack.back().singleLineMode)
     {
-        _sb.add_new_line();
+        m_SB.AddNewLine();
 
-        size_t count = _stack.size();
+        size_t count = m_Stack.size();
         if (count > 0 && oneLess)
         {
             --count;
         }
         for (size_t i = 0; i < count; ++i)
         {
-            _sb.add(INDENT);
+            m_SB.Add(INDENT);
         }
     }
 }
 #endif // _VMA_JSON_WRITER_FUNCTIONS
 
-static void VmaPrintDetailedStatistics(VmaJsonWriter& json, const VmaDetailedStatistics& stat)
+namespace
 {
-    json.begin_object();
 
-    json.write_string("BlockCount");
-    json.write_number(stat.statistics.blockCount);
-    json.write_string("BlockBytes");
-    json.write_number(stat.statistics.blockBytes);
-    json.write_string("AllocationCount");
-    json.write_number(stat.statistics.allocationCount);
-    json.write_string("AllocationBytes");
-    json.write_number(stat.statistics.allocationBytes);
-    json.write_string("UnusedRangeCount");
-    json.write_number(stat.unusedRangeCount);
+void VmaPrintDetailedStatistics(VmaJsonWriter& json, const VmaDetailedStatistics& stat)
+{
+    json.BeginObject();
+
+    json.WriteString("BlockCount");
+    json.WriteNumber(stat.statistics.blockCount);
+    json.WriteString("BlockBytes");
+    json.WriteNumber(stat.statistics.blockBytes);
+    json.WriteString("AllocationCount");
+    json.WriteNumber(stat.statistics.allocationCount);
+    json.WriteString("AllocationBytes");
+    json.WriteNumber(stat.statistics.allocationBytes);
+    json.WriteString("UnusedRangeCount");
+    json.WriteNumber(stat.unusedRangeCount);
 
     if (stat.statistics.allocationCount > 1)
     {
-        json.write_string("AllocationSizeMin");
-        json.write_number(stat.allocationSizeMin);
-        json.write_string("AllocationSizeMax");
-        json.write_number(stat.allocationSizeMax);
+        json.WriteString("AllocationSizeMin");
+        json.WriteNumber(stat.allocationSizeMin);
+        json.WriteString("AllocationSizeMax");
+        json.WriteNumber(stat.allocationSizeMax);
     }
     if (stat.unusedRangeCount > 1)
     {
-        json.write_string("UnusedRangeSizeMin");
-        json.write_number(stat.unusedRangeSizeMin);
-        json.write_string("UnusedRangeSizeMax");
-        json.write_number(stat.unusedRangeSizeMax);
+        json.WriteString("UnusedRangeSizeMin");
+        json.WriteNumber(stat.unusedRangeSizeMin);
+        json.WriteString("UnusedRangeSizeMax");
+        json.WriteNumber(stat.unusedRangeSizeMax);
     }
-    json.end_object();
+    json.EndObject();
 }
+
+} // namespace
+
 #endif // _VMA_JSON_WRITER
 
 #ifndef _VMA_MAPPING_HYSTERESIS
@@ -6114,92 +6421,92 @@ class VmaMappingHysteresis
 public:
     VmaMappingHysteresis() = default;
 
-    uint32_t get_extra_mapping() const { return _extra_mapping; }
+    uint32_t GetExtraMapping() const { return m_ExtraMapping; }
 
     // Call when Map was called.
     // Returns true if switched to extra +1 mapping reference count.
-    bool post_map()
+    bool PostMap()
     {
 #if VMA_MAPPING_HYSTERESIS_ENABLED
-        if(_extra_mapping == 0)
+        if(m_ExtraMapping == 0)
         {
-            ++_major_counter;
-            if(_major_counter >= COUNTER_MIN_EXTRA_MAPPING)
+            ++m_MajorCounter;
+            if(m_MajorCounter >= COUNTER_MIN_EXTRA_MAPPING)
             {
-                _extra_mapping = 1;
-                _major_counter = 0;
-                _minor_counter = 0;
+                m_ExtraMapping = 1;
+                m_MajorCounter = 0;
+                m_MinorCounter = 0;
                 return true;
             }
         }
-        else // _extra_mapping == 1
-            post_minor_counter();
+        else // m_ExtraMapping == 1
+            PostMinorCounter();
 #endif // #if VMA_MAPPING_HYSTERESIS_ENABLED
         return false;
     }
 
-    // Call when unmap was called.
-    void post_unmap()
+    // Call when Unmap was called.
+    void PostUnmap()
     {
 #if VMA_MAPPING_HYSTERESIS_ENABLED
-        if(_extra_mapping == 0)
-            ++_major_counter;
-        else // _extra_mapping == 1
-            post_minor_counter();
+        if(m_ExtraMapping == 0)
+            ++m_MajorCounter;
+        else // m_ExtraMapping == 1
+            PostMinorCounter();
 #endif // #if VMA_MAPPING_HYSTERESIS_ENABLED
     }
 
     // Call when allocation was made from the memory block.
-    void post_alloc()
+    void PostAlloc()
     {
 #if VMA_MAPPING_HYSTERESIS_ENABLED
-        if(_extra_mapping == 1)
-            ++_major_counter;
-        else // _extra_mapping == 0
-            post_minor_counter();
+        if(m_ExtraMapping == 1)
+            ++m_MajorCounter;
+        else // m_ExtraMapping == 0
+            PostMinorCounter();
 #endif // #if VMA_MAPPING_HYSTERESIS_ENABLED
     }
 
     // Call when allocation was freed from the memory block.
     // Returns true if switched to extra -1 mapping reference count.
-    bool post_free()
+    bool PostFree()
     {
 #if VMA_MAPPING_HYSTERESIS_ENABLED
-        if(_extra_mapping == 1)
+        if(m_ExtraMapping == 1)
         {
-            ++_major_counter;
-            if(_major_counter >= COUNTER_MIN_EXTRA_MAPPING &&
-                _major_counter > _minor_counter + 1)
+            ++m_MajorCounter;
+            if(m_MajorCounter >= COUNTER_MIN_EXTRA_MAPPING &&
+                m_MajorCounter > m_MinorCounter + 1)
             {
-                _extra_mapping = 0;
-                _major_counter = 0;
-                _minor_counter = 0;
+                m_ExtraMapping = 0;
+                m_MajorCounter = 0;
+                m_MinorCounter = 0;
                 return true;
             }
         }
-        else // _extra_mapping == 0
-            post_minor_counter();
+        else // m_ExtraMapping == 0
+            PostMinorCounter();
 #endif // #if VMA_MAPPING_HYSTERESIS_ENABLED
         return false;
     }
 
 private:
-    static const int32_t COUNTER_MIN_EXTRA_MAPPING = 7;
+    static constexpr int32_t COUNTER_MIN_EXTRA_MAPPING = 7;
 
-    uint32_t _minor_counter = 0;
-    uint32_t _major_counter = 0;
-    uint32_t _extra_mapping = 0; // 0 or 1.
+    uint32_t m_MinorCounter = 0;
+    uint32_t m_MajorCounter = 0;
+    uint32_t m_ExtraMapping = 0; // 0 or 1.
 
-    void post_minor_counter()
+    void PostMinorCounter()
     {
-        if(_minor_counter < _major_counter)
+        if(m_MinorCounter < m_MajorCounter)
         {
-            ++_minor_counter;
+            ++m_MinorCounter;
         }
-        else if(_major_counter > 0)
+        else if(m_MajorCounter > 0)
         {
-            --_major_counter;
-            --_minor_counter;
+            --m_MajorCounter;
+            --m_MinorCounter;
         }
     }
 };
@@ -6210,41 +6517,46 @@ private:
 class VmaWin32Handle
 {
 public:
-    VmaWin32Handle() noexcept : _h_handle(VMA_NULL) { }
-    explicit VmaWin32Handle(HANDLE hHandle) noexcept : _h_handle(hHandle) { }
-    ~VmaWin32Handle() noexcept { if (_h_handle != VMA_NULL) { ::CloseHandle(_h_handle); } }
+    VmaWin32Handle() noexcept : m_hHandle(VMA_NULL) { }
+    explicit VmaWin32Handle(HANDLE hHandle) noexcept 
+        : m_hHandle(hHandle)
+        , m_IsNTHandle(IsNTHandle(hHandle))
+    {
+    }
+    ~VmaWin32Handle() noexcept { if (m_hHandle != VMA_NULL && m_IsNTHandle) { ::CloseHandle(m_hHandle); } }
     VMA_CLASS_NO_COPY_NO_MOVE(VmaWin32Handle)
 
 public:
     // Strengthened
-    VkResult get_handle(VkDevice device, VkDeviceMemory memory, PFN_vkGetMemoryWin32HandleKHR pvkGetMemoryWin32HandleKHR, HANDLE hTargetProcess, bool useMutex, HANDLE* pHandle) noexcept
+    VkResult GetHandle(VkDevice device, VkDeviceMemory memory, PFN_vkGetMemoryWin32HandleKHR pvkGetMemoryWin32HandleKHR, VkExternalMemoryHandleTypeFlagBits handleType, HANDLE hTargetProcess, bool useMutex, HANDLE* pHandle) noexcept
     {
         *pHandle = VMA_NULL;
         // Try to get handle first.
-        if (_h_handle != VMA_NULL)
-        {
-            *pHandle = Duplicate(hTargetProcess);
-            return VK_SUCCESS;
-        }
-
         VkResult res = VK_SUCCESS;
-        // If failed, try to create it.
+        if (m_hHandle == VMA_NULL)
         {
-            VmaMutexLockWrite lock(_mutex, useMutex);
-            if (_h_handle == VMA_NULL)
+            VmaMutexLockWrite lock(m_Mutex, useMutex);
+            if (m_hHandle == VMA_NULL)
             {
-                res = Create(device, memory, pvkGetMemoryWin32HandleKHR, &_h_handle);
+                res = Create(device, memory, pvkGetMemoryWin32HandleKHR, handleType, &m_hHandle);
+                if (res != VK_SUCCESS) {
+                    m_hHandle = VMA_NULL;
+                    return res;
+                }
+                m_IsNTHandle = IsNTHandle(m_hHandle);
             }
         }
-
-        *pHandle = Duplicate(hTargetProcess);
+        if (res == VK_SUCCESS) {
+            // KMT handle is returned as is.
+            *pHandle = m_IsNTHandle ? Duplicate(hTargetProcess) : m_hHandle;
+        }
         return res;
     }
 
-    operator bool() const noexcept { return _h_handle != VMA_NULL; }
+    operator bool() const noexcept { return m_hHandle != VMA_NULL; }
 private:
     // Not atomic
-    static VkResult Create(VkDevice device, VkDeviceMemory memory, PFN_vkGetMemoryWin32HandleKHR pvkGetMemoryWin32HandleKHR, HANDLE* pHandle) noexcept
+    static VkResult Create(VkDevice device, VkDeviceMemory memory, PFN_vkGetMemoryWin32HandleKHR pvkGetMemoryWin32HandleKHR, VkExternalMemoryHandleTypeFlagBits handleType, HANDLE* pHandle) noexcept
     {
         VkResult res = VK_ERROR_FEATURE_NOT_PRESENT;
         if (pvkGetMemoryWin32HandleKHR != VMA_NULL)
@@ -6252,27 +6564,33 @@ private:
             VkMemoryGetWin32HandleInfoKHR handleInfo{ };
             handleInfo.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
             handleInfo.memory = memory;
-            handleInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR;
+            handleInfo.handleType = handleType;
             res = pvkGetMemoryWin32HandleKHR(device, &handleInfo, pHandle);
         }
         return res;
     }
     HANDLE Duplicate(HANDLE hTargetProcess = VMA_NULL) const noexcept
     {
-        if (!_h_handle)
-            return _h_handle;
+        if (!m_hHandle)
+            return m_hHandle;
 
         HANDLE hCurrentProcess = ::GetCurrentProcess();
         HANDLE hDupHandle = VMA_NULL;
-        if (!::DuplicateHandle(hCurrentProcess, _h_handle, hTargetProcess ? hTargetProcess : hCurrentProcess, &hDupHandle, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        if (!::DuplicateHandle(hCurrentProcess, m_hHandle, hTargetProcess ? hTargetProcess : hCurrentProcess, &hDupHandle, 0, FALSE, DUPLICATE_SAME_ACCESS))
         {
             VMA_ASSERT(0 && "Failed to duplicate handle.");
         }
         return hDupHandle;
     }
+    static bool IsNTHandle(HANDLE hHandle) noexcept
+    {
+        DWORD flags = 0;
+        return (hHandle != VMA_NULL) ? (::GetHandleInformation(hHandle, &flags) != 0) : false;
+    }
 private:
-    HANDLE _h_handle;
-    VMA_RW_MUTEX _mutex; // Protects access _handle
+    HANDLE m_hHandle;
+    VMA_RW_MUTEX m_Mutex; // Protects access m_Handle
+    bool m_IsNTHandle = false; // True if m_Handle is NT handle, false if it's a KMT handle.
 };
 #else 
 class VmaWin32Handle
@@ -6280,6 +6598,7 @@ class VmaWin32Handle
     // ABI compatibility
     void* placeholder = VMA_NULL;
     VMA_RW_MUTEX placeholder2;
+    bool placeholder3 = false;
 };
 #endif // VMA_EXTERNAL_MEMORY_WIN32
 
@@ -6290,20 +6609,20 @@ Represents a single block of device memory (`VkDeviceMemory`) with all the
 data about its regions (aka suballocations, #VmaAllocation), assigned and free.
 
 Thread-safety:
-- Access to _p_metadata must be externally synchronized.
-- Map, unmap, Bind* are synchronized internally.
+- Access to m_pMetadata must be externally synchronized.
+- Map, Unmap, Bind* are synchronized internally.
 */
 class VmaDeviceMemoryBlock
 {
     VMA_CLASS_NO_COPY_NO_MOVE(VmaDeviceMemoryBlock)
 public:
-    VmaBlockMetadata* _p_metadata;
+    VmaBlockMetadata* m_pMetadata;
 
     explicit VmaDeviceMemoryBlock(VmaAllocator hAllocator);
     ~VmaDeviceMemoryBlock();
 
     // Always call after construction.
-    void init(
+    void Init(
         VmaAllocator hAllocator,
         VmaPool hParentPool,
         uint32_t newMemoryTypeIndex,
@@ -6313,75 +6632,83 @@ public:
         uint32_t algorithm,
         VkDeviceSize bufferImageGranularity);
     // Always call before destruction.
-    void destroy(VmaAllocator allocator);
+    void Destroy(VmaAllocator allocator);
 
-    VmaPool get_parent_pool() const { return _h_parent_pool; }
-    VkDeviceMemory get_device_memory() const { return _h_memory; }
-    uint32_t get_memory_type_index() const { return _memory_type_index; }
-    uint32_t get_id() const { return _id; }
-    void* get_mapped_data() const { return _p_mapped_data; }
-    uint32_t get_map_ref_count() const { return _map_count; }
+    VmaPool GetParentPool() const { return m_hParentPool; }
+    VkDeviceMemory GetDeviceMemory() const { return m_hMemory; }
+    uint32_t GetMemoryTypeIndex() const { return m_MemoryTypeIndex; }
+    uint32_t GetId() const { return m_Id; }
+    void* GetMappedData() const { return m_pMappedData; }
+    bool IsMapped() const { return m_IsMapped.load(); }
+    uint32_t GetMapRefCount() const { return m_MapCount; }
 
-    // Call when allocation/free was made from _p_metadata.
-    // Used for _mapping_hysteresis.
-    void post_alloc(VmaAllocator hAllocator);
-    void post_free(VmaAllocator hAllocator);
+    // Call when allocation/free was made from m_pMetadata.
+    // Used for m_MappingHysteresis.
+    void PostAlloc(VmaAllocator hAllocator);
+    void PostFree(VmaAllocator hAllocator);
 
     // Validates all data structures inside this object. If not valid, returns false.
-    bool validate() const;
-    VkResult check_corruption(VmaAllocator hAllocator);
+    bool Validate() const;
+    VkResult CheckCorruption(VmaAllocator hAllocator);
 
     // ppData can be null.
     VkResult Map(VmaAllocator hAllocator, uint32_t count, void** ppData);
-    void unmap(VmaAllocator hAllocator, uint32_t count);
+    void Unmap(VmaAllocator hAllocator, uint32_t count);
 
-    VkResult write_magic_value_after_allocation(VmaAllocator hAllocator, VkDeviceSize allocOffset, VkDeviceSize allocSize);
-    VkResult validate_magic_value_after_allocation(VmaAllocator hAllocator, VkDeviceSize allocOffset, VkDeviceSize allocSize);
+    VkResult WriteMagicValueAfterAllocation(VmaAllocator hAllocator, VkDeviceSize allocOffset, VkDeviceSize allocSize);
+    VkResult ValidateMagicValueAfterAllocation(VmaAllocator hAllocator, VkDeviceSize allocOffset, VkDeviceSize allocSize);
 
-    VkResult bind_buffer_memory(
+    VkResult BindBufferMemory(
         VmaAllocator hAllocator,
         VmaAllocation hAllocation,
         VkDeviceSize allocationLocalOffset,
         VkBuffer hBuffer,
         const void* pNext);
-    VkResult bind_image_memory(
+    VkResult BindImageMemory(
         VmaAllocator hAllocator,
         VmaAllocation hAllocation,
         VkDeviceSize allocationLocalOffset,
         VkImage hImage,
         const void* pNext);
 #if VMA_EXTERNAL_MEMORY_WIN32
-    VkResult create_win32_handle(
+    VkResult CreateWin32Handle(
         const VmaAllocator hAllocator,
         PFN_vkGetMemoryWin32HandleKHR pvkGetMemoryWin32HandleKHR,
+        VkExternalMemoryHandleTypeFlagBits handleType,
         HANDLE hTargetProcess,
         HANDLE* pHandle)noexcept;
 #endif // VMA_EXTERNAL_MEMORY_WIN32
 private:
-    VmaPool _h_parent_pool; // VK_NULL_HANDLE if not belongs to custom pool.
-    uint32_t _memory_type_index;
-    uint32_t _id;
-    VkDeviceMemory _h_memory;
+    VmaPool m_hParentPool; // VK_NULL_HANDLE if not belongs to custom pool.
+    uint32_t m_MemoryTypeIndex;
+    uint32_t m_Id;
+    VkDeviceMemory m_hMemory;
 
     /*
-    Protects access to _h_memory so it is not used by multiple threads simultaneously, e.g. vkMapMemory, vkBindBufferMemory.
-    Also protects _map_count, _p_mapped_data.
-    Allocations, deallocations, any change in _p_metadata is protected by parent's VmaBlockVector::_mutex.
+    Protects access to m_hMemory so it is not used by multiple threads simultaneously, e.g. vkMapMemory, vkBindBufferMemory.
+    Also protects m_MapCount, m_pMappedData.
+    m_IsMapped mirrors whether m_pMappedData is non-null and can be read without this mutex in allocation heuristics.
+    Allocations, deallocations, any change in m_pMetadata is protected by parent's VmaBlockVector::m_Mutex.
     */
-    VMA_MUTEX _map_and_bind_mutex;
-    VmaMappingHysteresis _mapping_hysteresis;
-    uint32_t _map_count;
-    void* _p_mapped_data;
+    VMA_MUTEX m_MapAndBindMutex;
+    VmaMappingHysteresis m_MappingHysteresis;
+    uint32_t m_MapCount;
+    void* m_pMappedData;
+    /*
+    Mirrors `m_pMappedData != VMA_NULL` for allocation heuristics that only need mapped/unmapped state.
+    This is atomic so allocation scans don't race with Map/Unmap while the actual mapped pointer remains protected by m_MapAndBindMutex.
+    */
+    VMA_ATOMIC_BOOL m_IsMapped;
 
-    VmaWin32Handle _handle;
+    VmaWin32Handle m_Handle;
 };
 #endif // _VMA_DEVICE_MEMORY_BLOCK
 
 #ifndef _VMA_ALLOCATION_T
 struct VmaAllocationExtraData
 {
-    void* _p_mapped_data = VMA_NULL; // Not null means memory is mapped.
-    VmaWin32Handle _handle;
+    void* m_pMappedData = VMA_NULL; // Not null means memory is mapped.
+    VmaWin32Handle m_Handle;
 };
 
 struct VmaAllocation_T
@@ -6406,7 +6733,7 @@ public:
     explicit VmaAllocation_T(bool mappingAllowed);
     ~VmaAllocation_T();
 
-    void init_block_allocation(
+    void InitBlockAllocation(
         VmaDeviceMemoryBlock* block,
         VmaAllocHandle allocHandle,
         VkDeviceSize alignment,
@@ -6415,7 +6742,7 @@ public:
         VmaSuballocationType suballocationType,
         bool mapped);
     // pMappedData not null means allocation is created with MAPPED flag.
-    void init_dedicated_allocation(
+    void InitDedicatedAllocation(
         VmaAllocator allocator,
         VmaPool hParentPool,
         uint32_t memoryTypeIndex,
@@ -6423,93 +6750,93 @@ public:
         VmaSuballocationType suballocationType,
         void* pMappedData,
         VkDeviceSize size);
-    void destroy(VmaAllocator allocator);
+    void Destroy(VmaAllocator allocator);
 
-    ALLOCATION_TYPE get_type() const { return (ALLOCATION_TYPE)_type; }
-    VkDeviceSize get_alignment() const { return _alignment; }
-    VkDeviceSize get_size() const { return _size; }
-    void* get_user_data() const { return _p_user_data; }
-    const char* get_name() const { return _p_name; }
-    VmaSuballocationType get_suballocation_type() const { return (VmaSuballocationType)_suballocation_type; }
+    ALLOCATION_TYPE GetType() const { return (ALLOCATION_TYPE)m_Type; }
+    VkDeviceSize GetAlignment() const { return m_Alignment; }
+    VkDeviceSize GetSize() const { return m_Size; }
+    void* GetUserData() const { return m_pUserData; }
+    const char* GetName() const { return m_pName; }
+    VmaSuballocationType GetSuballocationType() const { return (VmaSuballocationType)m_SuballocationType; }
 
-    VmaDeviceMemoryBlock* get_block() const { VMA_ASSERT(_type == ALLOCATION_TYPE_BLOCK); return _block_allocation._block; }
-    uint32_t get_memory_type_index() const { return _memory_type_index; }
-    bool is_persistent_map() const { return (_flags & FLAG_PERSISTENT_MAP) != 0; }
-    bool is_mapping_allowed() const { return (_flags & FLAG_MAPPING_ALLOWED) != 0; }
+    VmaDeviceMemoryBlock* GetBlock() const { VMA_ASSERT(m_Type == ALLOCATION_TYPE_BLOCK); return m_BlockAllocation.m_Block; }
+    uint32_t GetMemoryTypeIndex() const { return m_MemoryTypeIndex; }
+    bool IsPersistentMap() const { return (m_Flags & FLAG_PERSISTENT_MAP) != 0; }
+    bool IsMappingAllowed() const { return (m_Flags & FLAG_MAPPING_ALLOWED) != 0; }
 
-    void set_user_data(VmaAllocator hAllocator, void* pUserData) { _p_user_data = pUserData; }
-    void set_name(VmaAllocator hAllocator, const char* pName);
-    void free_name(VmaAllocator hAllocator);
-    uint8_t swap_block_allocation(VmaAllocator hAllocator, VmaAllocation allocation);
-    VmaAllocHandle get_alloc_handle() const;
-    VkDeviceSize get_offset() const;
-    VmaPool get_parent_pool() const;
-    VkDeviceMemory get_memory() const;
-    void* get_mapped_data() const;
+    void SetUserData(VmaAllocator hAllocator, void* pUserData) { m_pUserData = pUserData; }
+    void SetName(VmaAllocator hAllocator, const char* pName);
+    void FreeName(VmaAllocator hAllocator);
+    uint8_t SwapBlockAllocation(VmaAllocator hAllocator, VmaAllocation allocation);
+    VmaAllocHandle GetAllocHandle() const;
+    VkDeviceSize GetOffset() const;
+    VmaPool GetParentPool() const;
+    VkDeviceMemory GetMemory() const;
+    void* GetMappedData() const;
 
-    void block_alloc_map();
-    void block_alloc_unmap();
-    VkResult dedicated_alloc_map(VmaAllocator hAllocator, void** ppData);
-    void dedicated_alloc_unmap(VmaAllocator hAllocator);
+    void BlockAllocMap();
+    void BlockAllocUnmap();
+    VkResult DedicatedAllocMap(VmaAllocator hAllocator, void** ppData);
+    void DedicatedAllocUnmap(VmaAllocator hAllocator);
 
 #if VMA_STATS_STRING_ENABLED
-    VmaBufferImageUsage get_buffer_image_usage() const { return _buffer_image_usage; }
-    void init_buffer_usage(const VkBufferCreateInfo &createInfo, bool useKhrMaintenance5)
+    VmaBufferImageUsage GetBufferImageUsage() const { return m_BufferImageUsage; }
+    void InitBufferUsage(const VkBufferCreateInfo &createInfo, bool useKhrMaintenance5OrExtendedFlags)
     {
-        VMA_ASSERT(_buffer_image_usage == VmaBufferImageUsage::UNKNOWN);
-        _buffer_image_usage = VmaBufferImageUsage(createInfo, useKhrMaintenance5);
+        VMA_ASSERT(m_BufferImageUsage == VmaBufferImageUsage::UNKNOWN);
+        m_BufferImageUsage = VmaBufferImageUsage(createInfo, useKhrMaintenance5OrExtendedFlags);
     }
-    void init_image_usage(const VkImageCreateInfo &createInfo)
+    void InitImageUsage(const VkImageCreateInfo &createInfo, bool useKhrExtendedFlags)
     {
-        VMA_ASSERT(_buffer_image_usage == VmaBufferImageUsage::UNKNOWN);
-        _buffer_image_usage = VmaBufferImageUsage(createInfo);
+        VMA_ASSERT(m_BufferImageUsage == VmaBufferImageUsage::UNKNOWN);
+        m_BufferImageUsage = VmaBufferImageUsage(createInfo, useKhrExtendedFlags);
     }
-    void print_parameters(class VmaJsonWriter& json) const;
+    void PrintParameters(class VmaJsonWriter& json) const;
 #endif
 
 #if VMA_EXTERNAL_MEMORY_WIN32
-    VkResult get_win32_handle(VmaAllocator hAllocator, HANDLE hTargetProcess, HANDLE* hHandle) noexcept;
+    VkResult GetWin32Handle(VmaAllocator hAllocator, VkExternalMemoryHandleTypeFlagBits handleType, HANDLE hTargetProcess, HANDLE* hHandle) noexcept;
 #endif // VMA_EXTERNAL_MEMORY_WIN32
 
 private:
     // Allocation out of VmaDeviceMemoryBlock.
     struct BlockAllocation
     {
-        VmaDeviceMemoryBlock* _block;
-        VmaAllocHandle _alloc_handle;
+        VmaDeviceMemoryBlock* m_Block;
+        VmaAllocHandle m_AllocHandle;
     };
     // Allocation for an object that has its own private VkDeviceMemory.
     struct DedicatedAllocation
     {
-        VmaPool _h_parent_pool; // VK_NULL_HANDLE if not belongs to custom pool.
-        VkDeviceMemory _h_memory;
-        VmaAllocationExtraData* _extra_data;
-        VmaAllocation_T* _prev;
-        VmaAllocation_T* _next;
+        VmaPool m_hParentPool; // VK_NULL_HANDLE if not belongs to custom pool.
+        VkDeviceMemory m_hMemory;
+        VmaAllocationExtraData* m_ExtraData;
+        VmaAllocation_T* m_Prev;
+        VmaAllocation_T* m_Next;
     };
     union
     {
         // Allocation out of VmaDeviceMemoryBlock.
-        BlockAllocation _block_allocation;
+        BlockAllocation m_BlockAllocation;
         // Allocation for an object that has its own private VkDeviceMemory.
-        DedicatedAllocation _dedicated_allocation;
+        DedicatedAllocation m_DedicatedAllocation;
     };
 
-    VkDeviceSize _alignment;
-    VkDeviceSize _size;
-    void* _p_user_data;
-    char* _p_name;
-    uint32_t _memory_type_index;
-    uint8_t _type; // ALLOCATION_TYPE
-    uint8_t _suballocation_type; // VmaSuballocationType
+    VkDeviceSize m_Alignment;
+    VkDeviceSize m_Size;
+    void* m_pUserData;
+    char* m_pName;
+    uint32_t m_MemoryTypeIndex;
+    uint8_t m_Type; // ALLOCATION_TYPE
+    uint8_t m_SuballocationType; // VmaSuballocationType
     // Reference counter for vmaMapMemory()/vmaUnmapMemory().
-    uint8_t _map_count;
-    uint8_t _flags; // enum FLAGS
+    uint8_t m_MapCount;
+    uint8_t m_Flags; // enum FLAGS
 #if VMA_STATS_STRING_ENABLED
-    VmaBufferImageUsage _buffer_image_usage; // 0 if unknown.
+    VmaBufferImageUsage m_BufferImageUsage; // 0 if unknown.
 #endif
 
-    void ensure_extra_data(VmaAllocator hAllocator);
+    void EnsureExtraData(VmaAllocator hAllocator);
 };
 #endif // _VMA_ALLOCATION_T
 
@@ -6518,25 +6845,25 @@ struct VmaDedicatedAllocationListItemTraits
 {
     typedef VmaAllocation_T ItemType;
 
-    static ItemType* get_prev(const ItemType* item)
+    static ItemType* GetPrev(const ItemType* item)
     {
-        VMA_HEAVY_ASSERT(item->get_type() == VmaAllocation_T::ALLOCATION_TYPE_DEDICATED);
-        return item->_dedicated_allocation._prev;
+        VMA_HEAVY_ASSERT(item->GetType() == VmaAllocation_T::ALLOCATION_TYPE_DEDICATED);
+        return item->m_DedicatedAllocation.m_Prev;
     }
-    static ItemType* get_next(const ItemType* item)
+    static ItemType* GetNext(const ItemType* item)
     {
-        VMA_HEAVY_ASSERT(item->get_type() == VmaAllocation_T::ALLOCATION_TYPE_DEDICATED);
-        return item->_dedicated_allocation._next;
+        VMA_HEAVY_ASSERT(item->GetType() == VmaAllocation_T::ALLOCATION_TYPE_DEDICATED);
+        return item->m_DedicatedAllocation.m_Next;
     }
-    static ItemType*& access_prev(ItemType* item)
+    static ItemType*& AccessPrev(ItemType* item)
     {
-        VMA_HEAVY_ASSERT(item->get_type() == VmaAllocation_T::ALLOCATION_TYPE_DEDICATED);
-        return item->_dedicated_allocation._prev;
+        VMA_HEAVY_ASSERT(item->GetType() == VmaAllocation_T::ALLOCATION_TYPE_DEDICATED);
+        return item->m_DedicatedAllocation.m_Prev;
     }
-    static ItemType*& access_next(ItemType* item)
+    static ItemType*& AccessNext(ItemType* item)
     {
-        VMA_HEAVY_ASSERT(item->get_type() == VmaAllocation_T::ALLOCATION_TYPE_DEDICATED);
-        return item->_dedicated_allocation._next;
+        VMA_HEAVY_ASSERT(item->GetType() == VmaAllocation_T::ALLOCATION_TYPE_DEDICATED);
+        return item->m_DedicatedAllocation.m_Next;
     }
 };
 #endif // _VMA_DEDICATED_ALLOCATION_LIST_ITEM_TRAITS
@@ -6553,47 +6880,47 @@ public:
     VmaDedicatedAllocationList() = default;
     ~VmaDedicatedAllocationList();
 
-    void init(bool useMutex) { _use_mutex = useMutex; }
-    bool validate();
+    void Init(bool useMutex) { m_UseMutex = useMutex; }
+    bool Validate();
 
-    void add_detailed_statistics(VmaDetailedStatistics& inoutStats);
-    void add_statistics(VmaStatistics& inoutStats);
+    void AddDetailedStatistics(VmaDetailedStatistics& inoutStats);
+    void AddStatistics(VmaStatistics& inoutStats);
 #if VMA_STATS_STRING_ENABLED
     // Writes JSON array with the list of allocations.
-    void build_stats_string(VmaJsonWriter& json);
+    void BuildStatsString(VmaJsonWriter& json);
 #endif
 
-    bool is_empty();
-    void register_allocation(VmaAllocation alloc);
-    void unregister_allocation(VmaAllocation alloc);
+    bool IsEmpty();
+    void Register(VmaAllocation alloc);
+    void Unregister(VmaAllocation alloc);
 
 private:
     typedef VmaIntrusiveLinkedList<VmaDedicatedAllocationListItemTraits> DedicatedAllocationLinkedList;
 
-    bool _use_mutex = true;
-    VMA_RW_MUTEX _mutex;
-    DedicatedAllocationLinkedList _allocation_list;
+    bool m_UseMutex = true;
+    VMA_RW_MUTEX m_Mutex;
+    DedicatedAllocationLinkedList m_AllocationList;
 };
 
 #ifndef _VMA_DEDICATED_ALLOCATION_LIST_FUNCTIONS
 
 VmaDedicatedAllocationList::~VmaDedicatedAllocationList()
 {
-    VMA_HEAVY_ASSERT(validate());
+    VMA_HEAVY_ASSERT(Validate());
 
-    if (!_allocation_list.is_empty())
+    if (!m_AllocationList.IsEmpty())
     {
         VMA_ASSERT_LEAK(false && "Unfreed dedicated allocations found!");
     }
 }
 
-bool VmaDedicatedAllocationList::validate()
+bool VmaDedicatedAllocationList::Validate()
 {
-    const size_t declaredCount = _allocation_list.get_count();
+    const size_t declaredCount = m_AllocationList.GetCount();
     size_t actualCount = 0;
-    VmaMutexLockRead lock(_mutex, _use_mutex);
-    for (VmaAllocation alloc = _allocation_list.front();
-        alloc != VMA_NULL; alloc = _allocation_list.get_next(alloc))
+    VmaMutexLockRead lock(m_Mutex, m_UseMutex);
+    for (VmaAllocation alloc = m_AllocationList.Front();
+        alloc != VMA_NULL; alloc = m_AllocationList.GetNext(alloc))
     {
         ++actualCount;
     }
@@ -6602,65 +6929,65 @@ bool VmaDedicatedAllocationList::validate()
     return true;
 }
 
-void VmaDedicatedAllocationList::add_detailed_statistics(VmaDetailedStatistics& inoutStats)
+void VmaDedicatedAllocationList::AddDetailedStatistics(VmaDetailedStatistics& inoutStats)
 {
-    for(auto* item = _allocation_list.front(); item != VMA_NULL; item = DedicatedAllocationLinkedList::get_next(item))
+    for(auto* item = m_AllocationList.Front(); item != VMA_NULL; item = DedicatedAllocationLinkedList::GetNext(item))
     {
-        const VkDeviceSize size = item->get_size();
+        const VkDeviceSize size = item->GetSize();
         inoutStats.statistics.blockCount++;
         inoutStats.statistics.blockBytes += size;
-        VmaAddDetailedStatisticsAllocation(inoutStats, item->get_size());
+        VmaAddDetailedStatisticsAllocation(inoutStats, item->GetSize());
     }
 }
 
-void VmaDedicatedAllocationList::add_statistics(VmaStatistics& inoutStats)
+void VmaDedicatedAllocationList::AddStatistics(VmaStatistics& inoutStats)
 {
-    VmaMutexLockRead lock(_mutex, _use_mutex);
+    VmaMutexLockRead lock(m_Mutex, m_UseMutex);
 
-    const uint32_t allocCount = (uint32_t)_allocation_list.get_count();
+    const uint32_t allocCount = (uint32_t)m_AllocationList.GetCount();
     inoutStats.blockCount += allocCount;
     inoutStats.allocationCount += allocCount;
 
-    for(auto* item = _allocation_list.front(); item != VMA_NULL; item = DedicatedAllocationLinkedList::get_next(item))
+    for(auto* item = m_AllocationList.Front(); item != VMA_NULL; item = DedicatedAllocationLinkedList::GetNext(item))
     {
-        const VkDeviceSize size = item->get_size();
+        const VkDeviceSize size = item->GetSize();
         inoutStats.blockBytes += size;
         inoutStats.allocationBytes += size;
     }
 }
 
 #if VMA_STATS_STRING_ENABLED
-void VmaDedicatedAllocationList::build_stats_string(VmaJsonWriter& json)
+void VmaDedicatedAllocationList::BuildStatsString(VmaJsonWriter& json)
 {
-    VmaMutexLockRead lock(_mutex, _use_mutex);
-    json.begin_array();
-    for (VmaAllocation alloc = _allocation_list.front();
-        alloc != VMA_NULL; alloc = _allocation_list.get_next(alloc))
+    VmaMutexLockRead lock(m_Mutex, m_UseMutex);
+    json.BeginArray();
+    for (VmaAllocation alloc = m_AllocationList.Front();
+        alloc != VMA_NULL; alloc = m_AllocationList.GetNext(alloc))
     {
-        json.begin_object(true);
-        alloc->print_parameters(json);
-        json.end_object();
+        json.BeginObject(true);
+        alloc->PrintParameters(json);
+        json.EndObject();
     }
-    json.end_array();
+    json.EndArray();
 }
 #endif // VMA_STATS_STRING_ENABLED
 
-bool VmaDedicatedAllocationList::is_empty()
+bool VmaDedicatedAllocationList::IsEmpty()
 {
-    VmaMutexLockRead lock(_mutex, _use_mutex);
-    return _allocation_list.is_empty();
+    VmaMutexLockRead lock(m_Mutex, m_UseMutex);
+    return m_AllocationList.IsEmpty();
 }
 
-void VmaDedicatedAllocationList::register_allocation(VmaAllocation alloc)
+void VmaDedicatedAllocationList::Register(VmaAllocation alloc)
 {
-    VmaMutexLockWrite lock(_mutex, _use_mutex);
-    _allocation_list.push_back(alloc);
+    VmaMutexLockWrite lock(m_Mutex, m_UseMutex);
+    m_AllocationList.PushBack(alloc);
 }
 
-void VmaDedicatedAllocationList::unregister_allocation(VmaAllocation alloc)
+void VmaDedicatedAllocationList::Unregister(VmaAllocation alloc)
 {
-    VmaMutexLockWrite lock(_mutex, _use_mutex);
-    _allocation_list.remove(alloc);
+    VmaMutexLockWrite lock(m_Mutex, m_UseMutex);
+    m_AllocationList.Remove(alloc);
 }
 #endif // _VMA_DEDICATED_ALLOCATION_LIST_FUNCTIONS
 #endif // _VMA_DEDICATED_ALLOCATION_LIST
@@ -6741,37 +7068,37 @@ public:
         VkDeviceSize bufferImageGranularity, bool isVirtual);
     virtual ~VmaBlockMetadata() = default;
 
-    virtual void init(VkDeviceSize size) { _size = size; }
-    bool is_virtual() const { return _is_virtual; }
-    VkDeviceSize get_size() const { return _size; }
+    virtual void Init(VkDeviceSize size) { m_Size = size; }
+    bool IsVirtual() const { return m_IsVirtual; }
+    VkDeviceSize GetSize() const { return m_Size; }
 
     // Validates all data structures inside this object. If not valid, returns false.
-    virtual bool validate() const = 0;
-    virtual size_t get_allocation_count() const = 0;
-    virtual size_t get_free_regions_count() const = 0;
-    virtual VkDeviceSize get_sum_free_size() const = 0;
+    virtual bool Validate() const = 0;
+    virtual size_t GetAllocationCount() const = 0;
+    virtual size_t GetFreeRegionsCount() const = 0;
+    virtual VkDeviceSize GetSumFreeSize() const = 0;
     // Returns true if this block is empty - contains only single free suballocation.
-    virtual bool is_empty() const = 0;
-    virtual void get_allocation_info(VmaAllocHandle allocHandle, VmaVirtualAllocationInfo& outInfo) = 0;
-    virtual VkDeviceSize get_allocation_offset(VmaAllocHandle allocHandle) const = 0;
-    virtual void* get_allocation_user_data(VmaAllocHandle allocHandle) const = 0;
+    virtual bool IsEmpty() const = 0;
+    virtual void GetAllocationInfo(VmaAllocHandle allocHandle, VmaVirtualAllocationInfo& outInfo) = 0;
+    virtual VkDeviceSize GetAllocationOffset(VmaAllocHandle allocHandle) const = 0;
+    virtual void* GetAllocationUserData(VmaAllocHandle allocHandle) const = 0;
 
-    virtual VmaAllocHandle get_allocation_list_begin() const = 0;
-    virtual VmaAllocHandle get_next_allocation(VmaAllocHandle prevAlloc) const = 0;
-    virtual VkDeviceSize get_next_free_region_size(VmaAllocHandle alloc) const = 0;
+    virtual VmaAllocHandle GetAllocationListBegin() const = 0;
+    virtual VmaAllocHandle GetNextAllocation(VmaAllocHandle prevAlloc) const = 0;
+    virtual VkDeviceSize GetNextFreeRegionSize(VmaAllocHandle alloc) const = 0;
 
     // Shouldn't modify blockCount.
-    virtual void add_detailed_statistics(VmaDetailedStatistics& inoutStats) const = 0;
-    virtual void add_statistics(VmaStatistics& inoutStats) const = 0;
+    virtual void AddDetailedStatistics(VmaDetailedStatistics& inoutStats) const = 0;
+    virtual void AddStatistics(VmaStatistics& inoutStats) const = 0;
 
 #if VMA_STATS_STRING_ENABLED
-    virtual void print_detailed_map(class VmaJsonWriter& json) const = 0;
+    virtual void PrintDetailedMap(class VmaJsonWriter& json) const = 0;
 #endif
 
     // Tries to find a place for suballocation with given parameters inside this block.
     // If succeeded, fills pAllocationRequest and returns true.
     // If failed, returns false.
-    virtual bool create_allocation_request(
+    virtual bool CreateAllocationRequest(
         VkDeviceSize allocSize,
         VkDeviceSize allocAlignment,
         bool upperAddress,
@@ -6780,62 +7107,62 @@ public:
         uint32_t strategy,
         VmaAllocationRequest* pAllocationRequest) = 0;
 
-    virtual VkResult check_corruption(const void* pBlockData) = 0;
+    virtual VkResult CheckCorruption(const void* pBlockData) = 0;
 
     // Makes actual allocation based on request. Request must already be checked and valid.
-    virtual void alloc(
+    virtual void Alloc(
         const VmaAllocationRequest& request,
         VmaSuballocationType type,
         void* userData) = 0;
 
     // Frees suballocation assigned to given memory region.
-    virtual void free(VmaAllocHandle allocHandle) = 0;
+    virtual void Free(VmaAllocHandle allocHandle) = 0;
 
     // Frees all allocations.
     // Careful! Don't call it if there are VmaAllocation objects owned by userData of cleared allocations!
-    virtual void clear() = 0;
+    virtual void Clear() = 0;
 
-    virtual void set_allocation_user_data(VmaAllocHandle allocHandle, void* userData) = 0;
-    virtual void debug_log_all_allocations() const = 0;
+    virtual void SetAllocationUserData(VmaAllocHandle allocHandle, void* userData) = 0;
+    virtual void DebugLogAllAllocations() const = 0;
 
 protected:
-    const VkAllocationCallbacks* get_allocation_callbacks() const { return _p_allocation_callbacks; }
-    VkDeviceSize get_buffer_image_granularity() const { return _buffer_image_granularity; }
-    VkDeviceSize get_debug_margin() const { return VkDeviceSize(is_virtual() ? 0 : VMA_DEBUG_MARGIN); }
+    const VkAllocationCallbacks* GetAllocationCallbacks() const { return m_pAllocationCallbacks; }
+    VkDeviceSize GetBufferImageGranularity() const { return m_BufferImageGranularity; }
+    VkDeviceSize GetDebugMargin() const { return VkDeviceSize(IsVirtual() ? 0 : VMA_DEBUG_MARGIN); }
 
-    void debug_log_allocation(VkDeviceSize offset, VkDeviceSize size, void* userData) const;
+    void DebugLogAllocation(VkDeviceSize offset, VkDeviceSize size, void* userData) const;
 #if VMA_STATS_STRING_ENABLED
     // mapRefCount == UINT32_MAX means unspecified.
-    void print_detailed_map_begin(class VmaJsonWriter& json,
+    void PrintDetailedMap_Begin(class VmaJsonWriter& json,
         VkDeviceSize unusedBytes,
         size_t allocationCount,
         size_t unusedRangeCount) const;
-    void print_detailed_map_allocation(class VmaJsonWriter& json,
+    void PrintDetailedMap_Allocation(class VmaJsonWriter& json,
         VkDeviceSize offset, VkDeviceSize size, void* userData) const;
-    static void print_detailed_map_unused_range(class VmaJsonWriter& json,
+    static void PrintDetailedMap_UnusedRange(class VmaJsonWriter& json,
         VkDeviceSize offset,
         VkDeviceSize size);
-    static void print_detailed_map_end(class VmaJsonWriter& json);
+    static void PrintDetailedMap_End(class VmaJsonWriter& json);
 #endif
 
 private:
-    VkDeviceSize _size;
-    const VkAllocationCallbacks* _p_allocation_callbacks;
-    const VkDeviceSize _buffer_image_granularity;
-    const bool _is_virtual;
+    VkDeviceSize m_Size;
+    const VkAllocationCallbacks* m_pAllocationCallbacks;
+    const VkDeviceSize m_BufferImageGranularity;
+    const bool m_IsVirtual;
 };
 
 #ifndef _VMA_BLOCK_METADATA_FUNCTIONS
 VmaBlockMetadata::VmaBlockMetadata(const VkAllocationCallbacks* pAllocationCallbacks,
     VkDeviceSize bufferImageGranularity, bool isVirtual)
-    : _size(0),
-    _p_allocation_callbacks(pAllocationCallbacks),
-    _buffer_image_granularity(bufferImageGranularity),
-    _is_virtual(isVirtual) {}
+    : m_Size(0),
+    m_pAllocationCallbacks(pAllocationCallbacks),
+    m_BufferImageGranularity(bufferImageGranularity),
+    m_IsVirtual(isVirtual) {}
 
-void VmaBlockMetadata::debug_log_allocation(VkDeviceSize offset, VkDeviceSize size, void* userData) const
+void VmaBlockMetadata::DebugLogAllocation(VkDeviceSize offset, VkDeviceSize size, void* userData) const
 {
-    if (is_virtual())
+    if (IsVirtual())
     {
         VMA_LEAK_LOG_FORMAT("UNFREED VIRTUAL ALLOCATION; Offset: %" PRIu64 "; Size: %" PRIu64 "; UserData: %p", offset, size, userData);
     }
@@ -6844,98 +7171,106 @@ void VmaBlockMetadata::debug_log_allocation(VkDeviceSize offset, VkDeviceSize si
         VMA_ASSERT(userData != VMA_NULL);
         VmaAllocation allocation = reinterpret_cast<VmaAllocation>(userData);
 
-        userData = allocation->get_user_data();
-        [[maybe_unused]] const char* name = allocation->get_name();
+        userData = allocation->GetUserData();
+        const char* name = allocation->GetName();
 
 #if VMA_STATS_STRING_ENABLED
         VMA_LEAK_LOG_FORMAT("UNFREED ALLOCATION; Offset: %" PRIu64 "; Size: %" PRIu64 "; UserData: %p; Name: %s; Type: %s; Usage: %" PRIu64,
             offset, size, userData, name ? name : "vma_empty",
-            VMA_SUBALLOCATION_TYPE_NAMES[allocation->get_suballocation_type()],
-            (uint64_t)allocation->get_buffer_image_usage().Value);
+            VMA_SUBALLOCATION_TYPE_NAMES[allocation->GetSuballocationType()],
+            (uint64_t)allocation->GetBufferImageUsage().Value);
 #else
         VMA_LEAK_LOG_FORMAT("UNFREED ALLOCATION; Offset: %" PRIu64 "; Size: %" PRIu64 "; UserData: %p; Name: %s; Type: %u",
             offset, size, userData, name ? name : "vma_empty",
-            (unsigned)allocation->get_suballocation_type());
+            (unsigned)allocation->GetSuballocationType());
 #endif // VMA_STATS_STRING_ENABLED
     }
 
 }
 
 #if VMA_STATS_STRING_ENABLED
-void VmaBlockMetadata::print_detailed_map_begin(class VmaJsonWriter& json,
+void VmaBlockMetadata::PrintDetailedMap_Begin(class VmaJsonWriter& json,
     VkDeviceSize unusedBytes, size_t allocationCount, size_t unusedRangeCount) const
 {
-    json.write_string("TotalBytes");
-    json.write_number(get_size());
+    json.WriteString("TotalBytes");
+    json.WriteNumber(GetSize());
 
-    json.write_string("UnusedBytes");
-    json.write_number(unusedBytes);
+    json.WriteString("UnusedBytes");
+    json.WriteNumber(unusedBytes);
 
-    json.write_string("Allocations");
-    json.write_number((uint64_t)allocationCount);
+    json.WriteString("Allocations");
+    json.WriteNumber((uint64_t)allocationCount);
 
-    json.write_string("UnusedRanges");
-    json.write_number((uint64_t)unusedRangeCount);
+    json.WriteString("UnusedRanges");
+    json.WriteNumber((uint64_t)unusedRangeCount);
 
-    json.write_string("Suballocations");
-    json.begin_array();
+    json.WriteString("Suballocations");
+    json.BeginArray();
 }
 
-void VmaBlockMetadata::print_detailed_map_allocation(class VmaJsonWriter& json,
+void VmaBlockMetadata::PrintDetailedMap_Allocation(class VmaJsonWriter& json,
     VkDeviceSize offset, VkDeviceSize size, void* userData) const
 {
-    json.begin_object(true);
+    json.BeginObject(true);
 
-    json.write_string("Offset");
-    json.write_number(offset);
+    json.WriteString("Offset");
+    json.WriteNumber(offset);
 
-    if (is_virtual())
+    if (IsVirtual())
     {
-        json.write_string("Size");
-        json.write_number(size);
+        json.WriteString("Size");
+        json.WriteNumber(size);
         if (userData)
         {
-            json.write_string("CustomData");
-            json.begin_string();
-            json.continue_string_pointer(userData);
-            json.end_string();
+            json.WriteString("CustomData");
+            json.BeginString();
+            json.ContinueString_Pointer(userData);
+            json.EndString();
         }
     }
     else
     {
-        ((VmaAllocation)userData)->print_parameters(json);
+        ((VmaAllocation)userData)->PrintParameters(json);
     }
 
-    json.end_object();
+    json.EndObject();
 }
 
-void VmaBlockMetadata::print_detailed_map_unused_range(class VmaJsonWriter& json,
+void VmaBlockMetadata::PrintDetailedMap_UnusedRange(class VmaJsonWriter& json,
     VkDeviceSize offset, VkDeviceSize size)
 {
-    json.begin_object(true);
+    json.BeginObject(true);
 
-    json.write_string("Offset");
-    json.write_number(offset);
+    json.WriteString("Offset");
+    json.WriteNumber(offset);
 
-    json.write_string("Type");
-    json.write_string(VMA_SUBALLOCATION_TYPE_NAMES[VMA_SUBALLOCATION_TYPE_FREE]);
+    json.WriteString("Type");
+    json.WriteString(VMA_SUBALLOCATION_TYPE_NAMES[VMA_SUBALLOCATION_TYPE_FREE]);
 
-    json.write_string("Size");
-    json.write_number(size);
+    json.WriteString("Size");
+    json.WriteNumber(size);
 
-    json.end_object();
+    json.EndObject();
 }
 
-void VmaBlockMetadata::print_detailed_map_end(class VmaJsonWriter& json)
+void VmaBlockMetadata::PrintDetailedMap_End(class VmaJsonWriter& json)
 {
-    json.end_array();
+    json.EndArray();
 }
 #endif // VMA_STATS_STRING_ENABLED
 #endif // _VMA_BLOCK_METADATA_FUNCTIONS
 #endif // _VMA_BLOCK_METADATA
 
 #ifndef _VMA_BLOCK_BUFFER_IMAGE_GRANULARITY
-// Before deleting object of this class remember to call 'destroy()'
+// Before deleting object of this class remember to call 'Destroy()'
+/*
+Tracks block occupancy at VkPhysicalDeviceLimits::bufferImageGranularity page boundaries.
+For each granularity-sized page in a memory block, m_RegionInfo stores:
+- allocCount: how many allocations touch this page as their first or last page.
+- allocType: the remembered VmaSuballocationType for that page while allocCount > 0.
+Only boundary pages are tracked because buffer-image granularity conflicts matter when
+adjacent allocations share the same granularity page at the start or end of an allocation.
+*/
 class VmaBlockBufferImageGranularity final
 {
 public:
@@ -6948,33 +7283,48 @@ public:
     explicit VmaBlockBufferImageGranularity(VkDeviceSize bufferImageGranularity);
     ~VmaBlockBufferImageGranularity();
 
-    bool is_enabled() const { return _buffer_image_granularity > MAX_LOW_BUFFER_IMAGE_GRANULARITY; }
+    bool IsEnabled() const { return m_BufferImageGranularity > MAX_LOW_BUFFER_IMAGE_GRANULARITY; }
 
-    void init(const VkAllocationCallbacks* pAllocationCallbacks, VkDeviceSize size);
+    void Init(const VkAllocationCallbacks* pAllocationCallbacks, VkDeviceSize size);
     // Before destroying object you must call free it's memory
-    void destroy(const VkAllocationCallbacks* pAllocationCallbacks);
+    void Destroy(const VkAllocationCallbacks* pAllocationCallbacks);
 
-    void roundup_alloc_request(VmaSuballocationType allocType,
+    void RoundupAllocRequest(VmaSuballocationType allocType,
         VkDeviceSize& inOutAllocSize,
         VkDeviceSize& inOutAllocAlignment) const;
 
-    bool check_conflict_and_align_up(VkDeviceSize& inOutAllocOffset,
+    /*
+    Checks whether an allocation placed in a free block would conflict with existing
+    allocations due to buffer-image granularity requirements and, if needed, aligns the
+    allocation start to the next granularity page.
+    
+    Parameters:
+    - inOutAllocOffset: candidate allocation offset inside the block; may be increased.
+    - allocSize: size of the allocation being placed.
+    - blockOffset: start offset of the free block being considered.
+    - blockSize: size of the free block being considered.
+    - allocType: VmaSuballocationType of the allocation being placed.
+    
+    Returns true when the placement conflicts or no longer fits in the free block after alignment.
+    Returns false when the placement is valid, possibly after updating inOutAllocOffset.
+    */
+    bool CheckConflictAndAlignUp(VkDeviceSize& inOutAllocOffset,
         VkDeviceSize allocSize,
         VkDeviceSize blockOffset,
         VkDeviceSize blockSize,
         VmaSuballocationType allocType) const;
 
-    void alloc_pages(uint8_t allocType, VkDeviceSize offset, VkDeviceSize size);
-    void free_pages(VkDeviceSize offset, VkDeviceSize size);
-    void clear();
+    void AllocPages(uint8_t allocType, VkDeviceSize offset, VkDeviceSize size);
+    void FreePages(VkDeviceSize offset, VkDeviceSize size);
+    void Clear();
 
-    ValidationContext start_validation(const VkAllocationCallbacks* pAllocationCallbacks,
+    ValidationContext StartValidation(const VkAllocationCallbacks* pAllocationCallbacks,
         bool isVirutal) const;
-    bool validate(ValidationContext& ctx, VkDeviceSize offset, VkDeviceSize size) const;
-    bool finish_validation(ValidationContext& ctx) const;
+    bool Validate(ValidationContext& ctx, VkDeviceSize offset, VkDeviceSize size) const;
+    bool FinishValidation(ValidationContext& ctx) const;
 
 private:
-    static const uint16_t MAX_LOW_BUFFER_IMAGE_GRANULARITY = 256;
+    static constexpr uint16_t MAX_LOW_BUFFER_IMAGE_GRANULARITY = 256;
 
     struct RegionInfo
     {
@@ -6982,183 +7332,191 @@ private:
         uint16_t allocCount;
     };
 
-    VkDeviceSize _buffer_image_granularity;
-    uint32_t _region_count;
-    RegionInfo* _region_info;
+    VkDeviceSize m_BufferImageGranularity;
+    uint32_t m_RegionCount;
+    RegionInfo* m_RegionInfo;
 
-    uint32_t get_start_page(VkDeviceSize offset) const { return offset_to_page_index(offset & ~(_buffer_image_granularity - 1)); }
-    uint32_t get_end_page(VkDeviceSize offset, VkDeviceSize size) const { return offset_to_page_index((offset + size - 1) & ~(_buffer_image_granularity - 1)); }
+    uint32_t GetStartPage(VkDeviceSize offset) const { return OffsetToPageIndex(offset & ~(m_BufferImageGranularity - 1)); }
+    uint32_t GetEndPage(VkDeviceSize offset, VkDeviceSize size) const { return OffsetToPageIndex((offset + size - 1) & ~(m_BufferImageGranularity - 1)); }
 
-    uint32_t offset_to_page_index(VkDeviceSize offset) const;
-    static void alloc_page(RegionInfo& page, uint8_t allocType);
+    uint32_t OffsetToPageIndex(VkDeviceSize offset) const;
+    static void AllocPage(RegionInfo& page, uint8_t allocType);
 };
 
 #ifndef _VMA_BLOCK_BUFFER_IMAGE_GRANULARITY_FUNCTIONS
 VmaBlockBufferImageGranularity::VmaBlockBufferImageGranularity(VkDeviceSize bufferImageGranularity)
-    : _buffer_image_granularity(bufferImageGranularity),
-    _region_count(0),
-    _region_info(VMA_NULL) {}
+    : m_BufferImageGranularity(bufferImageGranularity),
+    m_RegionCount(0),
+    m_RegionInfo(VMA_NULL) {}
 
 VmaBlockBufferImageGranularity::~VmaBlockBufferImageGranularity()
 {
-    VMA_ASSERT(_region_info == VMA_NULL && "Free not called before destroying object!");
+    VMA_ASSERT(m_RegionInfo == VMA_NULL && "Free not called before destroying object!");
 }
 
-void VmaBlockBufferImageGranularity::init(const VkAllocationCallbacks* pAllocationCallbacks, VkDeviceSize size)
+void VmaBlockBufferImageGranularity::Init(const VkAllocationCallbacks* pAllocationCallbacks, VkDeviceSize size)
 {
-    if (is_enabled())
+    if (IsEnabled())
     {
-        _region_count = static_cast<uint32_t>(VmaDivideRoundingUp(size, _buffer_image_granularity));
-        _region_info = vma_new_array(pAllocationCallbacks, RegionInfo, _region_count);
-        memset(_region_info, 0, _region_count * sizeof(RegionInfo));
+        m_RegionCount = static_cast<uint32_t>(VmaDivideRoundingUp(size, m_BufferImageGranularity));
+        m_RegionInfo = vma_new_array(pAllocationCallbacks, RegionInfo, m_RegionCount);
+        memset(m_RegionInfo, 0, m_RegionCount * sizeof(RegionInfo));
     }
 }
 
-void VmaBlockBufferImageGranularity::destroy(const VkAllocationCallbacks* pAllocationCallbacks)
+void VmaBlockBufferImageGranularity::Destroy(const VkAllocationCallbacks* pAllocationCallbacks)
 {
-    if (_region_info)
+    if (m_RegionInfo)
     {
-        vma_delete_array(pAllocationCallbacks, _region_info, _region_count);
-        _region_info = VMA_NULL;
+        vma_delete_array(pAllocationCallbacks, m_RegionInfo, m_RegionCount);
+        m_RegionInfo = VMA_NULL;
     }
 }
 
-void VmaBlockBufferImageGranularity::roundup_alloc_request(VmaSuballocationType allocType,
+void VmaBlockBufferImageGranularity::RoundupAllocRequest(VmaSuballocationType allocType,
     VkDeviceSize& inOutAllocSize,
     VkDeviceSize& inOutAllocAlignment) const
 {
-    if (_buffer_image_granularity > 1 &&
-        _buffer_image_granularity <= MAX_LOW_BUFFER_IMAGE_GRANULARITY)
+    if (m_BufferImageGranularity > 1 &&
+        m_BufferImageGranularity <= MAX_LOW_BUFFER_IMAGE_GRANULARITY)
     {
         if (allocType == VMA_SUBALLOCATION_TYPE_UNKNOWN ||
             allocType == VMA_SUBALLOCATION_TYPE_IMAGE_UNKNOWN ||
             allocType == VMA_SUBALLOCATION_TYPE_IMAGE_OPTIMAL)
         {
-            inOutAllocAlignment = VMA_MAX(inOutAllocAlignment, _buffer_image_granularity);
-            inOutAllocSize = VmaAlignUp(inOutAllocSize, _buffer_image_granularity);
+            inOutAllocAlignment = VMA_MAX(inOutAllocAlignment, m_BufferImageGranularity);
+            inOutAllocSize = VmaAlignUp(inOutAllocSize, m_BufferImageGranularity);
         }
     }
 }
 
-bool VmaBlockBufferImageGranularity::check_conflict_and_align_up(VkDeviceSize& inOutAllocOffset,
+bool VmaBlockBufferImageGranularity::CheckConflictAndAlignUp(VkDeviceSize& inOutAllocOffset,
     VkDeviceSize allocSize,
     VkDeviceSize blockOffset,
     VkDeviceSize blockSize,
     VmaSuballocationType allocType) const
 {
-    if (is_enabled())
+    if (!IsEnabled())
+        return false;
+
+    uint32_t startPage = GetStartPage(inOutAllocOffset);
+    if (m_RegionInfo[startPage].allocCount > 0 &&
+        VmaIsBufferImageGranularityConflict(static_cast<VmaSuballocationType>(m_RegionInfo[startPage].allocType), allocType))
     {
-        uint32_t startPage = get_start_page(inOutAllocOffset);
-        if (_region_info[startPage].allocCount > 0 &&
-            VmaIsBufferImageGranularityConflict(static_cast<VmaSuballocationType>(_region_info[startPage].allocType), allocType))
-        {
-            inOutAllocOffset = VmaAlignUp(inOutAllocOffset, _buffer_image_granularity);
-            if (blockSize < allocSize + inOutAllocOffset - blockOffset)
-                return true;
-            ++startPage;
-        }
-        uint32_t endPage = get_end_page(inOutAllocOffset, allocSize);
-        if (endPage != startPage &&
-            _region_info[endPage].allocCount > 0 &&
-            VmaIsBufferImageGranularityConflict(static_cast<VmaSuballocationType>(_region_info[endPage].allocType), allocType))
+        inOutAllocOffset = VmaAlignUp(inOutAllocOffset, m_BufferImageGranularity);
+        if (blockSize < allocSize + inOutAllocOffset - blockOffset)
+            return true;
+        startPage = GetStartPage(inOutAllocOffset);
+        if (m_RegionInfo[startPage].allocCount > 0 &&
+            VmaIsBufferImageGranularityConflict(static_cast<VmaSuballocationType>(m_RegionInfo[startPage].allocType), allocType))
         {
             return true;
         }
     }
+    uint32_t endPage = GetEndPage(inOutAllocOffset, allocSize);
+    if (endPage != startPage &&
+        m_RegionInfo[endPage].allocCount > 0 &&
+        VmaIsBufferImageGranularityConflict(static_cast<VmaSuballocationType>(m_RegionInfo[endPage].allocType), allocType))
+    {
+        return true;
+    }
+
     return false;
 }
 
-void VmaBlockBufferImageGranularity::alloc_pages(uint8_t allocType, VkDeviceSize offset, VkDeviceSize size)
+void VmaBlockBufferImageGranularity::AllocPages(uint8_t allocType, VkDeviceSize offset, VkDeviceSize size)
 {
-    if (is_enabled())
-    {
-        uint32_t startPage = get_start_page(offset);
-        alloc_page(_region_info[startPage], allocType);
+    if (!IsEnabled())
+        return;
 
-        uint32_t endPage = get_end_page(offset, size);
-        if (startPage != endPage)
-            alloc_page(_region_info[endPage], allocType);
+    uint32_t startPage = GetStartPage(offset);
+    AllocPage(m_RegionInfo[startPage], allocType);
+
+    uint32_t endPage = GetEndPage(offset, size);
+    if (startPage != endPage)
+        AllocPage(m_RegionInfo[endPage], allocType);
+}
+
+void VmaBlockBufferImageGranularity::FreePages(VkDeviceSize offset, VkDeviceSize size)
+{
+    if (!IsEnabled())
+        return;
+
+    uint32_t startPage = GetStartPage(offset);
+    --m_RegionInfo[startPage].allocCount;
+    if (m_RegionInfo[startPage].allocCount == 0)
+        m_RegionInfo[startPage].allocType = VMA_SUBALLOCATION_TYPE_FREE;
+    uint32_t endPage = GetEndPage(offset, size);
+    if (startPage != endPage)
+    {
+        --m_RegionInfo[endPage].allocCount;
+        if (m_RegionInfo[endPage].allocCount == 0)
+            m_RegionInfo[endPage].allocType = VMA_SUBALLOCATION_TYPE_FREE;
     }
 }
 
-void VmaBlockBufferImageGranularity::free_pages(VkDeviceSize offset, VkDeviceSize size)
+void VmaBlockBufferImageGranularity::Clear()
 {
-    if (is_enabled())
-    {
-        uint32_t startPage = get_start_page(offset);
-        --_region_info[startPage].allocCount;
-        if (_region_info[startPage].allocCount == 0)
-            _region_info[startPage].allocType = VMA_SUBALLOCATION_TYPE_FREE;
-        uint32_t endPage = get_end_page(offset, size);
-        if (startPage != endPage)
-        {
-            --_region_info[endPage].allocCount;
-            if (_region_info[endPage].allocCount == 0)
-                _region_info[endPage].allocType = VMA_SUBALLOCATION_TYPE_FREE;
-        }
-    }
+    if (m_RegionInfo)
+        memset(m_RegionInfo, 0, m_RegionCount * sizeof(RegionInfo));
 }
 
-void VmaBlockBufferImageGranularity::clear()
-{
-    if (_region_info)
-        memset(_region_info, 0, _region_count * sizeof(RegionInfo));
-}
-
-VmaBlockBufferImageGranularity::ValidationContext VmaBlockBufferImageGranularity::start_validation(
+VmaBlockBufferImageGranularity::ValidationContext VmaBlockBufferImageGranularity::StartValidation(
     const VkAllocationCallbacks* pAllocationCallbacks, bool isVirutal) const
 {
     ValidationContext ctx{ pAllocationCallbacks, VMA_NULL };
-    if (!isVirutal && is_enabled())
+    if (!isVirutal && IsEnabled())
     {
-        ctx.pageAllocs = vma_new_array(pAllocationCallbacks, uint16_t, _region_count);
-        memset(ctx.pageAllocs, 0, _region_count * sizeof(uint16_t));
+        ctx.pageAllocs = vma_new_array(pAllocationCallbacks, uint16_t, m_RegionCount);
+        memset(ctx.pageAllocs, 0, m_RegionCount * sizeof(uint16_t));
     }
     return ctx;
 }
 
-bool VmaBlockBufferImageGranularity::validate(ValidationContext& ctx,
+bool VmaBlockBufferImageGranularity::Validate(ValidationContext& ctx,
     VkDeviceSize offset, VkDeviceSize size) const
 {
-    if (is_enabled())
-    {
-        uint32_t start = get_start_page(offset);
-        ++ctx.pageAllocs[start];
-        VMA_VALIDATE(_region_info[start].allocCount > 0);
+    if (!IsEnabled())
+        return true;
 
-        uint32_t end = get_end_page(offset, size);
-        if (start != end)
-        {
-            ++ctx.pageAllocs[end];
-            VMA_VALIDATE(_region_info[end].allocCount > 0);
-        }
+    uint32_t start = GetStartPage(offset);
+    ++ctx.pageAllocs[start];
+    VMA_VALIDATE(m_RegionInfo[start].allocCount > 0);
+
+    uint32_t end = GetEndPage(offset, size);
+    if (start != end)
+    {
+        ++ctx.pageAllocs[end];
+        VMA_VALIDATE(m_RegionInfo[end].allocCount > 0);
     }
+
     return true;
 }
 
-bool VmaBlockBufferImageGranularity::finish_validation(ValidationContext& ctx) const
+bool VmaBlockBufferImageGranularity::FinishValidation(ValidationContext& ctx) const
 {
+    if (!IsEnabled())
+        return true;
+
     // Check proper page structure
-    if (is_enabled())
-    {
-        VMA_ASSERT(ctx.pageAllocs != VMA_NULL && "Validation context not initialized!");
+    VMA_ASSERT(ctx.pageAllocs != VMA_NULL && "Validation context not initialized!");
 
-        for (uint32_t page = 0; page < _region_count; ++page)
-        {
-            VMA_VALIDATE(ctx.pageAllocs[page] == _region_info[page].allocCount);
-        }
-        vma_delete_array(ctx.allocCallbacks, ctx.pageAllocs, _region_count);
-        ctx.pageAllocs = VMA_NULL;
+    for (uint32_t page = 0; page < m_RegionCount; ++page)
+    {
+        VMA_VALIDATE(ctx.pageAllocs[page] == m_RegionInfo[page].allocCount);
     }
+    vma_delete_array(ctx.allocCallbacks, ctx.pageAllocs, m_RegionCount);
+    ctx.pageAllocs = VMA_NULL;
+
     return true;
 }
 
-uint32_t VmaBlockBufferImageGranularity::offset_to_page_index(VkDeviceSize offset) const
+uint32_t VmaBlockBufferImageGranularity::OffsetToPageIndex(VkDeviceSize offset) const
 {
-    return static_cast<uint32_t>(offset >> VMA_BITSCAN_MSB(_buffer_image_granularity));
+    return static_cast<uint32_t>(offset >> VMA_BITSCAN_MSB(m_BufferImageGranularity));
 }
 
-void VmaBlockBufferImageGranularity::alloc_page(RegionInfo& page, uint8_t allocType)
+void VmaBlockBufferImageGranularity::AllocPage(RegionInfo& page, uint8_t allocType)
 {
     // When current alloc type is free then it can be overridden by new type
     if (page.allocCount == 0 || (page.allocCount > 0 && page.allocType == VMA_SUBALLOCATION_TYPE_FREE))
@@ -7173,16 +7531,16 @@ void VmaBlockBufferImageGranularity::alloc_page(RegionInfo& page, uint8_t allocT
 /*
 Allocations and their references in internal data structure look like this:
 
-if(_2nd_vector_mode == SECOND_VECTOR_EMPTY):
+if(m_2ndVectorMode == SECOND_VECTOR_EMPTY):
 
         0 +-------+
           |       |
           |       |
           |       |
           +-------+
-          | Alloc |  1st[_1st_null_items_begin_count]
+          | Alloc |  1st[m_1stNullItemsBeginCount]
           +-------+
-          | Alloc |  1st[_1st_null_items_begin_count + 1]
+          | Alloc |  1st[m_1stNullItemsBeginCount + 1]
           +-------+
           |  ...  |
           +-------+
@@ -7191,9 +7549,9 @@ if(_2nd_vector_mode == SECOND_VECTOR_EMPTY):
           |       |
           |       |
           |       |
-get_size() +-------+
+GetSize() +-------+
 
-if(_2nd_vector_mode == SECOND_VECTOR_RING_BUFFER):
+if(m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER):
 
         0 +-------+
           | Alloc |  2nd[0]
@@ -7208,27 +7566,27 @@ if(_2nd_vector_mode == SECOND_VECTOR_RING_BUFFER):
           |       |
           |       |
           +-------+
-          | Alloc |  1st[_1st_null_items_begin_count]
+          | Alloc |  1st[m_1stNullItemsBeginCount]
           +-------+
-          | Alloc |  1st[_1st_null_items_begin_count + 1]
+          | Alloc |  1st[m_1stNullItemsBeginCount + 1]
           +-------+
           |  ...  |
           +-------+
           | Alloc |  1st[1st.size() - 1]
           +-------+
           |       |
-get_size() +-------+
+GetSize() +-------+
 
-if(_2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK):
+if(m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK):
 
         0 +-------+
           |       |
           |       |
           |       |
           +-------+
-          | Alloc |  1st[_1st_null_items_begin_count]
+          | Alloc |  1st[m_1stNullItemsBeginCount]
           +-------+
-          | Alloc |  1st[_1st_null_items_begin_count + 1]
+          | Alloc |  1st[m_1stNullItemsBeginCount + 1]
           +-------+
           |  ...  |
           +-------+
@@ -7245,7 +7603,7 @@ if(_2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK):
           | Alloc |  2nd[1]
           +-------+
           | Alloc |  2nd[0]
-get_size() +-------+
+GetSize() +-------+
 
 */
 class VmaBlockMetadata_Linear : public VmaBlockMetadata
@@ -7256,23 +7614,23 @@ public:
         VkDeviceSize bufferImageGranularity, bool isVirtual);
     ~VmaBlockMetadata_Linear() override = default;
 
-    VkDeviceSize get_sum_free_size() const override { return _sum_free_size; }
-    bool is_empty() const override { return get_allocation_count() == 0; }
-    VkDeviceSize get_allocation_offset(VmaAllocHandle allocHandle) const override { return (VkDeviceSize)allocHandle - 1; }
+    VkDeviceSize GetSumFreeSize() const override { return m_SumFreeSize; }
+    bool IsEmpty() const override { return GetAllocationCount() == 0; }
+    VkDeviceSize GetAllocationOffset(VmaAllocHandle allocHandle) const override { return (VkDeviceSize)allocHandle - 1; }
 
-    void init(VkDeviceSize size) override;
-    bool validate() const override;
-    size_t get_allocation_count() const override;
-    size_t get_free_regions_count() const override;
+    void Init(VkDeviceSize size) override;
+    bool Validate() const override;
+    size_t GetAllocationCount() const override;
+    size_t GetFreeRegionsCount() const override;
 
-    void add_detailed_statistics(VmaDetailedStatistics& inoutStats) const override;
-    void add_statistics(VmaStatistics& inoutStats) const override;
+    void AddDetailedStatistics(VmaDetailedStatistics& inoutStats) const override;
+    void AddStatistics(VmaStatistics& inoutStats) const override;
 
 #if VMA_STATS_STRING_ENABLED
-    void print_detailed_map(class VmaJsonWriter& json) const override;
+    void PrintDetailedMap(class VmaJsonWriter& json) const override;
 #endif
 
-    bool create_allocation_request(
+    bool CreateAllocationRequest(
         VkDeviceSize allocSize,
         VkDeviceSize allocAlignment,
         bool upperAddress,
@@ -7280,30 +7638,30 @@ public:
         uint32_t strategy,
         VmaAllocationRequest* pAllocationRequest) override;
 
-    VkResult check_corruption(const void* pBlockData) override;
+    VkResult CheckCorruption(const void* pBlockData) override;
 
-    void alloc(
+    void Alloc(
         const VmaAllocationRequest& request,
         VmaSuballocationType type,
         void* userData) override;
 
-    void free(VmaAllocHandle allocHandle) override;
-    void get_allocation_info(VmaAllocHandle allocHandle, VmaVirtualAllocationInfo& outInfo) override;
-    void* get_allocation_user_data(VmaAllocHandle allocHandle) const override;
-    VmaAllocHandle get_allocation_list_begin() const override;
-    VmaAllocHandle get_next_allocation(VmaAllocHandle prevAlloc) const override;
-    VkDeviceSize get_next_free_region_size(VmaAllocHandle alloc) const override;
-    void clear() override;
-    void set_allocation_user_data(VmaAllocHandle allocHandle, void* userData) override;
-    void debug_log_all_allocations() const override;
+    void Free(VmaAllocHandle allocHandle) override;
+    void GetAllocationInfo(VmaAllocHandle allocHandle, VmaVirtualAllocationInfo& outInfo) override;
+    void* GetAllocationUserData(VmaAllocHandle allocHandle) const override;
+    VmaAllocHandle GetAllocationListBegin() const override;
+    VmaAllocHandle GetNextAllocation(VmaAllocHandle prevAlloc) const override;
+    VkDeviceSize GetNextFreeRegionSize(VmaAllocHandle alloc) const override;
+    void Clear() override;
+    void SetAllocationUserData(VmaAllocHandle allocHandle, void* userData) override;
+    void DebugLogAllAllocations() const override;
 
 private:
     /*
     There are two suballocation vectors, used in ping-pong way.
-    The one with index _1st_vector_index is called 1st.
-    The one with index (_1st_vector_index ^ 1) is called 2nd.
+    The one with index m_1stVectorIndex is called 1st.
+    The one with index (m_1stVectorIndex ^ 1) is called 2nd.
     2nd can be non-empty only when 1st is not empty.
-    When 2nd is not empty, _2nd_vector_mode indicates its mode of operation.
+    When 2nd is not empty, m_2ndVectorMode indicates its mode of operation.
     */
     typedef VmaVector<VmaSuballocation, VmaStlAllocator<VmaSuballocation>> SuballocationVectorType;
 
@@ -7323,33 +7681,33 @@ private:
         SECOND_VECTOR_DOUBLE_STACK,
     };
 
-    VkDeviceSize _sum_free_size;
-    SuballocationVectorType _suballocations0, _suballocations1;
-    uint32_t _1st_vector_index;
-    SECOND_VECTOR_MODE _2nd_vector_mode;
+    VkDeviceSize m_SumFreeSize;
+    SuballocationVectorType m_Suballocations0, m_Suballocations1;
+    uint32_t m_1stVectorIndex;
+    SECOND_VECTOR_MODE m_2ndVectorMode;
     // Number of items in 1st vector with hAllocation = null at the beginning.
-    size_t _1st_null_items_begin_count;
+    size_t m_1stNullItemsBeginCount;
     // Number of other items in 1st vector with hAllocation = null somewhere in the middle.
-    size_t _1st_null_items_middle_count;
+    size_t m_1stNullItemsMiddleCount;
     // Number of items in 2nd vector with hAllocation = null.
-    size_t _2nd_null_items_count;
+    size_t m_2ndNullItemsCount;
 
-    SuballocationVectorType& AccessSuballocations1st() { return _1st_vector_index ? _suballocations1 : _suballocations0; }
-    SuballocationVectorType& AccessSuballocations2nd() { return _1st_vector_index ? _suballocations0 : _suballocations1; }
-    const SuballocationVectorType& AccessSuballocations1st() const { return _1st_vector_index ? _suballocations1 : _suballocations0; }
-    const SuballocationVectorType& AccessSuballocations2nd() const { return _1st_vector_index ? _suballocations0 : _suballocations1; }
+    SuballocationVectorType& AccessSuballocations1st() { return m_1stVectorIndex ? m_Suballocations1 : m_Suballocations0; }
+    SuballocationVectorType& AccessSuballocations2nd() { return m_1stVectorIndex ? m_Suballocations0 : m_Suballocations1; }
+    const SuballocationVectorType& AccessSuballocations1st() const { return m_1stVectorIndex ? m_Suballocations1 : m_Suballocations0; }
+    const SuballocationVectorType& AccessSuballocations2nd() const { return m_1stVectorIndex ? m_Suballocations0 : m_Suballocations1; }
 
-    VmaSuballocation& find_suballocation(VkDeviceSize offset) const;
-    bool should_compact_1st() const;
-    void cleanup_after_free();
+    VmaSuballocation& FindSuballocation(VkDeviceSize offset) const;
+    bool ShouldCompact1st() const;
+    void CleanupAfterFree();
 
-    bool create_allocation_request_lower_address(
+    bool CreateAllocationRequest_LowerAddress(
         VkDeviceSize allocSize,
         VkDeviceSize allocAlignment,
         VmaSuballocationType allocType,
         uint32_t strategy,
         VmaAllocationRequest* pAllocationRequest);
-    bool create_allocation_request_upper_address(
+    bool CreateAllocationRequest_UpperAddress(
         VkDeviceSize allocSize,
         VkDeviceSize allocAlignment,
         VmaSuballocationType allocType,
@@ -7361,35 +7719,35 @@ private:
 VmaBlockMetadata_Linear::VmaBlockMetadata_Linear(const VkAllocationCallbacks* pAllocationCallbacks,
     VkDeviceSize bufferImageGranularity, bool isVirtual)
     : VmaBlockMetadata(pAllocationCallbacks, bufferImageGranularity, isVirtual),
-    _sum_free_size(0),
-    _suballocations0(VmaStlAllocator<VmaSuballocation>(pAllocationCallbacks)),
-    _suballocations1(VmaStlAllocator<VmaSuballocation>(pAllocationCallbacks)),
-    _1st_vector_index(0),
-    _2nd_vector_mode(SECOND_VECTOR_EMPTY),
-    _1st_null_items_begin_count(0),
-    _1st_null_items_middle_count(0),
-    _2nd_null_items_count(0) {}
+    m_SumFreeSize(0),
+    m_Suballocations0(VmaStlAllocator<VmaSuballocation>(pAllocationCallbacks)),
+    m_Suballocations1(VmaStlAllocator<VmaSuballocation>(pAllocationCallbacks)),
+    m_1stVectorIndex(0),
+    m_2ndVectorMode(SECOND_VECTOR_EMPTY),
+    m_1stNullItemsBeginCount(0),
+    m_1stNullItemsMiddleCount(0),
+    m_2ndNullItemsCount(0) {}
 
-void VmaBlockMetadata_Linear::init(VkDeviceSize size)
+void VmaBlockMetadata_Linear::Init(VkDeviceSize size)
 {
-    VmaBlockMetadata::init(size);
-    _sum_free_size = size;
+    VmaBlockMetadata::Init(size);
+    m_SumFreeSize = size;
 }
 
-bool VmaBlockMetadata_Linear::validate() const
+bool VmaBlockMetadata_Linear::Validate() const
 {
     const SuballocationVectorType& suballocations1st = AccessSuballocations1st();
     const SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
 
-    VMA_VALIDATE(suballocations2nd.empty() == (_2nd_vector_mode == SECOND_VECTOR_EMPTY));
+    VMA_VALIDATE(suballocations2nd.empty() == (m_2ndVectorMode == SECOND_VECTOR_EMPTY));
     VMA_VALIDATE(!suballocations1st.empty() ||
         suballocations2nd.empty() ||
-        _2nd_vector_mode != SECOND_VECTOR_RING_BUFFER);
+        m_2ndVectorMode != SECOND_VECTOR_RING_BUFFER);
 
     if (!suballocations1st.empty())
     {
-        // Null item at the beginning should be accounted into _1st_null_items_begin_count.
-        VMA_VALIDATE(suballocations1st[_1st_null_items_begin_count].type != VMA_SUBALLOCATION_TYPE_FREE);
+        // Null item at the beginning should be accounted into m_1stNullItemsBeginCount.
+        VMA_VALIDATE(suballocations1st[m_1stNullItemsBeginCount].type != VMA_SUBALLOCATION_TYPE_FREE);
         // Null item at the end should be just pop_back().
         VMA_VALIDATE(suballocations1st.back().type != VMA_SUBALLOCATION_TYPE_FREE);
     }
@@ -7399,15 +7757,15 @@ bool VmaBlockMetadata_Linear::validate() const
         VMA_VALIDATE(suballocations2nd.back().type != VMA_SUBALLOCATION_TYPE_FREE);
     }
 
-    VMA_VALIDATE(_1st_null_items_begin_count + _1st_null_items_middle_count <= suballocations1st.size());
-    VMA_VALIDATE(_2nd_null_items_count <= suballocations2nd.size());
+    VMA_VALIDATE(m_1stNullItemsBeginCount + m_1stNullItemsMiddleCount <= suballocations1st.size());
+    VMA_VALIDATE(m_2ndNullItemsCount <= suballocations2nd.size());
 
     VkDeviceSize sumUsedSize = 0;
     const size_t suballoc1stCount = suballocations1st.size();
-    const VkDeviceSize debugMargin = get_debug_margin();
+    const VkDeviceSize debugMargin = GetDebugMargin();
     VkDeviceSize offset = 0;
 
-    if (_2nd_vector_mode == SECOND_VECTOR_RING_BUFFER)
+    if (m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER)
     {
         const size_t suballoc2ndCount = suballocations2nd.size();
         size_t nullItem2ndCount = 0;
@@ -7417,7 +7775,7 @@ bool VmaBlockMetadata_Linear::validate() const
             const bool currFree = (suballoc.type == VMA_SUBALLOCATION_TYPE_FREE);
 
             VmaAllocation const alloc = (VmaAllocation)suballoc.userData;
-            if (!is_virtual())
+            if (!IsVirtual())
             {
                 VMA_VALIDATE(currFree == (alloc == VK_NULL_HANDLE));
             }
@@ -7425,10 +7783,10 @@ bool VmaBlockMetadata_Linear::validate() const
 
             if (!currFree)
             {
-                if (!is_virtual())
+                if (!IsVirtual())
                 {
-                    VMA_VALIDATE((VkDeviceSize)alloc->get_alloc_handle() == suballoc.offset + 1);
-                    VMA_VALIDATE(alloc->get_size() == suballoc.size);
+                    VMA_VALIDATE((VkDeviceSize)alloc->GetAllocHandle() == suballoc.offset + 1);
+                    VMA_VALIDATE(alloc->GetSize() == suballoc.size);
                 }
                 sumUsedSize += suballoc.size;
             }
@@ -7440,37 +7798,37 @@ bool VmaBlockMetadata_Linear::validate() const
             offset = suballoc.offset + suballoc.size + debugMargin;
         }
 
-        VMA_VALIDATE(nullItem2ndCount == _2nd_null_items_count);
+        VMA_VALIDATE(nullItem2ndCount == m_2ndNullItemsCount);
     }
 
-    for (size_t i = 0; i < _1st_null_items_begin_count; ++i)
+    for (size_t i = 0; i < m_1stNullItemsBeginCount; ++i)
     {
         const VmaSuballocation& suballoc = suballocations1st[i];
         VMA_VALIDATE(suballoc.type == VMA_SUBALLOCATION_TYPE_FREE &&
             suballoc.userData == VMA_NULL);
     }
 
-    size_t nullItem1stCount = _1st_null_items_begin_count;
+    size_t nullItem1stCount = m_1stNullItemsBeginCount;
 
-    for (size_t i = _1st_null_items_begin_count; i < suballoc1stCount; ++i)
+    for (size_t i = m_1stNullItemsBeginCount; i < suballoc1stCount; ++i)
     {
         const VmaSuballocation& suballoc = suballocations1st[i];
         const bool currFree = (suballoc.type == VMA_SUBALLOCATION_TYPE_FREE);
 
         VmaAllocation const alloc = (VmaAllocation)suballoc.userData;
-        if (!is_virtual())
+        if (!IsVirtual())
         {
             VMA_VALIDATE(currFree == (alloc == VK_NULL_HANDLE));
         }
         VMA_VALIDATE(suballoc.offset >= offset);
-        VMA_VALIDATE(i >= _1st_null_items_begin_count || currFree);
+        VMA_VALIDATE(i >= m_1stNullItemsBeginCount || currFree);
 
         if (!currFree)
         {
-            if (!is_virtual())
+            if (!IsVirtual())
             {
-                VMA_VALIDATE((VkDeviceSize)alloc->get_alloc_handle() == suballoc.offset + 1);
-                VMA_VALIDATE(alloc->get_size() == suballoc.size);
+                VMA_VALIDATE((VkDeviceSize)alloc->GetAllocHandle() == suballoc.offset + 1);
+                VMA_VALIDATE(alloc->GetSize() == suballoc.size);
             }
             sumUsedSize += suballoc.size;
         }
@@ -7481,9 +7839,9 @@ bool VmaBlockMetadata_Linear::validate() const
 
         offset = suballoc.offset + suballoc.size + debugMargin;
     }
-    VMA_VALIDATE(nullItem1stCount == _1st_null_items_begin_count + _1st_null_items_middle_count);
+    VMA_VALIDATE(nullItem1stCount == m_1stNullItemsBeginCount + m_1stNullItemsMiddleCount);
 
-    if (_2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK)
+    if (m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK)
     {
         const size_t suballoc2ndCount = suballocations2nd.size();
         size_t nullItem2ndCount = 0;
@@ -7493,7 +7851,7 @@ bool VmaBlockMetadata_Linear::validate() const
             const bool currFree = (suballoc.type == VMA_SUBALLOCATION_TYPE_FREE);
 
             VmaAllocation const alloc = (VmaAllocation)suballoc.userData;
-            if (!is_virtual())
+            if (!IsVirtual())
             {
                 VMA_VALIDATE(currFree == (alloc == VK_NULL_HANDLE));
             }
@@ -7501,10 +7859,10 @@ bool VmaBlockMetadata_Linear::validate() const
 
             if (!currFree)
             {
-                if (!is_virtual())
+                if (!IsVirtual())
                 {
-                    VMA_VALIDATE((VkDeviceSize)alloc->get_alloc_handle() == suballoc.offset + 1);
-                    VMA_VALIDATE(alloc->get_size() == suballoc.size);
+                    VMA_VALIDATE((VkDeviceSize)alloc->GetAllocHandle() == suballoc.offset + 1);
+                    VMA_VALIDATE(alloc->GetSize() == suballoc.size);
                 }
                 sumUsedSize += suballoc.size;
             }
@@ -7516,31 +7874,31 @@ bool VmaBlockMetadata_Linear::validate() const
             offset = suballoc.offset + suballoc.size + debugMargin;
         }
 
-        VMA_VALIDATE(nullItem2ndCount == _2nd_null_items_count);
+        VMA_VALIDATE(nullItem2ndCount == m_2ndNullItemsCount);
     }
 
-    VMA_VALIDATE(offset <= get_size());
-    VMA_VALIDATE(_sum_free_size == get_size() - sumUsedSize);
+    VMA_VALIDATE(offset <= GetSize());
+    VMA_VALIDATE(m_SumFreeSize == GetSize() - sumUsedSize);
 
     return true;
 }
 
-size_t VmaBlockMetadata_Linear::get_allocation_count() const
+size_t VmaBlockMetadata_Linear::GetAllocationCount() const
 {
-    return AccessSuballocations1st().size() - _1st_null_items_begin_count - _1st_null_items_middle_count +
-        AccessSuballocations2nd().size() - _2nd_null_items_count;
+    return AccessSuballocations1st().size() - m_1stNullItemsBeginCount - m_1stNullItemsMiddleCount +
+        AccessSuballocations2nd().size() - m_2ndNullItemsCount;
 }
 
-size_t VmaBlockMetadata_Linear::get_free_regions_count() const
+size_t VmaBlockMetadata_Linear::GetFreeRegionsCount() const
 {
     // Function only used for defragmentation, which is disabled for this algorithm
     VMA_ASSERT(0);
     return SIZE_MAX;
 }
 
-void VmaBlockMetadata_Linear::add_detailed_statistics(VmaDetailedStatistics& inoutStats) const
+void VmaBlockMetadata_Linear::AddDetailedStatistics(VmaDetailedStatistics& inoutStats) const
 {
-    const VkDeviceSize size = get_size();
+    const VkDeviceSize size = GetSize();
     const SuballocationVectorType& suballocations1st = AccessSuballocations1st();
     const SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
     const size_t suballoc1stCount = suballocations1st.size();
@@ -7551,9 +7909,9 @@ void VmaBlockMetadata_Linear::add_detailed_statistics(VmaDetailedStatistics& ino
 
     VkDeviceSize lastOffset = 0;
 
-    if (_2nd_vector_mode == SECOND_VECTOR_RING_BUFFER)
+    if (m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER)
     {
-        const VkDeviceSize freeSpace2ndTo1stEnd = suballocations1st[_1st_null_items_begin_count].offset;
+        const VkDeviceSize freeSpace2ndTo1stEnd = suballocations1st[m_1stNullItemsBeginCount].offset;
         size_t nextAlloc2ndIndex = 0;
         while (lastOffset < freeSpace2ndTo1stEnd)
         {
@@ -7601,9 +7959,9 @@ void VmaBlockMetadata_Linear::add_detailed_statistics(VmaDetailedStatistics& ino
         }
     }
 
-    size_t nextAlloc1stIndex = _1st_null_items_begin_count;
+    size_t nextAlloc1stIndex = m_1stNullItemsBeginCount;
     const VkDeviceSize freeSpace1stTo2ndEnd =
-        _2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK ? suballocations2nd.back().offset : size;
+        m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK ? suballocations2nd.back().offset : size;
     while (lastOffset < freeSpace1stTo2ndEnd)
     {
         // Find next non-null allocation or move nextAllocIndex to the end.
@@ -7649,7 +8007,7 @@ void VmaBlockMetadata_Linear::add_detailed_statistics(VmaDetailedStatistics& ino
         }
     }
 
-    if (_2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK)
+    if (m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK)
     {
         size_t nextAlloc2ndIndex = suballocations2nd.size() - 1;
         while (lastOffset < size)
@@ -7699,24 +8057,24 @@ void VmaBlockMetadata_Linear::add_detailed_statistics(VmaDetailedStatistics& ino
     }
 }
 
-void VmaBlockMetadata_Linear::add_statistics(VmaStatistics& inoutStats) const
+void VmaBlockMetadata_Linear::AddStatistics(VmaStatistics& inoutStats) const
 {
     const SuballocationVectorType& suballocations1st = AccessSuballocations1st();
     const SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
-    const VkDeviceSize size = get_size();
+    const VkDeviceSize size = GetSize();
     const size_t suballoc1stCount = suballocations1st.size();
     const size_t suballoc2ndCount = suballocations2nd.size();
 
     inoutStats.blockCount++;
     inoutStats.blockBytes += size;
-    inoutStats.allocationBytes += size - _sum_free_size;
+    inoutStats.allocationBytes += size - m_SumFreeSize;
 
     VkDeviceSize lastOffset = 0;
 
-    if (_2nd_vector_mode == SECOND_VECTOR_RING_BUFFER)
+    if (m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER)
     {
-        const VkDeviceSize freeSpace2ndTo1stEnd = suballocations1st[_1st_null_items_begin_count].offset;
-        size_t nextAlloc2ndIndex = _1st_null_items_begin_count;
+        const VkDeviceSize freeSpace2ndTo1stEnd = suballocations1st[m_1stNullItemsBeginCount].offset;
+        size_t nextAlloc2ndIndex = m_1stNullItemsBeginCount;
         while (lastOffset < freeSpace2ndTo1stEnd)
         {
             // Find next non-null allocation or move nextAlloc2ndIndex to the end.
@@ -7748,9 +8106,9 @@ void VmaBlockMetadata_Linear::add_statistics(VmaStatistics& inoutStats) const
         }
     }
 
-    size_t nextAlloc1stIndex = _1st_null_items_begin_count;
+    size_t nextAlloc1stIndex = m_1stNullItemsBeginCount;
     const VkDeviceSize freeSpace1stTo2ndEnd =
-        _2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK ? suballocations2nd.back().offset : size;
+        m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK ? suballocations2nd.back().offset : size;
     while (lastOffset < freeSpace1stTo2ndEnd)
     {
         // Find next non-null allocation or move nextAllocIndex to the end.
@@ -7781,7 +8139,7 @@ void VmaBlockMetadata_Linear::add_statistics(VmaStatistics& inoutStats) const
         }
     }
 
-    if (_2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK)
+    if (m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK)
     {
         size_t nextAlloc2ndIndex = suballocations2nd.size() - 1;
         while (lastOffset < size)
@@ -7817,9 +8175,9 @@ void VmaBlockMetadata_Linear::add_statistics(VmaStatistics& inoutStats) const
 }
 
 #if VMA_STATS_STRING_ENABLED
-void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) const
+void VmaBlockMetadata_Linear::PrintDetailedMap(class VmaJsonWriter& json) const
 {
-    const VkDeviceSize size = get_size();
+    const VkDeviceSize size = GetSize();
     const SuballocationVectorType& suballocations1st = AccessSuballocations1st();
     const SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
     const size_t suballoc1stCount = suballocations1st.size();
@@ -7833,9 +8191,9 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
     VkDeviceSize lastOffset = 0;
 
     size_t alloc2ndCount = 0;
-    if (_2nd_vector_mode == SECOND_VECTOR_RING_BUFFER)
+    if (m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER)
     {
-        const VkDeviceSize freeSpace2ndTo1stEnd = suballocations1st[_1st_null_items_begin_count].offset;
+        const VkDeviceSize freeSpace2ndTo1stEnd = suballocations1st[m_1stNullItemsBeginCount].offset;
         size_t nextAlloc2ndIndex = 0;
         while (lastOffset < freeSpace2ndTo1stEnd)
         {
@@ -7882,10 +8240,10 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
         }
     }
 
-    size_t nextAlloc1stIndex = _1st_null_items_begin_count;
+    size_t nextAlloc1stIndex = m_1stNullItemsBeginCount;
     size_t alloc1stCount = 0;
     const VkDeviceSize freeSpace1stTo2ndEnd =
-        _2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK ? suballocations2nd.back().offset : size;
+        m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK ? suballocations2nd.back().offset : size;
     while (lastOffset < freeSpace1stTo2ndEnd)
     {
         // Find next non-null allocation or move nextAllocIndex to the end.
@@ -7930,7 +8288,7 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
         }
     }
 
-    if (_2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK)
+    if (m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK)
     {
         size_t nextAlloc2ndIndex = suballocations2nd.size() - 1;
         while (lastOffset < size)
@@ -7979,14 +8337,14 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
     }
 
     const VkDeviceSize unusedBytes = size - usedBytes;
-    print_detailed_map_begin(json, unusedBytes, alloc1stCount + alloc2ndCount, unusedRangeCount);
+    PrintDetailedMap_Begin(json, unusedBytes, alloc1stCount + alloc2ndCount, unusedRangeCount);
 
     // SECOND PASS
     lastOffset = 0;
 
-    if (_2nd_vector_mode == SECOND_VECTOR_RING_BUFFER)
+    if (m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER)
     {
-        const VkDeviceSize freeSpace2ndTo1stEnd = suballocations1st[_1st_null_items_begin_count].offset;
+        const VkDeviceSize freeSpace2ndTo1stEnd = suballocations1st[m_1stNullItemsBeginCount].offset;
         size_t nextAlloc2ndIndex = 0;
         while (lastOffset < freeSpace2ndTo1stEnd)
         {
@@ -8007,12 +8365,12 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
                 {
                     // There is free space from lastOffset to suballoc.offset.
                     const VkDeviceSize unusedRangeSize = suballoc.offset - lastOffset;
-                    print_detailed_map_unused_range(json, lastOffset, unusedRangeSize);
+                    PrintDetailedMap_UnusedRange(json, lastOffset, unusedRangeSize);
                 }
 
                 // 2. Process this allocation.
                 // There is allocation with suballoc.offset, suballoc.size.
-                print_detailed_map_allocation(json, suballoc.offset, suballoc.size, suballoc.userData);
+                PrintDetailedMap_Allocation(json, suballoc.offset, suballoc.size, suballoc.userData);
 
                 // 3. Prepare for next iteration.
                 lastOffset = suballoc.offset + suballoc.size;
@@ -8025,7 +8383,7 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
                 {
                     // There is free space from lastOffset to freeSpace2ndTo1stEnd.
                     const VkDeviceSize unusedRangeSize = freeSpace2ndTo1stEnd - lastOffset;
-                    print_detailed_map_unused_range(json, lastOffset, unusedRangeSize);
+                    PrintDetailedMap_UnusedRange(json, lastOffset, unusedRangeSize);
                 }
 
                 // End of loop.
@@ -8034,7 +8392,7 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
         }
     }
 
-    nextAlloc1stIndex = _1st_null_items_begin_count;
+    nextAlloc1stIndex = m_1stNullItemsBeginCount;
     while (lastOffset < freeSpace1stTo2ndEnd)
     {
         // Find next non-null allocation or move nextAllocIndex to the end.
@@ -8054,12 +8412,12 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
             {
                 // There is free space from lastOffset to suballoc.offset.
                 const VkDeviceSize unusedRangeSize = suballoc.offset - lastOffset;
-                print_detailed_map_unused_range(json, lastOffset, unusedRangeSize);
+                PrintDetailedMap_UnusedRange(json, lastOffset, unusedRangeSize);
             }
 
             // 2. Process this allocation.
             // There is allocation with suballoc.offset, suballoc.size.
-            print_detailed_map_allocation(json, suballoc.offset, suballoc.size, suballoc.userData);
+            PrintDetailedMap_Allocation(json, suballoc.offset, suballoc.size, suballoc.userData);
 
             // 3. Prepare for next iteration.
             lastOffset = suballoc.offset + suballoc.size;
@@ -8072,7 +8430,7 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
             {
                 // There is free space from lastOffset to freeSpace1stTo2ndEnd.
                 const VkDeviceSize unusedRangeSize = freeSpace1stTo2ndEnd - lastOffset;
-                print_detailed_map_unused_range(json, lastOffset, unusedRangeSize);
+                PrintDetailedMap_UnusedRange(json, lastOffset, unusedRangeSize);
             }
 
             // End of loop.
@@ -8080,7 +8438,7 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
         }
     }
 
-    if (_2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK)
+    if (m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK)
     {
         size_t nextAlloc2ndIndex = suballocations2nd.size() - 1;
         while (lastOffset < size)
@@ -8102,12 +8460,12 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
                 {
                     // There is free space from lastOffset to suballoc.offset.
                     const VkDeviceSize unusedRangeSize = suballoc.offset - lastOffset;
-                    print_detailed_map_unused_range(json, lastOffset, unusedRangeSize);
+                    PrintDetailedMap_UnusedRange(json, lastOffset, unusedRangeSize);
                 }
 
                 // 2. Process this allocation.
                 // There is allocation with suballoc.offset, suballoc.size.
-                print_detailed_map_allocation(json, suballoc.offset, suballoc.size, suballoc.userData);
+                PrintDetailedMap_Allocation(json, suballoc.offset, suballoc.size, suballoc.userData);
 
                 // 3. Prepare for next iteration.
                 lastOffset = suballoc.offset + suballoc.size;
@@ -8120,7 +8478,7 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
                 {
                     // There is free space from lastOffset to size.
                     const VkDeviceSize unusedRangeSize = size - lastOffset;
-                    print_detailed_map_unused_range(json, lastOffset, unusedRangeSize);
+                    PrintDetailedMap_UnusedRange(json, lastOffset, unusedRangeSize);
                 }
 
                 // End of loop.
@@ -8129,11 +8487,11 @@ void VmaBlockMetadata_Linear::print_detailed_map(class VmaJsonWriter& json) cons
         }
     }
 
-    print_detailed_map_end(json);
+    PrintDetailedMap_End(json);
 }
 #endif // VMA_STATS_STRING_ENABLED
 
-bool VmaBlockMetadata_Linear::create_allocation_request(
+bool VmaBlockMetadata_Linear::CreateAllocationRequest(
     VkDeviceSize allocSize,
     VkDeviceSize allocAlignment,
     bool upperAddress,
@@ -8144,24 +8502,24 @@ bool VmaBlockMetadata_Linear::create_allocation_request(
     VMA_ASSERT(allocSize > 0);
     VMA_ASSERT(allocType != VMA_SUBALLOCATION_TYPE_FREE);
     VMA_ASSERT(pAllocationRequest != VMA_NULL);
-    VMA_HEAVY_ASSERT(validate());
+    VMA_HEAVY_ASSERT(Validate());
 
-    if(allocSize > get_size())
+    if(allocSize > GetSize())
         return false;
 
     pAllocationRequest->size = allocSize;
     return upperAddress ?
-        create_allocation_request_upper_address(
+        CreateAllocationRequest_UpperAddress(
             allocSize, allocAlignment, allocType, strategy, pAllocationRequest) :
-        create_allocation_request_lower_address(
+        CreateAllocationRequest_LowerAddress(
             allocSize, allocAlignment, allocType, strategy, pAllocationRequest);
 }
 
-VkResult VmaBlockMetadata_Linear::check_corruption(const void* pBlockData)
+VkResult VmaBlockMetadata_Linear::CheckCorruption(const void* pBlockData)
 {
-    VMA_ASSERT(!is_virtual());
+    VMA_ASSERT(!IsVirtual());
     SuballocationVectorType& suballocations1st = AccessSuballocations1st();
-    for (size_t i = _1st_null_items_begin_count, count = suballocations1st.size(); i < count; ++i)
+    for (size_t i = m_1stNullItemsBeginCount, count = suballocations1st.size(); i < count; ++i)
     {
         const VmaSuballocation& suballoc = suballocations1st[i];
         if (suballoc.type != VMA_SUBALLOCATION_TYPE_FREE)
@@ -8191,7 +8549,7 @@ VkResult VmaBlockMetadata_Linear::check_corruption(const void* pBlockData)
     return VK_SUCCESS;
 }
 
-void VmaBlockMetadata_Linear::alloc(
+void VmaBlockMetadata_Linear::Alloc(
     const VmaAllocationRequest& request,
     VmaSuballocationType type,
     void* userData)
@@ -8203,11 +8561,11 @@ void VmaBlockMetadata_Linear::alloc(
     {
     case VmaAllocationRequestType::UpperAddress:
     {
-        VMA_ASSERT(_2nd_vector_mode != SECOND_VECTOR_RING_BUFFER &&
+        VMA_ASSERT(m_2ndVectorMode != SECOND_VECTOR_RING_BUFFER &&
             "CRITICAL ERROR: Trying to use linear allocator as double stack while it was already used as ring buffer.");
         SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
         suballocations2nd.push_back(newSuballoc);
-        _2nd_vector_mode = SECOND_VECTOR_DOUBLE_STACK;
+        m_2ndVectorMode = SECOND_VECTOR_DOUBLE_STACK;
     }
     break;
     case VmaAllocationRequestType::EndOf1st:
@@ -8217,7 +8575,7 @@ void VmaBlockMetadata_Linear::alloc(
         VMA_ASSERT(suballocations1st.empty() ||
             offset >= suballocations1st.back().offset + suballocations1st.back().size);
         // Check if it fits before the end of the block.
-        VMA_ASSERT(offset + request.size <= get_size());
+        VMA_ASSERT(offset + request.size <= GetSize());
 
         suballocations1st.push_back(newSuballoc);
     }
@@ -8227,15 +8585,15 @@ void VmaBlockMetadata_Linear::alloc(
         SuballocationVectorType& suballocations1st = AccessSuballocations1st();
         // New allocation at the end of 2-part ring buffer, so before first allocation from 1st vector.
         VMA_ASSERT(!suballocations1st.empty() &&
-            offset + request.size <= suballocations1st[_1st_null_items_begin_count].offset);
+            offset + request.size <= suballocations1st[m_1stNullItemsBeginCount].offset);
         SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
 
-        switch (_2nd_vector_mode)
+        switch (m_2ndVectorMode)
         {
         case SECOND_VECTOR_EMPTY:
             // First allocation from second part ring buffer.
             VMA_ASSERT(suballocations2nd.empty());
-            _2nd_vector_mode = SECOND_VECTOR_RING_BUFFER;
+            m_2ndVectorMode = SECOND_VECTOR_RING_BUFFER;
             break;
         case SECOND_VECTOR_RING_BUFFER:
             // 2-part ring buffer is already started.
@@ -8255,10 +8613,10 @@ void VmaBlockMetadata_Linear::alloc(
         VMA_ASSERT(0 && "CRITICAL INTERNAL ERROR.");
     }
 
-    _sum_free_size -= newSuballoc.size;
+    m_SumFreeSize -= newSuballoc.size;
 }
 
-void VmaBlockMetadata_Linear::free(VmaAllocHandle allocHandle)
+void VmaBlockMetadata_Linear::Free(VmaAllocHandle allocHandle)
 {
     SuballocationVectorType& suballocations1st = AccessSuballocations1st();
     SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
@@ -8267,40 +8625,40 @@ void VmaBlockMetadata_Linear::free(VmaAllocHandle allocHandle)
     if (!suballocations1st.empty())
     {
         // First allocation: Mark it as next empty at the beginning.
-        VmaSuballocation& firstSuballoc = suballocations1st[_1st_null_items_begin_count];
+        VmaSuballocation& firstSuballoc = suballocations1st[m_1stNullItemsBeginCount];
         if (firstSuballoc.offset == offset)
         {
             firstSuballoc.type = VMA_SUBALLOCATION_TYPE_FREE;
             firstSuballoc.userData = VMA_NULL;
-            _sum_free_size += firstSuballoc.size;
-            ++_1st_null_items_begin_count;
-            cleanup_after_free();
+            m_SumFreeSize += firstSuballoc.size;
+            ++m_1stNullItemsBeginCount;
+            CleanupAfterFree();
             return;
         }
     }
 
     // Last allocation in 2-part ring buffer or top of upper stack (same logic).
-    if (_2nd_vector_mode == SECOND_VECTOR_RING_BUFFER ||
-        _2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK)
+    if (m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER ||
+        m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK)
     {
         VmaSuballocation& lastSuballoc = suballocations2nd.back();
         if (lastSuballoc.offset == offset)
         {
-            _sum_free_size += lastSuballoc.size;
+            m_SumFreeSize += lastSuballoc.size;
             suballocations2nd.pop_back();
-            cleanup_after_free();
+            CleanupAfterFree();
             return;
         }
     }
     // Last allocation in 1st vector.
-    else if (_2nd_vector_mode == SECOND_VECTOR_EMPTY)
+    else if (m_2ndVectorMode == SECOND_VECTOR_EMPTY)
     {
         VmaSuballocation& lastSuballoc = suballocations1st.back();
         if (lastSuballoc.offset == offset)
         {
-            _sum_free_size += lastSuballoc.size;
+            m_SumFreeSize += lastSuballoc.size;
             suballocations1st.pop_back();
-            cleanup_after_free();
+            CleanupAfterFree();
             return;
         }
     }
@@ -8312,7 +8670,7 @@ void VmaBlockMetadata_Linear::free(VmaAllocHandle allocHandle)
     // Item from the middle of 1st vector.
     {
         const SuballocationVectorType::iterator it = VmaBinaryFindSorted(
-            suballocations1st.begin() + _1st_null_items_begin_count,
+            suballocations1st.begin() + m_1stNullItemsBeginCount,
             suballocations1st.end(),
             refSuballoc,
             VmaSuballocationOffsetLess());
@@ -8320,26 +8678,26 @@ void VmaBlockMetadata_Linear::free(VmaAllocHandle allocHandle)
         {
             it->type = VMA_SUBALLOCATION_TYPE_FREE;
             it->userData = VMA_NULL;
-            ++_1st_null_items_middle_count;
-            _sum_free_size += it->size;
-            cleanup_after_free();
+            ++m_1stNullItemsMiddleCount;
+            m_SumFreeSize += it->size;
+            CleanupAfterFree();
             return;
         }
     }
 
-    if (_2nd_vector_mode != SECOND_VECTOR_EMPTY)
+    if (m_2ndVectorMode != SECOND_VECTOR_EMPTY)
     {
         // Item from the middle of 2nd vector.
-        const SuballocationVectorType::iterator it = _2nd_vector_mode == SECOND_VECTOR_RING_BUFFER ?
+        const SuballocationVectorType::iterator it = m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER ?
             VmaBinaryFindSorted(suballocations2nd.begin(), suballocations2nd.end(), refSuballoc, VmaSuballocationOffsetLess()) :
             VmaBinaryFindSorted(suballocations2nd.begin(), suballocations2nd.end(), refSuballoc, VmaSuballocationOffsetGreater());
         if (it != suballocations2nd.end())
         {
             it->type = VMA_SUBALLOCATION_TYPE_FREE;
             it->userData = VMA_NULL;
-            ++_2nd_null_items_count;
-            _sum_free_size += it->size;
-            cleanup_after_free();
+            ++m_2ndNullItemsCount;
+            m_SumFreeSize += it->size;
+            CleanupAfterFree();
             return;
         }
     }
@@ -8347,72 +8705,72 @@ void VmaBlockMetadata_Linear::free(VmaAllocHandle allocHandle)
     VMA_ASSERT(0 && "Allocation to free not found in linear allocator!");
 }
 
-void VmaBlockMetadata_Linear::get_allocation_info(VmaAllocHandle allocHandle, VmaVirtualAllocationInfo& outInfo)
+void VmaBlockMetadata_Linear::GetAllocationInfo(VmaAllocHandle allocHandle, VmaVirtualAllocationInfo& outInfo)
 {
     outInfo.offset = (VkDeviceSize)allocHandle - 1;
-    VmaSuballocation& suballoc = find_suballocation(outInfo.offset);
+    VmaSuballocation& suballoc = FindSuballocation(outInfo.offset);
     outInfo.size = suballoc.size;
     outInfo.pUserData = suballoc.userData;
 }
 
-void* VmaBlockMetadata_Linear::get_allocation_user_data(VmaAllocHandle allocHandle) const
+void* VmaBlockMetadata_Linear::GetAllocationUserData(VmaAllocHandle allocHandle) const
 {
-    return find_suballocation((VkDeviceSize)allocHandle - 1).userData;
+    return FindSuballocation((VkDeviceSize)allocHandle - 1).userData;
 }
 
-VmaAllocHandle VmaBlockMetadata_Linear::get_allocation_list_begin() const
-{
-    // Function only used for defragmentation, which is disabled for this algorithm
-    VMA_ASSERT(0);
-    return VK_NULL_HANDLE;
-}
-
-VmaAllocHandle VmaBlockMetadata_Linear::get_next_allocation(VmaAllocHandle prevAlloc) const
+VmaAllocHandle VmaBlockMetadata_Linear::GetAllocationListBegin() const
 {
     // Function only used for defragmentation, which is disabled for this algorithm
     VMA_ASSERT(0);
     return VK_NULL_HANDLE;
 }
 
-VkDeviceSize VmaBlockMetadata_Linear::get_next_free_region_size(VmaAllocHandle alloc) const
+VmaAllocHandle VmaBlockMetadata_Linear::GetNextAllocation(VmaAllocHandle prevAlloc) const
+{
+    // Function only used for defragmentation, which is disabled for this algorithm
+    VMA_ASSERT(0);
+    return VK_NULL_HANDLE;
+}
+
+VkDeviceSize VmaBlockMetadata_Linear::GetNextFreeRegionSize(VmaAllocHandle alloc) const
 {
     // Function only used for defragmentation, which is disabled for this algorithm
     VMA_ASSERT(0);
     return 0;
 }
 
-void VmaBlockMetadata_Linear::clear()
+void VmaBlockMetadata_Linear::Clear()
 {
-    _sum_free_size = get_size();
-    _suballocations0.clear();
-    _suballocations1.clear();
-    // Leaving _1st_vector_index unchanged - it doesn't matter.
-    _2nd_vector_mode = SECOND_VECTOR_EMPTY;
-    _1st_null_items_begin_count = 0;
-    _1st_null_items_middle_count = 0;
-    _2nd_null_items_count = 0;
+    m_SumFreeSize = GetSize();
+    m_Suballocations0.clear();
+    m_Suballocations1.clear();
+    // Leaving m_1stVectorIndex unchanged - it doesn't matter.
+    m_2ndVectorMode = SECOND_VECTOR_EMPTY;
+    m_1stNullItemsBeginCount = 0;
+    m_1stNullItemsMiddleCount = 0;
+    m_2ndNullItemsCount = 0;
 }
 
-void VmaBlockMetadata_Linear::set_allocation_user_data(VmaAllocHandle allocHandle, void* userData)
+void VmaBlockMetadata_Linear::SetAllocationUserData(VmaAllocHandle allocHandle, void* userData)
 {
-    VmaSuballocation& suballoc = find_suballocation((VkDeviceSize)allocHandle - 1);
+    VmaSuballocation& suballoc = FindSuballocation((VkDeviceSize)allocHandle - 1);
     suballoc.userData = userData;
 }
 
-void VmaBlockMetadata_Linear::debug_log_all_allocations() const
+void VmaBlockMetadata_Linear::DebugLogAllAllocations() const
 {
     const SuballocationVectorType& suballocations1st = AccessSuballocations1st();
-    for (auto it = suballocations1st.begin() + _1st_null_items_begin_count; it != suballocations1st.end(); ++it)
+    for (auto it = suballocations1st.begin() + m_1stNullItemsBeginCount; it != suballocations1st.end(); ++it)
         if (it->type != VMA_SUBALLOCATION_TYPE_FREE)
-            debug_log_allocation(it->offset, it->size, it->userData);
+            DebugLogAllocation(it->offset, it->size, it->userData);
 
     const SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
     for (auto it = suballocations2nd.begin(); it != suballocations2nd.end(); ++it)
         if (it->type != VMA_SUBALLOCATION_TYPE_FREE)
-            debug_log_allocation(it->offset, it->size, it->userData);
+            DebugLogAllocation(it->offset, it->size, it->userData);
 }
 
-VmaSuballocation& VmaBlockMetadata_Linear::find_suballocation(VkDeviceSize offset) const
+VmaSuballocation& VmaBlockMetadata_Linear::FindSuballocation(VkDeviceSize offset) const
 {
     const SuballocationVectorType& suballocations1st = AccessSuballocations1st();
     const SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
@@ -8424,7 +8782,7 @@ VmaSuballocation& VmaBlockMetadata_Linear::find_suballocation(VkDeviceSize offse
     // Item from the 1st vector.
     {
         SuballocationVectorType::const_iterator it = VmaBinaryFindSorted(
-            suballocations1st.begin() + _1st_null_items_begin_count,
+            suballocations1st.begin() + m_1stNullItemsBeginCount,
             suballocations1st.end(),
             refSuballoc,
             VmaSuballocationOffsetLess());
@@ -8434,10 +8792,10 @@ VmaSuballocation& VmaBlockMetadata_Linear::find_suballocation(VkDeviceSize offse
         }
     }
 
-    if (_2nd_vector_mode != SECOND_VECTOR_EMPTY)
+    if (m_2ndVectorMode != SECOND_VECTOR_EMPTY)
     {
         // Rest of members stays uninitialized intentionally for better performance.
-        SuballocationVectorType::const_iterator it = _2nd_vector_mode == SECOND_VECTOR_RING_BUFFER ?
+        SuballocationVectorType::const_iterator it = m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER ?
             VmaBinaryFindSorted(suballocations2nd.begin(), suballocations2nd.end(), refSuballoc, VmaSuballocationOffsetLess()) :
             VmaBinaryFindSorted(suballocations2nd.begin(), suballocations2nd.end(), refSuballoc, VmaSuballocationOffsetGreater());
         if (it != suballocations2nd.end())
@@ -8450,69 +8808,69 @@ VmaSuballocation& VmaBlockMetadata_Linear::find_suballocation(VkDeviceSize offse
     return const_cast<VmaSuballocation&>(suballocations1st.back()); // Should never occur.
 }
 
-bool VmaBlockMetadata_Linear::should_compact_1st() const
+bool VmaBlockMetadata_Linear::ShouldCompact1st() const
 {
-    const size_t nullItemCount = _1st_null_items_begin_count + _1st_null_items_middle_count;
+    const size_t nullItemCount = m_1stNullItemsBeginCount + m_1stNullItemsMiddleCount;
     const size_t suballocCount = AccessSuballocations1st().size();
     return suballocCount > 32 && nullItemCount * 2 >= (suballocCount - nullItemCount) * 3;
 }
 
-void VmaBlockMetadata_Linear::cleanup_after_free()
+void VmaBlockMetadata_Linear::CleanupAfterFree()
 {
     SuballocationVectorType& suballocations1st = AccessSuballocations1st();
     SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
 
-    if (is_empty())
+    if (IsEmpty())
     {
         suballocations1st.clear();
         suballocations2nd.clear();
-        _1st_null_items_begin_count = 0;
-        _1st_null_items_middle_count = 0;
-        _2nd_null_items_count = 0;
-        _2nd_vector_mode = SECOND_VECTOR_EMPTY;
+        m_1stNullItemsBeginCount = 0;
+        m_1stNullItemsMiddleCount = 0;
+        m_2ndNullItemsCount = 0;
+        m_2ndVectorMode = SECOND_VECTOR_EMPTY;
     }
     else
     {
         const size_t suballoc1stCount = suballocations1st.size();
-        const size_t nullItem1stCount = _1st_null_items_begin_count + _1st_null_items_middle_count;
+        const size_t nullItem1stCount = m_1stNullItemsBeginCount + m_1stNullItemsMiddleCount;
         VMA_ASSERT(nullItem1stCount <= suballoc1stCount);
 
         // Find more null items at the beginning of 1st vector.
-        while (_1st_null_items_begin_count < suballoc1stCount &&
-            suballocations1st[_1st_null_items_begin_count].type == VMA_SUBALLOCATION_TYPE_FREE)
+        while (m_1stNullItemsBeginCount < suballoc1stCount &&
+            suballocations1st[m_1stNullItemsBeginCount].type == VMA_SUBALLOCATION_TYPE_FREE)
         {
-            ++_1st_null_items_begin_count;
-            --_1st_null_items_middle_count;
+            ++m_1stNullItemsBeginCount;
+            --m_1stNullItemsMiddleCount;
         }
 
         // Find more null items at the end of 1st vector.
-        while (_1st_null_items_middle_count > 0 &&
+        while (m_1stNullItemsMiddleCount > 0 &&
             suballocations1st.back().type == VMA_SUBALLOCATION_TYPE_FREE)
         {
-            --_1st_null_items_middle_count;
+            --m_1stNullItemsMiddleCount;
             suballocations1st.pop_back();
         }
 
         // Find more null items at the end of 2nd vector.
-        while (_2nd_null_items_count > 0 &&
+        while (m_2ndNullItemsCount > 0 &&
             suballocations2nd.back().type == VMA_SUBALLOCATION_TYPE_FREE)
         {
-            --_2nd_null_items_count;
+            --m_2ndNullItemsCount;
             suballocations2nd.pop_back();
         }
 
         // Find more null items at the beginning of 2nd vector.
-        while (_2nd_null_items_count > 0 &&
+        while (m_2ndNullItemsCount > 0 &&
             suballocations2nd[0].type == VMA_SUBALLOCATION_TYPE_FREE)
         {
-            --_2nd_null_items_count;
+            --m_2ndNullItemsCount;
             VmaVectorRemove(suballocations2nd, 0);
         }
 
-        if (should_compact_1st())
+        if (ShouldCompact1st())
         {
             const size_t nonNullItemCount = suballoc1stCount - nullItem1stCount;
-            size_t srcIndex = _1st_null_items_begin_count;
+            size_t srcIndex = m_1stNullItemsBeginCount;
             for (size_t dstIndex = 0; dstIndex < nonNullItemCount; ++dstIndex)
             {
                 while (suballocations1st[srcIndex].type == VMA_SUBALLOCATION_TYPE_FREE)
@@ -8526,56 +8884,56 @@ void VmaBlockMetadata_Linear::cleanup_after_free()
                 ++srcIndex;
             }
             suballocations1st.resize(nonNullItemCount);
-            _1st_null_items_begin_count = 0;
-            _1st_null_items_middle_count = 0;
+            m_1stNullItemsBeginCount = 0;
+            m_1stNullItemsMiddleCount = 0;
         }
 
         // 2nd vector became empty.
         if (suballocations2nd.empty())
         {
-            _2nd_vector_mode = SECOND_VECTOR_EMPTY;
+            m_2ndVectorMode = SECOND_VECTOR_EMPTY;
         }
 
         // 1st vector became empty.
-        if (suballocations1st.size() - _1st_null_items_begin_count == 0)
+        if (suballocations1st.size() - m_1stNullItemsBeginCount == 0)
         {
             suballocations1st.clear();
-            _1st_null_items_begin_count = 0;
+            m_1stNullItemsBeginCount = 0;
 
-            if (!suballocations2nd.empty() && _2nd_vector_mode == SECOND_VECTOR_RING_BUFFER)
+            if (!suballocations2nd.empty() && m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER)
             {
                 // Swap 1st with 2nd. Now 2nd is empty.
-                _2nd_vector_mode = SECOND_VECTOR_EMPTY;
-                _1st_null_items_middle_count = _2nd_null_items_count;
-                while (_1st_null_items_begin_count < suballocations2nd.size() &&
-                    suballocations2nd[_1st_null_items_begin_count].type == VMA_SUBALLOCATION_TYPE_FREE)
+                m_2ndVectorMode = SECOND_VECTOR_EMPTY;
+                m_1stNullItemsMiddleCount = m_2ndNullItemsCount;
+                while (m_1stNullItemsBeginCount < suballocations2nd.size() &&
+                    suballocations2nd[m_1stNullItemsBeginCount].type == VMA_SUBALLOCATION_TYPE_FREE)
                 {
-                    ++_1st_null_items_begin_count;
-                    --_1st_null_items_middle_count;
+                    ++m_1stNullItemsBeginCount;
+                    --m_1stNullItemsMiddleCount;
                 }
-                _2nd_null_items_count = 0;
-                _1st_vector_index ^= 1;
+                m_2ndNullItemsCount = 0;
+                m_1stVectorIndex ^= 1;
             }
         }
     }
 
-    VMA_HEAVY_ASSERT(validate());
+    VMA_HEAVY_ASSERT(Validate());
 }
 
-bool VmaBlockMetadata_Linear::create_allocation_request_lower_address(
+bool VmaBlockMetadata_Linear::CreateAllocationRequest_LowerAddress(
     VkDeviceSize allocSize,
     VkDeviceSize allocAlignment,
     VmaSuballocationType allocType,
     uint32_t strategy,
     VmaAllocationRequest* pAllocationRequest)
 {
-    const VkDeviceSize blockSize = get_size();
-    const VkDeviceSize debugMargin = get_debug_margin();
-    const VkDeviceSize bufferImageGranularity = get_buffer_image_granularity();
+    const VkDeviceSize blockSize = GetSize();
+    const VkDeviceSize debugMargin = GetDebugMargin();
+    const VkDeviceSize bufferImageGranularity = GetBufferImageGranularity();
     SuballocationVectorType& suballocations1st = AccessSuballocations1st();
     SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
 
-    if (_2nd_vector_mode == SECOND_VECTOR_EMPTY || _2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK)
+    if (m_2ndVectorMode == SECOND_VECTOR_EMPTY || m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK)
     {
         // Try to allocate at the end of 1st vector.
 
@@ -8618,7 +8976,7 @@ bool VmaBlockMetadata_Linear::create_allocation_request_lower_address(
             }
         }
 
-        const VkDeviceSize freeSpaceEnd = _2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK ?
+        const VkDeviceSize freeSpaceEnd = m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK ?
             suballocations2nd.back().offset : blockSize;
 
         // There is enough free space at the end after alignment.
@@ -8626,7 +8984,7 @@ bool VmaBlockMetadata_Linear::create_allocation_request_lower_address(
         {
             // Check next suballocations for BufferImageGranularity conflicts.
             // If conflict exists, allocation cannot be made here.
-            if ((allocSize % bufferImageGranularity || resultOffset % bufferImageGranularity) && _2nd_vector_mode == SECOND_VECTOR_DOUBLE_STACK)
+            if ((allocSize % bufferImageGranularity || resultOffset % bufferImageGranularity) && m_2ndVectorMode == SECOND_VECTOR_DOUBLE_STACK)
             {
                 for (size_t nextSuballocIndex = suballocations2nd.size(); nextSuballocIndex--; )
                 {
@@ -8656,7 +9014,7 @@ bool VmaBlockMetadata_Linear::create_allocation_request_lower_address(
 
     // Wrap-around to end of 2nd vector. Try to allocate there, watching for the
     // beginning of 1st vector as the end of free space.
-    if (_2nd_vector_mode == SECOND_VECTOR_EMPTY || _2nd_vector_mode == SECOND_VECTOR_RING_BUFFER)
+    if (m_2ndVectorMode == SECOND_VECTOR_EMPTY || m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER)
     {
         VMA_ASSERT(!suballocations1st.empty());
 
@@ -8699,7 +9057,7 @@ bool VmaBlockMetadata_Linear::create_allocation_request_lower_address(
             }
         }
 
-        size_t index1st = _1st_null_items_begin_count;
+        size_t index1st = m_1stNullItemsBeginCount;
 
         // There is enough free space at the end after alignment.
         if ((index1st == suballocations1st.size() && resultOffset + allocSize + debugMargin <= blockSize) ||
@@ -8740,19 +9098,19 @@ bool VmaBlockMetadata_Linear::create_allocation_request_lower_address(
     return false;
 }
 
-bool VmaBlockMetadata_Linear::create_allocation_request_upper_address(
+bool VmaBlockMetadata_Linear::CreateAllocationRequest_UpperAddress(
     VkDeviceSize allocSize,
     VkDeviceSize allocAlignment,
     VmaSuballocationType allocType,
     uint32_t strategy,
     VmaAllocationRequest* pAllocationRequest)
 {
-    const VkDeviceSize blockSize = get_size();
-    const VkDeviceSize bufferImageGranularity = get_buffer_image_granularity();
+    const VkDeviceSize blockSize = GetSize();
+    const VkDeviceSize bufferImageGranularity = GetBufferImageGranularity();
     SuballocationVectorType& suballocations1st = AccessSuballocations1st();
     SuballocationVectorType& suballocations2nd = AccessSuballocations2nd();
 
-    if (_2nd_vector_mode == SECOND_VECTOR_RING_BUFFER)
+    if (m_2ndVectorMode == SECOND_VECTOR_RING_BUFFER)
     {
         VMA_ASSERT(0 && "Trying to use pool with linear algorithm as double stack, while it is already being used as ring buffer.");
         return false;
@@ -8777,7 +9135,7 @@ bool VmaBlockMetadata_Linear::create_allocation_request_upper_address(
     // Start from offset equal to end of free space.
     VkDeviceSize resultOffset = resultBaseOffset;
 
-    const VkDeviceSize debugMargin = get_debug_margin();
+    const VkDeviceSize debugMargin = GetDebugMargin();
 
     // Apply debugMargin at the end.
     if (debugMargin > 0)
@@ -8860,7 +9218,7 @@ bool VmaBlockMetadata_Linear::create_allocation_request_upper_address(
 
 #ifndef _VMA_BLOCK_METADATA_TLSF
 // To not search current larger region if first allocation won't succeed and skip to smaller range
-// use with VMA_ALLOCATION_CREATE_STRATEGY_MIN_MEMORY_BIT as strategy in create_allocation_request().
+// use with VMA_ALLOCATION_CREATE_STRATEGY_MIN_MEMORY_BIT as strategy in CreateAllocationRequest().
 // When fragmentation and reusal of previous blocks doesn't matter then use with
 // VMA_ALLOCATION_CREATE_STRATEGY_MIN_TIME_BIT for fastest alloc time possible.
 class VmaBlockMetadata_TLSF : public VmaBlockMetadata
@@ -8871,23 +9229,23 @@ public:
         VkDeviceSize bufferImageGranularity, bool isVirtual);
     ~VmaBlockMetadata_TLSF() override;
 
-    size_t get_allocation_count() const override { return _alloc_count; }
-    size_t get_free_regions_count() const override { return _blocks_free_count + 1; }
-    VkDeviceSize get_sum_free_size() const override { return _blocks_free_size + _null_block->size; }
-    bool is_empty() const override { return _null_block->offset == 0; }
-    VkDeviceSize get_allocation_offset(VmaAllocHandle allocHandle) const override { return ((Block*)allocHandle)->offset; }
+    size_t GetAllocationCount() const override { return m_AllocCount; }
+    size_t GetFreeRegionsCount() const override { return m_BlocksFreeCount + 1; }
+    VkDeviceSize GetSumFreeSize() const override { return m_BlocksFreeSize + m_NullBlock->size; }
+    bool IsEmpty() const override { return m_NullBlock->offset == 0; }
+    VkDeviceSize GetAllocationOffset(VmaAllocHandle allocHandle) const override { return ((Block*)allocHandle)->offset; }
 
-    void init(VkDeviceSize size) override;
-    bool validate() const override;
+    void Init(VkDeviceSize size) override;
+    bool Validate() const override;
 
-    void add_detailed_statistics(VmaDetailedStatistics& inoutStats) const override;
-    void add_statistics(VmaStatistics& inoutStats) const override;
+    void AddDetailedStatistics(VmaDetailedStatistics& inoutStats) const override;
+    void AddStatistics(VmaStatistics& inoutStats) const override;
 
 #if VMA_STATS_STRING_ENABLED
-    void print_detailed_map(class VmaJsonWriter& json) const override;
+    void PrintDetailedMap(class VmaJsonWriter& json) const override;
 #endif
 
-    bool create_allocation_request(
+    bool CreateAllocationRequest(
         VkDeviceSize allocSize,
         VkDeviceSize allocAlignment,
         bool upperAddress,
@@ -8895,31 +9253,31 @@ public:
         uint32_t strategy,
         VmaAllocationRequest* pAllocationRequest) override;
 
-    VkResult check_corruption(const void* pBlockData) override;
-    void alloc(
+    VkResult CheckCorruption(const void* pBlockData) override;
+    void Alloc(
         const VmaAllocationRequest& request,
         VmaSuballocationType type,
         void* userData) override;
 
-    void free(VmaAllocHandle allocHandle) override;
-    void get_allocation_info(VmaAllocHandle allocHandle, VmaVirtualAllocationInfo& outInfo) override;
-    void* get_allocation_user_data(VmaAllocHandle allocHandle) const override;
-    VmaAllocHandle get_allocation_list_begin() const override;
-    VmaAllocHandle get_next_allocation(VmaAllocHandle prevAlloc) const override;
-    VkDeviceSize get_next_free_region_size(VmaAllocHandle alloc) const override;
-    void clear() override;
-    void set_allocation_user_data(VmaAllocHandle allocHandle, void* userData) override;
-    void debug_log_all_allocations() const override;
+    void Free(VmaAllocHandle allocHandle) override;
+    void GetAllocationInfo(VmaAllocHandle allocHandle, VmaVirtualAllocationInfo& outInfo) override;
+    void* GetAllocationUserData(VmaAllocHandle allocHandle) const override;
+    VmaAllocHandle GetAllocationListBegin() const override;
+    VmaAllocHandle GetNextAllocation(VmaAllocHandle prevAlloc) const override;
+    VkDeviceSize GetNextFreeRegionSize(VmaAllocHandle alloc) const override;
+    void Clear() override;
+    void SetAllocationUserData(VmaAllocHandle allocHandle, void* userData) override;
+    void DebugLogAllAllocations() const override;
 
 private:
     // According to original paper it should be preferable 4 or 5:
     // M. Masmano, I. Ripoll, A. Crespo, and J. Real "TLSF: a New Dynamic Memory Allocator for Real-Time Systems"
     // http://www.gii.upv.es/tlsf/files/ecrts04_tlsf.pdf
-    static const uint8_t SECOND_LEVEL_INDEX = 5;
-    static const uint16_t SMALL_BUFFER_SIZE = 256;
-    static const uint32_t INITIAL_BLOCK_ALLOC_COUNT = 16;
-    static const uint8_t MEMORY_CLASS_SHIFT = 7;
-    static const uint8_t MAX_MEMORY_CLASSES = 65 - MEMORY_CLASS_SHIFT;
+    static constexpr uint8_t SECOND_LEVEL_INDEX = 5;
+    static constexpr uint16_t SMALL_BUFFER_SIZE = 256;
+    static constexpr uint32_t INITIAL_BLOCK_ALLOC_COUNT = 16;
+    static constexpr uint8_t MEMORY_CLASS_SHIFT = 7;
+    static constexpr uint8_t MAX_MEMORY_CLASSES = 65 - MEMORY_CLASS_SHIFT;
 
     class Block
     {
@@ -8929,12 +9287,12 @@ private:
         Block* prevPhysical;
         Block* nextPhysical;
 
-        void mark_free() { prevFree = VMA_NULL; }
-        void mark_taken() { prevFree = this; }
-        bool is_free() const { return prevFree != this; }
-        void*& user_data() { VMA_HEAVY_ASSERT(!is_free()); return userData; }
-        Block*& prev_free() { return prevFree; }
-        Block*& next_free() { VMA_HEAVY_ASSERT(is_free()); return nextFree; }
+        void MarkFree() { prevFree = VMA_NULL; }
+        void MarkTaken() { prevFree = this; }
+        bool IsFree() const { return prevFree != this; }
+        void*& UserData() { VMA_HEAVY_ASSERT(!IsFree()); return userData; }
+        Block*& PrevFree() { return prevFree; }
+        Block*& NextFree() { VMA_HEAVY_ASSERT(IsFree()); return nextFree; }
 
     private:
         Block* prevFree; // Address of the same block here indicates that block is taken
@@ -8945,35 +9303,35 @@ private:
         };
     };
 
-    size_t _alloc_count;
+    size_t m_AllocCount;
     // Total number of free blocks besides null block
-    size_t _blocks_free_count;
+    size_t m_BlocksFreeCount;
     // Total size of free blocks excluding null block
-    VkDeviceSize _blocks_free_size;
-    uint32_t _is_free_bitmap;
-    uint8_t _memory_classes;
-    uint32_t _inner_is_free_bitmap[MAX_MEMORY_CLASSES];
-    uint32_t _lists_count;
+    VkDeviceSize m_BlocksFreeSize;
+    uint32_t m_IsFreeBitmap;
+    uint8_t m_MemoryClasses;
+    uint32_t m_InnerIsFreeBitmap[MAX_MEMORY_CLASSES];
+    uint32_t m_ListsCount;
     /*
     * 0: 0-3 lists for small buffers
     * 1+: 0-(2^SLI-1) lists for normal buffers
     */
-    Block** _free_list;
-    VmaPoolAllocator<Block> _block_allocator;
-    Block* _null_block;
-    VmaBlockBufferImageGranularity _granularity_handler;
+    Block** m_FreeList;
+    VmaPoolAllocator<Block> m_BlockAllocator;
+    Block* m_NullBlock;
+    VmaBlockBufferImageGranularity m_GranularityHandler;
 
-    static uint8_t size_to_memory_class(VkDeviceSize size);
-    uint16_t size_to_second_index(VkDeviceSize size, uint8_t memoryClass) const;
-    uint32_t get_list_index(uint8_t memoryClass, uint16_t secondIndex) const;
-    uint32_t get_list_index(VkDeviceSize size) const;
+    static uint8_t SizeToMemoryClass(VkDeviceSize size);
+    uint16_t SizeToSecondIndex(VkDeviceSize size, uint8_t memoryClass) const;
+    uint32_t GetListIndex(uint8_t memoryClass, uint16_t secondIndex) const;
+    uint32_t GetListIndex(VkDeviceSize size) const;
 
-    void remove_free_block(Block* block);
-    void insert_free_block(Block* block);
-    void merge_block(Block* block, Block* prev);
+    void RemoveFreeBlock(Block* block);
+    void InsertFreeBlock(Block* block);
+    void MergeBlock(Block* block, Block* prev);
 
-    Block* find_free_block(VkDeviceSize size, uint32_t& listIndex) const;
-    bool check_block(
+    Block* FindFreeBlock(VkDeviceSize size, uint32_t& listIndex) const;
+    bool CheckBlock(
         Block& block,
         uint32_t listIndex,
         VkDeviceSize allocSize,
@@ -8986,101 +9344,101 @@ private:
 VmaBlockMetadata_TLSF::VmaBlockMetadata_TLSF(const VkAllocationCallbacks* pAllocationCallbacks,
     VkDeviceSize bufferImageGranularity, bool isVirtual)
     : VmaBlockMetadata(pAllocationCallbacks, bufferImageGranularity, isVirtual),
-    _alloc_count(0),
-    _blocks_free_count(0),
-    _blocks_free_size(0),
-    _is_free_bitmap(0),
-    _memory_classes(0),
-    _lists_count(0),
-    _free_list(VMA_NULL),
-    _block_allocator(pAllocationCallbacks, INITIAL_BLOCK_ALLOC_COUNT),
-    _null_block(VMA_NULL),
-    _granularity_handler(bufferImageGranularity) {}
+    m_AllocCount(0),
+    m_BlocksFreeCount(0),
+    m_BlocksFreeSize(0),
+    m_IsFreeBitmap(0),
+    m_MemoryClasses(0),
+    m_ListsCount(0),
+    m_FreeList(VMA_NULL),
+    m_BlockAllocator(pAllocationCallbacks, INITIAL_BLOCK_ALLOC_COUNT),
+    m_NullBlock(VMA_NULL),
+    m_GranularityHandler(bufferImageGranularity) {}
 
 VmaBlockMetadata_TLSF::~VmaBlockMetadata_TLSF()
 {
-    if (_free_list)
-        vma_delete_array(get_allocation_callbacks(), _free_list, _lists_count);
-    _granularity_handler.destroy(get_allocation_callbacks());
+    if (m_FreeList)
+        vma_delete_array(GetAllocationCallbacks(), m_FreeList, m_ListsCount);
+    m_GranularityHandler.Destroy(GetAllocationCallbacks());
 }
 
-void VmaBlockMetadata_TLSF::init(VkDeviceSize size)
+void VmaBlockMetadata_TLSF::Init(VkDeviceSize size)
 {
-    VmaBlockMetadata::init(size);
+    VmaBlockMetadata::Init(size);
 
-    if (!is_virtual())
-        _granularity_handler.init(get_allocation_callbacks(), size);
+    if (!IsVirtual())
+        m_GranularityHandler.Init(GetAllocationCallbacks(), size);
 
-    _null_block = _block_allocator.alloc();
-    _null_block->size = size;
-    _null_block->offset = 0;
-    _null_block->prevPhysical = VMA_NULL;
-    _null_block->nextPhysical = VMA_NULL;
-    _null_block->mark_free();
-    _null_block->next_free() = VMA_NULL;
-    _null_block->prev_free() = VMA_NULL;
-    uint8_t memoryClass = size_to_memory_class(size);
-    uint16_t sli = size_to_second_index(size, memoryClass);
-    _lists_count = (memoryClass == 0 ? 0 : (memoryClass - 1) * (1UL << SECOND_LEVEL_INDEX) + sli) + 1;
-    if (is_virtual())
-        _lists_count += 1UL << SECOND_LEVEL_INDEX;
+    m_NullBlock = m_BlockAllocator.Alloc();
+    m_NullBlock->size = size;
+    m_NullBlock->offset = 0;
+    m_NullBlock->prevPhysical = VMA_NULL;
+    m_NullBlock->nextPhysical = VMA_NULL;
+    m_NullBlock->MarkFree();
+    m_NullBlock->NextFree() = VMA_NULL;
+    m_NullBlock->PrevFree() = VMA_NULL;
+    uint8_t memoryClass = SizeToMemoryClass(size);
+    uint16_t sli = SizeToSecondIndex(size, memoryClass);
+    m_ListsCount = (memoryClass == 0 ? 0 : (memoryClass - 1) * (1UL << SECOND_LEVEL_INDEX) + sli) + 1;
+    if (IsVirtual())
+        m_ListsCount += 1UL << SECOND_LEVEL_INDEX;
     else
-        _lists_count += 4;
+        m_ListsCount += 4;
 
-    _memory_classes = memoryClass + uint8_t(2);
-    memset(_inner_is_free_bitmap, 0, MAX_MEMORY_CLASSES * sizeof(uint32_t));
+    m_MemoryClasses = memoryClass + uint8_t(2);
+    memset(m_InnerIsFreeBitmap, 0, MAX_MEMORY_CLASSES * sizeof(uint32_t));
 
-    _free_list = vma_new_array(get_allocation_callbacks(), Block*, _lists_count);
-    memset(_free_list, 0, _lists_count * sizeof(Block*));
+    m_FreeList = vma_new_array(GetAllocationCallbacks(), Block*, m_ListsCount);
+    memset(m_FreeList, 0, m_ListsCount * sizeof(Block*));
 }
 
-bool VmaBlockMetadata_TLSF::validate() const
+bool VmaBlockMetadata_TLSF::Validate() const
 {
-    VMA_VALIDATE(get_sum_free_size() <= get_size());
+    VMA_VALIDATE(GetSumFreeSize() <= GetSize());
 
-    VkDeviceSize calculatedSize = _null_block->size;
-    VkDeviceSize calculatedFreeSize = _null_block->size;
+    VkDeviceSize calculatedSize = m_NullBlock->size;
+    VkDeviceSize calculatedFreeSize = m_NullBlock->size;
     size_t allocCount = 0;
     size_t freeCount = 0;
 
     // Check integrity of free lists
-    for (uint32_t list = 0; list < _lists_count; ++list)
+    for (uint32_t list = 0; list < m_ListsCount; ++list)
     {
-        Block* block = _free_list[list];
+        Block* block = m_FreeList[list];
         if (block != VMA_NULL)
         {
-            VMA_VALIDATE(block->is_free());
-            VMA_VALIDATE(block->prev_free() == VMA_NULL);
-            while (block->next_free())
+            VMA_VALIDATE(block->IsFree());
+            VMA_VALIDATE(block->PrevFree() == VMA_NULL);
+            while (block->NextFree())
             {
-                VMA_VALIDATE(block->next_free()->is_free());
-                VMA_VALIDATE(block->next_free()->prev_free() == block);
-                block = block->next_free();
+                VMA_VALIDATE(block->NextFree()->IsFree());
+                VMA_VALIDATE(block->NextFree()->PrevFree() == block);
+                block = block->NextFree();
             }
         }
     }
 
-    VkDeviceSize nextOffset = _null_block->offset;
-    auto validateCtx = _granularity_handler.start_validation(get_allocation_callbacks(), is_virtual());
+    VkDeviceSize nextOffset = m_NullBlock->offset;
+    auto validateCtx = m_GranularityHandler.StartValidation(GetAllocationCallbacks(), IsVirtual());
 
-    VMA_VALIDATE(_null_block->nextPhysical == VMA_NULL);
-    if (_null_block->prevPhysical)
+    VMA_VALIDATE(m_NullBlock->nextPhysical == VMA_NULL);
+    if (m_NullBlock->prevPhysical)
     {
-        VMA_VALIDATE(_null_block->prevPhysical->nextPhysical == _null_block);
+        VMA_VALIDATE(m_NullBlock->prevPhysical->nextPhysical == m_NullBlock);
     }
     // Check all blocks
-    for (Block* prev = _null_block->prevPhysical; prev != VMA_NULL; prev = prev->prevPhysical)
+    for (Block* prev = m_NullBlock->prevPhysical; prev != VMA_NULL; prev = prev->prevPhysical)
     {
         VMA_VALIDATE(prev->offset + prev->size == nextOffset);
         nextOffset = prev->offset;
         calculatedSize += prev->size;
 
-        uint32_t listIndex = get_list_index(prev->size);
-        if (prev->is_free())
+        uint32_t listIndex = GetListIndex(prev->size);
+        if (prev->IsFree())
         {
             ++freeCount;
             // Check if free block belongs to free list
-            Block* freeBlock = _free_list[listIndex];
+            Block* freeBlock = m_FreeList[listIndex];
             VMA_VALIDATE(freeBlock != VMA_NULL);
 
             bool found = false;
@@ -9089,7 +9447,7 @@ bool VmaBlockMetadata_TLSF::validate() const
                 if (freeBlock == prev)
                     found = true;
 
-                freeBlock = freeBlock->next_free();
+                freeBlock = freeBlock->NextFree();
             } while (!found && freeBlock != VMA_NULL);
 
             VMA_VALIDATE(found);
@@ -9099,16 +9457,16 @@ bool VmaBlockMetadata_TLSF::validate() const
         {
             ++allocCount;
             // Check if taken block is not on a free list
-            Block* freeBlock = _free_list[listIndex];
+            Block* freeBlock = m_FreeList[listIndex];
             while (freeBlock)
             {
                 VMA_VALIDATE(freeBlock != prev);
-                freeBlock = freeBlock->next_free();
+                freeBlock = freeBlock->NextFree();
             }
 
-            if (!is_virtual())
+            if (!IsVirtual())
             {
-                VMA_VALIDATE(_granularity_handler.validate(validateCtx, prev->offset, prev->size));
+                VMA_VALIDATE(m_GranularityHandler.Validate(validateCtx, prev->offset, prev->size));
             }
         }
 
@@ -9118,53 +9476,53 @@ bool VmaBlockMetadata_TLSF::validate() const
         }
     }
 
-    if (!is_virtual())
+    if (!IsVirtual())
     {
-        VMA_VALIDATE(_granularity_handler.finish_validation(validateCtx));
+        VMA_VALIDATE(m_GranularityHandler.FinishValidation(validateCtx));
     }
 
     VMA_VALIDATE(nextOffset == 0);
-    VMA_VALIDATE(calculatedSize == get_size());
-    VMA_VALIDATE(calculatedFreeSize == get_sum_free_size());
-    VMA_VALIDATE(allocCount == _alloc_count);
-    VMA_VALIDATE(freeCount == _blocks_free_count);
+    VMA_VALIDATE(calculatedSize == GetSize());
+    VMA_VALIDATE(calculatedFreeSize == GetSumFreeSize());
+    VMA_VALIDATE(allocCount == m_AllocCount);
+    VMA_VALIDATE(freeCount == m_BlocksFreeCount);
 
     return true;
 }
 
-void VmaBlockMetadata_TLSF::add_detailed_statistics(VmaDetailedStatistics& inoutStats) const
+void VmaBlockMetadata_TLSF::AddDetailedStatistics(VmaDetailedStatistics& inoutStats) const
 {
     inoutStats.statistics.blockCount++;
-    inoutStats.statistics.blockBytes += get_size();
-    if (_null_block->size > 0)
-        VmaAddDetailedStatisticsUnusedRange(inoutStats, _null_block->size);
+    inoutStats.statistics.blockBytes += GetSize();
+    if (m_NullBlock->size > 0)
+        VmaAddDetailedStatisticsUnusedRange(inoutStats, m_NullBlock->size);
 
-    for (Block* block = _null_block->prevPhysical; block != VMA_NULL; block = block->prevPhysical)
+    for (Block* block = m_NullBlock->prevPhysical; block != VMA_NULL; block = block->prevPhysical)
     {
-        if (block->is_free())
+        if (block->IsFree())
             VmaAddDetailedStatisticsUnusedRange(inoutStats, block->size);
         else
             VmaAddDetailedStatisticsAllocation(inoutStats, block->size);
     }
 }
 
-void VmaBlockMetadata_TLSF::add_statistics(VmaStatistics& inoutStats) const
+void VmaBlockMetadata_TLSF::AddStatistics(VmaStatistics& inoutStats) const
 {
     inoutStats.blockCount++;
-    inoutStats.allocationCount += (uint32_t)_alloc_count;
-    inoutStats.blockBytes += get_size();
-    inoutStats.allocationBytes += get_size() - get_sum_free_size();
+    inoutStats.allocationCount += (uint32_t)m_AllocCount;
+    inoutStats.blockBytes += GetSize();
+    inoutStats.allocationBytes += GetSize() - GetSumFreeSize();
 }
 
 #if VMA_STATS_STRING_ENABLED
-void VmaBlockMetadata_TLSF::print_detailed_map(class VmaJsonWriter& json) const
+void VmaBlockMetadata_TLSF::PrintDetailedMap(class VmaJsonWriter& json) const
 {
-    size_t blockCount = _alloc_count + _blocks_free_count;
-    VmaStlAllocator<Block*> allocator(get_allocation_callbacks());
+    size_t blockCount = m_AllocCount + m_BlocksFreeCount;
+    VmaStlAllocator<Block*> allocator(GetAllocationCallbacks());
     VmaVector<Block*, VmaStlAllocator<Block*>> blockList(blockCount, allocator);
 
     size_t i = blockCount;
-    for (Block* block = _null_block->prevPhysical; block != VMA_NULL; block = block->prevPhysical)
+    for (Block* block = m_NullBlock->prevPhysical; block != VMA_NULL; block = block->prevPhysical)
     {
         blockList[--i] = block;
     }
@@ -9172,9 +9530,9 @@ void VmaBlockMetadata_TLSF::print_detailed_map(class VmaJsonWriter& json) const
 
     VmaDetailedStatistics stats;
     VmaClearDetailedStatistics(stats);
-    add_detailed_statistics(stats);
+    AddDetailedStatistics(stats);
 
-    print_detailed_map_begin(json,
+    PrintDetailedMap_Begin(json,
         stats.statistics.blockBytes - stats.statistics.allocationBytes,
         stats.statistics.allocationCount,
         stats.unusedRangeCount);
@@ -9182,19 +9540,19 @@ void VmaBlockMetadata_TLSF::print_detailed_map(class VmaJsonWriter& json) const
     for (; i < blockCount; ++i)
     {
         Block* block = blockList[i];
-        if (block->is_free())
-            print_detailed_map_unused_range(json, block->offset, block->size);
+        if (block->IsFree())
+            PrintDetailedMap_UnusedRange(json, block->offset, block->size);
         else
-            print_detailed_map_allocation(json, block->offset, block->size, block->user_data());
+            PrintDetailedMap_Allocation(json, block->offset, block->size, block->UserData());
     }
-    if (_null_block->size > 0)
-        print_detailed_map_unused_range(json, _null_block->offset, _null_block->size);
+    if (m_NullBlock->size > 0)
+        PrintDetailedMap_UnusedRange(json, m_NullBlock->offset, m_NullBlock->size);
 
-    print_detailed_map_end(json);
+    PrintDetailedMap_End(json);
 }
 #endif
 
-bool VmaBlockMetadata_TLSF::create_allocation_request(
+bool VmaBlockMetadata_TLSF::CreateAllocationRequest(
     VkDeviceSize allocSize,
     VkDeviceSize allocAlignment,
     bool upperAddress,
@@ -9206,21 +9564,21 @@ bool VmaBlockMetadata_TLSF::create_allocation_request(
     VMA_ASSERT(!upperAddress && "VMA_ALLOCATION_CREATE_UPPER_ADDRESS_BIT can be used only with linear algorithm.");
 
     // For small granularity round up
-    if (!is_virtual())
-        _granularity_handler.roundup_alloc_request(allocType, allocSize, allocAlignment);
+    if (!IsVirtual())
+        m_GranularityHandler.RoundupAllocRequest(allocType, allocSize, allocAlignment);
 
-    allocSize += get_debug_margin();
+    allocSize += GetDebugMargin();
     // Quick check for too small pool
-    if (allocSize > get_sum_free_size())
+    if (allocSize > GetSumFreeSize())
         return false;
 
     // If no free blocks in pool then check only null block
-    if (_blocks_free_count == 0)
-        return check_block(*_null_block, _lists_count, allocSize, allocAlignment, allocType, pAllocationRequest);
+    if (m_BlocksFreeCount == 0)
+        return CheckBlock(*m_NullBlock, m_ListsCount, allocSize, allocAlignment, allocType, pAllocationRequest);
 
     // Round up to the next block
     VkDeviceSize sizeForNextList = allocSize;
-    VkDeviceSize smallSizeStep = VkDeviceSize(SMALL_BUFFER_SIZE / (is_virtual() ? 1U << SECOND_LEVEL_INDEX : 4U));
+    VkDeviceSize smallSizeStep = VkDeviceSize(SMALL_BUFFER_SIZE / (IsVirtual() ? 1U << SECOND_LEVEL_INDEX : 4U));
     if (allocSize > SMALL_BUFFER_SIZE)
     {
         sizeForNextList += (1ULL << (VMA_BITSCAN_MSB(allocSize) - SECOND_LEVEL_INDEX));
@@ -9230,8 +9588,8 @@ bool VmaBlockMetadata_TLSF::create_allocation_request(
     else
         sizeForNextList += smallSizeStep;
 
-    uint32_t nextListIndex = _lists_count;
-    uint32_t prevListIndex = _lists_count;
+    uint32_t nextListIndex = m_ListsCount;
+    uint32_t prevListIndex = m_ListsCount;
     Block* nextListBlock = VMA_NULL;
     Block* prevListBlock = VMA_NULL;
 
@@ -9239,77 +9597,77 @@ bool VmaBlockMetadata_TLSF::create_allocation_request(
     if (strategy & VMA_ALLOCATION_CREATE_STRATEGY_MIN_TIME_BIT)
     {
         // Quick check for larger block first
-        nextListBlock = find_free_block(sizeForNextList, nextListIndex);
-        if (nextListBlock != VMA_NULL && check_block(*nextListBlock, nextListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
+        nextListBlock = FindFreeBlock(sizeForNextList, nextListIndex);
+        if (nextListBlock != VMA_NULL && CheckBlock(*nextListBlock, nextListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
             return true;
 
         // If not fitted then null block
-        if (check_block(*_null_block, _lists_count, allocSize, allocAlignment, allocType, pAllocationRequest))
+        if (CheckBlock(*m_NullBlock, m_ListsCount, allocSize, allocAlignment, allocType, pAllocationRequest))
             return true;
 
         // Null block failed, search larger bucket
         while (nextListBlock)
         {
-            if (check_block(*nextListBlock, nextListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
+            if (CheckBlock(*nextListBlock, nextListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
                 return true;
-            nextListBlock = nextListBlock->next_free();
+            nextListBlock = nextListBlock->NextFree();
         }
 
         // Failed again, check best fit bucket
-        prevListBlock = find_free_block(allocSize, prevListIndex);
+        prevListBlock = FindFreeBlock(allocSize, prevListIndex);
         while (prevListBlock)
         {
-            if (check_block(*prevListBlock, prevListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
+            if (CheckBlock(*prevListBlock, prevListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
                 return true;
-            prevListBlock = prevListBlock->next_free();
+            prevListBlock = prevListBlock->NextFree();
         }
     }
     else if (strategy & VMA_ALLOCATION_CREATE_STRATEGY_MIN_MEMORY_BIT)
     {
         // Check best fit bucket
-        prevListBlock = find_free_block(allocSize, prevListIndex);
+        prevListBlock = FindFreeBlock(allocSize, prevListIndex);
         while (prevListBlock)
         {
-            if (check_block(*prevListBlock, prevListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
+            if (CheckBlock(*prevListBlock, prevListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
                 return true;
-            prevListBlock = prevListBlock->next_free();
+            prevListBlock = prevListBlock->NextFree();
         }
 
         // If failed check null block
-        if (check_block(*_null_block, _lists_count, allocSize, allocAlignment, allocType, pAllocationRequest))
+        if (CheckBlock(*m_NullBlock, m_ListsCount, allocSize, allocAlignment, allocType, pAllocationRequest))
             return true;
 
         // Check larger bucket
-        nextListBlock = find_free_block(sizeForNextList, nextListIndex);
+        nextListBlock = FindFreeBlock(sizeForNextList, nextListIndex);
         while (nextListBlock)
         {
-            if (check_block(*nextListBlock, nextListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
+            if (CheckBlock(*nextListBlock, nextListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
                 return true;
-            nextListBlock = nextListBlock->next_free();
+            nextListBlock = nextListBlock->NextFree();
         }
     }
     else if (strategy & VMA_ALLOCATION_CREATE_STRATEGY_MIN_OFFSET_BIT )
     {
         // Perform search from the start
-        VmaStlAllocator<Block*> allocator(get_allocation_callbacks());
-        VmaVector<Block*, VmaStlAllocator<Block*>> blockList(_blocks_free_count, allocator);
+        VmaStlAllocator<Block*> allocator(GetAllocationCallbacks());
+        VmaVector<Block*, VmaStlAllocator<Block*>> blockList(m_BlocksFreeCount, allocator);
 
-        size_t i = _blocks_free_count;
-        for (Block* block = _null_block->prevPhysical; block != VMA_NULL; block = block->prevPhysical)
+        size_t i = m_BlocksFreeCount;
+        for (Block* block = m_NullBlock->prevPhysical; block != VMA_NULL; block = block->prevPhysical)
         {
-            if (block->is_free() && block->size >= allocSize)
+            if (block->IsFree() && block->size >= allocSize)
                 blockList[--i] = block;
         }
 
-        for (; i < _blocks_free_count; ++i)
+        for (; i < m_BlocksFreeCount; ++i)
         {
             Block& block = *blockList[i];
-            if (check_block(block, get_list_index(block.size), allocSize, allocAlignment, allocType, pAllocationRequest))
+            if (CheckBlock(block, GetListIndex(block.size), allocSize, allocAlignment, allocType, pAllocationRequest))
                 return true;
         }
 
         // If failed check null block
-        if (check_block(*_null_block, _lists_count, allocSize, allocAlignment, allocType, pAllocationRequest))
+        if (CheckBlock(*m_NullBlock, m_ListsCount, allocSize, allocAlignment, allocType, pAllocationRequest))
             return true;
 
         // Whole range searched, no more memory
@@ -9318,37 +9676,37 @@ bool VmaBlockMetadata_TLSF::create_allocation_request(
     else
     {
         // Check larger bucket
-        nextListBlock = find_free_block(sizeForNextList, nextListIndex);
+        nextListBlock = FindFreeBlock(sizeForNextList, nextListIndex);
         while (nextListBlock)
         {
-            if (check_block(*nextListBlock, nextListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
+            if (CheckBlock(*nextListBlock, nextListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
                 return true;
-            nextListBlock = nextListBlock->next_free();
+            nextListBlock = nextListBlock->NextFree();
         }
 
         // If failed check null block
-        if (check_block(*_null_block, _lists_count, allocSize, allocAlignment, allocType, pAllocationRequest))
+        if (CheckBlock(*m_NullBlock, m_ListsCount, allocSize, allocAlignment, allocType, pAllocationRequest))
             return true;
 
         // Check best fit bucket
-        prevListBlock = find_free_block(allocSize, prevListIndex);
+        prevListBlock = FindFreeBlock(allocSize, prevListIndex);
         while (prevListBlock)
         {
-            if (check_block(*prevListBlock, prevListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
+            if (CheckBlock(*prevListBlock, prevListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
                 return true;
-            prevListBlock = prevListBlock->next_free();
+            prevListBlock = prevListBlock->NextFree();
         }
     }
 
     // Worst case, full search has to be done
-    while (++nextListIndex < _lists_count)
+    while (++nextListIndex < m_ListsCount)
     {
-        nextListBlock = _free_list[nextListIndex];
+        nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)
         {
-            if (check_block(*nextListBlock, nextListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
+            if (CheckBlock(*nextListBlock, nextListIndex, allocSize, allocAlignment, allocType, pAllocationRequest))
                 return true;
-            nextListBlock = nextListBlock->next_free();
+            nextListBlock = nextListBlock->NextFree();
         }
     }
 
@@ -9356,11 +9714,11 @@ bool VmaBlockMetadata_TLSF::create_allocation_request(
     return false;
 }
 
-VkResult VmaBlockMetadata_TLSF::check_corruption(const void* pBlockData)
+VkResult VmaBlockMetadata_TLSF::CheckCorruption(const void* pBlockData)
 {
-    for (Block* block = _null_block->prevPhysical; block != VMA_NULL; block = block->prevPhysical)
+    for (Block* block = m_NullBlock->prevPhysical; block != VMA_NULL; block = block->prevPhysical)
     {
-        if (!block->is_free())
+        if (!block->IsFree())
         {
             if (!VmaValidateMagicValue(pBlockData, block->offset + block->size))
             {
@@ -9373,7 +9731,7 @@ VkResult VmaBlockMetadata_TLSF::check_corruption(const void* pBlockData)
     return VK_SUCCESS;
 }
 
-void VmaBlockMetadata_TLSF::alloc(
+void VmaBlockMetadata_TLSF::Alloc(
     const VmaAllocationRequest& request,
     VmaSuballocationType type,
     void* userData)
@@ -9386,10 +9744,10 @@ void VmaBlockMetadata_TLSF::alloc(
     VMA_ASSERT(currentBlock != VMA_NULL);
     VMA_ASSERT(currentBlock->offset <= offset);
 
-    if (currentBlock != _null_block)
-        remove_free_block(currentBlock);
+    if (currentBlock != m_NullBlock)
+        RemoveFreeBlock(currentBlock);
 
-    VkDeviceSize debugMargin = get_debug_margin();
+    VkDeviceSize debugMargin = GetDebugMargin();
     VkDeviceSize missingAlignment = offset - currentBlock->offset;
 
     // Append missing alignment to prev block or create new one
@@ -9398,33 +9756,33 @@ void VmaBlockMetadata_TLSF::alloc(
         Block* prevBlock = currentBlock->prevPhysical;
         VMA_ASSERT(prevBlock != VMA_NULL && "There should be no missing alignment at offset 0!");
 
-        if (prevBlock->is_free() && prevBlock->size != debugMargin)
+        if (prevBlock->IsFree() && prevBlock->size != debugMargin)
         {
-            uint32_t oldList = get_list_index(prevBlock->size);
+            uint32_t oldList = GetListIndex(prevBlock->size);
             prevBlock->size += missingAlignment;
             // Check if new size crosses list bucket
-            if (oldList != get_list_index(prevBlock->size))
+            if (oldList != GetListIndex(prevBlock->size))
             {
                 prevBlock->size -= missingAlignment;
-                remove_free_block(prevBlock);
+                RemoveFreeBlock(prevBlock);
                 prevBlock->size += missingAlignment;
-                insert_free_block(prevBlock);
+                InsertFreeBlock(prevBlock);
             }
             else
-                _blocks_free_size += missingAlignment;
+                m_BlocksFreeSize += missingAlignment;
         }
         else
         {
-            Block* newBlock = _block_allocator.alloc();
+            Block* newBlock = m_BlockAllocator.Alloc();
             currentBlock->prevPhysical = newBlock;
             prevBlock->nextPhysical = newBlock;
             newBlock->prevPhysical = prevBlock;
             newBlock->nextPhysical = currentBlock;
             newBlock->size = missingAlignment;
             newBlock->offset = currentBlock->offset;
-            newBlock->mark_taken();
+            newBlock->MarkTaken();
 
-            insert_free_block(newBlock);
+            InsertFreeBlock(newBlock);
         }
 
         currentBlock->size -= missingAlignment;
@@ -9434,19 +9792,19 @@ void VmaBlockMetadata_TLSF::alloc(
     VkDeviceSize size = request.size + debugMargin;
     if (currentBlock->size == size)
     {
-        if (currentBlock == _null_block)
+        if (currentBlock == m_NullBlock)
         {
             // Setup new null block
-            _null_block = _block_allocator.alloc();
-            _null_block->size = 0;
-            _null_block->offset = currentBlock->offset + size;
-            _null_block->prevPhysical = currentBlock;
-            _null_block->nextPhysical = VMA_NULL;
-            _null_block->mark_free();
-            _null_block->prev_free() = VMA_NULL;
-            _null_block->next_free() = VMA_NULL;
-            currentBlock->nextPhysical = _null_block;
-            currentBlock->mark_taken();
+            m_NullBlock = m_BlockAllocator.Alloc();
+            m_NullBlock->size = 0;
+            m_NullBlock->offset = currentBlock->offset + size;
+            m_NullBlock->prevPhysical = currentBlock;
+            m_NullBlock->nextPhysical = VMA_NULL;
+            m_NullBlock->MarkFree();
+            m_NullBlock->PrevFree() = VMA_NULL;
+            m_NullBlock->NextFree() = VMA_NULL;
+            currentBlock->nextPhysical = m_NullBlock;
+            currentBlock->MarkTaken();
         }
     }
     else
@@ -9454,7 +9812,7 @@ void VmaBlockMetadata_TLSF::alloc(
         VMA_ASSERT(currentBlock->size > size && "Proper block already found, shouldn't find smaller one!");
 
         // Create new free block
-        Block* newBlock = _block_allocator.alloc();
+        Block* newBlock = m_BlockAllocator.Alloc();
         newBlock->size = currentBlock->size - size;
         newBlock->offset = currentBlock->offset + size;
         newBlock->prevPhysical = currentBlock;
@@ -9462,293 +9820,293 @@ void VmaBlockMetadata_TLSF::alloc(
         currentBlock->nextPhysical = newBlock;
         currentBlock->size = size;
 
-        if (currentBlock == _null_block)
+        if (currentBlock == m_NullBlock)
         {
-            _null_block = newBlock;
-            _null_block->mark_free();
-            _null_block->next_free() = VMA_NULL;
-            _null_block->prev_free() = VMA_NULL;
-            currentBlock->mark_taken();
+            m_NullBlock = newBlock;
+            m_NullBlock->MarkFree();
+            m_NullBlock->NextFree() = VMA_NULL;
+            m_NullBlock->PrevFree() = VMA_NULL;
+            currentBlock->MarkTaken();
         }
         else
         {
             newBlock->nextPhysical->prevPhysical = newBlock;
-            newBlock->mark_taken();
-            insert_free_block(newBlock);
+            newBlock->MarkTaken();
+            InsertFreeBlock(newBlock);
         }
     }
-    currentBlock->user_data() = userData;
+    currentBlock->UserData() = userData;
 
     if (debugMargin > 0)
     {
         currentBlock->size -= debugMargin;
-        Block* newBlock = _block_allocator.alloc();
+        Block* newBlock = m_BlockAllocator.Alloc();
         newBlock->size = debugMargin;
         newBlock->offset = currentBlock->offset + currentBlock->size;
         newBlock->prevPhysical = currentBlock;
         newBlock->nextPhysical = currentBlock->nextPhysical;
-        newBlock->mark_taken();
+        newBlock->MarkTaken();
         currentBlock->nextPhysical->prevPhysical = newBlock;
         currentBlock->nextPhysical = newBlock;
-        insert_free_block(newBlock);
+        InsertFreeBlock(newBlock);
     }
 
-    if (!is_virtual())
-        _granularity_handler.alloc_pages((uint8_t)(uintptr_t)request.customData,
+    if (!IsVirtual())
+        m_GranularityHandler.AllocPages((uint8_t)(uintptr_t)request.customData,
             currentBlock->offset, currentBlock->size);
-    ++_alloc_count;
+    ++m_AllocCount;
 }
 
-void VmaBlockMetadata_TLSF::free(VmaAllocHandle allocHandle)
+void VmaBlockMetadata_TLSF::Free(VmaAllocHandle allocHandle)
 {
     Block* block = (Block*)allocHandle;
     Block* next = block->nextPhysical;
-    VMA_ASSERT(!block->is_free() && "Block is already free!");
+    VMA_ASSERT(!block->IsFree() && "Block is already free!");
 
-    if (!is_virtual())
-        _granularity_handler.free_pages(block->offset, block->size);
-    --_alloc_count;
+    if (!IsVirtual())
+        m_GranularityHandler.FreePages(block->offset, block->size);
+    --m_AllocCount;
 
-    VkDeviceSize debugMargin = get_debug_margin();
+    VkDeviceSize debugMargin = GetDebugMargin();
     if (debugMargin > 0)
     {
-        remove_free_block(next);
-        merge_block(next, block);
+        RemoveFreeBlock(next);
+        MergeBlock(next, block);
         block = next;
         next = next->nextPhysical;
     }
 
     // Try merging
     Block* prev = block->prevPhysical;
-    if (prev != VMA_NULL && prev->is_free() && prev->size != debugMargin)
+    if (prev != VMA_NULL && prev->IsFree() && prev->size != debugMargin)
     {
-        remove_free_block(prev);
-        merge_block(block, prev);
+        RemoveFreeBlock(prev);
+        MergeBlock(block, prev);
     }
 
-    if (!next->is_free())
-        insert_free_block(block);
-    else if (next == _null_block)
-        merge_block(_null_block, block);
+    if (!next->IsFree())
+        InsertFreeBlock(block);
+    else if (next == m_NullBlock)
+        MergeBlock(m_NullBlock, block);
     else
     {
-        remove_free_block(next);
-        merge_block(next, block);
-        insert_free_block(next);
+        RemoveFreeBlock(next);
+        MergeBlock(next, block);
+        InsertFreeBlock(next);
     }
 }
 
-void VmaBlockMetadata_TLSF::get_allocation_info(VmaAllocHandle allocHandle, VmaVirtualAllocationInfo& outInfo)
+void VmaBlockMetadata_TLSF::GetAllocationInfo(VmaAllocHandle allocHandle, VmaVirtualAllocationInfo& outInfo)
 {
     Block* block = (Block*)allocHandle;
-    VMA_ASSERT(!block->is_free() && "Cannot get allocation info for free block!");
+    VMA_ASSERT(!block->IsFree() && "Cannot get allocation info for free block!");
     outInfo.offset = block->offset;
     outInfo.size = block->size;
-    outInfo.pUserData = block->user_data();
+    outInfo.pUserData = block->UserData();
 }
 
-void* VmaBlockMetadata_TLSF::get_allocation_user_data(VmaAllocHandle allocHandle) const
+void* VmaBlockMetadata_TLSF::GetAllocationUserData(VmaAllocHandle allocHandle) const
 {
     Block* block = (Block*)allocHandle;
-    VMA_ASSERT(!block->is_free() && "Cannot get user data for free block!");
-    return block->user_data();
+    VMA_ASSERT(!block->IsFree() && "Cannot get user data for free block!");
+    return block->UserData();
 }
 
-VmaAllocHandle VmaBlockMetadata_TLSF::get_allocation_list_begin() const
+VmaAllocHandle VmaBlockMetadata_TLSF::GetAllocationListBegin() const
 {
-    if (_alloc_count == 0)
+    if (m_AllocCount == 0)
         return VK_NULL_HANDLE;
 
-    for (Block* block = _null_block->prevPhysical; block; block = block->prevPhysical)
+    for (Block* block = m_NullBlock->prevPhysical; block; block = block->prevPhysical)
     {
-        if (!block->is_free())
+        if (!block->IsFree())
             return (VmaAllocHandle)block;
     }
-    VMA_ASSERT(false && "If _alloc_count > 0 then should find any allocation!");
+    VMA_ASSERT(false && "If m_AllocCount > 0 then should find any allocation!");
     return VK_NULL_HANDLE;
 }
 
-VmaAllocHandle VmaBlockMetadata_TLSF::get_next_allocation(VmaAllocHandle prevAlloc) const
+VmaAllocHandle VmaBlockMetadata_TLSF::GetNextAllocation(VmaAllocHandle prevAlloc) const
 {
     Block* startBlock = (Block*)prevAlloc;
-    VMA_ASSERT(!startBlock->is_free() && "Incorrect block!");
+    VMA_ASSERT(!startBlock->IsFree() && "Incorrect block!");
 
     for (Block* block = startBlock->prevPhysical; block; block = block->prevPhysical)
     {
-        if (!block->is_free())
+        if (!block->IsFree())
             return (VmaAllocHandle)block;
     }
     return VK_NULL_HANDLE;
 }
 
-VkDeviceSize VmaBlockMetadata_TLSF::get_next_free_region_size(VmaAllocHandle alloc) const
+VkDeviceSize VmaBlockMetadata_TLSF::GetNextFreeRegionSize(VmaAllocHandle alloc) const
 {
     Block* block = (Block*)alloc;
-    VMA_ASSERT(!block->is_free() && "Incorrect block!");
+    VMA_ASSERT(!block->IsFree() && "Incorrect block!");
 
     if (block->prevPhysical)
-        return block->prevPhysical->is_free() ? block->prevPhysical->size : 0;
+        return block->prevPhysical->IsFree() ? block->prevPhysical->size : 0;
     return 0;
 }
 
-void VmaBlockMetadata_TLSF::clear()
+void VmaBlockMetadata_TLSF::Clear()
 {
-    _alloc_count = 0;
-    _blocks_free_count = 0;
-    _blocks_free_size = 0;
-    _is_free_bitmap = 0;
-    _null_block->offset = 0;
-    _null_block->size = get_size();
-    Block* block = _null_block->prevPhysical;
-    _null_block->prevPhysical = VMA_NULL;
+    m_AllocCount = 0;
+    m_BlocksFreeCount = 0;
+    m_BlocksFreeSize = 0;
+    m_IsFreeBitmap = 0;
+    m_NullBlock->offset = 0;
+    m_NullBlock->size = GetSize();
+    Block* block = m_NullBlock->prevPhysical;
+    m_NullBlock->prevPhysical = VMA_NULL;
     while (block)
     {
         Block* prev = block->prevPhysical;
-        _block_allocator.free(block);
+        m_BlockAllocator.Free(block);
         block = prev;
     }
-    memset(_free_list, 0, _lists_count * sizeof(Block*));
-    memset(_inner_is_free_bitmap, 0, _memory_classes * sizeof(uint32_t));
-    _granularity_handler.clear();
+    memset(m_FreeList, 0, m_ListsCount * sizeof(Block*));
+    memset(m_InnerIsFreeBitmap, 0, m_MemoryClasses * sizeof(uint32_t));
+    m_GranularityHandler.Clear();
 }
 
-void VmaBlockMetadata_TLSF::set_allocation_user_data(VmaAllocHandle allocHandle, void* userData)
+void VmaBlockMetadata_TLSF::SetAllocationUserData(VmaAllocHandle allocHandle, void* userData)
 {
     Block* block = (Block*)allocHandle;
-    VMA_ASSERT(!block->is_free() && "Trying to set user data for not allocated block!");
-    block->user_data() = userData;
+    VMA_ASSERT(!block->IsFree() && "Trying to set user data for not allocated block!");
+    block->UserData() = userData;
 }
 
-void VmaBlockMetadata_TLSF::debug_log_all_allocations() const
+void VmaBlockMetadata_TLSF::DebugLogAllAllocations() const
 {
-    for (Block* block = _null_block->prevPhysical; block != VMA_NULL; block = block->prevPhysical)
-        if (!block->is_free())
-            debug_log_allocation(block->offset, block->size, block->user_data());
+    for (Block* block = m_NullBlock->prevPhysical; block != VMA_NULL; block = block->prevPhysical)
+        if (!block->IsFree())
+            DebugLogAllocation(block->offset, block->size, block->UserData());
 }
 
-uint8_t VmaBlockMetadata_TLSF::size_to_memory_class(VkDeviceSize size)
+uint8_t VmaBlockMetadata_TLSF::SizeToMemoryClass(VkDeviceSize size)
 {
     if (size > SMALL_BUFFER_SIZE)
         return uint8_t(VMA_BITSCAN_MSB(size) - MEMORY_CLASS_SHIFT);
     return 0;
 }
 
-uint16_t VmaBlockMetadata_TLSF::size_to_second_index(VkDeviceSize size, uint8_t memoryClass) const
+uint16_t VmaBlockMetadata_TLSF::SizeToSecondIndex(VkDeviceSize size, uint8_t memoryClass) const
 {
     if (memoryClass == 0)
     {
-        if (is_virtual())
+        if (IsVirtual())
             return static_cast<uint16_t>((size - 1) / 8);
         return static_cast<uint16_t>((size - 1) / 64);
     }
     return static_cast<uint16_t>((size >> (memoryClass + MEMORY_CLASS_SHIFT - SECOND_LEVEL_INDEX)) ^ (1U << SECOND_LEVEL_INDEX));
 }
 
-uint32_t VmaBlockMetadata_TLSF::get_list_index(uint8_t memoryClass, uint16_t secondIndex) const
+uint32_t VmaBlockMetadata_TLSF::GetListIndex(uint8_t memoryClass, uint16_t secondIndex) const
 {
     if (memoryClass == 0)
         return secondIndex;
 
     const uint32_t index = static_cast<uint32_t>(memoryClass - 1) * (1 << SECOND_LEVEL_INDEX) + secondIndex;
-    if (is_virtual())
+    if (IsVirtual())
         return index + (1 << SECOND_LEVEL_INDEX);
     return index + 4;
 }
 
-uint32_t VmaBlockMetadata_TLSF::get_list_index(VkDeviceSize size) const
+uint32_t VmaBlockMetadata_TLSF::GetListIndex(VkDeviceSize size) const
 {
-    uint8_t memoryClass = size_to_memory_class(size);
-    return get_list_index(memoryClass, size_to_second_index(size, memoryClass));
+    uint8_t memoryClass = SizeToMemoryClass(size);
+    return GetListIndex(memoryClass, SizeToSecondIndex(size, memoryClass));
 }
 
-void VmaBlockMetadata_TLSF::remove_free_block(Block* block)
+void VmaBlockMetadata_TLSF::RemoveFreeBlock(Block* block)
 {
-    VMA_ASSERT(block != _null_block);
-    VMA_ASSERT(block->is_free());
+    VMA_ASSERT(block != m_NullBlock);
+    VMA_ASSERT(block->IsFree());
 
-    if (block->next_free() != VMA_NULL)
-        block->next_free()->prev_free() = block->prev_free();
-    if (block->prev_free() != VMA_NULL)
-        block->prev_free()->next_free() = block->next_free();
+    if (block->NextFree() != VMA_NULL)
+        block->NextFree()->PrevFree() = block->PrevFree();
+    if (block->PrevFree() != VMA_NULL)
+        block->PrevFree()->NextFree() = block->NextFree();
     else
     {
-        uint8_t memClass = size_to_memory_class(block->size);
-        uint16_t secondIndex = size_to_second_index(block->size, memClass);
-        uint32_t index = get_list_index(memClass, secondIndex);
-        VMA_ASSERT(_free_list[index] == block);
-        _free_list[index] = block->next_free();
-        if (block->next_free() == VMA_NULL)
+        uint8_t memClass = SizeToMemoryClass(block->size);
+        uint16_t secondIndex = SizeToSecondIndex(block->size, memClass);
+        uint32_t index = GetListIndex(memClass, secondIndex);
+        VMA_ASSERT(m_FreeList[index] == block);
+        m_FreeList[index] = block->NextFree();
+        if (block->NextFree() == VMA_NULL)
         {
-            _inner_is_free_bitmap[memClass] &= ~(1U << secondIndex);
-            if (_inner_is_free_bitmap[memClass] == 0)
-                _is_free_bitmap &= ~(1UL << memClass);
+            m_InnerIsFreeBitmap[memClass] &= ~(1U << secondIndex);
+            if (m_InnerIsFreeBitmap[memClass] == 0)
+                m_IsFreeBitmap &= ~(1UL << memClass);
         }
     }
-    block->mark_taken();
-    block->user_data() = VMA_NULL;
-    --_blocks_free_count;
-    _blocks_free_size -= block->size;
+    block->MarkTaken();
+    block->UserData() = VMA_NULL;
+    --m_BlocksFreeCount;
+    m_BlocksFreeSize -= block->size;
 }
 
-void VmaBlockMetadata_TLSF::insert_free_block(Block* block)
+void VmaBlockMetadata_TLSF::InsertFreeBlock(Block* block)
 {
-    VMA_ASSERT(block != _null_block);
-    VMA_ASSERT(!block->is_free() && "Cannot insert block twice!");
+    VMA_ASSERT(block != m_NullBlock);
+    VMA_ASSERT(!block->IsFree() && "Cannot insert block twice!");
 
-    uint8_t memClass = size_to_memory_class(block->size);
-    uint16_t secondIndex = size_to_second_index(block->size, memClass);
-    uint32_t index = get_list_index(memClass, secondIndex);
-    VMA_ASSERT(index < _lists_count);
-    block->prev_free() = VMA_NULL;
-    block->next_free() = _free_list[index];
-    _free_list[index] = block;
-    if (block->next_free() != VMA_NULL)
-        block->next_free()->prev_free() = block;
+    uint8_t memClass = SizeToMemoryClass(block->size);
+    uint16_t secondIndex = SizeToSecondIndex(block->size, memClass);
+    uint32_t index = GetListIndex(memClass, secondIndex);
+    VMA_ASSERT(index < m_ListsCount);
+    block->PrevFree() = VMA_NULL;
+    block->NextFree() = m_FreeList[index];
+    m_FreeList[index] = block;
+    if (block->NextFree() != VMA_NULL)
+        block->NextFree()->PrevFree() = block;
     else
     {
-        _inner_is_free_bitmap[memClass] |= 1U << secondIndex;
-        _is_free_bitmap |= 1UL << memClass;
+        m_InnerIsFreeBitmap[memClass] |= 1U << secondIndex;
+        m_IsFreeBitmap |= 1UL << memClass;
     }
-    ++_blocks_free_count;
-    _blocks_free_size += block->size;
+    ++m_BlocksFreeCount;
+    m_BlocksFreeSize += block->size;
 }
 
-void VmaBlockMetadata_TLSF::merge_block(Block* block, Block* prev)
+void VmaBlockMetadata_TLSF::MergeBlock(Block* block, Block* prev)
 {
     VMA_ASSERT(block->prevPhysical == prev && "Cannot merge separate physical regions!");
-    VMA_ASSERT(!prev->is_free() && "Cannot merge block that belongs to free list!");
+    VMA_ASSERT(!prev->IsFree() && "Cannot merge block that belongs to free list!");
 
     block->offset = prev->offset;
     block->size += prev->size;
     block->prevPhysical = prev->prevPhysical;
     if (block->prevPhysical)
         block->prevPhysical->nextPhysical = block;
-    _block_allocator.free(prev);
+    m_BlockAllocator.Free(prev);
 }
 
-VmaBlockMetadata_TLSF::Block* VmaBlockMetadata_TLSF::find_free_block(VkDeviceSize size, uint32_t& listIndex) const
+VmaBlockMetadata_TLSF::Block* VmaBlockMetadata_TLSF::FindFreeBlock(VkDeviceSize size, uint32_t& listIndex) const
 {
-    uint8_t memoryClass = size_to_memory_class(size);
-    uint32_t innerFreeMap = _inner_is_free_bitmap[memoryClass] & (~0U << size_to_second_index(size, memoryClass));
+    uint8_t memoryClass = SizeToMemoryClass(size);
+    uint32_t innerFreeMap = m_InnerIsFreeBitmap[memoryClass] & (~0U << SizeToSecondIndex(size, memoryClass));
     if (!innerFreeMap)
     {
         // Check higher levels for available blocks
-        uint32_t freeMap = _is_free_bitmap & (~0UL << (memoryClass + 1));
+        uint32_t freeMap = m_IsFreeBitmap & (~0UL << (memoryClass + 1));
         if (!freeMap)
             return VMA_NULL; // No more memory available
 
         // Find lowest free region
         memoryClass = VMA_BITSCAN_LSB(freeMap);
-        innerFreeMap = _inner_is_free_bitmap[memoryClass];
+        innerFreeMap = m_InnerIsFreeBitmap[memoryClass];
         VMA_ASSERT(innerFreeMap != 0);
     }
     // Find lowest free subregion
-    listIndex = get_list_index(memoryClass, VMA_BITSCAN_LSB(innerFreeMap));
-    VMA_ASSERT(_free_list[listIndex]);
-    return _free_list[listIndex];
+    listIndex = GetListIndex(memoryClass, VMA_BITSCAN_LSB(innerFreeMap));
+    VMA_ASSERT(m_FreeList[listIndex]);
+    return m_FreeList[listIndex];
 }
 
-bool VmaBlockMetadata_TLSF::check_block(
+bool VmaBlockMetadata_TLSF::CheckBlock(
     Block& block,
     uint32_t listIndex,
     VkDeviceSize allocSize,
@@ -9756,35 +10114,35 @@ bool VmaBlockMetadata_TLSF::check_block(
     VmaSuballocationType allocType,
     VmaAllocationRequest* pAllocationRequest)
 {
-    VMA_ASSERT(block.is_free() && "Block is already taken!");
+    VMA_ASSERT(block.IsFree() && "Block is already taken!");
 
     VkDeviceSize alignedOffset = VmaAlignUp(block.offset, allocAlignment);
     if (block.size < allocSize + alignedOffset - block.offset)
         return false;
 
     // Check for granularity conflicts
-    if (!is_virtual() &&
-        _granularity_handler.check_conflict_and_align_up(alignedOffset, allocSize, block.offset, block.size, allocType))
+    if (!IsVirtual() &&
+        m_GranularityHandler.CheckConflictAndAlignUp(alignedOffset, allocSize, block.offset, block.size, allocType))
         return false;
 
     // Alloc successful
     pAllocationRequest->type = VmaAllocationRequestType::TLSF;
     pAllocationRequest->allocHandle = (VmaAllocHandle)&block;
-    pAllocationRequest->size = allocSize - get_debug_margin();
+    pAllocationRequest->size = allocSize - GetDebugMargin();
     pAllocationRequest->customData = (void*)allocType;
     pAllocationRequest->algorithmData = alignedOffset;
 
     // Place block at the start of list if it's normal block
-    if (listIndex != _lists_count && block.prev_free())
+    if (listIndex != m_ListsCount && block.PrevFree())
     {
-        block.prev_free()->next_free() = block.next_free();
-        if (block.next_free())
-            block.next_free()->prev_free() = block.prev_free();
-        block.prev_free() = VMA_NULL;
-        block.next_free() = _free_list[listIndex];
-        _free_list[listIndex] = &block;
-        if (block.next_free())
-            block.next_free()->prev_free() = &block;
+        block.PrevFree()->NextFree() = block.NextFree();
+        if (block.NextFree())
+            block.NextFree()->PrevFree() = block.PrevFree();
+        block.PrevFree() = VMA_NULL;
+        block.NextFree() = m_FreeList[listIndex];
+        m_FreeList[listIndex] = &block;
+        if (block.NextFree())
+            block.NextFree()->PrevFree() = &block;
     }
 
     return true;
@@ -9819,27 +10177,27 @@ public:
         void* pMemoryAllocateNext);
     ~VmaBlockVector();
 
-    VmaAllocator get_allocator() const { return _h_allocator; }
-    VmaPool get_parent_pool() const { return _h_parent_pool; }
-    bool is_custom_pool() const { return _h_parent_pool != VMA_NULL; }
-    uint32_t get_memory_type_index() const { return _memory_type_index; }
-    VkDeviceSize get_preferred_block_size() const { return _preferred_block_size; }
-    VkDeviceSize get_buffer_image_granularity() const { return _buffer_image_granularity; }
-    uint32_t get_algorithm() const { return _algorithm; }
-    bool has_explicit_block_size() const { return _explicit_block_size; }
-    float get_priority() const { return _priority; }
-    const void* get_allocation_next_ptr() const { return _p_memory_allocate_next; }
-    // To be used only while the _mutex is locked. Used during defragmentation.
-    size_t get_block_count() const { return _blocks.size(); }
-    // To be used only while the _mutex is locked. Used during defragmentation.
-    VmaDeviceMemoryBlock* get_block(size_t index) const { return _blocks[index]; }
-    VMA_RW_MUTEX &get_mutex() { return _mutex; }
+    VmaAllocator GetAllocator() const { return m_hAllocator; }
+    VmaPool GetParentPool() const { return m_hParentPool; }
+    bool IsCustomPool() const { return m_hParentPool != VMA_NULL; }
+    uint32_t GetMemoryTypeIndex() const { return m_MemoryTypeIndex; }
+    VkDeviceSize GetPreferredBlockSize() const { return m_PreferredBlockSize; }
+    VkDeviceSize GetBufferImageGranularity() const { return m_BufferImageGranularity; }
+    uint32_t GetAlgorithm() const { return m_Algorithm; }
+    bool HasExplicitBlockSize() const { return m_ExplicitBlockSize; }
+    float GetPriority() const { return m_Priority; }
+    const void* GetAllocationNextPtr() const { return m_pMemoryAllocateNext; }
+    // To be used only while the m_Mutex is locked. Used during defragmentation.
+    size_t GetBlockCount() const { return m_Blocks.size(); }
+    // To be used only while the m_Mutex is locked. Used during defragmentation.
+    VmaDeviceMemoryBlock* GetBlock(size_t index) const { return m_Blocks[index]; }
+    VMA_RW_MUTEX &GetMutex() { return m_Mutex; }
 
-    VkResult create_min_blocks();
-    void add_statistics(VmaStatistics& inoutStats);
-    void add_detailed_statistics(VmaDetailedStatistics& inoutStats);
-    bool is_empty();
-    bool is_corruption_detection_enabled() const;
+    VkResult CreateMinBlocks();
+    void AddStatistics(VmaStatistics& inoutStats);
+    void AddDetailedStatistics(VmaDetailedStatistics& inoutStats);
+    bool IsEmpty();
+    bool IsCorruptionDetectionEnabled() const;
 
     VkResult Allocate(
         VkDeviceSize size,
@@ -9849,52 +10207,53 @@ public:
         size_t allocationCount,
         VmaAllocation* pAllocations);
 
-    void free(VmaAllocation hAllocation);
+    // Returns size of a memory block released as a result of this free, or 0.
+    VkDeviceSize Free(VmaAllocation hAllocation);
 
 #if VMA_STATS_STRING_ENABLED
-    void print_detailed_map(class VmaJsonWriter& json);
+    void PrintDetailedMap(class VmaJsonWriter& json);
 #endif
 
-    VkResult check_corruption();
+    VkResult CheckCorruption();
 
 private:
-    const VmaAllocator _h_allocator;
-    const VmaPool _h_parent_pool;
-    const uint32_t _memory_type_index;
-    const VkDeviceSize _preferred_block_size;
-    const size_t _min_block_count;
-    const size_t _max_block_count;
-    const VkDeviceSize _buffer_image_granularity;
-    const bool _explicit_block_size;
-    const uint32_t _algorithm;
-    const float _priority;
-    const VkDeviceSize _min_allocation_alignment;
+    const VmaAllocator m_hAllocator;
+    const VmaPool m_hParentPool;
+    const uint32_t m_MemoryTypeIndex;
+    const VkDeviceSize m_PreferredBlockSize;
+    const size_t m_MinBlockCount;
+    const size_t m_MaxBlockCount;
+    const VkDeviceSize m_BufferImageGranularity;
+    const bool m_ExplicitBlockSize;
+    const uint32_t m_Algorithm;
+    const float m_Priority;
+    const VkDeviceSize m_MinAllocationAlignment;
 
-    void* const _p_memory_allocate_next;
-    VMA_RW_MUTEX _mutex;
+    void* const m_pMemoryAllocateNext;
+    VMA_RW_MUTEX m_Mutex;
     // Incrementally sorted by sumFreeSize, ascending.
-    VmaVector<VmaDeviceMemoryBlock*, VmaStlAllocator<VmaDeviceMemoryBlock*>> _blocks;
-    uint32_t _next_block_id;
-    bool _incremental_sort = true;
+    VmaVector<VmaDeviceMemoryBlock*, VmaStlAllocator<VmaDeviceMemoryBlock*>> m_Blocks;
+    uint32_t m_NextBlockId;
+    bool m_IncrementalSort = true;
 
-    void set_incremental_sort(bool val) { _incremental_sort = val; }
+    void SetIncrementalSort(bool val) { m_IncrementalSort = val; }
 
-    VkDeviceSize calc_max_block_size() const;
+    VkDeviceSize CalcMaxBlockSize() const;
     // Finds and removes given block from vector.
-    void remove(VmaDeviceMemoryBlock* pBlock);
-    // Performs single step in sorting _blocks. They may not be fully sorted
+    void Remove(VmaDeviceMemoryBlock* pBlock);
+    // Performs single step in sorting m_Blocks. They may not be fully sorted
     // after this call.
-    void incrementally_sort_blocks();
-    void sort_by_free_size();
+    void IncrementallySortBlocks();
+    void SortByFreeSize();
 
-    VkResult allocate_page(
+    VkResult AllocatePage(
         VkDeviceSize size,
         VkDeviceSize alignment,
         const VmaAllocationCreateInfo& createInfo,
         VmaSuballocationType suballocType,
         VmaAllocation* pAllocation);
 
-    VkResult allocate_from_block(
+    VkResult AllocateFromBlock(
         VmaDeviceMemoryBlock* pBlock,
         VkDeviceSize size,
         VkDeviceSize alignment,
@@ -9904,7 +10263,7 @@ private:
         uint32_t strategy,
         VmaAllocation* pAllocation);
 
-    VkResult commit_allocation_request(
+    VkResult CommitAllocationRequest(
         VmaAllocationRequest& allocRequest,
         VmaDeviceMemoryBlock* pBlock,
         VkDeviceSize alignment,
@@ -9913,8 +10272,8 @@ private:
         VmaSuballocationType suballocType,
         VmaAllocation* pAllocation);
 
-    VkResult create_block(VkDeviceSize blockSize, size_t* pNewBlockIndex);
-    bool has_empty_block();
+    VkResult CreateBlock(VkDeviceSize blockSize, size_t* pNewBlockIndex);
+    bool HasEmptyBlock();
 };
 #endif // _VMA_BLOCK_VECTOR
 
@@ -9928,14 +10287,14 @@ public:
         const VmaDefragmentationInfo& info);
     ~VmaDefragmentationContext_T();
 
-    void get_stats(VmaDefragmentationStats& outStats) { outStats = _global_stats; }
+    void GetStats(VmaDefragmentationStats& outStats) { outStats = m_GlobalStats; }
 
-    VkResult defragment_pass_begin(VmaDefragmentationPassMoveInfo& moveInfo);
-    VkResult defragment_pass_end(VmaDefragmentationPassMoveInfo& moveInfo);
+    VkResult DefragmentPassBegin(VmaDefragmentationPassMoveInfo& moveInfo);
+    VkResult DefragmentPassEnd(VmaDefragmentationPassMoveInfo& moveInfo);
 
 private:
     // Max number of allocations to ignore due to size constraints before ending single pass
-    static const uint8_t MAX_ALLOCS_TO_IGNORE = 16;
+    static constexpr uint8_t MAX_ALLOCS_TO_IGNORE = 16;
     enum class CounterStatus { Pass, Ignore, End };
 
     struct FragmentedBlock
@@ -9952,12 +10311,12 @@ private:
     {
         enum class Operation : uint8_t
         {
-            find_free_blockBuffer, find_free_blockTexture, find_free_blockAll,
+            FindFreeBlockBuffer, FindFreeBlockTexture, FindFreeBlockAll,
             MoveBuffers, MoveTextures, MoveAll,
             Cleanup, Done
         };
 
-        Operation operation = Operation::find_free_blockTexture;
+        Operation operation = Operation::FindFreeBlockTexture;
         size_t firstFreeBlock = SIZE_MAX;
     };
     struct MoveAllocationData
@@ -9969,38 +10328,38 @@ private:
         VmaDefragmentationMove move = {};
     };
 
-    const VkDeviceSize _max_pass_bytes;
-    const uint32_t _max_pass_allocations;
-    const PFN_vmaCheckDefragmentationBreakFunction _break_callback;
-    void* _break_callback_user_data;
+    const VkDeviceSize m_MaxPassBytes;
+    const uint32_t m_MaxPassAllocations;
+    const PFN_vmaCheckDefragmentationBreakFunction m_BreakCallback;
+    void* m_BreakCallbackUserData;
 
-    VmaStlAllocator<VmaDefragmentationMove> _move_allocator;
-    VmaVector<VmaDefragmentationMove, VmaStlAllocator<VmaDefragmentationMove>> _moves;
+    VmaStlAllocator<VmaDefragmentationMove> m_MoveAllocator;
+    VmaVector<VmaDefragmentationMove, VmaStlAllocator<VmaDefragmentationMove>> m_Moves;
 
-    uint8_t _ignored_allocs = 0;
-    uint32_t _algorithm;
-    uint32_t _block_vector_count;
-    VmaBlockVector* _pool_block_vector;
-    VmaBlockVector** _p_block_vectors;
-    size_t _immovable_block_count = 0;
-    VmaDefragmentationStats _global_stats = { 0 };
-    VmaDefragmentationStats _pass_stats = { 0 };
-    void* _algorithm_state = VMA_NULL;
+    uint8_t m_IgnoredAllocs = 0;
+    uint32_t m_Algorithm;
+    uint32_t m_BlockVectorCount;
+    VmaBlockVector* m_PoolBlockVector;
+    VmaBlockVector** m_pBlockVectors;
+    size_t m_ImmovableBlockCount = 0;
+    VmaDefragmentationStats m_GlobalStats = { 0 };
+    VmaDefragmentationStats m_PassStats = { 0 };
+    void* m_AlgorithmState = VMA_NULL;
 
-    static MoveAllocationData get_move_data(VmaAllocHandle handle, VmaBlockMetadata* metadata);
-    CounterStatus check_counters(VkDeviceSize bytes);
-    bool increment_counters(VkDeviceSize bytes);
-    bool realloc_within_block(VmaBlockVector& vector, VmaDeviceMemoryBlock* block);
-    bool alloc_in_other_block(size_t start, size_t end, MoveAllocationData& data, VmaBlockVector& vector);
+    static MoveAllocationData GetMoveData(VmaAllocHandle handle, VmaBlockMetadata* metadata);
+    CounterStatus CheckCounters(VkDeviceSize bytes);
+    bool IncrementCounters(VkDeviceSize bytes);
+    bool ReallocWithinBlock(VmaBlockVector& vector, VmaDeviceMemoryBlock* block);
+    bool AllocInOtherBlock(size_t start, size_t end, MoveAllocationData& data, VmaBlockVector& vector);
 
-    bool compute_defragmentation(VmaBlockVector& vector, size_t index);
-    bool compute_defragmentation_fast(VmaBlockVector& vector);
-    bool compute_defragmentation_balanced(VmaBlockVector& vector, size_t index, bool update);
-    bool compute_defragmentation_full(VmaBlockVector& vector);
-    bool compute_defragmentation_extensive(VmaBlockVector& vector, size_t index);
+    bool ComputeDefragmentation(VmaBlockVector& vector, size_t index);
+    bool ComputeDefragmentation_Fast(VmaBlockVector& vector);
+    bool ComputeDefragmentation_Balanced(VmaBlockVector& vector, size_t index, bool update);
+    bool ComputeDefragmentation_Full(VmaBlockVector& vector);
+    bool ComputeDefragmentation_Extensive(VmaBlockVector& vector, size_t index);
 
-    static void update_vector_statistics(VmaBlockVector& vector, StateBalanced& state);
-    bool move_data_to_free_blocks(VmaSuballocationType currentType,
+    static void UpdateVectorStatistics(VmaBlockVector& vector, StateBalanced& state);
+    bool MoveDataToFreeBlocks(VmaSuballocationType currentType,
         VmaBlockVector& vector, size_t firstFreeBlock,
         bool& texturePresent, bool& bufferPresent, bool& otherPresent);
 };
@@ -10012,8 +10371,8 @@ struct VmaPool_T
     friend struct VmaPoolListItemTraits;
     VMA_CLASS_NO_COPY_NO_MOVE(VmaPool_T)
 public:
-    VmaBlockVector _block_vector;
-    VmaDedicatedAllocationList _dedicated_allocations;
+    VmaBlockVector m_BlockVector;
+    VmaDedicatedAllocationList m_DedicatedAllocations;
 
     VmaPool_T(
         VmaAllocator hAllocator,
@@ -10021,31 +10380,31 @@ public:
         VkDeviceSize preferredBlockSize);
     ~VmaPool_T();
 
-    uint32_t get_id() const { return _id; }
-    void set_id(uint32_t id) { VMA_ASSERT(_id == 0); _id = id; }
+    uint32_t GetId() const { return m_Id; }
+    void SetId(uint32_t id) { VMA_ASSERT(m_Id == 0); m_Id = id; }
 
-    const char* get_name() const { return _name; }
-    void set_name(const char* pName);
+    const char* GetName() const { return m_Name; }
+    void SetName(const char* pName);
 
 #if VMA_STATS_STRING_ENABLED
-    //void print_detailed_map(class VmaStringBuilder& sb);
+    //void PrintDetailedMap(class VmaStringBuilder& sb);
 #endif
 
 private:
-    uint32_t _id;
-    char* _name;
-    VmaPool_T* _prev_pool = VMA_NULL;
-    VmaPool_T* _next_pool = VMA_NULL;
+    uint32_t m_Id;
+    char* m_Name;
+    VmaPool_T* m_PrevPool = VMA_NULL;
+    VmaPool_T* m_NextPool = VMA_NULL;
 };
 
 struct VmaPoolListItemTraits
 {
     typedef VmaPool_T ItemType;
 
-    static ItemType* get_prev(const ItemType* item) { return item->_prev_pool; }
-    static ItemType* get_next(const ItemType* item) { return item->_next_pool; }
-    static ItemType*& access_prev(ItemType* item) { return item->_prev_pool; }
-    static ItemType*& access_next(ItemType* item) { return item->_next_pool; }
+    static ItemType* GetPrev(const ItemType* item) { return item->m_PrevPool; }
+    static ItemType* GetNext(const ItemType* item) { return item->m_NextPool; }
+    static ItemType*& AccessPrev(ItemType* item) { return item->m_PrevPool; }
+    static ItemType*& AccessNext(ItemType* item) { return item->m_NextPool; }
 };
 #endif // _VMA_POOL_T
 
@@ -10055,23 +10414,23 @@ struct VmaCurrentBudgetData
     VMA_CLASS_NO_COPY_NO_MOVE(VmaCurrentBudgetData)
 public:
 
-    VMA_ATOMIC_UINT32 _block_count[VK_MAX_MEMORY_HEAPS];
-    VMA_ATOMIC_UINT32 _allocation_count[VK_MAX_MEMORY_HEAPS];
-    VMA_ATOMIC_UINT64 _block_bytes[VK_MAX_MEMORY_HEAPS];
-    VMA_ATOMIC_UINT64 _allocation_bytes[VK_MAX_MEMORY_HEAPS];
+    VMA_ATOMIC_UINT32 m_BlockCount[VK_MAX_MEMORY_HEAPS];
+    VMA_ATOMIC_UINT32 m_AllocationCount[VK_MAX_MEMORY_HEAPS];
+    VMA_ATOMIC_UINT64 m_BlockBytes[VK_MAX_MEMORY_HEAPS];
+    VMA_ATOMIC_UINT64 m_AllocationBytes[VK_MAX_MEMORY_HEAPS];
 
 #if VMA_MEMORY_BUDGET
-    VMA_ATOMIC_UINT32 _operations_since_budget_fetch;
-    VMA_RW_MUTEX _budget_mutex;
-    uint64_t _vulkan_usage[VK_MAX_MEMORY_HEAPS];
-    uint64_t _vulkan_budget[VK_MAX_MEMORY_HEAPS];
-    uint64_t _block_bytes_at_budget_fetch[VK_MAX_MEMORY_HEAPS];
+    VMA_ATOMIC_UINT32 m_OperationsSinceBudgetFetch;
+    VMA_RW_MUTEX m_BudgetMutex;
+    uint64_t m_VulkanUsage[VK_MAX_MEMORY_HEAPS];
+    uint64_t m_VulkanBudget[VK_MAX_MEMORY_HEAPS];
+    uint64_t m_BlockBytesAtBudgetFetch[VK_MAX_MEMORY_HEAPS];
 #endif // VMA_MEMORY_BUDGET
 
     VmaCurrentBudgetData();
 
-    void add_allocation(uint32_t heapIndex, VkDeviceSize allocationSize);
-    void remove_allocation(uint32_t heapIndex, VkDeviceSize allocationSize);
+    void AddAllocation(uint32_t heapIndex, VkDeviceSize allocationSize);
+    void RemoveAllocation(uint32_t heapIndex, VkDeviceSize allocationSize);
 };
 
 #ifndef _VMA_CURRENT_BUDGET_DATA_FUNCTIONS
@@ -10079,39 +10438,39 @@ VmaCurrentBudgetData::VmaCurrentBudgetData()
 {
     for (uint32_t heapIndex = 0; heapIndex < VK_MAX_MEMORY_HEAPS; ++heapIndex)
     {
-        _block_count[heapIndex] = 0;
-        _allocation_count[heapIndex] = 0;
-        _block_bytes[heapIndex] = 0;
-        _allocation_bytes[heapIndex] = 0;
+        m_BlockCount[heapIndex] = 0;
+        m_AllocationCount[heapIndex] = 0;
+        m_BlockBytes[heapIndex] = 0;
+        m_AllocationBytes[heapIndex] = 0;
 #if VMA_MEMORY_BUDGET
-        _vulkan_usage[heapIndex] = 0;
-        _vulkan_budget[heapIndex] = 0;
-        _block_bytes_at_budget_fetch[heapIndex] = 0;
+        m_VulkanUsage[heapIndex] = 0;
+        m_VulkanBudget[heapIndex] = 0;
+        m_BlockBytesAtBudgetFetch[heapIndex] = 0;
 #endif
     }
 
 #if VMA_MEMORY_BUDGET
-    _operations_since_budget_fetch = 0;
+    m_OperationsSinceBudgetFetch = 0;
 #endif
 }
 
-void VmaCurrentBudgetData::add_allocation(uint32_t heapIndex, VkDeviceSize allocationSize)
+void VmaCurrentBudgetData::AddAllocation(uint32_t heapIndex, VkDeviceSize allocationSize)
 {
-    _allocation_bytes[heapIndex] += allocationSize;
-    ++_allocation_count[heapIndex];
+    m_AllocationBytes[heapIndex] += allocationSize;
+    ++m_AllocationCount[heapIndex];
 #if VMA_MEMORY_BUDGET
-    ++_operations_since_budget_fetch;
+    ++m_OperationsSinceBudgetFetch;
 #endif
 }
 
-void VmaCurrentBudgetData::remove_allocation(uint32_t heapIndex, VkDeviceSize allocationSize)
+void VmaCurrentBudgetData::RemoveAllocation(uint32_t heapIndex, VkDeviceSize allocationSize)
 {
-    VMA_ASSERT(_allocation_bytes[heapIndex] >= allocationSize);
-    _allocation_bytes[heapIndex] -= allocationSize;
-    VMA_ASSERT(_allocation_count[heapIndex] > 0);
-    --_allocation_count[heapIndex];
+    VMA_ASSERT(m_AllocationBytes[heapIndex] >= allocationSize);
+    m_AllocationBytes[heapIndex] -= allocationSize;
+    VMA_ASSERT(m_AllocationCount[heapIndex] > 0);
+    --m_AllocationCount[heapIndex];
 #if VMA_MEMORY_BUDGET
-    ++_operations_since_budget_fetch;
+    ++m_OperationsSinceBudgetFetch;
 #endif
 }
 #endif // _VMA_CURRENT_BUDGET_DATA_FUNCTIONS
@@ -10126,27 +10485,27 @@ class VmaAllocationObjectAllocator
     VMA_CLASS_NO_COPY_NO_MOVE(VmaAllocationObjectAllocator)
 public:
     explicit VmaAllocationObjectAllocator(const VkAllocationCallbacks* pAllocationCallbacks)
-        : _allocator(pAllocationCallbacks, 1024) {}
+        : m_Allocator(pAllocationCallbacks, 1024) {}
 
     template<typename... Types> VmaAllocation Allocate(Types&&... args);
-    void free(VmaAllocation hAlloc);
+    void Free(VmaAllocation hAlloc);
 
 private:
-    VMA_MUTEX _mutex;
-    VmaPoolAllocator<VmaAllocation_T> _allocator;
+    VMA_MUTEX m_Mutex;
+    VmaPoolAllocator<VmaAllocation_T> m_Allocator;
 };
 
 template<typename... Types>
 VmaAllocation VmaAllocationObjectAllocator::Allocate(Types&&... args)
 {
-    VmaMutexLock mutexLock(_mutex);
-    return _allocator.alloc<Types...>(std::forward<Types>(args)...);
+    VmaMutexLock mutexLock(m_Mutex);
+    return m_Allocator.Alloc<Types...>(std::forward<Types>(args)...);
 }
 
-void VmaAllocationObjectAllocator::free(VmaAllocation hAlloc)
+void VmaAllocationObjectAllocator::Free(VmaAllocation hAlloc)
 {
-    VmaMutexLock mutexLock(_mutex);
-    _allocator.free(hAlloc);
+    VmaMutexLock mutexLock(m_Mutex);
+    m_Allocator.Free(hAlloc);
 }
 #endif // _VMA_ALLOCATION_OBJECT_ALLOCATOR
 
@@ -10155,81 +10514,81 @@ struct VmaVirtualBlock_T
 {
     VMA_CLASS_NO_COPY_NO_MOVE(VmaVirtualBlock_T)
 public:
-    const bool _allocation_callbacks_specified;
-    const VkAllocationCallbacks _allocation_callbacks;
+    const bool m_AllocationCallbacksSpecified;
+    const VkAllocationCallbacks m_AllocationCallbacks;
 
     explicit VmaVirtualBlock_T(const VmaVirtualBlockCreateInfo& createInfo);
     ~VmaVirtualBlock_T();
 
-    bool is_empty() const { return _metadata->is_empty(); }
-    void free(VmaVirtualAllocation allocation) { _metadata->free((VmaAllocHandle)allocation); }
-    void set_allocation_user_data(VmaVirtualAllocation allocation, void* userData) { _metadata->set_allocation_user_data((VmaAllocHandle)allocation, userData); }
-    void clear() { _metadata->clear(); }
+    bool IsEmpty() const { return m_Metadata->IsEmpty(); }
+    void Free(VmaVirtualAllocation allocation) { m_Metadata->Free((VmaAllocHandle)allocation); }
+    void SetAllocationUserData(VmaVirtualAllocation allocation, void* userData) { m_Metadata->SetAllocationUserData((VmaAllocHandle)allocation, userData); }
+    void Clear() { m_Metadata->Clear(); }
 
-    const VkAllocationCallbacks* get_allocation_callbacks() const;
-    void get_allocation_info(VmaVirtualAllocation allocation, VmaVirtualAllocationInfo& outInfo);
+    const VkAllocationCallbacks* GetAllocationCallbacks() const;
+    void GetAllocationInfo(VmaVirtualAllocation allocation, VmaVirtualAllocationInfo& outInfo);
     VkResult Allocate(const VmaVirtualAllocationCreateInfo& createInfo, VmaVirtualAllocation& outAllocation,
         VkDeviceSize* outOffset);
-    void get_statistics(VmaStatistics& outStats) const;
-    void calculate_detailed_statistics(VmaDetailedStatistics& outStats) const;
+    void GetStatistics(VmaStatistics& outStats) const;
+    void CalculateDetailedStatistics(VmaDetailedStatistics& outStats) const;
 #if VMA_STATS_STRING_ENABLED
-    void build_stats_string(bool detailedMap, VmaStringBuilder& sb) const;
+    void BuildStatsString(bool detailedMap, VmaStringBuilder& sb) const;
 #endif
 
 private:
-    VmaBlockMetadata* _metadata;
+    VmaBlockMetadata* m_Metadata;
 };
 
 #ifndef _VMA_VIRTUAL_BLOCK_T_FUNCTIONS
 VmaVirtualBlock_T::VmaVirtualBlock_T(const VmaVirtualBlockCreateInfo& createInfo)
-    : _allocation_callbacks_specified(createInfo.pAllocationCallbacks != VMA_NULL),
-    _allocation_callbacks(createInfo.pAllocationCallbacks != VMA_NULL ? *createInfo.pAllocationCallbacks : VmaEmptyAllocationCallbacks)
+    : m_AllocationCallbacksSpecified(createInfo.pAllocationCallbacks != VMA_NULL),
+    m_AllocationCallbacks(createInfo.pAllocationCallbacks != VMA_NULL ? *createInfo.pAllocationCallbacks : VmaEmptyAllocationCallbacks)
 {
     const uint32_t algorithm = createInfo.flags & VMA_VIRTUAL_BLOCK_CREATE_ALGORITHM_MASK;
     switch (algorithm)
     {
     case 0:
-        _metadata = vma_new(get_allocation_callbacks(), VmaBlockMetadata_TLSF)(VK_NULL_HANDLE, 1, true);
+        m_Metadata = vma_new(GetAllocationCallbacks(), VmaBlockMetadata_TLSF)(VK_NULL_HANDLE, 1, true);
         break;
     case VMA_VIRTUAL_BLOCK_CREATE_LINEAR_ALGORITHM_BIT:
-        _metadata = vma_new(get_allocation_callbacks(), VmaBlockMetadata_Linear)(VK_NULL_HANDLE, 1, true);
+        m_Metadata = vma_new(GetAllocationCallbacks(), VmaBlockMetadata_Linear)(VK_NULL_HANDLE, 1, true);
         break;
     default:
         VMA_ASSERT(0);
-        _metadata = vma_new(get_allocation_callbacks(), VmaBlockMetadata_TLSF)(VK_NULL_HANDLE, 1, true);
+        m_Metadata = vma_new(GetAllocationCallbacks(), VmaBlockMetadata_TLSF)(VK_NULL_HANDLE, 1, true);
     }
 
-    _metadata->init(createInfo.size);
+    m_Metadata->Init(createInfo.size);
 }
 
 VmaVirtualBlock_T::~VmaVirtualBlock_T()
 {
     // Define macro VMA_DEBUG_LOG_FORMAT or more specialized VMA_LEAK_LOG_FORMAT
     // to receive the list of the unfreed allocations.
-    if (!_metadata->is_empty())
-        _metadata->debug_log_all_allocations();
+    if (!m_Metadata->IsEmpty())
+        m_Metadata->DebugLogAllAllocations();
     // This is the most important assert in the entire library.
     // Hitting it means you have some memory leak - unreleased virtual allocations.
-    VMA_ASSERT_LEAK(_metadata->is_empty() && "Some virtual allocations were not freed before destruction of this virtual block!");
+    VMA_ASSERT_LEAK(m_Metadata->IsEmpty() && "Some virtual allocations were not freed before destruction of this virtual block!");
 
-    vma_delete(get_allocation_callbacks(), _metadata);
+    vma_delete(GetAllocationCallbacks(), m_Metadata);
 }
 
-const VkAllocationCallbacks* VmaVirtualBlock_T::get_allocation_callbacks() const
+const VkAllocationCallbacks* VmaVirtualBlock_T::GetAllocationCallbacks() const
 {
-    return _allocation_callbacks_specified ? &_allocation_callbacks : VMA_NULL;
+    return m_AllocationCallbacksSpecified ? &m_AllocationCallbacks : VMA_NULL;
 }
 
-void VmaVirtualBlock_T::get_allocation_info(VmaVirtualAllocation allocation, VmaVirtualAllocationInfo& outInfo)
+void VmaVirtualBlock_T::GetAllocationInfo(VmaVirtualAllocation allocation, VmaVirtualAllocationInfo& outInfo)
 {
-    _metadata->get_allocation_info((VmaAllocHandle)allocation, outInfo);
+    m_Metadata->GetAllocationInfo((VmaAllocHandle)allocation, outInfo);
 }
 
 VkResult VmaVirtualBlock_T::Allocate(const VmaVirtualAllocationCreateInfo& createInfo, VmaVirtualAllocation& outAllocation,
     VkDeviceSize* outOffset)
 {
     VmaAllocationRequest request = {};
-    if (_metadata->create_allocation_request(
+    if (m_Metadata->CreateAllocationRequest(
         createInfo.size, // allocSize
         VMA_MAX(createInfo.alignment, (VkDeviceSize)1), // allocAlignment
         (createInfo.flags & VMA_VIRTUAL_ALLOCATION_CREATE_UPPER_ADDRESS_BIT) != 0, // upperAddress
@@ -10237,12 +10596,12 @@ VkResult VmaVirtualBlock_T::Allocate(const VmaVirtualAllocationCreateInfo& creat
         createInfo.flags & VMA_VIRTUAL_ALLOCATION_CREATE_STRATEGY_MASK, // strategy
         &request))
     {
-        _metadata->alloc(request,
+        m_Metadata->Alloc(request,
             VMA_SUBALLOCATION_TYPE_UNKNOWN, // type - unimportant
             createInfo.pUserData);
         outAllocation = (VmaVirtualAllocation)request.allocHandle;
         if(outOffset)
-            *outOffset = _metadata->get_allocation_offset(request.allocHandle);
+            *outOffset = m_Metadata->GetAllocationOffset(request.allocHandle);
         return VK_SUCCESS;
     }
     outAllocation = (VmaVirtualAllocation)VK_NULL_HANDLE;
@@ -10251,39 +10610,39 @@ VkResult VmaVirtualBlock_T::Allocate(const VmaVirtualAllocationCreateInfo& creat
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
-void VmaVirtualBlock_T::get_statistics(VmaStatistics& outStats) const
+void VmaVirtualBlock_T::GetStatistics(VmaStatistics& outStats) const
 {
     VmaClearStatistics(outStats);
-    _metadata->add_statistics(outStats);
+    m_Metadata->AddStatistics(outStats);
 }
 
-void VmaVirtualBlock_T::calculate_detailed_statistics(VmaDetailedStatistics& outStats) const
+void VmaVirtualBlock_T::CalculateDetailedStatistics(VmaDetailedStatistics& outStats) const
 {
     VmaClearDetailedStatistics(outStats);
-    _metadata->add_detailed_statistics(outStats);
+    m_Metadata->AddDetailedStatistics(outStats);
 }
 
 #if VMA_STATS_STRING_ENABLED
-void VmaVirtualBlock_T::build_stats_string(bool detailedMap, VmaStringBuilder& sb) const
+void VmaVirtualBlock_T::BuildStatsString(bool detailedMap, VmaStringBuilder& sb) const
 {
-    VmaJsonWriter json(get_allocation_callbacks(), sb);
-    json.begin_object();
+    VmaJsonWriter json(GetAllocationCallbacks(), sb);
+    json.BeginObject();
 
     VmaDetailedStatistics stats;
-    calculate_detailed_statistics(stats);
+    CalculateDetailedStatistics(stats);
 
-    json.write_string("Stats");
+    json.WriteString("Stats");
     VmaPrintDetailedStatistics(json, stats);
 
     if (detailedMap)
     {
-        json.write_string("Details");
-        json.begin_object();
-        _metadata->print_detailed_map(json);
-        json.end_object();
+        json.WriteString("Details");
+        json.BeginObject();
+        m_Metadata->PrintDetailedMap(json);
+        json.EndObject();
     }
 
-    json.end_object();
+    json.EndObject();
 }
 #endif // VMA_STATS_STRING_ENABLED
 #endif // _VMA_VIRTUAL_BLOCK_T_FUNCTIONS
@@ -10295,250 +10654,269 @@ struct VmaAllocator_T
 {
     VMA_CLASS_NO_COPY_NO_MOVE(VmaAllocator_T)
 public:
-    const bool _use_mutex;
-    const uint32_t _vulkan_api_version;
-    bool _use_khr_dedicated_allocation; // Can be set only if _vulkan_api_version < VK_MAKE_VERSION(1, 1, 0).
-    bool _use_khr_bind_memory2; // Can be set only if _vulkan_api_version < VK_MAKE_VERSION(1, 1, 0).
-    bool _use_ext_memory_budget;
-    bool _use_amd_device_coherent_memory;
-    bool _use_khr_buffer_device_address;
-    bool _use_ext_memory_priority;
-    bool _use_khr_maintenance4;
-    bool _use_khr_maintenance5;
-    bool _use_khr_external_memory_win32;
-    const VkDevice _h_device;
-    const VkInstance _h_instance;
-    const bool _allocation_callbacks_specified;
-    const VkAllocationCallbacks _allocation_callbacks;
-    VmaDeviceMemoryCallbacks _device_memory_callbacks;
-    VmaAllocationObjectAllocator _allocation_object_allocator;
+    const bool m_UseMutex;
+    const uint32_t m_VulkanApiVersion;
+    bool m_UseKhrDedicatedAllocation; // Can be set only if m_VulkanApiVersion < VK_MAKE_VERSION(1, 1, 0).
+    bool m_UseKhrBindMemory2; // Can be set only if m_VulkanApiVersion < VK_MAKE_VERSION(1, 1, 0).
+    bool m_UseExtMemoryBudget;
+    bool m_UseAmdDeviceCoherentMemory;
+    bool m_UseKhrBufferDeviceAddress;
+    bool m_UseExtMemoryPriority;
+    bool m_UseKhrMaintenance4;
+    bool m_UseKhrMaintenance5;
+    bool m_UseKhrExtendedFlags;
+    bool m_UseKhrExternalMemoryWin32;
+    const VkDevice m_hDevice;
+    const VkInstance m_hInstance;
+    const bool m_AllocationCallbacksSpecified;
+    const VkAllocationCallbacks m_AllocationCallbacks;
+    VmaDeviceMemoryCallbacks m_DeviceMemoryCallbacks;
+    VmaAllocationObjectAllocator m_AllocationObjectAllocator;
 
     // Each bit (1 << i) is set if HeapSizeLimit is enabled for that heap, so cannot allocate more than the heap size.
-    uint32_t _heap_size_limit_mask;
+    uint32_t m_HeapSizeLimitMask;
 
-    VkPhysicalDeviceProperties _physical_device_properties;
-    VkPhysicalDeviceMemoryProperties _mem_props;
+    VkPhysicalDeviceProperties m_PhysicalDeviceProperties;
+    VkPhysicalDeviceMemoryProperties m_MemProps;
 
     // Default pools.
-    VmaBlockVector* _p_block_vectors[VK_MAX_MEMORY_TYPES];
-    VmaDedicatedAllocationList _dedicated_allocations[VK_MAX_MEMORY_TYPES];
+    VmaBlockVector* m_pBlockVectors[VK_MAX_MEMORY_TYPES];
+    VmaDedicatedAllocationList m_DedicatedAllocations[VK_MAX_MEMORY_TYPES];
 
-    VmaCurrentBudgetData _budget;
-    VMA_ATOMIC_UINT32 _device_memory_count; // Total number of VkDeviceMemory objects.
+    VmaCurrentBudgetData m_Budget;
+    VMA_ATOMIC_UINT32 m_DeviceMemoryCount; // Total number of VkDeviceMemory objects.
 
     explicit VmaAllocator_T(const VmaAllocatorCreateInfo* pCreateInfo);
-    VkResult init(const VmaAllocatorCreateInfo* pCreateInfo);
+    VkResult Init(const VmaAllocatorCreateInfo* pCreateInfo);
     ~VmaAllocator_T();
 
-    const VkAllocationCallbacks* get_allocation_callbacks() const
+    const VkAllocationCallbacks* GetAllocationCallbacks() const
     {
-        return _allocation_callbacks_specified ? &_allocation_callbacks : VMA_NULL;
+        return m_AllocationCallbacksSpecified ? &m_AllocationCallbacks : VMA_NULL;
     }
-    const VmaVulkanFunctions& get_vulkan_functions() const
+    const VmaVulkanFunctions& GetVulkanFunctions() const
     {
-        return _vulkan_functions;
+        return m_VulkanFunctions;
     }
 
-    VkPhysicalDevice get_physical_device() const { return _physical_device; }
+    VkPhysicalDevice GetPhysicalDevice() const { return m_PhysicalDevice; }
 
-    VkDeviceSize get_buffer_image_granularity() const
+    VkDeviceSize GetBufferImageGranularity() const
     {
         return VMA_MAX(
             static_cast<VkDeviceSize>(VMA_DEBUG_MIN_BUFFER_IMAGE_GRANULARITY),
-            _physical_device_properties.limits.bufferImageGranularity);
+            m_PhysicalDeviceProperties.limits.bufferImageGranularity);
     }
 
-    uint32_t get_memory_heap_count() const { return _mem_props.memoryHeapCount; }
-    uint32_t get_memory_type_count() const { return _mem_props.memoryTypeCount; }
+    uint32_t GetMemoryHeapCount() const { return m_MemProps.memoryHeapCount; }
+    uint32_t GetMemoryTypeCount() const { return m_MemProps.memoryTypeCount; }
 
-    uint32_t memory_type_index_to_heap_index(uint32_t memTypeIndex) const
+    uint32_t MemoryTypeIndexToHeapIndex(uint32_t memTypeIndex) const
     {
-        VMA_ASSERT(memTypeIndex < _mem_props.memoryTypeCount);
-        return _mem_props.memoryTypes[memTypeIndex].heapIndex;
+        VMA_ASSERT(memTypeIndex < m_MemProps.memoryTypeCount);
+        return m_MemProps.memoryTypes[memTypeIndex].heapIndex;
     }
     // True when specific memory type is HOST_VISIBLE but not HOST_COHERENT.
-    bool is_memory_type_non_coherent(uint32_t memTypeIndex) const
+    bool IsMemoryTypeNonCoherent(uint32_t memTypeIndex) const
     {
-        return (_mem_props.memoryTypes[memTypeIndex].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+        return (m_MemProps.memoryTypes[memTypeIndex].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     }
     // Minimum alignment for all allocations in specific memory type.
-    VkDeviceSize get_memory_type_min_alignment(uint32_t memTypeIndex) const
+    VkDeviceSize GetMemoryTypeMinAlignment(uint32_t memTypeIndex) const
     {
-        return is_memory_type_non_coherent(memTypeIndex) ?
-            VMA_MAX((VkDeviceSize)VMA_MIN_ALIGNMENT, _physical_device_properties.limits.nonCoherentAtomSize) :
+        return IsMemoryTypeNonCoherent(memTypeIndex) ?
+            VMA_MAX((VkDeviceSize)VMA_MIN_ALIGNMENT, m_PhysicalDeviceProperties.limits.nonCoherentAtomSize) :
             (VkDeviceSize)VMA_MIN_ALIGNMENT;
     }
 
-    bool is_integrated_gpu() const
+    bool IsIntegratedGpu() const
     {
-        return _physical_device_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        return m_PhysicalDeviceProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     }
 
-    uint32_t get_global_memory_type_bits() const { return _global_memory_type_bits; }
+    uint32_t GetGlobalMemoryTypeBits() const { return m_GlobalMemoryTypeBits; }
 
-    void get_buffer_memory_requirements(
+    void GetBufferMemoryRequirements(
         VkBuffer hBuffer,
         VkMemoryRequirements& memReq,
         bool& requiresDedicatedAllocation,
         bool& prefersDedicatedAllocation) const;
-    void get_image_memory_requirements(
+    void GetImageMemoryRequirements(
         VkImage hImage,
         VkMemoryRequirements& memReq,
         bool& requiresDedicatedAllocation,
         bool& prefersDedicatedAllocation) const;
-    VkResult find_memory_type_index(
+    VkResult FindMemoryTypeIndex(
         uint32_t memoryTypeBits,
         const VmaAllocationCreateInfo* pAllocationCreateInfo,
         VmaBufferImageUsage bufImgUsage,
         uint32_t* pMemoryTypeIndex) const;
 
+    // Common code for public functions vmaCreateBuffer, vmaCreateBufferWithAlignment, etc.
+    VkResult CreateBuffer(
+        const VkBufferCreateInfo* pBufferCreateInfo,
+        const VmaAllocationCreateInfo* pAllocationCreateInfo,
+        void* pMemoryAllocateNext, // pNext chain for VkMemoryAllocateInfo.
+        VkBuffer* pBuffer,
+        VmaAllocation* pAllocation,
+        VmaAllocationInfo* pAllocationInfo);
+    // Common code for public functions vmaCreateImage, vmaCreateDedicatedImage.
+    VkResult CreateImage(
+        const VkImageCreateInfo* pImageCreateInfo,
+        const VmaAllocationCreateInfo* pAllocationCreateInfo,
+        void* pMemoryAllocateNext, // pNext chain for VkMemoryAllocateInfo.
+        VkImage* pImage,
+        VmaAllocation* pAllocation,
+        VmaAllocationInfo* pAllocationInfo);
+
     // Main allocation function.
-    VkResult allocate_memory(
-        const VkMemoryRequirements& vkMemReq,
+    VkResult AllocateMemory(
+        VkMemoryRequirements vkMemReq,
         bool requiresDedicatedAllocation,
         bool prefersDedicatedAllocation,
         VkBuffer dedicatedBuffer,
         VkImage dedicatedImage,
         VmaBufferImageUsage dedicatedBufferImageUsage,
+        void* pMemoryAllocateNext, // Optional pNext chain for VkMemoryAllocateInfo.
         const VmaAllocationCreateInfo& createInfo,
         VmaSuballocationType suballocType,
         size_t allocationCount,
         VmaAllocation* pAllocations);
 
     // Main deallocation function.
-    void free_memory(
+    void FreeMemory(
         size_t allocationCount,
         const VmaAllocation* pAllocations);
 
-    void calculate_statistics(VmaTotalStatistics* pStats);
+    void CalculateStatistics(VmaTotalStatistics* pStats);
 
-    void get_heap_budgets(
+    void GetHeapBudgets(
         VmaBudget* outBudgets, uint32_t firstHeap, uint32_t heapCount);
 
 #if VMA_STATS_STRING_ENABLED
-    void print_detailed_map(class VmaJsonWriter& json);
+    void PrintDetailedMap(class VmaJsonWriter& json);
 #endif
 
-    static void get_allocation_info(VmaAllocation hAllocation, VmaAllocationInfo* pAllocationInfo);
-    static void get_allocation_info2(VmaAllocation hAllocation, VmaAllocationInfo2* pAllocationInfo);
+    static void GetAllocationInfo(VmaAllocation hAllocation, VmaAllocationInfo* pAllocationInfo);
+    static void GetAllocationInfo2(VmaAllocation hAllocation, VmaAllocationInfo2* pAllocationInfo);
 
-    VkResult create_pool(const VmaPoolCreateInfo* pCreateInfo, VmaPool* pPool);
-    void destroy_pool(VmaPool pool);
-    static void get_pool_statistics(VmaPool pool, VmaStatistics* pPoolStats);
-    static void calculate_pool_statistics(VmaPool pool, VmaDetailedStatistics* pPoolStats);
+    VkResult CreatePool(const VmaPoolCreateInfo* pCreateInfo, VmaPool* pPool);
+    void DestroyPool(VmaPool pool);
+    static void GetPoolStatistics(VmaPool pool, VmaStatistics* pPoolStats);
+    static void CalculatePoolStatistics(VmaPool pool, VmaDetailedStatistics* pPoolStats);
 
-    void set_current_frame_index(uint32_t frameIndex);
-    uint32_t get_current_frame_index() const { return _current_frame_index.load(); }
+    void SetCurrentFrameIndex(uint32_t frameIndex);
+    uint32_t GetCurrentFrameIndex() const { return m_CurrentFrameIndex.load(); }
 
-    static VkResult check_pool_corruption(VmaPool hPool);
-    VkResult check_corruption(uint32_t memoryTypeBits);
+    static VkResult CheckPoolCorruption(VmaPool hPool);
+    VkResult CheckCorruption(uint32_t memoryTypeBits);
 
     // Call to Vulkan function vkAllocateMemory with accompanying bookkeeping.
-    VkResult allocate_vulkan_memory(const VkMemoryAllocateInfo* pAllocateInfo, VkDeviceMemory* pMemory);
+    VkResult AllocateVulkanMemory(const VkMemoryAllocateInfo* pAllocateInfo, VkDeviceMemory* pMemory);
     // Call to Vulkan function vkFreeMemory with accompanying bookkeeping.
-    void free_vulkan_memory(uint32_t memoryType, VkDeviceSize size, VkDeviceMemory hMemory);
+    void FreeVulkanMemory(uint32_t memoryType, VkDeviceSize size, VkDeviceMemory hMemory);
     // Call to Vulkan function vkBindBufferMemory or vkBindBufferMemory2KHR.
-    VkResult bind_vulkan_buffer(
+    VkResult BindVulkanBuffer(
         VkDeviceMemory memory,
         VkDeviceSize memoryOffset,
         VkBuffer buffer,
         const void* pNext) const;
     // Call to Vulkan function vkBindImageMemory or vkBindImageMemory2KHR.
-    VkResult bind_vulkan_image(
+    VkResult BindVulkanImage(
         VkDeviceMemory memory,
         VkDeviceSize memoryOffset,
         VkImage image,
         const void* pNext) const;
 
     VkResult Map(VmaAllocation hAllocation, void** ppData);
-    void unmap(VmaAllocation hAllocation);
+    void Unmap(VmaAllocation hAllocation);
 
-    VkResult bind_buffer_memory(
+    VkResult BindBufferMemory(
         VmaAllocation hAllocation,
         VkDeviceSize allocationLocalOffset,
         VkBuffer hBuffer,
         const void* pNext);
-    VkResult bind_image_memory(
+    VkResult BindImageMemory(
         VmaAllocation hAllocation,
         VkDeviceSize allocationLocalOffset,
         VkImage hImage,
         const void* pNext);
 
-    VkResult flush_or_invalidate_allocation(
+    VkResult FlushOrInvalidateAllocation(
         VmaAllocation hAllocation,
         VkDeviceSize offset, VkDeviceSize size,
         VMA_CACHE_OPERATION op);
-    VkResult flush_or_invalidate_allocations(
+    VkResult FlushOrInvalidateAllocations(
         uint32_t allocationCount,
         const VmaAllocation* allocations,
         const VkDeviceSize* offsets, const VkDeviceSize* sizes,
         VMA_CACHE_OPERATION op);
 
-    VkResult copy_memory_to_allocation(
+    VkResult CopyMemoryToAllocation(
         const void* pSrcHostPointer,
         VmaAllocation dstAllocation,
         VkDeviceSize dstAllocationLocalOffset,
         VkDeviceSize size);
-    VkResult copy_allocation_to_memory(
+    VkResult CopyAllocationToMemory(
         VmaAllocation srcAllocation,
         VkDeviceSize srcAllocationLocalOffset,
         void* pDstHostPointer,
         VkDeviceSize size);
 
-    void fill_allocation(VmaAllocation hAllocation, uint8_t pattern);
+    void FillAllocation(VmaAllocation hAllocation, uint8_t pattern);
 
     /*
     Returns bit mask of memory types that can support defragmentation on GPU as
     they support creation of required buffer for copy operations.
     */
-    uint32_t get_gpu_defragmentation_memory_type_bits();
+    uint32_t GetGpuDefragmentationMemoryTypeBits();
 
 #if VMA_EXTERNAL_MEMORY
-    VkExternalMemoryHandleTypeFlagsKHR get_external_memory_handle_type_flags(uint32_t memTypeIndex) const
+    VkExternalMemoryHandleTypeFlagsKHR GetExternalMemoryHandleTypeFlags(uint32_t memTypeIndex) const
     {
-        return _type_external_memory_handle_types[memTypeIndex];
+        return m_TypeExternalMemoryHandleTypes[memTypeIndex];
     }
 #endif // #if VMA_EXTERNAL_MEMORY
 
 private:
-    VkDeviceSize _preferred_large_heap_block_size;
+    VkDeviceSize m_PreferredLargeHeapBlockSize;
 
-    VkPhysicalDevice _physical_device;
-    VMA_ATOMIC_UINT32 _current_frame_index;
-    VMA_ATOMIC_UINT32 _gpu_defragmentation_memory_type_bits; // UINT32_MAX means uninitialized.
+    VkPhysicalDevice m_PhysicalDevice;
+    VMA_ATOMIC_UINT32 m_CurrentFrameIndex;
+    VMA_ATOMIC_UINT32 m_GpuDefragmentationMemoryTypeBits; // UINT32_MAX means uninitialized.
 #if VMA_EXTERNAL_MEMORY
-    VkExternalMemoryHandleTypeFlagsKHR _type_external_memory_handle_types[VK_MAX_MEMORY_TYPES];
+    VkExternalMemoryHandleTypeFlagsKHR m_TypeExternalMemoryHandleTypes[VK_MAX_MEMORY_TYPES];
 #endif // #if VMA_EXTERNAL_MEMORY
 
-    VMA_RW_MUTEX _pools_mutex;
+    VMA_RW_MUTEX m_PoolsMutex;
     typedef VmaIntrusiveLinkedList<VmaPoolListItemTraits> PoolList;
-    // Protected by _pools_mutex.
-    PoolList _pools;
-    uint32_t _next_pool_id;
+    // Protected by m_PoolsMutex.
+    PoolList m_Pools;
+    uint32_t m_NextPoolId;
 
-    VmaVulkanFunctions _vulkan_functions;
+    VmaVulkanFunctions m_VulkanFunctions;
 
     // Global bit mask AND-ed with any memoryTypeBits to disallow certain memory types.
-    uint32_t _global_memory_type_bits;
+    uint32_t m_GlobalMemoryTypeBits;
 
-    void import_vulkan_functions(const VmaVulkanFunctions* pVulkanFunctions);
+    void ImportVulkanFunctions(const VmaVulkanFunctions* pVulkanFunctions);
 
 #if VMA_STATIC_VULKAN_FUNCTIONS == 1
-    void import_vulkan_functions_static();
+    void ImportVulkanFunctions_Static();
 #endif
 
-    void import_vulkan_functions_custom(const VmaVulkanFunctions* pVulkanFunctions);
+    void ImportVulkanFunctions_Custom(const VmaVulkanFunctions* pVulkanFunctions);
 
 #if VMA_DYNAMIC_VULKAN_FUNCTIONS == 1
-    void import_vulkan_functions_dynamic();
+    void ImportVulkanFunctions_Dynamic();
 #endif
 
-    void validate_vulkan_functions() const;
+    void ValidateVulkanFunctions() const;
 
-    VkDeviceSize calc_preferred_block_size(uint32_t memTypeIndex);
+    VkDeviceSize CalcPreferredBlockSize(uint32_t memTypeIndex);
 
-    VkResult allocate_memory_of_type(
+    VkResult AllocateMemoryOfType(
         VmaPool pool,
         VkDeviceSize size,
         VkDeviceSize alignment,
@@ -10546,6 +10924,7 @@ private:
         VkBuffer dedicatedBuffer,
         VkImage dedicatedImage,
         VmaBufferImageUsage dedicatedBufferImageUsage,
+        void* pMemoryAllocateNext, // Optional pNext chain for VkMemoryAllocateInfo.
         const VmaAllocationCreateInfo& createInfo,
         uint32_t memTypeIndex,
         VmaSuballocationType suballocType,
@@ -10555,7 +10934,7 @@ private:
         VmaAllocation* pAllocations);
 
     // Helper function only to be used inside AllocateDedicatedMemory.
-    VkResult allocate_dedicated_memory_page(
+    VkResult AllocateDedicatedMemoryPage(
         VmaPool pool,
         VkDeviceSize size,
         VmaSuballocationType suballocType,
@@ -10568,7 +10947,7 @@ private:
         VmaAllocation* pAllocation);
 
     // Allocates and registers new VkDeviceMemory specifically for dedicated allocations.
-    VkResult allocate_dedicated_memory(
+    VkResult AllocateDedicatedMemory(
         VmaPool pool,
         VkDeviceSize size,
         VmaSuballocationType suballocType,
@@ -10585,16 +10964,16 @@ private:
         VmaBufferImageUsage dedicatedBufferImageUsage,
         size_t allocationCount,
         VmaAllocation* pAllocations,
-        const void* pNextChain = VMA_NULL);
+        const void* pNextChain);
 
-    void free_dedicated_memory(VmaAllocation allocation);
+    void FreeDedicatedMemory(VmaAllocation allocation);
 
-    VkResult calc_mem_type_params(
+    VkResult CalcMemTypeParams(
         VmaAllocationCreateInfo& outCreateInfo,
         uint32_t memTypeIndex,
         VkDeviceSize size,
         size_t allocationCount);
-    static VkResult calc_allocation_params(
+    static VkResult CalcAllocationParams(
         VmaAllocationCreateInfo& outCreateInfo,
         bool dedicatedRequired);
 
@@ -10602,45 +10981,47 @@ private:
     Calculates and returns bit mask of memory types that can support defragmentation
     on GPU as they support creation of required buffer for copy operations.
     */
-    uint32_t calculate_gpu_defragmentation_memory_type_bits() const;
-    uint32_t calculate_global_memory_type_bits() const;
+    uint32_t CalculateGpuDefragmentationMemoryTypeBits() const;
+    uint32_t CalculateGlobalMemoryTypeBits() const;
 
-    bool get_flush_or_invalidate_range(
+    bool GetFlushOrInvalidateRange(
         VmaAllocation allocation,
         VkDeviceSize offset, VkDeviceSize size,
         VkMappedMemoryRange& outRange) const;
 
 #if VMA_MEMORY_BUDGET
-    void update_vulkan_budget();
+    void UpdateVulkanBudget();
 #endif // #if VMA_MEMORY_BUDGET
 };
 
 
 #ifndef _VMA_MEMORY_FUNCTIONS
-static void* VmaMalloc(VmaAllocator hAllocator, size_t size, size_t alignment)
+namespace
 {
-    return VmaMalloc(&hAllocator->_allocation_callbacks, size, alignment);
+inline void* VmaMalloc(VmaAllocator hAllocator, size_t size, size_t alignment)
+{
+    return VmaMalloc(&hAllocator->m_AllocationCallbacks, size, alignment);
 }
 
-static void VmaFree(VmaAllocator hAllocator, void* ptr)
+inline void VmaFree(VmaAllocator hAllocator, void* ptr)
 {
-    VmaFree(&hAllocator->_allocation_callbacks, ptr);
+    VmaFree(&hAllocator->m_AllocationCallbacks, ptr);
 }
 
 template<typename T>
-static T* VmaAllocate(VmaAllocator hAllocator)
+T* VmaAllocate(VmaAllocator hAllocator)
 {
     return (T*)VmaMalloc(hAllocator, sizeof(T), VMA_ALIGN_OF(T));
 }
 
 template<typename T>
-static T* VmaAllocateArray(VmaAllocator hAllocator, size_t count)
+T* VmaAllocateArray(VmaAllocator hAllocator, size_t count)
 {
     return (T*)VmaMalloc(hAllocator, sizeof(T) * count, VMA_ALIGN_OF(T));
 }
 
 template<typename T>
-static void vma_delete(VmaAllocator hAllocator, T* ptr)
+void vma_delete(VmaAllocator hAllocator, T* ptr)
 {
     if(ptr != VMA_NULL)
     {
@@ -10650,7 +11031,7 @@ static void vma_delete(VmaAllocator hAllocator, T* ptr)
 }
 
 template<typename T>
-static void vma_delete_array(VmaAllocator hAllocator, T* ptr, size_t count)
+void vma_delete_array(VmaAllocator hAllocator, T* ptr, size_t count)
 {
     if(ptr != VMA_NULL)
     {
@@ -10659,25 +11040,27 @@ static void vma_delete_array(VmaAllocator hAllocator, T* ptr, size_t count)
         VmaFree(hAllocator, ptr);
     }
 }
+} // namespace
 #endif // _VMA_MEMORY_FUNCTIONS
 
 #ifndef _VMA_DEVICE_MEMORY_BLOCK_FUNCTIONS
 VmaDeviceMemoryBlock::VmaDeviceMemoryBlock(VmaAllocator hAllocator)
-    : _p_metadata(VMA_NULL),
-    _h_parent_pool(nullptr),
-    _memory_type_index(UINT32_MAX),
-    _id(0),
-    _h_memory(VK_NULL_HANDLE),
-    _map_count(0),
-    _p_mapped_data(VMA_NULL){}
+    : m_pMetadata(VMA_NULL),
+    m_hParentPool(nullptr),
+    m_MemoryTypeIndex(UINT32_MAX),
+    m_Id(0),
+    m_hMemory(VK_NULL_HANDLE),
+    m_MapCount(0),
+    m_pMappedData(VMA_NULL),
+    m_IsMapped(false){}
 
 VmaDeviceMemoryBlock::~VmaDeviceMemoryBlock()
 {
-    VMA_ASSERT_LEAK(_map_count == 0 && "VkDeviceMemory block is being destroyed while it is still mapped.");
-    VMA_ASSERT_LEAK(_h_memory == VK_NULL_HANDLE);
+    VMA_ASSERT_LEAK(m_MapCount == 0 && "VkDeviceMemory block is being destroyed while it is still mapped.");
+    VMA_ASSERT_LEAK(m_hMemory == VK_NULL_HANDLE);
 }
 
-void VmaDeviceMemoryBlock::init(
+void VmaDeviceMemoryBlock::Init(
     VmaAllocator hAllocator,
     VmaPool hParentPool,
     uint32_t newMemoryTypeIndex,
@@ -10687,78 +11070,81 @@ void VmaDeviceMemoryBlock::init(
     uint32_t algorithm,
     VkDeviceSize bufferImageGranularity)
 {
-    VMA_ASSERT(_h_memory == VK_NULL_HANDLE);
+    VMA_ASSERT(m_hMemory == VK_NULL_HANDLE);
 
-    _h_parent_pool = hParentPool;
-    _memory_type_index = newMemoryTypeIndex;
-    _id = id;
-    _h_memory = newMemory;
+    m_hParentPool = hParentPool;
+    m_MemoryTypeIndex = newMemoryTypeIndex;
+    m_Id = id;
+    m_hMemory = newMemory;
 
     switch (algorithm)
     {
     case 0:
-        _p_metadata = vma_new(hAllocator, VmaBlockMetadata_TLSF)(hAllocator->get_allocation_callbacks(),
+        m_pMetadata = vma_new(hAllocator, VmaBlockMetadata_TLSF)(hAllocator->GetAllocationCallbacks(),
             bufferImageGranularity, false); // isVirtual
         break;
     case VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT:
-        _p_metadata = vma_new(hAllocator, VmaBlockMetadata_Linear)(hAllocator->get_allocation_callbacks(),
+        m_pMetadata = vma_new(hAllocator, VmaBlockMetadata_Linear)(hAllocator->GetAllocationCallbacks(),
             bufferImageGranularity, false); // isVirtual
         break;
     default:
         VMA_ASSERT(0);
-        _p_metadata = vma_new(hAllocator, VmaBlockMetadata_TLSF)(hAllocator->get_allocation_callbacks(),
+        m_pMetadata = vma_new(hAllocator, VmaBlockMetadata_TLSF)(hAllocator->GetAllocationCallbacks(),
             bufferImageGranularity, false); // isVirtual
     }
-    _p_metadata->init(newSize);
+    m_pMetadata->Init(newSize);
 }
 
-void VmaDeviceMemoryBlock::destroy(VmaAllocator allocator)
+void VmaDeviceMemoryBlock::Destroy(VmaAllocator allocator)
 {
     // Define macro VMA_DEBUG_LOG_FORMAT or more specialized VMA_LEAK_LOG_FORMAT
     // to receive the list of the unfreed allocations.
-    if (!_p_metadata->is_empty())
-        _p_metadata->debug_log_all_allocations();
+    if (!m_pMetadata->IsEmpty())
+        m_pMetadata->DebugLogAllAllocations();
     // This is the most important assert in the entire library.
     // Hitting it means you have some memory leak - unreleased VmaAllocation objects.
-    VMA_ASSERT_LEAK(_p_metadata->is_empty() && "Some allocations were not freed before destruction of this memory block!");
+    VMA_ASSERT_LEAK(m_pMetadata->IsEmpty() && "Some allocations were not freed before destruction of this memory block!");
 
-    VMA_ASSERT_LEAK(_h_memory != VK_NULL_HANDLE);
-    allocator->free_vulkan_memory(_memory_type_index, _p_metadata->get_size(), _h_memory);
-    _h_memory = VK_NULL_HANDLE;
+    VMA_ASSERT_LEAK(m_hMemory != VK_NULL_HANDLE);
+    allocator->FreeVulkanMemory(m_MemoryTypeIndex, m_pMetadata->GetSize(), m_hMemory);
+    m_hMemory = VK_NULL_HANDLE;
+    m_pMappedData = VMA_NULL;
+    m_IsMapped.store(false);
 
-    vma_delete(allocator, _p_metadata);
-    _p_metadata = VMA_NULL;
+    vma_delete(allocator, m_pMetadata);
+    m_pMetadata = VMA_NULL;
 }
 
-void VmaDeviceMemoryBlock::post_alloc(VmaAllocator hAllocator)
+void VmaDeviceMemoryBlock::PostAlloc(VmaAllocator hAllocator)
 {
-    VmaMutexLock lock(_map_and_bind_mutex, hAllocator->_use_mutex);
-    _mapping_hysteresis.post_alloc();
+    VmaMutexLock lock(m_MapAndBindMutex, hAllocator->m_UseMutex);
+    m_MappingHysteresis.PostAlloc();
 }
 
-void VmaDeviceMemoryBlock::post_free(VmaAllocator hAllocator)
+void VmaDeviceMemoryBlock::PostFree(VmaAllocator hAllocator)
 {
-    VmaMutexLock lock(_map_and_bind_mutex, hAllocator->_use_mutex);
-    if(_mapping_hysteresis.post_free())
+    VmaMutexLock lock(m_MapAndBindMutex, hAllocator->m_UseMutex);
+    if(m_MappingHysteresis.PostFree())
     {
-        VMA_ASSERT(_mapping_hysteresis.get_extra_mapping() == 0);
-        if (_map_count == 0)
+        VMA_ASSERT(m_MappingHysteresis.GetExtraMapping() == 0);
+        if (m_MapCount == 0)
         {
-            _p_mapped_data = VMA_NULL;
-            (*hAllocator->get_vulkan_functions().vkUnmapMemory)(hAllocator->_h_device, _h_memory);
+            m_pMappedData = VMA_NULL;
+            m_IsMapped.store(false);
+            (*hAllocator->GetVulkanFunctions().vkUnmapMemory)(hAllocator->m_hDevice, m_hMemory);
         }
     }
 }
 
-bool VmaDeviceMemoryBlock::validate() const
+bool VmaDeviceMemoryBlock::Validate() const
 {
-    VMA_VALIDATE((_h_memory != VK_NULL_HANDLE) &&
-        (_p_metadata->get_size() != 0));
+    VMA_VALIDATE((m_hMemory != VK_NULL_HANDLE) &&
+        (m_pMetadata->GetSize() != 0));
 
-    return _p_metadata->validate();
+    return m_pMetadata->Validate();
 }
 
-VkResult VmaDeviceMemoryBlock::check_corruption(VmaAllocator hAllocator)
+VkResult VmaDeviceMemoryBlock::CheckCorruption(VmaAllocator hAllocator)
 {
     void* pData = VMA_NULL;
     VkResult res = Map(hAllocator, 1, &pData);
@@ -10767,9 +11153,9 @@ VkResult VmaDeviceMemoryBlock::check_corruption(VmaAllocator hAllocator)
         return res;
     }
 
-    res = _p_metadata->check_corruption(pData);
+    res = m_pMetadata->CheckCorruption(pData);
 
-    unmap(hAllocator, 1);
+    Unmap(hAllocator, 1);
 
     return res;
 }
@@ -10781,58 +11167,60 @@ VkResult VmaDeviceMemoryBlock::Map(VmaAllocator hAllocator, uint32_t count, void
         return VK_SUCCESS;
     }
 
-    VmaMutexLock lock(_map_and_bind_mutex, hAllocator->_use_mutex);
-    const uint32_t oldTotalMapCount = _map_count + _mapping_hysteresis.get_extra_mapping();
+    VmaMutexLock lock(m_MapAndBindMutex, hAllocator->m_UseMutex);
+    const uint32_t oldTotalMapCount = m_MapCount + m_MappingHysteresis.GetExtraMapping();
     if (oldTotalMapCount != 0)
     {
-        VMA_ASSERT(_p_mapped_data != VMA_NULL);
-        _mapping_hysteresis.post_map();
-        _map_count += count;
+        VMA_ASSERT(m_pMappedData != VMA_NULL);
+        m_MappingHysteresis.PostMap();
+        m_MapCount += count;
         if (ppData != VMA_NULL)
         {
-            *ppData = _p_mapped_data;
+            *ppData = m_pMappedData;
         }
         return VK_SUCCESS;
     }
 
-    VkResult result = (*hAllocator->get_vulkan_functions().vkMapMemory)(
-        hAllocator->_h_device,
-        _h_memory,
+    VkResult result = (*hAllocator->GetVulkanFunctions().vkMapMemory)(
+        hAllocator->m_hDevice,
+        m_hMemory,
         0, // offset
         VK_WHOLE_SIZE,
         0, // flags
-        &_p_mapped_data);
+        &m_pMappedData);
     if (result == VK_SUCCESS)
     {
-        VMA_ASSERT(_p_mapped_data != VMA_NULL);
-        _mapping_hysteresis.post_map();
-        _map_count = count;
+        VMA_ASSERT(m_pMappedData != VMA_NULL);
+        m_IsMapped.store(true);
+        m_MappingHysteresis.PostMap();
+        m_MapCount = count;
         if (ppData != VMA_NULL)
         {
-            *ppData = _p_mapped_data;
+            *ppData = m_pMappedData;
         }
     }
     return result;
 }
 
-void VmaDeviceMemoryBlock::unmap(VmaAllocator hAllocator, uint32_t count)
+void VmaDeviceMemoryBlock::Unmap(VmaAllocator hAllocator, uint32_t count)
 {
     if (count == 0)
     {
         return;
     }
 
-    VmaMutexLock lock(_map_and_bind_mutex, hAllocator->_use_mutex);
-    if (_map_count >= count)
+    VmaMutexLock lock(m_MapAndBindMutex, hAllocator->m_UseMutex);
+    if (m_MapCount >= count)
     {
-        _map_count -= count;
-        const uint32_t totalMapCount = _map_count + _mapping_hysteresis.get_extra_mapping();
+        m_MapCount -= count;
+        const uint32_t totalMapCount = m_MapCount + m_MappingHysteresis.GetExtraMapping();
         if (totalMapCount == 0)
         {
-            _p_mapped_data = VMA_NULL;
-            (*hAllocator->get_vulkan_functions().vkUnmapMemory)(hAllocator->_h_device, _h_memory);
+            m_pMappedData = VMA_NULL;
+            m_IsMapped.store(false);
+            (*hAllocator->GetVulkanFunctions().vkUnmapMemory)(hAllocator->m_hDevice, m_hMemory);
         }
-        _mapping_hysteresis.post_unmap();
+        m_MappingHysteresis.PostUnmap();
     }
     else
     {
@@ -10840,7 +11228,7 @@ void VmaDeviceMemoryBlock::unmap(VmaAllocator hAllocator, uint32_t count)
     }
 }
 
-VkResult VmaDeviceMemoryBlock::write_magic_value_after_allocation(VmaAllocator hAllocator, VkDeviceSize allocOffset, VkDeviceSize allocSize)
+VkResult VmaDeviceMemoryBlock::WriteMagicValueAfterAllocation(VmaAllocator hAllocator, VkDeviceSize allocOffset, VkDeviceSize allocSize)
 {
     VMA_ASSERT(VMA_DEBUG_MARGIN > 0 && VMA_DEBUG_MARGIN % 4 == 0 && VMA_DEBUG_DETECT_CORRUPTION);
 
@@ -10853,11 +11241,11 @@ VkResult VmaDeviceMemoryBlock::write_magic_value_after_allocation(VmaAllocator h
 
     VmaWriteMagicValue(pData, allocOffset + allocSize);
 
-    unmap(hAllocator, 1);
+    Unmap(hAllocator, 1);
     return VK_SUCCESS;
 }
 
-VkResult VmaDeviceMemoryBlock::validate_magic_value_after_allocation(VmaAllocator hAllocator, VkDeviceSize allocOffset, VkDeviceSize allocSize)
+VkResult VmaDeviceMemoryBlock::ValidateMagicValueAfterAllocation(VmaAllocator hAllocator, VkDeviceSize allocOffset, VkDeviceSize allocSize)
 {
     VMA_ASSERT(VMA_DEBUG_MARGIN > 0 && VMA_DEBUG_MARGIN % 4 == 0 && VMA_DEBUG_DETECT_CORRUPTION);
 
@@ -10873,78 +11261,78 @@ VkResult VmaDeviceMemoryBlock::validate_magic_value_after_allocation(VmaAllocato
         VMA_ASSERT(0 && "MEMORY CORRUPTION DETECTED AFTER FREED ALLOCATION!");
     }
 
-    unmap(hAllocator, 1);
+    Unmap(hAllocator, 1);
     return VK_SUCCESS;
 }
 
-VkResult VmaDeviceMemoryBlock::bind_buffer_memory(
+VkResult VmaDeviceMemoryBlock::BindBufferMemory(
     VmaAllocator hAllocator,
     VmaAllocation hAllocation,
     VkDeviceSize allocationLocalOffset,
     VkBuffer hBuffer,
     const void* pNext)
 {
-    VMA_ASSERT(hAllocation->get_type() == VmaAllocation_T::ALLOCATION_TYPE_BLOCK &&
-        hAllocation->get_block() == this);
-    VMA_ASSERT(allocationLocalOffset < hAllocation->get_size() &&
+    VMA_ASSERT(hAllocation->GetType() == VmaAllocation_T::ALLOCATION_TYPE_BLOCK &&
+        hAllocation->GetBlock() == this);
+    VMA_ASSERT(allocationLocalOffset < hAllocation->GetSize() &&
         "Invalid allocationLocalOffset. Did you forget that this offset is relative to the beginning of the allocation, not the whole memory block?");
-    const VkDeviceSize memoryOffset = hAllocation->get_offset() + allocationLocalOffset;
+    const VkDeviceSize memoryOffset = hAllocation->GetOffset() + allocationLocalOffset;
     // This lock is important so that we don't call vkBind... and/or vkMap... simultaneously on the same VkDeviceMemory from multiple threads.
-    VmaMutexLock lock(_map_and_bind_mutex, hAllocator->_use_mutex);
-    return hAllocator->bind_vulkan_buffer(_h_memory, memoryOffset, hBuffer, pNext);
+    VmaMutexLock lock(m_MapAndBindMutex, hAllocator->m_UseMutex);
+    return hAllocator->BindVulkanBuffer(m_hMemory, memoryOffset, hBuffer, pNext);
 }
 
-VkResult VmaDeviceMemoryBlock::bind_image_memory(
+VkResult VmaDeviceMemoryBlock::BindImageMemory(
     VmaAllocator hAllocator,
     VmaAllocation hAllocation,
     VkDeviceSize allocationLocalOffset,
     VkImage hImage,
     const void* pNext)
 {
-    VMA_ASSERT(hAllocation->get_type() == VmaAllocation_T::ALLOCATION_TYPE_BLOCK &&
-        hAllocation->get_block() == this);
-    VMA_ASSERT(allocationLocalOffset < hAllocation->get_size() &&
+    VMA_ASSERT(hAllocation->GetType() == VmaAllocation_T::ALLOCATION_TYPE_BLOCK &&
+        hAllocation->GetBlock() == this);
+    VMA_ASSERT(allocationLocalOffset < hAllocation->GetSize() &&
         "Invalid allocationLocalOffset. Did you forget that this offset is relative to the beginning of the allocation, not the whole memory block?");
-    const VkDeviceSize memoryOffset = hAllocation->get_offset() + allocationLocalOffset;
+    const VkDeviceSize memoryOffset = hAllocation->GetOffset() + allocationLocalOffset;
     // This lock is important so that we don't call vkBind... and/or vkMap... simultaneously on the same VkDeviceMemory from multiple threads.
-    VmaMutexLock lock(_map_and_bind_mutex, hAllocator->_use_mutex);
-    return hAllocator->bind_vulkan_image(_h_memory, memoryOffset, hImage, pNext);
+    VmaMutexLock lock(m_MapAndBindMutex, hAllocator->m_UseMutex);
+    return hAllocator->BindVulkanImage(m_hMemory, memoryOffset, hImage, pNext);
 }
 
 #if VMA_EXTERNAL_MEMORY_WIN32
-VkResult VmaDeviceMemoryBlock::create_win32_handle(const VmaAllocator hAllocator, PFN_vkGetMemoryWin32HandleKHR pvkGetMemoryWin32HandleKHR, HANDLE hTargetProcess, HANDLE* pHandle) noexcept
+VkResult VmaDeviceMemoryBlock::CreateWin32Handle(const VmaAllocator hAllocator, PFN_vkGetMemoryWin32HandleKHR pvkGetMemoryWin32HandleKHR, VkExternalMemoryHandleTypeFlagBits handleType, HANDLE hTargetProcess, HANDLE* pHandle) noexcept
 {
     VMA_ASSERT(pHandle);
-    return _handle.get_handle(hAllocator->_h_device, _h_memory, pvkGetMemoryWin32HandleKHR, hTargetProcess, hAllocator->_use_mutex, pHandle);
+    return m_Handle.GetHandle(hAllocator->m_hDevice, m_hMemory, pvkGetMemoryWin32HandleKHR, handleType, hTargetProcess, hAllocator->m_UseMutex, pHandle);
 }
 #endif // VMA_EXTERNAL_MEMORY_WIN32
 #endif // _VMA_DEVICE_MEMORY_BLOCK_FUNCTIONS
 
 #ifndef _VMA_ALLOCATION_T_FUNCTIONS
 VmaAllocation_T::VmaAllocation_T(bool mappingAllowed)
-    : _alignment{ 1 },
-    _size{ 0 },
-    _p_user_data{ VMA_NULL },
-    _p_name{ VMA_NULL },
-    _memory_type_index{ 0 },
-    _type{ (uint8_t)ALLOCATION_TYPE_NONE },
-    _suballocation_type{ (uint8_t)VMA_SUBALLOCATION_TYPE_UNKNOWN },
-    _map_count{ 0 },
-    _flags{ 0 }
+    : m_Alignment{ 1 },
+    m_Size{ 0 },
+    m_pUserData{ VMA_NULL },
+    m_pName{ VMA_NULL },
+    m_MemoryTypeIndex{ 0 },
+    m_Type{ (uint8_t)ALLOCATION_TYPE_NONE },
+    m_SuballocationType{ (uint8_t)VMA_SUBALLOCATION_TYPE_UNKNOWN },
+    m_MapCount{ 0 },
+    m_Flags{ 0 }
 {
     if(mappingAllowed)
-        _flags |= (uint8_t)FLAG_MAPPING_ALLOWED;
+        m_Flags |= (uint8_t)FLAG_MAPPING_ALLOWED;
 }
 
 VmaAllocation_T::~VmaAllocation_T()
 {
-    VMA_ASSERT_LEAK(_map_count == 0 && "Allocation was not unmapped before destruction.");
+    VMA_ASSERT_LEAK(m_MapCount == 0 && "Allocation was not unmapped before destruction.");
 
     // Check if owned string was freed.
-    VMA_ASSERT(_p_name == VMA_NULL);
+    VMA_ASSERT(m_pName == VMA_NULL);
 }
 
-void VmaAllocation_T::init_block_allocation(
+void VmaAllocation_T::InitBlockAllocation(
     VmaDeviceMemoryBlock* block,
     VmaAllocHandle allocHandle,
     VkDeviceSize alignment,
@@ -10953,23 +11341,23 @@ void VmaAllocation_T::init_block_allocation(
     VmaSuballocationType suballocationType,
     bool mapped)
 {
-    VMA_ASSERT(_type == ALLOCATION_TYPE_NONE);
+    VMA_ASSERT(m_Type == ALLOCATION_TYPE_NONE);
     VMA_ASSERT(block != VMA_NULL);
-    _type = (uint8_t)ALLOCATION_TYPE_BLOCK;
-    _alignment = alignment;
-    _size = size;
-    _memory_type_index = memoryTypeIndex;
+    m_Type = (uint8_t)ALLOCATION_TYPE_BLOCK;
+    m_Alignment = alignment;
+    m_Size = size;
+    m_MemoryTypeIndex = memoryTypeIndex;
     if(mapped)
     {
-        VMA_ASSERT(is_mapping_allowed() && "Mapping is not allowed on this allocation! Please use one of the new VMA_ALLOCATION_CREATE_HOST_ACCESS_* flags when creating it.");
-        _flags |= (uint8_t)FLAG_PERSISTENT_MAP;
+        VMA_ASSERT(IsMappingAllowed() && "Mapping is not allowed on this allocation! Please use one of the new VMA_ALLOCATION_CREATE_HOST_ACCESS_* flags when creating it.");
+        m_Flags |= (uint8_t)FLAG_PERSISTENT_MAP;
     }
-    _suballocation_type = (uint8_t)suballocationType;
-    _block_allocation._block = block;
-    _block_allocation._alloc_handle = allocHandle;
+    m_SuballocationType = (uint8_t)suballocationType;
+    m_BlockAllocation.m_Block = block;
+    m_BlockAllocation.m_AllocHandle = allocHandle;
 }
 
-void VmaAllocation_T::init_dedicated_allocation(
+void VmaAllocation_T::InitDedicatedAllocation(
     VmaAllocator allocator,
     VmaPool hParentPool,
     uint32_t memoryTypeIndex,
@@ -10978,73 +11366,73 @@ void VmaAllocation_T::init_dedicated_allocation(
     void* pMappedData,
     VkDeviceSize size)
 {
-    VMA_ASSERT(_type == ALLOCATION_TYPE_NONE);
+    VMA_ASSERT(m_Type == ALLOCATION_TYPE_NONE);
     VMA_ASSERT(hMemory != VK_NULL_HANDLE);
-    _type = (uint8_t)ALLOCATION_TYPE_DEDICATED;
-    _alignment = 0;
-    _size = size;
-    _memory_type_index = memoryTypeIndex;
-    _suballocation_type = (uint8_t)suballocationType;
-    _dedicated_allocation._extra_data = VMA_NULL;
-    _dedicated_allocation._h_parent_pool = hParentPool;
-    _dedicated_allocation._h_memory = hMemory;
-    _dedicated_allocation._prev = VMA_NULL;
-    _dedicated_allocation._next = VMA_NULL;
+    m_Type = (uint8_t)ALLOCATION_TYPE_DEDICATED;
+    m_Alignment = 0;
+    m_Size = size;
+    m_MemoryTypeIndex = memoryTypeIndex;
+    m_SuballocationType = (uint8_t)suballocationType;
+    m_DedicatedAllocation.m_ExtraData = VMA_NULL;
+    m_DedicatedAllocation.m_hParentPool = hParentPool;
+    m_DedicatedAllocation.m_hMemory = hMemory;
+    m_DedicatedAllocation.m_Prev = VMA_NULL;
+    m_DedicatedAllocation.m_Next = VMA_NULL;
 
     if (pMappedData != VMA_NULL)
     {
-        VMA_ASSERT(is_mapping_allowed() && "Mapping is not allowed on this allocation! Please use one of the new VMA_ALLOCATION_CREATE_HOST_ACCESS_* flags when creating it.");
-        _flags |= (uint8_t)FLAG_PERSISTENT_MAP;
-        ensure_extra_data(allocator);
-        _dedicated_allocation._extra_data->_p_mapped_data = pMappedData;
+        VMA_ASSERT(IsMappingAllowed() && "Mapping is not allowed on this allocation! Please use one of the new VMA_ALLOCATION_CREATE_HOST_ACCESS_* flags when creating it.");
+        m_Flags |= (uint8_t)FLAG_PERSISTENT_MAP;
+        EnsureExtraData(allocator);
+        m_DedicatedAllocation.m_ExtraData->m_pMappedData = pMappedData;
     }
 }
 
-void VmaAllocation_T::destroy(VmaAllocator allocator)
+void VmaAllocation_T::Destroy(VmaAllocator allocator)
 {
-    free_name(allocator);
+    FreeName(allocator);
 
-    if (get_type() == ALLOCATION_TYPE_DEDICATED)
+    if (GetType() == ALLOCATION_TYPE_DEDICATED)
     {
-        vma_delete(allocator, _dedicated_allocation._extra_data);
+        vma_delete(allocator, m_DedicatedAllocation.m_ExtraData);
     }
 }
 
-void VmaAllocation_T::set_name(VmaAllocator hAllocator, const char* pName)
+void VmaAllocation_T::SetName(VmaAllocator hAllocator, const char* pName)
 {
-    VMA_ASSERT(pName == VMA_NULL || pName != _p_name);
+    VMA_ASSERT(pName == VMA_NULL || pName != m_pName);
 
-    free_name(hAllocator);
+    FreeName(hAllocator);
 
     if (pName != VMA_NULL)
-        _p_name = VmaCreateStringCopy(hAllocator->get_allocation_callbacks(), pName);
+        m_pName = VmaCreateStringCopy(hAllocator->GetAllocationCallbacks(), pName);
 }
 
-uint8_t VmaAllocation_T::swap_block_allocation(VmaAllocator hAllocator, VmaAllocation allocation)
+uint8_t VmaAllocation_T::SwapBlockAllocation(VmaAllocator hAllocator, VmaAllocation allocation)
 {
     VMA_ASSERT(allocation != VMA_NULL);
-    VMA_ASSERT(_type == ALLOCATION_TYPE_BLOCK);
-    VMA_ASSERT(allocation->_type == ALLOCATION_TYPE_BLOCK);
+    VMA_ASSERT(m_Type == ALLOCATION_TYPE_BLOCK);
+    VMA_ASSERT(allocation->m_Type == ALLOCATION_TYPE_BLOCK);
 
-    if (_map_count != 0)
-        _block_allocation._block->unmap(hAllocator, _map_count);
+    if (m_MapCount != 0)
+        m_BlockAllocation.m_Block->Unmap(hAllocator, m_MapCount);
 
-    _block_allocation._block->_p_metadata->set_allocation_user_data(_block_allocation._alloc_handle, allocation);
-    std::swap(_block_allocation, allocation->_block_allocation);
-    _block_allocation._block->_p_metadata->set_allocation_user_data(_block_allocation._alloc_handle, this);
+    m_BlockAllocation.m_Block->m_pMetadata->SetAllocationUserData(m_BlockAllocation.m_AllocHandle, allocation);
+    std::swap(m_BlockAllocation, allocation->m_BlockAllocation);
+    m_BlockAllocation.m_Block->m_pMetadata->SetAllocationUserData(m_BlockAllocation.m_AllocHandle, this);
 
 #if VMA_STATS_STRING_ENABLED
-    std::swap(_buffer_image_usage, allocation->_buffer_image_usage);
+    std::swap(m_BufferImageUsage, allocation->m_BufferImageUsage);
 #endif
-    return _map_count;
+    return m_MapCount;
 }
 
-VmaAllocHandle VmaAllocation_T::get_alloc_handle() const
+VmaAllocHandle VmaAllocation_T::GetAllocHandle() const
 {
-    switch (_type)
+    switch (m_Type)
     {
     case ALLOCATION_TYPE_BLOCK:
-        return _block_allocation._alloc_handle;
+        return m_BlockAllocation.m_AllocHandle;
     case ALLOCATION_TYPE_DEDICATED:
         return VK_NULL_HANDLE;
     default:
@@ -11053,12 +11441,12 @@ VmaAllocHandle VmaAllocation_T::get_alloc_handle() const
     }
 }
 
-VkDeviceSize VmaAllocation_T::get_offset() const
+VkDeviceSize VmaAllocation_T::GetOffset() const
 {
-    switch (_type)
+    switch (m_Type)
     {
     case ALLOCATION_TYPE_BLOCK:
-        return _block_allocation._block->_p_metadata->get_allocation_offset(_block_allocation._alloc_handle);
+        return m_BlockAllocation.m_Block->m_pMetadata->GetAllocationOffset(m_BlockAllocation.m_AllocHandle);
     case ALLOCATION_TYPE_DEDICATED:
         return 0;
     default:
@@ -11067,44 +11455,44 @@ VkDeviceSize VmaAllocation_T::get_offset() const
     }
 }
 
-VmaPool VmaAllocation_T::get_parent_pool() const
+VmaPool VmaAllocation_T::GetParentPool() const
 {
-    switch (_type)
+    switch (m_Type)
     {
     case ALLOCATION_TYPE_BLOCK:
-        return _block_allocation._block->get_parent_pool();
+        return m_BlockAllocation.m_Block->GetParentPool();
     case ALLOCATION_TYPE_DEDICATED:
-        return _dedicated_allocation._h_parent_pool;
+        return m_DedicatedAllocation.m_hParentPool;
     default:
         VMA_ASSERT(0);
         return VK_NULL_HANDLE;
     }
 }
 
-VkDeviceMemory VmaAllocation_T::get_memory() const
+VkDeviceMemory VmaAllocation_T::GetMemory() const
 {
-    switch (_type)
+    switch (m_Type)
     {
     case ALLOCATION_TYPE_BLOCK:
-        return _block_allocation._block->get_device_memory();
+        return m_BlockAllocation.m_Block->GetDeviceMemory();
     case ALLOCATION_TYPE_DEDICATED:
-        return _dedicated_allocation._h_memory;
+        return m_DedicatedAllocation.m_hMemory;
     default:
         VMA_ASSERT(0);
         return VK_NULL_HANDLE;
     }
 }
 
-void* VmaAllocation_T::get_mapped_data() const
+void* VmaAllocation_T::GetMappedData() const
 {
-    switch (_type)
+    switch (m_Type)
     {
     case ALLOCATION_TYPE_BLOCK:
-        if (_map_count != 0 || is_persistent_map())
+        if (m_MapCount != 0 || IsPersistentMap())
         {
-            void* pBlockData = _block_allocation._block->get_mapped_data();
+            void* pBlockData = m_BlockAllocation.m_Block->GetMappedData();
             VMA_ASSERT(pBlockData != VMA_NULL);
-            return (char*)pBlockData + get_offset();
+            return (char*)pBlockData + GetOffset();
         }
         else
         {
@@ -11112,23 +11500,23 @@ void* VmaAllocation_T::get_mapped_data() const
         }
         break;
     case ALLOCATION_TYPE_DEDICATED:
-        VMA_ASSERT((_dedicated_allocation._extra_data != VMA_NULL && _dedicated_allocation._extra_data->_p_mapped_data != VMA_NULL) ==
-            (_map_count != 0 || is_persistent_map()));
-        return _dedicated_allocation._extra_data != VMA_NULL ? _dedicated_allocation._extra_data->_p_mapped_data : VMA_NULL;
+        VMA_ASSERT((m_DedicatedAllocation.m_ExtraData != VMA_NULL && m_DedicatedAllocation.m_ExtraData->m_pMappedData != VMA_NULL) ==
+            (m_MapCount != 0 || IsPersistentMap()));
+        return m_DedicatedAllocation.m_ExtraData != VMA_NULL ? m_DedicatedAllocation.m_ExtraData->m_pMappedData : VMA_NULL;
     default:
         VMA_ASSERT(0);
         return VMA_NULL;
     }
 }
 
-void VmaAllocation_T::block_alloc_map()
+void VmaAllocation_T::BlockAllocMap()
 {
-    VMA_ASSERT(get_type() == ALLOCATION_TYPE_BLOCK);
-    VMA_ASSERT(is_mapping_allowed() && "Mapping is not allowed on this allocation! Please use one of the new VMA_ALLOCATION_CREATE_HOST_ACCESS_* flags when creating it.");
+    VMA_ASSERT(GetType() == ALLOCATION_TYPE_BLOCK);
+    VMA_ASSERT(IsMappingAllowed() && "Mapping is not allowed on this allocation! Please use one of the new VMA_ALLOCATION_CREATE_HOST_ACCESS_* flags when creating it.");
 
-    if (_map_count < 0xFF)
+    if (m_MapCount < 0xFF)
     {
-        ++_map_count;
+        ++m_MapCount;
     }
     else
     {
@@ -11136,13 +11524,13 @@ void VmaAllocation_T::block_alloc_map()
     }
 }
 
-void VmaAllocation_T::block_alloc_unmap()
+void VmaAllocation_T::BlockAllocUnmap()
 {
-    VMA_ASSERT(get_type() == ALLOCATION_TYPE_BLOCK);
+    VMA_ASSERT(GetType() == ALLOCATION_TYPE_BLOCK);
 
-    if (_map_count > 0)
+    if (m_MapCount > 0)
     {
-        --_map_count;
+        --m_MapCount;
     }
     else
     {
@@ -11150,20 +11538,20 @@ void VmaAllocation_T::block_alloc_unmap()
     }
 }
 
-VkResult VmaAllocation_T::dedicated_alloc_map(VmaAllocator hAllocator, void** ppData)
+VkResult VmaAllocation_T::DedicatedAllocMap(VmaAllocator hAllocator, void** ppData)
 {
-    VMA_ASSERT(get_type() == ALLOCATION_TYPE_DEDICATED);
-    VMA_ASSERT(is_mapping_allowed() && "Mapping is not allowed on this allocation! Please use one of the new VMA_ALLOCATION_CREATE_HOST_ACCESS_* flags when creating it.");
+    VMA_ASSERT(GetType() == ALLOCATION_TYPE_DEDICATED);
+    VMA_ASSERT(IsMappingAllowed() && "Mapping is not allowed on this allocation! Please use one of the new VMA_ALLOCATION_CREATE_HOST_ACCESS_* flags when creating it.");
 
-    ensure_extra_data(hAllocator);
+    EnsureExtraData(hAllocator);
 
-    if (_map_count != 0 || is_persistent_map())
+    if (m_MapCount != 0 || IsPersistentMap())
     {
-        if (_map_count < 0xFF)
+        if (m_MapCount < 0xFF)
         {
-            VMA_ASSERT(_dedicated_allocation._extra_data->_p_mapped_data != VMA_NULL);
-            *ppData = _dedicated_allocation._extra_data->_p_mapped_data;
-            ++_map_count;
+            VMA_ASSERT(m_DedicatedAllocation.m_ExtraData->m_pMappedData != VMA_NULL);
+            *ppData = m_DedicatedAllocation.m_ExtraData->m_pMappedData;
+            ++m_MapCount;
             return VK_SUCCESS;
         }
 
@@ -11171,35 +11559,35 @@ VkResult VmaAllocation_T::dedicated_alloc_map(VmaAllocator hAllocator, void** pp
         return VK_ERROR_MEMORY_MAP_FAILED;
     }
 
-    VkResult result = (*hAllocator->get_vulkan_functions().vkMapMemory)(
-        hAllocator->_h_device,
-        _dedicated_allocation._h_memory,
+    VkResult result = (*hAllocator->GetVulkanFunctions().vkMapMemory)(
+        hAllocator->m_hDevice,
+        m_DedicatedAllocation.m_hMemory,
         0, // offset
         VK_WHOLE_SIZE,
         0, // flags
         ppData);
     if (result == VK_SUCCESS)
     {
-        _dedicated_allocation._extra_data->_p_mapped_data = *ppData;
-        _map_count = 1;
+        m_DedicatedAllocation.m_ExtraData->m_pMappedData = *ppData;
+        m_MapCount = 1;
     }
     return result;
 }
 
-void VmaAllocation_T::dedicated_alloc_unmap(VmaAllocator hAllocator)
+void VmaAllocation_T::DedicatedAllocUnmap(VmaAllocator hAllocator)
 {
-    VMA_ASSERT(get_type() == ALLOCATION_TYPE_DEDICATED);
+    VMA_ASSERT(GetType() == ALLOCATION_TYPE_DEDICATED);
 
-    if (_map_count > 0)
+    if (m_MapCount > 0)
     {
-        --_map_count;
-        if (_map_count == 0 && !is_persistent_map())
+        --m_MapCount;
+        if (m_MapCount == 0 && !IsPersistentMap())
         {
-            VMA_ASSERT(_dedicated_allocation._extra_data != VMA_NULL);
-            _dedicated_allocation._extra_data->_p_mapped_data = VMA_NULL;
-            (*hAllocator->get_vulkan_functions().vkUnmapMemory)(
-                hAllocator->_h_device,
-                _dedicated_allocation._h_memory);
+            VMA_ASSERT(m_DedicatedAllocation.m_ExtraData != VMA_NULL);
+            m_DedicatedAllocation.m_ExtraData->m_pMappedData = VMA_NULL;
+            (*hAllocator->GetVulkanFunctions().vkUnmapMemory)(
+                hAllocator->m_hDevice,
+                m_DedicatedAllocation.m_hMemory);
         }
     }
     else
@@ -11209,40 +11597,40 @@ void VmaAllocation_T::dedicated_alloc_unmap(VmaAllocator hAllocator)
 }
 
 #if VMA_STATS_STRING_ENABLED
-void VmaAllocation_T::print_parameters(class VmaJsonWriter& json) const
+void VmaAllocation_T::PrintParameters(class VmaJsonWriter& json) const
 {
-    json.write_string("Type");
-    json.write_string(VMA_SUBALLOCATION_TYPE_NAMES[_suballocation_type]);
+    json.WriteString("Type");
+    json.WriteString(VMA_SUBALLOCATION_TYPE_NAMES[m_SuballocationType]);
 
-    json.write_string("Size");
-    json.write_number(_size);
-    json.write_string("Usage");
-    json.write_number(_buffer_image_usage.Value); // It may be uint32_t or uint64_t.
+    json.WriteString("Size");
+    json.WriteNumber(m_Size);
+    json.WriteString("Usage");
+    json.WriteNumber(m_BufferImageUsage.Value); // It may be uint32_t or uint64_t.
 
-    if (_p_user_data != VMA_NULL)
+    if (m_pUserData != VMA_NULL)
     {
-        json.write_string("CustomData");
-        json.begin_string();
-        json.continue_string_pointer(_p_user_data);
-        json.end_string();
+        json.WriteString("CustomData");
+        json.BeginString();
+        json.ContinueString_Pointer(m_pUserData);
+        json.EndString();
     }
-    if (_p_name != VMA_NULL)
+    if (m_pName != VMA_NULL)
     {
-        json.write_string("Name");
-        json.write_string(_p_name);
+        json.WriteString("Name");
+        json.WriteString(m_pName);
     }
 }
 #if VMA_EXTERNAL_MEMORY_WIN32
-VkResult VmaAllocation_T::get_win32_handle(VmaAllocator hAllocator, HANDLE hTargetProcess, HANDLE* pHandle) noexcept
+VkResult VmaAllocation_T::GetWin32Handle(VmaAllocator hAllocator, VkExternalMemoryHandleTypeFlagBits handleType, HANDLE hTargetProcess, HANDLE* pHandle) noexcept
 {
-    auto pvkGetMemoryWin32HandleKHR = hAllocator->get_vulkan_functions().vkGetMemoryWin32HandleKHR;
-    switch (_type)
+    auto pvkGetMemoryWin32HandleKHR = hAllocator->GetVulkanFunctions().vkGetMemoryWin32HandleKHR;
+    switch (m_Type)
     {
     case ALLOCATION_TYPE_BLOCK:
-        return _block_allocation._block->create_win32_handle(hAllocator, pvkGetMemoryWin32HandleKHR, hTargetProcess, pHandle);
+        return m_BlockAllocation.m_Block->CreateWin32Handle(hAllocator, pvkGetMemoryWin32HandleKHR, handleType, hTargetProcess, pHandle);
     case ALLOCATION_TYPE_DEDICATED:
-        ensure_extra_data(hAllocator);
-        return _dedicated_allocation._extra_data->_handle.get_handle(hAllocator->_h_device, _dedicated_allocation._h_memory, pvkGetMemoryWin32HandleKHR, hTargetProcess, hAllocator->_use_mutex, pHandle);
+        EnsureExtraData(hAllocator);
+        return m_DedicatedAllocation.m_ExtraData->m_Handle.GetHandle(hAllocator->m_hDevice, m_DedicatedAllocation.m_hMemory, pvkGetMemoryWin32HandleKHR, handleType, hTargetProcess, hAllocator->m_UseMutex, pHandle);
     default:
         VMA_ASSERT(0);
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -11251,20 +11639,20 @@ VkResult VmaAllocation_T::get_win32_handle(VmaAllocator hAllocator, HANDLE hTarg
 #endif // VMA_EXTERNAL_MEMORY_WIN32
 #endif // VMA_STATS_STRING_ENABLED
 
-void VmaAllocation_T::ensure_extra_data(VmaAllocator hAllocator)
+void VmaAllocation_T::EnsureExtraData(VmaAllocator hAllocator)
 {
-    if (_dedicated_allocation._extra_data == VMA_NULL)
+    if (m_DedicatedAllocation.m_ExtraData == VMA_NULL)
     {
-        _dedicated_allocation._extra_data = vma_new(hAllocator, VmaAllocationExtraData)();
+        m_DedicatedAllocation.m_ExtraData = vma_new(hAllocator, VmaAllocationExtraData)();
     }
 }
 
-void VmaAllocation_T::free_name(VmaAllocator hAllocator)
+void VmaAllocation_T::FreeName(VmaAllocator hAllocator)
 {
-    if(_p_name)
+    if(m_pName)
     {
-        VmaFreeString(hAllocator->get_allocation_callbacks(), _p_name);
-        _p_name = VMA_NULL;
+        VmaFreeString(hAllocator->GetAllocationCallbacks(), m_pName);
+        m_pName = VMA_NULL;
     }
 }
 #endif // _VMA_ALLOCATION_T_FUNCTIONS
@@ -11283,35 +11671,35 @@ VmaBlockVector::VmaBlockVector(
     float priority,
     VkDeviceSize minAllocationAlignment,
     void* pMemoryAllocateNext)
-    : _h_allocator(hAllocator),
-    _h_parent_pool(hParentPool),
-    _memory_type_index(memoryTypeIndex),
-    _preferred_block_size(preferredBlockSize),
-    _min_block_count(minBlockCount),
-    _max_block_count(maxBlockCount),
-    _buffer_image_granularity(bufferImageGranularity),
-    _explicit_block_size(explicitBlockSize),
-    _algorithm(algorithm),
-    _priority(priority),
-    _min_allocation_alignment(minAllocationAlignment),
-    _p_memory_allocate_next(pMemoryAllocateNext),
-    _blocks(VmaStlAllocator<VmaDeviceMemoryBlock*>(hAllocator->get_allocation_callbacks())),
-    _next_block_id(0) {}
+    : m_hAllocator(hAllocator),
+    m_hParentPool(hParentPool),
+    m_MemoryTypeIndex(memoryTypeIndex),
+    m_PreferredBlockSize(preferredBlockSize),
+    m_MinBlockCount(minBlockCount),
+    m_MaxBlockCount(maxBlockCount),
+    m_BufferImageGranularity(bufferImageGranularity),
+    m_ExplicitBlockSize(explicitBlockSize),
+    m_Algorithm(algorithm),
+    m_Priority(priority),
+    m_MinAllocationAlignment(minAllocationAlignment),
+    m_pMemoryAllocateNext(pMemoryAllocateNext),
+    m_Blocks(VmaStlAllocator<VmaDeviceMemoryBlock*>(hAllocator->GetAllocationCallbacks())),
+    m_NextBlockId(0) {}
 
 VmaBlockVector::~VmaBlockVector()
 {
-    for (size_t i = _blocks.size(); i--; )
+    for (size_t i = m_Blocks.size(); i--; )
     {
-        _blocks[i]->destroy(_h_allocator);
-        vma_delete(_h_allocator, _blocks[i]);
+        m_Blocks[i]->Destroy(m_hAllocator);
+        vma_delete(m_hAllocator, m_Blocks[i]);
     }
 }
 
-VkResult VmaBlockVector::create_min_blocks()
+VkResult VmaBlockVector::CreateMinBlocks()
 {
-    for (size_t i = 0; i < _min_block_count; ++i)
+    for (size_t i = 0; i < m_MinBlockCount; ++i)
     {
-        VkResult res = create_block(_preferred_block_size, VMA_NULL);
+        VkResult res = CreateBlock(m_PreferredBlockSize, VMA_NULL);
         if (res != VK_SUCCESS)
         {
             return res;
@@ -11320,47 +11708,49 @@ VkResult VmaBlockVector::create_min_blocks()
     return VK_SUCCESS;
 }
 
-void VmaBlockVector::add_statistics(VmaStatistics& inoutStats)
+void VmaBlockVector::AddStatistics(VmaStatistics& inoutStats)
 {
-    VmaMutexLockRead lock(_mutex, _h_allocator->_use_mutex);
+    VmaMutexLockRead lock(m_Mutex, m_hAllocator->m_UseMutex);
 
-    const size_t blockCount = _blocks.size();
+    const size_t blockCount = m_Blocks.size();
     for (uint32_t blockIndex = 0; blockIndex < blockCount; ++blockIndex)
     {
-        const VmaDeviceMemoryBlock* const pBlock = _blocks[blockIndex];
+        const VmaDeviceMemoryBlock* const pBlock = m_Blocks[blockIndex];
         VMA_ASSERT(pBlock);
-        VMA_HEAVY_ASSERT(pBlock->validate());
-        pBlock->_p_metadata->add_statistics(inoutStats);
+        VMA_HEAVY_ASSERT(pBlock->Validate());
+        pBlock->m_pMetadata->AddStatistics(inoutStats);
     }
 }
 
-void VmaBlockVector::add_detailed_statistics(VmaDetailedStatistics& inoutStats)
+void VmaBlockVector::AddDetailedStatistics(VmaDetailedStatistics& inoutStats)
 {
-    VmaMutexLockRead lock(_mutex, _h_allocator->_use_mutex);
+    VmaMutexLockRead lock(m_Mutex, m_hAllocator->m_UseMutex);
 
-    const size_t blockCount = _blocks.size();
+    const size_t blockCount = m_Blocks.size();
     for (uint32_t blockIndex = 0; blockIndex < blockCount; ++blockIndex)
     {
-        const VmaDeviceMemoryBlock* const pBlock = _blocks[blockIndex];
+        const VmaDeviceMemoryBlock* const pBlock = m_Blocks[blockIndex];
         VMA_ASSERT(pBlock);
-        VMA_HEAVY_ASSERT(pBlock->validate());
-        pBlock->_p_metadata->add_detailed_statistics(inoutStats);
+        VMA_HEAVY_ASSERT(pBlock->Validate());
+        pBlock->m_pMetadata->AddDetailedStatistics(inoutStats);
     }
 }
 
-bool VmaBlockVector::is_empty()
+bool VmaBlockVector::IsEmpty()
 {
-    VmaMutexLockRead lock(_mutex, _h_allocator->_use_mutex);
-    return _blocks.empty();
+    VmaMutexLockRead lock(m_Mutex, m_hAllocator->m_UseMutex);
+    return m_Blocks.empty();
 }
 
-bool VmaBlockVector::is_corruption_detection_enabled() const
+bool VmaBlockVector::IsCorruptionDetectionEnabled() const
 {
-    const uint32_t requiredMemFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    return (VMA_DEBUG_DETECT_CORRUPTION != 0) &&
-        (VMA_DEBUG_MARGIN > 0) &&
-        (_algorithm == 0 || _algorithm == VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT) &&
-        (_h_allocator->_mem_props.memoryTypes[_memory_type_index].propertyFlags & requiredMemFlags) == requiredMemFlags;
+#if (VMA_DEBUG_DETECT_CORRUPTION == 0) || (VMA_DEBUG_MARGIN == 0)
+    return false;
+#else
+    constexpr uint32_t requiredMemFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    return (m_Algorithm == 0 || m_Algorithm == VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT) &&
+        (m_hAllocator->m_MemProps.memoryTypes[m_MemoryTypeIndex].propertyFlags & requiredMemFlags) == requiredMemFlags;
+#endif
 }
 
 VkResult VmaBlockVector::Allocate(
@@ -11374,19 +11764,19 @@ VkResult VmaBlockVector::Allocate(
     size_t allocIndex = 0;
     VkResult res = VK_SUCCESS;
 
-    alignment = VMA_MAX(alignment, _min_allocation_alignment);
+    alignment = VMA_MAX(alignment, m_MinAllocationAlignment);
 
-    if (is_corruption_detection_enabled())
+    if (IsCorruptionDetectionEnabled())
     {
         size = VmaAlignUp<VkDeviceSize>(size, sizeof(VMA_CORRUPTION_DETECTION_MAGIC_VALUE));
         alignment = VmaAlignUp<VkDeviceSize>(alignment, sizeof(VMA_CORRUPTION_DETECTION_MAGIC_VALUE));
     }
 
     {
-        VmaMutexLockWrite lock(_mutex, _h_allocator->_use_mutex);
+        VmaMutexLockWrite lock(m_Mutex, m_hAllocator->m_UseMutex);
         for (; allocIndex < allocationCount; ++allocIndex)
         {
-            res = allocate_page(
+            res = AllocatePage(
                 size,
                 alignment,
                 createInfo,
@@ -11403,14 +11793,14 @@ VkResult VmaBlockVector::Allocate(
     {
         // Free all already created allocations.
         while (allocIndex--)
-            free(pAllocations[allocIndex]);
+            Free(pAllocations[allocIndex]);
         memset(pAllocations, 0, sizeof(VmaAllocation) * allocationCount);
     }
 
     return res;
 }
 
-VkResult VmaBlockVector::allocate_page(
+VkResult VmaBlockVector::AllocatePage(
     VkDeviceSize size,
     VkDeviceSize alignment,
     const VmaAllocationCreateInfo& createInfo,
@@ -11421,47 +11811,47 @@ VkResult VmaBlockVector::allocate_page(
 
     VkDeviceSize freeMemory = 0;
     {
-        const uint32_t heapIndex = _h_allocator->memory_type_index_to_heap_index(_memory_type_index);
+        const uint32_t heapIndex = m_hAllocator->MemoryTypeIndexToHeapIndex(m_MemoryTypeIndex);
         VmaBudget heapBudget = {};
-        _h_allocator->get_heap_budgets(&heapBudget, heapIndex, 1);
+        m_hAllocator->GetHeapBudgets(&heapBudget, heapIndex, 1);
         freeMemory = (heapBudget.usage < heapBudget.budget) ? (heapBudget.budget - heapBudget.usage) : 0;
     }
 
-    const bool canFallbackToDedicated = !has_explicit_block_size() &&
+    const bool canFallbackToDedicated = !HasExplicitBlockSize() &&
         (createInfo.flags & VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT) == 0;
     const bool canCreateNewBlock =
         ((createInfo.flags & VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT) == 0) &&
-        (_blocks.size() < _max_block_count) &&
+        (m_Blocks.size() < m_MaxBlockCount) &&
         (freeMemory >= size || !canFallbackToDedicated);
     uint32_t strategy = createInfo.flags & VMA_ALLOCATION_CREATE_STRATEGY_MASK;
 
     // Upper address can only be used with linear allocator and within single memory block.
     if (isUpperAddress &&
-        (_algorithm != VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT || _max_block_count > 1))
+        (m_Algorithm != VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT || m_MaxBlockCount > 1))
     {
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
     // Early reject: requested allocation size is larger that maximum block size for this block vector.
-    if (size + VMA_DEBUG_MARGIN > _preferred_block_size)
+    if (size + VMA_DEBUG_MARGIN > m_PreferredBlockSize)
     {
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
     // 1. Search existing allocations. Try to allocate.
-    if (_algorithm == VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT)
+    if (m_Algorithm == VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT)
     {
         // Use only last block.
-        if (!_blocks.empty())
+        if (!m_Blocks.empty())
         {
-            VmaDeviceMemoryBlock* const pCurrBlock = _blocks.back();
+            VmaDeviceMemoryBlock* const pCurrBlock = m_Blocks.back();
             VMA_ASSERT(pCurrBlock);
-            VkResult res = allocate_from_block(
+            VkResult res = AllocateFromBlock(
                 pCurrBlock, size, alignment, createInfo.flags, createInfo.pUserData, suballocType, strategy, pAllocation);
             if (res == VK_SUCCESS)
             {
-                VMA_DEBUG_LOG_FORMAT("    Returned from last block #%" PRIu32, pCurrBlock->get_id());
-                incrementally_sort_blocks();
+                VMA_DEBUG_LOG_FORMAT("    Returned from last block #%" PRIu32, pCurrBlock->GetId());
+                IncrementallySortBlocks();
                 return VK_SUCCESS;
             }
         }
@@ -11471,7 +11861,7 @@ VkResult VmaBlockVector::allocate_page(
         if (strategy != VMA_ALLOCATION_CREATE_STRATEGY_MIN_TIME_BIT) // MIN_MEMORY or default
         {
             const bool isHostVisible =
-                (_h_allocator->_mem_props.memoryTypes[_memory_type_index].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+                (m_hAllocator->m_MemProps.memoryTypes[m_MemoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
             if(isHostVisible)
             {
                 const bool isMappingAllowed = (createInfo.flags &
@@ -11484,20 +11874,20 @@ VkResult VmaBlockVector::allocate_page(
                 */
                 for(size_t mappingI = 0; mappingI < 2; ++mappingI)
                 {
-                    // Forward order in _blocks - prefer blocks with smallest amount of free space.
-                    for (size_t blockIndex = 0; blockIndex < _blocks.size(); ++blockIndex)
+                    // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
+                    for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
                     {
-                        VmaDeviceMemoryBlock* const pCurrBlock = _blocks[blockIndex];
+                        VmaDeviceMemoryBlock* const pCurrBlock = m_Blocks[blockIndex];
                         VMA_ASSERT(pCurrBlock);
-                        const bool isBlockMapped = pCurrBlock->get_mapped_data() != VMA_NULL;
+                        const bool isBlockMapped = pCurrBlock->IsMapped();
                         if((mappingI == 0) == (isMappingAllowed == isBlockMapped))
                         {
-                            VkResult res = allocate_from_block(
+                            VkResult res = AllocateFromBlock(
                                 pCurrBlock, size, alignment, createInfo.flags, createInfo.pUserData, suballocType, strategy, pAllocation);
                             if (res == VK_SUCCESS)
                             {
-                                VMA_DEBUG_LOG_FORMAT("    Returned from existing block #%" PRIu32, pCurrBlock->get_id());
-                                incrementally_sort_blocks();
+                                VMA_DEBUG_LOG_FORMAT("    Returned from existing block #%" PRIu32, pCurrBlock->GetId());
+                                IncrementallySortBlocks();
                                 return VK_SUCCESS;
                             }
                         }
@@ -11506,17 +11896,17 @@ VkResult VmaBlockVector::allocate_page(
             }
             else
             {
-                // Forward order in _blocks - prefer blocks with smallest amount of free space.
-                for (size_t blockIndex = 0; blockIndex < _blocks.size(); ++blockIndex)
+                // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
+                for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
                 {
-                    VmaDeviceMemoryBlock* const pCurrBlock = _blocks[blockIndex];
+                    VmaDeviceMemoryBlock* const pCurrBlock = m_Blocks[blockIndex];
                     VMA_ASSERT(pCurrBlock);
-                    VkResult res = allocate_from_block(
+                    VkResult res = AllocateFromBlock(
                         pCurrBlock, size, alignment, createInfo.flags, createInfo.pUserData, suballocType, strategy, pAllocation);
                     if (res == VK_SUCCESS)
                     {
-                        VMA_DEBUG_LOG_FORMAT("    Returned from existing block #%" PRIu32, pCurrBlock->get_id());
-                        incrementally_sort_blocks();
+                        VMA_DEBUG_LOG_FORMAT("    Returned from existing block #%" PRIu32, pCurrBlock->GetId());
+                        IncrementallySortBlocks();
                         return VK_SUCCESS;
                     }
                 }
@@ -11524,16 +11914,16 @@ VkResult VmaBlockVector::allocate_page(
         }
         else // VMA_ALLOCATION_CREATE_STRATEGY_MIN_TIME_BIT
         {
-            // Backward order in _blocks - prefer blocks with largest amount of free space.
-            for (size_t blockIndex = _blocks.size(); blockIndex--; )
+            // Backward order in m_Blocks - prefer blocks with largest amount of free space.
+            for (size_t blockIndex = m_Blocks.size(); blockIndex--; )
             {
-                VmaDeviceMemoryBlock* const pCurrBlock = _blocks[blockIndex];
+                VmaDeviceMemoryBlock* const pCurrBlock = m_Blocks[blockIndex];
                 VMA_ASSERT(pCurrBlock);
-                VkResult res = allocate_from_block(pCurrBlock, size, alignment, createInfo.flags, createInfo.pUserData, suballocType, strategy, pAllocation);
+                VkResult res = AllocateFromBlock(pCurrBlock, size, alignment, createInfo.flags, createInfo.pUserData, suballocType, strategy, pAllocation);
                 if (res == VK_SUCCESS)
                 {
-                    VMA_DEBUG_LOG_FORMAT("    Returned from existing block #%" PRIu32, pCurrBlock->get_id());
-                    incrementally_sort_blocks();
+                    VMA_DEBUG_LOG_FORMAT("    Returned from existing block #%" PRIu32, pCurrBlock->GetId());
+                    IncrementallySortBlocks();
                     return VK_SUCCESS;
                 }
             }
@@ -11544,14 +11934,14 @@ VkResult VmaBlockVector::allocate_page(
     if (canCreateNewBlock)
     {
         // Calculate optimal size for new block.
-        VkDeviceSize newBlockSize = _preferred_block_size;
+        VkDeviceSize newBlockSize = m_PreferredBlockSize;
         uint32_t newBlockSizeShift = 0;
         const uint32_t NEW_BLOCK_SIZE_SHIFT_MAX = 3;
 
-        if (!_explicit_block_size)
+        if (!m_ExplicitBlockSize)
         {
             // Allocate 1/8, 1/4, 1/2 as first blocks.
-            const VkDeviceSize maxExistingBlockSize = calc_max_block_size();
+            const VkDeviceSize maxExistingBlockSize = CalcMaxBlockSize();
             for (uint32_t i = 0; i < NEW_BLOCK_SIZE_SHIFT_MAX; ++i)
             {
                 const VkDeviceSize smallerNewBlockSize = newBlockSize / 2;
@@ -11569,9 +11959,9 @@ VkResult VmaBlockVector::allocate_page(
 
         size_t newBlockIndex = 0;
         VkResult res = (newBlockSize <= freeMemory || !canFallbackToDedicated) ?
-            create_block(newBlockSize, &newBlockIndex) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        // Allocation of this size failed? Try 1/2, 1/4, 1/8 of _preferred_block_size.
-        if (!_explicit_block_size)
+            CreateBlock(newBlockSize, &newBlockIndex) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        // Allocation of this size failed? Try 1/2, 1/4, 1/8 of m_PreferredBlockSize.
+        if (!m_ExplicitBlockSize)
         {
             while (res < 0 && newBlockSizeShift < NEW_BLOCK_SIZE_SHIFT_MAX)
             {
@@ -11581,7 +11971,7 @@ VkResult VmaBlockVector::allocate_page(
                     newBlockSize = smallerNewBlockSize;
                     ++newBlockSizeShift;
                     res = (newBlockSize <= freeMemory || !canFallbackToDedicated) ?
-                        create_block(newBlockSize, &newBlockIndex) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                        CreateBlock(newBlockSize, &newBlockIndex) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
                 }
                 else
                 {
@@ -11592,15 +11982,15 @@ VkResult VmaBlockVector::allocate_page(
 
         if (res == VK_SUCCESS)
         {
-            VmaDeviceMemoryBlock* const pBlock = _blocks[newBlockIndex];
-            VMA_ASSERT(pBlock->_p_metadata->get_size() >= size);
+            VmaDeviceMemoryBlock* const pBlock = m_Blocks[newBlockIndex];
+            VMA_ASSERT(pBlock->m_pMetadata->GetSize() >= size);
 
-            res = allocate_from_block(
+            res = AllocateFromBlock(
                 pBlock, size, alignment, createInfo.flags, createInfo.pUserData, suballocType, strategy, pAllocation);
             if (res == VK_SUCCESS)
             {
-                VMA_DEBUG_LOG_FORMAT("    Created new block #%" PRIu32 " Size=%" PRIu64, pBlock->get_id(), newBlockSize);
-                incrementally_sort_blocks();
+                VMA_DEBUG_LOG_FORMAT("    Created new block #%" PRIu32 " Size=%" PRIu64, pBlock->GetId(), newBlockSize);
+                IncrementallySortBlocks();
                 return VK_SUCCESS;
             }
 
@@ -11612,51 +12002,53 @@ VkResult VmaBlockVector::allocate_page(
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
-void VmaBlockVector::free(VmaAllocation hAllocation)
+VkDeviceSize VmaBlockVector::Free(VmaAllocation hAllocation)
 {
     VmaDeviceMemoryBlock* pBlockToDelete = VMA_NULL;
+    VkDeviceSize freedBlockSize = 0;
 
     bool budgetExceeded = false;
     {
-        const uint32_t heapIndex = _h_allocator->memory_type_index_to_heap_index(_memory_type_index);
+        const uint32_t heapIndex = m_hAllocator->MemoryTypeIndexToHeapIndex(m_MemoryTypeIndex);
         VmaBudget heapBudget = {};
-        _h_allocator->get_heap_budgets(&heapBudget, heapIndex, 1);
+        m_hAllocator->GetHeapBudgets(&heapBudget, heapIndex, 1);
         budgetExceeded = heapBudget.usage >= heapBudget.budget;
     }
 
     // Scope for lock.
     {
-        VmaMutexLockWrite lock(_mutex, _h_allocator->_use_mutex);
+        VmaMutexLockWrite lock(m_Mutex, m_hAllocator->m_UseMutex);
 
-        VmaDeviceMemoryBlock* pBlock = hAllocation->get_block();
+        VmaDeviceMemoryBlock* pBlock = hAllocation->GetBlock();
 
-        if (is_corruption_detection_enabled())
+        if (IsCorruptionDetectionEnabled())
         {
-            VkResult res = pBlock->validate_magic_value_after_allocation(_h_allocator, hAllocation->get_offset(), hAllocation->get_size());
+            VkResult res = pBlock->ValidateMagicValueAfterAllocation(m_hAllocator, hAllocation->GetOffset(), hAllocation->GetSize());
             VMA_ASSERT(res == VK_SUCCESS && "Couldn't map block memory to validate magic value.");
         }
 
-        if (hAllocation->is_persistent_map())
+        if (hAllocation->IsPersistentMap())
         {
-            pBlock->unmap(_h_allocator, 1);
+            pBlock->Unmap(m_hAllocator, 1);
         }
 
-        const bool hadEmptyBlockBeforeFree = has_empty_block();
-        pBlock->_p_metadata->free(hAllocation->get_alloc_handle());
-        pBlock->post_free(_h_allocator);
-        VMA_HEAVY_ASSERT(pBlock->validate());
+        const bool hadEmptyBlockBeforeFree = HasEmptyBlock();
+        pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
+        pBlock->PostFree(m_hAllocator);
+        VMA_HEAVY_ASSERT(pBlock->Validate());
 
-        VMA_DEBUG_LOG_FORMAT("  Freed from MemoryTypeIndex=%" PRIu32, _memory_type_index);
+        VMA_DEBUG_LOG_FORMAT("  Freed from MemoryTypeIndex=%" PRIu32, m_MemoryTypeIndex);
 
-        const bool canDeleteBlock = _blocks.size() > _min_block_count;
+        const bool canDeleteBlock = m_Blocks.size() > m_MinBlockCount;
         // pBlock became empty after this deallocation.
-        if (pBlock->_p_metadata->is_empty())
+        if (pBlock->m_pMetadata->IsEmpty())
         {
             // Already had empty block. We don't want to have two, so delete this one.
             if ((hadEmptyBlockBeforeFree || budgetExceeded) && canDeleteBlock)
             {
                 pBlockToDelete = pBlock;
-                remove(pBlock);
+                freedBlockSize = pBlock->m_pMetadata->GetSize();
+                Remove(pBlock);
             }
             // else: We now have one empty block - leave it. A hysteresis to avoid allocating whole block back and forth.
         }
@@ -11664,38 +12056,40 @@ void VmaBlockVector::free(VmaAllocation hAllocation)
         // (This is optional, heuristics.)
         else if (hadEmptyBlockBeforeFree && canDeleteBlock)
         {
-            VmaDeviceMemoryBlock* pLastBlock = _blocks.back();
-            if (pLastBlock->_p_metadata->is_empty())
+            VmaDeviceMemoryBlock* pLastBlock = m_Blocks.back();
+            if (pLastBlock->m_pMetadata->IsEmpty())
             {
                 pBlockToDelete = pLastBlock;
-                _blocks.pop_back();
+                freedBlockSize = pLastBlock->m_pMetadata->GetSize();
+                m_Blocks.pop_back();
             }
         }
 
-        incrementally_sort_blocks();
+        IncrementallySortBlocks();
 
-        _h_allocator->_budget.remove_allocation(_h_allocator->memory_type_index_to_heap_index(_memory_type_index), hAllocation->get_size());
-        hAllocation->destroy(_h_allocator);
-        _h_allocator->_allocation_object_allocator.free(hAllocation);
+        m_hAllocator->m_Budget.RemoveAllocation(m_hAllocator->MemoryTypeIndexToHeapIndex(m_MemoryTypeIndex), hAllocation->GetSize());
+        hAllocation->Destroy(m_hAllocator);
+        m_hAllocator->m_AllocationObjectAllocator.Free(hAllocation);
     }
 
     // Destruction of a free block. Deferred until this point, outside of mutex
     // lock, for performance reason.
     if (pBlockToDelete != VMA_NULL)
     {
-        VMA_DEBUG_LOG_FORMAT("    Deleted empty block #%" PRIu32, pBlockToDelete->get_id());
-        pBlockToDelete->destroy(_h_allocator);
-        vma_delete(_h_allocator, pBlockToDelete);
+        VMA_DEBUG_LOG_FORMAT("    Deleted empty block #%" PRIu32, pBlockToDelete->GetId());
+        pBlockToDelete->Destroy(m_hAllocator);
+        vma_delete(m_hAllocator, pBlockToDelete);
     }
+    return freedBlockSize;
 }
 
-VkDeviceSize VmaBlockVector::calc_max_block_size() const
+VkDeviceSize VmaBlockVector::CalcMaxBlockSize() const
 {
     VkDeviceSize result = 0;
-    for (size_t i = _blocks.size(); i--; )
+    for (size_t i = m_Blocks.size(); i--; )
     {
-        result = VMA_MAX(result, _blocks[i]->_p_metadata->get_size());
-        if (result >= _preferred_block_size)
+        result = VMA_MAX(result, m_Blocks[i]->m_pMetadata->GetSize());
+        if (result >= m_PreferredBlockSize)
         {
             break;
         }
@@ -11703,47 +12097,47 @@ VkDeviceSize VmaBlockVector::calc_max_block_size() const
     return result;
 }
 
-void VmaBlockVector::remove(VmaDeviceMemoryBlock* pBlock)
+void VmaBlockVector::Remove(VmaDeviceMemoryBlock* pBlock)
 {
-    for (uint32_t blockIndex = 0; blockIndex < _blocks.size(); ++blockIndex)
+    for (uint32_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
     {
-        if (_blocks[blockIndex] == pBlock)
+        if (m_Blocks[blockIndex] == pBlock)
         {
-            VmaVectorRemove(_blocks, blockIndex);
+            VmaVectorRemove(m_Blocks, blockIndex);
             return;
         }
     }
     VMA_ASSERT(0);
 }
 
-void VmaBlockVector::incrementally_sort_blocks()
+void VmaBlockVector::IncrementallySortBlocks()
 {
-    if (!_incremental_sort)
+    if (!m_IncrementalSort)
         return;
-    if (_algorithm != VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT)
+    if (m_Algorithm != VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT)
     {
         // Bubble sort only until first swap.
-        for (size_t i = 1; i < _blocks.size(); ++i)
+        for (size_t i = 1; i < m_Blocks.size(); ++i)
         {
-            if (_blocks[i - 1]->_p_metadata->get_sum_free_size() > _blocks[i]->_p_metadata->get_sum_free_size())
+            if (m_Blocks[i - 1]->m_pMetadata->GetSumFreeSize() > m_Blocks[i]->m_pMetadata->GetSumFreeSize())
             {
-                std::swap(_blocks[i - 1], _blocks[i]);
+                std::swap(m_Blocks[i - 1], m_Blocks[i]);
                 return;
             }
         }
     }
 }
 
-void VmaBlockVector::sort_by_free_size()
+void VmaBlockVector::SortByFreeSize()
 {
-    VMA_SORT(_blocks.begin(), _blocks.end(),
+    VMA_SORT(m_Blocks.begin(), m_Blocks.end(),
         [](VmaDeviceMemoryBlock* b1, VmaDeviceMemoryBlock* b2) -> bool
         {
-            return b1->_p_metadata->get_sum_free_size() < b2->_p_metadata->get_sum_free_size();
+            return b1->m_pMetadata->GetSumFreeSize() < b2->m_pMetadata->GetSumFreeSize();
         });
 }
 
-VkResult VmaBlockVector::allocate_from_block(
+VkResult VmaBlockVector::AllocateFromBlock(
     VmaDeviceMemoryBlock* pBlock,
     VkDeviceSize size,
     VkDeviceSize alignment,
@@ -11756,7 +12150,7 @@ VkResult VmaBlockVector::allocate_from_block(
     const bool isUpperAddress = (allocFlags & VMA_ALLOCATION_CREATE_UPPER_ADDRESS_BIT) != 0;
 
     VmaAllocationRequest currRequest = {};
-    if (pBlock->_p_metadata->create_allocation_request(
+    if (pBlock->m_pMetadata->CreateAllocationRequest(
         size,
         alignment,
         isUpperAddress,
@@ -11764,12 +12158,12 @@ VkResult VmaBlockVector::allocate_from_block(
         strategy,
         &currRequest))
     {
-        return commit_allocation_request(currRequest, pBlock, alignment, allocFlags, pUserData, suballocType, pAllocation);
+        return CommitAllocationRequest(currRequest, pBlock, alignment, allocFlags, pUserData, suballocType, pAllocation);
     }
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
-VkResult VmaBlockVector::commit_allocation_request(
+VkResult VmaBlockVector::CommitAllocationRequest(
     VmaAllocationRequest& allocRequest,
     VmaDeviceMemoryBlock* pBlock,
     VkDeviceSize alignment,
@@ -11783,56 +12177,57 @@ VkResult VmaBlockVector::commit_allocation_request(
     const bool isMappingAllowed = (allocFlags &
         (VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT)) != 0;
 
-    pBlock->post_alloc(_h_allocator);
+    pBlock->PostAlloc(m_hAllocator);
     // Allocate from pCurrBlock.
     if (mapped)
     {
-        VkResult res = pBlock->Map(_h_allocator, 1, VMA_NULL);
+        VkResult res = pBlock->Map(m_hAllocator, 1, VMA_NULL);
         if (res != VK_SUCCESS)
         {
             return res;
         }
     }
 
-    *pAllocation = _h_allocator->_allocation_object_allocator.Allocate(isMappingAllowed);
-    pBlock->_p_metadata->alloc(allocRequest, suballocType, *pAllocation);
-    (*pAllocation)->init_block_allocation(
+    *pAllocation = m_hAllocator->m_AllocationObjectAllocator.Allocate(isMappingAllowed);
+    pBlock->m_pMetadata->Alloc(allocRequest, suballocType, *pAllocation);
+    (*pAllocation)->InitBlockAllocation(
         pBlock,
         allocRequest.allocHandle,
         alignment,
         allocRequest.size, // Not size, as actual allocation size may be larger than requested!
-        _memory_type_index,
+        m_MemoryTypeIndex,
         suballocType,
         mapped);
-    VMA_HEAVY_ASSERT(pBlock->validate());
+    VMA_HEAVY_ASSERT(pBlock->Validate());
     if (isUserDataString)
-        (*pAllocation)->set_name(_h_allocator, (const char*)pUserData);
+        (*pAllocation)->SetName(m_hAllocator, (const char*)pUserData);
     else
-        (*pAllocation)->set_user_data(_h_allocator, pUserData);
-    _h_allocator->_budget.add_allocation(_h_allocator->memory_type_index_to_heap_index(_memory_type_index), allocRequest.size);
-    if (VMA_DEBUG_INITIALIZE_ALLOCATIONS)
+        (*pAllocation)->SetUserData(m_hAllocator, pUserData);
+    m_hAllocator->m_Budget.AddAllocation(m_hAllocator->MemoryTypeIndexToHeapIndex(m_MemoryTypeIndex), allocRequest.size);
+
+#if VMA_DEBUG_INITIALIZE_ALLOCATIONS
+    m_hAllocator->FillAllocation(*pAllocation, VMA_ALLOCATION_FILL_PATTERN_CREATED);
+#endif
+
+    if (IsCorruptionDetectionEnabled())
     {
-        _h_allocator->fill_allocation(*pAllocation, VMA_ALLOCATION_FILL_PATTERN_CREATED);
-    }
-    if (is_corruption_detection_enabled())
-    {
-        VkResult res = pBlock->write_magic_value_after_allocation(_h_allocator, (*pAllocation)->get_offset(), allocRequest.size);
+        VkResult res = pBlock->WriteMagicValueAfterAllocation(m_hAllocator, (*pAllocation)->GetOffset(), allocRequest.size);
         VMA_ASSERT(res == VK_SUCCESS && "Couldn't map block memory to write magic value.");
     }
     return VK_SUCCESS;
 }
 
-VkResult VmaBlockVector::create_block(VkDeviceSize blockSize, size_t* pNewBlockIndex)
+VkResult VmaBlockVector::CreateBlock(VkDeviceSize blockSize, size_t* pNewBlockIndex)
 {
     VkMemoryAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-    allocInfo.pNext = _p_memory_allocate_next;
-    allocInfo.memoryTypeIndex = _memory_type_index;
+    allocInfo.pNext = m_pMemoryAllocateNext;
+    allocInfo.memoryTypeIndex = m_MemoryTypeIndex;
     allocInfo.allocationSize = blockSize;
 
 #if VMA_BUFFER_DEVICE_ADDRESS
     // Every standalone block can potentially contain a buffer with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT - always enable the feature.
     VkMemoryAllocateFlagsInfoKHR allocFlagsInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO_KHR };
-    if (_h_allocator->_use_khr_buffer_device_address)
+    if (m_hAllocator->m_UseKhrBufferDeviceAddress)
     {
         allocFlagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR;
         VmaPnextChainPushFront(&allocInfo, &allocFlagsInfo);
@@ -11841,10 +12236,10 @@ VkResult VmaBlockVector::create_block(VkDeviceSize blockSize, size_t* pNewBlockI
 
 #if VMA_MEMORY_PRIORITY
     VkMemoryPriorityAllocateInfoEXT priorityInfo = { VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT };
-    if (_h_allocator->_use_ext_memory_priority)
+    if (m_hAllocator->m_UseExtMemoryPriority)
     {
-        VMA_ASSERT(_priority >= 0.F && _priority <= 1.F);
-        priorityInfo.priority = _priority;
+        VMA_ASSERT(m_Priority >= 0.F && m_Priority <= 1.F);
+        priorityInfo.priority = m_Priority;
         VmaPnextChainPushFront(&allocInfo, &priorityInfo);
     }
 #endif // VMA_MEMORY_PRIORITY
@@ -11852,7 +12247,7 @@ VkResult VmaBlockVector::create_block(VkDeviceSize blockSize, size_t* pNewBlockI
 #if VMA_EXTERNAL_MEMORY
     // Attach VkExportMemoryAllocateInfoKHR if necessary.
     VkExportMemoryAllocateInfoKHR exportMemoryAllocInfo = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_KHR };
-    exportMemoryAllocInfo.handleTypes = _h_allocator->get_external_memory_handle_type_flags(_memory_type_index);
+    exportMemoryAllocInfo.handleTypes = m_hAllocator->GetExternalMemoryHandleTypeFlags(m_MemoryTypeIndex);
     if (exportMemoryAllocInfo.handleTypes != 0)
     {
         VmaPnextChainPushFront(&allocInfo, &exportMemoryAllocInfo);
@@ -11860,7 +12255,7 @@ VkResult VmaBlockVector::create_block(VkDeviceSize blockSize, size_t* pNewBlockI
 #endif // VMA_EXTERNAL_MEMORY
 
     VkDeviceMemory mem = VK_NULL_HANDLE;
-    VkResult res = _h_allocator->allocate_vulkan_memory(&allocInfo, &mem);
+    VkResult res = m_hAllocator->AllocateVulkanMemory(&allocInfo, &mem);
     if (res < 0)
     {
         return res;
@@ -11869,32 +12264,32 @@ VkResult VmaBlockVector::create_block(VkDeviceSize blockSize, size_t* pNewBlockI
     // New VkDeviceMemory successfully created.
 
     // Create new Allocation for it.
-    VmaDeviceMemoryBlock* const pBlock = vma_new(_h_allocator, VmaDeviceMemoryBlock)(_h_allocator);
-    pBlock->init(
-        _h_allocator,
-        _h_parent_pool,
-        _memory_type_index,
+    VmaDeviceMemoryBlock* const pBlock = vma_new(m_hAllocator, VmaDeviceMemoryBlock)(m_hAllocator);
+    pBlock->Init(
+        m_hAllocator,
+        m_hParentPool,
+        m_MemoryTypeIndex,
         mem,
         allocInfo.allocationSize,
-        _next_block_id++,
-        _algorithm,
-        _buffer_image_granularity);
+        m_NextBlockId++,
+        m_Algorithm,
+        m_BufferImageGranularity);
 
-    _blocks.push_back(pBlock);
+    m_Blocks.push_back(pBlock);
     if (pNewBlockIndex != VMA_NULL)
     {
-        *pNewBlockIndex = _blocks.size() - 1;
+        *pNewBlockIndex = m_Blocks.size() - 1;
     }
 
     return VK_SUCCESS;
 }
 
-bool VmaBlockVector::has_empty_block()
+bool VmaBlockVector::HasEmptyBlock()
 {
-    for (size_t index = 0, count = _blocks.size(); index < count; ++index)
+    for (size_t index = 0, count = m_Blocks.size(); index < count; ++index)
     {
-        VmaDeviceMemoryBlock* const pBlock = _blocks[index];
-        if (pBlock->_p_metadata->is_empty())
+        VmaDeviceMemoryBlock* const pBlock = m_Blocks[index];
+        if (pBlock->m_pMetadata->IsEmpty())
         {
             return true;
         }
@@ -11903,42 +12298,42 @@ bool VmaBlockVector::has_empty_block()
 }
 
 #if VMA_STATS_STRING_ENABLED
-void VmaBlockVector::print_detailed_map(class VmaJsonWriter& json)
+void VmaBlockVector::PrintDetailedMap(class VmaJsonWriter& json)
 {
-    VmaMutexLockRead lock(_mutex, _h_allocator->_use_mutex);
+    VmaMutexLockRead lock(m_Mutex, m_hAllocator->m_UseMutex);
 
 
-    json.begin_object();
-    for (size_t i = 0; i < _blocks.size(); ++i)
+    json.BeginObject();
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
     {
-        json.begin_string();
-        json.continue_string(_blocks[i]->get_id());
-        json.end_string();
+        json.BeginString();
+        json.ContinueString(m_Blocks[i]->GetId());
+        json.EndString();
 
-        json.begin_object();
-        json.write_string("MapRefCount");
-        json.write_number(_blocks[i]->get_map_ref_count());
+        json.BeginObject();
+        json.WriteString("MapRefCount");
+        json.WriteNumber(m_Blocks[i]->GetMapRefCount());
 
-        _blocks[i]->_p_metadata->print_detailed_map(json);
-        json.end_object();
+        m_Blocks[i]->m_pMetadata->PrintDetailedMap(json);
+        json.EndObject();
     }
-    json.end_object();
+    json.EndObject();
 }
 #endif // VMA_STATS_STRING_ENABLED
 
-VkResult VmaBlockVector::check_corruption()
+VkResult VmaBlockVector::CheckCorruption()
 {
-    if (!is_corruption_detection_enabled())
+    if (!IsCorruptionDetectionEnabled())
     {
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
-    VmaMutexLockRead lock(_mutex, _h_allocator->_use_mutex);
-    for (uint32_t blockIndex = 0; blockIndex < _blocks.size(); ++blockIndex)
+    VmaMutexLockRead lock(m_Mutex, m_hAllocator->m_UseMutex);
+    for (uint32_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
     {
-        VmaDeviceMemoryBlock* const pBlock = _blocks[blockIndex];
+        VmaDeviceMemoryBlock* const pBlock = m_Blocks[blockIndex];
         VMA_ASSERT(pBlock);
-        VkResult res = pBlock->check_corruption(_h_allocator);
+        VkResult res = pBlock->CheckCorruption(m_hAllocator);
         if (res != VK_SUCCESS)
         {
             return res;
@@ -11953,51 +12348,54 @@ VkResult VmaBlockVector::check_corruption()
 VmaDefragmentationContext_T::VmaDefragmentationContext_T(
     VmaAllocator hAllocator,
     const VmaDefragmentationInfo& info)
-    : _max_pass_bytes(info.maxBytesPerPass == 0 ? VK_WHOLE_SIZE : info.maxBytesPerPass),
-    _max_pass_allocations(info.maxAllocationsPerPass == 0 ? UINT32_MAX : info.maxAllocationsPerPass),
-    _break_callback(info.pfnBreakCallback),
-    _break_callback_user_data(info.pBreakCallbackUserData),
-    _move_allocator(hAllocator->get_allocation_callbacks()),
-    _moves(_move_allocator),
-    _algorithm(info.flags & VMA_DEFRAGMENTATION_FLAG_ALGORITHM_MASK)
+    : m_MaxPassBytes(info.maxBytesPerPass == 0 ? VK_WHOLE_SIZE : info.maxBytesPerPass),
+    m_MaxPassAllocations(info.maxAllocationsPerPass == 0 ? UINT32_MAX : info.maxAllocationsPerPass),
+    m_BreakCallback(info.pfnBreakCallback),
+    m_BreakCallbackUserData(info.pBreakCallbackUserData),
+    m_MoveAllocator(hAllocator->GetAllocationCallbacks()),
+    m_Moves(m_MoveAllocator),
+    m_Algorithm(info.flags & VMA_DEFRAGMENTATION_FLAG_ALGORITHM_MASK)
 {
     if (info.pool != VMA_NULL)
     {
-        _block_vector_count = 1;
-        _pool_block_vector = &info.pool->_block_vector;
-        _p_block_vectors = &_pool_block_vector;
-        _pool_block_vector->set_incremental_sort(false);
-        _pool_block_vector->sort_by_free_size();
+        m_BlockVectorCount = 1;
+        m_PoolBlockVector = &info.pool->m_BlockVector;
+        m_pBlockVectors = &m_PoolBlockVector;
+
+        VmaMutexLockWrite lock(m_PoolBlockVector->m_Mutex, hAllocator->m_UseMutex);
+        m_PoolBlockVector->SetIncrementalSort(false);
+        m_PoolBlockVector->SortByFreeSize();
     }
     else
     {
-        _block_vector_count = hAllocator->get_memory_type_count();
-        _pool_block_vector = VMA_NULL;
-        _p_block_vectors = hAllocator->_p_block_vectors;
-        for (uint32_t i = 0; i < _block_vector_count; ++i)
+        m_BlockVectorCount = hAllocator->GetMemoryTypeCount();
+        m_PoolBlockVector = VMA_NULL;
+        m_pBlockVectors = hAllocator->m_pBlockVectors;
+        for (uint32_t i = 0; i < m_BlockVectorCount; ++i)
         {
-            VmaBlockVector* vector = _p_block_vectors[i];
+            VmaBlockVector* vector = m_pBlockVectors[i];
             if (vector != VMA_NULL)
             {
-                vector->set_incremental_sort(false);
-                vector->sort_by_free_size();
+                VmaMutexLockWrite lock(vector->m_Mutex, hAllocator->m_UseMutex);
+                vector->SetIncrementalSort(false);
+                vector->SortByFreeSize();
             }
         }
     }
 
-    switch (_algorithm)
+    switch (m_Algorithm)
     {
     case 0: // Default algorithm
-        _algorithm = VMA_DEFRAGMENTATION_FLAG_ALGORITHM_BALANCED_BIT;
-        _algorithm_state = vma_new_array(hAllocator, StateBalanced, _block_vector_count);
+        m_Algorithm = VMA_DEFRAGMENTATION_FLAG_ALGORITHM_BALANCED_BIT;
+        m_AlgorithmState = vma_new_array(hAllocator, StateBalanced, m_BlockVectorCount);
         break;
     case VMA_DEFRAGMENTATION_FLAG_ALGORITHM_BALANCED_BIT:
-        _algorithm_state = vma_new_array(hAllocator, StateBalanced, _block_vector_count);
+        m_AlgorithmState = vma_new_array(hAllocator, StateBalanced, m_BlockVectorCount);
         break;
     case VMA_DEFRAGMENTATION_FLAG_ALGORITHM_EXTENSIVE_BIT:
-        if (hAllocator->get_buffer_image_granularity() > 1)
+        if (hAllocator->GetBufferImageGranularity() > 1)
         {
-            _algorithm_state = vma_new_array(hAllocator, StateExtensive, _block_vector_count);
+            m_AlgorithmState = vma_new_array(hAllocator, StateExtensive, m_BlockVectorCount);
         }
         break;
     default:
@@ -12007,29 +12405,33 @@ VmaDefragmentationContext_T::VmaDefragmentationContext_T(
 
 VmaDefragmentationContext_T::~VmaDefragmentationContext_T()
 {
-    if (_pool_block_vector != VMA_NULL)
+    if (m_PoolBlockVector != VMA_NULL)
     {
-        _pool_block_vector->set_incremental_sort(true);
+        VmaMutexLockWrite lock(m_PoolBlockVector->m_Mutex, m_PoolBlockVector->m_hAllocator->m_UseMutex);
+        m_PoolBlockVector->SetIncrementalSort(true);
     }
     else
     {
-        for (uint32_t i = 0; i < _block_vector_count; ++i)
+        for (uint32_t i = 0; i < m_BlockVectorCount; ++i)
         {
-            VmaBlockVector* vector = _p_block_vectors[i];
+            VmaBlockVector* vector = m_pBlockVectors[i];
             if (vector != VMA_NULL)
-                vector->set_incremental_sort(true);
+            {
+                VmaMutexLockWrite lock(vector->m_Mutex, vector->m_hAllocator->m_UseMutex);
+                vector->SetIncrementalSort(true);
+            }
         }
     }
 
-    if (_algorithm_state)
+    if (m_AlgorithmState)
     {
-        switch (_algorithm)
+        switch (m_Algorithm)
         {
         case VMA_DEFRAGMENTATION_FLAG_ALGORITHM_BALANCED_BIT:
-            vma_delete_array(_move_allocator._p_callbacks, reinterpret_cast<StateBalanced*>(_algorithm_state), _block_vector_count);
+            vma_delete_array(m_MoveAllocator.m_pCallbacks, reinterpret_cast<StateBalanced*>(m_AlgorithmState), m_BlockVectorCount);
             break;
         case VMA_DEFRAGMENTATION_FLAG_ALGORITHM_EXTENSIVE_BIT:
-            vma_delete_array(_move_allocator._p_callbacks, reinterpret_cast<StateExtensive*>(_algorithm_state), _block_vector_count);
+            vma_delete_array(m_MoveAllocator.m_pCallbacks, reinterpret_cast<StateExtensive*>(m_AlgorithmState), m_BlockVectorCount);
             break;
         default:
             VMA_ASSERT(0);
@@ -12037,43 +12439,43 @@ VmaDefragmentationContext_T::~VmaDefragmentationContext_T()
     }
 }
 
-VkResult VmaDefragmentationContext_T::defragment_pass_begin(VmaDefragmentationPassMoveInfo& moveInfo)
+VkResult VmaDefragmentationContext_T::DefragmentPassBegin(VmaDefragmentationPassMoveInfo& moveInfo)
 {
-    if (_pool_block_vector != VMA_NULL)
+    if (m_PoolBlockVector != VMA_NULL)
     {
-        VmaMutexLockWrite lock(_pool_block_vector->get_mutex(), _pool_block_vector->get_allocator()->_use_mutex);
+        VmaMutexLockWrite lock(m_PoolBlockVector->GetMutex(), m_PoolBlockVector->GetAllocator()->m_UseMutex);
 
-        if (_pool_block_vector->get_block_count() > 1)
-            compute_defragmentation(*_pool_block_vector, 0);
-        else if (_pool_block_vector->get_block_count() == 1)
-            realloc_within_block(*_pool_block_vector, _pool_block_vector->get_block(0));
+        if (m_PoolBlockVector->GetBlockCount() > 1)
+            ComputeDefragmentation(*m_PoolBlockVector, 0);
+        else if (m_PoolBlockVector->GetBlockCount() == 1)
+            ReallocWithinBlock(*m_PoolBlockVector, m_PoolBlockVector->GetBlock(0));
     }
     else
     {
-        for (uint32_t i = 0; i < _block_vector_count; ++i)
+        for (uint32_t i = 0; i < m_BlockVectorCount; ++i)
         {
-            if (_p_block_vectors[i] != VMA_NULL)
+            if (m_pBlockVectors[i] != VMA_NULL)
             {
-                VmaMutexLockWrite lock(_p_block_vectors[i]->get_mutex(), _p_block_vectors[i]->get_allocator()->_use_mutex);
+                VmaMutexLockWrite lock(m_pBlockVectors[i]->GetMutex(), m_pBlockVectors[i]->GetAllocator()->m_UseMutex);
 
-                if (_p_block_vectors[i]->get_block_count() > 1)
+                if (m_pBlockVectors[i]->GetBlockCount() > 1)
                 {
-                    if (compute_defragmentation(*_p_block_vectors[i], i))
+                    if (ComputeDefragmentation(*m_pBlockVectors[i], i))
                         break;
                 }
-                else if (_p_block_vectors[i]->get_block_count() == 1)
+                else if (m_pBlockVectors[i]->GetBlockCount() == 1)
                 {
-                    if (realloc_within_block(*_p_block_vectors[i], _p_block_vectors[i]->get_block(0)))
+                    if (ReallocWithinBlock(*m_pBlockVectors[i], m_pBlockVectors[i]->GetBlock(0)))
                         break;
                 }
             }
         }
     }
 
-    moveInfo.moveCount = static_cast<uint32_t>(_moves.size());
+    moveInfo.moveCount = static_cast<uint32_t>(m_Moves.size());
     if (moveInfo.moveCount > 0)
     {
-        moveInfo.pMoves = _moves.data();
+        moveInfo.pMoves = m_Moves.data();
         return VK_INCOMPLETE;
     }
 
@@ -12081,12 +12483,12 @@ VkResult VmaDefragmentationContext_T::defragment_pass_begin(VmaDefragmentationPa
     return VK_SUCCESS;
 }
 
-VkResult VmaDefragmentationContext_T::defragment_pass_end(VmaDefragmentationPassMoveInfo& moveInfo)
+VkResult VmaDefragmentationContext_T::DefragmentPassEnd(VmaDefragmentationPassMoveInfo& moveInfo)
 {
     VMA_ASSERT(moveInfo.moveCount > 0 ? moveInfo.pMoves != VMA_NULL : true);
 
     VkResult result = VK_SUCCESS;
-    VmaStlAllocator<FragmentedBlock> blockAllocator(_move_allocator._p_callbacks);
+    VmaStlAllocator<FragmentedBlock> blockAllocator(m_MoveAllocator.m_pCallbacks);
     VmaVector<FragmentedBlock, VmaStlAllocator<FragmentedBlock>> immovableBlocks(blockAllocator);
     VmaVector<FragmentedBlock, VmaStlAllocator<FragmentedBlock>> mappedBlocks(blockAllocator);
 
@@ -12094,20 +12496,19 @@ VkResult VmaDefragmentationContext_T::defragment_pass_end(VmaDefragmentationPass
     for (uint32_t i = 0; i < moveInfo.moveCount; ++i)
     {
         VmaDefragmentationMove& move = moveInfo.pMoves[i];
-        size_t prevCount = 0;
-        size_t currentCount = 0;
+        uint32_t freedBlockCount = 0;
         VkDeviceSize freedBlockSize = 0;
 
         uint32_t vectorIndex = 0;
         VmaBlockVector* vector = VMA_NULL;
-        if (_pool_block_vector != VMA_NULL)
+        if (m_PoolBlockVector != VMA_NULL)
         {
-            vector = _pool_block_vector;
+            vector = m_PoolBlockVector;
         }
         else
         {
-            vectorIndex = move.srcAllocation->get_memory_type_index();
-            vector = _p_block_vectors[vectorIndex];
+            vectorIndex = move.srcAllocation->GetMemoryTypeIndex();
+            vector = m_pBlockVectors[vectorIndex];
             VMA_ASSERT(vector != VMA_NULL);
         }
 
@@ -12115,11 +12516,15 @@ VkResult VmaDefragmentationContext_T::defragment_pass_end(VmaDefragmentationPass
         {
         case VMA_DEFRAGMENTATION_MOVE_OPERATION_COPY:
         {
-            uint8_t mapCount = move.srcAllocation->swap_block_allocation(vector->_h_allocator, move.dstTmpAllocation);
+            uint8_t mapCount = 0;
+            {
+                VmaMutexLockWrite swapLock(vector->GetMutex(), vector->GetAllocator()->m_UseMutex);
+                mapCount = move.srcAllocation->SwapBlockAllocation(vector->m_hAllocator, move.dstTmpAllocation);
+            }
             if (mapCount > 0)
             {
-                allocator = vector->_h_allocator;
-                VmaDeviceMemoryBlock* newMapBlock = move.srcAllocation->get_block();
+                allocator = vector->m_hAllocator;
+                VmaDeviceMemoryBlock* newMapBlock = move.srcAllocation->GetBlock();
                 bool notPresent = true;
                 for (FragmentedBlock& block : mappedBlocks)
                 {
@@ -12134,28 +12539,19 @@ VkResult VmaDefragmentationContext_T::defragment_pass_end(VmaDefragmentationPass
                     mappedBlocks.push_back({ mapCount, newMapBlock });
             }
 
-            // Scope for locks, Free have it's own lock
-            {
-                VmaMutexLockRead lock(vector->get_mutex(), vector->get_allocator()->_use_mutex);
-                prevCount = vector->get_block_count();
-                freedBlockSize = move.dstTmpAllocation->get_block()->_p_metadata->get_size();
-            }
-            vector->free(move.dstTmpAllocation);
-            {
-                VmaMutexLockRead lock(vector->get_mutex(), vector->get_allocator()->_use_mutex);
-                currentCount = vector->get_block_count();
-            }
+            freedBlockSize = vector->Free(move.dstTmpAllocation);
+            freedBlockCount = freedBlockSize != 0 ? 1 : 0;
 
             result = VK_INCOMPLETE;
             break;
         }
         case VMA_DEFRAGMENTATION_MOVE_OPERATION_IGNORE:
         {
-            _pass_stats.bytesMoved -= move.srcAllocation->get_size();
-            --_pass_stats.allocationsMoved;
-            vector->free(move.dstTmpAllocation);
+            m_PassStats.bytesMoved -= move.srcAllocation->GetSize();
+            --m_PassStats.allocationsMoved;
+            vector->Free(move.dstTmpAllocation);
 
-            VmaDeviceMemoryBlock* newBlock = move.srcAllocation->get_block();
+            VmaDeviceMemoryBlock* newBlock = move.srcAllocation->GetBlock();
             bool notPresent = true;
             for (const FragmentedBlock& block : immovableBlocks)
             {
@@ -12171,31 +12567,19 @@ VkResult VmaDefragmentationContext_T::defragment_pass_end(VmaDefragmentationPass
         }
         case VMA_DEFRAGMENTATION_MOVE_OPERATION_DESTROY:
         {
-            _pass_stats.bytesMoved -= move.srcAllocation->get_size();
-            --_pass_stats.allocationsMoved;
-            // Scope for locks, Free have it's own lock
+            m_PassStats.bytesMoved -= move.srcAllocation->GetSize();
+            --m_PassStats.allocationsMoved;
+            VkDeviceSize blockSize = vector->Free(move.srcAllocation);
+            if (blockSize != 0)
             {
-                VmaMutexLockRead lock(vector->get_mutex(), vector->get_allocator()->_use_mutex);
-                prevCount = vector->get_block_count();
-                freedBlockSize = move.srcAllocation->get_block()->_p_metadata->get_size();
+                freedBlockSize += blockSize;
+                ++freedBlockCount;
             }
-            vector->free(move.srcAllocation);
+            blockSize = vector->Free(move.dstTmpAllocation);
+            if (blockSize != 0)
             {
-                VmaMutexLockRead lock(vector->get_mutex(), vector->get_allocator()->_use_mutex);
-                currentCount = vector->get_block_count();
-            }
-            freedBlockSize *= prevCount - currentCount;
-
-            VkDeviceSize dstBlockSize = SIZE_MAX;
-            {
-                VmaMutexLockRead lock(vector->get_mutex(), vector->get_allocator()->_use_mutex);
-                dstBlockSize = move.dstTmpAllocation->get_block()->_p_metadata->get_size();
-            }
-            vector->free(move.dstTmpAllocation);
-            {
-                VmaMutexLockRead lock(vector->get_mutex(), vector->get_allocator()->_use_mutex);
-                freedBlockSize += dstBlockSize * (currentCount - vector->get_block_count());
-                currentCount = vector->get_block_count();
+                freedBlockSize += blockSize;
+                ++freedBlockCount;
             }
 
             result = VK_INCOMPLETE;
@@ -12205,26 +12589,30 @@ VkResult VmaDefragmentationContext_T::defragment_pass_end(VmaDefragmentationPass
             VMA_ASSERT(0);
         }
 
-        if (prevCount > currentCount)
+        if (freedBlockCount > 0)
         {
-            size_t freedBlocks = prevCount - currentCount;
-            _pass_stats.deviceMemoryBlocksFreed += static_cast<uint32_t>(freedBlocks);
-            _pass_stats.bytesFreed += freedBlockSize;
+            m_PassStats.deviceMemoryBlocksFreed += freedBlockCount;
+            m_PassStats.bytesFreed += freedBlockSize;
         }
 
-        if(_algorithm == VMA_DEFRAGMENTATION_FLAG_ALGORITHM_EXTENSIVE_BIT &&
-            _algorithm_state != VMA_NULL)
+        if(m_Algorithm == VMA_DEFRAGMENTATION_FLAG_ALGORITHM_EXTENSIVE_BIT &&
+            m_AlgorithmState != VMA_NULL)
         {
             // Avoid unnecessary tries to allocate when new free block is available
-            StateExtensive& state = reinterpret_cast<StateExtensive*>(_algorithm_state)[vectorIndex];
+            StateExtensive& state = reinterpret_cast<StateExtensive*>(m_AlgorithmState)[vectorIndex];
             if (state.firstFreeBlock != SIZE_MAX)
             {
-                const size_t diff = prevCount - currentCount;
+                const size_t diff = freedBlockCount;
                 if (state.firstFreeBlock >= diff)
                 {
                     state.firstFreeBlock -= diff;
-                    if (state.firstFreeBlock != 0)
-                        state.firstFreeBlock -= vector->get_block(state.firstFreeBlock - 1)->_p_metadata->is_empty();
+                    VmaMutexLockRead lock(vector->GetMutex(), vector->GetAllocator()->m_UseMutex);
+                    state.firstFreeBlock = VMA_MIN(state.firstFreeBlock, vector->GetBlockCount());
+                    if (state.firstFreeBlock != 0 &&
+                        vector->GetBlock(state.firstFreeBlock - 1)->m_pMetadata->IsEmpty())
+                    {
+                        --state.firstFreeBlock;
+                    }
                 }
                 else
                     state.firstFreeBlock = 0;
@@ -12233,45 +12621,45 @@ VkResult VmaDefragmentationContext_T::defragment_pass_end(VmaDefragmentationPass
     }
     moveInfo.moveCount = 0;
     moveInfo.pMoves = VMA_NULL;
-    _moves.clear();
+    m_Moves.clear();
 
     // Update stats
-    _global_stats.allocationsMoved += _pass_stats.allocationsMoved;
-    _global_stats.bytesFreed += _pass_stats.bytesFreed;
-    _global_stats.bytesMoved += _pass_stats.bytesMoved;
-    _global_stats.deviceMemoryBlocksFreed += _pass_stats.deviceMemoryBlocksFreed;
-    _pass_stats = { 0 };
+    m_GlobalStats.allocationsMoved += m_PassStats.allocationsMoved;
+    m_GlobalStats.bytesFreed += m_PassStats.bytesFreed;
+    m_GlobalStats.bytesMoved += m_PassStats.bytesMoved;
+    m_GlobalStats.deviceMemoryBlocksFreed += m_PassStats.deviceMemoryBlocksFreed;
+    m_PassStats = { 0 };
 
     // Move blocks with immovable allocations according to algorithm
     if (!immovableBlocks.empty())
     {
         do
         {
-            if(_algorithm == VMA_DEFRAGMENTATION_FLAG_ALGORITHM_EXTENSIVE_BIT)
+            if(m_Algorithm == VMA_DEFRAGMENTATION_FLAG_ALGORITHM_EXTENSIVE_BIT)
             {
-                if (_algorithm_state != VMA_NULL)
+                if (m_AlgorithmState != VMA_NULL)
                 {
                     bool swapped = false;
                     // Move to the start of free blocks range
                     for (const FragmentedBlock& block : immovableBlocks)
                     {
-                        StateExtensive& state = reinterpret_cast<StateExtensive*>(_algorithm_state)[block.data];
+                        StateExtensive& state = reinterpret_cast<StateExtensive*>(m_AlgorithmState)[block.data];
                         if (state.operation != StateExtensive::Operation::Cleanup)
                         {
-                            VmaBlockVector* vector = _p_block_vectors[block.data];
-                            VmaMutexLockWrite lock(vector->get_mutex(), vector->get_allocator()->_use_mutex);
+                            VmaBlockVector* vector = m_pBlockVectors[block.data];
+                            VmaMutexLockWrite lock(vector->GetMutex(), vector->GetAllocator()->m_UseMutex);
 
-                            for (size_t i = 0, count = vector->get_block_count() - _immovable_block_count; i < count; ++i)
+                            for (size_t i = 0, count = vector->GetBlockCount() - m_ImmovableBlockCount; i < count; ++i)
                             {
-                                if (vector->get_block(i) == block.block)
+                                if (vector->GetBlock(i) == block.block)
                                 {
-                                    std::swap(vector->_blocks[i], vector->_blocks[vector->get_block_count() - ++_immovable_block_count]);
+                                    std::swap(vector->m_Blocks[i], vector->m_Blocks[vector->GetBlockCount() - ++m_ImmovableBlockCount]);
                                     if (state.firstFreeBlock != SIZE_MAX)
                                     {
                                         if (i + 1 < state.firstFreeBlock)
                                         {
                                             if (state.firstFreeBlock > 1)
-                                                std::swap(vector->_blocks[i], vector->_blocks[--state.firstFreeBlock]);
+                                                std::swap(vector->m_Blocks[i], vector->m_Blocks[--state.firstFreeBlock]);
                                             else
                                                 --state.firstFreeBlock;
                                         }
@@ -12291,14 +12679,14 @@ VkResult VmaDefragmentationContext_T::defragment_pass_end(VmaDefragmentationPass
             // Move to the beginning
             for (const FragmentedBlock& block : immovableBlocks)
             {
-                VmaBlockVector* vector = _p_block_vectors[block.data];
-                VmaMutexLockWrite lock(vector->get_mutex(), vector->get_allocator()->_use_mutex);
+                VmaBlockVector* vector = m_pBlockVectors[block.data];
+                VmaMutexLockWrite lock(vector->GetMutex(), vector->GetAllocator()->m_UseMutex);
 
-                for (size_t i = _immovable_block_count; i < vector->get_block_count(); ++i)
+                for (size_t i = m_ImmovableBlockCount; i < vector->GetBlockCount(); ++i)
                 {
-                    if (vector->get_block(i) == block.block)
+                    if (vector->GetBlock(i) == block.block)
                     {
-                        std::swap(vector->_blocks[i], vector->_blocks[_immovable_block_count++]);
+                        std::swap(vector->m_Blocks[i], vector->m_Blocks[m_ImmovableBlockCount++]);
                         break;
                     }
                 }
@@ -12315,86 +12703,86 @@ VkResult VmaDefragmentationContext_T::defragment_pass_end(VmaDefragmentationPass
     return result;
 }
 
-bool VmaDefragmentationContext_T::compute_defragmentation(VmaBlockVector& vector, size_t index)
+bool VmaDefragmentationContext_T::ComputeDefragmentation(VmaBlockVector& vector, size_t index)
 {
-    switch (_algorithm)
+    switch (m_Algorithm)
     {
     case VMA_DEFRAGMENTATION_FLAG_ALGORITHM_FAST_BIT:
-        return compute_defragmentation_fast(vector);
+        return ComputeDefragmentation_Fast(vector);
     case VMA_DEFRAGMENTATION_FLAG_ALGORITHM_BALANCED_BIT:
-        return compute_defragmentation_balanced(vector, index, true);
+        return ComputeDefragmentation_Balanced(vector, index, true);
     case VMA_DEFRAGMENTATION_FLAG_ALGORITHM_FULL_BIT:
-        return compute_defragmentation_full(vector);
+        return ComputeDefragmentation_Full(vector);
     case VMA_DEFRAGMENTATION_FLAG_ALGORITHM_EXTENSIVE_BIT:
-        return compute_defragmentation_extensive(vector, index);
+        return ComputeDefragmentation_Extensive(vector, index);
     default:
         VMA_ASSERT(0);
-        return compute_defragmentation_balanced(vector, index, true);
+        return ComputeDefragmentation_Balanced(vector, index, true);
     }
 }
 
-VmaDefragmentationContext_T::MoveAllocationData VmaDefragmentationContext_T::get_move_data(
+VmaDefragmentationContext_T::MoveAllocationData VmaDefragmentationContext_T::GetMoveData(
     VmaAllocHandle handle, VmaBlockMetadata* metadata)
 {
     MoveAllocationData moveData;
-    moveData.move.srcAllocation = (VmaAllocation)metadata->get_allocation_user_data(handle);
-    moveData.size = moveData.move.srcAllocation->get_size();
-    moveData.alignment = moveData.move.srcAllocation->get_alignment();
-    moveData.type = moveData.move.srcAllocation->get_suballocation_type();
+    moveData.move.srcAllocation = (VmaAllocation)metadata->GetAllocationUserData(handle);
+    moveData.size = moveData.move.srcAllocation->GetSize();
+    moveData.alignment = moveData.move.srcAllocation->GetAlignment();
+    moveData.type = moveData.move.srcAllocation->GetSuballocationType();
     moveData.flags = 0;
 
-    if (moveData.move.srcAllocation->is_persistent_map())
+    if (moveData.move.srcAllocation->IsPersistentMap())
         moveData.flags |= VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    if (moveData.move.srcAllocation->is_mapping_allowed())
+    if (moveData.move.srcAllocation->IsMappingAllowed())
         moveData.flags |= VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
 
     return moveData;
 }
 
-VmaDefragmentationContext_T::CounterStatus VmaDefragmentationContext_T::check_counters(VkDeviceSize bytes)
+VmaDefragmentationContext_T::CounterStatus VmaDefragmentationContext_T::CheckCounters(VkDeviceSize bytes)
 {
     // Check custom criteria if exists
-    if (_break_callback && _break_callback(_break_callback_user_data))
+    if (m_BreakCallback && m_BreakCallback(m_BreakCallbackUserData))
         return CounterStatus::End;
 
     // Ignore allocation if will exceed max size for copy
-    if (_pass_stats.bytesMoved + bytes > _max_pass_bytes)
+    if (m_PassStats.bytesMoved + bytes > m_MaxPassBytes)
     {
-        if (++_ignored_allocs < MAX_ALLOCS_TO_IGNORE)
+        if (++m_IgnoredAllocs < MAX_ALLOCS_TO_IGNORE)
             return CounterStatus::Ignore;
         return CounterStatus::End;
     }
 
-    _ignored_allocs = 0;
+    m_IgnoredAllocs = 0;
     return CounterStatus::Pass;
 }
 
-bool VmaDefragmentationContext_T::increment_counters(VkDeviceSize bytes)
+bool VmaDefragmentationContext_T::IncrementCounters(VkDeviceSize bytes)
 {
-    _pass_stats.bytesMoved += bytes;
+    m_PassStats.bytesMoved += bytes;
     // Early return when max found
-    if (++_pass_stats.allocationsMoved >= _max_pass_allocations || _pass_stats.bytesMoved >= _max_pass_bytes)
+    if (++m_PassStats.allocationsMoved >= m_MaxPassAllocations || m_PassStats.bytesMoved >= m_MaxPassBytes)
     {
-        VMA_ASSERT((_pass_stats.allocationsMoved == _max_pass_allocations ||
-            _pass_stats.bytesMoved == _max_pass_bytes) && "Exceeded maximal pass threshold!");
+        VMA_ASSERT((m_PassStats.allocationsMoved == m_MaxPassAllocations ||
+            m_PassStats.bytesMoved == m_MaxPassBytes) && "Exceeded maximal pass threshold!");
         return true;
     }
     return false;
 }
 
-bool VmaDefragmentationContext_T::realloc_within_block(VmaBlockVector& vector, VmaDeviceMemoryBlock* block)
+bool VmaDefragmentationContext_T::ReallocWithinBlock(VmaBlockVector& vector, VmaDeviceMemoryBlock* block)
 {
-    VmaBlockMetadata* metadata = block->_p_metadata;
+    VmaBlockMetadata* metadata = block->m_pMetadata;
 
-    for (VmaAllocHandle handle = metadata->get_allocation_list_begin();
+    for (VmaAllocHandle handle = metadata->GetAllocationListBegin();
         handle != VK_NULL_HANDLE;
-        handle = metadata->get_next_allocation(handle))
+        handle = metadata->GetNextAllocation(handle))
     {
-        MoveAllocationData moveData = get_move_data(handle, metadata);
+        MoveAllocationData moveData = GetMoveData(handle, metadata);
         // Ignore newly created allocations by defragmentation algorithm
-        if (moveData.move.srcAllocation->get_user_data() == this)
+        if (moveData.move.srcAllocation->GetUserData() == this)
             continue;
-        switch (check_counters(moveData.move.srcAllocation->get_size()))
+        switch (CheckCounters(moveData.move.srcAllocation->GetSize()))
         {
         case CounterStatus::Ignore:
             continue;
@@ -12406,11 +12794,11 @@ bool VmaDefragmentationContext_T::realloc_within_block(VmaBlockVector& vector, V
             VMA_ASSERT(0);
         }
 
-        VkDeviceSize offset = moveData.move.srcAllocation->get_offset();
-        if (offset != 0 && metadata->get_sum_free_size() >= moveData.size)
+        VkDeviceSize offset = moveData.move.srcAllocation->GetOffset();
+        if (offset != 0 && metadata->GetSumFreeSize() >= moveData.size)
         {
             VmaAllocationRequest request = {};
-            if (metadata->create_allocation_request(
+            if (metadata->CreateAllocationRequest(
                 moveData.size,
                 moveData.alignment,
                 false,
@@ -12418,9 +12806,9 @@ bool VmaDefragmentationContext_T::realloc_within_block(VmaBlockVector& vector, V
                 VMA_ALLOCATION_CREATE_STRATEGY_MIN_OFFSET_BIT,
                 &request))
             {
-                if (metadata->get_allocation_offset(request.allocHandle) < offset)
+                if (metadata->GetAllocationOffset(request.allocHandle) < offset)
                 {
-                    if (vector.commit_allocation_request(
+                    if (vector.CommitAllocationRequest(
                         request,
                         block,
                         moveData.alignment,
@@ -12429,8 +12817,8 @@ bool VmaDefragmentationContext_T::realloc_within_block(VmaBlockVector& vector, V
                         moveData.type,
                         &moveData.move.dstTmpAllocation) == VK_SUCCESS)
                     {
-                        _moves.push_back(moveData.move);
-                        if (increment_counters(moveData.size))
+                        m_Moves.push_back(moveData.move);
+                        if (IncrementCounters(moveData.size))
                             return true;
                     }
                 }
@@ -12440,14 +12828,14 @@ bool VmaDefragmentationContext_T::realloc_within_block(VmaBlockVector& vector, V
     return false;
 }
 
-bool VmaDefragmentationContext_T::alloc_in_other_block(size_t start, size_t end, MoveAllocationData& data, VmaBlockVector& vector)
+bool VmaDefragmentationContext_T::AllocInOtherBlock(size_t start, size_t end, MoveAllocationData& data, VmaBlockVector& vector)
 {
     for (; start < end; ++start)
     {
-        VmaDeviceMemoryBlock* dstBlock = vector.get_block(start);
-        if (dstBlock->_p_metadata->get_sum_free_size() >= data.size)
+        VmaDeviceMemoryBlock* dstBlock = vector.GetBlock(start);
+        if (dstBlock->m_pMetadata->GetSumFreeSize() >= data.size)
         {
-            if (vector.allocate_from_block(dstBlock,
+            if (vector.AllocateFromBlock(dstBlock,
                 data.size,
                 data.alignment,
                 data.flags,
@@ -12456,8 +12844,8 @@ bool VmaDefragmentationContext_T::alloc_in_other_block(size_t start, size_t end,
                 0,
                 &data.move.dstTmpAllocation) == VK_SUCCESS)
             {
-                _moves.push_back(data.move);
-                if (increment_counters(data.size))
+                m_Moves.push_back(data.move);
+                if (IncrementCounters(data.size))
                     return true;
                 break;
             }
@@ -12466,24 +12854,24 @@ bool VmaDefragmentationContext_T::alloc_in_other_block(size_t start, size_t end,
     return false;
 }
 
-bool VmaDefragmentationContext_T::compute_defragmentation_fast(VmaBlockVector& vector)
+bool VmaDefragmentationContext_T::ComputeDefragmentation_Fast(VmaBlockVector& vector)
 {
     // Move only between blocks
 
     // Go through allocations in last blocks and try to fit them inside first ones
-    for (size_t i = vector.get_block_count() - 1; i > _immovable_block_count; --i)
+    for (size_t i = vector.GetBlockCount() - 1; i > m_ImmovableBlockCount; --i)
     {
-        VmaBlockMetadata* metadata = vector.get_block(i)->_p_metadata;
+        VmaBlockMetadata* metadata = vector.GetBlock(i)->m_pMetadata;
 
-        for (VmaAllocHandle handle = metadata->get_allocation_list_begin();
+        for (VmaAllocHandle handle = metadata->GetAllocationListBegin();
             handle != VK_NULL_HANDLE;
-            handle = metadata->get_next_allocation(handle))
+            handle = metadata->GetNextAllocation(handle))
         {
-            MoveAllocationData moveData = get_move_data(handle, metadata);
+            MoveAllocationData moveData = GetMoveData(handle, metadata);
             // Ignore newly created allocations by defragmentation algorithm
-            if (moveData.move.srcAllocation->get_user_data() == this)
+            if (moveData.move.srcAllocation->GetUserData() == this)
                 continue;
-            switch (check_counters(moveData.move.srcAllocation->get_size()))
+            switch (CheckCounters(moveData.move.srcAllocation->GetSize()))
             {
             case CounterStatus::Ignore:
                 continue;
@@ -12496,41 +12884,41 @@ bool VmaDefragmentationContext_T::compute_defragmentation_fast(VmaBlockVector& v
             }
 
             // Check all previous blocks for free space
-            if (alloc_in_other_block(0, i, moveData, vector))
+            if (AllocInOtherBlock(0, i, moveData, vector))
                 return true;
         }
     }
     return false;
 }
 
-bool VmaDefragmentationContext_T::compute_defragmentation_balanced(VmaBlockVector& vector, size_t index, bool update)
+bool VmaDefragmentationContext_T::ComputeDefragmentation_Balanced(VmaBlockVector& vector, size_t index, bool update)
 {
     // Go over every allocation and try to fit it in previous blocks at lowest offsets,
     // if not possible: realloc within single block to minimize offset (exclude offset == 0),
     // but only if there are noticeable gaps between them (some heuristic, ex. average size of allocation in block)
-    VMA_ASSERT(_algorithm_state != VMA_NULL);
+    VMA_ASSERT(m_AlgorithmState != VMA_NULL);
 
-    StateBalanced& vectorState = reinterpret_cast<StateBalanced*>(_algorithm_state)[index];
+    StateBalanced& vectorState = reinterpret_cast<StateBalanced*>(m_AlgorithmState)[index];
     if (update && vectorState.avgAllocSize == UINT64_MAX)
-        update_vector_statistics(vector, vectorState);
+        UpdateVectorStatistics(vector, vectorState);
 
-    const size_t startMoveCount = _moves.size();
+    const size_t startMoveCount = m_Moves.size();
     VkDeviceSize minimalFreeRegion = vectorState.avgFreeSize / 2;
-    for (size_t i = vector.get_block_count() - 1; i > _immovable_block_count; --i)
+    for (size_t i = vector.GetBlockCount() - 1; i > m_ImmovableBlockCount; --i)
     {
-        VmaDeviceMemoryBlock* block = vector.get_block(i);
-        VmaBlockMetadata* metadata = block->_p_metadata;
+        VmaDeviceMemoryBlock* block = vector.GetBlock(i);
+        VmaBlockMetadata* metadata = block->m_pMetadata;
         VkDeviceSize prevFreeRegionSize = 0;
 
-        for (VmaAllocHandle handle = metadata->get_allocation_list_begin();
+        for (VmaAllocHandle handle = metadata->GetAllocationListBegin();
             handle != VK_NULL_HANDLE;
-            handle = metadata->get_next_allocation(handle))
+            handle = metadata->GetNextAllocation(handle))
         {
-            MoveAllocationData moveData = get_move_data(handle, metadata);
+            MoveAllocationData moveData = GetMoveData(handle, metadata);
             // Ignore newly created allocations by defragmentation algorithm
-            if (moveData.move.srcAllocation->get_user_data() == this)
+            if (moveData.move.srcAllocation->GetUserData() == this)
                 continue;
-            switch (check_counters(moveData.move.srcAllocation->get_size()))
+            switch (CheckCounters(moveData.move.srcAllocation->GetSize()))
             {
             case CounterStatus::Ignore:
                 continue;
@@ -12543,14 +12931,14 @@ bool VmaDefragmentationContext_T::compute_defragmentation_balanced(VmaBlockVecto
             }
 
             // Check all previous blocks for free space
-            const size_t prevMoveCount = _moves.size();
-            if (alloc_in_other_block(0, i, moveData, vector))
+            const size_t prevMoveCount = m_Moves.size();
+            if (AllocInOtherBlock(0, i, moveData, vector))
                 return true;
 
-            VkDeviceSize nextFreeRegionSize = metadata->get_next_free_region_size(handle);
+            VkDeviceSize nextFreeRegionSize = metadata->GetNextFreeRegionSize(handle);
             // If no room found then realloc within block for lower offset
-            VkDeviceSize offset = moveData.move.srcAllocation->get_offset();
-            if (prevMoveCount == _moves.size() && offset != 0 && metadata->get_sum_free_size() >= moveData.size)
+            VkDeviceSize offset = moveData.move.srcAllocation->GetOffset();
+            if (prevMoveCount == m_Moves.size() && offset != 0 && metadata->GetSumFreeSize() >= moveData.size)
             {
                 // Check if realloc will make sense
                 if (prevFreeRegionSize >= minimalFreeRegion ||
@@ -12559,7 +12947,7 @@ bool VmaDefragmentationContext_T::compute_defragmentation_balanced(VmaBlockVecto
                     moveData.size <= vectorState.avgAllocSize)
                 {
                     VmaAllocationRequest request = {};
-                    if (metadata->create_allocation_request(
+                    if (metadata->CreateAllocationRequest(
                         moveData.size,
                         moveData.alignment,
                         false,
@@ -12567,9 +12955,9 @@ bool VmaDefragmentationContext_T::compute_defragmentation_balanced(VmaBlockVecto
                         VMA_ALLOCATION_CREATE_STRATEGY_MIN_OFFSET_BIT,
                         &request))
                     {
-                        if (metadata->get_allocation_offset(request.allocHandle) < offset)
+                        if (metadata->GetAllocationOffset(request.allocHandle) < offset)
                         {
-                            if (vector.commit_allocation_request(
+                            if (vector.CommitAllocationRequest(
                                 request,
                                 block,
                                 moveData.alignment,
@@ -12578,8 +12966,8 @@ bool VmaDefragmentationContext_T::compute_defragmentation_balanced(VmaBlockVecto
                                 moveData.type,
                                 &moveData.move.dstTmpAllocation) == VK_SUCCESS)
                             {
-                                _moves.push_back(moveData.move);
-                                if (increment_counters(moveData.size))
+                                m_Moves.push_back(moveData.move);
+                                if (IncrementCounters(moveData.size))
                                     return true;
                             }
                         }
@@ -12591,33 +12979,33 @@ bool VmaDefragmentationContext_T::compute_defragmentation_balanced(VmaBlockVecto
     }
 
     // No moves performed, update statistics to current vector state
-    if (startMoveCount == _moves.size() && !update)
+    if (startMoveCount == m_Moves.size() && !update)
     {
         vectorState.avgAllocSize = UINT64_MAX;
-        return compute_defragmentation_balanced(vector, index, false);
+        return ComputeDefragmentation_Balanced(vector, index, false);
     }
     return false;
 }
 
-bool VmaDefragmentationContext_T::compute_defragmentation_full(VmaBlockVector& vector)
+bool VmaDefragmentationContext_T::ComputeDefragmentation_Full(VmaBlockVector& vector)
 {
     // Go over every allocation and try to fit it in previous blocks at lowest offsets,
     // if not possible: realloc within single block to minimize offset (exclude offset == 0)
 
-    for (size_t i = vector.get_block_count() - 1; i > _immovable_block_count; --i)
+    for (size_t i = vector.GetBlockCount() - 1; i > m_ImmovableBlockCount; --i)
     {
-        VmaDeviceMemoryBlock* block = vector.get_block(i);
-        VmaBlockMetadata* metadata = block->_p_metadata;
+        VmaDeviceMemoryBlock* block = vector.GetBlock(i);
+        VmaBlockMetadata* metadata = block->m_pMetadata;
 
-        for (VmaAllocHandle handle = metadata->get_allocation_list_begin();
+        for (VmaAllocHandle handle = metadata->GetAllocationListBegin();
             handle != VK_NULL_HANDLE;
-            handle = metadata->get_next_allocation(handle))
+            handle = metadata->GetNextAllocation(handle))
         {
-            MoveAllocationData moveData = get_move_data(handle, metadata);
+            MoveAllocationData moveData = GetMoveData(handle, metadata);
             // Ignore newly created allocations by defragmentation algorithm
-            if (moveData.move.srcAllocation->get_user_data() == this)
+            if (moveData.move.srcAllocation->GetUserData() == this)
                 continue;
-            switch (check_counters(moveData.move.srcAllocation->get_size()))
+            switch (CheckCounters(moveData.move.srcAllocation->GetSize()))
             {
             case CounterStatus::Ignore:
                 continue;
@@ -12630,16 +13018,16 @@ bool VmaDefragmentationContext_T::compute_defragmentation_full(VmaBlockVector& v
             }
 
             // Check all previous blocks for free space
-            const size_t prevMoveCount = _moves.size();
-            if (alloc_in_other_block(0, i, moveData, vector))
+            const size_t prevMoveCount = m_Moves.size();
+            if (AllocInOtherBlock(0, i, moveData, vector))
                 return true;
 
             // If no room found then realloc within block for lower offset
-            VkDeviceSize offset = moveData.move.srcAllocation->get_offset();
-            if (prevMoveCount == _moves.size() && offset != 0 && metadata->get_sum_free_size() >= moveData.size)
+            VkDeviceSize offset = moveData.move.srcAllocation->GetOffset();
+            if (prevMoveCount == m_Moves.size() && offset != 0 && metadata->GetSumFreeSize() >= moveData.size)
             {
                 VmaAllocationRequest request = {};
-                if (metadata->create_allocation_request(
+                if (metadata->CreateAllocationRequest(
                     moveData.size,
                     moveData.alignment,
                     false,
@@ -12647,9 +13035,9 @@ bool VmaDefragmentationContext_T::compute_defragmentation_full(VmaBlockVector& v
                     VMA_ALLOCATION_CREATE_STRATEGY_MIN_OFFSET_BIT,
                     &request))
                 {
-                    if (metadata->get_allocation_offset(request.allocHandle) < offset)
+                    if (metadata->GetAllocationOffset(request.allocHandle) < offset)
                     {
-                        if (vector.commit_allocation_request(
+                        if (vector.CommitAllocationRequest(
                             request,
                             block,
                             moveData.alignment,
@@ -12658,8 +13046,8 @@ bool VmaDefragmentationContext_T::compute_defragmentation_full(VmaBlockVector& v
                             moveData.type,
                             &moveData.move.dstTmpAllocation) == VK_SUCCESS)
                         {
-                            _moves.push_back(moveData.move);
-                            if (increment_counters(moveData.size))
+                            m_Moves.push_back(moveData.move);
+                            if (IncrementCounters(moveData.size))
                                 return true;
                         }
                     }
@@ -12670,17 +13058,22 @@ bool VmaDefragmentationContext_T::compute_defragmentation_full(VmaBlockVector& v
     return false;
 }
 
-bool VmaDefragmentationContext_T::compute_defragmentation_extensive(VmaBlockVector& vector, size_t index)
+bool VmaDefragmentationContext_T::ComputeDefragmentation_Extensive(VmaBlockVector& vector, size_t index)
 {
     // First free single block, then populate it to the brim, then free another block, and so on
 
     // Fallback to previous algorithm since without granularity conflicts it can achieve max packing
-    if (vector._buffer_image_granularity == 1)
-        return compute_defragmentation_full(vector);
+    if (vector.m_BufferImageGranularity == 1)
+        return ComputeDefragmentation_Full(vector);
 
-    VMA_ASSERT(_algorithm_state != VMA_NULL);
+    VMA_ASSERT(m_AlgorithmState != VMA_NULL);
 
-    StateExtensive& vectorState = reinterpret_cast<StateExtensive*>(_algorithm_state)[index];
+    StateExtensive& vectorState = reinterpret_cast<StateExtensive*>(m_AlgorithmState)[index];
+    if (vectorState.firstFreeBlock != SIZE_MAX)
+    {
+        // Other threads may have added or removed blocks between defragmentation passes.
+        vectorState.firstFreeBlock = VMA_MIN(vectorState.firstFreeBlock, vector.GetBlockCount());
+    }
 
     bool texturePresent = false;
     bool bufferPresent = false;
@@ -12689,28 +13082,28 @@ bool VmaDefragmentationContext_T::compute_defragmentation_extensive(VmaBlockVect
     {
     case StateExtensive::Operation::Done: // Vector defragmented
         return false;
-    case StateExtensive::Operation::find_free_blockBuffer:
-    case StateExtensive::Operation::find_free_blockTexture:
-    case StateExtensive::Operation::find_free_blockAll:
+    case StateExtensive::Operation::FindFreeBlockBuffer:
+    case StateExtensive::Operation::FindFreeBlockTexture:
+    case StateExtensive::Operation::FindFreeBlockAll:
     {
         // No more blocks to free, just perform fast realloc and move to cleanup
         if (vectorState.firstFreeBlock == 0)
         {
             vectorState.operation = StateExtensive::Operation::Cleanup;
-            return compute_defragmentation_fast(vector);
+            return ComputeDefragmentation_Fast(vector);
         }
 
         // No free blocks, have to clear last one
-        size_t last = (vectorState.firstFreeBlock == SIZE_MAX ? vector.get_block_count() : vectorState.firstFreeBlock) - 1;
-        VmaBlockMetadata* freeMetadata = vector.get_block(last)->_p_metadata;
+        size_t last = (vectorState.firstFreeBlock == SIZE_MAX ? vector.GetBlockCount() : vectorState.firstFreeBlock) - 1;
+        VmaBlockMetadata* freeMetadata = vector.GetBlock(last)->m_pMetadata;
 
-        const size_t prevMoveCount = _moves.size();
-        for (VmaAllocHandle handle = freeMetadata->get_allocation_list_begin();
+        const size_t prevMoveCount = m_Moves.size();
+        for (VmaAllocHandle handle = freeMetadata->GetAllocationListBegin();
             handle != VK_NULL_HANDLE;
-            handle = freeMetadata->get_next_allocation(handle))
+            handle = freeMetadata->GetNextAllocation(handle))
         {
-            MoveAllocationData moveData = get_move_data(handle, freeMetadata);
-            switch (check_counters(moveData.move.srcAllocation->get_size()))
+            MoveAllocationData moveData = GetMoveData(handle, freeMetadata);
+            switch (CheckCounters(moveData.move.srcAllocation->GetSize()))
             {
             case CounterStatus::Ignore:
                 continue;
@@ -12723,44 +13116,44 @@ bool VmaDefragmentationContext_T::compute_defragmentation_extensive(VmaBlockVect
             }
 
             // Check all previous blocks for free space
-            if (alloc_in_other_block(0, last, moveData, vector))
+            if (AllocInOtherBlock(0, last, moveData, vector))
             {
                 // Full clear performed already
-                if (prevMoveCount != _moves.size() && freeMetadata->get_next_allocation(handle) == VK_NULL_HANDLE)
+                if (prevMoveCount != m_Moves.size() && freeMetadata->GetNextAllocation(handle) == VK_NULL_HANDLE)
                     vectorState.firstFreeBlock = last;
                 return true;
             }
         }
 
-        if (prevMoveCount == _moves.size())
+        if (prevMoveCount == m_Moves.size())
         {
             // Cannot perform full clear, have to move data in other blocks around
             if (last != 0)
             {
                 for (size_t i = last - 1; i; --i)
                 {
-                    if (realloc_within_block(vector, vector.get_block(i)))
+                    if (ReallocWithinBlock(vector, vector.GetBlock(i)))
                         return true;
                 }
             }
 
-            if (prevMoveCount == _moves.size())
+            if (prevMoveCount == m_Moves.size())
             {
                 // No possible reallocs within blocks, try to move them around fast
-                return compute_defragmentation_fast(vector);
+                return ComputeDefragmentation_Fast(vector);
             }
         }
         else
         {
             switch (vectorState.operation)
             {
-            case StateExtensive::Operation::find_free_blockBuffer:
+            case StateExtensive::Operation::FindFreeBlockBuffer:
                 vectorState.operation = StateExtensive::Operation::MoveBuffers;
                 break;
-            case StateExtensive::Operation::find_free_blockTexture:
+            case StateExtensive::Operation::FindFreeBlockTexture:
                 vectorState.operation = StateExtensive::Operation::MoveTextures;
                 break;
-            case StateExtensive::Operation::find_free_blockAll:
+            case StateExtensive::Operation::FindFreeBlockAll:
                 vectorState.operation = StateExtensive::Operation::MoveAll;
                 break;
             default:
@@ -12769,19 +13162,19 @@ bool VmaDefragmentationContext_T::compute_defragmentation_extensive(VmaBlockVect
             }
             vectorState.firstFreeBlock = last;
             // Nothing done, block found without reallocations, can perform another reallocs in same pass
-            return compute_defragmentation_extensive(vector, index);
+            return ComputeDefragmentation_Extensive(vector, index);
         }
         break;
     }
     case StateExtensive::Operation::MoveTextures:
     {
-        if (move_data_to_free_blocks(VMA_SUBALLOCATION_TYPE_IMAGE_OPTIMAL, vector,
+        if (MoveDataToFreeBlocks(VMA_SUBALLOCATION_TYPE_IMAGE_OPTIMAL, vector,
             vectorState.firstFreeBlock, texturePresent, bufferPresent, otherPresent))
         {
             if (texturePresent)
             {
-                vectorState.operation = StateExtensive::Operation::find_free_blockTexture;
-                return compute_defragmentation_extensive(vector, index);
+                vectorState.operation = StateExtensive::Operation::FindFreeBlockTexture;
+                return ComputeDefragmentation_Extensive(vector, index);
             }
 
             if (!bufferPresent && !otherPresent)
@@ -12801,13 +13194,13 @@ bool VmaDefragmentationContext_T::compute_defragmentation_extensive(VmaBlockVect
     }
     case StateExtensive::Operation::MoveBuffers:
     {
-        if (move_data_to_free_blocks(VMA_SUBALLOCATION_TYPE_BUFFER, vector,
+        if (MoveDataToFreeBlocks(VMA_SUBALLOCATION_TYPE_BUFFER, vector,
             vectorState.firstFreeBlock, texturePresent, bufferPresent, otherPresent))
         {
             if (bufferPresent)
             {
-                vectorState.operation = StateExtensive::Operation::find_free_blockBuffer;
-                return compute_defragmentation_extensive(vector, index);
+                vectorState.operation = StateExtensive::Operation::FindFreeBlockBuffer;
+                return ComputeDefragmentation_Extensive(vector, index);
             }
 
             if (!otherPresent)
@@ -12826,13 +13219,13 @@ bool VmaDefragmentationContext_T::compute_defragmentation_extensive(VmaBlockVect
     }
     case StateExtensive::Operation::MoveAll:
     {
-        if (move_data_to_free_blocks(VMA_SUBALLOCATION_TYPE_FREE, vector,
+        if (MoveDataToFreeBlocks(VMA_SUBALLOCATION_TYPE_FREE, vector,
             vectorState.firstFreeBlock, texturePresent, bufferPresent, otherPresent))
         {
             if (otherPresent)
             {
-                vectorState.operation = StateExtensive::Operation::find_free_blockBuffer;
-                return compute_defragmentation_extensive(vector, index);
+                vectorState.operation = StateExtensive::Operation::FindFreeBlockBuffer;
+                return ComputeDefragmentation_Extensive(vector, index);
             }
             // Everything moved
             vectorState.operation = StateExtensive::Operation::Cleanup;
@@ -12847,59 +13240,59 @@ bool VmaDefragmentationContext_T::compute_defragmentation_extensive(VmaBlockVect
     if (vectorState.operation == StateExtensive::Operation::Cleanup)
     {
         // All other work done, pack data in blocks even tighter if possible
-        const size_t prevMoveCount = _moves.size();
-        for (size_t i = 0; i < vector.get_block_count(); ++i)
+        const size_t prevMoveCount = m_Moves.size();
+        for (size_t i = 0; i < vector.GetBlockCount(); ++i)
         {
-            if (realloc_within_block(vector, vector.get_block(i)))
+            if (ReallocWithinBlock(vector, vector.GetBlock(i)))
                 return true;
         }
 
-        if (prevMoveCount == _moves.size())
+        if (prevMoveCount == m_Moves.size())
             vectorState.operation = StateExtensive::Operation::Done;
     }
     return false;
 }
 
-void VmaDefragmentationContext_T::update_vector_statistics(VmaBlockVector& vector, StateBalanced& state)
+void VmaDefragmentationContext_T::UpdateVectorStatistics(VmaBlockVector& vector, StateBalanced& state)
 {
     size_t allocCount = 0;
     size_t freeCount = 0;
     state.avgFreeSize = 0;
     state.avgAllocSize = 0;
 
-    for (size_t i = 0; i < vector.get_block_count(); ++i)
+    for (size_t i = 0; i < vector.GetBlockCount(); ++i)
     {
-        VmaBlockMetadata* metadata = vector.get_block(i)->_p_metadata;
+        VmaBlockMetadata* metadata = vector.GetBlock(i)->m_pMetadata;
 
-        allocCount += metadata->get_allocation_count();
-        freeCount += metadata->get_free_regions_count();
-        state.avgFreeSize += metadata->get_sum_free_size();
-        state.avgAllocSize += metadata->get_size();
+        allocCount += metadata->GetAllocationCount();
+        freeCount += metadata->GetFreeRegionsCount();
+        state.avgFreeSize += metadata->GetSumFreeSize();
+        state.avgAllocSize += metadata->GetSize();
     }
 
     state.avgAllocSize = (state.avgAllocSize - state.avgFreeSize) / allocCount;
     state.avgFreeSize /= freeCount;
 }
 
-bool VmaDefragmentationContext_T::move_data_to_free_blocks(VmaSuballocationType currentType,
+bool VmaDefragmentationContext_T::MoveDataToFreeBlocks(VmaSuballocationType currentType,
     VmaBlockVector& vector, size_t firstFreeBlock,
     bool& texturePresent, bool& bufferPresent, bool& otherPresent)
 {
-    const size_t prevMoveCount = _moves.size();
+    const size_t prevMoveCount = m_Moves.size();
     for (size_t i = firstFreeBlock ; i;)
     {
-        VmaDeviceMemoryBlock* block = vector.get_block(--i);
-        VmaBlockMetadata* metadata = block->_p_metadata;
+        VmaDeviceMemoryBlock* block = vector.GetBlock(--i);
+        VmaBlockMetadata* metadata = block->m_pMetadata;
 
-        for (VmaAllocHandle handle = metadata->get_allocation_list_begin();
+        for (VmaAllocHandle handle = metadata->GetAllocationListBegin();
             handle != VK_NULL_HANDLE;
-            handle = metadata->get_next_allocation(handle))
+            handle = metadata->GetNextAllocation(handle))
         {
-            MoveAllocationData moveData = get_move_data(handle, metadata);
+            MoveAllocationData moveData = GetMoveData(handle, metadata);
             // Ignore newly created allocations by defragmentation algorithm
-            if (moveData.move.srcAllocation->get_user_data() == this)
+            if (moveData.move.srcAllocation->GetUserData() == this)
                 continue;
-            switch (check_counters(moveData.move.srcAllocation->get_size()))
+            switch (CheckCounters(moveData.move.srcAllocation->GetSize()))
             {
             case CounterStatus::Ignore:
                 continue;
@@ -12915,7 +13308,7 @@ bool VmaDefragmentationContext_T::move_data_to_free_blocks(VmaSuballocationType 
             if (!VmaIsBufferImageGranularityConflict(moveData.type, currentType))
             {
                 // Try to fit allocation into free blocks
-                if (alloc_in_other_block(firstFreeBlock, vector.get_block_count(), moveData, vector))
+                if (AllocInOtherBlock(firstFreeBlock, vector.GetBlockCount(), moveData, vector))
                     return false;
             }
 
@@ -12927,7 +13320,7 @@ bool VmaDefragmentationContext_T::move_data_to_free_blocks(VmaSuballocationType 
                 otherPresent = true;
         }
     }
-    return prevMoveCount == _moves.size();
+    return prevMoveCount == m_Moves.size();
 }
 #endif // _VMA_DEFRAGMENTATION_CONTEXT_FUNCTIONS
 
@@ -12936,77 +13329,78 @@ VmaPool_T::VmaPool_T(
     VmaAllocator hAllocator,
     const VmaPoolCreateInfo& createInfo,
     VkDeviceSize preferredBlockSize)
-    : _block_vector(
+    : m_BlockVector(
         hAllocator,
         this, // hParentPool
         createInfo.memoryTypeIndex,
         createInfo.blockSize != 0 ? createInfo.blockSize : preferredBlockSize,
         createInfo.minBlockCount,
         createInfo.maxBlockCount,
-        (createInfo.flags& VMA_POOL_CREATE_IGNORE_BUFFER_IMAGE_GRANULARITY_BIT) != 0 ? 1 : hAllocator->get_buffer_image_granularity(),
+        (createInfo.flags& VMA_POOL_CREATE_IGNORE_BUFFER_IMAGE_GRANULARITY_BIT) != 0 ? 1 : hAllocator->GetBufferImageGranularity(),
         createInfo.blockSize != 0, // explicitBlockSize
         createInfo.flags & VMA_POOL_CREATE_ALGORITHM_MASK, // algorithm
         createInfo.priority,
-        VMA_MAX(hAllocator->get_memory_type_min_alignment(createInfo.memoryTypeIndex), createInfo.minAllocationAlignment),
+        VMA_MAX(hAllocator->GetMemoryTypeMinAlignment(createInfo.memoryTypeIndex), createInfo.minAllocationAlignment),
         createInfo.pMemoryAllocateNext),
-    _id(0),
-    _name(VMA_NULL) {}
+    m_Id(0),
+    m_Name(VMA_NULL) {}
 
 VmaPool_T::~VmaPool_T()
 {
-    VMA_ASSERT(_prev_pool == VMA_NULL && _next_pool == VMA_NULL);
+    VMA_ASSERT(m_PrevPool == VMA_NULL && m_NextPool == VMA_NULL);
 
-    const VkAllocationCallbacks* allocs = _block_vector.get_allocator()->get_allocation_callbacks();
-    VmaFreeString(allocs, _name);
+    const VkAllocationCallbacks* allocs = m_BlockVector.GetAllocator()->GetAllocationCallbacks();
+    VmaFreeString(allocs, m_Name);
 }
 
-void VmaPool_T::set_name(const char* pName)
+void VmaPool_T::SetName(const char* pName)
 {
-    const VkAllocationCallbacks* allocs = _block_vector.get_allocator()->get_allocation_callbacks();
-    VmaFreeString(allocs, _name);
+    const VkAllocationCallbacks* allocs = m_BlockVector.GetAllocator()->GetAllocationCallbacks();
+    VmaFreeString(allocs, m_Name);
 
     if (pName != VMA_NULL)
     {
-        _name = VmaCreateStringCopy(allocs, pName);
+        m_Name = VmaCreateStringCopy(allocs, pName);
     }
     else
     {
-        _name = VMA_NULL;
+        m_Name = VMA_NULL;
     }
 }
 #endif // _VMA_POOL_T_FUNCTIONS
 
 #ifndef _VMA_ALLOCATOR_T_FUNCTIONS
 VmaAllocator_T::VmaAllocator_T(const VmaAllocatorCreateInfo* pCreateInfo) :
-    _use_mutex((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT) == 0),
-    _vulkan_api_version(pCreateInfo->vulkanApiVersion != 0 ? pCreateInfo->vulkanApiVersion : VK_API_VERSION_1_0),
-    _use_khr_dedicated_allocation((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_DEDICATED_ALLOCATION_BIT) != 0),
-    _use_khr_bind_memory2((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_BIND_MEMORY2_BIT) != 0),
-    _use_ext_memory_budget((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT) != 0),
-    _use_amd_device_coherent_memory((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_AMD_DEVICE_COHERENT_MEMORY_BIT) != 0),
-    _use_khr_buffer_device_address((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT) != 0),
-    _use_ext_memory_priority((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT) != 0),
-    _use_khr_maintenance4((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE4_BIT) != 0),
-    _use_khr_maintenance5((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE5_BIT) != 0),
-    _use_khr_external_memory_win32((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_EXTERNAL_MEMORY_WIN32_BIT) != 0),
-    _h_device(pCreateInfo->device),
-    _h_instance(pCreateInfo->instance),
-    _allocation_callbacks_specified(pCreateInfo->pAllocationCallbacks != VMA_NULL),
-    _allocation_callbacks(pCreateInfo->pAllocationCallbacks ?
+    m_UseMutex((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT) == 0),
+    m_VulkanApiVersion(pCreateInfo->vulkanApiVersion != 0 ? pCreateInfo->vulkanApiVersion : VK_API_VERSION_1_0),
+    m_UseKhrDedicatedAllocation((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_DEDICATED_ALLOCATION_BIT) != 0),
+    m_UseKhrBindMemory2((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_BIND_MEMORY2_BIT) != 0),
+    m_UseExtMemoryBudget((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT) != 0),
+    m_UseAmdDeviceCoherentMemory((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_AMD_DEVICE_COHERENT_MEMORY_BIT) != 0),
+    m_UseKhrBufferDeviceAddress((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT) != 0),
+    m_UseExtMemoryPriority((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT) != 0),
+    m_UseKhrMaintenance4((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE4_BIT) != 0),
+    m_UseKhrMaintenance5((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE5_BIT) != 0),
+    m_UseKhrExtendedFlags((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_EXTENDED_FLAGS_BIT) != 0),
+    m_UseKhrExternalMemoryWin32((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_EXTERNAL_MEMORY_WIN32_BIT) != 0),
+    m_hDevice(pCreateInfo->device),
+    m_hInstance(pCreateInfo->instance),
+    m_AllocationCallbacksSpecified(pCreateInfo->pAllocationCallbacks != VMA_NULL),
+    m_AllocationCallbacks(pCreateInfo->pAllocationCallbacks ?
         *pCreateInfo->pAllocationCallbacks : VmaEmptyAllocationCallbacks),
-    _allocation_object_allocator(&_allocation_callbacks),
-    _heap_size_limit_mask(0),
-    _device_memory_count(0),
-    _preferred_large_heap_block_size(0),
-    _physical_device(pCreateInfo->physicalDevice),
-    _gpu_defragmentation_memory_type_bits(UINT32_MAX),
-    _next_pool_id(0),
-    _global_memory_type_bits(UINT32_MAX)
+    m_AllocationObjectAllocator(&m_AllocationCallbacks),
+    m_HeapSizeLimitMask(0),
+    m_DeviceMemoryCount(0),
+    m_PreferredLargeHeapBlockSize(0),
+    m_PhysicalDevice(pCreateInfo->physicalDevice),
+    m_GpuDefragmentationMemoryTypeBits(UINT32_MAX),
+    m_NextPoolId(0),
+    m_GlobalMemoryTypeBits(UINT32_MAX)
 {
-    if(_vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0))
+    if(m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0))
     {
-        _use_khr_dedicated_allocation = false;
-        _use_khr_bind_memory2 = false;
+        m_UseKhrDedicatedAllocation = false;
+        m_UseKhrBindMemory2 = false;
     }
 
     if(VMA_DEBUG_DETECT_CORRUPTION)
@@ -13017,7 +13411,7 @@ VmaAllocator_T::VmaAllocator_T(const VmaAllocatorCreateInfo* pCreateInfo) :
 
     VMA_ASSERT(pCreateInfo->physicalDevice && pCreateInfo->device && pCreateInfo->instance);
 
-    if(_vulkan_api_version < VK_MAKE_VERSION(1, 1, 0))
+    if(m_VulkanApiVersion < VK_MAKE_VERSION(1, 1, 0))
     {
 #if !(VMA_DEDICATED_ALLOCATION)
         if((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_KHR_DEDICATED_ALLOCATION_BIT) != 0)
@@ -13032,152 +13426,178 @@ VmaAllocator_T::VmaAllocator_T(const VmaAllocatorCreateInfo* pCreateInfo) :
         }
 #endif
     }
-#if !(VMA_MEMORY_BUDGET)
+#if !(VMA_MEMORY_BUDGET) || !(VMA_GET_PHYSICAL_DEVICE_PROPERTIES2)
     if((pCreateInfo->flags & VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT) != 0)
     {
         VMA_ASSERT(0 && "VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT set but required extension is disabled by preprocessor macros.");
     }
 #endif
 #if !(VMA_BUFFER_DEVICE_ADDRESS)
-    if(_use_khr_buffer_device_address)
+    if(m_UseKhrBufferDeviceAddress)
     {
         VMA_ASSERT(0 && "VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT is set but required extension or Vulkan 1.2 is not available in your Vulkan header or its support in VMA has been disabled by a preprocessor macro.");
     }
 #endif
 #if VMA_VULKAN_VERSION < 1004000
-    VMA_ASSERT(_vulkan_api_version < VK_MAKE_VERSION(1, 4, 0) && "vulkanApiVersion >= VK_API_VERSION_1_4 but required Vulkan version is disabled by preprocessor macros.");
+    VMA_ASSERT(m_VulkanApiVersion < VK_MAKE_VERSION(1, 4, 0) && "vulkanApiVersion >= VK_API_VERSION_1_4 but required Vulkan version is disabled by preprocessor macros.");
 #endif
 #if VMA_VULKAN_VERSION < 1003000
-    VMA_ASSERT(_vulkan_api_version < VK_MAKE_VERSION(1, 3, 0) && "vulkanApiVersion >= VK_API_VERSION_1_3 but required Vulkan version is disabled by preprocessor macros.");
+    VMA_ASSERT(m_VulkanApiVersion < VK_MAKE_VERSION(1, 3, 0) && "vulkanApiVersion >= VK_API_VERSION_1_3 but required Vulkan version is disabled by preprocessor macros.");
 #endif
 #if VMA_VULKAN_VERSION < 1002000
-    VMA_ASSERT(_vulkan_api_version < VK_MAKE_VERSION(1, 2, 0) && "vulkanApiVersion >= VK_API_VERSION_1_2 but required Vulkan version is disabled by preprocessor macros.");
+    VMA_ASSERT(m_VulkanApiVersion < VK_MAKE_VERSION(1, 2, 0) && "vulkanApiVersion >= VK_API_VERSION_1_2 but required Vulkan version is disabled by preprocessor macros.");
 #endif
 #if VMA_VULKAN_VERSION < 1001000
-    VMA_ASSERT(_vulkan_api_version < VK_MAKE_VERSION(1, 1, 0) && "vulkanApiVersion >= VK_API_VERSION_1_1 but required Vulkan version is disabled by preprocessor macros.");
+    VMA_ASSERT(m_VulkanApiVersion < VK_MAKE_VERSION(1, 1, 0) && "vulkanApiVersion >= VK_API_VERSION_1_1 but required Vulkan version is disabled by preprocessor macros.");
 #endif
 #if !(VMA_MEMORY_PRIORITY)
-    if(_use_ext_memory_priority)
+    if(m_UseExtMemoryPriority)
     {
         VMA_ASSERT(0 && "VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT is set but required extension is not available in your Vulkan header or its support in VMA has been disabled by a preprocessor macro.");
     }
 #endif
 #if !(VMA_KHR_MAINTENANCE4)
-    if(_use_khr_maintenance4)
+    if(m_UseKhrMaintenance4)
     {
         VMA_ASSERT(0 && "VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE4_BIT is set but required extension is not available in your Vulkan header or its support in VMA has been disabled by a preprocessor macro.");
     }
 #endif
 #if !(VMA_KHR_MAINTENANCE5)
-    if(_use_khr_maintenance5)
+    if(m_UseKhrMaintenance5)
     {
         VMA_ASSERT(0 && "VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE5_BIT is set but required extension is not available in your Vulkan header or its support in VMA has been disabled by a preprocessor macro.");
     }
 #endif
-#if !(VMA_KHR_MAINTENANCE5)
-    if(_use_khr_maintenance5)
+#if !(VMA_KHR_EXTENDED_FLAGS)
+    if(m_UseKhrExtendedFlags)
     {
-        VMA_ASSERT(0 && "VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE5_BIT is set but required extension is not available in your Vulkan header or its support in VMA has been disabled by a preprocessor macro.");
+        VMA_ASSERT(0 && "VMA_ALLOCATOR_CREATE_KHR_EXTENDED_FLAGS_BIT is set but required extension is not available in your Vulkan header or its support in VMA has been disabled by a preprocessor macro.");
     }
 #endif
-
 #if !(VMA_EXTERNAL_MEMORY_WIN32)
-    if(_use_khr_external_memory_win32)
+    if(m_UseKhrExternalMemoryWin32)
     {
         VMA_ASSERT(0 && "VMA_ALLOCATOR_CREATE_KHR_EXTERNAL_MEMORY_WIN32_BIT is set but required extension is not available in your Vulkan header or its support in VMA has been disabled by a preprocessor macro.");
     }
 #endif
 
-    memset(&_device_memory_callbacks, 0 ,sizeof(_device_memory_callbacks));
-    memset(&_physical_device_properties, 0, sizeof(_physical_device_properties));
-    memset(&_mem_props, 0, sizeof(_mem_props));
+    memset(&m_DeviceMemoryCallbacks, 0 ,sizeof(m_DeviceMemoryCallbacks));
+    memset(&m_PhysicalDeviceProperties, 0, sizeof(m_PhysicalDeviceProperties));
+    memset(&m_MemProps, 0, sizeof(m_MemProps));
 
-    memset(&_p_block_vectors, 0, sizeof(_p_block_vectors));
-    memset(&_vulkan_functions, 0, sizeof(_vulkan_functions));
+    memset(&m_pBlockVectors, 0, sizeof(m_pBlockVectors));
+    memset(&m_VulkanFunctions, 0, sizeof(m_VulkanFunctions));
 
 #if VMA_EXTERNAL_MEMORY
-    memset(&_type_external_memory_handle_types, 0, sizeof(_type_external_memory_handle_types));
+    memset(&m_TypeExternalMemoryHandleTypes, 0, sizeof(m_TypeExternalMemoryHandleTypes));
 #endif // #if VMA_EXTERNAL_MEMORY
 
     if(pCreateInfo->pDeviceMemoryCallbacks != VMA_NULL)
     {
-        _device_memory_callbacks.pUserData = pCreateInfo->pDeviceMemoryCallbacks->pUserData;
-        _device_memory_callbacks.pfnAllocate = pCreateInfo->pDeviceMemoryCallbacks->pfnAllocate;
-        _device_memory_callbacks.pfnFree = pCreateInfo->pDeviceMemoryCallbacks->pfnFree;
+        m_DeviceMemoryCallbacks.pUserData = pCreateInfo->pDeviceMemoryCallbacks->pUserData;
+        m_DeviceMemoryCallbacks.pfnAllocate = pCreateInfo->pDeviceMemoryCallbacks->pfnAllocate;
+        m_DeviceMemoryCallbacks.pfnFree = pCreateInfo->pDeviceMemoryCallbacks->pfnFree;
     }
 
-    import_vulkan_functions(pCreateInfo->pVulkanFunctions);
+    ImportVulkanFunctions(pCreateInfo->pVulkanFunctions);
 
-    (*_vulkan_functions.vkGetPhysicalDeviceProperties)(_physical_device, &_physical_device_properties);
-    (*_vulkan_functions.vkGetPhysicalDeviceMemoryProperties)(_physical_device, &_mem_props);
+    // Call vkGetPhysicalDeviceProperties[2][KHR].
+#if VMA_GET_PHYSICAL_DEVICE_PROPERTIES2
+    if(m_VulkanFunctions.vkGetPhysicalDeviceProperties2KHR)
+    {
+        VkPhysicalDeviceProperties2KHR props2 = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR };
+        (*m_VulkanFunctions.vkGetPhysicalDeviceProperties2KHR)(m_PhysicalDevice, &props2);
+        memcpy(&m_PhysicalDeviceProperties, &props2.properties, sizeof(m_PhysicalDeviceProperties));
+    }
+    else
+#endif
+    {
+        (*m_VulkanFunctions.vkGetPhysicalDeviceProperties)(m_PhysicalDevice, &m_PhysicalDeviceProperties);
+    }
+
+    // Call vkGetPhysicalDeviceMemoryProperties[2][KHR].
+#if VMA_GET_PHYSICAL_DEVICE_PROPERTIES2
+    if(m_VulkanFunctions.vkGetPhysicalDeviceMemoryProperties2KHR)
+    {
+        VkPhysicalDeviceMemoryProperties2KHR memProps2 = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2_KHR };
+        (*m_VulkanFunctions.vkGetPhysicalDeviceMemoryProperties2KHR)(m_PhysicalDevice, &memProps2);
+        memcpy(&m_MemProps, &memProps2.memoryProperties, sizeof(m_MemProps));
+    }
+    else
+#endif
+    {
+        (*m_VulkanFunctions.vkGetPhysicalDeviceMemoryProperties)(m_PhysicalDevice, &m_MemProps);
+    }
 
     VMA_ASSERT(VmaIsPow2(VMA_MIN_ALIGNMENT));
     VMA_ASSERT(VmaIsPow2(VMA_DEBUG_MIN_BUFFER_IMAGE_GRANULARITY));
-    VMA_ASSERT(VmaIsPow2(_physical_device_properties.limits.bufferImageGranularity));
-    VMA_ASSERT(VmaIsPow2(_physical_device_properties.limits.nonCoherentAtomSize));
+    VMA_ASSERT(VmaIsPow2(m_PhysicalDeviceProperties.limits.bufferImageGranularity));
+    VMA_ASSERT(VmaIsPow2(m_PhysicalDeviceProperties.limits.nonCoherentAtomSize));
 
-    _preferred_large_heap_block_size = (pCreateInfo->preferredLargeHeapBlockSize != 0) ?
+    m_PreferredLargeHeapBlockSize = (pCreateInfo->preferredLargeHeapBlockSize != 0) ?
         pCreateInfo->preferredLargeHeapBlockSize : static_cast<VkDeviceSize>(VMA_DEFAULT_LARGE_HEAP_BLOCK_SIZE);
 
-    _global_memory_type_bits = calculate_global_memory_type_bits();
+    m_GlobalMemoryTypeBits = CalculateGlobalMemoryTypeBits();
 
 #if VMA_EXTERNAL_MEMORY
     if(pCreateInfo->pTypeExternalMemoryHandleTypes != VMA_NULL)
     {
-        memcpy(_type_external_memory_handle_types, pCreateInfo->pTypeExternalMemoryHandleTypes,
-            sizeof(VkExternalMemoryHandleTypeFlagsKHR) * get_memory_type_count());
+        memcpy(m_TypeExternalMemoryHandleTypes, pCreateInfo->pTypeExternalMemoryHandleTypes,
+            sizeof(VkExternalMemoryHandleTypeFlagsKHR) * GetMemoryTypeCount());
     }
 #endif // #if VMA_EXTERNAL_MEMORY
 
     if(pCreateInfo->pHeapSizeLimit != VMA_NULL)
     {
-        for(uint32_t heapIndex = 0; heapIndex < get_memory_heap_count(); ++heapIndex)
+        for(uint32_t heapIndex = 0; heapIndex < GetMemoryHeapCount(); ++heapIndex)
         {
             const VkDeviceSize limit = pCreateInfo->pHeapSizeLimit[heapIndex];
             if(limit != VK_WHOLE_SIZE)
             {
-                _heap_size_limit_mask |= 1U << heapIndex;
-                if(limit < _mem_props.memoryHeaps[heapIndex].size)
+                m_HeapSizeLimitMask |= 1U << heapIndex;
+                if(limit < m_MemProps.memoryHeaps[heapIndex].size)
                 {
-                    _mem_props.memoryHeaps[heapIndex].size = limit;
+                    m_MemProps.memoryHeaps[heapIndex].size = limit;
                 }
             }
         }
     }
 
-    for(uint32_t memTypeIndex = 0; memTypeIndex < get_memory_type_count(); ++memTypeIndex)
+    for(uint32_t memTypeIndex = 0; memTypeIndex < GetMemoryTypeCount(); ++memTypeIndex)
     {
         // Create only supported types
-        if((_global_memory_type_bits & (1U << memTypeIndex)) != 0)
+        if((m_GlobalMemoryTypeBits & (1U << memTypeIndex)) != 0)
         {
-            const VkDeviceSize preferredBlockSize = calc_preferred_block_size(memTypeIndex);
-            _p_block_vectors[memTypeIndex] = vma_new(this, VmaBlockVector)(
+            const VkDeviceSize preferredBlockSize = CalcPreferredBlockSize(memTypeIndex);
+            m_pBlockVectors[memTypeIndex] = vma_new(this, VmaBlockVector)(
                 this,
                 VK_NULL_HANDLE, // hParentPool
                 memTypeIndex,
                 preferredBlockSize,
                 0,
                 SIZE_MAX,
-                get_buffer_image_granularity(),
+                GetBufferImageGranularity(),
                 false, // explicitBlockSize
                 0, // algorithm
                 0.5F, // priority (0.5 is the default per Vulkan spec)
-                get_memory_type_min_alignment(memTypeIndex), // minAllocationAlignment
+                GetMemoryTypeMinAlignment(memTypeIndex), // minAllocationAlignment
                 VMA_NULL); // // pMemoryAllocateNext
-            // No need to call _p_block_vectors[memTypeIndex][blockVectorTypeIndex]->create_min_blocks here,
+            // No need to call m_pBlockVectors[memTypeIndex][blockVectorTypeIndex]->CreateMinBlocks here,
             // because minBlockCount is 0.
         }
     }
 }
 
-VkResult VmaAllocator_T::init(const VmaAllocatorCreateInfo* pCreateInfo)
+VkResult VmaAllocator_T::Init(const VmaAllocatorCreateInfo* pCreateInfo)
 {
     VkResult res = VK_SUCCESS;
 
 #if VMA_MEMORY_BUDGET
-    if(_use_ext_memory_budget)
+    if(m_UseExtMemoryBudget)
     {
-        update_vulkan_budget();
+        UpdateVulkanBudget();
     }
 #endif // #if VMA_MEMORY_BUDGET
 
@@ -13186,92 +13606,93 @@ VkResult VmaAllocator_T::init(const VmaAllocatorCreateInfo* pCreateInfo)
 
 VmaAllocator_T::~VmaAllocator_T()
 {
-    VMA_ASSERT(_pools.is_empty());
+    VMA_ASSERT(m_Pools.IsEmpty());
 
-    for(size_t memTypeIndex = get_memory_type_count(); memTypeIndex--; )
+    for(size_t memTypeIndex = GetMemoryTypeCount(); memTypeIndex--; )
     {
-        vma_delete(this, _p_block_vectors[memTypeIndex]);
+        vma_delete(this, m_pBlockVectors[memTypeIndex]);
     }
 }
 
-void VmaAllocator_T::import_vulkan_functions(const VmaVulkanFunctions* pVulkanFunctions)
+void VmaAllocator_T::ImportVulkanFunctions(const VmaVulkanFunctions* pVulkanFunctions)
 {
 #if VMA_STATIC_VULKAN_FUNCTIONS == 1
-    import_vulkan_functions_static();
+    ImportVulkanFunctions_Static();
 #endif
 
     if(pVulkanFunctions != VMA_NULL)
     {
-        import_vulkan_functions_custom(pVulkanFunctions);
+        ImportVulkanFunctions_Custom(pVulkanFunctions);
     }
 
 #if VMA_DYNAMIC_VULKAN_FUNCTIONS == 1
-    import_vulkan_functions_dynamic();
+    ImportVulkanFunctions_Dynamic();
 #endif
 
-    validate_vulkan_functions();
+    ValidateVulkanFunctions();
 }
 
 #if VMA_STATIC_VULKAN_FUNCTIONS == 1
 
-void VmaAllocator_T::import_vulkan_functions_static()
+void VmaAllocator_T::ImportVulkanFunctions_Static()
 {
     // Vulkan 1.0
-    _vulkan_functions.vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)vkGetInstanceProcAddr;
-    _vulkan_functions.vkGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)vkGetDeviceProcAddr;
-    _vulkan_functions.vkGetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)vkGetPhysicalDeviceProperties;
-    _vulkan_functions.vkGetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)vkGetPhysicalDeviceMemoryProperties;
-    _vulkan_functions.vkAllocateMemory = (PFN_vkAllocateMemory)vkAllocateMemory;
-    _vulkan_functions.vkFreeMemory = (PFN_vkFreeMemory)vkFreeMemory;
-    _vulkan_functions.vkMapMemory = (PFN_vkMapMemory)vkMapMemory;
-    _vulkan_functions.vkUnmapMemory = (PFN_vkUnmapMemory)vkUnmapMemory;
-    _vulkan_functions.vkFlushMappedMemoryRanges = (PFN_vkFlushMappedMemoryRanges)vkFlushMappedMemoryRanges;
-    _vulkan_functions.vkInvalidateMappedMemoryRanges = (PFN_vkInvalidateMappedMemoryRanges)vkInvalidateMappedMemoryRanges;
-    _vulkan_functions.vkBindBufferMemory = (PFN_vkBindBufferMemory)vkBindBufferMemory;
-    _vulkan_functions.vkBindImageMemory = (PFN_vkBindImageMemory)vkBindImageMemory;
-    _vulkan_functions.vkGetBufferMemoryRequirements = (PFN_vkGetBufferMemoryRequirements)vkGetBufferMemoryRequirements;
-    _vulkan_functions.vkGetImageMemoryRequirements = (PFN_vkGetImageMemoryRequirements)vkGetImageMemoryRequirements;
-    _vulkan_functions.vkCreateBuffer = (PFN_vkCreateBuffer)vkCreateBuffer;
-    _vulkan_functions.vkDestroyBuffer = (PFN_vkDestroyBuffer)vkDestroyBuffer;
-    _vulkan_functions.vkCreateImage = (PFN_vkCreateImage)vkCreateImage;
-    _vulkan_functions.vkDestroyImage = (PFN_vkDestroyImage)vkDestroyImage;
-    _vulkan_functions.vkCmdCopyBuffer = (PFN_vkCmdCopyBuffer)vkCmdCopyBuffer;
+    m_VulkanFunctions.vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)vkGetInstanceProcAddr;
+    m_VulkanFunctions.vkGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)vkGetDeviceProcAddr;
+    m_VulkanFunctions.vkGetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)vkGetPhysicalDeviceProperties;
+    m_VulkanFunctions.vkGetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)vkGetPhysicalDeviceMemoryProperties;
+    m_VulkanFunctions.vkAllocateMemory = (PFN_vkAllocateMemory)vkAllocateMemory;
+    m_VulkanFunctions.vkFreeMemory = (PFN_vkFreeMemory)vkFreeMemory;
+    m_VulkanFunctions.vkMapMemory = (PFN_vkMapMemory)vkMapMemory;
+    m_VulkanFunctions.vkUnmapMemory = (PFN_vkUnmapMemory)vkUnmapMemory;
+    m_VulkanFunctions.vkFlushMappedMemoryRanges = (PFN_vkFlushMappedMemoryRanges)vkFlushMappedMemoryRanges;
+    m_VulkanFunctions.vkInvalidateMappedMemoryRanges = (PFN_vkInvalidateMappedMemoryRanges)vkInvalidateMappedMemoryRanges;
+    m_VulkanFunctions.vkBindBufferMemory = (PFN_vkBindBufferMemory)vkBindBufferMemory;
+    m_VulkanFunctions.vkBindImageMemory = (PFN_vkBindImageMemory)vkBindImageMemory;
+    m_VulkanFunctions.vkGetBufferMemoryRequirements = (PFN_vkGetBufferMemoryRequirements)vkGetBufferMemoryRequirements;
+    m_VulkanFunctions.vkGetImageMemoryRequirements = (PFN_vkGetImageMemoryRequirements)vkGetImageMemoryRequirements;
+    m_VulkanFunctions.vkCreateBuffer = (PFN_vkCreateBuffer)vkCreateBuffer;
+    m_VulkanFunctions.vkDestroyBuffer = (PFN_vkDestroyBuffer)vkDestroyBuffer;
+    m_VulkanFunctions.vkCreateImage = (PFN_vkCreateImage)vkCreateImage;
+    m_VulkanFunctions.vkDestroyImage = (PFN_vkDestroyImage)vkDestroyImage;
+    m_VulkanFunctions.vkCmdCopyBuffer = (PFN_vkCmdCopyBuffer)vkCmdCopyBuffer;
 
     // Vulkan 1.1
 #if VMA_VULKAN_VERSION >= 1001000
-    if(_vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0))
+    if(m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0))
     {
-        _vulkan_functions.vkGetBufferMemoryRequirements2KHR = (PFN_vkGetBufferMemoryRequirements2)vkGetBufferMemoryRequirements2;
-        _vulkan_functions.vkGetImageMemoryRequirements2KHR = (PFN_vkGetImageMemoryRequirements2)vkGetImageMemoryRequirements2;
-        _vulkan_functions.vkBindBufferMemory2KHR = (PFN_vkBindBufferMemory2)vkBindBufferMemory2;
-        _vulkan_functions.vkBindImageMemory2KHR = (PFN_vkBindImageMemory2)vkBindImageMemory2;
+        m_VulkanFunctions.vkGetBufferMemoryRequirements2KHR = (PFN_vkGetBufferMemoryRequirements2)vkGetBufferMemoryRequirements2;
+        m_VulkanFunctions.vkGetImageMemoryRequirements2KHR = (PFN_vkGetImageMemoryRequirements2)vkGetImageMemoryRequirements2;
+        m_VulkanFunctions.vkBindBufferMemory2KHR = (PFN_vkBindBufferMemory2)vkBindBufferMemory2;
+        m_VulkanFunctions.vkBindImageMemory2KHR = (PFN_vkBindImageMemory2)vkBindImageMemory2;
     }
 #endif
 
 #if VMA_VULKAN_VERSION >= 1001000
-    if(_vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0))
+    if(m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0))
     {
-        _vulkan_functions.vkGetPhysicalDeviceMemoryProperties2KHR = (PFN_vkGetPhysicalDeviceMemoryProperties2)vkGetPhysicalDeviceMemoryProperties2;
+        m_VulkanFunctions.vkGetPhysicalDeviceMemoryProperties2KHR = (PFN_vkGetPhysicalDeviceMemoryProperties2)vkGetPhysicalDeviceMemoryProperties2;
+        m_VulkanFunctions.vkGetPhysicalDeviceProperties2KHR = (PFN_vkGetPhysicalDeviceProperties2)vkGetPhysicalDeviceProperties2;
     }
 #endif
 
 #if VMA_VULKAN_VERSION >= 1003000
-    if(_vulkan_api_version >= VK_MAKE_VERSION(1, 3, 0))
+    if(m_VulkanApiVersion >= VK_MAKE_VERSION(1, 3, 0))
     {
-        _vulkan_functions.vkGetDeviceBufferMemoryRequirements = (PFN_vkGetDeviceBufferMemoryRequirements)vkGetDeviceBufferMemoryRequirements;
-        _vulkan_functions.vkGetDeviceImageMemoryRequirements = (PFN_vkGetDeviceImageMemoryRequirements)vkGetDeviceImageMemoryRequirements;
+        m_VulkanFunctions.vkGetDeviceBufferMemoryRequirements = (PFN_vkGetDeviceBufferMemoryRequirements)vkGetDeviceBufferMemoryRequirements;
+        m_VulkanFunctions.vkGetDeviceImageMemoryRequirements = (PFN_vkGetDeviceImageMemoryRequirements)vkGetDeviceImageMemoryRequirements;
     }
 #endif
 }
 
 #endif // VMA_STATIC_VULKAN_FUNCTIONS == 1
 
-void VmaAllocator_T::import_vulkan_functions_custom(const VmaVulkanFunctions* pVulkanFunctions)
+void VmaAllocator_T::ImportVulkanFunctions_Custom(const VmaVulkanFunctions* pVulkanFunctions)
 {
     VMA_ASSERT(pVulkanFunctions != VMA_NULL);
 
 #define VMA_COPY_IF_NOT_NULL(funcName) \
-    if(pVulkanFunctions->funcName != VMA_NULL) _vulkan_functions.funcName = pVulkanFunctions->funcName;
+    if(pVulkanFunctions->funcName != VMA_NULL) m_VulkanFunctions.funcName = pVulkanFunctions->funcName;
 
     VMA_COPY_IF_NOT_NULL(vkGetInstanceProcAddr);
     VMA_COPY_IF_NOT_NULL(vkGetDeviceProcAddr);
@@ -13303,8 +13724,9 @@ void VmaAllocator_T::import_vulkan_functions_custom(const VmaVulkanFunctions* pV
     VMA_COPY_IF_NOT_NULL(vkBindImageMemory2KHR);
 #endif
 
-#if VMA_MEMORY_BUDGET || VMA_VULKAN_VERSION >= 1001000
+#if VMA_GET_PHYSICAL_DEVICE_PROPERTIES2
     VMA_COPY_IF_NOT_NULL(vkGetPhysicalDeviceMemoryProperties2KHR);
+    VMA_COPY_IF_NOT_NULL(vkGetPhysicalDeviceProperties2KHR);
 #endif
 
 #if VMA_KHR_MAINTENANCE4 || VMA_VULKAN_VERSION >= 1003000
@@ -13319,21 +13741,21 @@ void VmaAllocator_T::import_vulkan_functions_custom(const VmaVulkanFunctions* pV
 
 #if VMA_DYNAMIC_VULKAN_FUNCTIONS == 1
 
-void VmaAllocator_T::import_vulkan_functions_dynamic()
+void VmaAllocator_T::ImportVulkanFunctions_Dynamic()
 {
-    VMA_ASSERT(_vulkan_functions.vkGetInstanceProcAddr && _vulkan_functions.vkGetDeviceProcAddr &&
+    VMA_ASSERT(m_VulkanFunctions.vkGetInstanceProcAddr && m_VulkanFunctions.vkGetDeviceProcAddr &&
         "To use VMA_DYNAMIC_VULKAN_FUNCTIONS in new versions of VMA you now have to pass "
         "VmaVulkanFunctions::vkGetInstanceProcAddr and vkGetDeviceProcAddr as VmaAllocatorCreateInfo::pVulkanFunctions. "
         "Other members can be null.");
 
 #define VMA_FETCH_INSTANCE_FUNC(memberName, functionPointerType, functionNameString) \
-    if(_vulkan_functions.memberName == VMA_NULL) \
-        _vulkan_functions.memberName = \
-            (functionPointerType)_vulkan_functions.vkGetInstanceProcAddr(_h_instance, functionNameString);
+    if(m_VulkanFunctions.memberName == VMA_NULL) \
+        m_VulkanFunctions.memberName = \
+            (functionPointerType)m_VulkanFunctions.vkGetInstanceProcAddr(m_hInstance, functionNameString);
 #define VMA_FETCH_DEVICE_FUNC(memberName, functionPointerType, functionNameString) \
-    if(_vulkan_functions.memberName == VMA_NULL) \
-        _vulkan_functions.memberName = \
-            (functionPointerType)_vulkan_functions.vkGetDeviceProcAddr(_h_device, functionNameString);
+    if(m_VulkanFunctions.memberName == VMA_NULL) \
+        m_VulkanFunctions.memberName = \
+            (functionPointerType)m_VulkanFunctions.vkGetDeviceProcAddr(m_hDevice, functionNameString);
 
     VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceProperties, PFN_vkGetPhysicalDeviceProperties, "vkGetPhysicalDeviceProperties");
     VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceMemoryProperties, PFN_vkGetPhysicalDeviceMemoryProperties, "vkGetPhysicalDeviceMemoryProperties");
@@ -13354,7 +13776,7 @@ void VmaAllocator_T::import_vulkan_functions_dynamic()
     VMA_FETCH_DEVICE_FUNC(vkCmdCopyBuffer, PFN_vkCmdCopyBuffer, "vkCmdCopyBuffer");
 
 #if VMA_VULKAN_VERSION >= 1001000
-    if(_vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0))
+    if(m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0))
     {
         VMA_FETCH_DEVICE_FUNC(vkGetBufferMemoryRequirements2KHR, PFN_vkGetBufferMemoryRequirements2, "vkGetBufferMemoryRequirements2");
         VMA_FETCH_DEVICE_FUNC(vkGetImageMemoryRequirements2KHR, PFN_vkGetImageMemoryRequirements2, "vkGetImageMemoryRequirements2");
@@ -13363,23 +13785,27 @@ void VmaAllocator_T::import_vulkan_functions_dynamic()
     }
 #endif
 
-#if VMA_MEMORY_BUDGET || VMA_VULKAN_VERSION >= 1001000
-    if(_vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0))
+#if VMA_GET_PHYSICAL_DEVICE_PROPERTIES2
+    if(m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0))
     {
         VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceMemoryProperties2KHR, PFN_vkGetPhysicalDeviceMemoryProperties2KHR, "vkGetPhysicalDeviceMemoryProperties2");
+        VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceProperties2KHR, PFN_vkGetPhysicalDeviceProperties2KHR, "vkGetPhysicalDeviceProperties2");
         // Try to fetch the pointer from the other name, based on suspected driver bug - see issue #410.
         VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceMemoryProperties2KHR, PFN_vkGetPhysicalDeviceMemoryProperties2KHR, "vkGetPhysicalDeviceMemoryProperties2KHR");
+        VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceProperties2KHR, PFN_vkGetPhysicalDeviceProperties2KHR, "vkGetPhysicalDeviceProperties2KHR");
     }
-    else if(_use_ext_memory_budget)
+    else if(m_UseExtMemoryBudget)
     {
         VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceMemoryProperties2KHR, PFN_vkGetPhysicalDeviceMemoryProperties2KHR, "vkGetPhysicalDeviceMemoryProperties2KHR");
+        VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceProperties2KHR, PFN_vkGetPhysicalDeviceProperties2KHR, "vkGetPhysicalDeviceProperties2KHR");
         // Try to fetch the pointer from the other name, based on suspected driver bug - see issue #410.
         VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceMemoryProperties2KHR, PFN_vkGetPhysicalDeviceMemoryProperties2KHR, "vkGetPhysicalDeviceMemoryProperties2");
+        VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceProperties2KHR, PFN_vkGetPhysicalDeviceProperties2KHR, "vkGetPhysicalDeviceProperties2");
     }
 #endif
 
 #if VMA_DEDICATED_ALLOCATION
-    if(_use_khr_dedicated_allocation)
+    if(m_UseKhrDedicatedAllocation)
     {
         VMA_FETCH_DEVICE_FUNC(vkGetBufferMemoryRequirements2KHR, PFN_vkGetBufferMemoryRequirements2KHR, "vkGetBufferMemoryRequirements2KHR");
         VMA_FETCH_DEVICE_FUNC(vkGetImageMemoryRequirements2KHR, PFN_vkGetImageMemoryRequirements2KHR, "vkGetImageMemoryRequirements2KHR");
@@ -13387,40 +13813,29 @@ void VmaAllocator_T::import_vulkan_functions_dynamic()
 #endif
 
 #if VMA_BIND_MEMORY2
-    if(_use_khr_bind_memory2)
+    if(m_UseKhrBindMemory2)
     {
         VMA_FETCH_DEVICE_FUNC(vkBindBufferMemory2KHR, PFN_vkBindBufferMemory2KHR, "vkBindBufferMemory2KHR");
         VMA_FETCH_DEVICE_FUNC(vkBindImageMemory2KHR, PFN_vkBindImageMemory2KHR, "vkBindImageMemory2KHR");
     }
 #endif // #if VMA_BIND_MEMORY2
 
-#if VMA_MEMORY_BUDGET || VMA_VULKAN_VERSION >= 1001000
-    if(_vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0))
-    {
-        VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceMemoryProperties2KHR, PFN_vkGetPhysicalDeviceMemoryProperties2KHR, "vkGetPhysicalDeviceMemoryProperties2");
-    }
-    else if(_use_ext_memory_budget)
-    {
-        VMA_FETCH_INSTANCE_FUNC(vkGetPhysicalDeviceMemoryProperties2KHR, PFN_vkGetPhysicalDeviceMemoryProperties2KHR, "vkGetPhysicalDeviceMemoryProperties2KHR");
-    }
-#endif // #if VMA_MEMORY_BUDGET
-
 #if VMA_VULKAN_VERSION >= 1003000
-    if(_vulkan_api_version >= VK_MAKE_VERSION(1, 3, 0))
+    if(m_VulkanApiVersion >= VK_MAKE_VERSION(1, 3, 0))
     {
         VMA_FETCH_DEVICE_FUNC(vkGetDeviceBufferMemoryRequirements, PFN_vkGetDeviceBufferMemoryRequirements, "vkGetDeviceBufferMemoryRequirements");
         VMA_FETCH_DEVICE_FUNC(vkGetDeviceImageMemoryRequirements, PFN_vkGetDeviceImageMemoryRequirements, "vkGetDeviceImageMemoryRequirements");
     }
 #endif
 #if VMA_KHR_MAINTENANCE4
-    if(_use_khr_maintenance4)
+    if(m_UseKhrMaintenance4)
     {
         VMA_FETCH_DEVICE_FUNC(vkGetDeviceBufferMemoryRequirements, PFN_vkGetDeviceBufferMemoryRequirementsKHR, "vkGetDeviceBufferMemoryRequirementsKHR");
         VMA_FETCH_DEVICE_FUNC(vkGetDeviceImageMemoryRequirements, PFN_vkGetDeviceImageMemoryRequirementsKHR, "vkGetDeviceImageMemoryRequirementsKHR");
     }
 #endif
 #if VMA_EXTERNAL_MEMORY_WIN32
-    if (_use_khr_external_memory_win32)
+    if (m_UseKhrExternalMemoryWin32)
     {
         VMA_FETCH_DEVICE_FUNC(vkGetMemoryWin32HandleKHR, PFN_vkGetMemoryWin32HandleKHR, "vkGetMemoryWin32HandleKHR");
     }
@@ -13431,52 +13846,54 @@ void VmaAllocator_T::import_vulkan_functions_dynamic()
 
 #endif // VMA_DYNAMIC_VULKAN_FUNCTIONS == 1
 
-void VmaAllocator_T::validate_vulkan_functions() const
+void VmaAllocator_T::ValidateVulkanFunctions() const
 {
-    VMA_ASSERT(_vulkan_functions.vkGetPhysicalDeviceProperties != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkGetPhysicalDeviceMemoryProperties != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkAllocateMemory != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkFreeMemory != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkMapMemory != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkUnmapMemory != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkFlushMappedMemoryRanges != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkInvalidateMappedMemoryRanges != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkBindBufferMemory != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkBindImageMemory != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkGetBufferMemoryRequirements != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkGetImageMemoryRequirements != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkCreateBuffer != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkDestroyBuffer != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkCreateImage != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkDestroyImage != VMA_NULL);
-    VMA_ASSERT(_vulkan_functions.vkCmdCopyBuffer != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkGetPhysicalDeviceProperties != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkGetPhysicalDeviceMemoryProperties != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkAllocateMemory != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkFreeMemory != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkMapMemory != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkUnmapMemory != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkFlushMappedMemoryRanges != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkInvalidateMappedMemoryRanges != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkBindBufferMemory != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkBindImageMemory != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkGetBufferMemoryRequirements != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkGetImageMemoryRequirements != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkCreateBuffer != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkDestroyBuffer != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkCreateImage != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkDestroyImage != VMA_NULL);
+    VMA_ASSERT(m_VulkanFunctions.vkCmdCopyBuffer != VMA_NULL);
 
 #if VMA_DEDICATED_ALLOCATION || VMA_VULKAN_VERSION >= 1001000
-    if(_vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0) || _use_khr_dedicated_allocation)
+    if(m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0) || m_UseKhrDedicatedAllocation)
     {
-        VMA_ASSERT(_vulkan_functions.vkGetBufferMemoryRequirements2KHR != VMA_NULL);
-        VMA_ASSERT(_vulkan_functions.vkGetImageMemoryRequirements2KHR != VMA_NULL);
+        VMA_ASSERT(m_VulkanFunctions.vkGetBufferMemoryRequirements2KHR != VMA_NULL);
+        VMA_ASSERT(m_VulkanFunctions.vkGetImageMemoryRequirements2KHR != VMA_NULL);
     }
 #endif
 
 #if VMA_BIND_MEMORY2 || VMA_VULKAN_VERSION >= 1001000
-    if(_vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0) || _use_khr_bind_memory2)
+    if(m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0) || m_UseKhrBindMemory2)
     {
-        VMA_ASSERT(_vulkan_functions.vkBindBufferMemory2KHR != VMA_NULL);
-        VMA_ASSERT(_vulkan_functions.vkBindImageMemory2KHR != VMA_NULL);
+        VMA_ASSERT(m_VulkanFunctions.vkBindBufferMemory2KHR != VMA_NULL);
+        VMA_ASSERT(m_VulkanFunctions.vkBindImageMemory2KHR != VMA_NULL);
     }
 #endif
 
-#if VMA_MEMORY_BUDGET || VMA_VULKAN_VERSION >= 1001000
-    if(_use_ext_memory_budget || _vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0))
+#if VMA_GET_PHYSICAL_DEVICE_PROPERTIES2
+    if(m_UseExtMemoryBudget || m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0))
     {
-        VMA_ASSERT(_vulkan_functions.vkGetPhysicalDeviceMemoryProperties2KHR != VMA_NULL);
+        VMA_ASSERT(m_VulkanFunctions.vkGetPhysicalDeviceMemoryProperties2KHR != VMA_NULL);
+        VMA_ASSERT(m_VulkanFunctions.vkGetPhysicalDeviceProperties2KHR != VMA_NULL);
     }
 #endif
+
 #if VMA_EXTERNAL_MEMORY_WIN32
-    if (_use_khr_external_memory_win32)
+    if (m_UseKhrExternalMemoryWin32)
     {
-        VMA_ASSERT(_vulkan_functions.vkGetMemoryWin32HandleKHR != VMA_NULL);
+        VMA_ASSERT(m_VulkanFunctions.vkGetMemoryWin32HandleKHR != VMA_NULL);
     }
 #endif
 
@@ -13484,19 +13901,19 @@ void VmaAllocator_T::validate_vulkan_functions() const
     // pointers being null despite correct extension or Vulkan version is enabled.
     // See issue #397. Their usage in VMA is optional anyway.
     //
-    // VMA_ASSERT(_vulkan_functions.vkGetDeviceBufferMemoryRequirements != VMA_NULL);
-    // VMA_ASSERT(_vulkan_functions.vkGetDeviceImageMemoryRequirements != VMA_NULL);
+    // VMA_ASSERT(m_VulkanFunctions.vkGetDeviceBufferMemoryRequirements != VMA_NULL);
+    // VMA_ASSERT(m_VulkanFunctions.vkGetDeviceImageMemoryRequirements != VMA_NULL);
 }
 
-VkDeviceSize VmaAllocator_T::calc_preferred_block_size(uint32_t memTypeIndex)
+VkDeviceSize VmaAllocator_T::CalcPreferredBlockSize(uint32_t memTypeIndex)
 {
-    const uint32_t heapIndex = memory_type_index_to_heap_index(memTypeIndex);
-    const VkDeviceSize heapSize = _mem_props.memoryHeaps[heapIndex].size;
+    const uint32_t heapIndex = MemoryTypeIndexToHeapIndex(memTypeIndex);
+    const VkDeviceSize heapSize = m_MemProps.memoryHeaps[heapIndex].size;
     const bool isSmallHeap = heapSize <= VMA_SMALL_HEAP_MAX_SIZE;
-    return VmaAlignUp(isSmallHeap ? (heapSize / 8) : _preferred_large_heap_block_size, (VkDeviceSize)32);
+    return VmaAlignUp(isSmallHeap ? (heapSize / 8) : m_PreferredLargeHeapBlockSize, (VkDeviceSize)32);
 }
 
-VkResult VmaAllocator_T::allocate_memory_of_type(
+VkResult VmaAllocator_T::AllocateMemoryOfType(
     VmaPool pool,
     VkDeviceSize size,
     VkDeviceSize alignment,
@@ -13504,6 +13921,7 @@ VkResult VmaAllocator_T::allocate_memory_of_type(
     VkBuffer dedicatedBuffer,
     VkImage dedicatedImage,
     VmaBufferImageUsage dedicatedBufferImageUsage,
+    void* pMemoryAllocateNext,
     const VmaAllocationCreateInfo& createInfo,
     uint32_t memTypeIndex,
     VmaSuballocationType suballocType,
@@ -13516,7 +13934,7 @@ VkResult VmaAllocator_T::allocate_memory_of_type(
     VMA_DEBUG_LOG_FORMAT("  AllocateMemory: MemoryTypeIndex=%" PRIu32 ", AllocationCount=%zu, Size=%" PRIu64, memTypeIndex, allocationCount, size);
 
     VmaAllocationCreateInfo finalCreateInfo = createInfo;
-    VkResult res = calc_mem_type_params(
+    VkResult res = CalcMemTypeParams(
         finalCreateInfo,
         memTypeIndex,
         size,
@@ -13524,9 +13942,17 @@ VkResult VmaAllocator_T::allocate_memory_of_type(
     if(res != VK_SUCCESS)
         return res;
 
+    const void* allocateNextPtr = blockVector.GetAllocationNextPtr();
+    if(pMemoryAllocateNext != VMA_NULL)
+    {
+        VMA_ASSERT(allocateNextPtr == VMA_NULL &&
+            "You shouldn't create a dedicated allocation with a custom pMemoryAllocateNext if the pNext chain is already provided for this pool.");
+        allocateNextPtr = pMemoryAllocateNext;
+    }
+
     if((finalCreateInfo.flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT) != 0)
     {
-        return allocate_dedicated_memory(
+        return AllocateDedicatedMemory(
             pool,
             size,
             suballocType,
@@ -13544,32 +13970,32 @@ VkResult VmaAllocator_T::allocate_memory_of_type(
             dedicatedBufferImageUsage,
             allocationCount,
             pAllocations,
-            blockVector.get_allocation_next_ptr());
+            allocateNextPtr);
     }
 
     const bool canAllocateDedicated =
         (finalCreateInfo.flags & VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT) == 0 &&
-        (pool == VK_NULL_HANDLE || !blockVector.has_explicit_block_size());
+        (pool == VK_NULL_HANDLE || !blockVector.HasExplicitBlockSize());
 
     if(canAllocateDedicated)
     {
         // Heuristics: Allocate dedicated memory if requested size if greater than half of preferred block size.
-        if(size > blockVector.get_preferred_block_size() / 2)
+        if(size > blockVector.GetPreferredBlockSize() / 2)
         {
             dedicatedPreferred = true;
         }
         // Protection against creating each allocation as dedicated when we reach or exceed heap size/budget,
         // which can quickly deplete maxMemoryAllocationCount: Don't prefer dedicated allocations when above
         // 3/4 of the maximum allocation count.
-        if(_physical_device_properties.limits.maxMemoryAllocationCount < UINT32_MAX / 4 &&
-            _device_memory_count.load() > _physical_device_properties.limits.maxMemoryAllocationCount * 3 / 4)
+        if(m_PhysicalDeviceProperties.limits.maxMemoryAllocationCount < UINT32_MAX / 4 &&
+            m_DeviceMemoryCount.load() > m_PhysicalDeviceProperties.limits.maxMemoryAllocationCount * 3 / 4)
         {
             dedicatedPreferred = false;
         }
 
         if(dedicatedPreferred)
         {
-            res = allocate_dedicated_memory(
+            res = AllocateDedicatedMemory(
                 pool,
                 size,
                 suballocType,
@@ -13587,7 +14013,7 @@ VkResult VmaAllocator_T::allocate_memory_of_type(
                 dedicatedBufferImageUsage,
                 allocationCount,
                 pAllocations,
-                blockVector.get_allocation_next_ptr());
+                allocateNextPtr);
             if(res == VK_SUCCESS)
             {
                 // Succeeded: AllocateDedicatedMemory function already filled pMemory, nothing more to do here.
@@ -13610,7 +14036,7 @@ VkResult VmaAllocator_T::allocate_memory_of_type(
     // Try dedicated memory.
     if(canAllocateDedicated && !dedicatedPreferred)
     {
-        res = allocate_dedicated_memory(
+        res = AllocateDedicatedMemory(
             pool,
             size,
             suballocType,
@@ -13628,7 +14054,7 @@ VkResult VmaAllocator_T::allocate_memory_of_type(
             dedicatedBufferImageUsage,
             allocationCount,
             pAllocations,
-            blockVector.get_allocation_next_ptr());
+            allocateNextPtr);
         if(res == VK_SUCCESS)
         {
             // Succeeded: AllocateDedicatedMemory function already filled pMemory, nothing more to do here.
@@ -13636,12 +14062,13 @@ VkResult VmaAllocator_T::allocate_memory_of_type(
             return VK_SUCCESS;
         }
     }
+
     // Everything failed: Return error code.
     VMA_DEBUG_LOG("    vkAllocateMemory FAILED");
     return res;
 }
 
-VkResult VmaAllocator_T::allocate_dedicated_memory(
+VkResult VmaAllocator_T::AllocateDedicatedMemory(
     VmaPool pool,
     VkDeviceSize size,
     VmaSuballocationType suballocType,
@@ -13671,7 +14098,7 @@ VkResult VmaAllocator_T::allocate_dedicated_memory(
     VkMemoryDedicatedAllocateInfoKHR dedicatedAllocInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_KHR };
     if(!canAliasMemory)
     {
-        if(_use_khr_dedicated_allocation || _vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0))
+        if(m_UseKhrDedicatedAllocation || m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0))
         {
             if(dedicatedBuffer != VK_NULL_HANDLE)
             {
@@ -13690,7 +14117,7 @@ VkResult VmaAllocator_T::allocate_dedicated_memory(
 
 #if VMA_BUFFER_DEVICE_ADDRESS
     VkMemoryAllocateFlagsInfoKHR allocFlagsInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO_KHR };
-    if(_use_khr_buffer_device_address)
+    if(m_UseKhrBufferDeviceAddress)
     {
         bool canContainBufferWithDeviceAddress = true;
         if(dedicatedBuffer != VK_NULL_HANDLE)
@@ -13712,7 +14139,7 @@ VkResult VmaAllocator_T::allocate_dedicated_memory(
 
 #if VMA_MEMORY_PRIORITY
     VkMemoryPriorityAllocateInfoEXT priorityInfo = { VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT };
-    if(_use_ext_memory_priority)
+    if(m_UseExtMemoryPriority)
     {
         VMA_ASSERT(priority >= 0.F && priority <= 1.F);
         priorityInfo.priority = priority;
@@ -13723,7 +14150,7 @@ VkResult VmaAllocator_T::allocate_dedicated_memory(
 #if VMA_EXTERNAL_MEMORY
     // Attach VkExportMemoryAllocateInfoKHR if necessary.
     VkExportMemoryAllocateInfoKHR exportMemoryAllocInfo = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_KHR };
-    exportMemoryAllocInfo.handleTypes = get_external_memory_handle_type_flags(memTypeIndex);
+    exportMemoryAllocInfo.handleTypes = GetExternalMemoryHandleTypeFlags(memTypeIndex);
     if(exportMemoryAllocInfo.handleTypes != 0)
     {
         VmaPnextChainPushFront(&allocInfo, &exportMemoryAllocInfo);
@@ -13734,7 +14161,7 @@ VkResult VmaAllocator_T::allocate_dedicated_memory(
     VkResult res = VK_SUCCESS;
     for(; allocIndex < allocationCount; ++allocIndex)
     {
-        res = allocate_dedicated_memory_page(
+        res = AllocateDedicatedMemoryPage(
             pool,
             size,
             suballocType,
@@ -13755,7 +14182,7 @@ VkResult VmaAllocator_T::allocate_dedicated_memory(
     {
         for (allocIndex = 0; allocIndex < allocationCount; ++allocIndex)
         {
-            dedicatedAllocations.register_allocation(pAllocations[allocIndex]);
+            dedicatedAllocations.Register(pAllocations[allocIndex]);
         }
         VMA_DEBUG_LOG_FORMAT("    Allocated DedicatedMemory Count=%zu, MemoryTypeIndex=#%" PRIu32, allocationCount, memTypeIndex);
     }
@@ -13765,21 +14192,21 @@ VkResult VmaAllocator_T::allocate_dedicated_memory(
         while(allocIndex--)
         {
             VmaAllocation currAlloc = pAllocations[allocIndex];
-            VkDeviceMemory hMemory = currAlloc->get_memory();
+            VkDeviceMemory hMemory = currAlloc->GetMemory();
 
             /*
             There is no need to call this, because Vulkan spec allows to skip vkUnmapMemory
             before vkFreeMemory.
 
-            if(currAlloc->get_mapped_data() != VMA_NULL)
+            if(currAlloc->GetMappedData() != VMA_NULL)
             {
-                (*_vulkan_functions.vkUnmapMemory)(_h_device, hMemory);
+                (*m_VulkanFunctions.vkUnmapMemory)(m_hDevice, hMemory);
             }
             */
 
-            free_vulkan_memory(memTypeIndex, currAlloc->get_size(), hMemory);
-            _budget.remove_allocation(memory_type_index_to_heap_index(memTypeIndex), currAlloc->get_size());
-            _allocation_object_allocator.free(currAlloc);
+            FreeVulkanMemory(memTypeIndex, currAlloc->GetSize(), hMemory);
+            m_Budget.RemoveAllocation(MemoryTypeIndexToHeapIndex(memTypeIndex), currAlloc->GetSize());
+            m_AllocationObjectAllocator.Free(currAlloc);
         }
 
         memset(pAllocations, 0, sizeof(VmaAllocation) * allocationCount);
@@ -13788,7 +14215,7 @@ VkResult VmaAllocator_T::allocate_dedicated_memory(
     return res;
 }
 
-VkResult VmaAllocator_T::allocate_dedicated_memory_page(
+VkResult VmaAllocator_T::AllocateDedicatedMemoryPage(
     VmaPool pool,
     VkDeviceSize size,
     VmaSuballocationType suballocType,
@@ -13801,7 +14228,7 @@ VkResult VmaAllocator_T::allocate_dedicated_memory_page(
     VmaAllocation* pAllocation)
 {
     VkDeviceMemory hMemory = VK_NULL_HANDLE;
-    VkResult res = allocate_vulkan_memory(&allocInfo, &hMemory);
+    VkResult res = AllocateVulkanMemory(&allocInfo, &hMemory);
     if(res < 0)
     {
         VMA_DEBUG_LOG("    vkAllocateMemory FAILED");
@@ -13811,8 +14238,8 @@ VkResult VmaAllocator_T::allocate_dedicated_memory_page(
     void* pMappedData = VMA_NULL;
     if(map)
     {
-        res = (*_vulkan_functions.vkMapMemory)(
-            _h_device,
+        res = (*m_VulkanFunctions.vkMapMemory)(
+            m_hDevice,
             hMemory,
             0,
             VK_WHOLE_SIZE,
@@ -13821,34 +14248,34 @@ VkResult VmaAllocator_T::allocate_dedicated_memory_page(
         if(res < 0)
         {
             VMA_DEBUG_LOG("    vkMapMemory FAILED");
-            free_vulkan_memory(memTypeIndex, size, hMemory);
+            FreeVulkanMemory(memTypeIndex, size, hMemory);
             return res;
         }
     }
 
-    *pAllocation = _allocation_object_allocator.Allocate(isMappingAllowed);
-    (*pAllocation)->init_dedicated_allocation(this, pool, memTypeIndex, hMemory, suballocType, pMappedData, size);
+    *pAllocation = m_AllocationObjectAllocator.Allocate(isMappingAllowed);
+    (*pAllocation)->InitDedicatedAllocation(this, pool, memTypeIndex, hMemory, suballocType, pMappedData, size);
     if (isUserDataString)
-        (*pAllocation)->set_name(this, (const char*)pUserData);
+        (*pAllocation)->SetName(this, (const char*)pUserData);
     else
-        (*pAllocation)->set_user_data(this, pUserData);
-    _budget.add_allocation(memory_type_index_to_heap_index(memTypeIndex), size);
-    if(VMA_DEBUG_INITIALIZE_ALLOCATIONS)
-    {
-        fill_allocation(*pAllocation, VMA_ALLOCATION_FILL_PATTERN_CREATED);
-    }
+        (*pAllocation)->SetUserData(this, pUserData);
+    m_Budget.AddAllocation(MemoryTypeIndexToHeapIndex(memTypeIndex), size);
+
+#if VMA_DEBUG_INITIALIZE_ALLOCATIONS
+    FillAllocation(*pAllocation, VMA_ALLOCATION_FILL_PATTERN_CREATED);
+#endif
 
     return VK_SUCCESS;
 }
 
-void VmaAllocator_T::get_buffer_memory_requirements(
+void VmaAllocator_T::GetBufferMemoryRequirements(
     VkBuffer hBuffer,
     VkMemoryRequirements& memReq,
     bool& requiresDedicatedAllocation,
     bool& prefersDedicatedAllocation) const
 {
 #if VMA_DEDICATED_ALLOCATION || VMA_VULKAN_VERSION >= 1001000
-    if(_use_khr_dedicated_allocation || _vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0))
+    if(m_UseKhrDedicatedAllocation || m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0))
     {
         VkBufferMemoryRequirementsInfo2KHR memReqInfo = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2_KHR };
         memReqInfo.buffer = hBuffer;
@@ -13858,7 +14285,7 @@ void VmaAllocator_T::get_buffer_memory_requirements(
         VkMemoryRequirements2KHR memReq2 = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2_KHR };
         VmaPnextChainPushFront(&memReq2, &memDedicatedReq);
 
-        (*_vulkan_functions.vkGetBufferMemoryRequirements2KHR)(_h_device, &memReqInfo, &memReq2);
+        (*m_VulkanFunctions.vkGetBufferMemoryRequirements2KHR)(m_hDevice, &memReqInfo, &memReq2);
 
         memReq = memReq2.memoryRequirements;
         requiresDedicatedAllocation = (memDedicatedReq.requiresDedicatedAllocation != VK_FALSE);
@@ -13867,20 +14294,20 @@ void VmaAllocator_T::get_buffer_memory_requirements(
     else
 #endif // #if VMA_DEDICATED_ALLOCATION || VMA_VULKAN_VERSION >= 1001000
     {
-        (*_vulkan_functions.vkGetBufferMemoryRequirements)(_h_device, hBuffer, &memReq);
+        (*m_VulkanFunctions.vkGetBufferMemoryRequirements)(m_hDevice, hBuffer, &memReq);
         requiresDedicatedAllocation = false;
         prefersDedicatedAllocation  = false;
     }
 }
 
-void VmaAllocator_T::get_image_memory_requirements(
+void VmaAllocator_T::GetImageMemoryRequirements(
     VkImage hImage,
     VkMemoryRequirements& memReq,
     bool& requiresDedicatedAllocation,
     bool& prefersDedicatedAllocation) const
 {
 #if VMA_DEDICATED_ALLOCATION || VMA_VULKAN_VERSION >= 1001000
-    if(_use_khr_dedicated_allocation || _vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0))
+    if(m_UseKhrDedicatedAllocation || m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0))
     {
         VkImageMemoryRequirementsInfo2KHR memReqInfo = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2_KHR };
         memReqInfo.image = hImage;
@@ -13890,7 +14317,7 @@ void VmaAllocator_T::get_image_memory_requirements(
         VkMemoryRequirements2KHR memReq2 = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2_KHR };
         VmaPnextChainPushFront(&memReq2, &memDedicatedReq);
 
-        (*_vulkan_functions.vkGetImageMemoryRequirements2KHR)(_h_device, &memReqInfo, &memReq2);
+        (*m_VulkanFunctions.vkGetImageMemoryRequirements2KHR)(m_hDevice, &memReqInfo, &memReq2);
 
         memReq = memReq2.memoryRequirements;
         requiresDedicatedAllocation = (memDedicatedReq.requiresDedicatedAllocation != VK_FALSE);
@@ -13899,19 +14326,19 @@ void VmaAllocator_T::get_image_memory_requirements(
     else
 #endif // #if VMA_DEDICATED_ALLOCATION || VMA_VULKAN_VERSION >= 1001000
     {
-        (*_vulkan_functions.vkGetImageMemoryRequirements)(_h_device, hImage, &memReq);
+        (*m_VulkanFunctions.vkGetImageMemoryRequirements)(m_hDevice, hImage, &memReq);
         requiresDedicatedAllocation = false;
         prefersDedicatedAllocation  = false;
     }
 }
 
-VkResult VmaAllocator_T::find_memory_type_index(
+VkResult VmaAllocator_T::FindMemoryTypeIndex(
     uint32_t memoryTypeBits,
     const VmaAllocationCreateInfo* pAllocationCreateInfo,
     VmaBufferImageUsage bufImgUsage,
     uint32_t* pMemoryTypeIndex) const
 {
-    memoryTypeBits &= get_global_memory_type_bits();
+    memoryTypeBits &= GetGlobalMemoryTypeBits();
 
     if(pAllocationCreateInfo->memoryTypeBits != 0)
     {
@@ -13922,7 +14349,7 @@ VkResult VmaAllocator_T::find_memory_type_index(
     VkMemoryPropertyFlags preferredFlags = 0;
     VkMemoryPropertyFlags notPreferredFlags = 0;
     if(!FindMemoryPreferences(
-        is_integrated_gpu(),
+        IsIntegratedGpu(),
         *pAllocationCreateInfo,
         bufImgUsage,
         requiredFlags, preferredFlags, notPreferredFlags))
@@ -13933,14 +14360,14 @@ VkResult VmaAllocator_T::find_memory_type_index(
     *pMemoryTypeIndex = UINT32_MAX;
     uint32_t minCost = UINT32_MAX;
     for(uint32_t memTypeIndex = 0, memTypeBit = 1;
-        memTypeIndex < get_memory_type_count();
+        memTypeIndex < GetMemoryTypeCount();
         ++memTypeIndex, memTypeBit <<= 1)
     {
         // This memory type is acceptable according to memoryTypeBits bitmask.
         if((memTypeBit & memoryTypeBits) != 0)
         {
             const VkMemoryPropertyFlags currFlags =
-                _mem_props.memoryTypes[memTypeIndex].propertyFlags;
+                m_MemProps.memoryTypes[memTypeIndex].propertyFlags;
             // This memory type contains requiredFlags.
             if((requiredFlags & ~currFlags) == 0)
             {
@@ -13963,7 +14390,7 @@ VkResult VmaAllocator_T::find_memory_type_index(
     return (*pMemoryTypeIndex != UINT32_MAX) ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
-VkResult VmaAllocator_T::calc_mem_type_params(
+VkResult VmaAllocator_T::CalcMemTypeParams(
     VmaAllocationCreateInfo& inoutCreateInfo,
     uint32_t memTypeIndex,
     VkDeviceSize size,
@@ -13971,7 +14398,7 @@ VkResult VmaAllocator_T::calc_mem_type_params(
 {
     // If memory type is not HOST_VISIBLE, disable MAPPED.
     if((inoutCreateInfo.flags & VMA_ALLOCATION_CREATE_MAPPED_BIT) != 0 &&
-        (_mem_props.memoryTypes[memTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0)
+        (m_MemProps.memoryTypes[memTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0)
     {
         inoutCreateInfo.flags &= ~VMA_ALLOCATION_CREATE_MAPPED_BIT;
     }
@@ -13979,9 +14406,9 @@ VkResult VmaAllocator_T::calc_mem_type_params(
     if((inoutCreateInfo.flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT) != 0 &&
         (inoutCreateInfo.flags & VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT) != 0)
     {
-        const uint32_t heapIndex = memory_type_index_to_heap_index(memTypeIndex);
+        const uint32_t heapIndex = MemoryTypeIndexToHeapIndex(memTypeIndex);
         VmaBudget heapBudget = {};
-        get_heap_budgets(&heapBudget, heapIndex, 1);
+        GetHeapBudgets(&heapBudget, heapIndex, 1);
         if(heapBudget.usage + size * allocationCount > heapBudget.budget)
         {
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -13990,7 +14417,7 @@ VkResult VmaAllocator_T::calc_mem_type_params(
     return VK_SUCCESS;
 }
 
-VkResult VmaAllocator_T::calc_allocation_params(
+VkResult VmaAllocator_T::CalcAllocationParams(
     VmaAllocationCreateInfo& inoutCreateInfo,
     bool dedicatedRequired)
 {
@@ -14019,13 +14446,13 @@ VkResult VmaAllocator_T::calc_allocation_params(
 
     if(inoutCreateInfo.pool != VK_NULL_HANDLE)
     {
-        if(inoutCreateInfo.pool->_block_vector.has_explicit_block_size() &&
+        if(inoutCreateInfo.pool->m_BlockVector.HasExplicitBlockSize() &&
             (inoutCreateInfo.flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT) != 0)
         {
             VMA_ASSERT(0 && "Specifying VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT while current custom pool doesn't support dedicated allocations.");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        inoutCreateInfo.priority = inoutCreateInfo.pool->_block_vector.get_priority();
+        inoutCreateInfo.priority = inoutCreateInfo.pool->m_BlockVector.GetPriority();
     }
 
     if((inoutCreateInfo.flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT) != 0 &&
@@ -14035,11 +14462,12 @@ VkResult VmaAllocator_T::calc_allocation_params(
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
-    if(VMA_DEBUG_ALWAYS_DEDICATED_MEMORY &&
-        (inoutCreateInfo.flags & VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT) != 0)
+#if VMA_DEBUG_ALWAYS_DEDICATED_MEMORY
+    if((inoutCreateInfo.flags & VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT) != 0)
     {
         inoutCreateInfo.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     }
+#endif
 
     // Non-auto USAGE values imply HOST_ACCESS flags.
     // And so does VMA_MEMORY_USAGE_UNKNOWN because it is used with custom pools.
@@ -14058,13 +14486,177 @@ VkResult VmaAllocator_T::calc_allocation_params(
     return VK_SUCCESS;
 }
 
-VkResult VmaAllocator_T::allocate_memory(
-    const VkMemoryRequirements& vkMemReq,
+VkResult VmaAllocator_T::CreateBuffer(
+    const VkBufferCreateInfo* pBufferCreateInfo,
+    const VmaAllocationCreateInfo* pAllocationCreateInfo,
+    void* pMemoryAllocateNext,
+    VkBuffer* pBuffer,
+    VmaAllocation* pAllocation,
+    VmaAllocationInfo* pAllocationInfo)
+{
+    *pBuffer = VK_NULL_HANDLE;
+    *pAllocation = VK_NULL_HANDLE;
+
+    if (pBufferCreateInfo->size == 0)
+    {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const VmaBufferImageUsage bufferUsage(*pBufferCreateInfo, m_UseKhrMaintenance5 || m_UseKhrExtendedFlags);
+    if (bufferUsage.Contains(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_COPY) &&
+        !m_UseKhrBufferDeviceAddress)
+    {
+        VMA_ASSERT(0 && "Creating a buffer with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT is not valid if VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT was not used.");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    // 1. Create VkBuffer.
+    VkResult res = (*m_VulkanFunctions.vkCreateBuffer)(m_hDevice, pBufferCreateInfo,
+        GetAllocationCallbacks(), pBuffer);
+    if (res >= 0)
+    {
+        // 2. vkGetBufferMemoryRequirements.
+        VkMemoryRequirements vkMemReq = {};
+        bool requiresDedicatedAllocation = false;
+        bool prefersDedicatedAllocation = false;
+        GetBufferMemoryRequirements(*pBuffer, vkMemReq,
+            requiresDedicatedAllocation, prefersDedicatedAllocation);
+
+        // 3. Allocate memory using allocator.
+        res = AllocateMemory(
+            vkMemReq,
+            requiresDedicatedAllocation,
+            prefersDedicatedAllocation,
+            *pBuffer, // dedicatedBuffer
+            VK_NULL_HANDLE, // dedicatedImage
+            bufferUsage, // dedicatedBufferImageUsage
+            pMemoryAllocateNext,
+            *pAllocationCreateInfo,
+            VMA_SUBALLOCATION_TYPE_BUFFER,
+            1, // allocationCount
+            pAllocation);
+        if (res >= 0)
+        {
+            // 3. Bind buffer with memory.
+            if ((pAllocationCreateInfo->flags & VMA_ALLOCATION_CREATE_DONT_BIND_BIT) == 0)
+            {
+                res = BindBufferMemory(*pAllocation, 0, *pBuffer, VMA_NULL);
+            }
+            if (res >= 0)
+            {
+                // All steps succeeded.
+#if VMA_STATS_STRING_ENABLED
+                (*pAllocation)->InitBufferUsage(*pBufferCreateInfo, m_UseKhrMaintenance5 || m_UseKhrExtendedFlags);
+#endif
+                if (pAllocationInfo != VMA_NULL)
+                {
+                    GetAllocationInfo(*pAllocation, pAllocationInfo);
+                }
+
+                return VK_SUCCESS;
+            }
+            FreeMemory(1, pAllocation);
+            *pAllocation = VK_NULL_HANDLE;
+            (*m_VulkanFunctions.vkDestroyBuffer)(m_hDevice, *pBuffer, GetAllocationCallbacks());
+            *pBuffer = VK_NULL_HANDLE;
+            return res;
+        }
+        (*m_VulkanFunctions.vkDestroyBuffer)(m_hDevice, *pBuffer, GetAllocationCallbacks());
+        *pBuffer = VK_NULL_HANDLE;
+        return res;
+    }
+    return res;
+}
+
+VkResult VmaAllocator_T::CreateImage(
+    const VkImageCreateInfo* pImageCreateInfo,
+    const VmaAllocationCreateInfo* pAllocationCreateInfo,
+    void* pMemoryAllocateNext,
+    VkImage* pImage,
+    VmaAllocation* pAllocation,
+    VmaAllocationInfo* pAllocationInfo)
+{
+    *pImage = VK_NULL_HANDLE;
+    *pAllocation = VK_NULL_HANDLE;
+
+    if (pImageCreateInfo->extent.width == 0 ||
+        pImageCreateInfo->extent.height == 0 ||
+        pImageCreateInfo->extent.depth == 0 ||
+        pImageCreateInfo->mipLevels == 0 ||
+        pImageCreateInfo->arrayLayers == 0)
+    {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    // 1. Create VkImage.
+    VkResult res = (*m_VulkanFunctions.vkCreateImage)(m_hDevice, pImageCreateInfo,
+        GetAllocationCallbacks(), pImage);
+    if (res == VK_SUCCESS)
+    {
+        VmaSuballocationType suballocType = pImageCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL ?
+            VMA_SUBALLOCATION_TYPE_IMAGE_OPTIMAL :
+            VMA_SUBALLOCATION_TYPE_IMAGE_LINEAR;
+
+        // 2. Allocate memory using allocator.
+        VkMemoryRequirements vkMemReq = {};
+        bool requiresDedicatedAllocation = false;
+        bool prefersDedicatedAllocation = false;
+        GetImageMemoryRequirements(*pImage, vkMemReq,
+            requiresDedicatedAllocation, prefersDedicatedAllocation);
+
+        res = AllocateMemory(
+            vkMemReq,
+            requiresDedicatedAllocation,
+            prefersDedicatedAllocation,
+            VK_NULL_HANDLE, // dedicatedBuffer
+            *pImage, // dedicatedImage
+            VmaBufferImageUsage(*pImageCreateInfo, m_UseKhrExtendedFlags), // dedicatedBufferImageUsage
+            pMemoryAllocateNext,
+            *pAllocationCreateInfo,
+            suballocType,
+            1, // allocationCount
+            pAllocation);
+        if (res == VK_SUCCESS)
+        {
+            // 3. Bind image with memory.
+            if ((pAllocationCreateInfo->flags & VMA_ALLOCATION_CREATE_DONT_BIND_BIT) == 0)
+            {
+                res = BindImageMemory(*pAllocation, 0, *pImage, VMA_NULL);
+            }
+            if (res == VK_SUCCESS)
+            {
+                // All steps succeeded.
+#if VMA_STATS_STRING_ENABLED
+                (*pAllocation)->InitImageUsage(*pImageCreateInfo, m_UseKhrExtendedFlags);
+#endif
+                if (pAllocationInfo != VMA_NULL)
+                {
+                    GetAllocationInfo(*pAllocation, pAllocationInfo);
+                }
+
+                return VK_SUCCESS;
+            }
+            FreeMemory(1, pAllocation);
+            *pAllocation = VK_NULL_HANDLE;
+            (*m_VulkanFunctions.vkDestroyImage)(m_hDevice, *pImage, GetAllocationCallbacks());
+            *pImage = VK_NULL_HANDLE;
+            return res;
+        }
+        (*m_VulkanFunctions.vkDestroyImage)(m_hDevice, *pImage, GetAllocationCallbacks());
+        *pImage = VK_NULL_HANDLE;
+        return res;
+    }
+    return res;
+}
+
+VkResult VmaAllocator_T::AllocateMemory(
+    VkMemoryRequirements vkMemReq,
     bool requiresDedicatedAllocation,
     bool prefersDedicatedAllocation,
     VkBuffer dedicatedBuffer,
     VkImage dedicatedImage,
     VmaBufferImageUsage dedicatedBufferImageUsage,
+    // pNext chain for VkMemoryAllocateInfo. When used, must specify requiresDedicatedAllocation = true.
+    void* pMemoryAllocateNext,
     const VmaAllocationCreateInfo& createInfo,
     VmaSuballocationType suballocType,
     size_t allocationCount,
@@ -14072,7 +14664,14 @@ VkResult VmaAllocator_T::allocate_memory(
 {
     memset(pAllocations, 0, sizeof(VmaAllocation) * allocationCount);
 
+    vkMemReq.alignment = VMA_MAX(vkMemReq.alignment, createInfo.minAlignment);
     VMA_ASSERT(VmaIsPow2(vkMemReq.alignment));
+
+    // If using custom pNext chain for VkMemoryAllocateInfo, must require dedicated allocations.
+    if(pMemoryAllocateNext != VMA_NULL)
+    {
+        requiresDedicatedAllocation = true;
+    }
 
     if(vkMemReq.size == 0)
     {
@@ -14080,14 +14679,14 @@ VkResult VmaAllocator_T::allocate_memory(
     }
 
     VmaAllocationCreateInfo createInfoFinal = createInfo;
-    VkResult res = calc_allocation_params(createInfoFinal, requiresDedicatedAllocation);
+    VkResult res = CalcAllocationParams(createInfoFinal, requiresDedicatedAllocation);
     if(res != VK_SUCCESS)
         return res;
 
     if(createInfoFinal.pool != VK_NULL_HANDLE)
     {
-        VmaBlockVector& blockVector = createInfoFinal.pool->_block_vector;
-        return allocate_memory_of_type(
+        VmaBlockVector& blockVector = createInfoFinal.pool->m_BlockVector;
+        return AllocateMemoryOfType(
             createInfoFinal.pool,
             vkMemReq.size,
             vkMemReq.alignment,
@@ -14095,10 +14694,11 @@ VkResult VmaAllocator_T::allocate_memory(
             dedicatedBuffer,
             dedicatedImage,
             dedicatedBufferImageUsage,
+            pMemoryAllocateNext,
             createInfoFinal,
-            blockVector.get_memory_type_index(),
+            blockVector.GetMemoryTypeIndex(),
             suballocType,
-            createInfoFinal.pool->_dedicated_allocations,
+            createInfoFinal.pool->m_DedicatedAllocations,
             blockVector,
             allocationCount,
             pAllocations);
@@ -14107,16 +14707,16 @@ VkResult VmaAllocator_T::allocate_memory(
     // Bit mask of memory Vulkan types acceptable for this allocation.
     uint32_t memoryTypeBits = vkMemReq.memoryTypeBits;
     uint32_t memTypeIndex = UINT32_MAX;
-    res = find_memory_type_index(memoryTypeBits, &createInfoFinal, dedicatedBufferImageUsage, &memTypeIndex);
+    res = FindMemoryTypeIndex(memoryTypeBits, &createInfoFinal, dedicatedBufferImageUsage, &memTypeIndex);
     // Can't find any single memory type matching requirements. res is VK_ERROR_FEATURE_NOT_PRESENT.
     if(res != VK_SUCCESS)
         return res;
     
     do
     {
-        VmaBlockVector* blockVector = _p_block_vectors[memTypeIndex];
+        VmaBlockVector* blockVector = m_pBlockVectors[memTypeIndex];
         VMA_ASSERT(blockVector && "Trying to use unsupported memory type!");
-        res = allocate_memory_of_type(
+        res = AllocateMemoryOfType(
             VK_NULL_HANDLE,
             vkMemReq.size,
             vkMemReq.alignment,
@@ -14124,10 +14724,11 @@ VkResult VmaAllocator_T::allocate_memory(
             dedicatedBuffer,
             dedicatedImage,
             dedicatedBufferImageUsage,
+            pMemoryAllocateNext,
             createInfoFinal,
             memTypeIndex,
             suballocType,
-            _dedicated_allocations[memTypeIndex],
+            m_DedicatedAllocations[memTypeIndex],
             *blockVector,
             allocationCount,
             pAllocations);
@@ -14138,7 +14739,7 @@ VkResult VmaAllocator_T::allocate_memory(
         // Remove old memTypeIndex from list of possibilities.
         memoryTypeBits &= ~(1U << memTypeIndex);
         // Find alternative memTypeIndex.
-        res = find_memory_type_index(memoryTypeBits, &createInfoFinal, dedicatedBufferImageUsage, &memTypeIndex);
+        res = FindMemoryTypeIndex(memoryTypeBits, &createInfoFinal, dedicatedBufferImageUsage, &memTypeIndex);
     } while(res == VK_SUCCESS);
 
     // No other matching memory type index could be found.
@@ -14146,7 +14747,7 @@ VkResult VmaAllocator_T::allocate_memory(
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
-void VmaAllocator_T::free_memory(
+void VmaAllocator_T::FreeMemory(
     size_t allocationCount,
     const VmaAllocation* pAllocations)
 {
@@ -14158,32 +14759,31 @@ void VmaAllocator_T::free_memory(
 
         if(allocation != VK_NULL_HANDLE)
         {
-            if(VMA_DEBUG_INITIALIZE_ALLOCATIONS)
-            {
-                fill_allocation(allocation, VMA_ALLOCATION_FILL_PATTERN_DESTROYED);
-            }
+#if VMA_DEBUG_INITIALIZE_ALLOCATIONS
+            FillAllocation(allocation, VMA_ALLOCATION_FILL_PATTERN_DESTROYED);
+#endif
 
-            switch(allocation->get_type())
+            switch(allocation->GetType())
             {
             case VmaAllocation_T::ALLOCATION_TYPE_BLOCK:
                 {
                     VmaBlockVector* pBlockVector = VMA_NULL;
-                    VmaPool hPool = allocation->get_parent_pool();
+                    VmaPool hPool = allocation->GetParentPool();
                     if(hPool != VK_NULL_HANDLE)
                     {
-                        pBlockVector = &hPool->_block_vector;
+                        pBlockVector = &hPool->m_BlockVector;
                     }
                     else
                     {
-                        const uint32_t memTypeIndex = allocation->get_memory_type_index();
-                        pBlockVector = _p_block_vectors[memTypeIndex];
+                        const uint32_t memTypeIndex = allocation->GetMemoryTypeIndex();
+                        pBlockVector = m_pBlockVectors[memTypeIndex];
                         VMA_ASSERT(pBlockVector && "Trying to free memory of unsupported type!");
                     }
-                    pBlockVector->free(allocation);
+                    pBlockVector->Free(allocation);
                 }
                 break;
             case VmaAllocation_T::ALLOCATION_TYPE_DEDICATED:
-                free_dedicated_memory(allocation);
+                FreeDedicatedMemory(allocation);
                 break;
             default:
                 VMA_ASSERT(0);
@@ -14192,7 +14792,7 @@ void VmaAllocator_T::free_memory(
     }
 }
 
-void VmaAllocator_T::calculate_statistics(VmaTotalStatistics* pStats)
+void VmaAllocator_T::CalculateStatistics(VmaTotalStatistics* pStats)
 {
     // Initialize.
     VmaClearDetailedStatistics(pStats->total);
@@ -14202,40 +14802,40 @@ void VmaAllocator_T::calculate_statistics(VmaTotalStatistics* pStats)
         VmaClearDetailedStatistics(pStats->memoryHeap[i]);
 
     // Process default pools.
-    for(uint32_t memTypeIndex = 0; memTypeIndex < get_memory_type_count(); ++memTypeIndex)
+    for(uint32_t memTypeIndex = 0; memTypeIndex < GetMemoryTypeCount(); ++memTypeIndex)
     {
-        VmaBlockVector* const pBlockVector = _p_block_vectors[memTypeIndex];
+        VmaBlockVector* const pBlockVector = m_pBlockVectors[memTypeIndex];
         if (pBlockVector != VMA_NULL)
-            pBlockVector->add_detailed_statistics(pStats->memoryType[memTypeIndex]);
+            pBlockVector->AddDetailedStatistics(pStats->memoryType[memTypeIndex]);
     }
 
     // Process custom pools.
     {
-        VmaMutexLockRead lock(_pools_mutex, _use_mutex);
-        for(VmaPool pool = _pools.front(); pool != VMA_NULL; pool = _pools.get_next(pool))
+        VmaMutexLockRead lock(m_PoolsMutex, m_UseMutex);
+        for(VmaPool pool = m_Pools.Front(); pool != VMA_NULL; pool = m_Pools.GetNext(pool))
         {
-            VmaBlockVector& blockVector = pool->_block_vector;
-            const uint32_t memTypeIndex = blockVector.get_memory_type_index();
-            blockVector.add_detailed_statistics(pStats->memoryType[memTypeIndex]);
-            pool->_dedicated_allocations.add_detailed_statistics(pStats->memoryType[memTypeIndex]);
+            VmaBlockVector& blockVector = pool->m_BlockVector;
+            const uint32_t memTypeIndex = blockVector.GetMemoryTypeIndex();
+            blockVector.AddDetailedStatistics(pStats->memoryType[memTypeIndex]);
+            pool->m_DedicatedAllocations.AddDetailedStatistics(pStats->memoryType[memTypeIndex]);
         }
     }
 
     // Process dedicated allocations.
-    for(uint32_t memTypeIndex = 0; memTypeIndex < get_memory_type_count(); ++memTypeIndex)
+    for(uint32_t memTypeIndex = 0; memTypeIndex < GetMemoryTypeCount(); ++memTypeIndex)
     {
-        _dedicated_allocations[memTypeIndex].add_detailed_statistics(pStats->memoryType[memTypeIndex]);
+        m_DedicatedAllocations[memTypeIndex].AddDetailedStatistics(pStats->memoryType[memTypeIndex]);
     }
 
     // Sum from memory types to memory heaps.
-    for(uint32_t memTypeIndex = 0; memTypeIndex < get_memory_type_count(); ++memTypeIndex)
+    for(uint32_t memTypeIndex = 0; memTypeIndex < GetMemoryTypeCount(); ++memTypeIndex)
     {
-        const uint32_t memHeapIndex = _mem_props.memoryTypes[memTypeIndex].heapIndex;
+        const uint32_t memHeapIndex = m_MemProps.memoryTypes[memTypeIndex].heapIndex;
         VmaAddDetailedStatistics(pStats->memoryHeap[memHeapIndex], pStats->memoryType[memTypeIndex]);
     }
 
     // Sum from memory heaps to total.
-    for(uint32_t memHeapIndex = 0; memHeapIndex < get_memory_heap_count(); ++memHeapIndex)
+    for(uint32_t memHeapIndex = 0; memHeapIndex < GetMemoryHeapCount(); ++memHeapIndex)
         VmaAddDetailedStatistics(pStats->total, pStats->memoryHeap[memHeapIndex]);
 
     VMA_ASSERT(pStats->total.statistics.allocationCount == 0 ||
@@ -14244,27 +14844,27 @@ void VmaAllocator_T::calculate_statistics(VmaTotalStatistics* pStats)
         pStats->total.unusedRangeSizeMax >= pStats->total.unusedRangeSizeMin);
 }
 
-void VmaAllocator_T::get_heap_budgets(VmaBudget* outBudgets, uint32_t firstHeap, uint32_t heapCount)
+void VmaAllocator_T::GetHeapBudgets(VmaBudget* outBudgets, uint32_t firstHeap, uint32_t heapCount)
 {
 #if VMA_MEMORY_BUDGET
-    if(_use_ext_memory_budget)
+    if(m_UseExtMemoryBudget)
     {
-        if(_budget._operations_since_budget_fetch < 30)
+        if(m_Budget.m_OperationsSinceBudgetFetch < 30)
         {
-            VmaMutexLockRead lockRead(_budget._budget_mutex, _use_mutex);
+            VmaMutexLockRead lockRead(m_Budget.m_BudgetMutex, m_UseMutex);
             for(uint32_t i = 0; i < heapCount; ++i, ++outBudgets)
             {
                 const uint32_t heapIndex = firstHeap + i;
 
-                outBudgets->statistics.blockCount = _budget._block_count[heapIndex];
-                outBudgets->statistics.allocationCount = _budget._allocation_count[heapIndex];
-                outBudgets->statistics.blockBytes = _budget._block_bytes[heapIndex];
-                outBudgets->statistics.allocationBytes = _budget._allocation_bytes[heapIndex];
+                outBudgets->statistics.blockCount = m_Budget.m_BlockCount[heapIndex];
+                outBudgets->statistics.allocationCount = m_Budget.m_AllocationCount[heapIndex];
+                outBudgets->statistics.blockBytes = m_Budget.m_BlockBytes[heapIndex];
+                outBudgets->statistics.allocationBytes = m_Budget.m_AllocationBytes[heapIndex];
 
-                if(_budget._vulkan_usage[heapIndex] + outBudgets->statistics.blockBytes > _budget._block_bytes_at_budget_fetch[heapIndex])
+                if(m_Budget.m_VulkanUsage[heapIndex] + outBudgets->statistics.blockBytes > m_Budget.m_BlockBytesAtBudgetFetch[heapIndex])
                 {
-                    outBudgets->usage = _budget._vulkan_usage[heapIndex] +
-                        outBudgets->statistics.blockBytes - _budget._block_bytes_at_budget_fetch[heapIndex];
+                    outBudgets->usage = m_Budget.m_VulkanUsage[heapIndex] +
+                        outBudgets->statistics.blockBytes - m_Budget.m_BlockBytesAtBudgetFetch[heapIndex];
                 }
                 else
                 {
@@ -14273,13 +14873,13 @@ void VmaAllocator_T::get_heap_budgets(VmaBudget* outBudgets, uint32_t firstHeap,
 
                 // Have to take MIN with heap size because explicit HeapSizeLimit is included in it.
                 outBudgets->budget = VMA_MIN(
-                    _budget._vulkan_budget[heapIndex], _mem_props.memoryHeaps[heapIndex].size);
+                    m_Budget.m_VulkanBudget[heapIndex], m_MemProps.memoryHeaps[heapIndex].size);
             }
         }
         else
         {
-            update_vulkan_budget(); // Outside of mutex lock
-            get_heap_budgets(outBudgets, firstHeap, heapCount); // Recursion
+            UpdateVulkanBudget(); // Outside of mutex lock
+            GetHeapBudgets(outBudgets, firstHeap, heapCount); // Recursion
         }
     }
     else
@@ -14289,36 +14889,36 @@ void VmaAllocator_T::get_heap_budgets(VmaBudget* outBudgets, uint32_t firstHeap,
         {
             const uint32_t heapIndex = firstHeap + i;
 
-            outBudgets->statistics.blockCount = _budget._block_count[heapIndex];
-            outBudgets->statistics.allocationCount = _budget._allocation_count[heapIndex];
-            outBudgets->statistics.blockBytes = _budget._block_bytes[heapIndex];
-            outBudgets->statistics.allocationBytes = _budget._allocation_bytes[heapIndex];
+            outBudgets->statistics.blockCount = m_Budget.m_BlockCount[heapIndex];
+            outBudgets->statistics.allocationCount = m_Budget.m_AllocationCount[heapIndex];
+            outBudgets->statistics.blockBytes = m_Budget.m_BlockBytes[heapIndex];
+            outBudgets->statistics.allocationBytes = m_Budget.m_AllocationBytes[heapIndex];
 
             outBudgets->usage = outBudgets->statistics.blockBytes;
-            outBudgets->budget = _mem_props.memoryHeaps[heapIndex].size * 8 / 10; // 80% heuristics.
+            outBudgets->budget = m_MemProps.memoryHeaps[heapIndex].size * 8 / 10; // 80% heuristics.
         }
     }
 }
 
-void VmaAllocator_T::get_allocation_info(VmaAllocation hAllocation, VmaAllocationInfo* pAllocationInfo)
+void VmaAllocator_T::GetAllocationInfo(VmaAllocation hAllocation, VmaAllocationInfo* pAllocationInfo)
 {
-    pAllocationInfo->memoryType = hAllocation->get_memory_type_index();
-    pAllocationInfo->deviceMemory = hAllocation->get_memory();
-    pAllocationInfo->offset = hAllocation->get_offset();
-    pAllocationInfo->size = hAllocation->get_size();
-    pAllocationInfo->pMappedData = hAllocation->get_mapped_data();
-    pAllocationInfo->pUserData = hAllocation->get_user_data();
-    pAllocationInfo->pName = hAllocation->get_name();
+    pAllocationInfo->memoryType = hAllocation->GetMemoryTypeIndex();
+    pAllocationInfo->deviceMemory = hAllocation->GetMemory();
+    pAllocationInfo->offset = hAllocation->GetOffset();
+    pAllocationInfo->size = hAllocation->GetSize();
+    pAllocationInfo->pMappedData = hAllocation->GetMappedData();
+    pAllocationInfo->pUserData = hAllocation->GetUserData();
+    pAllocationInfo->pName = hAllocation->GetName();
 }
 
-void VmaAllocator_T::get_allocation_info2(VmaAllocation hAllocation, VmaAllocationInfo2* pAllocationInfo)
+void VmaAllocator_T::GetAllocationInfo2(VmaAllocation hAllocation, VmaAllocationInfo2* pAllocationInfo)
 {
-    get_allocation_info(hAllocation, &pAllocationInfo->allocationInfo);
+    GetAllocationInfo(hAllocation, &pAllocationInfo->allocationInfo);
 
-    switch (hAllocation->get_type())
+    switch (hAllocation->GetType())
     {
     case VmaAllocation_T::ALLOCATION_TYPE_BLOCK:
-        pAllocationInfo->blockSize = hAllocation->get_block()->_p_metadata->get_size();
+        pAllocationInfo->blockSize = hAllocation->GetBlock()->m_pMetadata->GetSize();
         pAllocationInfo->dedicatedMemory = VK_FALSE;
         break;
     case VmaAllocation_T::ALLOCATION_TYPE_DEDICATED:
@@ -14330,7 +14930,7 @@ void VmaAllocator_T::get_allocation_info2(VmaAllocation hAllocation, VmaAllocati
     }
 }
 
-VkResult VmaAllocator_T::create_pool(const VmaPoolCreateInfo* pCreateInfo, VmaPool* pPool)
+VkResult VmaAllocator_T::CreatePool(const VmaPoolCreateInfo* pCreateInfo, VmaPool* pPool)
 {
     VMA_DEBUG_LOG_FORMAT("  CreatePool: MemoryTypeIndex=%" PRIu32 ", flags=%" PRIu32, pCreateInfo->memoryTypeIndex, pCreateInfo->flags);
 
@@ -14351,8 +14951,8 @@ VkResult VmaAllocator_T::create_pool(const VmaPoolCreateInfo* pCreateInfo, VmaPo
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     // Memory type index out of range or forbidden.
-    if(pCreateInfo->memoryTypeIndex >= get_memory_type_count() ||
-        ((1U << pCreateInfo->memoryTypeIndex) & _global_memory_type_bits) == 0)
+    if(pCreateInfo->memoryTypeIndex >= GetMemoryTypeCount() ||
+        ((1U << pCreateInfo->memoryTypeIndex) & m_GlobalMemoryTypeBits) == 0)
     {
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -14361,11 +14961,11 @@ VkResult VmaAllocator_T::create_pool(const VmaPoolCreateInfo* pCreateInfo, VmaPo
         VMA_ASSERT(VmaIsPow2(newCreateInfo.minAllocationAlignment));
     }
 
-    const VkDeviceSize preferredBlockSize = calc_preferred_block_size(newCreateInfo.memoryTypeIndex);
+    const VkDeviceSize preferredBlockSize = CalcPreferredBlockSize(newCreateInfo.memoryTypeIndex);
 
     *pPool = vma_new(this, VmaPool_T)(this, newCreateInfo, preferredBlockSize);
 
-    VkResult res = (*pPool)->_block_vector.create_min_blocks();
+    VkResult res = (*pPool)->m_BlockVector.CreateMinBlocks();
     if(res != VK_SUCCESS)
     {
         vma_delete(this, *pPool);
@@ -14373,69 +14973,69 @@ VkResult VmaAllocator_T::create_pool(const VmaPoolCreateInfo* pCreateInfo, VmaPo
         return res;
     }
 
-    // add to _pools.
+    // Add to m_Pools.
     {
-        VmaMutexLockWrite lock(_pools_mutex, _use_mutex);
-        (*pPool)->set_id(_next_pool_id++);
-        _pools.push_back(*pPool);
+        VmaMutexLockWrite lock(m_PoolsMutex, m_UseMutex);
+        (*pPool)->SetId(m_NextPoolId++);
+        m_Pools.PushBack(*pPool);
     }
 
     return VK_SUCCESS;
 }
 
-void VmaAllocator_T::destroy_pool(VmaPool pool)
+void VmaAllocator_T::DestroyPool(VmaPool pool)
 {
-    // Remove from _pools.
+    // Remove from m_Pools.
     {
-        VmaMutexLockWrite lock(_pools_mutex, _use_mutex);
-        _pools.remove(pool);
+        VmaMutexLockWrite lock(m_PoolsMutex, m_UseMutex);
+        m_Pools.Remove(pool);
     }
 
     vma_delete(this, pool);
 }
 
-void VmaAllocator_T::get_pool_statistics(VmaPool pool, VmaStatistics* pPoolStats)
+void VmaAllocator_T::GetPoolStatistics(VmaPool pool, VmaStatistics* pPoolStats)
 {
     VmaClearStatistics(*pPoolStats);
-    pool->_block_vector.add_statistics(*pPoolStats);
-    pool->_dedicated_allocations.add_statistics(*pPoolStats);
+    pool->m_BlockVector.AddStatistics(*pPoolStats);
+    pool->m_DedicatedAllocations.AddStatistics(*pPoolStats);
 }
 
-void VmaAllocator_T::calculate_pool_statistics(VmaPool pool, VmaDetailedStatistics* pPoolStats)
+void VmaAllocator_T::CalculatePoolStatistics(VmaPool pool, VmaDetailedStatistics* pPoolStats)
 {
     VmaClearDetailedStatistics(*pPoolStats);
-    pool->_block_vector.add_detailed_statistics(*pPoolStats);
-    pool->_dedicated_allocations.add_detailed_statistics(*pPoolStats);
+    pool->m_BlockVector.AddDetailedStatistics(*pPoolStats);
+    pool->m_DedicatedAllocations.AddDetailedStatistics(*pPoolStats);
 }
 
-void VmaAllocator_T::set_current_frame_index(uint32_t frameIndex)
+void VmaAllocator_T::SetCurrentFrameIndex(uint32_t frameIndex)
 {
-    _current_frame_index.store(frameIndex);
+    m_CurrentFrameIndex.store(frameIndex);
 
 #if VMA_MEMORY_BUDGET
-    if(_use_ext_memory_budget)
+    if(m_UseExtMemoryBudget)
     {
-        update_vulkan_budget();
+        UpdateVulkanBudget();
     }
 #endif // #if VMA_MEMORY_BUDGET
 }
 
-VkResult VmaAllocator_T::check_pool_corruption(VmaPool hPool)
+VkResult VmaAllocator_T::CheckPoolCorruption(VmaPool hPool)
 {
-    return hPool->_block_vector.check_corruption();
+    return hPool->m_BlockVector.CheckCorruption();
 }
 
-VkResult VmaAllocator_T::check_corruption(uint32_t memoryTypeBits)
+VkResult VmaAllocator_T::CheckCorruption(uint32_t memoryTypeBits)
 {
     VkResult finalRes = VK_ERROR_FEATURE_NOT_PRESENT;
 
     // Process default pools.
-    for(uint32_t memTypeIndex = 0; memTypeIndex < get_memory_type_count(); ++memTypeIndex)
+    for(uint32_t memTypeIndex = 0; memTypeIndex < GetMemoryTypeCount(); ++memTypeIndex)
     {
-        VmaBlockVector* const pBlockVector = _p_block_vectors[memTypeIndex];
+        VmaBlockVector* const pBlockVector = m_pBlockVectors[memTypeIndex];
         if(pBlockVector != VMA_NULL)
         {
-            VkResult localRes = pBlockVector->check_corruption();
+            VkResult localRes = pBlockVector->CheckCorruption();
             switch(localRes)
             {
             case VK_ERROR_FEATURE_NOT_PRESENT:
@@ -14451,12 +15051,12 @@ VkResult VmaAllocator_T::check_corruption(uint32_t memoryTypeBits)
 
     // Process custom pools.
     {
-        VmaMutexLockRead lock(_pools_mutex, _use_mutex);
-        for(VmaPool pool = _pools.front(); pool != VMA_NULL; pool = _pools.get_next(pool))
+        VmaMutexLockRead lock(m_PoolsMutex, m_UseMutex);
+        for(VmaPool pool = m_Pools.Front(); pool != VMA_NULL; pool = m_Pools.GetNext(pool))
         {
-            if(((1U << pool->_block_vector.get_memory_type_index()) & memoryTypeBits) != 0)
+            if(((1U << pool->m_BlockVector.GetMemoryTypeIndex()) & memoryTypeBits) != 0)
             {
-                VkResult localRes = pool->_block_vector.check_corruption();
+                VkResult localRes = pool->m_BlockVector.CheckCorruption();
                 switch(localRes)
                 {
                 case VK_ERROR_FEATURE_NOT_PRESENT:
@@ -14474,31 +15074,31 @@ VkResult VmaAllocator_T::check_corruption(uint32_t memoryTypeBits)
     return finalRes;
 }
 
-VkResult VmaAllocator_T::allocate_vulkan_memory(const VkMemoryAllocateInfo* pAllocateInfo, VkDeviceMemory* pMemory)
+VkResult VmaAllocator_T::AllocateVulkanMemory(const VkMemoryAllocateInfo* pAllocateInfo, VkDeviceMemory* pMemory)
 {
-    const uint32_t heapIndex = memory_type_index_to_heap_index(pAllocateInfo->memoryTypeIndex);
+    const uint32_t heapIndex = MemoryTypeIndexToHeapIndex(pAllocateInfo->memoryTypeIndex);
 
 #if VMA_DEBUG_DONT_EXCEED_HEAP_SIZE_WITH_ALLOCATION_SIZE
-    if (pAllocateInfo->allocationSize > _mem_props.memoryHeaps[heapIndex].size)
+    if (pAllocateInfo->allocationSize > m_MemProps.memoryHeaps[heapIndex].size)
     {
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 #endif
 
     AtomicTransactionalIncrement<VMA_ATOMIC_UINT32> deviceMemoryCountIncrement;
-    const uint64_t prevDeviceMemoryCount = deviceMemoryCountIncrement.Increment(&_device_memory_count);
+    const uint64_t prevDeviceMemoryCount = deviceMemoryCountIncrement.Increment(&m_DeviceMemoryCount);
 #if VMA_DEBUG_DONT_EXCEED_MAX_MEMORY_ALLOCATION_COUNT
-    if(prevDeviceMemoryCount >= _physical_device_properties.limits.maxMemoryAllocationCount)
+    if(prevDeviceMemoryCount >= m_PhysicalDeviceProperties.limits.maxMemoryAllocationCount)
     {
         return VK_ERROR_TOO_MANY_OBJECTS;
     }
 #endif
 
     // HeapSizeLimit is in effect for this heap.
-    if((_heap_size_limit_mask & (1U << heapIndex)) != 0)
+    if((m_HeapSizeLimitMask & (1U << heapIndex)) != 0)
     {
-        const VkDeviceSize heapSize = _mem_props.memoryHeaps[heapIndex].size;
-        VkDeviceSize blockBytes = _budget._block_bytes[heapIndex];
+        const VkDeviceSize heapSize = m_MemProps.memoryHeaps[heapIndex].size;
+        VkDeviceSize blockBytes = m_Budget.m_BlockBytes[heapIndex];
         for(;;)
         {
             const VkDeviceSize blockBytesAfterAllocation = blockBytes + pAllocateInfo->allocationSize;
@@ -14506,7 +15106,7 @@ VkResult VmaAllocator_T::allocate_vulkan_memory(const VkMemoryAllocateInfo* pAll
             {
                 return VK_ERROR_OUT_OF_DEVICE_MEMORY;
             }
-            if(_budget._block_bytes[heapIndex].compare_exchange_strong(blockBytes, blockBytesAfterAllocation))
+            if(m_Budget.m_BlockBytes[heapIndex].compare_exchange_strong(blockBytes, blockBytesAfterAllocation))
             {
                 break;
             }
@@ -14514,55 +15114,55 @@ VkResult VmaAllocator_T::allocate_vulkan_memory(const VkMemoryAllocateInfo* pAll
     }
     else
     {
-        _budget._block_bytes[heapIndex] += pAllocateInfo->allocationSize;
+        m_Budget.m_BlockBytes[heapIndex] += pAllocateInfo->allocationSize;
     }
-    ++_budget._block_count[heapIndex];
+    ++m_Budget.m_BlockCount[heapIndex];
 
     // VULKAN CALL vkAllocateMemory.
-    VkResult res = (*_vulkan_functions.vkAllocateMemory)(_h_device, pAllocateInfo, get_allocation_callbacks(), pMemory);
+    VkResult res = (*m_VulkanFunctions.vkAllocateMemory)(m_hDevice, pAllocateInfo, GetAllocationCallbacks(), pMemory);
 
     if(res == VK_SUCCESS)
     {
 #if VMA_MEMORY_BUDGET
-        ++_budget._operations_since_budget_fetch;
+        ++m_Budget.m_OperationsSinceBudgetFetch;
 #endif
 
         // Informative callback.
-        if(_device_memory_callbacks.pfnAllocate != VMA_NULL)
+        if(m_DeviceMemoryCallbacks.pfnAllocate != VMA_NULL)
         {
-            (*_device_memory_callbacks.pfnAllocate)(this, pAllocateInfo->memoryTypeIndex, *pMemory, pAllocateInfo->allocationSize, _device_memory_callbacks.pUserData);
+            (*m_DeviceMemoryCallbacks.pfnAllocate)(this, pAllocateInfo->memoryTypeIndex, *pMemory, pAllocateInfo->allocationSize, m_DeviceMemoryCallbacks.pUserData);
         }
 
-        deviceMemoryCountIncrement.commit();
+        deviceMemoryCountIncrement.Commit();
     }
     else
     {
-        --_budget._block_count[heapIndex];
-        _budget._block_bytes[heapIndex] -= pAllocateInfo->allocationSize;
+        --m_Budget.m_BlockCount[heapIndex];
+        m_Budget.m_BlockBytes[heapIndex] -= pAllocateInfo->allocationSize;
     }
 
     return res;
 }
 
-void VmaAllocator_T::free_vulkan_memory(uint32_t memoryType, VkDeviceSize size, VkDeviceMemory hMemory)
+void VmaAllocator_T::FreeVulkanMemory(uint32_t memoryType, VkDeviceSize size, VkDeviceMemory hMemory)
 {
     // Informative callback.
-    if(_device_memory_callbacks.pfnFree != VMA_NULL)
+    if(m_DeviceMemoryCallbacks.pfnFree != VMA_NULL)
     {
-        (*_device_memory_callbacks.pfnFree)(this, memoryType, hMemory, size, _device_memory_callbacks.pUserData);
+        (*m_DeviceMemoryCallbacks.pfnFree)(this, memoryType, hMemory, size, m_DeviceMemoryCallbacks.pUserData);
     }
 
     // VULKAN CALL vkFreeMemory.
-    (*_vulkan_functions.vkFreeMemory)(_h_device, hMemory, get_allocation_callbacks());
+    (*m_VulkanFunctions.vkFreeMemory)(m_hDevice, hMemory, GetAllocationCallbacks());
 
-    const uint32_t heapIndex = memory_type_index_to_heap_index(memoryType);
-    --_budget._block_count[heapIndex];
-    _budget._block_bytes[heapIndex] -= size;
+    const uint32_t heapIndex = MemoryTypeIndexToHeapIndex(memoryType);
+    --m_Budget.m_BlockCount[heapIndex];
+    m_Budget.m_BlockBytes[heapIndex] -= size;
 
-    --_device_memory_count;
+    --m_DeviceMemoryCount;
 }
 
-VkResult VmaAllocator_T::bind_vulkan_buffer(
+VkResult VmaAllocator_T::BindVulkanBuffer(
     VkDeviceMemory memory,
     VkDeviceSize memoryOffset,
     VkBuffer buffer,
@@ -14571,15 +15171,15 @@ VkResult VmaAllocator_T::bind_vulkan_buffer(
     if(pNext != VMA_NULL)
     {
 #if VMA_VULKAN_VERSION >= 1001000 || VMA_BIND_MEMORY2
-        if((_use_khr_bind_memory2 || _vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0)) &&
-            _vulkan_functions.vkBindBufferMemory2KHR != VMA_NULL)
+        if((m_UseKhrBindMemory2 || m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0)) &&
+            m_VulkanFunctions.vkBindBufferMemory2KHR != VMA_NULL)
         {
             VkBindBufferMemoryInfoKHR bindBufferMemoryInfo = { VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO_KHR };
             bindBufferMemoryInfo.pNext = pNext;
             bindBufferMemoryInfo.buffer = buffer;
             bindBufferMemoryInfo.memory = memory;
             bindBufferMemoryInfo.memoryOffset = memoryOffset;
-            return (*_vulkan_functions.vkBindBufferMemory2KHR)(_h_device, 1, &bindBufferMemoryInfo);
+            return (*m_VulkanFunctions.vkBindBufferMemory2KHR)(m_hDevice, 1, &bindBufferMemoryInfo);
         }
 #endif // #if VMA_VULKAN_VERSION >= 1001000 || VMA_BIND_MEMORY2
 
@@ -14587,11 +15187,11 @@ VkResult VmaAllocator_T::bind_vulkan_buffer(
     }
     else
     {
-        return (*_vulkan_functions.vkBindBufferMemory)(_h_device, buffer, memory, memoryOffset);
+        return (*m_VulkanFunctions.vkBindBufferMemory)(m_hDevice, buffer, memory, memoryOffset);
     }
 }
 
-VkResult VmaAllocator_T::bind_vulkan_image(
+VkResult VmaAllocator_T::BindVulkanImage(
     VkDeviceMemory memory,
     VkDeviceSize memoryOffset,
     VkImage image,
@@ -14600,84 +15200,84 @@ VkResult VmaAllocator_T::bind_vulkan_image(
     if(pNext != VMA_NULL)
     {
 #if VMA_VULKAN_VERSION >= 1001000 || VMA_BIND_MEMORY2
-        if((_use_khr_bind_memory2 || _vulkan_api_version >= VK_MAKE_VERSION(1, 1, 0)) &&
-            _vulkan_functions.vkBindImageMemory2KHR != VMA_NULL)
+        if((m_UseKhrBindMemory2 || m_VulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0)) &&
+            m_VulkanFunctions.vkBindImageMemory2KHR != VMA_NULL)
         {
             VkBindImageMemoryInfoKHR bindBufferMemoryInfo = { VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO_KHR };
             bindBufferMemoryInfo.pNext = pNext;
             bindBufferMemoryInfo.image = image;
             bindBufferMemoryInfo.memory = memory;
             bindBufferMemoryInfo.memoryOffset = memoryOffset;
-            return (*_vulkan_functions.vkBindImageMemory2KHR)(_h_device, 1, &bindBufferMemoryInfo);
+            return (*m_VulkanFunctions.vkBindImageMemory2KHR)(m_hDevice, 1, &bindBufferMemoryInfo);
         }
 #endif // #if VMA_BIND_MEMORY2
 
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
 
-    return (*_vulkan_functions.vkBindImageMemory)(_h_device, image, memory, memoryOffset);
+    return (*m_VulkanFunctions.vkBindImageMemory)(m_hDevice, image, memory, memoryOffset);
 }
 
 VkResult VmaAllocator_T::Map(VmaAllocation hAllocation, void** ppData)
 {
-    switch(hAllocation->get_type())
+    switch(hAllocation->GetType())
     {
     case VmaAllocation_T::ALLOCATION_TYPE_BLOCK:
         {
-            VmaDeviceMemoryBlock* const pBlock = hAllocation->get_block();
+            VmaDeviceMemoryBlock* const pBlock = hAllocation->GetBlock();
             char *pBytes = VMA_NULL;
             VkResult res = pBlock->Map(this, 1, (void**)&pBytes);
             if(res == VK_SUCCESS)
             {
-                *ppData = pBytes + (ptrdiff_t)hAllocation->get_offset();
-                hAllocation->block_alloc_map();
+                *ppData = pBytes + (ptrdiff_t)hAllocation->GetOffset();
+                hAllocation->BlockAllocMap();
             }
             return res;
         }
     case VmaAllocation_T::ALLOCATION_TYPE_DEDICATED:
-        return hAllocation->dedicated_alloc_map(this, ppData);
+        return hAllocation->DedicatedAllocMap(this, ppData);
     default:
         VMA_ASSERT(0);
         return VK_ERROR_MEMORY_MAP_FAILED;
     }
 }
 
-void VmaAllocator_T::unmap(VmaAllocation hAllocation)
+void VmaAllocator_T::Unmap(VmaAllocation hAllocation)
 {
-    switch(hAllocation->get_type())
+    switch(hAllocation->GetType())
     {
     case VmaAllocation_T::ALLOCATION_TYPE_BLOCK:
         {
-            VmaDeviceMemoryBlock* const pBlock = hAllocation->get_block();
-            hAllocation->block_alloc_unmap();
-            pBlock->unmap(this, 1);
+            VmaDeviceMemoryBlock* const pBlock = hAllocation->GetBlock();
+            hAllocation->BlockAllocUnmap();
+            pBlock->Unmap(this, 1);
         }
         break;
     case VmaAllocation_T::ALLOCATION_TYPE_DEDICATED:
-        hAllocation->dedicated_alloc_unmap(this);
+        hAllocation->DedicatedAllocUnmap(this);
         break;
     default:
         VMA_ASSERT(0);
     }
 }
 
-VkResult VmaAllocator_T::bind_buffer_memory(
+VkResult VmaAllocator_T::BindBufferMemory(
     VmaAllocation hAllocation,
     VkDeviceSize allocationLocalOffset,
     VkBuffer hBuffer,
     const void* pNext)
 {
     VkResult res = VK_ERROR_UNKNOWN_COPY;
-    switch(hAllocation->get_type())
+    switch(hAllocation->GetType())
     {
     case VmaAllocation_T::ALLOCATION_TYPE_DEDICATED:
-        res = bind_vulkan_buffer(hAllocation->get_memory(), allocationLocalOffset, hBuffer, pNext);
+        res = BindVulkanBuffer(hAllocation->GetMemory(), allocationLocalOffset, hBuffer, pNext);
         break;
     case VmaAllocation_T::ALLOCATION_TYPE_BLOCK:
     {
-        VmaDeviceMemoryBlock* const pBlock = hAllocation->get_block();
+        VmaDeviceMemoryBlock* const pBlock = hAllocation->GetBlock();
         VMA_ASSERT(pBlock && "Binding buffer to allocation that doesn't belong to any block.");
-        res = pBlock->bind_buffer_memory(this, hAllocation, allocationLocalOffset, hBuffer, pNext);
+        res = pBlock->BindBufferMemory(this, hAllocation, allocationLocalOffset, hBuffer, pNext);
         break;
     }
     default:
@@ -14686,23 +15286,23 @@ VkResult VmaAllocator_T::bind_buffer_memory(
     return res;
 }
 
-VkResult VmaAllocator_T::bind_image_memory(
+VkResult VmaAllocator_T::BindImageMemory(
     VmaAllocation hAllocation,
     VkDeviceSize allocationLocalOffset,
     VkImage hImage,
     const void* pNext)
 {
     VkResult res = VK_ERROR_UNKNOWN_COPY;
-    switch(hAllocation->get_type())
+    switch(hAllocation->GetType())
     {
     case VmaAllocation_T::ALLOCATION_TYPE_DEDICATED:
-        res = bind_vulkan_image(hAllocation->get_memory(), allocationLocalOffset, hImage, pNext);
+        res = BindVulkanImage(hAllocation->GetMemory(), allocationLocalOffset, hImage, pNext);
         break;
     case VmaAllocation_T::ALLOCATION_TYPE_BLOCK:
     {
-        VmaDeviceMemoryBlock* pBlock = hAllocation->get_block();
+        VmaDeviceMemoryBlock* pBlock = hAllocation->GetBlock();
         VMA_ASSERT(pBlock && "Binding image to allocation that doesn't belong to any block.");
-        res = pBlock->bind_image_memory(this, hAllocation, allocationLocalOffset, hImage, pNext);
+        res = pBlock->BindImageMemory(this, hAllocation, allocationLocalOffset, hImage, pNext);
         break;
     }
     default:
@@ -14711,7 +15311,7 @@ VkResult VmaAllocator_T::bind_image_memory(
     return res;
 }
 
-VkResult VmaAllocator_T::flush_or_invalidate_allocation(
+VkResult VmaAllocator_T::FlushOrInvalidateAllocation(
     VmaAllocation hAllocation,
     VkDeviceSize offset, VkDeviceSize size,
     VMA_CACHE_OPERATION op)
@@ -14719,15 +15319,15 @@ VkResult VmaAllocator_T::flush_or_invalidate_allocation(
     VkResult res = VK_SUCCESS;
 
     VkMappedMemoryRange memRange = {};
-    if(get_flush_or_invalidate_range(hAllocation, offset, size, memRange))
+    if(GetFlushOrInvalidateRange(hAllocation, offset, size, memRange))
     {
         switch(op)
         {
         case VMA_CACHE_FLUSH:
-            res = (*get_vulkan_functions().vkFlushMappedMemoryRanges)(_h_device, 1, &memRange);
+            res = (*GetVulkanFunctions().vkFlushMappedMemoryRanges)(m_hDevice, 1, &memRange);
             break;
         case VMA_CACHE_INVALIDATE:
-            res = (*get_vulkan_functions().vkInvalidateMappedMemoryRanges)(_h_device, 1, &memRange);
+            res = (*GetVulkanFunctions().vkInvalidateMappedMemoryRanges)(m_hDevice, 1, &memRange);
             break;
         default:
             VMA_ASSERT(0);
@@ -14737,7 +15337,7 @@ VkResult VmaAllocator_T::flush_or_invalidate_allocation(
     return res;
 }
 
-VkResult VmaAllocator_T::flush_or_invalidate_allocations(
+VkResult VmaAllocator_T::FlushOrInvalidateAllocations(
     uint32_t allocationCount,
     const VmaAllocation* allocations,
     const VkDeviceSize* offsets, const VkDeviceSize* sizes,
@@ -14745,7 +15345,7 @@ VkResult VmaAllocator_T::flush_or_invalidate_allocations(
 {
     typedef VmaStlAllocator<VkMappedMemoryRange> RangeAllocator;
     typedef VmaSmallVector<VkMappedMemoryRange, RangeAllocator, 16> RangeVector;
-    RangeVector ranges = RangeVector(RangeAllocator(get_allocation_callbacks()));
+    RangeVector ranges = RangeVector(RangeAllocator(GetAllocationCallbacks()));
 
     for(uint32_t allocIndex = 0; allocIndex < allocationCount; ++allocIndex)
     {
@@ -14753,7 +15353,7 @@ VkResult VmaAllocator_T::flush_or_invalidate_allocations(
         const VkDeviceSize offset = offsets != VMA_NULL ? offsets[allocIndex] : 0;
         const VkDeviceSize size = sizes != VMA_NULL ? sizes[allocIndex] : VK_WHOLE_SIZE;
         VkMappedMemoryRange newRange;
-        if(get_flush_or_invalidate_range(alloc, offset, size, newRange))
+        if(GetFlushOrInvalidateRange(alloc, offset, size, newRange))
         {
             ranges.push_back(newRange);
         }
@@ -14765,10 +15365,10 @@ VkResult VmaAllocator_T::flush_or_invalidate_allocations(
         switch(op)
         {
         case VMA_CACHE_FLUSH:
-            res = (*get_vulkan_functions().vkFlushMappedMemoryRanges)(_h_device, (uint32_t)ranges.size(), ranges.data());
+            res = (*GetVulkanFunctions().vkFlushMappedMemoryRanges)(m_hDevice, (uint32_t)ranges.size(), ranges.data());
             break;
         case VMA_CACHE_INVALIDATE:
-            res = (*get_vulkan_functions().vkInvalidateMappedMemoryRanges)(_h_device, (uint32_t)ranges.size(), ranges.data());
+            res = (*GetVulkanFunctions().vkInvalidateMappedMemoryRanges)(m_hDevice, (uint32_t)ranges.size(), ranges.data());
             break;
         default:
             VMA_ASSERT(0);
@@ -14778,7 +15378,7 @@ VkResult VmaAllocator_T::flush_or_invalidate_allocations(
     return res;
 }
 
-VkResult VmaAllocator_T::copy_memory_to_allocation(
+VkResult VmaAllocator_T::CopyMemoryToAllocation(
     const void* pSrcHostPointer,
     VmaAllocation dstAllocation,
     VkDeviceSize dstAllocationLocalOffset,
@@ -14789,13 +15389,13 @@ VkResult VmaAllocator_T::copy_memory_to_allocation(
     if(res == VK_SUCCESS)
     {
         memcpy((char*)dstMappedData + dstAllocationLocalOffset, pSrcHostPointer, (size_t)size);
-        unmap(dstAllocation);
-        res = flush_or_invalidate_allocation(dstAllocation, dstAllocationLocalOffset, size, VMA_CACHE_FLUSH);
+        Unmap(dstAllocation);
+        res = FlushOrInvalidateAllocation(dstAllocation, dstAllocationLocalOffset, size, VMA_CACHE_FLUSH);
     }
     return res;
 }
 
-VkResult VmaAllocator_T::copy_allocation_to_memory(
+VkResult VmaAllocator_T::CopyAllocationToMemory(
     VmaAllocation srcAllocation,
     VkDeviceSize srcAllocationLocalOffset,
     void* pDstHostPointer,
@@ -14805,55 +15405,55 @@ VkResult VmaAllocator_T::copy_allocation_to_memory(
     VkResult res = Map(srcAllocation, &srcMappedData);
     if(res == VK_SUCCESS)
     {
-        res = flush_or_invalidate_allocation(srcAllocation, srcAllocationLocalOffset, size, VMA_CACHE_INVALIDATE);
+        res = FlushOrInvalidateAllocation(srcAllocation, srcAllocationLocalOffset, size, VMA_CACHE_INVALIDATE);
         if(res == VK_SUCCESS)
         {
             memcpy(pDstHostPointer, (const char*)srcMappedData + srcAllocationLocalOffset, (size_t)size);
-            unmap(srcAllocation);
+            Unmap(srcAllocation);
         }
     }
     return res;
 }
 
-void VmaAllocator_T::free_dedicated_memory(VmaAllocation allocation)
+void VmaAllocator_T::FreeDedicatedMemory(VmaAllocation allocation)
 {
-    VMA_ASSERT(allocation && allocation->get_type() == VmaAllocation_T::ALLOCATION_TYPE_DEDICATED);
+    VMA_ASSERT(allocation && allocation->GetType() == VmaAllocation_T::ALLOCATION_TYPE_DEDICATED);
 
-    const uint32_t memTypeIndex = allocation->get_memory_type_index();
-    VmaPool parentPool = allocation->get_parent_pool();
+    const uint32_t memTypeIndex = allocation->GetMemoryTypeIndex();
+    VmaPool parentPool = allocation->GetParentPool();
     if(parentPool == VK_NULL_HANDLE)
     {
         // Default pool
-        _dedicated_allocations[memTypeIndex].unregister_allocation(allocation);
+        m_DedicatedAllocations[memTypeIndex].Unregister(allocation);
     }
     else
     {
         // Custom pool
-        parentPool->_dedicated_allocations.unregister_allocation(allocation);
+        parentPool->m_DedicatedAllocations.Unregister(allocation);
     }
 
-    VkDeviceMemory hMemory = allocation->get_memory();
+    VkDeviceMemory hMemory = allocation->GetMemory();
 
     /*
     There is no need to call this, because Vulkan spec allows to skip vkUnmapMemory
     before vkFreeMemory.
 
-    if(allocation->get_mapped_data() != VMA_NULL)
+    if(allocation->GetMappedData() != VMA_NULL)
     {
-        (*_vulkan_functions.vkUnmapMemory)(_h_device, hMemory);
+        (*m_VulkanFunctions.vkUnmapMemory)(m_hDevice, hMemory);
     }
     */
 
-    free_vulkan_memory(memTypeIndex, allocation->get_size(), hMemory);
+    FreeVulkanMemory(memTypeIndex, allocation->GetSize(), hMemory);
 
-    _budget.remove_allocation(memory_type_index_to_heap_index(allocation->get_memory_type_index()), allocation->get_size());
-    allocation->destroy(this);
-    _allocation_object_allocator.free(allocation);
+    m_Budget.RemoveAllocation(MemoryTypeIndexToHeapIndex(allocation->GetMemoryTypeIndex()), allocation->GetSize());
+    allocation->Destroy(this);
+    m_AllocationObjectAllocator.Free(allocation);
 
     VMA_DEBUG_LOG_FORMAT("    Freed DedicatedMemory MemoryTypeIndex=%" PRIu32, memTypeIndex);
 }
 
-uint32_t VmaAllocator_T::calculate_gpu_defragmentation_memory_type_bits() const
+uint32_t VmaAllocator_T::CalculateGpuDefragmentationMemoryTypeBits() const
 {
     VkBufferCreateInfo dummyBufCreateInfo;
     VmaFillGpuDefragmentationBufferCreateInfo(dummyBufCreateInfo);
@@ -14862,35 +15462,35 @@ uint32_t VmaAllocator_T::calculate_gpu_defragmentation_memory_type_bits() const
 
     // Create buffer.
     VkBuffer buf = VK_NULL_HANDLE;
-    VkResult res = (*get_vulkan_functions().vkCreateBuffer)(
-        _h_device, &dummyBufCreateInfo, get_allocation_callbacks(), &buf);
+    VkResult res = (*GetVulkanFunctions().vkCreateBuffer)(
+        m_hDevice, &dummyBufCreateInfo, GetAllocationCallbacks(), &buf);
     if(res == VK_SUCCESS)
     {
         // Query for supported memory types.
         VkMemoryRequirements memReq;
-        (*get_vulkan_functions().vkGetBufferMemoryRequirements)(_h_device, buf, &memReq);
+        (*GetVulkanFunctions().vkGetBufferMemoryRequirements)(m_hDevice, buf, &memReq);
         memoryTypeBits = memReq.memoryTypeBits;
 
-        // destroy buffer.
-        (*get_vulkan_functions().vkDestroyBuffer)(_h_device, buf, get_allocation_callbacks());
+        // Destroy buffer.
+        (*GetVulkanFunctions().vkDestroyBuffer)(m_hDevice, buf, GetAllocationCallbacks());
     }
 
     return memoryTypeBits;
 }
 
-uint32_t VmaAllocator_T::calculate_global_memory_type_bits() const
+uint32_t VmaAllocator_T::CalculateGlobalMemoryTypeBits() const
 {
     // Make sure memory information is already fetched.
-    VMA_ASSERT(get_memory_type_count() > 0);
+    VMA_ASSERT(GetMemoryTypeCount() > 0);
 
     uint32_t memoryTypeBits = UINT32_MAX;
 
-    if(!_use_amd_device_coherent_memory)
+    if(!m_UseAmdDeviceCoherentMemory)
     {
         // Exclude memory types that have VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD.
-        for(uint32_t memTypeIndex = 0; memTypeIndex < get_memory_type_count(); ++memTypeIndex)
+        for(uint32_t memTypeIndex = 0; memTypeIndex < GetMemoryTypeCount(); ++memTypeIndex)
         {
-            if((_mem_props.memoryTypes[memTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD_COPY) != 0)
+            if((m_MemProps.memoryTypes[memTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD_COPY) != 0)
             {
                 memoryTypeBits &= ~(1U << memTypeIndex);
             }
@@ -14900,23 +15500,23 @@ uint32_t VmaAllocator_T::calculate_global_memory_type_bits() const
     return memoryTypeBits;
 }
 
-bool VmaAllocator_T::get_flush_or_invalidate_range(
+bool VmaAllocator_T::GetFlushOrInvalidateRange(
     VmaAllocation allocation,
     VkDeviceSize offset, VkDeviceSize size,
     VkMappedMemoryRange& outRange) const
 {
-    const uint32_t memTypeIndex = allocation->get_memory_type_index();
-    if(size > 0 && is_memory_type_non_coherent(memTypeIndex))
+    const uint32_t memTypeIndex = allocation->GetMemoryTypeIndex();
+    if(size > 0 && IsMemoryTypeNonCoherent(memTypeIndex))
     {
-        const VkDeviceSize nonCoherentAtomSize = _physical_device_properties.limits.nonCoherentAtomSize;
-        const VkDeviceSize allocationSize = allocation->get_size();
+        const VkDeviceSize nonCoherentAtomSize = m_PhysicalDeviceProperties.limits.nonCoherentAtomSize;
+        const VkDeviceSize allocationSize = allocation->GetSize();
         VMA_ASSERT(offset <= allocationSize);
 
         outRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
         outRange.pNext = VMA_NULL;
-        outRange.memory = allocation->get_memory();
+        outRange.memory = allocation->GetMemory();
 
-        switch(allocation->get_type())
+        switch(allocation->GetType())
         {
         case VmaAllocation_T::ALLOCATION_TYPE_DEDICATED:
             outRange.offset = VmaAlignDown(offset, nonCoherentAtomSize);
@@ -14947,9 +15547,9 @@ bool VmaAllocator_T::get_flush_or_invalidate_range(
             outRange.size = VmaAlignUp(size + (offset - outRange.offset), nonCoherentAtomSize);
 
             // 2. Adjust to whole block.
-            const VkDeviceSize allocationOffset = allocation->get_offset();
+            const VkDeviceSize allocationOffset = allocation->GetOffset();
             VMA_ASSERT(allocationOffset % nonCoherentAtomSize == 0);
-            const VkDeviceSize blockSize = allocation->get_block()->_p_metadata->get_size();
+            const VkDeviceSize blockSize = allocation->GetBlock()->m_pMetadata->GetSize();
             outRange.offset += allocationOffset;
             outRange.size = VMA_MIN(outRange.size, blockSize - outRange.offset);
 
@@ -14964,164 +15564,165 @@ bool VmaAllocator_T::get_flush_or_invalidate_range(
 }
 
 #if VMA_MEMORY_BUDGET
-void VmaAllocator_T::update_vulkan_budget()
+void VmaAllocator_T::UpdateVulkanBudget()
 {
-    VMA_ASSERT(_use_ext_memory_budget);
+    VMA_ASSERT(m_UseExtMemoryBudget);
 
     VkPhysicalDeviceMemoryProperties2KHR memProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2_KHR };
 
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budgetProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
     VmaPnextChainPushFront(&memProps, &budgetProps);
 
-    get_vulkan_functions().vkGetPhysicalDeviceMemoryProperties2KHR(_physical_device, &memProps);
+    GetVulkanFunctions().vkGetPhysicalDeviceMemoryProperties2KHR(m_PhysicalDevice, &memProps);
 
     {
-        VmaMutexLockWrite lockWrite(_budget._budget_mutex, _use_mutex);
+        VmaMutexLockWrite lockWrite(m_Budget.m_BudgetMutex, m_UseMutex);
 
-        for(uint32_t heapIndex = 0; heapIndex < get_memory_heap_count(); ++heapIndex)
+        for(uint32_t heapIndex = 0; heapIndex < GetMemoryHeapCount(); ++heapIndex)
         {
-            _budget._vulkan_usage[heapIndex] = budgetProps.heapUsage[heapIndex];
-            _budget._vulkan_budget[heapIndex] = budgetProps.heapBudget[heapIndex];
-            _budget._block_bytes_at_budget_fetch[heapIndex] = _budget._block_bytes[heapIndex].load();
+            m_Budget.m_VulkanUsage[heapIndex] = budgetProps.heapUsage[heapIndex];
+            m_Budget.m_VulkanBudget[heapIndex] = budgetProps.heapBudget[heapIndex];
+            m_Budget.m_BlockBytesAtBudgetFetch[heapIndex] = m_Budget.m_BlockBytes[heapIndex].load();
 
             // Some bugged drivers return the budget incorrectly, e.g. 0 or much bigger than heap size.
-            if(_budget._vulkan_budget[heapIndex] == 0)
+            if(m_Budget.m_VulkanBudget[heapIndex] == 0)
             {
-                _budget._vulkan_budget[heapIndex] = _mem_props.memoryHeaps[heapIndex].size * 8 / 10; // 80% heuristics.
+                m_Budget.m_VulkanBudget[heapIndex] = m_MemProps.memoryHeaps[heapIndex].size * 8 / 10; // 80% heuristics.
             }
-            else if(_budget._vulkan_budget[heapIndex] > _mem_props.memoryHeaps[heapIndex].size)
+            else if(m_Budget.m_VulkanBudget[heapIndex] > m_MemProps.memoryHeaps[heapIndex].size)
             {
-                _budget._vulkan_budget[heapIndex] = _mem_props.memoryHeaps[heapIndex].size;
+                m_Budget.m_VulkanBudget[heapIndex] = m_MemProps.memoryHeaps[heapIndex].size;
             }
-            if(_budget._vulkan_usage[heapIndex] == 0 && _budget._block_bytes_at_budget_fetch[heapIndex] > 0)
+            if(m_Budget.m_VulkanUsage[heapIndex] == 0 && m_Budget.m_BlockBytesAtBudgetFetch[heapIndex] > 0)
             {
-                _budget._vulkan_usage[heapIndex] = _budget._block_bytes_at_budget_fetch[heapIndex];
+                m_Budget.m_VulkanUsage[heapIndex] = m_Budget.m_BlockBytesAtBudgetFetch[heapIndex];
             }
         }
-        _budget._operations_since_budget_fetch = 0;
+        m_Budget.m_OperationsSinceBudgetFetch = 0;
     }
 }
 #endif // VMA_MEMORY_BUDGET
 
-void VmaAllocator_T::fill_allocation(VmaAllocation hAllocation, uint8_t pattern)
+void VmaAllocator_T::FillAllocation(VmaAllocation hAllocation, uint8_t pattern)
 {
-    if(VMA_DEBUG_INITIALIZE_ALLOCATIONS &&
-        hAllocation->is_mapping_allowed() &&
-        (_mem_props.memoryTypes[hAllocation->get_memory_type_index()].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0)
+#if VMA_DEBUG_INITIALIZE_ALLOCATIONS
+    if(hAllocation->IsMappingAllowed() &&
+        (m_MemProps.memoryTypes[hAllocation->GetMemoryTypeIndex()].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0)
     {
         void* pData = VMA_NULL;
         VkResult res = Map(hAllocation, &pData);
         if(res == VK_SUCCESS)
         {
-            memset(pData, (int)pattern, (size_t)hAllocation->get_size());
-            flush_or_invalidate_allocation(hAllocation, 0, VK_WHOLE_SIZE, VMA_CACHE_FLUSH);
-            unmap(hAllocation);
+            memset(pData, (int)pattern, (size_t)hAllocation->GetSize());
+            FlushOrInvalidateAllocation(hAllocation, 0, VK_WHOLE_SIZE, VMA_CACHE_FLUSH);
+            Unmap(hAllocation);
         }
         else
         {
             VMA_ASSERT(0 && "VMA_DEBUG_INITIALIZE_ALLOCATIONS is enabled, but couldn't map memory to fill allocation.");
         }
     }
+#endif // #if VMA_DEBUG_INITIALIZE_ALLOCATIONS
 }
 
-uint32_t VmaAllocator_T::get_gpu_defragmentation_memory_type_bits()
+uint32_t VmaAllocator_T::GetGpuDefragmentationMemoryTypeBits()
 {
-    uint32_t memoryTypeBits = _gpu_defragmentation_memory_type_bits.load();
+    uint32_t memoryTypeBits = m_GpuDefragmentationMemoryTypeBits.load();
     if(memoryTypeBits == UINT32_MAX)
     {
-        memoryTypeBits = calculate_gpu_defragmentation_memory_type_bits();
-        _gpu_defragmentation_memory_type_bits.store(memoryTypeBits);
+        memoryTypeBits = CalculateGpuDefragmentationMemoryTypeBits();
+        m_GpuDefragmentationMemoryTypeBits.store(memoryTypeBits);
     }
     return memoryTypeBits;
 }
 
 #if VMA_STATS_STRING_ENABLED
-void VmaAllocator_T::print_detailed_map(VmaJsonWriter& json)
+void VmaAllocator_T::PrintDetailedMap(VmaJsonWriter& json)
 {
-    json.write_string("DefaultPools");
-    json.begin_object();
+    json.WriteString("DefaultPools");
+    json.BeginObject();
     {
-        for (uint32_t memTypeIndex = 0; memTypeIndex < get_memory_type_count(); ++memTypeIndex)
+        for (uint32_t memTypeIndex = 0; memTypeIndex < GetMemoryTypeCount(); ++memTypeIndex)
         {
-            VmaBlockVector* pBlockVector = _p_block_vectors[memTypeIndex];
-            VmaDedicatedAllocationList& dedicatedAllocList = _dedicated_allocations[memTypeIndex];
+            VmaBlockVector* pBlockVector = m_pBlockVectors[memTypeIndex];
+            VmaDedicatedAllocationList& dedicatedAllocList = m_DedicatedAllocations[memTypeIndex];
             if (pBlockVector != VMA_NULL)
             {
-                json.begin_string("Type ");
-                json.continue_string(memTypeIndex);
-                json.end_string();
-                json.begin_object();
+                json.BeginString("Type ");
+                json.ContinueString(memTypeIndex);
+                json.EndString();
+                json.BeginObject();
                 {
-                    json.write_string("PreferredBlockSize");
-                    json.write_number(pBlockVector->get_preferred_block_size());
+                    json.WriteString("PreferredBlockSize");
+                    json.WriteNumber(pBlockVector->GetPreferredBlockSize());
 
-                    json.write_string("Blocks");
-                    pBlockVector->print_detailed_map(json);
+                    json.WriteString("Blocks");
+                    pBlockVector->PrintDetailedMap(json);
 
-                    json.write_string("DedicatedAllocations");
-                    dedicatedAllocList.build_stats_string(json);
+                    json.WriteString("DedicatedAllocations");
+                    dedicatedAllocList.BuildStatsString(json);
                 }
-                json.end_object();
+                json.EndObject();
             }
         }
     }
-    json.end_object();
+    json.EndObject();
 
-    json.write_string("CustomPools");
-    json.begin_object();
+    json.WriteString("CustomPools");
+    json.BeginObject();
     {
-        VmaMutexLockRead lock(_pools_mutex, _use_mutex);
-        if (!_pools.is_empty())
+        VmaMutexLockRead lock(m_PoolsMutex, m_UseMutex);
+        if (!m_Pools.IsEmpty())
         {
-            for (uint32_t memTypeIndex = 0; memTypeIndex < get_memory_type_count(); ++memTypeIndex)
+            for (uint32_t memTypeIndex = 0; memTypeIndex < GetMemoryTypeCount(); ++memTypeIndex)
             {
                 bool displayType = true;
                 size_t index = 0;
-                for (VmaPool pool = _pools.front(); pool != VMA_NULL; pool = _pools.get_next(pool))
+                for (VmaPool pool = m_Pools.Front(); pool != VMA_NULL; pool = m_Pools.GetNext(pool))
                 {
-                    VmaBlockVector& blockVector = pool->_block_vector;
-                    if (blockVector.get_memory_type_index() == memTypeIndex)
+                    VmaBlockVector& blockVector = pool->m_BlockVector;
+                    if (blockVector.GetMemoryTypeIndex() == memTypeIndex)
                     {
                         if (displayType)
                         {
-                            json.begin_string("Type ");
-                            json.continue_string(memTypeIndex);
-                            json.end_string();
-                            json.begin_array();
+                            json.BeginString("Type ");
+                            json.ContinueString(memTypeIndex);
+                            json.EndString();
+                            json.BeginArray();
                             displayType = false;
                         }
 
-                        json.begin_object();
+                        json.BeginObject();
                         {
-                            json.write_string("Name");
-                            json.begin_string();
-                            json.continue_string((uint64_t)index++);
-                            if (pool->get_name())
+                            json.WriteString("Name");
+                            json.BeginString();
+                            json.ContinueString((uint64_t)index++);
+                            if (pool->GetName())
                             {
-                                json.continue_string(" - ");
-                                json.continue_string(pool->get_name());
+                                json.ContinueString(" - ");
+                                json.ContinueString(pool->GetName());
                             }
-                            json.end_string();
+                            json.EndString();
 
-                            json.write_string("PreferredBlockSize");
-                            json.write_number(blockVector.get_preferred_block_size());
+                            json.WriteString("PreferredBlockSize");
+                            json.WriteNumber(blockVector.GetPreferredBlockSize());
 
-                            json.write_string("Blocks");
-                            blockVector.print_detailed_map(json);
+                            json.WriteString("Blocks");
+                            blockVector.PrintDetailedMap(json);
 
-                            json.write_string("DedicatedAllocations");
-                            pool->_dedicated_allocations.build_stats_string(json);
+                            json.WriteString("DedicatedAllocations");
+                            pool->m_DedicatedAllocations.BuildStatsString(json);
                         }
-                        json.end_object();
+                        json.EndObject();
                     }
                 }
 
                 if (!displayType)
-                    json.end_array();
+                    json.EndArray();
             }
         }
     }
-    json.end_object();
+    json.EndObject();
 }
 #endif // VMA_STATS_STRING_ENABLED
 #endif // _VMA_ALLOCATOR_T_FUNCTIONS
@@ -15145,12 +15746,21 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaImportVulkanFunctionsFromVolk(
     volkLoadDeviceTable(&src, pAllocatorCreateInfo->device);
 
 #define COPY_GLOBAL_TO_VMA_FUNC(volkName, vmaName) if(!pDstVulkanFunctions->vmaName) pDstVulkanFunctions->vmaName = volkName;
+
+#if VOLK_HEADER_VERSION > 335
+    VolkInstanceTable instSrc = {};
+    volkLoadInstanceTable(&instSrc, pAllocatorCreateInfo->instance);
+#define COPY_INSTANCE_TO_VMA_FUNC(volkName, vmaName) if(!pDstVulkanFunctions->vmaName) pDstVulkanFunctions->vmaName = instSrc.volkName;
+#else
+#define COPY_INSTANCE_TO_VMA_FUNC(volkName, vmaName) if(!pDstVulkanFunctions->vmaName) pDstVulkanFunctions->vmaName = volkName;
+#endif
+
 #define COPY_DEVICE_TO_VMA_FUNC(volkName, vmaName) if(!pDstVulkanFunctions->vmaName) pDstVulkanFunctions->vmaName = src.volkName;
 
     COPY_GLOBAL_TO_VMA_FUNC(vkGetInstanceProcAddr, vkGetInstanceProcAddr)
-    COPY_GLOBAL_TO_VMA_FUNC(vkGetDeviceProcAddr, vkGetDeviceProcAddr)
-    COPY_GLOBAL_TO_VMA_FUNC(vkGetPhysicalDeviceProperties, vkGetPhysicalDeviceProperties)
-    COPY_GLOBAL_TO_VMA_FUNC(vkGetPhysicalDeviceMemoryProperties, vkGetPhysicalDeviceMemoryProperties)
+    COPY_INSTANCE_TO_VMA_FUNC(vkGetDeviceProcAddr, vkGetDeviceProcAddr)
+    COPY_INSTANCE_TO_VMA_FUNC(vkGetPhysicalDeviceProperties, vkGetPhysicalDeviceProperties)
+    COPY_INSTANCE_TO_VMA_FUNC(vkGetPhysicalDeviceMemoryProperties, vkGetPhysicalDeviceMemoryProperties)
     COPY_DEVICE_TO_VMA_FUNC(vkAllocateMemory, vkAllocateMemory)
     COPY_DEVICE_TO_VMA_FUNC(vkFreeMemory, vkFreeMemory)
     COPY_DEVICE_TO_VMA_FUNC(vkMapMemory, vkMapMemory)
@@ -15169,7 +15779,8 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaImportVulkanFunctionsFromVolk(
 #if VMA_VULKAN_VERSION >= 1001000
     if (pAllocatorCreateInfo->vulkanApiVersion >= VK_MAKE_VERSION(1, 1, 0))
     {
-        COPY_GLOBAL_TO_VMA_FUNC(vkGetPhysicalDeviceMemoryProperties2, vkGetPhysicalDeviceMemoryProperties2KHR)
+        COPY_INSTANCE_TO_VMA_FUNC(vkGetPhysicalDeviceMemoryProperties2, vkGetPhysicalDeviceMemoryProperties2KHR)
+        COPY_INSTANCE_TO_VMA_FUNC(vkGetPhysicalDeviceProperties2, vkGetPhysicalDeviceProperties2KHR)
         COPY_DEVICE_TO_VMA_FUNC(vkGetBufferMemoryRequirements2, vkGetBufferMemoryRequirements2KHR)
         COPY_DEVICE_TO_VMA_FUNC(vkGetImageMemoryRequirements2, vkGetImageMemoryRequirements2KHR)
         COPY_DEVICE_TO_VMA_FUNC(vkBindBufferMemory2, vkBindBufferMemory2KHR)
@@ -15207,7 +15818,8 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaImportVulkanFunctionsFromVolk(
 #if VMA_MEMORY_BUDGET
     if ((pAllocatorCreateInfo->flags & VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT) != 0)
     {
-        COPY_GLOBAL_TO_VMA_FUNC(vkGetPhysicalDeviceMemoryProperties2KHR, vkGetPhysicalDeviceMemoryProperties2KHR)
+        COPY_INSTANCE_TO_VMA_FUNC(vkGetPhysicalDeviceMemoryProperties2KHR, vkGetPhysicalDeviceMemoryProperties2KHR)
+        COPY_INSTANCE_TO_VMA_FUNC(vkGetPhysicalDeviceProperties2KHR, vkGetPhysicalDeviceProperties2KHR)
     }
 #endif
 #if VMA_EXTERNAL_MEMORY_WIN32
@@ -15218,6 +15830,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaImportVulkanFunctionsFromVolk(
 #endif
 
 #undef COPY_DEVICE_TO_VMA_FUNC
+#undef COPY_INSTANCE_TO_VMA_FUNC
 #undef COPY_GLOBAL_TO_VMA_FUNC
 
     return VK_SUCCESS;
@@ -15234,7 +15847,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateAllocator(
         (VK_VERSION_MAJOR(pCreateInfo->vulkanApiVersion) == 1 && VK_VERSION_MINOR(pCreateInfo->vulkanApiVersion) <= 4));
     VMA_DEBUG_LOG("vmaCreateAllocator");
     *pAllocator = vma_new(pCreateInfo->pAllocationCallbacks, VmaAllocator_T)(pCreateInfo);
-    VkResult result = (*pAllocator)->init(pCreateInfo);
+    VkResult result = (*pAllocator)->Init(pCreateInfo);
     if(result < 0)
     {
         vma_delete(pCreateInfo->pAllocationCallbacks, *pAllocator);
@@ -15249,7 +15862,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaDestroyAllocator(
     if(allocator != VK_NULL_HANDLE)
     {
         VMA_DEBUG_LOG("vmaDestroyAllocator");
-        VkAllocationCallbacks allocationCallbacks = allocator->_allocation_callbacks; // Have to copy the callbacks when destroying.
+        VkAllocationCallbacks allocationCallbacks = allocator->m_AllocationCallbacks; // Have to copy the callbacks when destroying.
         vma_delete(&allocationCallbacks, allocator);
     }
 }
@@ -15257,9 +15870,9 @@ VMA_CALL_PRE void VMA_CALL_POST vmaDestroyAllocator(
 VMA_CALL_PRE void VMA_CALL_POST vmaGetAllocatorInfo(VmaAllocator allocator, VmaAllocatorInfo* pAllocatorInfo)
 {
     VMA_ASSERT(allocator && pAllocatorInfo);
-    pAllocatorInfo->instance = allocator->_h_instance;
-    pAllocatorInfo->physicalDevice = allocator->get_physical_device();
-    pAllocatorInfo->device = allocator->_h_device;
+    pAllocatorInfo->instance = allocator->m_hInstance;
+    pAllocatorInfo->physicalDevice = allocator->GetPhysicalDevice();
+    pAllocatorInfo->device = allocator->m_hDevice;
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaGetPhysicalDeviceProperties(
@@ -15267,7 +15880,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaGetPhysicalDeviceProperties(
     const VkPhysicalDeviceProperties **ppPhysicalDeviceProperties)
 {
     VMA_ASSERT(allocator && ppPhysicalDeviceProperties);
-    *ppPhysicalDeviceProperties = &allocator->_physical_device_properties;
+    *ppPhysicalDeviceProperties = &allocator->m_PhysicalDeviceProperties;
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaGetMemoryProperties(
@@ -15275,7 +15888,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaGetMemoryProperties(
     const VkPhysicalDeviceMemoryProperties** ppPhysicalDeviceMemoryProperties)
 {
     VMA_ASSERT(allocator && ppPhysicalDeviceMemoryProperties);
-    *ppPhysicalDeviceMemoryProperties = &allocator->_mem_props;
+    *ppPhysicalDeviceMemoryProperties = &allocator->m_MemProps;
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaGetMemoryTypeProperties(
@@ -15284,8 +15897,8 @@ VMA_CALL_PRE void VMA_CALL_POST vmaGetMemoryTypeProperties(
     VkMemoryPropertyFlags* pFlags)
 {
     VMA_ASSERT(allocator && pFlags);
-    VMA_ASSERT(memoryTypeIndex < allocator->get_memory_type_count());
-    *pFlags = allocator->_mem_props.memoryTypes[memoryTypeIndex].propertyFlags;
+    VMA_ASSERT(memoryTypeIndex < allocator->GetMemoryTypeCount());
+    *pFlags = allocator->m_MemProps.memoryTypes[memoryTypeIndex].propertyFlags;
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaSetCurrentFrameIndex(
@@ -15296,7 +15909,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaSetCurrentFrameIndex(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    allocator->set_current_frame_index(frameIndex);
+    allocator->SetCurrentFrameIndex(frameIndex);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaCalculateStatistics(
@@ -15305,7 +15918,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaCalculateStatistics(
 {
     VMA_ASSERT(allocator && pStats);
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
-    allocator->calculate_statistics(pStats);
+    allocator->CalculateStatistics(pStats);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaGetHeapBudgets(
@@ -15314,7 +15927,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaGetHeapBudgets(
 {
     VMA_ASSERT(allocator && pBudgets);
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
-    allocator->get_heap_budgets(pBudgets, 0, allocator->get_memory_heap_count());
+    allocator->GetHeapBudgets(pBudgets, 0, allocator->GetMemoryHeapCount());
 }
 
 #if VMA_STATS_STRING_ENABLED
@@ -15327,78 +15940,78 @@ VMA_CALL_PRE void VMA_CALL_POST vmaBuildStatsString(
     VMA_ASSERT(allocator && ppStatsString);
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    VmaStringBuilder sb(allocator->get_allocation_callbacks());
+    VmaStringBuilder sb(allocator->GetAllocationCallbacks());
     {
         VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
-        allocator->get_heap_budgets(budgets, 0, allocator->get_memory_heap_count());
+        allocator->GetHeapBudgets(budgets, 0, allocator->GetMemoryHeapCount());
 
         VmaTotalStatistics stats;
-        allocator->calculate_statistics(&stats);
+        allocator->CalculateStatistics(&stats);
 
-        VmaJsonWriter json(allocator->get_allocation_callbacks(), sb);
-        json.begin_object();
+        VmaJsonWriter json(allocator->GetAllocationCallbacks(), sb);
+        json.BeginObject();
         {
-            json.write_string("General");
-            json.begin_object();
+            json.WriteString("General");
+            json.BeginObject();
             {
-                const VkPhysicalDeviceProperties& deviceProperties = allocator->_physical_device_properties;
-                const VkPhysicalDeviceMemoryProperties& memoryProperties = allocator->_mem_props;
+                const VkPhysicalDeviceProperties& deviceProperties = allocator->m_PhysicalDeviceProperties;
+                const VkPhysicalDeviceMemoryProperties& memoryProperties = allocator->m_MemProps;
 
-                json.write_string("API");
-                json.write_string("Vulkan");
+                json.WriteString("API");
+                json.WriteString("Vulkan");
 
-                json.write_string("apiVersion");
-                json.begin_string();
-                json.continue_string(VK_VERSION_MAJOR(deviceProperties.apiVersion));
-                json.continue_string(".");
-                json.continue_string(VK_VERSION_MINOR(deviceProperties.apiVersion));
-                json.continue_string(".");
-                json.continue_string(VK_VERSION_PATCH(deviceProperties.apiVersion));
-                json.end_string();
+                json.WriteString("apiVersion");
+                json.BeginString();
+                json.ContinueString(VK_VERSION_MAJOR(deviceProperties.apiVersion));
+                json.ContinueString(".");
+                json.ContinueString(VK_VERSION_MINOR(deviceProperties.apiVersion));
+                json.ContinueString(".");
+                json.ContinueString(VK_VERSION_PATCH(deviceProperties.apiVersion));
+                json.EndString();
 
-                json.write_string("GPU");
-                json.write_string(deviceProperties.deviceName);
-                json.write_string("deviceType");
-                json.write_number(static_cast<uint32_t>(deviceProperties.deviceType));
+                json.WriteString("GPU");
+                json.WriteString(deviceProperties.deviceName);
+                json.WriteString("deviceType");
+                json.WriteNumber(static_cast<uint32_t>(deviceProperties.deviceType));
 
-                json.write_string("maxMemoryAllocationCount");
-                json.write_number(deviceProperties.limits.maxMemoryAllocationCount);
-                json.write_string("bufferImageGranularity");
-                json.write_number(deviceProperties.limits.bufferImageGranularity);
-                json.write_string("nonCoherentAtomSize");
-                json.write_number(deviceProperties.limits.nonCoherentAtomSize);
+                json.WriteString("maxMemoryAllocationCount");
+                json.WriteNumber(deviceProperties.limits.maxMemoryAllocationCount);
+                json.WriteString("bufferImageGranularity");
+                json.WriteNumber(deviceProperties.limits.bufferImageGranularity);
+                json.WriteString("nonCoherentAtomSize");
+                json.WriteNumber(deviceProperties.limits.nonCoherentAtomSize);
 
-                json.write_string("memoryHeapCount");
-                json.write_number(memoryProperties.memoryHeapCount);
-                json.write_string("memoryTypeCount");
-                json.write_number(memoryProperties.memoryTypeCount);
+                json.WriteString("memoryHeapCount");
+                json.WriteNumber(memoryProperties.memoryHeapCount);
+                json.WriteString("memoryTypeCount");
+                json.WriteNumber(memoryProperties.memoryTypeCount);
             }
-            json.end_object();
+            json.EndObject();
         }
         {
-            json.write_string("Total");
+            json.WriteString("Total");
             VmaPrintDetailedStatistics(json, stats.total);
         }
         {
-            json.write_string("MemoryInfo");
-            json.begin_object();
+            json.WriteString("MemoryInfo");
+            json.BeginObject();
             {
-                for (uint32_t heapIndex = 0; heapIndex < allocator->get_memory_heap_count(); ++heapIndex)
+                for (uint32_t heapIndex = 0; heapIndex < allocator->GetMemoryHeapCount(); ++heapIndex)
                 {
-                    json.begin_string("Heap ");
-                    json.continue_string(heapIndex);
-                    json.end_string();
-                    json.begin_object();
+                    json.BeginString("Heap ");
+                    json.ContinueString(heapIndex);
+                    json.EndString();
+                    json.BeginObject();
                     {
-                        const VkMemoryHeap& heapInfo = allocator->_mem_props.memoryHeaps[heapIndex];
-                        json.write_string("Flags");
-                        json.begin_array(true);
+                        const VkMemoryHeap& heapInfo = allocator->m_MemProps.memoryHeaps[heapIndex];
+                        json.WriteString("Flags");
+                        json.BeginArray(true);
                         {
                             if (heapInfo.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-                                json.write_string("DEVICE_LOCAL");
+                                json.WriteString("DEVICE_LOCAL");
                         #if VMA_VULKAN_VERSION >= 1001000
                             if (heapInfo.flags & VK_MEMORY_HEAP_MULTI_INSTANCE_BIT)
-                                json.write_string("MULTI_INSTANCE");
+                                json.WriteString("MULTI_INSTANCE");
                         #endif
 
                             VkMemoryHeapFlags flags = heapInfo.flags &
@@ -15408,61 +16021,61 @@ VMA_CALL_PRE void VMA_CALL_POST vmaBuildStatsString(
                         #endif
                                     );
                             if (flags != 0)
-                                json.write_number(flags);
+                                json.WriteNumber(flags);
                         }
-                        json.end_array();
+                        json.EndArray();
 
-                        json.write_string("Size");
-                        json.write_number(heapInfo.size);
+                        json.WriteString("Size");
+                        json.WriteNumber(heapInfo.size);
 
-                        json.write_string("Budget");
-                        json.begin_object();
+                        json.WriteString("Budget");
+                        json.BeginObject();
                         {
-                            json.write_string("BudgetBytes");
-                            json.write_number(budgets[heapIndex].budget);
-                            json.write_string("UsageBytes");
-                            json.write_number(budgets[heapIndex].usage);
+                            json.WriteString("BudgetBytes");
+                            json.WriteNumber(budgets[heapIndex].budget);
+                            json.WriteString("UsageBytes");
+                            json.WriteNumber(budgets[heapIndex].usage);
                         }
-                        json.end_object();
+                        json.EndObject();
 
-                        json.write_string("Stats");
+                        json.WriteString("Stats");
                         VmaPrintDetailedStatistics(json, stats.memoryHeap[heapIndex]);
 
-                        json.write_string("MemoryPools");
-                        json.begin_object();
+                        json.WriteString("MemoryPools");
+                        json.BeginObject();
                         {
-                            for (uint32_t typeIndex = 0; typeIndex < allocator->get_memory_type_count(); ++typeIndex)
+                            for (uint32_t typeIndex = 0; typeIndex < allocator->GetMemoryTypeCount(); ++typeIndex)
                             {
-                                if (allocator->memory_type_index_to_heap_index(typeIndex) == heapIndex)
+                                if (allocator->MemoryTypeIndexToHeapIndex(typeIndex) == heapIndex)
                                 {
-                                    json.begin_string("Type ");
-                                    json.continue_string(typeIndex);
-                                    json.end_string();
-                                    json.begin_object();
+                                    json.BeginString("Type ");
+                                    json.ContinueString(typeIndex);
+                                    json.EndString();
+                                    json.BeginObject();
                                     {
-                                        json.write_string("Flags");
-                                        json.begin_array(true);
+                                        json.WriteString("Flags");
+                                        json.BeginArray(true);
                                         {
-                                            VkMemoryPropertyFlags flags = allocator->_mem_props.memoryTypes[typeIndex].propertyFlags;
+                                            VkMemoryPropertyFlags flags = allocator->m_MemProps.memoryTypes[typeIndex].propertyFlags;
                                             if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-                                                json.write_string("DEVICE_LOCAL");
+                                                json.WriteString("DEVICE_LOCAL");
                                             if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
-                                                json.write_string("HOST_VISIBLE");
+                                                json.WriteString("HOST_VISIBLE");
                                             if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                                                json.write_string("HOST_COHERENT");
+                                                json.WriteString("HOST_COHERENT");
                                             if (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
-                                                json.write_string("HOST_CACHED");
+                                                json.WriteString("HOST_CACHED");
                                             if (flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
-                                                json.write_string("LAZILY_ALLOCATED");
+                                                json.WriteString("LAZILY_ALLOCATED");
                                         #if VMA_VULKAN_VERSION >= 1001000
                                             if (flags & VK_MEMORY_PROPERTY_PROTECTED_BIT)
-                                                json.write_string("PROTECTED");
+                                                json.WriteString("PROTECTED");
                                         #endif
                                         #if VK_AMD_device_coherent_memory
                                             if (flags & VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD_COPY)
-                                                json.write_string("DEVICE_COHERENT_AMD");
+                                                json.WriteString("DEVICE_COHERENT_AMD");
                                             if (flags & VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD_COPY)
-                                                json.write_string("DEVICE_UNCACHED_AMD");
+                                                json.WriteString("DEVICE_UNCACHED_AMD");
                                         #endif
 
                                             flags &= ~(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
@@ -15477,33 +16090,33 @@ VMA_CALL_PRE void VMA_CALL_POST vmaBuildStatsString(
                                                 | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                                                 | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
                                             if (flags != 0)
-                                                json.write_number(flags);
+                                                json.WriteNumber(flags);
                                         }
-                                        json.end_array();
+                                        json.EndArray();
 
-                                        json.write_string("Stats");
+                                        json.WriteString("Stats");
                                         VmaPrintDetailedStatistics(json, stats.memoryType[typeIndex]);
                                     }
-                                    json.end_object();
+                                    json.EndObject();
                                 }
                             }
 
                         }
-                        json.end_object();
+                        json.EndObject();
                     }
-                    json.end_object();
+                    json.EndObject();
                 }
             }
-            json.end_object();
+            json.EndObject();
         }
 
         if (detailedMap == VK_TRUE)
-            allocator->print_detailed_map(json);
+            allocator->PrintDetailedMap(json);
 
-        json.end_object();
+        json.EndObject();
     }
 
-    *ppStatsString = VmaCreateStringCopy(allocator->get_allocation_callbacks(), sb.get_data(), sb.get_length());
+    *ppStatsString = VmaCreateStringCopy(allocator->GetAllocationCallbacks(), sb.GetData(), sb.GetLength());
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaFreeStatsString(
@@ -15513,7 +16126,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaFreeStatsString(
     if(pStatsString != VMA_NULL)
     {
         VMA_ASSERT(allocator);
-        VmaFreeString(allocator->get_allocation_callbacks(), pStatsString);
+        VmaFreeString(allocator->GetAllocationCallbacks(), pStatsString);
     }
 }
 
@@ -15532,7 +16145,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaFindMemoryTypeIndex(
     VMA_ASSERT(pAllocationCreateInfo != VMA_NULL);
     VMA_ASSERT(pMemoryTypeIndex != VMA_NULL);
 
-    return allocator->find_memory_type_index(memoryTypeBits, pAllocationCreateInfo, VmaBufferImageUsage::UNKNOWN, pMemoryTypeIndex);
+    return allocator->FindMemoryTypeIndex(memoryTypeBits, pAllocationCreateInfo, VmaBufferImageUsage::UNKNOWN, pMemoryTypeIndex);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaFindMemoryTypeIndexForBufferInfo(
@@ -15546,12 +16159,13 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaFindMemoryTypeIndexForBufferInfo(
     VMA_ASSERT(pAllocationCreateInfo != VMA_NULL);
     VMA_ASSERT(pMemoryTypeIndex != VMA_NULL);
 
-    const VkDevice hDev = allocator->_h_device;
-    const VmaVulkanFunctions* funcs = &allocator->get_vulkan_functions();
+    const VkDevice hDev = allocator->m_hDevice;
+    const VmaVulkanFunctions* funcs = &allocator->GetVulkanFunctions();
     VkResult res = VK_SUCCESS;
 
 #if VMA_KHR_MAINTENANCE4 || VMA_VULKAN_VERSION >= 1003000
-    if(funcs->vkGetDeviceBufferMemoryRequirements)
+    if (funcs->vkGetDeviceBufferMemoryRequirements &&
+        (allocator->m_UseKhrMaintenance4 || allocator->m_VulkanApiVersion >= VK_MAKE_VERSION(1, 3, 0)))
     {
         // Can query straight from VkBufferCreateInfo :)
         VkDeviceBufferMemoryRequirementsKHR devBufMemReq = {VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS_KHR};
@@ -15560,29 +16174,27 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaFindMemoryTypeIndexForBufferInfo(
         VkMemoryRequirements2 memReq = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
         (*funcs->vkGetDeviceBufferMemoryRequirements)(hDev, &devBufMemReq, &memReq);
 
-        res = allocator->find_memory_type_index(
+        return allocator->FindMemoryTypeIndex(
             memReq.memoryRequirements.memoryTypeBits, pAllocationCreateInfo,
-            VmaBufferImageUsage(*pBufferCreateInfo, allocator->_use_khr_maintenance5), pMemoryTypeIndex);
+            VmaBufferImageUsage(*pBufferCreateInfo, allocator->m_UseKhrMaintenance5 || allocator->m_UseKhrExtendedFlags), pMemoryTypeIndex);
     }
-    else
 #endif // VMA_KHR_MAINTENANCE4 || VMA_VULKAN_VERSION >= 1003000
+
+    // Must create a dummy buffer to query :(
+    VkBuffer hBuffer = VK_NULL_HANDLE;
+    res = funcs->vkCreateBuffer(
+        hDev, pBufferCreateInfo, allocator->GetAllocationCallbacks(), &hBuffer);
+    if(res == VK_SUCCESS)
     {
-        // Must create a dummy buffer to query :(
-        VkBuffer hBuffer = VK_NULL_HANDLE;
-        res = funcs->vkCreateBuffer(
-            hDev, pBufferCreateInfo, allocator->get_allocation_callbacks(), &hBuffer);
-        if(res == VK_SUCCESS)
-        {
-            VkMemoryRequirements memReq = {};
-            funcs->vkGetBufferMemoryRequirements(hDev, hBuffer, &memReq);
+        VkMemoryRequirements memReq = {};
+        funcs->vkGetBufferMemoryRequirements(hDev, hBuffer, &memReq);
 
-            res = allocator->find_memory_type_index(
-                memReq.memoryTypeBits, pAllocationCreateInfo,
-                VmaBufferImageUsage(*pBufferCreateInfo, allocator->_use_khr_maintenance5), pMemoryTypeIndex);
+        res = allocator->FindMemoryTypeIndex(
+            memReq.memoryTypeBits, pAllocationCreateInfo,
+            VmaBufferImageUsage(*pBufferCreateInfo, allocator->m_UseKhrMaintenance5 || allocator->m_UseKhrExtendedFlags), pMemoryTypeIndex);
 
-            funcs->vkDestroyBuffer(
-                hDev, hBuffer, allocator->get_allocation_callbacks());
-        }
+        funcs->vkDestroyBuffer(
+            hDev, hBuffer, allocator->GetAllocationCallbacks());
     }
     return res;
 }
@@ -15598,45 +16210,45 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaFindMemoryTypeIndexForImageInfo(
     VMA_ASSERT(pAllocationCreateInfo != VMA_NULL);
     VMA_ASSERT(pMemoryTypeIndex != VMA_NULL);
 
-    const VkDevice hDev = allocator->_h_device;
-    const VmaVulkanFunctions* funcs = &allocator->get_vulkan_functions();
+    const VkDevice hDev = allocator->m_hDevice;
+    const VmaVulkanFunctions* funcs = &allocator->GetVulkanFunctions();
     VkResult res = VK_SUCCESS;
 
 #if VMA_KHR_MAINTENANCE4 || VMA_VULKAN_VERSION >= 1003000
-    if(funcs->vkGetDeviceImageMemoryRequirements)
+    if(funcs->vkGetDeviceImageMemoryRequirements &&
+        (allocator->m_UseKhrMaintenance4 || allocator->m_VulkanApiVersion >= VK_MAKE_VERSION(1, 3, 0)))
     {
         // Can query straight from VkImageCreateInfo :)
         VkDeviceImageMemoryRequirementsKHR devImgMemReq = {VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS_KHR};
         devImgMemReq.pCreateInfo = pImageCreateInfo;
-        VMA_ASSERT(pImageCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT_COPY && (pImageCreateInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT_COPY) == 0 &&
+        VMA_ASSERT(pImageCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT_COPY &&
+            (VmaGetImageCreateFlags(*pImageCreateInfo, allocator->m_UseKhrExtendedFlags) & VK_IMAGE_CREATE_DISJOINT_BIT_COPY) == 0 &&
             "Cannot use this VkImageCreateInfo with vmaFindMemoryTypeIndexForImageInfo as I don't know what to pass as VkDeviceImageMemoryRequirements::planeAspect.");
 
         VkMemoryRequirements2 memReq = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
         (*funcs->vkGetDeviceImageMemoryRequirements)(hDev, &devImgMemReq, &memReq);
 
-        res = allocator->find_memory_type_index(
+        return allocator->FindMemoryTypeIndex(
             memReq.memoryRequirements.memoryTypeBits, pAllocationCreateInfo,
-            VmaBufferImageUsage(*pImageCreateInfo), pMemoryTypeIndex);
+            VmaBufferImageUsage(*pImageCreateInfo, allocator->m_UseKhrExtendedFlags), pMemoryTypeIndex);
     }
-    else
 #endif // VMA_KHR_MAINTENANCE4 || VMA_VULKAN_VERSION >= 1003000
+    
+    // Must create a dummy image to query :(
+    VkImage hImage = VK_NULL_HANDLE;
+    res = funcs->vkCreateImage(
+        hDev, pImageCreateInfo, allocator->GetAllocationCallbacks(), &hImage);
+    if(res == VK_SUCCESS)
     {
-        // Must create a dummy image to query :(
-        VkImage hImage = VK_NULL_HANDLE;
-        res = funcs->vkCreateImage(
-            hDev, pImageCreateInfo, allocator->get_allocation_callbacks(), &hImage);
-        if(res == VK_SUCCESS)
-        {
-            VkMemoryRequirements memReq = {};
-            funcs->vkGetImageMemoryRequirements(hDev, hImage, &memReq);
+        VkMemoryRequirements memReq = {};
+        funcs->vkGetImageMemoryRequirements(hDev, hImage, &memReq);
 
-            res = allocator->find_memory_type_index(
-                memReq.memoryTypeBits, pAllocationCreateInfo,
-                VmaBufferImageUsage(*pImageCreateInfo), pMemoryTypeIndex);
+        res = allocator->FindMemoryTypeIndex(
+            memReq.memoryTypeBits, pAllocationCreateInfo,
+            VmaBufferImageUsage(*pImageCreateInfo, allocator->m_UseKhrExtendedFlags), pMemoryTypeIndex);
 
-            funcs->vkDestroyImage(
-                hDev, hImage, allocator->get_allocation_callbacks());
-        }
+        funcs->vkDestroyImage(
+            hDev, hImage, allocator->GetAllocationCallbacks());
     }
     return res;
 }
@@ -15652,7 +16264,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreatePool(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return allocator->create_pool(pCreateInfo, pPool);
+    return allocator->CreatePool(pCreateInfo, pPool);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaDestroyPool(
@@ -15670,7 +16282,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaDestroyPool(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    allocator->destroy_pool(pool);
+    allocator->DestroyPool(pool);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaGetPoolStatistics(
@@ -15682,7 +16294,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaGetPoolStatistics(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    allocator->get_pool_statistics(pool, pPoolStats);
+    allocator->GetPoolStatistics(pool, pPoolStats);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaCalculatePoolStatistics(
@@ -15694,7 +16306,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaCalculatePoolStatistics(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    allocator->calculate_pool_statistics(pool, pPoolStats);
+    allocator->CalculatePoolStatistics(pool, pPoolStats);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaCheckPoolCorruption(VmaAllocator allocator, VmaPool pool)
@@ -15705,7 +16317,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCheckPoolCorruption(VmaAllocator allocato
 
     VMA_DEBUG_LOG("vmaCheckPoolCorruption");
 
-    return allocator->check_pool_corruption(pool);
+    return allocator->CheckPoolCorruption(pool);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaGetPoolName(
@@ -15719,7 +16331,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaGetPoolName(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    *ppName = pool->get_name();
+    *ppName = pool->GetName();
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaSetPoolName(
@@ -15733,7 +16345,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaSetPoolName(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    pool->set_name(pName);
+    pool->SetName(pName);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateMemory(
@@ -15749,13 +16361,14 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateMemory(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    VkResult result = allocator->allocate_memory(
+    VkResult result = allocator->AllocateMemory(
         *pVkMemoryRequirements,
         false, // requiresDedicatedAllocation
         false, // prefersDedicatedAllocation
         VK_NULL_HANDLE, // dedicatedBuffer
         VK_NULL_HANDLE, // dedicatedImage
         VmaBufferImageUsage::UNKNOWN, // dedicatedBufferImageUsage
+        VMA_NULL, // pMemoryAllocateNext
         *pCreateInfo,
         VMA_SUBALLOCATION_TYPE_UNKNOWN,
         1, // allocationCount
@@ -15763,7 +16376,42 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateMemory(
 
     if(pAllocationInfo != VMA_NULL && result == VK_SUCCESS)
     {
-        allocator->get_allocation_info(*pAllocation, pAllocationInfo);
+        allocator->GetAllocationInfo(*pAllocation, pAllocationInfo);
+    }
+
+    return result;
+}
+
+VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateDedicatedMemory(
+    VmaAllocator allocator,
+    const VkMemoryRequirements* pVkMemoryRequirements,
+    const VmaAllocationCreateInfo* pCreateInfo,
+    void* pMemoryAllocateNext,
+    VmaAllocation* pAllocation,
+    VmaAllocationInfo* pAllocationInfo)
+{
+    VMA_ASSERT(allocator && pVkMemoryRequirements && pCreateInfo && pAllocation);
+
+    VMA_DEBUG_LOG("vmaAllocateDedicatedMemory");
+
+    VMA_DEBUG_GLOBAL_MUTEX_LOCK
+
+    VkResult result = allocator->AllocateMemory(
+        *pVkMemoryRequirements,
+        true, // requiresDedicatedAllocation
+        false, // prefersDedicatedAllocation
+        VK_NULL_HANDLE, // dedicatedBuffer
+        VK_NULL_HANDLE, // dedicatedImage
+        VmaBufferImageUsage::UNKNOWN, // dedicatedBufferImageUsage
+        pMemoryAllocateNext,
+        *pCreateInfo,
+        VMA_SUBALLOCATION_TYPE_UNKNOWN,
+        1, // allocationCount
+        pAllocation);
+
+    if(pAllocationInfo != VMA_NULL && result == VK_SUCCESS)
+    {
+        allocator->GetAllocationInfo(*pAllocation, pAllocationInfo);
     }
 
     return result;
@@ -15788,13 +16436,14 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateMemoryPages(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    VkResult result = allocator->allocate_memory(
+    VkResult result = allocator->AllocateMemory(
         *pVkMemoryRequirements,
         false, // requiresDedicatedAllocation
         false, // prefersDedicatedAllocation
         VK_NULL_HANDLE, // dedicatedBuffer
         VK_NULL_HANDLE, // dedicatedImage
         VmaBufferImageUsage::UNKNOWN, // dedicatedBufferImageUsage
+        VMA_NULL, // pMemoryAllocateNext
         *pCreateInfo,
         VMA_SUBALLOCATION_TYPE_UNKNOWN,
         allocationCount,
@@ -15804,7 +16453,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateMemoryPages(
     {
         for(size_t i = 0; i < allocationCount; ++i)
         {
-            allocator->get_allocation_info(pAllocations[i], pAllocationInfo + i);
+            allocator->GetAllocationInfo(pAllocations[i], pAllocationInfo + i);
         }
     }
 
@@ -15827,17 +16476,18 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateMemoryForBuffer(
     VkMemoryRequirements vkMemReq = {};
     bool requiresDedicatedAllocation = false;
     bool prefersDedicatedAllocation = false;
-    allocator->get_buffer_memory_requirements(buffer, vkMemReq,
+    allocator->GetBufferMemoryRequirements(buffer, vkMemReq,
         requiresDedicatedAllocation,
         prefersDedicatedAllocation);
 
-    VkResult result = allocator->allocate_memory(
+    VkResult result = allocator->AllocateMemory(
         vkMemReq,
         requiresDedicatedAllocation,
         prefersDedicatedAllocation,
         buffer, // dedicatedBuffer
         VK_NULL_HANDLE, // dedicatedImage
         VmaBufferImageUsage::UNKNOWN, // dedicatedBufferImageUsage
+        VMA_NULL, // pMemoryAllocateNext
         *pCreateInfo,
         VMA_SUBALLOCATION_TYPE_BUFFER,
         1, // allocationCount
@@ -15845,7 +16495,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateMemoryForBuffer(
 
     if(pAllocationInfo && result == VK_SUCCESS)
     {
-        allocator->get_allocation_info(*pAllocation, pAllocationInfo);
+        allocator->GetAllocationInfo(*pAllocation, pAllocationInfo);
     }
 
     return result;
@@ -15867,16 +16517,17 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateMemoryForImage(
     VkMemoryRequirements vkMemReq = {};
     bool requiresDedicatedAllocation = false;
     bool prefersDedicatedAllocation  = false;
-    allocator->get_image_memory_requirements(image, vkMemReq,
+    allocator->GetImageMemoryRequirements(image, vkMemReq,
         requiresDedicatedAllocation, prefersDedicatedAllocation);
 
-    VkResult result = allocator->allocate_memory(
+    VkResult result = allocator->AllocateMemory(
         vkMemReq,
         requiresDedicatedAllocation,
         prefersDedicatedAllocation,
         VK_NULL_HANDLE, // dedicatedBuffer
         image, // dedicatedImage
         VmaBufferImageUsage::UNKNOWN, // dedicatedBufferImageUsage
+        VMA_NULL, // pMemoryAllocateNext
         *pCreateInfo,
         VMA_SUBALLOCATION_TYPE_IMAGE_UNKNOWN,
         1, // allocationCount
@@ -15884,7 +16535,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaAllocateMemoryForImage(
 
     if(pAllocationInfo && result == VK_SUCCESS)
     {
-        allocator->get_allocation_info(*pAllocation, pAllocationInfo);
+        allocator->GetAllocationInfo(*pAllocation, pAllocationInfo);
     }
 
     return result;
@@ -15905,7 +16556,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaFreeMemory(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    allocator->free_memory(
+    allocator->FreeMemory(
         1, // allocationCount
         &allocation);
 }
@@ -15926,7 +16577,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaFreeMemoryPages(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    allocator->free_memory(allocationCount, pAllocations);
+    allocator->FreeMemory(allocationCount, pAllocations);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaGetAllocationInfo(
@@ -15938,10 +16589,10 @@ VMA_CALL_PRE void VMA_CALL_POST vmaGetAllocationInfo(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    allocator->get_allocation_info(allocation, pAllocationInfo);
+    allocator->GetAllocationInfo(allocation, pAllocationInfo);
 }
 
-VMA_CALL_PRE void VMA_CALL_POST vmaget_allocation_info2(
+VMA_CALL_PRE void VMA_CALL_POST vmaGetAllocationInfo2(
     VmaAllocator allocator,
     VmaAllocation allocation,
     VmaAllocationInfo2* pAllocationInfo)
@@ -15950,7 +16601,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaget_allocation_info2(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    allocator->get_allocation_info2(allocation, pAllocationInfo);
+    allocator->GetAllocationInfo2(allocation, pAllocationInfo);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaSetAllocationUserData(
@@ -15962,7 +16613,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaSetAllocationUserData(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    allocation->set_user_data(allocator, pUserData);
+    allocation->SetUserData(allocator, pUserData);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaSetAllocationName(
@@ -15970,7 +16621,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaSetAllocationName(
     VmaAllocation VMA_NOT_NULL allocation,
     const char* VMA_NULLABLE pName)
 {
-    allocation->set_name(allocator, pName);
+    allocation->SetName(allocator, pName);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaGetAllocationMemoryProperties(
@@ -15979,8 +16630,8 @@ VMA_CALL_PRE void VMA_CALL_POST vmaGetAllocationMemoryProperties(
     VkMemoryPropertyFlags* VMA_NOT_NULL pFlags)
 {
     VMA_ASSERT(allocator && allocation && pFlags);
-    const uint32_t memTypeIndex = allocation->get_memory_type_index();
-    *pFlags = allocator->_mem_props.memoryTypes[memTypeIndex].propertyFlags;
+    const uint32_t memTypeIndex = allocation->GetMemoryTypeIndex();
+    *pFlags = allocator->m_MemProps.memoryTypes[memTypeIndex].propertyFlags;
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaMapMemory(
@@ -16003,7 +16654,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaUnmapMemory(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    allocator->unmap(allocation);
+    allocator->Unmap(allocation);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaFlushAllocation(
@@ -16018,7 +16669,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaFlushAllocation(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return allocator->flush_or_invalidate_allocation(allocation, offset, size, VMA_CACHE_FLUSH);
+    return allocator->FlushOrInvalidateAllocation(allocation, offset, size, VMA_CACHE_FLUSH);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaInvalidateAllocation(
@@ -16033,7 +16684,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaInvalidateAllocation(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return allocator->flush_or_invalidate_allocation(allocation, offset, size, VMA_CACHE_INVALIDATE);
+    return allocator->FlushOrInvalidateAllocation(allocation, offset, size, VMA_CACHE_INVALIDATE);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaFlushAllocations(
@@ -16056,7 +16707,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaFlushAllocations(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return allocator->flush_or_invalidate_allocations(allocationCount, allocations, offsets, sizes, VMA_CACHE_FLUSH);
+    return allocator->FlushOrInvalidateAllocations(allocationCount, allocations, offsets, sizes, VMA_CACHE_FLUSH);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaInvalidateAllocations(
@@ -16079,7 +16730,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaInvalidateAllocations(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return allocator->flush_or_invalidate_allocations(allocationCount, allocations, offsets, sizes, VMA_CACHE_INVALIDATE);
+    return allocator->FlushOrInvalidateAllocations(allocationCount, allocations, offsets, sizes, VMA_CACHE_INVALIDATE);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaCopyMemoryToAllocation(
@@ -16100,7 +16751,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCopyMemoryToAllocation(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return allocator->copy_memory_to_allocation(pSrcHostPointer, dstAllocation, dstAllocationLocalOffset, size);
+    return allocator->CopyMemoryToAllocation(pSrcHostPointer, dstAllocation, dstAllocationLocalOffset, size);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaCopyAllocationToMemory(
@@ -16121,7 +16772,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCopyAllocationToMemory(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return allocator->copy_allocation_to_memory(srcAllocation, srcAllocationLocalOffset, pDstHostPointer, size);
+    return allocator->CopyAllocationToMemory(srcAllocation, srcAllocationLocalOffset, pDstHostPointer, size);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaCheckCorruption(
@@ -16134,7 +16785,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCheckCorruption(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return allocator->check_corruption(memoryTypeBits);
+    return allocator->CheckCorruption(memoryTypeBits);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaBeginDefragmentation(
@@ -16149,7 +16800,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaBeginDefragmentation(
     if (pInfo->pool != VMA_NULL)
     {
         // Check if run on supported algorithms
-        if (pInfo->pool->_block_vector.get_algorithm() & VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT)
+        if (pInfo->pool->m_BlockVector.GetAlgorithm() & VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT)
             return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
@@ -16171,7 +16822,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaEndDefragmentation(
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
     if (pStats)
-        context->get_stats(*pStats);
+        context->GetStats(*pStats);
     vma_delete(allocator, context);
 }
 
@@ -16186,7 +16837,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaBeginDefragmentationPass(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return context->defragment_pass_begin(*pPassInfo);
+    return context->DefragmentPassBegin(*pPassInfo);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaEndDefragmentationPass(
@@ -16200,7 +16851,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaEndDefragmentationPass(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return context->defragment_pass_end(*pPassInfo);
+    return context->DefragmentPassEnd(*pPassInfo);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaBindBufferMemory(
@@ -16214,7 +16865,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaBindBufferMemory(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return allocator->bind_buffer_memory(allocation, 0, buffer, VMA_NULL);
+    return allocator->BindBufferMemory(allocation, 0, buffer, VMA_NULL);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaBindBufferMemory2(
@@ -16230,7 +16881,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaBindBufferMemory2(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return allocator->bind_buffer_memory(allocation, allocationLocalOffset, buffer, pNext);
+    return allocator->BindBufferMemory(allocation, allocationLocalOffset, buffer, pNext);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaBindImageMemory(
@@ -16244,7 +16895,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaBindImageMemory(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-    return allocator->bind_image_memory(allocation, 0, image, VMA_NULL);
+    return allocator->BindImageMemory(allocation, 0, image, VMA_NULL);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaBindImageMemory2(
@@ -16260,7 +16911,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaBindImageMemory2(
 
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
-        return allocator->bind_image_memory(allocation, allocationLocalOffset, image, pNext);
+        return allocator->BindImageMemory(allocation, allocationLocalOffset, image, pNext);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateBuffer(
@@ -16272,86 +16923,13 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateBuffer(
     VmaAllocationInfo* pAllocationInfo)
 {
     VMA_ASSERT(allocator && pBufferCreateInfo && pAllocationCreateInfo && pBuffer && pAllocation);
-
-    if(pBufferCreateInfo->size == 0)
-    {
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    if((pBufferCreateInfo->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_COPY) != 0 &&
-        !allocator->_use_khr_buffer_device_address)
-    {
-        VMA_ASSERT(0 && "Creating a buffer with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT is not valid if VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT was not used.");
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-
     VMA_DEBUG_LOG("vmaCreateBuffer");
+    VMA_DEBUG_GLOBAL_MUTEX_LOCK;
 
-    VMA_DEBUG_GLOBAL_MUTEX_LOCK
+    return allocator->CreateBuffer(pBufferCreateInfo, pAllocationCreateInfo,
+        VMA_NULL, // pMemoryAllocateNext
+        pBuffer, pAllocation, pAllocationInfo);
 
-    *pBuffer = VK_NULL_HANDLE;
-    *pAllocation = VK_NULL_HANDLE;
-
-    // 1. Create VkBuffer.
-    VkResult res = (*allocator->get_vulkan_functions().vkCreateBuffer)(
-        allocator->_h_device,
-        pBufferCreateInfo,
-        allocator->get_allocation_callbacks(),
-        pBuffer);
-    if(res >= 0)
-    {
-        // 2. vkGetBufferMemoryRequirements.
-        VkMemoryRequirements vkMemReq = {};
-        bool requiresDedicatedAllocation = false;
-        bool prefersDedicatedAllocation  = false;
-        allocator->get_buffer_memory_requirements(*pBuffer, vkMemReq,
-            requiresDedicatedAllocation, prefersDedicatedAllocation);
-
-        // 3. Allocate memory using allocator.
-        res = allocator->allocate_memory(
-            vkMemReq,
-            requiresDedicatedAllocation,
-            prefersDedicatedAllocation,
-            *pBuffer, // dedicatedBuffer
-            VK_NULL_HANDLE, // dedicatedImage
-            VmaBufferImageUsage(*pBufferCreateInfo, allocator->_use_khr_maintenance5), // dedicatedBufferImageUsage
-            *pAllocationCreateInfo,
-            VMA_SUBALLOCATION_TYPE_BUFFER,
-            1, // allocationCount
-            pAllocation);
-
-        if(res >= 0)
-        {
-            // 3. Bind buffer with memory.
-            if((pAllocationCreateInfo->flags & VMA_ALLOCATION_CREATE_DONT_BIND_BIT) == 0)
-            {
-                res = allocator->bind_buffer_memory(*pAllocation, 0, *pBuffer, VMA_NULL);
-            }
-            if(res >= 0)
-            {
-                // All steps succeeded.
-                #if VMA_STATS_STRING_ENABLED
-                    (*pAllocation)->init_buffer_usage(*pBufferCreateInfo, allocator->_use_khr_maintenance5);
-                #endif
-                if(pAllocationInfo != VMA_NULL)
-                {
-                    allocator->get_allocation_info(*pAllocation, pAllocationInfo);
-                }
-
-                return VK_SUCCESS;
-            }
-            allocator->free_memory(
-                1, // allocationCount
-                pAllocation);
-            *pAllocation = VK_NULL_HANDLE;
-            (*allocator->get_vulkan_functions().vkDestroyBuffer)(allocator->_h_device, *pBuffer, allocator->get_allocation_callbacks());
-            *pBuffer = VK_NULL_HANDLE;
-            return res;
-        }
-        (*allocator->get_vulkan_functions().vkDestroyBuffer)(allocator->_h_device, *pBuffer, allocator->get_allocation_callbacks());
-        *pBuffer = VK_NULL_HANDLE;
-        return res;
-    }
-    return res;
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateBufferWithAlignment(
@@ -16364,89 +16942,36 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateBufferWithAlignment(
     VmaAllocationInfo* pAllocationInfo)
 {
     VMA_ASSERT(allocator && pBufferCreateInfo && pAllocationCreateInfo && VmaIsPow2(minAlignment) && pBuffer && pAllocation);
-
-    if(pBufferCreateInfo->size == 0)
-    {
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    if((pBufferCreateInfo->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_COPY) != 0 &&
-        !allocator->_use_khr_buffer_device_address)
-    {
-        VMA_ASSERT(0 && "Creating a buffer with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT is not valid if VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT was not used.");
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-
     VMA_DEBUG_LOG("vmaCreateBufferWithAlignment");
+    VMA_DEBUG_GLOBAL_MUTEX_LOCK;
 
-    VMA_DEBUG_GLOBAL_MUTEX_LOCK
+    VmaAllocationCreateInfo allocCreateInfoCopy = *pAllocationCreateInfo;
+    allocCreateInfoCopy.minAlignment = VMA_MAX(allocCreateInfoCopy.minAlignment, minAlignment);
 
-    *pBuffer = VK_NULL_HANDLE;
-    *pAllocation = VK_NULL_HANDLE;
+    return allocator->CreateBuffer(pBufferCreateInfo, &allocCreateInfoCopy,
+        VMA_NULL, // pMemoryAllocateNext
+        pBuffer, pAllocation, pAllocationInfo);
+}
 
-    // 1. Create VkBuffer.
-    VkResult res = (*allocator->get_vulkan_functions().vkCreateBuffer)(
-        allocator->_h_device,
-        pBufferCreateInfo,
-        allocator->get_allocation_callbacks(),
-        pBuffer);
-    if(res >= 0)
-    {
-        // 2. vkGetBufferMemoryRequirements.
-        VkMemoryRequirements vkMemReq = {};
-        bool requiresDedicatedAllocation = false;
-        bool prefersDedicatedAllocation  = false;
-        allocator->get_buffer_memory_requirements(*pBuffer, vkMemReq,
-            requiresDedicatedAllocation, prefersDedicatedAllocation);
+VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateDedicatedBuffer(
+    VmaAllocator allocator,
+    const VkBufferCreateInfo* pBufferCreateInfo,
+    const VmaAllocationCreateInfo* pAllocationCreateInfo,
+    void* pMemoryAllocateNext,
+    VkBuffer* pBuffer,
+    VmaAllocation* pAllocation,
+    VmaAllocationInfo* pAllocationInfo)
+{
+    VMA_ASSERT(allocator && pBufferCreateInfo && pAllocationCreateInfo && pBuffer && pAllocation);
+    VMA_DEBUG_LOG("vmaCreateDedicatedBuffer");
+    VMA_DEBUG_GLOBAL_MUTEX_LOCK;
 
-        // 2a. Include minAlignment
-        vkMemReq.alignment = VMA_MAX(vkMemReq.alignment, minAlignment);
+    VmaAllocationCreateInfo allocCreateInfoCopy = *pAllocationCreateInfo;
+    allocCreateInfoCopy.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
 
-        // 3. Allocate memory using allocator.
-        res = allocator->allocate_memory(
-            vkMemReq,
-            requiresDedicatedAllocation,
-            prefersDedicatedAllocation,
-            *pBuffer, // dedicatedBuffer
-            VK_NULL_HANDLE, // dedicatedImage
-            VmaBufferImageUsage(*pBufferCreateInfo, allocator->_use_khr_maintenance5), // dedicatedBufferImageUsage
-            *pAllocationCreateInfo,
-            VMA_SUBALLOCATION_TYPE_BUFFER,
-            1, // allocationCount
-            pAllocation);
-
-        if(res >= 0)
-        {
-            // 3. Bind buffer with memory.
-            if((pAllocationCreateInfo->flags & VMA_ALLOCATION_CREATE_DONT_BIND_BIT) == 0)
-            {
-                res = allocator->bind_buffer_memory(*pAllocation, 0, *pBuffer, VMA_NULL);
-            }
-            if(res >= 0)
-            {
-                // All steps succeeded.
-                #if VMA_STATS_STRING_ENABLED
-                    (*pAllocation)->init_buffer_usage(*pBufferCreateInfo, allocator->_use_khr_maintenance5);
-                #endif
-                if(pAllocationInfo != VMA_NULL)
-                {
-                    allocator->get_allocation_info(*pAllocation, pAllocationInfo);
-                }
-
-                return VK_SUCCESS;
-            }
-            allocator->free_memory(
-                1, // allocationCount
-                pAllocation);
-            *pAllocation = VK_NULL_HANDLE;
-            (*allocator->get_vulkan_functions().vkDestroyBuffer)(allocator->_h_device, *pBuffer, allocator->get_allocation_callbacks());
-            *pBuffer = VK_NULL_HANDLE;
-            return res;
-        }
-        (*allocator->get_vulkan_functions().vkDestroyBuffer)(allocator->_h_device, *pBuffer, allocator->get_allocation_callbacks());
-        *pBuffer = VK_NULL_HANDLE;
-        return res;
-    }
-    return res;
+    return allocator->CreateBuffer(pBufferCreateInfo, &allocCreateInfoCopy,
+        pMemoryAllocateNext, // pMemoryAllocateNext
+        pBuffer, pAllocation, pAllocationInfo);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateAliasingBuffer(
@@ -16466,7 +16991,7 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateAliasingBuffer2(
     VkBuffer VMA_NULLABLE_NON_DISPATCHABLE* VMA_NOT_NULL pBuffer)
 {
     VMA_ASSERT(allocator && pBufferCreateInfo && pBuffer && allocation);
-    VMA_ASSERT(allocationLocalOffset + pBufferCreateInfo->size <= allocation->get_size());
+    VMA_ASSERT(allocationLocalOffset + pBufferCreateInfo->size <= allocation->GetSize());
 
     VMA_DEBUG_LOG("vmaCreateAliasingBuffer2");
 
@@ -16476,8 +17001,9 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateAliasingBuffer2(
     {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if ((pBufferCreateInfo->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_COPY) != 0 &&
-        !allocator->_use_khr_buffer_device_address)
+    const VmaBufferImageUsage bufferUsage(*pBufferCreateInfo, allocator->m_UseKhrMaintenance5 || allocator->m_UseKhrExtendedFlags);
+    if (bufferUsage.Contains(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_COPY) &&
+        !allocator->m_UseKhrBufferDeviceAddress)
     {
         VMA_ASSERT(0 && "Creating a buffer with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT is not valid if VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT was not used.");
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -16486,20 +17012,20 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateAliasingBuffer2(
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
     // 1. Create VkBuffer.
-    VkResult res = (*allocator->get_vulkan_functions().vkCreateBuffer)(
-        allocator->_h_device,
+    VkResult res = (*allocator->GetVulkanFunctions().vkCreateBuffer)(
+        allocator->m_hDevice,
         pBufferCreateInfo,
-        allocator->get_allocation_callbacks(),
+        allocator->GetAllocationCallbacks(),
         pBuffer);
     if (res >= 0)
     {
         // 2. Bind buffer with memory.
-        res = allocator->bind_buffer_memory(allocation, allocationLocalOffset, *pBuffer, VMA_NULL);
+        res = allocator->BindBufferMemory(allocation, allocationLocalOffset, *pBuffer, VMA_NULL);
         if (res >= 0)
         {
             return VK_SUCCESS;
         }
-        (*allocator->get_vulkan_functions().vkDestroyBuffer)(allocator->_h_device, *pBuffer, allocator->get_allocation_callbacks());
+        (*allocator->GetVulkanFunctions().vkDestroyBuffer)(allocator->m_hDevice, *pBuffer, allocator->GetAllocationCallbacks());
     }
     return res;
 }
@@ -16522,12 +17048,12 @@ VMA_CALL_PRE void VMA_CALL_POST vmaDestroyBuffer(
 
     if(buffer != VK_NULL_HANDLE)
     {
-        (*allocator->get_vulkan_functions().vkDestroyBuffer)(allocator->_h_device, buffer, allocator->get_allocation_callbacks());
+        (*allocator->GetVulkanFunctions().vkDestroyBuffer)(allocator->m_hDevice, buffer, allocator->GetAllocationCallbacks());
     }
 
     if(allocation != VK_NULL_HANDLE)
     {
-        allocator->free_memory(
+        allocator->FreeMemory(
             1, // allocationCount
             &allocation);
     }
@@ -16542,90 +17068,37 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateImage(
     VmaAllocationInfo* pAllocationInfo)
 {
     VMA_ASSERT(allocator && pImageCreateInfo && pAllocationCreateInfo && pImage && pAllocation);
-
-    VMA_ASSERT((pImageCreateInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT_COPY) == 0 &&
+    VMA_ASSERT((VmaGetImageCreateFlags(*pImageCreateInfo, allocator->m_UseKhrExtendedFlags) & VK_IMAGE_CREATE_DISJOINT_BIT_COPY) == 0 &&
         "vmaCreateImage() doesn't support disjoint multi-planar images. Please allocate memory for the planes using vmaAllocateMemory() and bind them using vmaBindImageMemory2().");
-
-    if(pImageCreateInfo->extent.width == 0 ||
-        pImageCreateInfo->extent.height == 0 ||
-        pImageCreateInfo->extent.depth == 0 ||
-        pImageCreateInfo->mipLevels == 0 ||
-        pImageCreateInfo->arrayLayers == 0)
-    {
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-
     VMA_DEBUG_LOG("vmaCreateImage");
+    VMA_DEBUG_GLOBAL_MUTEX_LOCK;
 
-    VMA_DEBUG_GLOBAL_MUTEX_LOCK
+    return allocator->CreateImage(pImageCreateInfo, pAllocationCreateInfo,
+        VMA_NULL, // pMemoryAllocateNext
+        pImage, pAllocation, pAllocationInfo);
+}
 
-    *pImage = VK_NULL_HANDLE;
-    *pAllocation = VK_NULL_HANDLE;
+VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateDedicatedImage(
+    VmaAllocator allocator,
+    const VkImageCreateInfo* pImageCreateInfo,
+    const VmaAllocationCreateInfo* pAllocationCreateInfo,
+    void* pMemoryAllocateNext,
+    VkImage* pImage,
+    VmaAllocation* pAllocation,
+    VmaAllocationInfo* pAllocationInfo)
+{
+    VMA_ASSERT(allocator && pImageCreateInfo && pAllocationCreateInfo && pImage && pAllocation);
+    VMA_ASSERT((VmaGetImageCreateFlags(*pImageCreateInfo, allocator->m_UseKhrExtendedFlags) & VK_IMAGE_CREATE_DISJOINT_BIT_COPY) == 0 &&
+        "vmaCreateDedicatedImage() doesn't support disjoint multi-planar images. Please allocate memory for the planes using vmaAllocateMemory() and bind them using vmaBindImageMemory2().");
+    VMA_DEBUG_LOG("vmaCreateDedicatedImage");
+    VMA_DEBUG_GLOBAL_MUTEX_LOCK;
 
-    // 1. Create VkImage.
-    VkResult res = (*allocator->get_vulkan_functions().vkCreateImage)(
-        allocator->_h_device,
-        pImageCreateInfo,
-        allocator->get_allocation_callbacks(),
-        pImage);
-    if(res == VK_SUCCESS)
-    {
-        VmaSuballocationType suballocType = pImageCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL ?
-            VMA_SUBALLOCATION_TYPE_IMAGE_OPTIMAL :
-            VMA_SUBALLOCATION_TYPE_IMAGE_LINEAR;
+    VmaAllocationCreateInfo allocCreateInfoCopy = *pAllocationCreateInfo;
+    allocCreateInfoCopy.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
 
-        // 2. Allocate memory using allocator.
-        VkMemoryRequirements vkMemReq = {};
-        bool requiresDedicatedAllocation = false;
-        bool prefersDedicatedAllocation  = false;
-        allocator->get_image_memory_requirements(*pImage, vkMemReq,
-            requiresDedicatedAllocation, prefersDedicatedAllocation);
-
-        res = allocator->allocate_memory(
-            vkMemReq,
-            requiresDedicatedAllocation,
-            prefersDedicatedAllocation,
-            VK_NULL_HANDLE, // dedicatedBuffer
-            *pImage, // dedicatedImage
-            VmaBufferImageUsage(*pImageCreateInfo), // dedicatedBufferImageUsage
-            *pAllocationCreateInfo,
-            suballocType,
-            1, // allocationCount
-            pAllocation);
-
-        if(res == VK_SUCCESS)
-        {
-            // 3. Bind image with memory.
-            if((pAllocationCreateInfo->flags & VMA_ALLOCATION_CREATE_DONT_BIND_BIT) == 0)
-            {
-                res = allocator->bind_image_memory(*pAllocation, 0, *pImage, VMA_NULL);
-            }
-            if(res == VK_SUCCESS)
-            {
-                // All steps succeeded.
-                #if VMA_STATS_STRING_ENABLED
-                    (*pAllocation)->init_image_usage(*pImageCreateInfo);
-                #endif
-                if(pAllocationInfo != VMA_NULL)
-                {
-                    allocator->get_allocation_info(*pAllocation, pAllocationInfo);
-                }
-
-                return VK_SUCCESS;
-            }
-            allocator->free_memory(
-                1, // allocationCount
-                pAllocation);
-            *pAllocation = VK_NULL_HANDLE;
-            (*allocator->get_vulkan_functions().vkDestroyImage)(allocator->_h_device, *pImage, allocator->get_allocation_callbacks());
-            *pImage = VK_NULL_HANDLE;
-            return res;
-        }
-        (*allocator->get_vulkan_functions().vkDestroyImage)(allocator->_h_device, *pImage, allocator->get_allocation_callbacks());
-        *pImage = VK_NULL_HANDLE;
-        return res;
-    }
-    return res;
+    return allocator->CreateImage(pImageCreateInfo, &allocCreateInfoCopy,
+        pMemoryAllocateNext, // pMemoryAllocateNext
+        pImage, pAllocation, pAllocationInfo);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateAliasingImage(
@@ -16662,20 +17135,20 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateAliasingImage2(
     VMA_DEBUG_GLOBAL_MUTEX_LOCK
 
     // 1. Create VkImage.
-    VkResult res = (*allocator->get_vulkan_functions().vkCreateImage)(
-        allocator->_h_device,
+    VkResult res = (*allocator->GetVulkanFunctions().vkCreateImage)(
+        allocator->m_hDevice,
         pImageCreateInfo,
-        allocator->get_allocation_callbacks(),
+        allocator->GetAllocationCallbacks(),
         pImage);
     if (res >= 0)
     {
         // 2. Bind image with memory.
-        res = allocator->bind_image_memory(allocation, allocationLocalOffset, *pImage, VMA_NULL);
+        res = allocator->BindImageMemory(allocation, allocationLocalOffset, *pImage, VMA_NULL);
         if (res >= 0)
         {
             return VK_SUCCESS;
         }
-        (*allocator->get_vulkan_functions().vkDestroyImage)(allocator->_h_device, *pImage, allocator->get_allocation_callbacks());
+        (*allocator->GetVulkanFunctions().vkDestroyImage)(allocator->m_hDevice, *pImage, allocator->GetAllocationCallbacks());
     }
     return res;
 }
@@ -16698,11 +17171,11 @@ VMA_CALL_PRE void VMA_CALL_POST vmaDestroyImage(
 
     if(image != VK_NULL_HANDLE)
     {
-        (*allocator->get_vulkan_functions().vkDestroyImage)(allocator->_h_device, image, allocator->get_allocation_callbacks());
+        (*allocator->GetVulkanFunctions().vkDestroyImage)(allocator->m_hDevice, image, allocator->GetAllocationCallbacks());
     }
     if(allocation != VK_NULL_HANDLE)
     {
-        allocator->free_memory(
+        allocator->FreeMemory(
             1, // allocationCount
             &allocation);
     }
@@ -16720,9 +17193,9 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaCreateVirtualBlock(
     return VK_SUCCESS;
 
     /*
-    Code for the future if we ever need a separate init() method that could fail:
+    Code for the future if we ever need a separate Init() method that could fail:
 
-    VkResult res = (*pVirtualBlock)->init();
+    VkResult res = (*pVirtualBlock)->Init();
     if(res < 0)
     {
         vma_delete(pCreateInfo->pAllocationCallbacks, *pVirtualBlock);
@@ -16738,7 +17211,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaDestroyVirtualBlock(VmaVirtualBlock VMA_NULLA
     {
         VMA_DEBUG_LOG("vmaDestroyVirtualBlock");
         VMA_DEBUG_GLOBAL_MUTEX_LOCK;
-        VkAllocationCallbacks allocationCallbacks = virtualBlock->_allocation_callbacks; // Have to copy the callbacks when destroying.
+        VkAllocationCallbacks allocationCallbacks = virtualBlock->m_AllocationCallbacks; // Have to copy the callbacks when destroying.
         vma_delete(&allocationCallbacks, virtualBlock);
     }
 }
@@ -16748,7 +17221,7 @@ VMA_CALL_PRE VkBool32 VMA_CALL_POST vmaIsVirtualBlockEmpty(VmaVirtualBlock VMA_N
     VMA_ASSERT(virtualBlock != VK_NULL_HANDLE);
     VMA_DEBUG_LOG("vmaIsVirtualBlockEmpty");
     VMA_DEBUG_GLOBAL_MUTEX_LOCK;
-    return virtualBlock->is_empty() ? VK_TRUE : VK_FALSE;
+    return virtualBlock->IsEmpty() ? VK_TRUE : VK_FALSE;
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaGetVirtualAllocationInfo(VmaVirtualBlock VMA_NOT_NULL virtualBlock,
@@ -16757,7 +17230,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaGetVirtualAllocationInfo(VmaVirtualBlock VMA_
     VMA_ASSERT(virtualBlock != VK_NULL_HANDLE && pVirtualAllocInfo != VMA_NULL);
     VMA_DEBUG_LOG("vmaGetVirtualAllocationInfo");
     VMA_DEBUG_GLOBAL_MUTEX_LOCK;
-    virtualBlock->get_allocation_info(allocation, *pVirtualAllocInfo);
+    virtualBlock->GetAllocationInfo(allocation, *pVirtualAllocInfo);
 }
 
 VMA_CALL_PRE VkResult VMA_CALL_POST vmaVirtualAllocate(VmaVirtualBlock VMA_NOT_NULL virtualBlock,
@@ -16777,7 +17250,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaVirtualFree(VmaVirtualBlock VMA_NOT_NULL virt
         VMA_ASSERT(virtualBlock != VK_NULL_HANDLE);
         VMA_DEBUG_LOG("vmaVirtualFree");
         VMA_DEBUG_GLOBAL_MUTEX_LOCK;
-        virtualBlock->free(allocation);
+        virtualBlock->Free(allocation);
     }
 }
 
@@ -16786,7 +17259,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaClearVirtualBlock(VmaVirtualBlock VMA_NOT_NUL
     VMA_ASSERT(virtualBlock != VK_NULL_HANDLE);
     VMA_DEBUG_LOG("vmaClearVirtualBlock");
     VMA_DEBUG_GLOBAL_MUTEX_LOCK;
-    virtualBlock->clear();
+    virtualBlock->Clear();
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaSetVirtualAllocationUserData(VmaVirtualBlock VMA_NOT_NULL virtualBlock,
@@ -16795,7 +17268,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaSetVirtualAllocationUserData(VmaVirtualBlock 
     VMA_ASSERT(virtualBlock != VK_NULL_HANDLE);
     VMA_DEBUG_LOG("vmaSetVirtualAllocationUserData");
     VMA_DEBUG_GLOBAL_MUTEX_LOCK;
-    virtualBlock->set_allocation_user_data(allocation, pUserData);
+    virtualBlock->SetAllocationUserData(allocation, pUserData);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaGetVirtualBlockStatistics(VmaVirtualBlock VMA_NOT_NULL virtualBlock,
@@ -16804,7 +17277,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaGetVirtualBlockStatistics(VmaVirtualBlock VMA
     VMA_ASSERT(virtualBlock != VK_NULL_HANDLE && pStats != VMA_NULL);
     VMA_DEBUG_LOG("vmaGetVirtualBlockStatistics");
     VMA_DEBUG_GLOBAL_MUTEX_LOCK;
-    virtualBlock->get_statistics(*pStats);
+    virtualBlock->GetStatistics(*pStats);
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaCalculateVirtualBlockStatistics(VmaVirtualBlock VMA_NOT_NULL virtualBlock,
@@ -16813,7 +17286,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaCalculateVirtualBlockStatistics(VmaVirtualBlo
     VMA_ASSERT(virtualBlock != VK_NULL_HANDLE && pStats != VMA_NULL);
     VMA_DEBUG_LOG("vmaCalculateVirtualBlockStatistics");
     VMA_DEBUG_GLOBAL_MUTEX_LOCK;
-    virtualBlock->calculate_detailed_statistics(*pStats);
+    virtualBlock->CalculateDetailedStatistics(*pStats);
 }
 
 #if VMA_STATS_STRING_ENABLED
@@ -16823,10 +17296,10 @@ VMA_CALL_PRE void VMA_CALL_POST vmaBuildVirtualBlockStatsString(VmaVirtualBlock 
 {
     VMA_ASSERT(virtualBlock != VK_NULL_HANDLE && ppStatsString != VMA_NULL);
     VMA_DEBUG_GLOBAL_MUTEX_LOCK;
-    const VkAllocationCallbacks* allocationCallbacks = virtualBlock->get_allocation_callbacks();
+    const VkAllocationCallbacks* allocationCallbacks = virtualBlock->GetAllocationCallbacks();
     VmaStringBuilder sb(allocationCallbacks);
-    virtualBlock->build_stats_string(detailedMap != VK_FALSE, sb);
-    *ppStatsString = VmaCreateStringCopy(allocationCallbacks, sb.get_data(), sb.get_length());
+    virtualBlock->BuildStatsString(detailedMap != VK_FALSE, sb);
+    *ppStatsString = VmaCreateStringCopy(allocationCallbacks, sb.GetData(), sb.GetLength());
 }
 
 VMA_CALL_PRE void VMA_CALL_POST vmaFreeVirtualBlockStatsString(VmaVirtualBlock VMA_NOT_NULL virtualBlock,
@@ -16836,7 +17309,7 @@ VMA_CALL_PRE void VMA_CALL_POST vmaFreeVirtualBlockStatsString(VmaVirtualBlock V
     {
         VMA_ASSERT(virtualBlock != VK_NULL_HANDLE);
         VMA_DEBUG_GLOBAL_MUTEX_LOCK;
-        VmaFreeString(virtualBlock->get_allocation_callbacks(), pStatsString);
+        VmaFreeString(virtualBlock->GetAllocationCallbacks(), pStatsString);
     }
 }
 #if VMA_EXTERNAL_MEMORY_WIN32
@@ -16845,7 +17318,20 @@ VMA_CALL_PRE VkResult VMA_CALL_POST vmaGetMemoryWin32Handle(VmaAllocator VMA_NOT
 {
     VMA_ASSERT(allocator && allocation && pHandle);
     VMA_DEBUG_GLOBAL_MUTEX_LOCK;
-    return allocation->get_win32_handle(allocator, hTargetProcess, pHandle);
+    return allocation->GetWin32Handle(allocator, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT, hTargetProcess, pHandle);
+}
+VMA_CALL_PRE VkResult VMA_CALL_POST vmaGetMemoryWin32Handle2(VmaAllocator VMA_NOT_NULL allocator,
+    VmaAllocation VMA_NOT_NULL allocation, VkExternalMemoryHandleTypeFlagBits handleType, HANDLE hTargetProcess, HANDLE* VMA_NOT_NULL pHandle)
+{
+    VMA_ASSERT(allocator && allocation && pHandle);
+    VMA_ASSERT(handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR ||
+        handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT_KHR ||
+        handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT_KHR ||
+        handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT_KHR ||
+        handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT_KHR ||
+        handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT_KHR);
+    VMA_DEBUG_GLOBAL_MUTEX_LOCK;
+    return allocation->GetWin32Handle(allocator, handleType, hTargetProcess, pHandle);
 }
 #endif // VMA_EXTERNAL_MEMORY_WIN32 
 #endif // VMA_STATS_STRING_ENABLED
@@ -17014,7 +17500,6 @@ Among many extensions available for Vulkan, only a few interact with memory mana
 VMA can automatically take advantage of them. Some of them are:
 VK_EXT_memory_budget, VK_EXT_memory_priority, VK_KHR_external_memory_win32, and VK_KHR_maintenance*
 extensions that are later promoted to the new versions of the core Vulkan API.
-
 To use them, it is your responsibility to validate if they are available on the current system and if so,
 enable them while creating the Vulkan device object.
 You also need to pass appropriate #VmaAllocatorCreateFlagBits to inform VMA that they are enabled.
@@ -17065,8 +17550,8 @@ You can access it in multiple ways:
 
 <b>Is it a mature project?</b>
 
-Yes! The library is in development since June 2017, has over 1000 commits, over 400 issue tickets
-and pull requests (most of them resolved), and over 70 contributors.
+Yes! The library is in development since June 2017, has over 1000 commits, over 500 issue tickets
+and pull requests (most of them resolved), and over 80 contributors.
 It is distributed together with Vulkan SDK.
 It is used by many software projects, including some large and popular ones like Qt or Blender,
 as well as some AAA games.
@@ -17234,6 +17719,7 @@ VK_KHR_dedicated_allocation   | #VMA_ALLOCATOR_CREATE_KHR_DEDICATED_ALLOCATION_B
 VK_KHR_bind_memory2           | #VMA_ALLOCATOR_CREATE_KHR_BIND_MEMORY2_BIT
 VK_KHR_maintenance4           | #VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE4_BIT
 VK_KHR_maintenance5           | #VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE5_BIT
+VK_KHR_extended_flags         | #VMA_ALLOCATOR_CREATE_KHR_EXTENDED_FLAGS_BIT
 VK_EXT_memory_budget          | #VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT
 VK_KHR_buffer_device_address  | #VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT
 VK_EXT_memory_priority        | #VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT
@@ -18016,7 +18502,7 @@ Many of the common concerns can be addressed in a different way than using custo
 - If you want to select specific memory type for your allocation,
   you can set VmaAllocationCreateInfo::memoryTypeBits to `(1U << myMemoryTypeIndex)` instead.
 - If you need to create a buffer with certain minimum alignment, you can still do it
-  using default pools with dedicated function vmaCreateBufferWithAlignment().
+  using default pools by specifying VmaAllocationCreateInfo::minAlignment.
 
 
 \section linear_algorithm Linear allocation algorithm
@@ -18160,7 +18646,7 @@ for(;;)
     // Make sure the copy commands finished executing.
     vkWaitForFences(...);
 
-    // destroy old buffers/images bound with pass.pMoves[i].srcAllocation.
+    // Destroy old buffers/images bound with pass.pMoves[i].srcAllocation.
     for(uint32_t i = 0; i < pass.moveCount; ++i)
     {
         // ...
@@ -18196,7 +18682,7 @@ In each pass:
    - Inspect the returned list of allocations to be moved.
    - Create new buffers/images and bind them at the returned destination temporary allocations.
    - Copy data from source to destination resources if necessary.
-   - destroy the source buffers/images, but NOT their allocations.
+   - Destroy the source buffers/images, but NOT their allocations.
 3. vmaEndDefragmentationPass() function call:
    - Frees the source memory reserved for the allocations that are moved.
    - Modifies source #VmaAllocation objects that are moved to point to the destination reserved memory.
@@ -18247,6 +18733,10 @@ returned in VmaDefragmentationPassMoveInfo::pMoves shouldn't be destroyed until 
 Whether through #VMA_ALLOCATION_CREATE_MAPPED_BIT or vmaMapMemory(), the allocations
 are mapped at their new place. Of course, pointer to the mapped data changes, so it needs to be queried
 using VmaAllocationInfo::pMappedData.
+
+If a moved buffer has a <b>device address</b> used, query its `VkDeviceAddress` again after recreating
+and binding the buffer at its new location. Update all cached addresses and
+`VkDeviceAddressRangeKHR` structures that referred to the old buffer address before using them.
 
 \note Defragmentation is not supported in custom pools created with #VMA_POOL_CREATE_LINEAR_ALGORITHM_BIT.
 
@@ -18456,10 +18946,10 @@ larger data structure containing more information. Example:
 \code
 struct CustomAllocData
 {
-    std::string _alloc_name;
+    std::string m_AllocName;
 };
 CustomAllocData* allocData = new CustomAllocData();
-allocData->_alloc_name = "My allocation 1";
+allocData->m_AllocName = "My allocation 1";
 vmaSetVirtualAllocationUserData(block, alloc, allocData);
 \endcode
 
@@ -18644,31 +19134,163 @@ individual names to allocations using vmaSetAllocationName(), can greatly aid in
 
 \page other_api_interop Interop with other graphics APIs
 
-VMA provides some features that help with interoperability with other graphics APIs, e.g. OpenGL.
+VMA provides some features that help with interoperability with other graphics APIs, e.g. OpenGL, Direct3D 11, Direct3D 12.
 
-\section opengl_interop_exporting_memory Exporting memory
+\section other_api_interop_exporting_memory Exporting memory
 
-If you want to attach `VkExportMemoryAllocateInfoKHR` or other structure to `pNext` chain of memory allocations made by the library:
+On Windows, the VK_KHR_external_memory_win32 device extension allows exporting a Win32 `HANDLE`
+of a `VkDeviceMemory` block, to be able to reference the memory on other Vulkan logical devices or instances,
+in multiple processes, and/or in multiple APIs.
+VMA offers support for it.
 
-You can create \ref custom_memory_pools for such allocations.
-Define and fill in your `VkExportMemoryAllocateInfoKHR` structure and attach it to VmaPoolCreateInfo::pMemoryAllocateNext
-while creating the custom pool.
-Please note that the structure must remain alive and unchanged for the whole lifetime of the #VmaPool,
-not only while creating it, as no copy of the structure is made,
-but its original pointer is used for each allocation instead.
+\subsection other_api_interop_exporting_initialization Initialization
+
+1) Make sure the extension is defined in the code by including following header before including VMA:
+
+\code
+#include <vulkan/vulkan_win32.h>
+\endcode
+
+2) Check if "VK_KHR_external_memory_win32" is available among device extensions.
+Enable it when creating the `VkDevice` object.
+
+3) Enable the usage of this extension in VMA by setting flag #VMA_ALLOCATOR_CREATE_KHR_EXTERNAL_MEMORY_WIN32_BIT
+when calling vmaCreateAllocator().
+
+4) Make sure that VMA has access to the `vkGetMemoryWin32HandleKHR` function by either enabling `VMA_DYNAMIC_VULKAN_FUNCTIONS` macro
+or setting VmaVulkanFunctions::vkGetMemoryWin32HandleKHR explicitly.
+For more information, see \ref quick_start_initialization_importing_vulkan_functions.
+
+\subsection other_api_interop_exporting_preparations Preparations
+
+You can find example usage among tests, in file "Tests.cpp", function `TestWin32Handles()`.
+
+To use the extenion, buffers need to be created with `VkExternalMemoryBufferCreateInfoKHR` attached to their `pNext` chain,
+and memory allocations need to be made with `VkExportMemoryAllocateInfoKHR` attached to their `pNext` chain.
+To make use of them, you need to use \ref custom_memory_pools. Example:
+
+\code
+constexpr VkExternalMemoryHandleTypeFlagsKHR handleType =
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR;
+
+// Define an example buffer and allocation parameters.
+VkExternalMemoryBufferCreateInfoKHR externalMemBufCreateInfo = {
+    VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO_KHR,
+    nullptr,
+    handleType
+};
+VkBufferCreateInfo exampleBufCreateInfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+exampleBufCreateInfo.size = 0x10000; // Doesn't matter here.
+exampleBufCreateInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+exampleBufCreateInfo.pNext = &externalMemBufCreateInfo;
+
+VmaAllocationCreateInfo exampleAllocCreateInfo = {};
+exampleAllocCreateInfo.usage = VMA_MEMORY_USAGE_AUTO;
+
+// Find memory type index to use for the custom pool.
+uint32_t memTypeIndex;
+VkResult res = vmaFindMemoryTypeIndexForBufferInfo(g_Allocator,
+    &exampleBufCreateInfo, &exampleAllocCreateInfo, &memTypeIndex);
+// Check res...
+
+// Create a custom pool.
+constexpr static VkExportMemoryAllocateInfoKHR exportMemAllocInfo = {
+    VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_KHR,
+    nullptr,
+    handleType
+};
+VmaPoolCreateInfo poolCreateInfo = {};
+poolCreateInfo.memoryTypeIndex = memTypeIndex;
+poolCreateInfo.pMemoryAllocateNext = (void*)&exportMemAllocInfo;
+
+VmaPool pool;
+res = vmaCreatePool(g_Allocator, &poolCreateInfo, &pool);
+// Check res...
+
+// YOUR OTHER CODE COMES HERE....
+
+// At the end, don't forget to destroy it!
+vmaDestroyPool(g_Allocator, pool);
+\endcode
+
+Note that the structure passed as VmaPoolCreateInfo::pMemoryAllocateNext must remain alive and unchanged
+for the whole lifetime of the custom pool, because it will be used when the pool allocates a new device memory block.
+No copy is made internally. This is why variable `exportMemAllocInfo` is defined as static.
 
 If you want to export all memory allocated by VMA from certain memory types,
-also dedicated allocations or other allocations made from default pools,
+including dedicated allocations and allocations made from default pools,
 an alternative solution is to fill in VmaAllocatorCreateInfo::pTypeExternalMemoryHandleTypes.
 It should point to an array with `VkExternalMemoryHandleTypeFlagsKHR` to be automatically passed by the library
 through `VkExportMemoryAllocateInfoKHR` on each allocation made from a specific memory type.
-Please note that new versions of the library also support dedicated allocations created in custom pools.
-
 You should not mix these two methods in a way that allows to apply both to the same memory type.
 Otherwise, `VkExportMemoryAllocateInfoKHR` structure would be attached twice to the `pNext` chain of `VkMemoryAllocateInfo`.
 
+\subsection other_api_interop_exporting_memory_allocation Memory allocation
 
-\section opengl_interop_custom_alignment Custom alignment
+Finally, you can create a buffer with an allocation out of the custom pool.
+The buffer should use same flags as the sample buffer used to find the memory type.
+It should also specify `VkExternalMemoryBufferCreateInfoKHR` in its `pNext` chain.
+
+\code
+VkExternalMemoryBufferCreateInfoKHR externalMemBufCreateInfo = {
+    VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO_KHR,
+    nullptr,
+    handleType
+};
+VkBufferCreateInfo bufCreateInfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+bufCreateInfo.size = // Your desired buffer size.
+bufCreateInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+bufCreateInfo.pNext = &externalMemBufCreateInfo;
+
+VmaAllocationCreateInfo allocCreateInfo = {};
+allocCreateInfo.pool = pool;  // It is enough to set this one member.
+
+VkBuffer buf;
+VmaAllocation alloc;
+res = vmaCreateBuffer(g_Allocator, &bufCreateInfo, &allocCreateInfo, &buf, &alloc, nullptr);
+// Check res...
+
+// YOUR OTHER CODE COMES HERE....
+
+// At the end, don't forget to destroy it!
+vmaDestroyBuffer(g_Allocator, buf, alloc);
+\endcode
+
+If you need each allocation to have its own device memory block and start at offset 0, you can still do 
+by using #VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT flag. It works also with custom pools.
+
+Alternatively, you can use convenient functions vmaCreateDedicatedBuffer(), vmaCreateDedicatedImage() that
+always allocate dedicated memory for the buffer/image created, and also allow specifying custom `pNext` chain
+for the `VkMemoryAllocateInfo` structure.
+
+\subsection other_api_interop_exporting_exporting_win32_handle Exporting Win32 handle
+
+After the allocation is created, you can acquire a Win32 `HANDLE` to the `VkDeviceMemory` block it belongs to.
+VMA function vmaGetMemoryWin32Handle2() is a replacement of the Vulkan function `vkGetMemoryWin32HandleKHR`.
+
+\code
+HANDLE handle;
+res = vmaGetMemoryWin32Handle2(g_Allocator, alloc, handleType, nullptr, &handle);
+// Check res...
+
+// YOUR OTHER CODE COMES HERE....
+
+// At the end, you must close the handle.
+CloseHandle(handle);
+\endcode
+
+Documentation of the VK_KHR_external_memory_win32 extension states that:
+
+> If handleType is defined as an NT handle, vkGetMemoryWin32HandleKHR must be called no more than once for each valid unique combination of memory and handleType.
+
+This is ensured automatically inside VMA.
+If `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT` is used as the handle type,
+or other NT handle types,
+the library fetches the handle on first use, remembers it internally, and closes it when the memory block or dedicated allocation is destroyed.
+Every time you call vmaGetMemoryWin32Handle2(), VMA calls `DuplicateHandle` and returns a new handle that you need to close.
+For further information, please check the documentation of this function.
+
+\subsection other_api_interop_exporting_custom_alignment Custom alignment
 
 Buffers or images exported to a different API like OpenGL may require a different alignment,
 higher than the one used by the library automatically, queried from functions like `vkGetBufferMemoryRequirements`.
@@ -18680,20 +19302,59 @@ to be made out of this pool.
 The alignment actually used will be the maximum of this member and the alignment returned for the specific buffer or image
 from a function like `vkGetBufferMemoryRequirements`, which is called by VMA automatically.
 
-If you want to create a buffer with a specific minimum alignment out of default pools,
-use special function vmaCreateBufferWithAlignment(), which takes additional parameter `minAlignment`.
+If you want to create a buffer/image/allocate memory with a specific minimum alignment out of default pools,
+you can use VmaAllocationCreateInfo::minAlignment.
 
 Note the problem of alignment affects only resources placed inside bigger `VkDeviceMemory` blocks and not dedicated
 allocations, as these, by definition, always have alignment = 0 because the resource is bound to the beginning of its dedicated block.
 You can ensure that an allocation is created as dedicated by using #VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT.
 Contrary to Direct3D 12, Vulkan doesn't have a concept of alignment of the entire memory block passed on its allocation.
 
-\section opengl_interop_extended_allocation_information Extended allocation information
+\subsection other_api_interop_exporting_extended_allocation_information Extended allocation information
 
 If you want to rely on VMA to allocate your buffers and images inside larger memory blocks,
 but you need to know the size of the entire block and whether the allocation was made
-with its own dedicated memory, use function vmaget_allocation_info2() to retrieve
-extended allocation information in structure #VmaAllocationInfo2.
+with its own dedicated memory, use function vmaGetAllocationInfo2() to retrieve
+extended allocation information in structure #VmaAllocationInfo2, which provides extra members:
+`blockSize` and `dedicatedMemory`.
+
+\section other_api_interop_importing_memory Importing memory
+
+Importing external memory requires attaching an extra structure like `VkImportMemoryWin32HandleInfoKHR`
+to the `pNext` chain of `VkMemoryAllocateInfo` structure.
+VMA offers support for it by providing functions that allocate memory, create a buffer or an image
+always with a dedicated `VkDeviceMemory` block and accept custom `pNext` pointer:
+vmaAllocateDedicatedMemory(), vmaCreateDedicatedBuffer(), vmaCreateDedicatedImage().
+Example:
+
+\code
+constexpr VkExternalMemoryHandleTypeFlagBits handleType =
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+
+VkExternalMemoryBufferCreateInfoKHR externalMemBufCreateInfo = {
+    VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO_KHR };
+externalMemBufCreateInfo.handleTypes = handleType;
+
+VkBufferCreateInfo bufCreateInfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+bufCreateInfo.pNext = &externalMemBufCreateInfo; // !!!
+bufCreateInfo.size = ...
+bufCreateInfo.usage = ...
+
+VkImportMemoryWin32HandleInfoKHR importInfo = {
+    VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR };
+importInfo.handleType = handleType;
+importInfo.handle = myExternalHandleToImport;
+
+VmaAllocationCreateInfo allocCreateInfo = {};
+allocCreateInfo.usage = VMA_MEMORY_USAGE_AUTO;
+
+VkBuffer buf = VK_NULL_HANDLE;
+VmaAllocation alloc = VK_NULL_HANDLE;
+VkResult res = vmaCreateDedicatedBuffer(allocator, &bufCreateInfo, &allocCreateInfo,
+    &importInfo, // pMemoryAllocateNext !!!
+    &buf, &alloc, nullptr);
+// Check res...
+\endcode
 
 
 
@@ -18831,7 +19492,7 @@ frequently read on GPU e.g. as a uniform buffer (also called "dynamic"), multipl
    a memory type may be available that is both `HOST_VISIBLE` (available for mapping) and `DEVICE_LOCAL`
    (fast to access from the GPU). Then, it is likely the best choice for such type of resource.
 -# Systems with a discrete graphics card and separate video memory may or may not expose
-   a memory type that is both `HOST_VISIBLE` and `DEVICE_LOCAL`, also known as Base Address register_allocation (BAR).
+   a memory type that is both `HOST_VISIBLE` and `DEVICE_LOCAL`, also known as Base Address Register (BAR).
    If they do, it represents a piece of VRAM (or entire VRAM, if ReBAR is enabled in the motherboard BIOS)
    that is available to CPU for mapping.
    - Writes performed by the host to that memory go through PCI Express bus.
@@ -19006,7 +19667,7 @@ First, the allocator tries to fetch pointers to Vulkan functions linked statical
 like this:
 
 \code
-_vulkan_functions.vkAllocateMemory = (PFN_vkAllocateMemory)vkAllocateMemory;
+m_VulkanFunctions.vkAllocateMemory = (PFN_vkAllocateMemory)vkAllocateMemory;
 \endcode
 
 If you want to disable this feature, set configuration macro: `#define VMA_STATIC_VULKAN_FUNCTIONS 0`.
@@ -19249,149 +19910,11 @@ Example use of this extension can be found in the code of the sample and test su
 accompanying this library.
 
 
-\page vk_khr_external_memory_win32 VK_KHR_external_memory_win32
-
-On Windows, the VK_KHR_external_memory_win32 device extension allows exporting a Win32 `HANDLE`
-of a `VkDeviceMemory` block, to be able to reference the memory on other Vulkan logical devices or instances,
-in multiple processes, and/or in multiple APIs.
-VMA offers support for it.
-
-\section vk_khr_external_memory_win32_initialization Initialization
-
-1) Make sure the extension is defined in the code by including following header before including VMA:
-
-\code
-#include <vulkan/vulkan_win32.h>
-\endcode
-
-2) Check if "VK_KHR_external_memory_win32" is available among device extensions.
-Enable it when creating the `VkDevice` object.
-
-3) Enable the usage of this extension in VMA by setting flag #VMA_ALLOCATOR_CREATE_KHR_EXTERNAL_MEMORY_WIN32_BIT
-when calling vmaCreateAllocator().
-
-4) Make sure that VMA has access to the `vkGetMemoryWin32HandleKHR` function by either enabling `VMA_DYNAMIC_VULKAN_FUNCTIONS` macro
-or setting VmaVulkanFunctions::vkGetMemoryWin32HandleKHR explicitly.
-For more information, see \ref quick_start_initialization_importing_vulkan_functions.
-
-\section vk_khr_external_memory_win32_preparations Preparations
-
-You can find example usage among tests, in file "Tests.cpp", function `TestWin32Handles()`.
-
-To use the extenion, buffers need to be created with `VkExternalMemoryBufferCreateInfoKHR` attached to their `pNext` chain,
-and memory allocations need to be made with `VkExportMemoryAllocateInfoKHR` attached to their `pNext` chain.
-To make use of them, you need to use \ref custom_memory_pools. Example:
-
-\code
-// Define an example buffer and allocation parameters.
-VkExternalMemoryBufferCreateInfoKHR externalMemBufCreateInfo = {
-    VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO_KHR,
-    nullptr,
-    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
-};
-VkBufferCreateInfo exampleBufCreateInfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-exampleBufCreateInfo.size = 0x10000; // Doesn't matter here.
-exampleBufCreateInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-exampleBufCreateInfo.pNext = &externalMemBufCreateInfo;
-
-VmaAllocationCreateInfo exampleAllocCreateInfo = {};
-exampleAllocCreateInfo.usage = VMA_MEMORY_USAGE_AUTO;
-
-// Find memory type index to use for the custom pool.
-uint32_t memTypeIndex;
-VkResult res = vmaFindMemoryTypeIndexForBufferInfo(g_Allocator,
-    &exampleBufCreateInfo, &exampleAllocCreateInfo, &memTypeIndex);
-// Check res...
-
-// Create a custom pool.
-constexpr static VkExportMemoryAllocateInfoKHR exportMemAllocInfo = {
-    VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_KHR,
-    nullptr,
-    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
-};
-VmaPoolCreateInfo poolCreateInfo = {};
-poolCreateInfo.memoryTypeIndex = memTypeIndex;
-poolCreateInfo.pMemoryAllocateNext = (void*)&exportMemAllocInfo;
-
-VmaPool pool;
-res = vmaCreatePool(g_Allocator, &poolCreateInfo, &pool);
-// Check res...
-
-// YOUR OTHER CODE COMES HERE....
-
-// At the end, don't forget to destroy it!
-vmaDestroyPool(g_Allocator, pool);
-\endcode
-
-Note that the structure passed as VmaPoolCreateInfo::pMemoryAllocateNext must remain alive and unchanged
-for the whole lifetime of the custom pool, because it will be used when the pool allocates a new device memory block.
-No copy is made internally. This is why variable `exportMemAllocInfo` is defined as `static`.
-
-\section vk_khr_external_memory_win32_memory_allocation Memory allocation
-
-Finally, you can create a buffer with an allocation out of the custom pool.
-The buffer should use same flags as the sample buffer used to find the memory type.
-It should also specify `VkExternalMemoryBufferCreateInfoKHR` in its `pNext` chain.
-
-\code
-VkExternalMemoryBufferCreateInfoKHR externalMemBufCreateInfo = {
-    VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO_KHR,
-    nullptr,
-    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
-};
-VkBufferCreateInfo bufCreateInfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-bufCreateInfo.size = // Your desired buffer size.
-bufCreateInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-bufCreateInfo.pNext = &externalMemBufCreateInfo;
-
-VmaAllocationCreateInfo allocCreateInfo = {};
-allocCreateInfo.pool = pool;  // It is enough to set this one member.
-
-VkBuffer buf;
-VmaAllocation alloc;
-res = vmaCreateBuffer(g_Allocator, &bufCreateInfo, &allocCreateInfo, &buf, &alloc, nullptr);
-// Check res...
-
-// YOUR OTHER CODE COMES HERE....
-
-// At the end, don't forget to destroy it!
-vmaDestroyBuffer(g_Allocator, buf, alloc);
-\endcode
-
-If you need each allocation to have its own device memory block and start at offset 0, you can still do 
-by using #VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT flag. It works also with custom pools.
-
-\section vk_khr_external_memory_win32_exporting_win32_handle Exporting Win32 handle
-
-After the allocation is created, you can acquire a Win32 `HANDLE` to the `VkDeviceMemory` block it belongs to.
-VMA function vmaGetMemoryWin32Handle() is a replacement of the Vulkan function `vkGetMemoryWin32HandleKHR`.
-
-\code
-HANDLE handle;
-res = vmaGetMemoryWin32Handle(g_Allocator, alloc, nullptr, &handle);
-// Check res...
-
-// YOUR OTHER CODE COMES HERE....
-
-// At the end, you must close the handle.
-CloseHandle(handle);
-\endcode
-
-Documentation of the VK_KHR_external_memory_win32 extension states that:
-
-> If handleType is defined as an NT handle, vkGetMemoryWin32HandleKHR must be called no more than once for each valid unique combination of memory and handleType.
-
-This is ensured automatically inside VMA.
-The library fetches the handle on first use, remembers it internally, and closes it when the memory block or dedicated allocation is destroyed.
-Every time you call vmaGetMemoryWin32Handle(), VMA calls `DuplicateHandle` and returns a new handle that you need to close.
-
-For further information, please check documentation of the vmaGetMemoryWin32Handle() function.
-
-
 \page enabling_buffer_device_address Enabling buffer device address
 
 Device extension VK_KHR_buffer_device_address
-allow to fetch raw GPU pointer to a buffer and pass it for usage in a shader code.
+allows fetching a raw GPU pointer to a buffer for use in shaders, acceleration structure
+operations, or device-address-based commands.
 It has been promoted to core Vulkan 1.2.
 
 If you want to use this feature in connection with VMA, follow these steps:
@@ -19483,9 +20006,6 @@ When using this library, you can meet following types of warnings issued by
 Vulkan validation layer. They don't necessarily indicate a bug, so you may need
 to just ignore them.
 
-- *vkBindBufferMemory(): Binding memory to buffer 0xeb8e4 but vkGetBufferMemoryRequirements() has not been called on that buffer.*
-  - It happens when VK_KHR_dedicated_allocation extension is enabled.
-    `vkGetBufferMemoryRequirements2KHR` function is used instead, while validation layer seems to be unaware of it.
 - *Mapping an image with layout VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL can result in undefined behavior if this memory is used by the device. Only GENERAL or PREINITIALIZED should be used.*
   - It happens when you map a buffer or image, because the library maps entire
     `VkDeviceMemory` block, where different types of images and buffers may end
