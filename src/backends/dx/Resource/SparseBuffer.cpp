@@ -36,12 +36,13 @@ void SparseBuffer::DeAllocateTile(uint coord, uint size, UpdateTileTracker *tile
     D3D12_TILED_RESOURCE_COORDINATE tileCoord{
         .X = coord,
         .Subresource = 0};
+    // Use the plain (non-box) 1D region form, exactly like AllocateTile: a
+    // UseBox region on a buffer makes the NULL-heap unmap path of
+    // UpdateTileMappings drop the start coordinate on some drivers, unmapping
+    // [0, coord + size) instead of [coord, coord + size) and silently
+    // destroying every earlier mapping of the resource.
     D3D12_TILE_REGION_SIZE tileSize{
-        .NumTiles = static_cast<uint>(size),
-        .UseBox = true,
-        .Width = static_cast<uint>(size),
-        .Height = 1,
-        .Depth = 1};
+        .NumTiles = static_cast<uint>(size)};
     tile_tracker->deallocate(resource.Get(), tileCoord, tileSize);
 }
 void SparseBuffer::AllocateTile(uint coord, uint size, uint64 alloc, UpdateTileTracker *tile_tracker) const {
