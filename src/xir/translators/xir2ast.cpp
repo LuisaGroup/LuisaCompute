@@ -491,6 +491,12 @@ private:
         bool emit_update_slice;
     };
     luisa::vector<LoopUpdateContext> _loop_update_stack;
+    // Only a translation root publishes its retained-XIR fingerprint. The
+    // snapshot closure already carries every dependency, and folding a
+    // dependency fingerprint into the structural hash would make an otherwise
+    // canonical ordinary callable hash differently from its ordinary AST
+    // lowering. Dependencies still keep their snapshot handle for import.
+    bool _retain_translation_root{false};
 
 private:
     void _verify_translation_input(
@@ -1872,7 +1878,12 @@ private:
             _cache_cloner = luisa::make_unique<AstXirCacheCloner>(*_cache_module);
         }
         auto *root = _cache_cloner->import(&f);
-        builder->_xir_cache_hash = *fingerprint;
+    // Only a translation root publishes a retained-XIR fingerprint. The batch
+    // snapshot already carries every dependency, whose AST hash must stay
+    // identical to an ordinary AST lowering.
+        if (_retain_translation_root) {
+            builder->_xir_cache_hash = *fingerprint;
+        }
         // The handle points at the cloned root and shares ownership of its module.
         builder->_xir_cache = {_cache_module, root};
     }
@@ -1932,7 +1943,10 @@ private:
         if (auto statistics = _config.statistics) {
             statistics->function_translations++;
         }
+        auto retained_root = _retain_translation_root;
+            _retain_translation_root = false;
         auto builder = _translate(f);
+        _retain_translation_root = retained_root;
         _value_map = std::move(_value_map_stack.back().map);
         _value_map_insertion_log =
             std::move(_value_map_stack.back().insertion_log);
@@ -1975,7 +1989,9 @@ public:
         if (auto statistics = _config.statistics) {
             statistics->function_translations++;
         }
+        _retain_translation_root = true;
         auto builder = _translate(f);
+        _retain_translation_root = false;
         _translating_functions.erase(&f);
         auto [iter, inserted] = _function_map.emplace(&f, builder);
         LUISA_ASSERT(

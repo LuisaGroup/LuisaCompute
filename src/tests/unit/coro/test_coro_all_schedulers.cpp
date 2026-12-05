@@ -576,13 +576,31 @@ void reg_coro_all_schedulers(luisa::test::coro_test::Options options) {
                 [&] { stream << wavefront(output).dispatch(N); },
                 "ray query/wavefront");
 
-            PersistentThreadsCoroScheduler<Buffer<uint>> persistent{
-                device, coro,
-                PersistentThreadsCoroSchedulerConfig{
-                    .thread_count = N, .block_size = N}};
-            clear_and_check(
-                [&] { stream << persistent(output).dispatch(N); },
-                "ray query/persistent");
+            // The persistent scheduler cannot host a ray-tracing coroutine
+            // on CUDA: with hardware ray tracing, OptiX runs ray generation
+            // programs under a MIMD model that forbids the scheduler's
+            // shared memory and block-wide barriers, and the software
+            // fallback (LUISA_CUDA_FALLBACK_RTX=1) does not support ray
+            // queries at all; the backend rejects both combinations at
+            // codegen. dx/vk issue ray queries inline from ordinary compute
+            // threads and are unaffected.
+            // NOTE: this file does `using namespace boost::ut`, whose
+            // expression-template operators hijack string_view/pointer
+            // comparisons and `||`/`&&` (dropping short-circuit), so keep
+            // the gate on member functions and built-in bool arithmetic.
+            if (device.backend_name().compare("cuda") == 0) {
+                LUISA_INFO("ray query/persistent: skipped on CUDA (OptiX "
+                           "forbids shared memory and block-wide barriers; "
+                           "the software fallback rejects ray queries)");
+            } else {
+                PersistentThreadsCoroScheduler<Buffer<uint>> persistent{
+                    device, coro,
+                    PersistentThreadsCoroSchedulerConfig{
+                        .thread_count = N, .block_size = N}};
+                clear_and_check(
+                    [&] { stream << persistent(output).dispatch(N); },
+                    "ray query/persistent");
+            }
         };
 
     "dead_frontend_suspend_keeps_sparse_callable_token_pairing"_test = [options, expect_filled] {

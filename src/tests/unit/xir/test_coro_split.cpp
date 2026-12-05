@@ -76,6 +76,15 @@ size_t count_arithmetic_op(Module &m, ArithmeticOp op) noexcept {
     return n;
 }
 
+bool has_name(const Instruction *inst, luisa::string_view expected) noexcept {
+    // Probe the optional exactly once: calling name() twice in one expression
+    // creates two independent temporaries, and dereferencing the second one is
+    // unsound when the instruction carries no name metadata.
+    auto name = inst->name();
+    if (!name.has_value()) { return false; }
+    return *name == expected;
+}
+
 bool has_frame_arg(CallableFunction *cf) noexcept {
     auto &args = cf->arguments();
     auto *first = args.front();
@@ -1102,12 +1111,11 @@ void reg_coro_split() {
             size_t named_state_count = 0u;
             callable->traverse_instructions(
                 [&](Instruction *inst) noexcept {
-                    if (inst->isa<AllocaInst>() && inst->name() &&
-                        *inst->name() == "source_state") {
-                        ++named_state_count;
-                        expect(inst->metadata_list().count_size() ==
-                               2u);
-                    }
+                    if (!inst->isa<AllocaInst>()) { return; }
+                    if (!has_name(inst, "source_state")) { return; }
+                    ++named_state_count;
+                    expect(inst->metadata_list().count_size() ==
+                           2u);
                 });
             expect(named_state_count == 1u);
         }
@@ -1143,7 +1151,14 @@ void reg_coro_split() {
             coro_materialize_pass_run_on_module_with_cfg(
                 &m, cfg, split);
         expect(materialized.succeeded());
-        expect(!cloned_resume->is_linked());
+        // Materialization erases the resume marker, so `cloned_resume` must not
+        // be dereferenced here; observe the surviving continuation instead.
+        size_t resume_marker_count = 0u;
+        resume_callable->traverse_instructions(
+            [&](Instruction *inst) noexcept {
+                if (inst->isa<CoroResumeInst>()) { ++resume_marker_count; }
+            });
+        expect(resume_marker_count == 0u);
         expect(resume_callable->body_block()->name().has_value());
         if (resume_callable->body_block()->name()) {
             expect(*resume_callable->body_block()->name() ==
@@ -1199,8 +1214,7 @@ void reg_coro_split() {
         for (auto *inst :
              continuation->body_block()->instructions()) {
             if (inst->isa<AllocaInst>() &&
-                inst->name() &&
-                *inst->name() == "continuation_local") {
+                has_name(inst, "continuation_local")) {
                 cloned_alloca =
                     static_cast<AllocaInst *>(inst);
             }

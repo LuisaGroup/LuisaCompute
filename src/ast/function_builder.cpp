@@ -856,7 +856,10 @@ void FunctionBuilder::_compute_hash() noexcept {
                         static_cast<uint64_t>(_use_cooperative_operations) << 2u |
                         static_cast<uint64_t>(_requires_noinline) << 3u);
 
-    if (has_xir_cache()) {
+    // Only a translation root publishes a retained-XIR fingerprint. A shared
+    // dependency keeps its snapshot handle for import without perturbing the
+    // structural hash of an otherwise canonical ordinary callable.
+    if (_xir_cache_hash != 0u) {
         begin_group(Field::transformed_xir, 1u);
         hashes.emplace_back(_xir_cache_hash);
     }

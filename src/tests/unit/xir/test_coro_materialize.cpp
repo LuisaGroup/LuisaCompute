@@ -67,6 +67,18 @@ namespace {
     return n;
 }
 
+// Materialization erases the lowered coroutine markers, so their removal must
+// be observed through the remaining IR instead of through a pointer that the
+// pass may already have released.
+[[nodiscard]] size_t count_block_inst_tag(const BasicBlock *block, DerivedInstructionTag tag) noexcept {
+    size_t n = 0u;
+    if (block == nullptr) { return n; }
+    for (auto *inst : block->instructions()) {
+        if (inst->derived_instruction_tag() == tag) { n++; }
+    }
+    return n;
+}
+
 }// namespace
 
 void reg_coro_materialize() {
@@ -158,7 +170,10 @@ void reg_coro_materialize() {
 
         expect(info.succeeded());
         expect(info.resume_lowered_count == 1u);
-        expect(!resume->is_linked());
+        // The lowering erases the resume marker, so `resume` is a dangling
+        // pointer here; the removal is verified on the surviving IR.
+        expect(count_block_inst_tag(body, DerivedInstructionTag::CORO_RESUME) == 0u);
+        expect(count_inst_tag(m, DerivedInstructionTag::CORO_RESUME) == 0u);
         expect(body->name().has_value());
         if (body->name()) {
             expect(*body->name() == "resume_boundary");
@@ -519,7 +534,7 @@ void reg_coro_materialize() {
 
         expect(info.succeeded());
         expect(info.resume_lowered_count == 1u);
-        expect(!resume->is_linked());
+        expect(count_block_inst_tag(body, DerivedInstructionTag::CORO_RESUME) == 0u);
         expect(count_inst_tag(
                    m, DerivedInstructionTag::CORO_RESUME) == 0u);
         expect(count_inst_tag(

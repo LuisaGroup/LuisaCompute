@@ -34,6 +34,13 @@ Only XIR-to-AST translation with explicit retention attaches a cache, before
 the AST builder is hashed and published. Ordinary DSL recording, AST function
 duplication and AST-to-XIR translation never populate it.
 
+Only the translation roots of a batch publish a retained-XIR fingerprint.
+Shared dependencies still receive a handle into the owner's snapshot so that
+consumers can import them, but their AST hash stays identical to an ordinary
+AST lowering; folding a dependency fingerprint into the structural hash would
+make an otherwise canonical ordinary callable hash differently just because it
+was reachable from a retained root.
+
 The AST hash incorporates a structural fingerprint of the retained function.
 Local IDs follow argument, block and instruction definition order. Global
 operands contribute their content, including callee fingerprints and metadata.

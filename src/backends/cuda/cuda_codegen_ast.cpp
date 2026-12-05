@@ -2378,6 +2378,30 @@ void CUDACodegenAST::emit(Function f, luisa::string_view device_lib, luisa::stri
     // never silently call into a missing (or wrong) symbol.
     _requires_optix = f.requires_raytracing() && !_fallback_rtx;
 
+    // OptiX executes ray generation programs under a MIMD model where a
+    // thread may migrate lanes or warps between instructions (OptiX
+    // Programming Guide, programming model), so shared memory and
+    // block-wide barriers are not allowed in the input PTX. Reject such
+    // kernels here instead of letting the OptiX PTX front end fail with an
+    // unrelated 'Invalid PTX input' diagnostic.
+    if (_requires_optix) {
+        if (!f.shared_variables().empty() ||
+            f.propagated_builtin_callables().test(CallOp::SYNCHRONIZE_BLOCK)) {
+            LUISA_ERROR_WITH_LOCATION(
+                "CUDA ray tracing uses OptiX, whose MIMD programming model "
+                "forbids shared memory and block-wide barriers. Kernel '{}' "
+                "declares {} shared variable(s) and {}. A coroutine scheduler "
+                "that cooperates through shared memory (e.g. "
+                "coro::PersistentThreadsCoroScheduler) therefore cannot run a "
+                "ray-tracing coroutine on CUDA; use "
+                "coro::StateMachineCoroScheduler or "
+                "coro::WavefrontCoroScheduler instead.",
+                f.name().empty() ? luisa::string_view{"<unnamed>"} : f.name(),
+                f.shared_variables().size(),
+                f.propagated_builtin_callables().test(CallOp::SYNCHRONIZE_BLOCK) ?
+                    "a block-wide barrier" : "no block-wide barrier");
+        }
+    }
     if (_fallback_rtx && f.requires_raytracing()) {
         auto ops = f.propagated_builtin_callables();
         auto unsupported = [&](auto op) noexcept { return ops.test(op); };
