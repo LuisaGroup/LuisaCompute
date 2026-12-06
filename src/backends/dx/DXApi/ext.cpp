@@ -14,6 +14,7 @@
 #include <DXRuntime/DStorageCommandQueue.h>
 #include <DXApi/TypeCheck.h>
 #include <luisa/runtime/image.h>
+#include <luisa/core/blob.h>
 #include <luisa/core/stl/filesystem.h>
 #include <luisa/core/magic_enum.h>
 #include <algorithm>
@@ -251,13 +252,26 @@ DStorageExtImpl::FileCreationInfo DStorageExtImpl::open_file_handle(luisa::strin
         return FileCreationInfo::make_invalid();
     }
     ComPtr<IDStorageFile> file;
-    luisa::vector<wchar_t> wstr;
-    luisa::enlarge_by(wstr, path.size() + 1);
+    // The wide name is at most a few hundred characters, so the inline (stack)
+    // blob serves it without touching the heap at all; only a pathological path
+    // falls back to an owning blob.
+    constexpr auto inline_wide_capacity = 512u * sizeof(wchar_t);
+    auto wide_bytes = (path.size() + 1u) * sizeof(wchar_t);
+    luisa::FixedBlob<inline_wide_capacity, alignof(wchar_t)> wstr_inline;
+    luisa::DefaultBlob<alignof(wchar_t)> wstr_heap;
+    auto *wstr = [&]() noexcept -> wchar_t * {
+        if (wide_bytes <= inline_wide_capacity) {
+            wstr_inline.resize(wide_bytes);
+            return wstr_inline.as_span<wchar_t>().data();
+        }
+        wstr_heap.resize(wide_bytes);
+        return wstr_heap.as_span<wchar_t>().data();
+    }();
     wstr[path.size()] = 0;
     for (size_t i = 0; i < path.size(); ++i) {
         wstr[i] = path[i];
     }
-    HRESULT hr = _factory->OpenFile(wstr.data(), IID_PPV_ARGS(file.GetAddressOf()));
+    HRESULT hr = _factory->OpenFile(wstr, IID_PPV_ARGS(file.GetAddressOf()));
     DStorageExtImpl::FileCreationInfo f{};
     if (FAILED(hr)) {
         f.invalidate();
@@ -328,7 +342,7 @@ void DStorageExtImpl::compress(
     Compression algorithm, CompressionQuality quality,
     luisa::vector<std::byte> &result) noexcept {
     if (algorithm == Compression::None) {
-        result.resize(size_bytes);
+        luisa::vector_resize(result, size_bytes);
         if (size_bytes != 0u) {
             std::memcpy(result.data(), data, size_bytes);
         }
@@ -389,7 +403,7 @@ void DStorageExtImpl::compress(
         result.data(),
         result.size(),
         &out_size));
-    result.resize(out_size);
+    luisa::vector_resize(result, out_size);
 }
 void DStorageExtImpl::_set_config(bool hdd) noexcept {
     std::lock_guard lck{_mtx};

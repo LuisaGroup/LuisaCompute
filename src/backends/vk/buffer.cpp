@@ -204,6 +204,15 @@ UploadBuffer::UploadBuffer(Device *device, size_t size_bytes, AccessType access)
         device->allocator().allocator(),
         _res.allocation,
         &_mapped_ptr));
+    // The memory type VMA actually picked decides whether a host write needs an
+    // explicit flush: on HOST_COHERENT memory (all cached and most write-combined
+    // types) it does not, and `vmaFlushAllocation` is pure overhead.  Queried once
+    // here instead of per batch, so the hot path only tests a bool.
+    VkMemoryPropertyFlags mem_flags = 0u;
+    vmaGetAllocationMemoryProperties(
+        device->allocator().allocator(), _res.allocation, &mem_flags);
+    _host_coherent =
+        (mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
 }
 UploadBuffer::~UploadBuffer() {
     if (device()) {
@@ -242,7 +251,10 @@ ReadbackBuffer::~ReadbackBuffer() {
 }
 void UploadBuffer::copy_from(void const *data, size_t offset, size_t size) const {
     memcpy(reinterpret_cast<std::byte *>(_mapped_ptr) + offset, data, size);
-    _flusher.mark_dirty(offset, offset + size);
+    // Coherent memory needs no flush at all, so the dirty-range bookkeeping (two
+    // CAS loops over shared atomics) is skipped entirely instead of being repaid
+    // by a no-op flush later.
+    if (!_host_coherent) { _flusher.mark_dirty(offset, offset + size); }
 }
 void ReadbackBuffer::copy_to(void *data, size_t offset, size_t size) const {
     vmaInvalidateAllocation(
@@ -253,6 +265,10 @@ void ReadbackBuffer::copy_to(void *data, size_t offset, size_t size) const {
     memcpy(data, reinterpret_cast<std::byte *>(_mapped_ptr) + offset, size);
 }
 bool UploadBuffer::flush_host() const {
+    // HOST_COHERENT memory is visible to the device without a flush, and nothing
+    // was ever marked dirty on it (see `copy_from`), so the `_flusher` exchange
+    // pair is skipped as well.
+    if (_host_coherent) { return true; }
     _flusher.flush(device(), _res.allocation);
     return true;
 }
@@ -272,7 +288,9 @@ void ReadbackBuffer::flush_range(size_t begin, size_t end) {
         end - begin));
 }
 void UploadBuffer::flush_range(size_t begin, size_t end) {
-    if (end <= begin) {
+    // Coherent memory needs no explicit flush and VMA would only do a redundant
+    // range query, so this is the staging-ring hot path's cheapest possible exit.
+    if (_host_coherent || end <= begin) {
         return;
     }
     VK_CHECK_RESULT(vmaFlushAllocation(

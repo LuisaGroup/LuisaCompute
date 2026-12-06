@@ -173,12 +173,12 @@ static void cuda_compress_cpu(nvcomp::PimplManager &manager,
     LUISA_CHECK_CUDA(cuMemcpyHtoDAsync(input_buffer, data, size, nullptr));
     manager.compress(reinterpret_cast<const uint8_t *>(input_buffer),
                      reinterpret_cast<uint8_t *>(output_buffer), config);
-    result.resize(max_output_size);
+    luisa::vector_resize(result, max_output_size);
     LUISA_CHECK_CUDA(cuMemcpyDtoHAsync(result.data(), output_buffer, max_output_size, nullptr));
     LUISA_CHECK_CUDA(cuMemFreeAsync(temp_buffer, nullptr));
     LUISA_CHECK_CUDA(cuStreamSynchronize(nullptr));
     auto compressed_size = manager.get_compressed_output_size(reinterpret_cast<uint8_t *>(result.data()));
-    result.resize(compressed_size);
+    luisa::vector_resize(result, compressed_size);
 }
 }  // namespace cuda_dstorage_detail_2
 #endif
@@ -195,8 +195,10 @@ void CUDADStorageExt::compress(const void *data, size_t size_bytes,
             LUISA_WARNING_WITH_LOCATION(
                 "Compression algorithm is set to None. The data "
                 "will be simply copied without compression.");
-            result.resize(size_bytes);
-            std::memcpy(result.data(), data, size_bytes);
+            luisa::vector_resize(result, size_bytes);
+            if (size_bytes != 0u) {
+                std::memcpy(result.data(), data, size_bytes);
+            }
             break;
         }
 #ifdef LUISA_COMPUTE_ENABLE_NVCOMP

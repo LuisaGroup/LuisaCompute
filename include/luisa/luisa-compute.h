@@ -29,6 +29,7 @@
 #include <luisa/core/basic_types.h>
 #include <luisa/core/binary_file_stream.h>
 #include <luisa/core/binary_io.h>
+#include <luisa/core/blob.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/concepts.h>
 #include <luisa/core/constants.h>

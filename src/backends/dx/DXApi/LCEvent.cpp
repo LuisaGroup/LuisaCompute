@@ -53,6 +53,10 @@ void LCEvent::wait(CommandQueue *queue, uint64_t fenceIdx) const {
     if (!device->device_settings || !device->device_settings->WaitFence(queue->queue(), _fence.Get(), fenceIdx))
         ThrowIfFailed(queue->queue()->Wait(_fence.Get(), fenceIdx));
 }
+void LCEvent::wait(DStorageCommandQueue *queue, uint64_t fenceIdx) const {
+    std::lock_guard<luisa::spin_mutex> lck(event_mtx);
+    queue->Wait(_fence.Get(), fenceIdx);
+}
 bool LCEvent::is_complete(uint64_t fenceIdx) const {
     std::lock_guard<luisa::spin_mutex> lck(event_mtx);
     return finished_event >= fenceIdx;

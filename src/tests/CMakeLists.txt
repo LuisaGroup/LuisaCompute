@@ -287,6 +287,7 @@ luisa_compute_add_test(test_basic_types        unit/core/test_basic_types.cpp   
 luisa_compute_add_test(test_bfloat16 unit/core/test_bfloat16.cpp LABELS "unit;unit_core")
 luisa_compute_add_test(test_binary_file_stream unit/core/test_binary_file_stream.cpp LABELS "unit;unit_core")
 luisa_compute_add_test(test_binary_io          unit/core/test_binary_io.cpp          LABELS "unit;unit_core")
+luisa_compute_add_test(test_blob               unit/core/test_blob.cpp               LABELS "unit;unit_core")
 luisa_compute_add_test(test_clock              unit/core/test_clock.cpp              LABELS "unit;unit_core")
 luisa_compute_add_test(test_dynamic_module     unit/core/test_dynamic_module.cpp     LABELS "unit;unit_core")
 luisa_compute_add_test(test_first_fit          unit/core/test_first_fit.cpp          LABELS "unit;unit_core")

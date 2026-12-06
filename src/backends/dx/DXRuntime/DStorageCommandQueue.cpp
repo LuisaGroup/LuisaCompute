@@ -54,7 +54,7 @@ void dstorage_split_texture_region(
     luisa::compute::PixelStorage storage,
     uint32_t const *offset, uint32_t const *size,
     size_t staging_buffer_size,
-    vstd::vector<DStorageTextureSubRegion> &result) noexcept {
+    luisa::DefaultBlob<alignof(DStorageTextureSubRegion)> &result) noexcept {
     result.clear();
     if (size[0] == 0u || size[1] == 0u || size[2] == 0u) { return; }
     auto pitch = luisa::compute::dstorage_texture_row_pitch(storage, size[0]);
@@ -79,7 +79,7 @@ void dstorage_split_texture_region(
             r.size[1] = size[1];
             r.size[2] = take;
             r.source_bytes = pitch * plane_rows * take;
-            result.emplace_back(r);
+            result.append(&r, sizeof(r));
             z += take;
             y = 0u;
         } else {
@@ -94,7 +94,7 @@ void dstorage_split_texture_region(
             r.size[1] = take;
             r.size[2] = 1u;
             r.source_bytes = pitch * take;
-            result.emplace_back(r);
+            result.append(&r, sizeof(r));
             y += take;
             if (y == size[1]) {
                 y = 0u;
@@ -184,8 +184,46 @@ uint64_t DStorageCommandQueue::Execute(
     uint64_t wait_memory_fence = 0u;
     {
         std::lock_guard lck{exec_mtx};
+        _prune_completed_waits_locked();
+        auto [wait_fence, wait_value] = _resolve_wait_fence_locked();
+        if (wait_fence != nullptr &&
+            ((_file_queue && !_file_queue3) || (_memory_queue && !_memory_queue3))) {
+            if (!_queue3_wait_warned) {
+                _queue3_wait_warned = true;
+                LUISA_WARNING(
+                    "DirectStorage runtime does not expose IDStorageQueue3; "
+                    "falling back to host fence wait for DirectStorage wait_event.");
+            }
+            device->wait_fence(wait_fence, wait_value);
+            _pending_waits.clear();
+            _wait_uncovered = false;
+            wait_fence = nullptr;
+            wait_value = 0u;
+        }
         bool used_file = false;
         bool used_memory = false;
+        // When a device-side fence wait is active, collect requests per native
+        // queue and submit them via `IDStorageQueue3::EnqueueRequests` so the
+        // GPU waits on the fence without stalling the host.  Chunk at half the
+        // queue capacity so a large batch never fills the queue in one call.
+        constexpr size_t kMaxEnqueueBatch = DSTORAGE_MAX_QUEUE_CAPACITY / 2u;
+        vstd::vector<DSTORAGE_REQUEST> file_wait_reqs;
+        vstd::vector<DSTORAGE_REQUEST> memory_wait_reqs;
+        auto flush_wait_reqs = [&](ComPtr<IDStorageQueue3> &queue3,
+                                   vstd::vector<DSTORAGE_REQUEST> &reqs) {
+            if (reqs.empty()) { return; }
+            // Wait before reading the source / claiming the process-global staging
+            // buffer: otherwise a later-fenced request on another queue (e.g. a
+            // fast memory queue) could occupy the shared staging buffer while
+            // waiting on a fence that an earlier-fenced file queue must unblock.
+            queue3->EnqueueRequests(
+                reqs.data(),
+                static_cast<UINT>(reqs.size()),
+                wait_fence,
+                wait_value,
+                DSTORAGE_ENQUEUE_REQUEST_FLAG_FENCE_WAIT_BEFORE_SOURCE_ACCESS);
+            reqs.clear();
+        };
         auto enqueue_request = [&](DSTORAGE_REQUEST &request) {
             if (request.Options.SourceType == DSTORAGE_REQUEST_SOURCE_FILE) {
                 if (!_file_queue) [[unlikely]] {
@@ -196,7 +234,14 @@ uint64_t DStorageCommandQueue::Execute(
                 }
                 used_file = true;
                 _file_pending = true;
-                _file_queue->EnqueueRequest(&request);
+                if (wait_fence != nullptr) {
+                    file_wait_reqs.emplace_back(request);
+                    if (file_wait_reqs.size() >= kMaxEnqueueBatch) {
+                        flush_wait_reqs(_file_queue3, file_wait_reqs);
+                    }
+                } else {
+                    _file_queue->EnqueueRequest(&request);
+                }
             } else {
                 if (!_memory_queue) [[unlikely]] {
                     LUISA_ERROR_WITH_LOCATION(
@@ -206,7 +251,14 @@ uint64_t DStorageCommandQueue::Execute(
                 }
                 used_memory = true;
                 _memory_pending = true;
-                _memory_queue->EnqueueRequest(&request);
+                if (wait_fence != nullptr) {
+                    memory_wait_reqs.emplace_back(request);
+                    if (memory_wait_reqs.size() >= kMaxEnqueueBatch) {
+                        flush_wait_reqs(_memory_queue3, memory_wait_reqs);
+                    }
+                } else {
+                    _memory_queue->EnqueueRequest(&request);
+                }
             }
         };
         auto check_staging = [&](size_t bytes, char const *what) {
@@ -487,12 +539,11 @@ uint64_t DStorageCommandQueue::Execute(
                                     "or use a buffer destination.",
                                     src_size, region.x, region.y, region.z, required);
                             }
-                            vstd::vector<DStorageTextureSubRegion> sub_regions;
                             dstorage_split_texture_region(
                                 dst.storage, dst.offset, dst.size,
-                                staging_buffer_size, sub_regions);
+                                staging_buffer_size, _texture_sub_regions);
                             size_t consumed = 0u;
-                            for (auto &&sub : sub_regions) {
+                            for (auto const &sub : _texture_sub_regions.as_span<DStorageTextureSubRegion>()) {
                                 request.Destination.Texture.Region = D3D12_BOX{
                                     sub.offset[0], sub.offset[1], sub.offset[2],
                                     sub.offset[0] + sub.size[0],
@@ -528,6 +579,13 @@ uint64_t DStorageCommandQueue::Execute(
                 cmd->request());
         }
         flush_pending();
+        if (wait_fence != nullptr) {
+            flush_wait_reqs(_file_queue3, file_wait_reqs);
+            flush_wait_reqs(_memory_queue3, memory_wait_reqs);
+            if (used_file || used_memory) {
+                _wait_uncovered = false;
+            }
+        }
         // Frames are assigned *before* signalling so the values written into the
         // D3D12 fences are strictly monotonic.
         curFrame = ++lastFrame;
@@ -575,6 +633,12 @@ void DStorageCommandQueue::Complete(uint64_t fence) {
             device->wait_fence(_memory_fence.Get(), m_target);
         }
     }
+    if (_join_fence) {
+        auto j_submitted = _last_join_submitted.load(std::memory_order_acquire);
+        if (j_submitted > 0u) {
+            device->wait_fence(_join_fence.Get(), j_submitted);
+        }
+    }
     // ... and for the callbacks / timeline events queued up to `fence`.
     auto cb_target = std::min(fence, _last_callback_frame.load(std::memory_order_acquire));
     if (cb_target > 0u &&
@@ -587,16 +651,72 @@ void DStorageCommandQueue::Complete(uint64_t fence) {
     if (fence >= lastFrame.load(std::memory_order_acquire)) {
         // Every submitted batch has completed, so no native queue holds
         // uncovered work any more (`Signal` uses these flags to decide which
-        // queues a fence must be enqueued on).
-        std::lock_guard lck{exec_mtx};
-        if (fence >= lastFrame.load(std::memory_order_relaxed)) {
-            _file_pending = false;
-            _memory_pending = false;
+        // queues a fence must be enqueued on).  Any dangling `Wait()` with no
+        // following request is satisfied here so `synchronize()` observes it.
+        vstd::vector<PendingWait> dangling_waits;
+        {
+            std::lock_guard lck{exec_mtx};
+            if (fence >= lastFrame.load(std::memory_order_relaxed)) {
+                _file_pending = false;
+                _memory_pending = false;
+                _prune_completed_waits_locked();
+                if (_wait_uncovered && !_pending_waits.empty()) {
+                    dangling_waits = std::move(_pending_waits);
+                    _pending_waits.clear();
+                    _wait_uncovered = false;
+                }
+            }
+        }
+        for (auto const &w : dangling_waits) {
+            device->wait_fence(w.fence.Get(), w.value);
         }
     }
 }
 void DStorageCommandQueue::Complete() {
     Complete(lastFrame);
+}
+void DStorageCommandQueue::_ensure_join_queue_locked() {
+    if (_join_queue) { return; }
+    D3D12_COMMAND_QUEUE_DESC desc{};
+    desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+    desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    desc.Flags = D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT;
+    ThrowIfFailed(device->device->CreateCommandQueue(
+        &desc, IID_PPV_ARGS(_join_queue.GetAddressOf())));
+    ThrowIfFailed(device->device->CreateFence(
+        0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(_join_fence.GetAddressOf())));
+}
+void DStorageCommandQueue::_prune_completed_waits_locked() {
+    for (size_t i = 0u; i < _pending_waits.size();) {
+        auto completed = _pending_waits[i].fence->GetCompletedValue();
+        if (completed != std::numeric_limits<UINT64>::max() &&
+            completed >= _pending_waits[i].value) {
+            _pending_waits[i] = std::move(_pending_waits.back());
+            _pending_waits.pop_back();
+        } else {
+            ++i;
+        }
+    }
+    if (_pending_waits.empty()) {
+        _wait_uncovered = false;
+    }
+}
+std::pair<ID3D12Fence *, UINT64> DStorageCommandQueue::_resolve_wait_fence_locked() {
+    if (_pending_waits.empty()) {
+        return {nullptr, 0u};
+    }
+    if (_pending_waits.size() == 1u) {
+        return {_pending_waits[0].fence.Get(), _pending_waits[0].value};
+    }
+    _ensure_join_queue_locked();
+    for (auto const &w : _pending_waits) {
+        ThrowIfFailed(_join_queue->Wait(w.fence.Get(), w.value));
+    }
+    auto join_val = _last_join_submitted.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    ThrowIfFailed(_join_queue->Signal(_join_fence.Get(), join_val));
+    _pending_waits.clear();
+    _pending_waits.emplace_back(PendingWait{_join_fence, join_val});
+    return {_join_fence.Get(), join_val};
 }
 DStorageCommandQueue::DStorageCommandQueue(DStorageExtImpl *ext,
                                            IDStorageFactory *factory,
@@ -610,6 +730,7 @@ DStorageCommandQueue::DStorageCommandQueue(DStorageExtImpl *ext,
     this->staging_buffer_size = staging_buffer_size;
     auto create_queue = [&](DSTORAGE_REQUEST_SOURCE_TYPE type,
                             ComPtr<IDStorageQueue2> &queue,
+                            ComPtr<IDStorageQueue3> &queue3,
                             ComPtr<ID3D12Fence> &fence) {
         DSTORAGE_QUEUE_DESC queue_desc{
             .SourceType = type,
@@ -617,6 +738,7 @@ DStorageCommandQueue::DStorageCommandQueue(DStorageExtImpl *ext,
             .Priority = DSTORAGE_PRIORITY_NORMAL,
             .Device = device->device.Get()};
         ThrowIfFailed(factory->CreateQueue(&queue_desc, IID_PPV_ARGS(queue.GetAddressOf())));
+        (void)queue.As(&queue3);
         // One persistent fence per queue: `Execute` signals it with the
         // submission frame instead of creating a Win32 event per submit.
         ThrowIfFailed(device->device->CreateFence(
@@ -624,22 +746,43 @@ DStorageCommandQueue::DStorageCommandQueue(DStorageExtImpl *ext,
     };
     switch (source) {
         case DStorageStreamSource::FileSource:
-            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue, _file_fence);
+            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue, _file_queue3, _file_fence);
             break;
         case DStorageStreamSource::MemorySource:
-            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue, _memory_fence);
+            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue, _memory_queue3, _memory_fence);
             break;
         case DStorageStreamSource::AnySource:
-            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue, _file_fence);
-            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue, _memory_fence);
+            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue, _file_queue3, _file_fence);
+            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue, _memory_queue3, _memory_fence);
             break;
         default:
             LUISA_ERROR("Unsupported DirectStorage source type.");
             break;
     }
 }
+void DStorageCommandQueue::Wait(ID3D12Fence *fence, UINT64 value) {
+    if (fence == nullptr) { return; }
+    auto completed = fence->GetCompletedValue();
+    if (completed != std::numeric_limits<UINT64>::max() && completed >= value) {
+        return;
+    }
+    std::lock_guard lck{exec_mtx};
+    _prune_completed_waits_locked();
+    for (auto &w : _pending_waits) {
+        if (w.fence.Get() == fence) {
+            if (value > w.value) {
+                w.value = value;
+            }
+            _wait_uncovered = true;
+            return;
+        }
+    }
+    _pending_waits.emplace_back(PendingWait{fence, value});
+    _wait_uncovered = true;
+}
 void DStorageCommandQueue::Signal(ID3D12Fence *fence, UINT64 value) {
     std::lock_guard lck{exec_mtx};
+    _prune_completed_waits_locked();
     // Signal only the queues that still hold uncovered work: an *empty* native
     // queue executes `EnqueueSignal` immediately, which would let a shared
     // fence reach `value` before the queue that actually has work is done.
@@ -649,6 +792,36 @@ void DStorageCommandQueue::Signal(ID3D12Fence *fence, UINT64 value) {
     };
     auto file = _file_pending;
     auto memory = _memory_pending;
+    auto has_uncovered_wait = _wait_uncovered && !_pending_waits.empty();
+    if (has_uncovered_wait || (file && memory)) {
+        // Join outstanding native queue(s) and/or pending fence waits purely on
+        // the GPU via the lightweight copy queue, with no host wait.
+        _ensure_join_queue_locked();
+        if (file && _file_fence) {
+            auto f = _last_file_submitted.load(std::memory_order_acquire);
+            if (f > 0u) {
+                ThrowIfFailed(_join_queue->Wait(_file_fence.Get(), f));
+            }
+        }
+        if (memory && _memory_fence) {
+            auto m = _last_memory_submitted.load(std::memory_order_acquire);
+            if (m > 0u) {
+                ThrowIfFailed(_join_queue->Wait(_memory_fence.Get(), m));
+            }
+        }
+        if (has_uncovered_wait) {
+            for (auto const &w : _pending_waits) {
+                ThrowIfFailed(_join_queue->Wait(w.fence.Get(), w.value));
+            }
+        }
+        ThrowIfFailed(_join_queue->Signal(fence, value));
+        auto join_val = _last_join_submitted.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        ThrowIfFailed(_join_queue->Signal(_join_fence.Get(), join_val));
+        _file_pending = false;
+        _memory_pending = false;
+        _wait_uncovered = false;
+        return;
+    }
     if (!file && !memory) {
         // Nothing outstanding: fire from the primary queue so waiters unblock.
         if (_file_queue) {
@@ -657,20 +830,6 @@ void DStorageCommandQueue::Signal(ID3D12Fence *fence, UINT64 value) {
             signal_queue(_memory_queue);
         }
         return;
-    }
-    if (file && memory) {
-        // A single DX fence cannot join two native queues: the fence reaches
-        // `value` when the first one finishes.  `synchronize()` waits for both
-        // (the worker thread waits on every submitted queue's set-event), so
-        // use it for AnySource cross-stream ordering.
-        if (!_signal_join_warned) {
-            _signal_join_warned = true;
-            LUISA_WARNING(
-                "Signalling a DirectStorage event while an AnySource stream has "
-                "outstanding file *and* memory work: a single DirectStorage fence "
-                "cannot join two native queues, so the event may fire when the "
-                "first queue completes. Use synchronize() for strict ordering.");
-        }
     }
     if (file && _file_queue) {
         signal_queue(_file_queue);
@@ -682,6 +841,12 @@ void DStorageCommandQueue::Signal(ID3D12Fence *fence, UINT64 value) {
     }
 }
 DStorageCommandQueue::~DStorageCommandQueue() {
+    if (_join_fence) {
+        auto j_submitted = _last_join_submitted.load(std::memory_order_acquire);
+        if (j_submitted > 0u) {
+            device->wait_fence(_join_fence.Get(), j_submitted);
+        }
+    }
     {
         std::lock_guard lck{_cb_mtx};
         enabled = false;

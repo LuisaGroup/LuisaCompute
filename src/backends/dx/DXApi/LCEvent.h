@@ -36,6 +36,7 @@ public:
     void signal(CommandQueue *queue, uint64_t fenceIdx) const;
     void signal(DStorageCommandQueue *queue, uint64_t fenceIdx) const;
     void wait(CommandQueue *queue, uint64_t fenceIdx) const;
+    void wait(DStorageCommandQueue *queue, uint64_t fenceIdx) const;
     bool is_complete(uint64_t fenceIdx) const;
 };
 }// namespace lc::dx

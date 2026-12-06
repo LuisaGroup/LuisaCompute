@@ -678,16 +678,18 @@ void CUDACommandEncoder::_flush_dstorage_copies() noexcept {
 #if LUISA_CUDA_HAS_MEMCPY_BATCH_ASYNC
         if (batch_usable) {
             auto batch_size = end - begin;
-            luisa::vector<CUdeviceptr> dsts;
-            luisa::vector<CUdeviceptr> srcs;
-            luisa::vector<size_t> sizes;
-            dsts.reserve(batch_size);
-            srcs.reserve(batch_size);
-            sizes.reserve(batch_size);
+            _dstorage_batch_arena.reset();
+            luisa::ArenaBlob<> dsts_blob{_dstorage_batch_arena, batch_size * sizeof(CUdeviceptr), alignof(CUdeviceptr)};
+            luisa::ArenaBlob<> srcs_blob{_dstorage_batch_arena, batch_size * sizeof(CUdeviceptr), alignof(CUdeviceptr)};
+            luisa::ArenaBlob<> sizes_blob{_dstorage_batch_arena, batch_size * sizeof(size_t), alignof(size_t)};
+            auto dsts = dsts_blob.as_span<CUdeviceptr>();
+            auto srcs = srcs_blob.as_span<CUdeviceptr>();
+            auto sizes = sizes_blob.as_span<size_t>();
             for (auto i = begin; i < end; i++) {
-                dsts.emplace_back(copies[i].dst_dev);
-                srcs.emplace_back(copies[i].src_dev);
-                sizes.emplace_back(copies[i].size);
+                auto k = i - begin;
+                dsts[k] = copies[i].dst_dev;
+                srcs[k] = copies[i].src_dev;
+                sizes[k] = copies[i].size;
             }
             CUmemcpyAttributes attributes{};
             attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;

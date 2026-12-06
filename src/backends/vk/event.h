@@ -12,6 +12,7 @@ namespace lc::vk {
 
 class Stream;
 class Event;
+class VkDStorageStream;
 
 struct EventWaitToken {
     std::mutex mtx;
@@ -31,6 +32,16 @@ struct EventSignalEntry {
 class Event : public Resource {
 
     friend class Stream;
+    // The Vulkan DirectStorage stream attaches one timeline wait straight to its
+    // own transfer-queue submission (`VkDStorageStream::_flush_slot`), which needs
+    // the same three pieces `Event::_signal_batch` uses for a stream submission:
+    // the tracked-value check (`_host_wait` for the waits in front of the tail
+    // one), a lifetime `VkFence` for the wait-only reference to this semaphore
+    // (`_acquire_wait_fence_locked`) and the list that fence is retired from
+    // (`_wait_fences`, guarded by `_submission_mtx`). Doing it here instead of
+    // routing through a `Stream` is what keeps the buffer-copy hot path free of
+    // command recording and of the retirement thread.
+    friend class VkDStorageStream;
     VkSemaphore _semaphore{};
     mutable std::atomic_uint64_t _signaled_event = 0;
     mutable std::atomic_uint64_t _completed_gpu_event = 0;

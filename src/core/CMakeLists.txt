@@ -7,6 +7,7 @@ set(LUISA_COMPUTE_CORE_SOURCES
         basic_types.cpp
         binary_file_stream.cpp
         binary_io.cpp
+        blob.cpp
         dynamic_module.cpp
         first_fit.cpp
         logging.cpp

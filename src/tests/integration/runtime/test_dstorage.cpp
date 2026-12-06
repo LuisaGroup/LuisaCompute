@@ -13,7 +13,8 @@
 //   6. pinned host memory -> buffer / image / raw memory
 //   7. AnySource streams
 //   8. GDeflate compression round-trip (backends that advertise it)
-//   9. ordering with a compute stream through a timeline event
+//   9. device-only synchronization (signal & wait, zero host sync) between a
+//      DStorage stream and compute/copy streams via Event and TimelineEvent
 //  10. repeatability / staging reuse
 
 #include "ut/ut.hpp"
@@ -32,6 +33,7 @@
 #include <luisa/runtime/image.h>
 #include <luisa/runtime/volume.h>
 #include <luisa/runtime/event.h>
+#include <luisa/dsl/syntax.h>
 #include <luisa/core/logging.h>
 #include <luisa/backends/ext/dstorage_ext.hpp>
 
@@ -60,12 +62,69 @@ constexpr auto kNegativeDiagnostic = "cannot decompress";
     return static_cast<uint8_t>((v >> 13u) ^ v);
 }
 
-[[nodiscard]] luisa::vector<uint8_t> make_pattern(size_t size) noexcept {
+[[nodiscard]] luisa::vector<uint8_t> make_pattern(size_t size, uint32_t seed = kPatternSeed) noexcept {
     luisa::vector<uint8_t> data(size);
     for (size_t i = 0; i < size; ++i) {
-        data[i] = pattern_byte(i);
+        auto v = static_cast<uint32_t>(i) * 2654435761u + seed;
+        data[i] = static_cast<uint8_t>((v >> 13u) ^ v);
     }
     return data;
+}
+
+constexpr uint32_t kLcgA = 1664525u;
+constexpr uint32_t kLcgC = 1013904223u;
+
+struct LcgAffine {
+    uint32_t a{1u};
+    uint32_t c{0u};
+};
+
+[[nodiscard]] LcgAffine lcg_power(uint32_t steps) noexcept {
+    LcgAffine cur{kLcgA, kLcgC};
+    LcgAffine res{1u, 0u};
+    while (steps != 0u) {
+        if ((steps & 1u) != 0u) {
+            res = {cur.a * res.a, cur.a * res.c + cur.c};
+        }
+        cur = {cur.a * cur.a, cur.a * cur.c + cur.c};
+        steps >>= 1u;
+    }
+    return res;
+}
+
+[[nodiscard]] luisa::vector<uint32_t> bytes_to_u32(luisa::span<const uint8_t> bytes) noexcept {
+    luisa::vector<uint32_t> out(bytes.size() / sizeof(uint32_t));
+    if (!out.empty()) {
+        std::memcpy(out.data(), bytes.data(), out.size() * sizeof(uint32_t));
+    }
+    return out;
+}
+
+[[nodiscard]] luisa::vector<uint32_t> expected_transform(
+    luisa::span<const uint8_t> src_bytes,
+    uint32_t xor_key,
+    uint32_t spin_iters) noexcept {
+    auto src = bytes_to_u32(src_bytes);
+    auto aff = lcg_power(spin_iters);
+    luisa::vector<uint32_t> out(src.size());
+    for (size_t i = 0u; i < src.size(); ++i) {
+        auto acc = aff.a * static_cast<uint32_t>(i) + aff.c;
+        out[i] = src[i] ^ xor_key ^ acc;
+    }
+    return out;
+}
+
+[[nodiscard]] luisa::vector<uint32_t> expected_fill(
+    size_t count,
+    uint32_t value,
+    uint32_t spin_iters) noexcept {
+    auto aff = lcg_power(spin_iters);
+    luisa::vector<uint32_t> out(count);
+    for (size_t i = 0u; i < count; ++i) {
+        auto acc = aff.a * static_cast<uint32_t>(i) + aff.c;
+        out[i] = value ^ acc;
+    }
+    return out;
 }
 
 [[nodiscard]] std::filesystem::path temp_root() noexcept {
@@ -118,6 +177,15 @@ constexpr auto kNegativeDiagnostic = "cannot decompress";
         return false;
     }
     return true;
+}
+
+[[nodiscard]] bool u32_equal(luisa::span<const uint32_t> a,
+                             luisa::span<const uint32_t> b,
+                             luisa::string_view what) noexcept {
+    return bytes_equal(
+        luisa::span{reinterpret_cast<const uint8_t *>(a.data()), a.size() * sizeof(uint32_t)},
+        luisa::span{reinterpret_cast<const uint8_t *>(b.data()), b.size() * sizeof(uint32_t)},
+        what);
 }
 
 /// A pitch-aligned direct-storage texture source (file layout) plus the tightly
@@ -511,16 +579,295 @@ void test_dstorage(Device &device, luisa::string_view requested_backend) {
                    device.backend_name());
     }
 
-    // ---- 9. ordering with a compute stream ---------------------------------
+    // ---- 9. device-only Event / TimelineEvent signal & wait ----------------
+    // All sub-cases below chain DStorage stream <-> compute/copy streams via
+    // `Event` and `TimelineEvent` with ZERO host `synchronize()` between
+    // producer and consumer; only one final readback sync runs at the end of
+    // each sub-case to verify the GPU-ordered results.
     {
-        auto event = device.create_timeline_event();
-        auto buffer = device.create_buffer<uint8_t>(4096u);
-        auto out = device.create_buffer<uint8_t>(4096u);
-        dstream << basic_file.copy_to(buffer) << event.signal(1u);
-        compute_stream << event.wait(1u) << buffer.view().copy_to(out.view()) << synchronize();
-        auto got = readback_buffer(compute_stream, out);
-        expect(bytes_equal(got, make_pattern(4096u), "event-ordered file->buffer"))
-            << "a compute stream gated on the DStorage timeline event must observe the copied data";
+        Kernel1D transform_kernel = [](BufferUInt src, BufferUInt dst,
+                                       UInt xor_key, UInt spin_iters) noexcept {
+            auto i = dispatch_id().x;
+            auto v0 = src.read(i);
+            UInt acc = i;
+            for (auto k : dynamic_range(spin_iters)) {
+                static_cast<void>(k);
+                acc = acc * kLcgA + kLcgC;
+            }
+            auto v1 = src.read(i);
+            dst.write(i, ite(v0 == v1, v1 ^ xor_key ^ acc, 0xdeadbeefu));
+        };
+        Kernel1D fill_kernel = [](BufferUInt dst, UInt value, UInt spin_iters) noexcept {
+            auto i = dispatch_id().x;
+            UInt acc = i;
+            for (auto k : dynamic_range(spin_iters)) {
+                static_cast<void>(k);
+                acc = acc * kLcgA + kLcgC;
+            }
+            dst.write(i, value ^ acc);
+        };
+        auto transform_shader = device.compile(transform_kernel);
+        auto fill_shader = device.compile(fill_kernel);
+
+        constexpr uint32_t kSpinIters = 512u;
+        // 5 MiB exceeds both DX's 1 MiB staging buffer and VK's 4 MiB ring slot,
+        // so device-side event waits/signals must hold across multi-chunk splits.
+        constexpr size_t kLargeBytes = 5ull << 20;
+        constexpr uint32_t kLargeElems = static_cast<uint32_t>(kLargeBytes / sizeof(uint32_t));
+
+        auto pat_a = make_pattern(kLargeBytes, 0x13579bdfu);
+        auto pat_b = make_pattern(kLargeBytes, 0x2468ace0u);
+        auto pat_c = make_pattern(kLargeBytes, 0x369cf147u);
+        auto pat_d = make_pattern(kLargeBytes, 0x48bf258eu);
+        auto file_a_path = write_file("event_sync_a.bin", pat_a);
+        auto file_b_path = write_file("event_sync_b.bin", pat_b);
+        auto file_c_path = write_file("event_sync_c.bin", pat_c);
+        auto file_a = ext->open_file(file_a_path.string());
+        auto file_b = ext->open_file(file_b_path.string());
+        auto file_c = ext->open_file(file_c_path.string());
+        auto pinned_b = ext->pin_memory(pat_b.data(), pat_b.size());
+        auto pinned_d = ext->pin_memory(pat_d.data(), pat_d.size());
+        expect(static_cast<bool>(file_a) && static_cast<bool>(file_b) && static_cast<bool>(file_c));
+        expect(static_cast<bool>(pinned_b) && static_cast<bool>(pinned_d));
+
+        // 9a. `Event` bidirectional RAW + WAR ping-pong on one shared 5 MiB
+        // buffer (multi-chunk / multi-slot), zero host sync between streams.
+        {
+            LUISA_INFO("DStorage event sync 9a: Event RAW+WAR ping-pong...");
+            auto evt_d2c = device.create_event();
+            auto evt_c2d = device.create_event();
+            auto shared_buf = device.create_buffer<uint32_t>(kLargeElems);
+            auto out_a = device.create_buffer<uint32_t>(kLargeElems);
+            auto out_b = device.create_buffer<uint32_t>(kLargeElems);
+            luisa::vector<uint32_t> got_a(kLargeElems);
+            luisa::vector<uint32_t> got_b(kLargeElems);
+
+            dstream << file_a.copy_to(shared_buf) << evt_d2c.signal();
+            compute_stream << evt_d2c.wait()
+                           << transform_shader(shared_buf, out_a, 0x11223344u, kSpinIters).dispatch(kLargeElems)
+                           << evt_c2d.signal();
+            dstream << evt_c2d.wait()
+                    << file_b.copy_to(shared_buf)
+                    << evt_d2c.signal();
+            compute_stream << evt_d2c.wait()
+                           << transform_shader(shared_buf, out_b, 0x55667788u, kSpinIters).dispatch(kLargeElems)
+                           << out_a.copy_to(luisa::span{got_a})
+                           << out_b.copy_to(luisa::span{got_b})
+                           << synchronize();
+
+            expect(u32_equal(got_a, expected_transform(pat_a, 0x11223344u, kSpinIters),
+                             "event RAW+WAR round 0"))
+                << "dstream wait must prevent overwriting shared_buf while compute_stream reads pat_a";
+            expect(u32_equal(got_b, expected_transform(pat_b, 0x55667788u, kSpinIters),
+                             "event RAW+WAR round 1"))
+                << "compute_stream wait must observe pat_b after dstream completes";
+        }
+
+        // 9b. Single `Event` WAW hazard (compute slow-fill -> dstream wait +
+        // overwrite -> compute wait + readback), exercising both FileSource and
+        // MemorySource on the same AnySource stream with zero host sync.
+        {
+            LUISA_INFO("DStorage event sync 9b: Event WAW file+memory...");
+            auto evt = device.create_event();
+            auto shared_buf = device.create_buffer<uint32_t>(kLargeElems);
+            auto out_file_buf = device.create_buffer<uint32_t>(kLargeElems);
+            auto out_mem_buf = device.create_buffer<uint32_t>(kLargeElems);
+            luisa::vector<uint32_t> got_file(kLargeElems);
+            luisa::vector<uint32_t> got_mem(kLargeElems);
+
+            compute_stream << fill_shader(shared_buf, 0x55555555u, kSpinIters).dispatch(kLargeElems)
+                           << evt.signal();
+            dstream << evt.wait()
+                    << file_a.copy_to(shared_buf)
+                    << evt.signal();
+            compute_stream << evt.wait()
+                           << shared_buf.view().copy_to(out_file_buf.view())
+                           << fill_shader(shared_buf, 0xaaaaaaaau, kSpinIters).dispatch(kLargeElems)
+                           << evt.signal();
+            dstream << evt.wait()
+                    << pinned_b.copy_to(shared_buf)
+                    << evt.signal();
+            compute_stream << evt.wait()
+                           << shared_buf.view().copy_to(out_mem_buf.view())
+                           << out_file_buf.copy_to(luisa::span{got_file})
+                           << out_mem_buf.copy_to(luisa::span{got_mem})
+                           << synchronize();
+
+            expect(u32_equal(got_file, bytes_to_u32(pat_a), "event WAW file->buffer"))
+                << "dstream wait (file) must run after compute_stream fill_shader";
+            expect(u32_equal(got_mem, bytes_to_u32(pat_b), "event WAW pinned->buffer"))
+                << "dstream wait (pinned memory) must run after compute_stream fill_shader";
+        }
+
+        // 9c. `TimelineEvent` 4-round ping-pong pipeline alternating FileSource
+        // and MemorySource on one reused GPU buffer with zero host sync in the loop.
+        {
+            LUISA_INFO("DStorage event sync 9c: TimelineEvent 4-round ping-pong...");
+            auto timeline = device.create_timeline_event();
+            auto shared_buf = device.create_buffer<uint32_t>(kLargeElems);
+            luisa::vector<Buffer<uint32_t>> out_bufs;
+            out_bufs.reserve(4u);
+            for (size_t r = 0u; r < 4u; ++r) {
+                out_bufs.emplace_back(device.create_buffer<uint32_t>(kLargeElems));
+            }
+            const DStorageFile *sources[4]{&file_a, &pinned_b, &file_c, &pinned_d};
+            luisa::span<const uint8_t> expected_src[4]{pat_a, pat_b, pat_c, pat_d};
+            const uint32_t keys[4]{0x10203040u, 0x20304050u, 0x30405060u, 0x40506070u};
+
+            for (uint64_t r = 0u; r < 4u; ++r) {
+                if (r > 0u) {
+                    dstream << timeline.wait(2u * r);
+                }
+                dstream << sources[r]->copy_to(shared_buf)
+                        << timeline.signal(2u * r + 1u);
+                compute_stream << timeline.wait(2u * r + 1u)
+                               << transform_shader(shared_buf, out_bufs[r], keys[r], kSpinIters).dispatch(kLargeElems)
+                               << timeline.signal(2u * r + 2u);
+            }
+
+            luisa::vector<luisa::vector<uint32_t>> got(4u);
+            for (size_t r = 0u; r < 4u; ++r) {
+                got[r].resize(kLargeElems);
+                compute_stream << out_bufs[r].copy_to(luisa::span{got[r]});
+            }
+            compute_stream << synchronize();
+
+            for (size_t r = 0u; r < 4u; ++r) {
+                expect(u32_equal(got[r], expected_transform(expected_src[r], keys[r], kSpinIters),
+                                 luisa::format("timeline ping-pong round {}", r)))
+                    << "4-round TimelineEvent device-only ping-pong must preserve every round's data";
+            }
+        }
+
+        // 9d. Multi-stream wait (`compute_stream` + `copy_stream` -> `dstream`
+        // waits on BOTH events) and pure wait->signal event relay on `dstream`,
+        // zero host sync.
+        {
+            LUISA_INFO("DStorage event sync 9d: multi-stream wait + relay...");
+            constexpr size_t kSmallBytes = 256ull << 10;
+            constexpr uint32_t kSmallElems = static_cast<uint32_t>(kSmallBytes / sizeof(uint32_t));
+            auto copy_stream = device.create_stream(StreamTag::COPY);
+            auto evt_compute = device.create_event();
+            auto evt_copy = device.create_event();
+            auto evt_done = device.create_event();
+            auto buf1 = device.create_buffer<uint32_t>(kSmallElems);
+            auto buf2 = device.create_buffer<uint32_t>(kSmallElems);
+            auto host_junk = luisa::vector<uint32_t>(kSmallElems, 0x77777777u);
+            luisa::vector<uint32_t> got1(kSmallElems);
+            luisa::vector<uint32_t> got2(kSmallElems);
+
+            compute_stream << fill_shader(buf1, 0x11111111u, kSpinIters).dispatch(kSmallElems)
+                           << evt_compute.signal();
+            copy_stream << buf2.copy_from(luisa::span{host_junk})
+                        << evt_copy.signal();
+            dstream << evt_compute.wait()
+                    << evt_copy.wait()
+                    << file_a.view(0u, kSmallBytes).copy_to(buf1)
+                    << file_b.view(0u, kSmallBytes).copy_to(buf2)
+                    << evt_done.signal();
+            compute_stream << evt_done.wait()
+                           << buf1.copy_to(luisa::span{got1})
+                           << buf2.copy_to(luisa::span{got2})
+                           << synchronize();
+
+            expect(u32_equal(got1, bytes_to_u32(luisa::span{pat_a.data(), kSmallBytes}),
+                             "multi-wait buf1"))
+                << "dstream multi-event wait must order after compute_stream";
+            expect(u32_equal(got2, bytes_to_u32(luisa::span{pat_b.data(), kSmallBytes}),
+                             "multi-wait buf2"))
+                << "dstream multi-event wait must order after copy_stream";
+
+            // Pure event relay: compute_stream -> evt_in -> dstream -> evt_out -> copy_stream
+            auto evt_in = device.create_event();
+            auto evt_out = device.create_event();
+            luisa::vector<uint32_t> got_relay(kSmallElems);
+            compute_stream << fill_shader(buf1, 0x33333333u, kSpinIters).dispatch(kSmallElems)
+                           << evt_in.signal();
+            dstream << evt_in.wait() << evt_out.signal();
+            copy_stream << evt_out.wait()
+                        << buf1.copy_to(luisa::span{got_relay})
+                        << synchronize();
+
+            expect(u32_equal(got_relay, expected_fill(kSmallElems, 0x33333333u, kSpinIters),
+                             "dstream event wait->signal relay"))
+                << "dstream wait()->signal() relay must preserve GPU ordering without host sync";
+        }
+
+        // 9e. Device-only `Event` synchronization for Texture2D (compute_stream
+        // writes image -> signal -> dstream waits + overwrites image -> signal
+        // -> compute_stream waits + reads back), zero host sync.
+        {
+            LUISA_INFO("DStorage event sync 9e: Texture2D Event sync...");
+            constexpr uint32_t w = 256u, h = 256u;
+            auto tex_src = make_texture_source(PixelStorage::BYTE4, uint3{w, h, 1u});
+            auto tex_path = write_file("event_sync_tex.bin", tex_src.padded);
+            auto tex_file = ext->open_file(tex_path.string());
+            expect(static_cast<bool>(tex_file));
+            auto image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(w, h));
+            auto sentinel = luisa::vector<uint8_t>(w * h * 4u, 0xeeu);
+            auto evt_c2d = device.create_event();
+            auto evt_d2c = device.create_event();
+            luisa::vector<uint8_t> got_tex(w * h * 4u);
+
+            compute_stream << image.copy_from(luisa::span{sentinel})
+                           << evt_c2d.signal();
+            dstream << evt_c2d.wait()
+                    << tex_file.copy_to(image)
+                    << evt_d2c.signal();
+            compute_stream << evt_d2c.wait()
+                           << image.copy_to(luisa::span{got_tex})
+                           << synchronize();
+
+            expect(bytes_equal(got_tex, tex_src.tight, "event device-only texture"))
+                << "device-only Event wait/signal must order texture copies on dstream";
+        }
+
+        // 9f. Dedicated FileSource-only and MemorySource-only streams with
+        // device-only `Event` signal & wait.
+        {
+            LUISA_INFO("DStorage event sync 9f: dedicated FileSource/MemorySource streams...");
+            DStorageStreamOption file_opt;
+            file_opt.source = DStorageStreamSource::FileSource;
+            file_opt.staging_buffer_size = kStagingBufferSize;
+            auto file_stream = ext->create_stream(file_opt);
+
+            DStorageStreamOption mem_opt;
+            mem_opt.source = DStorageStreamSource::MemorySource;
+            mem_opt.staging_buffer_size = kStagingBufferSize;
+            auto mem_stream = ext->create_stream(mem_opt);
+
+            expect(static_cast<bool>(file_stream) && static_cast<bool>(mem_stream));
+            auto evt = device.create_event();
+            auto shared_buf = device.create_buffer<uint32_t>(kLargeElems);
+            auto out_a = device.create_buffer<uint32_t>(kLargeElems);
+            auto out_b = device.create_buffer<uint32_t>(kLargeElems);
+            luisa::vector<uint32_t> got_a(kLargeElems);
+            luisa::vector<uint32_t> got_b(kLargeElems);
+
+            compute_stream << fill_shader(shared_buf, 0x99999999u, kSpinIters).dispatch(kLargeElems)
+                           << evt.signal();
+            file_stream << evt.wait()
+                        << file_c.copy_to(shared_buf)
+                        << evt.signal();
+            compute_stream << evt.wait()
+                           << transform_shader(shared_buf, out_a, 0xdead0001u, kSpinIters).dispatch(kLargeElems)
+                           << evt.signal();
+            mem_stream << evt.wait()
+                       << pinned_d.copy_to(shared_buf)
+                       << evt.signal();
+            compute_stream << evt.wait()
+                           << transform_shader(shared_buf, out_b, 0xdead0002u, kSpinIters).dispatch(kLargeElems)
+                           << out_a.copy_to(luisa::span{got_a})
+                           << out_b.copy_to(luisa::span{got_b})
+                           << synchronize();
+
+            expect(u32_equal(got_a, expected_transform(pat_c, 0xdead0001u, kSpinIters),
+                             "dedicated FileSource event sync"))
+                << "dedicated FileSource stream must support device-only wait/signal";
+            expect(u32_equal(got_b, expected_transform(pat_d, 0xdead0002u, kSpinIters),
+                             "dedicated MemorySource event sync"))
+                << "dedicated MemorySource stream must support device-only wait/signal";
+        }
     }
 
     // ---- 10. repeatability (staging reuse) ---------------------------------

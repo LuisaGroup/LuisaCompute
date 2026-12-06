@@ -30,6 +30,7 @@ ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamO
     opt.func = static_cast<StreamFunc>(
         luisa::to_underlying(StreamFunc::Custom) |
         luisa::to_underlying(StreamFunc::Signal) |
+        luisa::to_underlying(StreamFunc::Wait) |
         luisa::to_underlying(StreamFunc::Sync));
     opt.supported_custom.emplace(to_underlying(CustomCommandUUID::DSTORAGE_READ));
     Device::add_custom_stream(p.handle, std::move(opt));

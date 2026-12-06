@@ -1,6 +1,7 @@
 #pragma once
 #include <dstorage/dstorage.h>
 #include <DXRuntime/Device.h>
+#include <luisa/core/blob.h>
 #include <luisa/vstl/lockfree_array_queue.h>
 #include <DXRuntime/DxPtr.h>
 #include <DXApi/CmdQueueBase.h>
@@ -42,7 +43,7 @@ void dstorage_split_texture_region(
     luisa::compute::PixelStorage storage,
     uint32_t const *offset, uint32_t const *size,
     size_t staging_buffer_size,
-    vstd::vector<DStorageTextureSubRegion> &result) noexcept;
+    luisa::DefaultBlob<alignof(DStorageTextureSubRegion)> &result) noexcept;
 
 class DStorageCommandQueue : public CmdQueueBase {
     /// Callback work item: wait for the native queues of this submission and
@@ -80,6 +81,8 @@ class DStorageCommandQueue : public CmdQueueBase {
     DStorageExtImpl *_ext{nullptr};
     ComPtr<IDStorageQueue2> _file_queue;
     ComPtr<IDStorageQueue2> _memory_queue;
+    ComPtr<IDStorageQueue3> _file_queue3;
+    ComPtr<IDStorageQueue3> _memory_queue3;
     luisa::compute::DStorageStreamSource _source_hint;
     // Persistent fences: one per native queue, signalled with the submission
     // frame of every `Execute` that used that queue.  Replaces the per-submit
@@ -90,24 +93,47 @@ class DStorageCommandQueue : public CmdQueueBase {
     std::atomic_uint64_t _last_memory_submitted{0u};
     std::atomic_uint64_t _last_callback_frame{0u};
     std::atomic_uint64_t _executed_callback_frame{0u};
+    // Device-side fence waits queued through `Wait()` and attached to subsequent
+    // DirectStorage submissions via `IDStorageQueue3::EnqueueRequests`.  When
+    // multiple distinct fences must be joined, or a `Wait()` is followed by
+    // `Signal()` with no intervening requests, or an AnySource `Signal()` must
+    // join both native queues, `_join_queue` performs the join purely on the GPU.
+    struct PendingWait {
+        ComPtr<ID3D12Fence> fence;
+        uint64_t value{0u};
+    };
+    vstd::vector<PendingWait> _pending_waits;
+    bool _wait_uncovered{false};
+    ComPtr<ID3D12CommandQueue> _join_queue;
+    ComPtr<ID3D12Fence> _join_fence;
+    std::atomic_uint64_t _last_join_submitted{0u};
+    bool _queue3_wait_warned{false};
     // Whether a native queue holds work that no fence signal has covered yet.
     // `Signal` only signals queues that are actually in flight so an idle queue
     // (e.g. the memory queue of an AnySource stream serving a file read) cannot
     // advance the shared fence ahead of the real work.
     bool _file_pending{false};
     bool _memory_pending{false};
-    bool _signal_join_warned{false};
     vstd::SingleThreadArrayQueue<CallbackEvent> executedAllocators;
     // Guards the producer/consumer hand-off of `executedAllocators`, the
     // `_last/_executed_callback_frame` bookkeeping and the idle wait below.
     std::mutex _cb_mtx;
     std::condition_variable _cb_cv;
     std::condition_variable _cb_done_cv;
+    // Sub-regions of the texture request currently being expanded into native
+    // requests.  A blob instead of a fresh `vstd::vector` per request, so
+    // growing it never zero-initializes entries that are overwritten right
+    // away.  Guarded by `exec_mtx`.
+    luisa::DefaultBlob<alignof(DStorageTextureSubRegion)> _texture_sub_regions;
+    void _ensure_join_queue_locked();
+    void _prune_completed_waits_locked();
+    std::pair<ID3D12Fence *, UINT64> _resolve_wait_fence_locked();
     void ExecuteThread();
 
 public:
     size_t staging_buffer_size = DSTORAGE_STAGING_BUFFER_SIZE_32MB;
     void Signal(ID3D12Fence *fence, UINT64 value);
+    void Wait(ID3D12Fence *fence, UINT64 value);
     uint64_t LastFrame() const { return lastFrame; }
     DStorageCommandQueue(DStorageExtImpl *ext,
                          IDStorageFactory *factory,

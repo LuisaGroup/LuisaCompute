@@ -6,6 +6,7 @@
 #include <nvtx3/nvToolsExtCuda.h>
 
 #include <luisa/runtime/rhi/command.h>
+#include <luisa/core/blob.h>
 #include <luisa/backends/ext/dstorage_cmd.h>
 #include "cuda_stream.h"
 
@@ -38,6 +39,10 @@ private:
     // Direct-storage reads are queued here and emitted in batches; every other
     // command (and commit()) flushes this queue first to preserve stream order.
     luisa::fixed_vector<PendingDStorageCopy, 16u> _pending_dstorage_copies;
+    // Descriptor arrays of one `cuMemcpyBatchAsync` flush live here instead of
+    // in three per-flush heap vectors.  The arena is lazy, so a stream that
+    // never issues a batched direct-storage copy allocates nothing.
+    luisa::BlobArena _dstorage_batch_arena;
     // Seeded from the stream at the start of a submission and advanced after
     // every command, so the launch policy always sees the true predecessor of
     // the grid it is about to launch.

@@ -721,11 +721,16 @@ bool LCDevice::is_event_completed(uint64_t handle, uint64_t fence) const noexcep
 }
 void LCDevice::wait_event(uint64 handle, uint64 stream_handle, uint64_t fence) noexcept {
     auto queue = reinterpret_cast<CmdQueueBase *>(stream_handle);
-    if (queue->tag() != CmdQueueTag::MainCmd) [[unlikely]] {
-        LUISA_ERROR("Wait command not allowed in Direct-Storage.");
+    switch (queue->tag()) {
+        case CmdQueueTag::MainCmd:
+            reinterpret_cast<LCEvent *>(handle)->wait(
+                &reinterpret_cast<LCCmdBuffer *>(stream_handle)->queue, fence);
+            break;
+        case CmdQueueTag::DStorage:
+            reinterpret_cast<LCEvent *>(handle)->wait(
+                reinterpret_cast<DStorageCommandQueue *>(stream_handle), fence);
+            break;
     }
-    reinterpret_cast<LCEvent *>(handle)->wait(
-        &reinterpret_cast<LCCmdBuffer *>(stream_handle)->queue, fence);
 }
 void LCDevice::synchronize_event(uint64 handle, uint64_t fence) noexcept {
     reinterpret_cast<LCEvent *>(handle)->sync(fence);

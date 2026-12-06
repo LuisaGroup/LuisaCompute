@@ -2334,6 +2334,33 @@ luisa::BinaryBlob b2(std::move(blob)); b3 = std::move(b2);
 // move the blob into a luisa::move_only_function disposer you control.
 ```
 
+### Blob & BlobArena
+
+**Header**: `<luisa/core/blob.h>`. `luisa::Blob` is a binary host container (like `luisa::vector<std::byte>`) that **never zero-initializes**: construction, `resize(n)` and `enlarge_by(n)` leave bytes uninitialized — use `zero()`, `fill(v)` or `resize(n, v)` when fill is needed. First template parameter picks the storage mode:
+
+- `Default` — `luisa::Blob<>` == `luisa::DefaultBlob<Align = 16>`: owning aligned heap buffer via `luisa::allocate_with_allocator`, grows by doubling.
+- `Arena` — `luisa::Blob<luisa::BlobAllocatorType::Arena>` == `luisa::ArenaBlob<Align = 16>`: aligned fragments carved from a `luisa::BlobArena`; construct with `Blob{arena, size}` or rebind with `bind_arena(arena)`. The arena owns the memory, the blob never frees it.
+- `Fixed` — `luisa::Blob<luisa::BlobAllocatorType::Fixed, N>` == `luisa::FixedBlob<N, Align = 16>`: inline storage, **zero heap allocation**; exceeding `N` asserts.
+
+```cpp
+luisa::Blob<> b(1024);                 // 1024 uninitialized bytes
+b.reserve(4096); b.resize(2048);       // capacity / size (new bytes uninitialized)
+std::byte *p = b.enlarge_by(64);       // grow by 64 uninitialized bytes
+b.append(src, n); b.append(bytes);     // span<const std::byte>; alias-safe (memmove)
+b.assign(src, n); b.clear();           // replace contents / size = 0 (keeps capacity)
+b.zero(); b.fill(std::byte{0xff}); b.resize(100, std::byte{0xff});
+b.reset();                             // Default: frees buffer; Arena: drops fragment
+std::byte *d = b.data(); size_t n = b.size();
+auto sp = b.span(); auto sub = b.subspan(8, 16);
+auto f = b.as_span<float>();           // trivially copyable, size % sizeof(T) == 0
+
+luisa::BlobArena arena;                // lazy, 64 KiB blocks, NOT thread-safe
+luisa::ArenaBlob<> a{arena, 256};      // bound fragment, 16 B aligned
+arena.reset();                         // rewind slabs: memory reused, no heap traffic
+arena.release();                       // free all slabs
+luisa::FixedBlob<256> s;               // inline, no heap allocation
+```
+
 ### Clock
 
 **Header**: `<luisa/core/clock.h>`
