@@ -15,6 +15,38 @@ namespace DStorageCommandQueue_detail {
            static_cast<luisa::compute::CustomCommand const *>(cmd)->custom_cmd_uuid() ==
                luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_READ);
 }
+/// Publish `value` into `target` if it is larger (monotonic "last frame"
+/// bookkeeping shared between the submitting thread and the callback thread).
+/// Returns whether `target` actually changed.
+bool dstorage_publish_max(std::atomic_uint64_t &target, uint64_t value) noexcept {
+    auto prev = target.load(std::memory_order_relaxed);
+    while (prev < value) {
+        if (target.compare_exchange_weak(prev, value,
+                                         std::memory_order_release,
+                                         std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+/// Whether `next` starts exactly where `base + offset` ends.
+[[nodiscard]] bool dstorage_is_adjacent(void const *base, size_t offset, void const *next) noexcept {
+    return reinterpret_cast<uintptr_t>(base) + offset == reinterpret_cast<uintptr_t>(next);
+}
+/// Chunk size used for *uncompressed* requests: a quarter of the staging ring
+/// so DirectStorage can keep several staging entries in flight instead of
+/// stop-and-go serializing one ring-sized request.  Clamped to [1 MiB, 16 MiB]
+/// and never larger than the staging buffer itself (so a small staging buffer
+/// is never split further than before).  `0` means "do not split".
+[[nodiscard]] size_t dstorage_pipeline_chunk_size(size_t staging_bytes) noexcept {
+    if (staging_bytes == 0u) { return 0u; }
+    // 1 MiB keeps a 1 MiB staging buffer unsplit; 16 MiB pipelines a 64 MiB ring 4x.
+    constexpr size_t kMinPipelineChunk = 1ull << 20;
+    constexpr size_t kMaxPipelineChunk = 16ull << 20;
+    auto quarter = staging_bytes / 4u;
+    auto clamped = std::clamp(quarter, kMinPipelineChunk, kMaxPipelineChunk);
+    return std::min(clamped, staging_bytes);
+}
 }  // namespace DStorageCommandQueue_detail
 }// namespace
 
@@ -73,82 +105,83 @@ void dstorage_split_texture_region(
 }
 
 void DStorageCommandQueue::ExecuteThread() {
-    while (enabled || executedAllocators.length() != 0) {
-        uint64_t fence;
-        bool wakeupThread;
-        auto max_fence = [&]() {
-            uint64 prev_value = executedFrame;
-            while (prev_value < fence && !executedFrame.compare_exchange_weak(prev_value, fence)) {
-                std::this_thread::yield();
-            }
-        };
-        auto ExecuteAllocator = [&](WaitQueueHandle const &b) {
-            for (auto handle : b.handles) {
-                if (handle) {
-                    WaitForSingleObject(handle, INFINITE);
-                    CloseHandle(handle);
-                }
-            }
-            if (wakeupThread) {
-                max_fence();
-            }
-        };
-        auto ExecuteCallbacks = [&](auto &vec) {
-            for (auto &&i : vec) {
-                i();
-            }
-            if (wakeupThread) {
-                max_fence();
-            }
-        };
-        auto ExecuteEvent = [&](auto &evt) {
-            device->wait_fence(evt->fence(), fence);
-            {
-                std::lock_guard lck(evt->event_mtx);
-                const auto next_val = std::max<uint64_t>(
-                    fence, evt->finished_event.load(std::memory_order_relaxed));
-                evt->finished_event.store(next_val, std::memory_order_release);
-            }
-            evt->finished_event.notify_all();
-            if (wakeupThread) {
-                executedFrame++;
-            }
-            // Last touch of `evt`: give back the reference `AddEvent` took. It may
-            // destroy the event, which is the retirement the frontend relies on.
-            evt->release();
-        };
-        while (true) {
-            vstd::optional<CallbackEvent> b;
-            {
-                std::lock_guard lck{mtx};
-                b = executedAllocators.dequeue();
-            }
-            if (!b) break;
-            fence = b->fence;
-            wakeupThread = b->wakeupThread;
-            b->evt.multi_visit(
-                ExecuteAllocator,
-                ExecuteCallbacks,
-                ExecuteEvent);
+    auto PublishCompletion = [this](uint64_t frame) {
+        bool changed = false;
+        {
+            // Publish under the mutex so a concurrent `Complete()` cannot miss
+            // the wake-up (checked-then-wait pattern).
+            std::lock_guard lck{_cb_mtx};
+            changed = DStorageCommandQueue_detail::dstorage_publish_max(
+                _executed_callback_frame, frame);
         }
-        while (enabled && executedAllocators.length() == 0) {
-            std::this_thread::yield();
+        if (changed) { _cb_done_cv.notify_all(); }
+    };
+    auto ExecuteCallbacks = [&](CallbackWork &work) {
+        // Wait for *this* submission's work on every native queue it used.
+        if (work.file_fence > 0u && _file_fence) {
+            device->wait_fence(_file_fence.Get(), work.file_fence);
         }
+        if (work.memory_fence > 0u && _memory_fence) {
+            device->wait_fence(_memory_fence.Get(), work.memory_fence);
+        }
+        for (auto &&f : work.funcs) {
+            f();
+        }
+    };
+    auto ExecuteEvent = [&](LCEvent const *evt, uint64_t value) {
+        device->wait_fence(evt->fence(), value);
+        {
+            std::lock_guard lck(evt->event_mtx);
+            const auto next_val = std::max<uint64_t>(
+                value, evt->finished_event.load(std::memory_order_relaxed));
+            evt->finished_event.store(next_val, std::memory_order_release);
+        }
+        evt->finished_event.notify_all();
+        // Last touch of `evt`: give back the reference `AddEvent` took. It may
+        // destroy the event, which is the retirement the frontend relies on.
+        evt->release();
+    };
+    for (;;) {
+        vstd::optional<CallbackEvent> work;
+        {
+            std::unique_lock lck{_cb_mtx};
+            // Sleep instead of spinning: the submitting thread notifies us.
+            _cb_cv.wait(lck, [this] {
+                return !enabled.load(std::memory_order_acquire) ||
+                       executedAllocators.length() != 0u;
+            });
+            work = executedAllocators.dequeue();
+        }
+        if (!work) {
+            if (!enabled.load(std::memory_order_acquire)) { return; }
+            continue;
+        }
+        auto frame = work->frame;
+        auto value = work->value;
+        work->evt.multi_visit(
+            ExecuteCallbacks,
+            [&](LCEvent const *evt) { ExecuteEvent(evt, value); });
+        PublishCompletion(frame);
     }
 }
 void DStorageCommandQueue::AddEvent(LCEvent const *evt, uint64_t fenceIdx) {
-    ++lastFrame;
+    auto curFrame = ++lastFrame;
     // Hold the event until this callback has published into it: the frontend may
     // destroy the event right after queuing the signal (see `LCEvent::_ref_count`).
     evt->retain();
-    mtx.lock();
-    executedAllocators.enqueue(evt, fenceIdx, true);
-    mtx.unlock();
+    {
+        std::lock_guard lck{_cb_mtx};
+        DStorageCommandQueue_detail::dstorage_publish_max(_last_callback_frame, curFrame);
+        executedAllocators.enqueue(evt, curFrame, fenceIdx);
+    }
+    _cb_cv.notify_one();
 }
 uint64_t DStorageCommandQueue::Execute(
     vstd::span<const luisa::unique_ptr<luisa::compute::Command>> commands,
     luisa::vector<luisa::move_only_function<void()>> &&funcs) {
-    WaitQueueHandle waitQueueHandle;
+    uint64_t curFrame = 0u;
+    uint64_t wait_file_fence = 0u;
+    uint64_t wait_memory_fence = 0u;
     {
         std::lock_guard lck{exec_mtx};
         bool used_file = false;
@@ -185,6 +218,121 @@ uint64_t DStorageCommandQueue::Execute(
                     what, bytes, staging_buffer_size);
             }
         };
+        // Uncompressed buffer/memory copies are first *coalesced* into one
+        // contiguous run and only then split into pipelined chunks.  Without
+        // this, 1024 adjacent 4 KiB requests would become 1024 tiny native
+        // requests (queue/notification overhead per request) instead of a
+        // handful of 1..16 MiB ones.
+        struct PendingRun {
+            bool active{false};
+            bool from_file{false};
+            bool dst_is_buffer{true};
+            IDStorageFile *file{nullptr};
+            std::byte const *memory_base{nullptr};// base + src_offset of the run start
+            size_t src_offset{0u};                // offset from the file start
+            ID3D12Resource *dst_resource{nullptr};
+            size_t dst_offset{0u};
+            std::byte *dst_memory{nullptr};
+            size_t total_bytes{0u};
+        };
+        PendingRun pending{};
+        // Quarter-of-staging chunks keep several staging entries in flight.
+        auto pipeline_chunk = DStorageCommandQueue_detail::dstorage_pipeline_chunk_size(staging_buffer_size);
+        auto chunk_limit = pipeline_chunk == 0u ? std::numeric_limits<size_t>::max() : pipeline_chunk;
+        auto flush_pending = [&]() {
+            if (!pending.active || pending.total_bytes == 0u) {
+                pending = PendingRun{};
+                return;
+            }
+            // DirectStorage treats `UncompressedSize == 0` as "source size" for
+            // uncompressed requests, which is exactly what we want here.
+            DSTORAGE_REQUEST request{};
+            if (pending.from_file) {
+                request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+                request.Source.File.Source = pending.file;
+            } else {
+                request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
+            }
+            if (pending.dst_is_buffer) {
+                request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_BUFFER;
+                request.Destination.Buffer.Resource = pending.dst_resource;
+            } else {
+                request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_MEMORY;
+            }
+            size_t consumed = 0u;
+            while (consumed < pending.total_bytes) {
+                auto chunk = std::min(pending.total_bytes - consumed, chunk_limit);
+                if (pending.from_file) {
+                    request.Source.File.Offset = pending.src_offset + consumed;
+                    request.Source.File.Size = chunk;
+                } else {
+                    request.Source.Memory.Source = pending.memory_base + consumed;
+                    request.Source.Memory.Size = chunk;
+                }
+                if (pending.dst_is_buffer) {
+                    request.Destination.Buffer.Offset = pending.dst_offset + consumed;
+                    request.Destination.Buffer.Size = chunk;
+                } else {
+                    request.Destination.Memory.Buffer = pending.dst_memory + consumed;
+                    request.Destination.Memory.Size = chunk;
+                }
+                enqueue_request(request);
+                consumed += chunk;
+            }
+            pending = PendingRun{};
+        };
+        auto transfer_uncompressed = [&](bool dst_is_buffer,
+                                         ID3D12Resource *dst_resource,
+                                         size_t dst_offset,
+                                         std::byte *dst_memory,
+                                         size_t bytes,
+                                         bool from_file,
+                                         IDStorageFile *src_file,
+                                         std::byte const *memory_base,
+                                         size_t src_offset) {
+            if (bytes == 0u) { return; }
+            auto can_extend = pending.active &&
+                              pending.from_file == from_file &&
+                              pending.dst_is_buffer == dst_is_buffer;
+            if (can_extend) {
+                if (from_file) {
+                    can_extend = pending.file == src_file &&
+                                 pending.src_offset + pending.total_bytes == src_offset;
+                } else {
+                    can_extend = DStorageCommandQueue_detail::dstorage_is_adjacent(
+                        pending.memory_base, pending.total_bytes, memory_base);
+                }
+            }
+            if (can_extend) {
+                if (dst_is_buffer) {
+                    can_extend = pending.dst_resource == dst_resource &&
+                                 pending.dst_offset + pending.total_bytes == dst_offset;
+                } else {
+                    can_extend = DStorageCommandQueue_detail::dstorage_is_adjacent(
+                        pending.dst_memory, pending.total_bytes, dst_memory);
+                }
+            }
+            if (can_extend) {
+                pending.total_bytes += bytes;
+                return;
+            }
+            flush_pending();
+            pending.active = true;
+            pending.from_file = from_file;
+            pending.dst_is_buffer = dst_is_buffer;
+            pending.file = src_file;
+            pending.memory_base = memory_base;
+            pending.src_offset = src_offset;
+            pending.dst_resource = dst_resource;
+            pending.dst_offset = dst_offset;
+            pending.dst_memory = dst_memory;
+            pending.total_bytes = bytes;
+        };
+        // Memory sources usually come from one pinned range: cache the lookup so
+        // a batch of requests does not take the extension lock 1024 times.
+        constexpr uint64_t kNoPinnedHandle = std::numeric_limits<uint64_t>::max();
+        auto pinned_cache_handle = kNoPinnedHandle;
+        size_t pinned_cache_size = 0u;
         for (auto &&i : commands) {
             if (!DStorageCommandQueue_detail::dstorage_is_read_command(i.get())) [[unlikely]] {
                 LUISA_ERROR_WITH_LOCATION("Only DStorage commands are allowed in this stream.");
@@ -192,17 +340,12 @@ uint64_t DStorageCommandQueue::Execute(
             auto cmd = static_cast<luisa::compute::DStorageReadCommand const *>(i.get());
             auto compressed = cmd->is_compressed();
             auto transfer = cmd->effective_transfer_size();
-            auto required = cmd->required_source_size_bytes();
-            DSTORAGE_REQUEST request{};
-            if (compressed) {
-                request.Options.CompressionFormat =
-                    DSTORAGE_COMPRESSION_FORMAT::DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
-            }
             // ---- bind the source -------------------------------------------
             size_t src_offset = 0u;
             size_t src_size = 0u;
             bool from_file = false;
             std::byte const *memory_base = nullptr;
+            IDStorageFile *src_file = nullptr;
             luisa::visit(
                 [&]<typename T>(T const &s) {
                     src_offset = s.offset_bytes;
@@ -221,9 +364,7 @@ uint64_t DStorageCommandQueue::Execute(
                                      "DStorage file source out of range: offset {} + size {} "
                                      "exceeds file size {}.",
                                      src_offset, src_size, file->size_bytes);
-                        request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
-                        request.Source.File.Source = file->file.Get();
-                        request.Source.File.Offset = src_offset;
+                        src_file = file->file.Get();
                     } else {
                         auto base = reinterpret_cast<std::byte const *>(s.handle);
                         if (base == nullptr) [[unlikely]] {
@@ -232,7 +373,14 @@ uint64_t DStorageCommandQueue::Execute(
                                 "is invalid).");
                         }
                         if (_ext != nullptr) {
-                            auto pinned = _ext->pinned_memory_size(s.handle);
+                            size_t pinned = 0u;
+                            if (pinned_cache_handle == s.handle) {
+                                pinned = pinned_cache_size;
+                            } else {
+                                pinned = _ext->pinned_memory_size(s.handle);
+                                pinned_cache_handle = s.handle;
+                                pinned_cache_size = pinned;
+                            }
                             if (pinned != 0u) {
                                 LUISA_ASSERT(src_offset <= pinned &&
                                                  src_size <= pinned - src_offset,
@@ -241,19 +389,32 @@ uint64_t DStorageCommandQueue::Execute(
                                              src_offset, src_size, pinned);
                             }
                         }
-                        memory_base = base;
-                        request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
-                        request.Source.Memory.Source = base;
+                        memory_base = base + src_offset;
                     }
                 },
                 cmd->source());
-            auto set_source_chunk = [&](size_t consumed, size_t bytes) {
+            auto init_request = [&]() {
+                DSTORAGE_REQUEST req{};
+                if (compressed) {
+                    req.Options.CompressionFormat =
+                        DSTORAGE_COMPRESSION_FORMAT::DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+                }
                 if (from_file) {
-                    request.Source.File.Offset = src_offset + consumed;
-                    request.Source.File.Size = bytes;
+                    req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+                    req.Source.File.Source = src_file;
                 } else {
-                    request.Source.Memory.Source = memory_base + consumed;
-                    request.Source.Memory.Size = bytes;
+                    req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
+                    req.Source.Memory.Source = memory_base;
+                }
+                return req;
+            };
+            auto set_source_chunk = [&](DSTORAGE_REQUEST &req, size_t consumed, size_t bytes) {
+                if (from_file) {
+                    req.Source.File.Offset = src_offset + consumed;
+                    req.Source.File.Size = bytes;
+                } else {
+                    req.Source.Memory.Source = memory_base + consumed;
+                    req.Source.Memory.Size = bytes;
                 }
             };
 
@@ -262,9 +423,9 @@ uint64_t DStorageCommandQueue::Execute(
                 [&]<typename T>(T const &dst) {
                     if constexpr (std::is_same_v<T, luisa::compute::DStorageReadCommand::BufferRequest>) {
                         auto *buffer = reinterpret_cast<Buffer *>(dst.handle);
-                        request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_BUFFER;
-                        request.Destination.Buffer.Resource = buffer->GetResource();
                         if (compressed) {
+                            flush_pending();
+                            auto request = init_request();
                             // Compressed requests are *not* byte-sliceable: the
                             // source is one contiguous compressed blob and the
                             // destination gets the whole decompressed payload.
@@ -274,24 +435,22 @@ uint64_t DStorageCommandQueue::Execute(
                             auto uncompressed = dst.size_bytes;
                             check_staging(uncompressed, "uncompressed size");
                             check_staging(src_size, "source size");
+                            request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_BUFFER;
+                            request.Destination.Buffer.Resource = buffer->GetResource();
                             request.Destination.Buffer.Offset = dst.offset_bytes;
                             request.Destination.Buffer.Size = uncompressed;
                             request.UncompressedSize = static_cast<UINT32>(uncompressed);
-                            set_source_chunk(0u, src_size);
+                            set_source_chunk(request, 0u, src_size);
                             enqueue_request(request);
                         } else {
-                            size_t consumed = 0u;
-                            while (consumed < transfer) {
-                                auto chunk = std::min(transfer - consumed,
-                                                      staging_buffer_size == 0u ? transfer : staging_buffer_size);
-                                request.Destination.Buffer.Offset = dst.offset_bytes + consumed;
-                                request.Destination.Buffer.Size = chunk;
-                                set_source_chunk(consumed, chunk);
-                                enqueue_request(request);
-                                consumed += chunk;
-                            }
+                            transfer_uncompressed(
+                                true, buffer->GetResource(), dst.offset_bytes, nullptr,
+                                transfer, from_file, src_file, memory_base, src_offset);
                         }
                     } else if constexpr (std::is_same_v<T, luisa::compute::DStorageReadCommand::TextureRequest>) {
+                        flush_pending();
+                        auto request = init_request();
+                        auto required = cmd->required_source_size_bytes();
                         auto *tex = reinterpret_cast<TextureBase *>(dst.handle);
                         auto region = luisa::make_uint3(dst.size[0], dst.size[1], dst.size[2]);
                         // DirectStorage requires the source to be the D3D12
@@ -316,7 +475,7 @@ uint64_t DStorageCommandQueue::Execute(
                                 dst.offset[1] + dst.size[1],
                                 dst.offset[2] + dst.size[2]};
                             request.UncompressedSize = static_cast<UINT32>(padded);
-                            set_source_chunk(0u, src_size);
+                            set_source_chunk(request, 0u, src_size);
                             enqueue_request(request);
                         } else {
                             if (src_size < required) [[unlikely]] {
@@ -339,7 +498,7 @@ uint64_t DStorageCommandQueue::Execute(
                                     sub.offset[0] + sub.size[0],
                                     sub.offset[1] + sub.size[1],
                                     sub.offset[2] + sub.size[2]};
-                                set_source_chunk(consumed, sub.source_bytes);
+                                set_source_chunk(request, consumed, sub.source_bytes);
                                 enqueue_request(request);
                                 consumed += sub.source_bytes;
                             }
@@ -349,65 +508,91 @@ uint64_t DStorageCommandQueue::Execute(
                         if (data == nullptr) [[unlikely]] {
                             LUISA_ERROR_WITH_LOCATION("DStorage memory destination is null.");
                         }
-                        request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_MEMORY;
                         if (compressed) {
+                            flush_pending();
+                            auto request = init_request();
                             auto uncompressed = dst.size_bytes;
+                            request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_MEMORY;
                             request.Destination.Memory.Buffer = data;
                             request.Destination.Memory.Size = uncompressed;
                             request.UncompressedSize = static_cast<UINT32>(uncompressed);
-                            set_source_chunk(0u, src_size);
+                            set_source_chunk(request, 0u, src_size);
                             enqueue_request(request);
                         } else {
-                            size_t consumed = 0u;
-                            while (consumed < transfer) {
-                                auto chunk = std::min(transfer - consumed,
-                                                      staging_buffer_size == 0u ? transfer : staging_buffer_size);
-                                request.Destination.Memory.Buffer = data + consumed;
-                                request.Destination.Memory.Size = chunk;
-                                set_source_chunk(consumed, chunk);
-                                enqueue_request(request);
-                                consumed += chunk;
-                            }
+                            transfer_uncompressed(
+                                false, nullptr, 0u, data,
+                                transfer, from_file, src_file, memory_base, src_offset);
                         }
                     }
                 },
                 cmd->request());
         }
+        flush_pending();
+        // Frames are assigned *before* signalling so the values written into the
+        // D3D12 fences are strictly monotonic.
+        curFrame = ++lastFrame;
         if (used_file) {
-            auto handle = CreateEventEx(nullptr, nullptr, false, EVENT_ALL_ACCESS);
-            _file_queue->EnqueueSetEvent(handle);
+            _file_queue->EnqueueSignal(_file_fence.Get(), curFrame);
             _file_queue->Submit();
-            waitQueueHandle.handles.emplace_back(handle);
+            _last_file_submitted.store(curFrame, std::memory_order_release);
         }
         if (used_memory) {
-            auto handle = CreateEventEx(nullptr, nullptr, false, EVENT_ALL_ACCESS);
-            _memory_queue->EnqueueSetEvent(handle);
+            _memory_queue->EnqueueSignal(_memory_fence.Get(), curFrame);
             _memory_queue->Submit();
-            waitQueueHandle.handles.emplace_back(handle);
+            _last_memory_submitted.store(curFrame, std::memory_order_release);
         }
+        wait_file_fence = _last_file_submitted.load(std::memory_order_relaxed);
+        wait_memory_fence = _last_memory_submitted.load(std::memory_order_relaxed);
     }
-    bool callbackEmpty = funcs.empty();
-    auto curFrame = ++lastFrame;
+    // Fast path: nothing to run, so the callback thread is not involved at all.
+    if (funcs.empty()) { return curFrame; }
     {
-        std::unique_lock lck(mtx);
-        executedAllocators.enqueue(std::move(waitQueueHandle), curFrame, callbackEmpty);
-        if (!callbackEmpty) {
-            executedAllocators.enqueue(std::move(funcs), curFrame, true);
-        }
+        CallbackWork work;
+        work.file_fence = wait_file_fence;
+        work.memory_fence = wait_memory_fence;
+        work.funcs = std::move(funcs);
+        std::lock_guard lck{_cb_mtx};
+        DStorageCommandQueue_detail::dstorage_publish_max(_last_callback_frame, curFrame);
+        executedAllocators.enqueue(std::move(work), curFrame, 0u);
     }
+    _cb_cv.notify_one();
     return curFrame;
 }
 void DStorageCommandQueue::Complete(uint64_t fence) {
-    while (executedFrame < fence) {
-        std::this_thread::yield();
+    // Wait for the native queues directly on their persistent fences: no Win32
+    // event, no worker-thread hop.
+    if (_file_fence) {
+        auto f_submitted = _last_file_submitted.load(std::memory_order_acquire);
+        auto f_target = std::min(fence, f_submitted);
+        if (f_target > 0u) {
+            device->wait_fence(_file_fence.Get(), f_target);
+        }
     }
-    if (fence >= lastFrame.load()) {
+    if (_memory_fence) {
+        auto m_submitted = _last_memory_submitted.load(std::memory_order_acquire);
+        auto m_target = std::min(fence, m_submitted);
+        if (m_target > 0u) {
+            device->wait_fence(_memory_fence.Get(), m_target);
+        }
+    }
+    // ... and for the callbacks / timeline events queued up to `fence`.
+    auto cb_target = std::min(fence, _last_callback_frame.load(std::memory_order_acquire));
+    if (cb_target > 0u &&
+        _executed_callback_frame.load(std::memory_order_acquire) < cb_target) {
+        std::unique_lock lck{_cb_mtx};
+        _cb_done_cv.wait(lck, [this, cb_target] {
+            return _executed_callback_frame.load(std::memory_order_acquire) >= cb_target;
+        });
+    }
+    if (fence >= lastFrame.load(std::memory_order_acquire)) {
         // Every submitted batch has completed, so no native queue holds
         // uncovered work any more (`Signal` uses these flags to decide which
         // queues a fence must be enqueued on).
         std::lock_guard lck{exec_mtx};
-        _file_pending = false;
-        _memory_pending = false;
+        if (fence >= lastFrame.load(std::memory_order_relaxed)) {
+            _file_pending = false;
+            _memory_pending = false;
+        }
     }
 }
 void DStorageCommandQueue::Complete() {
@@ -424,24 +609,29 @@ DStorageCommandQueue::DStorageCommandQueue(DStorageExtImpl *ext,
       thd([this] { ExecuteThread(); }) {
     this->staging_buffer_size = staging_buffer_size;
     auto create_queue = [&](DSTORAGE_REQUEST_SOURCE_TYPE type,
-                            ComPtr<IDStorageQueue2> &queue) {
+                            ComPtr<IDStorageQueue2> &queue,
+                            ComPtr<ID3D12Fence> &fence) {
         DSTORAGE_QUEUE_DESC queue_desc{
             .SourceType = type,
             .Capacity = DSTORAGE_MAX_QUEUE_CAPACITY,
-            .Priority = DSTORAGE_PRIORITY_LOW,
+            .Priority = DSTORAGE_PRIORITY_NORMAL,
             .Device = device->device.Get()};
         ThrowIfFailed(factory->CreateQueue(&queue_desc, IID_PPV_ARGS(queue.GetAddressOf())));
+        // One persistent fence per queue: `Execute` signals it with the
+        // submission frame instead of creating a Win32 event per submit.
+        ThrowIfFailed(device->device->CreateFence(
+            0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())));
     };
     switch (source) {
         case DStorageStreamSource::FileSource:
-            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue);
+            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue, _file_fence);
             break;
         case DStorageStreamSource::MemorySource:
-            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue);
+            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue, _memory_fence);
             break;
         case DStorageStreamSource::AnySource:
-            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue);
-            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue);
+            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue, _file_fence);
+            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue, _memory_fence);
             break;
         default:
             LUISA_ERROR("Unsupported DirectStorage source type.");
@@ -493,21 +683,21 @@ void DStorageCommandQueue::Signal(ID3D12Fence *fence, UINT64 value) {
 }
 DStorageCommandQueue::~DStorageCommandQueue() {
     {
-        std::lock_guard lck{mtx};
+        std::lock_guard lck{_cb_mtx};
         enabled = false;
     }
+    _cb_cv.notify_all();
     thd.join();
     // Callbacks queued but never executed still hold the reference `AddEvent` took.
     for (;;) {
         vstd::optional<CallbackEvent> pending;
         {
-            std::lock_guard lck{mtx};
+            std::lock_guard lck{_cb_mtx};
             pending = executedAllocators.dequeue();
         }
         if (!pending) { break; }
         pending->evt.multi_visit(
-            [](WaitQueueHandle &) {},
-            [](vstd::vector<vstd::function<void()>> &) {},
+            [](CallbackWork &) {},
             [](LCEvent const *evt) { evt->release(); });
     }
 }

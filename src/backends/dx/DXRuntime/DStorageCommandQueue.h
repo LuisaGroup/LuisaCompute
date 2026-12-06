@@ -6,6 +6,8 @@
 #include <DXApi/CmdQueueBase.h>
 #include <luisa/runtime/command_list.h>
 #include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <condition_variable>
+#include <mutex>
 
 namespace lc::dx {
 
@@ -43,31 +45,35 @@ void dstorage_split_texture_region(
     vstd::vector<DStorageTextureSubRegion> &result) noexcept;
 
 class DStorageCommandQueue : public CmdQueueBase {
-    struct WaitQueueHandle {
-        // One event per native DirectStorage queue that was submitted; element
-        // 0 belongs to the file-sourced queue, element 1 (if present) to the
-        // memory-sourced queue.
-        vstd::vector<HANDLE> handles;
+    /// Callback work item: wait for the native queues of this submission and
+    /// then run the user callbacks.  `file_fence` / `memory_fence` are the
+    /// persistent-fence values signalled by `Execute` (0 means "not used").
+    struct CallbackWork {
+        uint64_t file_fence{0u};
+        uint64_t memory_fence{0u};
+        vstd::vector<vstd::function<void()>> funcs;
     };
     struct CallbackEvent {
         using Variant = vstd::variant<
-            WaitQueueHandle,
-            vstd::vector<vstd::function<void()>>,
+            CallbackWork,
             LCEvent const *>;
         Variant evt;
-        uint64_t fence;
-        bool wakeupThread;
+        /// Submission frame (`++lastFrame`) this item belongs to; published to
+        /// `_executed_callback_frame` when the item has been processed so
+        /// `Complete()` can wait for callbacks/events.
+        uint64_t frame;
+        /// Timeline value to wait for when `evt` is an `LCEvent` (unused for
+        /// `CallbackWork`).
+        uint64_t value;
         template<typename Arg>
             requires(luisa::is_constructible_v<Variant, Arg &&>)
         CallbackEvent(Arg &&arg,
-                      uint64_t fence,
-                      bool wakeupThread)
-            : evt{std::forward<Arg>(arg)}, fence{fence}, wakeupThread{wakeupThread} {}
+                      uint64_t frame,
+                      uint64_t value)
+            : evt{std::forward<Arg>(arg)}, frame{frame}, value{value} {}
     };
     std::atomic_bool enabled = true;
-    std::atomic_uint64_t executedFrame = 0;
     std::atomic_uint64_t lastFrame = 0;
-    luisa::spin_mutex mtx;
     luisa::spin_mutex exec_mtx;
     // `option.source == AnySource` creates both queues; otherwise exactly one
     // of them is created and requests of the wrong source type are rejected.
@@ -75,6 +81,15 @@ class DStorageCommandQueue : public CmdQueueBase {
     ComPtr<IDStorageQueue2> _file_queue;
     ComPtr<IDStorageQueue2> _memory_queue;
     luisa::compute::DStorageStreamSource _source_hint;
+    // Persistent fences: one per native queue, signalled with the submission
+    // frame of every `Execute` that used that queue.  Replaces the per-submit
+    // Win32 event + worker-thread hop.
+    ComPtr<ID3D12Fence> _file_fence;
+    ComPtr<ID3D12Fence> _memory_fence;
+    std::atomic_uint64_t _last_file_submitted{0u};
+    std::atomic_uint64_t _last_memory_submitted{0u};
+    std::atomic_uint64_t _last_callback_frame{0u};
+    std::atomic_uint64_t _executed_callback_frame{0u};
     // Whether a native queue holds work that no fence signal has covered yet.
     // `Signal` only signals queues that are actually in flight so an idle queue
     // (e.g. the memory queue of an AnySource stream serving a file read) cannot
@@ -83,6 +98,11 @@ class DStorageCommandQueue : public CmdQueueBase {
     bool _memory_pending{false};
     bool _signal_join_warned{false};
     vstd::SingleThreadArrayQueue<CallbackEvent> executedAllocators;
+    // Guards the producer/consumer hand-off of `executedAllocators`, the
+    // `_last/_executed_callback_frame` bookkeeping and the idle wait below.
+    std::mutex _cb_mtx;
+    std::condition_variable _cb_cv;
+    std::condition_variable _cb_done_cv;
     void ExecuteThread();
 
 public:

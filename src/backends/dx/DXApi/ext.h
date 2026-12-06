@@ -223,7 +223,10 @@ class DStorageExtImpl final : public DStorageExt, public vstd::IOperatorNewBase 
     size_t _staging_buffer_size = DStorageStreamOption::default_staging_buffer_size;
     // Ranges registered through `pin_host_memory`, keyed by the opaque handle
     // (the raw host pointer).  Used to validate memory-sourced requests.
+    // Guarded by `_pinned_mtx` (not `_mtx`) so the per-request validation does
+    // not contend with factory/codec initialisation.
     vstd::unordered_map<uint64_t, size_t> _pinned_ranges;
+    luisa::spin_mutex _pinned_mtx;
     [[nodiscard]] bool _init_factory();
     [[nodiscard]] bool _init_factory_nolock() noexcept;
     void _set_config(bool hdd) noexcept;

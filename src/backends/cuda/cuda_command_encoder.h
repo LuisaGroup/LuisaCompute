@@ -20,10 +20,24 @@ class CUDADevice;
 class CUDACommandEncoder : public MutableCommandVisitor {
 
 private:
+    /// One queued direct-storage device copy.  The host source is kept next to
+    /// the device range so that a run of small copies with a contiguous device
+    /// destination can be gathered on the host and moved by a single transfer.
+    struct PendingDStorageCopy {
+        const std::byte *src_host;
+        CUdeviceptr src_dev;
+        CUdeviceptr dst_dev;
+        size_t size;
+    };
+
+private:
     CUDAStream *_stream;
     luisa::vector<CUDACallbackContext *> _callbacks;
     // Staging views, reclaimed by a stream event instead of a host callback.
     luisa::vector<CUDACallbackContext *> _deferred;
+    // Direct-storage reads are queued here and emitted in batches; every other
+    // command (and commit()) flushes this queue first to preserve stream order.
+    luisa::fixed_vector<PendingDStorageCopy, 16u> _pending_dstorage_copies;
     // Seeded from the stream at the start of a submission and advanced after
     // every command, so the launch policy always sees the true predecessor of
     // the grid it is about to launch.
@@ -31,6 +45,13 @@ private:
 
 private:
     void visit(DStorageReadCommand *command) noexcept;
+    void _flush_dstorage_copies() noexcept;
+    // Direct-storage reads that may join the queue instead of forcing a flush.
+    [[nodiscard]] static bool _is_dstorage_read(const Command *command) noexcept {
+        return command->tag() == Command::Tag::ECustomCommand &&
+               static_cast<const CustomCommand *>(command)->custom_cmd_uuid() ==
+                   to_underlying(CustomCommandUUID::DSTORAGE_READ);
+    }
 
 public:
     explicit CUDACommandEncoder(CUDAStream *stream) noexcept
@@ -44,6 +65,11 @@ public:
         // A command that launches no grid (a zero-sized dispatch, a copy, a
         // build, ...) is not a kernel predecessor.
         _pdl_predecessor_is_kernel = false;
+        // Anything but another (possibly batched) direct-storage read must
+        // observe the queued copies in exactly the order they were encoded.
+        if (!_pending_dstorage_copies.empty() && !_is_dstorage_read(command)) {
+            _flush_dstorage_copies();
+        }
         command->accept(*this);
     }
     void seed_pdl_predecessor(bool is_kernel) noexcept { _pdl_predecessor_is_kernel = is_kernel; }

@@ -499,6 +499,9 @@ target_include_directories(test_command_reorder_ranges PRIVATE ../backends/commo
 # A/B benchmark for the vk/dx command-reordering pass (needs a GPU device, so it
 # is not CTest-registered): benchmark_command_reorder <dx|vk> [dispatches] [threads] [iters] [rounds]
 luisa_compute_add_test(benchmark_command_reorder benchmark/benchmark_command_reorder.cpp)
+# Transfer benchmark for the DStorageExt extension (large/small fragments, ordered/unordered,
+# disk/host -> GPU): benchmark_dstorage <cuda|dx|vk> [--rounds N] [--csv PATH]
+luisa_compute_add_test(benchmark_dstorage benchmark/benchmark_dstorage.cpp)
 # Host-side counterpart (GPU-idle kernels) measuring pure submission cost.
 # The descriptor-path A/B switches and the restore-cost report this benchmark grew
 # for the Vulkan profiling work are behind the backend's private compile-time macro

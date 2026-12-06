@@ -53,6 +53,9 @@ public:
 };
 
 void CUDACommandEncoder::commit(CommandList::CallbackContainer &&user_callbacks) noexcept {
+    // Anything still queued was encoded before every callback below, so it has
+    // to reach the stream first.
+    _flush_dstorage_copies();
     constexpr size_t max_deferred_download_batch = 32u;
     if (!user_callbacks.empty() ||
         _stream->deferred_download_count() >= max_deferred_download_batch) {
@@ -342,6 +345,11 @@ void CUDACommandEncoder::visit(BindlessArrayUpdateCommand *command) noexcept {
 }
 
 void CUDACommandEncoder::visit(CustomCommand *command) noexcept {
+    // Custom commands other than a queued direct-storage read are encoded right
+    // away, so they must not overtake the queue.
+    if (command->custom_cmd_uuid() != to_underlying(CustomCommandUUID::DSTORAGE_READ)) {
+        _flush_dstorage_copies();
+    }
     switch (command->custom_cmd_uuid()) {
         case to_underlying(CustomCommandUUID::DSTORAGE_READ): {
             auto ds_command = static_cast<DStorageReadCommand *>(command);
@@ -387,6 +395,86 @@ using DSTextureRequest = DStorageReadCommand::TextureRequest;
 using DSMemoryRequest = DStorageReadCommand::MemoryRequest;
 
 namespace cuda_command_encoder_detail {
+
+/// Validate a buffer destination of a direct-storage read and resolve the device
+/// range to write.  Returns false when the request moves no bytes at all (a
+/// zero-sized request must still pass the range assertion).
+[[nodiscard]] static bool resolve_buffer_request_destination(
+    size_t input_size, const DStorageReadCommand::BufferRequest &dst,
+    CUdeviceptr &dst_address, size_t &valid_size) noexcept {
+    auto buffer = reinterpret_cast<const CUDABuffer *>(dst.handle);
+    LUISA_ASSERT(dst.offset_bytes < buffer->size_bytes() &&
+                     input_size <= buffer->size_bytes() - dst.offset_bytes,
+                 "DStorageReadCommand out of range.");
+    dst_address = buffer->device_address() + dst.offset_bytes;
+    if (dst.size_bytes != input_size) {
+        LUISA_WARNING_WITH_LOCATION(
+            "DStorageReadCommand size mismatch: "
+            "input size = {}, output size = {}.",
+            input_size, dst.size_bytes);
+    }
+    valid_size = std::min(dst.size_bytes, input_size);
+    return valid_size != 0u;
+}
+
+#if CUDA_VERSION >= 13000
+/// The 8-argument form of `cuMemcpyBatchAsync`, i.e. the one `cuda.h` remaps the
+/// plain name onto.  A batch pays the driver submission once for many copies,
+/// which is exactly the overhead direct-storage reads suffer from on WDDM.
+using MemcpyBatchAsync = CUresult(CUDAAPI *)(CUdeviceptr *dsts, CUdeviceptr *srcs,
+                                             size_t *sizes, size_t count,
+                                             CUmemcpyAttributes *attrs, size_t *attrsIdxs,
+                                             size_t numAttrs, CUstream hStream);
+
+/// Resolve the batch entry point once.  A driver that predates the CUDA 13 ABI
+/// answers nothing (or an older ABI) here and the per-copy loop stays in charge.
+[[nodiscard]] inline MemcpyBatchAsync memcpy_batch_async() noexcept {
+    static const auto entry = []() noexcept -> MemcpyBatchAsync {
+        for (auto name : {"cuMemcpyBatchAsync_v2", "cuMemcpyBatchAsync"}) {
+            void *symbol = nullptr;
+            auto symbol_status = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+            // `cuda.h` remaps `cuGetProcAddress` onto the 5-argument `_v2` form.
+            auto error = cuGetProcAddress(name, &symbol, 13000,
+                                          CU_GET_PROC_ADDRESS_DEFAULT, &symbol_status);
+            if (error == CUDA_SUCCESS && symbol_status == CU_GET_PROC_ADDRESS_SUCCESS &&
+                symbol != nullptr) {
+                return reinterpret_cast<MemcpyBatchAsync>(symbol);
+            }
+        }
+        return nullptr;
+    }();
+    return entry;
+}
+
+/// Set once the driver answers ::CUDA_ERROR_NOT_SUPPORTED, so the encoder stops
+/// paying for a rejected submission on every flush.
+[[nodiscard]] inline std::atomic<bool> &memcpy_batch_unsupported() noexcept {
+    static std::atomic<bool> unsupported{false};
+    return unsupported;
+}
+
+/// Log once that the batch entry point is unusable, so a driver that lacks it
+/// does not flood the log on every flush.
+static void warn_memcpy_batch_fallback(CUresult error) noexcept {
+    if (error == CUDA_ERROR_NOT_SUPPORTED) {
+        memcpy_batch_unsupported().store(true, std::memory_order_relaxed);
+    }
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true, std::memory_order_relaxed)) {
+        const char *error_name = nullptr;
+        cuGetErrorName(error, &error_name);
+        LUISA_WARNING_WITH_LOCATION(
+            "cuMemcpyBatchAsync is unusable ({}); direct-storage reads fall back "
+            "to one cuMemcpyDtoDAsync per copy.",
+            error_name == nullptr ? "unknown error" : error_name);
+    }
+}
+
+#define LUISA_CUDA_HAS_MEMCPY_BATCH_ASYNC 1
+#else
+#define LUISA_CUDA_HAS_MEMCPY_BATCH_ASYNC 0
+#endif
+
 static void dstorage_copy(const void *input_host_ptr,
                           CUdeviceptr input_device_ptr,
                           size_t input_size,
@@ -394,20 +482,14 @@ static void dstorage_copy(const void *input_host_ptr,
                           CUstream stream) noexcept {
 
     if (luisa::holds_alternative<DSBufferRequest>(output_request)) {
+        // Buffer destinations are normally queued by the encoder (which batches
+        // them) instead of reaching this helper.
         auto dst = luisa::get<DSBufferRequest>(output_request);
-        auto buffer = reinterpret_cast<const CUDABuffer *>(dst.handle);
-        LUISA_ASSERT(dst.offset_bytes < buffer->size_bytes() &&
-                         input_size <= buffer->size_bytes() - dst.offset_bytes,
-                     "DStorageReadCommand out of range.");
-        auto dst_addr = buffer->device_address() + dst.offset_bytes;
-        if (dst.size_bytes != input_size) {
-            LUISA_WARNING_WITH_LOCATION(
-                "DStorageReadCommand size mismatch: "
-                "input size = {}, output size = {}.",
-                input_size, dst.size_bytes);
+        auto dst_addr = CUdeviceptr{0u};
+        auto valid_size = size_t{0u};
+        if (resolve_buffer_request_destination(input_size, dst, dst_addr, valid_size)) {
+            LUISA_CHECK_CUDA(cuMemcpyDtoDAsync(dst_addr, input_device_ptr, valid_size, stream));
         }
-        auto valid_size = std::min(dst.size_bytes, input_size);
-        LUISA_CHECK_CUDA(cuMemcpyDtoDAsync(dst_addr, input_device_ptr, valid_size, stream));
     } else if (luisa::holds_alternative<DSTextureRequest>(output_request)) {
         auto dst = luisa::get<DSTextureRequest>(output_request);
         auto texture = reinterpret_cast<const CUDATexture *>(dst.handle);
@@ -524,6 +606,171 @@ static void dstorage_decompress(DStorageCompression algorithm,
 
 }// namespace detail
 
+void CUDACommandEncoder::_flush_dstorage_copies() noexcept {
+
+    if (_pending_dstorage_copies.empty()) { return; }
+
+    auto stream = _stream->handle();
+
+    // A single queued copy (a large read, strict sync, or a run coalesced while
+    // encoding) takes the zero-allocation fast path directly.
+    if (_pending_dstorage_copies.size() == 1u) {
+        auto const copy = _pending_dstorage_copies[0u];
+        _pending_dstorage_copies.clear();
+        LUISA_CHECK_CUDA(cuMemcpyDtoDAsync(
+            copy.dst_dev, copy.src_dev, copy.size, stream));
+        return;
+    }
+
+    // Detach the queue first: the sources are caller memory that is only
+    // guaranteed to live until the command that queued the copy, and no branch
+    // below is allowed to keep an entry alive.
+    auto copies = std::move(_pending_dstorage_copies);
+    _pending_dstorage_copies.clear();
+    auto count = copies.size();
+
+    auto batch_usable = false;
+#if LUISA_CUDA_HAS_MEMCPY_BATCH_ASYNC
+    auto batch_entry = detail::cuda_command_encoder_detail::memcpy_batch_async();
+    batch_usable = batch_entry != nullptr &&
+                   !detail::cuda_command_encoder_detail::memcpy_batch_unsupported().load(std::memory_order_relaxed);
+#endif
+    // Tiny scattered fragments (<= 8 KiB) with contiguous GPU destinations pay
+    // significant per-descriptor DMA overhead even inside `cuMemcpyBatchAsync`,
+    // so packing them into the pinned staging pool and issuing a single large
+    // HtoD DMA is faster; larger fragments (>= 16 KiB) stay on `cuMemcpyBatchAsync`
+    // for ~21 GB/s zero-CPU-copy throughput.  When batching is unavailable,
+    // extend the gather cap to 16 KiB to offset ~6 us/copy WDDM overhead.
+    size_t const gather_max_entry_size = batch_usable ? (8ull * 1024ull) : (16ull * 1024ull);
+    constexpr size_t kGatherChunkSize = 4ull * 1024ull * 1024ull;
+
+    auto gatherable = [&copies, gather_max_entry_size](size_t i) noexcept {
+        return copies[i].size <= gather_max_entry_size &&
+               copies[i].src_host != nullptr;
+    };
+    // `i` begins a gather run: two gatherable copies with adjacent device
+    // destinations (which is also the shortest run worth gathering).
+    auto gather_run_starts_at = [&](size_t i) noexcept {
+        return i + 1u < copies.size() &&
+               gatherable(i) && gatherable(i + 1u) &&
+               copies[i + 1u].dst_dev == copies[i].dst_dev + copies[i].size;
+    };
+    // Reading the host source of a copy is only safe once any earlier download
+    // into the same memory has completed.  This is the very check the upload
+    // paths run, and it costs a spin lock plus an empty scan when nothing is
+    // outstanding.
+    auto await_host_sources = [&](size_t begin, size_t end) noexcept {
+        for (auto i = begin; i < end; i++) {
+            _stream->sync_if_overlapping_host_download(copies[i].src_host, copies[i].size);
+        }
+    };
+    // Emit `[begin, end)` in stream order as device-to-device copies.  The
+    // caller guarantees that the destinations of the range do not overlap, so
+    // the driver may run them as one batch (copies inside a batch are otherwise
+    // unordered).
+    auto emit_device_copies = [&](size_t begin, size_t end) noexcept {
+        if (begin >= end) { return; }
+        if (end - begin == 1u) {
+            LUISA_CHECK_CUDA(cuMemcpyDtoDAsync(
+                copies[begin].dst_dev, copies[begin].src_dev, copies[begin].size, stream));
+            return;
+        }
+#if LUISA_CUDA_HAS_MEMCPY_BATCH_ASYNC
+        if (batch_usable) {
+            auto batch_size = end - begin;
+            luisa::vector<CUdeviceptr> dsts;
+            luisa::vector<CUdeviceptr> srcs;
+            luisa::vector<size_t> sizes;
+            dsts.reserve(batch_size);
+            srcs.reserve(batch_size);
+            sizes.reserve(batch_size);
+            for (auto i = begin; i < end; i++) {
+                dsts.emplace_back(copies[i].dst_dev);
+                srcs.emplace_back(copies[i].src_dev);
+                sizes.emplace_back(copies[i].size);
+            }
+            CUmemcpyAttributes attributes{};
+            attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+            attributes.flags = CU_MEMCPY_FLAG_DEFAULT;
+            size_t attribute_index = 0u;
+            auto error = batch_entry(dsts.data(), srcs.data(), sizes.data(), batch_size,
+                                     &attributes, &attribute_index, 1u, stream);
+            if (error == CUDA_SUCCESS) { return; }
+            if (error != CUDA_ERROR_NOT_SUPPORTED && error != CUDA_ERROR_INVALID_VALUE) {
+                LUISA_CHECK_CUDA(error);
+            }
+            detail::cuda_command_encoder_detail::warn_memcpy_batch_fallback(error);
+        }
+#endif
+        for (auto i = begin; i < end; i++) {
+            LUISA_CHECK_CUDA(cuMemcpyDtoDAsync(
+                copies[i].dst_dev, copies[i].src_dev, copies[i].size, stream));
+        }
+    };
+
+    auto i = size_t{0u};
+    while (i < count) {
+        // Gather a run of small copies that land contiguously.
+        if (gather_run_starts_at(i)) {
+            auto run_end = i + 1u;
+            while (run_end < count && gatherable(run_end) &&
+                   copies[run_end].dst_dev == copies[run_end - 1u].dst_dev + copies[run_end - 1u].size) {
+                run_end++;
+            }
+            auto slice_begin = i;
+            while (slice_begin < run_end) {
+                auto slice_end = slice_begin;
+                auto slice_bytes = size_t{0u};
+                while (slice_end < run_end) {
+                    auto size = copies[slice_end].size;
+                    if (slice_bytes != 0u && slice_bytes + size > kGatherChunkSize) { break; }
+                    slice_bytes += size;
+                    slice_end++;
+                    if (slice_bytes >= kGatherChunkSize) { break; }
+                }
+                if (slice_end - slice_begin == 1u) {
+                    // Only a tail entry is left in this slice: staging it would
+                    // cost more than the copy itself.
+                    emit_device_copies(slice_begin, slice_end);
+                } else if (auto *staging = _stream->upload_pool()->allocate(slice_bytes, false)) {
+                    await_host_sources(slice_begin, slice_end);
+                    auto *stage = staging->address();
+                    auto offset = size_t{0u};
+                    for (auto k = slice_begin; k < slice_end; k++) {
+                        std::memcpy(stage + offset, copies[k].src_host, copies[k].size);
+                        offset += copies[k].size;
+                    }
+                    LUISA_CHECK_CUDA(cuMemcpyHtoDAsync(
+                        copies[slice_begin].dst_dev, stage, slice_bytes, stream));
+                    // Recycled by the stream event recorded in commit().
+                    _deferred.emplace_back(staging);
+                } else {
+                    // The staging pool is exhausted: keep the copies where they
+                    // were encoded and move them device-to-device instead.
+                    emit_device_copies(slice_begin, slice_end);
+                }
+                slice_begin = slice_end;
+            }
+            i = run_end;
+            continue;
+        }
+        // Collect a run of copies whose destinations do not overlap, so one
+        // submission may carry all of them (copies inside a batch are unordered).
+        // A destination that is not above every destination already collected
+        // ends the run, which is what keeps overlapping (or reversed) writes in
+        // stream order.  Without batching, a run also ends at the next gather.
+        auto run_end = i + 1u;
+        auto dst_end = copies[i].dst_dev + copies[i].size;
+        while (run_end < count && copies[run_end].dst_dev >= dst_end &&
+               !gather_run_starts_at(run_end)) {
+            dst_end = std::max(dst_end, copies[run_end].dst_dev + copies[run_end].size);
+            run_end++;
+        }
+        emit_device_copies(i, run_end);
+        i = run_end;
+    }
+}
+
 void CUDACommandEncoder::visit(DStorageReadCommand *command) noexcept {
     auto [device_ptr, host_ptr, size] = luisa::visit(
         [](auto src) noexcept {
@@ -563,12 +810,43 @@ void CUDACommandEncoder::visit(DStorageReadCommand *command) noexcept {
     // copy or decompress
     switch (auto compression = command->compression()) {
         case DStorageCompression::None:
-            detail::cuda_command_encoder_detail::dstorage_copy(
-                host_ptr, device_ptr, size,
-                command->request(), _stream->handle());
+            if (luisa::holds_alternative<DStorageReadCommand::BufferRequest>(command->request())) {
+                // Queue the copy so that a run of them becomes one transfer.
+                // The range assertions and the size-mismatch warning are the
+                // same ones the direct copy path used to run.
+                auto dst = luisa::get<DStorageReadCommand::BufferRequest>(command->request());
+                auto dst_addr = CUdeviceptr{0u};
+                auto valid_size = size_t{0u};
+                if (detail::cuda_command_encoder_detail::resolve_buffer_request_destination(
+                        size, dst, dst_addr, valid_size)) {
+                    // Fuse adjacent contiguous copies in place, so a sequential
+                    // read of a buffer ends up as a single queued copy.
+                    if (!_pending_dstorage_copies.empty()) {
+                        auto &back = _pending_dstorage_copies.back();
+                        if (back.src_dev + back.size == device_ptr &&
+                            back.dst_dev + back.size == dst_addr &&
+                            back.src_host != nullptr && host_ptr != nullptr &&
+                            back.src_host + back.size == host_ptr) {
+                            back.size += valid_size;
+                            break;
+                        }
+                    }
+                    _pending_dstorage_copies.emplace_back(
+                        PendingDStorageCopy{host_ptr, device_ptr, dst_addr, valid_size});
+                }
+            } else {
+                // Texture and memory destinations are encoded right away, so
+                // everything already queued must reach the stream first.
+                _flush_dstorage_copies();
+                detail::cuda_command_encoder_detail::dstorage_copy(
+                    host_ptr, device_ptr, size,
+                    command->request(), _stream->handle());
+            }
             break;
 #ifdef LUISA_COMPUTE_ENABLE_NVCOMP
         default:
+            // Decompression is not batched; keep it ordered after the queue.
+            _flush_dstorage_copies();
             detail::cuda_command_encoder_detail::dstorage_decompress(
                 compression, device_ptr, size,
                 command->request(), *this);

@@ -515,6 +515,9 @@ end)
 -- A/B benchmark for the vk/dx command-reordering pass; run with
 -- `xmake run benchmark_command_reorder vk` (or dx).
 test_proj("benchmark_command_reorder", "benchmark/benchmark_command_reorder.cpp")
+-- Benchmark for DStorageExt (large/small fragment, ordered/unordered, disk/host -> GPU);
+-- run with `xmake run benchmark_dstorage <cuda|dx|vk>`.
+test_proj("benchmark_dstorage", "benchmark/benchmark_dstorage.cpp")
 -- Host-side counterpart measuring pure submission cost (GPU-idle kernels);
 -- run with `xmake run benchmark_command_reorder_host vk` (or dx).
 -- Plan P2.2: the host submission benchmark takes `--descriptor-update-template`

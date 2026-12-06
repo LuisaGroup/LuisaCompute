@@ -207,10 +207,15 @@ DStorageExtImpl::~DStorageExtImpl() noexcept {
     // `LCDevice::destroy_stream`, which must have happened before the device
     // (and therefore this extension) is destroyed.  Release the codec before
     // the factory so a late `close_file_handle` can never touch a dead factory.
-    std::lock_guard lck{_mtx};
-    _compression_codec.Reset();
+    {
+        std::lock_guard lck{_mtx};
+        _compression_codec.Reset();
+        _factory.Reset();
+    }
+    // The pinned-range table has its own lock (see `_pinned_mtx`), so it must be
+    // cleared under that lock rather than `_mtx`.
+    std::lock_guard lck{_pinned_mtx};
     _pinned_ranges.clear();
-    _factory.Reset();
 }
 ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamOption &option) noexcept {
     _set_config(option.supports_hdd);
@@ -284,7 +289,7 @@ void DStorageExtImpl::close_file_handle(uint64_t handle) noexcept {
     delete reinterpret_cast<DStorageFileImpl *>(handle);
 }
 size_t DStorageExtImpl::pinned_memory_size(uint64_t handle) noexcept {
-    std::lock_guard lck{_mtx};
+    std::lock_guard lck{_pinned_mtx};
     auto iter = _pinned_ranges.find(handle);
     return iter == _pinned_ranges.end() ? 0u : iter->second;
 }
@@ -300,7 +305,7 @@ DStorageExtImpl::PinnedMemoryInfo DStorageExtImpl::pin_host_memory(void *ptr, si
     }
     auto handle = reinterpret_cast<uint64_t>(ptr);
     {
-        std::lock_guard lck{_mtx};
+        std::lock_guard lck{_pinned_mtx};
         auto iter = _pinned_ranges.try_emplace(handle, size_bytes);
         if (!iter.second) {
             // Overlapping/re-pinned range: keep the widest window so a range
@@ -315,7 +320,7 @@ DStorageExtImpl::PinnedMemoryInfo DStorageExtImpl::pin_host_memory(void *ptr, si
     return info;
 }
 void DStorageExtImpl::unpin_host_memory(uint64_t handle) noexcept {
-    std::lock_guard lck{_mtx};
+    std::lock_guard lck{_pinned_mtx};
     _pinned_ranges.erase(handle);
 }
 void DStorageExtImpl::compress(
@@ -409,10 +414,12 @@ void DStorageExtImpl::_set_config(bool hdd) noexcept {
                 if (hdd) {
                     DSTORAGE_CONFIGURATION1 cfg{
                         .DisableBypassIO = true,
+                        .DisableTelemetry = TRUE,
                         .ForceFileBuffering = true};
                     set_configuration(&cfg);
                 } else {
-                    DSTORAGE_CONFIGURATION1 cfg{};
+                    DSTORAGE_CONFIGURATION1 cfg{
+                        .DisableTelemetry = TRUE};
                     set_configuration(&cfg);
                 }
             } else {
