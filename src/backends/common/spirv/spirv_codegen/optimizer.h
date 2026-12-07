@@ -29,6 +29,14 @@ struct SpirvOptimizerOptions {
     // (SPV_KHR_fma), false selects GLSL.std.450 Fma; this mirrors DXC's
     // useKhrFma argument.
     bool use_khr_fma{false};
+    // Identity used by the on-error artifact dump (see dump.h). A failed stage
+    // writes `spv_error_<debug_name>.<debug_hash>.<stage>.spvasm`/`.spv`, so the
+    // kernel that produced a rejected module stays identifiable on disk. The
+    // fields are appended (not interleaved) so every existing aggregate
+    // initializer keeps working, and they default to a kernel-less identity for
+    // direct unit-test calls of `optimize_spirv`.
+    luisa::string debug_name{"spirv"};
+    uint64_t debug_hash{0};
 };
 
 struct SpirvOptimizerReport {
@@ -99,10 +107,17 @@ validate_spirv(const uint32_t *words, size_t word_count);
 // Transactional boundary for transformed SPIR-V artifacts. The candidate is
 // committed only after Vulkan 1.2 validation succeeds; otherwise the caller's
 // artifact remains byte-exact and the report retains validation diagnostics.
+//
+// `rejected_candidate`, when given, receives the exact candidate that failed
+// validation (moved, never copied) so the caller can write the on-error
+// disassembly dump of the bytes the validator rejected. It is left empty on
+// success, and passing it changes neither the rollback nor the commit
+// semantics.
 [[nodiscard]] SpirvTransformCommitReport
 validate_and_commit_spirv_transform(
     std::vector<uint32_t> &artifact,
-    std::vector<uint32_t> candidate);
+    std::vector<uint32_t> candidate,
+    std::vector<uint32_t> *rejected_candidate = nullptr);
 
 [[nodiscard]] SpirvOptimizerOptions
 spirv_optimizer_options_from_environment() noexcept;

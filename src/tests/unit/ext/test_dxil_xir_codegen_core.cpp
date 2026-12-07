@@ -22,12 +22,20 @@
 // DXC SDK, no LLVM header and no Win32 header is visible (plan 08 §1).
 #include "ut/ut.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
+#include <luisa/core/platform.h>
+#include <luisa/core/stl/format.h>
 #include <luisa/core/stl/string.h>
 #include <luisa/dsl/sugar.h>
 #include <luisa/xir/builder.h>
@@ -35,6 +43,7 @@
 #include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/instructions/return.h>
 
+#include "dxil_codegen/dump_dxil.h"
 #include "dxil_codegen/entry.h"
 #include "dxil_codegen/layout.h"
 #include "dxil_codegen/resource_plan.h"
@@ -119,7 +128,7 @@ constexpr auto k_kernel_block_size = luisa::uint3{256u, 1u, 1u};
 }
 
 [[nodiscard]] bool contains_case_insensitive(luisa::string_view haystack,
-                                            luisa::string_view needle) noexcept {
+                                             luisa::string_view needle) noexcept {
     if (needle.empty()) { return true; }
     auto lowercase = [](char c) noexcept {
         return static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
@@ -147,14 +156,14 @@ void expect_exact_xir_success(luisa::unique_ptr<xir::Module> module,
     expect(result.succeeded()) << result.format_diagnostics().c_str();
     expect(!result.dxil_container.empty());
     expect(is_dxbc_container(luisa::span<const std::byte>{result.dxil_container.data(),
-                                                         result.dxil_container.size()}));
+                                                          result.dxil_container.size()}));
     auto error = luisa::string{};
     expect(validate_dxil_container(
         luisa::span<const std::byte>{result.dxil_container.data(),
                                      result.dxil_container.size()},
         &error))
         << error.c_str();
-            expect(result.validation_count == 0u);
+    expect(result.validation_count == 0u);
     expect(result.shader_model == target.max_shader_model);
     expect(result.block_size.x == kernel_block_size().x);
     expect(result.block_size.y == kernel_block_size().y);
@@ -238,6 +247,82 @@ struct DxilOptLevelGuard {
 #else
 struct DxilOptLevelGuard {
     explicit DxilOptLevelGuard(luisa::string_view) noexcept {}
+};
+#endif
+
+// On-error dump fixtures: a fresh directory per test plus a scoped
+// `LUISA_DUMP_SOURCE` so a dump can never escape into the machine temp
+// directory or leak between tests. `LUISA_DUMP_ON_ERROR` alone must not enable
+// dumping, so the fixture never sets it.
+[[nodiscard]] std::filesystem::path make_fresh_dump_directory() noexcept {
+    static std::atomic<uint64_t> counter{0u};
+    std::error_code error;
+    auto base = std::filesystem::temp_directory_path(error);
+    if (error || base.empty()) { base = std::filesystem::path{"."}; }
+    auto name = luisa::format(
+        "luisa_dxil_dump_{}_{:x}",
+        std::chrono::steady_clock::now().time_since_epoch().count(),
+        counter.fetch_add(1u, std::memory_order_relaxed));
+    auto directory = base / luisa::platform::path_from_narrow(name);
+    error.clear();
+    std::filesystem::remove_all(directory, error);
+    error.clear();
+    std::filesystem::create_directories(directory, error);
+    return error ? std::filesystem::path{} : directory;
+}
+
+[[nodiscard]] std::vector<luisa::string> dump_file_names(
+    const std::filesystem::path &directory) noexcept {
+    std::vector<luisa::string> names;
+    std::error_code error;
+    std::filesystem::directory_iterator entry{directory, error};
+    const std::filesystem::directory_iterator end;
+    for (; !error && entry != end; entry.increment(error)) {
+        std::error_code status_error;
+        if (entry->is_regular_file(status_error) && !status_error) {
+            names.emplace_back(luisa::platform::path_to_narrow(
+                entry->path().filename()));
+        }
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+[[nodiscard]] luisa::string read_text_file(
+    const std::filesystem::path &path) noexcept {
+    std::ifstream file{path, std::ios::binary};
+    if (!file) { return {}; }
+    luisa::string text;
+    char buffer[4096];
+    while (file.read(buffer, sizeof(buffer)) || file.gcount() > 0) {
+        text.append(buffer, static_cast<size_t>(file.gcount()));
+        if (!file) { break; }
+    }
+    return text;
+}
+
+void remove_dump_directory(const std::filesystem::path &directory) noexcept {
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+#if defined(_MSC_VER)
+struct ScopedDumpDirectory {
+    explicit ScopedDumpDirectory(luisa::string_view directory) noexcept {
+        _putenv_s("LUISA_DUMP_SOURCE", luisa::string{directory}.c_str());
+    }
+    ~ScopedDumpDirectory() noexcept { _putenv_s("LUISA_DUMP_SOURCE", ""); }
+    ScopedDumpDirectory(const ScopedDumpDirectory &) = delete;
+    ScopedDumpDirectory &operator=(const ScopedDumpDirectory &) = delete;
+};
+#else
+struct ScopedDumpDirectory {
+    explicit ScopedDumpDirectory(luisa::string_view directory) noexcept {
+        setenv("LUISA_DUMP_SOURCE", luisa::string{directory}.c_str(), 1);
+    }
+    ~ScopedDumpDirectory() noexcept { unsetenv("LUISA_DUMP_SOURCE"); }
+    ScopedDumpDirectory(const ScopedDumpDirectory &) = delete;
+    ScopedDumpDirectory &operator=(const ScopedDumpDirectory &) = delete;
 };
 #endif
 
@@ -443,7 +528,7 @@ int main(int argc, char *argv[]) {
         Kernel1D ast = [](BufferFloat out, Float scale) noexcept {
             auto i = dispatch_x();
             auto value = def<float>(0.0f);
-            $if(i % 2u == 0u) {
+            $if (i % 2u == 0u) {
                 value = scale;
             }
             $else {
@@ -580,7 +665,7 @@ int main(int argc, char *argv[]) {
         Kernel1D ast = [](BufferFloat out, BufferFloat in, Float scale) noexcept {
             auto i = dispatch_x();
             auto value = in.read(i) * scale + 1.5f;
-            $if(value > 0.0f) {
+            $if (value > 0.0f) {
                 value = value * 2.0f;
             };
             out.write(i, value);
@@ -806,12 +891,70 @@ int main(int argc, char *argv[]) {
                 &error))
                 << "O" << level << ": " << error.c_str();
             expect(!has_diagnostic_containing(
-                       result, "Assignment of undefined values to UAV."))
+                result, "Assignment of undefined values to UAV."))
                 << "O" << level << ": a partially written local must be zero-filled";
             expect(!has_diagnostic_containing(
-                       result, "Instructions should not read uninitialized value."))
+                result, "Instructions should not read uninitialized value."))
                 << "O" << level << ": a conditionally initialized local must be zero-filled";
         }
+    };
+
+    // -----------------------------------------------------------------------
+    // On-error dump
+    // -----------------------------------------------------------------------
+    // A failing DXIL compile writes its disassembly (or the raw container) through
+    // `dump_dxil_assembly`, gated by `LUISA_DUMP_SOURCE` (`LUISA_DUMP_ON_ERROR`
+    // only suppresses). The
+    // helper is exercised directly on a validated container so the dump contract
+    // is checked without needing a genuinely failing compile: the container is
+    // exactly what the failure paths of `compile_dxil_xir_impl` hand over.
+    "dxil_failure_dump_writes_the_disassembly"_test = [] {
+        Kernel1D ast = [](BufferFloat out, BufferFloat in) noexcept {
+            auto i = dispatch_x();
+            out.write(i, in.read(i) + 1.0f);
+        };
+        auto directory = make_fresh_dump_directory();
+        expect(!directory.empty()) << "the test needs a writable temp directory";
+        auto directory_text = luisa::platform::path_to_narrow(directory);
+        auto guard = ScopedDumpDirectory{directory_text};
+        auto target = make_default_test_target(5u);
+        auto result = compile_dxil(ast.function()->function(),
+                                   ShaderOption{.enable_cache = false}, target);
+        expect(result.succeeded()) << result.format_diagnostics().c_str();
+        if (!result.succeeded()) { return; }
+        // A successful compile must stay dump-free even with the on-error knob
+        // pointing at a directory: the dump belongs to the failure paths only.
+        expect(dump_file_names(directory).empty())
+            << "a successful compile must not write an on-error dump";
+        auto path = dump_dxil_assembly(
+            luisa::span<const std::byte>{result.dxil_container.data(),
+                                         result.dxil_container.size()},
+            "dxil_dump_test", 0x0123456789abcdefull, "test", result);
+        expect(!path.empty())
+            << "LUISA_DUMP_SOURCE must write the failing DXIL assembly";
+        auto names = dump_file_names(directory);
+        expect(names.size() == 1u)
+            << "expected exactly the disassembly artifact";
+        if (!names.empty()) {
+            auto &name = names.front();
+            expect(name.starts_with("dxil_error_dxil_dump_test.")) << name;
+            expect(name.find(".0123456789abcdef.test.ll") != luisa::string::npos)
+                << name;
+            auto text = read_text_file(
+                directory / luisa::platform::path_from_narrow(name));
+            expect(!text.empty()) << "the dumped disassembly must not be empty";
+            expect(text.find("target triple") != luisa::string::npos)
+                << "expected DXIL LLVM assembly, found:\n"
+                << text.substr(0u, 256u);
+            expect(text.find("define ") != luisa::string::npos) << text;
+        }
+        // The in-process result keeps the same text, so a failed compile is
+        // readable through `DxilResult::disassembly` too.
+        expect(!result.disassembly.empty());
+        expect(has_diagnostic_containing(result, "dumped to")) << "the dump path "
+                                                                  "must be named "
+                                                                  "in a diagnostic";
+        remove_dump_directory(directory);
     };
 
     return 0;

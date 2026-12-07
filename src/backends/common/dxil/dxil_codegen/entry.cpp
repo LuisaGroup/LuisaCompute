@@ -8,7 +8,10 @@
 #include <luisa/core/stl/format.h>
 #include <luisa/xir/module.h>
 
+#include "../../dump_artifact.h"
+
 #include "dialect.h"
+#include "dump_dxil.h"
 #include "emit.h"
 #include "layout.h"
 #include "normalize.h"
@@ -27,37 +30,15 @@ namespace {
     return "unknown";
 }
 
-void add_diagnostic(DxilResult &result, DxilDiagnosticSeverity severity,
-                    luisa::string_view stage, luisa::string message) noexcept {
-    result.diagnostics.emplace_back(DxilDiagnostic{
-        .severity = severity,
-        .stage = luisa::string{stage},
-        .message = std::move(message)});
-}
-
+// The diagnostic sink itself lives in dump_dxil.cpp: the on-error dump path has
+// to report through exactly the same structured diagnostics as the pipeline, so
+// there is one implementation of the severity mapping instead of two.
 void append_diagnostics(DxilResult &result, luisa::string_view stage,
                         const luisa::vector<DxilDiagnostic> &diagnostics) noexcept {
     for (auto &&diagnostic : diagnostics) {
-        add_diagnostic(result, diagnostic.severity,
-                       diagnostic.stage.empty() ? stage : luisa::string_view{diagnostic.stage},
-                       diagnostic.message);
-    }
-}
-
-[[nodiscard]] DxilDiagnosticSeverity to_dxil_severity(
-    luisa::dxil::DiagnosticSeverity severity) noexcept {
-    switch (severity) {
-        case luisa::dxil::DiagnosticSeverity::Info: return DxilDiagnosticSeverity::Info;
-        case luisa::dxil::DiagnosticSeverity::Warning: return DxilDiagnosticSeverity::Warning;
-        case luisa::dxil::DiagnosticSeverity::Error: return DxilDiagnosticSeverity::Error;
-    }
-    return DxilDiagnosticSeverity::Error;
-}
-
-void append_builder_diagnostics(DxilResult &result, luisa::string_view stage,
-                                const luisa::dxil::Diagnostics &diagnostics) noexcept {
-    for (auto &&message : diagnostics.messages) {
-        add_diagnostic(result, to_dxil_severity(message.severity), stage, message.message);
+        append_dxil_diagnostic(result, diagnostic.severity,
+                               diagnostic.stage.empty() ? stage : luisa::string_view{diagnostic.stage},
+                               diagnostic.message);
     }
 }
 
@@ -69,32 +50,32 @@ void check_input_policy(DxilResult &result,
                         const luisa::compute::ShaderOption &option,
                         const DxilTarget &target) noexcept {
     if (!kernel) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "input",
-                       "the AST function is empty; nothing can be compiled to DXIL");
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "input",
+                               "the AST function is empty; nothing can be compiled to DXIL");
         return;// nothing else can be inspected without a function
     }
     if (kernel.tag() != luisa::compute::Function::Tag::KERNEL) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "input",
-                       "the native DXIL compiler only compiles AST kernels "
-                       "(Function::Tag::KERNEL); callables, raster stages and "
-                       "coroutines must be reached from a kernel instead");
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "input",
+                               "the native DXIL compiler only compiles AST kernels "
+                               "(Function::Tag::KERNEL); callables, raster stages and "
+                               "coroutines must be reached from a kernel instead");
     }
     if (!option.native_include.empty()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "input",
-                       "ShaderOption::native_include is not supported by the native "
-                       "XIR-to-DXIL profile: no HLSL/source text is read or injected, "
-                       "so the option must be empty");
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "input",
+                               "ShaderOption::native_include is not supported by the native "
+                               "XIR-to-DXIL profile: no HLSL/source text is read or injected, "
+                               "so the option must be empty");
     }
     auto target_reason = target.validate_reason();
     if (!target_reason.empty()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "target",
-                       luisa::format("invalid DxilTarget: {}", target_reason));
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "target",
+                               luisa::format("invalid DxilTarget: {}", target_reason));
     }
     if (target.use_fallback_rtx && kernel.requires_raytracing()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "target",
-                       "software fallback RTX traversal is unavailable in the native "
-                       "XIR-to-DXIL profile; a ray-tracing kernel requires hardware "
-                       "inline ray query (enable_ray_query)");
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "target",
+                               "software fallback RTX traversal is unavailable in the native "
+                               "XIR-to-DXIL profile; a ray-tracing kernel requires hardware "
+                               "inline ray query (enable_ray_query)");
     }
 }
 
@@ -134,7 +115,7 @@ void compile_dxil_xir_impl(DxilResult &result,
     // -----------------------------------------------------------------------
     auto abi = validate_dxil_xir_kernel_abi(kernel, module, target);
     if (!abi.succeeded()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "abi", abi.diagnostic);
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "abi", abi.diagnostic);
         return;
     }
     record_resolved_target_facts(result, kernel, target);
@@ -147,8 +128,8 @@ void compile_dxil_xir_impl(DxilResult &result,
     auto dialect = validate_dxil_xir_dialect(module, target, !option.enable_debug_info);
     if (!dialect.succeeded()) {
         for (auto &&diagnostic : dialect.diagnostics) {
-            add_diagnostic(result, DxilDiagnosticSeverity::Error, "dialect",
-                           diagnostic.message);
+            append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "dialect",
+                                   diagnostic.message);
         }
         return;
     }
@@ -169,8 +150,8 @@ void compile_dxil_xir_impl(DxilResult &result,
     }
     auto uniforms = plan_argument_block(kernel, validation_word_count);
     if (!uniforms.valid) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "plan",
-                       std::move(uniforms.diagnostic));
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "plan",
+                               std::move(uniforms.diagnostic));
         return;
     }
     // M4a: printing, debug assertions and (in a debug build) the debug out-of-range
@@ -179,14 +160,14 @@ void compile_dxil_xir_impl(DxilResult &result,
     auto needs_printers = module_needs_printers(kernel, module, option);
     auto resources = plan_resources(kernel, module, uniforms, target, needs_printers);
     if (!resources.valid) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "plan",
-                       std::move(resources.diagnostic));
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "plan",
+                               std::move(resources.diagnostic));
         return;
     }
     auto *xir_kernel = find_xir_kernel(module);
     if (xir_kernel == nullptr) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "abi",
-                       "the XIR module has no kernel definition");
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "abi",
+                               "the XIR module has no kernel definition");
         return;
     }
     // -----------------------------------------------------------------------
@@ -200,8 +181,8 @@ void compile_dxil_xir_impl(DxilResult &result,
     auto model_diagnostic = luisa::string{};
     if (!select_required_shader_model(kernel, module, target, resources,
                                       shader_model, model_diagnostic)) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "target",
-                       std::move(model_diagnostic));
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "target",
+                               std::move(model_diagnostic));
         return;
     }
     result.shader_model = shader_model;
@@ -221,6 +202,14 @@ void compile_dxil_xir_impl(DxilResult &result,
     // M4a: the deterministic printer table the emission produced (one entry per print
     // site, in emission order, plus the OOB report at slot 0 when applicable).
     vstd::vector<std::pair<vstd::string, luisa::compute::Type const *>> printers;
+    // Raw pre-optimization IR of this emission, captured while the builder context
+    // is still alive. The builder's own optimize/legalize stage can reject the
+    // module, and then no container and no disassembly exist: this text is the
+    // only failing artifact a dump can write, so it has to be taken before the
+    // context goes out of scope. It is captured only when some artifact dump could
+    // actually be written, and it never influences the compile.
+    luisa::string pre_opt_ir;
+    auto dumping_artifacts = luisa::compute::detail::dump_enabled();
     {
         if (profiling) { clock.tic(); }
         DxilCodegenContext context{kernel, module, *xir_kernel, option, target,
@@ -232,8 +221,22 @@ void compile_dxil_xir_impl(DxilResult &result,
         printers = context.take_printers();
         if (!emitted) {
             for (auto &&diagnostic : context.diagnostics()) {
-                add_diagnostic(result, diagnostic.severity, diagnostic.stage,
-                               diagnostic.message);
+                append_dxil_diagnostic(result, diagnostic.severity, diagnostic.stage,
+                                       diagnostic.message);
+            }
+            // Emission failures have no module to disassemble yet, but the
+            // partially emitted IR is exactly what a rejected lowering must be
+            // diagnosed from. The builder context is still alive here.
+            if (dumping_artifacts) {
+                if (auto path = dump_dxil_ir_text(
+                        context.builder().dump_pre_opt_ir(),
+                        kernel.name(), kernel.hash(), "emit");
+                    !path.empty()) {
+                    append_dxil_diagnostic(
+                        result, DxilDiagnosticSeverity::Info, "emit",
+                        luisa::format("failing pre-emission DXIL IR dumped to '{}'",
+                                      path));
+                }
             }
             return;
         }
@@ -247,24 +250,55 @@ void compile_dxil_xir_impl(DxilResult &result,
         if (profiling) { clock.tic(); }
         build_result = context.builder().build(build_options);
         if (profiling) { result.timings.builder_build_ms = clock.toc(); }
+        // `dump_pre_opt_ir()` serializes the whole module, so it is captured only
+        // when the build failed and a dump could actually be written: the success
+        // path must not pay for a full IR print it never consumes. The builder
+        // keeps its module alive after `build()`, so this still runs while the
+        // context is in scope and describes the IR the pipeline rejected.
+        if (!build_result.ok() && dumping_artifacts) {
+            pre_opt_ir = context.builder().dump_pre_opt_ir();
+        }
     }
     if (!build_result.ok()) {
-        append_builder_diagnostics(result, "build", build_result.diagnostics);
+        append_dxil_builder_diagnostics(result, "build", build_result.diagnostics);
         if (build_result.diagnostics.messages.empty()) {
-            add_diagnostic(result, DxilDiagnosticSeverity::Error, "build",
-                           "the DXIL builder produced no container");
+            append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "build",
+                                   "the DXIL builder produced no container");
         }
+        // On-error dumps require `LUISA_DUMP_SOURCE` to be set; the helpers
+        // gate through `dump_enabled()` and report the written path through a
+        // diagnostic. `LUISA_DUMP_ON_ERROR=0` can only suppress. A failed build
+        // has no container, so the pre-optimization IR (and the raw bitcode,
+        // when the builder got that far) is what gets written.
+        if (auto path = dump_dxil_ir_text(
+                pre_opt_ir, kernel.name(), kernel.hash(), "build");
+            !path.empty()) {
+            append_dxil_diagnostic(
+                result, DxilDiagnosticSeverity::Info, "build",
+                luisa::format("failing pre-optimization DXIL IR dumped to '{}'",
+                              path));
+        }
+        static_cast<void>(dump_dxil_assembly(
+            luisa::span<const std::byte>{build_result.bitcode_bytes.data(),
+                                         build_result.bitcode_bytes.size()},
+            kernel.name(), kernel.hash(), "build", result));
         return;
     }
     if (profiling) { clock.tic(); }
     auto validation = luisa::dxil::Builder::validate(build_result.container_bytes);
     if (profiling) { result.timings.validate_ms = clock.toc(); }
     if (!validation.valid) {
-        append_builder_diagnostics(result, "validate", validation.diagnostics);
+        append_dxil_builder_diagnostics(result, "validate", validation.diagnostics);
         if (validation.diagnostics.messages.empty()) {
-            add_diagnostic(result, DxilDiagnosticSeverity::Error, "validate",
-                           "the produced DXIL container did not validate");
+            append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "validate",
+                                   "the produced DXIL container did not validate");
         }
+        // The rejected container is exactly what a validator bug report needs, so
+        // dump its disassembly before the fail-closed return.
+        static_cast<void>(dump_dxil_assembly(
+            luisa::span<const std::byte>{build_result.container_bytes.data(),
+                                         build_result.container_bytes.size()},
+            kernel.name(), kernel.hash(), "validate", result));
         return;
     }
     // Fail closed on a printer contract violation: the resource plan reserved the two
@@ -272,10 +306,14 @@ void compile_dxil_xir_impl(DxilResult &result,
     // Anything else would bind `_printCounter`/`_printBuffer` for a shader that never
     // writes them and silently lose a device-side report.
     if (resources.has_printers && printers.empty()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "codegen",
-                       "internal error: the resource plan reserved the printer UAVs "
-                       "but the emitted shader registered no printer; the printer "
-                       "contract is broken");
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "codegen",
+                               "internal error: the resource plan reserved the printer UAVs "
+                               "but the emitted shader registered no printer; the printer "
+                               "contract is broken");
+        static_cast<void>(dump_dxil_assembly(
+            luisa::span<const std::byte>{build_result.container_bytes.data(),
+                                         build_result.container_bytes.size()},
+            kernel.name(), kernel.hash(), "codegen", result));
         return;
     }
 
@@ -289,7 +327,7 @@ void compile_dxil_xir_impl(DxilResult &result,
         if (disassembly.succeeded) {
             result.disassembly = std::move(disassembly.text);
         } else {
-            append_builder_diagnostics(result, "disassemble", disassembly.diagnostics);
+            append_dxil_builder_diagnostics(result, "disassemble", disassembly.diagnostics);
         }
     }
     result.dxil_container = std::move(build_result.container_bytes);
@@ -376,9 +414,9 @@ DxilResult compile_dxil_xir(luisa::compute::Function kernel,
     result.codegen_abi_version = kDxilCodegenAbiVersion;
     check_input_policy(result, kernel, option, target);
     if (module == nullptr) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "input",
-                       "compile_dxil_xir requires a non-null XIR module; the given "
-                       "module is null");
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "input",
+                               "compile_dxil_xir requires a non-null XIR module; the given "
+                               "module is null");
     }
     if (result.has_errors()) { return result; }
     record_resolved_target_facts(result, kernel, target);

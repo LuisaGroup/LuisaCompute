@@ -293,6 +293,7 @@ definitions/blocks for the native DXIL subset.
   - `LUISA_DXIL_OPT_LEVEL=0..3` (`enable_driver_optimization=false` forces `O0`, default `O3`).
   - `LUISA_XIR_DISABLE_OPTIMIZATION=1` (skips optional XIR passes; verification/legalization/DXIL validation still run).
   - `LUISA_DUMP_SOURCE=1` / `LUISA_DUMP_DXIL=1` (fills `DxilResult::disassembly`, forces fresh codegen).
+  - `LUISA_DUMP_SOURCE` is the enable switch for the on-error dump too; `LUISA_DUMP_ON_ERROR=0` can only suppress it. When enabled, a failed build/validation writes `dxil_error_<name>.<hash16>.<stage>.ll` (or the raw `.dxil` when disassembly fails) and `dxil_error_<name>.<hash16>.<stage>.pre-opt.ll` from `dump_pre_opt_ir()`, and names the path in a diagnostic (`dump_dxil.cpp`). Directory: the `LUISA_DUMP_SOURCE` path, or the CWD when it is `1`/`true`/`on`; unset/falsey writes nothing.
   - `LUISA_DX_REQUIRE_NATIVE_XIR_DXIL=1` / `LUISA_DX_PROFILE_COMPILATION=1`.
 
 ---

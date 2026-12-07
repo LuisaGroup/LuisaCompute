@@ -200,16 +200,25 @@ ComputeShader *ComputeShader::compile_native_dxil(
         LUISA_INFO("DX native XIR->DXIL '{}' ({} B): {:.3f} ms",
                    label(), result.dxil_container.size(), codegen_clock.toc());
     }
-    if (lc::dxil::is_dxil_dump_enabled() && file_io != nullptr) {
+    // `LUISA_DUMP_DXIL` writes the raw container and its disassembly;
+    // `LUISA_DUMP_SOURCE` is the backend-neutral dump-source switch and must
+    // produce the same readable disassembly, otherwise it only fills
+    // `DxilResult::disassembly` and leaves nothing on disk (the native profile
+    // never generates HLSL). Keep the raw container opt-in to the DXIL-specific
+    // flag so a source dump does not also copy multi-megabyte binaries.
+    auto dump_dxil = lc::dxil::is_dxil_dump_enabled();
+    auto dump_disassembly =
+        dump_dxil || lc::dxil::is_source_dump_enabled();
+    if (dump_disassembly && file_io != nullptr) {
         auto dump_stem = label();
-        if (!result.dxil_container.empty()) {
+        if (dump_dxil && !result.dxil_container.empty()) {
             auto raw_name = luisa::format("{}.dump.dxil", dump_stem);
             static_cast<void>(file_io->write_shader_cache(
                 raw_name,
                 {reinterpret_cast<std::byte const *>(result.dxil_container.data()),
                  luisa::size_bytes(result.dxil_container)}));
         }
-        if (!result.disassembly.empty()) {
+        if (dump_disassembly && !result.disassembly.empty()) {
             auto ll_name = luisa::format("{}.dump.ll", dump_stem);
             static_cast<void>(file_io->write_shader_cache(
                 ll_name,

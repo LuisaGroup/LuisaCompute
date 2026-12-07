@@ -1,7 +1,9 @@
 #include "optimizer.h"
 
+#include "../../dump_artifact.h"
 #include "../../env_flag.h"
 #include "../../spirv_fma_rewrite.h"
+#include "dump.h"
 #include "spirv_opt_ext_rewrite.h"
 
 #include <cerrno>
@@ -279,20 +281,20 @@ void register_compute_passes(spvtools::Optimizer &optimizer,
                   spvtools::CreateReduceLoadSizePass());
     register_pass(optimizer, report, "adce",
                   spvtools::CreateAggressiveDCEPass());
-register_pass(optimizer, report, "block-merge",
-                        spvtools::CreateBlockMergePass());
-          // SPIRV-Tools' own `RegisterPerformancePasses` (the `full` preset
-          // below) deliberately omits LICM: SPIR-V loop-invariant code motion
-          // has no GPU register-pressure model, so hoisting an address chain
-          // into a preheader lengthens the live range across the whole loop and
-          // costs the driver its memory-level parallelism. Measured on the
-          // Vulkan backend (Qwen bf16 prefill GEMM, RTX 4080 SUPER), inserting
-          // exactly this one pass into `compute` is a 1.7-2.0x slowdown on the
-          // `bf16` multi-row GEMM while `q8`/`fp8` and the decode kernels stay
-          // within noise. It stays available opt-in through
-          // `LUISA_SPIRV_OPT_PASS_FLAGS=--loop-invariant-code-motion`.
-          register_pass(optimizer, report, "redundancy-elimination",
-                        spvtools::CreateRedundancyEliminationPass());
+    register_pass(optimizer, report, "block-merge",
+                  spvtools::CreateBlockMergePass());
+    // SPIRV-Tools' own `RegisterPerformancePasses` (the `full` preset
+    // below) deliberately omits LICM: SPIR-V loop-invariant code motion
+    // has no GPU register-pressure model, so hoisting an address chain
+    // into a preheader lengthens the live range across the whole loop and
+    // costs the driver its memory-level parallelism. Measured on the
+    // Vulkan backend (Qwen bf16 prefill GEMM, RTX 4080 SUPER), inserting
+    // exactly this one pass into `compute` is a 1.7-2.0x slowdown on the
+    // `bf16` multi-row GEMM while `q8`/`fp8` and the decode kernels stay
+    // within noise. It stays available opt-in through
+    // `LUISA_SPIRV_OPT_PASS_FLAGS=--loop-invariant-code-motion`.
+    register_pass(optimizer, report, "redundancy-elimination",
+                  spvtools::CreateRedundancyEliminationPass());
     register_pass(optimizer, report, "dead-branch-elim",
                   spvtools::CreateDeadBranchElimPass());
     register_pass(optimizer, report, "block-merge",
@@ -600,7 +602,8 @@ SpirvValidationReport validate_spirv(
 
 SpirvTransformCommitReport validate_and_commit_spirv_transform(
     std::vector<uint32_t> &artifact,
-    std::vector<uint32_t> candidate) {
+    std::vector<uint32_t> candidate,
+    std::vector<uint32_t> *rejected_candidate) {
     SpirvTransformCommitReport report{
         .input_word_count = artifact.size(),
         .candidate_word_count = candidate.size(),
@@ -609,7 +612,15 @@ SpirvTransformCommitReport validate_and_commit_spirv_transform(
         candidate.data(), candidate.size());
     report.output_validated = validation.valid;
     report.diagnostics = std::move(validation.diagnostics);
-    if (!validation.valid) { return report; }
+    if (!validation.valid) {
+        // Hand the rejected bytes back instead of dropping them: the on-error
+        // dump must describe exactly what the validator refused, and moving keeps
+        // the success path allocation-free.
+        if (rejected_candidate != nullptr) {
+            *rejected_candidate = std::move(candidate);
+        }
+        return report;
+    }
     report.succeeded = true;
     report.changed = candidate != artifact;
     if (report.changed) { artifact = std::move(candidate); }
@@ -654,6 +665,26 @@ SpirvOptimizerReport optimize_spirv(
                 "{} [{}:{}:{}]: {}\n", static_cast<int>(level),
                 source == nullptr ? "" : source, position.line,
                 position.column, message == nullptr ? "" : message));
+        };
+    // On-error artifact dump: every failure below keeps the caller's input
+    // byte-exact, so the rejected module is the only record of what the optimizer
+    // did. `LUISA_DUMP_SOURCE` enables the dump through dump_spirv_artifact();
+    // `LUISA_DUMP_ON_ERROR=0` only suppresses it. The written path is appended
+    // to the report so a log line points at the file. Empty modules (an
+    // unavailable candidate) are skipped.
+    auto dumping_enabled = luisa::compute::detail::dump_enabled();
+    auto dump_failing_module =
+        [&report, &options, dumping_enabled](
+            luisa::string_view stage,
+            const std::vector<uint32_t> &module) noexcept {
+            if (!dumping_enabled || module.empty()) { return; }
+            auto path = dump_spirv_artifact(
+                module, options.debug_name, options.debug_hash, stage);
+            if (!path.empty()) {
+                report.diagnostics.append(luisa::format(
+                    "SPIR-V optimizer failure artifact '{}' dumped to '{}'.\n",
+                    stage, path));
+            }
         };
     spvtools::Optimizer optimizer{SPV_ENV_VULKAN_1_2};
     optimizer.SetMessageConsumer(append_diagnostic);
@@ -789,6 +820,11 @@ SpirvOptimizerReport optimize_spirv(
                 report.iterations, optimizer_clock.toc());
         }
         if (!report.succeeded) {
+            // `words` is the input this iteration consumed (the last module the
+            // pipeline accepted) and `optimized` may hold the partial output the
+            // optimizer produced before giving up.
+            dump_failing_module("optimizer-input", words);
+            dump_failing_module("optimizer-candidate", optimized);
             words = std::move(original);
             return report;
         }
@@ -852,6 +888,8 @@ SpirvOptimizerReport optimize_spirv(
         if (!contracted_ok) {
             // Same transactional contract as a failed iterated run: the
             // caller's input binary is restored byte-exactly.
+            dump_failing_module("post-fma-input", optimized);
+            dump_failing_module("post-fma-candidate", contracted);
             report.succeeded = false;
             report.output_validated = false;
             report.changed = false;
@@ -886,14 +924,20 @@ SpirvOptimizerReport optimize_spirv(
     }
 
     optimizer_clock.tic();
+    // The transaction consumes the candidate, so it hands the rejected bytes back
+    // when an on-error dump is enabled: no copy on the success path, and the dump
+    // still describes exactly the module the validator refused.
+    std::vector<uint32_t> rejected_candidate;
     auto commit = validate_and_commit_spirv_transform(
-        words, std::move(optimized));
+        words, std::move(optimized),
+        dumping_enabled ? &rejected_candidate : nullptr);
     if (profile) {
         LUISA_INFO(
             "Vulkan native SPIR-V optimizer commit validation: {:.3f} ms",
             optimizer_clock.toc());
     }
     if (!commit.succeeded) {
+        dump_failing_module("commit-candidate", rejected_candidate);
         report.succeeded = false;
         report.output_validated = false;
         report.changed = false;

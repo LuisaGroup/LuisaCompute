@@ -272,6 +272,7 @@ Kernel1D<BufferVar<float>, BufferVar<uint>> checked{
 | Variable | Effect | Evidence |
 |---|---|---|
 | `LUISA_DUMP_SOURCE=1` | Dump generated shader sources/bytecode (must be exactly `1` on the DX/Vulkan/CUDA paths). | `src/backends/common/backend_print_code.h:8-10` |
+| `LUISA_DUMP_ON_ERROR` | Secondary suppression switch for the failure dumps. It only has an effect when `LUISA_DUMP_SOURCE` is set; `0`/`false`/`FALSE`/`off`/`OFF` suppresses the failing artifact, unset/truthy keeps it. It never enables dumping and its value is not a directory (the root comes from `LUISA_DUMP_SOURCE`). | `src/backends/common/dump_artifact.h`, `src/backends/common/spirv/spirv_codegen/dump.cpp`, `src/backends/common/dxil/dxil_codegen/dump_dxil.cpp` |
 | `LUISA_LOG_LEVEL` = `verbose` / `info` / `warning` / `error` | Startup log level (case-insensitive); same effect as `luisa::log_level_verbose()`. Invalid values warn and keep the default (`debug` in non-`NDEBUG`, else `info`). | `src/core/logging.cpp:52-78` |
 | `LUISA_ENABLE_VALIDATION=1` | `Context::create_device` wraps the backend device in the `luisa-validation-layer` plugin (must be exactly `1`). | `src/runtime/context.cpp:155,372-391` |
 | `LUISA_OPTIX_VALIDATION=1` | Full OptiX device-context validation on CUDA (large slowdown; warns when on). | `src/backends/cuda/cuda_device.cpp:324-329,1576-1579` |
@@ -304,6 +305,7 @@ Use `LUISA_DUMP_SOURCE=1` when you suspect a code-generation bug (wrong instruct
 - **CUDA:** `.cu` source in the runtime `.cache` directory (`write_shader_source`); PTX + `.metadata` also land in `.cache` (`write_shader_cache`) — only explicitly named/AOT bytecode goes to the data directory itself (`write_shader_bytecode`). The `.data` directory holds *internal* shaders, not user PTX.
 - **Metal:** `.metal` source in the runtime `.cache` directory; Metal4 dumps `.metallib` there.
 - **Fallback:** does **not** read `LUISA_DUMP_SOURCE`; set `LUISA_DUMP_XIR=1` / `LUISA_DUMP_LLVM_IR=1` / `LUISA_DUMP_ASM=1` to get `kernel.<hash>.xir`, `.opt.xir`, `.ll`, `.opt.ll`, `.s` in the current working directory.
+- **On-error dumps (DXIL/SPIR-V):** only enabled by `LUISA_DUMP_SOURCE` (same switch as the success-path source dumps). When set, a failing compile additionally writes `spv_error_<name>.<hash16>.<stage>.spvasm` plus the raw `.spv`, or `dxil_error_<name>.<hash16>.<stage>.ll` (or the raw `.dxil` when disassembly fails) and `dxil_error_<name>.<hash16>.<stage>.pre-opt.ll` for a rejected build. Directory: the `LUISA_DUMP_SOURCE` path, or the current working directory when it is `1`/`true`/`on`; unset or falsey means no dump. `LUISA_DUMP_ON_ERROR=0` suppresses only the failure artifacts.
 
 The runtime directories are printed by `LUISA_INFO` at context creation; they default to the executable directory. When running under `xmake run`, dumps written directly to the current working directory will appear in the project root.
 

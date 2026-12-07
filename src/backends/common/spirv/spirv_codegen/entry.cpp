@@ -1,6 +1,7 @@
 #include "entry.h"
 #include "atomic_target_contract.h"
 #include "dialect.h"
+#include "dump.h"
 #include "optimizer.h"
 #include "texture_sampling.h"
 #include "utils.h"
@@ -212,11 +213,25 @@ void SpirvCodegenEntry::_require_subgroup_type(
     }
 }
 
-static void luisa_spirv_validate(luisa::span<const uint32_t> words, luisa::string_view stage) {
+// Validation is a fatal boundary: the emitter/optimizer output is about to be
+// used as the final artifact, so a rejected module has to be described exactly.
+// The failing module is also written to disk when `LUISA_DUMP_SOURCE` is set
+// (`LUISA_DUMP_ON_ERROR=0` can only suppress) because the process aborts here
+// and the binary would otherwise be lost; the path is named in the fatal
+// message only when the write succeeded.
+static void luisa_spirv_validate(luisa::span<const uint32_t> words,
+                                 luisa::string_view stage,
+                                 luisa::string_view label,
+                                 uint64_t hash) {
     auto report = validate_spirv(words.data(), words.size());
     if (!report.valid) {
-        LUISA_ERROR("SPIR-V validation failed at {} stage:\n{}",
-                    stage, report.diagnostics);
+        auto dump_note = luisa::string{};
+        if (auto path = dump_spirv_artifact(words, label, hash, stage);
+            !path.empty()) {
+            dump_note = luisa::format(" (failing module dumped to '{}')", path);
+        }
+        LUISA_ERROR("SPIR-V validation failed at {} stage{}:\n{}",
+                    stage, dump_note, report.diagnostics);
     }
     if (report.has_warning && !report.diagnostics.empty()) {
         LUISA_WARNING("SPIR-V validation diagnostics at {} stage:\n{}",
@@ -545,12 +560,18 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     auto optimizer_options = spirv_optimizer_options_from_environment();
     optimizer_options.enable_fast_math = opt.enable_fast_math;
     optimizer_options.use_khr_fma = target_features.shader_fma_float32;
+    // On-error dumps must name the kernel that produced the rejected module, so
+    // the optimizer carries the kernel identity even though it never uses it for
+    // the transformation itself.
+    optimizer_options.debug_name = luisa::string{kernel.name()};
+    optimizer_options.debug_hash = kernel.hash();
     // Level 0 (and below) disables the optimizer, so the emitted words are the
     // final artifact and this stage is their only validation boundary.
     auto optimization_disabled = optimizer_options.level <= 0;
     auto pre_optimization_validated = validate_all || optimization_disabled;
     if (pre_optimization_validated) {
-        luisa_spirv_validate(words, "pre-optimization");
+        luisa_spirv_validate(words, "pre-optimization",
+                             kernel.name(), kernel.hash());
         report_phase("pre-optimization validation");
     }
     auto optimizer_report = optimize_spirv(
@@ -595,7 +616,8 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
         pre_optimization_validated ||
         (optimizer_report.succeeded && optimizer_report.output_validated);
     if (validate_all || !post_optimization_words_validated) {
-        luisa_spirv_validate(words, "post-optimization");
+        luisa_spirv_validate(words, "post-optimization",
+                             kernel.name(), kernel.hash());
         report_phase("post-optimization validation");
     }
     codegen._required_target_features = reconcile_spirv_target_features(

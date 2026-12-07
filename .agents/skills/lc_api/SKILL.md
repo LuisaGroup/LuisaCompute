@@ -1842,6 +1842,20 @@ dstream << compressed_file.copy_to(image, DStorageCompression::GDeflate) << sync
   layer); `compress()` fails loudly for everything else instead of silently producing garbage.
 * **Not supported** (reported, never silently ignored): sparse-texture/tile destinations,
   custom decompression queues, `CancelRequestsWithTag`.
+  * **Linux / WSL notes**:
+    * `LUISA_CUDA_DSTORAGE_FILE_REGISTER` (`auto` default / `1` / `0`) decides whether the CUDA
+      backend hands a mapped file to `cuMemHostRegister` for zero-copy device reads. `auto`
+      enables it everywhere except WSL2, where the paravirtualized driver spins forever *inside*
+      that call when the file's page-cache pages are large folios (which any large sequential
+      write leaves behind) - a hang no return-code check can recover from. With registration off
+      the file stays mapped and reads are served with `cuMemcpyHtoDAsync` from the mapping, so the
+      same bytes move through one extra DMA. `LUISA_CUDA_DSTORAGE_FILE_REGISTER=1` forces the
+      zero-copy path on a host whose driver handles it.
+    * The CUDA backend implements `Event`/`TimelineEvent` with Vulkan timeline semaphores, so it
+      needs a Vulkan ICD for the *same* physical device (`create_event()` aborts otherwise; WSL2
+      ships no NVIDIA Vulkan ICD). On such a host run the test with
+      `LUISA_DSTORAGE_SKIP_EVENT_SYNC=1` to skip only the device-only Event section; everything
+      else (file/pinned -> buffer, image, volume and raw memory) runs normally.
 * See `examples/extension/dstorage.cpp` for a runnable demo (`dx`/`vk`/`cuda`) and
   `src/tests/integration/runtime/test_dstorage.cpp` for the coverage test
   (`test_dstorage dx|vk|cuda [--validation]`).

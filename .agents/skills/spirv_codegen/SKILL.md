@@ -698,11 +698,26 @@ Useful diagnostics:
 
 ```bash
 LUISA_DUMP_SOURCE=1             # dump XIR stages and Vulkan SPIR-V disassembly
+# Optional: LUISA_DUMP_ON_ERROR=0 suppresses only the failure artifacts; it never enables dumping.
 LUISA_DUMP_SPV=1                # dump pre-optimization binary
 LUISA_SPIRV_OPT_LEVEL=0         # isolate native emission
 LUISA_SPIRV_LOOP_HINTS=0 # keep every OpLoopMerge at MaskNone (A/B; hashed into the shader cache key)
 LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1 # reject any user-shader HLSL fallback
 ```
+
+A failed validation or optimizer stage writes the rejected module through
+`dump.cpp` (only when `LUISA_DUMP_SOURCE` is set; `LUISA_DUMP_ON_ERROR=0` suppresses):
+`spv_error_<name>.<hash16>.<stage>.spvasm` plus the exact words as `.spv`, where
+`<stage>` is `pre-optimization`, `post-optimization`, `optimizer-input`,
+`optimizer-candidate`, `post-fma-input`, `post-fma-candidate` or
+`commit-candidate`. The fatal `LUISA_ERROR` and the optimizer report both name
+the written path. The disassembler runs only for a well-formed header (>= 5
+words, magic `0x07230203`, consistent instruction stream); anything else is
+written as a hex listing, so a dump never crashes the process it is diagnosing.
+The directory is the `LUISA_DUMP_SOURCE` path, or the current working directory
+when it is `1`/`true`/`on`; `LUISA_DUMP_SOURCE` unset or falsey means no dump.
+`LUISA_DUMP_ON_ERROR=0` is a secondary suppression switch and never enables a
+dump on its own.
 
 Use `LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1` for runtime or graphics
 validation that specifically claims to exercise XIR -> SPIR-V. The guard does

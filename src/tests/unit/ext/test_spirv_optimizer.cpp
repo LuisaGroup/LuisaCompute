@@ -2,12 +2,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -16,6 +21,8 @@
 #include <spirv/unified1/spirv.hpp11>
 
 #include "spirv_codegen/optimizer.h"
+#include <luisa/core/platform.h>
+#include <luisa/core/stl/format.h>
 #include <luisa/core/stl/optional.h>
 #include <luisa/core/stl/string.h>
 
@@ -819,6 +826,62 @@ public:
     ScopedEnvironmentVariable &operator=(const ScopedEnvironmentVariable &) = delete;
 };
 
+// On-error dump fixtures. Every dump test owns a fresh directory so a leftover
+// artifact from another test can neither satisfy nor invalidate a file count.
+[[nodiscard]] std::filesystem::path make_fresh_dump_directory() noexcept {
+    static std::atomic<uint64_t> counter{0u};
+    std::error_code error;
+    auto base = std::filesystem::temp_directory_path(error);
+    if (error || base.empty()) { base = std::filesystem::path{"."}; }
+    auto name = luisa::format(
+        "luisa_spirv_dump_{}_{:x}",
+        std::chrono::steady_clock::now().time_since_epoch().count(),
+        counter.fetch_add(1u, std::memory_order_relaxed));
+    auto directory = base / luisa::platform::path_from_narrow(name);
+    error.clear();
+    std::filesystem::remove_all(directory, error);
+    error.clear();
+    std::filesystem::create_directories(directory, error);
+    return error ? std::filesystem::path{} : directory;
+}
+
+// Relative file names of every regular file in `directory`, sorted so an
+// assertion reports a stable list.
+[[nodiscard]] std::vector<luisa::string> dump_file_names(
+    const std::filesystem::path &directory) noexcept {
+    std::vector<luisa::string> names;
+    std::error_code error;
+    std::filesystem::directory_iterator entry{directory, error};
+    const std::filesystem::directory_iterator end;
+    for (; !error && entry != end; entry.increment(error)) {
+        std::error_code status_error;
+        if (entry->is_regular_file(status_error) && !status_error) {
+            names.emplace_back(luisa::platform::path_to_narrow(
+                entry->path().filename()));
+        }
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+[[nodiscard]] luisa::string read_text_file(
+    const std::filesystem::path &path) noexcept {
+    std::ifstream file{path, std::ios::binary};
+    if (!file) { return {}; }
+    luisa::string text;
+    char buffer[4096];
+    while (file.read(buffer, sizeof(buffer)) || file.gcount() > 0) {
+        text.append(buffer, static_cast<size_t>(file.gcount()));
+        if (!file) { break; }
+    }
+    return text;
+}
+
+void remove_dump_directory(const std::filesystem::path &directory) noexcept {
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
 // Removes the optimizer environment knobs that would otherwise change the
 // registered sequence, the iteration cap, or the optimizer options behind a
 // test's back.
@@ -928,6 +991,128 @@ int main(int argc, char *argv[]) {
         expect(eq(report.output_word_count, original.size()));
         expect(words == original)
             << "optimizer failure must retain the caller's input byte-exactly";
+    };
+
+    // `LUISA_DUMP_SOURCE` is the single enable switch: a failed stage must leave
+    // the rejected module on disk only when it is set. The directory spelling of
+    // the flag also proves the non-boolean value is treated as a path.
+    "spirv_optimizer_failure_dumps_the_failing_module"_test = [] {
+        auto directory = make_fresh_dump_directory();
+        expect(!directory.empty()) << "the test needs a writable temp directory";
+        auto directory_text = luisa::platform::path_to_narrow(directory);
+        ScopedEnvironmentVariable dump_source{
+            "LUISA_DUMP_SOURCE", directory_text.c_str()};
+        ScopedEnvironmentVariable dump_on_error{"LUISA_DUMP_ON_ERROR", nullptr};
+        auto words = assemble_test_module();
+        // Destroying the magic word makes every optimizer stage fail, i.e. the
+        // same failure the byte-exactness test above uses.
+        words[0] = 0u;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 1, .preset = "lightweight"});
+        expect(!report.succeeded);
+        auto names = dump_file_names(directory);
+        expect(!names.empty())
+            << "a failed SPIR-V optimization must dump the failing module";
+        expect(report.diagnostics.find("dumped to") != luisa::string::npos)
+            << report.diagnostics;
+        expect(report.diagnostics.find(directory_text) != luisa::string::npos)
+            << "the diagnostic must name the written path:\n"
+            << report.diagnostics;
+        auto has_disassembly = false;
+        auto has_binary = false;
+        for (auto &&name : names) {
+            expect(name.starts_with("spv_error_")) << name;
+            has_disassembly |= name.find(".spvasm") != luisa::string::npos;
+            has_binary |= name.find(".spv") != luisa::string::npos;
+            if (name.find(".spvasm") != luisa::string::npos) {
+                // A malformed module is written as a hex listing, but the
+                // self-describing header must always be there.
+                auto text = read_text_file(directory / luisa::platform::path_from_narrow(name));
+                expect(text.starts_with("; === label=")) << text;
+            }
+        }
+        expect(has_disassembly || has_binary)
+            << "expected a spv_error_*.spvasm/.spv artifact in '"
+            << directory_text << "'";
+        remove_dump_directory(directory);
+    };
+
+    // No `LUISA_DUMP_SOURCE` means no dump at all: `LUISA_DUMP_ON_ERROR`, even
+    // with a directory value, must never enable the failure artifact.
+    "spirv_optimizer_failure_writes_no_dump_when_disabled"_test = [] {
+        auto directory = make_fresh_dump_directory();
+        expect(!directory.empty()) << "the test needs a writable temp directory";
+        auto directory_text = luisa::platform::path_to_narrow(directory);
+        ScopedEnvironmentVariable dump_source{"LUISA_DUMP_SOURCE", nullptr};
+        ScopedEnvironmentVariable dump_on_error{
+            "LUISA_DUMP_ON_ERROR", directory_text.c_str()};
+        expect(dump_file_names(directory).empty())
+            << "the dump directory must start clean";
+        auto words = assemble_test_module();
+        words[0] = 0u;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 1, .preset = "lightweight"});
+        expect(!report.succeeded);
+        expect(report.diagnostics.find("dumped to") == luisa::string::npos)
+            << "a disabled dump must not be named in the diagnostics:\n"
+            << report.diagnostics;
+        auto names = dump_file_names(directory);
+        expect(names.empty())
+            << "no LUISA_DUMP_SOURCE must keep the dump directory empty, found '"
+            << (names.empty() ? luisa::string{} : names.front()) << "'";
+        remove_dump_directory(directory);
+    };
+
+    // `LUISA_DUMP_ON_ERROR=0` is a secondary suppression switch: even with
+    // `LUISA_DUMP_SOURCE` set and directory-valued, it suppresses the failure
+    // artifact and its diagnostic.
+    "spirv_optimizer_error_dump_on_error_zero_suppresses"_test = [] {
+        auto directory = make_fresh_dump_directory();
+        expect(!directory.empty()) << "the test needs a writable temp directory";
+        auto directory_text = luisa::platform::path_to_narrow(directory);
+        ScopedEnvironmentVariable dump_on_error{"LUISA_DUMP_ON_ERROR", "0"};
+        ScopedEnvironmentVariable dump_source{
+            "LUISA_DUMP_SOURCE", directory_text.c_str()};
+        auto words = assemble_test_module();
+        words[0] = 0u;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 1, .preset = "lightweight"});
+        expect(!report.succeeded);
+        expect(dump_file_names(directory).empty())
+            << "LUISA_DUMP_ON_ERROR=0 must override a directory-valued "
+               "LUISA_DUMP_SOURCE";
+        expect(report.diagnostics.find("dumped to") == luisa::string::npos)
+            << report.diagnostics;
+        remove_dump_directory(directory);
+    };
+
+    // `LUISA_DUMP_SOURCE` names the output directory. `LUISA_DUMP_ON_ERROR` is
+    // only a suppression switch now, so its directory-valued setting must not
+    // redirect the artifact away from `LUISA_DUMP_SOURCE`.
+    "spirv_optimizer_error_dump_uses_the_dump_source_directory"_test = [] {
+        auto primary = make_fresh_dump_directory();
+        auto secondary = make_fresh_dump_directory();
+        expect(!primary.empty() && !secondary.empty())
+            << "the test needs two writable temp directories";
+        auto primary_text = luisa::platform::path_to_narrow(primary);
+        auto secondary_text = luisa::platform::path_to_narrow(secondary);
+        ScopedEnvironmentVariable dump_source{
+            "LUISA_DUMP_SOURCE", primary_text.c_str()};
+        ScopedEnvironmentVariable dump_on_error{
+            "LUISA_DUMP_ON_ERROR", secondary_text.c_str()};
+        auto words = assemble_test_module();
+        words[0] = 0u;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 1, .preset = "lightweight"});
+        expect(!report.succeeded);
+        expect(!dump_file_names(primary).empty())
+            << "the LUISA_DUMP_SOURCE directory must receive the artifact";
+        expect(dump_file_names(secondary).empty())
+            << "LUISA_DUMP_ON_ERROR must not redirect the artifact";
+        expect(report.diagnostics.find(primary_text) != luisa::string::npos)
+            << report.diagnostics;
+        remove_dump_directory(primary);
+        remove_dump_directory(secondary);
     };
 
     "spirv_transform_rejects_successful_invalid_candidate_transactionally"_test = [] {
