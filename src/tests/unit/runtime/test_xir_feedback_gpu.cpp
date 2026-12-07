@@ -513,5 +513,126 @@ int main(int argc, char *argv[]) {
         expect(populated == kExpectedNodes);
     };
 
+    // Reduced `kernel_060b96249426367b` shape: an unconditional-latch loop whose
+    // `pdom.immediate_postdom(header)` is loop-internal (`check_exit`). While
+    // restructure_cfg collected the loop by forward dominance it swallowed the
+    // whole post-loop subtree into OpLoopMerge, so the subgroup collectives
+    // below ran before the lanes that left the loop reconverged, and Vulkan
+    // native XIR -> SPIR-V diverged from the DX12 / CPU reference.
+    "divergent_loop_internal_postdom_post_loop_warp_collectives"_test = [&] {
+        constexpr uint32_t N = 32u;
+        auto d_total = device.create_buffer<uint32_t>(N);
+        auto d_lane0 = device.create_buffer<uint32_t>(N);
+        auto d_lane31 = device.create_buffer<uint32_t>(N);
+        auto d_acc = device.create_buffer<uint32_t>(N);
+        auto shader = device.compile<1>([](BufferUInt total, BufferUInt lane0,
+                                          BufferUInt lane31, BufferUInt acc_out) noexcept {
+            set_block_size(32u, 1u, 1u);
+            auto l = dispatch_x();
+            auto acc = def(0u);
+            auto cnt_a = def((l % 4u) + 1u);
+            auto cnt_b = def(l % 3u);
+            $loop {
+                $if (cnt_a == 0u) {
+                    $if (cnt_b == 0u) {
+                        $break;
+                    };
+                    cnt_b -= 1u;
+                } $else {
+                    cnt_a -= 1u;
+                };
+                acc += (l + 1u);
+            };
+            auto warp_total = warp_active_sum(acc);
+            auto first = warp_read_lane(acc, 0u);
+            auto last = warp_read_lane(acc, 31u);
+            total.write(l, warp_total);
+            lane0.write(l, first);
+            lane31.write(l, last);
+            acc_out.write(l, acc);
+        });
+
+        std::vector<uint32_t> h_total(N);
+        std::vector<uint32_t> h_lane0(N);
+        std::vector<uint32_t> h_lane31(N);
+        std::vector<uint32_t> h_acc(N);
+        stream << shader(d_total, d_lane0, d_lane31, d_acc).dispatch(N)
+               << d_total.copy_to(h_total.data())
+               << d_lane0.copy_to(h_lane0.data())
+               << d_lane31.copy_to(h_lane31.data())
+               << d_acc.copy_to(h_acc.data())
+               << synchronize();
+
+        std::vector<uint32_t> exp_acc(N, 0u);
+        uint32_t exp_total = 0u;
+        for (uint32_t l = 0u; l < N; ++l) {
+            exp_acc[l] = ((l % 4u) + 1u + (l % 3u)) * (l + 1u);
+            exp_total += exp_acc[l];
+        }
+        for (uint32_t l = 0u; l < N; ++l) {
+            expect(h_acc[l] == exp_acc[l]) << "lane " << l;
+            expect(h_total[l] == exp_total) << "lane " << l;
+            expect(h_lane0[l] == exp_acc.front()) << "lane " << l;
+            expect(h_lane31[l] == exp_acc.back()) << "lane " << l;
+        }
+    };
+
+    // A loop with an early `return` next to a normal `break`: `post_loop` does
+    // not post-dominate the header, so a forward dominance collection in
+    // restructure_cfg swallowed the post-loop block into the loop construct.
+    // The early return is uniformly false at runtime, so the post-loop warp
+    // collectives must see all 32 converged lanes. The flag is a runtime
+    // argument (always 0), not a compile-time constant, so XIR constant
+    // folding cannot erase the early-return exit before restructure_cfg.
+    "divergent_loop_with_early_return_post_loop_warp_collectives"_test = [&] {
+        constexpr uint32_t N = 32u;
+        auto d_total = device.create_buffer<uint32_t>(N);
+        auto d_lane0 = device.create_buffer<uint32_t>(N);
+        auto d_acc = device.create_buffer<uint32_t>(N);
+        auto shader = device.compile<1>([](BufferUInt total, BufferUInt lane0,
+                                          BufferUInt acc_out, UInt early_ret_flag) noexcept {
+            set_block_size(32u, 1u, 1u);
+            auto l = dispatch_x();
+            auto iter = def(0u);
+            auto acc = def(0u);
+            $loop {
+                $if (early_ret_flag == 1u) {
+                    $return();
+                };
+                $if (iter >= (l % 6u) + 1u) {
+                    $break;
+                };
+                iter += 1u;
+                acc += (l + 1u);
+            };
+            auto warp_total = warp_active_sum(acc);
+            auto first = warp_read_lane(acc, 0u);
+            total.write(l, warp_total);
+            lane0.write(l, first);
+            acc_out.write(l, acc);
+        });
+
+        std::vector<uint32_t> h_total(N);
+        std::vector<uint32_t> h_lane0(N);
+        std::vector<uint32_t> h_acc(N);
+        stream << shader(d_total, d_lane0, d_acc, 0u).dispatch(N)
+               << d_total.copy_to(h_total.data())
+               << d_lane0.copy_to(h_lane0.data())
+               << d_acc.copy_to(h_acc.data())
+               << synchronize();
+
+        std::vector<uint32_t> exp_acc(N, 0u);
+        uint32_t exp_total = 0u;
+        for (uint32_t l = 0u; l < N; ++l) {
+            exp_acc[l] = ((l % 6u) + 1u) * (l + 1u);
+            exp_total += exp_acc[l];
+        }
+        for (uint32_t l = 0u; l < N; ++l) {
+            expect(h_acc[l] == exp_acc[l]) << "lane " << l;
+            expect(h_total[l] == exp_total) << "lane " << l;
+            expect(h_lane0[l] == exp_acc.front()) << "lane " << l;
+        }
+    };
+
     return 0;
 }

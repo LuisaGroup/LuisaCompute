@@ -13,6 +13,7 @@
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/autodiff.h>
 #include <luisa/xir/instructions/branch.h>
+#include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/if.h>
 #include <luisa/xir/instructions/indexed_branch.h>
 #include <luisa/xir/instructions/load.h>
@@ -5280,6 +5281,11 @@ struct SelectionExitDrainResult {
         BasicBlock *target{nullptr};
     };
     luisa::unordered_map<BasicBlock *, luisa::vector<ExistingMergeScope>> existing_merge_scopes_by_target;
+    // Merge/body/prepare/update roles of already-structured constructs are
+    // structural boundaries: a `br`-only forwarding stub in front of one of
+    // them is not part of the enclosing natural loop, so trivial-chain
+    // canonicalization must never fold *through* such a boundary.
+    luisa::unordered_set<BasicBlock *> existing_structural_boundaries;
     for (auto *bb : all_blocks) {
         if (!bb->is_terminated()) { continue; }
         auto *term = bb->terminator();
@@ -5290,6 +5296,7 @@ struct SelectionExitDrainResult {
                     .owner = bb,
                     .merge = merge,
                     .target = merge->merge_block()});
+            existing_structural_boundaries.emplace(merge->merge_block());
         }
         if (term->isa<LoopInst>()) {
             auto *li = static_cast<LoopInst *>(term);
@@ -5299,6 +5306,13 @@ struct SelectionExitDrainResult {
                         .owner = bb,
                         .physical_header = li->prepare_block(),
                         .merge = li->merge_block()});
+                existing_structural_boundaries.emplace(li->prepare_block());
+            }
+            if (li->body_block()) {
+                existing_structural_boundaries.emplace(li->body_block());
+            }
+            if (li->update_block()) {
+                existing_structural_boundaries.emplace(li->update_block());
             }
         } else if (term->isa<SimpleLoopInst>()) {
             auto *sl = static_cast<SimpleLoopInst *>(term);
@@ -5308,6 +5322,25 @@ struct SelectionExitDrainResult {
                         .owner = bb,
                         .physical_header = sl->body_block(),
                         .merge = sl->merge_block()});
+                existing_structural_boundaries.emplace(sl->body_block());
+            }
+        } else if (term->isa<IfInst>()) {
+            auto *if_inst = static_cast<IfInst *>(term);
+            if (if_inst->true_block()) {
+                existing_structural_boundaries.emplace(if_inst->true_block());
+            }
+            if (if_inst->false_block()) {
+                existing_structural_boundaries.emplace(if_inst->false_block());
+            }
+        } else if (term->isa<SwitchInst>()) {
+            auto *sw = static_cast<SwitchInst *>(term);
+            if (sw->default_block()) {
+                existing_structural_boundaries.emplace(sw->default_block());
+            }
+            for (auto i = 0u; i < sw->case_count(); ++i) {
+                if (auto *case_block = sw->case_block(i)) {
+                    existing_structural_boundaries.emplace(case_block);
+                }
             }
         }
     }
@@ -5469,54 +5502,28 @@ struct SelectionExitDrainResult {
         }
         if (!latches_ok || valid_latches.empty()) { continue; }
 
-        BasicBlock *loop_scope_boundary = nullptr;
-        if (auto *immediate_postdom =
-                pdom.immediate_postdom(header);
-            immediate_postdom != pdom.virtual_exit) {
-            loop_scope_boundary = immediate_postdom;
-        }
         auto hit_batch_conflict = false;
         auto touches_batch = [&](BasicBlock *b) noexcept {
             return any && b != nullptr &&
                    (batch_modified_blocks.contains(b) ||
                     batch_created_blocks.contains(b));
         };
-        if (touches_batch(loop_scope_boundary)) { continue; }
-        // Exact backward reachability within D(header) from valid_latches (and
-        // separately from {header} U valid_latches). Visits only O(|loop|)
-        // blocks instead of scanning the entire downstream dominator subtree.
-        luisa::unordered_set<BasicBlock *> reaches_latch_set;
+        // Exact backward reachability within D(header) from {header} U
+        // valid_latches. Visits only O(|loop|) blocks instead of scanning the
+        // entire downstream dominator subtree. Every member of this set can
+        // still return to the loop by construction, so a successor outside the
+        // natural loop that is a member here is an irreducible internal exit.
+        luisa::unordered_set<BasicBlock *> reaches_latch_or_header_set;
         {
             luisa::vector<BasicBlock *> work;
+            if (reaches_latch_or_header_set.emplace(header).second) {
+                work.emplace_back(header);
+            }
             for (auto *latch : valid_latches) {
-                if (reaches_latch_set.emplace(latch).second) {
+                if (reaches_latch_or_header_set.emplace(latch).second) {
                     work.emplace_back(latch);
                 }
             }
-            while (!work.empty() && !hit_batch_conflict) {
-                auto *cur = work.back();
-                work.pop_back();
-                cur->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
-                    if (hit_batch_conflict || pred == nullptr) { return; }
-                    if (touches_batch(pred)) {
-                        hit_batch_conflict = true;
-                        return;
-                    }
-                    if (!dom.contains(pred) || !dom.dominates(header, pred)) { return; }
-                    if (reaches_latch_set.emplace(pred).second) {
-                        work.emplace_back(pred);
-                    }
-                });
-            }
-        }
-        if (hit_batch_conflict) { continue; }
-        auto boundary_is_loop_internal =
-            loop_scope_boundary != nullptr &&
-            reaches_latch_set.contains(loop_scope_boundary);
-
-        luisa::unordered_set<BasicBlock *> reaches_latch_or_header_set = reaches_latch_set;
-        if (reaches_latch_or_header_set.emplace(header).second) {
-            luisa::vector<BasicBlock *> work{header};
             while (!work.empty() && !hit_batch_conflict) {
                 auto *cur = work.back();
                 work.pop_back();
@@ -5536,35 +5543,6 @@ struct SelectionExitDrainResult {
         if (hit_batch_conflict) { continue; }
 
         luisa::unordered_set<BasicBlock *> loop_blocks;
-        auto collect_forward_loop_blocks = [&]() noexcept {
-            loop_blocks.clear();
-            loop_blocks.emplace(header);
-            luisa::vector<BasicBlock *> fwd_work{header};
-            while (!fwd_work.empty() && !hit_batch_conflict) {
-                auto *cur = fwd_work.back();
-                fwd_work.pop_back();
-                if (!cur->is_terminated()) { continue; }
-                cur->traverse_successors(false, [&](BasicBlock *succ) noexcept {
-                    if (hit_batch_conflict || succ == nullptr) { return; }
-                    if (succ == loop_scope_boundary && !boundary_is_loop_internal) { return; }
-                    if (touches_batch(succ)) {
-                        hit_batch_conflict = true;
-                        return;
-                    }
-                    if (!dom.contains(succ)) { return; }
-                    if (!dom.strictly_dominates(header, succ)) { return; }
-                    if (loop_blocks.emplace(succ).second) {
-                        fwd_work.emplace_back(succ);
-                    }
-                });
-            }
-        };
-        auto all_latches_in_loop = [&]() noexcept {
-            for (auto *latch : valid_latches) {
-                if (!loop_blocks.contains(latch)) { return false; }
-            }
-            return true;
-        };
         auto loop_has_internal_exit = [&]() noexcept {
             for (auto *lb : loop_blocks) {
                 if (!lb->is_terminated()) { continue; }
@@ -5603,51 +5581,25 @@ struct SelectionExitDrainResult {
                 });
             }
         };
-        // A bottom-tested loop may have several exits with a common return
-        // outside the loop. Forward dominance collection includes their work
-        // blocks too, even when the immediate post-dominator is external.
-        // Keep only blocks that can reach a latch/header in such loops.
-        auto any_conditional_latch = false;
-        for (auto *latch : valid_latches) {
-            if (latch->is_terminated() &&
-                latch->terminator()->isa<ConditionalBranchInst>()) {
-                any_conditional_latch = true;
-                break;
-            }
-        }
-        collect_forward_loop_blocks();
+        // The loop construct may only own the exact natural loop: the blocks in
+        // D(header) that can return to `header` or to one of its
+        // `valid_latches` along a path that stays in D(header). Any block
+        // reachable from the header that cannot do so is *post-exit* code -
+        // every path through it has left the loop for good. Absorbing such a
+        // block into the OpLoopMerge region delays the reconvergence of the
+        // lanes that left the loop, so the subgroup collectives, barriers and
+        // atomics of the post-loop code would then execute while different
+        // lanes are still on different loop iterations.
+        //
+        // Dominance/post-dominance heuristics cannot decide this boundary: in
+        //   while (true) { if (a) { if (b) break; } work(); } post_loop:
+        // the immediate post-dominator of `header` (`if (a)`) is loop-internal,
+        // and a loop that also has an early `return` needs no post-dominator of
+        // `header` at all (its merge block does not post-dominate the header).
+        // Both shapes made the former forward dominance walk swallow the whole
+        // post-loop dominator subtree into the loop construct.
+        collect_natural_loop_blocks();
         if (hit_batch_conflict) { continue; }
-        if (any_conditional_latch) {
-            // Prune blocks that cannot reach the header or a latch; they are
-            // outside the natural loop.
-            luisa::unordered_set<BasicBlock *> reaching;
-            luisa::vector<BasicBlock *> reach_work;
-            reaching.emplace(header);
-            for (auto *latch : valid_latches) {
-                if (reaching.emplace(latch).second) {
-                    reach_work.emplace_back(latch);
-                }
-            }
-            while (!reach_work.empty()) {
-                auto *cur = reach_work.back();
-                reach_work.pop_back();
-                cur->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
-                    if (pred == nullptr || !loop_blocks.contains(pred)) { return; }
-                    if (reaching.emplace(pred).second) {
-                        reach_work.emplace_back(pred);
-                    }
-                });
-            }
-            luisa::vector<BasicBlock *> pruned;
-            for (auto *lb : loop_blocks) {
-                if (!reaching.contains(lb)) { pruned.emplace_back(lb); }
-            }
-            for (auto *lb : pruned) { loop_blocks.erase(lb); }
-        }
-        if (!all_latches_in_loop() || loop_has_internal_exit()) {
-            collect_natural_loop_blocks();
-            if (hit_batch_conflict) { continue; }
-        }
         for (auto *latch : valid_latches) {
             if (!loop_blocks.contains(latch)) {
                 info.irreducible_region_count++;
@@ -5672,20 +5624,243 @@ struct SelectionExitDrainResult {
                 return block_indices.at(lhs) < block_indices.at(rhs);
             });
 
-        luisa::vector<std::pair<BasicBlock *, BasicBlock *>> pre_exit_edges;
+        struct LoopExitEdge {
+            BasicBlock *src{nullptr};
+            BasicBlock *raw_target{nullptr};
+            BasicBlock *target{nullptr};
+        };
+        // A natural loop owns only its exact blocks, so `br`-only forwarding
+        // stubs in front of a construct boundary (empty `break` arms, empty
+        // switch cases, `while` exit stubs) stay outside `loop_blocks`.
+        // Comparing raw immediate exit targets then reports several exits for a
+        // loop that really has one, and the multi-exit finalization emits a
+        // spurious target-state dispatch switch for it. Canonicalize along
+        // trivial forwarding chains, stopping at the first block that carries
+        // real work, belongs to the loop, or is an existing structural role.
+        auto canonical_loop_exit_target = [&](BasicBlock *target) noexcept -> BasicBlock * {
+            if (target == nullptr) { return nullptr; }
+            auto *cur = target;
+            luisa::unordered_set<BasicBlock *> visited;
+            while (cur != nullptr && visited.emplace(cur).second) {
+                if (cur == header || loop_blocks.contains(cur) ||
+                    cur == def->body_block() ||
+                    existing_structural_boundaries.contains(cur)) {
+                    break;
+                }
+                if (touches_batch(cur)) {
+                    hit_batch_conflict = true;
+                    break;
+                }
+                if (!cur->is_terminated()) { break; }
+                auto iter = cur->instructions().begin();
+                if (iter == cur->instructions().end() ||
+                    *iter != cur->terminator() ||
+                    !cur->terminator()->isa<BranchInst>()) {
+                    break;
+                }
+                auto *next = static_cast<BranchInst *>(cur->terminator())->target_block();
+                if (next == nullptr || next == header || loop_blocks.contains(next)) {
+                    break;
+                }
+                if (touches_batch(next)) {
+                    hit_batch_conflict = true;
+                    break;
+                }
+                cur = next;
+            }
+            return cur;
+        };
+
+        luisa::vector<LoopExitEdge> pre_exit_edges;
         for (auto *lb : ordered_loop_blocks) {
             if (!lb->is_terminated()) { continue; }
             lb->traverse_successors(false, [&](BasicBlock *succ) noexcept {
                 if (succ == header) { return; }
                 if (loop_blocks.contains(succ)) { return; }
-                pre_exit_edges.emplace_back(lb, succ);
+                auto *canon = canonical_loop_exit_target(succ);
+                pre_exit_edges.emplace_back(LoopExitEdge{lb, succ, canon});
             });
         }
+        if (hit_batch_conflict) { continue; }
         luisa::unordered_set<BasicBlock *> pre_exit_targets_set;
         luisa::vector<BasicBlock *> pre_exit_targets;
-        for (auto &[src, tgt] : pre_exit_edges) {
-            if (pre_exit_targets_set.emplace(tgt).second) {
-                pre_exit_targets.emplace_back(tgt);
+        for (auto &edge : pre_exit_edges) {
+            if (pre_exit_targets_set.emplace(edge.target).second) {
+                pre_exit_targets.emplace_back(edge.target);
+            }
+        }
+
+        // If a multi-exit natural loop's exit paths execute only strictly
+        // thread-local instructions (pure ALU/cast/GEP and local-alloca
+        // loads/stores) on an acyclic, header-dominated DAG before converging
+        // at a single post-dominator `candidate_merge`, absorbing that epilogue
+        // keeps the loop single-exit (avoiding a spurious `exit_sel` dispatch
+        // switch) without ever delaying convergence of any cross-lane, barrier,
+        // or non-local memory operation.
+        if (pre_exit_targets.size() > 1u) {
+            auto *candidate_merge = common_postdom(
+                pdom,
+                luisa::span<BasicBlock *const>{pre_exit_targets},
+                info);
+            if (candidate_merge != nullptr &&
+                candidate_merge != pdom.virtual_exit &&
+                candidate_merge != header &&
+                !loop_blocks.contains(candidate_merge) &&
+                !reaches_latch_or_header_set.contains(candidate_merge)) {
+                auto is_local_alloca_ptr = [](const Value *ptr) noexcept -> bool {
+                    size_t depth = 0u;
+                    while (ptr != nullptr && depth++ < 32u) {
+                        if (ptr->isa<AllocaInst>()) {
+                            return static_cast<const AllocaInst *>(ptr)->is_local();
+                        }
+                        if (ptr->isa<GEPInst>()) {
+                            ptr = static_cast<const GEPInst *>(ptr)->base();
+                            continue;
+                        }
+                        return false;
+                    }
+                    return false;
+                };
+                auto is_pure_local_epilogue_block = [&](BasicBlock *bb) noexcept -> bool {
+                    if (bb == nullptr || !bb->is_terminated()) { return false; }
+                    auto *term = bb->terminator();
+                    if (!term->isa<BranchInst>() &&
+                        !term->isa<ConditionalBranchInst>() &&
+                        !term->isa<IndexedBranchInst>()) {
+                        return false;
+                    }
+                    for (auto *inst : bb->instructions()) {
+                        if (inst == term) { continue; }
+                        switch (inst->derived_instruction_tag()) {
+                            case DerivedInstructionTag::ARITHMETIC:
+                            case DerivedInstructionTag::CAST:
+                            case DerivedInstructionTag::GEP:
+                                break;
+                            case DerivedInstructionTag::LOAD:
+                                if (!is_local_alloca_ptr(
+                                        static_cast<const LoadInst *>(inst)->variable())) {
+                                    return false;
+                                }
+                                break;
+                            case DerivedInstructionTag::STORE:
+                                if (!is_local_alloca_ptr(
+                                        static_cast<const StoreInst *>(inst)->variable())) {
+                                    return false;
+                                }
+                                break;
+                            default:
+                                return false;
+                        }
+                    }
+                    return true;
+                };
+
+                luisa::unordered_set<BasicBlock *> epilogue_blocks;
+                luisa::vector<BasicBlock *> work;
+                auto epilogue_ok = true;
+                for (auto *tgt : pre_exit_targets) {
+                    if (tgt == candidate_merge) { continue; }
+                    if (epilogue_blocks.emplace(tgt).second) {
+                        work.emplace_back(tgt);
+                    }
+                }
+                while (!work.empty() && epilogue_ok) {
+                    auto *bb = work.back();
+                    work.pop_back();
+                    if (bb == nullptr || bb == header ||
+                        loop_blocks.contains(bb) ||
+                        reaches_latch_or_header_set.contains(bb) ||
+                        touches_batch(bb) ||
+                        !dom.contains(bb) || !dom.dominates(header, bb) ||
+                        existing_structural_boundaries.contains(bb) ||
+                        !is_pure_local_epilogue_block(bb)) {
+                        epilogue_ok = false;
+                        break;
+                    }
+                    bb->traverse_successors(false, [&](BasicBlock *succ) noexcept {
+                        if (!epilogue_ok) { return; }
+                        if (succ == candidate_merge) { return; }
+                        if (succ == nullptr || succ == header ||
+                            loop_blocks.contains(succ) ||
+                            reaches_latch_or_header_set.contains(succ)) {
+                            epilogue_ok = false;
+                            return;
+                        }
+                        if (dom.contains(succ) && dom.dominates(succ, bb)) {
+                            epilogue_ok = false;
+                            return;
+                        }
+                        if (epilogue_blocks.emplace(succ).second) {
+                            work.emplace_back(succ);
+                        }
+                    });
+                }
+                // Reject any cycle (even irreducible) within `epilogue_blocks`.
+                if (epilogue_ok && !epilogue_blocks.empty()) {
+                    luisa::unordered_map<BasicBlock *, uint8_t> color;
+                    color.reserve(epilogue_blocks.size());
+                    for (auto *start : epilogue_blocks) {
+                        if (!epilogue_ok) { break; }
+                        if (color[start] != 0u) { continue; }
+                        luisa::vector<std::pair<BasicBlock *, bool>> stack;
+                        stack.emplace_back(start, false);
+                        while (!stack.empty() && epilogue_ok) {
+                            auto [node, expanded] = stack.back();
+                            stack.pop_back();
+                            if (expanded) {
+                                color[node] = 2u;
+                                continue;
+                            }
+                            auto state = color[node];
+                            if (state == 2u) { continue; }
+                            if (state == 1u) {
+                                epilogue_ok = false;
+                                break;
+                            }
+                            color[node] = 1u;
+                            stack.emplace_back(node, true);
+                            node->traverse_successors(false, [&](BasicBlock *succ) noexcept {
+                                if (!epilogue_ok || succ == candidate_merge) { return; }
+                                if (!epilogue_blocks.contains(succ)) { return; }
+                                auto s = color[succ];
+                                if (s == 1u) {
+                                    epilogue_ok = false;
+                                } else if (s == 0u) {
+                                    stack.emplace_back(succ, false);
+                                }
+                            });
+                        }
+                    }
+                }
+                if (epilogue_ok && !epilogue_blocks.empty()) {
+                    for (auto *eb : epilogue_blocks) {
+                        loop_blocks.emplace(eb);
+                        ordered_loop_blocks.emplace_back(eb);
+                    }
+                    luisa::sort(
+                        ordered_loop_blocks.begin(), ordered_loop_blocks.end(),
+                        [&](BasicBlock *lhs, BasicBlock *rhs) noexcept {
+                            return block_indices.at(lhs) < block_indices.at(rhs);
+                        });
+                    pre_exit_edges.clear();
+                    for (auto *lb : ordered_loop_blocks) {
+                        if (!lb->is_terminated()) { continue; }
+                        lb->traverse_successors(false, [&](BasicBlock *succ) noexcept {
+                            if (succ == header) { return; }
+                            if (loop_blocks.contains(succ)) { return; }
+                            auto *canon = canonical_loop_exit_target(succ);
+                            pre_exit_edges.emplace_back(LoopExitEdge{lb, succ, canon});
+                        });
+                    }
+                    if (hit_batch_conflict) { continue; }
+                    pre_exit_targets_set.clear();
+                    pre_exit_targets.clear();
+                    for (auto &edge : pre_exit_edges) {
+                        if (pre_exit_targets_set.emplace(edge.target).second) {
+                            pre_exit_targets.emplace_back(edge.target);
+                        }
+                    }
+                }
             }
         }
 
@@ -5749,12 +5924,12 @@ struct SelectionExitDrainResult {
         // before performing any CFG mutation; complex/overlapping loops defer
         // cleanly to the next outer iteration with fresh dom/pdom trees.
         if (any) {
+            // Every exit target of this loop is checked against the batch below;
+            // no separate scope-boundary probe is needed any more now that the
+            // loop owns exactly its natural-loop blocks.
             if (pre_exit_targets.size() > 1u ||
                 active_header_merge != nullptr ||
-                header_has_created_pred ||
-                (loop_scope_boundary != nullptr &&
-                 (batch_modified_blocks.contains(loop_scope_boundary) ||
-                  batch_created_blocks.contains(loop_scope_boundary)))) {
+                header_has_created_pred) {
                 continue;
             }
             bool batch_conflict = false;
@@ -5792,9 +5967,11 @@ struct SelectionExitDrainResult {
                 }
             }
             if (!batch_conflict) {
-                for (auto *tgt : pre_exit_targets) {
-                    if (batch_modified_blocks.contains(tgt) ||
-                        batch_created_blocks.contains(tgt)) {
+                for (auto &edge : pre_exit_edges) {
+                    if (batch_modified_blocks.contains(edge.raw_target) ||
+                        batch_created_blocks.contains(edge.raw_target) ||
+                        batch_modified_blocks.contains(edge.target) ||
+                        batch_created_blocks.contains(edge.target)) {
                         batch_conflict = true;
                         break;
                     }
@@ -5803,24 +5980,17 @@ struct SelectionExitDrainResult {
             if (batch_conflict) { continue; }
         }
 
-        BasicBlock *dispatch_merge_or_null = nullptr;
+        BasicBlock *dispatch_common_merge = nullptr;
         if (pre_exit_targets.size() > 1) {
-            dispatch_merge_or_null = common_postdom(
+            dispatch_common_merge = common_postdom(
                 pdom,
                 luisa::span<BasicBlock *const>{pre_exit_targets},
                 info);
-            if (dispatch_merge_or_null == pdom.virtual_exit) {
-                dispatch_merge_or_null = nullptr;
+            if (dispatch_common_merge == pdom.virtual_exit ||
+                dispatch_common_merge == header ||
+                loop_blocks.contains(dispatch_common_merge)) {
+                dispatch_common_merge = nullptr;
             }
-            auto *fresh_merge = def->create_basic_block();
-            XIRBuilder mb;
-            mb.set_insertion_point(fresh_merge);
-            if (dispatch_merge_or_null) {
-                mb.br(dispatch_merge_or_null);
-            } else {
-                mb.unreachable_();
-            }
-            dispatch_merge_or_null = fresh_merge;
         }
 
         BasicBlock *canonical_latch = nullptr;
@@ -5886,30 +6056,39 @@ struct SelectionExitDrainResult {
 
         auto *loop_merge = def->create_basic_block();
 
-        luisa::vector<std::pair<BasicBlock *, BasicBlock *>> exit_edges;
+        luisa::vector<LoopExitEdge> exit_edges;
         for (auto *lb : ordered_loop_blocks) {
             if (!lb->is_terminated()) { continue; }
             lb->traverse_successors(false, [&](BasicBlock *succ) noexcept {
                 if (succ == loop_merge) { return; }
                 if (succ == header) { return; }
                 if (loop_blocks.contains(succ)) { return; }
-                exit_edges.emplace_back(lb, succ);
+                auto *canon = canonical_loop_exit_target(succ);
+                exit_edges.emplace_back(LoopExitEdge{lb, succ, canon});
             });
         }
 
         luisa::unordered_set<BasicBlock *> exit_targets_set;
         luisa::vector<BasicBlock *> exit_targets;
-        for (auto &[src, tgt] : exit_edges) {
-            if (exit_targets_set.emplace(tgt).second) {
-                exit_targets.emplace_back(tgt);
+        for (auto &edge : exit_edges) {
+            if (exit_targets_set.emplace(edge.target).second) {
+                exit_targets.emplace_back(edge.target);
             }
         }
 
         auto *mod = def->parent_module();
 
+        // A multi-exit loop is finalized with a target-state dispatch switch
+        // that routes through the shared `exit_sel` slot. That dispatch creates
+        // cross-block value flows which must be SSA-repaired once the whole
+        // function is terminated again (see the call site below).
+        auto emitted_exit_dispatch = false;
+
         if (exit_targets.size() <= 1) {
-            for (auto &[src, tgt] : exit_edges) {
-                (void)retarget_loop_exit_to(src->terminator(), tgt, loop_merge);
+            for (auto &edge : exit_edges) {
+                (void)retarget_loop_exit_to(
+                    edge.src->terminator(), edge.raw_target, loop_merge);
+                if (edge.src != header) { fix_degenerate_terminator(edge.src); }
             }
             {
                 XIRBuilder b;
@@ -5921,14 +6100,6 @@ struct SelectionExitDrainResult {
                 }
             }
         } else {
-            auto *dispatch_merge = dispatch_merge_or_null;
-            if (dispatch_merge == nullptr) {
-                dispatch_merge = def->create_basic_block();
-                XIRBuilder mb;
-                mb.set_insertion_point(dispatch_merge);
-                mb.unreachable_();
-            }
-
             XIRBuilder b;
             auto *entry_bb = def->body_block();
             b.set_insertion_point(entry_bb->instructions().front()->prev());
@@ -5945,33 +6116,35 @@ struct SelectionExitDrainResult {
             luisa::unordered_map<BasicBlock *, uint32_t> exit_target_id;
             luisa::vector<BasicBlock *> used_exit_targets;
 
-            BasicBlock *direct_header_exit_target = nullptr;
-            for (auto &[src, tgt] : exit_edges) {
-                if (src == header) {
-                    direct_header_exit_target = tgt;
-                    exit_target_id.emplace(tgt, sel_id++);
-                    used_exit_targets.emplace_back(tgt);
+            BasicBlock *direct_header_exit_raw = nullptr;
+            for (auto &edge : exit_edges) {
+                if (edge.src == header) {
+                    direct_header_exit_raw = edge.raw_target;
+                    exit_target_id.emplace(edge.target, sel_id++);
+                    used_exit_targets.emplace_back(edge.target);
                     break;
                 }
             }
 
-            for (auto &[src, tgt] : exit_edges) {
-                if (src == header && tgt == direct_header_exit_target) {
-                    (void)retarget_loop_exit_to(src->terminator(), tgt, loop_merge);
+            for (auto &edge : exit_edges) {
+                if (edge.src == header && edge.raw_target == direct_header_exit_raw) {
+                    (void)retarget_loop_exit_to(
+                        edge.src->terminator(), edge.raw_target, loop_merge);
                     continue;
                 }
                 auto *stub = def->create_basic_block();
-                auto changed = retarget_loop_exit_to(src->terminator(), tgt, stub);
+                auto changed = retarget_loop_exit_to(
+                    edge.src->terminator(), edge.raw_target, stub);
                 if (!changed) {
                     stub->remove_self();
                     continue;
                 }
-                auto id_it = exit_target_id.find(tgt);
+                auto id_it = exit_target_id.find(edge.target);
                 uint32_t id;
                 if (id_it == exit_target_id.end()) {
                     id = sel_id++;
-                    exit_target_id.emplace(tgt, id);
-                    used_exit_targets.emplace_back(tgt);
+                    exit_target_id.emplace(edge.target, id);
+                    used_exit_targets.emplace_back(edge.target);
                 } else {
                     id = id_it->second;
                 }
@@ -5987,19 +6160,99 @@ struct SelectionExitDrainResult {
             } else if (used_exit_targets.size() == 1) {
                 b.br(used_exit_targets[0]);
             } else {
+                auto *dispatch_merge = def->create_basic_block();
+                {
+                    XIRBuilder mb;
+                    mb.set_insertion_point(dispatch_merge);
+                    if (dispatch_common_merge != nullptr) {
+                        mb.br(dispatch_common_merge);
+                    } else {
+                        mb.unreachable_();
+                    }
+                }
+
+                if (dispatch_common_merge != nullptr) {
+                    // Route every dominated path inside the switch arms that reaches
+                    // `dispatch_common_merge` through `dispatch_merge` (matching
+                    // `restructure_indexed_branches`). This keeps `dispatch_merge`
+                    // strictly unique to `sw` while ensuring every arm physically
+                    // reconverges at `sw`'s OpSelectionMerge before
+                    // `dispatch_common_merge`.
+                    luisa::unordered_set<BasicBlock *> visited;
+                    luisa::vector<BasicBlock *> work;
+                    for (auto *tgt : used_exit_targets) {
+                        if (tgt != dispatch_common_merge && tgt != dispatch_merge) {
+                            work.emplace_back(tgt);
+                        }
+                    }
+                    while (!work.empty()) {
+                        auto *block = work.back();
+                        work.pop_back();
+                        if (block == nullptr || block == header ||
+                            block == dispatch_common_merge || block == dispatch_merge ||
+                            loop_blocks.contains(block) ||
+                            !visited.emplace(block).second) {
+                            continue;
+                        }
+                        // For any pre-existing block outside `loop_blocks`, dominance by
+                        // `dispatch_bb` in the post-mutation CFG is equivalent to
+                        // dominance by `header` in the pre-mutation `dom` tree.
+                        if (!dom.contains(block) || !dom.dominates(header, block)) {
+                            continue;
+                        }
+                        if (!block->is_terminated()) { continue; }
+                        auto *term = block->terminator();
+                        if (auto *nested_merge = structured_statement_merge(term);
+                            nested_merge != nullptr) {
+                            if (nested_merge != dispatch_common_merge &&
+                                nested_merge != dispatch_merge &&
+                                !loop_blocks.contains(nested_merge)) {
+                                work.emplace_back(nested_merge);
+                            }
+                            continue;
+                        }
+                        luisa::vector<BasicBlock *> successors;
+                        block->traverse_successors(
+                            false, [&](BasicBlock *successor) noexcept {
+                                successors.emplace_back(successor);
+                            });
+                        if (term->isa<BranchInst>() ||
+                            term->isa<ConditionalBranchInst>() ||
+                            term->isa<IndexedBranchInst>()) {
+                            (void)retarget_terminator(
+                                term, dispatch_common_merge, dispatch_merge);
+                            fix_degenerate_terminator(block);
+                        }
+                        for (auto *successor : successors) {
+                            if (successor != dispatch_common_merge &&
+                                successor != dispatch_merge &&
+                                !loop_blocks.contains(successor)) {
+                                work.emplace_back(successor);
+                            }
+                        }
+                    }
+                }
+
                 auto *loaded_sel = b.load(Type::of<uint32_t>(), exit_sel);
                 auto *dispatch_bb = def->create_basic_block();
                 b.br(dispatch_bb);
 
+                auto map_dispatch_target = [&](BasicBlock *tgt) noexcept {
+                    return (dispatch_common_merge != nullptr && tgt == dispatch_common_merge) ?
+                               dispatch_merge :
+                               tgt;
+                };
+
                 b.set_insertion_point(dispatch_bb);
                 auto *sw = b.switch_(loaded_sel);
                 sw->set_merge_block(dispatch_merge);
-                sw->set_default_block(used_exit_targets[0]);
+                sw->set_default_block(map_dispatch_target(used_exit_targets[0]));
                 for (size_t i = 1; i < used_exit_targets.size(); i++) {
                     auto *tgt = used_exit_targets[i];
                     auto id = static_cast<SwitchInst::case_value_type>(exit_target_id[tgt]);
-                    sw->add_case(id, tgt);
+                    sw->add_case(id, map_dispatch_target(tgt));
                 }
+                emitted_exit_dispatch = true;
             }
         }
 
@@ -6078,6 +6331,15 @@ struct SelectionExitDrainResult {
         newly_restructured_headers.emplace(header);
         info.restructured_loop_count++;
         any = true;
+        if (emitted_exit_dispatch) {
+            // Only safe here: repair_target_state_dispatch_ssa() recomputes the
+            // dominance tree, which requires a valid CFG in which every block is
+            // terminated. At this point the preheader, the loop merge block, the
+            // dispatch block, every state-carrying stub and the loop header are
+            // all terminated and wired up, so the dispatch switch's phi-free
+            // cross-block value flow through `exit_sel` can be repaired.
+            repair_target_state_dispatch_ssa(def);
+        }
         if (exit_targets.size() != 1u ||
             active_header_merge != nullptr ||
             header_was_body_block) {
@@ -6092,6 +6354,9 @@ struct SelectionExitDrainResult {
         }
         for (auto *tgt : exit_targets) {
             batch_exit_targets.emplace(tgt);
+        }
+        for (auto &edge : exit_edges) {
+            batch_exit_targets.emplace(edge.raw_target);
         }
         batch_created_blocks.emplace(preheader);
         batch_created_blocks.emplace(loop_merge);

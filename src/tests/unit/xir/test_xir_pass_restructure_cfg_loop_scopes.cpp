@@ -25,6 +25,60 @@ using namespace luisa::compute;
 using namespace luisa::compute::xir;
 using namespace boost::ut;
 
+namespace {
+
+// The loop region of the single recovered loop construct: its entry block
+// (prepare block for LoopInst, body block for SimpleLoopInst) and its merge.
+struct RecoveredLoop {
+    BasicBlock *entry{nullptr};
+    BasicBlock *merge{nullptr};
+};
+
+[[nodiscard]] RecoveredLoop find_recovered_loop(Function *function) noexcept {
+    RecoveredLoop loop;
+    size_t count = 0u;
+    for (auto *block : function->basic_blocks()) {
+        if (!block->is_terminated()) { continue; }
+        auto *term = block->terminator();
+        if (term->isa<LoopInst>()) {
+            auto *li = static_cast<LoopInst *>(term);
+            loop = {li->prepare_block(), li->merge_block()};
+            ++count;
+        } else if (term->isa<SimpleLoopInst>()) {
+            auto *sl = static_cast<SimpleLoopInst *>(term);
+            loop = {sl->body_block(), sl->merge_block()};
+            ++count;
+        }
+    }
+    return count == 1u ? loop : RecoveredLoop{};
+}
+
+// Blocks reachable from `entry` without crossing `boundary`: exactly the set the
+// loop construct owns when `boundary` is its merge block.
+[[nodiscard]] luisa::unordered_set<BasicBlock *> collect_owned_region(
+    BasicBlock *entry, BasicBlock *boundary) noexcept {
+    luisa::unordered_set<BasicBlock *> visited;
+    if (entry == nullptr) { return visited; }
+    visited.emplace(entry);
+    luisa::vector<BasicBlock *> work{entry};
+    while (!work.empty()) {
+        auto *block = work.back();
+        work.pop_back();
+        if (!block->is_terminated()) { continue; }
+        block->traverse_successors(false, [&](BasicBlock *successor) noexcept {
+            if (successor == nullptr || successor == boundary) { return; }
+            if (visited.emplace(successor).second) { work.emplace_back(successor); }
+        });
+    }
+    return visited;
+}
+
+[[nodiscard]] bool reaches(BasicBlock *from, BasicBlock *target) noexcept {
+    return collect_owned_region(from, nullptr).contains(target);
+}
+
+}// namespace
+
 int main(int argc, char *argv[]) {
     boost::ut::detail::cfg::parse_arg_with_fallback(
         argc, const_cast<const char **>(argv));
@@ -291,4 +345,449 @@ int main(int argc, char *argv[]) {
                        .succeeded());
         }
     };
+
+    // `pdom.immediate_postdom(header)` is loop-internal here (`check_exit`), so
+    // the former forward dominance collection never stopped at a scope boundary
+    // and swallowed the whole post-loop dominator subtree into the loop
+    // construct. Post-loop subgroup collectives / barriers then execute before
+    // the exiting lanes reconverge at the loop merge.
+    "loop_with_internal_immediate_postdom_does_not_swallow_post_loop_blocks"_test = [] {
+        for (auto mutation : {RestructureCFGMutationMode::TRANSACTIONAL,
+                              RestructureCFGMutationMode::IN_PLACE_DISCARDABLE}) {
+            Module module;
+            auto *kernel = module.create_kernel();
+            auto *output = kernel->create_reference_argument(Type::of<uint>());
+            auto *first = kernel->create_value_argument(Type::of<bool>());
+            auto *second = kernel->create_value_argument(Type::of<bool>());
+            auto *entry = kernel->create_body_block();
+            auto *header = kernel->create_basic_block();
+            auto *check_exit = kernel->create_basic_block();
+            auto *body = kernel->create_basic_block();
+            auto *post_loop = kernel->create_basic_block();
+            auto *exit = kernel->create_basic_block();
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            b.br(header);
+            b.set_insertion_point(header);
+            b.cond_br(first, check_exit, body);
+            b.set_insertion_point(check_exit);
+            b.cond_br(second, post_loop, body);
+            b.set_insertion_point(body);
+            auto *body_store = b.store(output, module.create_constant_zero(Type::of<uint>()));
+            b.br(header);
+            b.set_insertion_point(post_loop);
+            auto *post_store = b.store(output, module.create_constant_one(Type::of<uint>()));
+            b.br(exit);
+            b.set_insertion_point(exit);
+            b.return_void();
+            expect(xir_verify_module(&module).succeeded());
+            auto info = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(info.succeeded());
+            expect(info.restructured_loop_count == 1u);
+            expect(info.restructured_switch_count == 0u);
+            auto verification = xir_verify_module(
+                &module, {.require_no_phi = true,
+                          .require_unique_merge_blocks = true,
+                          .require_canonical_break_continue_targets = true});
+            expect(verification.succeeded())
+                << (verification.errors.empty() ? "" :
+                                                  verification.errors.front().message.c_str());
+            auto loop = find_recovered_loop(kernel);
+            expect(loop.entry != nullptr);
+            expect(loop.merge != nullptr);
+            auto region = collect_owned_region(loop.entry, loop.merge);
+            expect(region.contains(header));
+            expect(region.contains(body));
+            expect(!region.contains(post_loop))
+                << "the post-loop block must not be owned by the loop construct";
+            expect(!region.contains(post_store->parent_block()));
+            expect(body_store->is_linked());
+            expect(post_store->is_linked());
+            expect(reaches(loop.merge, post_loop))
+                << "the loop merge must reach the post-loop block";
+            expect(reaches(loop.merge, post_store->parent_block()));
+            auto again = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(again.succeeded());
+            expect(!again.changed());
+        }
+    };
+
+    // A loop with an early `return` (or outer-loop break) has no post-dominator
+    // of `header` at all: `post_loop` does not post-dominate the header, so
+    // forward dominance collection also swallowed `post_loop`. Only the natural
+    // loop may be owned by the loop construct.
+    "loop_with_early_return_does_not_swallow_post_loop_blocks"_test = [] {
+        for (auto mutation : {RestructureCFGMutationMode::TRANSACTIONAL,
+                              RestructureCFGMutationMode::IN_PLACE_DISCARDABLE}) {
+            Module module;
+            auto *kernel = module.create_kernel();
+            auto *output = kernel->create_reference_argument(Type::of<uint>());
+            auto *early_ret_cond = kernel->create_value_argument(Type::of<bool>());
+            auto *break_cond = kernel->create_value_argument(Type::of<bool>());
+            auto *entry = kernel->create_body_block();
+            auto *header = kernel->create_basic_block();
+            auto *check_break = kernel->create_basic_block();
+            auto *latch = kernel->create_basic_block();
+            auto *post_loop = kernel->create_basic_block();
+            auto *ret = kernel->create_basic_block();
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            b.br(header);
+            b.set_insertion_point(header);
+            b.cond_br(early_ret_cond, ret, check_break);
+            b.set_insertion_point(check_break);
+            b.cond_br(break_cond, post_loop, latch);
+            b.set_insertion_point(latch);
+            auto *latch_store = b.store(output, module.create_constant_zero(Type::of<uint>()));
+            b.br(header);
+            b.set_insertion_point(post_loop);
+            auto *post_store = b.store(output, module.create_constant_one(Type::of<uint>()));
+            b.br(ret);
+            b.set_insertion_point(ret);
+            b.return_void();
+            expect(xir_verify_module(&module).succeeded());
+            auto info = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(info.succeeded());
+            expect(info.restructured_loop_count == 1u);
+            auto verification = xir_verify_module(
+                &module, {.require_no_phi = true,
+                          .require_unique_merge_blocks = true,
+                          .require_canonical_break_continue_targets = true});
+            expect(verification.succeeded())
+                << (verification.errors.empty() ? "" :
+                                                  verification.errors.front().message.c_str());
+            auto loop = find_recovered_loop(kernel);
+            expect(loop.entry != nullptr);
+            expect(loop.merge != nullptr);
+            auto region = collect_owned_region(loop.entry, loop.merge);
+            expect(region.contains(header));
+            expect(region.contains(check_break));
+            expect(!region.contains(post_loop))
+                << "the post-loop block must not be owned by the loop construct";
+            expect(!region.contains(post_store->parent_block()));
+            expect(latch_store->is_linked());
+            expect(post_store->is_linked());
+            expect(reaches(loop.merge, post_loop))
+                << "the loop merge must reach the post-loop block";
+            expect(reaches(loop.merge, post_store->parent_block()));
+            auto again = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(again.succeeded());
+            expect(!again.changed());
+        }
+    };
+
+    // A phi-free natural loop with two exits is finalized through the
+    // target-state dispatch (`exit_sel` + switch). The dispatch introduces
+    // cross-block value flow that must be SSA-repaired, which requires the CFG
+    // to be completely wired up again; the loop body's cross-block value must
+    // still dominate its use in the exit block.
+    "multi_exit_natural_loop_repairs_cross_block_ssa_dominance"_test = [] {
+        for (auto mutation : {RestructureCFGMutationMode::TRANSACTIONAL,
+                              RestructureCFGMutationMode::IN_PLACE_DISCARDABLE}) {
+            Module module;
+            auto *kernel = module.create_kernel();
+            auto *output = kernel->create_reference_argument(Type::of<uint>());
+            auto *pick_a = kernel->create_value_argument(Type::of<bool>());
+            auto *exit_a_cond = kernel->create_value_argument(Type::of<bool>());
+            auto *exit_b_cond = kernel->create_value_argument(Type::of<bool>());
+            auto *arg_x = kernel->create_value_argument(Type::of<uint>());
+            auto *entry = kernel->create_body_block();
+            auto *header = kernel->create_basic_block();
+            auto *arm_a = kernel->create_basic_block();
+            auto *arm_b = kernel->create_basic_block();
+            auto *latch = kernel->create_basic_block();
+            auto *exit_a = kernel->create_basic_block();
+            auto *exit_b = kernel->create_basic_block();
+            auto *done = kernel->create_basic_block();
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            b.br(header);
+            b.set_insertion_point(header);
+            b.cond_br(pick_a, arm_a, arm_b);
+            b.set_insertion_point(arm_a);
+            auto *value = b.call(Type::of<uint>(), ArithmeticOp::BINARY_ADD,
+                                 {arg_x, module.create_constant_one(Type::of<uint>())});
+            b.cond_br(exit_a_cond, exit_a, latch);
+            b.set_insertion_point(arm_b);
+            b.cond_br(exit_b_cond, exit_b, latch);
+            b.set_insertion_point(latch);
+            b.br(header);
+            b.set_insertion_point(exit_a);
+            auto *store_a = b.store(output, value);
+            b.br(done);
+            b.set_insertion_point(exit_b);
+            auto *store_b = b.store(output, module.create_constant_zero(Type::of<uint>()));
+            b.br(done);
+            b.set_insertion_point(done);
+            b.return_void();
+            expect(xir_verify_module(&module).succeeded());
+            auto info = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(info.succeeded());
+            expect(info.restructured_loop_count == 1u);
+            auto verification = xir_verify_module(
+                &module, {.require_no_phi = true,
+                          .require_unique_merge_blocks = true,
+                          .require_canonical_break_continue_targets = true});
+            expect(verification.succeeded())
+                << (verification.errors.empty() ? "" :
+                                                  verification.errors.front().message.c_str());
+            expect(store_a->is_linked());
+            expect(store_b->is_linked());
+            auto loop = find_recovered_loop(kernel);
+            expect(loop.entry != nullptr);
+            expect(loop.merge != nullptr);
+            auto region = collect_owned_region(loop.entry, loop.merge);
+            expect(!region.contains(exit_a));
+            expect(!region.contains(exit_b));
+            expect(reaches(loop.merge, exit_a));
+            expect(reaches(loop.merge, exit_b));
+            auto again = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(again.succeeded());
+            expect(!again.changed());
+        }
+    };
+    // A multi-exit loop nested inside an already-structured If must not reuse
+    // the If's merge block as the selection merge of its exit dispatch: the
+    // dispatch arms would reconverge outside that selection's own merge, and an
+    // outer not-yet-restructured construct could later cross it. The dispatch
+    // therefore always owns a unique merge block that every arm physically
+    // reaches before control returns to the enclosing merge.
+    "multi_exit_loop_inside_if_reconverges_at_unique_dispatch_merge"_test = [] {
+        for (auto mutation : {RestructureCFGMutationMode::TRANSACTIONAL,
+                              RestructureCFGMutationMode::IN_PLACE_DISCARDABLE}) {
+            Module module;
+            auto *kernel = module.create_kernel();
+            auto *output = kernel->create_reference_argument(Type::of<uint>());
+            auto *take_if = kernel->create_value_argument(Type::of<bool>());
+            auto *next_a = kernel->create_value_argument(Type::of<bool>());
+            auto *next_b = kernel->create_value_argument(Type::of<bool>());
+            auto *entry = kernel->create_body_block();
+            auto *header = kernel->create_basic_block();
+            auto *body = kernel->create_basic_block();
+            auto *exit_a = kernel->create_basic_block();
+            auto *exit_b = kernel->create_basic_block();
+            auto *after_if = kernel->create_basic_block();
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            auto *if_inst = b.if_(take_if);
+            if_inst->set_true_target(header);
+            if_inst->set_false_target(after_if);
+            if_inst->set_merge_block(after_if);
+            b.set_insertion_point(header);
+            b.cond_br(next_a, body, exit_a);
+            b.set_insertion_point(body);
+            b.cond_br(next_b, exit_b, header);
+            b.set_insertion_point(exit_a);
+            auto *store_a = b.store(output, module.create_constant_zero(Type::of<uint>()));
+            b.br(after_if);
+            b.set_insertion_point(exit_b);
+            auto *store_b = b.store(output, module.create_constant_one(Type::of<uint>()));
+            b.br(after_if);
+            b.set_insertion_point(after_if);
+            b.return_void();
+            expect(xir_verify_module(&module).succeeded());
+            auto info = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(info.succeeded());
+            expect(info.restructured_loop_count == 1u);
+            auto verification = xir_verify_module(
+                &module, {.require_no_phi = true,
+                          .require_unique_merge_blocks = true,
+                          .require_canonical_break_continue_targets = true});
+            expect(verification.succeeded())
+                << (verification.errors.empty() ? "" :
+                                                  verification.errors.front().message.c_str());
+            expect(store_a->is_linked());
+            expect(store_b->is_linked());
+            SwitchInst *dispatch = nullptr;
+            size_t switch_count = 0u;
+            for (auto *block : kernel->basic_blocks()) {
+                if (!block->is_terminated()) { continue; }
+                if (!block->terminator()->isa<SwitchInst>()) { continue; }
+                dispatch = static_cast<SwitchInst *>(block->terminator());
+                ++switch_count;
+            }
+            expect(switch_count == 1u)
+                << "the multi-exit loop must be finalized by exactly one exit dispatch";
+            expect(dispatch != nullptr);
+            if (dispatch != nullptr) {
+                auto *dispatch_merge = dispatch->merge_block();
+                expect(dispatch_merge != nullptr);
+                expect(dispatch_merge != after_if)
+                    << "the exit dispatch must own a merge block unique to it";
+                expect(reaches(exit_a, dispatch_merge))
+                    << "every dispatch arm must physically reach the dispatch merge";
+                expect(reaches(exit_b, dispatch_merge));
+                expect(reaches(dispatch_merge, after_if))
+                    << "the dispatch merge must hand control back to the If merge";
+                auto dispatch_region = collect_owned_region(
+                    dispatch->parent_block(), dispatch_merge);
+                expect(!dispatch_region.contains(after_if))
+                    << "the exit selection must not own the enclosing If merge";
+            }
+            auto again = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(again.succeeded());
+            expect(!again.changed());
+        }
+    };
+
+    // Empty `br`-only exit stubs (empty break arms, empty switch cases) are not
+    // owned by the natural loop, so the raw immediate exit targets differ even
+    // though the loop really has a single exit. Without canonicalization the
+    // multi-exit finalization emits a spurious target-state dispatch switch and
+    // moves the loop merge in front of the forwarding stubs.
+    "loop_with_trivial_empty_exit_stubs_collapses_to_single_exit"_test = [] {
+        for (auto mutation : {RestructureCFGMutationMode::TRANSACTIONAL,
+                              RestructureCFGMutationMode::IN_PLACE_DISCARDABLE}) {
+            Module module;
+            auto *kernel = module.create_kernel();
+            auto *output = kernel->create_reference_argument(Type::of<uint>());
+            auto *stub_a_cond = kernel->create_value_argument(Type::of<bool>());
+            auto *stub_b_cond = kernel->create_value_argument(Type::of<bool>());
+            auto *back_cond = kernel->create_value_argument(Type::of<bool>());
+            auto *entry = kernel->create_body_block();
+            auto *header = kernel->create_basic_block();
+            auto *middle = kernel->create_basic_block();
+            auto *latch = kernel->create_basic_block();
+            auto *stub_a = kernel->create_basic_block();
+            auto *stub_b = kernel->create_basic_block();
+            auto *mid_stub = kernel->create_basic_block();
+            auto *stub_c = kernel->create_basic_block();
+            auto *post_loop = kernel->create_basic_block();
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            b.br(header);
+            b.set_insertion_point(header);
+            b.cond_br(stub_a_cond, middle, stub_a);
+            b.set_insertion_point(middle);
+            b.cond_br(stub_b_cond, latch, stub_b);
+            b.set_insertion_point(latch);
+            b.cond_br(back_cond, header, stub_c);
+            b.set_insertion_point(stub_a);
+            b.br(post_loop);
+            b.set_insertion_point(stub_b);
+            b.br(mid_stub);
+            b.set_insertion_point(mid_stub);
+            b.br(post_loop);
+            b.set_insertion_point(stub_c);
+            b.br(post_loop);
+            b.set_insertion_point(post_loop);
+            auto *post_store = b.store(output, module.create_constant_one(Type::of<uint>()));
+            b.return_void();
+            expect(xir_verify_module(&module).succeeded());
+            auto info = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(info.succeeded());
+            expect(info.restructured_loop_count == 1u);
+            size_t switch_count = 0u;
+            for (auto *block : kernel->basic_blocks()) {
+                if (!block->is_terminated()) { continue; }
+                if (block->terminator()->isa<SwitchInst>()) { ++switch_count; }
+            }
+            expect(switch_count == 0u)
+                << "trivial empty exit stubs must not introduce a target-state dispatch";
+            auto verification = xir_verify_module(
+                &module, {.require_no_phi = true,
+                          .require_unique_merge_blocks = true,
+                          .require_canonical_break_continue_targets = true});
+            expect(verification.succeeded())
+                << (verification.errors.empty() ? "" :
+                                                  verification.errors.front().message.c_str());
+            auto loop = find_recovered_loop(kernel);
+            expect(loop.entry != nullptr);
+            expect(loop.merge != nullptr);
+            auto region = collect_owned_region(loop.entry, loop.merge);
+            expect(!region.contains(post_loop))
+                << "the post-loop block must not be owned by the loop construct";
+            expect(post_store->is_linked());
+            expect(reaches(loop.merge, post_loop))
+                << "the loop merge must reach the post-loop block";
+            auto again = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(again.succeeded());
+            expect(!again.changed());
+        }
+    };
+
+    // A multi-exit natural loop whose exit paths execute only strictly
+    // thread-local instructions (local-alloca loads/stores plus pure ALU) on an
+    // acyclic, header-dominated DAG before converging on one post-loop block
+    // must have that epilogue absorbed into the loop region so the loop stays
+    // single-exit. Otherwise `destructure_cfg`'s erased loop boundary leaves
+    // those blocks without a latch, the loop appears to have several exits, and
+    // the multi-exit finalization emits a spurious `exit_sel` dispatch switch.
+    // Any non-local effect (buffer/atomic store, barrier, subgroup collective,
+    // call) still keeps the dispatch so convergence is never delayed.
+    "multi_exit_loop_with_pure_local_epilogue_collapses_before_side_effect_merge"_test = [] {
+        for (auto mutation : {RestructureCFGMutationMode::TRANSACTIONAL,
+                              RestructureCFGMutationMode::IN_PLACE_DISCARDABLE}) {
+            Module module;
+            auto *kernel = module.create_kernel();
+            auto *output = kernel->create_reference_argument(Type::of<uint>());
+            auto *cond_a = kernel->create_value_argument(Type::of<bool>());
+            auto *cond_b = kernel->create_value_argument(Type::of<bool>());
+            auto *entry = kernel->create_body_block();
+            auto *header = kernel->create_basic_block();
+            auto *body = kernel->create_basic_block();
+            auto *exit_a = kernel->create_basic_block();
+            auto *exit_b = kernel->create_basic_block();
+            auto *post_loop = kernel->create_basic_block();
+            auto *zero = module.create_constant_zero(Type::of<uint>());
+            auto *one = module.create_constant_one(Type::of<uint>());
+            uint32_t two_raw = 2u;
+            auto *two = module.create_constant(Type::of<uint>(), &two_raw);
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            auto *acc = b.alloca_local(Type::of<uint>());
+            b.store(acc, zero);
+            b.br(header);
+            b.set_insertion_point(header);
+            b.cond_br(cond_a, body, exit_a);
+            b.set_insertion_point(body);
+            b.cond_br(cond_b, exit_b, header);
+            b.set_insertion_point(exit_a);
+            auto *load_a = b.load(Type::of<uint>(), acc);
+            auto *bump_a = b.call(Type::of<uint>(), ArithmeticOp::BINARY_ADD, {load_a, one});
+            b.store(acc, bump_a);
+            b.br(post_loop);
+            b.set_insertion_point(exit_b);
+            auto *load_b = b.load(Type::of<uint>(), acc);
+            auto *bump_b = b.call(Type::of<uint>(), ArithmeticOp::BINARY_ADD, {load_b, two});
+            auto *local_store = b.store(acc, bump_b);
+            b.br(post_loop);
+            b.set_insertion_point(post_loop);
+            auto *final_load = b.load(Type::of<uint>(), acc);
+            auto *post_store = b.store(output, final_load);
+            b.return_void();
+            expect(xir_verify_module(&module).succeeded());
+            auto info = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(info.succeeded());
+            expect(info.restructured_loop_count == 1u);
+            size_t switch_count = 0u;
+            for (auto *block : kernel->basic_blocks()) {
+                if (!block->is_terminated()) { continue; }
+                if (block->terminator()->isa<SwitchInst>()) { ++switch_count; }
+            }
+            expect(switch_count == 0u)
+                << "a strictly thread-local loop epilogue must not introduce a target-state dispatch";
+            auto verification = xir_verify_module(
+                &module, {.require_no_phi = true,
+                          .require_unique_merge_blocks = true,
+                          .require_canonical_break_continue_targets = true});
+            expect(verification.succeeded())
+                << (verification.errors.empty() ? "" :
+                                                  verification.errors.front().message.c_str());
+            auto loop = find_recovered_loop(kernel);
+            expect(loop.entry != nullptr);
+            expect(loop.merge != nullptr);
+            auto region = collect_owned_region(loop.entry, loop.merge);
+            expect(!region.contains(post_loop))
+                << "the side-effecting post-loop block must stay outside the loop";
+            expect(reaches(loop.merge, post_loop))
+                << "the loop merge must reach the post-loop block";
+            expect(local_store->is_linked());
+            expect(post_store->is_linked());
+            auto again = restructure_cfg_pass_run_on_function(kernel, {.mutation_mode = mutation});
+            expect(again.succeeded());
+            expect(!again.changed());
+        }
+    };
+
 }
