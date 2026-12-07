@@ -143,23 +143,42 @@ plan_spirv_codegen_structural_closure(
 
     luisa::vector<const xir::BasicBlock *> post_order;
     luisa::unordered_set<const xir::BasicBlock *> visited;
-    auto visit_ordinary = [&](auto &&self,
-                              const xir::BasicBlock *block) noexcept -> bool {
-        if (!validate_block(block)) { return false; }
-        if (!visited.emplace(block).second) { return true; }
-        if (block->is_terminated() &&
-            !traverse_encoded_successors(
-                block->terminator(),
-                [&](const xir::BasicBlock *successor) noexcept {
-                    return self(self, successor);
-                })) {
-            return false;
-        }
-        post_order.emplace_back(block);
-        return true;
+    // NOTE: iterative explicit-stack DFS (instead of recursion) to avoid deep
+    // stack usage on the 1 MB default Windows thread stack for large kernels.
+    // Successors are validated by traverse_encoded_successors in encoded
+    // operand order and pushed in reverse so that the traversal order and the
+    // post_order sequence are identical to the former recursive version.
+    struct OrdinaryFrame {
+        const xir::BasicBlock *block;
+        bool expanded;
     };
-    if (!visit_ordinary(visit_ordinary, function->body_block())) {
-        return result;
+    luisa::vector<OrdinaryFrame> stack;
+    luisa::vector<const xir::BasicBlock *> successors;
+    stack.emplace_back(OrdinaryFrame{function->body_block(), false});
+    while (!stack.empty()) {
+        auto frame = stack.back();
+        stack.pop_back();
+        if (frame.expanded) {
+            post_order.emplace_back(frame.block);
+            continue;
+        }
+        if (!validate_block(frame.block)) { return result; }
+        if (!visited.emplace(frame.block).second) { continue; }
+        stack.emplace_back(OrdinaryFrame{frame.block, true});
+        if (frame.block->is_terminated()) {
+            successors.clear();
+            if (!traverse_encoded_successors(
+                    frame.block->terminator(),
+                    [&](const xir::BasicBlock *successor) noexcept {
+                        successors.emplace_back(successor);
+                        return true;
+                    })) {
+                return result;
+            }
+            for (auto it = successors.rbegin(); it != successors.rend(); ++it) {
+                stack.emplace_back(OrdinaryFrame{*it, false});
+            }
+        }
     }
     result.blocks.assign(post_order.rbegin(), post_order.rend());
     result.ordinary_block_count = result.blocks.size();

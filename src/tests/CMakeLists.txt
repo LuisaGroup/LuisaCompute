@@ -977,6 +977,20 @@ if (TARGET luisa-compute-spirv)
     luisa_compute_add_test(test_spirv_instruction_layout unit/ext/test_spirv_instruction_layout.cpp LABELS "unit;unit_ext;spirv")
     target_link_libraries(test_spirv_instruction_layout PRIVATE luisa-compute-spirv)
     luisa_compute_add_test(test_spirv_control_flow_plan unit/ext/test_spirv_control_flow_plan.cpp LABELS "unit;unit_ext;spirv")
+    if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER AND TARGET luisa-compute-dxil-codegen)
+        luisa_compute_add_test(test_xir_feedback_regressions unit/ext/test_xir_feedback_regressions.cpp LABELS "unit;unit_ext;dxil;spirv;xir")
+        target_link_libraries(test_xir_feedback_regressions PRIVATE
+                luisa-compute-dxil-codegen
+                luisa-compute-spirv
+                luisa-compute-dsl
+                luisa-compute-ext-dxil-builder
+                luisa-compute-runtime
+                luisa-compute-shader-abi
+                luisa-compute-xir)
+        if (MSVC)
+            target_compile_options(test_xir_feedback_regressions PRIVATE /bigobj)
+        endif ()
+    endif ()
     target_link_libraries(test_spirv_control_flow_plan PRIVATE luisa-compute-spirv)
     luisa_compute_add_test(test_spirv_target_feature_mask unit/ext/test_spirv_target_feature_mask.cpp LABELS "unit;unit_ext;spirv")
     target_link_libraries(test_spirv_target_feature_mask PRIVATE luisa-compute-spirv)
@@ -1614,6 +1628,12 @@ if (TARGET luisa-compute-backend-vk AND LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV)
     endif ()
 endif ()
 luisa_compute_add_test(test_ray_query_world_ray unit/runtime/test_ray_query_world_ray.cpp)
+if (TARGET luisa-compute-backend-dx OR TARGET luisa-compute-backend-vk)
+    luisa_compute_add_test(test_xir_feedback_gpu unit/runtime/test_xir_feedback_gpu.cpp)
+    if (MSVC)
+        target_compile_options(test_xir_feedback_gpu PRIVATE /bigobj)
+    endif ()
+endif ()
 if (LUISA_COMPUTE_ENABLE_CUDA)
     luisa_compute_add_test(test_cuda_llvm_ray_query unit/runtime/test_cuda_llvm_ray_query.cpp)
     luisa_compute_add_test(test_cuda_llvm_shader_cache unit/runtime/test_cuda_llvm_shader_cache.cpp)

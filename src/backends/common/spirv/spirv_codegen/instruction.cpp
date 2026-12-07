@@ -6278,9 +6278,61 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
     };
     switch (inst->op()) {
         case xir::ThreadGroupOp::SYNCHRONIZE_BLOCK: {
+            // A block barrier must order every memory this module can actually
+            // write: workgroup memory, plus uniform/storage-buffer memory and
+            // storage-image memory when the module owns a writable resource of
+            // that kind. The binding plan already froze which resources are
+            // writable (a declared-but-unused buffer argument keeps
+            // Usage::NONE and therefore no write access at all), so an unused
+            // argument must not widen the barrier's scope: claiming a
+            // memory dependency no access can observe is not conservative, it
+            // is a false constraint that changes the emitted semantics of a
+            // workgroup-only kernel.
+            auto is_writable = [](Usage usage) noexcept {
+                return (luisa::to_underlying(usage) &
+                        luisa::to_underlying(Usage::WRITE)) != 0u;
+            };
+            auto has_writable_buffer = std::ranges::any_of(
+                _kernel_resource_bindings,
+                [&](const KernelResourceBinding &binding) noexcept {
+                    return (binding.type_tag == Type::Tag::BUFFER ||
+                            binding.type_tag == Type::Tag::BINDLESS_ARRAY) &&
+                           is_writable(binding.usage);
+                });
+            auto has_writable_image = std::ranges::any_of(
+                _kernel_resource_bindings,
+                [&](const KernelResourceBinding &binding) noexcept {
+                    return binding.type_tag == Type::Tag::TEXTURE &&
+                           is_writable(binding.usage);
+                });
+            // The global bindless buffer/texture heaps are declared only as
+            // properties; a UAV heap is a writable resource of its kind.
+            if (!has_writable_buffer) {
+                has_writable_buffer = std::ranges::any_of(
+                    _properties, [](const Property &property) noexcept {
+                        return property.type ==
+                               ShaderVariableType::UAVBufferHeap;
+                    });
+            }
+            if (!has_writable_image) {
+                has_writable_image = std::ranges::any_of(
+                    _properties, [](const Property &property) noexcept {
+                        return property.type ==
+                               ShaderVariableType::UAVTextureHeap;
+                    });
+            }
+            auto semantics = spv::MemorySemanticsMask::WorkgroupMemory |
+                             spv::MemorySemanticsMask::AcquireRelease;
+            if (has_writable_buffer) {
+                semantics = semantics |
+                            spv::MemorySemanticsMask::UniformMemory;
+            }
+            if (has_writable_image) {
+                semantics = semantics |
+                            spv::MemorySemanticsMask::ImageMemory;
+            }
             _builder.createControlBarrier(spv::Scope::Workgroup, spv::Scope::Workgroup,
-                                          spv::MemorySemanticsMask::WorkgroupMemory |
-                                              spv::MemorySemanticsMask::AcquireRelease);
+                                          semantics);
             break;
         }
         case xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE:

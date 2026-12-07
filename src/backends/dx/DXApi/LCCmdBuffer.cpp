@@ -673,7 +673,7 @@ public:
             case to_underlying(CustomCommandUUID::RASTER_DRAW_SCENE):
                 visit(static_cast<DrawRasterSceneCommand const *>(cmd));
                 break;
-            case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
+            case to_underlying(CustomCommandUUID::DX_CUSTOM_DISPATCH):
                 visit(static_cast<DXCustomCmd const *>(cmd));
                 break;
 #ifndef LUISA_ENABLE_XIR
@@ -682,8 +682,15 @@ public:
                     static_cast<NativeShaderDispatchCommand const *>(cmd));
                 break;
 #endif// LUISA_ENABLE_XIR
+            // A non-DirectX custom command (`VK_CUSTOM_DISPATCH`, the generic
+            // `CUSTOM_DISPATCH`) or an unimplemented UUID: reject it here
+            // instead of `static_cast`-ing it to `DXCustomCmd`.
             default:
-                LUISA_ERROR("Custom command not supported by this queue.");
+                LUISA_ERROR(
+                    "Custom command not supported by this queue: UUID {} "
+                    "(0x{:04x}) is not a DirectX custom command.",
+                    luisa::to_string(static_cast<CustomCommandUUID>(cmd->custom_cmd_uuid())),
+                    cmd->custom_cmd_uuid());
         }
     }
 
@@ -1527,7 +1534,7 @@ public:
             case to_underlying(CustomCommandUUID::RASTER_DRAW_SCENE):
                 visit(static_cast<DrawRasterSceneCommand const *>(cmd));
                 break;
-            case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
+            case to_underlying(CustomCommandUUID::DX_CUSTOM_DISPATCH):
                 visit(static_cast<DXCustomCmd const *>(cmd));
                 break;
 #ifndef LUISA_ENABLE_XIR
@@ -1537,8 +1544,15 @@ public:
                     static_cast<NativeShaderDispatchCommand const *>(cmd));
                 break;
 #endif// LUISA_ENABLE_XIR
+            // A non-DirectX custom command (`VK_CUSTOM_DISPATCH`, the generic
+            // `CUSTOM_DISPATCH`) or an unimplemented UUID: reject it here
+            // instead of `static_cast`-ing it to `DXCustomCmd`.
             default:
-                LUISA_ERROR("Custom command not supported by this queue.");
+                LUISA_ERROR(
+                    "Custom command not supported by this queue: UUID {} "
+                    "(0x{:04x}) is not a DirectX custom command.",
+                    luisa::to_string(static_cast<CustomCommandUUID>(cmd->custom_cmd_uuid())),
+                    cmd->custom_cmd_uuid());
         }
     }
     void visit(const DrawRasterSceneCommand *cmd) noexcept {

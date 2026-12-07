@@ -78,19 +78,58 @@ class VkDStoragePinnedMemory {
     /// Zero-copy import of the pinned range, invalid when the extension or the
     /// pointer rejects it (requests then use the staging ring as before).
     vk_dstorage_detail::VkImportedHostBuffer _imported;
+    /// Set when the range is a backend allocation (`allocate_host_memory()`):
+    /// a host-visible `VkBuffer` that is natively DMA-ready on the transfer
+    /// queue, so a memory source never touches the staging ring nor
+    /// `VK_EXT_external_memory_host`.
+    vstd::unique_ptr<UploadBuffer> _owned_upload;
+    /// Intrusive reference count.  The frontend handle owns one reference (given
+    /// up by `unpin_host_memory()` / `free_host_memory_handle()`), and every
+    /// in-flight zero-copy transfer that reads `native_vk_buffer()` retains one
+    /// more until its timeline fence retires (see
+    /// `VkDStorageStream::RetiredSource`).  The object - and therefore the
+    /// `VkBuffer` / the driver registration underneath it - is destroyed with the
+    /// last reference, so unpinning never has to stall or drain another stream.
+    mutable std::atomic<uint32_t> _ref_count{1u};
 
 public:
+    /// Wrap a caller-owned host range (`pin_host_memory`).
     VkDStoragePinnedMemory(Device *device, const void *ptr, size_t size_bytes) noexcept;
+    /// Allocate a backend-owned DMA-ready range (`allocate_host_memory`).
+    VkDStoragePinnedMemory(Device *device, size_t size_bytes,
+                           const DStorageHostMemoryOption &option) noexcept;
     VkDStoragePinnedMemory(VkDStoragePinnedMemory const &) noexcept = delete;
     VkDStoragePinnedMemory(VkDStoragePinnedMemory &&) noexcept = delete;
     VkDStoragePinnedMemory &operator=(VkDStoragePinnedMemory const &) noexcept = delete;
     VkDStoragePinnedMemory &operator=(VkDStoragePinnedMemory &&) noexcept = delete;
+
+    /// Take one more reference (an in-flight transfer now reads this range).
+    void retain() const noexcept { _ref_count.fetch_add(1u, std::memory_order_relaxed); }
+    /// Give one reference back; the last one destroys the object (and with it the
+    /// `VkBuffer` / the host registration it owns).
+    void release() const noexcept {
+        if (_ref_count.fetch_sub(1u, std::memory_order_acq_rel) == 1u) { delete this; }
+    }
+    [[nodiscard]] auto references() const noexcept {
+        return _ref_count.load(std::memory_order_relaxed);
+    }
 
     [[nodiscard]] const std::byte *host_ptr() const noexcept { return _host_ptr; }
     [[nodiscard]] size_t size_bytes() const noexcept { return _size_bytes; }
     [[nodiscard]] vk_dstorage_detail::VkImportedHostBuffer const &imported_buffer() const noexcept {
         return _imported;
     }
+    /// True when the range is a backend allocation (see `_owned_upload`).
+    [[nodiscard]] bool owned() const noexcept { return _owned_upload != nullptr; }
+    /// Vulkan buffer a request may copy from, or `VK_NULL_HANDLE` when the range
+    /// has to go through the staging ring.
+    [[nodiscard]] VkBuffer native_vk_buffer() const noexcept;
+    /// Offset inside `native_vk_buffer()` of `host_ptr()[0]`.
+    [[nodiscard]] size_t native_vk_offset() const noexcept;
+    /// True when a host write has to be flushed before the GPU can read it.
+    [[nodiscard]] bool needs_host_flush() const noexcept;
+    /// Makes `[offset, offset + size)` of the range visible to the device.
+    void flush_host_range(size_t offset, size_t size) const noexcept;
 };
 
 /// A file opened by the Vulkan direct-storage fallback.
@@ -111,26 +150,53 @@ class VkDStorageFile {
     // encoded file descriptor and `_file_mapping` stays null.
     void *_file_handle{nullptr};
     void *_file_mapping{nullptr};
+    /// True when the file was opened in streaming mode: no mapping exists and
+    /// every request is served by a positional `read()` straight into the
+    /// staging ring (which is what keeps a multi-gigabyte file from exhausting
+    /// the address space and from filling the OS page cache).
+    bool _streaming{false};
     /// Read-only view of the whole file, or null when the mapping failed and
     /// `read()` has to fall back to positional reads.
     const std::byte *_mapped_data{nullptr};
     /// Zero-copy import of the mapping, invalid when the extension or the view
     /// rejects it (requests then use the staging ring as before).
     vk_dstorage_detail::VkImportedHostBuffer _imported;
+    /// Intrusive reference count, same contract as `VkDStoragePinnedMemory`: the
+    /// frontend `DStorageFile` owns one reference (given up by
+    /// `close_file_handle()`) and every in-flight zero-copy transfer retains one
+    /// more until its timeline fence retires.  Closing a file therefore never
+    /// drains another stream, and a temporary file can still be deleted right
+    /// after `close_file_handle()` on POSIX (on Windows after `synchronize()`,
+    /// which is what actually closes the OS handle).
+    mutable std::atomic<uint32_t> _ref_count{1u};
 
 public:
-    VkDStorageFile(Device *device, luisa::string_view path) noexcept;
+    VkDStorageFile(Device *device, luisa::string_view path,
+                   const DStorageFileOpenOption &option = {}) noexcept;
     ~VkDStorageFile() noexcept;
     VkDStorageFile(VkDStorageFile const &) noexcept = delete;
     VkDStorageFile(VkDStorageFile &&) noexcept = delete;
     VkDStorageFile &operator=(VkDStorageFile const &) noexcept = delete;
     VkDStorageFile &operator=(VkDStorageFile &&) noexcept = delete;
+    /// Take one more reference (an in-flight transfer now reads the mapping).
+    void retain() const noexcept { _ref_count.fetch_add(1u, std::memory_order_relaxed); }
+    /// Give one reference back; the last one unmaps the file and closes its OS
+    /// handle.
+    void release() const noexcept {
+        if (_ref_count.fetch_sub(1u, std::memory_order_acq_rel) == 1u) { delete this; }
+    }
+    [[nodiscard]] auto references() const noexcept {
+        return _ref_count.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] bool valid() const noexcept { return _file_handle != nullptr; }
     [[nodiscard]] size_t size_bytes() const noexcept { return _size_bytes; }
     [[nodiscard]] luisa::string_view path() const noexcept { return _path; }
     /// Base of the read-only file mapping, or null when the file could not be
     /// mapped (`read()` then serves every request with positional reads).
     [[nodiscard]] const std::byte *mapped_data() const noexcept { return _mapped_data; }
+    /// True when the file was opened in streaming mode: no mapping exists at all
+    /// and every request is served by a positional read into the staging ring.
+    [[nodiscard]] bool is_streaming() const noexcept { return _streaming; }
     [[nodiscard]] vk_dstorage_detail::VkImportedHostBuffer const &imported_buffer() const noexcept {
         return _imported;
     }
@@ -221,6 +287,38 @@ public:
         size_t src_offset{0u};
         size_t dst_offset{0u};
         size_t size{0u};
+        /// The copy came from an `UnorderedDestinations` batch, i.e. the caller
+        /// promised that its destinations are pairwise disjoint.  That is what
+        /// lets `_flush_direct_copies` skip the conservative overlap barrier
+        /// between two sources writing the same destination buffer.
+        bool unordered{false};
+    };
+
+    /// A zero-copy source whose lifetime a submitted batch extends: the
+    /// submission's timeline value is the fence that retires it, and until then
+    /// the source object (its `VkBuffer`, its mapping, its registration) stays
+    /// alive because it holds one extra reference.
+    struct RetiredSource {
+        uint64_t fence_value{0u};
+        VkDStorageFile *file{nullptr};
+        VkDStoragePinnedMemory *pinned{nullptr};
+    };
+
+    /// One submitted batch, kept only for the backlog counters
+    /// (`query_stream_queue_status`).  Retired by the same fence sweep that
+    /// retires `_retired_sources`.
+    struct PendingSubmission {
+        uint64_t fence_value{0u};
+        uint64_t bytes{0u};
+        uint32_t requests{0u};
+    };
+
+    /// One active cancellation filter: a request whose cancellation tag matches
+    /// `(tag & mask) == value` is dropped instead of transferred.  Recorded by
+    /// `cancel_requests()` and cleared by `synchronize()`.
+    struct CancelRule {
+        uint64_t mask{0u};
+        uint64_t value{0u};
     };
 
 private:
@@ -236,7 +334,9 @@ private:
     /// `~VkDStorageStream` reads it before taking any lock (see
     /// `VkDStorageExt::_streams_mtx` for the lock ordering).
     std::atomic<VkDStorageExt *> _ext{nullptr};
-    luisa::spin_mutex _mtx;
+    /// Guards every piece of per-stream state.  `mutable` so the const
+    /// `query_stream_queue_status()` can reap retired work before answering.
+    mutable luisa::spin_mutex _mtx;
 
     // ---- direct transfer engine (allocated once, never per dispatch) -------
     /// True when batches are submitted straight to `_copy_queue`.
@@ -316,6 +416,39 @@ private:
     /// Zero-copy transfers from imported host buffers / mapped files, recorded
     /// while the requests are walked and submitted by `_flush_direct_copies`.
     luisa::vector<DirectCopy> _direct_copies;
+    /// Sources `_direct_copies` reads, retained once per batch (consecutive
+    /// duplicates are collapsed, so 4096 fragments of one buffer retain it
+    /// exactly once).  Moved into `_retired_sources` when the batch is submitted,
+    /// tagged with that submission's timeline value.
+    luisa::vector<VkDStorageFile *> _batch_direct_files;
+    luisa::vector<VkDStoragePinnedMemory *> _batch_direct_pinned;
+    /// Submitted batches whose retained sources have not retired yet, ordered by
+    /// fence value.  Reaped by `_reap_retired_sources_locked()`.
+    luisa::vector<RetiredSource> _retired_sources;
+    /// Submitted batches, for the backlog counters only.
+    luisa::vector<PendingSubmission> _pending_submissions;
+    /// Backlog counters reported by `query_stream_queue_status()`; updated under
+    /// `_mtx`, read atomically so a query never blocks on a running dispatch.
+    std::atomic<uint32_t> _pending_requests{0u};
+    std::atomic<uint64_t> _pending_bytes{0u};
+    /// Active cancellation filters (`cancel_requests()`); cleared by
+    /// `synchronize()`.
+    luisa::vector<CancelRule> _cancel_rules;
+
+    // ---- asynchronous error reporting -------------------------------------
+    /// Guards `_error_callback` / `_has_error_handler` / `_last_error`.  A
+    /// dedicated mutex (not `_mtx`) so a callback can never deadlock against the
+    /// stream lock, and so `set_error_callback()` from another thread is safe.
+    mutable std::mutex _error_mtx;
+    DStorageErrorCallback _error_callback;
+    /// Atomic so the hot path can ask "may this failure be reported instead of
+    /// aborting?" without taking `_error_mtx`.
+    std::atomic_bool _has_error_handler{false};
+    DStorageErrorRecord _last_error;
+    /// Records collected while `_mtx` is held, delivered by
+    /// `_deliver_pending_errors()` right after it has been released, so a user
+    /// callback never runs under the stream lock.  Guarded by `_error_mtx`.
+    luisa::vector<DStorageErrorRecord> _pending_error_records;
     /// Native copy regions of the run currently being recorded.
     luisa::vector<VkBufferCopy> _copy_regions;
     /// Waits no submission has carried yet; resolved on the GPU by the next
@@ -354,8 +487,12 @@ private:
     // not mapped and/or whose rows have to be repacked to tight rows.  Blobs,
     // so growing them never zero-initializes the bytes that are about to be
     // overwritten anyway.
-    luisa::DefaultBlob<> _reusable_file_scratch;
-    luisa::DefaultBlob<> _reusable_tight_scratch;
+luisa::DefaultBlob<> _reusable_file_scratch;
+        luisa::DefaultBlob<> _reusable_tight_scratch;
+        /// Decompressed bytes of a `GDeflate` payload.  A blob for the same reason
+        /// as the two above: it is reused across dispatches, so a repeated
+        /// compressed read performs no allocation at all.
+        luisa::DefaultBlob<> _reusable_decomp_scratch;
 
     /// Next ring slot whose previous GPU reads have completed, allocated on first
     /// use.
@@ -420,8 +557,38 @@ private:
     /// submission publishes, or null for a command buffer that must not be
     /// attributed to a slot.  Shared by `_flush_slot` and the fallback, so
     /// everything submits through exactly one code path.
-    void _submit_direct_cmd(VkCommandBuffer cb, size_t cmd_index,
-                            StagingSlot *slot_or_null) noexcept;
+    /// Returns the timeline value the submission signalled.
+    uint64_t _submit_direct_cmd(VkCommandBuffer cb, size_t cmd_index,
+                                StagingSlot *slot_or_null,
+                                uint64_t bytes = 0u, uint32_t requests = 0u) noexcept;
+
+    /// Retire every retained source / backlog entry whose fence value is at or
+    /// below the stream's current completion watermark.  Requires `_mtx`.
+    void _reap_retired_sources_locked() noexcept;
+    /// Releases *every* retired source and backlog entry unconditionally (used by
+    /// the destructor, after the device has been drained).
+    void _release_all_retired_sources() noexcept;
+    /// Non-blocking read of the direct timeline's completion watermark (the
+    /// cached value is also advanced).
+    [[nodiscard]] uint64_t _poll_completed_timeline() noexcept;
+    /// Account one submitted batch, keyed by the timeline value that retires it.
+    /// Requires `_mtx`.
+    void _account_submission_locked(uint64_t fence_value, uint64_t bytes,
+                                    uint32_t requests) noexcept;
+    /// True when one of the active cancellation filters matches `tag`.
+    /// Requires `_mtx`.
+    [[nodiscard]] bool _is_cancelled_locked(uint64_t tag) const noexcept {
+        for (auto const &rule : _cancel_rules) {
+            if ((tag & rule.mask) == rule.value) { return true; }
+        }
+        return false;
+    }
+    /// Record one asynchronous error.  Requires `_mtx`; the callback itself is
+    /// invoked by `_deliver_pending_errors()` once `_mtx` has been released.
+    void _report_error_locked(DStorageErrorCode code, int64_t native_code,
+                              uint64_t tag, luisa::string message) noexcept;
+    /// Hand every collected record to the installed callback (no lock held).
+    void _deliver_pending_errors() noexcept;
 
 public:
     VkDStorageStream(
@@ -472,6 +639,21 @@ public:
     void signal(Event *event, uint64_t fence) noexcept override;
     void wait(Event *event, uint64_t fence) noexcept override;
     void set_log_callback(const DeviceInterface::StreamLogCallback &callback) noexcept override;
+
+    // ---- Phase 3: error reporting & flow control --------------------------
+    /// Install (or clear, with a null callback) the asynchronous error handler.
+    /// While one is installed a recoverable I/O / decompression / cancellation
+    /// failure is reported through it and the offending request is skipped;
+    /// without one the historical fail-loud `LUISA_ERROR` diagnostic is kept.
+    void set_error_callback(DStorageErrorCallback callback) noexcept;
+    /// Pop and clear this stream's last asynchronous error.
+    [[nodiscard]] DStorageErrorRecord poll_last_error() noexcept;
+    /// Record a cancellation filter: every request submitted afterwards whose
+    /// cancellation tag matches `(tag & mask) == value` is dropped instead of
+    /// transferred.  The filter is cleared by `synchronize()`.
+    void cancel_requests(uint64_t mask, uint64_t value) noexcept;
+    /// Backlog of this stream (completed work is reaped first).
+    [[nodiscard]] DStorageQueueStatus query_status() const noexcept;
 };
 
 /// Vulkan `DStorageExt`: a host-staged fallback (no native DirectStorage).
@@ -502,6 +684,12 @@ class VkDStorageExt final : public DStorageExt {
     /// order, so no deadlock is possible.
     std::mutex _streams_mtx;
     luisa::vector<VkDStorageStream *> _streams;
+    /// Values latched by `configure()`.  The host-staged fallback has no
+    /// process-global state, so a re-configuration simply updates them (it only
+    /// affects streams created afterwards).
+    bool _configured{false};
+    size_t _configured_staging_buffer_size{DStorageStreamOption::default_staging_buffer_size};
+    uint32_t _configured_io_threads{0u};
 
 public:
     explicit VkDStorageExt(Device *device) noexcept : _device{device} {}
@@ -510,10 +698,28 @@ public:
 protected:
     [[nodiscard]] DeviceInterface *device() const noexcept override { return _device; }
     [[nodiscard]] ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept override;
+    [[nodiscard]] bool configure(const DStorageConfig &config) noexcept override;
+    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept override;
     [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path) noexcept override;
+    [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path,
+                                                   const DStorageFileOpenOption &option) noexcept override;
     void close_file_handle(uint64_t handle) noexcept override;
     [[nodiscard]] PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept override;
     void unpin_host_memory(uint64_t handle) noexcept override;
+    [[nodiscard]] HostMemoryInfo allocate_host_memory_handle(size_t size_bytes,
+                                                             const DStorageHostMemoryOption &option) noexcept override;
+    void free_host_memory_handle(uint64_t handle) noexcept override;
+    // ---- Phase 3: asynchronous errors & flow control ----------------------
+    // The handle of a DStorage stream is the `VkDStorageStream` itself (see
+    // `create_stream_handle`), so every one of these is one cast plus a forward.
+    void set_stream_error_callback(uint64_t stream_handle,
+                                   DStorageErrorCallback callback) noexcept override;
+    [[nodiscard]] DStorageErrorRecord poll_stream_last_error(
+        uint64_t stream_handle) noexcept override;
+    void cancel_stream_requests(uint64_t stream_handle,
+                                uint64_t mask, uint64_t value) noexcept override;
+    [[nodiscard]] DStorageQueueStatus query_stream_queue_status(
+        uint64_t stream_handle) const noexcept override;
 
 public:
     /// Size of the host range the opaque `handle` refers to (0 for a null
@@ -527,12 +733,23 @@ public:
     /// before an imported host range or mapped file is released, because its
     /// VkBuffer may still be the source of an in-flight direct copy.
     void drain_all_stream_timelines() noexcept;
-    [[nodiscard]] bool supports_compression(Compression algorithm) const noexcept override {
-        return algorithm == Compression::None;
-    }
-    void compress(const void *data, size_t size_bytes,
-                  Compression algorithm, CompressionQuality quality,
-                  luisa::vector<std::byte> &result) noexcept override;
-};
+[[nodiscard]] bool supports_compression(Compression algorithm) const noexcept override {
+            // `GDeflate` is decoded (and encoded) by the shared Microsoft-compatible
+            // CPU codec, so the fallback is binary compatible with `dstorage.dll` in
+            // both directions.
+            return algorithm == Compression::None ||
+                   algorithm == Compression::GDeflate;
+        }
+void compress(const void *data, size_t size_bytes,
+            Compression algorithm, CompressionQuality quality,
+            luisa::vector<std::byte> &result) noexcept override;
+        /// `None` and `GDeflate` both get a zero-allocation compressor: the
+        /// caller's buffer is written directly by the shared CPU codec, so a
+        /// repeated compression loop neither allocates nor takes a lock.
+        [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_compressor(
+            Compression algorithm,
+            CompressionQuality quality = CompressionQuality::Default,
+            uint32_t threads = 0u) noexcept override;
+        };
 
 }// namespace lc::vk

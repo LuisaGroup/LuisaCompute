@@ -19,6 +19,7 @@
 #include <luisa/core/magic_enum.h>
 #include <algorithm>
 #include <cstring>
+#include <malloc.h>
 namespace lc::dx {
 // IUtil *LCDevice::get_util() noexcept {
 //     if (!util) {
@@ -206,17 +207,27 @@ DStorageExtImpl::DStorageExtImpl(luisa::filesystem::path const &runtime_dir, LCD
 DStorageExtImpl::~DStorageExtImpl() noexcept {
     // Streams own the native queues and release them through
     // `LCDevice::destroy_stream`, which must have happened before the device
-    // (and therefore this extension) is destroyed.  Release the codec before
+    // (and therefore this extension) is destroyed.  Release the codecs before
     // the factory so a late `close_file_handle` can never touch a dead factory.
     {
         std::lock_guard lck{_mtx};
-        _compression_codec.Reset();
+        _codec_pool.clear();
         _factory.Reset();
     }
     // The pinned-range table has its own lock (see `_pinned_mtx`), so it must be
-    // cleared under that lock rather than `_mtx`.
+    // cleared under that lock rather than `_mtx`.  Every host allocation that is
+    // still registered here was never handed back to `free_host_memory_handle`
+    // (a caller may simply drop the `DStorageHostMemory`), so it is released now
+    // instead of being leaked.
     std::lock_guard lck{_pinned_mtx};
     _pinned_ranges.clear();
+    // Every stream (and therefore every native queue and every in-flight DMA) is
+    // destroyed before the extension, so whatever is still registered here was
+    // simply never freed by its owner and can be released now.
+    for (auto &&iter : _owned_host_allocs) {
+        ::_aligned_free(iter.second.ptr);
+    }
+    _owned_host_allocs.clear();
 }
 ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamOption &option) noexcept {
     _set_config(option.supports_hdd);
@@ -224,10 +235,13 @@ ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamO
         return ResourceCreationInfo::make_invalid();
     }
     // `SetStagingBufferSize` is process-global and must be applied before the
-    // first queue is created; later requests must be consistent.
+    // first queue is created; later requests must be consistent.  A value
+    // latched by `configure()` wins over the per-stream option (the stream
+    // option is the legacy way of setting it).
     if (!_staging_applied) {
-        _factory->SetStagingBufferSize(static_cast<UINT32>(option.staging_buffer_size));
-        _staging_buffer_size = option.staging_buffer_size;
+        auto staging = _configured ? _staging_buffer_size : option.staging_buffer_size;
+        _factory->SetStagingBufferSize(static_cast<UINT32>(staging));
+        _staging_buffer_size = staging;
         _staging_applied = true;
     } else if (option.staging_buffer_size != _staging_buffer_size) {
         LUISA_WARNING(
@@ -242,37 +256,255 @@ ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamO
     ResourceCreationInfo r{};
     auto ptr = new DStorageCommandQueue{
         this, _factory.Get(), &_mdevice->native_device,
-        option.source, _staging_buffer_size};
+        option.source, _staging_buffer_size,
+        option.priority, option.queue_capacity};
     r.handle = reinterpret_cast<uint64_t>(ptr);
     r.native_handle = nullptr;
     return r;
 }
+bool DStorageExtImpl::configure(const DStorageConfig &config) noexcept {
+    std::lock_guard lck{_mtx};
+    if (_config_set) {
+        // Already latched (by an earlier `configure()`, or by the first stream /
+        // open_file()).  Only an identical request is a no-op: changing any of
+        // these would require the process-global state to be reset, which
+        // DirectStorage does not allow after the factory exists.
+        auto consistent = _is_hdd == config.supports_hdd &&
+                          _staging_buffer_size == config.staging_buffer_size &&
+                          _io_threads == config.io_threads &&
+                          _disable_gpu_decompression == config.disable_gpu_decompression;
+        // Only a *conflicting* re-configuration is rejected; repeating the
+        // values that are already latched is a no-op that reports success (the
+        // process-global state is what it asked for).
+        if (!consistent) {
+            LUISA_WARNING(
+                "DirectStorage configuration is process-global and is already latched "
+                "(supports_hdd={}, staging_buffer_size={}, io_threads={}, "
+                "disable_gpu_decompression={}); ignoring the request for "
+                "(supports_hdd={}, staging_buffer_size={}, io_threads={}, "
+                "disable_gpu_decompression={}).",
+                _is_hdd, _staging_buffer_size, _io_threads, _disable_gpu_decompression,
+                config.supports_hdd, config.staging_buffer_size, config.io_threads,
+                config.disable_gpu_decompression);
+            return false;
+        }
+        return true;
+    }
+    if (_factory) [[unlikely]] {
+        // The factory was already created (e.g. `open_file()` was called before
+        // `configure()`), so `DStorageSetConfiguration1` can no longer change
+        // process-global settings.  Accept only if every pre-factory setting
+        // matches the defaults already in effect (staging size can still be
+        // applied if no queue exists yet).
+        auto pre_factory_ok = !config.supports_hdd &&
+                              config.io_threads == 0u &&
+                              !config.disable_gpu_decompression;
+        auto staging_ok = !_staging_applied || _staging_buffer_size == config.staging_buffer_size;
+        if (!pre_factory_ok || !staging_ok) {
+            LUISA_WARNING(
+                "DirectStorage factory already exists (e.g. open_file() was called "
+                "before configure()); pre-factory configuration cannot be changed.");
+            return false;
+        }
+        _config_set = true;
+        _configured = true;
+        if (!_staging_applied) {
+            _staging_buffer_size = config.staging_buffer_size;
+        }
+        return true;
+    }
+    // Latch the values, then apply `DStorageSetConfiguration1` *before* the
+    // factory can be created (it is documented as a process-global, pre-factory
+    // call; the staging-buffer size is applied by `create_stream_handle()`
+    // before the first queue is created).
+    _config_set = true;
+    _configured = true;
+    _is_hdd = config.supports_hdd;
+    _staging_buffer_size = config.staging_buffer_size;
+    _io_threads = config.io_threads;
+    _disable_gpu_decompression = config.disable_gpu_decompression;
+    if (_dstorage_module) {
+        using DStorageSetConfiguration1Fn =
+            std::remove_pointer_t<decltype(&DStorageSetConfiguration1)>;
+        auto set_configuration = _dstorage_module.function<DStorageSetConfiguration1Fn>(
+            "DStorageSetConfiguration1");
+        if (set_configuration != nullptr) {
+            DSTORAGE_CONFIGURATION1 cfg{
+                .NumSubmitThreads = config.io_threads,
+                .DisableBypassIO = config.supports_hdd ? TRUE : FALSE,
+                .DisableTelemetry = TRUE,
+                .DisableGpuDecompression = config.disable_gpu_decompression ? TRUE : FALSE,
+                .ForceFileBuffering = config.supports_hdd ? TRUE : FALSE};
+            set_configuration(&cfg);
+        } else {
+            LUISA_WARNING("dstorage.dll does not export DStorageSetConfiguration1; "
+                          "the requested DirectStorage configuration is ignored.");
+        }
+    }
+    _init_factory_nolock();
+    return true;
+}
+
+DStorageCapabilities DStorageExtImpl::query_capabilities() const noexcept {
+    DStorageCapabilities caps{};
+    caps.supported_compressions =
+        (1u << luisa::to_underlying(DStorageCompression::None)) |
+        (supports_compression(DStorageCompression::GDeflate)
+             ? (1u << luisa::to_underlying(DStorageCompression::GDeflate))
+             : 0u);
+    caps.effective_staging_buffer_size = _staging_buffer_size;
+    // DirectStorage requires one request to fit into the staging buffer.
+    caps.max_compressed_request_bytes = _staging_buffer_size;
+    caps.max_queue_capacity = DSTORAGE_MAX_QUEUE_CAPACITY;
+    // BypassIO is sector agnostic from the caller's point of view.
+    caps.file_offset_alignment = 1u;
+    caps.host_memory_alignment = 4096u;
+    caps.preferred_texture_row_pitch = 256u;
+    caps.hardware_direct_io = !_is_hdd;
+    caps.gpu_decompression = !_disable_gpu_decompression &&
+                             supports_compression(DStorageCompression::GDeflate);
+    caps.supports_sparse_texture = true;
+    caps.supports_multi_subresource = true;
+    caps.supports_host_allocation = true;
+    return caps;
+}
+
+DStorageExtImpl::FileCreationInfo DStorageExtImpl::open_file_handle(
+    luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
+    // DirectStorage drives the NVMe queue itself and already bypasses the OS
+    // file cache, so `bypass_os_cache` cannot be honoured here; only a
+    // conflicting *global* configuration is worth reporting.
+    if (option.bypass_os_cache && _config_set && _is_hdd) {
+        LUISA_WARNING(
+            "open_file('{}'): bypass_os_cache was requested, but this process is "
+            "configured with supports_hdd=true (BypassIO disabled, OS file "
+            "buffering forced). The read uses the buffered DirectStorage path.",
+            path);
+    }
+    // `sequential_access` / `allow_full_mmap` have no equivalent in the
+    // DirectStorage API: requests are explicit (offset, size) pairs, so there is
+    // nothing to map and no readahead hint to give.
+    return open_file_handle(path);
+}
+
+DStorageExtImpl::HostMemoryInfo DStorageExtImpl::allocate_host_memory_handle(
+    size_t size_bytes, const DStorageHostMemoryOption &option) noexcept {
+    if (size_bytes == 0u) [[unlikely]] {
+        LUISA_WARNING("Cannot allocate an empty host memory range.");
+        return HostMemoryInfo::make_invalid();
+    }
+    // 4 KiB-aligned so the block can also be handed to `pin_host_memory()` /
+    // any other DMA-capable consumer.  `_aligned_malloc` has no write-combined
+    // variant, so `option.write_combined` is accepted and ignored here; the DX
+    // path always copies through the DirectStorage staging buffer anyway.
+    auto *ptr = static_cast<std::byte *>(::_aligned_malloc(size_bytes, 4096u));
+    if (ptr == nullptr) [[unlikely]] {
+        LUISA_WARNING("Cannot allocate {} byte(s) of aligned host memory.",
+                      size_bytes);
+        return HostMemoryInfo::make_invalid();
+    }
+    auto handle = reinterpret_cast<uint64_t>(ptr);
+    {
+        std::lock_guard lck{_pinned_mtx};
+        // Registered exactly like a `pin_host_memory()` range: the handle *is*
+        // the host pointer, which is the `MemorySource` contract of this
+        // backend, and the size is what a request is validated against.
+        _pinned_ranges[handle] = size_bytes;
+        _owned_host_allocs[handle] = OwnedHostAlloc{ptr, size_bytes, 1u};
+    }
+    HostMemoryInfo info{};
+    info.handle = handle;
+    info.native_handle = ptr;
+    info.host_ptr = ptr;
+    info.size_bytes = size_bytes;
+    (void)option;
+    return info;
+}
+
+void DStorageExtImpl::free_host_memory_handle(uint64_t handle) noexcept {
+    // The range stops being a *source* immediately (a later dispatch must not
+    // read it), but the bytes may only be freed once every in-flight DMA that
+    // reads them has retired - that is what the reference count tracks.
+    {
+        std::lock_guard lck{_pinned_mtx};
+        _pinned_ranges.erase(handle);
+    }
+    release_host_alloc(handle);
+}
+
+bool DStorageExtImpl::retain_host_alloc(uint64_t handle) noexcept {
+    std::lock_guard lck{_pinned_mtx};
+    auto iter = _owned_host_allocs.find(handle);
+    if (iter == _owned_host_allocs.end()) { return false; }
+    iter->second.ref_count++;
+    return true;
+}
+
+void DStorageExtImpl::release_host_alloc(uint64_t handle) noexcept {
+    void *ptr = nullptr;
+    {
+        std::lock_guard lck{_pinned_mtx};
+        auto iter = _owned_host_allocs.find(handle);
+        if (iter == _owned_host_allocs.end()) { return; }
+        if (--iter->second.ref_count == 0u) {
+            ptr = iter->second.ptr;
+            _owned_host_allocs.erase(iter);
+        }
+    }
+    if (ptr != nullptr) {
+        ::_aligned_free(ptr);
+    }
+}
+
 DStorageExtImpl::FileCreationInfo DStorageExtImpl::open_file_handle(luisa::string_view path) noexcept {
     if (!_init_factory()) {
         return FileCreationInfo::make_invalid();
     }
     ComPtr<IDStorageFile> file;
+    // `OpenFile` takes a UTF-16 name, and the frontend hands us UTF-8 bytes, so
+    // the name has to be converted -- reinterpreting the bytes one-by-one
+    // (`wstr[i] = path[i]`) corrupts every non-ASCII name (e.g. 测试_αβ.bin).
     // The wide name is at most a few hundred characters, so the inline (stack)
     // blob serves it without touching the heap at all; only a pathological path
     // falls back to an owning blob.
     constexpr auto inline_wide_capacity = 512u * sizeof(wchar_t);
-    auto wide_bytes = (path.size() + 1u) * sizeof(wchar_t);
     luisa::FixedBlob<inline_wide_capacity, alignof(wchar_t)> wstr_inline;
     luisa::DefaultBlob<alignof(wchar_t)> wstr_heap;
     auto *wstr = [&]() noexcept -> wchar_t * {
+        // `MultiByteToWideChar` reports 0 both for an empty input (nothing to
+        // convert) and for bytes that are not valid UTF-8 (`MB_ERR_INVALID_CHARS`);
+        // both are handled as "cannot open" below instead of being passed to the
+        // API as a null/empty name.
+        if (path.empty() ||
+            path.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            return nullptr;
+        }
+        auto length = static_cast<int>(path.size());
+        auto needed = ::MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), length, nullptr, 0);
+        if (needed <= 0) { return nullptr; }
+        auto wide_bytes = (static_cast<size_t>(needed) + 1u) * sizeof(wchar_t);
+        wchar_t *buffer = nullptr;
         if (wide_bytes <= inline_wide_capacity) {
             wstr_inline.resize(wide_bytes);
-            return wstr_inline.as_span<wchar_t>().data();
+            buffer = wstr_inline.as_span<wchar_t>().data();
+        } else {
+            wstr_heap.resize(wide_bytes);
+            buffer = wstr_heap.as_span<wchar_t>().data();
         }
-        wstr_heap.resize(wide_bytes);
-        return wstr_heap.as_span<wchar_t>().data();
+        if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                 path.data(), length, buffer, needed) != needed) {
+            return nullptr;
+        }
+        buffer[needed] = L'\0';
+        return buffer;
     }();
-    wstr[path.size()] = 0;
-    for (size_t i = 0; i < path.size(); ++i) {
-        wstr[i] = path[i];
+    FileCreationInfo f{};
+    if (wstr == nullptr) [[unlikely]] {
+        f.invalidate();
+        return f;
     }
     HRESULT hr = _factory->OpenFile(wstr, IID_PPV_ARGS(file.GetAddressOf()));
-    DStorageExtImpl::FileCreationInfo f{};
     if (FAILED(hr)) {
         f.invalidate();
         return f;
@@ -292,7 +524,12 @@ DStorageExtImpl::FileCreationInfo DStorageExtImpl::open_file_handle(luisa::strin
         return f;
     }
     f.native_handle = file.Get();
-    f.handle = reinterpret_cast<uint64_t>(new DStorageFileImpl{std::move(file), length});
+    // Keep the UTF-16 name: the only path that ever re-reads the file on the
+    // CPU is the non-256B-aligned `Tight`/`Custom` texture repack, so copying
+    // a few dozen characters is cheaper than reopening the file later.
+    luisa::wstring wide_path{wstr};
+    f.handle = reinterpret_cast<uint64_t>(
+        new DStorageFileImpl{std::move(file), length, std::move(wide_path)});
     f.size_bytes = length;
     return f;
 }
@@ -300,7 +537,13 @@ DeviceInterface *DStorageExtImpl::device() const noexcept {
     return _mdevice;
 }
 void DStorageExtImpl::close_file_handle(uint64_t handle) noexcept {
-    delete reinterpret_cast<DStorageFileImpl *>(handle);
+    // Give back the *frontend* reference only.  Every submission that reads the
+    // file holds one of its own until its native queue fence retires, so closing
+    // a file never stalls the queue and never races an in-flight DMA (call
+    // `synchronize()` first if the file is to be deleted from disk: Windows keeps
+    // the OS handle open until the last reference is released).
+    auto *file = reinterpret_cast<DStorageFileImpl *>(handle);
+    if (file != nullptr) { file->release(); }
 }
 size_t DStorageExtImpl::pinned_memory_size(uint64_t handle) noexcept {
     std::lock_guard lck{_pinned_mtx};
@@ -337,6 +580,28 @@ void DStorageExtImpl::unpin_host_memory(uint64_t handle) noexcept {
     std::lock_guard lck{_pinned_mtx};
     _pinned_ranges.erase(handle);
 }
+void DStorageExtImpl::set_stream_error_callback(
+    uint64_t stream_handle, DStorageErrorCallback callback) noexcept {
+    auto *queue = reinterpret_cast<DStorageCommandQueue *>(stream_handle);
+    if (queue != nullptr) { queue->set_error_callback(std::move(callback)); }
+}
+
+DStorageErrorRecord DStorageExtImpl::poll_stream_last_error(uint64_t stream_handle) noexcept {
+    auto *queue = reinterpret_cast<DStorageCommandQueue *>(stream_handle);
+    return queue == nullptr ? DStorageErrorRecord{} : queue->poll_last_error();
+}
+
+void DStorageExtImpl::cancel_stream_requests(uint64_t stream_handle,
+                                            uint64_t mask, uint64_t value) noexcept {
+    auto *queue = reinterpret_cast<DStorageCommandQueue *>(stream_handle);
+    if (queue != nullptr) { queue->cancel_requests(mask, value); }
+}
+
+DStorageQueueStatus DStorageExtImpl::query_stream_queue_status(uint64_t stream_handle) const noexcept {
+    auto *queue = reinterpret_cast<DStorageCommandQueue *>(stream_handle);
+    return queue == nullptr ? DStorageQueueStatus{} : queue->query_status();
+}
+
 void DStorageExtImpl::compress(
     const void *data, size_t size_bytes,
     Compression algorithm, CompressionQuality quality,
@@ -366,37 +631,30 @@ void DStorageExtImpl::compress(
 
     result.clear();
     size_t out_size{};
-    [&]() {
-        {
-            std::lock_guard lck{_spin_mtx};
-            if (_compression_codec) [[likely]] {
-                return;
-            }
-        }
+    // Take a codec out of the pool (`IDStorageCompressionCodec` is documented as
+    // non-thread-safe, see `_codec_pool`), use it with no lock held, then hand it
+    // back.  An empty pool means this call creates a codec, which is expensive
+    // (it allocates the GDeflate working set), so the pool is kept per extension
+    // instance and normally grows to at most the number of concurrent callers.
+    ComPtr<IDStorageCompressionCodec> codec;
+    {
         std::lock_guard lck{_mtx};
-        if (_compression_codec) [[unlikely]] {
-            return;
+        if (!_codec_pool.empty()) {
+            codec = std::move(_codec_pool.back());
+            _codec_pool.pop_back();
         }
-        using DStorageCreateCompressionCodecFn =
-            std::remove_pointer_t<decltype(&DStorageCreateCompressionCodec)>;
-        auto create_codec = _dstorage_module.function<DStorageCreateCompressionCodecFn>(
-            "DStorageCreateCompressionCodec");
-        if (create_codec == nullptr) [[unlikely]] {
+    }
+    if (!codec) {
+        codec = create_codec(0u);
+        if (!codec) [[unlikely]] {
             LUISA_ERROR_WITH_LOCATION(
-                "dstorage.dll does not export DStorageCreateCompressionCodec; "
+                "dstorage.dll does not provide a GDeflate compression codec; "
                 "cannot GDeflate-compress. Use DStorageCompression::None or "
                 "compress offline.");
         }
-        if (FAILED(create_codec(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE,
-                                std::thread::hardware_concurrency(),
-                                IID_PPV_ARGS(_compression_codec.GetAddressOf()))) ||
-            !_compression_codec) [[unlikely]] {
-            LUISA_ERROR_WITH_LOCATION(
-                "Failed to create the GDeflate compression codec.");
-        }
-    }();
-    luisa::enlarge_by(result, _compression_codec->CompressBufferBound(size_bytes));
-    ThrowIfFailed(_compression_codec->CompressBuffer(
+    }
+    luisa::enlarge_by(result, codec->CompressBufferBound(size_bytes));
+    ThrowIfFailed(codec->CompressBuffer(
         data,
         size_bytes,
         qua[luisa::to_underlying(quality)],
@@ -404,7 +662,72 @@ void DStorageExtImpl::compress(
         result.size(),
         &out_size));
     luisa::vector_resize(result, out_size);
+    // Return the codec to the free list, even if it saw an error above (the
+    // handle itself stays valid; a failed `CompressBuffer` is reported through
+    // the HRESULT, which already terminated the call).
+    {
+        std::lock_guard lck{_mtx};
+        _codec_pool.emplace_back(std::move(codec));
+    }
 }
+ComPtr<IDStorageCompressionCodec> DStorageExtImpl::create_codec(uint32_t threads) noexcept {
+    if (!_dstorage_module) { return nullptr; }
+    using DStorageCreateCompressionCodecFn =
+        std::remove_pointer_t<decltype(&DStorageCreateCompressionCodec)>;
+    auto create_codec_fn = _dstorage_module.function<DStorageCreateCompressionCodecFn>(
+        "DStorageCreateCompressionCodec");
+    if (create_codec_fn == nullptr) { return nullptr; }
+    auto workers = threads == 0u ? std::thread::hardware_concurrency() : threads;
+    if (workers == 0u) { workers = 1u; }
+    ComPtr<IDStorageCompressionCodec> codec;
+    if (FAILED(create_codec_fn(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, workers,
+                               IID_PPV_ARGS(codec.GetAddressOf()))) ||
+        !codec) {
+        return nullptr;
+    }
+    return codec;
+}
+
+size_t DxDStorageCompressor::compress_bound(size_t input_size_bytes) const noexcept {
+    if (!_codec) { return 0u; }
+    return _codec->CompressBufferBound(input_size_bytes);
+}
+
+size_t DxDStorageCompressor::compress(const void *src, size_t src_bytes,
+                                      void *dst, size_t dst_capacity) noexcept {
+    if (!_codec || dst == nullptr || (src == nullptr && src_bytes != 0u)) { return 0u; }
+    if (src_bytes == 0u) { return 0u; }
+    size_t written = 0u;
+    // Writes straight into the caller's buffer: no temporary vector, no lock.
+    if (FAILED(_codec->CompressBuffer(src, src_bytes, _quality,
+                                      dst, dst_capacity, &written))) {
+        return 0u;
+    }
+    // `CompressBuffer` reports success with a *short* stream when the destination
+    // cannot hold the result, so never claim more than the caller's buffer.
+    return written <= dst_capacity ? written : 0u;
+}
+
+luisa::unique_ptr<DStorageCompressor> DStorageExtImpl::create_compressor(
+    Compression algorithm, CompressionQuality quality, uint32_t threads) noexcept {
+    switch (algorithm) {
+        case Compression::None:
+            return luisa::make_unique<DxCopyCompressor>();
+        case Compression::GDeflate: {
+            auto codec = create_codec(threads);
+            if (!codec) [[unlikely]] {
+                LUISA_WARNING_WITH_LOCATION(
+                    "Failed to create a GDeflate compression codec; "
+                    "create_compressor() returns null.");
+                return nullptr;
+            }
+            return luisa::make_unique<DxDStorageCompressor>(std::move(codec), quality);
+        }
+        default:
+            return nullptr;
+    }
+}
+
 void DStorageExtImpl::_set_config(bool hdd) noexcept {
     std::lock_guard lck{_mtx};
     if (!_config_set) {

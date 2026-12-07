@@ -11,6 +11,7 @@
 #include <luisa/core/logging.h>
 #include <luisa/core/platform.h>
 #include <luisa/core/stl/algorithm.h>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <cstdlib>
@@ -496,13 +497,45 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     // Keep the exact emitter output available when the mandatory validator
     // rejects it. Dumping after validation made LUISA_DUMP_SPV ineffective for
     // precisely the failures it is intended to diagnose.
-    if (luisa::get_environment_variable("LUISA_DUMP_SPV")) {
-        auto filename = luisa::format("/tmp/opencode/kernel_{:016x}.spv", kernel.hash());
-        std::ofstream file(filename.c_str(), std::ios::binary);
+    //
+    // The directory is resolved instead of hardcoded: a plain boolean flag
+    // selects `temp_directory_path()/luisa_spv` (the previous `/tmp/opencode`
+    // path only ever existed on one development machine and silently failed
+    // everywhere else, including all of Windows), while any other value is taken
+    // as the exact output directory. Falsy spellings disable the knob, exactly
+    // like the other flags below.
+    if (auto dump_env = luisa::get_environment_variable("LUISA_DUMP_SPV");
+        dump_env.has_value() && !dump_env->empty() &&
+        *dump_env != "0" && *dump_env != "false" && *dump_env != "FALSE") {
+        auto dump_directory =
+            *dump_env == "1" || *dump_env == "true" || *dump_env == "TRUE" ?
+                std::filesystem::temp_directory_path() /
+                    std::filesystem::path{"luisa_spv"} :
+                std::filesystem::path{dump_env->c_str()};
+        std::error_code ec;
+        std::filesystem::create_directories(dump_directory, ec);
+        auto dump_path = dump_directory.string();
+        if (!dump_path.empty() &&
+            dump_path.back() != '/' && dump_path.back() != '\\') {
+            dump_path.push_back('/');
+        }
+        dump_path.append(
+            luisa::format("kernel_{:016x}.spv", kernel.hash()).c_str());
+        std::ofstream file(dump_path, std::ios::binary);
         file.write(reinterpret_cast<const char *>(words.data()), words.size() * sizeof(uint32_t));
     }
-    luisa_spirv_validate(words, "pre-optimization");
-    report_phase("pre-optimization validation");
+    // Validation is a diagnostic boundary, not a semantic stage, so every
+    // artifact is validated exactly once by the owner that produced it.
+    // spirv-val used to run three times over the same words (before
+    // optimization, inside the optimizer's transactional commit, and again
+    // here). LUISA_SPIRV_VALIDATE_ALL (or LUISA_DUMP_SPV, which wants the
+    // intermediate on disk to be known-good) opts back into every boundary.
+    auto validation_requested = [](const char *name) noexcept {
+        auto value = luisa::get_environment_variable(name);
+        return value.has_value() && !value->empty() && *value != "0";
+    };
+    auto validate_all = validation_requested("LUISA_SPIRV_VALIDATE_ALL") ||
+                        validation_requested("LUISA_DUMP_SPV");
     // The optimizer's numeric policy is explicit: only the DECISION to run the
     // fast-math-only stages comes from the shader option, and the contraction
     // output form comes from the negotiated shaderFmaFloat32 feature. The
@@ -512,6 +545,14 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     auto optimizer_options = spirv_optimizer_options_from_environment();
     optimizer_options.enable_fast_math = opt.enable_fast_math;
     optimizer_options.use_khr_fma = target_features.shader_fma_float32;
+    // Level 0 (and below) disables the optimizer, so the emitted words are the
+    // final artifact and this stage is their only validation boundary.
+    auto optimization_disabled = optimizer_options.level <= 0;
+    auto pre_optimization_validated = validate_all || optimization_disabled;
+    if (pre_optimization_validated) {
+        luisa_spirv_validate(words, "pre-optimization");
+        report_phase("pre-optimization validation");
+    }
     auto optimizer_report = optimize_spirv(
         words, std::move(optimizer_options));
     report_phase("SPIR-V optimization");
@@ -544,8 +585,19 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
                      " (fma-contraction no-op)" :
                      ""));
     }
-    luisa_spirv_validate(words, "post-optimization");
-    report_phase("post-optimization validation");
+    // The optimizer validates its own candidate before committing it
+    // (`output_validated`), and a disabled optimizer left the emitted words
+    // validated above, so only an unvalidated artifact (a failed or rolled-back
+    // optimization) still needs this boundary. This keeps exactly one
+    // validation over the words in every configuration, and every boundary when
+    // LUISA_SPIRV_VALIDATE_ALL asked for it.
+    auto post_optimization_words_validated =
+        pre_optimization_validated ||
+        (optimizer_report.succeeded && optimizer_report.output_validated);
+    if (validate_all || !post_optimization_words_validated) {
+        luisa_spirv_validate(words, "post-optimization");
+        report_phase("post-optimization validation");
+    }
     codegen._required_target_features = reconcile_spirv_target_features(
         words.data(), words.size(), codegen._required_target_features);
     auto feature_check = check_spirv_target_feature_requirements(

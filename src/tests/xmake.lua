@@ -260,7 +260,18 @@ end)
         test_proj("test_spirv_bindless_xir_usage", "unit/ext/test_spirv_bindless_xir_usage.cpp", false, function()
             add_deps("lc-spirv")
         end)
+        if has_config("lc_enable_dxil_builder") and has_config("lc_enable_xir") then
+            test_proj("test_xir_feedback_regressions", "unit/ext/test_xir_feedback_regressions.cpp", false, function()
+                add_deps("lc-dxil-codegen", "lc-spirv", "lc-dsl", "lc-runtime", "lc-shader-abi")
+                add_cxxflags("/bigobj", {tools = "cl"})
+            end)
+        end
     end
+end
+if has_config("lc_dx_backend") or has_config("lc_vk_backend") then
+    test_proj("test_xir_feedback_gpu", "unit/runtime/test_xir_feedback_gpu.cpp", false, function()
+        add_cxxflags("/bigobj", {tools = "cl"})
+    end)
 end
 if has_config("lc_vk_backend") and
    has_config("lc_vk_backend_use_ast_llvm_spirv") then

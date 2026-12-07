@@ -193,7 +193,7 @@ public:
     VKCustomCmd() noexcept = default;
     virtual ~VKCustomCmd() noexcept override = default;
     [[nodiscard]] uint64_t custom_cmd_uuid() const noexcept override {
-        return static_cast<uint32_t>(CustomCommandUUID::CUSTOM_DISPATCH);
+        return static_cast<uint32_t>(CustomCommandUUID::VK_CUSTOM_DISPATCH);
     }
     void traverse_arguments(ArgumentVisitor &visitor) const noexcept override {
         auto usages = const_cast<VKCustomCmd *>(this)->get_resource_usages();

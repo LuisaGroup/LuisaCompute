@@ -4,6 +4,7 @@
 
 #undef None
 
+#include <cstdio>
 #include <luisa/core/clock.h>
 #include <luisa/core/platform.h>
 
@@ -115,8 +116,21 @@ CUDAEventManager::CUDAEventManager(const CUuuid &uuid, VkPhysicalDevice physical
                 break;
             }
         }
+        auto uuid_string = [&uuid]() noexcept {
+            char buffer[37u]{};
+            auto bytes = reinterpret_cast<const uint8_t *>(&uuid);
+            for (auto i = 0u; i < 16u; i++) {
+                std::snprintf(buffer + i * 2u, sizeof(buffer) - i * 2u, "%02x", bytes[i]);
+            }
+            return luisa::string{buffer};
+        }();
         LUISA_ASSERT(_physical_device != nullptr,
-                     "Failed to find a GPU with matching UUID.");
+                     "Failed to find a Vulkan GPU with the UUID of CUDA device {}: "
+                     "the CUDA backend implements events with Vulkan timeline "
+                     "semaphores, so it needs a Vulkan ICD for the same physical "
+                     "device (install the vendor's Vulkan driver; Mesa's "
+                     "software rasterizer is not a substitute).",
+                     uuid_string);
 
         // create the logical device
         VkDeviceQueueCreateInfo queue_create_info{};

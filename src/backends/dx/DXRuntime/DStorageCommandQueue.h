@@ -16,10 +16,39 @@ class LCEvent;
 class DStorageExtImpl;
 
 class DStorageFileImpl : public vstd::IOperatorNewBase {
+private:
+    /// Intrusive reference count.  The frontend `DStorageFile` owns one
+    /// reference (given up by `DStorageExtImpl::close_file_handle`), and every
+    /// submission that reads the file retains one more until its native queue
+    /// fence retires it (see `DStorageCommandQueue::RetiredFile`).  The
+    /// `IDStorageFile` - and therefore the Windows file handle - is released
+    /// together with the last reference, so closing a file is non-blocking *and*
+    /// never races an in-flight DMA.
+    mutable std::atomic<uint32_t> _ref_count{1u};
+
 public:
     ComPtr<IDStorageFile> file;
     size_t size_bytes;
-    DStorageFileImpl(ComPtr<IDStorageFile> &&file, size_t size_bytes) : file{std::move(file)}, size_bytes{size_bytes} {}
+    /// UTF-16 name of the file.  Only touched by the *slow* path: a `Tight` or
+    /// `Custom` texture source whose row pitch is not the 256-byte D3D12
+    /// alignment has to be read on the CPU and repacked before
+    /// `DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION` can consume it, and a
+    /// positional `ReadFile` is cheaper than a second `IDStorageFile`.
+    luisa::wstring wide_path;
+    DStorageFileImpl(ComPtr<IDStorageFile> &&file, size_t size_bytes,
+                     luisa::wstring wide_path = {})
+        : file{std::move(file)},
+          size_bytes{size_bytes},
+          wide_path{std::move(wide_path)} {}
+    /// Take one more reference (a submitted batch now reads this file).
+    void retain() const noexcept { _ref_count.fetch_add(1u, std::memory_order_relaxed); }
+    /// Give one reference back; the last one releases the `IDStorageFile`.
+    void release() const noexcept {
+        if (_ref_count.fetch_sub(1u, std::memory_order_acq_rel) == 1u) { delete this; }
+    }
+    [[nodiscard]] auto references() const noexcept {
+        return _ref_count.load(std::memory_order_relaxed);
+    }
 };
 
 /// One GPU-side texture copy produced by splitting a DirectStorage texture
@@ -36,9 +65,10 @@ struct DStorageTextureSubRegion {
 /// Split a texture region into sub-regions whose pitch-aligned source size
 /// (`dstorage_texture_row_pitch(storage, width) * rows`) never exceeds
 /// `staging_buffer_size`.  Whole planes are taken when they fit; otherwise a
-/// plane is split by rows.  Sub-regions come out in the source's row-major
-/// (z, y, x) order so a caller may consume the padded source sequentially.
-/// Pure function, unit-testable.
+/// plane is split by rows (by *block* rows for BC / ASTC formats, so every
+/// sub-region stays block aligned).  Sub-regions come out in the source's
+/// row-major (z, y, x) order so a caller may consume the padded source
+/// sequentially.  Pure function, unit-testable.
 void dstorage_split_texture_region(
     luisa::compute::PixelStorage storage,
     uint32_t const *offset, uint32_t const *size,
@@ -75,7 +105,7 @@ class DStorageCommandQueue : public CmdQueueBase {
     };
     std::atomic_bool enabled = true;
     std::atomic_uint64_t lastFrame = 0;
-    luisa::spin_mutex exec_mtx;
+    mutable luisa::spin_mutex exec_mtx;
     // `option.source == AnySource` creates both queues; otherwise exactly one
     // of them is created and requests of the wrong source type are rejected.
     DStorageExtImpl *_ext{nullptr};
@@ -92,6 +122,10 @@ class DStorageCommandQueue : public CmdQueueBase {
     std::atomic_uint64_t _last_file_submitted{0u};
     std::atomic_uint64_t _last_memory_submitted{0u};
     std::atomic_uint64_t _last_callback_frame{0u};
+    /// Bytes of native request data this stream has submitted but not yet seen
+    /// retire (`query_queue_status().pending_bytes`).  An approximation on this
+    /// backend: it is reset whenever every submitted batch has completed.
+    std::atomic_uint64_t _pending_bytes{0u};
     std::atomic_uint64_t _executed_callback_frame{0u};
     // Device-side fence waits queued through `Wait()` and attached to subsequent
     // DirectStorage submissions via `IDStorageQueue3::EnqueueRequests`.  When
@@ -114,6 +148,20 @@ class DStorageCommandQueue : public CmdQueueBase {
     // advance the shared fence ahead of the real work.
     bool _file_pending{false};
     bool _memory_pending{false};
+    /// Native queue the most recent request was enqueued to.  An `AnySource`
+    /// stream owns two *independent* native queues, so a source switch is a
+    /// potential WAW/RAW hazard (the memory queue can overtake the file queue).
+    /// Cleared whenever `Complete()` drains every submission.
+    enum class ActiveSource : uint8_t { None, File, Memory };
+    ActiveSource _last_active_source{ActiveSource::None};
+    /// Error events reported by `IDStorageQueue2::GetErrorEvent`.  The caller
+    /// owns the returned handle (the GDK documents "Call CloseHandle after the
+    /// title no longer needs the event"), so they are cached here and closed in
+    /// the destructor.  Polled asynchronously by `Complete()` and by the callback
+    /// thread, which turns a failed request into a diagnostic instead of silently
+    /// leaving the destination untouched.
+    HANDLE _file_error_event{nullptr};
+    HANDLE _memory_error_event{nullptr};
     vstd::SingleThreadArrayQueue<CallbackEvent> executedAllocators;
     // Guards the producer/consumer hand-off of `executedAllocators`, the
     // `_last/_executed_callback_frame` bookkeeping and the idle wait below.
@@ -125,9 +173,77 @@ class DStorageCommandQueue : public CmdQueueBase {
     // growing it never zero-initializes entries that are overwritten right
     // away.  Guarded by `exec_mtx`.
     luisa::DefaultBlob<alignof(DStorageTextureSubRegion)> _texture_sub_regions;
+    /// Host-side repacked texture sources that have been enqueued but not yet
+    /// consumed by the GPU.  A `Tight` / `Custom` source whose pitch differs from
+    /// the 256-byte D3D12 alignment cannot be described by
+    /// `DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION`, so it is expanded into a
+    /// staging buffer that has to stay alive until the memory queue has finished
+    /// the submission tagged with `fence_frame`.
+    struct RetiredRepack {
+        uint64_t fence_frame{0u};
+        luisa::vector<std::byte> data;
+    };
+    vstd::vector<RetiredRepack> _retired_repacks;
+    /// Guards `_retired_repacks` only (always taken after `exec_mtx`).
+    std::mutex _repack_mtx;
+    /// One retained file source, tagged with the fence value of the submission
+    /// that reads it.  Released once the file queue has passed that value.
+    struct RetiredFile {
+        uint64_t fence_frame{0u};
+        DStorageFileImpl *file{nullptr};
+    };
+    /// One retained backend-owned host allocation (`allocate_host_memory()`,
+    /// whose handle is the host pointer), retired with the memory queue's fence.
+    struct RetiredHostAlloc {
+        uint64_t fence_frame{0u};
+        uint64_t handle{0u};
+    };
+    vstd::vector<RetiredFile> _retired_files;
+    vstd::vector<RetiredHostAlloc> _retired_host_allocs;
+    /// Guards `_retired_files` / `_retired_host_allocs` (always taken after
+    /// `exec_mtx`).
+    std::mutex _retire_mtx;
+    /// Polls both native fences and releases everything that has retired.
+    void _reap_retired_sources() noexcept;
+    /// Moves the sources retained while walking one submission into the
+    /// graveyard, tagged with the fence value of the queue they were submitted
+    /// to.  No-ops when nothing was retained.
+    void _retire_file_sources(DStorageFileImpl *const *files, size_t count,
+                              uint64_t fence_frame) noexcept;
+    void _retire_host_allocs(const uint64_t *handles, size_t count,
+                             uint64_t fence_frame) noexcept;
+    /// Releases every remaining retired source (destructor path, after the GPU
+    /// has been drained).
+    void _release_all_retired_sources() noexcept;
+
+    // ---- asynchronous error reporting (Phase 3) ---------------------------
+    /// Guards `_error_callback` / `_last_record`.  `_has_error_handler` is atomic
+    /// so the hot path can ask "may this failure be reported instead of aborting?"
+    /// without taking the lock.
+    mutable std::mutex _error_mtx;
+    luisa::compute::DStorageErrorCallback _error_callback;
+    std::atomic_bool _has_error_handler{false};
+    luisa::compute::DStorageErrorRecord _last_record;
+    /// Store one error record and hand it to the installed callback (if any).
+    /// Never aborts - the caller decides whether a missing handler is fatal.
+    void report_error(luisa::compute::DStorageErrorCode code, int64_t native_code,
+                      uint64_t tag, luisa::string message,
+                      uint32_t failure_count = 1u) noexcept;
+    /// Native queue parameters, kept so the memory queue can be created lazily
+    /// for a file-only stream that receives a repacked texture request.
+    IDStorageFactory *_factory{nullptr};
+    DSTORAGE_PRIORITY _native_priority{DSTORAGE_PRIORITY_NORMAL};
+    UINT16 _native_capacity{DSTORAGE_MAX_QUEUE_CAPACITY};
+    void _reap_retired_repacks() noexcept;
+    [[nodiscard]] bool _ensure_memory_queue_locked();
     void _ensure_join_queue_locked();
     void _prune_completed_waits_locked();
     std::pair<ID3D12Fence *, UINT64> _resolve_wait_fence_locked();
+    /// Report a failed request on `queue` (whose error event is `error_event`).
+    /// Never blocks: the event is polled with a zero timeout.
+    void _check_queue_errors(IDStorageQueue2 *queue,
+                             HANDLE error_event,
+                             char const *name) noexcept;
     void ExecuteThread();
 
 public:
@@ -135,12 +251,30 @@ public:
     void Signal(ID3D12Fence *fence, UINT64 value);
     void Wait(ID3D12Fence *fence, UINT64 value);
     uint64_t LastFrame() const { return lastFrame; }
+    /// `priority` selects the native queue priority (`DSTORAGE_PRIORITY_*`) and
+    /// `queue_capacity` its depth (0 = `DSTORAGE_MAX_QUEUE_CAPACITY`; an explicit
+    /// value is clamped to
+    /// [`DSTORAGE_MIN_QUEUE_CAPACITY`, `DSTORAGE_MAX_QUEUE_CAPACITY`]).
     DStorageCommandQueue(DStorageExtImpl *ext,
                          IDStorageFactory *factory,
                          Device *device,
                          luisa::compute::DStorageStreamSource source,
-                         size_t staging_buffer_size);
+                         size_t staging_buffer_size,
+                         luisa::compute::DStoragePriority priority,
+                         uint32_t queue_capacity);
     void AddEvent(LCEvent const *evt, uint64_t fenceIdx);
+    // ---- Phase 3: error reporting & flow control --------------------------
+    /// Install (or clear, with a null callback) the asynchronous error handler of
+    /// this stream.
+    void set_error_callback(luisa::compute::DStorageErrorCallback callback) noexcept;
+    /// Poll the native queues' error records and pop the accumulated error.
+    [[nodiscard]] luisa::compute::DStorageErrorRecord poll_last_error() noexcept;
+    /// Best-effort cancellation of the requests whose cancellation tag matches
+    /// `(tag & mask) == value` (`IDStorageQueue::CancelRequestsWithTag`).
+    void cancel_requests(uint64_t mask, uint64_t value) noexcept;
+    /// Backlog of the native queues: pending requests, free slots and the bytes
+    /// this stream still has in flight.
+    [[nodiscard]] luisa::compute::DStorageQueueStatus query_status() const noexcept;
     uint64_t Execute(
         vstd::span<const luisa::unique_ptr<luisa::compute::Command>> commands,
         luisa::vector<luisa::move_only_function<void()>> &&funcs);

@@ -9,6 +9,12 @@ enum struct CustomCommandUUID : uint32_t {
 
     CUSTOM_DISPATCH_EXT_BEGIN = 0x0000u,
     CUSTOM_DISPATCH = CUSTOM_DISPATCH_EXT_BEGIN,
+    /// A `VKCustomCmd` (0x0001u).  Backend-specific so that a stream/queue can
+    /// tell a Vulkan custom command from a DirectX one (or from the generic
+    /// `CustomDispatchCommand` above) instead of `static_cast`-ing blindly.
+    VK_CUSTOM_DISPATCH,
+    /// A `DXCustomCmd` (0x0002u), see `VK_CUSTOM_DISPATCH`.
+    DX_CUSTOM_DISPATCH,
 
     RASTER_EXT_BEGIN = 0x0100u,
     RASTER_DRAW_SCENE = RASTER_EXT_BEGIN,
@@ -17,6 +23,10 @@ enum struct CustomCommandUUID : uint32_t {
 
     DSTORAGE_EXT_BEGIN = 0x0200u,
     DSTORAGE_READ = DSTORAGE_EXT_BEGIN,
+    /// A batch of reads carried by one `DStorageReadBatchCommand`
+    /// (0x0201u).  Registered in `opt.supported_custom` next to
+    /// `DSTORAGE_READ`, so a stream accepts either form.
+    DSTORAGE_READ_BATCH,
 
     DENOISER_EXT_BEGIN = 0x0300u,
     DENOISER_DENOISE = DENOISER_EXT_BEGIN,
@@ -44,9 +54,12 @@ namespace luisa {
 [[nodiscard]] inline luisa::string to_string(compute::CustomCommandUUID uuid) noexcept {
     switch (uuid) {
         case compute::CustomCommandUUID::CUSTOM_DISPATCH: return "CUSTOM_DISPATCH";
+        case compute::CustomCommandUUID::VK_CUSTOM_DISPATCH: return "VK_CUSTOM_DISPATCH";
+        case compute::CustomCommandUUID::DX_CUSTOM_DISPATCH: return "DX_CUSTOM_DISPATCH";
         case compute::CustomCommandUUID::RASTER_DRAW_SCENE: return "RASTER_DRAW_SCENE";
         case compute::CustomCommandUUID::RASTER_CLEAR_DEPTH: return "RASTER_CLEAR_DEPTH";
         case compute::CustomCommandUUID::DSTORAGE_READ: return "DSTORAGE_READ";
+        case compute::CustomCommandUUID::DSTORAGE_READ_BATCH: return "DSTORAGE_READ_BATCH";
         case compute::CustomCommandUUID::DENOISER_DENOISE: return "DENOISER_DENOISE";
         case compute::CustomCommandUUID::CUDA_LCUB_COMMAND: return "CUDA_LCUB_COMMAND";
         case compute::CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL: return "VK_CUDA_LAUNCH_KERNEL";

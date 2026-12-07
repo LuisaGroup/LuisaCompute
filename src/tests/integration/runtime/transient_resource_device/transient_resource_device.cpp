@@ -173,7 +173,9 @@ void TransientResourceDevice::_preprocess(luisa::span<luisa::unique_ptr<Command>
                         }
                         _mark_tex(c->dsv_tex().handle, idx);
                     } break;
-                    case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH): {
+                    case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
+                    case to_underlying(CustomCommandUUID::VK_CUSTOM_DISPATCH):
+                    case to_underlying(CustomCommandUUID::DX_CUSTOM_DISPATCH): {
                         auto c = static_cast<CustomDispatchCommand const *>(cmd);
                         c->traverse_arguments([&]<typename T>(T const &t, auto usage) {
                             if constexpr (std::is_same_v<T, Argument::Buffer>) {
@@ -358,7 +360,9 @@ void TransientResourceDevice::_preprocess(luisa::span<luisa::unique_ptr<Command>
                         dst_tex.handle = _get_tex_handle(dst_tex.handle);
                         c->set_dsv_texs(dst_tex);
                     } break;
-                    case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH): {
+                    case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
+                    case to_underlying(CustomCommandUUID::VK_CUSTOM_DISPATCH):
+                    case to_underlying(CustomCommandUUID::DX_CUSTOM_DISPATCH): {
                         auto c = static_cast<CustomDispatchCommand *>(cmd);
                         c->traverse_arguments([&]<typename T>(T &t, auto usage) {
                             if constexpr (std::is_same_v<T, Argument::Buffer>) {

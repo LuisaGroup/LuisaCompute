@@ -3597,12 +3597,32 @@ switch (op) {
                        luisa::format("invalid atomic element index: {}", diagnostic));
                 return;
             }
-            if (!walk.all_constant && element->size() != 1u) {
-                _error(function, block, atomic,
-                       "an atomic operation on a dynamically indexed sub-element of a "
-                       "structured buffer has no structured DXIL coordinate; use a "
-                       "byte-address buffer or a constant sub-element index");
-                return;
+            // A dynamic sub-element index of a structured element is a run-time byte
+            // offset inside the DXIL element coordinate, so it is representable as
+            // long as every dynamic stride keeps the access aligned: the scaled index
+            // must land on a multiple of the atomic access alignment. A sub-word leaf
+            // (one or two bytes) still requires four bytes, so that the containing
+            // 32-bit word offset `(offset & 3) * 8` stays a compile-time constant.
+            // A one-byte element is byte-address arithmetic and needs no such proof.
+            if (element->size() != 1u) {
+                auto const required_stride_align =
+                    (leaf != nullptr && leaf->size() >= 8u) ? 8u : 4u;
+                for (auto &&step : walk.steps) {
+                    if (!step.dynamic) { continue; }
+                    if (step.stride == 0u ||
+                        (step.stride % required_stride_align) != 0u) {
+                        _error(function, block, atomic,
+                               luisa::format("the dynamic sub-element index of the "
+                                             "structured buffer element '{}' has a "
+                                             "stride of {} byte(s), which is not a "
+                                             "multiple of the {}-byte atomic access "
+                                             "alignment; use a byte-address buffer or a "
+                                             "constant sub-element index",
+                                             element->description(), step.stride,
+                                             required_stride_align));
+                        return;
+                    }
+                }
             }
             // A sub-word atomic (a 16-bit value or one byte) updates the *containing*
             // 32-bit word, so that word must stay inside one aligned element: a

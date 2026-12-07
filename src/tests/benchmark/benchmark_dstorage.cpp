@@ -129,6 +129,13 @@ struct Options {
     std::filesystem::path dir{};
     bool keep_files{false};
     bool verify{true};
+    /// `--batch`: record one `DStorageReadBatchCommand` per case instead of one
+    /// `DStorageReadCommand` per request (the phase-1 batched read path).
+    bool batch{false};
+    /// `--batch-unordered`: also flag the batch with
+    /// `DStorageBatchFlags::UnorderedDestinations`.  Every benchmark case writes
+    /// pairwise disjoint destination ranges, which is exactly what the flag allows.
+    bool batch_unordered{false};
     std::string csv_path{};
 };
 
@@ -290,7 +297,8 @@ int main(int argc, char *argv[]) {
     if (argc < 2) {
         LUISA_INFO("Usage: {} <backend:cuda|dx|vk> [options]", argc > 0 ? argv[0] : "benchmark_dstorage");
         LUISA_INFO("Options: --rounds N --warmup N --large-mb N --staging-mb N --frag-count N "
-                   "--small-files N --strict-count N --dir PATH --keep-files --no-verify --csv PATH");
+               "--small-files N --strict-count N --dir PATH --keep-files --no-verify "
+               "--batch [--batch-unordered] --csv PATH");
         return 1;
     }
 
@@ -327,6 +335,11 @@ int main(int argc, char *argv[]) {
             opt.keep_files = true;
         } else if (arg == "--no-verify") {
             opt.verify = false;
+        } else if (arg == "--batch") {
+            opt.batch = true;
+        } else if (arg == "--batch-unordered") {
+            opt.batch = true;
+            opt.batch_unordered = true;
         } else if (arg == "--csv") {
             LUISA_ASSERT(i + 1 < argc, "--csv needs a value.");
             opt.csv_path = argv[++i];
@@ -723,12 +736,29 @@ int main(int argc, char *argv[]) {
                         .view(op.src_offset, op.size)
                         .copy_to(dst_buf.view(op.dst_offset, op.size));
         };
-        auto build_batched = [&](const Case &c) {
-            CommandList list;
-            list.reserve(c.ops.size(), 0u);
-            for (auto const &op : c.ops) { append_command(list, c, op); }
+    auto append_batch_entry = [&](DStorageReadBatchBuilder &builder,
+                                  const Case &c, const ReadOp &op) noexcept {
+        builder.add(source_of(c, op).view(op.src_offset, op.size),
+                    dst_buf.view(op.dst_offset, op.size));
+    };
+    auto build_batched = [&](const Case &c) {
+        CommandList list;
+        if (opt.batch) {
+            // The phase-1 batched path: one command for the whole case, so the
+            // per-request command allocation and the per-request virtual dispatch
+            // disappear from the recording cost.
+            DStorageReadBatchBuilder builder;
+            builder.reserve(c.ops.size());
+            builder.set_unordered(opt.batch_unordered);
+            builder.set_tag(1u);
+            for (auto const &op : c.ops) { append_batch_entry(builder, c, op); }
+            list << builder.build();
             return list;
-        };
+        }
+        list.reserve(c.ops.size(), 0u);
+        for (auto const &op : c.ops) { append_command(list, c, op); }
+        return list;
+    };
         auto build_strict = [&](const Case &c) {
             luisa::vector<CommandList> lists;
             lists.reserve(c.ops.size());

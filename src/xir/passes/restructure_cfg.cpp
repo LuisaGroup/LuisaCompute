@@ -10205,6 +10205,27 @@ restructure_cfg_on_definition_in_place(
         ScopedTimer _timer_post("post_restructure_fixed_point");
         auto dom = compute_restructure_dom(def);
         auto pdom = compute_post_dom(def, info);
+        // Both analyses are the most expensive products of this fixed point, and
+        // one round normally invalidates them several times in a row. A mutating
+        // phase therefore only marks them stale and the next phase that really
+        // reads one pays for the rebuild. Every mark mirrors a rebuild site of the
+        // previous eager schedule, so each consumer still observes exactly the tree
+        // it observed before: only the rebuilds between two mutations, whose result
+        // no phase ever read, disappear.
+        bool dom_dirty = false;
+        bool pdom_dirty = false;
+        auto ensure_dom = [&]() noexcept {
+            if (dom_dirty) {
+                dom = compute_restructure_dom(def);
+                dom_dirty = false;
+            }
+        };
+        auto ensure_pdom = [&]() noexcept {
+            if (pdom_dirty) {
+                pdom = compute_post_dom(def, info);
+                pdom_dirty = false;
+            }
+        };
         // `fixup_construct_exits` closes the construct hierarchy for one CFG
         // version. A pre-existing structured input is the baseline consumed
         // by the selection-exit phase below, but any earlier mutation may
@@ -10219,6 +10240,9 @@ restructure_cfg_on_definition_in_place(
         auto drain_natural_loops = [&]() noexcept {
             auto modified = false;
             auto iteration = size_t{0u};
+            // The drain's first loop-candidate scan reads both analyses.
+            ensure_dom();
+            ensure_pdom();
             // Natural-loop recovery and boundary normalization form one
             // closure, not two independent phases. Recovering a loop changes
             // the nearest active break/continue scope below its new header;
@@ -10237,8 +10261,8 @@ restructure_cfg_on_definition_in_place(
                 while (try_restructure_loop(
                     def, dom, pdom, info)) {
                     modified = true;
-                    dom = compute_restructure_dom(def);
-                    pdom = compute_post_dom(def, info);
+                    dom_dirty = true;
+                    pdom_dirty = true;
                     if (restructure_trace_enabled()) {
                         auto stats = trace_stats(def);
                         LUISA_VERBOSE_WITH_LOCATION(
@@ -10251,6 +10275,9 @@ restructure_cfg_on_definition_in_place(
                             stats.structured_selection_count);
                     }
                     ++iteration;
+                    // The next loop candidate scan reads both analyses.
+                    ensure_dom();
+                    ensure_pdom();
                 }
                 // Loop discovery changes the lexical meaning of every
                 // existing Break/Continue annotation below the new owner.
@@ -10264,8 +10291,12 @@ restructure_cfg_on_definition_in_place(
                 }
                 modified = true;
                 ++info.canonicalized_cfg_count;
-                dom = compute_restructure_dom(def);
-                pdom = compute_post_dom(def, info);
+                dom_dirty = true;
+                pdom_dirty = true;
+                // The next round of both the loop scan and the boundary
+                // lowering reads the analyses again.
+                ensure_dom();
+                ensure_pdom();
             }
             return modified;
         };
@@ -10290,18 +10321,20 @@ restructure_cfg_on_definition_in_place(
                 ++info.canonicalized_cfg_count;
                 local = true;
                 construct_exits_dirty = true;
-                dom = compute_restructure_dom(def);
-                pdom = compute_post_dom(def, info);
+                dom_dirty = true;
+                pdom_dirty = true;
             }
             auto loop_changed = drain_natural_loops();
             if (has_indexed_branches) {
                 auto old_switch_count = info.restructured_switch_count;
+                ensure_dom();
+                ensure_pdom();
                 restructure_indexed_branches(def, dom, pdom, info);
                 if (info.restructured_switch_count != old_switch_count) {
                     local = true;
                     construct_exits_dirty = true;
-                    dom = compute_restructure_dom(def);
-                    pdom = compute_post_dom(def, info);
+                    dom_dirty = true;
+                    pdom_dirty = true;
                 }
             }
             if (loop_changed) {
@@ -10319,6 +10352,8 @@ restructure_cfg_on_definition_in_place(
             if (construct_exits_dirty) {
                 construct_exits_dirty = false;
                 construct_exits_analyzed = true;
+                ensure_dom();
+                ensure_pdom();
                 construct_exit_changed =
                     fixup_construct_exits(
                         def, dom, pdom, info,
@@ -10327,10 +10362,12 @@ restructure_cfg_on_definition_in_place(
                 if (construct_exit_changed) {
                     ++info.canonicalized_cfg_count;
                     local = true;
-                    dom = compute_restructure_dom(def);
-                    pdom = compute_post_dom(def, info);
+                    dom_dirty = true;
+                    pdom_dirty = true;
                 }
             }
+            ensure_dom();
+            ensure_pdom();
             auto header_changed =
                 add_headers_to_remaining_divergent(
                     def, dom, pdom, info,
@@ -10342,7 +10379,8 @@ restructure_cfg_on_definition_in_place(
                 // Transparent edge subdivisions preserve dominance between
                 // old blocks. Materialize that concrete tree once after the
                 // drain; post-dominance already tracks structural nesting.
-                dom = compute_restructure_dom(def);
+                dom_dirty = true;
+                ensure_dom();
                 ++info.remaining_divergent_dominance_rebuild_count;
             }
             auto switch_proxy_changed =
@@ -10351,9 +10389,11 @@ restructure_cfg_on_definition_in_place(
                 ++info.canonicalized_cfg_count;
                 local = true;
                 construct_exits_dirty = true;
-                dom = compute_restructure_dom(def);
-                pdom = compute_post_dom(def, info);
+                dom_dirty = true;
+                pdom_dirty = true;
             }
+            ensure_dom();
+            ensure_pdom();
             auto selection_exit_drain =
                 drain_selection_exits(
                     def, dom, pdom, info,
@@ -10365,6 +10405,8 @@ restructure_cfg_on_definition_in_place(
                 local = true;
                 construct_exits_dirty = true;
             }
+            ensure_dom();
+            ensure_pdom();
             auto selection_reentry_changed =
                 split_exit_dispatch_selection_reentries(
                     def, dom, pdom, info,
@@ -10382,6 +10424,8 @@ restructure_cfg_on_definition_in_place(
                 !construct_exits_analyzed) {
                 construct_exits_dirty = false;
                 construct_exits_analyzed = true;
+                ensure_dom();
+                ensure_pdom();
                 selection_construct_exit_changed =
                     fixup_construct_exits(
                         def, dom, pdom, info,
@@ -10393,8 +10437,8 @@ restructure_cfg_on_definition_in_place(
             if (selection_construct_exit_changed) {
                 ++info.canonicalized_cfg_count;
                 local = true;
-                dom = compute_restructure_dom(def);
-                pdom = compute_post_dom(def, info);
+                dom_dirty = true;
+                pdom_dirty = true;
             }
             // A target-state dispatch emitted by selection/construct exit
             // repair can close a natural loop that did not exist at the
@@ -10431,8 +10475,8 @@ restructure_cfg_on_definition_in_place(
                 ++info.canonicalized_cfg_count;
                 local = true;
                 construct_exits_dirty = true;
-                dom = compute_restructure_dom(def);
-                pdom = compute_post_dom(def, info);
+                dom_dirty = true;
+                pdom_dirty = true;
             }
             auto loop_update_changed =
                 canonicalize_loop_update_blocks(def);
@@ -10440,8 +10484,8 @@ restructure_cfg_on_definition_in_place(
                 ++info.canonicalized_cfg_count;
                 local = true;
                 construct_exits_dirty = true;
-                dom = compute_restructure_dom(def);
-                pdom = compute_post_dom(def, info);
+                dom_dirty = true;
+                pdom_dirty = true;
             }
             auto boundary_merge_changed =
                 canonicalize_loop_boundary_selection_merges(
@@ -10450,8 +10494,8 @@ restructure_cfg_on_definition_in_place(
                 ++info.canonicalized_cfg_count;
                 local = true;
                 construct_exits_dirty = true;
-                dom = compute_restructure_dom(def);
-                pdom = compute_post_dom(def, info);
+                dom_dirty = true;
+                pdom_dirty = true;
             }
             auto boundary_branch_changed =
                 normalize_loop_boundary_conditional_branches(
@@ -10461,9 +10505,12 @@ restructure_cfg_on_definition_in_place(
                 ++info.canonicalized_cfg_count;
                 local = true;
                 construct_exits_dirty = true;
-                dom = compute_restructure_dom(def);
-                pdom = compute_post_dom(def, info);
+                dom_dirty = true;
+                pdom_dirty = true;
             }
+            // Continuation normalization is the last phase of this round
+            // that still reads dominance, and it preserves post-dominance.
+            ensure_dom();
             auto loop_continue_changed =
                 normalize_structured_loop_continues(
                     def, dom, info);
@@ -10471,7 +10518,7 @@ restructure_cfg_on_definition_in_place(
                 ++info.canonicalized_cfg_count;
                 local = true;
                 construct_exits_dirty = true;
-                pdom = compute_post_dom(def, info);
+                pdom_dirty = true;
             }
             for (auto *header : exit_dispatch_headers) {
                 generated_exit_dispatch_headers.emplace(
@@ -10485,8 +10532,8 @@ restructure_cfg_on_definition_in_place(
                 ++info.canonicalized_cfg_count;
                 local = true;
                 construct_exits_dirty = true;
-                dom = compute_restructure_dom(def);
-                pdom = compute_post_dom(def, info);
+                dom_dirty = true;
+                pdom_dirty = true;
             }
             if (restructure_trace_enabled()) {
                 auto stats_after = trace_stats(def);

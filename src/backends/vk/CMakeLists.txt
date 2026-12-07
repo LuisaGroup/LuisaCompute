@@ -10,7 +10,8 @@ file(GLOB LUISA_COMPUTE_VK_SOURCES CONFIGURE_DEPENDS *.cpp *.h)
 list(REMOVE_ITEM LUISA_COMPUTE_VK_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/hlsl_spirv_opt.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/vk_raster_ext.cpp")
-      luisa_compute_add_backend(vk SOURCES ${LUISA_COMPUTE_VK_SOURCES} ../common/default_binary_io.cpp)
+      luisa_compute_add_backend(vk SOURCES ${LUISA_COMPUTE_VK_SOURCES} ../common/default_binary_io.cpp
+    ../common/dstorage_gdeflate_cpu.cpp)
       # `luisa-compute-shader-abi` owns the target-neutral binding metadata
       # (ShaderVariableType/Property, binding_to_arg, artifact type identity).
 # `luisa-compute-hlsl-codegen` is deliberately absent: a strict XIR build

@@ -77,32 +77,64 @@ RasterStageFunction::RasterStageFunction(Module *parent_module, const Type *ret_
 
 namespace detail {
 
+// NOTE: iterative explicit-stack DFS (instead of recursion) to avoid deep
+// stack usage on the 1 MB default Windows thread stack for large kernels.
+// The visitation order is identical to the former recursive implementations.
 void traverse_basic_block_pre_order(luisa::unordered_set<BasicBlock *> &visited, BasicBlock *block,
                                     void *visit_ctx, void (*visit)(void *, BasicBlock *)) noexcept {
-    if (visited.emplace(block).second) {
-        visit(visit_ctx, block);
-        if (!block->is_terminated()) { return; }
-        auto terminator = block->terminator();
-        for (auto use : terminator->operand_uses()) {
-            if (auto v = use->value(); v != nullptr && v->isa<BasicBlock>()) {
-                traverse_basic_block_pre_order(visited, static_cast<BasicBlock *>(v), visit_ctx, visit);
+    if (block == nullptr) { return; }
+    luisa::vector<BasicBlock *> stack;
+    stack.emplace_back(block);
+    luisa::vector<BasicBlock *> successors;
+    while (!stack.empty()) {
+        auto *curr = stack.back();
+        stack.pop_back();
+        if (!visited.emplace(curr).second) { continue; }
+        visit(visit_ctx, curr);
+        if (!curr->is_terminated()) { continue; }
+        successors.clear();
+        auto *terminator = curr->terminator();
+        for (auto *use : terminator->operand_uses()) {
+            if (auto *v = use->value(); v != nullptr && v->isa<BasicBlock>()) {
+                successors.emplace_back(static_cast<BasicBlock *>(v));
             }
+        }
+        for (auto it = successors.rbegin(); it != successors.rend(); ++it) {
+            stack.emplace_back(*it);
         }
     }
 }
 
 void traverse_basic_block_post_order(luisa::unordered_set<BasicBlock *> &visited, BasicBlock *block,
                                      void *visit_ctx, void (*visit)(void *, BasicBlock *)) noexcept {
-    if (visited.emplace(block).second) {
-        if (block->is_terminated()) {
-            auto terminator = block->terminator();
-            for (auto use : terminator->operand_uses()) {
-                if (auto v = use->value(); v != nullptr && v->isa<BasicBlock>()) {
-                    traverse_basic_block_post_order(visited, static_cast<BasicBlock *>(v), visit_ctx, visit);
-                }
+    if (block == nullptr) { return; }
+    struct Frame {
+        BasicBlock *block;
+        bool expanded;
+    };
+    luisa::vector<Frame> stack;
+    stack.emplace_back(Frame{block, false});
+    luisa::vector<BasicBlock *> successors;
+    while (!stack.empty()) {
+        auto frame = stack.back();
+        stack.pop_back();
+        if (frame.expanded) {
+            visit(visit_ctx, frame.block);
+            continue;
+        }
+        if (!visited.emplace(frame.block).second) { continue; }
+        stack.emplace_back(Frame{frame.block, true});
+        if (!frame.block->is_terminated()) { continue; }
+        successors.clear();
+        auto *terminator = frame.block->terminator();
+        for (auto *use : terminator->operand_uses()) {
+            if (auto *v = use->value(); v != nullptr && v->isa<BasicBlock>()) {
+                successors.emplace_back(static_cast<BasicBlock *>(v));
             }
         }
-        visit(visit_ctx, block);
+        for (auto it = successors.rbegin(); it != successors.rend(); ++it) {
+            stack.emplace_back(Frame{*it, false});
+        }
     }
 }
 

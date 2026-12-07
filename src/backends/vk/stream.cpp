@@ -5756,13 +5756,13 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                                     ResourceBarrier::Usage::kDepthWrite);
                             }
                         } break;
-                        case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH): {
-                            auto custom_cmd = static_cast<VKCustomCmd const *>(c);
-                            for (auto &&i : const_cast<VKCustomCmd *>(custom_cmd)->get_resource_usages()) {
-                                record_custom_resource_usage(
-                                    resource_barrier, i);
-                            }
-                        } break;
+                case to_underlying(CustomCommandUUID::VK_CUSTOM_DISPATCH): {
+                    auto custom_cmd = static_cast<VKCustomCmd const *>(c);
+                    for (auto &&i : const_cast<VKCustomCmd *>(custom_cmd)->get_resource_usages()) {
+                        record_custom_resource_usage(
+                            resource_barrier, i);
+                    }
+                } break;
                         case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL): {
                             auto cmd = static_cast<vk_cuda_interop::CudaKernelLaunchCommand const *>(c);
                             cmd->traverse_arguments([&]<typename T>(T const &arg, Usage usage) noexcept {
@@ -5833,10 +5833,16 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                         } break;
                         case to_underlying(CustomCommandUUID::STREAM_SIGNAL_EVENT): {
                         } break;
-                        // NOTE: unimplemented command type — extend as new CustomCommandUUID
-                        // values are added.
+                        // A non-Vulkan custom command (`DX_CUSTOM_DISPATCH`, the
+                        // generic `CUSTOM_DISPATCH`) or an unimplemented UUID:
+                        // reject it here instead of `static_cast`-ing it to
+                        // `VKCustomCmd`.
                         default: {
-                            LUISA_ERROR("Command type not supported.");
+                            LUISA_ERROR(
+                                "Command type not supported: custom command "
+                                "UUID {} (0x{:04x}) is not a Vulkan custom command.",
+                                luisa::to_string(static_cast<CustomCommandUUID>(c->custom_cmd_uuid())),
+                                c->custom_cmd_uuid());
                         } break;
                     }
                 } break;
@@ -7278,8 +7284,8 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                             }
 
                         } break;
-                        case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH): {
-                            static_cast<VKCustomCmd const *>(c)->execute(
+                case to_underlying(CustomCommandUUID::VK_CUSTOM_DISPATCH): {
+                    static_cast<VKCustomCmd const *>(c)->execute(
                                 device()->physical_device(),
                                 device()->logic_device(),
                                 _stream.queue(),
@@ -7355,10 +7361,16 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                         } break;
                         case to_underlying(CustomCommandUUID::STREAM_SIGNAL_EVENT): {
                         } break;
-                        // NOTE: unimplemented command type — extend as new CustomCommandUUID
-                        // values are added.
+                        // A non-Vulkan custom command (`DX_CUSTOM_DISPATCH`, the
+                        // generic `CUSTOM_DISPATCH`) or an unimplemented UUID:
+                        // reject it here instead of `static_cast`-ing it to
+                        // `VKCustomCmd`.
                         default: {
-                            LUISA_ERROR("Command type not supported.");
+                            LUISA_ERROR(
+                                "Command type not supported: custom command "
+                                "UUID {} (0x{:04x}) is not a Vulkan custom command.",
+                                luisa::to_string(static_cast<CustomCommandUUID>(c->custom_cmd_uuid())),
+                                c->custom_cmd_uuid());
                         } break;
                     }
                 } break;

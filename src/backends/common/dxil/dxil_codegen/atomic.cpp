@@ -201,6 +201,9 @@ luisa::dxil::ValueId DxilCodegenContext::emit_atomic(
     auto buffer_structured = false;
  auto buffer_needs_element_offset = false;
     auto buffer_constant_bytes = uint32_t{0u};
+    // The runtime part of the byte offset inside one structured element (a dynamic
+    // sub-element index), or an invalid id when every step is constant.
+    auto buffer_dynamic_bytes = luisa::dxil::ValueId{};
     auto buffer_element_size = uint32_t{0u};
     auto buffer_alignment = 4u;
     // Thread-group facts.
@@ -269,13 +272,28 @@ if (index_type != nullptr && index_type->is_scalar()) {
         auto byte_addressed = resource.byte_addressed || element->size() == 1u;
         auto buffer_requires_element_offset = resource.stride != 0u;
         auto dynamic_bytes = luisa::dxil::ValueId{};
+        // The alignment one atomic access needs: a dynamic sub-element index of a
+        // structured element becomes a run-time *byte* offset inside the DXIL element
+        // coordinate, so its scaled value must stay a multiple of the access
+        // alignment. A sub-word leaf (one or two bytes) still requires four bytes, so
+        // that the containing-word shift `(offset & 3) * 8` stays a compile-time
+        // constant. A byte-addressed resource scales its own byte address, so the
+        // element-relative proof is neither possible nor needed there.
+        auto const required_stride_align =
+            (leaf != nullptr && leaf->size() >= 8u) ? 8u : 4u;
         for (auto &&step : walk.steps) {
             if (!step.dynamic) { continue; }
-            if (!byte_addressed) {
+            if (!byte_addressed &&
+                (step.stride == 0u || (step.stride % required_stride_align) != 0u)) {
                 add_error_at(instruction,
-                             "a dynamic sub-element index of a structured buffer element "
-                             "has no structured DXIL atomic coordinate; use a "
-                             "byte-address buffer or a constant sub-element index");
+                             luisa::format("the dynamic sub-element index of the "
+                                           "structured buffer element '{}' has a stride "
+                                           "of {} byte(s), which is not a multiple of the "
+                                           "{}-byte atomic access alignment; use a "
+                                           "byte-address buffer or a constant "
+                                           "sub-element index",
+                                           element->description(), step.stride,
+                                           required_stride_align));
                 return {};
             }
             auto value = emit_value(step.index_value);
@@ -309,6 +327,7 @@ if (index_type != nullptr && index_type->is_scalar()) {
         buffer_structured = !byte_addressed;
  buffer_needs_element_offset = buffer_requires_element_offset;
         buffer_constant_bytes = walk.constant_byte_offset;
+        buffer_dynamic_bytes = dynamic_bytes;
         buffer_element_size = static_cast<uint32_t>(element->size());
         if (byte_addressed) {
             // One byte address: `element_index * element_size + offset + delta`.
@@ -354,6 +373,16 @@ if (index_type != nullptr && index_type->is_scalar()) {
             alignment = std::min(
                 alignment,
                 std::max(1u, static_cast<uint32_t>(element->alignment())));
+            // A dynamic sub-element index contributes `index * stride` bytes to the
+            // element offset, so the access is only as aligned as the lowest set bit
+            // of that stride (the stride is a multiple of the access alignment, checked
+            // above, so this never drops below one byte).
+            for (auto &&step : walk.steps) {
+                if (!step.dynamic) { continue; }
+                alignment = std::min(alignment,
+                                     static_cast<uint32_t>(step.stride &
+                                                           (~step.stride + 1u)));
+            }
             if (walk.constant_byte_offset != 0u) {
                 alignment = std::min(
                     alignment,
@@ -524,9 +553,24 @@ value = _builder.create_cast(
         if (!memory_target) {
             slot.handle = buffer_handle;
             if (buffer_structured) {
+                auto const_bytes = buffer_constant_bytes + byte_offset;
                 slot.index = buffer_index;
-                slot.element_offset = _builder.make_int_constant(
-                    32u, buffer_constant_bytes + byte_offset);
+                if (buffer_dynamic_bytes) {
+                    slot.element_offset = const_bytes == 0u ?
+                                              buffer_dynamic_bytes :
+                                              _builder.create_bin_op(
+                                                  luisa::dxil::BinaryOp::Add,
+                                                  buffer_dynamic_bytes,
+                                                  _builder.make_int_constant(32u,
+                                                                             const_bytes));
+                    if (!slot.element_offset) {
+                        add_error_at(instruction,
+                                     "failed to build the atomic element offset");
+                        return DxilAtomicSlot{};
+                    }
+                } else {
+                    slot.element_offset = _builder.make_int_constant(32u, const_bytes);
+                }
             } else {
                 slot.index = byte_offset == 0u ?
                                  buffer_index :
@@ -861,8 +905,28 @@ value = _builder.create_cast(
             return {};
         }
         auto shift_bits = (buffer_constant_bytes & 3u) * 8u;
-        containing_slot = slot_at(buffer_constant_bytes & ~3u, AtomicWidth::Word32);
-        if (!containing_slot.valid()) {
+        // The containing word starts at the *absolute* element-relative offset
+        // `buffer_constant_bytes & ~3`, so the structured slot is built from that value
+        // directly: going through `slot_at` would add `buffer_constant_bytes` a second
+        // time. Any dynamic sub-element delta is a whole number of words (the stride
+        // check of step 1 guarantees it for a sub-word leaf), so it leaves the shift
+        // unchanged and only moves the word.
+        auto const_bytes = buffer_constant_bytes & ~3u;
+        containing_slot.is_pointer = false;
+        containing_slot.handle = buffer_handle;
+        containing_slot.index = buffer_index;
+        if (buffer_dynamic_bytes) {
+            containing_slot.element_offset =
+                const_bytes == 0u ?
+                    buffer_dynamic_bytes :
+                    _builder.create_bin_op(luisa::dxil::BinaryOp::Add,
+                                           buffer_dynamic_bytes,
+                                           _builder.make_int_constant(32u, const_bytes));
+        } else {
+            containing_slot.element_offset = _builder.make_int_constant(32u, const_bytes);
+        }
+        containing_slot.alignment = 4u;
+        if (!containing_slot.valid() || !containing_slot.element_offset) {
             add_error_at(instruction, "failed to resolve the atomic word slot");
             return {};
         }

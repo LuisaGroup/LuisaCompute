@@ -2116,6 +2116,8 @@ public:
                 visit(static_cast<DrawRasterSceneCommand const *>(custom_cmd));
                 break;
             case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
+            case to_underlying(CustomCommandUUID::VK_CUSTOM_DISPATCH):
+            case to_underlying(CustomCommandUUID::DX_CUSTOM_DISPATCH):
                 visit(static_cast<CustomDispatchCommand const *>(custom_cmd));
                 break;
             case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL):

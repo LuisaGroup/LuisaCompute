@@ -21,6 +21,15 @@ class RWResource : public Resource {
     vstd::unordered_map<uint64_t, RWInfo> _info;
     bool _non_simultaneous;
     uint64_t _handle;
+    /// Set for the handles whose backend retires them defer*, i.e. that may
+    /// legally be destroyed while the stream that last used them is still
+    /// running (`DStorageFile` from `open_file()` and `DStorageHostMemory` from
+    /// `allocate_host_memory()`: both retain themselves for every in-flight
+    /// request, so the destructor is only the *frontend* reference going away).
+    /// Every other resource - a `pin_memory()` range whose backing memory the
+    /// caller owns, a destination buffer or texture - keeps the strict
+    /// "destroyed while a stream is still using it" check.
+    bool _deferred_retire{false};
 
 protected:
     virtual ~RWResource();
@@ -28,6 +37,9 @@ protected:
 
 public:
     auto handle() const { return _handle; }
+    /// Mark this resource as safely deferrable (see `_deferred_retire`).
+    void set_deferred_retire(bool v) noexcept { _deferred_retire = v; }
+    [[nodiscard]] auto deferred_retire() const noexcept { return _deferred_retire; }
     static void set_usage(Stream *stream, RWResource *res, Usage usage, Range range);
     virtual void set(Stream *stream, Usage usage, Range range) {
         set_usage(stream, this, usage, range);

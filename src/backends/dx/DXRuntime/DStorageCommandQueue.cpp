@@ -7,13 +7,58 @@
 #include <Resource/SparseTexture.h>
 #include <Resource/Buffer.h>
 #include <Resource/TextureBase.h>
+#include <algorithm>
 namespace lc::dx {
+
+namespace {
+
+/// Positional read from a DirectStorage file through its UTF-16 name.  Only the
+/// host-side texture repack path needs it (see
+/// `DStorageCommandQueue::RetiredRepack`): a `Tight` / `Custom` source whose row
+/// pitch is not the 256-byte D3D12 alignment has to be expanded on the CPU, and
+/// `ReadFile` positions independently of the DirectStorage queue.
+[[nodiscard]] bool dstorage_read_file_range(luisa::wstring const &path, size_t offset,
+                                            void *dst, size_t size) noexcept {
+    if (path.empty() || dst == nullptr || size == 0u) { return false; }
+    auto handle = ::CreateFileW(path.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) { return false; }
+    LARGE_INTEGER distance{};
+    distance.QuadPart = static_cast<LONGLONG>(offset);
+    auto ok = ::SetFilePointerEx(handle, distance, nullptr, FILE_BEGIN) != 0;
+    auto *cursor = static_cast<std::byte *>(dst);
+    auto remaining = size;
+    while (ok && remaining != 0u) {
+        auto chunk = static_cast<DWORD>(std::min<size_t>(remaining, size_t{1u} << 30u));
+        DWORD read = 0u;
+        ok = ::ReadFile(handle, cursor, chunk, &read, nullptr) != 0 && read == chunk;
+        cursor += read;
+        remaining -= read;
+    }
+    ::CloseHandle(handle);
+    return ok;
+}
+
+/// Dimensions of mip `level` of a `base`-sized image (each axis is at least 1).
+[[nodiscard]] luisa::uint3 dstorage_mip_size(luisa::uint3 base, uint32_t level) noexcept {
+    auto shift = level >= 32u ? 31u : level;
+    auto shrink = [shift](uint32_t v) noexcept {
+        return std::max<uint32_t>(v >> shift, 1u);
+    };
+    return luisa::make_uint3(shrink(base.x), shrink(base.y), shrink(base.z));
+}
+
+}// namespace
 namespace {
 namespace DStorageCommandQueue_detail {
+/// Whether `cmd` is a direct-storage read command, in either the single-read or
+/// the batched form.
 [[nodiscard]] bool dstorage_is_read_command(luisa::compute::Command const *cmd) noexcept {
-    return cmd->tag() == luisa::compute::Command::Tag::ECustomCommand &&
-           static_cast<luisa::compute::CustomCommand const *>(cmd)->custom_cmd_uuid() ==
-               luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_READ);
+    if (cmd->tag() != luisa::compute::Command::Tag::ECustomCommand) { return false; }
+    auto uuid = static_cast<luisa::compute::CustomCommand const *>(cmd)->custom_cmd_uuid();
+    return uuid == luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_READ) ||
+           uuid == luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_READ_BATCH);
 }
 /// Publish `value` into `target` if it is larger (monotonic "last frame"
 /// bookkeeping shared between the submitting thread and the callback thread).
@@ -57,14 +102,29 @@ void dstorage_split_texture_region(
     luisa::DefaultBlob<alignof(DStorageTextureSubRegion)> &result) noexcept {
     result.clear();
     if (size[0] == 0u || size[1] == 0u || size[2] == 0u) { return; }
+    // Block-compressed formats address whole blocks: the source holds one row
+    // per *block* row, so the split has to be done in block rows as well (a
+    // split in the middle of a block row would misalign every following
+    // `D3D12_BOX`).
+    auto block_size = luisa::compute::dstorage_texture_block_size(storage);
+    auto block_w = block_size.x;
+    auto block_h = block_size.y;
+    if (block_w > 1u || block_h > 1u) {
+        LUISA_ASSERT(offset[0] % block_w == 0u && offset[1] % block_h == 0u,
+                     "A block-compressed DirectStorage texture region must start on a "
+                     "block boundary: offset ({}, {}) is not a multiple of the "
+                     "{}x{} block size.",
+                     offset[0], offset[1], block_w, block_h);
+    }
     auto pitch = luisa::compute::dstorage_texture_row_pitch(storage, size[0]);
-    // Number of rows (spanning whole planes when possible) that fit into one
-    // staging buffer.  `staging_buffer_size == 0` means "do not split".
+    // Number of source rows (spanning whole planes when possible) that fit into
+    // one staging buffer.  `staging_buffer_size == 0` means "do not split".
     auto max_rows = (staging_buffer_size == 0u || pitch == 0u)
                         ? std::numeric_limits<size_t>::max()
                         : std::max<size_t>(1u, staging_buffer_size / pitch);
-    auto plane_rows = static_cast<size_t>(size[1]);
-    uint32_t y = 0u;
+    // Source rows of a plane: one per texel, or one per block row for BC/ASTC.
+    auto plane_rows = luisa::compute::dstorage_texture_row_count(storage, size[1]);
+    size_t y_block = 0u;
     for (uint32_t z = 0u; z < size[2];) {
         if (plane_rows <= max_rows) {
             // Take as many whole planes as fit.
@@ -81,27 +141,223 @@ void dstorage_split_texture_region(
             r.source_bytes = pitch * plane_rows * take;
             result.append(&r, sizeof(r));
             z += take;
-            y = 0u;
+            y_block = 0u;
         } else {
-            // Split the current plane by rows.
-            auto take = static_cast<uint32_t>(
-                std::min<size_t>(max_rows, plane_rows - y));
+            // Split the current plane by (block) rows, then convert back to
+            // texel coordinates for `D3D12_BOX`.
+            auto take_blocks = std::min<size_t>(max_rows, plane_rows - y_block);
             DStorageTextureSubRegion r{};
             r.offset[0] = offset[0];
-            r.offset[1] = offset[1] + y;
+            r.offset[1] = offset[1] + static_cast<uint32_t>(y_block * block_h);
             r.offset[2] = offset[2] + z;
             r.size[0] = size[0];
-            r.size[1] = take;
+            r.size[1] = std::min<uint32_t>(
+                size[1] - static_cast<uint32_t>(y_block * block_h),
+                static_cast<uint32_t>(take_blocks * block_h));
             r.size[2] = 1u;
-            r.source_bytes = pitch * take;
+            r.source_bytes = pitch * take_blocks;
             result.append(&r, sizeof(r));
-            y += take;
-            if (y == size[1]) {
-                y = 0u;
+            y_block += take_blocks;
+            if (y_block == plane_rows) {
+                y_block = 0u;
                 ++z;
             }
         }
     }
+}
+
+namespace DStorageErrorDetail {
+
+/// Classify one DirectStorage failure HRESULT into the portable
+/// `DStorageErrorCode` a caller sees through `poll_last_error()` / the error
+/// callback.  The `E_DSTORAGE_*` constants come from `dstorageerr.h` (included by
+/// `dstorage.h`), the rest are the Win32 statuses DirectStorage forwards.
+[[nodiscard]] luisa::compute::DStorageErrorCode dstorage_error_code_from_hresult(
+    HRESULT hr) noexcept {
+    using luisa::compute::DStorageErrorCode;
+    switch (static_cast<uint32_t>(hr)) {
+        case static_cast<uint32_t>(E_DSTORAGE_DECOMPRESSION_ERROR):
+            return DStorageErrorCode::DecompressionError;
+        case static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)):
+        case static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)):
+        case static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_INVALID_NAME)):
+            return DStorageErrorCode::FileNotFound;
+        case static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)):
+        case static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)):
+        case static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION)):
+        case static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_HANDLE_DISK_FULL)):
+        case static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_DISK_FULL)):
+            return DStorageErrorCode::IoError;
+        case static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)):
+        case static_cast<uint32_t>(E_DSTORAGE_END_OF_FILE):
+        case static_cast<uint32_t>(E_DSTORAGE_REQUEST_TOO_LARGE):
+        case static_cast<uint32_t>(E_DSTORAGE_INVALID_DESTINATION_SIZE):
+        case static_cast<uint32_t>(E_DSTORAGE_INDEX_BOUND):
+        case static_cast<uint32_t>(E_DSTORAGE_ACCESS_VIOLATION):
+        case static_cast<uint32_t>(E_INVALIDARG):
+            return DStorageErrorCode::OutOfRange;
+        case static_cast<uint32_t>(E_ABORT):
+        case static_cast<uint32_t>(E_DSTORAGE_QUEUE_CLOSED):
+        // `IDStorageQueue::CancelRequestsWithTag` completes the requests it
+        // dropped with `ERROR_OPERATION_ABORTED`, which is what the error record
+        // of a cancelled submission carries.
+        case static_cast<uint32_t>(HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED)):
+            return DStorageErrorCode::Cancelled;
+        case static_cast<uint32_t>(E_DSTORAGE_UNSUPPORTED_FILE):
+        case static_cast<uint32_t>(E_DSTORAGE_UNSUPPORTED_VOLUME):
+        case static_cast<uint32_t>(E_DSTORAGE_XVD_DEVICE_NOT_SUPPORTED):
+        case static_cast<uint32_t>(E_DSTORAGE_INVALID_BCPACK_MODE):
+        case static_cast<uint32_t>(E_DSTORAGE_INVALID_SWIZZLE_MODE):
+        case static_cast<uint32_t>(E_NOTIMPL):
+            return DStorageErrorCode::Unsupported;
+        case static_cast<uint32_t>(E_OUTOFMEMORY):
+        case static_cast<uint32_t>(DXGI_ERROR_DEVICE_REMOVED):
+        case static_cast<uint32_t>(DXGI_ERROR_DEVICE_RESET):
+        case static_cast<uint32_t>(DXGI_ERROR_DEVICE_HUNG):
+            return DStorageErrorCode::DeviceError;
+        default: break;
+    }
+    // A `0x8924xxxx` code is a DirectStorage-specific failure that is not in the
+    // table above: report it as an I/O error rather than a device failure.
+    if (static_cast<uint32_t>(hr) >> 16u == 0x8924u) { return DStorageErrorCode::IoError; }
+    return SUCCEEDED(hr) ? DStorageErrorCode::Ok : DStorageErrorCode::IoError;
+}
+
+}// namespace DStorageErrorDetail
+
+void DStorageCommandQueue::report_error(DStorageErrorCode code, int64_t native_code,
+                                        uint64_t tag, luisa::string message,
+                                        uint32_t failure_count) noexcept {
+    auto const count = std::max<uint32_t>(1u, failure_count);
+    DStorageErrorRecord record;
+    record.code = code;
+    record.failure_count = count;
+    record.native_error_code = native_code;
+    record.cancellation_tag = tag;
+    record.message = std::move(message);
+    std::lock_guard error_lock{_error_mtx};
+    if (_last_record.code == DStorageErrorCode::Ok) {
+        // The first failure is the classification `poll_last_error()` reports; a
+        // later one only accumulates the count, like `FirstFailure` does.
+        _last_record = record;
+    } else {
+        _last_record.failure_count += count;
+    }
+    if (_has_error_handler.load(std::memory_order_acquire) && _error_callback) {
+        // The handler is invoked with `_error_mtx` held (never with `exec_mtx`):
+        // it must not call back into `set_error_callback` / `poll_last_error` of
+        // this *same* stream, but may post work to any other stream.
+        _error_callback(record);
+    }
+}
+
+void DStorageCommandQueue::set_error_callback(DStorageErrorCallback callback) noexcept {
+    std::lock_guard error_lock{_error_mtx};
+    _has_error_handler.store(static_cast<bool>(callback), std::memory_order_release);
+    _error_callback = std::move(callback);
+}
+
+DStorageErrorRecord DStorageCommandQueue::poll_last_error() noexcept {
+    // Poll the native queues first, so an error that only the queue knows about
+    // (its event was signaled but nobody called `Complete()`) still lands in the
+    // record that is about to be popped.  Snapshot the queue pointers under
+    // `exec_mtx` because `_memory_queue` can be lazily created during `Execute()`,
+    // then release `exec_mtx` before `_check_queue_errors()` (which may invoke
+    // the user error callback).
+    ComPtr<IDStorageQueue2> file_q;
+    ComPtr<IDStorageQueue2> memory_q;
+    HANDLE file_ev = nullptr;
+    HANDLE memory_ev = nullptr;
+    {
+        std::lock_guard lck{exec_mtx};
+        file_q = _file_queue;
+        memory_q = _memory_queue;
+        file_ev = _file_error_event;
+        memory_ev = _memory_error_event;
+    }
+    _check_queue_errors(file_q.Get(), file_ev, "file");
+    _check_queue_errors(memory_q.Get(), memory_ev, "memory");
+    std::lock_guard error_lock{_error_mtx};
+    auto record = std::move(_last_record);
+    _last_record = DStorageErrorRecord{};
+    return record;
+}
+
+void DStorageCommandQueue::cancel_requests(uint64_t mask, uint64_t value) noexcept {
+    std::lock_guard lck{exec_mtx};
+    if (_file_queue) { _file_queue->CancelRequestsWithTag(mask, value); }
+    if (_memory_queue) { _memory_queue->CancelRequestsWithTag(mask, value); }
+}
+
+DStorageQueueStatus DStorageCommandQueue::query_status() const noexcept {
+    DStorageQueueStatus status{};
+    // `available_slots` is the *smallest* free depth of the active native queues
+    // and `pending_requests` the number of entries they hold (capacity - 1 - free,
+    // because DirectStorage reserves one slot).
+    auto accumulate = [&](IDStorageQueue2 *queue) noexcept {
+        if (queue == nullptr) { return; }
+        DSTORAGE_QUEUE_INFO info{};
+        queue->Query(&info);
+        auto capacity = static_cast<uint32_t>(info.Desc.Capacity);
+        auto free_slots = static_cast<uint32_t>(info.EmptySlotCount);
+        auto pending = capacity > free_slots + 1u ? capacity - 1u - free_slots : 0u;
+        status.pending_requests += pending;
+        status.available_slots = std::min(status.available_slots, free_slots);
+    };
+    {
+        std::lock_guard lck{exec_mtx};
+        accumulate(_file_queue.Get());
+        accumulate(_memory_queue.Get());
+    }
+    status.pending_bytes = _pending_bytes.load(std::memory_order_relaxed);
+    return status;
+}
+
+void DStorageCommandQueue::_check_queue_errors(IDStorageQueue2 *queue,
+                                               HANDLE error_event,
+                                               char const *name) noexcept {
+    if (queue == nullptr || error_event == nullptr) { return; }
+    if (WaitForSingleObject(error_event, 0u) != WAIT_OBJECT_0) { return; }
+    // The record can only be retrieved while the event is signaled, and doing so
+    // resets the queue's failure count (see `RetrieveErrorRecord`).
+    DSTORAGE_ERROR_RECORD record{};
+    queue->RetrieveErrorRecord(&record);
+    if (record.FailureCount == 0u) { return; }
+    auto hresult = record.FirstFailure.HResult;
+    auto code = DStorageErrorDetail::dstorage_error_code_from_hresult(hresult);
+    auto tag = record.FirstFailure.CommandType == DSTORAGE_COMMAND_TYPE_REQUEST
+                   ? record.FirstFailure.Request.Request.CancellationTag
+                   : 0u;
+    auto message = luisa::format(
+        "DirectStorage {} queue reported {} failed request(s); the first failure "
+        "was command type {} with HRESULT 0x{:08x}.",
+        name, record.FailureCount,
+        static_cast<int>(record.FirstFailure.CommandType),
+        static_cast<uint32_t>(hresult));
+    if (code == DStorageErrorCode::Cancelled) {
+        // A caller-requested cancellation (`cancel_requests()`) is reported through
+        // the very same error record, with `ERROR_OPERATION_ABORTED`.  It is not a
+        // failure of the stream, so it is only *recorded* (a handler, if installed,
+        // sees it through `report_error`) and never abort the process.
+        report_error(code, static_cast<int64_t>(static_cast<int32_t>(hresult)), tag,
+                     std::move(message), record.FailureCount);
+        return;
+    }
+    if (_has_error_handler.load(std::memory_order_acquire)) {
+        // A registered handler makes the failure *recoverable*: classify it, keep
+        // it in the stream's last-error slot and let the caller decide what to do.
+        report_error(code, static_cast<int64_t>(static_cast<int32_t>(hresult)), tag,
+                     std::move(message), record.FailureCount);
+        return;
+    }
+    // No handler: keep the historical fail-closed diagnostic (the `--negative`
+    // child-process test relies on it).
+    LUISA_ERROR_WITH_LOCATION(
+        "DirectStorage {} queue reported {} failed request(s); the first failure "
+        "was command type {} with HRESULT 0x{:08x}.",
+        name, record.FailureCount,
+        static_cast<int>(record.FirstFailure.CommandType),
+        static_cast<uint32_t>(hresult));
 }
 
 void DStorageCommandQueue::ExecuteThread() {
@@ -124,6 +380,10 @@ void DStorageCommandQueue::ExecuteThread() {
         if (work.memory_fence > 0u && _memory_fence) {
             device->wait_fence(_memory_fence.Get(), work.memory_fence);
         }
+        // A failed request leaves its destination untouched (or partially
+        // written), so report it before the user callbacks observe the data.
+        _check_queue_errors(_file_queue.Get(), _file_error_event, "file");
+        _check_queue_errors(_memory_queue.Get(), _memory_error_event, "memory");
         for (auto &&f : work.funcs) {
             f();
         }
@@ -185,9 +445,19 @@ uint64_t DStorageCommandQueue::Execute(
     {
         std::lock_guard lck{exec_mtx};
         _prune_completed_waits_locked();
-        auto [wait_fence, wait_value] = _resolve_wait_fence_locked();
-        if (wait_fence != nullptr &&
-            ((_file_queue && !_file_queue3) || (_memory_queue && !_memory_queue3))) {
+        _reap_retired_repacks();
+        _reap_retired_sources();
+        auto resolved_wait = _resolve_wait_fence_locked();
+        ID3D12Fence *wait_fence = resolved_wait.first;
+        UINT64 wait_value = resolved_wait.second;
+        // `IDStorageQueue3` (GPU-side fence wait) is optional: without it every
+        // pending wait has to be satisfied by stalling the host before the first
+        // request is enqueued.
+        auto apply_host_wait_fallback = [&]() {
+            if (wait_fence == nullptr ||
+                !((_file_queue && !_file_queue3) || (_memory_queue && !_memory_queue3))) {
+                return;
+            }
             if (!_queue3_wait_warned) {
                 _queue3_wait_warned = true;
                 LUISA_WARNING(
@@ -199,7 +469,8 @@ uint64_t DStorageCommandQueue::Execute(
             _wait_uncovered = false;
             wait_fence = nullptr;
             wait_value = 0u;
-        }
+        };
+        apply_host_wait_fallback();
         bool used_file = false;
         bool used_memory = false;
         // When a device-side fence wait is active, collect requests per native
@@ -209,6 +480,21 @@ uint64_t DStorageCommandQueue::Execute(
         constexpr size_t kMaxEnqueueBatch = DSTORAGE_MAX_QUEUE_CAPACITY / 2u;
         vstd::vector<DSTORAGE_REQUEST> file_wait_reqs;
         vstd::vector<DSTORAGE_REQUEST> memory_wait_reqs;
+        vstd::vector<luisa::vector<std::byte>> pending_repacks;
+        // Sources this submission reads, retained so the caller may destroy its
+        // `DStorageFile` / `DStorageHostMemory` before `synchronize()` (see
+        // `RetiredFile` / `RetiredHostAlloc`).  Consecutive duplicates are
+        // collapsed, so 4096 fragments of one buffer retain it exactly once.
+        vstd::vector<DStorageFileImpl *> pending_files;
+        vstd::vector<uint64_t> pending_host_allocs;
+        auto retire_pending_repacks = [&](uint64_t fence_frame) noexcept {
+            if (pending_repacks.empty()) { return; }
+            std::lock_guard lck{_repack_mtx};
+            for (auto &&buf : pending_repacks) {
+                _retired_repacks.emplace_back(RetiredRepack{fence_frame, std::move(buf)});
+            }
+            pending_repacks.clear();
+        };
         auto flush_wait_reqs = [&](ComPtr<IDStorageQueue3> &queue3,
                                    vstd::vector<DSTORAGE_REQUEST> &reqs) {
             if (reqs.empty()) { return; }
@@ -225,6 +511,12 @@ uint64_t DStorageCommandQueue::Execute(
             reqs.clear();
         };
         auto enqueue_request = [&](DSTORAGE_REQUEST &request) {
+            // Backlog accounting (`query_queue_status`).
+            _pending_bytes.fetch_add(
+                request.Options.SourceType == DSTORAGE_REQUEST_SOURCE_FILE
+                    ? static_cast<uint64_t>(request.Source.File.Size)
+                    : static_cast<uint64_t>(request.Source.Memory.Size),
+                std::memory_order_relaxed);
             if (request.Options.SourceType == DSTORAGE_REQUEST_SOURCE_FILE) {
                 if (!_file_queue) [[unlikely]] {
                     LUISA_ERROR_WITH_LOCATION(
@@ -234,6 +526,7 @@ uint64_t DStorageCommandQueue::Execute(
                 }
                 used_file = true;
                 _file_pending = true;
+                _last_active_source = ActiveSource::File;
                 if (wait_fence != nullptr) {
                     file_wait_reqs.emplace_back(request);
                     if (file_wait_reqs.size() >= kMaxEnqueueBatch) {
@@ -251,6 +544,7 @@ uint64_t DStorageCommandQueue::Execute(
                 }
                 used_memory = true;
                 _memory_pending = true;
+                _last_active_source = ActiveSource::Memory;
                 if (wait_fence != nullptr) {
                     memory_wait_reqs.emplace_back(request);
                     if (memory_wait_reqs.size() >= kMaxEnqueueBatch) {
@@ -286,6 +580,10 @@ uint64_t DStorageCommandQueue::Execute(
             size_t dst_offset{0u};
             std::byte *dst_memory{nullptr};
             size_t total_bytes{0u};
+            /// `DStorageReadBatchCommand::cancellation_tag()` of the descriptor
+            /// that started this run (0 for the single-read form).  A run that
+            /// coalesces several descriptors keeps the tag of its first one.
+            uint64_t cancellation_tag{0u};
         };
         PendingRun pending{};
         // Quarter-of-staging chunks keep several staging entries in flight.
@@ -299,6 +597,9 @@ uint64_t DStorageCommandQueue::Execute(
             // DirectStorage treats `UncompressedSize == 0` as "source size" for
             // uncompressed requests, which is exactly what we want here.
             DSTORAGE_REQUEST request{};
+            // Attached to every native request of the run, including the chunked
+            // ones below (the struct is reused for all of them).
+            request.CancellationTag = pending.cancellation_tag;
             if (pending.from_file) {
                 request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
                 request.Source.File.Source = pending.file;
@@ -333,6 +634,110 @@ uint64_t DStorageCommandQueue::Execute(
             }
             pending = PendingRun{};
         };
+        // ---- `AnySource` cross-queue ordering -------------------------------
+        // `AnySource` maps onto two independent native queues, so a source switch
+        // is a real WAW/RAW hazard: the memory queue may overtake the file queue
+        // (or vice versa) even though both requests came from one stream in one
+        // order.  Bridge the switch on the GPU with the previous queue's
+        // persistent fence and make it the wait of the incoming queue; only a
+        // real switch pays for it, a homogeneous stream is unaffected.
+        auto bridge_source_switch = [&](bool from_file) {
+            auto next = from_file ? ActiveSource::File : ActiveSource::Memory;
+            // The previous command's transfer may still be coalesced in `pending`
+            // (nothing has been enqueued for it yet), so the active source has to
+            // account for it -- otherwise the very first switch of a submission is
+            // missed and both queues end up racing without a fence.
+            auto current = pending.active
+                               ? (pending.from_file ? ActiveSource::File
+                                                    : ActiveSource::Memory)
+                               : _last_active_source;
+            if (current == ActiveSource::None || current == next) {
+                return;
+            }
+            // Everything still coalesced belongs to the previous source, and every
+            // collected request has to be enqueued with the `wait_fence` that was
+            // in effect when it was collected -- i.e. before it is replaced below.
+            flush_pending();
+            auto previous_is_file = current == ActiveSource::File;
+            auto previous_pending = previous_is_file ? _file_pending : _memory_pending;
+            if (!previous_pending) {
+                _last_active_source = next;
+                return;
+            }
+            auto *previous_fence = (previous_is_file ? _file_fence : _memory_fence).Get();
+            auto &previous_reqs = previous_is_file ? file_wait_reqs : memory_wait_reqs;
+            auto previous_used = previous_is_file ? used_file : used_memory;
+            uint64_t previous_value = 0u;
+            if (previous_used) {
+                // The previous queue received requests in *this* `Execute()`:
+                // submit them now with a fresh frame and let the incoming queue
+                // wait on that frame.
+                if (!previous_reqs.empty()) {
+                    auto &previous_queue3 = previous_is_file ? _file_queue3 : _memory_queue3;
+                    LUISA_ASSERT(previous_queue3 != nullptr,
+                                 "A fence-covered DirectStorage request was collected "
+                                 "without an IDStorageQueue3 to submit it.");
+                    flush_wait_reqs(previous_queue3, previous_reqs);
+                }
+                auto bridge = ++lastFrame;
+                auto &previous_queue = previous_is_file ? _file_queue : _memory_queue;
+                previous_queue->EnqueueSignal(previous_fence, bridge);
+                previous_queue->Submit();
+                (previous_is_file ? _last_file_submitted : _last_memory_submitted)
+                    .store(bridge, std::memory_order_release);
+                if (previous_is_file) {
+                    // The file queue has just taken this submission: its sources
+                    // stay alive until `bridge` retires it.
+                    _retire_file_sources(pending_files.data(), pending_files.size(), bridge);
+                    pending_files.clear();
+                } else {
+                    _retire_host_allocs(pending_host_allocs.data(), pending_host_allocs.size(), bridge);
+                    pending_host_allocs.clear();
+                    retire_pending_repacks(bridge);
+                }
+                (previous_is_file ? used_file : used_memory) = false;
+                previous_value = bridge;
+            } else {
+                // Already submitted by an earlier `Execute()`: wait on the frame
+                // that submission signalled.
+                previous_value = (previous_is_file ? _last_file_submitted : _last_memory_submitted)
+                                     .load(std::memory_order_acquire);
+            }
+            if (previous_value != 0u) {
+                if (previous_used) {
+                    // The previous queue's requests were just flushed with the
+                    // current `wait_fence`, and its signal can only fire after
+                    // them, so `{previous_fence, bridge}` transitively covers every
+                    // pending wait.  Replacing them (instead of stacking a join
+                    // per switch) keeps a heavily interleaved stream cheap.
+                    _pending_waits.clear();
+                    _pending_waits.emplace_back(PendingWait{previous_fence, previous_value});
+                } else {
+                    // Already submitted by an earlier `Execute()`: keep the waits
+                    // that were recorded since (an external `Wait()` or a previous
+                    // bridge) and add this one, de-duplicating per fence.
+                    auto existing = std::find_if(
+                        _pending_waits.begin(), _pending_waits.end(),
+                        [previous_fence](PendingWait const &w) noexcept {
+                            return w.fence.Get() == previous_fence;
+                        });
+                    if (existing != _pending_waits.end()) {
+                        existing->value = std::max(existing->value, previous_value);
+                    } else {
+                        _pending_waits.emplace_back(PendingWait{previous_fence, previous_value});
+                    }
+                }
+                auto resolved = _resolve_wait_fence_locked();
+                wait_fence = resolved.first;
+                wait_value = resolved.second;
+                // The wait is only attached to a native submission if the incoming
+                // queue actually receives a request below; until then it counts as
+                // uncovered so a `Signal()` cannot overtake it.
+                if (wait_fence != nullptr) { _wait_uncovered = true; }
+                apply_host_wait_fallback();
+            }
+            _last_active_source = next;
+        };
         auto transfer_uncompressed = [&](bool dst_is_buffer,
                                          ID3D12Resource *dst_resource,
                                          size_t dst_offset,
@@ -341,11 +746,13 @@ uint64_t DStorageCommandQueue::Execute(
                                          bool from_file,
                                          IDStorageFile *src_file,
                                          std::byte const *memory_base,
-                                         size_t src_offset) {
+                                         size_t src_offset,
+                                         uint64_t cancellation_tag) {
             if (bytes == 0u) { return; }
             auto can_extend = pending.active &&
                               pending.from_file == from_file &&
-                              pending.dst_is_buffer == dst_is_buffer;
+                              pending.dst_is_buffer == dst_is_buffer &&
+                              pending.cancellation_tag == cancellation_tag;
             if (can_extend) {
                 if (from_file) {
                     can_extend = pending.file == src_file &&
@@ -379,25 +786,40 @@ uint64_t DStorageCommandQueue::Execute(
             pending.dst_offset = dst_offset;
             pending.dst_memory = dst_memory;
             pending.total_bytes = bytes;
+            pending.cancellation_tag = cancellation_tag;
         };
         // Memory sources usually come from one pinned range: cache the lookup so
         // a batch of requests does not take the extension lock 1024 times.
         constexpr uint64_t kNoPinnedHandle = std::numeric_limits<uint64_t>::max();
         auto pinned_cache_handle = kNoPinnedHandle;
         size_t pinned_cache_size = 0u;
-        for (auto &&i : commands) {
-            if (!DStorageCommandQueue_detail::dstorage_is_read_command(i.get())) [[unlikely]] {
-                LUISA_ERROR_WITH_LOCATION("Only DStorage commands are allowed in this stream.");
-            }
-            auto cmd = static_cast<luisa::compute::DStorageReadCommand const *>(i.get());
-            auto compressed = cmd->is_compressed();
-            auto transfer = cmd->effective_transfer_size();
+        // ---- per-descriptor emission -------------------------------------
+        // The body below is shared by the single-read form and by every entry of
+        // a `DStorageReadBatchCommand`, so both emit exactly the same native
+        // requests (coalescing, staging-size splitting and decompression
+        // included).
+        struct DescView {
+            luisa::compute::DStorageReadCommand::Source const *source;
+            luisa::compute::DStorageReadCommand::Request const *request;
+            bool compressed;
+            size_t transfer;
+            size_t required;
+            uint64_t cancellation_tag;
+        };
+        auto process_desc = [&](DescView const &desc) {
+            auto compressed = desc.compressed;
+            auto transfer = desc.transfer;
             // ---- bind the source -------------------------------------------
             size_t src_offset = 0u;
             size_t src_size = 0u;
             bool from_file = false;
+            /// Opaque handle of a `MemorySource` (the host pointer on this
+            /// backend), 0 for a file source.
+            uint64_t memory_handle = 0u;
             std::byte const *memory_base = nullptr;
-            IDStorageFile *src_file = nullptr;
+                IDStorageFile *src_file = nullptr;
+                /// Set for a file source; only the repack path dereferences it.
+                DStorageFileImpl *src_file_impl = nullptr;
             luisa::visit(
                 [&]<typename T>(T const &s) {
                     src_offset = s.offset_bytes;
@@ -417,7 +839,9 @@ uint64_t DStorageCommandQueue::Execute(
                                      "exceeds file size {}.",
                                      src_offset, src_size, file->size_bytes);
                         src_file = file->file.Get();
+                        src_file_impl = file;
                     } else {
+                        memory_handle = s.handle;
                         auto base = reinterpret_cast<std::byte const *>(s.handle);
                         if (base == nullptr) [[unlikely]] {
                             LUISA_ERROR_WITH_LOCATION(
@@ -444,9 +868,28 @@ uint64_t DStorageCommandQueue::Execute(
                         memory_base = base + src_offset;
                     }
                 },
-                cmd->source());
+                *desc.source);
+            // Retain the object this request reads.  For a file that keeps the
+            // `IDStorageFile` (i.e. the Windows handle) open until the submission
+            // retires; for a backend-owned host range it keeps the bytes alive
+            // past `free_host_memory_handle`.  A caller-pinned range
+            // (`pin_memory`) is *not* retained: the caller owns those bytes.
+            if (from_file) {
+                if (src_file_impl != nullptr &&
+                    (pending_files.empty() || pending_files.back() != src_file_impl)) {
+                    src_file_impl->retain();
+                    pending_files.emplace_back(src_file_impl);
+                }
+            } else if (memory_handle != 0u && _ext != nullptr &&
+                       (pending_host_allocs.empty() ||
+                        pending_host_allocs.back() != memory_handle)) {
+                if (_ext->retain_host_alloc(memory_handle)) {
+                    pending_host_allocs.emplace_back(memory_handle);
+                }
+            }
             auto init_request = [&]() {
                 DSTORAGE_REQUEST req{};
+                req.CancellationTag = desc.cancellation_tag;
                 if (compressed) {
                     req.Options.CompressionFormat =
                         DSTORAGE_COMPRESSION_FORMAT::DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
@@ -468,6 +911,151 @@ uint64_t DStorageCommandQueue::Execute(
                     req.Source.Memory.Source = memory_base + consumed;
                     req.Source.Memory.Size = bytes;
                 }
+            };
+            // Keep the stream's order when this command switches source type on
+            // an `AnySource` stream (no-op for a homogeneous stream).
+            bridge_source_switch(from_file);
+
+            // ---- host-repacked texture sources -------------------------------
+            // `DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION` only accepts the D3D12
+            // copyable footprint, i.e. rows aligned to
+            // `dstorage_texture_row_pitch()`.  A `Tight` / `Custom` source whose
+            // pitch differs is expanded into a 256B-padded staging buffer, which is
+            // then submitted as a *memory* source (creating the memory queue on
+            // demand for a file-only stream) and retired with the submission.
+            auto emit_texture_mip = [&](TextureBase *tex, uint32_t level,
+                                        luisa::compute::PixelStorage storage,
+                                        uint32_t const *box_offset, uint32_t const *box_size,
+                                        luisa::compute::DStorageTextureLayout layout,
+                                        uint32_t row_pitch_bytes, uint32_t slice_pitch_bytes,
+                                        size_t &consumed) {
+                using namespace luisa::compute;
+                auto region = luisa::make_uint3(box_size[0], box_size[1], box_size[2]);
+                auto dx_pitch = dstorage_texture_row_pitch(storage, region.x);
+                auto block_rows = dstorage_texture_row_count(storage, region.y);
+                auto eff_pitch = dstorage_texture_effective_row_pitch(
+                    storage, region.x, layout, row_pitch_bytes);
+                auto eff_slice = dstorage_texture_effective_slice_pitch(
+                    storage, region.xy(), layout, row_pitch_bytes, slice_pitch_bytes);
+                auto needed = dstorage_texture_source_size(
+                    storage, region, layout, row_pitch_bytes, slice_pitch_bytes);
+                if (consumed > src_size || needed > src_size - consumed) [[unlikely]] {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "DStorage texture source is too small: {} byte(s) available, but the "
+                        "layout {} description of a {}x{}x{} region needs {} byte(s) starting at "
+                        "offset {}. Lay out texture sources with dstorage_texture_source_size(), "
+                        "or use a buffer destination.",
+                        src_size, luisa::to_underlying(layout), region.x, region.y, region.z,
+                        needed, consumed);
+                }
+                auto make_box = [&](uint32_t top, uint32_t bottom,
+                                    uint32_t front, uint32_t back) noexcept {
+                    D3D12_BOX box{};
+                    box.left = box_offset[0];
+                    box.top = top;
+                    box.front = front;
+                    box.right = box_offset[0] + box_size[0];
+                    box.bottom = bottom;
+                    box.back = back;
+                    return box;
+                };
+                if (eff_pitch == dx_pitch && eff_slice == dx_pitch * block_rows) {
+                    // Zero-copy: the source already is the D3D12 copyable footprint.
+                    // A region larger than the staging buffer is split below (one
+                    // native request per staging-sized run of block rows), so only
+                    // the sub-regions have to fit.
+                    flush_pending();
+                    auto request = init_request();
+                    request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
+                    request.Destination.Texture.Resource = tex->GetResource();
+                    request.Destination.Texture.SubresourceIndex = level;
+                    dstorage_split_texture_region(
+                        storage, box_offset, box_size, staging_buffer_size, _texture_sub_regions);
+                    for (auto const &sub : _texture_sub_regions.as_span<DStorageTextureSubRegion>()) {
+                        request.Destination.Texture.Region = make_box(
+                            sub.offset[1], sub.offset[1] + sub.size[1],
+                            sub.offset[2], sub.offset[2] + sub.size[2]);
+                        set_source_chunk(request, consumed, sub.source_bytes);
+                        enqueue_request(request);
+                        consumed += sub.source_bytes;
+                    }
+                    return;
+                }
+                // Slow path: read the source rows and re-pitch them to 256 bytes.
+                flush_pending();
+                auto tight_row = dstorage_texture_tight_row_pitch(storage, region.x);
+                auto slice_bytes = dx_pitch * block_rows;
+                luisa::vector<std::byte> tight;
+                luisa::vector_resize(tight, needed);
+                if (from_file) {
+                    if (src_file_impl == nullptr ||
+                        !dstorage_read_file_range(src_file_impl->wide_path,
+                                                  src_offset + consumed,
+                                                  tight.data(), needed)) [[unlikely]] {
+                        LUISA_ERROR_WITH_LOCATION(
+                            "Failed to read {} byte(s) at offset {} of the DirectStorage file for "
+                            "a host-side texture repack (a Tight/Custom source whose rows are not "
+                            "256-byte aligned cannot be handed to DirectStorage directly).",
+                            needed, src_offset + consumed);
+                    }
+                } else if (needed != 0u) {
+                    std::memcpy(tight.data(), memory_base + consumed, needed);
+                }
+                luisa::vector<std::byte> repacked;
+                luisa::vector_resize(repacked, slice_bytes * region.z);
+                std::memset(repacked.data(), 0, repacked.size());
+                for (auto z = 0u; z < region.z; z++) {
+                    auto *src_slice = tight.data() + static_cast<size_t>(z) * eff_slice;
+                    auto *dst_slice = repacked.data() + static_cast<size_t>(z) * slice_bytes;
+                    for (auto y = 0u; y < block_rows; y++) {
+                        std::memcpy(dst_slice + y * dx_pitch,
+                                    src_slice + static_cast<size_t>(y) * eff_pitch,
+                                    tight_row);
+                    }
+                }
+                if (!_memory_queue && !_ensure_memory_queue_locked()) [[unlikely]] {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "Cannot create the DirectStorage memory queue required to upload a "
+                        "host-repacked texture source (Tight/Custom layout).");
+                }
+                // The repack is memory sourced, so it has to be ordered after the
+                // work already in flight on the file queue.
+                bridge_source_switch(false);
+                // One request per (slice, run of block rows), so every request's
+                // source stays below the staging buffer size.
+                auto rows_per_request = block_rows;
+                if (staging_buffer_size != 0u && dx_pitch != 0u) {
+                    rows_per_request = std::max<size_t>(1u, staging_buffer_size / dx_pitch);
+                    rows_per_request = std::min(rows_per_request, block_rows);
+                }
+                auto block_height = luisa::compute::dstorage_texture_block_size(storage).y;
+                auto memory_request = DSTORAGE_REQUEST{};
+                memory_request.CancellationTag = desc.cancellation_tag;
+                memory_request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
+                memory_request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
+                memory_request.Destination.Texture.Resource = tex->GetResource();
+                memory_request.Destination.Texture.SubresourceIndex = level;
+                auto *repacked_base = repacked.data();
+                for (auto z = 0u; z < region.z; z++) {
+                    for (auto y = 0u; y < block_rows; y += rows_per_request) {
+                        auto rows = std::min<size_t>(rows_per_request, block_rows - y);
+                        auto top = box_offset[1] + static_cast<uint32_t>(y) * block_height;
+                        auto bottom = std::min(
+                            box_offset[1] + box_size[1],
+                            box_offset[1] + static_cast<uint32_t>(y + rows) * block_height);
+                        memory_request.Destination.Texture.Region = make_box(
+                            top, bottom, box_offset[2] + z, box_offset[2] + z + 1u);
+                        memory_request.Source.Memory.Source =
+                            repacked_base + static_cast<size_t>(z) * slice_bytes + y * dx_pitch;
+                        memory_request.Source.Memory.Size = rows * dx_pitch;
+                        enqueue_request(memory_request);
+                    }
+                }
+                // The GPU reads this buffer asynchronously: keep it alive until the
+                // memory queue's fence covers the exact frame signalled for this
+                // submission (either a mid-Execute bridge or curFrame at submit).
+                pending_repacks.emplace_back(std::move(repacked));
+                consumed += needed;
             };
 
             // ---- bind the destination and emit requests ---------------------
@@ -497,30 +1085,31 @@ uint64_t DStorageCommandQueue::Execute(
                         } else {
                             transfer_uncompressed(
                                 true, buffer->GetResource(), dst.offset_bytes, nullptr,
-                                transfer, from_file, src_file, memory_base, src_offset);
+                                transfer, from_file, src_file, memory_base, src_offset,
+                                desc.cancellation_tag);
                         }
                     } else if constexpr (std::is_same_v<T, luisa::compute::DStorageReadCommand::TextureRequest>) {
                         flush_pending();
-                        auto request = init_request();
-                        auto required = cmd->required_source_size_bytes();
                         auto *tex = reinterpret_cast<TextureBase *>(dst.handle);
-                        auto region = luisa::make_uint3(dst.size[0], dst.size[1], dst.size[2]);
-                        // DirectStorage requires the source to be the D3D12
-                        // "copyable footprint" of the region, i.e. rows padded
-                        // to D3D12_TEXTURE_DATA_PITCH_ALIGNMENT (256 bytes).
-                        // `dstorage_texture_source_size` derives that pitch
-                        // from the row (`align(width * pixel_size, 256)`), which
-                        // D3D12 also uses for the subresource layout, so no
-                        // extra pitch check is needed here.  This is exactly
-                        // what the old `CalcAlign(tex_size / row_count, 256)`
-                        // computed.
-                        auto padded = luisa::compute::dstorage_texture_source_size(dst.storage, region);
-                        request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
-                        request.Destination.Texture.Resource = tex->GetResource();
-                        request.Destination.Texture.SubresourceIndex = dst.level;
                         if (compressed) {
+                            // A compressed source is one contiguous GDeflate blob whose
+                            // decompressed layout is the D3D12 copyable footprint, so the
+                            // hardware decompressor can only scatter the 256-byte pitch.
+                            if (dst.layout != luisa::compute::DStorageTextureLayout::RowPitchAligned256) [[unlikely]] {
+                                LUISA_ERROR_WITH_LOCATION(
+                                    "A compressed DirectStorage texture request must use "
+                                    "DStorageTextureLayout::RowPitchAligned256 (the only layout the "
+                                    "hardware decompressor can scatter); got layout {}.",
+                                    luisa::to_underlying(dst.layout));
+                            }
+                            auto region = luisa::make_uint3(dst.size[0], dst.size[1], dst.size[2]);
+                            auto padded = luisa::compute::dstorage_texture_source_size(dst.storage, region);
                             check_staging(src_size, "compressed source size");
                             check_staging(padded, "uncompressed size");
+                            auto request = init_request();
+                            request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
+                            request.Destination.Texture.Resource = tex->GetResource();
+                            request.Destination.Texture.SubresourceIndex = dst.level;
                             request.Destination.Texture.Region = D3D12_BOX{
                                 dst.offset[0], dst.offset[1], dst.offset[2],
                                 dst.offset[0] + dst.size[0],
@@ -530,30 +1119,71 @@ uint64_t DStorageCommandQueue::Execute(
                             set_source_chunk(request, 0u, src_size);
                             enqueue_request(request);
                         } else {
-                            if (src_size < required) [[unlikely]] {
-                                LUISA_ERROR_WITH_LOCATION(
-                                    "DStorage texture source is too small: {} byte(s) available, "
-                                    "but the pitch-aligned layout of a {}x{}x{} region needs {} "
-                                    "byte(s). Lay out texture sources with "
-                                    "dstorage_texture_row_pitch()/dstorage_texture_source_size(), "
-                                    "or use a buffer destination.",
-                                    src_size, region.x, region.y, region.z, required);
-                            }
-                            dstorage_split_texture_region(
-                                dst.storage, dst.offset, dst.size,
-                                staging_buffer_size, _texture_sub_regions);
                             size_t consumed = 0u;
-                            for (auto const &sub : _texture_sub_regions.as_span<DStorageTextureSubRegion>()) {
-                                request.Destination.Texture.Region = D3D12_BOX{
-                                    sub.offset[0], sub.offset[1], sub.offset[2],
-                                    sub.offset[0] + sub.size[0],
-                                    sub.offset[1] + sub.size[1],
-                                    sub.offset[2] + sub.size[2]};
-                                set_source_chunk(request, consumed, sub.source_bytes);
-                                enqueue_request(request);
-                                consumed += sub.source_bytes;
-                            }
+                            emit_texture_mip(tex, dst.level, dst.storage,
+                                             dst.offset, dst.size,
+                                             dst.layout, dst.row_pitch_bytes,
+                                             dst.slice_pitch_bytes, consumed);
                         }
+
+                    } else if constexpr (std::is_same_v<T, luisa::compute::DStorageReadCommand::MultiSubresourceTextureRequest>) {
+                        flush_pending();
+                        auto *tex = reinterpret_cast<TextureBase *>(dst.handle);
+                        if (compressed) [[unlikely]] {
+                            LUISA_ERROR_WITH_LOCATION(
+                                "The DX DirectStorage path cannot decompress a "
+                                "MultiSubresourceTextureRequest: the hardware decompressor writes "
+                                "one contiguous D3D12 footprint, not a packed mip chain. Issue one "
+                                "compressed TextureRequest per mip level instead.");
+                        }
+                        auto base = luisa::make_uint3(dst.base_size[0], dst.base_size[1], dst.base_size[2]);
+                        auto consumed = size_t{0u};
+                        auto const end_level = dst.first_level + dst.level_count;
+                        for (auto level = dst.first_level; level < end_level; level++) {
+                            auto mip = dstorage_mip_size(base, level);
+                            uint32_t mip_offset[3] = {0u, 0u, 0u};
+                            uint32_t mip_extent[3] = {mip.x, mip.y, mip.z};
+                            emit_texture_mip(tex, level, dst.storage, mip_offset, mip_extent,
+                                             dst.layout, 0u, 0u, consumed);
+                        }
+                    } else if constexpr (std::is_same_v<T, luisa::compute::DStorageReadCommand::SparseTileRequest>) {
+                        flush_pending();
+                        if (compressed) [[unlikely]] {
+                            LUISA_ERROR_WITH_LOCATION(
+                                "The DX DirectStorage path cannot decompress into sparse tiles; "
+                                "upload the tiles uncompressed.");
+                        }
+                        auto tiles = static_cast<size_t>(dst.tile_count[0]) *
+                                     static_cast<size_t>(dst.tile_count[1]) *
+                                     static_cast<size_t>(dst.tile_count[2]);
+                        if (tiles == 0u) [[unlikely]] {
+                            LUISA_ERROR_WITH_LOCATION(
+                                "A DStorage SparseTileRequest must cover at least one tile.");
+                        }
+                        auto source_bytes = tiles * luisa::compute::dstorage_sparse_tile_size;
+                        if (src_size < source_bytes) [[unlikely]] {
+                            LUISA_ERROR_WITH_LOCATION(
+                                "DStorage sparse tile source is too small: {} byte(s) available, "
+                                "but {} 64 KiB tile(s) need {} byte(s).",
+                                src_size, tiles, source_bytes);
+                        }
+                        check_staging(source_bytes, "sparse tile batch");
+                        auto *tex = reinterpret_cast<TextureBase *>(dst.handle);
+                        auto request = init_request();
+                        request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TILES;
+                        request.Destination.Tiles.Resource = tex->GetResource();
+                        request.Destination.Tiles.TiledRegionStartCoordinate =
+                            D3D12_TILED_RESOURCE_COORDINATE{
+                                dst.tile_offset[0], dst.tile_offset[1], dst.tile_offset[2], dst.level};
+                        D3D12_TILE_REGION_SIZE tile_region{};
+                        tile_region.NumTiles = static_cast<UINT>(tiles);
+                        tile_region.UseBox = TRUE;
+                        tile_region.Width = dst.tile_count[0];
+                        tile_region.Height = static_cast<UINT16>(dst.tile_count[1]);
+                        tile_region.Depth = static_cast<UINT16>(dst.tile_count[2]);
+                        request.Destination.Tiles.TileRegionSize = tile_region;
+                        set_source_chunk(request, 0u, source_bytes);
+                        enqueue_request(request);
                     } else {// MemoryRequest
                         auto *data = static_cast<std::byte *>(dst.data);
                         if (data == nullptr) [[unlikely]] {
@@ -572,11 +1202,91 @@ uint64_t DStorageCommandQueue::Execute(
                         } else {
                             transfer_uncompressed(
                                 false, nullptr, 0u, data,
-                                transfer, from_file, src_file, memory_base, src_offset);
+                                transfer, from_file, src_file, memory_base, src_offset,
+                                desc.cancellation_tag);
                         }
                     }
                 },
-                cmd->request());
+                *desc.request);
+        };
+        for (auto &&i : commands) {
+            if (!DStorageCommandQueue_detail::dstorage_is_read_command(i.get())) [[unlikely]] {
+                LUISA_ERROR_WITH_LOCATION("Only DStorage commands are allowed in this stream.");
+            }
+            auto *custom = static_cast<luisa::compute::CustomCommand const *>(i.get());
+            auto uuid = custom->custom_cmd_uuid();
+            if (uuid == luisa::to_underlying(
+                            luisa::compute::CustomCommandUUID::DSTORAGE_READ)) {
+                auto cmd = static_cast<luisa::compute::DStorageReadCommand const *>(i.get());
+                process_desc(DescView{
+                    .source = &cmd->source(),
+                    .request = &cmd->request(),
+                    .compressed = cmd->is_compressed(),
+                    .transfer = cmd->effective_transfer_size(),
+                    .required = cmd->required_source_size_bytes(),
+                    // Phase 3: the single-read form carries its own tag now (it
+                    // used to be hardcoded to 0), so `cancel_requests()` can match
+                    // it exactly like a batch tag.
+                    .cancellation_tag = cmd->cancellation_tag()});
+            } else if (uuid == luisa::to_underlying(
+                                   luisa::compute::CustomCommandUUID::DSTORAGE_READ_BATCH)) {
+                auto cmd = static_cast<luisa::compute::DStorageReadBatchCommand const *>(i.get());
+                auto requests = cmd->requests();
+                auto tag = cmd->cancellation_tag();
+                // `UnorderedDestinations` promises disjoint destinations, so a
+                // homogeneous file -> buffer batch may be reordered by source
+                // offset.  That is what lets `PendingRun` coalesce adjacent
+                // reads of the same file even when the caller submitted them
+                // shuffled (e.g. one fragment per 4 KiB page in reverse order),
+                // turning thousands of tiny native requests into a handful of
+                // sequential ones.  Any other batch keeps the caller's order.
+                vstd::vector<size_t> order;
+                bool reordered = false;
+                if (cmd->unordered_destinations() && requests.size() > 1u) {
+                    auto homogeneous = true;
+                    for (auto &&desc : requests) {
+                        if (desc.is_compressed() || desc.file_source() == nullptr ||
+                            desc.buffer_request() == nullptr) {
+                            homogeneous = false;
+                            break;
+                        }
+                    }
+                    if (homogeneous) {
+                        order.resize(requests.size());
+                        for (size_t k = 0u; k < requests.size(); k++) {
+                            order[k] = k;
+                        }
+                        std::stable_sort(
+                            order.begin(), order.end(),
+                            [&requests](size_t a, size_t b) noexcept {
+                                auto *fa = requests[a].file_source();
+                                auto *fb = requests[b].file_source();
+                                if (fa->handle != fb->handle) {
+                                    return fa->handle < fb->handle;
+                                }
+                                return fa->offset_bytes < fb->offset_bytes;
+                            });
+                        reordered = true;
+                    }
+                }
+                auto emit = [&](size_t k) {
+                    auto &&desc = requests[k];
+                    process_desc(DescView{
+                        .source = &desc.source,
+                        .request = &desc.request,
+                        .compressed = desc.is_compressed(),
+                        .transfer = desc.effective_transfer_size(),
+                        .required = desc.required_source_size_bytes(),
+                        .cancellation_tag = tag});
+                };
+                if (reordered) {
+                    for (auto k : order) { emit(k); }
+                } else {
+                    for (size_t k = 0u; k < requests.size(); k++) { emit(k); }
+                }
+            } else [[unlikely]] {
+                LUISA_ERROR_WITH_LOCATION("Only DStorage commands are allowed in this stream.");
+            }
         }
         flush_pending();
         if (wait_fence != nullptr) {
@@ -593,12 +1303,23 @@ uint64_t DStorageCommandQueue::Execute(
             _file_queue->EnqueueSignal(_file_fence.Get(), curFrame);
             _file_queue->Submit();
             _last_file_submitted.store(curFrame, std::memory_order_release);
+            _retire_file_sources(pending_files.data(), pending_files.size(), curFrame);
+            pending_files.clear();
         }
         if (used_memory) {
             _memory_queue->EnqueueSignal(_memory_fence.Get(), curFrame);
             _memory_queue->Submit();
             _last_memory_submitted.store(curFrame, std::memory_order_release);
+            retire_pending_repacks(curFrame);
+            _retire_host_allocs(pending_host_allocs.data(), pending_host_allocs.size(), curFrame);
+            pending_host_allocs.clear();
         }
+        // Defensive: a retained source that no submission carries can never
+        // retire, so the reference is given back instead of leaking it.
+        for (auto *file : pending_files) { file->release(); }
+        pending_files.clear();
+        for (auto handle : pending_host_allocs) { _ext->release_host_alloc(handle); }
+        pending_host_allocs.clear();
         wait_file_fence = _last_file_submitted.load(std::memory_order_relaxed);
         wait_memory_fence = _last_memory_submitted.load(std::memory_order_relaxed);
     }
@@ -625,6 +1346,9 @@ void DStorageCommandQueue::Complete(uint64_t fence) {
         if (f_target > 0u) {
             device->wait_fence(_file_fence.Get(), f_target);
         }
+        // A failed request leaves its destination untouched; report it instead of
+        // letting the caller read uninitialized data.
+        _check_queue_errors(_file_queue.Get(), _file_error_event, "file");
     }
     if (_memory_fence) {
         auto m_submitted = _last_memory_submitted.load(std::memory_order_acquire);
@@ -632,6 +1356,7 @@ void DStorageCommandQueue::Complete(uint64_t fence) {
         if (m_target > 0u) {
             device->wait_fence(_memory_fence.Get(), m_target);
         }
+        _check_queue_errors(_memory_queue.Get(), _memory_error_event, "memory");
     }
     if (_join_fence) {
         auto j_submitted = _last_join_submitted.load(std::memory_order_acquire);
@@ -639,6 +1364,10 @@ void DStorageCommandQueue::Complete(uint64_t fence) {
             device->wait_fence(_join_fence.Get(), j_submitted);
         }
     }
+    // Reap eagerly: after `stream << synchronize()` every retained file handle
+    // and every retired host allocation is gone, so a temporary file can be
+    // deleted from disk right away (Windows refuses to delete an open file).
+    _reap_retired_sources();
     // ... and for the callbacks / timeline events queued up to `fence`.
     auto cb_target = std::min(fence, _last_callback_frame.load(std::memory_order_acquire));
     if (cb_target > 0u &&
@@ -659,7 +1388,13 @@ void DStorageCommandQueue::Complete(uint64_t fence) {
             if (fence >= lastFrame.load(std::memory_order_relaxed)) {
                 _file_pending = false;
                 _memory_pending = false;
+                // Nothing is in flight any more.
+                _pending_bytes.store(0u, std::memory_order_relaxed);
+                // Nothing is in flight any more, so the next request starts a new
+                // "active source" epoch and needs no cross-queue bridge.
+                _last_active_source = ActiveSource::None;
                 _prune_completed_waits_locked();
+                _reap_retired_repacks();
                 if (_wait_uncovered && !_pending_waits.empty()) {
                     dangling_waits = std::move(_pending_waits);
                     _pending_waits.clear();
@@ -722,20 +1457,49 @@ DStorageCommandQueue::DStorageCommandQueue(DStorageExtImpl *ext,
                                            IDStorageFactory *factory,
                                            Device *device,
                                            luisa::compute::DStorageStreamSource source,
-                                           size_t staging_buffer_size)
+                                           size_t staging_buffer_size,
+                                           luisa::compute::DStoragePriority priority,
+                                           uint32_t queue_capacity)
     : CmdQueueBase(device, CmdQueueTag::DStorage),
       _ext{ext},
       _source_hint{source},
       thd([this] { ExecuteThread(); }) {
     this->staging_buffer_size = staging_buffer_size;
+    // Kept so a host-repacked texture source (see `RetiredRepack`) can create the
+    // memory queue on demand, even on a file-only stream.
+    _factory = factory;
+    // Map the portable priority onto the DirectStorage scale.
+    auto native_priority = [priority]() noexcept {
+        switch (priority) {
+            case luisa::compute::DStoragePriority::Low: return DSTORAGE_PRIORITY_LOW;
+            case luisa::compute::DStoragePriority::High: return DSTORAGE_PRIORITY_HIGH;
+            case luisa::compute::DStoragePriority::Realtime: return DSTORAGE_PRIORITY_REALTIME;
+            case luisa::compute::DStoragePriority::Normal:
+            default: return DSTORAGE_PRIORITY_NORMAL;
+        }
+    }();
+    // 0 means "backend default"; an explicit request is clamped into the range
+    // DirectStorage accepts (a smaller/larger value would fail CreateQueue).
+    auto native_capacity = [queue_capacity]() noexcept -> UINT16 {
+        if (queue_capacity == 0u) { return DSTORAGE_MAX_QUEUE_CAPACITY; }
+        // Clamp in 32 bits first so a huge request cannot wrap around, then
+        // narrow (the value is inside the UINT16 range afterwards).
+        auto clamped = std::clamp<UINT32>(queue_capacity,
+                                          DSTORAGE_MIN_QUEUE_CAPACITY,
+                                          DSTORAGE_MAX_QUEUE_CAPACITY);
+        return static_cast<UINT16>(clamped);
+    }();
+    _native_priority = native_priority;
+    _native_capacity = native_capacity;
     auto create_queue = [&](DSTORAGE_REQUEST_SOURCE_TYPE type,
                             ComPtr<IDStorageQueue2> &queue,
                             ComPtr<IDStorageQueue3> &queue3,
-                            ComPtr<ID3D12Fence> &fence) {
+                            ComPtr<ID3D12Fence> &fence,
+                            HANDLE &error_event) {
         DSTORAGE_QUEUE_DESC queue_desc{
             .SourceType = type,
-            .Capacity = DSTORAGE_MAX_QUEUE_CAPACITY,
-            .Priority = DSTORAGE_PRIORITY_NORMAL,
+            .Capacity = native_capacity,
+            .Priority = native_priority,
             .Device = device->device.Get()};
         ThrowIfFailed(factory->CreateQueue(&queue_desc, IID_PPV_ARGS(queue.GetAddressOf())));
         (void)queue.As(&queue3);
@@ -743,23 +1507,157 @@ DStorageCommandQueue::DStorageCommandQueue(DStorageExtImpl *ext,
         // submission frame instead of creating a Win32 event per submit.
         ThrowIfFailed(device->device->CreateFence(
             0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())));
+        // Cache the queue's error event: the caller owns the returned handle
+        // ("Call CloseHandle after the title no longer needs the event"), so it is
+        // closed in the destructor.  Polling it costs one `WaitForSingleObject`
+        // with a zero timeout instead of a per-submission API call.
+        error_event = queue->GetErrorEvent();
     };
     switch (source) {
         case DStorageStreamSource::FileSource:
-            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue, _file_queue3, _file_fence);
+            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue, _file_queue3,
+                         _file_fence, _file_error_event);
             break;
         case DStorageStreamSource::MemorySource:
-            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue, _memory_queue3, _memory_fence);
+            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue, _memory_queue3,
+                         _memory_fence, _memory_error_event);
             break;
         case DStorageStreamSource::AnySource:
-            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue, _file_queue3, _file_fence);
-            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue, _memory_queue3, _memory_fence);
+            create_queue(DSTORAGE_REQUEST_SOURCE_FILE, _file_queue, _file_queue3,
+                         _file_fence, _file_error_event);
+            create_queue(DSTORAGE_REQUEST_SOURCE_MEMORY, _memory_queue, _memory_queue3,
+                         _memory_fence, _memory_error_event);
             break;
         default:
             LUISA_ERROR("Unsupported DirectStorage source type.");
             break;
     }
 }
+void DStorageCommandQueue::_retire_file_sources(DStorageFileImpl *const *files,
+                                                size_t count,
+                                                uint64_t fence_frame) noexcept {
+    if (count == 0u || fence_frame == 0u) { return; }
+    std::lock_guard lck{_retire_mtx};
+    for (auto i = size_t{0u}; i < count; i++) {
+        _retired_files.emplace_back(RetiredFile{fence_frame, files[i]});
+    }
+}
+
+void DStorageCommandQueue::_retire_host_allocs(const uint64_t *handles, size_t count,
+                                               uint64_t fence_frame) noexcept {
+    if (count == 0u || fence_frame == 0u) { return; }
+    std::lock_guard lck{_retire_mtx};
+    for (auto i = size_t{0u}; i < count; i++) {
+        _retired_host_allocs.emplace_back(RetiredHostAlloc{fence_frame, handles[i]});
+    }
+}
+
+void DStorageCommandQueue::_reap_retired_sources() noexcept {
+    // `GetCompletedValue` reports UINT64_MAX when the device was removed; treating
+    // that as "nothing retired" keeps the references until the destructor.
+    constexpr auto kIncomplete = std::numeric_limits<UINT64>::max();
+    auto completed_on = [](ID3D12Fence *fence) noexcept -> uint64_t {
+        if (fence == nullptr) { return 0u; }
+        auto value = fence->GetCompletedValue();
+        return value == kIncomplete ? 0u : value;
+    };
+    vstd::vector<DStorageFileImpl *> files_to_release;
+    vstd::vector<uint64_t> allocs_to_release;
+    {
+        std::lock_guard lck{_retire_mtx};
+        if (_retired_files.empty() && _retired_host_allocs.empty()) { return; }
+        auto const file_completed = _retired_files.empty() ? 0u : completed_on(_file_fence.Get());
+        auto const memory_completed = _retired_host_allocs.empty() ? 0u : completed_on(_memory_fence.Get());
+        for (auto i = _retired_files.size(); i-- > 0u;) {
+            if (file_completed >= _retired_files[i].fence_frame) {
+                files_to_release.emplace_back(_retired_files[i].file);
+                _retired_files[i] = _retired_files.back();
+                _retired_files.pop_back();
+            }
+        }
+        for (auto i = _retired_host_allocs.size(); i-- > 0u;) {
+            if (memory_completed >= _retired_host_allocs[i].fence_frame) {
+                allocs_to_release.emplace_back(_retired_host_allocs[i].handle);
+                _retired_host_allocs[i] = _retired_host_allocs.back();
+                _retired_host_allocs.pop_back();
+            }
+        }
+    }
+    // Release outside `_retire_mtx` so closing Win32 handles or locking
+    // `_ext->_pinned_mtx` never nests inside the graveyard lock.
+    for (auto *file : files_to_release) {
+        if (file != nullptr) { file->release(); }
+    }
+    if (_ext != nullptr) {
+        for (auto handle : allocs_to_release) {
+            _ext->release_host_alloc(handle);
+        }
+    }
+}
+
+void DStorageCommandQueue::_release_all_retired_sources() noexcept {
+    vstd::vector<RetiredFile> files;
+    vstd::vector<RetiredHostAlloc> allocs;
+    {
+        std::lock_guard lck{_retire_mtx};
+        files = std::move(_retired_files);
+        allocs = std::move(_retired_host_allocs);
+        _retired_files.clear();
+        _retired_host_allocs.clear();
+    }
+    for (auto const &entry : files) {
+        if (entry.file != nullptr) { entry.file->release(); }
+    }
+    if (_ext != nullptr) {
+        for (auto const &entry : allocs) {
+            _ext->release_host_alloc(entry.handle);
+        }
+    }
+}
+
+void DStorageCommandQueue::_reap_retired_repacks() noexcept {
+    // A repacked source may only be released once the memory queue finished the
+    // submission it was enqueued with.
+    auto completed = uint64_t{0u};
+    if (auto *fence = _memory_fence.Get(); fence != nullptr) {
+        completed = fence->GetCompletedValue();
+    }
+    if (completed == 0u || completed == std::numeric_limits<UINT64>::max()) { return; }
+    std::lock_guard lck{_repack_mtx};
+    for (auto i = _retired_repacks.size(); i-- > 0u;) {
+        if (completed >= _retired_repacks[i].fence_frame) {
+            _retired_repacks[i] = std::move(_retired_repacks.back());
+            _retired_repacks.pop_back();
+        }
+    }
+}
+
+bool DStorageCommandQueue::_ensure_memory_queue_locked() {
+    if (_memory_queue) { return true; }
+    if (_factory == nullptr || device == nullptr || device->device == nullptr) {
+        return false;
+    }
+    DSTORAGE_QUEUE_DESC queue_desc{
+        .SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY,
+        .Capacity = _native_capacity,
+        .Priority = _native_priority,
+        .Device = device->device.Get()};
+    if (FAILED(_factory->CreateQueue(&queue_desc, IID_PPV_ARGS(_memory_queue.GetAddressOf())))) {
+        _memory_queue.Reset();
+        return false;
+    }
+    (void)_memory_queue.As(&_memory_queue3);
+    if (FAILED(device->device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                           IID_PPV_ARGS(_memory_fence.GetAddressOf())))) {
+        _memory_queue.Reset();
+        _memory_queue3.Reset();
+        _memory_fence.Reset();
+        return false;
+    }
+    _memory_error_event = _memory_queue->GetErrorEvent();
+    return true;
+}
+
 void DStorageCommandQueue::Wait(ID3D12Fence *fence, UINT64 value) {
     if (fence == nullptr) { return; }
     auto completed = fence->GetCompletedValue();
@@ -853,6 +1751,32 @@ DStorageCommandQueue::~DStorageCommandQueue() {
     }
     _cb_cv.notify_all();
     thd.join();
+    // Nothing is in flight any more, so every repacked texture source can go.
+    if (_memory_fence) {
+        auto submitted = _last_memory_submitted.load(std::memory_order_acquire);
+        if (submitted > 0u) { device->wait_fence(_memory_fence.Get(), submitted); }
+    }
+    // Same for the retained file sources and host allocations: the device
+    // is drained, so every remaining reference can be released here.
+    if (_file_fence) {
+        auto submitted = _last_file_submitted.load(std::memory_order_acquire);
+        if (submitted > 0u) { device->wait_fence(_file_fence.Get(), submitted); }
+    }
+    _release_all_retired_sources();
+    {
+        std::lock_guard lck{_repack_mtx};
+        _retired_repacks.clear();
+    }
+    // The callback thread is gone, so no one polls the error events any more; the
+    // handles are owned by us (see `create_queue`).
+    if (_file_error_event != nullptr) {
+        CloseHandle(_file_error_event);
+        _file_error_event = nullptr;
+    }
+    if (_memory_error_event != nullptr) {
+        CloseHandle(_memory_error_event);
+        _memory_error_event = nullptr;
+    }
     // Callbacks queued but never executed still hold the reference `AddEvent` took.
     for (;;) {
         vstd::optional<CallbackEvent> pending;

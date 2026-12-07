@@ -431,7 +431,7 @@ on_load(function(target)
         })
     elseif is_mode("releasedbg") then
         win_runtime = _get_or('win_runtime', 'MD')
-        opt = _get_or("optimize", "none")
+        opt = _get_or("optimize", "faster")
         target:add("cxflags", "/GS-", "/Gd", {
             tools = {"clang_cl", "cl"},
             public = true

@@ -46,10 +46,19 @@ void RWResource::set_usage(Stream *stream, RWResource *res, Usage usage, Range r
     }
 }
 RWResource::~RWResource() {
-    for (auto &&i : _info) {
-        auto ptr = RWResource::try_get<Stream>(i.first);
-        if (ptr && i.second.last_frame > ptr->synced_layer()) {
-            LUISA_ERROR("Resource {} destroyed when {} is still using it.", get_name(), ptr->get_name());
+    // A handle whose backend keeps the underlying object alive for every
+    // in-flight request (`DStorageFile` / `DStorageHostMemory`) may be destroyed
+    // right after the dispatch: the destructor only drops the *frontend*
+    // reference, and the transfer still reads valid storage.  Every other
+    // resource keeps the strict premature-destruction check (a `pin_memory()`
+    // range whose backing bytes the caller owns, a destination buffer, a
+    // texture, ...).
+    if (!_deferred_retire) {
+        for (auto &&i : _info) {
+            auto ptr = RWResource::try_get<Stream>(i.first);
+            if (ptr && i.second.last_frame > ptr->synced_layer()) {
+                LUISA_ERROR("Resource {} destroyed when {} is still using it.", get_name(), ptr->get_name());
+            }
         }
     }
     _info.clear();

@@ -28,6 +28,7 @@
 #include <luisa/xir/passes/destructure_cfg.h>
 #include <luisa/xir/passes/div_rem_pairs.h>
 #include <luisa/xir/passes/early_cse.h>
+#include <luisa/xir/passes/early_return_elimination.h>
 #include <luisa/xir/passes/fix_self_referential.h>
 #include <luisa/xir/passes/gvn.h>
 #include <luisa/xir/passes/if_conversion.h>
@@ -956,6 +957,57 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
             return i.hoisted_count > 0u;
         });
     }
+    // `inline-spirv-pointer-args` below force-inlines every callable that takes
+    // a pointer-like argument (resource, reference, or indirect-dispatch buffer)
+    // after destructure_cfg, whether or not the caller contains WARP_* or
+    // SYNCHRONIZE_BLOCK operations. A callable that can return early from inside
+    // a structured region would carry that structured exit into the caller's
+    // physical CFG, so the continuation after the call site gains predecessors
+    // inside the callee's former CFG and restructure_cfg can only rebuild it as a
+    // per-invocation guarded region. Eliminating the early returns while the
+    // callable is still structured guarantees a single reconverged exit before
+    // destructure_cfg, which keeps caller subgroup collectives and block barriers
+    // out of per-invocation controlled continuations.
+    pipeline.add(
+        "eliminate-pointer-callable-early-returns",
+        [](xir::Module *m, xir::PassReport &r) {
+            auto removed_return_count = size_t{0u};
+            for (auto *f : m->function_list()) {
+                if (f->derived_function_tag() !=
+                    xir::DerivedFunctionTag::CALLABLE) {
+                    continue;
+                }
+                auto *callable = static_cast<xir::CallableFunction *>(f);
+                auto *definition = callable->definition();
+                if (definition == nullptr ||
+                    definition->body_block() == nullptr) {
+                    continue;
+                }
+                auto has_pointer_parameter = false;
+                for (auto *argument : callable->arguments()) {
+                    if (argument == nullptr) { continue; }
+                    auto *argument_type = argument->type();
+                    // Exactly the argument shapes that force inlining in
+                    // `legalize_spirv_pointer_arguments`: resources, references,
+                    // and the custom indirect-dispatch buffer.
+                    if (argument->is_resource() || argument->is_reference() ||
+                        (argument_type != nullptr &&
+                         argument_type->is_custom() &&
+                         argument_type->description() ==
+                             luisa::string_view{
+                                 "LC_IndirectDispatchBuffer"})) {
+                        has_pointer_parameter = true;
+                        break;
+                    }
+                }
+                if (!has_pointer_parameter) { continue; }
+                auto i = xir::early_return_elimination_pass_run_on_function(
+                    callable);
+                removed_return_count += i.removed_return_count;
+            }
+            r.set("removed_return", removed_return_count);
+            return removed_return_count > 0u;
+        });
     add_destructure_cfg(pipeline);
     add_inline_spirv_pointer_args(pipeline);
 

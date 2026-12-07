@@ -13,10 +13,12 @@
 namespace luisa::compute::cuda {
 
 class CUDADevice;
+class CUDAMappedFile;
+class CUDAPinnedMemory;
 
 /**
  * @brief Command encoder of CUDA
- * 
+ *
  */
 class CUDACommandEncoder : public MutableCommandVisitor {
 
@@ -29,6 +31,12 @@ private:
         CUdeviceptr src_dev;
         CUdeviceptr dst_dev;
         size_t size;
+        /// True when the copy came from an `UnorderedDestinations` batch: the
+        /// caller promised that the destination ranges of that batch are pairwise
+        /// disjoint, so `_flush_dstorage_copies()` may hand the whole scattered
+        /// batch to one `cuMemcpyBatchAsync` instead of splitting it at every
+        /// destination that is not above the previous one.
+        bool unordered{false};
     };
 
 private:
@@ -47,15 +55,46 @@ private:
     // every command, so the launch policy always sees the true predecessor of
     // the grid it is about to launch.
     bool _pdl_predecessor_is_kernel{false};
+    // ---- Phase 3: deferred source retirement & backlog accounting ---------
+    // The direct-storage source whose reference this encoder already took.  It is
+    // only used to collapse a contiguous run of copies that read the same handle
+    // into one recycler (a 4096-fragment batch then takes one reference, not 4096).
+    // Cleared by `commit()`, because the recycler queued there consumes it.
+    CUDAMappedFile *_dstorage_retained_file{nullptr};
+    CUDAPinnedMemory *_dstorage_retained_pinned{nullptr};
+    // Backlog of this submission (`query_queue_status().pending_requests` /
+    // `pending_bytes`), moved into a recycler by `commit()`.
+    uint32_t _dstorage_backlog_requests{0u};
+    uint64_t _dstorage_backlog_bytes{0u};
+    // Retain `source` once per run and queue a recycler that releases it once the
+    // stream event of this submission fired.
+    void _retain_dstorage_file(CUDAMappedFile *file) noexcept;
+    void _retain_dstorage_pinned(CUDAPinnedMemory *pinned) noexcept;
 
 private:
     void visit(DStorageReadCommand *command) noexcept;
+    void visit(DStorageReadBatchCommand *command) noexcept;
+    /// Shared implementation of the two `visit` overloads above: encode one
+    /// read descriptor.  `unordered` is the batch promise of the descriptor's
+    /// `DStorageReadBatchCommand` (always false for a single read).
+    void _encode_dstorage_read(const DStorageReadCommand::Source &source,
+                              const DStorageReadCommand::Request &request,
+                              DStorageCompression compression,
+                              bool compressed, size_t source_size,
+                              size_t transfer, bool unordered,
+                                uint64_t cancellation_tag = 0u) noexcept;
+    /// Serve one request of a *streaming* file (no mapping, no registration):
+    /// positional reads into staging memory plus `cuMemcpyHtoDAsync`.
+    void _encode_streaming_file_read(CUDAMappedFile *file, size_t offset, size_t size,
+                                     const DStorageReadCommand::Request &request,
+                                       uint64_t cancellation_tag = 0u) noexcept;
     void _flush_dstorage_copies() noexcept;
     // Direct-storage reads that may join the queue instead of forcing a flush.
     [[nodiscard]] static bool _is_dstorage_read(const Command *command) noexcept {
-        return command->tag() == Command::Tag::ECustomCommand &&
-               static_cast<const CustomCommand *>(command)->custom_cmd_uuid() ==
-                   to_underlying(CustomCommandUUID::DSTORAGE_READ);
+        if (command->tag() != Command::Tag::ECustomCommand) { return false; }
+        auto uuid = static_cast<const CustomCommand *>(command)->custom_cmd_uuid();
+        return uuid == to_underlying(CustomCommandUUID::DSTORAGE_READ) ||
+               uuid == to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH);
     }
 
 public:

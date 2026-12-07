@@ -486,7 +486,10 @@ luisa::dxil::ValueId DxilCodegenContext::emit_arithmetic(
         return index < arith->operand_count() ? emit_value(arith->operand(index)) :
                                                 luisa::dxil::ValueId{};
     };
-    auto zero = [&]() noexcept { return _types.zero(type); };
+    // The zero operand belongs to a *scalar* lane operation (`create_cmp` rejects a
+    // vector constant against one extracted lane), so it is the element constant, not
+    // the vector constant of the declared result type.
+    auto zero = [&]() noexcept { return _types.zero(element); };
     auto binary = [&](luisa::dxil::BinaryOp float_op,
                       luisa::dxil::BinaryOp signed_op,
                       luisa::dxil::BinaryOp unsigned_op) noexcept {

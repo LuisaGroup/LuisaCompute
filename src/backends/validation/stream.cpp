@@ -242,6 +242,176 @@ public:
 };
 
 void Stream::custom(DeviceInterface *dev, Command *cmd) {
+
+    // ---- shared direct-storage validation ---------------------------------
+    // Hoisted out of the UUID switch so the single-read form
+    // (`DSTORAGE_READ`) and the batched form (`DSTORAGE_READ_BATCH`) run
+    // exactly the same checks.
+    //
+    // The source and destination handles must be registered resources
+    // of the matching kind, and the addressed range must fit inside the
+    // resource.  Byte sizes / mip counts are only checked when the
+    // creating call recorded them (see `lc::validation::Buffer` /
+    // `lc::validation::Texture`).
+    auto require_tag = [&](uint64_t handle, Resource::Tag expected,
+                           luisa::string_view what) -> RWResource * {
+        if (handle == invalid_resource_handle) { return nullptr; }
+        auto *res = RWResource::try_get<RWResource>(handle);
+        if (res == nullptr) {
+            LUISA_ERROR("DStorageReadCommand {} handle {} is not a "
+                        "registered resource.",
+                        what, handle);
+        }
+        if (res->tag() != expected) {
+            LUISA_ERROR("DStorageReadCommand {} handle {} has resource "
+                        "tag {}, but {} is required.",
+                        what, handle,
+                        luisa::to_underlying(res->tag()),
+                        luisa::to_underlying(expected));
+        }
+        return res;
+    };
+    auto check_texture_region = [&](Resource::Tag expected, uint64_t handle,
+                                    uint level, uint32_t const *offset,
+                                    uint32_t const *size, luisa::string_view what) {
+        auto *res = require_tag(handle, expected, what);
+        if (res == nullptr) { return; }
+        auto *tex = static_cast<Texture *>(res);
+        auto any_zero = size[0] == 0u || size[1] == 0u || size[2] == 0u;
+        if (auto levels = tex->mip_levels(); levels != 0u && !any_zero) {
+            if (level >= levels) {
+                LUISA_ERROR("DStorageReadCommand {} handle {} addresses mip "
+                            "level {}, but the texture has {} level(s).",
+                            what, handle, level, levels);
+            }
+            auto mip = luisa::max(tex->size() >> level, 1u);
+            auto region_offset = uint3{offset[0], offset[1], offset[2]};
+            auto region_size = uint3{size[0], size[1], size[2]};
+            if (luisa::any(region_offset + region_size > mip)) {
+                LUISA_ERROR("DStorageReadCommand {} region ({} + {}) exceeds "
+                            "mip {} of handle {} (size {}).",
+                            what, region_offset, region_size, level, handle, mip);
+            }
+        }
+    };
+    auto check_buffer_range = [&](uint64_t handle, size_t offset, size_t size,
+                                  luisa::string_view what) {
+        auto *res = require_tag(handle, Resource::Tag::BUFFER, what);
+        if (res == nullptr) { return; }
+        auto *buffer = static_cast<Buffer *>(res);
+        if (auto bytes = buffer->size_bytes(); bytes != 0u) {
+            if (offset > bytes || size > bytes - offset) {
+                LUISA_ERROR("DStorageReadCommand {} (handle {}, offset {}, "
+                            "size {}) exceeds the buffer size {}.",
+                            what, handle, offset, size, bytes);
+            }
+        }
+    };
+    // Destination ranges recorded by the command currently being validated.
+    // They are merged into `dstorage_range_check` (the dispatch-wide set) once
+    // that command is done, so a *batch* may write the same bytes several
+    // times while an `UnorderedDestinations` batch may not (see
+    // `validate_dstorage_desc`).
+    luisa::vector<std::pair<uint64_t, Range>> dstorage_cmd_ranges;
+    auto dstorage_flush_cmd_ranges = [&] {
+        for (auto &&r : dstorage_cmd_ranges) {
+            dstorage_range_check.try_emplace(r.first).first->second.emplace_back(r.second);
+        }
+        dstorage_cmd_ranges.clear();
+    };
+    auto log_read_conflict = [](uint64_t handle, Range previous, Range current) {
+        LUISA_ERROR("Resource {} read conflict from range: ({}, {}) to ({}, {})",
+                    RWResource::get<RWResource>(handle)->get_name(),
+                    previous.min, previous.max, current.min, current.max);
+    };
+    // `same_command_overlap_is_error` is true for a single read (which owns one
+    // destination range) and for an `UnorderedDestinations` batch; an ordered
+    // batch keeps record semantics and may legitimately rewrite earlier bytes.
+    auto validate_dstorage_desc = [&](const DStorageReadCommand::Source &source,
+                                      const DStorageReadCommand::Request &request,
+                                      bool same_command_overlap_is_error) {
+        luisa::visit(
+            [&](auto const &t) {
+                using T = std::remove_cvref_t<decltype(t)>;
+                require_tag(t.handle,
+                            std::is_same_v<T, DStorageReadCommand::FileSource>
+                                ? Resource::Tag::DSTORAGE_FILE
+                                : Resource::Tag::DSTORAGE_PINNED_MEMORY,
+                            std::is_same_v<T, DStorageReadCommand::FileSource>
+                                ? "file source"
+                                : "pinned-memory source");
+                mark_handle(t.handle, Usage::READ, Range{});
+            },
+            source);
+        auto check_dst_range = [&](uint64_t handle, Range range) {
+            // A conflict with an earlier command of this dispatch is always an
+            // error: the two would race for the same bytes.
+            if (auto iter = dstorage_range_check.find(handle);
+                iter != dstorage_range_check.end()) {
+                for (auto &&i : iter->second) {
+                    if (Range::collide(i, range)) {
+                        log_read_conflict(handle, i, range);
+                    }
+                }
+            }
+            // A conflict inside the command being validated is only an error
+            // when the caller promised disjoint destinations.
+            if (same_command_overlap_is_error) {
+                for (auto &&i : dstorage_cmd_ranges) {
+                    if (i.first == handle && Range::collide(i.second, range)) {
+                        log_read_conflict(handle, i.second, range);
+                    }
+                }
+            }
+            dstorage_cmd_ranges.emplace_back(handle, range);
+        };
+        luisa::visit(
+            [&]<typename T>(T const &t) {
+                if constexpr (std::is_same_v<DStorageReadCommand::BufferRequest, T>) {
+                    check_buffer_range(t.handle, t.offset_bytes, t.size_bytes,
+                                       "buffer destination");
+                    mark_handle(t.handle, Usage::WRITE, Range{t.offset_bytes, t.size_bytes});
+                    check_dst_range(t.handle, Range{t.offset_bytes, t.size_bytes});
+                } else if constexpr (std::is_same_v<DStorageReadCommand::TextureRequest, T>) {
+                    check_texture_region(Resource::Tag::TEXTURE, t.handle, t.level,
+                                         t.offset, t.size, "texture destination");
+                    mark_handle(t.handle, Usage::WRITE, Range{t.level, 1});
+                    check_dst_range(t.handle, Range{t.level, 1});
+                } else if constexpr (std::is_same_v<DStorageReadCommand::MultiSubresourceTextureRequest, T>) {
+                    // A mip chain writes `level_count` whole subresources, one per level.
+                    auto *chain = require_tag(t.handle, Resource::Tag::TEXTURE,
+                                             "multi-subresource texture destination");
+                    auto chain_levels = chain == nullptr ? 0u :
+                                       static_cast<Texture *>(chain)->mip_levels();
+                    for (auto i = 0u; i < t.level_count; i++) {
+                        auto level = t.first_level + i;
+                        if (chain_levels != 0u && level >= chain_levels) [[unlikely]] {
+                            LUISA_ERROR_WITH_LOCATION(
+                                "DStorage mip-chain request covers level {} but the texture "
+                                "has {} level(s).",
+                                level, chain_levels);
+                        }
+                        mark_handle(t.handle, Usage::WRITE, Range{level, 1});
+                        check_dst_range(t.handle, Range{level, 1});
+                    }
+                } else if constexpr (std::is_same_v<DStorageReadCommand::SparseTileRequest, T>) {
+                    auto *sparse = require_tag(t.handle, Resource::Tag::SPARSE_TEXTURE,
+                                              "sparse-tile texture destination");
+                    auto sparse_levels = sparse == nullptr ? 0u :
+                                        static_cast<Texture *>(sparse)->mip_levels();
+                    if (sparse_levels != 0u && t.level >= sparse_levels) [[unlikely]] {
+                        LUISA_ERROR_WITH_LOCATION(
+                            "DStorage sparse-tile request addresses level {} but the "
+                            "texture has {} level(s).",
+                            t.level, sparse_levels);
+                    }
+                    mark_handle(t.handle, Usage::WRITE, Range{t.level, 1});
+                    check_dst_range(t.handle, Range{t.level, 1});
+                }
+            },
+            request);
+    };
+
     switch (static_cast<CustomCommand *>(cmd)->custom_cmd_uuid()) {
         case to_underlying(CustomCommandUUID::RASTER_CLEAR_DEPTH): {
             auto c = static_cast<ClearDepthCommand *>(cmd);
@@ -395,121 +565,30 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
             }
             mark_handle(c->handle(), Usage::READ, Range{});
         } break;
-        case to_underlying(CustomCommandUUID::DSTORAGE_READ): {
-            auto c = static_cast<DStorageReadCommand *>(cmd);
-            // The source and destination handles must be registered resources
-            // of the matching kind, and the addressed range must fit inside the
-            // resource.  Byte sizes / mip counts are only checked when the
-            // creating call recorded them (see `lc::validation::Buffer` /
-            // `lc::validation::Texture`).
-            auto require_tag = [&](uint64_t handle, Resource::Tag expected,
-                                   luisa::string_view what) -> RWResource * {
-                if (handle == invalid_resource_handle) { return nullptr; }
-                auto *res = RWResource::try_get<RWResource>(handle);
-                if (res == nullptr) {
-                    LUISA_ERROR("DStorageReadCommand {} handle {} is not a "
-                                "registered resource.",
-                                what, handle);
-                }
-                if (res->tag() != expected) {
-                    LUISA_ERROR("DStorageReadCommand {} handle {} has resource "
-                                "tag {}, but {} is required.",
-                                what, handle,
-                                luisa::to_underlying(res->tag()),
-                                luisa::to_underlying(expected));
-                }
-                return res;
-            };
-            auto check_texture_region = [&](Resource::Tag expected, uint64_t handle,
-                                            uint level, uint32_t const *offset,
-                                            uint32_t const *size, luisa::string_view what) {
-                auto *res = require_tag(handle, expected, what);
-                if (res == nullptr) { return; }
-                auto *tex = static_cast<Texture *>(res);
-                auto any_zero = size[0] == 0u || size[1] == 0u || size[2] == 0u;
-                if (auto levels = tex->mip_levels(); levels != 0u && !any_zero) {
-                    if (level >= levels) {
-                        LUISA_ERROR("DStorageReadCommand {} handle {} addresses mip "
-                                    "level {}, but the texture has {} level(s).",
-                                    what, handle, level, levels);
-                    }
-                    auto mip = luisa::max(tex->size() >> level, 1u);
-                    auto region_offset = uint3{offset[0], offset[1], offset[2]};
-                    auto region_size = uint3{size[0], size[1], size[2]};
-                    if (luisa::any(region_offset + region_size > mip)) {
-                        LUISA_ERROR("DStorageReadCommand {} region ({} + {}) exceeds "
-                                    "mip {} of handle {} (size {}).",
-                                    what, region_offset, region_size, level, handle, mip);
-                    }
-                }
-            };
-            auto check_buffer_range = [&](uint64_t handle, size_t offset, size_t size,
-                                          luisa::string_view what) {
-                auto *res = require_tag(handle, Resource::Tag::BUFFER, what);
-                if (res == nullptr) { return; }
-                auto *buffer = static_cast<Buffer *>(res);
-                if (auto bytes = buffer->size_bytes(); bytes != 0u) {
-                    if (offset > bytes || size > bytes - offset) {
-                        LUISA_ERROR("DStorageReadCommand {} (handle {}, offset {}, "
-                                    "size {}) exceeds the buffer size {}.",
-                                    what, handle, offset, size, bytes);
-                    }
-                }
-            };
-            auto check_range = [&](uint64_t handle, Range range) -> vstd::optional<std::pair<Range, Range>> {
-                auto add_range = vstd::scope_exit([&] {
-                    dstorage_range_check.try_emplace(handle).first->second.emplace_back(range);
-                });
-                auto iter = dstorage_range_check.find(handle);
-                if (iter == dstorage_range_check.end()) return {};
-                for (auto &&i : iter->second) {
-                    if (Range::collide(i, range)) return std::pair<Range, Range>{i, range};
-                }
-                return {};
-            };
-            luisa::visit(
-                [&](auto t) {
-                    using T = std::remove_cvref_t<decltype(t)>;
-                    require_tag(t.handle,
-                                std::is_same_v<T, DStorageReadCommand::FileSource>
-                                    ? Resource::Tag::DSTORAGE_FILE
-                                    : Resource::Tag::DSTORAGE_PINNED_MEMORY,
-                                std::is_same_v<T, DStorageReadCommand::FileSource>
-                                    ? "file source"
-                                    : "pinned-memory source");
-                    mark_handle(t.handle, Usage::READ, Range{});
-                },
-                c->source());
-            auto log_error = [&](uint64_t handle, auto &&check_result) {
-                LUISA_ERROR("Resource {} read conflict from range: ({}, {}) to ({}, {})", RWResource::get<RWResource>(handle)->get_name(),
-                            check_result->first.min, check_result->first.max,
-                            check_result->second.min, check_result->second.max);
-            };
-            luisa::visit(
-                [&]<typename T>(T const &t) {
-                    if constexpr (std::is_same_v<DStorageReadCommand::BufferRequest, T>) {
-                        check_buffer_range(t.handle, t.offset_bytes, t.size_bytes,
-                                           "buffer destination");
-                        mark_handle(t.handle, Usage::WRITE, Range{t.offset_bytes, t.size_bytes});
-                        auto check_result = check_range(t.handle, Range{t.offset_bytes, t.size_bytes});
-                        if (check_result) [[unlikely]] {
-                            log_error(t.handle, check_result);
-                        }
-                    } else if constexpr (std::is_same_v<DStorageReadCommand::TextureRequest, T>) {
-                        check_texture_region(Resource::Tag::TEXTURE, t.handle, t.level,
-                                             t.offset, t.size, "texture destination");
-                        mark_handle(t.handle, Usage::WRITE, Range{t.level, 1});
-                        auto check_result = check_range(t.handle, Range{t.level, 1});
-                        if (check_result) [[unlikely]] {
-                            log_error(t.handle, check_result);
-                        }
-                    }
-                },
-                c->request());
 
-        } break;
-        case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
-        case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL): {
+    case to_underlying(CustomCommandUUID::DSTORAGE_READ): {
+        auto c = static_cast<DStorageReadCommand *>(cmd);
+        validate_dstorage_desc(c->source(), c->request(), true);
+        dstorage_flush_cmd_ranges();
+    } break;
+    case to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH): {
+        auto c = static_cast<DStorageReadBatchCommand *>(cmd);
+        // An `UnorderedDestinations` batch gives the backend permission to
+        // reorder (and, on some paths, re-submit) its transfers, so an
+        // overlapping destination range is a usage error there and has to be
+        // reported immediately; an ordered batch keeps record semantics.
+        auto same_command_overlap_is_error = c->unordered_destinations();
+        for (auto &&desc : c->requests()) {
+            validate_dstorage_desc(desc.source, desc.request,
+                                   same_command_overlap_is_error);
+        }
+        dstorage_flush_cmd_ranges();
+    } break;
+
+            case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
+            case to_underlying(CustomCommandUUID::VK_CUSTOM_DISPATCH):
+            case to_underlying(CustomCommandUUID::DX_CUSTOM_DISPATCH):
+            case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL): {
             auto c = static_cast<CustomDispatchCommand *>(cmd);
             CustomDispatchArgumentVisitor visitor{this};
             c->traverse_arguments(visitor);
@@ -676,6 +755,7 @@ void Stream::dispatch(DeviceInterface *dev, CommandList &cmd_list) {
                         Device::check_stream(handle(), StreamFunc::Graphics, custom_cmd->custom_cmd_uuid());
                         break;
                     case to_underlying(CustomCommandUUID::DSTORAGE_READ):
+                    case to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH):
                         Device::check_stream(handle(), StreamFunc::Custom, custom_cmd->custom_cmd_uuid());
                         break;
                     case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL):

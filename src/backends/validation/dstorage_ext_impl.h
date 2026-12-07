@@ -19,11 +19,34 @@ protected:
 
 public:
     Device *device() const noexcept override;
+    [[nodiscard]] bool configure(const DStorageConfig &config) noexcept override {
+        return _impl->configure(config);
+    }
+    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept override {
+        return _impl->query_capabilities();
+    }
     FileCreationInfo open_file_handle(luisa::string_view path) noexcept override;
+    FileCreationInfo open_file_handle(luisa::string_view path,
+                                      const DStorageFileOpenOption &option) noexcept override;
     void close_file_handle(uint64_t handle) noexcept override;
     PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept override;
     void unpin_host_memory(uint64_t handle) noexcept override;
+    HostMemoryInfo allocate_host_memory_handle(size_t size_bytes,
+                                               const DStorageHostMemoryOption &option) noexcept override;
+    void free_host_memory_handle(uint64_t handle) noexcept override;
     ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept override;
+    // Phase 3: asynchronous error reporting & flow control.  Pure forwarding -
+    // the validation layer has no per-stream state of its own here, and the
+    // handles it hands out are exactly the backend's (see
+    // `create_stream_handle`), so the wrapped extension resolves them directly.
+    void set_stream_error_callback(uint64_t stream_handle,
+                                   DStorageErrorCallback callback) noexcept override;
+    [[nodiscard]] DStorageErrorRecord poll_stream_last_error(
+        uint64_t stream_handle) noexcept override;
+    void cancel_stream_requests(uint64_t stream_handle,
+                                uint64_t mask, uint64_t value) noexcept override;
+    [[nodiscard]] DStorageQueueStatus query_stream_queue_status(
+        uint64_t stream_handle) const noexcept override;
     DStorageExtImpl(DStorageExt *ext, Device *self);
     /// Forward the backend's capability probe so callers behind the validation
     /// layer see the real answer (the base class only knows about `None`).
@@ -34,6 +57,15 @@ public:
                   Compression algorithm,
                   CompressionQuality quality,
                   luisa::vector<std::byte> &result) noexcept override;
+    /// Forward to the wrapped backend so a caller behind the validation layer gets
+    /// the same stateful compressor (and the same `nullptr` for an unsupported
+    /// algorithm) as on the real extension.
+    [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_compressor(
+        Compression algorithm,
+        CompressionQuality quality = CompressionQuality::Default,
+        uint32_t threads = 0u) noexcept override {
+        return _impl->create_compressor(algorithm, quality, threads);
+    }
 };
 
 }// namespace lc::validation
