@@ -467,6 +467,18 @@ create_spirv_codegen_post_restructure_pipeline() noexcept {
         return i.cleared_block_count > 0u ||
                i.removed_phi_incoming_count > 0u;
     });
+    // Wave 3b (A09): clearing an inactive payload can delete the only use of a
+    // callable argument, and interprocedural SCCP can fold a forwarded argument
+    // to a constant at every call site. In both cases the callee signature is
+    // now strictly larger than the exact call ABI the emitter plans, so the
+    // dead arguments must be dropped before SPIR-V parameter emission. This is
+    // deliberately placed before `mem2reg-post-restructure`: an argument that
+    // is still unused afterwards keeps a register-allocated aggregate alive.
+    pipeline.add("dead-arg-elim-post-restructure", [](xir::Module *m,
+                                                      xir::PassReport &r) {
+        auto i = xir::dead_arg_elim_pass_run_on_module(m, &r);
+        return i.removed_arg_count > 0u;
+    });
     pipeline.add("mem2reg-post-restructure", [](xir::Module *m,
                                                 xir::PassReport &r) {
         auto i = xir::mem2reg_pass_run_on_module(m, &r);

@@ -90,11 +90,31 @@ DeadArgElimInfo dead_arg_elim_pass_run_on_function(FunctionDefinition *def) noex
 
 DeadArgElimInfo dead_arg_elim_pass_run_on_module(Module *module, PassReport *report) noexcept {
     DeadArgElimInfo info;
+    // Removing an argument is only observable through the call sites of the
+    // function that lost it. A transitive dead chain such as
+    // `caller(x) -> callee(x)` therefore needs one sweep per call-graph level
+    // when `callee` is visited after `caller`: the first sweep makes the
+    // argument of `callee` unused, and only the next sweep can observe that the
+    // forwarding use inside `caller` disappeared. Iterate the module sweep to a
+    // fixed point so one invocation performs the complete elimination instead of
+    // leaving the caller's argument pinned until some later unrelated pass run.
+    // The per-function pass keeps its single-function contract.
     if (module != nullptr) {
-        for (auto f : module->function_list()) {
-            if (auto def = f->definition()) {
-                detail::dead_arg_elim_pass_on_function_def(def, info);
+        // The lattice only grows (arguments are never re-added) and every
+        // productive iteration removes at least one argument, so the loop is
+        // bounded by the total argument count. Keep an explicit defensive bound
+        // for malformed modules that would otherwise loop forever.
+        constexpr size_t max_sweep_count = 64u;
+        for (auto sweep = size_t{0u}; sweep < max_sweep_count; ++sweep) {
+            auto removed_before = info.removed_arg_count;
+            for (auto f : module->function_list()) {
+                if (auto def = f->definition()) {
+                    detail::dead_arg_elim_pass_on_function_def(def, info);
+                }
             }
+            // No argument was removed in this sweep: no call site changed, so no
+            // other definition can have become unused transitively.
+            if (info.removed_arg_count == removed_before) { break; }
         }
     }
     if (report != nullptr) {

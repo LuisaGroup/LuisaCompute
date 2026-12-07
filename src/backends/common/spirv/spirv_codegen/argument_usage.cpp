@@ -12,7 +12,10 @@
 #include <luisa/xir/function.h>
 #include <luisa/xir/instruction.h>
 #include <luisa/xir/instructions/call.h>
+#include <luisa/xir/instructions/gep.h>
+#include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/resource.h>
+#include <luisa/xir/instructions/store.h>
 #include <luisa/xir/module.h>
 
 namespace lc::spirv {
@@ -49,6 +52,41 @@ function_argument_analysis_of(
     LUISA_ERROR_WITH_LOCATION(
         "SPIR-V argument analysis lookup received an argument not owned by "
         "the queried function.");
+}
+
+// A callable pointer parameter is reached through an arbitrary GEP chain in the
+// callee body (`gep(ref, i)`, `gep(gep(ref, i), j)`, ...), and a call site can
+// forward such a derived pointer to the next callable. Usage tracking must name
+// the argument that owns the storage, not the derived pointer, otherwise a
+// reference parameter written only through `gep(ref, i)` would look unused and
+// its caller would be analyzed as read-only.
+//
+// The walk is bounded and only follows pointer derivations exact codegen also
+// represents (`GEPInst::base()`). Anything else - a local/shared allocation, a
+// resource descriptor, a constant, or a malformed cyclic pointer graph - is not
+// an argument reference and yields `nullptr`, which callers treat as "no
+// argument-local usage".
+[[nodiscard]] const xir::Argument *resolve_argument_root(
+    const xir::Function *function, const xir::Value *value) noexcept {
+    constexpr size_t max_derivation_depth = 64u;
+    auto *current = value;
+    for (auto depth = size_t{0u};
+         current != nullptr && depth < max_derivation_depth;
+         ++depth) {
+        if (current->isa<xir::Argument>()) {
+            auto *argument = static_cast<const xir::Argument *>(current);
+            // An argument of an unrelated function is not a value of this
+            // function's domain (malformed cross-function SSA); never let it
+            // contribute usage to a slot of the analyzed function.
+            return function != nullptr &&
+                           argument->parent_function() == function ?
+                       argument :
+                       nullptr;
+        }
+        if (!current->isa<xir::GEPInst>()) { return nullptr; }
+        current = static_cast<const xir::GEPInst *>(current)->base();
+    }
+    return nullptr;
 }
 
 }// namespace
@@ -344,15 +382,15 @@ analyze_spirv_function_argument_usage(
                             if (argument_index >= count) { break; }
                             auto *actual_value =
                                 call->argument(argument_index++);
-                            if (actual_value == nullptr ||
-                                !actual_value->isa<xir::Argument>()) {
-                                continue;
-                            }
-                            auto *actual = static_cast<
-                                const xir::Argument *>(actual_value);
-                            if (actual->parent_function() != function) {
-                                continue;
-                            }
+                            // A forwarded pointer actual names the caller
+                            // argument that owns the storage. Resolving it here
+                            // is what lets a write through `gep(ref, i)` reach
+                            // the caller's reference parameter; a direct
+                            // argument actual resolves to itself, keeping the
+                            // dependency (and its statistics) identical.
+                            auto *actual = resolve_argument_root(
+                                function, actual_value);
+                            if (actual == nullptr) { continue; }
                             dependencies[formal].emplace_back(
                                 ArgumentDependency{
                                     .caller = function,
@@ -466,6 +504,47 @@ analyze_spirv_function_argument_usage(
                             static_cast<void>(add_usage(
                                 function, instruction->operand(0u),
                                 Usage::READ_WRITE));
+                            // An atomic through a pointer derived from a
+                            // reference parameter reads and writes that
+                            // argument's storage. The direct operand path above
+                            // only names arguments that are the atomic target
+                            // themselves, so resource arguments keep their
+                            // exact previous treatment.
+                            if (auto *pointer = instruction->operand(0u);
+                                pointer != nullptr &&
+                                pointer->isa<xir::GEPInst>()) {
+                                if (auto *root = resolve_argument_root(
+                                        function, pointer);
+                                    root != nullptr && root->is_reference()) {
+                                    static_cast<void>(add_usage(
+                                        function, root, Usage::READ_WRITE));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case xir::DerivedInstructionTag::LOAD: {
+                        auto *load = static_cast<
+                            const xir::LoadInst *>(instruction);
+                        // Plain loads only address local/shared memory and
+                        // reference parameters in native SPIR-V XIR; resource
+                        // reads are RESOURCE_READ and stay on that path.
+                        if (auto *root = resolve_argument_root(
+                                function, load->variable());
+                            root != nullptr && root->is_reference()) {
+                            static_cast<void>(
+                                add_usage(function, root, Usage::READ));
+                        }
+                        break;
+                    }
+                    case xir::DerivedInstructionTag::STORE: {
+                        auto *store = static_cast<
+                            const xir::StoreInst *>(instruction);
+                        if (auto *root = resolve_argument_root(
+                                function, store->variable());
+                            root != nullptr && root->is_reference()) {
+                            static_cast<void>(
+                                add_usage(function, root, Usage::WRITE));
                         }
                         break;
                     }

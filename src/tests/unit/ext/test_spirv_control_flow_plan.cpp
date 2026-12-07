@@ -16,15 +16,23 @@
 #include <spirv-tools/libspirv.hpp>
 
 #include <luisa/ast/type_registry.h>
+#include <luisa/dsl/dispatch_indirect.h>
 #include <luisa/dsl/sugar.h>
+#include <luisa/xir/argument.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/instructions/branch.h>
+#include <luisa/xir/instructions/call.h>
+#include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/if.h>
 #include <luisa/xir/instructions/indexed_branch.h>
+#include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/loop.h>
 #include <luisa/xir/instructions/phi.h>
+#include <luisa/xir/instructions/resource.h>
+#include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/switch.h>
 #include <luisa/xir/instructions/unreachable.h>
+#include <luisa/xir/metadata/signature_constraint.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/passes/mem2reg.h>
 #include <luisa/xir/verifier.h>
@@ -669,6 +677,60 @@ create_simple_counted_loop(SimpleLoopHeaderShape shape,
     fixture->body = body;
     fixture->merge = merge;
     return fixture;
+}
+
+// Named interface variables whose `OpName` starts with `prefix`. Buffer
+// properties are named `_buf_<ast-uid>`, so a prefix match keeps these checks
+// independent of the exact AST variable numbering of a fixture.
+[[nodiscard]] luisa::vector<std::pair<luisa::string, uint32_t>>
+spirv_named_variables_with_prefix(
+    luisa::span<const uint32_t> words,
+    luisa::string_view prefix) noexcept {
+    luisa::vector<std::pair<luisa::string, uint32_t>> result;
+    for (auto offset = size_t{5u}; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) {
+            break;
+        }
+        auto opcode = static_cast<spv::Op>(words[offset] & 0xffffu);
+        if (opcode == spv::Op::OpName && word_count >= 3u) {
+            auto *bytes = reinterpret_cast<const char *>(
+                words.data() + offset + 2u);
+            auto capacity = (word_count - 2u) * sizeof(uint32_t);
+            auto length = size_t{0u};
+            while (length < capacity && bytes[length] != '\0') {
+                ++length;
+            }
+            luisa::string_view name{bytes, length};
+            if (name.size() >= prefix.size() &&
+                name.substr(0u, prefix.size()) == prefix) {
+                result.emplace_back(
+                    luisa::string{name}, words[offset + 1u]);
+            }
+        }
+        offset += word_count;
+    }
+    return result;
+}
+
+[[nodiscard]] bool spirv_variable_has_decoration(
+    luisa::span<const uint32_t> words, uint32_t id,
+    spv::Decoration decoration) noexcept {
+    for (auto offset = size_t{5u}; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) {
+            break;
+        }
+        auto opcode = static_cast<spv::Op>(words[offset] & 0xffffu);
+        if (opcode == spv::Op::OpDecorate && word_count >= 3u &&
+            words[offset + 1u] == id &&
+            words[offset + 2u] ==
+                static_cast<uint32_t>(decoration)) {
+            return true;
+        }
+        offset += word_count;
+    }
+    return false;
 }
 
 }// namespace
@@ -3493,5 +3555,396 @@ int main(int argc, char *argv[]) {
         expect(decision.unroll()) << decision.reason.c_str();
         expect(eq(decision.trip_count, 8u));
         expect(decision.mask == spv::LoopControlMask::Unroll);
+    };
+
+    // ---- Wave 3b: A09 (post-restructure dead-arg-elim) ----------------------
+    "spirv_post_restructure_dead_arg_elim_drops_inactive_only_callable_arg"_test = [] {
+        Module module;
+        XIRBuilder builder;
+        auto *uint_type = Type::of<uint32_t>();
+        auto *zero = module.create_constant_zero(uint_type);
+
+        // `dead_val` is only used by the payload of a structural merge block
+        // that both `if` arms return past. Restructure keeps the merge identity
+        // (it belongs to the selection), but the payload has no ordinary
+        // predecessor, so `clear-spirv-inactive-payloads` deletes the only use
+        // of the argument.
+        auto *helper = module.create_callable(Type::of<void>());
+        helper->set_name("inactive_only_arg_helper");
+        auto *live_val = helper->create_value_argument(uint_type);
+        auto *dead_val = helper->create_value_argument(uint_type);
+        builder.set_insertion_point(helper->create_body_block());
+        auto *guard = builder.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_NOT_EQUAL,
+            {live_val, zero});
+        auto *selection = builder.if_(guard);
+        auto *true_arm = selection->create_true_block();
+        auto *false_arm = selection->create_false_block();
+        auto *dead_merge = selection->create_merge_block();
+        builder.set_insertion_point(true_arm);
+        builder.return_void();
+        builder.set_insertion_point(false_arm);
+        builder.return_void();
+        builder.set_insertion_point(dead_merge);
+        static_cast<void>(builder.call(
+            uint_type, ArithmeticOp::BINARY_ADD, {live_val, dead_val}));
+        builder.return_void();
+
+        // Signature-constrained definition: both arguments are unused, but the
+        // externally fixed ABI keeps every one of them.
+        auto *constrained = module.create_callable(Type::of<void>());
+        constrained->set_name("signature_constrained_helper");
+        static_cast<void>(
+            constrained->create_metadata<SignatureConstraintMD>());
+        static_cast<void>(
+            constrained->create_value_argument(uint_type));
+        static_cast<void>(
+            constrained->create_value_argument(uint_type));
+        builder.set_insertion_point(constrained->create_body_block());
+        builder.return_void();
+
+        // Argument-local metadata is part of the preserved ABI, while the
+        // unannotated sibling of the same definition is still removable.
+        auto *annotated = module.create_callable(Type::of<void>());
+        annotated->set_name("argument_metadata_helper");
+        auto *annotated_live = annotated->create_value_argument(uint_type);
+        auto *annotated_pinned = annotated->create_value_argument(uint_type);
+        static_cast<void>(
+            annotated->create_value_argument(uint_type));
+        annotated_pinned->add_comment("argument-local ABI metadata");
+        builder.set_insertion_point(annotated->create_body_block());
+        static_cast<void>(builder.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_NOT_EQUAL,
+            {annotated_live, zero}));
+        builder.return_void();
+
+        auto *kernel = module.create_kernel();
+        auto *live_source = kernel->create_value_argument(uint_type);
+        auto *dead_source = kernel->create_value_argument(uint_type);
+        builder.set_insertion_point(kernel->create_body_block());
+        auto *helper_call = builder.call(
+            nullptr, helper, {live_source, dead_source});
+        auto *constrained_call = builder.call(
+            nullptr, constrained, {live_source, dead_source});
+        auto *annotated_call = builder.call(
+            nullptr, annotated,
+            {live_source, dead_source, dead_source});
+        builder.return_void();
+        expect(xir_verify_module(&module).succeeded());
+
+        auto boundary =
+            spirv::create_spirv_codegen_post_restructure_pipeline();
+        [[maybe_unused]] auto stats = boundary.run(&module);
+
+        // A09: one pipeline invocation drops the argument whose only use was
+        // inside the cleared inactive payload, from the signature *and* from
+        // every call site.
+        auto helper_arguments = size_t{0u};
+        const xir::Argument *helper_argument = nullptr;
+        for (auto *argument : helper->arguments()) {
+            helper_argument = argument;
+            ++helper_arguments;
+        }
+        expect(eq(helper_arguments, 1u));
+        expect(helper_argument == live_val)
+            << "the live argument must survive in its original position";
+        expect(eq(helper_call->argument_count(), 1u));
+        expect(helper_call->argument(0u) == live_source);
+
+        // Safety guards are preserved: the constrained definition keeps its
+        // whole ABI, and an annotated argument is never removed even though an
+        // unannotated sibling of the same function is.
+        expect(eq(constrained->arguments().count_size(), 2u));
+        expect(eq(constrained_call->argument_count(), 2u));
+        expect(eq(annotated->arguments().count_size(), 2u));
+        expect(eq(annotated_call->argument_count(), 2u));
+        auto annotated_arguments = luisa::vector<const xir::Argument *>{};
+        for (auto *argument : annotated->arguments()) {
+            annotated_arguments.emplace_back(argument);
+        }
+        expect(eq(annotated_arguments.size(), 2u));
+        expect(annotated_arguments.front() == annotated_live);
+        expect(annotated_arguments.back() == annotated_pinned)
+            << "the annotated argument owns ABI metadata and must be retained";
+
+        expect(xir_verify_module(&module).succeeded());
+        expect(lc::spirv::validate_spirv_xir_codegen_dialect(&module)
+                   .succeeded());
+    };
+
+    // ---- Wave 3b: A10 (callable reference-argument usage) -------------------
+    "spirv_argument_usage_tracks_callable_reference_arguments"_test = [] {
+        Module module;
+        XIRBuilder builder;
+        auto *uint_type = Type::of<uint32_t>();
+        auto *array_type = Type::array(uint_type, 4u);
+        auto *zero = module.create_constant_zero(uint_type);
+
+        // Leaf callable: direct (non-GEP) load/store of its own reference
+        // parameters.
+        auto *c2 = module.create_callable(Type::of<void>());
+        c2->set_name("c2");
+        auto *c2_ro = c2->create_reference_argument(uint_type);
+        auto *c2_rw = c2->create_reference_argument(uint_type);
+        builder.set_insertion_point(c2->create_body_block());
+        auto *loaded = builder.load(uint_type, c2_ro);
+        builder.store(c2_rw, loaded);
+        builder.return_void();
+
+        // Relay callable: forwards GEP-derived pointers, so the storage owner
+        // usage can only be recovered by resolving the GEP chain.
+        auto *c1 = module.create_callable(Type::of<void>());
+        c1->set_name("c1");
+        auto *c1_ro = c1->create_reference_argument(array_type);
+        auto *c1_rw = c1->create_reference_argument(array_type);
+        builder.set_insertion_point(c1->create_body_block());
+        auto *ro_element = builder.gep(uint_type, c1_ro, {zero});
+        auto *rw_element = builder.gep(uint_type, c1_rw, {zero});
+        builder.call(nullptr, c2, {ro_element, rw_element});
+        builder.return_void();
+
+        // The kernel passes local allocations, which are not arguments of the
+        // caller and therefore contribute no caller-side dependency.
+        auto *kernel = module.create_kernel();
+        builder.set_insertion_point(kernel->create_body_block());
+        auto *local_ro = builder.alloca_local(array_type);
+        auto *local_rw = builder.alloca_local(array_type);
+        builder.call(nullptr, c1, {local_ro, local_rw});
+        builder.return_void();
+        expect(xir_verify_module(&module).succeeded());
+
+        auto analysis = lc::spirv::analyze_spirv_function_argument_usage(
+            &module);
+        // `Function`/`Argument` must name the XIR types: the AST also declares
+        // `luisa::compute::Function` in this translation unit.
+        auto usage_of = [&analysis](
+                            const xir::Function *function,
+                            const xir::Argument *argument) noexcept {
+            return lc::spirv::spirv_function_argument_usage_of(
+                analysis, function, argument);
+        };
+        auto has_usage = [](Usage usage, Usage flag) noexcept {
+            return (luisa::to_underlying(usage) &
+                    luisa::to_underlying(flag)) != 0u;
+        };
+
+        // The leaf callable names its direct reference parameters.
+        auto c2_ro_usage = usage_of(c2, c2_ro);
+        auto c2_rw_usage = usage_of(c2, c2_rw);
+        expect(has_usage(c2_ro_usage, Usage::READ));
+        expect(!has_usage(c2_ro_usage, Usage::WRITE))
+            << "a reference that is only loaded must never report WRITE";
+        expect(has_usage(c2_rw_usage, Usage::WRITE));
+
+        // A10: the write reaches the caller's reference parameter through the
+        // GEP actual of the call site, and the read stays read-only there.
+        auto c1_ro_usage = usage_of(c1, c1_ro);
+        auto c1_rw_usage = usage_of(c1, c1_rw);
+        expect(has_usage(c1_ro_usage, Usage::READ))
+            << "a GEP-derived read of a reference parameter is a read of the "
+               "owning argument";
+        expect(!has_usage(c1_ro_usage, Usage::WRITE));
+        expect(has_usage(c1_rw_usage, Usage::WRITE))
+            << "a GEP-derived store of a reference parameter is a write of the "
+               "owning argument";
+
+        // The kernel's local allocations are not arguments, so no kernel
+        // argument gains usage.
+        for (auto *argument : kernel->arguments()) {
+            expect(usage_of(kernel, argument) == Usage::NONE);
+        }
+    };
+
+    // ---- Wave 3b: A10 (exact-XIR NonWritable) -------------------------------
+    "spirv_nonwritable_respects_exact_xir_callable_usage_and_aliasing"_test = [] {
+        auto *uint_type = Type::of<uint32_t>();
+        auto *buffer_type = Type::buffer(uint_type);
+        auto has_usage = [](Usage usage, Usage flag) noexcept {
+            return (luisa::to_underlying(usage) &
+                    luisa::to_underlying(flag)) != 0u;
+        };
+        // Public AST usage of one kernel argument (the conservative contract the
+        // host synchronization and the descriptor type are derived from).
+        auto ast_usage_of = [](luisa::compute::Function ast_kernel, size_t index) noexcept {
+            auto arguments = ast_kernel.arguments();
+            return ast_kernel.variable_usage(arguments[index].uid());
+        };
+        auto named_buffers = [](luisa::span<const uint32_t> words) {
+            return spirv_named_variables_with_prefix(words, "_buf_");
+        };
+
+        // Case A: the AST still contains a store (so the public AST usage is
+        // READ_WRITE and the descriptor stays a UAV), while the exact XIR module
+        // only reads the buffer inside an outlined callable. The declaration is
+        // provably immutable, so it must carry `NonWritable` - and it must keep
+        // `Aliased`, because the memory can still be exported elsewhere.
+        {
+            Module module;
+            XIRBuilder builder;
+            auto *zero = module.create_constant_zero(uint_type);
+            auto *reader = module.create_callable(Type::of<void>());
+            reader->set_name("read_only_callee");
+            auto *reader_buffer =
+                reader->create_resource_argument(buffer_type);
+            builder.set_insertion_point(reader->create_body_block());
+            static_cast<void>(builder.call(
+                uint_type, ResourceReadOp::BUFFER_READ,
+                {reader_buffer, zero}));
+            builder.return_void();
+            auto *kernel = module.create_kernel();
+            auto *ro_buf = kernel->create_resource_argument(buffer_type);
+            builder.set_insertion_point(kernel->create_body_block());
+            builder.call(nullptr, reader, {ro_buf});
+            builder.return_void();
+            expect(xir_verify_module(&module).succeeded());
+
+            Kernel1D ast_kernel = [](BufferUInt buffer) noexcept {
+                // The AST keeps a write that the exact XIR no longer contains.
+                buffer.write(0u, 1u);
+            };
+            expect(has_usage(ast_usage_of(
+                                 ast_kernel.function()->function(), 0u),
+                             Usage::WRITE))
+                << "the fixture premise is an AST usage that still reports a "
+                   "write";
+            kernel->set_block_size(
+                ast_kernel.function()->function().block_size());
+            auto compiled = compile_exact_xir(
+                ast_kernel.function()->function(), &module);
+            auto words = luisa::span{compiled.spv_bin};
+            expect(validates(words));
+            auto buffers = named_buffers(words);
+            expect(eq(buffers.size(), 1u))
+                << "the fixture must emit exactly one user buffer descriptor";
+            if (buffers.size() == 1u) {
+                expect(spirv_variable_has_decoration(
+                    words, buffers.front().second,
+                    spv::Decoration::NonWritable))
+                    << "an exact-XIR read-only user buffer must be emitted as "
+                       "NonWritable even when the AST usage kept a dead write";
+                expect(spirv_variable_has_decoration(
+                    words, buffers.front().second,
+                    spv::Decoration::Aliased))
+                    << "a read-only user buffer must still be Aliased";
+            }
+        }
+
+        // Case B: an outlined callable reads `ro_buf` while writing `rw_buf`, so
+        // some user resource of the module is writable. Distinct declarations
+        // over one Vulkan memory object alias each other, therefore neither
+        // buffer may claim `NonWritable`.
+        {
+            Module module;
+            XIRBuilder builder;
+            auto *zero = module.create_constant_zero(uint_type);
+            auto *mixed = module.create_callable(Type::of<void>());
+            mixed->set_name("mixed_callee");
+            auto *mixed_ro = mixed->create_resource_argument(buffer_type);
+            auto *mixed_rw = mixed->create_resource_argument(buffer_type);
+            builder.set_insertion_point(mixed->create_body_block());
+            auto *value = builder.call(
+                uint_type, ResourceReadOp::BUFFER_READ, {mixed_ro, zero});
+            builder.call(ResourceWriteOp::BUFFER_WRITE,
+                         {mixed_rw, zero, value});
+            builder.return_void();
+            auto *kernel = module.create_kernel();
+            auto *ro_buf = kernel->create_resource_argument(buffer_type);
+            auto *rw_buf = kernel->create_resource_argument(buffer_type);
+            builder.set_insertion_point(kernel->create_body_block());
+            builder.call(nullptr, mixed, {ro_buf, rw_buf});
+            builder.return_void();
+            expect(xir_verify_module(&module).succeeded());
+
+            Kernel1D ast_kernel = [](BufferUInt ro, BufferUInt rw) noexcept {
+                static_cast<void>(ro.read(0u));
+                rw.write(0u, 1u);
+            };
+            expect(!has_usage(ast_usage_of(
+                                  ast_kernel.function()->function(), 0u),
+                              Usage::WRITE))
+                << "the read-only argument must not be writable in the AST";
+            kernel->set_block_size(
+                ast_kernel.function()->function().block_size());
+            auto compiled = compile_exact_xir(
+                ast_kernel.function()->function(), &module);
+            auto words = luisa::span{compiled.spv_bin};
+            expect(validates(words));
+            auto buffers = named_buffers(words);
+            expect(eq(buffers.size(), 2u));
+            for (auto &&[name, id] : buffers) {
+                expect(!spirv_variable_has_decoration(
+                    words, id, spv::Decoration::NonWritable))
+                    << name.c_str()
+                    << " must not be NonWritable while another user resource "
+                       "of the same module is written";
+                expect(spirv_variable_has_decoration(
+                    words, id, spv::Decoration::Aliased))
+                    << name.c_str() << " must stay Aliased";
+            }
+        }
+
+        // Case C: the kernel only reads `ro_buf` directly, but it authors the
+        // indirect-dispatch buffer. That authored buffer is a user resource too
+        // and may be an imported alias of `ro_buf` (the runtime explicitly
+        // supports importing the dispatch buffer as a buffer view), so the exact
+        // XIR write must suppress `NonWritable` on the read-only declaration.
+        // This is the host-side equivalent of
+        // `vk_user_compute_indirect_author_buffer_alias_contract`.
+        {
+            Module module;
+            XIRBuilder builder;
+            auto *zero = module.create_constant_zero(uint_type);
+            auto *one = module.create_constant_one(uint_type);
+            auto *reader = module.create_callable(Type::of<void>());
+            reader->set_name("read_only_callee");
+            auto *reader_buffer =
+                reader->create_resource_argument(buffer_type);
+            builder.set_insertion_point(reader->create_body_block());
+            static_cast<void>(builder.call(
+                uint_type, ResourceReadOp::BUFFER_READ,
+                {reader_buffer, zero}));
+            builder.return_void();
+            auto *kernel = module.create_kernel();
+            auto *ro_buf = kernel->create_resource_argument(buffer_type);
+            auto *commands = kernel->create_reference_argument(
+                Type::of<IndirectDispatchBuffer>());
+            builder.set_insertion_point(kernel->create_body_block());
+            builder.call(nullptr, reader, {ro_buf});
+            builder.call(ResourceWriteOp::INDIRECT_DISPATCH_SET_COUNT,
+                         {commands, one});
+            builder.return_void();
+            expect(xir_verify_module(&module).succeeded());
+
+            // The indirect-dispatch buffer is a reference argument, not an
+            // `is_resource()` argument, so this write can only be seen through
+            // the exact-XIR analysis.
+            auto analysis = lc::spirv::analyze_spirv_function_argument_usage(
+                &module);
+            expect(has_usage(lc::spirv::spirv_function_argument_usage_of(
+                                 analysis, kernel, commands),
+                             Usage::WRITE))
+                << "an authored indirect-dispatch buffer must report WRITE";
+
+            Kernel1D ast_kernel = [](BufferUInt ro,
+                                     Var<IndirectDispatchBuffer> commands) noexcept {
+                commands.set_dispatch_count(1u);
+                static_cast<void>(ro.read(0u));
+            };
+            kernel->set_block_size(
+                ast_kernel.function()->function().block_size());
+            auto compiled = compile_exact_xir(
+                ast_kernel.function()->function(), &module);
+            auto words = luisa::span{compiled.spv_bin};
+            expect(validates(words));
+            auto buffers = named_buffers(words);
+            expect(!buffers.empty());
+            for (auto &&[name, id] : buffers) {
+                expect(!spirv_variable_has_decoration(
+                    words, id, spv::Decoration::NonWritable))
+                    << name.c_str()
+                    << " must not be NonWritable while the module authors the "
+                       "indirect-dispatch buffer";
+            }
+        }
     };
 }

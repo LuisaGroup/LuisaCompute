@@ -4338,6 +4338,425 @@ void reg_sccp() {
         expect(!sccp_pass_run_on_module(nullptr, &report).changed());
         expect(report.entries().size() == 2u);
     };
+
+    // ---- interprocedural sccp (IPSCCP) ----
+    // The module entry point solves one module-wide lattice: a closed internal
+    // callable receives the meet of its call-site arguments and propagates the
+    // meet of its reachable return values back into every executable caller.
+
+    "sccp_interprocedural_propagates_constant_arg_and_return"_test = [] {
+        Module m;
+        auto *callee = m.create_callable(Type::of<uint>());
+        auto *argument = callee->create_value_argument(Type::of<uint>());
+        auto *callee_body = callee->create_body_block();
+        uint32_t two_value = 2u;
+        uint32_t three_value = 3u;
+        uint32_t four_value = 4u;
+        uint32_t seven_value = 7u;
+        uint32_t fourteen_value = 14u;
+        auto *two = m.create_constant(Type::of<uint>(), &two_value);
+        auto *three = m.create_constant(Type::of<uint>(), &three_value);
+        auto *four = m.create_constant(Type::of<uint>(), &four_value);
+        auto *seven = m.create_constant(Type::of<uint>(), &seven_value);
+        auto *fourteen =
+            m.create_constant(Type::of<uint>(), &fourteen_value);
+        XIRBuilder b;
+        b.set_insertion_point(callee_body);
+        auto *sum = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_ADD, {argument, four});
+        auto *callee_ret = b.return_(sum);
+
+        BasicBlock *kernel_body;
+        auto *kernel = make_kernel_with_body(m, kernel_body);
+        auto *then_block = kernel->create_basic_block();
+        auto *else_block = kernel->create_basic_block();
+        b.set_insertion_point(kernel_body);
+        auto *first = b.call(Type::of<uint>(), callee, {three});
+        auto *second = b.call(Type::of<uint>(), callee, {three});
+        auto *doubled = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_MUL, {second, two});
+        auto *is_seven = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_EQUAL, {first, seven});
+        auto *sink = b.alloca_local(Type::of<uint>());
+        auto *store = b.store(sink, first);
+        auto *doubled_store = b.store(sink, doubled);
+        b.cond_br(is_seven, then_block, else_block);
+        b.set_insertion_point(then_block);
+        b.return_void();
+        b.set_insertion_point(else_block);
+        b.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        // Folding removes the folded instructions, so keep them alive to observe
+        // their final linkage without reading freed memory.
+        auto sum_lock = sum->lock();
+        auto doubled_lock = doubled->lock();
+        auto is_seven_lock = is_seven->lock();
+        auto info = sccp_pass_run_on_module(&m);
+
+        // The formal argument is replaced by the unique call-site constant, and
+        // `arg + 4u` folds to the module-uniqued `7u`.
+        expect(argument->use_list().empty());
+        expect(callee_ret->return_value()->isa<Constant>());
+        expect(static_cast<Constant *>(callee_ret->return_value())->as<uint>() ==
+               7u);
+        expect(!static_cast<Instruction *>(sum_lock.get())->is_linked());
+        // Both call results are the known constant `7u`; the call instructions
+        // themselves survive because a callee may have side effects.
+        expect(first->is_linked());
+        expect(second->is_linked());
+        expect(first->use_list().empty());
+        expect(second->use_list().empty());
+        expect(store->value() == seven);
+        // `res * 2u` folds to `14u` through the propagated call result.
+        expect(doubled_store->value() == fourteen);
+        expect(!static_cast<Instruction *>(doubled_lock.get())->is_linked());
+        expect(!static_cast<Instruction *>(is_seven_lock.get())->is_linked());
+        // The conditional branch on `7u == 7u` collapses onto the true edge.
+        expect(kernel_body->terminator()->isa<BranchInst>());
+        expect(static_cast<BranchInst *>(kernel_body->terminator())
+                   ->target_block() == then_block);
+        expect(info.removed_branch_count == 1u);
+        expect(info.folded_inst_count >= 5u);
+        expect(xir_verify_module(&m).succeeded());
+
+        // The signature owner is dead_arg_elim: SCCP only removes the uses.
+        auto dead_arg_info = dead_arg_elim_pass_run_on_module(&m);
+        expect(dead_arg_info.removed_arg_count == 1u);
+        expect(callee->arguments().empty());
+        expect(first->argument_count() == 0u);
+        expect(second->argument_count() == 0u);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "sccp_interprocedural_conflicting_call_args_do_not_fold"_test = [] {
+        Module m;
+        auto *callee = m.create_callable(Type::of<uint>());
+        auto *argument = callee->create_value_argument(Type::of<uint>());
+        auto *callee_body = callee->create_body_block();
+        uint32_t three_value = 3u;
+        uint32_t five_value = 5u;
+        auto *one = m.create_constant_one(Type::of<uint>());
+        auto *three = m.create_constant(Type::of<uint>(), &three_value);
+        auto *five = m.create_constant(Type::of<uint>(), &five_value);
+        XIRBuilder b;
+        b.set_insertion_point(callee_body);
+        auto *sum = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_ADD, {argument, one});
+        auto *callee_ret = b.return_(sum);
+
+        BasicBlock *kernel_body;
+        auto *kernel = make_kernel_with_body(m, kernel_body);
+        b.set_insertion_point(kernel_body);
+        auto *first = b.call(Type::of<uint>(), callee, {three});
+        auto *second = b.call(Type::of<uint>(), callee, {five});
+        auto *total = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_ADD, {first, second});
+        auto *sink = b.alloca_local(Type::of<uint>());
+        auto *store = b.store(sink, total);
+        b.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto info = sccp_pass_run_on_module(&m);
+
+        // `3u` and `5u` meet to BOTTOM: neither the argument, nor the return
+        // value, nor the caller arithmetic may collapse to a constant.
+        expect(info.folded_inst_count == 0u);
+        expect(info.removed_branch_count == 0u);
+        expect(callee->arguments().count_size() == 1u);
+        expect(!argument->use_list().empty());
+        expect(sum->is_linked());
+        expect(callee_ret->return_value() == sum);
+        expect(first->is_linked());
+        expect(second->is_linked());
+        expect(total->is_linked());
+        expect(store->value() == total);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "sccp_interprocedural_conflicting_returns_do_not_fold"_test = [] {
+        Module m;
+        auto *callee = m.create_callable(Type::of<uint>());
+        auto *condition = callee->create_value_argument(Type::of<bool>());
+        auto *callee_body = callee->create_body_block();
+        auto *true_block = callee->create_basic_block();
+        auto *false_block = callee->create_basic_block();
+        uint32_t two_value = 2u;
+        auto *one = m.create_constant_one(Type::of<uint>());
+        auto *two = m.create_constant(Type::of<uint>(), &two_value);
+        XIRBuilder b;
+        b.set_insertion_point(callee_body);
+        auto *cond_br = b.cond_br(condition, true_block, false_block);
+        b.set_insertion_point(true_block);
+        auto *ret_one = b.return_(one);
+        b.set_insertion_point(false_block);
+        auto *ret_two = b.return_(two);
+
+        BasicBlock *kernel_body;
+        auto *kernel = make_kernel_with_body(m, kernel_body);
+        // Dynamic predicate: the kernel argument is opaque, so both return
+        // instructions stay reachable and the return lattice meets to BOTTOM.
+        auto *predicate = kernel->create_value_argument(Type::of<bool>());
+        b.set_insertion_point(kernel_body);
+        auto *call = b.call(Type::of<uint>(), callee, {predicate});
+        auto *sink = b.alloca_local(Type::of<uint>());
+        auto *store = b.store(sink, call);
+        b.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto info = sccp_pass_run_on_module(&m);
+
+        expect(info.folded_inst_count == 0u);
+        expect(info.removed_branch_count == 0u);
+        expect(callee_body->terminator() == cond_br);
+        expect(ret_one->return_value() == one);
+        expect(ret_two->return_value() == two);
+        expect(call->is_linked());
+        expect(store->value() == call);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "sccp_interprocedural_preserves_side_effecting_call_returning_constant"_test = [] {
+        Module m;
+        auto *buffer_type = Type::buffer(Type::of<uint>());
+        auto *callee = m.create_callable(Type::of<uint>());
+        auto *buffer_argument = callee->create_resource_argument(buffer_type);
+        auto *value_argument = callee->create_value_argument(Type::of<uint>());
+        auto *callee_body = callee->create_body_block();
+        uint32_t forty_one_value = 41u;
+        uint32_t forty_two_value = 42u;
+        auto *zero = m.create_constant_zero(Type::of<uint>());
+        auto *one = m.create_constant_one(Type::of<uint>());
+        auto *forty_one =
+            m.create_constant(Type::of<uint>(), &forty_one_value);
+        auto *forty_two =
+            m.create_constant(Type::of<uint>(), &forty_two_value);
+        XIRBuilder b;
+        b.set_insertion_point(callee_body);
+        // The callee writes through its resource argument: the call is not pure.
+        auto *write = b.call(
+            ResourceWriteOp::BUFFER_WRITE,
+            {buffer_argument, zero, value_argument});
+        auto *incremented = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_ADD, {value_argument, one});
+        auto *callee_ret = b.return_(incremented);
+
+        BasicBlock *kernel_body;
+        auto *kernel = make_kernel_with_body(m, kernel_body);
+        auto *kernel_buffer = kernel->create_resource_argument(buffer_type);
+        b.set_insertion_point(kernel_body);
+        auto *call = b.call(
+            Type::of<uint>(), callee, {kernel_buffer, forty_one});
+        auto *sink = b.alloca_local(Type::of<uint>());
+        auto *store = b.store(sink, call);
+        b.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto incremented_lock = incremented->lock();
+        auto info = sccp_pass_run_on_module(&m);
+
+        // The constant result reaches the caller, but the call itself is kept so
+        // the buffer write still happens.
+        expect(store->value() == forty_two);
+        expect(!static_cast<Instruction *>(incremented_lock.get())->is_linked());
+        expect(call->is_linked());
+        expect(call->argument_count() == 2u);
+        expect(write->is_linked());
+        expect(callee_ret->return_value()->isa<Constant>());
+        // Resource arguments are memory identities: never folded, never dropped.
+        expect(buffer_argument->is_linked());
+        expect(buffer_argument->type() == buffer_type);
+        expect(callee->arguments().count_size() == 2u);
+        expect(info.folded_inst_count >= 2u);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "sccp_interprocedural_respects_signature_constraint_and_kernel_args"_test = [] {
+        Module m;
+        auto *callee = m.create_callable(Type::of<uint>());
+        static_cast<void>(callee->create_metadata<SignatureConstraintMD>());
+        auto *argument = callee->create_value_argument(Type::of<uint>());
+        auto *callee_body = callee->create_body_block();
+        uint32_t five_value = 5u;
+        auto *five = m.create_constant(Type::of<uint>(), &five_value);
+        XIRBuilder b;
+        b.set_insertion_point(callee_body);
+        auto *callee_ret = b.return_(argument);
+
+        BasicBlock *kernel_body;
+        auto *kernel = make_kernel_with_body(m, kernel_body);
+        auto *kernel_argument = kernel->create_value_argument(Type::of<uint>());
+        b.set_insertion_point(kernel_body);
+        auto *call = b.call(Type::of<uint>(), callee, {five});
+        auto *mixed = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_ADD, {kernel_argument, five});
+        auto *sink = b.alloca_local(Type::of<uint>());
+        auto *call_store = b.store(sink, call);
+        auto *mixed_store = b.store(sink, mixed);
+        b.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto info = sccp_pass_run_on_module(&m);
+
+        // A signature-constrained callable owns an externally fixed ABI: its
+        // formal arguments stay opaque even when every call site passes a
+        // constant, so nothing may be folded.
+        expect(info.folded_inst_count == 0u);
+        expect(argument->use_list().count_size() == 1u);
+        expect(callee_ret->return_value() == argument);
+        expect(callee->arguments().count_size() == 1u);
+        expect(call_store->value() == call);
+        expect(call->is_linked());
+        // Kernel arguments are entry-point ABI values and stay opaque as well.
+        expect(kernel_argument->use_list().count_size() == 1u);
+        expect(mixed->is_linked());
+        expect(mixed_store->value() == mixed);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "sccp_interprocedural_handles_multi_hop_and_recursion_and_unreachable_callable"_test = [] {
+        Module m;
+        uint32_t five_value = 5u;
+        uint32_t ten_value = 10u;
+        uint32_t fifteen_value = 15u;
+        auto *five = m.create_constant(Type::of<uint>(), &five_value);
+        auto *ten = m.create_constant(Type::of<uint>(), &ten_value);
+        auto *fifteen =
+            m.create_constant(Type::of<uint>(), &fifteen_value);
+        auto *one = m.create_constant_one(Type::of<uint>());
+        XIRBuilder b;
+
+        // g(y) { return y; }
+        auto *g = m.create_callable(Type::of<uint>());
+        auto *g_argument = g->create_value_argument(Type::of<uint>());
+        auto *g_body = g->create_body_block();
+        b.set_insertion_point(g_body);
+        auto *g_ret = b.return_(g_argument);
+
+        // f(x) { return g(x + 5u); }
+        auto *f = m.create_callable(Type::of<uint>());
+        auto *f_argument = f->create_value_argument(Type::of<uint>());
+        auto *f_body = f->create_body_block();
+        b.set_insertion_point(f_body);
+        auto *shifted = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_ADD, {f_argument, five});
+        auto *forwarded = b.call(Type::of<uint>(), g, {shifted});
+        auto *f_ret = b.return_(forwarded);
+
+        // rec(n) { if (n < 1u) return n; return rec(n - 1u); }
+        auto *rec = m.create_callable(Type::of<uint>());
+        auto *rec_argument = rec->create_value_argument(Type::of<uint>());
+        auto *rec_body = rec->create_body_block();
+        auto *rec_base = rec->create_basic_block();
+        auto *rec_step = rec->create_basic_block();
+        b.set_insertion_point(rec_body);
+        auto *is_base = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_LESS, {rec_argument, one});
+        auto *rec_cond_br = b.cond_br(is_base, rec_base, rec_step);
+        b.set_insertion_point(rec_base);
+        auto *rec_base_ret = b.return_(rec_argument);
+        b.set_insertion_point(rec_step);
+        auto *decremented = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_SUB, {rec_argument, one});
+        auto *recursive_call = b.call(Type::of<uint>(), rec, {decremented});
+        b.return_(recursive_call);
+
+        // dead() { return 5u + 5u; } has no call sites and must stay untouched.
+        auto *dead = m.create_callable(Type::of<uint>());
+        auto *dead_body = dead->create_body_block();
+        b.set_insertion_point(dead_body);
+        auto *dead_sum = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_ADD, {five, five});
+        auto *dead_ret = b.return_(dead_sum);
+
+        BasicBlock *kernel_body;
+        auto *kernel = make_kernel_with_body(m, kernel_body);
+        auto *dynamic = kernel->create_value_argument(Type::of<uint>());
+        b.set_insertion_point(kernel_body);
+        auto *hop = b.call(Type::of<uint>(), f, {ten});
+        auto *recursive_entry = b.call(Type::of<uint>(), rec, {dynamic});
+        auto *sink = b.alloca_local(Type::of<uint>());
+        auto *hop_store = b.store(sink, hop);
+        auto *recursive_store = b.store(sink, recursive_entry);
+        b.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto shifted_lock = shifted->lock();
+        auto info = sccp_pass_run_on_module(&m);
+
+        // kernel -> f(10u) -> g(10u + 5u) propagates `15u` back to the kernel.
+        expect(hop_store->value() == fifteen);
+        expect(f_ret->return_value() == fifteen);
+        expect(g_ret->return_value() == fifteen);
+        expect(f_argument->use_list().empty());
+        expect(g_argument->use_list().empty());
+        expect(!static_cast<Instruction *>(shifted_lock.get())->is_linked());
+        // The call itself is preserved; only its result uses are folded.
+        expect(forwarded->is_linked());
+        expect(forwarded->use_list().empty());
+        // Recursion terminates with an opaque return lattice; nothing folds.
+        expect(recursive_store->value() == recursive_entry);
+        expect(recursive_entry->is_linked());
+        expect(recursive_call->is_linked());
+        expect(decremented->is_linked());
+        expect(rec_cond_br == rec_body->terminator());
+        expect(rec_base_ret->return_value() == rec_argument);
+        // The unreachable callable is never rewritten.
+        expect(dead_sum->is_linked());
+        expect(dead_ret->return_value() == dead_sum);
+        expect(info.removed_branch_count == 0u);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "sccp_interprocedural_respects_argument_and_call_metadata"_test = [] {
+        Module m;
+        uint32_t four_value = 4u;
+        uint32_t six_value = 6u;
+        auto *four = m.create_constant(Type::of<uint>(), &four_value);
+        auto *six = m.create_constant(Type::of<uint>(), &six_value);
+        XIRBuilder b;
+
+        // callee(arg) { return arg; } with an annotated formal argument.
+        auto *callee = m.create_callable(Type::of<uint>());
+        auto *argument = callee->create_value_argument(Type::of<uint>());
+        argument->set_location("sccp_interprocedural.cpp", 12);
+        auto *callee_body = callee->create_body_block();
+        b.set_insertion_point(callee_body);
+        auto *callee_ret = b.return_(argument);
+
+        // producer() { return 6u; }
+        auto *producer = m.create_callable(Type::of<uint>());
+        auto *producer_body = producer->create_body_block();
+        b.set_insertion_point(producer_body);
+        b.return_(six);
+
+        BasicBlock *kernel_body;
+        auto *kernel = make_kernel_with_body(m, kernel_body);
+        b.set_insertion_point(kernel_body);
+        auto *annotated_call = b.call(Type::of<uint>(), producer, {});
+        annotated_call->set_location("sccp_interprocedural.cpp", 21);
+        auto *plain_call = b.call(Type::of<uint>(), callee, {four});
+        auto *sink = b.alloca_local(Type::of<uint>());
+        auto *annotated_store = b.store(sink, annotated_call);
+        auto *plain_store = b.store(sink, plain_call);
+        b.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto info = sccp_pass_run_on_module(&m);
+
+        // The annotated argument keeps its use: the module-uniqued constant
+        // cannot own argument-local metadata.
+        expect(argument->use_list().count_size() == 1u);
+        expect(callee_ret->return_value() == argument);
+        // The annotated call result is not substituted either.
+        expect(annotated_store->value() == annotated_call);
+        expect(annotated_call->use_list().count_size() == 1u);
+        // The unannotated call in the same block still folds, proving the
+        // metadata guard is what stopped the two above.
+        expect(plain_store->value() == four);
+        expect(info.folded_inst_count == 1u);
+        expect(xir_verify_module(&m).succeeded());
+    };
 }
 
 // ---- simplify_libcalls ----

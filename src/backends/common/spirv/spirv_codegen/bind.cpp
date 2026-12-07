@@ -145,6 +145,19 @@ void SpirvCodegenEntry::generate_binding(
         return (luisa::to_underlying(usage) &
                 luisa::to_underlying(flag)) != 0u;
     };
+    // Exact optimized-XIR usage of one kernel argument. Buffer descriptors keep
+    // the conservative AST-facing type, but the *memory contract* of each
+    // declaration (and the module-wide aliasing guard) is decided from this.
+    // A missing analysis entry is reported as READ_WRITE, the safe direction for
+    // both consumers: it can never prove a declaration immutable.
+    auto xir_argument_usage = [&](const xir::Argument *argument) noexcept {
+        if (argument == nullptr ||
+            !_function_argument_usage.contains(xir_kernel)) {
+            return Usage::READ_WRITE;
+        }
+        return spirv_function_argument_usage_of(
+            _function_argument_usage, xir_kernel, argument);
+    };
     auto is_indirect_dispatch_variable = [](const Variable &v) noexcept {
         return v.type() != nullptr && v.type()->is_custom() &&
                v.type()->description() == "LC_IndirectDispatchBuffer"sv;
@@ -154,10 +167,16 @@ void SpirvCodegenEntry::generate_binding(
             return v.is_resource() ||
                    is_indirect_dispatch_variable(v);
         };
+    // Exact-XIR argument behind each planned binding, in binding order. Buffer
+    // property memory contracts are derived from it below instead of re-deriving
+    // the AST-index to XIR-index mapping a second time.
+    luisa::vector<const xir::Argument *> binding_xir_arguments;
     auto add_resource_binding = [&](const Variable &v) -> KernelResourceBinding & {
         LUISA_ASSERT(is_kernel_resource_variable(v),
                      "Only resource arguments have SPIR-V resource bindings.");
+        auto binding_index = _kernel_resource_bindings.size();
         auto &binding = _kernel_resource_bindings.emplace_back();
+        binding_xir_arguments.emplace_back(nullptr);
         binding.type_tag = v.type()->tag();
         binding.usage = binding.type_tag == Type::Tag::ACCEL ?
                             Usage::NONE :
@@ -186,6 +205,7 @@ void SpirvCodegenEntry::generate_binding(
                 "SPIR-V resource binding of type {} has no matching XIR "
                 "kernel argument at index {}.",
                 v.type()->description(), ast_index);
+            binding_xir_arguments[binding_index] = xir_argument;
             if (binding.type_tag == Type::Tag::BUFFER) {
                 binding.requires_buffer_coherence =
                     spirv_function_argument_requires_buffer_coherence(
@@ -282,6 +302,12 @@ void SpirvCodegenEntry::generate_binding(
         const Type *element_type;
         luisa::string name;
         PropertyRole role;
+        // Exact-XIR write fact for a typed user storage buffer. It starts
+        // conservative ("assume this declaration may be written") and is only
+        // cleared when the optimized XIR proves the argument is never written.
+        // Non-buffer properties keep the conservative value and never reach the
+        // typed storage-buffer decoration site.
+        bool xir_written{true};
     };
     vstd::vector<PropertyEmission> property_emissions;
     auto add_property = [&](Property property, const Type *element_type,
@@ -571,6 +597,9 @@ void SpirvCodegenEntry::generate_binding(
                 break;
             }
             case Type::Tag::BUFFER: {
+                // `add_resource_binding` appends exactly one entry, so the index
+                // captured before the call is this argument's binding index.
+                auto binding_index = _kernel_resource_bindings.size();
                 auto &binding = add_resource_binding(arg);
                 auto property_index = size_t{};
                 if (is_writable(arg)) {
@@ -600,6 +629,13 @@ void SpirvCodegenEntry::generate_binding(
                 if (has_usage(binding.usage, Usage::WRITE)) {
                     binding.write_property_index = property_index;
                 }
+                // The descriptor type above follows the conservative AST usage
+                // (a writable binding must exist for a host that considers the
+                // argument a UAV), but the memory contract of the declaration is
+                // an exact-XIR fact.
+                property_emissions[property_index].xir_written = has_usage(
+                    xir_argument_usage(binding_xir_arguments[binding_index]),
+                    Usage::WRITE);
                 break;
             }
             case Type::Tag::BINDLESS_ARRAY: {
@@ -817,6 +853,35 @@ void SpirvCodegenEntry::generate_binding(
         [&](const KernelResourceBinding &binding) noexcept {
             return has_usage(binding.usage, Usage::WRITE);
         });
+    // Wave 3b (A10): the AST usage above is the union over every branch the
+    // front end kept and over every outlined callable the argument flows into.
+    // The exact optimized XIR is the authority for the memory contract of a
+    // declaration this module emits: a write the optimizer eliminated, or a
+    // descriptor that is only read inside an outlined callable, is not an access
+    // of this shader. `NonWritable` nevertheless remains provable only while
+    // *no* user resource of the module is writable, because distinct
+    // declarations over one Vulkan memory object alias each other, and a
+    // writable descriptor of any kind (buffer, texture, accel instance buffer,
+    // bindless array, or the specialized indirect-dispatch buffer) can share
+    // that memory. Writes reachable through outlined callables are included
+    // because the analysis is a whole-module fixed point.
+    auto xir_may_alias_writable_user_resource = may_alias_writable_user_resource;
+    if (_function_argument_usage.contains(xir_kernel)) {
+        // `_printBuffer`/`_printCounter` are backend-owned scratch buffers that
+        // no user resource can alias, so printing does not participate.
+        xir_may_alias_writable_user_resource = false;
+        for (auto *argument : xir_kernel->arguments()) {
+            if (argument == nullptr ||
+                (!argument->is_resource() &&
+                 !_is_indirect_dispatch_type(argument->type()))) {
+                continue;
+            }
+            if (has_usage(xir_argument_usage(argument), Usage::WRITE)) {
+                xir_may_alias_writable_user_resource = true;
+                break;
+            }
+        }
+    }
     LUISA_ASSERT(
         property_emissions.size() == _properties.size(),
         "SPIR-V descriptor properties and emission roles are out of sync.");
@@ -894,7 +959,7 @@ void SpirvCodegenEntry::generate_binding(
                 spv::Decoration::Offset, 0u);
             if (!writable &&
                 (backend_owned_immutable ||
-                 !may_alias_writable_user_resource)) {
+                 !xir_may_alias_writable_user_resource)) {
                 _builder.addMemberDecoration(struct_type, 0, spv::Decoration::NonWritable);
             }
             return struct_type;
@@ -1053,8 +1118,14 @@ void SpirvCodegenEntry::generate_binding(
                 // - buffer is used with atomics, or
                 // - element type uses word storage (sub-word updates can cause false sharing).
                 // Coherent forces GPU to bypass caches; for disjoint writes this is pure overhead.
-                if (!writable && elem_type != nullptr &&
-                    !may_alias_writable_user_resource) {
+                // `writable` above selects the descriptor's AST-facing type
+                // (SRV vs UAV) and must stay conservative for the host; the
+                // memory contract of the declaration itself is the exact-XIR
+                // write fact. Aliasing is handled separately: every
+                // non-backend-owned buffer keeps `Aliased`, so the driver still
+                // assumes this declaration may share memory with another one.
+                if (elem_type != nullptr && !emission.xir_written &&
+                    !xir_may_alias_writable_user_resource) {
                     // Typed read-only buffer: add NonWritable so the Vulkan driver
                     // can optimize a genuinely immutable user-buffer access.
                     _builder.addDecoration(var, spv::Decoration::NonWritable);
