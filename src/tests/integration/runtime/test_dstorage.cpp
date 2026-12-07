@@ -25,6 +25,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <string>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include <luisa/runtime/context.h>
 #include <luisa/runtime/device.h>
@@ -231,25 +236,62 @@ void run_negative_case(Device &device, DStorageExt &ext) noexcept {
     LUISA_ERROR("negative case: the compressed read was accepted, but it must be rejected.");
 }
 
+/// Absolute path of this process's own executable, captured in `main` before the
+/// negative case runs.
+///
+/// It cannot be recovered from `argv[0]` alone: the child is spawned through
+/// `system()`, i.e. through a shell, and a shell resolves a bare file name
+/// against `PATH` instead of the loader search the parent used.  Windows asks the
+/// loader directly (`ctest` also launches the binary through a relative
+/// `argv[0]`); Linux reads the `/proc/self/exe` link.  Both fall back to
+/// `std::filesystem::absolute(argv[0])`.
+std::string g_executable_path;
+
+[[nodiscard]] std::string resolve_executable_path(const char *argv0) noexcept {
+#ifdef _WIN32
+    char buffer[MAX_PATH]{};
+    if (::GetModuleFileNameA(nullptr, buffer, static_cast<DWORD>(sizeof(buffer))) != 0u) {
+        return std::string{buffer};
+    }
+#else
+    char buffer[4096]{};
+    auto length = ::readlink("/proc/self/exe", buffer, sizeof(buffer) - 1u);
+    if (length > 0) {
+        return std::string{buffer, static_cast<size_t>(length)};
+    }
+#endif
+    std::error_code ec;
+    auto absolute = std::filesystem::absolute(argv0 == nullptr ? "" : argv0, ec);
+    if (ec || absolute.empty()) {
+        return argv0 == nullptr ? std::string{} : std::string{argv0};
+    }
+    return absolute.string();
+}
+
 /// Runs `this <backend> --negative` in a child process and reports whether it
 /// died with the documented diagnostic (and a non-zero status).
 ///
-/// The command is spelled `cmd /c ...` on purpose: MSVC's `system()` wraps its
-/// argument in quotes, and a command that both starts and ends with a quote
-/// gets mangled by `cmd.exe`'s outer-quote handling (the redirect is lost and
-/// the status becomes 1).  Routing through an explicit `cmd /c` avoids that.
+/// The command line is built for the host shell, because `system()` runs it
+/// through one on every platform: `/bin/sh -c` on POSIX, `cmd /c` on Windows.
+/// Windows needs the whole line quoted on top of the per-path quotes (see
+/// `test_backend_fatal_rejections.cpp`): MSVC's `std::system` wraps its argument
+/// in quotes and `cmd.exe` strips the outer pair, which would swallow the
+/// redirect.
 [[nodiscard]] bool negative_case_rejected(luisa::string_view backend,
                                          luisa::string_view expected_diagnostic) noexcept {
     auto log_path = temp_root() / "negative_case.log";
     std::error_code ec;
     std::filesystem::remove(log_path, ec);
-    char command[4096];
-    std::snprintf(command, sizeof(command), "cmd /c \"\"%s\" %.*s %.*s\" > \"%s\" 2>&1",
-                  luisa::test::safe_argv0(),
-                  static_cast<int>(backend.size()), backend.data(),
-                  static_cast<int>(std::strlen(kNegativeFlag)), kNegativeFlag,
-                  log_path.string().c_str());
-    auto status = std::system(command);
+    auto command = luisa::format(
+        "\"{}\" {} {} > \"{}\" 2>&1",
+        g_executable_path,
+        std::string_view{backend.data(), backend.size()},
+        kNegativeFlag,
+        log_path.string());
+#ifdef _WIN32
+    command = luisa::format("\"{}\"", command);
+#endif
+    auto status = std::system(command.c_str());
     auto log = read_text_file(log_path);
     std::filesystem::remove(log_path, ec);
     auto saw_diagnostic =
@@ -892,6 +934,9 @@ void test_dstorage(Device &device, luisa::string_view requested_backend) {
 }// namespace
 
 int main(int argc, char *argv[]) {
+    // Resolve the executable before anything else: the fail-closed child process
+    // has to be spawned by absolute path (see `negative_case_rejected`).
+    g_executable_path = resolve_executable_path(argc > 0 ? argv[0] : nullptr);
     // `--validation` runs everything through the validation-layer device (see
     // the `test` skill); the default is the raw backend.
     auto enable_validation = false;

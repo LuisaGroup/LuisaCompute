@@ -1136,12 +1136,17 @@ static inline const char* string_VkStructureType(VkStructureType input_value) {
             return "VK_STRUCTURE_TYPE_VALIDATION_CACHE_CREATE_INFO_EXT";
         case VK_STRUCTURE_TYPE_SHADER_MODULE_VALIDATION_CACHE_CREATE_INFO_EXT:
             return "VK_STRUCTURE_TYPE_SHADER_MODULE_VALIDATION_CACHE_CREATE_INFO_EXT";
-#ifdef VK_ENABLE_BETA_EXTENSIONS
+// `VK_KHR_portability_subset` was dropped from the Vulkan headers in 1.4.370
+// (the vendored volk snapshot here ships those headers while this generated
+// helper is still the 1.4.368-era file), so the beta-guarded portability cases
+// must also be keyed on the extension macro: it is defined exactly when the
+// headers still declare the enum values and the matching structures.
+#if defined(VK_ENABLE_BETA_EXTENSIONS) && defined(VK_KHR_portability_subset)
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR:
             return "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR";
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_PROPERTIES_KHR:
             return "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_PROPERTIES_KHR";
-#endif  // VK_ENABLE_BETA_EXTENSIONS
+#endif  // VK_ENABLE_BETA_EXTENSIONS && VK_KHR_portability_subset
         case VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_SHADING_RATE_IMAGE_STATE_CREATE_INFO_NV:
             return "VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_SHADING_RATE_IMAGE_STATE_CREATE_INFO_NV";
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADING_RATE_IMAGE_FEATURES_NV:
@@ -13175,12 +13180,15 @@ static inline const char* string_VkStructureName(VkStructureType input_value) {
             return "VkDisplayPlaneCapabilities2KHR";
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR:
             return "VkPhysicalDeviceShaderBfloat16FeaturesKHR";
-#ifdef VK_ENABLE_BETA_EXTENSIONS
+// See the `string_VkStructureType` copy above: guarded on both the beta switch
+// and the portability-subset extension macro, which 1.4.370 headers no longer
+// define (they also removed the two structures this block names).
+#if defined(VK_ENABLE_BETA_EXTENSIONS) && defined(VK_KHR_portability_subset)
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR:
             return "VkPhysicalDevicePortabilitySubsetFeaturesKHR";
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_PROPERTIES_KHR:
             return "VkPhysicalDevicePortabilitySubsetPropertiesKHR";
-#endif  // VK_ENABLE_BETA_EXTENSIONS
+#endif  // VK_ENABLE_BETA_EXTENSIONS && VK_KHR_portability_subset
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR:
             return "VkPhysicalDeviceShaderClockFeaturesKHR";
         case VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_PROFILE_INFO_KHR:
