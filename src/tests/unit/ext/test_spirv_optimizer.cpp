@@ -476,25 +476,36 @@ constexpr std::string_view compute_suffix_after_unroll[] = {
     "boolean-simplify",
 };
 
+// W0.1 value-level and cleanup tail. `eliminate-dead-functions` (B11) removes a
+// function whose last call site died earlier in the same iteration,
+// `strip-dead-prototypes` (A16) removes a declaration that nothing calls,
+// `unify-const` (B10) merges structurally identical constants and
+// `nonwritable-propagation` (B09) moves an all-members-NonWritable proof onto
+// the OpVariable.
 constexpr std::string_view compute_tail_after_float_div_opt[] = {
     "insert-extract-elim",
+    "eliminate-dead-functions",
+    "strip-dead-prototypes",
     "eliminate-dead-members",
+    "unify-const",
     "eliminate-dead-constant",
     "dead-variable-elimination",
+    "nonwritable-propagation",
     "spread-volatile-semantics",
     "compact-ids",
 };
 
-// The complete stock spvtools::Optimizer::RegisterPerformancePasses(false)
-// pipeline at the vendored revision
-// (src/ext/SPIRV-Tools/source/opt/optimizer.cpp L185-230), flattened in
-// registration order for the `full` preset. 44 passes.
-constexpr std::string_view stock_performance_passes[] = {
-    // structural normalization
-    "wrap-op-kill",
+// The `full` preset is the stock
+// spvtools::Optimizer::RegisterPerformancePasses(false) pipeline
+// (src/ext/SPIRV-Tools/source/opt/optimizer.cpp L185-230) minus the three
+// passes that break spirv_codegen's invocation-convergence contract:
+// `wrap-op-kill`, `merge-return` and `inline-exhaustive`. The remaining 41
+// passes keep their stock order; `loop-unroll` is split out because W0.3 gates
+// it on the input carrying explicit `Unroll` loop control instead of running
+// the stock unconditional LoopUnrollPass(true).
+constexpr std::string_view full_pipeline_before_unroll[] = {
+    // structural normalization, minus wrap-op-kill/merge-return/inline-exhaustive
     "dead-branch-elim",
-    "merge-return",
-    "inline-exhaustive",
     "eliminate-dead-functions",
     "adce",
     "private-to-local",
@@ -511,7 +522,9 @@ constexpr std::string_view stock_performance_passes[] = {
     "adce",
     "ccp",
     "adce",
-    "loop-unroll",
+};
+
+constexpr std::string_view full_pipeline_after_unroll[] = {
     "dead-branch-elim",
     "redundancy-elimination",
     "combine-access-chains",
@@ -545,8 +558,14 @@ constexpr std::string_view full_safe_tail_before_fdiv[] = {
     "boolean-simplify",
 };
 
+// Mirrors the compute tail's W0.1 value-level passes.
 constexpr std::string_view full_safe_tail_after_fdiv[] = {
     "insert-extract-elim",
+    "eliminate-dead-functions",
+    "strip-dead-prototypes",
+    "unify-const",
+    "eliminate-dead-constant",
+    "nonwritable-propagation",
     "spread-volatile-semantics",
     "compact-ids",
 };
@@ -567,7 +586,12 @@ void append_pass_names(std::vector<std::string> &out,
     for (auto name : names) { out.emplace_back(name); }
 }
 
-static_assert(std::size(stock_performance_passes) == 44u);
+// 44 stock passes minus wrap-op-kill/merge-return/inline-exhaustive.
+static_assert(std::size(full_pipeline_before_unroll) == 16u);
+static_assert(std::size(full_pipeline_after_unroll) == 24u);
+static_assert(std::size(full_pipeline_before_unroll) + 1u +
+                  std::size(full_pipeline_after_unroll) ==
+              41u);
 static_assert(std::size(lightweight_passes) == 4u);
 
 [[nodiscard]] std::vector<std::string> expected_compute_pass_sequence(
@@ -583,9 +607,11 @@ static_assert(std::size(lightweight_passes) == 4u);
 }
 
 [[nodiscard]] std::vector<std::string> expected_full_pass_sequence(
-    bool enable_fast_math) {
+    bool has_explicit_unroll, bool enable_fast_math) {
     std::vector<std::string> expected;
-    append_pass_names(expected, stock_performance_passes);
+    append_pass_names(expected, full_pipeline_before_unroll);
+    if (has_explicit_unroll) { expected.emplace_back("loop-unroll"); }
+    append_pass_names(expected, full_pipeline_after_unroll);
     append_pass_names(expected, full_safe_tail_before_fdiv);
     if (enable_fast_math) { expected.emplace_back("float-div-opt"); }
     append_pass_names(expected, full_safe_tail_after_fdiv);
@@ -938,6 +964,384 @@ public:
     return output;
 }
 
+// ---------------------------------------------------------------------------
+// W0 decoration, variable and environment probes
+// ---------------------------------------------------------------------------
+
+// Counts OpDecorate (member_form = false) or OpMemberDecorate (member_form =
+// true) instructions that carry `decoration`. `compact-ids` renumbers every id
+// at the end of the pipeline, so a test must never look for a literal id.
+[[nodiscard]] size_t count_decoration_instructions(
+    const std::vector<uint32_t> &words, spv::Decoration decoration,
+    bool member_form) {
+    size_t count = 0u;
+    for (size_t offset = kSpirvHeaderWordCount; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) { break; }
+        auto opcode = static_cast<spv::Op>(words[offset] & 0xffffu);
+        // OpDecorate:    target, decoration, [extra operands]
+        // OpMemberDecorate: struct, member, decoration, [extra operands]
+        if (!member_form && opcode == spv::Op::OpDecorate && word_count >= 3u &&
+            static_cast<spv::Decoration>(words[offset + 2u]) == decoration) {
+            ++count;
+        } else if (member_form && opcode == spv::Op::OpMemberDecorate &&
+                   word_count >= 4u &&
+                   static_cast<spv::Decoration>(words[offset + 3u]) ==
+                       decoration) {
+            ++count;
+        }
+        offset += word_count;
+    }
+    return count;
+}
+
+// True when `target` carries `OpDecorate <target> <decoration> <value>`.
+[[nodiscard]] bool has_decoration_operand(const std::vector<uint32_t> &words,
+                                          uint32_t target,
+                                          spv::Decoration decoration,
+                                          uint32_t value) {
+    for (size_t offset = kSpirvHeaderWordCount; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) { break; }
+        if (static_cast<spv::Op>(words[offset] & 0xffffu) ==
+                spv::Op::OpDecorate &&
+            word_count >= 4u && words[offset + 1u] == target &&
+            static_cast<spv::Decoration>(words[offset + 2u]) == decoration &&
+            words[offset + 3u] == value) {
+            return true;
+        }
+        offset += word_count;
+    }
+    return false;
+}
+
+// Target id of the first `OpDecorate <target> <decoration> ...` instruction, or
+// nothing when the module has none.
+[[nodiscard]] std::optional<uint32_t> first_decoration_target(
+    const std::vector<uint32_t> &words, spv::Decoration decoration) {
+    for (size_t offset = kSpirvHeaderWordCount; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) { break; }
+        if (static_cast<spv::Op>(words[offset] & 0xffffu) ==
+                spv::Op::OpDecorate &&
+            word_count >= 3u &&
+            static_cast<spv::Decoration>(words[offset + 2u]) == decoration) {
+            return words[offset + 1u];
+        }
+        offset += word_count;
+    }
+    return std::nullopt;
+}
+
+// Result id of the StorageBuffer OpVariable bound at descriptor set 0 with
+// `binding`, or nothing when the module has no such variable.
+[[nodiscard]] std::optional<uint32_t> storage_buffer_variable_with_binding(
+    const std::vector<uint32_t> &words, uint32_t binding) {
+    for (size_t offset = kSpirvHeaderWordCount; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) { break; }
+        // OpVariable: result type, result id, storage class, [initializer]
+        if (static_cast<spv::Op>(words[offset] & 0xffffu) ==
+                spv::Op::OpVariable &&
+            word_count >= 4u &&
+            static_cast<spv::StorageClass>(words[offset + 3u]) ==
+                spv::StorageClass::StorageBuffer) {
+            auto id = words[offset + 2u];
+            if (has_decoration_operand(words, id, spv::Decoration::DescriptorSet,
+                                       0u) &&
+                has_decoration_operand(words, id, spv::Decoration::Binding,
+                                       binding)) {
+                return id;
+            }
+        }
+        offset += word_count;
+    }
+    return std::nullopt;
+}
+
+// Value of an on-error dump knob, or an empty string when it is unset.
+[[nodiscard]] std::string dump_knob(const char *name) {
+    if (auto value = std::getenv(name)) { return std::string{value}; }
+    return {};
+}
+
+// The documented boolean spellings of `LUISA_DUMP_SOURCE`
+// (src/backends/common/dump_artifact.h). A boolean spelling selects the current
+// working directory; any other non-empty value names a directory; the falsey
+// spellings disable dumping.
+[[nodiscard]] bool dump_knob_is_true(std::string_view text) {
+    return text == "1" || text == "true" || text == "TRUE" || text == "on" ||
+           text == "ON";
+}
+
+[[nodiscard]] bool dump_knob_is_false(std::string_view text) {
+    return text == "0" || text == "false" || text == "FALSE" || text == "off" ||
+           text == "OFF";
+}
+
+// A per-run suffix so an artifact written into a shared ambient directory can
+// never be confused with the previous run's file.
+[[nodiscard]] luisa::string unique_dump_label() {
+    static std::atomic<uint64_t> counter{0u};
+    return luisa::format(
+        "luisa_v6_ambient_{:x}_{:x}",
+        std::chrono::steady_clock::now().time_since_epoch().count(),
+        counter.fetch_add(1u, std::memory_order_relaxed));
+}
+
+// Assembles a fixture that is structurally interesting but deliberately not
+// Vulkan-1.2 valid (the declaration case below); the caller asserts why.
+[[nodiscard]] std::vector<uint32_t>
+assemble_unvalidated_module(luisa::string_view assembly) {
+    spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+    std::vector<uint32_t> words;
+    expect(tools.Assemble(std::string{assembly}, &words))
+        << "failed to assemble the fixture";
+    return words;
+}
+
+// ---------------------------------------------------------------------------
+// W0 fixtures
+// ---------------------------------------------------------------------------
+
+// Two byte-identical OpConstantComposite vectors, both stored live so neither
+// can be removed by dead-code elimination. `unify-const` must collapse them and
+// `eliminate-dead-constant` must then remove the orphan.
+constexpr auto unify_const_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 16
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%uint = OpTypeInt 32 0
+%v4uint = OpTypeVector %uint 4
+%function = OpTypeFunction %void
+%block = OpTypeStruct %v4uint %v4uint
+%block_ptr = OpTypePointer StorageBuffer %block
+%v4uint_ptr = OpTypePointer StorageBuffer %v4uint
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%first = OpConstantComposite %v4uint %one %two %one %two
+%second = OpConstantComposite %v4uint %one %two %one %two
+%main = OpFunction %void None %function
+%entry = OpLabel
+%first_ptr = OpAccessChain %v4uint_ptr %out %zero
+%second_ptr = OpAccessChain %v4uint_ptr %out %one
+OpStore %first_ptr %first
+OpStore %second_ptr %second
+OpReturn
+OpFunctionEnd
+)";
+
+// Every member of the input block is NonWritable and nothing writes it, so
+// `nonwritable-propagation` must move the proof onto the OpVariable.
+constexpr auto nonwritable_all_members_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %in %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %in_block Block
+OpMemberDecorate %in_block 0 Offset 0
+OpMemberDecorate %in_block 1 Offset 4
+OpMemberDecorate %in_block 0 NonWritable
+OpMemberDecorate %in_block 1 NonWritable
+OpDecorate %out_block Block
+OpMemberDecorate %out_block 0 Offset 0
+OpDecorate %in DescriptorSet 0
+OpDecorate %in Binding 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 1
+%void = OpTypeVoid
+%uint = OpTypeInt 32 0
+%function = OpTypeFunction %void
+%in_block = OpTypeStruct %uint %uint
+%out_block = OpTypeStruct %uint
+%in_block_ptr = OpTypePointer StorageBuffer %in_block
+%out_block_ptr = OpTypePointer StorageBuffer %out_block
+%uint_ptr = OpTypePointer StorageBuffer %uint
+%in = OpVariable %in_block_ptr StorageBuffer
+%out = OpVariable %out_block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%main = OpFunction %void None %function
+%entry = OpLabel
+%a_ptr = OpAccessChain %uint_ptr %in %zero
+%a = OpLoad %uint %a_ptr
+%b_ptr = OpAccessChain %uint_ptr %in %one
+%b = OpLoad %uint %b_ptr
+%sum = OpIAdd %uint %a %b
+%dst_ptr = OpAccessChain %uint_ptr %out %zero
+OpStore %dst_ptr %sum
+OpReturn
+OpFunctionEnd
+)";
+
+// Member 1 is writable (no NonWritable decoration) and really is written, so
+// the struct-level proof does not hold and the variable must stay undecorated.
+constexpr auto nonwritable_one_writable_member_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %in %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %in_block Block
+OpMemberDecorate %in_block 0 Offset 0
+OpMemberDecorate %in_block 1 Offset 4
+OpMemberDecorate %in_block 0 NonWritable
+OpDecorate %out_block Block
+OpMemberDecorate %out_block 0 Offset 0
+OpDecorate %in DescriptorSet 0
+OpDecorate %in Binding 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 1
+%void = OpTypeVoid
+%uint = OpTypeInt 32 0
+%function = OpTypeFunction %void
+%in_block = OpTypeStruct %uint %uint
+%out_block = OpTypeStruct %uint
+%in_block_ptr = OpTypePointer StorageBuffer %in_block
+%out_block_ptr = OpTypePointer StorageBuffer %out_block
+%uint_ptr = OpTypePointer StorageBuffer %uint
+%in = OpVariable %in_block_ptr StorageBuffer
+%out = OpVariable %out_block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%main = OpFunction %void None %function
+%entry = OpLabel
+%a_ptr = OpAccessChain %uint_ptr %in %zero
+%a = OpLoad %uint %a_ptr
+%b_ptr = OpAccessChain %uint_ptr %in %one
+%dst_ptr = OpAccessChain %uint_ptr %out %zero
+OpStore %dst_ptr %a
+OpStore %b_ptr %a
+OpReturn
+OpFunctionEnd
+)";
+
+// `%callee` is only called from a block guarded by a constant-false branch, so
+// `dead-branch-elim` removes the call site and the tail
+// `eliminate-dead-functions` must remove the function.
+constexpr auto dead_branch_callee_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%function = OpTypeFunction %void
+%block = OpTypeStruct %uint
+%block_ptr = OpTypePointer StorageBuffer %block
+%uint_ptr = OpTypePointer StorageBuffer %uint
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%false = OpConstantFalse %bool
+%main = OpFunction %void None %function
+%entry = OpLabel
+OpSelectionMerge %merge None
+OpBranchConditional %false %dead %live
+%dead = OpLabel
+%call = OpFunctionCall %void %callee
+OpBranch %merge
+%live = OpLabel
+OpBranch %merge
+%merge = OpLabel
+%dst_ptr = OpAccessChain %uint_ptr %out %zero
+OpStore %dst_ptr %one
+OpReturn
+OpFunctionEnd
+%callee = OpFunction %void None %function
+%callee_entry = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+
+// A function declaration. `OpCapability Linkage` (mandatory for a declaration)
+// is outside the Vulkan 1.2 capability allowlist, so this module is
+// deliberately not Vulkan valid; the preset test asserts that boundary.
+constexpr auto linkage_declaration_module = R"(
+OpCapability Shader
+OpCapability Linkage
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %callee LinkageAttributes "external_callee" Import
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%callee = OpFunction %void None %function
+OpFunctionEnd
+%main = OpFunction %void None %function
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+
+// An outlined callable invoked from the body of a loop that also carries an
+// OpControlBarrier and a subgroup collective. Exhaustively inlining it would
+// move the barrier into a different invocation-convergence domain, which is
+// exactly what the `full` preset must not do.
+constexpr auto outlined_callable_in_barrier_loop_module = R"(
+OpCapability Shader
+OpCapability GroupNonUniformArithmetic
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%function = OpTypeFunction %void
+%block = OpTypeStruct %uint
+%block_ptr = OpTypePointer StorageBuffer %block
+%uint_ptr = OpTypePointer StorageBuffer %uint
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%four = OpConstant %uint 4
+%workgroup_scope = OpConstant %uint 2
+%subgroup_scope = OpConstant %uint 3
+%acquire_release_workgroup_memory = OpConstant %uint 264
+%main = OpFunction %void None %function
+%entry = OpLabel
+OpBranch %header
+%header = OpLabel
+%index = OpPhi %uint %zero %entry %next %continue
+%more = OpULessThan %bool %index %four
+OpLoopMerge %merge %continue None
+OpBranchConditional %more %body %merge
+%body = OpLabel
+%outlined_call = OpFunctionCall %void %outlined
+OpBranch %continue
+%continue = OpLabel
+%next = OpIAdd %uint %index %one
+OpBranch %header
+%merge = OpLabel
+%dst_ptr = OpAccessChain %uint_ptr %out %zero
+OpStore %dst_ptr %one
+OpReturn
+OpFunctionEnd
+%outlined = OpFunction %void None %function
+%outlined_entry = OpLabel
+OpControlBarrier %workgroup_scope %workgroup_scope %acquire_release_workgroup_memory
+%collective = OpGroupNonUniformIAdd %uint %subgroup_scope Reduce %one
+OpReturn
+OpFunctionEnd
+)";
+
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -1195,11 +1599,17 @@ int main(int argc, char *argv[]) {
                 expect(pass != "inline-exhaustive" &&
                        pass != "merge-return" &&
                        pass != "wrap-op-kill" &&
-                       pass != "eliminate-dead-functions" &&
                        pass != "loop-unswitch" &&
                        pass != "licm")
                     << "compute preset must not register " << pass.c_str();
             }
+            // W0.1/B11: the tail now runs the reachability-based dead-function
+            // pass, so this name must be present (and only inside the tail).
+            expect(std::count(compute_report.registered_passes.begin(),
+                              compute_report.registered_passes.end(),
+                              luisa::string{"eliminate-dead-functions"}) == 1)
+                << "compute must register exactly one tail "
+                   "eliminate-dead-functions";
             expect(validates(compute_words));
 
             auto full_words = assemble_test_module();
@@ -1210,12 +1620,28 @@ int main(int argc, char *argv[]) {
                  .enable_fast_math = enable_fast_math});
             expect_optimizer_report_ok(full_report);
             expect(full_report.effective_preset == "full");
-            expect(full_report.loop_unroll_registered);
+            // W0.3: `full` no longer unrolls unconditionally. The fixture has
+            // no explicit `Unroll` loop control, so the pass must not be
+            // registered (the positive case is
+            // spirv_w0_full_preset_gates_loop_unroll_on_explicit_control).
+            expect(!full_report.loop_unroll_registered)
+                << "`full` must gate loop-unroll on explicit Unroll control";
             expect(full_report.capability_trim_registered);
             expect(full_report.max_iterations == 5u);
             expect(full_report.fma_contraction_attempted == enable_fast_math);
             expect_exact_pass_sequence(
-                full_report, expected_full_pass_sequence(enable_fast_math));
+                full_report,
+                expected_full_pass_sequence(false, enable_fast_math));
+            // W0.3: the convergence-unsafe structural passes must be gone from
+            // the `full` preset as well.
+            for (const auto &pass : full_report.registered_passes) {
+                expect(pass != "inline-exhaustive" &&
+                       pass != "inline-entry-points-exhaustive" &&
+                       pass != "merge-return" &&
+                       pass != "wrap-op-kill")
+                    << "full preset must not register the convergence-unsafe "
+                    << pass.c_str();
+            }
             expect(validates(full_words));
         }
     };
@@ -2131,5 +2557,422 @@ OpFunctionEnd
                opt_in_ro_load_pos > opt_in_cond_branch_pos)
             << "conditional OpLoad must not be speculatively hoisted out of branch:\n"
             << opt_in_text;
+    };
+    // --- W0.1: unify-const (B10) ------------------------------------------
+    "spirv_w0_unify_const_collapses_identical_composites"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto words = assemble_test_module(unify_const_module);
+        expect(eq(count_instructions(words, spv::Op::OpConstantComposite), 2u))
+            << "the fixture must start with two identical composite constants";
+        auto original = words;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 2, .preset = "compute"});
+        expect_optimizer_report_ok(report);
+        expect(report.changed);
+        expect(words != original);
+        expect(validates(words));
+        expect(eq(count_instructions(words, spv::Op::OpConstantComposite), 1u))
+            << "unify-const must collapse the two identical composites:\n"
+            << disassemble(words);
+        // Both stores are live side effects, so the collapse cannot be an
+        // accident of dead-code elimination.
+        expect(eq(count_instructions(words, spv::Op::OpStore), 2u))
+            << "both stores must survive the preset";
+        // Fixed point: the optimized module must not move again.
+        auto second = lc::spirv::optimize_spirv(
+            words, {.level = 2, .preset = "compute"});
+        expect_optimizer_report_ok(second);
+        expect(!second.changed)
+            << "the optimized module must be a fixed point of `compute`:\n"
+            << second.diagnostics;
+        expect(eq(second.output_word_count, second.input_word_count));
+        expect(validates(words));
+    };
+
+    // --- W0.1: nonwritable-propagation (B09) ------------------------------
+    "spirv_w0_nonwritable_propagation_promotes_all_readonly_struct"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto readonly_words =
+            assemble_test_module(nonwritable_all_members_module);
+        expect(eq(count_decoration_instructions(
+                      readonly_words, spv::Decoration::NonWritable, false),
+                  0u))
+            << "the fixture must not decorate the OpVariable yet";
+        expect(eq(count_decoration_instructions(
+                      readonly_words, spv::Decoration::NonWritable, true),
+                  2u));
+        auto report = lc::spirv::optimize_spirv(
+            readonly_words, {.level = 2, .preset = "compute"});
+        expect_optimizer_report_ok(report);
+        expect(validates(readonly_words));
+        expect(eq(count_decoration_instructions(
+                      readonly_words, spv::Decoration::NonWritable, false),
+                  1u))
+            << "the all-members proof must be promoted to the OpVariable:\n"
+            << disassemble(readonly_words);
+        expect(eq(count_decoration_instructions(
+                      readonly_words, spv::Decoration::NonWritable, true),
+                  0u))
+            << "the redundant per-member decorations must be removed:\n"
+            << disassemble(readonly_words);
+        // The promoted decoration must target the read-only *input* variable
+        // (binding 0), not the written output variable (binding 1).
+        auto readonly_variable =
+            storage_buffer_variable_with_binding(readonly_words, 0u);
+        auto written_variable =
+            storage_buffer_variable_with_binding(readonly_words, 1u);
+        expect(readonly_variable.has_value());
+        expect(written_variable.has_value());
+        auto promoted = first_decoration_target(
+            readonly_words, spv::Decoration::NonWritable);
+        expect(promoted.has_value());
+        expect(promoted.has_value() && readonly_variable.has_value() &&
+               *promoted == *readonly_variable)
+            << "NonWritable must be promoted onto the read-only input variable";
+        expect(promoted.has_value() && written_variable.has_value() &&
+               *promoted != *written_variable)
+            << "the written output variable must stay writable";
+
+        // Negative case: one writable member means no struct-level proof.
+        auto writable_words =
+            assemble_test_module(nonwritable_one_writable_member_module);
+        expect(eq(count_decoration_instructions(
+                      writable_words, spv::Decoration::NonWritable, true),
+                  1u))
+            << "the fixture must decorate exactly one member";
+        auto writable_report = lc::spirv::optimize_spirv(
+            writable_words, {.level = 2, .preset = "compute"});
+        expect_optimizer_report_ok(writable_report);
+        expect(validates(writable_words));
+        expect(eq(count_decoration_instructions(
+                      writable_words, spv::Decoration::NonWritable, false),
+                  0u))
+            << "a struct with a writable member must not be promoted:\n"
+            << disassemble(writable_words);
+        expect(eq(count_decoration_instructions(
+                      writable_words, spv::Decoration::NonWritable, true),
+                  1u))
+            << "the read-only member keeps its own decoration:\n"
+            << disassemble(writable_words);
+    };
+
+    // --- W0.1: tail eliminate-dead-functions (B11) ------------------------
+    "spirv_w0_eliminate_dead_functions_removes_dead_branch_callee"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto words = assemble_test_module(dead_branch_callee_module);
+        expect(eq(count_instructions(words, spv::Op::OpFunction), 2u));
+        expect(eq(count_instructions(words, spv::Op::OpFunctionCall), 1u));
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 2, .preset = "compute"});
+        expect_optimizer_report_ok(report);
+        expect(report.changed);
+        expect(validates(words))
+            << "the surviving entry point must stay Vulkan 1.2 valid:\n"
+            << report.diagnostics;
+        expect(eq(count_instructions(words, spv::Op::OpFunction), 1u))
+            << "the callee whose only call site sat in a dead branch must be "
+               "removed:\n"
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpFunctionCall), 0u))
+            << disassemble(words);
+        expect(disassemble(words).find("\"main\"") != std::string::npos)
+            << "the entry point must survive";
+    };
+
+    // --- W0.2: strip-dead-prototypes (A16) at preset level ----------------
+    "spirv_w0_strip_dead_prototypes_removes_unused_decl_in_preset"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        // (a) Both native presets register the pass immediately after the
+        // tail dead-function pass, at the documented position. The neighbour
+        // assertion is by index, not by name lookup, so a reordering fails.
+        auto check_registration = [](int level, luisa::string_view preset,
+                                     luisa::string_view anchor_after) {
+            auto words = assemble_test_module();
+            auto report = lc::spirv::optimize_spirv(
+                words, {.level = level, .preset = luisa::string{preset}});
+            expect_optimizer_report_ok(report);
+            auto position = report.registered_passes.size();
+            for (auto index = 0u; index < report.registered_passes.size();
+                 ++index) {
+                if (report.registered_passes[index] ==
+                    "strip-dead-prototypes") {
+                    position = index;
+                    break;
+                }
+            }
+            expect(position < report.registered_passes.size())
+                << preset.data() << " must register strip-dead-prototypes";
+            expect(position > 0u &&
+                   position < report.registered_passes.size() &&
+                   report.registered_passes[position - 1u] ==
+                       "eliminate-dead-functions")
+                << "strip-dead-prototypes must directly follow "
+                   "eliminate-dead-functions in "
+                << preset.data();
+            expect(position + 1u < report.registered_passes.size() &&
+                   report.registered_passes[position + 1u] == anchor_after)
+                << "strip-dead-prototypes must be followed by "
+                << anchor_after.data() << " in " << preset.data();
+            expect(validates(words));
+        };
+        check_registration(2, "compute", "eliminate-dead-members");
+        check_registration(3, "full", "unify-const");
+
+        // (b) The behavioural half of the contract cannot be observed through
+        // optimize_spirv: a function declaration requires
+        // `LinkageAttributes ... Import`, which requires `OpCapability Linkage`,
+        // and that capability is outside the Vulkan 1.2 allowlist
+        // (src/ext/SPIRV-Tools/source/val/validate_capability.cpp). The
+        // declaration is therefore stripped by the pass, the module still
+        // declares Linkage, and the transactional boundary must reject the
+        // candidate and keep the caller's bytes. The removal itself is proved
+        // in test_spirv_opt_passes.cpp under SPV_ENV_UNIVERSAL_1_3.
+        auto declaration_words =
+            assemble_unvalidated_module(linkage_declaration_module);
+        auto validation = lc::spirv::validate_spirv(declaration_words.data(),
+                                                   declaration_words.size());
+        expect(!validation.valid);
+        expect(validation.diagnostics.find("Linkage") != luisa::string::npos)
+            << "the Vulkan 1.2 gate must reject OpCapability Linkage:\n"
+            << validation.diagnostics.c_str();
+        for (auto level : {2, 3}) {
+            auto words = declaration_words;
+            auto original = words;
+            auto report = lc::spirv::optimize_spirv(words, {.level = level});
+            expect(report.attempted);
+            expect(!report.succeeded)
+                << "a declaration-bearing module is not Vulkan 1.2 valid, so "
+                   "the candidate must be rejected";
+            expect(!report.changed);
+            expect(words == original)
+                << "a rejected candidate must leave the caller's module "
+                   "byte-exact";
+            expect(eq(report.output_word_count, report.input_word_count));
+            expect(!report.diagnostics.empty())
+                << "the rejection must retain actionable diagnostics";
+            auto registered = false;
+            for (const auto &pass : report.registered_passes) {
+                registered |= pass == "strip-dead-prototypes";
+            }
+            expect(registered)
+                << "the pass must still be part of the rejected pipeline";
+        }
+    };
+
+    // --- W0.3: `full` gates loop-unroll on explicit control ---------------
+    "spirv_w0_full_preset_gates_loop_unroll_on_explicit_control"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        // A `LoopControl None` loop must stay compact: the stock pipeline
+        // unrolled it unconditionally, which is the code-blowup half of B12.
+        auto ordinary = assemble_test_module(
+            make_accumulator_loop_module("None"));
+        auto ordinary_report = lc::spirv::optimize_spirv(
+            ordinary, {.level = 3, .preset = "full"});
+        expect_optimizer_report_ok(ordinary_report);
+        expect(!ordinary_report.loop_unroll_registered)
+            << "`full` must not analyze loops the kernel did not mark Unroll";
+        expect(eq(count_instructions(ordinary, spv::Op::OpLoopMerge), 1u))
+            << "`full` must keep a LoopControl None loop compact:\n"
+            << disassemble(ordinary);
+        expect(validates(ordinary));
+
+        // Explicit `Unroll` control still unrolls, so the gate did not disable
+        // the pass for kernels that ask for it.
+        auto requested = assemble_test_module(
+            make_accumulator_loop_module("Unroll"));
+        auto requested_report = lc::spirv::optimize_spirv(
+            requested, {.level = 3, .preset = "full"});
+        expect_optimizer_report_ok(requested_report);
+        expect(requested_report.loop_unroll_registered)
+            << "explicit Unroll control must register loop-unroll in `full`";
+        expect(eq(count_instructions(requested, spv::Op::OpLoopMerge), 0u))
+            << "explicit Unroll control must unroll under `full`:\n"
+            << disassemble(requested);
+        auto stored = single_store_object_id(requested);
+        expect(stored.has_value());
+        auto stored_def =
+            stored ? find_definition(requested, *stored) : std::nullopt;
+        expect(stored_def.has_value() &&
+               stored_def->opcode == spv::Op::OpConstant &&
+               requested[stored_def->offset + 3u] == 6u)
+            << "the unrolled accumulator must still fold to 0+1+2+3";
+        expect(validates(requested));
+    };
+
+    // --- W0.3: full preset convergence (B12) ------------------------------
+    "spirv_w0_full_preset_preserves_outlined_callable_for_convergence"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto words =
+            assemble_test_module(outlined_callable_in_barrier_loop_module);
+        expect(eq(count_instructions(words, spv::Op::OpFunction), 2u));
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 3, .preset = "full"});
+        expect_optimizer_report_ok(report);
+        expect(report.effective_preset == "full");
+        expect(!report.loop_unroll_registered)
+            << "the fixture has no explicit Unroll control";
+        expect(validates(words));
+        expect(eq(count_instructions(words, spv::Op::OpFunction), 2u))
+            << "`full` must not exhaustively inline the outlined callable:\n"
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpFunctionCall), 1u))
+            << "the call must stay outlined:\n"
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpControlBarrier), 1u))
+            << "the barrier must survive in the loop body:\n"
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpGroupNonUniformIAdd), 1u))
+            << disassemble(words);
+
+        // The escape hatch must still work, which proves the retained callable
+        // above is a consequence of the omitted pass and not of an inliner that
+        // silently refuses to run.
+        {
+            ScopedEnvironmentVariable exhaustive{
+                "LUISA_SPIRV_OPT_PASS_FLAGS",
+                "--inline-entry-points-exhaustive"};
+            auto inlined_words =
+                assemble_test_module(outlined_callable_in_barrier_loop_module);
+            auto inlined_report = lc::spirv::optimize_spirv(
+                inlined_words, {.level = 3, .preset = "full"});
+            expect_optimizer_report_ok(inlined_report);
+            expect(validates(inlined_words));
+            expect(eq(count_instructions(inlined_words,
+                                         spv::Op::OpFunctionCall),
+                      0u))
+                << "the explicit opt-in must still inline the call:\n"
+                << disassemble(inlined_words);
+            // The barrier now exists twice: once in the inlined copy inside the
+            // loop and once in the still-present (but unreferenced) callee.
+            expect(eq(count_instructions(inlined_words,
+                                         spv::Op::OpControlBarrier),
+                      2u))
+                << disassemble(inlined_words);
+            // `spvtools::Optimizer::Run` is single-use: the pass manager
+            // destroys every registered pass at the end of the first run, so a
+            // second Run inside optimize_spirv's fixed-point loop executes an
+            // empty pipeline and reports "converged". Removing the callee that
+            // this inlining just orphaned therefore needs another
+            // optimize_spirv() call, which is exactly what the assertion below
+            // does (the single-use optimizer is a pre-existing defect, reported
+            // separately; it is not introduced by this change).
+            expect(eq(count_instructions(inlined_words, spv::Op::OpFunction),
+                      2u))
+                << "the orphaned callee definition survives the single pipeline "
+                   "run of one optimize_spirv call:\n"
+                << disassemble(inlined_words);
+            auto second = lc::spirv::optimize_spirv(
+                inlined_words, {.level = 2, .preset = "compute"});
+            expect_optimizer_report_ok(second);
+            expect(second.changed);
+            expect(eq(count_instructions(inlined_words, spv::Op::OpFunction),
+                      1u))
+                << "the tail eliminate-dead-functions must remove the "
+                   "unreferenced callee on the next pipeline run:\n"
+                << disassemble(inlined_words);
+            expect(eq(count_instructions(inlined_words,
+                                         spv::Op::OpControlBarrier),
+                      1u))
+                << "only the inlined barrier must remain:\n"
+                << disassemble(inlined_words);
+        }
+    };
+
+    // --- V6 (IMPLEMENTATION_PLAN §6.7): ambient failure dump --------------
+    "spirv_optimizer_failure_dumps_into_the_ambient_directory"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        // This test owns no directory: when the harness pinned
+        // LUISA_DUMP_SOURCE (V6 exports it), the artifact must land in that
+        // ambient directory and stay there as evidence. Only a standalone run
+        // (unset/falsey LUISA_DUMP_SOURCE) creates, and then removes, its own
+        // temp directory so the working directory is never polluted.
+        auto run_case = [](const std::filesystem::path &directory,
+                           bool dump_expected) {
+            auto directory_text = luisa::platform::path_to_narrow(directory);
+            auto before = dump_file_names(directory);
+            auto label = unique_dump_label();
+            auto words = assemble_test_module();
+            // Destroying the magic word makes the optimizer fail (the same
+            // failure spirv_optimizer_failure_retains_input_byte_exactly uses).
+            words[0] = 0u;
+            auto original = words;
+            auto report = lc::spirv::optimize_spirv(
+                words, {.level = 1,
+                        .preset = "lightweight",
+                        .debug_name = label});
+            expect(!report.succeeded);
+            expect(words == original)
+                << "the failed optimization must keep the input byte-exact";
+            auto after = dump_file_names(directory);
+            std::string artifact;
+            for (const auto &name : after) {
+                if (std::string{name.c_str()}.find(label.c_str()) !=
+                    std::string::npos) {
+                    artifact = name.c_str();
+                }
+            }
+            if (!dump_expected) {
+                expect(after == before)
+                    << "a suppressed error dump must write nothing into '"
+                    << directory_text << "'";
+                expect(report.diagnostics.find("dumped to") ==
+                       luisa::string::npos)
+                    << "a suppressed error dump must not be named:\n"
+                    << report.diagnostics;
+                return;
+            }
+            expect(!artifact.empty())
+                << "a failed optimization must write spv_error_* into '"
+                << directory_text << "', found "
+                << (after.empty() ? 0u : after.size()) << " file(s)";
+            expect(artifact.starts_with("spv_error_")) << artifact.c_str();
+            expect(artifact.find(".spvasm") != std::string::npos)
+                << artifact.c_str();
+            auto text = read_text_file(
+                directory / luisa::platform::path_from_narrow(artifact));
+            expect(text.starts_with("; === label=")) << text;
+            expect(report.diagnostics.find(artifact.c_str()) !=
+                   luisa::string::npos)
+                << "the diagnostic must name the written artifact:\n"
+                << report.diagnostics;
+            // The binary form is written next to the disassembly.
+            auto binary_name =
+                artifact.substr(0u, artifact.size() - 7u) + ".spv";
+            std::error_code error;
+            expect(std::filesystem::exists(
+                       directory / luisa::platform::path_from_narrow(binary_name),
+                       error) &&
+                   !error)
+                << "the .spv form must be written next to the .spvasm";
+        };
+
+        auto ambient_source = dump_knob("LUISA_DUMP_SOURCE");
+        auto ambient_error = dump_knob("LUISA_DUMP_ON_ERROR");
+        auto source_enabled =
+            !ambient_source.empty() && !dump_knob_is_false(ambient_source);
+        auto dump_expected =
+            source_enabled &&
+            (ambient_error.empty() || !dump_knob_is_false(ambient_error));
+        if (source_enabled) {
+            // Ambient mode: never redirect, never clean up.
+            auto directory = dump_knob_is_true(ambient_source)
+                                 ? std::filesystem::current_path()
+                                 : luisa::platform::path_from_narrow(
+                                       ambient_source.c_str());
+            std::error_code error;
+            std::filesystem::create_directories(directory, error);
+            run_case(directory, dump_expected);
+        } else {
+            auto directory = make_fresh_dump_directory();
+            expect(!directory.empty())
+                << "the test needs a writable temp directory";
+            auto directory_text = luisa::platform::path_to_narrow(directory);
+            ScopedEnvironmentVariable dump_source{
+                "LUISA_DUMP_SOURCE", directory_text.c_str()};
+            ScopedEnvironmentVariable dump_on_error{"LUISA_DUMP_ON_ERROR",
+                                                    nullptr};
+            run_case(directory, true);
+            remove_dump_directory(directory);
+        }
     };
 }

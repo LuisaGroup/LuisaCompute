@@ -968,8 +968,19 @@ if (TARGET luisa-compute-spirv)
     target_link_libraries(test_spirv_buffer_layout PRIVATE luisa-compute-spirv)
     luisa_compute_add_test(test_spirv_constant_ubo_layout unit/ext/test_spirv_constant_ubo_layout.cpp LABELS "unit;unit_ext;spirv")
     target_link_libraries(test_spirv_constant_ubo_layout PRIVATE luisa-compute-spirv)
-    luisa_compute_add_test(test_spirv_optimizer unit/ext/test_spirv_optimizer.cpp LABELS "unit;unit_ext;spirv")
-    target_link_libraries(test_spirv_optimizer PRIVATE luisa-compute-spirv)
+ luisa_compute_add_test(test_spirv_optimizer unit/ext/test_spirv_optimizer.cpp LABELS "unit;unit_ext;spirv")
+ target_link_libraries(test_spirv_optimizer PRIVATE luisa-compute-spirv)
+ luisa_compute_add_test(test_spirv_opt_passes unit/ext/test_spirv_opt_passes.cpp LABELS "unit;unit_ext;spirv")
+ target_link_libraries(test_spirv_opt_passes PRIVATE luisa-compute-spirv)
+ # The pass-level harness builds an spvtools::opt::IRContext directly
+ # (source/opt/build_module.h) instead of going through a whole backend compile,
+ # so it needs the vendored SPIRV-Tools internals plus the generated grammar
+ # tables (build/src/ext/SPIRV-Tools under CMake, src/ext/SPIRV-Tools/
+ # build_generated under xmake).
+ target_include_directories(test_spirv_opt_passes PRIVATE
+         "${CMAKE_CURRENT_LIST_DIR}/../ext/SPIRV-Tools"
+         "${CMAKE_BINARY_DIR}/src/ext/SPIRV-Tools"
+         "${CMAKE_CURRENT_LIST_DIR}/../ext/SPIRV-Tools/build_generated")
     luisa_compute_add_test(test_spirv_bitfield_peepholes unit/ext/test_spirv_bitfield_peepholes.cpp LABELS "unit;unit_ext;spirv")
     target_link_libraries(test_spirv_bitfield_peepholes PRIVATE luisa-compute-spirv)
     luisa_compute_add_test(test_spirv_float_atomics unit/ext/test_spirv_float_atomics.cpp LABELS "unit;unit_ext;spirv")

@@ -188,6 +188,14 @@ if has_config("lc_vk_backend") and
     test_proj("test_spirv_optimizer", "unit/ext/test_spirv_optimizer.cpp", false, function()
         add_deps("lc-spirv")
     end)
+    test_proj("test_spirv_opt_passes", "unit/ext/test_spirv_opt_passes.cpp", false, function()
+        add_deps("lc-spirv")
+        -- The pass-level harness builds an spvtools::opt::IRContext directly
+        -- (source/opt/build_module.h) instead of going through a whole backend
+        -- compile, so it needs the vendored SPIRV-Tools internal headers and
+        -- their generated tables.
+        add_includedirs("$(projectdir)/src/ext/SPIRV-Tools/build_generated")
+    end)
     test_proj("test_spirv_bitfield_peepholes", "unit/ext/test_spirv_bitfield_peepholes.cpp", false, function()
         add_deps("lc-spirv")
     end)

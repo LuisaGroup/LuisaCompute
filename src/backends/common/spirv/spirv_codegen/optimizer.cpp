@@ -133,66 +133,122 @@ spirv_opt_sroa_limit_from_environment() noexcept {
     return optimizer.RegisterPassesFromFlags(parsed);
 }
 
-// Names of every pass registered by
-// spvtools::Optimizer::RegisterPerformancePasses(bool) at the vendored
-// SPIRV-Tools revision (src/ext/SPIRV-Tools/source/opt/optimizer.cpp L185-230).
-// The stock pipeline is registered as one unit for `full` below, so these
-// names keep `SpirvOptimizerReport::registered_passes` inspectable.
-constexpr luisa::string_view stock_performance_pass_names[] = {
-    // structural normalization
-    "wrap-op-kill",
-    "dead-branch-elim",
-    "merge-return",
-    "inline-exhaustive",
-    "eliminate-dead-functions",
-    "adce",
-    "private-to-local",
-    // local memory, aggregates, and scalar SSA
-    "local-single-block-load-store-elim",
-    "local-single-store-elim",
-    "adce",
-    "scalar-replacement",
-    "local-access-chain-convert",
-    "local-single-block-load-store-elim",
-    "local-single-store-elim",
-    "adce",
-    "local-multi-store-elim",
-    "adce",
-    "ccp",
-    "adce",
-    "loop-unroll",
-    "dead-branch-elim",
-    "redundancy-elimination",
-    "combine-access-chains",
-    "simplification",
-    "scalar-replacement",
-    "local-access-chain-convert",
-    "local-single-block-load-store-elim",
-    "local-single-store-elim",
-    "adce",
-    "ssa-rewrite",
-    "adce",
-    "vector-dce",
-    "dead-insert-elim",
-    "dead-branch-elim",
-    "simplification",
-    "if-conversion",
-    "copy-propagate-arrays",
-    "reduce-load-size",
-    "adce",
-    "block-merge",
-    "redundancy-elimination",
-    "dead-branch-elim",
-    "block-merge",
-    "simplification",
-};
-
-void register_stock_performance_passes(spvtools::Optimizer &optimizer,
-                                       SpirvOptimizerReport &report) {
-    for (auto name : stock_performance_pass_names) {
-        report.registered_passes.emplace_back(name.data(), name.size());
+// `full` is SPIRV-Tools' stock performance pipeline with the three structural
+// passes that violate spirv_codegen's invocation-convergence contract removed,
+// and with loop unrolling turned into an explicit-`Unroll`-gated step instead
+// of the stock unconditional LoopUnrollPass(true).
+//
+// Why the omissions (see also register_compute_passes below):
+// * `wrap-op-kill` rewrites OpKill into an OpDemoteToHelperInvocation region and
+//   is meaningless for compute-only modules.
+// * `merge-return` restructures every multi-return function into one exit. It
+//   runs immediately before exhaustive inlining in the stock pipeline and only
+//   exists to enable it; without inlining it just rewrites control flow that
+//   the XIR CFG restore already canonicalized.
+// * `inline-exhaustive` inlines every call. spirv_codegen emits outlined
+//   callables that keep a loop body in one invocation-convergence domain; the
+//   inliner re-materializes an early-return callable inside an enclosing loop
+//   that contains OpControlBarrier / subgroup collectives, which changes how
+//   many invocations reach the barrier and is then rejected (or, worse,
+//   mis-executed) by the driver. Exhaustive inlining also inflates register
+//   pressure because the callee's locals join the caller's live ranges.
+//   `--inline-entry-points-exhaustive` / `--inline-entry-points-opaque` remain
+//   available through LUISA_SPIRV_OPT_PASS_FLAGS for explicit A/B experiments.
+// * unconditional `loop-unroll`: the stock pipeline unrolls every loop it can
+//   cost, i.e. it clones bodies the kernel never asked to unroll. `full`
+//   instead runs the same explicit-`Unroll`-only pass as `compute`, gated on
+//   `has_unroll_loop_control()` and therefore on `register_loop_unroll`.
+void register_full_convergence_safe_passes(spvtools::Optimizer &optimizer,
+                                           SpirvOptimizerReport &report,
+                                           bool register_loop_unroll) {
+    // Structural normalization (skipping wrap-op-kill/merge-return/inline-exhaustive).
+    register_pass(optimizer, report, "dead-branch-elim",
+                  spvtools::CreateDeadBranchElimPass());
+    register_pass(optimizer, report, "eliminate-dead-functions",
+                  spvtools::CreateEliminateDeadFunctionsPass());
+    register_pass(optimizer, report, "adce",
+                  spvtools::CreateAggressiveDCEPass());
+    register_pass(optimizer, report, "private-to-local",
+                  spvtools::CreatePrivateToLocalPass());
+    // Local memory, aggregates, and scalar SSA. `full` keeps the stock
+    // unlimited ScalarReplacement composite-size limit.
+    register_pass(optimizer, report, "local-single-block-load-store-elim",
+                  spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+    register_pass(optimizer, report, "local-single-store-elim",
+                  spvtools::CreateLocalSingleStoreElimPass());
+    register_pass(optimizer, report, "adce",
+                  spvtools::CreateAggressiveDCEPass());
+    register_pass(optimizer, report, "scalar-replacement",
+                  spvtools::CreateScalarReplacementPass());
+    register_pass(optimizer, report, "local-access-chain-convert",
+                  spvtools::CreateLocalAccessChainConvertPass());
+    register_pass(optimizer, report, "local-single-block-load-store-elim",
+                  spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+    register_pass(optimizer, report, "local-single-store-elim",
+                  spvtools::CreateLocalSingleStoreElimPass());
+    register_pass(optimizer, report, "adce",
+                  spvtools::CreateAggressiveDCEPass());
+    register_pass(optimizer, report, "local-multi-store-elim",
+                  spvtools::CreateLocalMultiStoreElimPass());
+    register_pass(optimizer, report, "adce",
+                  spvtools::CreateAggressiveDCEPass());
+    register_pass(optimizer, report, "ccp",
+                  spvtools::CreateCCPPass());
+    register_pass(optimizer, report, "adce",
+                  spvtools::CreateAggressiveDCEPass());
+    // Only analyze loops when the input carries explicit Unroll control bits.
+    if (register_loop_unroll) {
+        register_pass(optimizer, report, "loop-unroll",
+                      spvtools::CreateLoopUnrollPass(true));
     }
-    optimizer.RegisterPerformancePasses(false);
+    register_pass(optimizer, report, "dead-branch-elim",
+                  spvtools::CreateDeadBranchElimPass());
+    register_pass(optimizer, report, "redundancy-elimination",
+                  spvtools::CreateRedundancyEliminationPass());
+    register_pass(optimizer, report, "combine-access-chains",
+                  spvtools::CreateCombineAccessChainsPass());
+    register_pass(optimizer, report, "simplification",
+                  spvtools::CreateSimplificationPass());
+    register_pass(optimizer, report, "scalar-replacement",
+                  spvtools::CreateScalarReplacementPass());
+    register_pass(optimizer, report, "local-access-chain-convert",
+                  spvtools::CreateLocalAccessChainConvertPass());
+    register_pass(optimizer, report, "local-single-block-load-store-elim",
+                  spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+    register_pass(optimizer, report, "local-single-store-elim",
+                  spvtools::CreateLocalSingleStoreElimPass());
+    register_pass(optimizer, report, "adce",
+                  spvtools::CreateAggressiveDCEPass());
+    register_pass(optimizer, report, "ssa-rewrite",
+                  spvtools::CreateSSARewritePass());
+    register_pass(optimizer, report, "adce",
+                  spvtools::CreateAggressiveDCEPass());
+    register_pass(optimizer, report, "vector-dce",
+                  spvtools::CreateVectorDCEPass());
+    register_pass(optimizer, report, "dead-insert-elim",
+                  spvtools::CreateDeadInsertElimPass());
+    register_pass(optimizer, report, "dead-branch-elim",
+                  spvtools::CreateDeadBranchElimPass());
+    register_pass(optimizer, report, "simplification",
+                  spvtools::CreateSimplificationPass());
+    register_pass(optimizer, report, "if-conversion",
+                  spvtools::CreateIfConversionPass());
+    register_pass(optimizer, report, "copy-propagate-arrays",
+                  spvtools::CreateCopyPropagateArraysPass());
+    register_pass(optimizer, report, "reduce-load-size",
+                  spvtools::CreateReduceLoadSizePass());
+    register_pass(optimizer, report, "adce",
+                  spvtools::CreateAggressiveDCEPass());
+    register_pass(optimizer, report, "block-merge",
+                  spvtools::CreateBlockMergePass());
+    register_pass(optimizer, report, "redundancy-elimination",
+                  spvtools::CreateRedundancyEliminationPass());
+    register_pass(optimizer, report, "dead-branch-elim",
+                  spvtools::CreateDeadBranchElimPass());
+    register_pass(optimizer, report, "block-merge",
+                  spvtools::CreateBlockMergePass());
+    register_pass(optimizer, report, "simplification",
+                  spvtools::CreateSimplificationPass());
 }
 
 // Mirrors DXC's RegisterPerformancePasses ordering minus the four structural
@@ -314,12 +370,36 @@ void register_compute_passes(spvtools::Optimizer &optimizer,
     }
     register_pass(optimizer, report, "insert-extract-elim",
                   spvtools::CreateInsertExtractElimPass());
+    // Tail dead-function elimination (B11): a call whose only site was removed
+    // by the passes above (dead branch, constant-folded select, ...) leaves an
+    // unreachable function body behind. Running the reachability-based pass
+    // once at the end of the iterated pipeline removes it and its
+    // OpTypeFunction in the same iteration, before compact-ids renumbers.
+    register_pass(optimizer, report, "eliminate-dead-functions",
+                  spvtools::CreateEliminateDeadFunctionsPass());
+    // strip-dead-prototypes (A16): eliminate-dead-functions never removes a
+    // declaration (it is a root of the reachable call tree), and XIR can leave
+    // an outlined callable that is no longer called as a declaration. Any
+    // declaration that still has a semantic user (OpFunctionCall,
+    // OpEntryPoint, OpExecutionMode, ...) is preserved.
+    register_pass(optimizer, report, "strip-dead-prototypes",
+                  spvtools::CreateStripDeadPrototypesPass());
     register_pass(optimizer, report, "eliminate-dead-members",
                   spvtools::CreateEliminateDeadMembersPass());
+    // Value-level cleanup (B10/B09). unify-const merges structurally identical
+    // constants (the second half of the win only materializes once
+    // eliminate-dead-constant runs again, hence the order), and
+    // nonwritable-propagation hoists the all-members-NonWritable proof from the
+    // struct type to the OpVariable, which is what makes the descriptor
+    // read-only for the driver.
+    register_pass(optimizer, report, "unify-const",
+                  spvtools::CreateUnifyConstantPass());
     register_pass(optimizer, report, "eliminate-dead-constant",
                   spvtools::CreateEliminateDeadConstantPass());
     register_pass(optimizer, report, "dead-variable-elimination",
                   spvtools::CreateDeadVariableEliminationPass());
+    register_pass(optimizer, report, "nonwritable-propagation",
+                  spvtools::CreateNonWritablePropagationPass());
     register_pass(optimizer, report, "spread-volatile-semantics",
                   spvtools::CreateSpreadVolatileSemanticsPass());
     register_pass(optimizer, report, "compact-ids",
@@ -343,6 +423,19 @@ void register_full_safe_tail(spvtools::Optimizer &optimizer,
     }
     register_pass(optimizer, report, "insert-extract-elim",
                   spvtools::CreateInsertExtractElimPass());
+    // Mirrors the compute tail: the stock pipeline's structural passes can
+    // leave an unreachable definition and, after inlining was removed from
+    // `full`, an unreferenced declaration behind.
+    register_pass(optimizer, report, "eliminate-dead-functions",
+                  spvtools::CreateEliminateDeadFunctionsPass());
+    register_pass(optimizer, report, "strip-dead-prototypes",
+                  spvtools::CreateStripDeadPrototypesPass());
+    register_pass(optimizer, report, "unify-const",
+                  spvtools::CreateUnifyConstantPass());
+    register_pass(optimizer, report, "eliminate-dead-constant",
+                  spvtools::CreateEliminateDeadConstantPass());
+    register_pass(optimizer, report, "nonwritable-propagation",
+                  spvtools::CreateNonWritablePropagationPass());
     register_pass(optimizer, report, "spread-volatile-semantics",
                   spvtools::CreateSpreadVolatileSemanticsPass());
     register_pass(optimizer, report, "compact-ids",
@@ -692,9 +785,10 @@ SpirvOptimizerReport optimize_spirv(
     // Preset selection: `lightweight` stays minimal; `compute` runs the
     // compute pipeline with conditional explicit-Unroll and bounded SROA
     // (`LUISA_SPIRV_OPT_SROA_LIMIT`, default 100); `full` runs the stock
-    // performance pipeline + safe value-level tail (without default
-    // `loop-unswitch` or auto-unroll of `LoopControl None`). Unknown names fall
-    // back to `compute`.
+    // performance pipeline minus wrap-op-kill/merge-return/inline-exhaustive
+    // plus the safe value-level tail (without default `loop-unswitch` or
+    // auto-unroll of `LoopControl None`, and with loop-unroll gated exactly as
+    // in `compute`). Unknown names fall back to `compute`.
     auto post_fma_eligible = false;
     if (report.effective_preset == "lightweight") {
         register_pass(optimizer, report, "adce",
@@ -707,8 +801,16 @@ SpirvOptimizerReport optimize_spirv(
                       spvtools::CreateDeadBranchElimPass());
     } else if (report.effective_preset == "full") {
         post_fma_eligible = true;
-        register_stock_performance_passes(optimizer, report);
-        report.loop_unroll_registered = true;
+        // `full` used to call RegisterPerformancePasses(false), which runs
+        // wrap-op-kill, merge-return and exhaustive inlining and then unrolls
+        // every loop unconditionally. The explicit convergence-safe sequence
+        // keeps the rest of the stock pipeline, gates loop-unroll on the input
+        // carrying explicit `Unroll` control, and therefore preserves outlined
+        // callables that sit inside a barrier/subgroup loop.
+        report.loop_unroll_registered =
+            has_unroll_loop_control(words.data(), words.size());
+        register_full_convergence_safe_passes(
+            optimizer, report, report.loop_unroll_registered);
         register_full_safe_tail(optimizer, report, options.enable_fast_math);
     } else {
         if (report.effective_preset != "compute") {
