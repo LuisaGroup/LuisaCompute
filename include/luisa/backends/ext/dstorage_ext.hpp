@@ -591,7 +591,7 @@ public:// ---------------------------------------------------------------------
 
 
 private:
-    [[nodiscard]] static auto _make_texture_request(
+    [[nodiscard]] static DStorageReadCommand::Request _make_texture_request(
         uint64_t handle, uint32_t level, PixelStorage storage,
         uint3 offset, uint3 size, DStorageTextureLayout layout,
         uint32_t row_pitch_bytes, uint32_t slice_pitch_bytes) noexcept {
