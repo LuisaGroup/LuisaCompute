@@ -170,11 +170,6 @@ struct SpirvVolatileFacts {
     return facts;
 }
 
-[[nodiscard]] bool contains_token(std::string_view text,
-                                  std::string_view needle) noexcept {
-    return text.find(needle) != std::string_view::npos;
-}
-
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -281,9 +276,10 @@ int main(int argc, char *argv[]) {
         expect(eq(facts.memory_barriers, 2u));
 
 
-        // A typed direct-buffer access is not a uint32 word-ABI access, so the
-        // exact-alignment plan never annotates it: the volatile operand stays
-        // `Volatile` alone.
+        // A typed direct-buffer access keeps its semantic `Volatile` bit and, as
+        // of Wave 2b / A15, also carries the exact alignment literal of the typed
+        // element layout. A `uint32` element is provably 4-byte aligned, so the
+        // operand is `Volatile|Aligned 4` -- never a word-ABI-derived 8 or 16.
         auto count_tokens = [](std::string_view text,
                                std::string_view needle) noexcept {
             auto count = size_t{0u};
@@ -299,10 +295,10 @@ int main(int argc, char *argv[]) {
         expect(disassembler.Disassemble(result.spv_bin.data(),
                                        result.spv_bin.size(), &disassembly));
         expect(eq(count_tokens(disassembly, "Volatile"), 2u));
-        expect(eq(count_tokens(disassembly, "Volatile|Aligned 4"), 0u))
-            << "a typed direct-buffer access is not a word-ABI access";
-        expect(!contains_token(disassembly, "Aligned"))
-            << "typed accesses keep their plain memory operand";
+        expect(eq(count_tokens(disassembly, "Volatile|Aligned 4"), 2u))
+            << "a typed access must keep Volatile and add the exact literal";
+        expect(count_tokens(disassembly, "Aligned") >= 2u)
+            << "typed accesses carry the planned literal: " << disassembly;
         expect(facts.coherent_member_types.empty())
             << "ordinary internal descriptor blocks must not inherit Coherent";
         expect(!facts.global_argument_is_coherent);

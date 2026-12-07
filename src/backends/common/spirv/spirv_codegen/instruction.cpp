@@ -1,6 +1,7 @@
 #include "entry.h"
 #include "../../storage_buffer_metadata.h"
 #include "arithmetic_support.h"
+#include "buffer_layout.h"
 #include "memory_access_plan.h"
 #include "texture_sampling.h"
 #include <luisa/core/logging.h>
@@ -547,6 +548,28 @@ struct FastMathFmaPlan {
         mask |= (1u << static_cast<uint32_t>(idx));
     }
     return mask;
+}
+
+// Largest scalar (in bytes) reachable from a storage type. The `Aligned` literal
+// of a load/store has to cover the largest scalar the access touches; a `bool`
+// occupies one 32-bit word in the word ABI. Zero means the type carries no
+// scalar at all (and therefore no alignment proof).
+[[nodiscard]] size_t largest_storage_scalar_size(const Type *type) noexcept {
+    if (type == nullptr) { return 0u; }
+    if (type->is_scalar()) {
+        return type->is_bool() ? size_t{4u} : type->size();
+    }
+    if (type->is_vector() || type->is_matrix() || type->is_array()) {
+        return largest_storage_scalar_size(type->element());
+    }
+    if (type->is_structure()) {
+        auto largest = size_t{0u};
+        for (auto *member : type->members()) {
+            largest = std::max(largest, largest_storage_scalar_size(member));
+        }
+        return largest;
+    }
+    return size_t{0u};
 }
 
 }// namespace
@@ -4873,20 +4896,26 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
                  "SPIR-V word-storage scalar read requires a 1-, 2-, 4-, or 8-byte type, got {} bytes for {}.",
                  scalar_size, elem_type->description());
 
-    // Freeze this level's exact alignment proof once and use it for every word
-    // operand below, including both words of an eight-byte access.
+    // Freeze this level's exact alignment proof once. Every word operand below
+    // is loaded with the plan that its own address proves: the word at
+    // `byte_offset` carries `byte_alignment`, while any sibling word four bytes
+    // further only carries `gcd(byte_alignment, 4)`. Annotating the shifted word
+    // with the parent proof would be an unsound claim.
     auto aligned_access =
         plan_spirv_aligned_word_access(memory_access, byte_alignment);
-    auto load_word = [&](spv::Id word_index) noexcept {
+    auto shifted_access = plan_spirv_aligned_word_access(
+        memory_access, std::gcd(byte_alignment, size_t{4u}));
+    auto load_word = [&](spv::Id word_index,
+                         const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
         auto ptr = _create_access_chain(
             _builder.getStorageClass(buffer), buffer,
             {_builder.makeUintConstant(0u), word_index});
-        if (aligned_access.aligned()) {
+        if (access_plan.aligned()) {
             return _builder.createLoad(
-                ptr, spv::NoPrecision, aligned_access.mask,
-                spv::Scope::Max, aligned_access.literal);
+                ptr, spv::NoPrecision, access_plan.mask,
+                spv::Scope::Max, access_plan.literal);
         }
-        return _builder.createLoad(ptr, spv::NoPrecision, aligned_access.mask);
+        return _builder.createLoad(ptr, spv::NoPrecision, access_plan.mask);
     };
     auto load_word_window = [&](spv::Id address, size_t byte_count,
                                 bool can_cross_word) noexcept {
@@ -4900,7 +4929,8 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
         auto shift = _builder.createBinOp(
             spv::Op::OpIMul, uint_type, byte_in_word, _builder.makeUintConstant(8u));
         auto first = _builder.createBinOp(
-            spv::Op::OpShiftRightLogical, uint_type, load_word(word_index), shift);
+            spv::Op::OpShiftRightLogical, uint_type,
+            load_word(word_index, aligned_access), shift);
         auto raw = first;
         if (can_cross_word) {
             // Select the first word again when the requested bytes do not cross
@@ -4922,7 +4952,7 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
                 spv::Op::OpIMul, uint_type, inverse_bytes, _builder.makeUintConstant(8u));
             auto second = _builder.createBinOp(
                 spv::Op::OpShiftLeftLogical, uint_type,
-                load_word(next_word_index), inverse_shift);
+                load_word(next_word_index, shifted_access), inverse_shift);
             second = _builder.createTriOp(
                 spv::Op::OpSelect, uint_type, crosses, second,
                 _builder.makeUintConstant(0u));
@@ -4957,7 +4987,7 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
         if (scalar_size == 4u && byte_alignment >= 4u) {
             auto word_index = _builder.createBinOp(
                 spv::Op::OpUDiv, address_type, byte_offset, make_address_constant(4u));
-            raw = load_word(word_index);
+            raw = load_word(word_index, aligned_access);
         } else {
             raw = load_word_window(
                 byte_offset, scalar_size, byte_alignment < scalar_size);
@@ -4970,9 +5000,13 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
     if (byte_alignment >= 4u) {
         auto word_index = _builder.createBinOp(
             spv::Op::OpUDiv, address_type, byte_offset, make_address_constant(4u));
-        low_word = load_word(word_index);
+        low_word = load_word(word_index, aligned_access);
+        // The second word starts four bytes later, so it only carries the
+        // four-byte proof of the shifted address.
         high_word = load_word(_builder.createBinOp(
-            spv::Op::OpIAdd, address_type, word_index, make_address_constant(1u)));
+                                  spv::Op::OpIAdd, address_type, word_index,
+                                  make_address_constant(1u)),
+                              shifted_access);
     } else {
         low_word = load_word_window(byte_offset, 4u, true);
         high_word = load_word_window(add_byte_offset(byte_offset, 4u), 4u, true);
@@ -5008,7 +5042,24 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read(spv::Id buffer, spv::Id index, cons
         auto ptr = _create_access_chain(
             _builder.getStorageClass(buffer), buffer,
             {_builder.makeUintConstant(0u), index});
-        auto loaded = _builder.createLoad(ptr, spv::NoPrecision, memory_access);
+        // A typed binding addresses whole elements of one statically known type,
+        // so the exact Vulkan base alignment of that type is the proof of the
+        // access. The plan refuses anything below the largest scalar the element
+        // touches, so a `float4` element only ever gets `Aligned 16`.
+        auto layout = plan_spirv_typed_buffer_layout(read_type);
+        auto aligned_access =
+            layout.compatible() ?
+                plan_spirv_aligned_word_access(
+                    memory_access, layout.base_alignment,
+                    largest_storage_scalar_size(read_type)) :
+                SpirvAlignedMemoryAccessPlan{.mask = memory_access};
+        auto loaded = aligned_access.aligned() ?
+                          _builder.createLoad(ptr, spv::NoPrecision,
+                                              aligned_access.mask,
+                                              spv::Scope::Max,
+                                              aligned_access.literal) :
+                          _builder.createLoad(ptr, spv::NoPrecision,
+                                              aligned_access.mask);
         auto plain_type = _convert_type(read_type, Usage::READ);
         return _builder.getTypeId(loaded) == plain_type ? loaded :
                                                           _builder.createUnaryOp(spv::Op::OpCopyLogical, plain_type, loaded);
@@ -5033,7 +5084,7 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read(spv::Id buffer, spv::Id index, cons
             index_width > 32 ?
                 _builder.makeUint64Constant(static_cast<uint64_t>(read_type->size())) :
                 _builder.makeUintConstant(static_cast<uint32_t>(read_type->size())));
-        byte_alignment = std::gcd(read_type->size(), size_t{4u});
+        byte_alignment = std::gcd(read_type->size(), size_t{16u});
     }
     if (_direct_buffer_metadata_indices.contains(buffer)) {
         byte_offset = _add_direct_buffer_bias(buffer, byte_offset);
@@ -5173,21 +5224,25 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
                  scalar_size, elem_type->description());
 
     // Same frozen proof as the read path: the exact byte alignment of this level
-    // decides whether the word stores may carry `Aligned 4`. The masked
-    // compare-exchange window keeps its plain atomic path, which the plan never
-    // annotates.
+    // decides the literal of the word at `byte_offset`, and a strictly weaker
+    // `gcd(byte_alignment, 4)` proof covers any word four bytes further. The
+    // masked compare-exchange window keeps its plain atomic path, which the plan
+    // never annotates.
     auto aligned_access =
         plan_spirv_aligned_word_access(memory_access, byte_alignment);
-    auto store_word = [&](spv::Id word_index, spv::Id word) noexcept {
+    auto shifted_access = plan_spirv_aligned_word_access(
+        memory_access, std::gcd(byte_alignment, size_t{4u}));
+    auto store_word = [&](spv::Id word_index, spv::Id word,
+                          const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
         auto ptr = _create_access_chain(
             _builder.getStorageClass(buffer), buffer,
             {_builder.makeUintConstant(0u), word_index});
-        if (aligned_access.aligned()) {
-            _builder.createStore(word, ptr, aligned_access.mask,
-                                 spv::Scope::Max, aligned_access.literal);
+        if (access_plan.aligned()) {
+            _builder.createStore(word, ptr, access_plan.mask,
+                                 spv::Scope::Max, access_plan.literal);
             return;
         }
-        _builder.createStore(word, ptr, aligned_access.mask);
+        _builder.createStore(word, ptr, access_plan.mask);
     };
     auto scalar_word = [&]() noexcept {
         if (elem_type->is_bool()) {
@@ -5210,7 +5265,7 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
     if (scalar_size == 4u && byte_alignment >= 4u) {
         auto word_index = _builder.createBinOp(
             spv::Op::OpUDiv, address_type, byte_offset, make_address_constant(4u));
-        store_word(word_index, scalar_word());
+        store_word(word_index, scalar_word(), aligned_access);
         return;
     }
     if (scalar_size == 8u && byte_alignment >= 4u) {
@@ -5218,10 +5273,14 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
         auto raw = _builder.createUnaryOp(spv::Op::OpBitcast, raw_type, value);
         auto word_index = _builder.createBinOp(
             spv::Op::OpUDiv, address_type, byte_offset, make_address_constant(4u));
-        store_word(word_index, _builder.createCompositeExtract(raw, uint_type, 0u));
+        store_word(word_index,
+                   _builder.createCompositeExtract(raw, uint_type, 0u),
+                   aligned_access);
+        // The high word starts four bytes later and only proves four bytes.
         store_word(_builder.createBinOp(
                        spv::Op::OpIAdd, address_type, word_index, make_address_constant(1u)),
-                   _builder.createCompositeExtract(raw, uint_type, 1u));
+                   _builder.createCompositeExtract(raw, uint_type, 1u),
+                   shifted_access);
         return;
     }
 
@@ -5319,7 +5378,21 @@ void SpirvCodegenEntry::_emit_buffer_write(spv::Id buffer, spv::Id index, spv::I
         if (_builder.getTypeId(value) != pointee_type) {
             value = _builder.createUnaryOp(spv::Op::OpCopyLogical, pointee_type, value);
         }
-        _builder.createStore(value, ptr, memory_access);
+        // Mirrors the typed read path: the element's Vulkan base alignment is
+        // the exact proof of this access.
+        auto layout = plan_spirv_typed_buffer_layout(value_type);
+        auto aligned_access =
+            layout.compatible() ?
+                plan_spirv_aligned_word_access(
+                    memory_access, layout.base_alignment,
+                    largest_storage_scalar_size(value_type)) :
+                SpirvAlignedMemoryAccessPlan{.mask = memory_access};
+        if (aligned_access.aligned()) {
+            _builder.createStore(value, ptr, aligned_access.mask,
+                                 spv::Scope::Max, aligned_access.literal);
+        } else {
+            _builder.createStore(value, ptr, aligned_access.mask);
+        }
         return;
     }
     if (buffer_type != nullptr && buffer_type->is_buffer() && buffer_type->element() != nullptr) {
@@ -5342,7 +5415,7 @@ void SpirvCodegenEntry::_emit_buffer_write(spv::Id buffer, spv::Id index, spv::I
             index_width > 32 ?
                 _builder.makeUint64Constant(static_cast<uint64_t>(value_type->size())) :
                 _builder.makeUintConstant(static_cast<uint32_t>(value_type->size())));
-        byte_alignment = std::gcd(value_type->size(), size_t{4u});
+        byte_alignment = std::gcd(value_type->size(), size_t{16u});
     }
     if (_direct_buffer_metadata_indices.contains(buffer)) {
         byte_offset = _add_direct_buffer_bias(buffer, byte_offset);

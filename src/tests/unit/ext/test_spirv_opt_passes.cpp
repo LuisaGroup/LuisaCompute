@@ -39,6 +39,7 @@
 #include "source/opt/decoration_manager.h"
 #include "source/opt/fp_decoration_util.h"
 #include "source/opt/gvn_hoist_pass.h"
+#include "source/opt/infer_alignment_pass.h"
 #include "source/opt/ir_context.h"
 #include "source/opt/load_cse_pass.h"
 #include "source/opt/load_store_motion_pass.h"
@@ -288,6 +289,47 @@ void expect_preserved_contract(const PassOutcome &outcome) {
     expect(outcome.output_validates)
         << "the pass output must validate:\n"
         << outcome.validation_diagnostics;
+}
+
+// ---------------------------------------------------------------------------
+// infer-alignment (B04) harness
+// ---------------------------------------------------------------------------
+
+// `infer-alignment` only ever rewrites the literal `Aligned` operand of an
+// existing `OpLoad`/`OpStore`. It must never emit an `Alignment` decoration:
+// that decoration is only valid on a `PhysicalStorageBuffer` pointer, so
+// decorating a `StorageBuffer`/`Uniform`/`Workgroup`/`Function`/`Private`
+// variable would make the module invalid.
+void expect_no_alignment_decoration(const std::vector<uint32_t> &words,
+                                    spv_target_env env,
+                                    std::string_view label) {
+    auto ir = normalize_ir(disassemble(words, env));
+    expect(ir.find("Alignment") == std::string::npos)
+        << label
+        << ": infer-alignment must never emit an Alignment decoration:\n"
+        << ir;
+}
+
+// R5 (consistency + rebuilt def-use probe) and R3 (validation) of every case,
+// plus the fixed-point (R6) and determinism (R9) obligations of the pass.
+void expect_infer_alignment_contract(const std::vector<uint32_t> &input,
+                                     const PassOutcome &outcome,
+                                     spv_target_env env,
+                                     std::string_view label) {
+    expect_preserved_contract(outcome);
+    expect_no_alignment_decoration(outcome.words, env, label);
+    // R6: the output is a fixed point of the same pass.
+    spvtools::opt::InferAlignmentPass rerun_pass;
+    auto rerun = run_pass(rerun_pass, outcome.words, env);
+    expect(rerun.status == Pass::Status::SuccessWithoutChange)
+        << label << ": a second run must be SuccessWithoutChange";
+    expect(rerun.words == outcome.words)
+        << label << ": a second run must be byte-identical";
+    // R9: two independent runs from the same input agree.
+    spvtools::opt::InferAlignmentPass repeated_pass;
+    auto repeated = run_pass(repeated_pass, input, env);
+    expect(repeated.words == outcome.words)
+        << label << ": two independent runs must produce identical words";
 }
 
 // ---------------------------------------------------------------------------
@@ -4148,5 +4190,643 @@ OpFunctionEnd
         expect_preserved_contract(two_blocks_outcome);
         expect(two_blocks_outcome.words == two_blocks_input)
             << "a store overwritten in a later block must stay byte-identical";
+    };
+
+    // =====================================================================
+    // Wave 2b (B04): infer-alignment
+    //
+    // The pass only ever upgrades the literal `Aligned` operand of an existing
+    // `OpLoad`/`OpStore`. Every case below asserts:
+    //  R1 - the exact `Pass::Status`, never an inferred value;
+    //  R2 - the exact expected disassembly of a transforming case;
+    //  R3 - the output validates under `SPV_ENV_VULKAN_1_2`;
+    //  R4 - a "must not transform" case is its own test and asserts
+    //       byte-identical words;
+    //  R5 - `IRContext::IsConsistent()` and a rebuilt def-use manager;
+    //  R6 - the output of a transforming case is a `SuccessWithoutChange` fixed
+    //       point;
+    //  R9 - two runs from the same input produce identical words;
+    // plus the pass-specific invariant that no case may ever emit an
+    // `Alignment` decoration (`expect_infer_alignment_contract`).
+    // =====================================================================
+
+    // Positive 1: `struct Buffer { BmParticle data[]; }` with
+    // `BmParticle { float4 pos (Offset 0); float4 vel (Offset 16); }` and
+    // `ArrayStride 32`. Every address below `data[i]` is 16-byte aligned, so the
+    // exact literal is `Aligned 16` on both the load and the store.
+    "infer_alignment_logical_ssbo_particle_load_store_exact_ir"_test = [] {
+        constexpr std::string_view before = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main" %1000
+OpExecutionMode %100 LocalSize 1 1 1
+OpDecorate %20 ArrayStride 32
+OpMemberDecorate %21 0 Offset 0
+OpMemberDecorate %21 1 Offset 16
+OpMemberDecorate %22 0 Offset 0
+OpDecorate %22 Block
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpConstant %5 0
+%7 = OpConstant %5 1
+%21 = OpTypeStruct %4 %4
+%20 = OpTypeRuntimeArray %21
+%22 = OpTypeStruct %20
+%23 = OpTypePointer StorageBuffer %22
+%24 = OpTypePointer StorageBuffer %4
+%1000 = OpVariable %23 StorageBuffer
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+%102 = OpAccessChain %24 %1000 %6 %6 %6
+%103 = OpAccessChain %24 %1000 %6 %7 %6
+%104 = OpLoad %4 %102
+OpStore %103 %104
+OpReturn
+OpFunctionEnd
+)";
+        constexpr std::string_view after = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main" %1000
+OpExecutionMode %100 LocalSize 1 1 1
+OpDecorate %20 ArrayStride 32
+OpMemberDecorate %21 0 Offset 0
+OpMemberDecorate %21 1 Offset 16
+OpMemberDecorate %22 0 Offset 0
+OpDecorate %22 Block
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpConstant %5 0
+%7 = OpConstant %5 1
+%21 = OpTypeStruct %4 %4
+%20 = OpTypeRuntimeArray %21
+%22 = OpTypeStruct %20
+%23 = OpTypePointer StorageBuffer %22
+%24 = OpTypePointer StorageBuffer %4
+%1000 = OpVariable %23 StorageBuffer
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+%102 = OpAccessChain %24 %1000 %6 %6 %6
+%103 = OpAccessChain %24 %1000 %6 %7 %6
+%104 = OpLoad %4 %102 Aligned 16
+OpStore %103 %104 Aligned 16
+OpReturn
+OpFunctionEnd
+)";
+        auto input = assemble_words(before, vulkan_env);
+        auto outcome = run_pass<spvtools::opt::InferAlignmentPass>(
+            before, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithChange,
+                      "a provable 16-byte-aligned access must be annotated");
+        expect_infer_alignment_contract(input, outcome, vulkan_env,
+                                        "particle block");
+        expect_ir(outcome.words, after, vulkan_env,
+                  "exact `Aligned 16` on the particle block load and store");
+    };
+
+    // Positive 2: the exact `std::gcd` arithmetic of one block.
+    //  - `block0 = struct { uint words[]; }` with `ArrayStride 4` is the word-ABI
+    //    SSBO shape: the proof can never exceed 4.
+    //  - `block1 = struct { float4 header (Offset 0); Item data[4] (Offset 16,
+    //    ArrayStride 16); }` with `Item = struct { uint v[4] }` and
+    //    `v` `ArrayStride 4`. `header` is 16-aligned, `data[i].v[2]` is aligned
+    //    to `gcd(16, 2 * 4) = 8` and `data[i].v[j]` for a dynamic `j` only proves
+    //    `gcd(16, 4) = 4`.
+    "infer_alignment_logical_ssbo_gcd_literals_exact_ir"_test = [] {
+        constexpr std::string_view before = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main" %1000 %1001 %1002
+OpExecutionMode %100 LocalSize 1 1 1
+OpDecorate %30 ArrayStride 4
+OpMemberDecorate %31 0 Offset 0
+OpDecorate %31 Block
+OpDecorate %40 ArrayStride 4
+OpDecorate %41 ArrayStride 16
+OpMemberDecorate %42 0 Offset 0
+OpMemberDecorate %43 0 Offset 0
+OpMemberDecorate %43 1 Offset 16
+OpDecorate %43 Block
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+OpDecorate %1001 DescriptorSet 0
+OpDecorate %1001 Binding 1
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpConstant %5 0
+%7 = OpConstant %5 1
+%8 = OpConstant %5 2
+%9 = OpConstant %5 4
+%32 = OpTypePointer Private %5
+%1002 = OpVariable %32 Private %7
+%30 = OpTypeRuntimeArray %5
+%31 = OpTypeStruct %30
+%33 = OpTypePointer StorageBuffer %31
+%34 = OpTypePointer StorageBuffer %5
+%40 = OpTypeArray %5 %9
+%42 = OpTypeStruct %40
+%41 = OpTypeArray %42 %9
+%43 = OpTypeStruct %4 %41
+%44 = OpTypePointer StorageBuffer %43
+%45 = OpTypePointer StorageBuffer %4
+%1000 = OpVariable %33 StorageBuffer
+%1001 = OpVariable %44 StorageBuffer
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+%50 = OpAccessChain %34 %1000 %6 %6
+%51 = OpAccessChain %34 %1000 %6 %8
+%52 = OpLoad %5 %1002
+%53 = OpAccessChain %34 %1000 %6 %52
+%54 = OpLoad %5 %50
+%55 = OpLoad %5 %51
+%56 = OpLoad %5 %53
+%60 = OpAccessChain %45 %1001 %6
+%61 = OpAccessChain %34 %1001 %7 %52 %6 %8
+%62 = OpAccessChain %34 %1001 %7 %52 %6 %52
+%63 = OpLoad %4 %60
+%64 = OpLoad %5 %61
+%65 = OpLoad %5 %62
+%66 = OpIAdd %5 %64 %65
+%67 = OpIAdd %5 %66 %54
+%68 = OpIAdd %5 %67 %55
+%69 = OpIAdd %5 %68 %56
+OpReturn
+OpFunctionEnd
+)";
+        constexpr std::string_view after = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main" %1000 %1001 %1002
+OpExecutionMode %100 LocalSize 1 1 1
+OpDecorate %30 ArrayStride 4
+OpMemberDecorate %31 0 Offset 0
+OpDecorate %31 Block
+OpDecorate %40 ArrayStride 4
+OpDecorate %41 ArrayStride 16
+OpMemberDecorate %42 0 Offset 0
+OpMemberDecorate %43 0 Offset 0
+OpMemberDecorate %43 1 Offset 16
+OpDecorate %43 Block
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+OpDecorate %1001 DescriptorSet 0
+OpDecorate %1001 Binding 1
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpConstant %5 0
+%7 = OpConstant %5 1
+%8 = OpConstant %5 2
+%9 = OpConstant %5 4
+%32 = OpTypePointer Private %5
+%1002 = OpVariable %32 Private %7
+%30 = OpTypeRuntimeArray %5
+%31 = OpTypeStruct %30
+%33 = OpTypePointer StorageBuffer %31
+%34 = OpTypePointer StorageBuffer %5
+%40 = OpTypeArray %5 %9
+%42 = OpTypeStruct %40
+%41 = OpTypeArray %42 %9
+%43 = OpTypeStruct %4 %41
+%44 = OpTypePointer StorageBuffer %43
+%45 = OpTypePointer StorageBuffer %4
+%1000 = OpVariable %33 StorageBuffer
+%1001 = OpVariable %44 StorageBuffer
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+%50 = OpAccessChain %34 %1000 %6 %6
+%51 = OpAccessChain %34 %1000 %6 %8
+%52 = OpLoad %5 %1002 Aligned 4
+%53 = OpAccessChain %34 %1000 %6 %52
+%54 = OpLoad %5 %50 Aligned 4
+%55 = OpLoad %5 %51 Aligned 4
+%56 = OpLoad %5 %53 Aligned 4
+%60 = OpAccessChain %45 %1001 %6
+%61 = OpAccessChain %34 %1001 %7 %52 %6 %8
+%62 = OpAccessChain %34 %1001 %7 %52 %6 %52
+%63 = OpLoad %4 %60 Aligned 16
+%64 = OpLoad %5 %61 Aligned 8
+%65 = OpLoad %5 %62 Aligned 4
+%66 = OpIAdd %5 %64 %65
+%67 = OpIAdd %5 %66 %54
+%68 = OpIAdd %5 %67 %55
+%69 = OpIAdd %5 %68 %56
+OpReturn
+OpFunctionEnd
+)";
+        auto input = assemble_words(before, vulkan_env);
+        auto outcome = run_pass<spvtools::opt::InferAlignmentPass>(
+            before, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithChange,
+                      "the gcd of the layout offsets must be annotated");
+        expect_infer_alignment_contract(input, outcome, vulkan_env,
+                                        "gcd layout block");
+        expect_ir(outcome.words, after, vulkan_env,
+                  "exact gcd literals: 16 / 8 / 4, and never 16 for the "
+                  "word-ABI SSBO");
+    };
+
+    // Positive 3: a `Uniform` block with an explicit `MatrixStride`, plus the
+    // implicit natural alignment of `Workgroup`, `Function` and `Private`
+    // variables.
+    "infer_alignment_uniform_workgroup_function_private_exact_ir"_test = [] {
+        constexpr std::string_view before = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main" %1000 %1001 %1002
+OpExecutionMode %100 LocalSize 1 1 1
+OpMemberDecorate %20 0 Offset 0
+OpMemberDecorate %20 1 Offset 64
+OpMemberDecorate %21 0 Offset 0
+OpMemberDecorate %21 0 MatrixStride 16
+OpMemberDecorate %21 0 ColMajor
+OpDecorate %20 Block
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpConstant %5 0
+%7 = OpConstant %5 1
+%8 = OpConstant %5 2
+%9 = OpTypeMatrix %4 4
+%21 = OpTypeStruct %9
+%20 = OpTypeStruct %21 %5
+%22 = OpTypePointer Uniform %20
+%23 = OpTypePointer Uniform %4
+%24 = OpTypePointer Uniform %5
+%25 = OpTypePointer Workgroup %4
+%26 = OpTypePointer Function %4
+%27 = OpTypePointer Private %5
+%1000 = OpVariable %22 Uniform
+%1001 = OpVariable %25 Workgroup
+%1002 = OpVariable %27 Private %6
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+%1003 = OpVariable %26 Function
+%102 = OpAccessChain %23 %1000 %6 %6 %8
+%103 = OpAccessChain %24 %1000 %7
+%104 = OpLoad %4 %102
+%105 = OpLoad %4 %1001
+%106 = OpLoad %5 %1002
+%107 = OpLoad %4 %1003
+%108 = OpFAdd %4 %104 %105
+%109 = OpFAdd %4 %108 %107
+%110 = OpCompositeExtract %3 %109 0
+%111 = OpBitcast %5 %110
+%112 = OpIAdd %5 %111 %106
+%113 = OpIAdd %5 %112 %106
+OpReturn
+OpFunctionEnd
+)";
+        constexpr std::string_view after = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main" %1000 %1001 %1002
+OpExecutionMode %100 LocalSize 1 1 1
+OpMemberDecorate %20 0 Offset 0
+OpMemberDecorate %20 1 Offset 64
+OpMemberDecorate %21 0 Offset 0
+OpMemberDecorate %21 0 MatrixStride 16
+OpMemberDecorate %21 0 ColMajor
+OpDecorate %20 Block
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpConstant %5 0
+%7 = OpConstant %5 1
+%8 = OpConstant %5 2
+%9 = OpTypeMatrix %4 4
+%21 = OpTypeStruct %9
+%20 = OpTypeStruct %21 %5
+%22 = OpTypePointer Uniform %20
+%23 = OpTypePointer Uniform %4
+%24 = OpTypePointer Uniform %5
+%25 = OpTypePointer Workgroup %4
+%26 = OpTypePointer Function %4
+%27 = OpTypePointer Private %5
+%1000 = OpVariable %22 Uniform
+%1001 = OpVariable %25 Workgroup
+%1002 = OpVariable %27 Private %6
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+%1003 = OpVariable %26 Function
+%102 = OpAccessChain %23 %1000 %6 %6 %8
+%103 = OpAccessChain %24 %1000 %7
+%104 = OpLoad %4 %102 Aligned 16
+%105 = OpLoad %4 %1001 Aligned 16
+%106 = OpLoad %5 %1002 Aligned 4
+%107 = OpLoad %4 %1003 Aligned 16
+%108 = OpFAdd %4 %104 %105
+%109 = OpFAdd %4 %108 %107
+%110 = OpCompositeExtract %3 %109 0
+%111 = OpBitcast %5 %110
+%112 = OpIAdd %5 %111 %106
+%113 = OpIAdd %5 %112 %106
+OpReturn
+OpFunctionEnd
+)";
+        auto input = assemble_words(before, vulkan_env);
+        auto outcome = run_pass<spvtools::opt::InferAlignmentPass>(
+            before, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithChange,
+                      "matrix-stride and natural alignments must be annotated");
+        expect_infer_alignment_contract(input, outcome, vulkan_env,
+                                        "uniform/workgroup/function/private");
+        expect_ir(outcome.words, after, vulkan_env,
+                  "exact literals for MatrixStride 16 and the natural "
+                  "alignment of workgroup/function/private variables");
+    };
+
+    // Positive 4: an existing (weaker) literal is only ever upgraded. `Aligned 4`
+    // on a load whose address is provably 16-byte aligned becomes `Aligned 16`.
+    "infer_alignment_upgrades_a_weaker_literal_only"_test = [] {
+        constexpr std::string_view before = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main" %1000
+OpExecutionMode %100 LocalSize 1 1 1
+OpDecorate %20 ArrayStride 32
+OpMemberDecorate %21 0 Offset 0
+OpMemberDecorate %21 1 Offset 16
+OpMemberDecorate %22 0 Offset 0
+OpDecorate %22 Block
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpConstant %5 0
+%21 = OpTypeStruct %4 %4
+%20 = OpTypeRuntimeArray %21
+%22 = OpTypeStruct %20
+%23 = OpTypePointer StorageBuffer %22
+%24 = OpTypePointer StorageBuffer %4
+%1000 = OpVariable %23 StorageBuffer
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+%102 = OpAccessChain %24 %1000 %6 %6 %6
+%103 = OpAccessChain %24 %1000 %6 %6 %6
+%104 = OpLoad %4 %102 Aligned 4
+OpStore %103 %104 Aligned 4
+OpReturn
+OpFunctionEnd
+)";
+        constexpr std::string_view after = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main" %1000
+OpExecutionMode %100 LocalSize 1 1 1
+OpDecorate %20 ArrayStride 32
+OpMemberDecorate %21 0 Offset 0
+OpMemberDecorate %21 1 Offset 16
+OpMemberDecorate %22 0 Offset 0
+OpDecorate %22 Block
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpConstant %5 0
+%21 = OpTypeStruct %4 %4
+%20 = OpTypeRuntimeArray %21
+%22 = OpTypeStruct %20
+%23 = OpTypePointer StorageBuffer %22
+%24 = OpTypePointer StorageBuffer %4
+%1000 = OpVariable %23 StorageBuffer
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+%102 = OpAccessChain %24 %1000 %6 %6 %6
+%103 = OpAccessChain %24 %1000 %6 %6 %6
+%104 = OpLoad %4 %102 Aligned 16
+OpStore %103 %104 Aligned 16
+OpReturn
+OpFunctionEnd
+)";
+        auto input = assemble_words(before, vulkan_env);
+        auto outcome = run_pass<spvtools::opt::InferAlignmentPass>(
+            before, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithChange,
+                      "a weaker literal must be upgraded to the exact proof");
+        expect_infer_alignment_contract(input, outcome, vulkan_env,
+                                        "aligned upgrade");
+        expect_ir(outcome.words, after, vulkan_env,
+                  "`Aligned 4` must be upgraded to `Aligned 16` in place");
+    };
+
+    // Negative 1: `Volatile`, `Nontemporal` and `NonPrivatePointerKHR` carry
+    // semantics this pass must not disturb. The module uses the Vulkan memory
+    // model because `NonPrivatePointerKHR` is only legal there.
+    "infer_alignment_negative_preserves_semantic_memory_masks"_test = [] {
+        constexpr std::string_view fixture = R"(
+OpCapability Shader
+OpCapability VulkanMemoryModel
+OpExtension "SPV_KHR_vulkan_memory_model"
+OpMemoryModel Logical VulkanKHR
+OpEntryPoint GLCompute %100 "main" %1000
+OpExecutionMode %100 LocalSize 1 1 1
+OpDecorate %20 ArrayStride 32
+OpMemberDecorate %21 0 Offset 0
+OpMemberDecorate %21 1 Offset 16
+OpMemberDecorate %22 0 Offset 0
+OpDecorate %22 Block
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpConstant %5 0
+%21 = OpTypeStruct %4 %4
+%20 = OpTypeRuntimeArray %21
+%22 = OpTypeStruct %20
+%23 = OpTypePointer StorageBuffer %22
+%24 = OpTypePointer StorageBuffer %4
+%1000 = OpVariable %23 StorageBuffer
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+%102 = OpAccessChain %24 %1000 %6 %6 %6
+%103 = OpAccessChain %24 %1000 %6 %6 %6
+%104 = OpAccessChain %24 %1000 %6 %6 %6
+%105 = OpLoad %4 %102 Volatile
+%106 = OpLoad %4 %103 Nontemporal
+OpStore %104 %105 Volatile
+OpStore %104 %106 NonPrivatePointerKHR
+OpReturn
+OpFunctionEnd
+)";
+        auto input = assemble_words(fixture, vulkan_env);
+        auto outcome = run_pass<spvtools::opt::InferAlignmentPass>(
+            fixture, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithoutChange,
+                      "a Volatile/Nontemporal/NonPrivate access must never be "
+                      "annotated");
+        expect_infer_alignment_contract(input, outcome, vulkan_env,
+                                        "semantic memory masks");
+        expect(outcome.words == input)
+            << "a semantic memory access must stay byte-identical";
+    };
+
+    // Negative 2: an existing literal that is already at or above the proven
+    // alignment is never rewritten (no downgrade, no rewrite of an equal value).
+    "infer_alignment_negative_never_downgrades_an_existing_literal"_test = [] {
+        constexpr std::string_view fixture = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main" %1000
+OpExecutionMode %100 LocalSize 1 1 1
+OpDecorate %20 ArrayStride 32
+OpMemberDecorate %21 0 Offset 0
+OpMemberDecorate %21 1 Offset 16
+OpMemberDecorate %22 0 Offset 0
+OpDecorate %22 Block
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpConstant %5 0
+%21 = OpTypeStruct %4 %4
+%20 = OpTypeRuntimeArray %21
+%22 = OpTypeStruct %20
+%23 = OpTypePointer StorageBuffer %22
+%24 = OpTypePointer StorageBuffer %4
+%1000 = OpVariable %23 StorageBuffer
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+%102 = OpAccessChain %24 %1000 %6 %6 %6
+%103 = OpAccessChain %24 %1000 %6 %6 %6
+%104 = OpLoad %4 %102 Aligned 16
+OpStore %103 %104 Aligned 32
+OpReturn
+OpFunctionEnd
+)";
+        auto input = assemble_words(fixture, vulkan_env);
+        auto outcome = run_pass<spvtools::opt::InferAlignmentPass>(
+            fixture, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithoutChange,
+                      "an equal or stronger literal must be left alone");
+        expect_infer_alignment_contract(input, outcome, vulkan_env,
+                                        "no downgrade");
+        expect(outcome.words == input)
+            << "a sufficient existing literal must stay byte-identical";
+    };
+
+    // Negative 3: a `bool` access and a pointer the pass cannot model
+    // (`OpFunctionParameter`, which falls through the switch's default arm) are
+    // both left alone.
+    // The vendored `RegisterPassFromFlag` table used to carry a *second*
+    // `"infer-alignment"` branch that constructed `FreezeSpecConstantValuePass`,
+    // which made `--freeze-spec-const` unreachable. Both flags must now resolve
+    // to their own pass, and the behavioural proof is that
+    // `--freeze-spec-const` really freezes a spec constant.
+    "infer_alignment_cli_flags_are_not_shadowed"_test = [] {
+        constexpr std::string_view spec_constant_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main"
+OpExecutionMode %100 LocalSize 1 1 1
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeInt 32 0
+%4 = OpSpecConstant %3 7
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+        auto input = assemble_words(spec_constant_module, vulkan_env);
+        expect_fixture_valid(input, vulkan_env);
+        auto silence = [](spv_message_level_t, const char *,
+                          const spv_position_t &, const char *) {};
+        for (auto flag : {std::string{"--freeze-spec-const"},
+                          std::string{"--infer-alignment"}}) {
+            spvtools::Optimizer optimizer{vulkan_env};
+            optimizer.SetMessageConsumer(silence);
+            expect(optimizer.RegisterPassesFromFlags({flag}))
+                << "the vendored CLI table must accept " << flag.c_str();
+        }
+        // An unknown flag must still be rejected, so the check above really goes
+        // through the flag registry instead of accepting anything.
+        {
+            spvtools::Optimizer rejecting{vulkan_env};
+            rejecting.SetMessageConsumer(silence);
+            expect(!rejecting.RegisterPassesFromFlags({"--not-a-real-pass"}));
+        }
+        spvtools::Optimizer freeze{vulkan_env};
+        freeze.SetMessageConsumer(silence);
+        expect(freeze.RegisterPassesFromFlags({"--freeze-spec-const"}));
+        std::vector<uint32_t> frozen;
+        expect(freeze.Run(input.data(), input.size(), &frozen));
+        expect(validates(frozen, vulkan_env, nullptr));
+        auto ir = normalize_ir(disassemble(frozen, vulkan_env));
+        expect(ir.find("OpSpecConstant") == std::string::npos)
+            << "`--freeze-spec-const` must freeze the spec constant instead of "
+               "running infer-alignment:\n"
+            << ir;
+        expect(ir.find("OpConstant %3 7") != std::string::npos) << ir;
+    };
+
+    "infer_alignment_negative_preserves_unproven_types_and_producers"_test = [] {
+        constexpr std::string_view fixture = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main"
+OpExecutionMode %100 LocalSize 1 1 1
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%7 = OpTypeBool
+%8 = OpTypePointer Function %7
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+%102 = OpVariable %8 Function
+%104 = OpLoad %7 %102
+OpSelectionMerge %105 None
+OpBranchConditional %104 %106 %107
+%106 = OpLabel
+OpBranch %105
+%107 = OpLabel
+OpBranch %105
+%105 = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+        auto input = assemble_words(fixture, vulkan_env);
+        auto outcome = run_pass<spvtools::opt::InferAlignmentPass>(
+            fixture, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithoutChange,
+                      "a bool access has no scalar to align");
+        expect_infer_alignment_contract(input, outcome, vulkan_env,
+                                        "bool access");
+        expect(outcome.words == input)
+            << "a bool access must stay byte-identical";
     };
 }

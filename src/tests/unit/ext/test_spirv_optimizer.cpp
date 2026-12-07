@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -505,6 +506,10 @@ constexpr std::string_view compute_tail_after_float_div_opt[] = {
     "dead-variable-elimination",
     "nonwritable-propagation",
     "spread-volatile-semantics",
+    // Wave 2b / B04: only rewrites the literal `Aligned` operand of an existing
+    // OpLoad/OpStore, so it runs once every load/store of this iteration exists
+    // and before compact-ids renumbers the ids.
+    "infer-alignment",
     "compact-ids",
 };
 
@@ -592,6 +597,7 @@ constexpr std::string_view full_safe_tail_after_fdiv[] = {
     "eliminate-dead-constant",
     "nonwritable-propagation",
     "spread-volatile-semantics",
+    "infer-alignment",
     "compact-ids",
 };
 
@@ -677,9 +683,11 @@ void expect_optimizer_report_ok(const lc::spirv::SpirvOptimizerReport &report) {
     expect(report.succeeded)
         << "the SPIR-V optimizer must succeed: "
         << report.diagnostics.c_str();
-    expect(report.output_validated);
+    expect(report.output_validated)
+        << "the optimized module must validate: " << report.diagnostics.c_str();
     expect(report.diagnostics.find("failed") == luisa::string::npos)
-        << "a successful run must not report a failure diagnostic";
+        << "a successful run must not report a failure diagnostic: "
+        << report.diagnostics.c_str();
 }
 
 // ---------------------------------------------------------------------------
@@ -951,6 +959,13 @@ private:
         "LUISA_SPIRV_OPT_MAX_ID_BOUND", nullptr};
     ScopedEnvironmentVariable _preserve_bindings{
         "LUISA_SPIRV_OPT_PRESERVE_BINDINGS", nullptr};
+    // Backend-owned loop-control knobs. `LUISA_SPIRV_LOOP_HINTS` disables the
+    // whole loop-control plan and `LUISA_SPIRV_LOOP_UNROLL_MAX_TRIP` changes the
+    // exact trip-count ceiling, so both would silently change the emitted
+    // OpLoopMerge literals (and therefore the optimized module a test inspects).
+    ScopedEnvironmentVariable _loop_hints{"LUISA_SPIRV_LOOP_HINTS", nullptr};
+    ScopedEnvironmentVariable _loop_unroll_max_trip{
+        "LUISA_SPIRV_LOOP_UNROLL_MAX_TRIP", nullptr};
 
 public:
     ScopedDefaultOptimizerEnvironment() noexcept = default;
@@ -3584,5 +3599,126 @@ OpFunctionEnd
                "`--load-cse` and `--dead-store-elim`: "
             << flagged_report.diagnostics;
         expect(validates(flagged_words));
+    };
+
+    // ---- Wave 2b / B04: infer-alignment inside the shipped presets --------
+    //
+    // `infer-alignment` is the only pass that may write the `Aligned` literal of
+    // a memory-access operand. The fixture is the shipping shape (Logical
+    // addressing, one `StorageBuffer` block holding a runtime array of 32-byte
+    // particles), where every resolved address is provably 16-byte aligned, so
+    // `Aligned 16` is the exact answer and `Aligned 4` would be an under-claim.
+    "spirv_infer_alignment_emits_exact_literals_in_presets"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        constexpr std::string_view aligned_particle_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %buf
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %runtime_array ArrayStride 32
+OpMemberDecorate %particle 0 Offset 0
+OpMemberDecorate %particle 1 Offset 16
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %block Block
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%v4float = OpTypeVector %float 4
+%uint_0 = OpConstant %uint 0
+%uint_1 = OpConstant %uint 1
+%particle = OpTypeStruct %v4float %v4float
+%runtime_array = OpTypeRuntimeArray %particle
+%block = OpTypeStruct %runtime_array
+%ptr_block = OpTypePointer StorageBuffer %block
+%ptr_v4float = OpTypePointer StorageBuffer %v4float
+%buf = OpVariable %ptr_block StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%src = OpAccessChain %ptr_v4float %buf %uint_0 %uint_0 %uint_0
+%dst = OpAccessChain %ptr_v4float %buf %uint_0 %uint_1 %uint_0
+%value = OpLoad %v4float %src
+OpStore %dst %value
+OpReturn
+OpFunctionEnd
+)";
+        // Both access chains resolve to a 16-byte-aligned particle field, so every
+        // surviving load/store of the final binary must carry `Aligned 16`.
+        auto expect_aligned_16_accesses = [](const std::vector<uint32_t> &words) {
+            auto ir = disassemble(words);
+            std::istringstream stream{ir};
+            auto load_count = size_t{0u};
+            auto store_count = size_t{0u};
+            for (std::string line; std::getline(stream, line);) {
+                if (line.find("OpLoad ") != std::string::npos) {
+                    expect(line.find("Aligned 16") != std::string::npos)
+                        << "a proven 16-byte-aligned load must carry `Aligned "
+                           "16`, found: "
+                        << line;
+                    ++load_count;
+                }
+                if (line.find("OpStore ") != std::string::npos) {
+                    expect(line.find("Aligned 16") != std::string::npos)
+                        << "a proven 16-byte-aligned store must carry `Aligned "
+                           "16`, found: "
+                        << line;
+                    ++store_count;
+                }
+            }
+            expect(load_count >= 1u) << "the fixture load must survive: " << ir;
+            expect(store_count >= 1u) << "the fixture store must survive: " << ir;
+            // Never emit an `Alignment` decoration: it is only legal on a
+            // physical-storage-buffer pointer, so decorating a Logical
+            // `StorageBuffer` variable would invalidate the module.
+            expect(count_decoration_instructions(
+                       words, spv::Decoration::Alignment, false) == 0u)
+                << "infer-alignment must never add an Alignment decoration: "
+                << ir;
+        };
+        struct PresetCase {
+            const char *name;
+            int level;
+        };
+        for (auto preset_case : {PresetCase{"compute", 2}, PresetCase{"full", 3}}) {
+            auto words = assemble_test_module(aligned_particle_module);
+            auto report = lc::spirv::optimize_spirv(
+                words, {.level = preset_case.level,
+                        .preset = preset_case.name});
+            expect_optimizer_report_ok(report);
+            expect(report.effective_preset == preset_case.name);
+            expect(std::count(report.registered_passes.begin(),
+                              report.registered_passes.end(),
+                              luisa::string{"infer-alignment"}) == 1)
+                << preset_case.name
+                << " must register infer-alignment exactly once";
+            expect(validates(words))
+                << "the " << preset_case.name
+                << " preset output must validate under Vulkan 1.2";
+            expect_aligned_16_accesses(words);
+        }
+        // The `--pass` escape hatch must reach the same pass; an unknown flag is
+        // a reported failure, so a successful run proves `--infer-alignment`
+        // resolves to InferAlignmentPass (and not to freeze-spec-const through
+        // the duplicated CLI branch this wave fixed).
+        {
+            ScopedEnvironmentVariable infer_alignment_flag{
+                "LUISA_SPIRV_OPT_PASS_FLAGS", "--infer-alignment"};
+            auto words = assemble_test_module(aligned_particle_module);
+            auto report = lc::spirv::optimize_spirv(
+                words, {.level = 1, .preset = "lightweight"});
+            expect_optimizer_report_ok(report);
+            auto registered = false;
+            for (const auto &pass : report.registered_passes) {
+                registered |= pass.find("--infer-alignment") != luisa::string::npos;
+            }
+            expect(registered)
+                << "LUISA_SPIRV_OPT_PASS_FLAGS=--infer-alignment must register "
+                   "the pass: "
+                << report.diagnostics;
+            expect(validates(words));
+            expect_aligned_16_accesses(words);
+        }
     };
 }

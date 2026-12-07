@@ -20,24 +20,35 @@ struct SpirvAlignedMemoryAccessPlan {
     [[nodiscard]] bool aligned() const noexcept { return literal != 0u; }
 };
 
-// The uint32 word ABI stores every value in 32-bit words, so the largest scalar
-// size an ordinary word load/store can be annotated with is one word.
+// The uint32 word ABI stores every value in 32-bit words, so the default
+// largest scalar size an ordinary word load/store can be annotated with is one
+// word.
 inline constexpr size_t spirv_word_access_scalar_size = 4u;
 
-// Adds `Aligned 4` to `memory_access` when, and only when, the existing
-// byte-alignment proof proves at least a whole word for an ordinary word-ABI
-// access.
+// SPIR-V caps the useful `Aligned` literal: no access this backend emits is
+// wider than a 16-byte vector, and a larger literal only weakens the proof that
+// the driver can exploit.
+inline constexpr size_t spirv_max_aligned_access = 16u;
+
+// Adds `Aligned` to `memory_access` when, and only when, the existing
+// byte-alignment proof is exact.
 //
-// Every other proof keeps the current masked access path:
-//   - one- and two-byte proofs are not rounded up;
+// The literal is the proven alignment clamped to `spirv_max_aligned_access`, so
+// a 16-byte-aligned `float4` access now carries `Aligned 16` while an 8-byte
+// `double`/`float2` access carries `Aligned 8`. Every other proof keeps the
+// current masked access path:
+//   - one- and two-byte proofs below the access scalar size are not rounded up;
 //   - a proof that is not a power of two is not rounded up;
-//   - `access_scalar_size` above one word is never annotated with a literal that
-//     is smaller than the access;
+//   - a proof smaller than the access scalar size is never annotated;
+//   - `access_scalar_size` must itself be a power of two no larger than
+//     `spirv_max_aligned_access`;
 //   - the original bits, in particular `Volatile`, are always preserved.
 //
 // The function never invents alignment: `byte_alignment` is the caller's exact
 // proof (the gcd of the parent proof and every relative aggregate offset, which
-// already folds in the direct-buffer descriptor bias proof).
+// already folds in the direct-buffer descriptor bias proof). A caller that
+// shifts an address by four bytes MUST recompute the proof for the shifted
+// address: a 16-byte proof for word `i` says nothing about word `i + 1`.
 [[nodiscard]] SpirvAlignedMemoryAccessPlan plan_spirv_aligned_word_access(
     spv::MemoryAccessMask memory_access, size_t byte_alignment,
     size_t access_scalar_size = spirv_word_access_scalar_size) noexcept;

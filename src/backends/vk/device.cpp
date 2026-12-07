@@ -4816,9 +4816,10 @@ namespace vk_device_detail_2 {
           hash_env("LUISA_SPIRV_OPT_SROA_LIMIT"),
           hash_env("LUISA_SPIRV_OPT_MAX_ID_BOUND"),
           hash_env("LUISA_SPIRV_OPT_PRESERVE_BINDINGS"),
-          // Backend-owned loop-control hints change the emitted OpLoopMerge
-          // literals, so a device-wide policy change must invalidate artifacts.
-          hash_env("LUISA_SPIRV_LOOP_HINTS"),
+            // Backend-owned loop-control hints change the emitted OpLoopMerge
+            // literals, so a device-wide policy change must invalidate artifacts.
+            hash_env("LUISA_SPIRV_LOOP_HINTS"),
+            hash_env("LUISA_SPIRV_LOOP_UNROLL_MAX_TRIP"),
       });
   }
 

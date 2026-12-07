@@ -454,6 +454,12 @@ void register_compute_passes(spvtools::Optimizer &optimizer,
                   spvtools::CreateNonWritablePropagationPass());
     register_pass(optimizer, report, "spread-volatile-semantics",
                   spvtools::CreateSpreadVolatileSemanticsPass());
+    // infer-alignment (B04) only ever upgrades the literal `Aligned` operand of an
+    // existing OpLoad/OpStore whose address is provably aligned; it never adds an
+    // `Alignment` decoration. It runs after every pass that creates or moves
+    // loads/stores and before compact-ids renumbers the ids.
+    register_pass(optimizer, report, "infer-alignment",
+                  spvtools::CreateInferAlignmentPass());
     register_pass(optimizer, report, "compact-ids",
                   spvtools::CreateCompactIdsPass());
 }
@@ -490,6 +496,8 @@ void register_full_safe_tail(spvtools::Optimizer &optimizer,
                   spvtools::CreateNonWritablePropagationPass());
     register_pass(optimizer, report, "spread-volatile-semantics",
                   spvtools::CreateSpreadVolatileSemanticsPass());
+    register_pass(optimizer, report, "infer-alignment",
+                  spvtools::CreateInferAlignmentPass());
     register_pass(optimizer, report, "compact-ids",
                   spvtools::CreateCompactIdsPass());
 }

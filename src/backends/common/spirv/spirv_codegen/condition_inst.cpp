@@ -58,7 +58,13 @@ void SpirvCodegenEntry::_emit_simple_loop_inst(const xir::SimpleLoopInst *inst) 
     auto *owner_tail = _builder.getBuildPoint();
     _builder.createBranch(false, header);
     _builder.setBuildPoint(header);
-    _builder.createLoopMerge(merge, continue_block, spv::LoopControlMask::MaskNone, {});
+    // Consume the frozen literal decision; never re-derive the proof here. Every
+    // simple loop the planner did not accept keeps MaskNone.
+    auto mask = spv::LoopControlMask::MaskNone;
+    if (_control_flow_optimization != nullptr) {
+        mask = _control_flow_optimization->loop_control(inst).mask;
+    }
+    _builder.createLoopMerge(merge, continue_block, mask, {});
     _builder.createBranch(false, body);
     _builder.setBuildPoint(continue_block);
     _builder.createBranch(false, header);

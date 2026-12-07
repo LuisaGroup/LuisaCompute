@@ -11,11 +11,13 @@
 namespace luisa::compute::xir {
 class FunctionDefinition;
 class LoopInst;
+class SimpleLoopInst;
 }// namespace luisa::compute::xir
 
 namespace lc::spirv {
 
-// Frozen loop-control decision of one structured `xir::LoopInst`.
+// Frozen loop-control decision of one structured XIR loop (`LoopInst` or
+// `SimpleLoopInst`).
 //
 // The default decision is `MaskNone` and is what every synthetic software loop
 // (compare-exchange remainder, ray-query traversal, ...) keeps: those are owned
@@ -53,10 +55,15 @@ public:
         // A/B policy switch. `false` keeps every loop at MaskNone.
         bool enable_loop_unroll{true};
         // Largest exact trip count that may be unrolled.
-        uint64_t max_trip_count{8u};
+        uint64_t max_trip_count{16u};
         // Largest expanded-instruction budget (trip count x body size).
         uint64_t max_expanded_instructions{512u};
 
+        // Reads `LUISA_SPIRV_LOOP_HINTS` (the A/B switch) and
+        // `LUISA_SPIRV_LOOP_UNROLL_MAX_TRIP` (the exact trip-count ceiling,
+        // strict base-10, `0` rejects every loop). Both variables take part in
+        // `xir_spirv_environment_hash` in `src/backends/vk/device.cpp`, so a
+        // change can never be served from a stale shader cache entry.
         [[nodiscard]] static Options from_environment() noexcept;
     };
 
@@ -64,6 +71,9 @@ private:
     luisa::unordered_map<const luisa::compute::xir::LoopInst *,
                          SpirvLoopControlDecision>
         _loop_decisions;
+    luisa::unordered_map<const luisa::compute::xir::SimpleLoopInst *,
+                         SpirvLoopControlDecision>
+        _simple_loop_decisions;
     SpirvLoopControlDecision _default_decision;
 
 public:
@@ -75,9 +85,16 @@ public:
     [[nodiscard]] const SpirvLoopControlDecision &loop_control(
         const luisa::compute::xir::LoopInst *loop) const noexcept;
 
+    [[nodiscard]] const SpirvLoopControlDecision &loop_control(
+        const luisa::compute::xir::SimpleLoopInst *loop) const noexcept;
+
     [[nodiscard]] size_t unrolled_loop_count() const noexcept {
         auto count = size_t{0u};
         for (auto &&[loop, decision] : _loop_decisions) {
+            static_cast<void>(loop);
+            count += decision.unroll() ? 1u : 0u;
+        }
+        for (auto &&[loop, decision] : _simple_loop_decisions) {
             static_cast<void>(loop);
             count += decision.unroll() ? 1u : 0u;
         }
@@ -89,6 +106,10 @@ public:
 // the per-function walk.
 [[nodiscard]] SpirvLoopControlDecision plan_spirv_loop_control(
     const luisa::compute::xir::LoopInst *loop,
+    ControlFlowOptimizationPlan::Options options) noexcept;
+
+[[nodiscard]] SpirvLoopControlDecision plan_spirv_loop_control(
+    const luisa::compute::xir::SimpleLoopInst *loop,
     ControlFlowOptimizationPlan::Options options) noexcept;
 
 }// namespace lc::spirv

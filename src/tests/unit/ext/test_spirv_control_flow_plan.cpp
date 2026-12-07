@@ -546,6 +546,131 @@ create_typed_counted_loop(T init_value, T bound_value,
     return fixture;
 }
 
+// The canonical single-exit header shapes a `SimpleLoopInst` may present.
+enum class SimpleLoopHeaderShape {
+    // `cond_br %condition, %continue, %merge`, i.e. `condition` is the continue
+    // predicate.
+    BRANCH_CONDITIONAL,
+    // `if (!(i != bound)) break;`, the `$while` shape with a pealed bit-not.
+    IF_NEGATED_NOT_EQUAL,
+    // Same `$while` shape after CFG simplification folds the empty false arm
+    // directly into `if_merge` (`false_block == if_merge`, `continue body`).
+    IF_NEGATED_NOT_EQUAL_FOLDED_MERGE,
+    // `if (i == bound) break;`, the `$while` shape with a direct comparison.
+    IF_EQUAL,
+};
+
+struct SimpleLoopFixture {
+    Module module;
+    KernelFunction *kernel{nullptr};
+    SimpleLoopInst *loop{nullptr};
+    PhiInst *induction{nullptr};
+    const Type *type{nullptr};
+    Value *bound{nullptr};
+    BasicBlock *body{nullptr};
+    BasicBlock *merge{nullptr};
+};
+
+// `while (i != bound) { }` as a canonical single-exit `SimpleLoopInst`: the
+// induction Phi lives in the loop header block, exactly one latch closes the
+// loop, and the only exit is the loop merge. `relation` is the *continue*
+// comparison; the header shape decides how it is spelled.
+[[nodiscard]] luisa::unique_ptr<SimpleLoopFixture>
+create_simple_counted_loop(SimpleLoopHeaderShape shape,
+                           ArithmeticOp relation, uint32_t bound_value,
+                           bool with_early_exit = false) {
+    auto fixture = luisa::make_unique<SimpleLoopFixture>();
+    auto *kernel = fixture->module.create_kernel();
+    auto *type = Type::of<uint32_t>();
+    auto *value_argument = kernel->create_value_argument(type);
+    auto *initial = fixture->module.create_constant_zero(type);
+    auto *bound = fixture->module.create_constant(type, &bound_value);
+    auto *one = fixture->module.create_constant_one(type);
+    auto *entry = kernel->create_body_block();
+    XIRBuilder builder;
+    builder.set_insertion_point(entry);
+    auto *loop = builder.simple_loop();
+    auto *body = loop->create_body_block();
+    auto *merge = loop->create_merge_block();
+    builder.set_insertion_point(body);
+    auto *induction = builder.phi(type, {});
+    Value *condition = nullptr;
+    switch (shape) {
+        case SimpleLoopHeaderShape::BRANCH_CONDITIONAL:
+            condition = builder.call(
+                Type::of<bool>(), relation, {induction, bound});
+            break;
+        case SimpleLoopHeaderShape::IF_NEGATED_NOT_EQUAL:
+        case SimpleLoopHeaderShape::IF_NEGATED_NOT_EQUAL_FOLDED_MERGE: {
+            // `i != bound` is the continue predicate, so the header branch tests
+            // its negation.
+            auto *comparison = builder.call(
+                Type::of<bool>(), relation, {induction, bound});
+            condition = builder.call(
+                Type::of<bool>(), ArithmeticOp::UNARY_BIT_NOT, {comparison});
+            break;
+        }
+        case SimpleLoopHeaderShape::IF_EQUAL:
+            condition = builder.call(
+                Type::of<bool>(), ArithmeticOp::BINARY_EQUAL, {induction, bound});
+            break;
+    }
+    BasicBlock *continue_entry = nullptr;
+    if (shape == SimpleLoopHeaderShape::BRANCH_CONDITIONAL) {
+        continue_entry = kernel->create_basic_block();
+        builder.cond_br(condition, continue_entry, merge);
+    } else if (shape == SimpleLoopHeaderShape::IF_NEGATED_NOT_EQUAL_FOLDED_MERGE) {
+        auto *if_inst = builder.if_(condition);
+        auto *exit_arm = if_inst->create_true_block();
+        auto *if_merge = if_inst->create_merge_block();
+        if_inst->set_false_target(if_merge);
+        builder.set_insertion_point(exit_arm);
+        builder.break_(merge);
+        continue_entry = if_merge;
+    } else {
+        auto *if_inst = builder.if_(condition);
+        auto *exit_arm = if_inst->create_true_block();
+        auto *passthrough_arm = if_inst->create_false_block();
+        auto *if_merge = if_inst->create_merge_block();
+        builder.set_insertion_point(exit_arm);
+        builder.break_(merge);
+        builder.set_insertion_point(passthrough_arm);
+        builder.br(if_merge);
+        continue_entry = if_merge;
+    }
+    builder.set_insertion_point(continue_entry);
+    static_cast<void>(builder.call(
+        type, ArithmeticOp::BINARY_ADD, {induction, value_argument}));
+    BasicBlock *latch = continue_entry;
+    if (with_early_exit) {
+        // A `if (...) break;` inside the body: legal XIR, but a second way out
+        // of the loop that an unrolled body cannot represent.
+        auto *exit_stub = kernel->create_basic_block();
+        latch = kernel->create_basic_block();
+        auto *exit_condition = builder.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_EQUAL, {bound, bound});
+        builder.cond_br(exit_condition, exit_stub, latch);
+        builder.set_insertion_point(exit_stub);
+        builder.break_(merge);
+        builder.set_insertion_point(latch);
+    }
+    auto *next = builder.call(
+        type, ArithmeticOp::BINARY_ADD, {induction, one});
+    induction->add_incoming(initial, entry);
+    induction->add_incoming(next, latch);
+    builder.br(body);
+    builder.set_insertion_point(merge);
+    builder.return_void();
+    fixture->kernel = kernel;
+    fixture->loop = loop;
+    fixture->induction = induction;
+    fixture->type = type;
+    fixture->bound = bound;
+    fixture->body = body;
+    fixture->merge = merge;
+    return fixture;
+}
+
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -2979,5 +3104,347 @@ int main(int argc, char *argv[]) {
             fixture->loop, Options{});
         expect(decision.unroll()) << decision.reason;
         expect(eq(decision.trip_count, 4u));
+    };
+
+    // ---- Wave 2b / B13: `!=` trip-count proofs and `SimpleLoopInst` -------
+    //
+    // `i != bound` exits exactly on the bound, so the proof has to show that the
+    // distance to the bound is a whole number of steps and that the induction
+    // variable cannot wrap around the type before reaching it. The same proof is
+    // shared by `LoopInst` (prepare/body/update) and `SimpleLoopInst`
+    // (single-exit header), and `SimpleLoopInst` now reaches `OpLoopMerge Unroll`
+    // as well.
+    "spirv_loop_control_accepts_not_equal_relations"_test = [] {
+        using Options = lc::spirv::ControlFlowOptimizationPlan::Options;
+        auto options = Options{};
+        struct Accepted {
+            int64_t trip_count;
+            luisa::unique_ptr<CountedLoopFixture> fixture;
+        };
+        // Positive step.
+        {
+            auto f = create_typed_counted_loop<uint32_t>(
+                0u, 8u, ArithmeticOp::BINARY_NOT_EQUAL,
+                ArithmeticOp::BINARY_ADD, 1u);
+            auto d = lc::spirv::plan_spirv_loop_control(f->loop, options);
+            expect(d.unroll()) << d.reason;
+            expect(eq(d.trip_count, 8u));
+        }
+        // A stride larger than one keeps the exact quotient.
+        {
+            auto f = create_typed_counted_loop<uint32_t>(
+                0u, 16u, ArithmeticOp::BINARY_NOT_EQUAL,
+                ArithmeticOp::BINARY_ADD, 2u);
+            auto d = lc::spirv::plan_spirv_loop_control(f->loop, options);
+            expect(d.unroll()) << d.reason;
+            expect(eq(d.trip_count, 8u));
+        }
+        // Negative step.
+        {
+            auto f = create_typed_counted_loop<int32_t>(
+                8, 0, ArithmeticOp::BINARY_NOT_EQUAL,
+                ArithmeticOp::BINARY_SUB, 2);
+            auto d = lc::spirv::plan_spirv_loop_control(f->loop, options);
+            expect(d.unroll()) << d.reason;
+            expect(eq(d.trip_count, 4u));
+        }
+        // Exact unsigned type boundary: 250 + 5 == 255 with no wrap.
+        {
+            auto f = create_typed_counted_loop<uint8_t>(
+                250u, 255u, ArithmeticOp::BINARY_NOT_EQUAL,
+                ArithmeticOp::BINARY_ADD, 1u);
+            auto d = lc::spirv::plan_spirv_loop_control(f->loop, options);
+            expect(d.unroll()) << d.reason;
+            expect(eq(d.trip_count, 5u));
+        }
+        // Exact signed type boundary: 124 + 3 == 127 with no overflow.
+        {
+            auto f = create_typed_counted_loop<int8_t>(
+                124, 127, ArithmeticOp::BINARY_NOT_EQUAL,
+                ArithmeticOp::BINARY_ADD, 1);
+            auto d = lc::spirv::plan_spirv_loop_control(f->loop, options);
+            expect(d.unroll()) << d.reason;
+            expect(eq(d.trip_count, 3u));
+        }
+        // `bound != i` (the comparison operands in the other order) flips back
+        // to the same relation.
+        {
+            auto f = create_typed_counted_loop<uint32_t>(
+                0u, 8u, ArithmeticOp::BINARY_NOT_EQUAL,
+                ArithmeticOp::BINARY_ADD, 1u);
+            auto *prepare = f->loop->prepare_block();
+            auto *condition = static_cast<ArithmeticInst *>(
+                static_cast<ConditionalBranchInst *>(prepare->terminator())
+                    ->condition());
+            auto *lhs = condition->operand(0u);
+            auto *rhs = condition->operand(1u);
+            condition->set_operand(0u, rhs);
+            condition->set_operand(1u, lhs);
+            expect(xir_verify_module(&f->module).succeeded());
+            auto d = lc::spirv::plan_spirv_loop_control(f->loop, options);
+            expect(d.unroll()) << d.reason;
+            expect(eq(d.trip_count, 8u));
+        }
+    };
+
+    "spirv_loop_control_rejects_unprovable_not_equal_loops"_test = [] {
+        using Options = lc::spirv::ControlFlowOptimizationPlan::Options;
+        auto options = Options{};
+        // The step does not divide the distance to the bound, so the loop would
+        // pass it without ever being equal.
+        {
+            auto f = create_typed_counted_loop<uint32_t>(
+                0u, 5u, ArithmeticOp::BINARY_NOT_EQUAL,
+                ArithmeticOp::BINARY_ADD, 2u);
+            auto d = lc::spirv::plan_spirv_loop_control(f->loop, options);
+            expect(!d.unroll()) << "0 != 5 step 2 never reaches 5";
+            expect(d.reason.find("divide") != luisa::string::npos)
+                << d.reason.c_str();
+        }
+        // Wrong direction: `i` moves away from the bound and would wrap first.
+        {
+            auto f = create_typed_counted_loop<int32_t>(
+                10, 5, ArithmeticOp::BINARY_NOT_EQUAL,
+                ArithmeticOp::BINARY_ADD, 1);
+            expect(!lc::spirv::plan_spirv_loop_control(f->loop, options).unroll())
+                << "10 != 5 step +1 wraps around before reaching 5";
+        }
+        {
+            auto f = create_typed_counted_loop<int8_t>(
+                126, -128, ArithmeticOp::BINARY_NOT_EQUAL,
+                ArithmeticOp::BINARY_ADD, 1);
+            expect(!lc::spirv::plan_spirv_loop_control(f->loop, options).unroll())
+                << "int8 126 != -128 step +1 wraps at 127";
+        }
+        // Zero trip: the loop never runs.
+        {
+            auto f = create_typed_counted_loop<uint32_t>(
+                4u, 4u, ArithmeticOp::BINARY_NOT_EQUAL,
+                ArithmeticOp::BINARY_ADD, 1u);
+            auto d = lc::spirv::plan_spirv_loop_control(f->loop, options);
+            expect(!d.unroll()) << "4 != 4 is a zero-trip loop";
+            expect(!d.reason.empty());
+        }
+        // A provable but too large trip count stays rejected.
+        {
+            auto f = create_typed_counted_loop<uint32_t>(
+                0u, 32u, ArithmeticOp::BINARY_NOT_EQUAL,
+                ArithmeticOp::BINARY_ADD, 1u);
+            expect(!lc::spirv::plan_spirv_loop_control(f->loop, options).unroll())
+                << "32 iterations exceed the checked trip-count ceiling";
+        }
+    };
+
+    "spirv_simple_loop_control_accepts_canonical_single_exit_headers"_test = [] {
+        using Options = lc::spirv::ControlFlowOptimizationPlan::Options;
+        struct HeaderCase {
+            SimpleLoopHeaderShape shape;
+            ArithmeticOp relation;
+            const char *label;
+        };
+        for (auto header_case :
+             {HeaderCase{SimpleLoopHeaderShape::BRANCH_CONDITIONAL,
+                         ArithmeticOp::BINARY_NOT_EQUAL,
+                         "cond_br k != 8"},
+              HeaderCase{SimpleLoopHeaderShape::BRANCH_CONDITIONAL,
+                         ArithmeticOp::BINARY_LESS,
+                         "cond_br k < 8"},
+              HeaderCase{SimpleLoopHeaderShape::IF_NEGATED_NOT_EQUAL,
+                         ArithmeticOp::BINARY_NOT_EQUAL,
+                         "if (!(k != 8)) break"},
+              HeaderCase{SimpleLoopHeaderShape::IF_NEGATED_NOT_EQUAL_FOLDED_MERGE,
+                         ArithmeticOp::BINARY_NOT_EQUAL,
+                         "if (!(k != 8)) break [folded merge]"},
+              HeaderCase{SimpleLoopHeaderShape::IF_EQUAL,
+                         ArithmeticOp::BINARY_EQUAL,
+                         "if (k == 8) break"}}) {
+            auto fixture = create_simple_counted_loop(
+                header_case.shape, header_case.relation, 8u);
+            expect(xir_verify_module(
+                       &fixture->module,
+                       {.require_unique_merge_blocks = true,
+                        .require_canonical_break_continue_targets = true})
+                       .succeeded())
+                << header_case.label;
+            auto decision = lc::spirv::plan_spirv_loop_control(
+                fixture->loop, Options{});
+            expect(decision.unroll()) << header_case.label << ": "
+                                      << decision.reason.c_str();
+            expect(eq(decision.trip_count, 8u)) << header_case.label;
+            // The frozen decision reaches the physical `OpLoopMerge`.
+            Kernel1D ast_kernel = [](UInt) noexcept {};
+            fixture->kernel->set_block_size(
+                ast_kernel.function()->function().block_size());
+            auto compiled = compile_exact_xir(
+                ast_kernel.function()->function(), &fixture->module);
+            expect(validates(luisa::span{compiled.spv_bin}))
+                << header_case.label;
+            auto controls = loop_merge_controls(luisa::span{compiled.spv_bin});
+            expect(eq(controls.size(), 1u)) << header_case.label;
+            if (!controls.empty()) {
+                expect(eq(controls.front(),
+                          static_cast<uint32_t>(
+                              spv::LoopControlMask::Unroll)))
+                    << header_case.label;
+            }
+            // The per-function plan counts a `SimpleLoopInst` too.
+            auto plan = lc::spirv::ControlFlowOptimizationPlan::create(
+                fixture->kernel);
+            expect(eq(plan.unrolled_loop_count(), 1u)) << header_case.label;
+            expect(plan.loop_control(fixture->loop).unroll())
+                << header_case.label;
+        }
+    };
+
+    "spirv_simple_loop_control_rejects_unproved_shapes"_test = [] {
+        using Options = lc::spirv::ControlFlowOptimizationPlan::Options;
+        auto options = Options{};
+        // A secondary early break inside the body is not a single-exit loop.
+        {
+            auto fixture = create_simple_counted_loop(
+                SimpleLoopHeaderShape::BRANCH_CONDITIONAL,
+                ArithmeticOp::BINARY_NOT_EQUAL, 8u, /*with_early_exit=*/true);
+            expect(xir_verify_module(
+                       &fixture->module,
+                       {.require_unique_merge_blocks = true,
+                        .require_canonical_break_continue_targets = true})
+                       .succeeded());
+            auto decision = lc::spirv::plan_spirv_loop_control(
+                fixture->loop, options);
+            expect(!decision.unroll())
+                << "a second way out of the loop must be rejected";
+        }
+        // Two latches close the same loop: the unrolled body cannot represent
+        // both backedges.
+        {
+            auto fixture = create_simple_counted_loop(
+                SimpleLoopHeaderShape::BRANCH_CONDITIONAL,
+                ArithmeticOp::BINARY_NOT_EQUAL, 8u);
+            auto *body = fixture->body;
+            auto *latch = fixture->induction->incoming(1u).block;
+            auto *next = fixture->induction->incoming(1u).value;
+            latch->terminator()->remove_self();
+            XIRBuilder builder;
+            builder.set_insertion_point(latch);
+            auto *second_latch = fixture->kernel->create_basic_block();
+            builder.cond_br(
+                builder.call(Type::of<bool>(), ArithmeticOp::BINARY_EQUAL,
+                             {fixture->bound, fixture->bound}),
+                body, second_latch);
+            builder.set_insertion_point(second_latch);
+            builder.br(body);
+            fixture->induction->add_incoming(next, second_latch);
+            expect(xir_verify_module(
+                       &fixture->module,
+                       {.require_unique_merge_blocks = true})
+                       .succeeded());
+            auto decision = lc::spirv::plan_spirv_loop_control(
+                fixture->loop, options);
+            expect(!decision.unroll()) << "two latches must be rejected";
+        }
+        // A non-constant bound has no exact trip count.
+        {
+            auto fixture = create_simple_counted_loop(
+                SimpleLoopHeaderShape::BRANCH_CONDITIONAL,
+                ArithmeticOp::BINARY_NOT_EQUAL, 8u);
+            auto *comparison = static_cast<ArithmeticInst *>(
+                static_cast<ConditionalBranchInst *>(
+                    fixture->body->terminator())
+                    ->condition());
+            comparison->set_operand(
+                1u, fixture->kernel->arguments().front());
+            auto decision = lc::spirv::plan_spirv_loop_control(
+                fixture->loop, options);
+            expect(!decision.unroll())
+                << "a non-constant bound has no exact trip count";
+        }
+        // Over the checked code-size budget.
+        {
+            auto fixture = create_simple_counted_loop(
+                SimpleLoopHeaderShape::BRANCH_CONDITIONAL,
+                ArithmeticOp::BINARY_NOT_EQUAL, 8u);
+            auto decision = lc::spirv::plan_spirv_loop_control(
+                fixture->loop,
+                Options{.max_expanded_instructions = 1u});
+            expect(!decision.unroll())
+                << "the expanded body must fit the code-size budget";
+        }
+        // The unroll policy switch keeps every simple loop at MaskNone.
+        {
+            auto fixture = create_simple_counted_loop(
+                SimpleLoopHeaderShape::IF_EQUAL, ArithmeticOp::BINARY_EQUAL, 8u);
+            auto decision = lc::spirv::plan_spirv_loop_control(
+                fixture->loop, Options{.enable_loop_unroll = false});
+            expect(!decision.unroll());
+        }
+    };
+
+    "spirv_loop_control_trip_count_ceiling_and_environment_override"_test = [] {
+        using Options = lc::spirv::ControlFlowOptimizationPlan::Options;
+        // The default ceiling is 16 exact iterations.
+        expect(eq(Options{}.max_trip_count, 16u));
+        {
+            ScopedEnvironmentVariable clear_hints{"LUISA_SPIRV_LOOP_HINTS",
+                                                  nullptr};
+            ScopedEnvironmentVariable clear_trip{
+                "LUISA_SPIRV_LOOP_UNROLL_MAX_TRIP", nullptr};
+            expect(eq(Options::from_environment().max_trip_count, 16u));
+            expect(Options::from_environment().enable_loop_unroll);
+            // 16 tiny iterations fit, 17 do not.
+            auto sixteen = create_counted_loop(16u);
+            auto accepted = lc::spirv::plan_spirv_loop_control(
+                sixteen->loop, Options{});
+            expect(accepted.unroll()) << accepted.reason.c_str();
+            expect(eq(accepted.trip_count, 16u));
+            auto seventeen = create_counted_loop(17u);
+            expect(!lc::spirv::plan_spirv_loop_control(
+                        seventeen->loop, Options{})
+                        .unroll());
+        }
+        // A configured ceiling replaces the default.
+        {
+            ScopedEnvironmentVariable trip{
+                "LUISA_SPIRV_LOOP_UNROLL_MAX_TRIP", "4"};
+            auto options = Options::from_environment();
+            expect(eq(options.max_trip_count, 4u));
+            auto eight = create_counted_loop(8u);
+            expect(!lc::spirv::plan_spirv_loop_control(eight->loop, options)
+                        .unroll())
+                << "8 iterations exceed the configured ceiling of 4";
+            auto four = create_counted_loop(4u);
+            expect(lc::spirv::plan_spirv_loop_control(four->loop, options)
+                       .unroll());
+        }
+        // `0` rejects every loop, which is how the A/B baseline is measured.
+        {
+            ScopedEnvironmentVariable trip{
+                "LUISA_SPIRV_LOOP_UNROLL_MAX_TRIP", "0"};
+            auto options = Options::from_environment();
+            expect(eq(options.max_trip_count, 0u));
+            auto one = create_counted_loop(1u);
+            expect(!lc::spirv::plan_spirv_loop_control(one->loop, options)
+                        .unroll());
+        }
+        // Invalid text falls back to the default instead of disabling the guard.
+        for (auto invalid : {"", " 8", "8 ", "8x", "-1", "+8", "0x10",
+                             "999999999999999999999999"}) {
+            ScopedEnvironmentVariable trip{
+                "LUISA_SPIRV_LOOP_UNROLL_MAX_TRIP", invalid};
+            auto options = Options::from_environment();
+            expect(eq(options.max_trip_count, 16u))
+                << "the invalid value '" << invalid
+                << "' must fall back to the default ceiling";
+        }
+        // A value above the documented cap is clamped, not rejected.
+        {
+            ScopedEnvironmentVariable trip{
+                "LUISA_SPIRV_LOOP_UNROLL_MAX_TRIP", "100000"};
+            expect(eq(Options::from_environment().max_trip_count, 65536u));
+        }
+        // The A/B switch still disables the whole plan.
+        {
+            ScopedEnvironmentVariable hints{"LUISA_SPIRV_LOOP_HINTS", "0"};
+            expect(!Options::from_environment().enable_loop_unroll);
+        }
     };
 }

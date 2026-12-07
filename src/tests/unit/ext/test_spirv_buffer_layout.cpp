@@ -70,23 +70,54 @@ int main() {
                lc::spirv::SpirvTypedBufferLayoutStatus::LOGICAL_BOOL);
     };
 
-    // ---- exact word-access alignment proof (4B) --------------------------
+    // ---- exact word-access alignment proof ------------------------------
     "spirv_aligned_word_access_only_uses_the_exact_proof"_test = [] {
         using lc::spirv::plan_spirv_aligned_word_access;
         constexpr auto none = spv::MemoryAccessMask::MaskNone;
         constexpr auto volatile_bits = spv::MemoryAccessMask::Volatile;
 
-        // A four- or eight-byte proof annotates the word operand with 4.
-        for (auto alignment : {size_t{4u}, size_t{8u}}) {
+        // The literal is the exact proof, capped at the largest access this
+        // backend emits (a 16-byte vector).
+        for (auto alignment : {size_t{4u}, size_t{8u}, size_t{16u}, size_t{32u}}) {
+            auto expected_literal = static_cast<uint32_t>(
+                alignment < lc::spirv::spirv_max_aligned_access ?
+                    alignment :
+                    lc::spirv::spirv_max_aligned_access);
             auto plan = plan_spirv_aligned_word_access(none, alignment);
-            expect(plan.aligned());
-            expect(eq(plan.literal, 4u));
+            expect(plan.aligned()) << "alignment " << alignment;
+            expect(eq(plan.literal, expected_literal))
+                << "alignment " << alignment;
+            expect(eq(plan.alignment, alignment));
             expect(static_cast<bool>(plan.mask &
                                      spv::MemoryAccessMask::Aligned));
         }
-        // One- and two-byte proofs are never rounded up, and neither is a
-        // proof that is not a power of two.
-        for (auto alignment : {size_t{1u}, size_t{2u}, size_t{3u}, size_t{6u}}) {
+
+        // A wide scalar access needs a proof at least as large as the scalar.
+        for (auto scalar : {size_t{2u}, size_t{4u}, size_t{8u}, size_t{16u}}) {
+            auto plan = plan_spirv_aligned_word_access(none, scalar, scalar);
+            expect(plan.aligned()) << "scalar " << scalar;
+            expect(eq(plan.literal, static_cast<uint32_t>(scalar)))
+                << "scalar " << scalar;
+        }
+
+        // A proof below the access scalar size is never rounded up.
+        expect(!plan_spirv_aligned_word_access(none, 4u, 8u).aligned());
+        expect(!plan_spirv_aligned_word_access(none, 8u, 16u).aligned());
+        // A one-byte proof never produces the useless `Aligned 1`.
+        {
+            auto plan = plan_spirv_aligned_word_access(none, 1u, 1u);
+            expect(!plan.aligned());
+            expect(eq(plan.literal, 0u));
+            expect(eq(static_cast<uint32_t>(plan.mask),
+                      static_cast<uint32_t>(none)));
+        }
+        // Neither does an access wider than the 16-byte ceiling.
+        expect(!plan_spirv_aligned_word_access(none, 32u, 32u).aligned());
+
+        // One- and two-byte proofs are never rounded up to a word, and neither
+        // is a proof that is not a power of two.
+        for (auto alignment : {size_t{1u}, size_t{2u}, size_t{3u}, size_t{6u},
+                               size_t{12u}}) {
             auto plan = plan_spirv_aligned_word_access(none, alignment);
             expect(!plan.aligned()) << "alignment " << alignment;
             expect(eq(plan.literal, 0u));
@@ -95,21 +126,24 @@ int main() {
             expect(eq(static_cast<uint32_t>(plan.mask),
                       static_cast<uint32_t>(none)));
         }
+
         // Every existing bit is preserved: Aligned is additive only.
-        auto volatile_plan =
-            plan_spirv_aligned_word_access(volatile_bits, 4u);
-        expect(volatile_plan.aligned());
-        expect(static_cast<bool>(volatile_plan.mask &
-                                 spv::MemoryAccessMask::Volatile));
-        expect(static_cast<bool>(volatile_plan.mask &
-                                 spv::MemoryAccessMask::Aligned));
+        for (auto alignment : {size_t{4u}, size_t{16u}}) {
+            auto plan = plan_spirv_aligned_word_access(volatile_bits, alignment);
+            expect(plan.aligned()) << "alignment " << alignment;
+            expect(static_cast<bool>(plan.mask &
+                                     spv::MemoryAccessMask::Volatile));
+            expect(static_cast<bool>(plan.mask &
+                                     spv::MemoryAccessMask::Aligned));
+            expect(eq(static_cast<uint32_t>(plan.mask),
+                      static_cast<uint32_t>(
+                          volatile_bits | spv::MemoryAccessMask::Aligned)));
+        }
         auto unproven_volatile =
             plan_spirv_aligned_word_access(volatile_bits, 1u);
         expect(!unproven_volatile.aligned());
         expect(eq(static_cast<uint32_t>(unproven_volatile.mask),
                   static_cast<uint32_t>(volatile_bits)))
             << "an unproven access must keep its exact original mask";
-        // A wide scalar never gets a literal smaller than the access.
-        expect(!plan_spirv_aligned_word_access(none, 8u, 8u).aligned());
     };
 }
