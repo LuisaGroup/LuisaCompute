@@ -12,6 +12,12 @@
 #include <thread>
 #include <vector>
 #include <luisa/core/intrin.h>
+// Vulkan can include Xlib first, whose None macro collides with marl::Task::Flags::None.
+// Hide it for both the direct and transitive marl includes, then restore it.
+#pragma push_macro("None")
+#undef None
+#include <luisa/core/fiber.h>
+#pragma pop_macro("None")
 #include <luisa/core/magic_enum.h>
 #include <luisa/runtime/rhi/pixel.h>
 // `StreamSignalEventCommand` signals the staging ring's timeline event in the very
@@ -386,6 +392,12 @@ constexpr uint32_t kPollPauses = 8u;
 /// removes the QPC overhead from the hot poll loop entirely.
 constexpr uint32_t kPollsPerClockCheck = 64u;
 
+/// True when a marl fiber scheduler (`luisa::fiber::scheduler`) is bound on the
+/// current thread.
+[[nodiscard]] bool fiber_scheduler_enabled() noexcept {
+    return marl::Scheduler::get() != nullptr;
+}
+
 /// Default of `LUISA_VK_DSTORAGE_COPY_THREADS`, capped by the machine: the calling
 /// thread already does one share of every job, so the default is half the hardware
 /// threads (the copy is bandwidth-bound, and leaving the other half to the driver,
@@ -393,7 +405,10 @@ constexpr uint32_t kPollsPerClockCheck = 64u;
 /// `kDefaultCopyThreads`, and a single-core host must not spawn a worker at all (that
 /// would only steal cycles from the one core doing the copies).
 [[nodiscard]] uint32_t default_copy_threads() noexcept {
-    auto const hw = std::max(1u, std::thread::hardware_concurrency());
+    auto const hw = fiber_scheduler_enabled() ?
+                        luisa::fiber::worker_thread_count() :
+                        std::thread::hardware_concurrency();
+    if (hw == 0u) { return 1u; }
     return std::clamp(hw / 2u, 1u, kDefaultCopyThreads);
 }
 
@@ -460,6 +475,8 @@ private:
 
     void _ensure_workers() noexcept;
     void _worker_main(uint32_t index) noexcept;
+    void _run_fiber(std::byte *base, StagingCopyTask const *tasks,
+                    WorkerSlice const *slices) noexcept;
 
 public:
     explicit CopyWorkerPool(uint32_t thread_count) noexcept
@@ -550,15 +567,48 @@ void CopyWorkerPool::_worker_main(uint32_t index) noexcept {
     }
 }
 
+void CopyWorkerPool::_run_fiber(std::byte *base, StagingCopyTask const *tasks,
+                                WorkerSlice const *slices) noexcept {
+    if (luisa::fiber::worker_thread_count() == 0u) {
+        for (auto i = uint32_t{0u}; i < _thread_count; ++i) {
+            copy_slice(base, tasks, slices[i]);
+        }
+        return;
+    }
+    uint32_t active = 0u;
+    for (auto i = uint32_t{1u}; i < _thread_count; ++i) {
+        if (slices[i].begin < slices[i].end) { ++active; }
+    }
+    if (active == 0u) {
+        copy_slice(base, tasks, slices[0]);
+        return;
+    }
+    luisa::fiber::counter wg{active};
+    for (auto i = uint32_t{1u}; i < _thread_count; ++i) {
+        auto const slice = slices[i];
+        if (slice.begin >= slice.end) { continue; }
+        luisa::fiber::schedule([base, tasks, slice, wg]() noexcept {
+            copy_slice(base, tasks, slice);
+            wg.done();
+        });
+    }
+    copy_slice(base, tasks, slices[0]);
+    wg.wait();
+}
+
 void CopyWorkerPool::run(std::byte *base, StagingCopyTask const *tasks,
                          WorkerSlice const *slices) noexcept {
-    std::lock_guard run_lock{_run_mtx};
     // Single-threaded pool: the whole job is this thread's slice, and there is nothing
     // to publish (no worker can ever be woken).
     if (_thread_count <= 1u) {
         copy_slice(base, tasks, slices[0]);
         return;
     }
+    if (fiber_scheduler_enabled()) {
+        _run_fiber(base, tasks, slices);
+        return;
+    }
+    std::lock_guard run_lock{_run_mtx};
     _job_base = base;
     _job_tasks = tasks;
     for (auto i = uint32_t{0u}; i < _thread_count; ++i) { _job_slices[i] = slices[i]; }
@@ -589,6 +639,7 @@ void CopyWorkerPool::run(std::byte *base, StagingCopyTask const *tasks,
 }
 
 CopyWorkerPool::~CopyWorkerPool() noexcept {
+    if (_threads.empty()) { return; }
     // Both operations are `seq_cst`: the stop store has to be ordered *before* the
     // generation bump so a worker woken by the bump cannot mistake it for a job (see
     // `_worker_main`).
@@ -1982,8 +2033,8 @@ ResourceCreationInfo VkDStorageExt::create_stream_handle(const DStorageStreamOpt
     LUISA_INFO(
         "Vulkan DirectStorage stream created: host-staged reads on {}, "
         "staging_buffer_size = {} byte(s), ring = {} x {} byte(s), "
-        "sync_spin_us = {}, staging_mem = {}, copy_threads = {} (>= {} byte(s)), "
-        "source hint = {}.",
+        "sync_spin_us = {}, staging_mem = {}, copy_threads = {} (>= {} byte(s), "
+        "executor = {}), source hint = {}.",
         stream->uses_direct_transfer() ?
             "the device transfer queue (direct vkQueueSubmit2 path)" :
             "an internal COPY stream",
@@ -1992,6 +2043,7 @@ ResourceCreationInfo VkDStorageExt::create_stream_handle(const DStorageStreamOpt
         stream->sync_spin_us(),
         stream->staging_memory_mode_name(),
         stream->copy_threads(), stream->parallel_threshold_bytes(),
+        vk_dstorage_detail::fiber_scheduler_enabled() ? "fiber" : "std::thread",
         to_string(option.source));
     ResourceCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(stream);

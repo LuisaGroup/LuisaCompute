@@ -78,6 +78,7 @@
 
 #include <luisa/backends/ext/dstorage_ext.hpp>
 #include <luisa/core/clock.h>
+#include <luisa/core/fiber.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/algorithm.h>
 #include <luisa/core/stl/string.h>
@@ -284,6 +285,7 @@ void deterministic_shuffle(luisa::vector<size_t> &values, uint64_t seed) noexcep
 }// namespace
 
 int main(int argc, char *argv[]) {
+    luisa::fiber::scheduler fiber_scheduler;
 
     if (argc < 2) {
         LUISA_INFO("Usage: {} <backend:cuda|dx|vk> [options]", argc > 0 ? argv[0] : "benchmark_dstorage");
