@@ -462,6 +462,9 @@ constexpr std::string_view compute_suffix_after_unroll[] = {
     "dead-insert-elim",
     "dead-branch-elim",
     "simplification",
+    "gvn-hoist",
+    "load-store-motion",
+    "gvn-hoist",
     "if-conversion",
     "copy-propagate-arrays",
     "reduce-load-size",
@@ -499,10 +502,11 @@ constexpr std::string_view compute_tail_after_float_div_opt[] = {
 // spvtools::Optimizer::RegisterPerformancePasses(false) pipeline
 // (src/ext/SPIRV-Tools/source/opt/optimizer.cpp L185-230) minus the three
 // passes that break spirv_codegen's invocation-convergence contract:
-// `wrap-op-kill`, `merge-return` and `inline-exhaustive`. The remaining 41
-// passes keep their stock order; `loop-unroll` is split out because W0.3 gates
-// it on the input carrying explicit `Unroll` loop control instead of running
-// the stock unconditional LoopUnrollPass(true).
+// `wrap-op-kill`, `merge-return` and `inline-exhaustive`. The remaining 43
+// passes keep their stock order, plus W1.3/W1.4's `load-store-motion` and
+// `gvn-hoist` right before `if-conversion`; `loop-unroll` is split out because
+// W0.3 gates it on the input carrying explicit `Unroll` loop control instead of
+// running the stock unconditional LoopUnrollPass(true).
 constexpr std::string_view full_pipeline_before_unroll[] = {
     // structural normalization, minus wrap-op-kill/merge-return/inline-exhaustive
     "dead-branch-elim",
@@ -540,6 +544,9 @@ constexpr std::string_view full_pipeline_after_unroll[] = {
     "dead-insert-elim",
     "dead-branch-elim",
     "simplification",
+    "gvn-hoist",
+    "load-store-motion",
+    "gvn-hoist",
     "if-conversion",
     "copy-propagate-arrays",
     "reduce-load-size",
@@ -586,12 +593,14 @@ void append_pass_names(std::vector<std::string> &out,
     for (auto name : names) { out.emplace_back(name); }
 }
 
-// 44 stock passes minus wrap-op-kill/merge-return/inline-exhaustive.
+// 44 stock passes minus wrap-op-kill/merge-return/inline-exhaustive, plus the
+// three W1 passes (`gvn-hoist`, `load-store-motion`, `gvn-hoist`) before
+// `if-conversion`.
 static_assert(std::size(full_pipeline_before_unroll) == 16u);
-static_assert(std::size(full_pipeline_after_unroll) == 24u);
+static_assert(std::size(full_pipeline_after_unroll) == 27u);
 static_assert(std::size(full_pipeline_before_unroll) + 1u +
                   std::size(full_pipeline_after_unroll) ==
-              41u);
+              44u);
 static_assert(std::size(lightweight_passes) == 4u);
 
 [[nodiscard]] std::vector<std::string> expected_compute_pass_sequence(
@@ -1338,6 +1347,198 @@ OpFunctionEnd
 %outlined_entry = OpLabel
 OpControlBarrier %workgroup_scope %workgroup_scope %acquire_release_workgroup_memory
 %collective = OpGroupNonUniformIAdd %uint %subgroup_scope Reduce %one
+OpReturn
+OpFunctionEnd
+)";
+
+
+// ---------------------------------------------------------------------------
+// W1 load-store-motion / gvn-hoist preset fixtures
+// ---------------------------------------------------------------------------
+
+// A structured diamond whose two arms load the same StorageBuffer slot, add the
+// same constant, and store the result back to the same slot. Running
+// `load-store-motion` then `gvn-hoist` before `if-conversion` collapses this into
+// one load, one add, and one store, which is what lets `if-conversion` fold the
+// (then empty) diamond.
+//
+// Counts in the input: 3 x OpLoad (the flag plus the two arm loads) and
+// 2 x OpStore (one per arm). Counts in a fully folded output: 2 x OpLoad (the
+// flag plus the hoisted slot load) and 1 x OpStore (the sunk store).
+constexpr auto diamond_load_store_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 4
+OpMemberDecorate %block 2 Offset 8
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%bool = OpTypeBool
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%function = OpTypeFunction %void
+%block = OpTypeStruct %float %float %uint
+%block_ptr = OpTypePointer StorageBuffer %block
+%float_ptr = OpTypePointer StorageBuffer %float
+%uint_ptr = OpTypePointer StorageBuffer %uint
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%step = OpConstant %float 1
+%main = OpFunction %void None %function
+%entry = OpLabel
+%src_ptr = OpAccessChain %float_ptr %out %zero
+%dst_ptr = OpAccessChain %float_ptr %out %one
+%flag_ptr = OpAccessChain %uint_ptr %out %two
+%flag_value = OpLoad %uint %flag_ptr
+%cond = OpINotEqual %bool %flag_value %zero
+OpSelectionMerge %merge_block None
+OpBranchConditional %cond %then_block %else_block
+%then_block = OpLabel
+%then_loaded = OpLoad %float %src_ptr
+%then_sum = OpFAdd %float %then_loaded %step
+OpStore %dst_ptr %then_sum
+OpBranch %merge_block
+%else_block = OpLabel
+%else_loaded = OpLoad %float %src_ptr
+%else_sum = OpFAdd %float %else_loaded %step
+OpStore %dst_ptr %else_sum
+OpBranch %merge_block
+%merge_block = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+
+// BM-2b: two `Aliased` StorageBuffer bindings over the same layout may address
+// the same bytes, so a store through one followed by a load through the other in
+// the same arm is a read-after-write dependency. Hoisting that load to the
+// diamond header (or sinking the store past it) would read the stale value, so
+// both must keep their counts and their order.
+constexpr auto aliased_raw_diamond_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %view_a %view_b %flags %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %flag_block Block
+OpMemberDecorate %flag_block 0 Offset 0
+OpDecorate %view_a DescriptorSet 0
+OpDecorate %view_a Binding 0
+OpDecorate %view_a Aliased
+OpDecorate %view_b DescriptorSet 0
+OpDecorate %view_b Binding 1
+OpDecorate %view_b Aliased
+OpDecorate %flags DescriptorSet 0
+OpDecorate %flags Binding 2
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 3
+%void = OpTypeVoid
+%bool = OpTypeBool
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%function = OpTypeFunction %void
+%block = OpTypeStruct %float
+%flag_block = OpTypeStruct %uint
+%block_ptr = OpTypePointer StorageBuffer %block
+%flag_block_ptr = OpTypePointer StorageBuffer %flag_block
+%float_ptr = OpTypePointer StorageBuffer %float
+%uint_ptr = OpTypePointer StorageBuffer %uint
+%view_a = OpVariable %block_ptr StorageBuffer
+%view_b = OpVariable %block_ptr StorageBuffer
+%flags = OpVariable %flag_block_ptr StorageBuffer
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one_value = OpConstant %float 1
+%two_value = OpConstant %float 2
+%main = OpFunction %void None %function
+%entry = OpLabel
+%a_ptr = OpAccessChain %float_ptr %view_a %zero
+%b_ptr = OpAccessChain %float_ptr %view_b %zero
+%dst_ptr = OpAccessChain %float_ptr %out %zero
+%flag_ptr = OpAccessChain %uint_ptr %flags %zero
+%flag_value = OpLoad %uint %flag_ptr
+%cond = OpINotEqual %bool %flag_value %zero
+OpSelectionMerge %merge_block None
+OpBranchConditional %cond %then_block %else_block
+%then_block = OpLabel
+OpStore %a_ptr %one_value
+%then_loaded = OpLoad %float %b_ptr
+OpBranch %merge_block
+%else_block = OpLabel
+OpStore %a_ptr %two_value
+%else_loaded = OpLoad %float %b_ptr
+OpBranch %merge_block
+%merge_block = OpLabel
+%merged_value = OpPhi %float %then_loaded %then_block %else_loaded %else_block
+OpStore %dst_ptr %merged_value
+OpReturn
+OpFunctionEnd
+)";
+
+// The two arms compute the same product with plain `OpFMul`, and only the
+// then-arm's instruction carries `NoContraction`. Strict-math mode must keep the
+// constraint on whichever `OpFMul` survives the hoist.
+constexpr auto no_contraction_diamond_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %lhs %rhs %flags %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %flag_block Block
+OpMemberDecorate %flag_block 0 Offset 0
+OpDecorate %lhs DescriptorSet 0
+OpDecorate %lhs Binding 0
+OpDecorate %rhs DescriptorSet 0
+OpDecorate %rhs Binding 1
+OpDecorate %flags DescriptorSet 0
+OpDecorate %flags Binding 2
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 3
+OpDecorate %then_product NoContraction
+%void = OpTypeVoid
+%bool = OpTypeBool
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%function = OpTypeFunction %void
+%block = OpTypeStruct %float
+%flag_block = OpTypeStruct %uint
+%block_ptr = OpTypePointer StorageBuffer %block
+%flag_block_ptr = OpTypePointer StorageBuffer %flag_block
+%float_ptr = OpTypePointer StorageBuffer %float
+%uint_ptr = OpTypePointer StorageBuffer %uint
+%lhs = OpVariable %block_ptr StorageBuffer
+%rhs = OpVariable %block_ptr StorageBuffer
+%flags = OpVariable %flag_block_ptr StorageBuffer
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%main = OpFunction %void None %function
+%entry = OpLabel
+%lhs_ptr = OpAccessChain %float_ptr %lhs %zero
+%rhs_ptr = OpAccessChain %float_ptr %rhs %zero
+%dst_ptr = OpAccessChain %float_ptr %out %zero
+%flag_ptr = OpAccessChain %uint_ptr %flags %zero
+%lhs_value = OpLoad %float %lhs_ptr
+%rhs_value = OpLoad %float %rhs_ptr
+%flag_value = OpLoad %uint %flag_ptr
+%cond = OpINotEqual %bool %flag_value %zero
+OpSelectionMerge %merge_block None
+OpBranchConditional %cond %then_block %else_block
+%then_block = OpLabel
+%then_product = OpFMul %float %lhs_value %rhs_value
+OpBranch %merge_block
+%else_block = OpLabel
+%else_product = OpFMul %float %lhs_value %rhs_value
+OpBranch %merge_block
+%merge_block = OpLabel
+%merged_product = OpPhi %float %then_product %then_block %else_product %else_block
+OpStore %dst_ptr %merged_product
 OpReturn
 OpFunctionEnd
 )";
@@ -2975,4 +3176,122 @@ OpFunctionEnd
             remove_dump_directory(directory);
         }
     };
+
+    // --- W1 load-store-motion / gvn-hoist in the default presets -------------
+    "spirv_compute_preset_hoists_diamond_load_and_sinks_diamond_store"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto input = assemble_test_module(diamond_load_store_module);
+        // The fixture really is a diamond: 3 loads (flag + one per arm) and 2
+        // stores (one per arm).
+        expect(eq(count_instructions(input, spv::Op::OpLoad), 3u));
+        expect(eq(count_instructions(input, spv::Op::OpStore), 2u));
+        expect(eq(count_instructions(input, spv::Op::OpSelectionMerge), 1u));
+
+        auto words = input;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 2, .preset = "compute", .enable_fast_math = false});
+        expect_optimizer_report_ok(report);
+        expect(report.effective_preset == "compute");
+        expect(validates(words)) << disassemble(words);
+
+        // The whole diamond collapses: `load-store-motion` hoists the slot load
+        // and sinks the slot store, `gvn-hoist` hoists the arm arithmetic, and
+        // `if-conversion` then folds the now-empty arms, after which the flag
+        // load and the branch condition are dead and `adce` removes them.
+        expect(eq(count_instructions(words, spv::Op::OpLoad), 1u))
+            << "the diamond's two slot loads must collapse into one: "
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpStore), 1u))
+            << "the diamond's two slot stores must sink into a single store: "
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpSelectionMerge), 0u))
+            << "the diamond must be folded once both arms are empty: "
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpFAdd), 1u))
+            << "the shared arm arithmetic must be hoisted exactly once: "
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpBranchConditional), 0u))
+            << "the branch must be gone: " << disassemble(words);
+    };
+
+    "spirv_compute_preset_preserves_aliased_store_then_load_order"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto input = assemble_test_module(aliased_raw_diamond_module);
+        expect(eq(count_instructions(input, spv::Op::OpLoad), 3u));
+        expect(eq(count_instructions(input, spv::Op::OpStore), 3u));
+
+        auto words = input;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 2, .preset = "compute", .enable_fast_math = false});
+        expect_optimizer_report_ok(report);
+        expect(validates(words)) << disassemble(words);
+
+        // `Aliased` buffers may overlap, so the store-then-load pair inside each
+        // arm is a read-after-write dependency: neither the loads nor the stores
+        // may move across it.
+        expect(eq(count_instructions(words, spv::Op::OpLoad), 3u))
+            << "an aliased store-then-load pair must pin both loads in place: "
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpStore), 3u))
+            << "an aliased store-then-load pair must pin both stores in place: "
+            << disassemble(words);
+
+        // Program order is the observable property: every store that precedes a
+        // load in the input must still precede it in the output.
+        std::vector<spv::Op> memory_order;
+        for (size_t offset = kSpirvHeaderWordCount; offset < words.size();) {
+            auto word_count = static_cast<size_t>(words[offset] >> 16u);
+            if (word_count == 0u || word_count > words.size() - offset) { break; }
+            auto opcode = static_cast<spv::Op>(words[offset] & 0xffffu);
+            if (opcode == spv::Op::OpLoad || opcode == spv::Op::OpStore) {
+                memory_order.push_back(opcode);
+            }
+            offset += word_count;
+        }
+        expect(memory_order.size() >= 6u);
+        // The flag load comes first, then a (store, load) pair per arm, then the
+        // final output store.
+        const std::vector<spv::Op> expected_order{
+            spv::Op::OpLoad, spv::Op::OpStore, spv::Op::OpLoad,
+            spv::Op::OpStore, spv::Op::OpLoad, spv::Op::OpStore};
+        expect(memory_order == expected_order)
+            << "the aliased RAW order must survive the compute preset: "
+            << disassemble(words);
+    };
+
+    "spirv_compute_preset_preserves_no_contraction_when_hoisting"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto input = assemble_test_module(no_contraction_diamond_module);
+        expect(eq(count_instructions(input, spv::Op::OpFMul), 2u));
+        expect(eq(count_decoration_instructions(
+                      input, spv::Decoration::NoContraction, false),
+                  1u));
+
+        auto words = input;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 2, .preset = "compute", .enable_fast_math = false});
+        expect_optimizer_report_ok(report);
+        expect(validates(words)) << disassemble(words);
+
+        // Strict-math mode: exactly one `OpFMul` survives the hoist and it is
+        // the one that carried `NoContraction`.
+        expect(eq(count_instructions(words, spv::Op::OpFMul), 1u))
+            << "the duplicated arm product must be merged into one: "
+            << disassemble(words);
+        auto target =
+            first_decoration_target(words, spv::Decoration::NoContraction);
+        expect(target.has_value())
+            << "hoisting must not drop the `NoContraction` requirement: "
+            << disassemble(words);
+        if (target) {
+            auto definition = find_definition(words, *target);
+            expect(definition.has_value());
+            if (definition) {
+                expect(definition->opcode == spv::Op::OpFMul)
+                    << "`NoContraction` must land on the surviving OpFMul: "
+                    << disassemble(words);
+            }
+        }
+    };
+
 }

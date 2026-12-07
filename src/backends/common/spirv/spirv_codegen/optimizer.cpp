@@ -231,6 +231,15 @@ void register_full_convergence_safe_passes(spvtools::Optimizer &optimizer,
                   spvtools::CreateDeadBranchElimPass());
     register_pass(optimizer, report, "simplification",
                   spvtools::CreateSimplificationPass());
+    // Hoist address arithmetic first so load-store-motion sees identical
+    // header-defined indices, then hoist common ALU feeding from those loads
+    // before if-conversion flattens the remaining pure-ALU diamond.
+    register_pass(optimizer, report, "gvn-hoist",
+                  spvtools::CreateGVNHoistPass());
+    register_pass(optimizer, report, "load-store-motion",
+                  spvtools::CreateLoadStoreMotionPass());
+    register_pass(optimizer, report, "gvn-hoist",
+                  spvtools::CreateGVNHoistPass());
     register_pass(optimizer, report, "if-conversion",
                   spvtools::CreateIfConversionPass());
     register_pass(optimizer, report, "copy-propagate-arrays",
@@ -329,6 +338,15 @@ void register_compute_passes(spvtools::Optimizer &optimizer,
                   spvtools::CreateDeadBranchElimPass());
     register_pass(optimizer, report, "simplification",
                   spvtools::CreateSimplificationPass());
+    // Hoist address arithmetic first so load-store-motion sees identical
+    // header-defined indices, then hoist common ALU feeding from those loads
+    // before if-conversion flattens the remaining pure-ALU diamond.
+    register_pass(optimizer, report, "gvn-hoist",
+                  spvtools::CreateGVNHoistPass());
+    register_pass(optimizer, report, "load-store-motion",
+                  spvtools::CreateLoadStoreMotionPass());
+    register_pass(optimizer, report, "gvn-hoist",
+                  spvtools::CreateGVNHoistPass());
     register_pass(optimizer, report, "if-conversion",
                   spvtools::CreateIfConversionPass());
     register_pass(optimizer, report, "copy-propagate-arrays",
