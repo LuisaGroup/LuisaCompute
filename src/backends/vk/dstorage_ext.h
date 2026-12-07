@@ -1,6 +1,8 @@
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <luisa/core/blob.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/spin_mutex.h>
@@ -33,6 +35,36 @@ struct StagingCopyTask {
     size_t size{0u};
 };
 class CopyWorkerPool;
+
+/// Zero-copy Vulkan buffer imported from an existing host pointer via
+/// `VK_EXT_external_memory_host` (handles pinned host memory and mapped files).
+/// Stays invalid (`vk_buffer() == VK_NULL_HANDLE`) whenever the extension is
+/// unavailable, disabled, or rejects the pointer/protection/alignment so callers
+/// fall back transparently to the staging ring.
+class VkImportedHostBuffer {
+    VkDevice _vk_device{VK_NULL_HANDLE};
+    VkBuffer _buffer{VK_NULL_HANDLE};
+    VkDeviceMemory _memory{VK_NULL_HANDLE};
+    size_t _base_offset{0u};
+    size_t _imported_size{0u};
+
+public:
+    VkImportedHostBuffer() noexcept = default;
+    ~VkImportedHostBuffer() noexcept { reset(); }
+    VkImportedHostBuffer(VkImportedHostBuffer const &) noexcept = delete;
+    VkImportedHostBuffer &operator=(VkImportedHostBuffer const &) noexcept = delete;
+    VkImportedHostBuffer(VkImportedHostBuffer &&other) noexcept;
+    VkImportedHostBuffer &operator=(VkImportedHostBuffer &&other) noexcept;
+
+    [[nodiscard]] bool try_import(Device *device, const void *ptr, size_t size_bytes,
+                                  bool is_file_mapping) noexcept;
+    void reset() noexcept;
+
+    [[nodiscard]] bool valid() const noexcept { return _buffer != VK_NULL_HANDLE; }
+    [[nodiscard]] VkBuffer vk_buffer() const noexcept { return _buffer; }
+    [[nodiscard]] size_t base_offset() const noexcept { return _base_offset; }
+    [[nodiscard]] size_t imported_size() const noexcept { return _imported_size; }
+};
 }// namespace vk_dstorage_detail
 
 /// A host range registered through `DStorageExt::pin_host_memory()`.
@@ -43,10 +75,12 @@ class CopyWorkerPool;
 class VkDStoragePinnedMemory {
     const std::byte *_host_ptr{nullptr};
     size_t _size_bytes{0u};
+    /// Zero-copy import of the pinned range, invalid when the extension or the
+    /// pointer rejects it (requests then use the staging ring as before).
+    vk_dstorage_detail::VkImportedHostBuffer _imported;
 
 public:
-    VkDStoragePinnedMemory(const void *ptr, size_t size_bytes) noexcept
-        : _host_ptr{static_cast<const std::byte *>(ptr)}, _size_bytes{size_bytes} {}
+    VkDStoragePinnedMemory(Device *device, const void *ptr, size_t size_bytes) noexcept;
     VkDStoragePinnedMemory(VkDStoragePinnedMemory const &) noexcept = delete;
     VkDStoragePinnedMemory(VkDStoragePinnedMemory &&) noexcept = delete;
     VkDStoragePinnedMemory &operator=(VkDStoragePinnedMemory const &) noexcept = delete;
@@ -54,6 +88,9 @@ public:
 
     [[nodiscard]] const std::byte *host_ptr() const noexcept { return _host_ptr; }
     [[nodiscard]] size_t size_bytes() const noexcept { return _size_bytes; }
+    [[nodiscard]] vk_dstorage_detail::VkImportedHostBuffer const &imported_buffer() const noexcept {
+        return _imported;
+    }
 };
 
 /// A file opened by the Vulkan direct-storage fallback.
@@ -77,9 +114,12 @@ class VkDStorageFile {
     /// Read-only view of the whole file, or null when the mapping failed and
     /// `read()` has to fall back to positional reads.
     const std::byte *_mapped_data{nullptr};
+    /// Zero-copy import of the mapping, invalid when the extension or the view
+    /// rejects it (requests then use the staging ring as before).
+    vk_dstorage_detail::VkImportedHostBuffer _imported;
 
 public:
-    explicit VkDStorageFile(luisa::string_view path) noexcept;
+    VkDStorageFile(Device *device, luisa::string_view path) noexcept;
     ~VkDStorageFile() noexcept;
     VkDStorageFile(VkDStorageFile const &) noexcept = delete;
     VkDStorageFile(VkDStorageFile &&) noexcept = delete;
@@ -91,6 +131,9 @@ public:
     /// Base of the read-only file mapping, or null when the file could not be
     /// mapped (`read()` then serves every request with positional reads).
     [[nodiscard]] const std::byte *mapped_data() const noexcept { return _mapped_data; }
+    [[nodiscard]] vk_dstorage_detail::VkImportedHostBuffer const &imported_buffer() const noexcept {
+        return _imported;
+    }
     /// Read `size` bytes at `offset` into `dst`.  Returns false (without
     /// touching `dst`) when the range is out of bounds or the read fails.
     [[nodiscard]] bool read(uint64_t offset, size_t size, void *dst) noexcept;
@@ -154,11 +197,26 @@ public:
         /// Timeline value that retires the last batch reading this slot (0 when
         /// the slot is free or no timeline event is available).
         uint64_t pending_fence{0u};
+        /// Marker sequence written at the tail of that batch's command buffer
+        /// (0 when the batch carried no host completion marker), so
+        /// `_acquire_slot()` can observe completion with one atomic load
+        /// instead of a semaphore counter query.
+        uint32_t pending_marker{0u};
     };
 
     /// One staged buffer-to-buffer copy.  Consecutive chunks of the same request
     /// stay contiguous inside the slot so they merge into a single native copy.
     struct CoalescedCopy {
+        uint64_t dst_handle{0u};
+        size_t src_offset{0u};
+        size_t dst_offset{0u};
+        size_t size{0u};
+    };
+
+    /// One zero-copy buffer-to-buffer transfer directly from a `VK_EXT_external_memory_host`
+    /// imported host buffer or mapped file into a GPU destination buffer.
+    struct DirectCopy {
+        VkBuffer src_buffer{VK_NULL_HANDLE};
         uint64_t dst_handle{0u};
         size_t src_offset{0u};
         size_t dst_offset{0u};
@@ -173,7 +231,11 @@ private:
     };
 
     Device *_device{nullptr};
-    VkDStorageExt *_ext{nullptr};
+    /// Back-pointer to the owning extension, cleared by
+    /// `VkDStorageExt::~VkDStorageExt` through `detach_ext()`.  Atomic because
+    /// `~VkDStorageStream` reads it before taking any lock (see
+    /// `VkDStorageExt::_streams_mtx` for the lock ordering).
+    std::atomic<VkDStorageExt *> _ext{nullptr};
     luisa::spin_mutex _mtx;
 
     // ---- direct transfer engine (allocated once, never per dispatch) -------
@@ -191,13 +253,32 @@ private:
     VkSemaphore _timeline_sem{VK_NULL_HANDLE};
     uint64_t _timeline_value{0u};
     uint64_t _completed_value{0u};
+    /// GPU host-coherent completion marker of the direct engine
+    /// (`LUISA_VK_DSTORAGE_HOST_MARKER`, created in `_init_direct_engine()`):
+    /// every direct command buffer ends with a `vkCmdFillBuffer` of the next
+    /// `_marker_seq` value into this tiny HOST_VISIBLE | HOST_COHERENT buffer,
+    /// so `synchronize()` / `_acquire_slot()` observe GPU completion with one
+    /// atomic load (~the DMA time itself) instead of a
+    /// `vkGetSemaphoreCounterValue` that pays the ~19 us WDDM KMD fence
+    /// propagation on Windows.  `_timeline_sem` stays on every submission for
+    /// command-buffer retirement, blocking waits, callbacks and teardown.
+    VkBuffer _marker_buffer{VK_NULL_HANDLE};
+    VmaAllocation _marker_allocation{VK_NULL_HANDLE};
+    std::atomic<uint32_t> *_marker_ptr{nullptr};
+    uint32_t _marker_seq{0u};
+    /// Timeline value and marker sequence of the most recent direct submission
+    /// that carried a marker (0 when none did), so `synchronize()` knows it may
+    /// wait on the marker alone.
+    uint64_t _last_marked_timeline{0u};
+    uint32_t _last_marked_seq{0u};
     /// Timeline value of the most recent direct submission that carried an
     /// external `Event` wait (0 when none is still in flight).  Subsequent direct
     /// submissions wait on `(_timeline_sem, _wait_chain_fence)` until it retires
     /// so a multi-slot split or follow-up batch can never overtake an earlier
     /// external wait on the GPU.
     uint64_t _wait_chain_fence{0u};
-    /// How long `_wait_timeline` busy-polls before it blocks on the semaphore.
+    /// How long `_wait_timeline_sem` / `_wait_marker_or_timeline` busy-poll
+    /// before they block on the semaphore.
     /// `LUISA_VK_DSTORAGE_SYNC_SPIN_US` (microseconds, 0 disables), default 500
     /// (kept in sync with `vk_dstorage_detail::kDefaultSpinUs`, which lives in the
     /// `.cpp` and therefore cannot be named here).
@@ -232,6 +313,9 @@ private:
     /// a batch of 1024 fragments must not allocate (and grow) two vectors per
     /// flush.
     luisa::vector<CoalescedCopy> _pending_copies;
+    /// Zero-copy transfers from imported host buffers / mapped files, recorded
+    /// while the requests are walked and submitted by `_flush_direct_copies`.
+    luisa::vector<DirectCopy> _direct_copies;
     /// Native copy regions of the run currently being recorded.
     luisa::vector<VkBufferCopy> _copy_regions;
     /// Waits no submission has carried yet; resolved on the GPU by the next
@@ -285,9 +369,19 @@ private:
     [[nodiscard]] Stream *_ensure_copy_stream() noexcept;
     /// Blocks until the direct timeline reached `target` (no-op at/below the
     /// cached completion watermark).  Busy-polls for `_spin_us` microseconds
-    /// first, so the overwhelmingly common "the GPU already finished" case costs
-    /// a counter query instead of a kernel-side block/wakeup pair.
-    void _wait_timeline(uint64_t target) noexcept;
+    /// first when `allow_spin`, so the overwhelmingly common "the GPU already
+    /// finished" case costs a counter query instead of a kernel-side
+    /// block/wakeup pair.
+    void _wait_timeline_sem(uint64_t target, bool allow_spin = true) noexcept;
+    /// Waits for the direct submission that ended with marker `target_seq`
+    /// (timeline value `target_timeline`): one atomic load of the host-coherent
+    /// marker plus a bounded spin, then `_wait_timeline_sem` *without* spinning
+    /// again.  Falls back to `_wait_timeline_sem` outright when the marker is
+    /// unavailable.  This is the `synchronize()` / `_acquire_slot()` fast path
+    /// that skips the WDDM KMD fence propagation a semaphore counter query pays
+    /// on Windows.
+    void _wait_marker_or_timeline(uint64_t target_timeline,
+                                  uint32_t target_seq) noexcept;
     /// Next free command buffer of the ring, together with its index.
     [[nodiscard]] CmdSlot _acquire_cmd() noexcept;
     /// Satisfies every outstanding wait on the host and clears the list.
@@ -310,6 +404,10 @@ private:
     /// signal) with the optional callbacks attached to that very batch.
     void _flush_slot(StagingSlot &slot, size_t slot_used,
                      luisa::vector<luisa::move_only_function<void()>> *final_callbacks) noexcept;
+    /// Submit coalesced zero-copy transfers from imported host buffers / mapped files
+    /// in a single direct transfer command buffer, then run `final_callbacks` if any.
+    void _flush_direct_copies(
+        luisa::vector<luisa::move_only_function<void()>> *final_callbacks) noexcept;
     /// Runs every host copy recorded for the slot currently being filled, inline or
     /// fanned out over the shared worker pool, then clears the task list.  Called
     /// by `_flush_slot` before the slot is published to the GPU, so *every* flush
@@ -337,6 +435,10 @@ public:
     /// True when host-staged buffer copies are submitted straight to the transfer
     /// queue (no command reordering, no retirement thread on that path).
     [[nodiscard]] bool uses_direct_transfer() const noexcept { return _direct_mode; }
+    /// True when direct submissions end with the GPU host-coherent completion
+    /// marker (`LUISA_VK_DSTORAGE_HOST_MARKER`), so host-side completion is
+    /// observed with an atomic load instead of a semaphore counter query.
+    [[nodiscard]] bool uses_host_marker() const noexcept { return _marker_ptr != nullptr; }
     [[nodiscard]] VkQueue queue() const noexcept {
         return _copy_queue != VK_NULL_HANDLE ?
                    _copy_queue :
@@ -346,7 +448,8 @@ public:
     [[nodiscard]] size_t ring_slot_count() const noexcept { return _ring_slot_count; }
     /// Size of one staging slot in bytes.
     [[nodiscard]] size_t slot_size() const noexcept { return _slot_size; }
-    /// Busy-poll window of `_wait_timeline`, in microseconds (0 = block at once).
+    /// Busy-poll window of `_wait_timeline_sem` / `_wait_marker_or_timeline`,
+    /// in microseconds (0 = block at once).
     [[nodiscard]] uint32_t sync_spin_us() const noexcept { return _spin_us; }
     /// Threads used to fill one staging slot (1 = purely inline).
     [[nodiscard]] uint32_t copy_threads() const noexcept { return _copy_threads; }
@@ -356,6 +459,13 @@ public:
     [[nodiscard]] AccessType staging_access() const noexcept { return _staging_access; }
     /// The effective staging memory mode name ("wc" / "upload" / "cached").
     [[nodiscard]] const char *staging_memory_mode_name() const noexcept { return _staging_mem_name; }
+    /// Blocks until the direct timeline drained everything submitted so far.
+    /// `VkDStorageExt` calls this before releasing an imported host range or
+    /// mapped file whose VkBuffer may still source an in-flight direct copy.
+    void drain_timeline() noexcept;
+    /// Clears the back-pointer to the extension (`~VkDStorageExt`).  After this
+    /// the destructor no longer calls `unregister_stream`.
+    void detach_ext() noexcept;
 
     void dispatch(CommandList &&list) noexcept override;
     void synchronize() noexcept override;
@@ -381,6 +491,17 @@ class VkDStorageExt final : public DStorageExt {
     /// and shared by all of them (`VkDStorageStream` keeps its own `shared_ptr`), so
     /// destroying the extension before its streams can never dangle.
     std::shared_ptr<vk_dstorage_detail::CopyWorkerPool> _copy_pool;
+    /// Live streams, registered by `create_stream_handle` and unregistered at
+    /// the very top of `~VkDStorageStream` (before it touches any of its own
+    /// state, and *without* holding `VkDStorageStream::_mtx`).  The lock
+    /// ordering is always `_streams_mtx` -> `VkDStorageStream::_mtx`: the lock
+    /// may be held while calling `stream->drain_timeline()` /
+    /// `stream->detach_ext()`, because a destructing stream blocks in
+    /// `unregister_stream()` until the lock is released - which keeps every
+    /// listed stream alive here and never takes the two locks in the opposite
+    /// order, so no deadlock is possible.
+    std::mutex _streams_mtx;
+    luisa::vector<VkDStorageStream *> _streams;
 
 public:
     explicit VkDStorageExt(Device *device) noexcept : _device{device} {}
@@ -399,6 +520,13 @@ public:
     /// handle).  The handle is the address of the `VkDStoragePinnedMemory` that
     /// `pin_host_memory()` allocated, so this is one load - no map, no lock.
     [[nodiscard]] size_t pinned_memory_size(uint64_t handle) noexcept;
+    /// Stream registration, see `_streams_mtx` for the lock ordering.
+    void register_stream(VkDStorageStream *stream) noexcept;
+    void unregister_stream(VkDStorageStream *stream) noexcept;
+    /// Blocks until every registered stream's direct timeline drained.  Called
+    /// before an imported host range or mapped file is released, because its
+    /// VkBuffer may still be the source of an in-flight direct copy.
+    void drain_all_stream_timelines() noexcept;
     [[nodiscard]] bool supports_compression(Compression algorithm) const noexcept override {
         return algorithm == Compression::None;
     }

@@ -2895,6 +2895,16 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
             maintenance5_enabled = true;
         }
     }
+    // VK_EXT_external_memory_host: allows importing existing host virtual memory
+    // (pinned host buffers and read-only file mappings) directly into VkDeviceMemory
+    // for zero-copy transfer-queue DMA. Enabled whenever exposed on an owned device;
+    // VK_KHR_external_memory is core in Vulkan 1.1 (below this backend's 1.2 floor).
+    bool external_memory_host_requested = false;
+    if (external_device == VK_NULL_HANDLE &&
+        supports_device_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+        enable_device_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        external_memory_host_requested = true;
+    }
     luisa::vector<luisa::string> extra_exts = [&]() {
         if (_config_ext && external_device == VK_NULL_HANDLE) {
             return _config_ext->extra_device_exts();
@@ -3500,6 +3510,27 @@ if (_optional_extensions.requested(
                 "vkCmdPushDescriptorSetKHR" :
                 "classic allocate/update/bind",
             _max_push_descriptors);
+    }
+
+    if (external_memory_host_requested &&
+        vkGetMemoryHostPointerPropertiesEXT != nullptr) {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT ext_host_props{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+            .pNext = nullptr,
+            .minImportedHostPointerAlignment = 0u};
+        VkPhysicalDeviceProperties2 ext_host_props2{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &ext_host_props};
+        vkGetPhysicalDeviceProperties2(physical_device, &ext_host_props2);
+        auto const align = ext_host_props.minImportedHostPointerAlignment;
+        if (align != 0u && (align & (align - 1u)) == 0u) {
+            _min_imported_host_pointer_alignment = align;
+            _external_memory_host_enabled = true;
+            LUISA_INFO(
+                "Vulkan VK_EXT_external_memory_host enabled "
+                "(minImportedHostPointerAlignment = {} byte(s)).",
+                align);
+        }
     }
 
     if (external_device == VK_NULL_HANDLE) {

@@ -342,6 +342,10 @@ class Device : public DeviceInterface, public vstd::IOperatorNewBase {
     // without the property violates VUID-VkShaderModuleCreateInfo-pCode-08740.
     bool _denorm_preserve_float32{false};
     bool _denorm_flush_float32{false};
+    // VK_EXT_external_memory_host: enables zero-copy host-pointer import for
+    // DStorageExt pinned host memory and memory-mapped files.
+    bool _external_memory_host_enabled{false};
+    VkDeviceSize _min_imported_host_pointer_alignment{0u};
     void _init_device(VkPhysicalDevice external_physical_device, VkDevice external_device, uint32_t selected_device);
     [[nodiscard]] luisa::shared_ptr<NativeImageState>
     acquire_native_image_state(
@@ -440,6 +444,13 @@ public:
     [[nodiscard]] luisa::span<const detail::OptionalExtensionState>
     optional_extensions() const noexcept {
         return _optional_extensions.states();
+    }
+    // Spec version of the VK_LAYER_KHRONOS_validation layer the optional
+    // extension negotiation ran against (~0u when validation is off), so an
+    // optional fast path can opt out of lifetime patterns the layer would
+    // flag (e.g. the DirectStorage host completion marker).
+    [[nodiscard]] uint32_t validation_layer_version() const noexcept {
+        return _optional_extensions.validation_layer_version();
     }
 
 public:
@@ -763,6 +774,12 @@ public:
     }
     [[nodiscard]] bool denorm_flush_float32() const noexcept {
         return _denorm_flush_float32;
+    }
+    [[nodiscard]] bool external_memory_host_enabled() const noexcept {
+        return _external_memory_host_enabled;
+    }
+    [[nodiscard]] VkDeviceSize min_imported_host_pointer_alignment() const noexcept {
+        return _min_imported_host_pointer_alignment;
     }
     [[nodiscard]] bool enable_shader_untyped_pointers() const noexcept {
         return shader_untyped_pointers_enabled;

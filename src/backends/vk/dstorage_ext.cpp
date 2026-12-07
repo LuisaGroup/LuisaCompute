@@ -73,7 +73,8 @@ constexpr size_t kDefaultSlotSize = 4ull << 20;
 constexpr size_t kSlotAlignment = 4096u;
 // Staging budget when the caller passes `staging_buffer_size == 0`.
 constexpr size_t kDefaultStagingBudget = 32ull << 20;
-// Busy-poll window of `VkDStorageStream::_wait_timeline`, in microseconds.  A
+// Busy-poll window of `VkDStorageStream::_wait_timeline_sem` /
+// `_wait_marker_or_timeline`, in microseconds.  A
 // timeline query costs ~1 us, a block/wakeup pair on Windows costs ~20-50 us, and
 // the overwhelmingly common case is "the GPU finished while the host filled the
 // next slot", so polling briefly is a strict win.  On the reference machine the two
@@ -105,6 +106,17 @@ constexpr size_t kMaxCachedRingBytes = 16ull << 20;
 // transfer queue, so the two can be A/B'd with one binary.  Default: enabled.
 [[nodiscard]] inline bool direct_engine_enabled() noexcept {
     auto const *env = std::getenv("LUISA_VK_DSTORAGE_DIRECT");
+    return env == nullptr || !(env[0] == '0' && env[1] == '\0');
+}
+
+// `LUISA_VK_DSTORAGE_HOST_MARKER=0` keeps every direct submission's completion
+// on `_timeline_sem` alone: the GPU host-coherent completion marker (a 4-byte
+// `vkCmdFillBuffer` tail in every direct command buffer, observed with one
+// atomic load instead of a `vkGetSemaphoreCounterValue` that pays the ~19 us
+// WDDM KMD fence propagation after e.g. a ~6.4 us 64 KiB DMA) stays disabled.
+// Default: enabled.
+[[nodiscard]] inline bool host_marker_enabled_from_env() noexcept {
+    auto const *env = std::getenv("LUISA_VK_DSTORAGE_HOST_MARKER");
     return env == nullptr || !(env[0] == '0' && env[1] == '\0');
 }
 
@@ -301,6 +313,254 @@ constexpr uint32_t kCachedMinCopyThreads = 2u;
 }
 
 // ---------------------------------------------------------------------------
+// VK_EXT_external_memory_host zero-copy import
+// ---------------------------------------------------------------------------
+
+/// `LUISA_VK_DSTORAGE_HOST_IMPORT` (1 = attempt zero-copy import of pinned host
+/// ranges and mapped files when the device negotiated the extension, 0 = keep
+/// every source on the staging ring).  Default: enabled.
+[[nodiscard]] inline bool host_import_enabled_from_env() noexcept {
+    return parse_env_size("LUISA_VK_DSTORAGE_HOST_IMPORT", 1u, 0u, 1u) != 0u;
+}
+
+/// Cached OS page size (4096 when the query fails), used to bound the
+/// page-rounding of an imported host pointer.
+[[nodiscard]] size_t os_page_size() noexcept {
+    static auto const page_size = []() noexcept -> size_t {
+#if defined(_WIN32)
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize != 0u ? static_cast<size_t>(info.dwPageSize) :
+                                       size_t{4096u};
+#else
+        auto const value = ::sysconf(_SC_PAGESIZE);
+        return value > 0 ? static_cast<size_t>(value) : size_t{4096u};
+#endif
+    }();
+    return page_size;
+}
+
+/// True when every page of `[aligned_addr, aligned_addr + aligned_size)` is
+/// committed, private, writable host memory (`MEM_PRIVATE` + `PAGE_READWRITE`)
+/// that can safely be imported via `VK_EXT_external_memory_host`.
+///
+/// NOTE: On NVIDIA drivers (610.x–621.x), attempting `vkAllocateMemory` with
+/// `VK_EXT_external_memory_host` on read-only (`PAGE_READONLY`) or file-backed
+/// (`MEM_MAPPED`) pages fails with `VK_ERROR_OUT_OF_DEVICE_MEMORY` and can poison
+/// subsequent `vkAllocateMemory` calls on the same `VkInstance`.  Pre-filtering
+/// via `VirtualQuery` ensures we only hand safe writable private allocations to
+/// `vkAllocateMemory`.
+[[nodiscard]] bool verify_host_pages_importable(
+    uintptr_t aligned_addr, size_t aligned_size) noexcept {
+#if defined(_WIN32)
+    auto const end = aligned_addr + aligned_size;
+    auto addr = aligned_addr;
+    while (addr < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (::VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0u) {
+            return false;
+        }
+        auto const base_protect = mbi.Protect & 0xffu;
+        bool const writable = base_protect == PAGE_READWRITE ||
+                              base_protect == PAGE_EXECUTE_READWRITE;
+        if (mbi.State != MEM_COMMIT ||
+            mbi.Type != MEM_PRIVATE ||
+            !writable ||
+            (mbi.Protect & PAGE_GUARD) != 0u) {
+            return false;
+        }
+        auto const region_end =
+            reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (region_end <= addr) { return false; }// no-progress / overflow guard
+        addr = region_end;
+    }
+    return true;
+#else
+    // On POSIX, callers only import anonymous writable host allocations (never
+    // read-only file mappings), and `align <= os_page_size()` keeps page rounding
+    // inside pages already touched by `[ptr, ptr + size_bytes)`.
+    return true;
+#endif
+}
+
+VkImportedHostBuffer::VkImportedHostBuffer(VkImportedHostBuffer &&other) noexcept
+    : _vk_device{other._vk_device}, _buffer{other._buffer}, _memory{other._memory},
+      _base_offset{other._base_offset}, _imported_size{other._imported_size} {
+    other._vk_device = VK_NULL_HANDLE;
+    other._buffer = VK_NULL_HANDLE;
+    other._memory = VK_NULL_HANDLE;
+    other._base_offset = 0u;
+    other._imported_size = 0u;
+}
+
+VkImportedHostBuffer &VkImportedHostBuffer::operator=(
+    VkImportedHostBuffer &&other) noexcept {
+    if (this != &other) {
+        reset();
+        _vk_device = other._vk_device;
+        _buffer = other._buffer;
+        _memory = other._memory;
+        _base_offset = other._base_offset;
+        _imported_size = other._imported_size;
+        other._vk_device = VK_NULL_HANDLE;
+        other._buffer = VK_NULL_HANDLE;
+        other._memory = VK_NULL_HANDLE;
+        other._base_offset = 0u;
+        other._imported_size = 0u;
+    }
+    return *this;
+}
+
+void VkImportedHostBuffer::reset() noexcept {
+    if (_vk_device != VK_NULL_HANDLE) {
+        if (_buffer != VK_NULL_HANDLE) {
+            vkDestroyBuffer(_vk_device, _buffer, Device::alloc_callbacks());
+        }
+        if (_memory != VK_NULL_HANDLE) {
+            vkFreeMemory(_vk_device, _memory, Device::alloc_callbacks());
+        }
+    }
+    _vk_device = VK_NULL_HANDLE;
+    _buffer = VK_NULL_HANDLE;
+    _memory = VK_NULL_HANDLE;
+    _base_offset = 0u;
+    _imported_size = 0u;
+}
+
+bool VkImportedHostBuffer::try_import(Device *device, const void *ptr, size_t size_bytes,
+                                      bool is_file_mapping) noexcept {
+    reset();
+    if (!host_import_enabled_from_env() || device == nullptr ||
+        !device->external_memory_host_enabled() || ptr == nullptr || size_bytes == 0u ||
+        vkGetMemoryHostPointerPropertiesEXT == nullptr) {
+        return false;
+    }
+    // Read-only file mappings (`MapViewOfFile` / `mmap(PROT_READ)`) are rejected
+    // by NVIDIA's `VK_EXT_external_memory_host` (and a failed import can poison
+    // the VkInstance allocator state on 610.x-621.x drivers), so keep file sources
+    // on the pipelined staging ring and only import writable private host ranges.
+    if (is_file_mapping) { return false; }
+    auto const align = static_cast<size_t>(device->min_imported_host_pointer_alignment());
+    // Skip tiny sub-page allocations: they stay on the staging ring without
+    // pinning shared heap pages.
+    if (align == 0u || size_bytes < align) { return false; }
+    // Round the range out to the import alignment.  Whenever the rounded window
+    // covers more than the caller's bytes it must stay inside pages the OS has
+    // already committed for this mapping, otherwise the driver would pin
+    // unrelated (or inaccessible) memory.
+    auto const addr = reinterpret_cast<uintptr_t>(ptr);
+    auto const aligned_addr = addr & ~(static_cast<uintptr_t>(align) - 1u);
+    auto const base_offset = static_cast<size_t>(addr - aligned_addr);
+    auto const aligned_size = align_up(base_offset + size_bytes, align);
+    if (aligned_size < size_bytes) { return false; }// overflow guard
+    if ((base_offset != 0u || aligned_size != size_bytes) && align > os_page_size()) {
+        return false;
+    }
+    if (!verify_host_pages_importable(aligned_addr, aligned_size)) { return false; }
+    auto *aligned_ptr = reinterpret_cast<void *>(aligned_addr);
+    auto const vk_device = device->logic_device();
+    auto const handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    auto const &memory_properties = device->allocator().memory_properties();
+    VkMemoryHostPointerPropertiesEXT host_props{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+        .pNext = nullptr,
+        .memoryTypeBits = 0u};
+    if (vkGetMemoryHostPointerPropertiesEXT(
+            vk_device, handle_type, aligned_ptr, &host_props) != VK_SUCCESS ||
+        host_props.memoryTypeBits == 0u) {
+        return false;
+    }
+    VkExternalMemoryBufferCreateInfo external_info{
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .pNext = nullptr,
+        .handleTypes = static_cast<VkExternalMemoryHandleTypeFlags>(handle_type)};
+    VkBufferCreateInfo buffer_info{};
+    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer_info.pNext = &external_info;
+    buffer_info.size = static_cast<VkDeviceSize>(aligned_size);
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(vk_device, &buffer_info, Device::alloc_callbacks(), &buf) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryRequirements mem_reqs{};
+    vkGetBufferMemoryRequirements(vk_device, buf, &mem_reqs);
+    if (mem_reqs.size > static_cast<VkDeviceSize>(aligned_size) ||
+        (mem_reqs.alignment != 0u &&
+         (aligned_addr % static_cast<uintptr_t>(mem_reqs.alignment)) != 0u)) {
+        vkDestroyBuffer(vk_device, buf, Device::alloc_callbacks());
+        return false;
+    }
+    auto const valid_bits = mem_reqs.memoryTypeBits & host_props.memoryTypeBits;
+    constexpr auto kRequired = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    auto mem_type_idx = std::numeric_limits<uint32_t>::max();
+    VkMemoryPropertyFlags chosen_flags = 0u;
+    for (auto m = 0u; m < memory_properties.memoryTypeCount; ++m) {
+        if ((valid_bits & (1u << m)) == 0u) { continue; }
+        auto const flags = memory_properties.memoryTypes[m].propertyFlags;
+        if ((flags & kRequired) != kRequired) { continue; }
+        if ((flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u) {
+            mem_type_idx = m;
+            chosen_flags = flags;
+            break;
+        }
+        if (mem_type_idx == std::numeric_limits<uint32_t>::max()) {
+            mem_type_idx = m;
+            chosen_flags = flags;
+        }
+    }
+    if (mem_type_idx == std::numeric_limits<uint32_t>::max()) {
+        vkDestroyBuffer(vk_device, buf, Device::alloc_callbacks());
+        return false;
+    }
+    VkImportMemoryHostPointerInfoEXT import_info{
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        .pNext = nullptr,
+        .handleType = handle_type,
+        .pHostPointer = aligned_ptr};
+    VkMemoryAllocateInfo alloc_info{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &import_info,
+        .allocationSize = static_cast<VkDeviceSize>(aligned_size),
+        .memoryTypeIndex = mem_type_idx};
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    auto const alloc_res = vkAllocateMemory(vk_device, &alloc_info, Device::alloc_callbacks(), &mem);
+    if (alloc_res != VK_SUCCESS) {
+        static std::atomic<bool> reported_refused{false};
+        if (!reported_refused.exchange(true, std::memory_order_relaxed)) {
+            LUISA_INFO(
+                "Vulkan DirectStorage zero-copy host import refused "
+                "(vkAllocateMemory={}, memType={}, alignedSize={}); using staging ring.",
+                static_cast<int32_t>(alloc_res), mem_type_idx, aligned_size);
+        }
+        vkDestroyBuffer(vk_device, buf, Device::alloc_callbacks());
+        return false;
+    }
+    if (vkBindBufferMemory(vk_device, buf, mem, 0u) != VK_SUCCESS) {
+        vkFreeMemory(vk_device, mem, Device::alloc_callbacks());
+        vkDestroyBuffer(vk_device, buf, Device::alloc_callbacks());
+        return false;
+    }
+    _vk_device = vk_device;
+    _buffer = buf;
+    _memory = mem;
+    _base_offset = base_offset;
+    _imported_size = aligned_size;
+    static std::atomic<bool> reported_host{false};
+    if (!reported_host.exchange(true, std::memory_order_relaxed)) {
+        LUISA_INFO(
+            "Vulkan DirectStorage zero-copy host import active: handleType={:#x}, "
+            "memType={} (flags={:#x}), imported_size={} byte(s), "
+            "base_offset={} byte(s).",
+            static_cast<uint32_t>(handle_type), mem_type_idx,
+            static_cast<uint32_t>(chosen_flags), aligned_size, base_offset);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // shared low-latency staging copy pool
 // ---------------------------------------------------------------------------
 //
@@ -361,6 +621,18 @@ constexpr uint32_t kMaxCopyThreads = 16u;
 /// 3.03 ms, `multifile` 0.80 vs 0.85 ms).  Past eight the fill saturates the memory
 /// fabric again (12 threads measure equal to 8 within noise).
 constexpr uint32_t kDefaultCopyThreads = 8u;
+/// Threads used as the `LUISA_VK_DSTORAGE_COPY_THREADS` default when the marl
+/// fiber scheduler (`luisa::fiber`) is active, instead of
+/// `kDefaultCopyThreads`.
+///
+/// Two - the calling thread plus one fiber: fanning 8 fibers across all
+/// hardware threads for a ~150 us 4 MiB slot bounces the `cached` staging
+/// ring's lines across CCD L3 slices and piles onto the marl wake-up path,
+/// which measured 12.3-14.5 ms on the 256 MiB disk case against 10.38 ms with
+/// caller + 1 fiber.  The dedicated `std::thread` pool keeps
+/// `kDefaultCopyThreads`: its workers spin on one published job at a time and
+/// never pay the scheduler hop.
+constexpr uint32_t kDefaultFiberCopyThreads = 2u;
 /// Staged bytes of a whole `dispatch()` below which the batch is copied inline by the
 /// calling thread, and `LUISA_VK_DSTORAGE_PARALLEL_KB`'s default.
 ///
@@ -402,14 +674,16 @@ constexpr uint32_t kPollsPerClockCheck = 64u;
 /// thread already does one share of every job, so the default is half the hardware
 /// threads (the copy is bandwidth-bound, and leaving the other half to the driver,
 /// the validation layer and the OS keeps the fill from being descheduled) clamped to
-/// `kDefaultCopyThreads`, and a single-core host must not spawn a worker at all (that
-/// would only steal cycles from the one core doing the copies).
+/// `kDefaultCopyThreads` - or to `kDefaultFiberCopyThreads` when the marl fiber
+/// scheduler is active - and a single-core host must not spawn a worker at all
+/// (that would only steal cycles from the one core doing the copies).
 [[nodiscard]] uint32_t default_copy_threads() noexcept {
-    auto const hw = fiber_scheduler_enabled() ?
-                        luisa::fiber::worker_thread_count() :
-                        std::thread::hardware_concurrency();
+    auto const fiber = fiber_scheduler_enabled();
+    auto const hw = fiber ? luisa::fiber::worker_thread_count() :
+                            std::thread::hardware_concurrency();
     if (hw == 0u) { return 1u; }
-    return std::clamp(hw / 2u, 1u, kDefaultCopyThreads);
+    return std::clamp(hw / 2u, 1u,
+                      fiber ? kDefaultFiberCopyThreads : kDefaultCopyThreads);
 }
 
 /// `LUISA_VK_DSTORAGE_COPY_THREADS` (1 = purely inline, no worker threads).
@@ -658,10 +932,20 @@ CopyWorkerPool::~CopyWorkerPool() noexcept {
 }// namespace vk_dstorage_detail
 
 // ---------------------------------------------------------------------------
+// VkDStoragePinnedMemory: registered host range with an optional zero-copy import
+// ---------------------------------------------------------------------------
+
+VkDStoragePinnedMemory::VkDStoragePinnedMemory(
+    Device *device, const void *ptr, size_t size_bytes) noexcept
+    : _host_ptr{static_cast<const std::byte *>(ptr)}, _size_bytes{size_bytes} {
+    (void)_imported.try_import(device, ptr, size_bytes, /*is_file_mapping=*/false);
+}
+
+// ---------------------------------------------------------------------------
 // VkDStorageFile: read-only mapping with a positional-read fallback
 // ---------------------------------------------------------------------------
 
-VkDStorageFile::VkDStorageFile(luisa::string_view path) noexcept {
+VkDStorageFile::VkDStorageFile(Device *device, luisa::string_view path) noexcept {
     _path = luisa::string{path};
 #if defined(_WIN32)
     auto handle = CreateFileA(_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
@@ -709,9 +993,18 @@ VkDStorageFile::VkDStorageFile(luisa::string_view path) noexcept {
     }
     _mapped_data = static_cast<const std::byte *>(mapping);
 #endif
+    if (_mapped_data != nullptr) {
+        // Zero-copy import of the read-only mapping; a refusal just keeps the
+        // staging ring path, so the result is deliberately ignored.
+        (void)_imported.try_import(device, _mapped_data, _size_bytes,
+                                   /*is_file_mapping=*/true);
+    }
 }
 
 VkDStorageFile::~VkDStorageFile() noexcept {
+    // Release the imported VkBuffer/VkDeviceMemory BEFORE unmapping the file view:
+    // Vulkan requires the imported host pointer to remain valid until vkFreeMemory.
+    _imported.reset();
 #if defined(_WIN32)
     if (_mapped_data != nullptr) {
         UnmapViewOfFile(_mapped_data);
@@ -943,6 +1236,53 @@ bool VkDStorageStream::_init_direct_engine() noexcept {
         _cmd_pool = VK_NULL_HANDLE;
         return false;
     }
+    // GPU host-coherent completion marker: every direct command buffer ends
+    // with a 4-byte `vkCmdFillBuffer` of the next sequence value into this
+    // buffer, so `synchronize()` / `_acquire_slot()` observe completion with
+    // one atomic load (~the DMA time itself) instead of a
+    // `vkGetSemaphoreCounterValue` that pays the ~19 us WDDM KMD fence
+    // propagation after e.g. a ~6.4 us 64 KiB DMA.  Skipped while
+    // VK_LAYER_KHRONOS_validation is active so the layer never flags the
+    // marker's destruction against a semaphore whose retirement it tracks;
+    // any failure leaves the stream on the semaphore path (fail open).
+    if (vk_dstorage_detail::host_marker_enabled_from_env() &&
+        _device->validation_layer_version() == ~0u) {
+        VkBufferCreateInfo buf_info{};
+        buf_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        buf_info.size = 64u;
+        buf_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        buf_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo alloc_ci{};
+        alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        alloc_ci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                         VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo alloc_info{};
+        auto const res = vmaCreateBuffer(
+            _device->allocator().allocator(), &buf_info, &alloc_ci,
+            &_marker_buffer, &_marker_allocation, &alloc_info);
+        VkMemoryPropertyFlags mem_flags = 0u;
+        if (res == VK_SUCCESS && alloc_info.pMappedData != nullptr) {
+            vmaGetAllocationMemoryProperties(
+                _device->allocator().allocator(), _marker_allocation,
+                &mem_flags);
+        }
+        constexpr auto kRequired = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (res == VK_SUCCESS && alloc_info.pMappedData != nullptr &&
+            (mem_flags & kRequired) == kRequired) {
+            std::memset(alloc_info.pMappedData, 0, sizeof(uint32_t));
+            _marker_ptr = reinterpret_cast<std::atomic<uint32_t> *>(
+                alloc_info.pMappedData);
+        } else {
+            if (_marker_buffer != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(_device->allocator().allocator(),
+                                 _marker_buffer, _marker_allocation);
+            }
+            _marker_buffer = VK_NULL_HANDLE;
+            _marker_allocation = VK_NULL_HANDLE;
+            _marker_ptr = nullptr;
+        }
+    }
     return true;
 }
 
@@ -959,7 +1299,7 @@ Stream *VkDStorageStream::_ensure_copy_stream() noexcept {
     return _copy_stream;
 }
 
-void VkDStorageStream::_wait_timeline(uint64_t target) noexcept {
+void VkDStorageStream::_wait_timeline_sem(uint64_t target, bool allow_spin) noexcept {
     if (target == 0u || _completed_value >= target) { return; }
     auto const vk_device = _device->logic_device();
     uint64_t current = 0u;
@@ -968,7 +1308,7 @@ void VkDStorageStream::_wait_timeline(uint64_t target) noexcept {
         _completed_value = current;
         return;
     }
-    if (_spin_us > 0u) {
+    if (allow_spin && _spin_us > 0u) {
         // Bounded spin before blocking: the GPU is usually a few microseconds
         // behind (the host is filling the next slot while this batch runs), and a
         // `vkWaitSemaphores` there would cost a kernel-side block plus a wakeup.
@@ -998,13 +1338,56 @@ void VkDStorageStream::_wait_timeline(uint64_t target) noexcept {
     _completed_value = std::max(_completed_value, target);
 }
 
+void VkDStorageStream::_wait_marker_or_timeline(uint64_t target_timeline,
+                                                uint32_t target_seq) noexcept {
+    if (target_timeline == 0u || _completed_value >= target_timeline) { return; }
+    if (_marker_ptr != nullptr && target_seq != 0u) {
+        // The marker is filled at the tail of the same command buffer, after
+        // every copy it carried, so its sequence reaching `target_seq` proves
+        // the transfer complete - without the WDDM KMD fence propagation a
+        // semaphore counter query pays.  The subtraction is wrap-safe: the
+        // sequence never takes the value 0 (see `_submit_direct_cmd`).
+        if (static_cast<int32_t>(_marker_ptr->load(std::memory_order_acquire) -
+                                 target_seq) >= 0) {
+            return;
+        }
+        if (_spin_us > 0u) {
+            // Same bounded-spin budget as `_wait_timeline_sem`, but the poll is
+            // one atomic load of host memory instead of a driver call, and the
+            // clock is only read once per 64 polls.
+            auto const deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::microseconds{_spin_us};
+            uint32_t polls = 0u;
+            while (true) {
+                LUISA_INTRIN_PAUSE();
+                if (static_cast<int32_t>(
+                        _marker_ptr->load(std::memory_order_acquire) -
+                        target_seq) >= 0) {
+                    return;
+                }
+                if ((++polls & 63u) == 0u &&
+                    std::chrono::steady_clock::now() >= deadline) {
+                    break;
+                }
+            }
+        }
+        // The marker spin above already burned the whole `_spin_us` budget, so
+        // the semaphore fallback must block straight away.
+        _wait_timeline_sem(target_timeline, /*allow_spin=*/false);
+        return;
+    }
+    _wait_timeline_sem(target_timeline, /*allow_spin=*/true);
+}
+
 VkDStorageStream::CmdSlot VkDStorageStream::_acquire_cmd() noexcept {
     auto const index = _next_cmd;
     auto const cmd = _cmd_buffers[index];
     if (_cmd_fences[index] != 0u) {
         // The buffer is only reusable once the submission that recorded into it
-        // retired, which the stream's own timeline reports.
-        _wait_timeline(_cmd_fences[index]);
+        // retired, which the stream's own timeline reports.  This must be the
+        // strict semaphore retirement - never the host marker, whose observation
+        // does not prove the command buffer itself retired.
+        _wait_timeline_sem(_cmd_fences[index]);
         _cmd_fences[index] = 0u;
     }
     _next_cmd = (_next_cmd + 1u) % kCmdSlots;
@@ -1128,7 +1511,7 @@ void VkDStorageStream::_run_callbacks_after_drain(
     if (callbacks.empty()) { return; }
     // Nothing consults a retirement thread on the direct path, so the stream's own
     // timeline (plus the COPY stream, when it was used) is what completion means.
-    _wait_timeline(_timeline_value);
+    _wait_timeline_sem(_timeline_value);
     if (_copy_stream_dirty && _copy_stream_handle != 0u) {
         _device->synchronize_stream(_copy_stream_handle);
         _copy_stream_dirty = false;
@@ -1138,15 +1521,36 @@ void VkDStorageStream::_run_callbacks_after_drain(
 }
 
 VkDStorageStream::~VkDStorageStream() noexcept {
+    // Unregister from the extension first, before touching any of this stream's
+    // own state and *without* holding `_mtx`: `drain_all_stream_timelines()`
+    // holds `VkDStorageExt::_streams_mtx` while locking `_mtx` (through
+    // `drain_timeline()`), so the only deadlock-free order is
+    // `_streams_mtx` -> `_mtx`.  Blocking here until that lock is released is
+    // also what guarantees the stream stays alive for as long as the extension
+    // can see it.
+    if (auto *ext = _ext.load(std::memory_order_acquire)) {
+        ext->unregister_stream(this);
+    }
     // Destruction order matters for Vulkan: staged batches read the slot buffers
     // and refer to the timeline semaphore (and, in fallback mode, to the COPY
     // stream's timeline), so the device has to be completely drained before either
     // the slots, the command pool or the semaphores are released
     // (VUID-vkDestroySemaphore-semaphore-05149 / -vkDestroyBuffer).
     if (_device != nullptr) {
-        if (_direct_mode) { _wait_timeline(_timeline_value); }
+        if (_direct_mode) { _wait_timeline_sem(_timeline_value); }
         if (_copy_stream_handle != 0u) {
             _device->synchronize_stream(_copy_stream_handle);
+        }
+        // The timeline wait above retired every submission whose command buffer
+        // writes the host completion marker, so its storage is released here -
+        // before the command pool and the semaphore, like every other resource
+        // those command buffers referenced.
+        if (_marker_buffer != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(_device->allocator().allocator(),
+                             _marker_buffer, _marker_allocation);
+            _marker_buffer = VK_NULL_HANDLE;
+            _marker_allocation = VK_NULL_HANDLE;
+            _marker_ptr = nullptr;
         }
     }
     _copy_stream_dirty = false;
@@ -1156,11 +1560,13 @@ VkDStorageStream::~VkDStorageStream() noexcept {
     _active_ext_waits.clear();
     _wait_chain_fence = 0u;
     _pending_copies.clear();
+    _direct_copies.clear();
     _copy_regions.clear();
     for (auto &slot : _slots) {
         slot.buffer.reset();
         slot.capacity = 0u;
         slot.pending_fence = 0u;
+        slot.pending_marker = 0u;
     }
     if (_device != nullptr) {
         auto const device = _device->logic_device();
@@ -1192,9 +1598,19 @@ VkDStorageStream::~VkDStorageStream() noexcept {
 void VkDStorageStream::synchronize() noexcept {
     std::lock_guard lck{_mtx};
     if (_direct_mode) {
-        _wait_timeline(_timeline_value);
-        _wait_chain_fence = 0u;
-        _active_ext_waits.clear();
+        if (_wait_chain_fence == 0u &&
+            _last_marked_timeline == _timeline_value &&
+            _last_marked_seq != 0u) {
+            // The last submission carried a host completion marker and no
+            // external wait chain is outstanding, so one atomic load of the
+            // marker proves everything this stream submitted has landed -
+            // skipping the WDDM KMD fence propagation of a semaphore query.
+            _wait_marker_or_timeline(_timeline_value, _last_marked_seq);
+        } else {
+            _wait_timeline_sem(_timeline_value);
+            _wait_chain_fence = 0u;
+            _active_ext_waits.clear();
+        }
     }
     if (_copy_stream_dirty && _copy_stream_handle != 0u) {
         _device->synchronize_stream(_copy_stream_handle);
@@ -1247,6 +1663,16 @@ void VkDStorageStream::set_log_callback(const DeviceInterface::StreamLogCallback
     if (auto *stream = _ensure_copy_stream()) { stream->logger = callback; }
 }
 
+void VkDStorageStream::drain_timeline() noexcept {
+    std::lock_guard lck{_mtx};
+    if (_direct_mode) { _wait_timeline_sem(_timeline_value); }
+}
+
+void VkDStorageStream::detach_ext() noexcept {
+    std::lock_guard lck{_mtx};
+    _ext.store(nullptr, std::memory_order_release);
+}
+
 VkDStorageStream::StagingSlot &VkDStorageStream::_acquire_slot() noexcept {
     auto &slot = _slots[_next_slot];
     _next_slot = (_next_slot + 1u) % _ring_slot_count;
@@ -1279,9 +1705,12 @@ VkDStorageStream::StagingSlot &VkDStorageStream::_acquire_slot() noexcept {
     }
     if (slot.pending_fence != 0u) {
         if (_direct_mode) {
-            // One wait on the stream's own timeline; no event semantics, no
-            // notification, no retirement thread involved.
-            _wait_timeline(slot.pending_fence);
+            // The host completion marker written at the tail of the slot's last
+            // batch proves its DMA landed with one atomic load; the semaphore
+            // remains the fallback (and the only retirement proof
+            // `_acquire_cmd` accepts).  No event semantics, no notification, no
+            // retirement thread involved.
+            _wait_marker_or_timeline(slot.pending_fence, slot.pending_marker);
         } else if (_ring_event != nullptr && !_ring_event->gpu_completed(slot.pending_fence)) {
             // Wait directly on the GPU timeline this slot's batch signalled.
             // `StreamSignalEventCommand` signals the event's VkSemaphore inside the
@@ -1299,6 +1728,7 @@ VkDStorageStream::StagingSlot &VkDStorageStream::_acquire_slot() noexcept {
                 std::numeric_limits<uint64_t>::max()));
         }
         slot.pending_fence = 0u;
+        slot.pending_marker = 0u;
     }
     return slot;
 }
@@ -1554,8 +1984,155 @@ void VkDStorageStream::_flush_slot(
     }
 }
 
+void VkDStorageStream::_flush_direct_copies(
+    luisa::vector<luisa::move_only_function<void()>> *final_callbacks) noexcept {
+    bool const has_copies = !_direct_copies.empty();
+    bool const has_callbacks = final_callbacks != nullptr && !final_callbacks->empty();
+    if (!has_copies && !has_callbacks) { return; }
+    luisa::vector<luisa::move_only_function<void()>> callbacks;
+    if (has_callbacks) {
+        callbacks = std::move(*final_callbacks);
+        final_callbacks->clear();
+    }
+    if (!has_copies) {
+        // Nothing to submit: drain the direct timeline for the callbacks only.
+        _run_callbacks_after_drain(callbacks);
+        return;
+    }
+    // ---- one direct transfer-queue submission for the whole run ---------------
+    auto const acquired = _acquire_cmd();
+    auto const cb = acquired.cmd;
+    // No explicit `vkResetCommandBuffer`: the pool carries
+    // VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, so `vkBeginCommandBuffer`
+    // implicitly resets the buffer (and `_acquire_cmd` already waited for the
+    // submission that last recorded into it).
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK_RESULT(vkBeginCommandBuffer(cb, &begin_info));
+    constexpr auto kNoDst = std::numeric_limits<uint64_t>::max();
+    VkBuffer run_src = VK_NULL_HANDLE;
+    uint64_t run_dst = kNoDst;
+    VkBuffer dst_vkbuf = VK_NULL_HANDLE;
+    size_t dst_max_end = 0u;
+    // True once two different imported sources wrote the same destination
+    // buffer: from then on every further overlap is treated conservatively.
+    bool multi_src_on_dst = false;
+    // Records the regions collected for the current (source, destination) run.
+    auto flush_regions = [&]() noexcept {
+        if (_copy_regions.empty()) { return; }
+        vkCmdCopyBuffer(cb, run_src, dst_vkbuf,
+                        static_cast<uint32_t>(_copy_regions.size()),
+                        _copy_regions.data());
+        _copy_regions.clear();
+    };
+    // Two regions of the same destination buffer may overlap (a request that
+    // rewrites bytes of an earlier one). Vulkan leaves the result of
+    // overlapping copies within one command undefined, so the earlier batch is
+    // completed first through a transfer->transfer memory dependency.
+    auto order_overlapping_batch = [&]() noexcept {
+        flush_regions();
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0u,
+                             1u, &barrier, 0u, nullptr, 0u, nullptr);
+    };
+    for (auto const &copy : _direct_copies) {
+        if (copy.size == 0u) { continue; }
+        if (copy.dst_handle != run_dst) {
+            // A new destination buffer: its regions cannot overlap the previous
+            // one's, so the previous run is simply closed.
+            flush_regions();
+            run_dst = copy.dst_handle;
+            dst_vkbuf = reinterpret_cast<Buffer const *>(run_dst)->vk_buffer();
+            run_src = copy.src_buffer;
+            dst_max_end = 0u;
+            multi_src_on_dst = false;
+        } else if (copy.src_buffer != run_src) {
+            // Same destination, different imported source: close the previous
+            // source's run, and order it against the new one when their
+            // destination ranges may overlap.
+            flush_regions();
+            run_src = copy.src_buffer;
+            if (copy.dst_offset < dst_max_end) {
+                order_overlapping_batch();
+                dst_max_end = 0u;
+                multi_src_on_dst = false;
+            } else {
+                multi_src_on_dst = true;
+            }
+        } else if (copy.dst_offset < dst_max_end) {
+            // The watermark says "this *may* overlap"; only an actual interval
+            // intersection needs the barrier.  Above 64 recorded regions the
+            // O(n) scan would cost more than the barrier it might save, so the
+            // conservative answer is kept (as is any multi-source destination).
+            bool overlaps = multi_src_on_dst || _copy_regions.size() > 64u;
+            if (!overlaps) {
+                auto const new_begin = copy.dst_offset;
+                auto const new_end = copy.dst_offset + copy.size;
+                for (auto const &r : _copy_regions) {
+                    if (new_begin < r.dstOffset + r.size && r.dstOffset < new_end) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+            }
+            if (overlaps) {
+                order_overlapping_batch();
+                dst_max_end = 0u;
+                multi_src_on_dst = false;
+            }
+        }
+        VkBufferCopy region{};
+        region.srcOffset = copy.src_offset;
+        region.dstOffset = copy.dst_offset;
+        region.size = copy.size;
+        _copy_regions.emplace_back(region);
+        dst_max_end = std::max(dst_max_end, copy.dst_offset + copy.size);
+    }
+    flush_regions();
+    _direct_copies.clear();
+    _submit_direct_cmd(cb, acquired.index, nullptr);
+    // The stream's timeline now holds that submission's signal value, so this
+    // waits for exactly this batch before running the callbacks.
+    _run_callbacks_after_drain(callbacks);
+}
+
 void VkDStorageStream::_submit_direct_cmd(VkCommandBuffer cb, size_t cmd_index,
                                           StagingSlot *slot_or_null) noexcept {
+    // Host completion marker tail: a 4-byte fill of the next sequence into the
+    // host-coherent marker buffer, ordered after every copy above it by a
+    // transfer->transfer barrier and made host-visible by a transfer->host
+    // barrier, so the host observes this submission's completion with one
+    // atomic load instead of a semaphore counter query (see
+    // `_wait_marker_or_timeline`).
+    uint32_t marker_seq = 0u;
+    if (_marker_buffer != VK_NULL_HANDLE) {
+        marker_seq = ++_marker_seq;
+        if (marker_seq == 0u) { marker_seq = ++_marker_seq; }// 0 means "no marker"
+        VkMemoryBarrier order_fill{};
+        order_fill.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        order_fill.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT |
+                                   VK_ACCESS_TRANSFER_WRITE_BIT;
+        order_fill.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0u,
+                             1u, &order_fill, 0u, nullptr, 0u, nullptr);
+        vkCmdFillBuffer(cb, _marker_buffer, 0u, sizeof(uint32_t), marker_seq);
+        VkMemoryBarrier make_host_visible{};
+        make_host_visible.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        make_host_visible.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        make_host_visible.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT, 0u,
+                             1u, &make_host_visible, 0u, nullptr, 0u, nullptr);
+    }
     VK_CHECK_RESULT(vkEndCommandBuffer(cb));
     // ---- waits ------------------------------------------------------------
     // Every wait stays purely on the GPU (no host sync): earlier entries in a
@@ -1656,7 +2233,14 @@ void VkDStorageStream::_submit_direct_cmd(VkCommandBuffer cb, size_t cmd_index,
         std::lock_guard queue_lock{_device->copy_queue_mtx()};
         (void)detail::queue_submit(_copy_queue, _device, request);
     }
-    if (slot_or_null != nullptr) { slot_or_null->pending_fence = signal_value; }
+    if (slot_or_null != nullptr) {
+        slot_or_null->pending_fence = signal_value;
+        slot_or_null->pending_marker = marker_seq;
+    }
+    if (marker_seq != 0u) {
+        _last_marked_timeline = signal_value;
+        _last_marked_seq = marker_seq;
+    }
     _cmd_fences[cmd_index] = signal_value;
     if (wait_fence != VK_NULL_HANDLE && wait_event != nullptr) {
         wait_event->_wait_fences.emplace_back(wait_fence);
@@ -1751,6 +2335,10 @@ void VkDStorageStream::dispatch(CommandList &&list) noexcept {
         VkDStorageFile *file = nullptr;
         size_t src_offset = 0u;
         const std::byte *src_ptr = nullptr;
+        // Zero-copy source (an imported host buffer / mapped file), only used in
+        // direct mode; `VK_NULL_HANDLE` keeps the request on the staging ring.
+        VkBuffer src_vkbuf = VK_NULL_HANDLE;
+        size_t src_vkbuf_offset = 0u;
         luisa::visit(
             [&]<typename T>(T const &src) {
                 if constexpr (std::is_same_v<T, DStorageReadCommand::FileSource>) {
@@ -1769,6 +2357,10 @@ void VkDStorageStream::dispatch(CommandList &&list) noexcept {
                     src_ptr = file->mapped_data() == nullptr ?
                                   nullptr :
                                   file->mapped_data() + src_offset;
+                    if (file->imported_buffer().valid()) {
+                        src_vkbuf = file->imported_buffer().vk_buffer();
+                        src_vkbuf_offset = file->imported_buffer().base_offset() + src_offset;
+                    }
                 } else {
                     // The handle is the `VkDStoragePinnedMemory` that
                     // `pin_host_memory` allocated, so resolution is one
@@ -1787,86 +2379,123 @@ void VkDStorageStream::dispatch(CommandList &&list) noexcept {
                             src.offset_bytes, src.size_bytes, pinned->size_bytes());
                     }
                     src_ptr = pinned->host_ptr() + src.offset_bytes;
+                    if (pinned->imported_buffer().valid()) {
+                        src_vkbuf = pinned->imported_buffer().vk_buffer();
+                        src_vkbuf_offset = pinned->imported_buffer().base_offset() + src.offset_bytes;
+                    }
                 }
             },
             cmd->source());
         luisa::visit(
             [&]<typename T>(T const &dst) {
                 if constexpr (std::is_same_v<T, DStorageReadCommand::BufferRequest>) {
-                    size_t consumed = 0u;
-                    while (consumed < transfer) {
-                        if (cur_slot == nullptr) {
-                            cur_slot = &_acquire_slot();
-                            slot_used = 0u;
-                        }
-                        // Chunks of the same request stay contiguous in the slot so
-                        // they merge into a single native copy; a chunk that starts a
-                        // new copy is 16-byte aligned and padded away from the
-                        // previous one.
-                        bool contiguous =
-                            !_pending_copies.empty() &&
-                            _pending_copies.back().dst_handle == dst.handle &&
-                            _pending_copies.back().dst_offset + _pending_copies.back().size ==
-                                dst.offset_bytes + consumed;
-                        size_t write_off = contiguous ?
-                                               slot_used :
-                                               vk_dstorage_detail::align_up(slot_used, 16u);
-                        if (write_off >= cur_slot->capacity) {
-                            _flush_slot(*cur_slot, slot_used, nullptr);
-                            cur_slot = &_acquire_slot();
-                            slot_used = 0u;
-                            write_off = 0u;
-                            contiguous = false;// the flushed copies are gone
-                        }
-                        auto space = cur_slot->capacity - write_off;
-                        auto take = std::min(transfer - consumed, space);
-                        auto *dst_ptr = static_cast<std::byte *>(
-                                            cur_slot->buffer->mapped_ptr()) +
-                                        write_off;
-                        if (src_ptr != nullptr && !defer_copies) {
-                            std::memcpy(dst_ptr, src_ptr + consumed, take);
-                        } else if (src_ptr != nullptr) {
-                            // Defer the host copy.  Everything staged into this slot is
-                            // copied in one (optionally multi-threaded) pass by
-                            // `_materialize_slot_copies`, which is what lets a 4 MiB
-                            // slot be filled by several cores at once.
-                            auto const *chunk_src = src_ptr + consumed;
-                            if (!_slot_copies.empty() &&
-                                _slot_copies.back().src + _slot_copies.back().size == chunk_src &&
-                                _slot_copies.back().dst_off + _slot_copies.back().size == write_off) {
-                                _slot_copies.back().size += take;
-                            } else {
-                                _slot_copies.emplace_back(
-                                    vk_dstorage_detail::StagingCopyTask{
-                                        chunk_src, write_off, take});
-                            }
-                            _slot_copy_bytes += take;
-                        } else if (!file->read(src_offset + consumed, take, dst_ptr)) [[unlikely]] {
-                            // Unmapped file: a positional read has to write the bytes
-                            // itself, and it runs on this thread, so no worker ever
-                            // races with it (the slot is not published before the
-                            // flush that materialises the deferred copies).
-                            LUISA_ERROR_WITH_LOCATION(
-                                "Failed to read {} byte(s) at offset {} from '{}'.",
-                                take, src_offset + consumed, file->path());
-                        }
-                        if (contiguous) {
-                            _pending_copies.back().size += take;
-                        } else {
-                            _pending_copies.emplace_back(CoalescedCopy{
-                                .dst_handle = dst.handle,
-                                .src_offset = write_off,
-                                .dst_offset = dst.offset_bytes + consumed,
-                                .size = take});
-                        }
-                        slot_used = write_off + take;
-                        consumed += take;
-                        if (slot_used >= cur_slot->capacity) {
-                            // Submit while the host still has to fill the next slot:
-                            // this is what turns the fallback into a pipeline.
+                    if (_direct_mode && src_vkbuf != VK_NULL_HANDLE) {
+                        // Zero-copy: the imported host buffer / mapped file is the
+                        // copy source, so the bytes never touch the staging ring.
+                        // Anything staged so far is submitted first to keep the
+                        // command order of the batch.
+                        if (cur_slot != nullptr && !_pending_copies.empty()) {
                             _flush_slot(*cur_slot, slot_used, nullptr);
                             cur_slot = nullptr;
                             slot_used = 0u;
+                        }
+                        if (!_direct_copies.empty() &&
+                            _direct_copies.back().src_buffer == src_vkbuf &&
+                            _direct_copies.back().dst_handle == dst.handle &&
+                            _direct_copies.back().src_offset + _direct_copies.back().size ==
+                                src_vkbuf_offset &&
+                            _direct_copies.back().dst_offset + _direct_copies.back().size ==
+                                dst.offset_bytes) {
+                            _direct_copies.back().size += transfer;
+                        } else {
+                            _direct_copies.emplace_back(DirectCopy{
+                                .src_buffer = src_vkbuf,
+                                .dst_handle = dst.handle,
+                                .src_offset = src_vkbuf_offset,
+                                .dst_offset = dst.offset_bytes,
+                                .size = transfer});
+                        }
+                    } else {
+                        if (!_direct_copies.empty()) {
+                            // Preserve the batch's command order: earlier zero-copy
+                            // transfers are submitted before this staged request.
+                            _flush_direct_copies(nullptr);
+                        }
+                        size_t consumed = 0u;
+                        while (consumed < transfer) {
+                            if (cur_slot == nullptr) {
+                                cur_slot = &_acquire_slot();
+                                slot_used = 0u;
+                            }
+                            // Chunks of the same request stay contiguous in the slot so
+                            // they merge into a single native copy; a chunk that starts a
+                            // new copy is 16-byte aligned and padded away from the
+                            // previous one.
+                            bool contiguous =
+                                !_pending_copies.empty() &&
+                                _pending_copies.back().dst_handle == dst.handle &&
+                                _pending_copies.back().dst_offset + _pending_copies.back().size ==
+                                    dst.offset_bytes + consumed;
+                            size_t write_off = contiguous ?
+                                                   slot_used :
+                                                   vk_dstorage_detail::align_up(slot_used, 16u);
+                            if (write_off >= cur_slot->capacity) {
+                                _flush_slot(*cur_slot, slot_used, nullptr);
+                                cur_slot = &_acquire_slot();
+                                slot_used = 0u;
+                                write_off = 0u;
+                                contiguous = false;// the flushed copies are gone
+                            }
+                            auto space = cur_slot->capacity - write_off;
+                            auto take = std::min(transfer - consumed, space);
+                            auto *dst_ptr = static_cast<std::byte *>(
+                                                cur_slot->buffer->mapped_ptr()) +
+                                            write_off;
+                            if (src_ptr != nullptr && !defer_copies) {
+                                std::memcpy(dst_ptr, src_ptr + consumed, take);
+                            } else if (src_ptr != nullptr) {
+                                // Defer the host copy.  Everything staged into this slot is
+                                // copied in one (optionally multi-threaded) pass by
+                                // `_materialize_slot_copies`, which is what lets a 4 MiB
+                                // slot be filled by several cores at once.
+                                auto const *chunk_src = src_ptr + consumed;
+                                if (!_slot_copies.empty() &&
+                                    _slot_copies.back().src + _slot_copies.back().size == chunk_src &&
+                                    _slot_copies.back().dst_off + _slot_copies.back().size == write_off) {
+                                    _slot_copies.back().size += take;
+                                } else {
+                                    _slot_copies.emplace_back(
+                                        vk_dstorage_detail::StagingCopyTask{
+                                            chunk_src, write_off, take});
+                                }
+                                _slot_copy_bytes += take;
+                            } else if (!file->read(src_offset + consumed, take, dst_ptr)) [[unlikely]] {
+                                // Unmapped file: a positional read has to write the bytes
+                                // itself, and it runs on this thread, so no worker ever
+                                // races with it (the slot is not published before the
+                                // flush that materialises the deferred copies).
+                                LUISA_ERROR_WITH_LOCATION(
+                                    "Failed to read {} byte(s) at offset {} from '{}'.",
+                                    take, src_offset + consumed, file->path());
+                            }
+                            if (contiguous) {
+                                _pending_copies.back().size += take;
+                            } else {
+                                _pending_copies.emplace_back(CoalescedCopy{
+                                    .dst_handle = dst.handle,
+                                    .src_offset = write_off,
+                                    .dst_offset = dst.offset_bytes + consumed,
+                                    .size = take});
+                            }
+                            slot_used = write_off + take;
+                            consumed += take;
+                            if (slot_used >= cur_slot->capacity) {
+                                // Submit while the host still has to fill the next slot:
+                                // this is what turns the fallback into a pipeline.
+                                _flush_slot(*cur_slot, slot_used, nullptr);
+                                cur_slot = nullptr;
+                                slot_used = 0u;
+                            }
                         }
                     }
                 } else if constexpr (std::is_same_v<T, DStorageReadCommand::TextureRequest>) {
@@ -1878,6 +2507,9 @@ void VkDStorageStream::dispatch(CommandList &&list) noexcept {
                         _flush_slot(*cur_slot, slot_used, nullptr);
                         cur_slot = nullptr;
                         slot_used = 0u;
+                    }
+                    if (!_direct_copies.empty()) {
+                        _flush_direct_copies(nullptr);
                     }
                     auto offset = uint3{dst.offset[0], dst.offset[1], dst.offset[2]};
                     auto region = uint3{dst.size[0], dst.size[1], dst.size[2]};
@@ -1952,7 +2584,7 @@ void VkDStorageStream::dispatch(CommandList &&list) noexcept {
                     // Host-side destination: CPU writes `dst.data`, so any pending
                     // device wait must complete before overwriting host memory.
                     if (_direct_mode && _wait_chain_fence != 0u) {
-                        _wait_timeline(_wait_chain_fence);
+                        _wait_timeline_sem(_wait_chain_fence);
                         _wait_chain_fence = 0u;
                         _active_ext_waits.clear();
                     }
@@ -1970,6 +2602,9 @@ void VkDStorageStream::dispatch(CommandList &&list) noexcept {
     }
     // The callbacks of this batch ride along with the last staged copies, so they
     // run once every byte of the batch has landed on the device.
+    if (!_direct_copies.empty()) {
+        _flush_direct_copies(&callbacks);
+    }
     if (cur_slot != nullptr && !_pending_copies.empty()) {
         _flush_slot(*cur_slot, slot_used, &callbacks);
     }
@@ -2005,7 +2640,42 @@ void VkDStorageStream::dispatch(CommandList &&list) noexcept {
 VkDStorageExt::~VkDStorageExt() noexcept {
     // Custom streams are normally destroyed by the runtime `Stream` destructor
     // (which calls `Device::destroy_stream`); ~Device has a safety net for any
-    // that survive.  Nothing to release here.
+    // that survive.  Detach whatever is still registered, so a later
+    // `~VkDStorageStream` never calls back into this dead extension.  Holding
+    // `_streams_mtx` across `detach_ext()` (which takes the stream's `_mtx`)
+    // follows the `_streams_mtx` -> `_mtx` lock order; see `_streams_mtx`.
+    std::lock_guard lck{_streams_mtx};
+    for (auto *stream : _streams) {
+        stream->detach_ext();
+    }
+    _streams.clear();
+}
+
+void VkDStorageExt::register_stream(VkDStorageStream *stream) noexcept {
+    std::lock_guard lck{_streams_mtx};
+    _streams.emplace_back(stream);
+}
+
+void VkDStorageExt::unregister_stream(VkDStorageStream *stream) noexcept {
+    std::lock_guard lck{_streams_mtx};
+    for (auto iter = _streams.begin(); iter != _streams.end(); ++iter) {
+        if (*iter == stream) {
+            _streams.erase(iter);
+            return;
+        }
+    }
+}
+
+void VkDStorageExt::drain_all_stream_timelines() noexcept {
+    // Holding `_streams_mtx` across `drain_timeline()` (which takes the
+    // stream's `_mtx`) is the documented `_streams_mtx` -> `_mtx` lock order,
+    // and the stream cannot die underneath this loop: `~VkDStorageStream`
+    // blocks in `unregister_stream()` - before touching any of its own state -
+    // until this lock is released.
+    std::lock_guard lck{_streams_mtx};
+    for (auto *stream : _streams) {
+        stream->drain_timeline();
+    }
 }
 
 ResourceCreationInfo VkDStorageExt::create_stream_handle(const DStorageStreamOption &option) noexcept {
@@ -2029,12 +2699,13 @@ ResourceCreationInfo VkDStorageExt::create_stream_handle(const DStorageStreamOpt
         delete stream;
         return ResourceCreationInfo::make_invalid();
     }
+    register_stream(stream);
     _device->add_custom_stream(reinterpret_cast<uint64_t>(stream), stream);
     LUISA_INFO(
         "Vulkan DirectStorage stream created: host-staged reads on {}, "
         "staging_buffer_size = {} byte(s), ring = {} x {} byte(s), "
         "sync_spin_us = {}, staging_mem = {}, copy_threads = {} (>= {} byte(s), "
-        "executor = {}), source hint = {}.",
+        "executor = {}), host_import = {}, host_marker = {}, source hint = {}.",
         stream->uses_direct_transfer() ?
             "the device transfer queue (direct vkQueueSubmit2 path)" :
             "an internal COPY stream",
@@ -2044,6 +2715,11 @@ ResourceCreationInfo VkDStorageExt::create_stream_handle(const DStorageStreamOpt
         stream->staging_memory_mode_name(),
         stream->copy_threads(), stream->parallel_threshold_bytes(),
         vk_dstorage_detail::fiber_scheduler_enabled() ? "fiber" : "std::thread",
+        _device->external_memory_host_enabled() &&
+                vk_dstorage_detail::host_import_enabled_from_env() ?
+            "on" :
+            "off",
+        stream->uses_host_marker() ? "on" : "off",
         to_string(option.source));
     ResourceCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(stream);
@@ -2052,7 +2728,7 @@ ResourceCreationInfo VkDStorageExt::create_stream_handle(const DStorageStreamOpt
 }
 
 DStorageExt::FileCreationInfo VkDStorageExt::open_file_handle(luisa::string_view path) noexcept {
-    auto *file = new (std::nothrow) VkDStorageFile{path};
+    auto *file = new (std::nothrow) VkDStorageFile{_device, path};
     if (file == nullptr || !file->valid() || file->size_bytes() == 0u) {
         LUISA_WARNING("Vulkan DirectStorage fallback could not open file '{}'.", path);
         delete file;
@@ -2066,7 +2742,14 @@ DStorageExt::FileCreationInfo VkDStorageExt::open_file_handle(luisa::string_view
 }
 
 void VkDStorageExt::close_file_handle(uint64_t handle) noexcept {
-    delete reinterpret_cast<VkDStorageFile *>(handle);
+    auto *file = reinterpret_cast<VkDStorageFile *>(handle);
+    if (file != nullptr && file->imported_buffer().valid()) {
+        // The file's imported VkBuffer may still be the source of an in-flight
+        // direct copy, so every stream's direct timeline is drained before the
+        // import (and the mapping underneath it) is released.
+        drain_all_stream_timelines();
+    }
+    delete file;
 }
 
 DStorageExt::PinnedMemoryInfo VkDStorageExt::pin_host_memory(void *ptr, size_t size_bytes) noexcept {
@@ -2080,7 +2763,7 @@ DStorageExt::PinnedMemoryInfo VkDStorageExt::pin_host_memory(void *ptr, size_t s
                       ptr, size_bytes);
         return PinnedMemoryInfo::make_invalid();
     }
-    auto *pinned = new (std::nothrow) VkDStoragePinnedMemory{ptr, size_bytes};
+    auto *pinned = new (std::nothrow) VkDStoragePinnedMemory{_device, ptr, size_bytes};
     if (pinned == nullptr) [[unlikely]] {
         LUISA_WARNING("Cannot pin the host range {}+{}: out of memory.",
                       ptr, size_bytes);
@@ -2095,7 +2778,14 @@ DStorageExt::PinnedMemoryInfo VkDStorageExt::pin_host_memory(void *ptr, size_t s
 }
 
 void VkDStorageExt::unpin_host_memory(uint64_t handle) noexcept {
-    delete reinterpret_cast<VkDStoragePinnedMemory *>(handle);
+    auto *pinned = reinterpret_cast<VkDStoragePinnedMemory *>(handle);
+    if (pinned != nullptr && pinned->imported_buffer().valid()) {
+        // The pinned range's imported VkBuffer may still be the source of an
+        // in-flight direct copy, so every stream's direct timeline is drained
+        // before the import is released.
+        drain_all_stream_timelines();
+    }
+    delete pinned;
 }
 
 size_t VkDStorageExt::pinned_memory_size(uint64_t handle) noexcept {
