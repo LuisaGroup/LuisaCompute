@@ -2,6 +2,7 @@
 #include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/constant.h>
 #include <luisa/xir/undefined.h>
 #include <luisa/core/logging.h>
@@ -573,6 +574,608 @@ namespace simplify_algebraic_detail {
 }
 
 }  // namespace simplify_algebraic_detail
+
+// ---------------------------------------------------------------------------
+// Float2Int: rewrite `cast<int>(float_tree_of_int_leaves)` into the equivalent
+// integer expression.
+//
+// The rewrite is exact only when every intermediate floating-point value is an
+// integer that is representable without rounding in the source float type:
+// `|v| <= 2^24` for `float32` (24-bit significand) and `|v| <= 2^53` for
+// `float64`. Under that bound, floating-point +, -, * and negation on integers
+// agree with infinite-precision integer arithmetic, so the same expression
+// computed in `int32`/`uint32` (`float32` source) or `int64`/`uint64`
+// (`float64` source) yields exactly the same bits. Any leaf whose integer range
+// is not provably inside the bound (a full 32-bit `uint`, for instance, where
+// `16777217` must round to `16777216`) makes the whole rewrite fail closed.
+// ---------------------------------------------------------------------------
+
+namespace simplify_float2int_detail {
+
+struct IntRange {
+    int64_t lo{0};
+    int64_t hi{0};
+};
+
+[[nodiscard]] static bool read_scalar_int_constant(
+    const Constant *constant, int64_t &out) noexcept {
+    if (constant == nullptr) { return false; }
+    auto *type = constant->type();
+    if (type == nullptr || !type->is_scalar()) { return false; }
+    auto *data = constant->data();
+    if (type->is_int8()) {
+        int8_t v = 0;
+        std::memcpy(&v, data, sizeof(v));
+        out = v;
+        return true;
+    }
+    if (type->is_uint8()) {
+        uint8_t v = 0;
+        std::memcpy(&v, data, sizeof(v));
+        out = v;
+        return true;
+    }
+    if (type->is_int16()) {
+        int16_t v = 0;
+        std::memcpy(&v, data, sizeof(v));
+        out = v;
+        return true;
+    }
+    if (type->is_uint16()) {
+        uint16_t v = 0;
+        std::memcpy(&v, data, sizeof(v));
+        out = v;
+        return true;
+    }
+    if (type->is_int32()) {
+        int32_t v = 0;
+        std::memcpy(&v, data, sizeof(v));
+        out = v;
+        return true;
+    }
+    if (type->is_uint32()) {
+        uint32_t v = 0;
+        std::memcpy(&v, data, sizeof(v));
+        out = v;
+        return true;
+    }
+    if (type->is_int64()) {
+        int64_t v = 0;
+        std::memcpy(&v, data, sizeof(v));
+        out = v;
+        return true;
+    }
+    if (type->is_uint64()) {
+        uint64_t v = 0;
+        std::memcpy(&v, data, sizeof(v));
+        if (v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return false;
+        }
+        out = static_cast<int64_t>(v);
+        return true;
+    }
+    return false;
+}
+
+// The full representable range of a scalar integer type, expressed in
+// `int64_t`. `uint64_t` has no such representation and therefore fails: an
+// interval that does not fit in `int64_t` is never inferred.
+[[nodiscard]] static bool int_type_limits(const Type *type, IntRange &range) noexcept {
+    if (type == nullptr || !type->is_scalar()) { return false; }
+    if (type->is_int8()) {
+        range = IntRange{-128, 127};
+        return true;
+    }
+    if (type->is_uint8()) {
+        range = IntRange{0, 255};
+        return true;
+    }
+    if (type->is_int16()) {
+        range = IntRange{-32768, 32767};
+        return true;
+    }
+    if (type->is_uint16()) {
+        range = IntRange{0, 65535};
+        return true;
+    }
+    if (type->is_int32()) {
+        range = IntRange{std::numeric_limits<int32_t>::min(),
+                         std::numeric_limits<int32_t>::max()};
+        return true;
+    }
+    if (type->is_uint32()) {
+        range = IntRange{0, std::numeric_limits<uint32_t>::max()};
+        return true;
+    }
+    if (type->is_int64()) {
+        range = IntRange{std::numeric_limits<int64_t>::min(),
+                         std::numeric_limits<int64_t>::max()};
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] static bool range_within(const IntRange &range, const IntRange &limits) noexcept {
+    return range.lo >= limits.lo && range.hi <= limits.hi;
+}
+
+// Destination types additionally accept `uint64_t`, whose full range does not
+// fit in `int64_t` but whose accepted results are bounded by +/- 2^53 anyway.
+[[nodiscard]] static bool dst_type_limits(const Type *type, IntRange &range) noexcept {
+    if (int_type_limits(type, range)) { return true; }
+    if (type != nullptr && type->is_scalar() && type->is_uint64()) {
+        range = IntRange{0, std::numeric_limits<int64_t>::max()};
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] static bool range_within_limit(const IntRange &range, int64_t limit) noexcept {
+    return range.lo >= -limit && range.hi <= limit;
+}
+
+[[nodiscard]] static bool is_constant_scalar_int(const Value *value) noexcept {
+    return value != nullptr && value->isa<Constant>() &&
+           value->type() != nullptr && value->type()->is_scalar() &&
+           (value->type()->is_int() || value->type()->is_uint());
+}
+
+// Interval of an SSA integer value, inferred from the operators that are known
+// to bound their result without any data-flow input. Returns nothing when no
+// `int64_t`-representable bound can be proven.
+[[nodiscard]] static luisa::optional<IntRange> infer_exact_int_range(
+    const Value *value, int depth) noexcept {
+    if (value == nullptr || depth > 8) { return luisa::nullopt; }
+    auto *type = value->type();
+    IntRange limits;
+    if (!int_type_limits(type, limits)) { return luisa::nullopt; }
+    if (value->isa<Constant>()) {
+        int64_t constant = 0;
+        if (!read_scalar_int_constant(static_cast<const Constant *>(value), constant)) {
+            return luisa::nullopt;
+        }
+        return IntRange{constant, constant};
+    }
+    auto *inst = value->isa<Instruction>()
+                     ? static_cast<const Instruction *>(value)
+                     : nullptr;
+    if (inst != nullptr) {
+        auto constant_operand = [](const Value *candidate) noexcept -> const Constant * {
+            if (candidate == nullptr || !candidate->isa<Constant>()) { return nullptr; }
+            auto *constant = static_cast<const Constant *>(candidate);
+            int64_t ignored = 0;
+            return read_scalar_int_constant(constant, ignored) ? constant : nullptr;
+        };
+        if (inst->isa<CastInst>()) {
+            auto *cast = static_cast<const CastInst *>(inst);
+            if (cast->op() == CastOp::STATIC_CAST && cast->value() != nullptr) {
+                IntRange src_limits;
+                if (int_type_limits(cast->value()->type(), src_limits) &&
+                    range_within(src_limits, limits)) {
+                    // Widening (or same-width) integer cast of a value whose
+                    // range already fits the destination domain is exact.
+                    if (auto inner = infer_exact_int_range(cast->value(), depth + 1)) {
+                        if (range_within(*inner, limits)) { return inner; }
+                    }
+                }
+            }
+        } else if (inst->isa<ArithmeticInst>()) {
+            auto *arith = static_cast<const ArithmeticInst *>(inst);
+            auto count = arith->operand_count();
+            switch (arith->op()) {
+                case ArithmeticOp::BINARY_BIT_AND: {
+                    if (count != 2u) { break; }
+                    const Value *other = nullptr;
+                    const Constant *mask = nullptr;
+                    if ((mask = constant_operand(arith->operand(1))) != nullptr) {
+                        other = arith->operand(0);
+                    } else if ((mask = constant_operand(arith->operand(0))) != nullptr) {
+                        other = arith->operand(1);
+                    }
+                    if (mask == nullptr) { break; }
+                    int64_t mask_value = 0;
+                    if (!read_scalar_int_constant(mask, mask_value)) { break; }
+                    if (type->is_uint()) {
+                        if (mask_value < 0) { break; }
+                        auto hi = mask_value;
+                        if (auto other_range = infer_exact_int_range(other, depth + 1);
+                            other_range.has_value() && other_range->lo >= 0 &&
+                            other_range->hi < hi) {
+                            hi = other_range->hi;
+                        }
+                        return IntRange{0, hi};
+                    }
+                    if (mask_value >= 0) { return IntRange{0, mask_value}; }
+                    break;
+                }
+                case ArithmeticOp::BINARY_SHIFT_RIGHT: {
+                    if (count != 2u || !type->is_uint()) { break; }
+                    if (!is_constant_scalar_int(arith->operand(1))) { break; }
+                    int64_t shift = 0;
+                    if (!read_scalar_int_constant(
+                            static_cast<const Constant *>(arith->operand(1)), shift)) {
+                        break;
+                    }
+                    if (shift < 0 || shift >= 64) { break; }
+                    auto hi = limits.hi >> shift;
+                    if (auto other_range = infer_exact_int_range(arith->operand(0), depth + 1);
+                        other_range.has_value() && other_range->lo >= 0 &&
+                        (other_range->hi >> shift) < hi) {
+                        hi = other_range->hi >> shift;
+                    }
+                    return IntRange{0, hi};
+                }
+                case ArithmeticOp::BINARY_MOD: {
+                    if (count != 2u || !type->is_uint()) { break; }
+                    if (!is_constant_scalar_int(arith->operand(1))) { break; }
+                    int64_t divisor = 0;
+                    if (!read_scalar_int_constant(
+                            static_cast<const Constant *>(arith->operand(1)), divisor)) {
+                        break;
+                    }
+                    if (divisor <= 0) { break; }
+                    return IntRange{0, divisor - 1};
+                }
+                case ArithmeticOp::MIN:
+                case ArithmeticOp::MAX: {
+                    if (count != 2u) { break; }
+                    const Value *other = nullptr;
+                    const Constant *constant = nullptr;
+                    if ((constant = constant_operand(arith->operand(1))) != nullptr) {
+                        other = arith->operand(0);
+                    } else if ((constant = constant_operand(arith->operand(0))) != nullptr) {
+                        other = arith->operand(1);
+                    }
+                    if (constant == nullptr) { break; }
+                    int64_t bound = 0;
+                    if (!read_scalar_int_constant(constant, bound)) { break; }
+                    auto base = limits;
+                    if (auto other_range = infer_exact_int_range(other, depth + 1)) {
+                        base = *other_range;
+                    }
+                    if (arith->op() == ArithmeticOp::MIN) {
+                        return IntRange{std::min(base.lo, bound), std::min(base.hi, bound)};
+                    }
+                    return IntRange{std::max(base.lo, bound), std::max(base.hi, bound)};
+                }
+                case ArithmeticOp::SELECT: {
+                    if (count != 3u) { break; }
+                    auto a = infer_exact_int_range(arith->operand(0), depth + 1);
+                    auto b = infer_exact_int_range(arith->operand(1), depth + 1);
+                    if (!a.has_value() || !b.has_value()) { break; }
+                    return IntRange{std::min(a->lo, b->lo), std::max(a->hi, b->hi)};
+                }
+                default: break;
+            }
+        }
+    }
+    // Everything else falls back to the type's own full range, which is always
+    // a sound over-approximation.
+    return limits;
+}
+
+struct FloatTreeAnalysis {
+    const Type *fp_type{nullptr};
+    int64_t exact_limit{0};
+    size_t node_budget{32u};
+    bool saw_int_leaf{false};
+    int64_t min_lo{std::numeric_limits<int64_t>::max()};
+    // Analysis order: an operand is always recorded before its parent, so a
+    // reversed sweep peels the dead tree from the root downwards.
+    luisa::vector<const Value *> order;
+    luisa::unordered_map<const Value *, luisa::optional<IntRange>> memo;
+};
+
+[[nodiscard]] static luisa::optional<IntRange> decode_float_constant(
+    const Constant *constant, const FloatTreeAnalysis &ctx) noexcept {
+    if (constant == nullptr) { return luisa::nullopt; }
+    double value = 0.0;
+    if (ctx.fp_type->is_float32()) {
+        float v = 0.0f;
+        std::memcpy(&v, constant->data(), sizeof(v));
+        value = static_cast<double>(v);
+    } else if (ctx.fp_type->is_float64()) {
+        double v = 0.0;
+        std::memcpy(&v, constant->data(), sizeof(v));
+        value = v;
+    } else {
+        return luisa::nullopt;
+    }
+    if (!std::isfinite(value) || std::trunc(value) != value) { return luisa::nullopt; }
+    auto limit = static_cast<double>(ctx.exact_limit);
+    if (value < -limit || value > limit) { return luisa::nullopt; }
+    auto integer = static_cast<int64_t>(value);
+    return IntRange{integer, integer};
+}
+
+[[nodiscard]] static luisa::optional<IntRange> analyze_float_node(
+    const Value *value, FloatTreeAnalysis &ctx, int depth) noexcept;
+
+[[nodiscard]] static luisa::optional<IntRange> analyze_float_arith(
+    const ArithmeticInst *arith, FloatTreeAnalysis &ctx, int depth) noexcept {
+    if (arith == nullptr || !arith->metadata_list().empty()) { return luisa::nullopt; }
+    auto op = arith->op();
+    auto count = arith->operand_count();
+    if (op == ArithmeticOp::UNARY_MINUS) {
+        if (count != 1u) { return luisa::nullopt; }
+        auto operand = analyze_float_node(arith->operand(0), ctx, depth + 1);
+        if (!operand.has_value()) { return luisa::nullopt; }
+        IntRange result{-operand->hi, -operand->lo};
+        if (!range_within_limit(result, ctx.exact_limit)) { return luisa::nullopt; }
+        return result;
+    }
+    if (op != ArithmeticOp::BINARY_ADD && op != ArithmeticOp::BINARY_SUB &&
+        op != ArithmeticOp::BINARY_MUL) {
+        return luisa::nullopt;
+    }
+    if (count != 2u) { return luisa::nullopt; }
+    auto lhs = analyze_float_node(arith->operand(0), ctx, depth + 1);
+    if (!lhs.has_value()) { return luisa::nullopt; }
+    auto rhs = analyze_float_node(arith->operand(1), ctx, depth + 1);
+    if (!rhs.has_value()) { return luisa::nullopt; }
+    IntRange result;
+    if (op == ArithmeticOp::BINARY_ADD) {
+        result = IntRange{lhs->lo + rhs->lo, lhs->hi + rhs->hi};
+    } else if (op == ArithmeticOp::BINARY_SUB) {
+        result = IntRange{lhs->lo - rhs->hi, lhs->hi - rhs->lo};
+    } else {
+        // Bounded multiplies: reject as soon as one product can exceed the
+        // exactness limit, so `int64_t` never overflows.
+        auto limit = ctx.exact_limit;
+        auto checked_mul = [limit](int64_t a, int64_t b, int64_t &out) noexcept {
+            if (a == 0 || b == 0) {
+                out = 0;
+                return true;
+            }
+            auto ma = a < 0 ? -a : a;
+            auto mb = b < 0 ? -b : b;
+            if (ma > limit / mb) { return false; }
+            out = a * b;
+            return true;
+        };
+        int64_t p0 = 0;
+        int64_t p1 = 0;
+        int64_t p2 = 0;
+        int64_t p3 = 0;
+        if (!checked_mul(lhs->lo, rhs->lo, p0) ||
+            !checked_mul(lhs->lo, rhs->hi, p1) ||
+            !checked_mul(lhs->hi, rhs->lo, p2) ||
+            !checked_mul(lhs->hi, rhs->hi, p3)) {
+            return luisa::nullopt;
+        }
+        result = IntRange{std::min(std::min(p0, p1), std::min(p2, p3)),
+                          std::max(std::max(p0, p1), std::max(p2, p3))};
+    }
+    if (!range_within_limit(result, ctx.exact_limit)) { return luisa::nullopt; }
+    return result;
+}
+
+[[nodiscard]] static luisa::optional<IntRange> analyze_float_node(
+    const Value *value, FloatTreeAnalysis &ctx, int depth) noexcept {
+    if (value == nullptr || depth > 16 || ctx.node_budget == 0u ||
+        ctx.fp_type == nullptr) {
+        return luisa::nullopt;
+    }
+    if (auto iter = ctx.memo.find(value); iter != ctx.memo.end()) {
+        return iter->second;
+    }
+    ctx.node_budget--;
+    luisa::optional<IntRange> result = luisa::nullopt;
+    if (value->type() == ctx.fp_type) {
+        if (value->isa<Constant>()) {
+            result = decode_float_constant(static_cast<const Constant *>(value), ctx);
+        } else if (value->isa<Instruction>()) {
+            auto *inst = static_cast<const Instruction *>(value);
+            if (inst->isa<CastInst>()) {
+                auto *cast = static_cast<const CastInst *>(inst);
+                if (cast->op() == CastOp::STATIC_CAST && cast->value() != nullptr) {
+                    if (auto leaf = infer_exact_int_range(cast->value(), 0)) {
+                        if (range_within_limit(*leaf, ctx.exact_limit)) {
+                            ctx.saw_int_leaf = true;
+                            result = leaf;
+                        }
+                    }
+                }
+            } else if (inst->isa<ArithmeticInst>()) {
+                result = analyze_float_arith(
+                    static_cast<const ArithmeticInst *>(inst), ctx, depth);
+            }
+        }
+    }
+    if (result.has_value() && result->lo < ctx.min_lo) {
+        ctx.min_lo = result->lo;
+    }
+    ctx.order.push_back(value);
+    ctx.memo.insert_or_assign(value, result);
+    return result;
+}
+
+[[nodiscard]] static Constant *create_int_constant(
+    Module *module, const Type *type, int64_t value) noexcept {
+    if (module == nullptr || type == nullptr) { return nullptr; }
+    std::byte buffer[sizeof(uint64_t)] = {};
+    if (type->is_int8()) {
+        auto v = static_cast<int8_t>(value);
+        std::memcpy(buffer, &v, sizeof(v));
+    } else if (type->is_uint8()) {
+        auto v = static_cast<uint8_t>(value);
+        std::memcpy(buffer, &v, sizeof(v));
+    } else if (type->is_int16()) {
+        auto v = static_cast<int16_t>(value);
+        std::memcpy(buffer, &v, sizeof(v));
+    } else if (type->is_uint16()) {
+        auto v = static_cast<uint16_t>(value);
+        std::memcpy(buffer, &v, sizeof(v));
+    } else if (type->is_int32()) {
+        auto v = static_cast<int32_t>(value);
+        std::memcpy(buffer, &v, sizeof(v));
+    } else if (type->is_uint32()) {
+        auto v = static_cast<uint32_t>(value);
+        std::memcpy(buffer, &v, sizeof(v));
+    } else if (type->is_int64()) {
+        std::memcpy(buffer, &value, sizeof(value));
+    } else if (type->is_uint64()) {
+        auto v = static_cast<uint64_t>(value);
+        std::memcpy(buffer, &v, sizeof(v));
+    } else {
+        return nullptr;
+    }
+    return module->create_constant(type, buffer);
+}
+
+struct Float2IntRebuild {
+    Module *module{nullptr};
+    XIRBuilder *builder{nullptr};
+    const Type *work_type{nullptr};
+    luisa::unordered_map<const Value *, Value *> memo;
+};
+
+[[nodiscard]] static Value *rebuild_int_node(
+    const Value *value, Float2IntRebuild &ctx) noexcept {
+    if (value == nullptr || ctx.work_type == nullptr) { return nullptr; }
+    if (auto iter = ctx.memo.find(value); iter != ctx.memo.end()) {
+        return iter->second;
+    }
+    Value *result = nullptr;
+    if (value->isa<Constant>()) {
+        auto *constant = static_cast<const Constant *>(value);
+        auto *type = constant->type();
+        if (type == ctx.work_type) {
+            result = const_cast<Constant *>(constant);
+        } else if (type != nullptr && (type->is_float32() || type->is_float64())) {
+            double data = 0.0;
+            if (type->is_float32()) {
+                float v = 0.0f;
+                std::memcpy(&v, constant->data(), sizeof(v));
+                data = static_cast<double>(v);
+            } else {
+                std::memcpy(&data, constant->data(), sizeof(data));
+            }
+            result = create_int_constant(ctx.module, ctx.work_type, static_cast<int64_t>(data));
+        }
+    } else if (value->isa<CastInst>()) {
+        auto *cast = static_cast<const CastInst *>(value);
+        auto *source = cast->value();
+        if (source != nullptr && source->type() != nullptr) {
+            if (source->type() == ctx.work_type) {
+                result = const_cast<Value *>(source);
+            } else {
+                result = ctx.builder->cast_(ctx.work_type, CastOp::STATIC_CAST,
+                                            const_cast<Value *>(source));
+            }
+        }
+    } else if (value->isa<ArithmeticInst>()) {
+        auto *arith = static_cast<const ArithmeticInst *>(value);
+        auto op = arith->op();
+        if (op == ArithmeticOp::UNARY_MINUS && arith->operand_count() == 1u) {
+            auto *operand = rebuild_int_node(arith->operand(0), ctx);
+            if (operand != nullptr) {
+                result = ctx.builder->call(ctx.work_type, op, {operand});
+            }
+        } else if (arith->operand_count() == 2u) {
+            auto *lhs = rebuild_int_node(arith->operand(0), ctx);
+            auto *rhs = lhs == nullptr ? nullptr : rebuild_int_node(arith->operand(1), ctx);
+            if (lhs != nullptr && rhs != nullptr) {
+                result = ctx.builder->call(ctx.work_type, op, {lhs, rhs});
+            }
+        }
+    }
+    if (result != nullptr) {
+        ctx.memo.insert_or_assign(value, result);
+    }
+    return result;
+}
+
+// `cast<dst_int>(float_tree)` -> integer expression of the same value.
+[[nodiscard]] static bool rewrite_float2int_cast(
+    CastInst *cast, Module *module, XIRBuilder &builder,
+    luisa::vector<ManagedPtr<Instruction>> &removed_storage) noexcept {
+    if (cast == nullptr || module == nullptr) { return false; }
+    if (cast->op() != CastOp::STATIC_CAST) { return false; }
+    // An annotated cast has a unique metadata owner; there is no valid owner for
+    // the replacement tree.
+    if (!cast->metadata_list().empty()) { return false; }
+    auto *dst_type = cast->type();
+    IntRange dst_limits;
+    if (!dst_type_limits(dst_type, dst_limits)) { return false; }
+    auto *source = cast->value();
+    if (source == nullptr || source->type() == nullptr) { return false; }
+    auto *fp_type = source->type();
+    int64_t exact_limit = 0;
+    if (fp_type->is_float32()) {
+        exact_limit = int64_t{1} << 24;
+    } else if (fp_type->is_float64()) {
+        exact_limit = int64_t{1} << 53;
+    } else {
+        // float16/bfloat16/float8, vectors, matrices and everything else: the
+        // reduction to `int32_t`/`int64_t` arithmetic below would be inexact.
+        return false;
+    }
+    FloatTreeAnalysis analysis;
+    analysis.fp_type = fp_type;
+    analysis.exact_limit = exact_limit;
+    auto root = analyze_float_node(source, analysis, 0);
+    if (!root.has_value()) { return false; }
+    // Pure floating-point constant trees are constant-folded elsewhere.
+    if (!analysis.saw_int_leaf) { return false; }
+    if (!range_within(*root, dst_limits)) { return false; }
+    const Type *work_type = nullptr;
+    if (fp_type->is_float32()) {
+        if (dst_type->is_uint32() && analysis.min_lo >= 0) {
+            work_type = Type::of<uint32_t>();
+        } else {
+            work_type = Type::of<int32_t>();
+        }
+    } else {
+        if (dst_type->is_uint64() && analysis.min_lo >= 0) {
+            work_type = Type::of<uint64_t>();
+        } else {
+            work_type = Type::of<int64_t>();
+        }
+    }
+    if (work_type == nullptr) { return false; }
+    Float2IntRebuild rebuild;
+    rebuild.module = module;
+    rebuild.builder = &builder;
+    rebuild.work_type = work_type;
+    builder.set_insertion_point(cast->prev());
+    auto *rebuilt = rebuild_int_node(source, rebuild);
+    if (rebuilt == nullptr) { return false; }
+    if (rebuilt->type() != dst_type) {
+        rebuilt = builder.cast_(dst_type, CastOp::STATIC_CAST, rebuilt);
+    }
+    if (rebuilt == nullptr) { return false; }
+    cast->replace_all_uses_with(rebuilt);
+    removed_storage.emplace_back(cast->remove_self());
+    // Peel the now dead floating-point tree. Nodes that are still shared keep
+    // their uses; annotated nodes keep their unique metadata owner.
+    luisa::unordered_map<const Value *, bool> removed;
+    auto progress = true;
+    while (progress) {
+        progress = false;
+        for (auto iter = analysis.order.rbegin(); iter != analysis.order.rend(); ++iter) {
+            auto *node = *iter;
+            if (node == nullptr || removed.contains(node)) { continue; }
+            auto *inst = node->isa<Instruction>()
+                             ? const_cast<Instruction *>(static_cast<const Instruction *>(node))
+                             : nullptr;
+            if (inst == nullptr || !inst->is_linked()) { continue; }
+            if (!inst->metadata_list().empty()) {
+                removed.insert_or_assign(node, true);
+                continue;
+            }
+            if (inst->use_list().empty()) {
+                removed.insert_or_assign(node, true);
+                removed_storage.emplace_back(inst->remove_self());
+                progress = true;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace simplify_float2int_detail
+
 static void algebraic_simplify_on_function(Function *function, AlgebraicSimplifyInfo &info, AlgebraicSimplifyOptions options) noexcept {
     if (function == nullptr) { return; }
     auto def = function->definition();
@@ -580,24 +1183,36 @@ static void algebraic_simplify_on_function(Function *function, AlgebraicSimplify
     auto module = function->parent_module();
     XIRBuilder builder;
 
-    luisa::vector<ArithmeticInst *> to_simplify;
+    luisa::vector<Instruction *> to_simplify;
     def->traverse_instructions([&](Instruction *inst) noexcept {
-        if (inst->isa<ArithmeticInst>()) {
-            to_simplify.push_back(static_cast<ArithmeticInst *>(inst));
+        if (inst->isa<ArithmeticInst>() || inst->isa<CastInst>()) {
+            to_simplify.push_back(inst);
         }
     });
 
+    // Keep erased instructions alive until the traversal finishes so peeling a
+    // dead Float2Int producer tree never invalidates later entries in `to_simplify`.
+    luisa::vector<ManagedPtr<Instruction>> removed_storage;
     for (auto inst : to_simplify) {
+        if (inst == nullptr || !inst->is_linked()) { continue; }
         // try_simplify may either return a shared operand/pooled constant or
         // create a new instruction. Without a uniform unique replacement
         // owner, preserve annotated instructions conservatively in place.
         if (!inst->metadata_list().empty()) { continue; }
+        if (inst->isa<CastInst>()) {
+            if (simplify_float2int_detail::rewrite_float2int_cast(
+                    static_cast<CastInst *>(inst), module, builder, removed_storage)) {
+                info.simplified_inst_count++;
+            }
+            continue;
+        }
+        auto *arith = static_cast<ArithmeticInst *>(inst);
         auto changed_in_place = false;
         auto replacement = simplify_algebraic_detail::try_simplify(
-            inst, module, builder, options, changed_in_place);
+            arith, module, builder, options, changed_in_place);
         if (replacement != nullptr) {
-            inst->replace_all_uses_with(replacement);
-            inst->remove_self();
+            arith->replace_all_uses_with(replacement);
+            removed_storage.emplace_back(arith->remove_self());
             info.simplified_inst_count++;
         } else if (changed_in_place) {
             info.simplified_inst_count++;

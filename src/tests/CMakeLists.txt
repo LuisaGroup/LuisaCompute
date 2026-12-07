@@ -2016,6 +2016,8 @@ luisa_compute_add_test(test_xir_autodiff_rejections unit/xir/test_xir_autodiff_r
 set_tests_properties(test_xir_autodiff_rejections PROPERTIES TIMEOUT 240)
 luisa_compute_add_test(test_xir_pass_early_return_elimination unit/xir/test_xir_pass_early_return_elimination.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_indvar_simplify unit/xir/test_xir_pass_indvar_simplify.cpp LABELS "unit;unit_xir")
+luisa_compute_add_test(test_xir_pass_loop_deletion unit/xir/test_xir_pass_loop_deletion.cpp LABELS "unit;unit_xir")
+luisa_compute_add_test(test_xir_pass_hoist_constant_array unit/xir/test_xir_pass_hoist_constant_array.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_loop_rotation unit/xir/test_xir_pass_loop_rotation.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_loop_fusion unit/xir/test_xir_pass_loop_fusion.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_loop_vectorization unit/xir/test_xir_pass_loop_vectorization.cpp LABELS "unit;unit_xir")

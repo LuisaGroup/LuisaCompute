@@ -18,6 +18,8 @@
 #include <luisa/xir/passes/if_conversion.h>
 #include <luisa/xir/passes/licm.h>
 #include <luisa/xir/passes/indvar_simplify.h>
+#include <luisa/xir/passes/loop_deletion.h>
+#include <luisa/xir/passes/hoist_constant_array.h>
 #include <luisa/xir/passes/loop_fusion.h>
 #include <luisa/xir/passes/loop_vectorization.h>
 #include <luisa/xir/passes/slp_vectorization.h>
@@ -307,6 +309,14 @@ PassPipeline create_basic_optimization_pipeline(OptimizationPipelineOptions opti
     p.add("const-fold", [](Module *m, PassReport &r) {
         auto i = const_fold_pass_run_on_module(m, &r);
         return i.folded_inst_count > 0u;
+    });
+    p.add("hoist-constant-array", [](Module *m, PassReport &r) {
+        auto i = hoist_constant_array_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+    p.add("loop-deletion", [](Module *m, PassReport &r) {
+        auto i = loop_deletion_pass_run_on_module(m, &r);
+        return i.changed();
     });
     p.add("fast-math-simplify", [fast_math_opts](Module *m, PassReport &r) {
         auto i = fast_math_simplify_pass_run_on_module(

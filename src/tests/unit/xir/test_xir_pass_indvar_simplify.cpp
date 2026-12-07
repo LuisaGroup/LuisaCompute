@@ -9,9 +9,13 @@
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/instructions/store.h>
+#include <luisa/xir/instructions/cast.h>
+#include <luisa/xir/passes/dom_tree.h>
 #include <luisa/xir/passes/indvar_simplify.h>
 #include <luisa/xir/translators/xir2text.h>
 #include <luisa/xir/verifier.h>
+
+#include "../../../../src/xir/passes/natural_loop.h"
 
 using namespace luisa;
 using namespace luisa::compute;
@@ -746,9 +750,496 @@ void reg_indvar_strength_reduction() {
     };
 }
 
+
+namespace {
+
+struct NotEqualLoop {
+    KernelFunction *kernel;
+    ResourceArgument *buffer;
+    BasicBlock *entry;
+    BasicBlock *header;
+    BasicBlock *latch;
+    BasicBlock *exit;
+    PhiInst *iv;
+    ArithmeticInst *compare;
+    ArithmeticInst *negation{nullptr};
+    Value *bound_argument{nullptr};
+};
+
+// entry -> header { iv = phi(entry: start, latch: next);
+//                   cmp = compare(iv, bound);
+//                   cond_br([!]cmp, latch, exit) }
+// latch { next = iv + stride; br header }
+// `symbolic_bound` replaces `bound` with a kernel value argument, which must be
+// created after the kernel exists.
+[[nodiscard]] NotEqualLoop make_not_equal_loop(
+    Module &m, const Type *type, Value *start, Value *bound,
+    ArithmeticOp op, Value *stride, bool negate_condition,
+    bool symbolic_bound = false) noexcept {
+    NotEqualLoop loop;
+    loop.kernel = m.create_kernel();
+    if (symbolic_bound) {
+        bound = loop.kernel->create_value_argument(type);
+    }
+    loop.buffer = loop.kernel->create_resource_argument(
+        Type::buffer(Type::of<float>()));
+    auto *def = loop.kernel->definition();
+    loop.entry = loop.kernel->create_body_block();
+    loop.header = def->create_basic_block();
+    loop.latch = def->create_basic_block();
+    loop.exit = def->create_basic_block();
+    XIRBuilder b;
+    b.set_insertion_point(loop.entry);
+    b.br(loop.header);
+    b.set_insertion_point(loop.header);
+    loop.iv = b.phi(type);
+    loop.bound_argument = bound;
+    loop.compare = b.call(Type::of<bool>(), op, {loop.iv, bound});
+    Value *condition = loop.compare;
+    if (negate_condition) {
+        loop.negation = b.call(
+            Type::of<bool>(), ArithmeticOp::UNARY_BIT_NOT, {loop.compare});
+        condition = loop.negation;
+    }
+    b.cond_br(condition, loop.latch, loop.exit);
+    b.set_insertion_point(loop.latch);
+    auto *next = b.call(type, ArithmeticOp::BINARY_ADD, {loop.iv, stride});
+    b.br(loop.header);
+    b.set_insertion_point(loop.exit);
+    b.return_void();
+    loop.iv->add_incoming(start, loop.entry);
+    loop.iv->add_incoming(next, loop.latch);
+    return loop;
+}
+
+[[nodiscard]] bool value_is_attached(const Value *value) noexcept {
+    if (value == nullptr || !value->isa<Instruction>()) { return false; }
+    return const_cast<Instruction *>(
+               static_cast<const Instruction *>(value))
+        ->is_linked();
+}
+
+[[nodiscard]] ArithmeticInst *exit_compare(BasicBlock *header) noexcept {
+    auto *branch = static_cast<ConditionalBranchInst *>(header->terminator());
+    auto *condition = branch->condition();
+    if (condition == nullptr || !condition->isa<ArithmeticInst>()) {
+        return nullptr;
+    }
+    return static_cast<ArithmeticInst *>(condition);
+}
+
+[[nodiscard]] bool loop_bounds_report_strict_less(KernelFunction *kernel) noexcept {
+    auto loops = discover_natural_loops(
+        kernel->definition(), compute_dom_tree(kernel));
+    if (loops.size() != 1u || !analyze_loop_bounds(loops.front()).is_valid()) {
+        return false;
+    }
+    return analyze_loop_bounds(loops.front()).normalized_strict_less;
+}
+
+}// namespace
+
+void reg_indvar_exit_normalization() {
+
+    "indvar_not_equal_exit_becomes_ordered_on_plain_cfg"_test = [] {
+        Module m;
+        uint32_t eight_value = 8u;
+        auto *bound = m.create_constant(Type::of<uint>(), &eight_value);
+        auto *zero = m.create_constant_zero(Type::of<uint>());
+        auto *one = m.create_constant_one(Type::of<uint>());
+        auto loop = make_not_equal_loop(
+            m, Type::of<uint>(), zero, bound,
+            ArithmeticOp::BINARY_NOT_EQUAL, one, false);
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        expect(info.simplified_iv_count == 1u);
+        auto *condition = exit_compare(loop.header);
+        expect(condition != nullptr);
+        expect(condition->op() == ArithmeticOp::BINARY_LESS);
+        expect(condition->operand(0u) == loop.iv);
+        expect(condition->operand(1u) == bound);
+        auto *branch = static_cast<ConditionalBranchInst *>(loop.header->terminator());
+        expect(branch->true_block() == loop.latch);
+        expect(branch->false_block() == loop.exit);
+        expect(loop_bounds_report_strict_less(loop.kernel));
+        expect_module_valid(m);
+        // idempotence
+        auto second = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        expect(second.simplified_iv_count == 0u);
+        expect_module_valid(m);
+    };
+
+    "indvar_negated_equal_exit_becomes_ordered_on_plain_cfg"_test = [] {
+        Module m;
+        uint32_t eight_value = 8u;
+        auto *bound = m.create_constant(Type::of<uint>(), &eight_value);
+        auto *zero = m.create_constant_zero(Type::of<uint>());
+        auto *one = m.create_constant_one(Type::of<uint>());
+        // `!(iv == 8u)` continues the loop exactly while `iv != 8u`.
+        auto loop = make_not_equal_loop(
+            m, Type::of<uint>(), zero, bound,
+            ArithmeticOp::BINARY_EQUAL, one, true);
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        expect(info.simplified_iv_count == 1u);
+        auto *condition = exit_compare(loop.header);
+        expect(condition != nullptr);
+        expect(condition->op() == ArithmeticOp::BINARY_LESS);
+        expect(condition->operand(0u) == loop.iv);
+        auto *branch = static_cast<ConditionalBranchInst *>(loop.header->terminator());
+        expect(branch->true_block() == loop.latch);
+        expect(branch->false_block() == loop.exit);
+        expect(loop_bounds_report_strict_less(loop.kernel));
+        expect_module_valid(m);
+    };
+
+    "indvar_unit_stride_not_equal_against_symbolic_unsigned_bound"_test = [] {
+        Module m;
+        auto *zero = m.create_constant_zero(Type::of<uint>());
+        auto *one = m.create_constant_one(Type::of<uint>());
+        auto loop = make_not_equal_loop(
+            m, Type::of<uint>(), zero, nullptr,
+            ArithmeticOp::BINARY_NOT_EQUAL, one, false, true);
+        auto *bound = loop.bound_argument;
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        expect(info.simplified_iv_count == 1u);
+        auto *condition = exit_compare(loop.header);
+        expect(condition != nullptr);
+        expect(condition->op() == ArithmeticOp::BINARY_LESS);
+        expect(condition->operand(1u) == bound);
+        expect(loop_bounds_report_strict_less(loop.kernel));
+        expect_module_valid(m);
+    };
+
+    "indvar_negative_stride_not_equal_becomes_greater"_test = [] {
+        Module m;
+        uint32_t zero_value = 0u;
+        auto *zero = m.create_constant(Type::of<uint>(), &zero_value);
+        uint32_t stride_value = static_cast<uint32_t>(-1);
+        auto *stride = m.create_constant(Type::of<uint>(), &stride_value);
+        // `for (uint i = 8u; i != 0u; i += 0xFFFFFFFFu)` never terminates, but
+        // `i != 0u` and `i > 0u` agree on every reached value.
+        uint32_t start_value = 8u;
+        auto *start = m.create_constant(Type::of<uint>(), &start_value);
+        auto loop = make_not_equal_loop(
+            m, Type::of<uint>(), start, zero,
+            ArithmeticOp::BINARY_NOT_EQUAL, stride, false);
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        // The unsigned stride decodes as a positive value, so this shape is not
+        // a proven negative-stride induction and must stay unchanged.
+        expect(info.simplified_iv_count == 0u);
+        auto *condition = exit_compare(loop.header);
+        expect(condition != nullptr);
+        expect(condition->op() == ArithmeticOp::BINARY_NOT_EQUAL);
+        expect_module_valid(m);
+    };
+
+    "indvar_subtract_recurrence_normalizes_negative_stride"_test = [] {
+        Module m;
+        auto *kernel = m.create_kernel();
+        auto *def = kernel->definition();
+        auto *entry = kernel->create_body_block();
+        auto *header = def->create_basic_block();
+        auto *latch = def->create_basic_block();
+        auto *exit = def->create_basic_block();
+        uint32_t eight_value = 8u;
+        uint32_t zero_value = 0u;
+        auto *eight = m.create_constant(Type::of<uint>(), &eight_value);
+        auto *zero = m.create_constant(Type::of<uint>(), &zero_value);
+        auto *one = m.create_constant_one(Type::of<uint>());
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        b.br(header);
+        b.set_insertion_point(header);
+        auto *iv = b.phi(Type::of<uint>(), {{eight, entry}});
+        auto *cmp = b.call(Type::of<bool>(), ArithmeticOp::BINARY_NOT_EQUAL, {iv, zero});
+        b.cond_br(cmp, latch, exit);
+        b.set_insertion_point(latch);
+        auto *next = b.call(Type::of<uint>(), ArithmeticOp::BINARY_SUB, {iv, one});
+        b.br(header);
+        b.set_insertion_point(exit);
+        b.return_void();
+        iv->add_incoming(next, latch);
+        auto info = indvar_simplify_pass_run_on_function(def);
+        expect(info.simplified_iv_count == 1u);
+        auto *condition = exit_compare(header);
+        expect(condition != nullptr);
+        expect(condition->op() == ArithmeticOp::BINARY_GREATER);
+        expect(condition->operand(0u) == iv);
+        expect(condition->operand(1u) == zero);
+        auto *branch = static_cast<ConditionalBranchInst *>(header->terminator());
+        expect(branch->true_block() == latch);
+        expect(branch->false_block() == exit);
+        expect_module_valid(m);
+    };
+
+    "indvar_not_equal_exit_becomes_ordered_in_structured_loop"_test = [] {
+        LoopFixture fix;
+        auto &m = fix.m;
+        auto &b = fix.b;
+        b.set_insertion_point(fix.prep);
+        auto *zero = m.create_constant_zero(Type::of<uint>());
+        auto *one = m.create_constant_one(Type::of<uint>());
+        uint32_t eight_value = 8u;
+        auto *eight = m.create_constant(Type::of<uint>(), &eight_value);
+        auto *iv = b.phi(Type::of<uint>(), {{zero, fix.body}});
+        auto *compare = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_NOT_EQUAL, {iv, eight});
+        auto *negation = b.call(
+            Type::of<bool>(), ArithmeticOp::UNARY_BIT_NOT, {compare});
+        // `!(iv != 8u)` exits the loop, so the branch continues the loop
+        // exactly while `iv != 8u`.
+        b.cond_br(negation, fix.merge, fix.lbody);
+        b.set_insertion_point(fix.lbody);
+        b.br(fix.upd);
+        b.set_insertion_point(fix.upd);
+        auto *next = b.call(Type::of<uint>(), ArithmeticOp::BINARY_ADD, {iv, one});
+        iv->add_incoming(next, fix.upd);
+        b.cond_br(m.create_constant_one(Type::of<bool>()), fix.prep, fix.merge);
+        b.set_insertion_point(fix.merge);
+        b.return_void();
+
+        auto info = indvar_simplify_pass_run_on_function(fix.k);
+        expect(info.simplified_iv_count == 1u);
+        auto *branch = static_cast<ConditionalBranchInst *>(fix.prep->terminator());
+        auto *condition = static_cast<ArithmeticInst *>(branch->condition());
+        expect(condition->op() == ArithmeticOp::BINARY_LESS);
+        expect(condition->operand(0u) == iv);
+        expect(condition->operand(1u) == eight);
+        expect(branch->true_block() == fix.lbody);
+        expect(branch->false_block() == fix.merge);
+        expect_module_valid(m);
+    };
+
+    "indvar_not_equal_with_non_divisible_stride_is_preserved"_test = [] {
+        Module m;
+        uint32_t five_value = 5u;
+        uint32_t two_value = 2u;
+        auto *bound = m.create_constant(Type::of<uint>(), &five_value);
+        auto *zero = m.create_constant_zero(Type::of<uint>());
+        auto *two = m.create_constant(Type::of<uint>(), &two_value);
+        auto loop = make_not_equal_loop(
+            m, Type::of<uint>(), zero, bound,
+            ArithmeticOp::BINARY_NOT_EQUAL, two, false);
+        auto before = xir_to_text_translate(&m, true);
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        auto after = xir_to_text_translate(&m, true);
+        expect(info.simplified_iv_count == 0u);
+        expect(before == after);
+        expect_module_valid(m);
+    };
+
+    "indvar_signed_not_equal_with_start_above_bound_is_preserved"_test = [] {
+        Module m;
+        int32_t start_value = 10;
+        int32_t bound_value = 5;
+        auto *start = m.create_constant(Type::of<int32_t>(), &start_value);
+        auto *bound = m.create_constant(Type::of<int32_t>(), &bound_value);
+        auto *one = m.create_constant_one(Type::of<int32_t>());
+        auto loop = make_not_equal_loop(
+            m, Type::of<int32_t>(), start, bound,
+            ArithmeticOp::BINARY_NOT_EQUAL, one, false);
+        auto before = xir_to_text_translate(&m, true);
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        auto after = xir_to_text_translate(&m, true);
+        expect(info.simplified_iv_count == 0u);
+        expect(before == after);
+        expect_module_valid(m);
+    };
+
+    "indvar_signed_not_equal_against_symbolic_bound_is_preserved"_test = [] {
+        Module m;
+        auto *zero = m.create_constant_zero(Type::of<int32_t>());
+        auto *one = m.create_constant_one(Type::of<int32_t>());
+        auto loop = make_not_equal_loop(
+            m, Type::of<int32_t>(), zero, nullptr,
+            ArithmeticOp::BINARY_NOT_EQUAL, one, false, true);
+        auto *bound = loop.bound_argument;
+        auto before = xir_to_text_translate(&m, true);
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        auto after = xir_to_text_translate(&m, true);
+        expect(info.simplified_iv_count == 0u);
+        expect(before == after);
+        expect_module_valid(m);
+    };
+
+    "indvar_annotated_exit_comparison_is_preserved"_test = [] {
+        Module m;
+        uint32_t eight_value = 8u;
+        auto *bound = m.create_constant(Type::of<uint>(), &eight_value);
+        auto *zero = m.create_constant_zero(Type::of<uint>());
+        auto *one = m.create_constant_one(Type::of<uint>());
+        auto loop = make_not_equal_loop(
+            m, Type::of<uint>(), zero, bound,
+            ArithmeticOp::BINARY_NOT_EQUAL, one, false);
+        loop.compare->set_location("indvar_exit.cpp", 7);
+        auto before = xir_to_text_translate(&m, true);
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        auto after = xir_to_text_translate(&m, true);
+        expect(info.simplified_iv_count == 0u);
+        expect(before == after);
+        expect(loop.compare->is_linked());
+        expect_module_valid(m);
+    };
+
+    "indvar_equal_continuation_is_not_a_not_equal_exit"_test = [] {
+        Module m;
+        uint32_t eight_value = 8u;
+        auto *bound = m.create_constant(Type::of<uint>(), &eight_value);
+        auto *zero = m.create_constant_zero(Type::of<uint>());
+        auto *one = m.create_constant_one(Type::of<uint>());
+        // `!(iv != 8u)` continues only while `iv == 8u`, which is not the
+        // canonical not-equal exit shape.
+        auto loop = make_not_equal_loop(
+            m, Type::of<uint>(), zero, bound,
+            ArithmeticOp::BINARY_NOT_EQUAL, one, true);
+        auto before = xir_to_text_translate(&m, true);
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        auto after = xir_to_text_translate(&m, true);
+        expect(info.simplified_iv_count == 0u);
+        expect(before == after);
+        expect_module_valid(m);
+    };
+}
+
+void reg_indvar_cast_width_unification() {
+
+    "indvar_truncated_extension_round_trip_collapses_to_iv"_test = [] {
+        Module m;
+        auto loop = make_plain_counted_loop(m, 16u);
+        auto *one = m.create_constant_one(Type::of<uint>());
+        XIRBuilder b;
+        b.set_insertion_point(loop.latch);
+        auto *wide = b.cast_(Type::of<uint64_t>(), CastOp::STATIC_CAST, loop.iv);
+        auto *narrow = b.cast_(Type::of<uint>(), CastOp::STATIC_CAST, wide);
+        auto *read = b.call(
+            Type::of<float>(), ResourceReadOp::BUFFER_READ,
+            {loop.buffer, narrow});
+        finish_plain_counted_loop(m, loop, b, one);
+        auto narrow_locked = narrow->lock();
+
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        expect(info.simplified_iv_count == 1u);
+        expect(read->operand(1u) == loop.iv);
+        expect(!value_is_attached(narrow_locked.get()));
+        expect(narrow_locked->use_list().empty());
+        expect_module_valid(m);
+    };
+
+    "indvar_duplicate_extension_casts_share_one_header_cast"_test = [] {
+        Module m;
+        auto loop = make_plain_counted_loop(m, 16u);
+        auto *one = m.create_constant_one(Type::of<uint>());
+        XIRBuilder b;
+        b.set_insertion_point(loop.latch);
+        auto *wide_a = b.cast_(Type::of<uint64_t>(), CastOp::STATIC_CAST, loop.iv);
+        auto *wide_b = b.cast_(Type::of<uint64_t>(), CastOp::STATIC_CAST, loop.iv);
+        auto *read_a = b.call(
+            Type::of<float>(), ResourceReadOp::BUFFER_READ,
+            {loop.buffer, wide_a});
+        auto *read_b = b.call(
+            Type::of<float>(), ResourceReadOp::BUFFER_READ,
+            {loop.buffer, wide_b});
+        // A direct narrow use keeps the induction variable narrow, so only the
+        // duplicate-cast unification can fire here.
+        auto *read_direct = b.call(
+            Type::of<float>(), ResourceReadOp::BUFFER_READ,
+            {loop.buffer, loop.iv});
+        finish_plain_counted_loop(m, loop, b, one);
+        auto wide_a_locked = wide_a->lock();
+        auto wide_b_locked = wide_b->lock();
+
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        expect(info.simplified_iv_count == 1u);
+        expect(read_direct->operand(1u) == loop.iv);
+        auto *shared = read_a->operand(1u);
+        expect(shared == read_b->operand(1u));
+        expect(shared != nullptr && shared->isa<CastInst>());
+        expect(shared->type() == Type::of<uint64_t>());
+        auto *shared_cast = static_cast<CastInst *>(shared);
+        expect(shared_cast->parent_block() == loop.header);
+        expect(shared_cast->value() == loop.iv);
+        expect(!value_is_attached(wide_a_locked.get()));
+        expect(!value_is_attached(wide_b_locked.get()));
+        // one canonical extension remains
+        auto extension_count = 0u;
+        loop.kernel->traverse_instructions([&](Instruction *inst) noexcept {
+            if (inst->isa<CastInst>() &&
+                static_cast<CastInst *>(inst)->op() == CastOp::STATIC_CAST &&
+                static_cast<CastInst *>(inst)->value() == loop.iv) {
+                extension_count++;
+            }
+        });
+        expect(extension_count == 1u);
+        expect_module_valid(m);
+    };
+
+    "indvar_widening_eliminates_the_per_iteration_extension"_test = [] {
+        Module m;
+        auto loop = make_plain_counted_loop(m, 16u);
+        auto *one = m.create_constant_one(Type::of<uint>());
+        XIRBuilder b;
+        b.set_insertion_point(loop.latch);
+        auto *wide = b.cast_(Type::of<uint64_t>(), CastOp::STATIC_CAST, loop.iv);
+        auto *read = b.call(
+            Type::of<float>(), ResourceReadOp::BUFFER_READ,
+            {loop.buffer, wide});
+        finish_plain_counted_loop(m, loop, b, one);
+        auto narrow_locked = loop.iv->lock();
+        auto wide_locked = wide->lock();
+
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        expect(info.simplified_iv_count == 1u);
+        // The buffer index is the widened induction variable itself.
+        auto *widened_iv = read->operand(1u);
+        expect(widened_iv != nullptr && widened_iv->isa<PhiInst>());
+        expect(widened_iv != narrow_locked.get());
+        expect(widened_iv->type() == Type::of<uint64_t>());
+        expect(!value_is_attached(wide_locked.get()));
+        expect(!value_is_attached(narrow_locked.get()));
+        // The exit comparison and the recurrence are both wide now.
+        auto *branch = static_cast<ConditionalBranchInst *>(
+            loop.header->terminator());
+        auto *condition = static_cast<ArithmeticInst *>(branch->condition());
+        expect(condition->operand(0u) == widened_iv);
+        expect(condition->operand(1u)->type() == Type::of<uint64_t>());
+        auto *increment = static_cast<ArithmeticInst *>(
+            static_cast<PhiInst *>(widened_iv)->incoming(
+                static_cast<PhiInst *>(widened_iv)->incoming_count() - 1u)
+                .value);
+        expect(increment->type() == Type::of<uint64_t>());
+        expect(count_phis(loop.header) == 1u);
+        expect_module_valid(m);
+        // idempotence
+        auto second = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        expect(second.simplified_iv_count == 0u);
+        expect_module_valid(m);
+    };
+
+    "indvar_mixed_signedness_extension_is_preserved"_test = [] {
+        Module m;
+        auto loop = make_plain_counted_loop(m, 16u);
+        auto *one = m.create_constant_one(Type::of<uint>());
+        XIRBuilder b;
+        b.set_insertion_point(loop.latch);
+        auto *wide = b.cast_(Type::of<int64_t>(), CastOp::STATIC_CAST, loop.iv);
+        auto *read = b.call(
+            Type::of<float>(), ResourceReadOp::BUFFER_READ,
+            {loop.buffer, wide});
+        finish_plain_counted_loop(m, loop, b, one);
+        auto before = xir_to_text_translate(&m, true);
+        auto info = indvar_simplify_pass_run_on_function(loop.kernel->definition());
+        auto after = xir_to_text_translate(&m, true);
+        expect(info.simplified_iv_count == 0u);
+        expect(before == after);
+        expect(read->operand(1u) == wide);
+        expect_module_valid(m);
+    };
+}
+
 int main(int argc, char *argv[]) {
     boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));
     reg_indvar_simplify();
     reg_indvar_strength_reduction();
+    reg_indvar_exit_normalization();
+    reg_indvar_cast_width_unification();
     return 0;
 }

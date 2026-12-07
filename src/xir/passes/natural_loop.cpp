@@ -245,21 +245,42 @@ LoopBoundsInfo analyze_loop_bounds(const NaturalLoop &loop) noexcept {
         if (start == nullptr || recurrence == nullptr) { continue; }
         if (!recurrence->isa<ArithmeticInst>()) { continue; }
         auto *add = static_cast<ArithmeticInst *>(recurrence);
-        if (add->op() != ArithmeticOp::BINARY_ADD ||
-            add->operand_count() != 2u || add->type() != phi->type()) {
+        if (add->operand_count() != 2u || add->type() != phi->type()) {
             continue;
         }
         Value *stride_value = nullptr;
-        if (add->operand(0u) == phi) {
+        // `phi - C` is the same recurrence as `phi + (-C)`. `C - phi` is not a
+        // canonical induction and is rejected here.
+        auto negate_stride = false;
+        if (add->op() == ArithmeticOp::BINARY_ADD) {
+            if (add->operand(0u) == phi) {
+                stride_value = add->operand(1u);
+            } else if (add->operand(1u) == phi) {
+                stride_value = add->operand(0u);
+            } else {
+                continue;
+            }
+        } else if (add->op() == ArithmeticOp::BINARY_SUB &&
+                   add->operand(0u) == phi) {
             stride_value = add->operand(1u);
-        } else if (add->operand(1u) == phi) {
-            stride_value = add->operand(0u);
+            negate_stride = true;
         } else {
             continue;
         }
         int64_t stride = 0;
         auto stride_is_constant = decode_constant_int(stride_value, stride);
-        if (stride_is_constant && stride == 0) { continue; }
+        if (stride_is_constant) {
+            if (negate_stride) {
+                // Reject the single unrepresentable negation instead of
+                // overflowing the signed stride.
+                if (stride == std::numeric_limits<int64_t>::min()) { continue; }
+                stride = -stride;
+            }
+            if (stride == 0) { continue; }
+        } else if (negate_stride) {
+            // A symbolic `phi - x` is not expressible as an additive stride.
+            continue;
+        }
         info.induction_phi = phi;
         info.start_value = start;
         info.stride = stride;
@@ -269,14 +290,37 @@ LoopBoundsInfo analyze_loop_bounds(const NaturalLoop &loop) noexcept {
     if (info.induction_phi == nullptr) { return info; }
 
     // Extract the bound from the header's conditional branch condition:
-    // comparison(iv, bound) or comparison(bound, iv).
+    // comparison(iv, bound) or comparison(bound, iv). Scalar boolean negations
+    // on the condition are transparent for the continuation predicate and are
+    // peeled here so `.. _EQUAL`/`BINARY_NOT_EQUAL` exits can be normalized.
     auto *terminator = loop.header->terminator();
     if (terminator == nullptr ||
         !terminator->isa<ConditionalBranchInst>()) {
         info.induction_phi = nullptr;
         return info;
     }
-    auto *condition = static_cast<ConditionalBranchInst *>(terminator)->condition();
+    auto *branch = static_cast<ConditionalBranchInst *>(terminator);
+    auto *condition = branch->condition();
+    auto negated = false;
+    // Bounded so a malformed self-referential chain cannot spin.
+    for (auto depth = 0u; depth < 8u; ++depth) {
+        auto peeled = false;
+        if (condition != nullptr && condition->isa<ArithmeticInst>()) {
+            auto *not_inst = static_cast<ArithmeticInst *>(condition);
+            if (not_inst->op() == ArithmeticOp::UNARY_BIT_NOT &&
+                not_inst->operand_count() == 1u &&
+                not_inst->type() != nullptr && not_inst->type()->is_bool()) {
+                auto *operand = not_inst->operand(0u);
+                if (operand != nullptr && operand->type() != nullptr &&
+                    operand->type()->is_bool()) {
+                    condition = operand;
+                    negated = !negated;
+                    peeled = true;
+                }
+            }
+        }
+        if (!peeled) { break; }
+    }
     if (condition == nullptr || !condition->isa<ArithmeticInst>()) {
         info.induction_phi = nullptr;
         return info;
@@ -299,14 +343,15 @@ LoopBoundsInfo analyze_loop_bounds(const NaturalLoop &loop) noexcept {
     }
     info.comparison = cmp->op();
 
-    auto *branch = static_cast<ConditionalBranchInst *>(terminator);
     auto true_is_inside = loop.contains(branch->true_block());
     auto false_is_inside = loop.contains(branch->false_block());
     if (true_is_inside == false_is_inside) {
         info.induction_phi = nullptr;
         return info;
     }
-    info.continue_on_true = true_is_inside;
+    // Continuation polarity is reported for the *peeled comparison*: an odd
+    // number of boolean negations inverts which edge continues the loop.
+    info.continue_on_true = negated ? false_is_inside : true_is_inside;
     info.body_entry = true_is_inside ?
                           branch->true_block() :
                           branch->false_block();

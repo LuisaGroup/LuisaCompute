@@ -31,12 +31,15 @@
 #include <luisa/xir/passes/early_return_elimination.h>
 #include <luisa/xir/passes/fix_self_referential.h>
 #include <luisa/xir/passes/gvn.h>
+#include <luisa/xir/passes/hoist_constant_array.h>
 #include <luisa/xir/passes/if_conversion.h>
 #include <luisa/xir/passes/indvar_simplify.h>
 #include <luisa/xir/passes/inline.h>
 #include <luisa/xir/passes/licm.h>
 #include <luisa/xir/passes/local_load_elimination.h>
 #include <luisa/xir/passes/local_store_forward.h>
+#include <luisa/xir/passes/loop_deletion.h>
+#include <luisa/xir/passes/loop_rotation.h>
 #include <luisa/xir/passes/lower_ray_query_to_loop.h>
 #include <luisa/xir/passes/mem2reg.h>
 #include <luisa/xir/passes/pass_pipeline.h>
@@ -619,12 +622,20 @@ void verify_xir_or_error(
         auto i = xir::const_fold_pass_run_on_module(m, &r);
         return i.folded_inst_count > 0u;
     });
+    pipeline.add("hoist-constant-array", [](xir::Module *m, xir::PassReport &r) {
+        auto i = xir::hoist_constant_array_pass_run_on_module(m, &r);
+        return i.changed();
+    });
     pipeline.add("cvp", [](xir::Module *m, xir::PassReport &r) {
         auto i = xir::cvp_pass_run_on_module(m, &r);
         return i.replaced_inst_count > 0u;
     });
     pipeline.add("indvar-simplify", [](xir::Module *m, xir::PassReport &r) {
         auto i = xir::indvar_simplify_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+    pipeline.add("loop-deletion", [](xir::Module *m, xir::PassReport &r) {
+        auto i = xir::loop_deletion_pass_run_on_module(m, &r);
         return i.changed();
     });
     pipeline.add("div-rem-pairs", [](xir::Module *m, xir::PassReport &r) {
@@ -1062,10 +1073,30 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
             auto i = xir::const_fold_pass_run_on_module(m, &r);
             return i.folded_inst_count > 0u;
         });
-        // Reassociate after inlining exposes new CSE opportunities.
+        pipeline.add("hoist-constant-array", [](xir::Module *m, xir::PassReport &r) {
+            auto i = xir::hoist_constant_array_pass_run_on_module(m, &r);
+            return i.changed();
+        });
+        pipeline.add("cvp", [](xir::Module *m, xir::PassReport &r) {
+            auto i = xir::cvp_pass_run_on_module(m, &r);
+            return i.replaced_inst_count > 0u;
+        });
+        pipeline.add("indvar-simplify", [](xir::Module *m, xir::PassReport &r) {
+            auto i = xir::indvar_simplify_pass_run_on_module(m, &r);
+            return i.changed();
+        });
+        pipeline.add("loop-rotation", [](xir::Module *m, xir::PassReport &r) {
+            auto i = xir::loop_rotation_pass_run_on_module(m, &r);
+            return i.rotated_loop_count > 0u;
+        });
+        // Reassociate after inlining exposes new GVN/CSE opportunities.
         pipeline.add("reassociate", [](xir::Module *m, xir::PassReport &r) {
             auto i = xir::reassociate_pass_run_on_module(m, &r);
             return i.reassociated_inst_count > 0u;
+        });
+        pipeline.add("gvn", [](xir::Module *m, xir::PassReport &r) {
+            auto i = xir::gvn_pass_run_on_module(m, &r);
+            return i.changed();
         });
         pipeline.add("sccp", [](xir::Module *m, xir::PassReport &r) {
             auto i = xir::sccp_pass_run_on_module(m, &r);

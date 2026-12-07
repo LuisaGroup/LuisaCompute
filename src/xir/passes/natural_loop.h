@@ -50,6 +50,10 @@ struct LoopBoundsInfo {
     ArithmeticOp comparison{ArithmeticOp::BINARY_ADD};// actual comparison op found
     BasicBlock *body_entry{nullptr};
     BasicBlock *exit_block{nullptr};
+    // Whether `comparison_inst` continuing the loop is the value it evaluates
+    // to being *true*. Boolean negations on the branch condition are peeled
+    // before matching, so this is the effective polarity of
+    // `comparison_inst`, not of the raw branch condition.
     bool continue_on_true{false};
     bool induction_is_lhs{false};
     // True exactly when the executable continuation predicate is equivalent

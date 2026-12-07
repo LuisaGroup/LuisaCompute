@@ -1412,6 +1412,279 @@ void reg_algebraic_simplify() {
                    .simplified_inst_count == 0u);
         expect(report.entries().size() == 1u);
     };
+
+    // ---- Float2Int: exact integer-domain rewriting of float cast trees ----
+
+    "algsimpl_float2int_affine_index_expression_becomes_integer"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<uint32_t>());
+        auto *px = f->create_value_argument(Type::of<uint32_t>());
+        auto *py = f->create_value_argument(Type::of<uint32_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        uint32_t mask_v = 2047u;
+        float three_v = 3.0f, stride_v = 2048.0f, one_v = 1.0f;
+        auto *mask = m.create_constant(Type::of<uint32_t>(), &mask_v);
+        auto *three = m.create_constant(Type::of<float>(), &three_v);
+        auto *stride = m.create_constant(Type::of<float>(), &stride_v);
+        auto *one = m.create_constant(Type::of<float>(), &one_v);
+        auto *fx_bits = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_BIT_AND,
+                               {px, mask});
+        auto *fx = b.cast_(Type::of<float>(), xir::CastOp::STATIC_CAST, fx_bits);
+        auto *fy_bits = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_BIT_AND,
+                               {py, mask});
+        auto *fy = b.cast_(Type::of<float>(), xir::CastOp::STATIC_CAST, fy_bits);
+        auto *scaled_y = b.call(Type::of<float>(), ArithmeticOp::BINARY_MUL,
+                                {fy, stride});
+        auto *scaled_x = b.call(Type::of<float>(), ArithmeticOp::BINARY_MUL,
+                                {fx, three});
+        auto *sum = b.call(Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                           {scaled_y, scaled_x});
+        auto *biased = b.call(Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                              {sum, one});
+        auto *index = b.cast_(Type::of<uint32_t>(), xir::CastOp::STATIC_CAST, biased);
+        auto *ret = b.return_(index);
+
+        auto info = algebraic_simplify_pass_run_on_function(f);
+        expect(info.simplified_inst_count == 1u);
+        expect(ret->return_value() != index);
+        expect(ret->return_value()->type() == Type::of<uint32_t>());
+        size_t float_instructions = 0u;
+        f->traverse_instructions([&](Instruction *inst) noexcept {
+            if (inst->type() != nullptr && inst->type()->is_float32()) {
+                float_instructions++;
+            }
+        });
+        expect(float_instructions == 0u)
+            << "the whole tree must be rewritten into the integer domain";
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "algsimpl_float2int_signed_tree_rewrites_to_int32"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<int32_t>());
+        auto *x = f->create_value_argument(Type::of<int16_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        float three_v = 3.0f;
+        auto *three = m.create_constant(Type::of<float>(), &three_v);
+        auto *fx = b.cast_(Type::of<float>(), xir::CastOp::STATIC_CAST, x);
+        auto *negated = b.call(Type::of<float>(), ArithmeticOp::UNARY_MINUS, {fx});
+        auto *scaled = b.call(Type::of<float>(), ArithmeticOp::BINARY_MUL,
+                              {negated, three});
+        auto *sum = b.call(Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                           {scaled, fx});
+        auto *difference = b.call(Type::of<float>(), ArithmeticOp::BINARY_SUB,
+                                  {sum, fx});
+        auto *out = b.cast_(Type::of<int32_t>(), xir::CastOp::STATIC_CAST, difference);
+        auto *ret = b.return_(out);
+
+        auto info = algebraic_simplify_pass_run_on_function(f);
+        expect(info.simplified_inst_count == 1u);
+        expect(ret->return_value() != out);
+        expect(ret->return_value()->type() == Type::of<int32_t>());
+        size_t float_instructions = 0u;
+        f->traverse_instructions([&](Instruction *inst) noexcept {
+            if (inst->type() != nullptr && inst->type()->is_float32()) {
+                float_instructions++;
+            }
+        });
+        expect(float_instructions == 0u);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "algsimpl_float2int_float64_tree_rewrites_to_int64"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<int64_t>());
+        auto *x = f->create_value_argument(Type::of<int32_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        double two_v = 2.0;
+        auto *two = m.create_constant(Type::of<double>(), &two_v);
+        auto *fx = b.cast_(Type::of<double>(), xir::CastOp::STATIC_CAST, x);
+        auto *scaled = b.call(Type::of<double>(), ArithmeticOp::BINARY_MUL,
+                              {fx, two});
+        auto *out = b.cast_(Type::of<int64_t>(), xir::CastOp::STATIC_CAST, scaled);
+        auto *ret = b.return_(out);
+
+        auto info = algebraic_simplify_pass_run_on_function(f);
+        expect(info.simplified_inst_count == 1u);
+        expect(ret->return_value() != out);
+        expect(ret->return_value()->type() == Type::of<int64_t>());
+        size_t float_instructions = 0u;
+        f->traverse_instructions([&](Instruction *inst) noexcept {
+            if (inst->type() != nullptr &&
+                (inst->type()->is_float32() || inst->type()->is_float64())) {
+                float_instructions++;
+            }
+        });
+        expect(float_instructions == 0u) << "int32 -> double -> int64 is exact";
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    // BM-5b soundness oracle: a full 32-bit unsigned source can exceed 2^24, so
+    // `16777217` must round to `16777216` and the rewrite must not happen.
+    "algsimpl_float2int_rejects_out_of_range_uint32_source"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<uint32_t>());
+        auto *raw = f->create_value_argument(Type::of<uint32_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *fx = b.cast_(Type::of<float>(), xir::CastOp::STATIC_CAST, raw);
+        auto *out = b.cast_(Type::of<uint32_t>(), xir::CastOp::STATIC_CAST, fx);
+        auto *ret = b.return_(out);
+
+        auto info = algebraic_simplify_pass_run_on_function(f);
+        expect(info.simplified_inst_count == 0u);
+        expect(ret->return_value() == out);
+        expect(out->is_linked());
+        expect(fx->is_linked());
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "algsimpl_float2int_rejects_intermediate_overflow"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<uint32_t>());
+        auto *x = f->create_value_argument(Type::of<uint32_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        uint32_t mask_v = 65535u;
+        float stride_v = 1024.0f;
+        auto *mask = m.create_constant(Type::of<uint32_t>(), &mask_v);
+        auto *stride = m.create_constant(Type::of<float>(), &stride_v);
+        auto *masked = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_BIT_AND,
+                              {x, mask});
+        auto *fx = b.cast_(Type::of<float>(), xir::CastOp::STATIC_CAST, masked);
+        auto *scaled = b.call(Type::of<float>(), ArithmeticOp::BINARY_MUL,
+                              {fx, stride});
+        auto *out = b.cast_(Type::of<uint32_t>(), xir::CastOp::STATIC_CAST, scaled);
+        auto *ret = b.return_(out);
+
+        auto info = algebraic_simplify_pass_run_on_function(f);
+        expect(info.simplified_inst_count == 0u)
+            << "65535 * 1024 = 67107840 exceeds the 2^24 exactness limit";
+        expect(ret->return_value() == out);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "algsimpl_float2int_rejects_negative_value_cast_to_unsigned"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<uint32_t>());
+        auto *x = f->create_value_argument(Type::of<int8_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        float one_v = 1.0f;
+        auto *one = m.create_constant(Type::of<float>(), &one_v);
+        auto *fx = b.cast_(Type::of<float>(), xir::CastOp::STATIC_CAST, x);
+        auto *biased = b.call(Type::of<float>(), ArithmeticOp::BINARY_SUB,
+                              {fx, one});
+        auto *out = b.cast_(Type::of<uint32_t>(), xir::CastOp::STATIC_CAST, biased);
+        auto *ret = b.return_(out);
+
+        auto info = algebraic_simplify_pass_run_on_function(f);
+        expect(info.simplified_inst_count == 0u);
+        expect(ret->return_value() == out);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "algsimpl_float2int_rejects_non_integer_float_constant"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<uint32_t>());
+        auto *x = f->create_value_argument(Type::of<uint32_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        uint32_t mask_v = 255u;
+        float fraction_v = 1.5f;
+        auto *mask = m.create_constant(Type::of<uint32_t>(), &mask_v);
+        auto *fraction = m.create_constant(Type::of<float>(), &fraction_v);
+        auto *masked = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_BIT_AND,
+                              {x, mask});
+        auto *fx = b.cast_(Type::of<float>(), xir::CastOp::STATIC_CAST, masked);
+        auto *biased = b.call(Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                              {fx, fraction});
+        auto *out = b.cast_(Type::of<uint32_t>(), xir::CastOp::STATIC_CAST, biased);
+        auto *ret = b.return_(out);
+
+        auto info = algebraic_simplify_pass_run_on_function(f);
+        expect(info.simplified_inst_count == 0u);
+        expect(ret->return_value() == out);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "algsimpl_float2int_rejects_half_precision_source"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<int32_t>());
+        auto *x = f->create_value_argument(Type::of<int16_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *fx = b.cast_(Type::of<half>(), xir::CastOp::STATIC_CAST, x);
+        auto *out = b.cast_(Type::of<int32_t>(), xir::CastOp::STATIC_CAST, fx);
+        auto *ret = b.return_(out);
+
+        auto info = algebraic_simplify_pass_run_on_function(f);
+        expect(info.simplified_inst_count == 0u)
+            << "float16 has no 24-bit significand contract";
+        expect(ret->return_value() == out);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "algsimpl_float2int_rejects_annotated_cast"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<uint32_t>());
+        auto *x = f->create_value_argument(Type::of<uint32_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        uint32_t mask_v = 2047u;
+        auto *mask = m.create_constant(Type::of<uint32_t>(), &mask_v);
+        auto *masked = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_BIT_AND,
+                              {x, mask});
+        auto *fx = b.cast_(Type::of<float>(), xir::CastOp::STATIC_CAST, masked);
+        auto *out = b.cast_(Type::of<uint32_t>(), xir::CastOp::STATIC_CAST, fx);
+        out->set_location("float2int_metadata.cpp", 7);
+        auto *ret = b.return_(out);
+
+        auto info = algebraic_simplify_pass_run_on_function(f);
+        expect(info.simplified_inst_count == 0u);
+        expect(ret->return_value() == out);
+        expect(out->find_metadata<LocationMD>() != nullptr);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "algsimpl_float2int_is_idempotent"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<uint32_t>());
+        auto *x = f->create_value_argument(Type::of<uint32_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        uint32_t mask_v = 1023u;
+        float two_v = 2.0f;
+        auto *mask = m.create_constant(Type::of<uint32_t>(), &mask_v);
+        auto *two = m.create_constant(Type::of<float>(), &two_v);
+        auto *masked = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_BIT_AND,
+                              {x, mask});
+        auto *fx = b.cast_(Type::of<float>(), xir::CastOp::STATIC_CAST, masked);
+        auto *scaled = b.call(Type::of<float>(), ArithmeticOp::BINARY_MUL,
+                              {fx, two});
+        auto *out = b.cast_(Type::of<uint32_t>(), xir::CastOp::STATIC_CAST, scaled);
+        b.return_(out);
+
+        auto first = algebraic_simplify_pass_run_on_function(f);
+        expect(first.simplified_inst_count == 1u);
+        expect(xir_verify_module(&m).succeeded());
+        auto second = algebraic_simplify_pass_run_on_function(f);
+        expect(second.simplified_inst_count == 0u);
+        expect(xir_verify_module(&m).succeeded());
+    };
 }
 
 // ---- fast_math_simplify ----
@@ -4693,6 +4966,473 @@ void reg_cvp() {
         }
         auto info = cvp_pass_run_on_module(&m);
         expect(info.replaced_inst_count == 0u);
+    };
+
+    // ---- edge-sensitive interval propagation ----
+
+    "cvp_nested_less_folds_inner_upper_bound_to_true"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<int>());
+        auto *index = f->create_value_argument(Type::of<int>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        int32_t ten_v = 10, twenty_v = 20;
+        auto *ten = m.create_constant(Type::of<int>(), &ten_v);
+        auto *twenty = m.create_constant(Type::of<int>(), &twenty_v);
+        auto *outer_condition = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_LESS, {index, ten});
+        auto *outer = b.if_(outer_condition);
+        auto *outer_true = outer->create_true_block();
+        auto *outer_false = outer->create_false_block();
+        auto *outer_merge = outer->create_merge_block();
+        b.set_insertion_point(outer_true);
+        auto *inner_condition = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_LESS, {index, twenty});
+        auto *inner = b.if_(inner_condition);
+        auto *inner_true = inner->create_true_block();
+        auto *inner_false = inner->create_false_block();
+        auto *inner_merge = inner->create_merge_block();
+        b.set_insertion_point(inner_true);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_false);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_merge);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_false);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_merge);
+        b.return_(m.create_constant_zero(Type::of<int>()));
+
+        auto info = cvp_pass_run_on_function(f);
+        expect(info.replaced_inst_count == 1u);
+        expect(inner->condition()->isa<Constant>());
+        expect(static_cast<Constant *>(inner->condition())->as<bool>());
+        expect(outer->condition() == outer_condition)
+            << "the outer comparison is not dominated by its own taken edge";
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "cvp_nested_less_folds_inner_lower_bound_to_false"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<int>());
+        auto *index = f->create_value_argument(Type::of<int>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        int32_t ten_v = 10;
+        auto *ten = m.create_constant(Type::of<int>(), &ten_v);
+        auto *outer_condition = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_GREATER_EQUAL, {index, ten});
+        auto *outer = b.if_(outer_condition);
+        auto *outer_true = outer->create_true_block();
+        auto *outer_false = outer->create_false_block();
+        auto *outer_merge = outer->create_merge_block();
+        b.set_insertion_point(outer_true);
+        auto *inner_condition = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_LESS, {index, ten});
+        auto *inner = b.if_(inner_condition);
+        auto *inner_true = inner->create_true_block();
+        auto *inner_false = inner->create_false_block();
+        auto *inner_merge = inner->create_merge_block();
+        b.set_insertion_point(inner_true);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_false);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_merge);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_false);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_merge);
+        b.return_(m.create_constant_zero(Type::of<int>()));
+
+        auto info = cvp_pass_run_on_function(f);
+        expect(info.replaced_inst_count == 1u);
+        expect(inner->condition()->isa<Constant>());
+        expect(!static_cast<Constant *>(inner->condition())->as<bool>());
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "cvp_nested_bounds_narrow_interval_to_a_point"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<int>());
+        auto *index = f->create_value_argument(Type::of<int>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        int32_t five_v = 5;
+        auto *five = m.create_constant(Type::of<int>(), &five_v);
+        auto *sink = b.alloca_local(Type::of<int>());
+        b.store(sink, m.create_constant_zero(Type::of<int>()));
+        auto *outer_condition = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_GREATER_EQUAL, {index, five});
+        auto *outer = b.if_(outer_condition);
+        auto *outer_true = outer->create_true_block();
+        auto *outer_false = outer->create_false_block();
+        auto *outer_merge = outer->create_merge_block();
+        b.set_insertion_point(outer_true);
+        auto *inner_condition = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_LESS_EQUAL, {index, five});
+        auto *inner = b.if_(inner_condition);
+        auto *inner_true = inner->create_true_block();
+        auto *inner_false = inner->create_false_block();
+        auto *inner_merge = inner->create_merge_block();
+        b.set_insertion_point(inner_true);
+        auto *sum = b.call(Type::of<int>(), ArithmeticOp::BINARY_ADD,
+                           {index, m.create_constant_one(Type::of<int>())});
+        b.store(sink, sum);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_false);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_merge);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_false);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_merge);
+        b.return_(b.load(Type::of<int>(), sink));
+
+        auto info = cvp_pass_run_on_function(f);
+        expect(info.replaced_inst_count == 1u);
+        expect(sum->operand(0u) == five);
+        expect(inner->condition() == inner_condition)
+            << "the inner bound alone does not prove the inner condition";
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    // BM-2a shape: `if (px < w & py < h) { if (px < w) ... }` where `w` is a
+    // runtime argument, so only the relational fact can prove the inner test.
+    "cvp_relational_and_decomposition_proves_inner_comparisons"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<void>());
+        auto *px = f->create_value_argument(Type::of<int>());
+        auto *py = f->create_value_argument(Type::of<int>());
+        auto *w = f->create_value_argument(Type::of<int>());
+        auto *h = f->create_value_argument(Type::of<int>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *sink = b.alloca_local(Type::of<bool>());
+        b.store(sink, m.create_constant_zero(Type::of<bool>()));
+        auto *lt_x = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {px, w});
+        auto *lt_y = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {py, h});
+        auto *both = b.call(Type::of<bool>(), ArithmeticOp::BINARY_BIT_AND,
+                            {lt_x, lt_y});
+        auto *outer = b.if_(both);
+        auto *outer_true = outer->create_true_block();
+        auto *outer_false = outer->create_false_block();
+        auto *outer_merge = outer->create_merge_block();
+        b.set_insertion_point(outer_true);
+        auto *again = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {px, w});
+        auto *again_store = b.store(sink, again);
+        auto *contradiction = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_GREATER_EQUAL, {px, w});
+        auto *contradiction_store = b.store(sink, contradiction);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_false);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_merge);
+        b.return_void();
+
+        auto info = cvp_pass_run_on_function(f);
+        expect(info.replaced_inst_count == 2u);
+        expect(again_store->value()->isa<Constant>());
+        expect(static_cast<Constant *>(again_store->value())->as<bool>());
+        expect(contradiction_store->value()->isa<Constant>());
+        expect(!static_cast<Constant *>(contradiction_store->value())->as<bool>());
+        expect(outer->condition() == both);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "cvp_relational_or_decomposition_proves_false_operands"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<void>());
+        auto *index = f->create_value_argument(Type::of<int>());
+        auto *limit = f->create_value_argument(Type::of<int>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *sink = b.alloca_local(Type::of<bool>());
+        b.store(sink, m.create_constant_zero(Type::of<bool>()));
+        auto *below = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {index, limit});
+        auto *above = b.call(Type::of<bool>(), ArithmeticOp::BINARY_GREATER, {index, limit});
+        auto *either = b.call(Type::of<bool>(), ArithmeticOp::BINARY_BIT_OR,
+                              {below, above});
+        auto *outer = b.if_(either);
+        auto *outer_true = outer->create_true_block();
+        auto *outer_false = outer->create_false_block();
+        auto *outer_merge = outer->create_merge_block();
+        // The false edge of `below | above` implies both operands are false.
+        b.set_insertion_point(outer_true);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_false);
+        auto *recheck_lower = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_GREATER_EQUAL, {index, limit});
+        auto *recheck_lower_store = b.store(sink, recheck_lower);
+        auto *recheck_upper = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_LESS_EQUAL, {index, limit});
+        auto *recheck_upper_store = b.store(sink, recheck_upper);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_merge);
+        b.return_void();
+
+        auto info = cvp_pass_run_on_function(f);
+        expect(info.replaced_inst_count == 2u);
+        expect(recheck_lower_store->value()->isa<Constant>());
+        expect(static_cast<Constant *>(recheck_lower_store->value())->as<bool>())
+            << "`index < limit` false implies `index >= limit`";
+        expect(recheck_upper_store->value()->isa<Constant>());
+        expect(static_cast<Constant *>(recheck_upper_store->value())->as<bool>())
+            << "`index > limit` false implies `index <= limit`";
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    // ---- switch / indexed-branch case propagation ----
+
+    "cvp_switch_exclusive_case_replaces_selector_with_label"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<uint32_t>());
+        auto *selector = f->create_value_argument(Type::of<uint32_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *sink = b.alloca_local(Type::of<uint32_t>());
+        b.store(sink, m.create_constant_zero(Type::of<uint32_t>()));
+        auto *sw = b.switch_(selector);
+        auto *case_zero = sw->create_case_block(0u);
+        auto *case_one = sw->create_case_block(1u);
+        auto *default_block = sw->create_default_block();
+        auto *merge = sw->create_merge_block();
+        b.set_insertion_point(case_zero);
+        auto *sum = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                           {selector, m.create_constant_one(Type::of<uint32_t>())});
+        auto *sum_store = b.store(sink, sum);
+        b.br(merge);
+        b.set_insertion_point(case_one);
+        b.br(merge);
+        b.set_insertion_point(default_block);
+        b.br(merge);
+        b.set_insertion_point(merge);
+        auto *loaded = b.load(Type::of<uint32_t>(), sink);
+        b.return_(loaded);
+
+        auto info = cvp_pass_run_on_function(f);
+        expect(info.replaced_inst_count == 1u);
+        expect(sum_store->value() == sum);
+        expect(sum->operand(0u)->isa<Constant>());
+        expect(static_cast<Constant *>(sum->operand(0u))->as<uint32_t>() == 0u);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "cvp_switch_shared_case_target_is_not_propagated"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<uint32_t>());
+        auto *selector = f->create_value_argument(Type::of<uint32_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *sink = b.alloca_local(Type::of<uint32_t>());
+        b.store(sink, m.create_constant_zero(Type::of<uint32_t>()));
+        auto *sw = b.switch_(selector);
+        auto *shared = sw->create_case_block(0u);
+        sw->add_case(1u, shared);
+        auto *default_block = sw->create_default_block();
+        auto *merge = sw->create_merge_block();
+        b.set_insertion_point(shared);
+        auto *sum = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                           {selector, m.create_constant_one(Type::of<uint32_t>())});
+        b.store(sink, sum);
+        b.br(merge);
+        b.set_insertion_point(default_block);
+        b.br(merge);
+        b.set_insertion_point(merge);
+        auto *loaded = b.load(Type::of<uint32_t>(), sink);
+        b.return_(loaded);
+
+        auto info = cvp_pass_run_on_function(f);
+        expect(info.replaced_inst_count == 0u)
+            << "two distinct labels reach the same block, so neither value holds";
+        expect(sum->operand(0u) == selector);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "cvp_indexed_branch_exclusive_case_replaces_selector"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<void>());
+        auto *selector = f->create_value_argument(Type::of<int>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *sink = b.alloca_local(Type::of<int>());
+        b.store(sink, m.create_constant_zero(Type::of<int>()));
+        auto *indexed = b.indexed_branch(selector);
+        auto *case_block = indexed->create_case_block(7u);
+        auto *default_block = indexed->create_default_block();
+        b.set_insertion_point(case_block);
+        auto *sum = b.call(Type::of<int>(), ArithmeticOp::BINARY_ADD,
+                           {selector, m.create_constant_one(Type::of<int>())});
+        b.store(sink, sum);
+        b.return_void();
+        b.set_insertion_point(default_block);
+        b.return_void();
+
+        auto info = cvp_pass_run_on_function(f);
+        expect(info.replaced_inst_count == 1u);
+        expect(sum->operand(0u)->isa<Constant>());
+        expect(static_cast<Constant *>(sum->operand(0u))->as<int>() == 7);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    // ---- conditional branch edges ----
+
+    "cvp_conditional_branch_edge_folds_dominated_comparison"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<void>());
+        auto *index = f->create_value_argument(Type::of<int>());
+        auto *body = f->create_body_block();
+        auto *taken = f->create_basic_block();
+        auto *merge = f->create_basic_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *sink = b.alloca_local(Type::of<bool>());
+        b.store(sink, m.create_constant_zero(Type::of<bool>()));
+        int32_t ten_v = 10;
+        auto *ten = m.create_constant(Type::of<int>(), &ten_v);
+        auto *condition = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+                                 {index, ten});
+        b.cond_br(condition, taken, merge);
+        b.set_insertion_point(taken);
+        auto *contradiction = b.call(Type::of<bool>(),
+                                     ArithmeticOp::BINARY_GREATER_EQUAL,
+                                     {index, ten});
+        auto *contradiction_store = b.store(sink, contradiction);
+        b.br(merge);
+        b.set_insertion_point(merge);
+        b.return_void();
+
+        auto info = cvp_pass_run_on_function(f);
+        expect(info.replaced_inst_count == 1u);
+        expect(contradiction_store->value()->isa<Constant>());
+        expect(!static_cast<Constant *>(contradiction_store->value())->as<bool>());
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "cvp_phi_incoming_from_dominated_block_is_replaced"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<int>());
+        auto *index = f->create_value_argument(Type::of<int>());
+        auto *flag = f->create_value_argument(Type::of<bool>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *sink = b.alloca_local(Type::of<int>());
+        b.store(sink, m.create_constant_zero(Type::of<int>()));
+        int32_t answer_v = 42;
+        auto *answer = m.create_constant(Type::of<int>(), &answer_v);
+        auto *condition = b.call(Type::of<bool>(), ArithmeticOp::BINARY_EQUAL,
+                                 {index, answer});
+        auto *outer = b.if_(condition);
+        auto *outer_true = outer->create_true_block();
+        auto *outer_false = outer->create_false_block();
+        auto *outer_merge = outer->create_merge_block();
+        b.set_insertion_point(outer_true);
+        auto *inner = b.if_(flag);
+        auto *inner_true = inner->create_true_block();
+        auto *inner_false = inner->create_false_block();
+        auto *inner_merge = inner->create_merge_block();
+        b.set_insertion_point(inner_true);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_false);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_merge);
+        auto *phi = b.phi(Type::of<int>(), {{index, inner_true}, {index, inner_false}});
+        b.store(sink, phi);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_false);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_merge);
+        auto *loaded = b.load(Type::of<int>(), sink);
+        b.return_(loaded);
+
+        auto info = cvp_pass_run_on_function(f);
+        expect(info.replaced_inst_count == 2u)
+            << "both incoming edges are dominated by the `index == 42` scope";
+        expect(phi->incoming(0u).value->isa<Constant>());
+        expect(phi->incoming(1u).value->isa<Constant>());
+        expect(static_cast<Constant *>(phi->incoming(0u).value)->as<int>() == 42);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "cvp_does_not_replace_out_of_scope_phi_incoming"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<int>());
+        auto *index = f->create_value_argument(Type::of<int>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        int32_t answer_v = 42;
+        auto *answer = m.create_constant(Type::of<int>(), &answer_v);
+        auto *condition = b.call(Type::of<bool>(), ArithmeticOp::BINARY_EQUAL,
+                                 {index, answer});
+        auto *if_inst = b.if_(condition);
+        auto *taken = if_inst->create_true_block();
+        auto *other = if_inst->create_false_block();
+        auto *merge = if_inst->create_merge_block();
+        b.set_insertion_point(taken);
+        b.br(merge);
+        b.set_insertion_point(other);
+        b.br(merge);
+        b.set_insertion_point(merge);
+        auto *phi = b.phi(Type::of<int>(), {{index, taken}, {index, other}});
+        b.return_(phi);
+
+        auto info = cvp_pass_run_on_function(f);
+        expect(info.replaced_inst_count == 0u)
+            << "the merge block is not dominated by either arm";
+        expect(phi->incoming(0u).value == index);
+        expect(phi->incoming(1u).value == index);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "cvp_is_idempotent_and_verifier_clean"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<int>());
+        auto *index = f->create_value_argument(Type::of<int>());
+        auto *body = f->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        int32_t ten_v = 10, twenty_v = 20;
+        auto *ten = m.create_constant(Type::of<int>(), &ten_v);
+        auto *twenty = m.create_constant(Type::of<int>(), &twenty_v);
+        auto *outer_condition = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+                                       {index, ten});
+        auto *outer = b.if_(outer_condition);
+        auto *outer_true = outer->create_true_block();
+        auto *outer_false = outer->create_false_block();
+        auto *outer_merge = outer->create_merge_block();
+        b.set_insertion_point(outer_true);
+        auto *inner_condition = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+                                       {index, twenty});
+        auto *inner = b.if_(inner_condition);
+        auto *inner_true = inner->create_true_block();
+        auto *inner_false = inner->create_false_block();
+        auto *inner_merge = inner->create_merge_block();
+        b.set_insertion_point(inner_true);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_false);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_merge);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_false);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_merge);
+        b.return_(m.create_constant_zero(Type::of<int>()));
+
+        auto first = cvp_pass_run_on_function(f);
+        expect(first.changed());
+        expect(xir_verify_module(&m).succeeded());
+        auto second = cvp_pass_run_on_function(f);
+        expect(!second.changed());
+        expect(xir_verify_module(&m).succeeded());
     };
 }
 

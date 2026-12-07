@@ -1061,19 +1061,32 @@ struct SimpleLoopHeaderShape {
             }
             auto *exit_arm = true_exits ? true_block : false_block;
             auto *continue_arm = true_exits ? false_block : true_block;
-            // After CFG simplification a `$while` loop's `IfInst` often folds
-            // the empty passthrough arm straight into `if_merge`
-            // (`continue_arm == if_merge`). Accept both the folded and unfolded
-            // single-passthrough forms.
-            if (continue_arm != if_merge &&
-                !is_branch_to(continue_arm, if_merge)) {
-                return fail("simple loop header if has no passthrough arm");
-            }
             shape.exit_on_true = true_exits;
             shape.exit_stub = exit_arm == merge ? nullptr : exit_arm;
-            shape.passthrough_arm =
-                continue_arm == if_merge ? nullptr : continue_arm;
-            shape.continue_entry = if_merge;
+            if (exit_arm == if_merge) {
+                // After `indvar_simplify` canonicalizes `!(k != N)` into
+                // `k < N`, `restructure_cfg` places the loop body directly in
+                // `continue_arm` (ending in `continue`) and folds the break
+                // arm into `if_merge` (`exit_arm == if_merge`).
+                if (continue_arm == nullptr || continue_arm == body ||
+                    continue_arm == merge || continue_arm == if_merge) {
+                    return fail("simple loop header if has invalid continue arm");
+                }
+                shape.passthrough_arm = nullptr;
+                shape.continue_entry = continue_arm;
+            } else {
+                // After CFG simplification a `$while` loop's `IfInst` often
+                // folds the empty passthrough arm straight into `if_merge`
+                // (`continue_arm == if_merge`). Accept both the folded and
+                // unfolded single-passthrough forms.
+                if (continue_arm != if_merge &&
+                    !is_branch_to(continue_arm, if_merge)) {
+                    return fail("simple loop header if has no passthrough arm");
+                }
+                shape.passthrough_arm =
+                    continue_arm == if_merge ? nullptr : continue_arm;
+                shape.continue_entry = if_merge;
+            }
             shape.condition = if_inst->condition();
             break;
         }

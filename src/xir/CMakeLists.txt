@@ -133,10 +133,12 @@ set(LUISA_COMPUTE_XIR_SOURCES
         passes/scalarizer.cpp
         passes/inline.cpp
         passes/natural_loop.cpp
+        passes/loop_deletion.cpp
         passes/loop_fusion.cpp
         passes/loop_rotation.cpp
         passes/loop_unswitch.cpp
         passes/loop_vectorization.cpp
+        passes/hoist_constant_array.cpp
         passes/slp_vectorization.cpp
         passes/lower_break_continue.cpp
         passes/destructure_cfg.cpp

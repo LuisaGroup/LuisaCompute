@@ -3447,4 +3447,51 @@ int main(int argc, char *argv[]) {
             expect(!Options::from_environment().enable_loop_unroll);
         }
     };
+
+    "spirv_loop_control_accepts_simple_loop_with_folded_exit_merge"_test = [] {
+        // Canonical post-indvar-simplify `$while (k < 8u)` shape produced by
+        // `restructure_cfg`: `if (k < 8u)` runs the loop body directly in
+        // `then` (ending in `continue header`) while `else == if_merge` holds
+        // `break merge`.
+        xir::Module module;
+        auto *kernel = module.create_kernel();
+        auto *entry = kernel->create_body_block();
+        xir::XIRBuilder b;
+        b.set_insertion_point(entry);
+        auto *loop = b.simple_loop();
+        auto *header = loop->create_body_block();
+        auto *merge = loop->create_merge_block();
+
+        auto zero = uint32_t{0u};
+        auto one = uint32_t{1u};
+        auto eight = uint32_t{8u};
+        auto *c0 = module.create_constant(Type::of<uint32_t>(), &zero);
+        auto *c1 = module.create_constant(Type::of<uint32_t>(), &one);
+        auto *c8 = module.create_constant(Type::of<uint32_t>(), &eight);
+
+        b.set_insertion_point(header);
+        auto *iv = b.phi(Type::of<uint32_t>(), {{c0, entry}});
+        auto *cmp = b.call(Type::of<bool>(), xir::ArithmeticOp::BINARY_LESS, {iv, c8});
+        auto *if_inst = b.if_(cmp);
+        auto *body_arm = if_inst->create_true_block();
+        auto *if_merge = if_inst->create_merge_block();
+        if_inst->set_false_target(if_merge);
+
+        b.set_insertion_point(body_arm);
+        auto *next = b.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_ADD, {iv, c1});
+        iv->add_incoming(next, body_arm);
+        b.continue_(header);
+
+        b.set_insertion_point(if_merge);
+        b.break_(merge);
+
+        b.set_insertion_point(merge);
+        b.return_void();
+
+        auto decision = lc::spirv::plan_spirv_loop_control(
+            loop, lc::spirv::ControlFlowOptimizationPlan::Options{});
+        expect(decision.unroll()) << decision.reason.c_str();
+        expect(eq(decision.trip_count, 8u));
+        expect(decision.mask == spv::LoopControlMask::Unroll);
+    };
 }
