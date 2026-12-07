@@ -256,6 +256,18 @@ end)
     test_proj("test_spirv_integer_numeric_boundaries", "unit/ext/test_spirv_integer_numeric_boundaries.cpp", false, function()
         add_deps("lc-spirv")
     end)
+    -- GPU benchmark + soundness-oracle suite for the SPIR-V optimization passes
+    -- (opt_passes/BENCHMARK_PLAN.md §2, twelve cases). It is registered here, next
+    -- to the other targets that link `lc-spirv`, because the optional static
+    -- SPIR-V opcode census compiles each kernel's AST through
+    -- lc::spirv::SpirvCodegenEntry::compile_spirv(). Without `lc-spirv` the same
+    -- source still builds (see the fallback registration in the benchmark
+    -- section): only the static inspection is compiled out.
+    -- Run with `xmake run benchmark_spirv_opt_passes vk --samples 30 --batch 20`.
+    test_proj("benchmark_spirv_opt_passes", "benchmark/benchmark_spirv_opt_passes.cpp", false, function()
+        add_deps("lc-spirv")
+        add_defines("LUISA_BENCHMARK_HAS_SPIRV_CODEGEN=1")
+    end)
     if has_config('lc_vk_backend_use_xir_spirv') then
         test_proj("test_spirv_bindless_xir_usage", "unit/ext/test_spirv_bindless_xir_usage.cpp", false, function()
             add_deps("lc-spirv")
@@ -552,6 +564,17 @@ end)
 -- source/compiler opt-in of whoever measures, not a supported build configuration,
 -- which is why there is no option/define for it here.
 test_proj("benchmark_vk_shader_compile", "benchmark/benchmark_vk_shader_compile.cpp")
+-- Offline fallback for the SPIR-V pass suite: without the Vulkan native XIR ->
+-- SPIR-V route there is no `lc-spirv` to link, so this registration keeps the
+-- target buildable everywhere. The suite's static SPIR-V census is then compiled
+-- out (no LUISA_BENCHMARK_HAS_SPIRV_CODEGEN) and only the GPU benchmarks and the
+-- correctness oracles run; the `lc-spirv` registration above is the full build.
+-- Run with `xmake run benchmark_spirv_opt_passes vk --samples 30 --batch 20`.
+if not (has_config("lc_vk_backend") and
+        (has_config("lc_vk_backend_use_xir_spirv") or
+         has_config("lc_vk_backend_use_ast_llvm_spirv"))) then
+    test_proj("benchmark_spirv_opt_passes", "benchmark/benchmark_spirv_opt_passes.cpp")
+end
 -- `benchmark_procedural_ray_query <dx|cuda|vk> [--rounds N] [--width W] [--height H]
   --  [--workload zoo|many|shadow|bounce]` reports ms and Mray/s per workload.
   test_proj("benchmark_procedural_ray_query", "benchmark/benchmark_procedural_ray_query.cpp")

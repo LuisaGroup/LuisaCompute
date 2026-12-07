@@ -530,6 +530,22 @@ luisa_compute_add_test(benchmark_part2_verify benchmark/benchmark_part2_verify.c
 # source/compiler opt-in of whoever measures, not a supported build configuration,
 # which is why there is no option/define for it here.
 luisa_compute_add_test(benchmark_vk_shader_compile benchmark/benchmark_vk_shader_compile.cpp)
+# GPU benchmark + soundness-oracle suite for the SPIR-V optimization passes
+# (opt_passes/BENCHMARK_PLAN.md §2, twelve cases). Needs a GPU device, so it is not
+# CTest-registered: benchmark_spirv_opt_passes <vk|dx|cuda> [--case NAME]
+# [--samples N] [--batch N] [--warmup N] [--json PATH] [--skip-static]
+# [--verify-only]. The optional static SPIR-V opcode census compiles each kernel's
+# AST through lc::spirv::SpirvCodegenEntry::compile_spirv(), so it is linked only
+# when luisa-compute-spirv exists; the source compiles either way and reports the
+# static columns as unavailable without it.
+luisa_compute_add_test(benchmark_spirv_opt_passes benchmark/benchmark_spirv_opt_passes.cpp)
+if (TARGET luisa-compute-spirv)
+    target_link_libraries(benchmark_spirv_opt_passes PRIVATE luisa-compute-spirv)
+    target_compile_definitions(benchmark_spirv_opt_passes PRIVATE LUISA_BENCHMARK_HAS_SPIRV_CODEGEN=1)
+endif ()
+if (MSVC)
+    target_compile_options(benchmark_spirv_opt_passes PRIVATE /bigobj)
+endif ()
 # benchmark_procedural_ray_query <dx|cuda|vk> [--rounds N] [--width W] [--height H] [--workload name]
 luisa_compute_add_test(benchmark_procedural_ray_query benchmark/benchmark_procedural_ray_query.cpp)
 # Plan P5.1: ordered batch shader compilation (worker pool, per-request tickets,
