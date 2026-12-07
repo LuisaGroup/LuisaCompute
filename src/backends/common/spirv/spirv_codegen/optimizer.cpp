@@ -207,8 +207,18 @@ void register_full_convergence_safe_passes(spvtools::Optimizer &optimizer,
                   spvtools::CreateRedundancyEliminationPass());
     register_pass(optimizer, report, "combine-access-chains",
                   spvtools::CreateCombineAccessChainsPass());
+    // Wave 2a (B01): reuse a dominating load instead of re-issuing it when
+    // nothing in between can have written the location. Runs before the
+    // value-level cleanup so the redundant loads never reach it.
+    register_pass(optimizer, report, "load-cse",
+                  spvtools::CreateLoadCSEPass());
     register_pass(optimizer, report, "simplification",
                   spvtools::CreateSimplificationPass());
+    // Wave 2a (A13): drop the integer computations whose demanded bits are all
+    // known to be zero. Runs after `simplification` so the folded masks and
+    // shifts above are already in their cheapest form.
+    register_pass(optimizer, report, "bit-tracking-dce",
+                  spvtools::CreateBitTrackingDCEPass());
     register_pass(optimizer, report, "scalar-replacement",
                   spvtools::CreateScalarReplacementPass());
     register_pass(optimizer, report, "local-access-chain-convert",
@@ -244,6 +254,13 @@ void register_full_convergence_safe_passes(spvtools::Optimizer &optimizer,
                   spvtools::CreateIfConversionPass());
     register_pass(optimizer, report, "copy-propagate-arrays",
                   spvtools::CreateCopyPropagateArraysPass());
+    // Wave 2a (A08): a store that a later same-type store in the same block
+    // completely overwrites is dead. Runs after `copy-propagate-arrays` (which
+    // is what materializes most of the copy and zero-initialization stores) and
+    // before `reduce-load-size`, so the dead stores never feed a load that gets
+    // narrowed.
+    register_pass(optimizer, report, "dead-store-elim",
+                  spvtools::CreateDeadStoreElimPass());
     register_pass(optimizer, report, "reduce-load-size",
                   spvtools::CreateReduceLoadSizePass());
     register_pass(optimizer, report, "adce",
@@ -314,8 +331,18 @@ void register_compute_passes(spvtools::Optimizer &optimizer,
                   spvtools::CreateRedundancyEliminationPass());
     register_pass(optimizer, report, "combine-access-chains",
                   spvtools::CreateCombineAccessChainsPass());
+    // Wave 2a (B01): reuse a dominating load instead of re-issuing it when
+    // nothing in between can have written the location. Runs before the
+    // value-level cleanup so the redundant loads never reach it.
+    register_pass(optimizer, report, "load-cse",
+                  spvtools::CreateLoadCSEPass());
     register_pass(optimizer, report, "simplification",
                   spvtools::CreateSimplificationPass());
+    // Wave 2a (A13): drop the integer computations whose demanded bits are all
+    // known to be zero. Runs after `simplification` so the folded masks and
+    // shifts above are already in their cheapest form.
+    register_pass(optimizer, report, "bit-tracking-dce",
+                  spvtools::CreateBitTrackingDCEPass());
     register_pass(optimizer, report, "scalar-replacement",
                   spvtools::CreateScalarReplacementPass(sroa_limit));
     register_pass(optimizer, report, "local-access-chain-convert",
@@ -351,6 +378,13 @@ void register_compute_passes(spvtools::Optimizer &optimizer,
                   spvtools::CreateIfConversionPass());
     register_pass(optimizer, report, "copy-propagate-arrays",
                   spvtools::CreateCopyPropagateArraysPass());
+    // Wave 2a (A08): a store that a later same-type store in the same block
+    // completely overwrites is dead. Runs after `copy-propagate-arrays` (which
+    // is what materializes most of the copy and zero-initialization stores) and
+    // before `reduce-load-size`, so the dead stores never feed a load that gets
+    // narrowed.
+    register_pass(optimizer, report, "dead-store-elim",
+                  spvtools::CreateDeadStoreElimPass());
     register_pass(optimizer, report, "reduce-load-size",
                   spvtools::CreateReduceLoadSizePass());
     register_pass(optimizer, report, "adce",

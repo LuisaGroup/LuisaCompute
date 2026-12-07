@@ -484,6 +484,18 @@ create_spirv_codegen_post_restructure_pipeline() noexcept {
         }
         return false;
     });
+    // Wave 2a (A08): after the restructure above has re-established structured
+    // control flow, the register-allocated aggregates that mem2reg left behind
+    // can still contain a store that the very next store in the same block
+    // overwrites. The XIR pass runs the same block-local (plus straight-line)
+    // dead store elimination as the SPIR-V `dead-store-elim` pass, so a spill
+    // array that is initialized and then immediately overwritten loses the dead
+    // initialization before SPIR-V emission.
+    pipeline.add("dead-store-elimination", [](xir::Module *m,
+                                              xir::PassReport &r) {
+        auto i = xir::dead_store_elimination_pass_run_on_module(m, &r);
+        return i.eliminated_store_count > 0u;
+    });
     return pipeline;
 }
 

@@ -450,7 +450,13 @@ constexpr std::string_view compute_suffix_after_unroll[] = {
     "dead-branch-elim",
     "redundancy-elimination",
     "combine-access-chains",
+    // Wave 2a / B01: reuse a dominating load before the value-level cleanup so
+    // the redundant loads never reach it.
+    "load-cse",
     "simplification",
+    // Wave 2a / A13: drop the integer computations whose demanded bits are all
+    // known to be zero, after `simplification` folded the masks and shifts.
+    "bit-tracking-dce",
     "scalar-replacement",
     "local-access-chain-convert",
     "local-single-block-load-store-elim",
@@ -467,6 +473,10 @@ constexpr std::string_view compute_suffix_after_unroll[] = {
     "gvn-hoist",
     "if-conversion",
     "copy-propagate-arrays",
+    // Wave 2a / A08: a store that a later same-type store in the same block
+    // completely overwrites is dead. Runs right after the pass that materializes
+    // most of those stores.
+    "dead-store-elim",
     "reduce-load-size",
     "adce",
     "block-merge",
@@ -504,8 +514,10 @@ constexpr std::string_view compute_tail_after_float_div_opt[] = {
 // passes that break spirv_codegen's invocation-convergence contract:
 // `wrap-op-kill`, `merge-return` and `inline-exhaustive`. The remaining 43
 // passes keep their stock order, plus W1.3/W1.4's `load-store-motion` and
-// `gvn-hoist` right before `if-conversion`; `loop-unroll` is split out because
-// W0.3 gates it on the input carrying explicit `Unroll` loop control instead of
+// `gvn-hoist` right before `if-conversion`, plus W2a's `load-cse`,
+// `bit-tracking-dce` and `dead-store-elim` (see the `compute` suffix above for
+// why each one sits where it does); `loop-unroll` is split out because W0.3
+// gates it on the input carrying explicit `Unroll` loop control instead of
 // running the stock unconditional LoopUnrollPass(true).
 constexpr std::string_view full_pipeline_before_unroll[] = {
     // structural normalization, minus wrap-op-kill/merge-return/inline-exhaustive
@@ -532,7 +544,11 @@ constexpr std::string_view full_pipeline_after_unroll[] = {
     "dead-branch-elim",
     "redundancy-elimination",
     "combine-access-chains",
+    // Wave 2a / B01 (see the `compute` suffix above).
+    "load-cse",
     "simplification",
+    // Wave 2a / A13.
+    "bit-tracking-dce",
     "scalar-replacement",
     "local-access-chain-convert",
     "local-single-block-load-store-elim",
@@ -549,6 +565,8 @@ constexpr std::string_view full_pipeline_after_unroll[] = {
     "gvn-hoist",
     "if-conversion",
     "copy-propagate-arrays",
+    // Wave 2a / A08 (see the `compute` suffix above).
+    "dead-store-elim",
     "reduce-load-size",
     "adce",
     "block-merge",
@@ -595,12 +613,14 @@ void append_pass_names(std::vector<std::string> &out,
 
 // 44 stock passes minus wrap-op-kill/merge-return/inline-exhaustive, plus the
 // three W1 passes (`gvn-hoist`, `load-store-motion`, `gvn-hoist`) before
-// `if-conversion`.
+// `if-conversion`, plus the three W2a passes (`load-cse`, `bit-tracking-dce`,
+// `dead-store-elim`).
+static_assert(std::size(compute_suffix_after_unroll) == 33u);
 static_assert(std::size(full_pipeline_before_unroll) == 16u);
-static_assert(std::size(full_pipeline_after_unroll) == 27u);
+static_assert(std::size(full_pipeline_after_unroll) == 30u);
 static_assert(std::size(full_pipeline_before_unroll) + 1u +
                   std::size(full_pipeline_after_unroll) ==
-              44u);
+              47u);
 static_assert(std::size(lightweight_passes) == 4u);
 
 [[nodiscard]] std::vector<std::string> expected_compute_pass_sequence(
@@ -1539,6 +1559,161 @@ OpBranch %merge_block
 %merge_block = OpLabel
 %merged_product = OpPhi %float %then_product %then_block %else_product %else_block
 OpStore %dst_ptr %merged_product
+OpReturn
+OpFunctionEnd
+)";
+
+// ---------------------------------------------------------------------------
+// Wave 2a preset fixtures
+// ---------------------------------------------------------------------------
+
+// A03 + A13 in one shader: `(x & 0xFF) | (y << 8)` is observed only through
+// `& 0xFF`, the comparison of the result has its constant on the left, and the
+// front value is shifted twice in the same direction.
+//
+// Counts in the input: 1 x OpBitwiseOr, 3 x OpShiftLeftLogical
+// (`y << 8`, `%mid`, `%chained`) and 1 x OpULessThan (constant left operand).
+// Counts in a fully optimized output: 0 x OpBitwiseOr (the dead OR is removed),
+// 1 x OpShiftLeftLogical (the dead `y << 8` is removed and the `<< 3` / `<< 5`
+// chain merges into one `<< 8`) and 1 x OpUGreaterThan (the flipped relation).
+constexpr auto wave2a_arith_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 4
+OpMemberDecorate %block 2 Offset 8
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%function = OpTypeFunction %void
+%block = OpTypeStruct %uint %uint %uint
+%block_ptr = OpTypePointer StorageBuffer %block
+%uint_ptr = OpTypePointer StorageBuffer %uint
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%three = OpConstant %uint 3
+%five = OpConstant %uint 5
+%eight = OpConstant %uint 8
+%mask = OpConstant %uint 255
+%main = OpFunction %void None %function
+%entry = OpLabel
+%x_ptr = OpAccessChain %uint_ptr %out %zero
+%x = OpLoad %uint %x_ptr
+%y_ptr = OpAccessChain %uint_ptr %out %one
+%y = OpLoad %uint %y_ptr
+%dst_ptr = OpAccessChain %uint_ptr %out %two
+%lo = OpBitwiseAnd %uint %x %mask
+%hi = OpShiftLeftLogical %uint %y %eight
+%combined = OpBitwiseOr %uint %lo %hi
+%masked = OpBitwiseAnd %uint %combined %mask
+%cmp = OpULessThan %bool %mask %masked
+%front = OpSelect %uint %cmp %masked %zero
+%mid = OpShiftLeftLogical %uint %front %three
+%chained = OpShiftLeftLogical %uint %mid %five
+OpStore %dst_ptr %chained
+OpReturn
+OpFunctionEnd
+)";
+
+// B01: three loads of the same address. The first two are separated by nothing
+// but pure arithmetic, so `load-cse` merges them; the third is separated by a
+// store through an `Aliased` view of the same layout, so it must survive.
+//
+// Counts in the input: 3 x OpLoad and 3 x OpStore. Counts in the output:
+// 2 x OpLoad and 3 x OpStore, and the surviving load keeps its place after the
+// aliased store.
+constexpr auto wave2a_load_cse_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %src %view %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %out_block Block
+OpMemberDecorate %out_block 0 Offset 0
+OpMemberDecorate %out_block 1 Offset 4
+OpDecorate %src DescriptorSet 0
+OpDecorate %src Binding 0
+OpDecorate %view DescriptorSet 0
+OpDecorate %view Binding 1
+OpDecorate %view Aliased
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 2
+%void = OpTypeVoid
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%function = OpTypeFunction %void
+%block = OpTypeStruct %float
+%out_block = OpTypeStruct %float %float
+%block_ptr = OpTypePointer StorageBuffer %block
+%out_block_ptr = OpTypePointer StorageBuffer %out_block
+%float_ptr = OpTypePointer StorageBuffer %float
+%src = OpVariable %block_ptr StorageBuffer
+%view = OpVariable %block_ptr StorageBuffer
+%out = OpVariable %out_block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%one_value = OpConstant %float 1
+%main = OpFunction %void None %function
+%entry = OpLabel
+%src_ptr = OpAccessChain %float_ptr %src %zero
+%view_ptr = OpAccessChain %float_ptr %view %zero
+%dst0_ptr = OpAccessChain %float_ptr %out %zero
+%dst1_ptr = OpAccessChain %float_ptr %out %one
+%a = OpLoad %float %src_ptr
+%b = OpLoad %float %src_ptr
+%sum = OpFAdd %float %a %b
+OpStore %dst0_ptr %sum
+OpStore %view_ptr %one_value
+%c = OpLoad %float %src_ptr
+%difference = OpFSub %float %sum %c
+OpStore %dst1_ptr %difference
+OpReturn
+OpFunctionEnd
+)";
+
+// A08: the first store to the slot is overwritten by the second one in the same
+// block, with no read of that address in between.
+//
+// Counts in the input: 3 x OpStore and 1 x OpLoad. Counts in the output:
+// 2 x OpStore (the overwritten one is gone) and 1 x OpLoad.
+constexpr auto wave2a_dead_store_module = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 4
+OpMemberDecorate %block 2 Offset 8
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%uint = OpTypeInt 32 0
+%function = OpTypeFunction %void
+%block = OpTypeStruct %uint %uint %uint
+%block_ptr = OpTypePointer StorageBuffer %block
+%uint_ptr = OpTypePointer StorageBuffer %uint
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%main = OpFunction %void None %function
+%entry = OpLabel
+%dst_ptr = OpAccessChain %uint_ptr %out %zero
+%alt_ptr = OpAccessChain %uint_ptr %out %one
+%src_ptr = OpAccessChain %uint_ptr %out %two
+OpStore %dst_ptr %one
+OpStore %dst_ptr %two
+%value = OpLoad %uint %dst_ptr
+OpStore %alt_ptr %value
 OpReturn
 OpFunctionEnd
 )";
@@ -3294,4 +3469,120 @@ OpFunctionEnd
         }
     };
 
+    // --- W2a: bit-tracking-dce (A13) and the A03 folds in `compute` ---------
+    "spirv_compute_preset_runs_a03_and_bit_tracking_dce"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto input = assemble_test_module(wave2a_arith_module);
+        expect(eq(count_instructions(input, spv::Op::OpBitwiseOr), 1u));
+        expect(eq(count_instructions(input, spv::Op::OpShiftLeftLogical), 3u));
+        expect(eq(count_instructions(input, spv::Op::OpULessThan), 1u));
+
+        auto words = input;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 2, .preset = "compute", .enable_fast_math = false});
+        expect_optimizer_report_ok(report);
+        expect(report.effective_preset == "compute");
+        expect(validates(words)) << disassemble(words);
+
+        // A13: `(x & 0xFF) | (y << 8)` observed through `& 0xFF` can never see
+        // the high bits, so the shift and the OR are both removed.
+        expect(eq(count_instructions(words, spv::Op::OpBitwiseOr), 0u))
+            << "bit-tracking-dce must remove the dead OR: " << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpShiftLeftLogical), 1u))
+            << "the dead `y << 8` must go and the `<< 3` / `<< 5` chain must "
+               "merge into one shift: "
+            << disassemble(words);
+        // A03: the constant-left comparison is canonicalized, so no
+        // `OpULessThan` may survive.
+        expect(eq(count_instructions(words, spv::Op::OpULessThan), 0u))
+            << "the constant-left comparison must be flipped: "
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpUGreaterThan), 1u))
+            << "the flipped relation must be `OpUGreaterThan`: "
+            << disassemble(words);
+    };
+
+    // --- W2a: load-cse (B01) in `compute` ----------------------------------
+    "spirv_compute_preset_runs_load_cse_and_preserves_aliased_store"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto input = assemble_test_module(wave2a_load_cse_module);
+        expect(eq(count_instructions(input, spv::Op::OpLoad), 3u));
+        expect(eq(count_instructions(input, spv::Op::OpStore), 3u));
+
+        auto words = input;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 2, .preset = "compute", .enable_fast_math = false});
+        expect_optimizer_report_ok(report);
+        expect(validates(words)) << disassemble(words);
+
+        // The two back-to-back loads collapse; the one behind the `Aliased`
+        // store survives.
+        expect(eq(count_instructions(words, spv::Op::OpLoad), 2u))
+            << "load-cse must merge the two redundant loads and keep the "
+               "aliased one: "
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpStore), 3u))
+            << "no store may be removed: " << disassemble(words);
+
+        // Program order is the observable property: the surviving load must
+        // still come *after* the store through the `Aliased` view.
+        std::vector<spv::Op> memory_order;
+        for (size_t offset = kSpirvHeaderWordCount; offset < words.size();) {
+            auto word_count = static_cast<size_t>(words[offset] >> 16u);
+            if (word_count == 0u || word_count > words.size() - offset) { break; }
+            auto opcode = static_cast<spv::Op>(words[offset] & 0xffffu);
+            if (opcode == spv::Op::OpLoad || opcode == spv::Op::OpStore) {
+                memory_order.push_back(opcode);
+            }
+            offset += word_count;
+        }
+        const std::vector<spv::Op> expected_order{
+            spv::Op::OpLoad, spv::Op::OpStore, spv::Op::OpStore, spv::Op::OpLoad,
+            spv::Op::OpStore};
+        expect(memory_order == expected_order)
+            << "the load behind the aliased store must not be reused: "
+            << disassemble(words);
+    };
+
+    // --- W2a: dead-store-elim (A08) in `compute`, and the three CLI flags ---
+    "spirv_compute_preset_runs_dead_store_elim_and_registers_cli_flags"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto input = assemble_test_module(wave2a_dead_store_module);
+        expect(eq(count_instructions(input, spv::Op::OpStore), 3u));
+        expect(eq(count_instructions(input, spv::Op::OpLoad), 1u));
+
+        auto words = input;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 2, .preset = "compute", .enable_fast_math = false});
+        expect_optimizer_report_ok(report);
+        expect(validates(words)) << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpStore), 2u))
+            << "the block-locally overwritten store must be removed: "
+            << disassemble(words);
+        expect(eq(count_instructions(words, spv::Op::OpLoad), 1u))
+            << "the read of the slot must be preserved: " << disassemble(words);
+
+        // The three Wave 2a passes must be reachable through the documented
+        // `--pass` escape hatch; an unknown flag is a reported failure, so a
+        // successful run proves all three names registered.
+        ScopedEnvironmentVariable wave2a_flags{
+            "LUISA_SPIRV_OPT_PASS_FLAGS",
+            "--bit-tracking-dce,--load-cse,--dead-store-elim"};
+        auto flagged_words = assemble_test_module(dead_arithmetic_module);
+        auto flagged_report = lc::spirv::optimize_spirv(
+            flagged_words, {.level = 1, .preset = "lightweight"});
+        expect_optimizer_report_ok(flagged_report);
+        auto has_wave2a_flags = false;
+        for (const auto &pass : flagged_report.registered_passes) {
+            has_wave2a_flags |=
+                pass.find("--bit-tracking-dce") != luisa::string::npos &&
+                pass.find("--load-cse") != luisa::string::npos &&
+                pass.find("--dead-store-elim") != luisa::string::npos;
+        }
+        expect(has_wave2a_flags)
+            << "LUISA_SPIRV_OPT_PASS_FLAGS must register `--bit-tracking-dce`, "
+               "`--load-cse` and `--dead-store-elim`: "
+            << flagged_report.diagnostics;
+        expect(validates(flagged_words));
+    };
 }

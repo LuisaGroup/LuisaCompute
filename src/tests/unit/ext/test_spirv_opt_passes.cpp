@@ -32,16 +32,20 @@
 #include <string_view>
 #include <vector>
 
+#include "source/opt/bit_tracking_dce_pass.h"
 #include "source/opt/build_module.h"
 #include "source/opt/constants.h"
+#include "source/opt/dead_store_elim_pass.h"
 #include "source/opt/decoration_manager.h"
 #include "source/opt/fp_decoration_util.h"
 #include "source/opt/gvn_hoist_pass.h"
 #include "source/opt/ir_context.h"
+#include "source/opt/load_cse_pass.h"
 #include "source/opt/load_store_motion_pass.h"
 #include "source/opt/mem_dependence_util.h"
 #include "source/opt/pass.h"
 #include "source/opt/propagate_no_contraction_pass.h"
+#include "source/opt/simplification_pass.h"
 #include "source/opt/strip_dead_prototypes_pass.h"
 
 #include <spirv-tools/libspirv.hpp>
@@ -1216,6 +1220,197 @@ OpReturn
 OpFunctionEnd
 )";
 
+
+    // =====================================================================
+    // Wave 2a (A03 / A13 / B01 / A08)
+    //
+    // Every case below follows the same contract as the Wave 1 cases above:
+    //  R1 - the expected `Pass::Status` is asserted explicitly, never inferred;
+    //  R2 - a transforming case asserts the exact expected module;
+    //  R3 - every output validates under `SPV_ENV_VULKAN_1_2`;
+    //  R4 - every "must not transform" case is its own test and asserts
+    //       byte-identical words (not merely an equal status);
+    //  R5 - `IRContext::IsConsistent()` holds after every run;
+    //  R6 - the output of a transforming case is re-run and must be a
+    //       `SuccessWithoutChange` fixed point;
+    //  R9 - two independent runs from the same input produce identical words.
+    // =====================================================================
+
+    // The A03/A13 fixture. The fixed prologue gives every case the same inputs
+    // so an expected module can never disagree with its input about anything the
+    // case does not change:
+    //   %103 = %1000.member0 (int32 `x`)      %104 = &%1000.member1 (int32 out)
+    //   %106 = %1000.member2 (int32 `y`)      %108 = %1000.member3 (float32)
+    // The placeholders are ordered capabilities, extensions, imports,
+    // interfaces, decorations, types, constants, locals, header, body,
+    // functions; a call site only names the ones it fills in.
+    constexpr std::string_view w2a_alu_module_template = R"(
+OpCapability Shader
+$extra_capabilities
+$extra_extensions
+$extra_imports
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main" %1000$extra_interfaces
+OpExecutionMode %100 LocalSize 1 1 1
+OpDecorate %14 Block
+OpMemberDecorate %14 0 Offset 0
+OpMemberDecorate %14 1 Offset 4
+OpMemberDecorate %14 2 Offset 8
+OpMemberDecorate %14 3 Offset 12
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+$extra_decorations
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeInt 32 0
+%4 = OpTypeFloat 32
+%5 = OpTypeBool
+%6 = OpConstant %3 0
+%7 = OpConstant %3 1
+%8 = OpConstant %3 2
+%9 = OpConstant %3 3
+%10 = OpConstant %4 1
+%11 = OpConstant %4 2
+%14 = OpTypeStruct %3 %3 %3 %4
+%15 = OpTypePointer StorageBuffer %14
+%16 = OpTypePointer StorageBuffer %3
+%17 = OpTypePointer StorageBuffer %4
+$extra_types
+$extra_constants
+%1000 = OpVariable %15 StorageBuffer
+$extra_globals
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+$extra_locals
+%102 = OpAccessChain %16 %1000 %6
+%103 = OpLoad %3 %102
+%104 = OpAccessChain %16 %1000 %7
+%105 = OpAccessChain %16 %1000 %8
+%106 = OpLoad %3 %105
+%107 = OpAccessChain %17 %1000 %9
+%108 = OpLoad %4 %107
+$extra_header
+$body
+OpReturn
+OpFunctionEnd
+$extra_functions
+)";
+
+    // The B01/A08 fixture: two `StorageBuffer` blocks of two int32 slots with
+    // the four access chains materialized, so a case only spells the loads and
+    // stores it needs. `%1000`'s members are `%102` (member 0) and `%103`
+    // (member 1); `%1001`'s members are `%104` and `%105`.
+    constexpr std::string_view w2a_memory_module_template = R"(
+OpCapability Shader
+$extra_capabilities
+$extra_extensions
+$extra_imports
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %100 "main" %1000 %1001$extra_interfaces
+OpExecutionMode %100 LocalSize 1 1 1
+OpDecorate %14 Block
+OpMemberDecorate %14 0 Offset 0
+OpMemberDecorate %14 1 Offset 4
+OpDecorate %1000 DescriptorSet 0
+OpDecorate %1000 Binding 0
+OpDecorate %1001 DescriptorSet 0
+OpDecorate %1001 Binding 1
+$extra_decorations
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeInt 32 1
+%4 = OpTypeFloat 32
+%5 = OpTypeBool
+%6 = OpConstant %3 0
+%7 = OpConstant %3 1
+%14 = OpTypeStruct %3 %3
+%15 = OpTypePointer StorageBuffer %14
+%16 = OpTypePointer StorageBuffer %3
+$extra_types
+$extra_constants
+%1000 = OpVariable %15 StorageBuffer
+%1001 = OpVariable %15 StorageBuffer
+$extra_globals
+%100 = OpFunction %1 None %2
+%101 = OpLabel
+$extra_locals
+%102 = OpAccessChain %16 %1000 %6
+%103 = OpAccessChain %16 %1000 %7
+%104 = OpAccessChain %16 %1001 %6
+%105 = OpAccessChain %16 %1001 %7
+$extra_header
+$body
+OpReturn
+OpFunctionEnd
+$extra_functions
+)";
+
+    struct W2aModuleParts {
+        std::string_view capabilities{};
+        std::string_view extensions{};
+        std::string_view imports{};
+        std::string_view interfaces{};
+        std::string_view decorations{};
+        std::string_view types{};
+        std::string_view constants{};
+        std::string_view globals{};
+        std::string_view locals{};
+        std::string_view header{};
+        std::string_view body{};
+        std::string_view functions{};
+    };
+
+    [[nodiscard]] std::string build_w2a_module(
+        std::string_view module_template, const W2aModuleParts &parts) {
+        auto text = substitute(std::string{module_template},
+                              "$extra_capabilities", parts.capabilities);
+        text = substitute(std::move(text), "$extra_extensions",
+                         parts.extensions);
+        text = substitute(std::move(text), "$extra_imports", parts.imports);
+        text = substitute(std::move(text), "$extra_interfaces", parts.interfaces);
+        text = substitute(std::move(text), "$extra_decorations",
+                         parts.decorations);
+        text = substitute(std::move(text), "$extra_types", parts.types);
+        text = substitute(std::move(text), "$extra_constants", parts.constants);
+        text = substitute(std::move(text), "$extra_globals", parts.globals);
+        text = substitute(std::move(text), "$extra_locals", parts.locals);
+        text = substitute(std::move(text), "$extra_header", parts.header);
+        text = substitute(std::move(text), "$body", parts.body);
+        return substitute(std::move(text), "$extra_functions", parts.functions);
+    }
+
+    // The `GLSL.std.450` import id used by the A03 min/max cases. It is fixed so
+    // an expected module can name the instruction set.
+    constexpr std::string_view w2a_glsl_import =
+        "%30 = OpExtInstImport \"GLSL.std.450\"";
+
+    [[nodiscard]] std::string make_w2a_alu_module(
+        const W2aModuleParts &parts) {
+        return build_w2a_module(w2a_alu_module_template, parts);
+    }
+
+    [[nodiscard]] std::string make_w2a_memory_module(
+        const W2aModuleParts &parts) {
+        return build_w2a_module(w2a_memory_module_template, parts);
+    }
+
+    // R6 + R9 for a single-pass case: the output must be the pass's own fixed
+    // point and a fresh run from the same input must reproduce it byte for byte.
+    template<typename PassT>
+    void expect_fixed_point_and_deterministic(const std::string &fixture,
+                                              const PassOutcome &first,
+                                              std::string_view label) {
+        PassT again_pass;
+        auto again = run_pass(again_pass, first.words, vulkan_env);
+        expect_status(again, Pass::Status::SuccessWithoutChange, label);
+        expect_preserved_contract(again);
+        expect(again.words == first.words)
+            << label << ": the fixed point must return byte-identical words";
+        auto fresh = run_pass<PassT>(fixture, vulkan_env);
+        expect_status(fresh, first.status, label);
+        expect(fresh.words == first.words)
+            << label << ": two fresh runs must produce byte-identical words";
+    }
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -2523,4 +2718,1435 @@ OpFunctionEnd
     };
 
 
+    // ---------------------------------------------------------------------
+    // W2.1 (A03): `SimplificationPass` folding rules
+    // ---------------------------------------------------------------------
+
+    // --- 36. A03: a constant left operand moves to the right -------------
+    "a03_canonicalizes_comparison_constant_rhs"_test = [] {
+        // The block input is loaded into `%103`/`%106` and the result is stored
+        // through `%104`, so every comparison below feeds a live `OpSelect` and
+        // cannot be removed as dead code. The fixture deliberately declares no
+        // `GLSL.std.450` import and its `OpSelect` never carries the
+        // `SelectMinMax` shape (`false` is always `%6`), so
+        // `CanonicalizeComparisonConstantRhs` is the only rule that can fire.
+        auto check = [](std::string_view label, std::string_view body,
+                        std::string_view expected_body) {
+            auto fixture = make_w2a_alu_module({.body = body});
+            auto outcome = run_pass<spvtools::opt::SimplificationPass>(
+                fixture, vulkan_env);
+            expect_status(outcome, Pass::Status::SuccessWithChange, label);
+            expect_preserved_contract(outcome);
+            expect_ir(outcome.words,
+                      make_w2a_alu_module({.body = expected_body}), vulkan_env,
+                      label);
+            expect_fixed_point_and_deterministic<
+                spvtools::opt::SimplificationPass>(fixture, outcome, label);
+        };
+
+        check("OpULessThan %c %x must flip to OpUGreaterThan %x %c",
+              "%120 = OpULessThan %5 %8 %103\n"
+              "%121 = OpSelect %3 %120 %103 %6\n"
+              "OpStore %104 %121",
+              "%120 = OpUGreaterThan %5 %103 %8\n"
+              "%121 = OpSelect %3 %120 %103 %6\n"
+              "OpStore %104 %121");
+        check("OpSLessThanEqual %c %x must flip to OpSGreaterThanEqual %x %c",
+              "%120 = OpSLessThanEqual %5 %8 %103\n"
+              "%121 = OpSelect %3 %120 %103 %6\n"
+              "OpStore %104 %121",
+              "%120 = OpSGreaterThanEqual %5 %103 %8\n"
+              "%121 = OpSelect %3 %120 %103 %6\n"
+              "OpStore %104 %121");
+        check("OpFOrdLessThan %c %x must flip to OpFOrdGreaterThan %x %c",
+              "%120 = OpFOrdLessThan %5 %10 %108\n"
+              "%121 = OpSelect %3 %120 %103 %6\n"
+              "OpStore %104 %121",
+              "%120 = OpFOrdGreaterThan %5 %108 %10\n"
+              "%121 = OpSelect %3 %120 %103 %6\n"
+              "OpStore %104 %121");
+        check("OpIEqual %c %x must keep its opcode and swap the operands",
+              "%120 = OpIEqual %5 %8 %103\n"
+              "%121 = OpSelect %3 %120 %103 %6\n"
+              "OpStore %104 %121",
+              "%120 = OpIEqual %5 %103 %8\n"
+              "%121 = OpSelect %3 %120 %103 %6\n"
+              "OpStore %104 %121");
+    };
+
+    // --- 37. A03: the canonical form is a fixed point --------------------
+    "a03_comparison_canonicalization_negative_cases"_test = [] {
+        // (a) The constant is already on the right-hand side.
+        auto rhs_constant = make_w2a_alu_module(
+            {.body = "%120 = OpSLessThan %5 %103 %8\n"
+                     "%121 = OpSelect %3 %120 %103 %6\n"
+                     "OpStore %104 %121"});
+        auto rhs_input = assemble_words(rhs_constant, vulkan_env);
+        auto rhs_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            rhs_constant, vulkan_env);
+        expect_status(rhs_outcome, Pass::Status::SuccessWithoutChange,
+                      "a comparison that already has its constant on the right "
+                      "must not be reordered");
+        expect_preserved_contract(rhs_outcome);
+        expect(rhs_outcome.words == rhs_input)
+            << "an already canonical comparison must stay byte-identical";
+        expect_ir(rhs_outcome.words, rhs_constant, vulkan_env,
+                  "an already canonical comparison must keep its exact IR");
+
+        // (b) Neither operand is a constant: the rule must not invent one.
+        auto no_constant = make_w2a_alu_module(
+            {.body = "%120 = OpConvertUToF %4 %106\n"
+                     "%121 = OpFOrdLessThan %5 %108 %120\n"
+                     "%122 = OpSelect %3 %121 %103 %6\n"
+                     "OpStore %104 %122"});
+        auto no_constant_input = assemble_words(no_constant, vulkan_env);
+        auto no_constant_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            no_constant, vulkan_env);
+        expect_status(no_constant_outcome,
+                      Pass::Status::SuccessWithoutChange,
+                      "a comparison of two non-constants must not be reordered");
+        expect_preserved_contract(no_constant_outcome);
+        expect(no_constant_outcome.words == no_constant_input)
+            << "two non-constants must stay byte-identical";
+    };
+
+    // --- 38. A03: OpSelect patterns (LogicalNot, SMin/UMax/SMax) ---------
+    "a03_select_logical_not_and_minmax"_test = [] {
+        auto check = [](std::string_view label, std::string_view body,
+                        std::string_view expected_body) {
+            auto fixture = make_w2a_alu_module(
+                {.imports = w2a_glsl_import, .body = body});
+            auto outcome = run_pass<spvtools::opt::SimplificationPass>(
+                fixture, vulkan_env);
+            expect_status(outcome, Pass::Status::SuccessWithChange, label);
+            expect_preserved_contract(outcome);
+            expect_ir(outcome.words,
+                      make_w2a_alu_module({.imports = w2a_glsl_import,
+                                           .body = expected_body}),
+                      vulkan_env, label);
+            expect_fixed_point_and_deterministic<
+                spvtools::opt::SimplificationPass>(fixture, outcome, label);
+        };
+
+        // (a) `OpSelect (OpLogicalNot %c) %a %b` swaps its arms. The negated
+        // operand is an `OpLogicalAnd`, which `FoldLogicalNotComparison` does
+        // not rewrite, so the observed change can only come from the select
+        // rule. `%121` (the `OpLogicalNot`) stays behind as dead code: the
+        // folder never removes an instruction it did not rewrite.
+        check("OpSelect (OpLogicalNot %c) %a %b must swap its arms",
+              "%120 = OpINotEqual %5 %103 %6\n"
+              "%121 = OpINotEqual %5 %106 %6\n"
+              "%122 = OpLogicalAnd %5 %120 %121\n"
+              "%123 = OpLogicalNot %5 %122\n"
+              "%124 = OpSelect %3 %123 %103 %8\n"
+              "OpStore %104 %124",
+              "%120 = OpINotEqual %5 %103 %6\n"
+              "%121 = OpINotEqual %5 %106 %6\n"
+              "%122 = OpLogicalAnd %5 %120 %121\n"
+              "%123 = OpLogicalNot %5 %122\n"
+              "%124 = OpSelect %3 %122 %8 %103\n"
+              "OpStore %104 %124");
+        // (b) `OpSelect (OpSLessThan %a %b) %a %b` is the signed minimum.
+        check("OpSelect (OpSLessThan %a %b) %a %b must become SMin",
+              "%120 = OpSLessThan %5 %103 %106\n"
+              "%121 = OpSelect %3 %120 %103 %106\n"
+              "OpStore %104 %121",
+              "%120 = OpSLessThan %5 %103 %106\n"
+              "%121 = OpExtInst %3 %30 SMin %103 %106\n"
+              "OpStore %104 %121");
+        // (c) `OpSelect (OpUGreaterThanEqual %a %b) %a %b` is the unsigned
+        // maximum.
+        check("OpSelect (OpUGreaterThanEqual %a %b) %a %b must become UMax",
+              "%120 = OpUGreaterThanEqual %5 %103 %106\n"
+              "%121 = OpSelect %3 %120 %103 %106\n"
+              "OpStore %104 %121",
+              "%120 = OpUGreaterThanEqual %5 %103 %106\n"
+              "%121 = OpExtInst %3 %30 UMax %103 %106\n"
+              "OpStore %104 %121");
+        // (d) `OpSelect (OpSLessThan %a %b) %b %a` is the signed maximum.
+        check("OpSelect (OpSLessThan %a %b) %b %a must become SMax",
+              "%120 = OpSLessThan %5 %103 %106\n"
+              "%121 = OpSelect %3 %120 %106 %103\n"
+              "OpStore %104 %121",
+              "%120 = OpSLessThan %5 %103 %106\n"
+              "%121 = OpExtInst %3 %30 SMax %103 %106\n"
+              "OpStore %104 %121");
+    };
+
+    // --- 39. A03: min/max must not change floating-point semantics -------
+    "a03_select_minmax_negative_cases"_test = [] {
+        // (a) `min(a, b)` as written by `OpSelect (OpFOrdLessThan) %a %b`
+        // returns `b` when either operand is NaN, while `GLSL.std.450 FMin`
+        // returns the non-NaN operand, so the rewrite is not sound for floats
+        // and must not happen. `%108`/`%109` are both floating-point and the
+        // result is stored into the float member, so nothing here can be
+        // constant-folded.
+        auto float_select = make_w2a_alu_module(
+            {.imports = w2a_glsl_import,
+             .body = "%120 = OpConvertUToF %4 %106\n"
+                     "%121 = OpFOrdLessThan %5 %108 %120\n"
+                     "%122 = OpSelect %4 %121 %108 %120\n"
+                     "OpStore %107 %122"});
+        auto float_input = assemble_words(float_select, vulkan_env);
+        expect_fixture_valid(float_input, vulkan_env);
+        auto float_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            float_select, vulkan_env);
+        expect_status(float_outcome, Pass::Status::SuccessWithoutChange,
+                      "a float select must not become SMin/FMin");
+        expect_preserved_contract(float_outcome);
+        expect(float_outcome.words == float_input)
+            << "the float select must stay byte-identical";
+        expect(eq(count_opcodes(float_outcome.words, spv::Op::OpExtInst), 0u))
+            << "no GLSL.std.450 min/max may appear for a float comparison";
+
+        // (b) Without the `GLSL.std.450` import the integer rewrite has no
+        // instruction set to emit into, so the select must be left alone.
+        auto no_import = make_w2a_alu_module(
+            {.body = "%120 = OpSLessThan %5 %103 %106\n"
+                     "%121 = OpSelect %3 %120 %103 %106\n"
+                     "OpStore %104 %121"});
+        auto no_import_input = assemble_words(no_import, vulkan_env);
+        auto no_import_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            no_import, vulkan_env);
+        expect_status(no_import_outcome, Pass::Status::SuccessWithoutChange,
+                      "an integer min/max pattern without the GLSL.std.450 "
+                      "import must not be rewritten");
+        expect_preserved_contract(no_import_outcome);
+        expect(no_import_outcome.words == no_import_input)
+            << "a select without the GLSL.std.450 import must stay "
+               "byte-identical";
+    };
+
+    // --- 40. A03: cast chains and chained logical shifts -----------------
+    "a03_cast_chain_and_shift_folds"_test = [] {
+        // (a) `OpUConvert u16 (OpUConvert u32 %x_u16)` truncates a
+        // zero-extended value, which is `%x_u16` itself. `Int16` is a Vulkan
+        // 1.2 capability and the 16-bit value only lives in Function storage,
+        // so the fixture validates in the shipping environment.
+        auto round_trip = make_w2a_alu_module(
+            {.capabilities = "OpCapability Int16",
+             .types = "%20 = OpTypeInt 16 0",
+             .body = "%120 = OpUConvert %20 %103\n"
+                     "%121 = OpUConvert %3 %120\n"
+                     "%122 = OpUConvert %20 %121\n"
+                     "%123 = OpUConvert %3 %122\n"
+                     "OpStore %104 %123"});
+        auto round_trip_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            round_trip, vulkan_env);
+        expect_status(round_trip_outcome, Pass::Status::SuccessWithChange,
+                      "the truncating round trip must collapse onto %x_u16");
+        expect_preserved_contract(round_trip_outcome);
+        // The surviving `%121` is dead, but no DCE runs inside the folder, and
+        // `%123` is a legitimate zero extension of the 16-bit value.
+        expect_ir(round_trip_outcome.words,
+                  make_w2a_alu_module(
+                      {.capabilities = "OpCapability Int16",
+                       .types = "%20 = OpTypeInt 16 0",
+                       .body = "%120 = OpUConvert %20 %103\n"
+                               "%121 = OpUConvert %3 %120\n"
+                               "%123 = OpUConvert %3 %120\n"
+                               "OpStore %104 %123"}),
+                  vulkan_env,
+                  "the round-tripped conversion must fold onto the u16 value");
+        expect_fixed_point_and_deterministic<
+            spvtools::opt::SimplificationPass>(round_trip, round_trip_outcome,
+                                               "the u16 round trip");
+
+        // (b) A mask that keeps every bit of the narrow type is a no-op.
+        auto wide_mask = make_w2a_alu_module(
+            {.capabilities = "OpCapability Int16",
+             .types = "%20 = OpTypeInt 16 0",
+             .constants = "%31 = OpConstant %3 65535",
+             .body = "%120 = OpUConvert %20 %103\n"
+                     "%121 = OpUConvert %3 %120\n"
+                     "%122 = OpBitwiseAnd %3 %121 %31\n"
+                     "OpStore %104 %122"});
+        auto wide_mask_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            wide_mask, vulkan_env);
+        expect_status(wide_mask_outcome, Pass::Status::SuccessWithChange,
+                      "0xFFFF keeps every bit of a zero-extended u16");
+        expect_preserved_contract(wide_mask_outcome);
+        expect_ir(wide_mask_outcome.words,
+                  make_w2a_alu_module(
+                      {.capabilities = "OpCapability Int16",
+                       .types = "%20 = OpTypeInt 16 0",
+                       .constants = "%31 = OpConstant %3 65535",
+                       .body = "%120 = OpUConvert %20 %103\n"
+                               "%121 = OpUConvert %3 %120\n"
+                               "OpStore %104 %121"}),
+                  vulkan_env,
+                  "the fully covering mask must be folded away");
+        expect_fixed_point_and_deterministic<
+            spvtools::opt::SimplificationPass>(wide_mask, wide_mask_outcome,
+                                               "the u16 mask");
+
+        // (c) Two chained logical shifts of the same direction merge into one
+        // when the sum of the amounts is still in range.
+        auto shift_left = make_w2a_alu_module(
+            {.constants = "%31 = OpConstant %3 3\n"
+                          "%32 = OpConstant %3 5\n"
+                          "%33 = OpConstant %3 8",
+             .body = "%120 = OpShiftLeftLogical %3 %103 %31\n"
+                     "%121 = OpShiftLeftLogical %3 %120 %32\n"
+                     "OpStore %104 %121"});
+        auto shift_left_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            shift_left, vulkan_env);
+        expect_status(shift_left_outcome, Pass::Status::SuccessWithChange,
+                      "x << 3 << 5 must merge into x << 8");
+        expect_preserved_contract(shift_left_outcome);
+        expect_ir(shift_left_outcome.words,
+                  make_w2a_alu_module(
+                      {.constants = "%31 = OpConstant %3 3\n"
+                                    "%32 = OpConstant %3 5\n"
+                                    "%33 = OpConstant %3 8",
+                       .body = "%120 = OpShiftLeftLogical %3 %103 %31\n"
+                               "%121 = OpShiftLeftLogical %3 %103 %33\n"
+                               "OpStore %104 %121"}),
+                  vulkan_env, "the merged left shift must use the sum");
+        expect_fixed_point_and_deterministic<
+            spvtools::opt::SimplificationPass>(shift_left, shift_left_outcome,
+                                               "the merged left shift");
+
+        // (d) The same rule covers `OpShiftRightLogical`.
+        auto shift_right = make_w2a_alu_module(
+            {.constants = "%31 = OpConstant %3 3\n"
+                          "%32 = OpConstant %3 5\n"
+                          "%33 = OpConstant %3 8",
+             .body = "%120 = OpShiftRightLogical %3 %103 %31\n"
+                     "%121 = OpShiftRightLogical %3 %120 %32\n"
+                     "OpStore %104 %121"});
+        auto shift_right_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            shift_right, vulkan_env);
+        expect_status(shift_right_outcome, Pass::Status::SuccessWithChange,
+                      "x >> 3 >> 5 must merge into x >> 8");
+        expect_preserved_contract(shift_right_outcome);
+        expect_ir(shift_right_outcome.words,
+                  make_w2a_alu_module(
+                      {.constants = "%31 = OpConstant %3 3\n"
+                                    "%32 = OpConstant %3 5\n"
+                                    "%33 = OpConstant %3 8",
+                       .body = "%120 = OpShiftRightLogical %3 %103 %31\n"
+                               "%121 = OpShiftRightLogical %3 %103 %33\n"
+                               "OpStore %104 %121"}),
+                  vulkan_env, "the merged right shift must use the sum");
+    };
+
+    // --- 41. A03: the shift and mask folds must stay in range ------------
+    "a03_shift_overflow_and_narrow_mask_negative_cases"_test = [] {
+        // (a) 20 + 16 == 36 has shifted every bit out already, so the two-step
+        // form and a single `<< 36` are not the same value: the merge must not
+        // happen.
+        auto overflow = make_w2a_alu_module(
+            {.constants = "%31 = OpConstant %3 20\n"
+                          "%32 = OpConstant %3 16",
+             .body = "%120 = OpShiftLeftLogical %3 %103 %31\n"
+                     "%121 = OpShiftLeftLogical %3 %120 %32\n"
+                     "OpStore %104 %121"});
+        auto overflow_input = assemble_words(overflow, vulkan_env);
+        auto overflow_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            overflow, vulkan_env);
+        expect_status(overflow_outcome, Pass::Status::SuccessWithoutChange,
+                      "a merged shift amount of 36 is out of range and must "
+                      "not be folded");
+        expect_preserved_contract(overflow_outcome);
+        expect(overflow_outcome.words == overflow_input)
+            << "an out-of-range shift chain must stay byte-identical";
+        expect_ir(overflow_outcome.words, overflow, vulkan_env,
+                  "an out-of-range shift chain must keep its exact IR");
+
+        // (b) `0xFF` drops bits 8..15 of the zero-extended value, so the mask
+        // is not redundant and must survive.
+        auto narrow_mask = make_w2a_alu_module(
+            {.capabilities = "OpCapability Int16",
+             .types = "%20 = OpTypeInt 16 0",
+             .constants = "%31 = OpConstant %3 255",
+             .body = "%120 = OpUConvert %20 %103\n"
+                     "%121 = OpUConvert %3 %120\n"
+                     "%122 = OpBitwiseAnd %3 %121 %31\n"
+                     "OpStore %104 %122"});
+        auto narrow_mask_input = assemble_words(narrow_mask, vulkan_env);
+        auto narrow_mask_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            narrow_mask, vulkan_env);
+        expect_status(narrow_mask_outcome, Pass::Status::SuccessWithoutChange,
+                      "0xFF does not keep every bit of a zero-extended u16, so "
+                      "the mask must not be folded away");
+        expect_preserved_contract(narrow_mask_outcome);
+        expect(narrow_mask_outcome.words == narrow_mask_input)
+            << "a partially covering mask must stay byte-identical";
+        expect_ir(narrow_mask_outcome.words, narrow_mask, vulkan_env,
+                  "a partially covering mask must keep its exact IR");
+    };
+
+    // --- 42. A03: an extract is hoisted through a select -----------------
+    "a03_composite_extract_through_select"_test = [] {
+        // The condition is a scalar `OpTypeBool` and both composites are built
+        // literally with one in-operand per element, so element 1 of the
+        // selected value is `%106` or `%103` depending on the condition.
+        constexpr std::string_view body =
+            "%120 = OpINotEqual %5 %103 %6\n"
+            "%121 = OpCompositeConstruct %20 %103 %106\n"
+            "%122 = OpCompositeConstruct %20 %106 %103\n"
+            "%123 = OpSelect %20 %120 %121 %122\n"
+            "%124 = OpCompositeExtract %3 %123 1\n"
+            "OpStore %104 %124";
+        constexpr std::string_view expected_body =
+            "%120 = OpINotEqual %5 %103 %6\n"
+            "%121 = OpCompositeConstruct %20 %103 %106\n"
+            "%122 = OpCompositeConstruct %20 %106 %103\n"
+            "%123 = OpSelect %20 %120 %121 %122\n"
+            "%124 = OpSelect %3 %120 %106 %103\n"
+            "OpStore %104 %124";
+        constexpr std::string_view vector2 = "%20 = OpTypeVector %3 2";
+
+        auto fixture = make_w2a_alu_module({.types = vector2, .body = body});
+        auto outcome = run_pass<spvtools::opt::SimplificationPass>(
+            fixture, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithChange,
+                      "a scalar element extract must be hoisted through a "
+                      "select of two composites");
+        expect_preserved_contract(outcome);
+        expect_ir(outcome.words,
+                  make_w2a_alu_module({.types = vector2,
+                                       .body = expected_body}),
+                  vulkan_env,
+                  "the hoisted extract must become a scalar select");
+        expect_fixed_point_and_deterministic<
+            spvtools::opt::SimplificationPass>(fixture, outcome,
+                                               "the hoisted extract");
+
+        // R8: the select carries `NoContraction` (a requirement, so it must be
+        // unioned onto the rewritten instruction) while the extract carries
+        // `RelaxedPrecision` (a permission, so it must be intersected away
+        // because the select never had it).
+        auto decorated = make_w2a_alu_module(
+            {.decorations = "OpDecorate %123 NoContraction\n"
+                            "OpDecorate %124 RelaxedPrecision",
+             .types = vector2,
+             .body = body});
+        expect(decorated_targets(assemble_words(decorated, vulkan_env),
+                                 spv::Decoration::NoContraction) ==
+               std::vector<uint32_t>{123u});
+        auto decorated_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            decorated, vulkan_env);
+        expect_status(decorated_outcome, Pass::Status::SuccessWithChange,
+                      "the decorated extract must still be hoisted");
+        expect_preserved_contract(decorated_outcome);
+        // `%123` is dead but is never removed by the folder, so it keeps its
+        // own decoration; the requirement is *added* to the rewritten select.
+        expect_ir(decorated_outcome.words,
+                  make_w2a_alu_module(
+                      {.decorations = "OpDecorate %123 NoContraction\n"
+                                      "OpDecorate %124 NoContraction",
+                       .types = vector2,
+                       .body = expected_body}),
+                  vulkan_env,
+                  "the rewritten select must carry NoContraction and must not "
+                  "carry RelaxedPrecision");
+        expect(decorated_targets(decorated_outcome.words,
+                                 spv::Decoration::NoContraction) ==
+               (std::vector<uint32_t>{123u, 124u}))
+            << "NoContraction must be added to the rewritten scalar select";
+        expect(decorated_targets(decorated_outcome.words,
+                                 spv::Decoration::RelaxedPrecision)
+                   .empty())
+            << "RelaxedPrecision must never be widened by the rewrite";
+    };
+
+    // --- 43. A03: shapes the extract hoist must refuse -------------------
+    "a03_composite_extract_through_select_negative_cases"_test = [] {
+        // (a) A vector-of-bool condition selects component-wise, so a single
+        // scalar element cannot be hoisted through it.
+        auto vector_condition = make_w2a_alu_module(
+            {.types = "%20 = OpTypeVector %3 2\n"
+                      "%21 = OpTypeVector %5 2",
+             .body = "%120 = OpINotEqual %5 %103 %6\n"
+                     "%121 = OpINotEqual %5 %106 %6\n"
+                     "%122 = OpCompositeConstruct %21 %120 %121\n"
+                     "%123 = OpCompositeConstruct %20 %103 %106\n"
+                     "%124 = OpCompositeConstruct %20 %106 %103\n"
+                     "%125 = OpSelect %20 %122 %123 %124\n"
+                     "%126 = OpCompositeExtract %3 %125 1\n"
+                     "OpStore %104 %126"});
+        auto vector_condition_input = assemble_words(vector_condition, vulkan_env);
+        auto vector_condition_outcome =
+            run_pass<spvtools::opt::SimplificationPass>(vector_condition,
+                                                        vulkan_env);
+        expect_status(vector_condition_outcome,
+                      Pass::Status::SuccessWithoutChange,
+                      "a vector-of-bool condition must not hoist a scalar "
+                      "element");
+        expect_preserved_contract(vector_condition_outcome);
+        expect(vector_condition_outcome.words == vector_condition_input)
+            << "the vector-condition select must stay byte-identical";
+
+        // (b) A concatenated `OpCompositeConstruct` (two vec2 into a vec4) has
+        // fewer in-operands than the result has elements, so the literal index
+        // does not address an in-operand and the extract must not be hoisted.
+        auto concatenated = make_w2a_alu_module(
+            {.types = "%20 = OpTypeVector %3 2\n"
+                      "%21 = OpTypeVector %3 4",
+             .body = "%120 = OpINotEqual %5 %103 %6\n"
+                     "%121 = OpCompositeConstruct %20 %103 %106\n"
+                     "%122 = OpCompositeConstruct %20 %106 %103\n"
+                     "%123 = OpCompositeConstruct %21 %121 %122\n"
+                     "%124 = OpCompositeConstruct %21 %122 %121\n"
+                     "%125 = OpSelect %21 %120 %123 %124\n"
+                     "%126 = OpCompositeExtract %3 %125 1\n"
+                     "OpStore %104 %126"});
+        auto concatenated_input = assemble_words(concatenated, vulkan_env);
+        auto concatenated_outcome = run_pass<spvtools::opt::SimplificationPass>(
+            concatenated, vulkan_env);
+        expect_status(concatenated_outcome,
+                      Pass::Status::SuccessWithoutChange,
+                      "a concatenated composite construct must not resolve an "
+                      "element by index");
+        expect_preserved_contract(concatenated_outcome);
+        expect(concatenated_outcome.words == concatenated_input)
+            << "the concatenated composite must stay byte-identical";
+    };
+
+    // ---------------------------------------------------------------------
+    // W2.2 (A13): `BitTrackingDCEPass`
+    // ---------------------------------------------------------------------
+
+    // --- 44. A13: dead high bits remove the whole OR ---------------------
+    "bit_tracking_dce_eliminates_dead_high_bits_in_or_and_shift"_test = [] {
+        // `(x & 0xFF) | (y << 8)` masked by `& 0xFF`: the only bits any consumer
+        // can observe are 0..7, which `y << 8` can never drive, so the shift
+        // and the surrounding `OpBitwiseOr` are both dead.
+        auto fixture = make_w2a_alu_module(
+            {.constants = "%31 = OpConstant %3 255\n"
+                          "%32 = OpConstant %3 8",
+             .body = "%120 = OpBitwiseAnd %3 %103 %31\n"
+                     "%121 = OpShiftLeftLogical %3 %106 %32\n"
+                     "%122 = OpBitwiseOr %3 %120 %121\n"
+                     "%123 = OpBitwiseAnd %3 %122 %31\n"
+                     "OpStore %104 %123"});
+        auto outcome = run_pass<spvtools::opt::BitTrackingDCEPass>(
+            fixture, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithChange,
+                      "the dead high-bit shift and the OR must be eliminated");
+        expect_preserved_contract(outcome);
+        expect_ir(outcome.words,
+                  make_w2a_alu_module(
+                      {.constants = "%31 = OpConstant %3 255\n"
+                                    "%32 = OpConstant %3 8",
+                       .body = "%120 = OpBitwiseAnd %3 %103 %31\n"
+                               "%123 = OpBitwiseAnd %3 %120 %31\n"
+                               "OpStore %104 %123"}),
+                  vulkan_env,
+                  "only the `x & 0xFF` computation may survive");
+        expect(eq(count_opcodes(outcome.words, spv::Op::OpShiftLeftLogical), 0u))
+            << "the dead shift must be removed";
+        expect(eq(count_opcodes(outcome.words, spv::Op::OpBitwiseOr), 0u))
+            << "the dead OR must be removed";
+        expect_fixed_point_and_deterministic<spvtools::opt::BitTrackingDCEPass>(
+            fixture, outcome, "the dead high bits");
+    };
+
+    // --- 45. A13: a fully dead bit-field insert collapses to its base ----
+    "bit_tracking_dce_eliminates_dead_bitfield_insert"_test = [] {
+        // `OpBitFieldInsert %base %ins 16 8` writes bits 16..23, and only bits
+        // 0..7 are demanded, so the whole insert is the base value. The insert
+        // value (`%119`, a pure integer computation) then has no demanded bit
+        // left and is replaced by zero and removed.
+        auto fixture = make_w2a_alu_module(
+            {.constants = "%31 = OpConstant %3 255\n"
+                          "%32 = OpConstant %3 16\n"
+                          "%33 = OpConstant %3 8",
+             .body = "%119 = OpIAdd %3 %106 %106\n"
+                     "%120 = OpBitFieldInsert %3 %103 %119 %32 %33\n"
+                     "%121 = OpBitwiseAnd %3 %120 %31\n"
+                     "OpStore %104 %121"});
+        auto outcome = run_pass<spvtools::opt::BitTrackingDCEPass>(
+            fixture, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithChange,
+                      "an insert whose field is never demanded must collapse");
+        expect_preserved_contract(outcome);
+        expect_ir(outcome.words,
+                  make_w2a_alu_module(
+                      {.constants = "%31 = OpConstant %3 255\n"
+                                    "%32 = OpConstant %3 16\n"
+                                    "%33 = OpConstant %3 8",
+                       .body = "%121 = OpBitwiseAnd %3 %103 %31\n"
+                               "OpStore %104 %121"}),
+                  vulkan_env,
+                  "the insert and its dead insert value must be removed");
+        expect(eq(count_opcodes(outcome.words, spv::Op::OpBitFieldInsert), 0u));
+        expect(eq(count_opcodes(outcome.words, spv::Op::OpIAdd), 0u))
+            << "the insert value computation must be removed";
+        expect_fixed_point_and_deterministic<spvtools::opt::BitTrackingDCEPass>(
+            fixture, outcome, "the dead bit-field insert");
+    };
+
+    // --- 46. A13: demand propagates through add, SRA and phi ------------
+    "bit_tracking_dce_propagates_through_add_sra_and_phi"_test = [] {
+        auto check = [](std::string_view label, const W2aModuleParts &input,
+                        const W2aModuleParts &expected) {
+            auto fixture = make_w2a_alu_module(input);
+            auto outcome = run_pass<spvtools::opt::BitTrackingDCEPass>(
+                fixture, vulkan_env);
+            expect_status(outcome, Pass::Status::SuccessWithChange, label);
+            expect_preserved_contract(outcome);
+            expect_ir(outcome.words, make_w2a_alu_module(expected), vulkan_env,
+                      label);
+            expect_fixed_point_and_deterministic<
+                spvtools::opt::BitTrackingDCEPass>(fixture, outcome, label);
+        };
+
+        // (a) Only the low byte of `(x << 8) + y` is observed, so the carry
+        // chain above bit 7 is irrelevant and `x << 8` (whose known-zero mask
+        // covers every demanded bit) is replaced by the zero constant.
+        check("an OpIAdd only carries up to the highest demanded bit",
+              {.constants = "%31 = OpConstant %3 8\n"
+                            "%32 = OpConstant %3 255",
+               .body = "%120 = OpShiftLeftLogical %3 %103 %31\n"
+                       "%121 = OpIAdd %3 %120 %106\n"
+                       "%122 = OpBitwiseAnd %3 %121 %32\n"
+                       "OpStore %104 %122"},
+              {.constants = "%31 = OpConstant %3 8\n"
+                            "%32 = OpConstant %3 255",
+               .body = "%121 = OpIAdd %3 %6 %106\n"
+                       "%122 = OpBitwiseAnd %3 %121 %32\n"
+                       "OpStore %104 %122"});
+
+        // (b) `(x << 16) >>s 8` observed through `& 0xFF` never needs the
+        // replicated sign bit, so the shift chain's operand is replaced by
+        // zero.
+        check("an SRA with no demanded sign bit drops its operand",
+              {.constants = "%31 = OpConstant %3 16\n"
+                            "%32 = OpConstant %3 8\n"
+                            "%33 = OpConstant %3 255",
+               .body = "%120 = OpShiftLeftLogical %3 %103 %31\n"
+                       "%121 = OpShiftRightArithmetic %3 %120 %32\n"
+                       "%122 = OpBitwiseAnd %3 %121 %33\n"
+                       "OpStore %104 %122"},
+              {.constants = "%31 = OpConstant %3 16\n"
+                            "%32 = OpConstant %3 8\n"
+                            "%33 = OpConstant %3 255",
+               .body = "%121 = OpShiftRightArithmetic %3 %6 %32\n"
+                       "%122 = OpBitwiseAnd %3 %121 %33\n"
+                       "OpStore %104 %122"});
+
+        // (c) The demand reaches the values feeding an `OpPhi` across a merge
+        // point: both incoming values are only observed in bits 0..7, so the
+        // arm-local `x << 8` collapses onto the zero constant and the phi keeps
+        // two identical zero inputs.
+        check("demand propagates into the incoming values of an OpPhi",
+              {.constants = "%31 = OpConstant %3 8\n"
+                            "%32 = OpConstant %3 255",
+               .body = "%120 = OpINotEqual %5 %103 %6\n"
+                       "OpSelectionMerge %123 None\n"
+                       "OpBranchConditional %120 %122 %123\n"
+                       "%122 = OpLabel\n"
+                       "%121 = OpShiftLeftLogical %3 %103 %31\n"
+                       "OpBranch %123\n"
+                       "%123 = OpLabel\n"
+                       "%124 = OpPhi %3 %6 %101 %121 %122\n"
+                       "%125 = OpBitwiseAnd %3 %124 %32\n"
+                       "OpStore %104 %125"},
+              {.constants = "%31 = OpConstant %3 8\n"
+                            "%32 = OpConstant %3 255",
+               .body = "%120 = OpINotEqual %5 %103 %6\n"
+                       "OpSelectionMerge %123 None\n"
+                       "OpBranchConditional %120 %122 %123\n"
+                       "%122 = OpLabel\n"
+                       "OpBranch %123\n"
+                       "%123 = OpLabel\n"
+                       "%124 = OpPhi %3 %6 %101 %6 %122\n"
+                       "%125 = OpBitwiseAnd %3 %124 %32\n"
+                       "OpStore %104 %125"});
+
+        // (d) A constant operand that already forces every demanded bit to one
+        // makes the other operand irrelevant: `0xFF | x` observed through
+        // `& 0xFF` is the constant.
+        check("an OR covered by a constant operand collapses onto it",
+              {.constants = "%31 = OpConstant %3 255",
+               .body = "%120 = OpBitwiseOr %3 %31 %103\n"
+                       "%121 = OpBitwiseAnd %3 %120 %31\n"
+                       "OpStore %104 %121"},
+              {.constants = "%31 = OpConstant %3 255",
+               .body = "%121 = OpBitwiseAnd %3 %31 %31\n"
+                       "OpStore %104 %121"});
+    };
+
+    // --- 47. A13: a demanded bit or an unmodelled shift keeps the code --
+    "bit_tracking_dce_negative_preserves_demanded_and_side_effects"_test = [] {
+        constexpr std::string_view shift_by_eight = "%31 = OpConstant %3 8";
+
+        // (a) The shift result is stored directly, so every bit is observed.
+        auto stored = make_w2a_alu_module(
+            {.constants = shift_by_eight,
+             .body = "%120 = OpShiftLeftLogical %3 %103 %31\n"
+                     "OpStore %104 %120"});
+        auto stored_input = assemble_words(stored, vulkan_env);
+        auto stored_outcome = run_pass<spvtools::opt::BitTrackingDCEPass>(
+            stored, vulkan_env);
+        expect_status(stored_outcome, Pass::Status::SuccessWithoutChange,
+                      "a directly stored value has every bit demanded");
+        expect_preserved_contract(stored_outcome);
+        expect(stored_outcome.words == stored_input)
+            << "a directly stored shift must stay byte-identical";
+
+        // (b) A bool comparison observes every bit of its operands.
+        auto compared = make_w2a_alu_module(
+            {.constants = "%31 = OpConstant %3 8\n"
+                          "%32 = OpConstant %3 255",
+             .body = "%120 = OpShiftLeftLogical %3 %103 %31\n"
+                     "%121 = OpIEqual %5 %120 %32\n"
+                     "%122 = OpSelect %3 %121 %103 %6\n"
+                     "OpStore %104 %122"});
+        auto compared_input = assemble_words(compared, vulkan_env);
+        auto compared_outcome = run_pass<spvtools::opt::BitTrackingDCEPass>(
+            compared, vulkan_env);
+        expect_status(compared_outcome, Pass::Status::SuccessWithoutChange,
+                      "an OpIEqual operand has every bit demanded");
+        expect_preserved_contract(compared_outcome);
+        expect(compared_outcome.words == compared_input)
+            << "a compared shift must stay byte-identical";
+
+        // (b2) The counterpart of the sign-bit propagation case: when the high
+        // bits of an arithmetic right shift *are* observed, the replicated sign
+        // bit becomes a demanded bit of the source, so the `x << 8` feeding it
+        // must not be replaced by zero even though its known-zero mask covers
+        // everything the low bits would need.
+        auto sign_bit_demanded = make_w2a_alu_module(
+            {.constants = "%31 = OpConstant %3 8\n"
+                          "%32 = OpConstant %3 8\n"
+                          "%33 = OpConstant %3 4278190080",
+             .body = "%120 = OpShiftLeftLogical %3 %103 %31\n"
+                     "%121 = OpShiftRightArithmetic %3 %120 %32\n"
+                     "%122 = OpBitwiseAnd %3 %121 %33\n"
+                     "OpStore %104 %122"});
+        auto sign_bit_input = assemble_words(sign_bit_demanded, vulkan_env);
+        expect_fixture_valid(sign_bit_input, vulkan_env);
+        auto sign_bit_outcome = run_pass<spvtools::opt::BitTrackingDCEPass>(
+            sign_bit_demanded, vulkan_env);
+        expect_status(sign_bit_outcome, Pass::Status::SuccessWithoutChange,
+                      "a demanded sign bit must keep the arithmetic shift's "
+                      "operand alive");
+        expect_preserved_contract(sign_bit_outcome);
+        expect(sign_bit_outcome.words == sign_bit_input)
+            << "a sign-bit-demanding SRA must stay byte-identical";
+        expect(eq(count_opcodes(sign_bit_outcome.words,
+                                spv::Op::OpShiftLeftLogical),
+                  1u))
+            << "the operand of the sign-filling shift must not be replaced by "
+               "zero";
+
+        // (c) An `OpAccessChain` index observes every bit as well.
+        auto indexed = make_w2a_alu_module(
+            {.types = "%20 = OpConstant %3 32\n"
+                      "%21 = OpTypeArray %3 %20\n"
+                      "%22 = OpTypePointer Function %21\n"
+                      "%23 = OpTypePointer Function %3",
+             .constants = shift_by_eight,
+             .locals = "%110 = OpVariable %22 Function",
+             .body = "%120 = OpShiftLeftLogical %3 %103 %31\n"
+                     "%121 = OpAccessChain %23 %110 %120\n"
+                     "%122 = OpLoad %3 %121\n"
+                     "OpStore %104 %122"});
+        auto indexed_input = assemble_words(indexed, vulkan_env);
+        auto indexed_outcome = run_pass<spvtools::opt::BitTrackingDCEPass>(
+            indexed, vulkan_env);
+        expect_status(indexed_outcome, Pass::Status::SuccessWithoutChange,
+                      "an access-chain index has every bit demanded");
+        expect_preserved_contract(indexed_outcome);
+        expect(indexed_outcome.words == indexed_input)
+            << "an indexed shift must stay byte-identical";
+
+        // (d) A shift amount the pass cannot model (`40 >= 32`) leaves the
+        // whole expression alone instead of guessing.
+        auto out_of_range = make_w2a_alu_module(
+            {.constants = "%31 = OpConstant %3 40\n"
+                          "%32 = OpConstant %3 255",
+             .body = "%120 = OpShiftLeftLogical %3 %103 %31\n"
+                     "%121 = OpBitwiseAnd %3 %120 %32\n"
+                     "OpStore %104 %121"});
+        auto out_of_range_input = assemble_words(out_of_range, vulkan_env);
+        auto out_of_range_outcome = run_pass<spvtools::opt::BitTrackingDCEPass>(
+            out_of_range, vulkan_env);
+        expect_status(out_of_range_outcome,
+                      Pass::Status::SuccessWithoutChange,
+                      "an out-of-range shift amount must not be modelled");
+        expect_preserved_contract(out_of_range_outcome);
+        expect(out_of_range_outcome.words == out_of_range_input)
+            << "an out-of-range shift must stay byte-identical";
+    };
+
+    // --- 48. A13: operand forwarding reconciles the surviving decorations -
+    "bit_tracking_dce_reconciles_relaxed_precision"_test = [] {
+        // `%120` (the OR) is not decorated, `%119` (its left operand) carries
+        // `RelaxedPrecision`. Forwarding the OR onto `%119` must remove
+        // `RelaxedPrecision` from `%119` instead of silently degrading the
+        // precision the author asked for.
+        constexpr std::string_view constants = "%31 = OpConstant %3 8\n"
+                                              "%32 = OpConstant %3 255";
+        auto fixture = make_w2a_alu_module(
+            {.decorations = "OpDecorate %119 RelaxedPrecision",
+             .constants = constants,
+             .body = "%119 = OpIAdd %3 %103 %106\n"
+                     "%122 = OpShiftLeftLogical %3 %106 %31\n"
+                     "%120 = OpBitwiseOr %3 %119 %122\n"
+                     "%121 = OpBitwiseAnd %3 %120 %32\n"
+                     "OpStore %104 %121"});
+        expect(decorated_targets(assemble_words(fixture, vulkan_env),
+                                 spv::Decoration::RelaxedPrecision) ==
+               std::vector<uint32_t>{119u});
+        auto outcome = run_pass<spvtools::opt::BitTrackingDCEPass>(
+            fixture, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithChange,
+                      "the covered OR must be forwarded onto its operand");
+        expect_preserved_contract(outcome);
+        expect_ir(outcome.words,
+                  make_w2a_alu_module(
+                      {.constants = constants,
+                       .body = "%119 = OpIAdd %3 %103 %106\n"
+                               "%121 = OpBitwiseAnd %3 %119 %32\n"
+                               "OpStore %104 %121"}),
+                  vulkan_env,
+                  "the forwarded OR must leave the operand arithmetic intact");
+        expect(decorated_targets(outcome.words,
+                                 spv::Decoration::RelaxedPrecision)
+                   .empty())
+            << "the surviving operand must lose RelaxedPrecision";
+        expect_fixed_point_and_deterministic<spvtools::opt::BitTrackingDCEPass>(
+            fixture, outcome, "the forwarded OR");
+    };
+
+    // ---------------------------------------------------------------------
+    // W2.3 (B01): `LoadCSEPass`
+    // ---------------------------------------------------------------------
+
+    // --- 49. B01: same-block and dominated duplicate loads ----------------
+    "load_cse_eliminates_redundant_same_block_and_dominated_loads"_test = [] {
+        // (a) Three storage classes, one block. The `OpStore` to the *other*
+        // struct member (`%103`, `Offset 4`) is provably disjoint from the
+        // cached `Offset 0` load, so it must not invalidate it.
+        constexpr std::string_view types =
+            "%20 = OpTypeStruct %3\n"
+            "%21 = OpTypePointer Uniform %20\n"
+            "%22 = OpTypePointer Uniform %3\n"
+            "%23 = OpTypePointer Function %3";
+        constexpr std::string_view decorations =
+            "OpDecorate %20 Block\n"
+            "OpMemberDecorate %20 0 Offset 0\n"
+            "OpDecorate %1002 DescriptorSet 1\n"
+            "OpDecorate %1002 Binding 0";
+        constexpr std::string_view globals = "%1002 = OpVariable %21 Uniform";
+        constexpr std::string_view locals = "%110 = OpVariable %23 Function";
+        constexpr std::string_view body =
+            "%120 = OpLoad %3 %102\n"
+            "%121 = OpIAdd %3 %120 %120\n"
+            "OpStore %103 %121\n"
+            "%122 = OpLoad %3 %102\n"
+            "%123 = OpIAdd %3 %121 %122\n"
+            "%124 = OpLoad %3 %112\n"
+            "%125 = OpLoad %3 %112\n"
+            "%126 = OpIAdd %3 %123 %125\n"
+            "%127 = OpLoad %3 %110\n"
+            "%128 = OpLoad %3 %110\n"
+            "%129 = OpIAdd %3 %126 %128\n"
+            "OpStore %104 %129";
+        constexpr std::string_view expected_body =
+            "%120 = OpLoad %3 %102\n"
+            "%121 = OpIAdd %3 %120 %120\n"
+            "OpStore %103 %121\n"
+            "%123 = OpIAdd %3 %121 %120\n"
+            "%124 = OpLoad %3 %112\n"
+            "%126 = OpIAdd %3 %123 %124\n"
+            "%127 = OpLoad %3 %110\n"
+            "%129 = OpIAdd %3 %126 %127\n"
+            "OpStore %104 %129";
+        auto same_block = make_w2a_memory_module({.interfaces = " %1002",
+                                                 .decorations = decorations,
+                                                 .types = types,
+                                                 .globals = globals,
+                                                 .locals = locals,
+                                                 .header =
+                                                     "%112 = OpAccessChain "
+                                                     "%22 %1002 %6",
+                                                 .body = body});
+        auto same_block_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            same_block, vulkan_env);
+        expect_status(same_block_outcome, Pass::Status::SuccessWithChange,
+                      "the duplicate StorageBuffer/Uniform/Function loads must "
+                      "be eliminated");
+        expect_preserved_contract(same_block_outcome);
+        expect_ir(same_block_outcome.words,
+                  make_w2a_memory_module({.interfaces = " %1002",
+                                          .decorations = decorations,
+                                          .types = types,
+                                          .globals = globals,
+                                          .locals = locals,
+                                          .header = "%112 = OpAccessChain "
+                                                    "%22 %1002 %6",
+                                          .body = expected_body}),
+                  vulkan_env,
+                  "a store to a disjoint struct member must not invalidate the "
+                  "cached load");
+        expect(eq(count_opcodes(same_block_outcome.words, spv::Op::OpLoad), 3u))
+            << "exactly one load per storage class may survive";
+        expect_fixed_point_and_deterministic<spvtools::opt::LoadCSEPass>(
+            same_block, same_block_outcome, "the same-block duplicates");
+
+        // (b) The same load repeated in a block that has a single predecessor
+        // dominated by the load's block must reuse the dominating load.
+        auto dominated = make_w2a_memory_module(
+            {.body = "%120 = OpLoad %3 %102\n"
+                     "%121 = OpINotEqual %5 %120 %6\n"
+                     "OpSelectionMerge %123 None\n"
+                     "OpBranchConditional %121 %122 %123\n"
+                     "%122 = OpLabel\n"
+                     "%124 = OpLoad %3 %102\n"
+                     "%125 = OpIAdd %3 %120 %124\n"
+                     "OpBranch %123\n"
+                     "%123 = OpLabel\n"
+                     "%126 = OpPhi %3 %6 %101 %125 %122\n"
+                     "OpStore %104 %126"});
+        auto dominated_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            dominated, vulkan_env);
+        expect_status(dominated_outcome, Pass::Status::SuccessWithChange,
+                      "a load in a single-pred dominated block must reuse the "
+                      "dominating load");
+        expect_preserved_contract(dominated_outcome);
+        expect_ir(dominated_outcome.words,
+                  make_w2a_memory_module(
+                      {.body = "%120 = OpLoad %3 %102\n"
+                               "%121 = OpINotEqual %5 %120 %6\n"
+                               "OpSelectionMerge %123 None\n"
+                               "OpBranchConditional %121 %122 %123\n"
+                               "%122 = OpLabel\n"
+                               "%125 = OpIAdd %3 %120 %120\n"
+                               "OpBranch %123\n"
+                               "%123 = OpLabel\n"
+                               "%126 = OpPhi %3 %6 %101 %125 %122\n"
+                               "OpStore %104 %126"}),
+                  vulkan_env,
+                  "the dominated duplicate load must be replaced by the "
+                  "dominating one");
+        expect_fixed_point_and_deterministic<spvtools::opt::LoadCSEPass>(
+            dominated, dominated_outcome, "the dominated duplicate");
+    };
+
+    // --- 50. B01: an aliased write and a merge point stop the CSE --------
+    "load_cse_preserves_aliased_ssbo_write_and_merge"_test = [] {
+        // (a) Both views are `Aliased`, so a store through `%1001` may write
+        // the bytes the second load of `%1000` reads: that load must stay.
+        auto aliased = make_w2a_memory_module(
+            {.decorations = "OpDecorate %1000 Aliased\n"
+                            "OpDecorate %1001 Aliased",
+             .body = "%120 = OpLoad %3 %102\n"
+                     "OpStore %104 %120\n"
+                     "%121 = OpLoad %3 %102\n"
+                     "%122 = OpIAdd %3 %120 %121\n"
+                     "OpStore %103 %122"});
+        auto aliased_input = assemble_words(aliased, vulkan_env);
+        expect_fixture_valid(aliased_input, vulkan_env);
+        auto aliased_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            aliased, vulkan_env);
+        expect_status(aliased_outcome, Pass::Status::SuccessWithoutChange,
+                      "a store through an Aliased view must invalidate the "
+                      "cached load");
+        expect_preserved_contract(aliased_outcome);
+        expect(aliased_outcome.words == aliased_input)
+            << "an aliased store between two loads must leave the module "
+               "byte-identical";
+
+        // (b) A writable load before a diamond merge must not be reused after
+        // the merge: without MemorySSA the only sound answer is "the merge may
+        // have written it".
+        auto merge = make_w2a_memory_module(
+            {.body = "%120 = OpLoad %3 %102\n"
+                     "%121 = OpINotEqual %5 %120 %6\n"
+                     "OpSelectionMerge %123 None\n"
+                     "OpBranchConditional %121 %122 %123\n"
+                     "%122 = OpLabel\n"
+                     "OpBranch %123\n"
+                     "%123 = OpLabel\n"
+                     "%124 = OpLoad %3 %102\n"
+                     "OpStore %104 %124"});
+        auto merge_input = assemble_words(merge, vulkan_env);
+        auto merge_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            merge, vulkan_env);
+        expect_status(merge_outcome, Pass::Status::SuccessWithoutChange,
+                      "a writable load must not be reused across a merge "
+                      "point");
+        expect_preserved_contract(merge_outcome);
+        expect(merge_outcome.words == merge_input)
+            << "a load across a merge point must stay byte-identical";
+    };
+
+    // --- 51. B01: a read-only buffer survives a merge and a call ---------
+    "load_cse_reuses_non_aliased_nonwritable_across_merge_and_call"_test = [] {
+        // (a) A `NonWritable` buffer that nothing may alias is unchanged by
+        // every unknown write, so the load survives the merge point.
+        auto across_merge = make_w2a_memory_module(
+            {.decorations = "OpDecorate %1000 NonWritable",
+             .body = "%120 = OpLoad %3 %102\n"
+                     "%121 = OpINotEqual %5 %120 %6\n"
+                     "OpSelectionMerge %123 None\n"
+                     "OpBranchConditional %121 %122 %123\n"
+                     "%122 = OpLabel\n"
+                     "OpBranch %123\n"
+                     "%123 = OpLabel\n"
+                     "%124 = OpLoad %3 %102\n"
+                     "OpStore %104 %124"});
+        auto across_merge_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            across_merge, vulkan_env);
+        expect_status(across_merge_outcome, Pass::Status::SuccessWithChange,
+                      "a NonWritable load must survive a merge point");
+        expect_preserved_contract(across_merge_outcome);
+        expect_ir(across_merge_outcome.words,
+                  make_w2a_memory_module(
+                      {.decorations = "OpDecorate %1000 NonWritable",
+                       .body = "%120 = OpLoad %3 %102\n"
+                               "%121 = OpINotEqual %5 %120 %6\n"
+                               "OpSelectionMerge %123 None\n"
+                               "OpBranchConditional %121 %122 %123\n"
+                               "%122 = OpLabel\n"
+                               "OpBranch %123\n"
+                               "%123 = OpLabel\n"
+                               "OpStore %104 %120"}),
+                  vulkan_env,
+                  "the post-merge load must be replaced by the dominating one");
+        expect_fixed_point_and_deterministic<spvtools::opt::LoadCSEPass>(
+            across_merge, across_merge_outcome, "the NonWritable merge");
+
+        // (b) The same buffer also survives an `OpFunctionCall`, which may
+        // write every writable pointer but no read-only buffer.
+        auto across_call = make_w2a_memory_module(
+            {.decorations = "OpDecorate %1000 NonWritable",
+             .types = "%20 = OpTypeFunction %3",
+             .body = "%120 = OpLoad %3 %102\n"
+                     "%121 = OpFunctionCall %3 %130\n"
+                     "%122 = OpLoad %3 %102\n"
+                     "%123 = OpIAdd %3 %120 %122\n"
+                     "OpStore %104 %123",
+             .functions = "%130 = OpFunction %3 None %20\n"
+                          "%131 = OpLabel\n"
+                          "OpReturnValue %6\n"
+                          "OpFunctionEnd"});
+        auto across_call_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            across_call, vulkan_env);
+        expect_status(across_call_outcome, Pass::Status::SuccessWithChange,
+                      "a NonWritable load must survive an OpFunctionCall");
+        expect_preserved_contract(across_call_outcome);
+        expect_ir(across_call_outcome.words,
+                  make_w2a_memory_module(
+                      {.decorations = "OpDecorate %1000 NonWritable",
+                       .types = "%20 = OpTypeFunction %3",
+                       .body = "%120 = OpLoad %3 %102\n"
+                               "%121 = OpFunctionCall %3 %130\n"
+                               "%123 = OpIAdd %3 %120 %120\n"
+                               "OpStore %104 %123",
+                       .functions = "%130 = OpFunction %3 None %20\n"
+                                    "%131 = OpLabel\n"
+                                    "OpReturnValue %6\n"
+                                    "OpFunctionEnd"}),
+                  vulkan_env,
+                  "the post-call load must be replaced by the dominating one");
+
+        // (c) `NonWritable` alone is not enough when the view is also
+        // `Aliased`: a writable view may share its bytes, so the load must not
+        // survive the merge.
+        auto aliased_readonly = make_w2a_memory_module(
+            {.decorations = "OpDecorate %1000 NonWritable\n"
+                            "OpDecorate %1000 Aliased",
+             .body = "%120 = OpLoad %3 %102\n"
+                     "%121 = OpINotEqual %5 %120 %6\n"
+                     "OpSelectionMerge %123 None\n"
+                     "OpBranchConditional %121 %122 %123\n"
+                     "%122 = OpLabel\n"
+                     "OpBranch %123\n"
+                     "%123 = OpLabel\n"
+                     "%124 = OpLoad %3 %102\n"
+                     "OpStore %104 %124"});
+        auto aliased_readonly_input =
+            assemble_words(aliased_readonly, vulkan_env);
+        expect_fixture_valid(aliased_readonly_input, vulkan_env);
+        auto aliased_readonly_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            aliased_readonly, vulkan_env);
+        expect_status(aliased_readonly_outcome,
+                      Pass::Status::SuccessWithoutChange,
+                      "a NonWritable but Aliased load must not survive a merge "
+                      "point");
+        expect_preserved_contract(aliased_readonly_outcome);
+        expect(aliased_readonly_outcome.words == aliased_readonly_input)
+            << "an aliased read-only view must stay byte-identical";
+    };
+
+    // --- 52. B01: loops, barriers and observed loads stop the CSE --------
+    "load_cse_blocks_cross_loop_hoisting_and_volatile_barriers"_test = [] {
+        // (a) A load before a loop and the identical load in the loop body must
+        // not be merged: that would carry a live range into the loop and cost
+        // the driver its memory-level parallelism.
+        auto loop = make_w2a_memory_module(
+            {.body = "%120 = OpLoad %3 %102\n"
+                     "OpBranch %121\n"
+                     "%121 = OpLabel\n"
+                     "%122 = OpPhi %3 %6 %101 %123 %124\n"
+                     "%126 = OpULessThan %5 %122 %7\n"
+                     "OpLoopMerge %125 %124 None\n"
+                     "OpBranchConditional %126 %127 %125\n"
+                     "%127 = OpLabel\n"
+                     "%123 = OpLoad %3 %102\n"
+                     "OpBranch %124\n"
+                     "%124 = OpLabel\n"
+                     "OpBranch %121\n"
+                     "%125 = OpLabel\n"
+                     "OpStore %104 %122"});
+        auto loop_input = assemble_words(loop, vulkan_env);
+        expect_fixture_valid(loop_input, vulkan_env);
+        auto loop_outcome = run_pass<spvtools::opt::LoadCSEPass>(loop,
+                                                                vulkan_env);
+        expect_status(loop_outcome, Pass::Status::SuccessWithoutChange,
+                      "a load must never be extended across a loop boundary");
+        expect_preserved_contract(loop_outcome);
+        expect(loop_outcome.words == loop_input)
+            << "a cross-loop duplicate load must stay byte-identical";
+
+        // (b) `OpControlBarrier` and (c) `OpMemoryBarrier` make every cached
+        // load observable, so the second load must stay.
+        constexpr std::string_view barrier_types =
+            "%20 = OpTypeInt 32 0\n"
+            "%21 = OpConstant %20 2\n"
+            "%22 = OpConstant %20 264";
+        auto control_barrier = make_w2a_memory_module(
+            {.types = barrier_types,
+             .body = "%120 = OpLoad %3 %102\n"
+                     "OpControlBarrier %21 %21 %22\n"
+                     "%121 = OpLoad %3 %102\n"
+                     "%122 = OpIAdd %3 %120 %121\n"
+                     "OpStore %104 %122"});
+        auto control_barrier_input =
+            assemble_words(control_barrier, vulkan_env);
+        expect_fixture_valid(control_barrier_input, vulkan_env);
+        auto control_barrier_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            control_barrier, vulkan_env);
+        expect_status(control_barrier_outcome,
+                      Pass::Status::SuccessWithoutChange,
+                      "an OpControlBarrier must invalidate every cached load");
+        expect_preserved_contract(control_barrier_outcome);
+        expect(control_barrier_outcome.words == control_barrier_input)
+            << "a load around a control barrier must stay byte-identical";
+
+        auto memory_barrier = make_w2a_memory_module(
+            {.types = barrier_types,
+             .body = "%120 = OpLoad %3 %102\n"
+                     "OpMemoryBarrier %21 %22\n"
+                     "%121 = OpLoad %3 %102\n"
+                     "%122 = OpIAdd %3 %120 %121\n"
+                     "OpStore %104 %122"});
+        auto memory_barrier_input = assemble_words(memory_barrier, vulkan_env);
+        expect_fixture_valid(memory_barrier_input, vulkan_env);
+        auto memory_barrier_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            memory_barrier, vulkan_env);
+        expect_status(memory_barrier_outcome,
+                      Pass::Status::SuccessWithoutChange,
+                      "an OpMemoryBarrier must invalidate every cached load");
+        expect_preserved_contract(memory_barrier_outcome);
+        expect(memory_barrier_outcome.words == memory_barrier_input)
+            << "a load around a memory barrier must stay byte-identical";
+
+        // (d) Two indistinguishable `Volatile` loads are two observations.
+        auto volatile_pair = make_w2a_memory_module(
+            {.body = "%120 = OpLoad %3 %102 Volatile\n"
+                     "%121 = OpLoad %3 %102 Volatile\n"
+                     "%122 = OpIAdd %3 %120 %121\n"
+                     "OpStore %104 %122"});
+        auto volatile_input = assemble_words(volatile_pair, vulkan_env);
+        expect_fixture_valid(volatile_input, vulkan_env);
+        auto volatile_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            volatile_pair, vulkan_env);
+        expect_status(volatile_outcome, Pass::Status::SuccessWithoutChange,
+                      "two Volatile loads must never be merged");
+        expect_preserved_contract(volatile_outcome);
+        expect(volatile_outcome.words == volatile_input)
+            << "a volatile load pair must stay byte-identical";
+
+        // (e) A `Coherent` variable makes every access an ordering point.
+        auto coherent_pair = make_w2a_memory_module(
+            {.decorations = "OpDecorate %1000 Coherent",
+             .body = "%120 = OpLoad %3 %102\n"
+                     "%121 = OpLoad %3 %102\n"
+                     "%122 = OpIAdd %3 %120 %121\n"
+                     "OpStore %104 %122"});
+        auto coherent_input = assemble_words(coherent_pair, vulkan_env);
+        expect_fixture_valid(coherent_input, vulkan_env);
+        auto coherent_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            coherent_pair, vulkan_env);
+        expect_status(coherent_outcome, Pass::Status::SuccessWithoutChange,
+                      "a Coherent load must never be reused");
+        expect_preserved_contract(coherent_outcome);
+        expect(coherent_outcome.words == coherent_input)
+            << "a coherent load pair must stay byte-identical";
+    };
+
+    // --- 53. B01: the surviving load loses a widened precision -----------
+    "load_cse_reconciles_relaxed_precision"_test = [] {
+        constexpr std::string_view body =
+            "%120 = OpLoad %3 %102\n"
+            "%121 = OpLoad %3 %102\n"
+            "%122 = OpIAdd %3 %120 %121\n"
+            "OpStore %104 %122";
+        constexpr std::string_view expected_body =
+            "%120 = OpLoad %3 %102\n"
+            "%122 = OpIAdd %3 %120 %120\n"
+            "OpStore %104 %122";
+
+        // (a) The dominating load carries `RelaxedPrecision` and the redundant
+        // one does not, so the surviving load must lose it: the redundant load
+        // was a strict-precision read of the same location.
+        auto dominating_relaxed = make_w2a_memory_module(
+            {.decorations = "OpDecorate %120 RelaxedPrecision", .body = body});
+        expect(decorated_targets(assemble_words(dominating_relaxed, vulkan_env),
+                                 spv::Decoration::RelaxedPrecision) ==
+               std::vector<uint32_t>{120u});
+        auto dominating_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            dominating_relaxed, vulkan_env);
+        expect_status(dominating_outcome, Pass::Status::SuccessWithChange,
+                      "the redundant load must still be eliminated");
+        expect_preserved_contract(dominating_outcome);
+        expect_ir(dominating_outcome.words,
+                  make_w2a_memory_module({.body = expected_body}), vulkan_env,
+                  "the surviving load must lose RelaxedPrecision");
+        expect(decorated_targets(dominating_outcome.words,
+                                 spv::Decoration::RelaxedPrecision)
+                   .empty())
+            << "RelaxedPrecision must be removed from the surviving load";
+        expect_fixed_point_and_deterministic<spvtools::opt::LoadCSEPass>(
+            dominating_relaxed, dominating_outcome, "the relaxed dominating load");
+
+        // (b) The opposite direction must never *widen* precision: a
+        // `RelaxedPrecision` on the redundant load must not spread onto the
+        // strict-precision load that survives.
+        auto dominated_relaxed = make_w2a_memory_module(
+            {.decorations = "OpDecorate %121 RelaxedPrecision", .body = body});
+        auto dominated_outcome = run_pass<spvtools::opt::LoadCSEPass>(
+            dominated_relaxed, vulkan_env);
+        expect_status(dominated_outcome, Pass::Status::SuccessWithChange,
+                      "the redundant relaxed load must still be eliminated");
+        expect_preserved_contract(dominated_outcome);
+        expect(decorated_targets(dominated_outcome.words,
+                                 spv::Decoration::RelaxedPrecision)
+                   .empty())
+            << "RelaxedPrecision must never be widened onto the surviving load";
+    };
+
+    // ---------------------------------------------------------------------
+    // W2.4 (A08): `DeadStoreElimPass`
+    // ---------------------------------------------------------------------
+
+    // --- 54. A08: an overwritten store is dead ----------------------------
+    "dead_store_elim_removes_overwritten_same_block_store"_test = [] {
+        // (a) A `StorageBuffer` store overwritten in the same block, with a load
+        // of the *disjoint* second struct member in between. The load cannot
+        // observe `Offset 0`, so the first store is still dead.
+        auto ssbo = make_w2a_memory_module(
+            {.body = "OpStore %102 %6\n"
+                     "%110 = OpLoad %3 %103\n"
+                     "OpStore %102 %7\n"
+                     "OpStore %104 %110"});
+        auto ssbo_outcome = run_pass<spvtools::opt::DeadStoreElimPass>(
+            ssbo, vulkan_env);
+        expect_status(ssbo_outcome, Pass::Status::SuccessWithChange,
+                      "a store overwritten in the same block must be removed");
+        expect_preserved_contract(ssbo_outcome);
+        expect_ir(ssbo_outcome.words,
+                  make_w2a_memory_module(
+                      {.body = "%110 = OpLoad %3 %103\n"
+                               "OpStore %102 %7\n"
+                               "OpStore %104 %110"}),
+                  vulkan_env,
+                  "a load from a disjoint struct member must not save the store");
+        expect(eq(count_opcodes(ssbo_outcome.words, spv::Op::OpStore), 2u));
+        expect_fixed_point_and_deterministic<spvtools::opt::DeadStoreElimPass>(
+            ssbo, ssbo_outcome, "the overwritten SSBO store");
+
+        // (b) The same rule for a `Function` aggregate slot, which is where the
+        // scalarized spills the pass is meant for live.
+        auto function_slot = make_w2a_memory_module(
+            {.types = "%20 = OpTypePointer Function %3",
+             .locals = "%110 = OpVariable %20 Function",
+             .body = "OpStore %110 %6\n"
+                     "OpStore %110 %7\n"
+                     "%111 = OpLoad %3 %110\n"
+                     "OpStore %104 %111"});
+        auto function_outcome = run_pass<spvtools::opt::DeadStoreElimPass>(
+            function_slot, vulkan_env);
+        expect_status(function_outcome, Pass::Status::SuccessWithChange,
+                      "an overwritten Function store must be removed");
+        expect_preserved_contract(function_outcome);
+        expect_ir(function_outcome.words,
+                  make_w2a_memory_module(
+                      {.types = "%20 = OpTypePointer Function %3",
+                       .locals = "%110 = OpVariable %20 Function",
+                       .body = "OpStore %110 %7\n"
+                               "%111 = OpLoad %3 %110\n"
+                               "OpStore %104 %111"}),
+                  vulkan_env,
+                  "the first of two Function stores must be removed");
+        expect_fixed_point_and_deterministic<spvtools::opt::DeadStoreElimPass>(
+            function_slot, function_outcome, "the overwritten Function store");
+    };
+
+    // --- 55. A08: a read, an alias or a barrier saves the store ----------
+    "dead_store_elim_negative_preserves_intervening_read_and_alias"_test = [] {
+        // (a) A load of the very same address between the stores observes the
+        // earlier value.
+        auto same_address = make_w2a_memory_module(
+            {.body = "OpStore %102 %6\n"
+                     "%110 = OpLoad %3 %102\n"
+                     "OpStore %102 %7\n"
+                     "OpStore %104 %110"});
+        auto same_address_input = assemble_words(same_address, vulkan_env);
+        expect_fixture_valid(same_address_input, vulkan_env);
+        auto same_address_outcome = run_pass<spvtools::opt::DeadStoreElimPass>(
+            same_address, vulkan_env);
+        expect_status(same_address_outcome,
+                      Pass::Status::SuccessWithoutChange,
+                      "a read of the same address between the stores must keep "
+                      "both");
+        expect_preserved_contract(same_address_outcome);
+        expect(same_address_outcome.words == same_address_input)
+            << "a read between two stores must stay byte-identical";
+
+        // (b) An `Aliased` view of a different block may read the same bytes.
+        auto aliased_read = make_w2a_memory_module(
+            {.decorations = "OpDecorate %1000 Aliased\n"
+                            "OpDecorate %1001 Aliased",
+             .body = "OpStore %102 %6\n"
+                     "%110 = OpLoad %3 %104\n"
+                     "OpStore %102 %7\n"
+                     "OpStore %105 %110"});
+        auto aliased_read_input = assemble_words(aliased_read, vulkan_env);
+        expect_fixture_valid(aliased_read_input, vulkan_env);
+        auto aliased_read_outcome = run_pass<spvtools::opt::DeadStoreElimPass>(
+            aliased_read, vulkan_env);
+        expect_status(aliased_read_outcome, Pass::Status::SuccessWithoutChange,
+                      "an aliased read between the stores must keep both");
+        expect_preserved_contract(aliased_read_outcome);
+        expect(aliased_read_outcome.words == aliased_read_input)
+            << "an aliased read between two stores must stay byte-identical";
+
+        // (c) A barrier, a call, a volatile store and a type-punned store all
+        // end the straight-line region: every one of them must keep both
+        // stores.
+        auto barrier = make_w2a_memory_module(
+            {.types = "%20 = OpTypeInt 32 0\n"
+                      "%21 = OpConstant %20 2\n"
+                      "%22 = OpConstant %20 264",
+             .body = "OpStore %102 %6\n"
+                     "OpControlBarrier %21 %21 %22\n"
+                     "OpStore %102 %7\n"
+                     "OpStore %104 %6"});
+        auto barrier_input = assemble_words(barrier, vulkan_env);
+        expect_fixture_valid(barrier_input, vulkan_env);
+        auto barrier_outcome = run_pass<spvtools::opt::DeadStoreElimPass>(
+            barrier, vulkan_env);
+        expect_status(barrier_outcome, Pass::Status::SuccessWithoutChange,
+                      "an OpControlBarrier between the stores must keep both");
+        expect_preserved_contract(barrier_outcome);
+        expect(barrier_outcome.words == barrier_input)
+            << "a barrier between two stores must stay byte-identical";
+
+        auto call = make_w2a_memory_module(
+            {.types = "%20 = OpTypeFunction %1 %3",
+             .body = "OpStore %102 %6\n"
+                     "%120 = OpFunctionCall %1 %130 %6\n"
+                     "OpStore %102 %7\n"
+                     "OpStore %104 %6",
+             .functions = "%130 = OpFunction %1 None %20\n"
+                          "%132 = OpFunctionParameter %3\n"
+                          "%131 = OpLabel\n"
+                          "OpReturn\n"
+                          "OpFunctionEnd"});
+        auto call_input = assemble_words(call, vulkan_env);
+        expect_fixture_valid(call_input, vulkan_env);
+        auto call_outcome = run_pass<spvtools::opt::DeadStoreElimPass>(
+            call, vulkan_env);
+        expect_status(call_outcome, Pass::Status::SuccessWithoutChange,
+                      "an OpFunctionCall between the stores must keep both");
+        expect_preserved_contract(call_outcome);
+        expect(call_outcome.words == call_input)
+            << "a call between two stores must stay byte-identical";
+
+        auto volatile_store = make_w2a_memory_module(
+            {.body = "OpStore %102 %6\n"
+                     "OpStore %105 %7 Volatile\n"
+                     "OpStore %102 %7\n"
+                     "OpStore %104 %6"});
+        auto volatile_store_input = assemble_words(volatile_store, vulkan_env);
+        expect_fixture_valid(volatile_store_input, vulkan_env);
+        auto volatile_store_outcome =
+            run_pass<spvtools::opt::DeadStoreElimPass>(volatile_store,
+                                                      vulkan_env);
+        expect_status(volatile_store_outcome,
+                      Pass::Status::SuccessWithoutChange,
+                      "a Volatile store between the stores must keep both");
+        expect_preserved_contract(volatile_store_outcome);
+        expect(volatile_store_outcome.words == volatile_store_input)
+            << "a volatile store between two stores must stay byte-identical";
+
+        // A type-punned `Aliased` view: storing a float through `%1001` may
+        // write the very int32 slot `%1000` holds, so the int32 store keeps its
+        // value alive. (A *must*-aliasing pointer pair can never disagree about
+        // the stored type in a valid module, so the value-type guard of the pass
+        // is exercised through the punned view it also protects.)
+        //
+        // A read through a *differently typed* view of the same bytes is the
+        // reachable form of that hazard: `%1000` holds int32 slots, `%1002` is
+        // an `Aliased` float32 block that may cover them, so the int32 store
+        // must be kept even though the two pointers do not must-alias.
+        auto punned_read = make_w2a_memory_module(
+            {.interfaces = " %1002",
+             .decorations = "OpDecorate %1000 Aliased\n"
+                            "OpDecorate %1001 Aliased\n"
+                            "OpDecorate %20 Block\n"
+                            "OpMemberDecorate %20 0 Offset 0\n"
+                            "OpMemberDecorate %20 1 Offset 4\n"
+                            "OpDecorate %1002 DescriptorSet 0\n"
+                            "OpDecorate %1002 Binding 2",
+             .types = "%20 = OpTypeStruct %4 %4\n"
+                      "%21 = OpTypePointer StorageBuffer %20\n"
+                      "%22 = OpTypePointer StorageBuffer %4",
+             .globals = "%1002 = OpVariable %21 StorageBuffer",
+             .header = "%112 = OpAccessChain %22 %1002 %6",
+             .body = "OpStore %102 %6\n"
+                     "%110 = OpLoad %4 %112\n"
+                     "OpStore %102 %7\n"
+                     "OpStore %104 %6"});
+        auto punned_read_input = assemble_words(punned_read, vulkan_env);
+        expect_fixture_valid(punned_read_input, vulkan_env);
+        auto punned_read_outcome = run_pass<spvtools::opt::DeadStoreElimPass>(
+            punned_read, vulkan_env);
+        expect_status(punned_read_outcome,
+                      Pass::Status::SuccessWithoutChange,
+                      "a read through a type-punned aliased view between the "
+                      "stores must keep both");
+        expect_preserved_contract(punned_read_outcome);
+        expect(punned_read_outcome.words == punned_read_input)
+            << "a punned read between two stores must stay byte-identical";
+
+        // (d) The pass is strictly block-local: a later block that overwrites
+        // the same address must not remove the earlier block's store.
+        auto two_blocks = make_w2a_memory_module(
+            {.body = "OpStore %102 %6\n"
+                     "OpBranch %110\n"
+                     "%110 = OpLabel\n"
+                     "OpStore %102 %7\n"
+                     "%111 = OpLoad %3 %102\n"
+                     "OpStore %104 %111"});
+        auto two_blocks_input = assemble_words(two_blocks, vulkan_env);
+        expect_fixture_valid(two_blocks_input, vulkan_env);
+        auto two_blocks_outcome = run_pass<spvtools::opt::DeadStoreElimPass>(
+            two_blocks, vulkan_env);
+        expect_status(two_blocks_outcome, Pass::Status::SuccessWithoutChange,
+                      "a store in another block must never remove this block's "
+                      "store");
+        expect_preserved_contract(two_blocks_outcome);
+        expect(two_blocks_outcome.words == two_blocks_input)
+            << "a store overwritten in a later block must stay byte-identical";
+    };
 }
