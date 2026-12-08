@@ -3,7 +3,7 @@ local lc_enable_gui = has_config("lc_enable_gui")
 local function tutorial_proj(name, source, gui_dep, callable)
     if gui_dep and not lc_enable_gui then return end
     target(name)
-    add_deps("lc-backends-dummy", {inherit = false, links = false})
+    add_deps("lc-backends-dummy", {inherit = false})
     _config_project({project_kind = "binary"})
     add_files(source)
     add_includedirs("$(projectdir)/src/tests/", "$(projectdir)/src/tests/common/")

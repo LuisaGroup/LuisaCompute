@@ -17,6 +17,19 @@ option("lc_enable_unity_build", {default = true})
 option("lc_check_unity_build", {default = false,
     description = "Fail the build when two files of a unity build batch declare the same file-local symbol.",
     showmenu = true})
+-- Print, for every object/link that xmake considers out of date, the exact
+-- reason (which tracked file has a newer mtime, or which flag/value differs):
+--
+--   xmake f --lc_check_build_deps=y -c -y && xmake build -v
+--
+-- Useful when an "incremental" build insists on recompiling/relinking
+-- something.  It only adds console output, it is not part of any compiler
+-- command line, so turning it on/off never causes a rebuild.
+option("lc_check_build_deps", {default = false,
+    description = "Print why xmake rebuilds each object/target (dependency diagnosis).",
+    showmenu = true})
+-- wire the option to xmake's dependency-diagnosis policy
+set_policy("diagnosis.check_build_deps", get_config("lc_check_build_deps") == true)
 -- enable Pre-Compile header, enable this option will optimize compile speed
 option("lc_enable_pch", {default = true})
 -- enable sse and sse2 SIMD

@@ -65,6 +65,19 @@ if not has_config("lc_enable_xir") and
     includes("tools")
 end
 
+-- `lc-backends-dummy` is the phony "build every enabled backend" hub that
+-- test/tutorial binaries depend on.  The edges below deliberately keep the
+-- default `links = true`:
+--
+--   * a phony target has no targetfile, so `links = true` adds nothing to
+--     any link line (no `-l`, no `-libpath`), which is why the binaries are
+--     still "linked against none of them";
+--   * but xmake only orders a dependent's link stage after its dependency's
+--     (`_add_targetjobs_plain_orders()` skips that ordering for deps declared
+--     with `{links = false}`).  With `links = false` the binaries could link
+--     before `luisa-shader-abi.lib`/`luisa-spirv.lib`/... were re-archived, so
+--     `get_linkdepfiles()` (which tracks every transitive static dep) made them
+--     stale again and the *next* `xmake` relinked every binary in the tree.
 rule("lc-backend-deps")
 on_load(function(target)
     target:add("deps", "lc-validation-layer", {
@@ -73,34 +86,19 @@ on_load(function(target)
     })
     target:add("deps", "lc_backend_sdk");
     if has_config("lc_dx_backend") then
-        target:add("deps", "lc-backend-dx", {
-            inherit = false,
-            links = false
-        })
+        target:add("deps", "lc-backend-dx", {inherit = false})
     end
     if has_config("lc_cuda_backend") then
-        target:add("deps", "lc-backend-cuda", {
-            inherit = false,
-            links = false
-        })
+        target:add("deps", "lc-backend-cuda", {inherit = false})
     end
     if has_config("lc_metal_backend") then
-        target:add("deps", "lc-backend-metal", {
-            inherit = false,
-            links = false
-        })
+        target:add("deps", "lc-backend-metal", {inherit = false})
     end
     if has_config("lc_vk_backend") then
-        target:add("deps", "lc-backend-vk", {
-            inherit = false,
-            links = false
-        })
+        target:add("deps", "lc-backend-vk", {inherit = false})
     end
     if has_config("lc_fallback_backend") then
-        target:add("deps", "lc-backend-fallback", {
-            inherit = false,
-            links = false
-        })
+        target:add("deps", "lc-backend-fallback", {inherit = false})
     end
 end)
 rule_end()

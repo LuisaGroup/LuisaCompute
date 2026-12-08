@@ -23,7 +23,7 @@ target("lc_compile_builtin")
     _config_project({
         project_kind = "binary"
     })
-    add_deps("lc-backends-dummy", {inherit = false, links = false})
+    add_deps("lc-backends-dummy", {inherit = false})
     add_deps("lc-runtime", "lc-vstl", "lc-hlsl-codegen")
     -- The glslang/SPIRV-Tools/embedder host tools are spawned as subprocesses.
     if has_config("lc_reproc_use_xrepo") then

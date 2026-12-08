@@ -5,7 +5,7 @@ local function test_proj(name, source, gui_dep, callable, kind, cxx_standard)
         return
     end
     target(name)
-    add_deps("lc-backends-dummy", {inherit = false, links = false})
+    add_deps("lc-backends-dummy", {inherit = false})
     _config_project({project_kind = kind or "binary", cxx_standard = cxx_standard})
     if type(source) == "table" then
         for _, file in ipairs(source) do

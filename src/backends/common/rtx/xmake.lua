@@ -32,10 +32,7 @@ target_end()
 target("fallback_rtx_selfcheck")
 -- Built after every backend, but linked against none of them: the device is
 -- created at runtime through `Context::create_device`.
-add_deps("lc-backends-dummy", {
-    inherit = false,
-    links = false
-})
+add_deps("lc-backends-dummy", {inherit = false})
 _config_project({
     project_kind = "binary"
 })
