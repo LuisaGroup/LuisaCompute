@@ -990,6 +990,15 @@ private:
             auto option = detail::coro_scheduler_shader_option(
                 _config.shader_option,
                 luisa::format("wavefront_resume_{}", i));
+            if (option.max_registers == 0u && coro.graph().node(i).name == "trace") {
+                if (const auto *trace_regs = std::getenv("LUISA_CORO_TRACE_MAX_REGISTERS")) {
+                    char *end = nullptr;
+                    const auto v = std::strtoul(trace_regs, &end, 10);
+                    if (end != trace_regs && *end == '\0' && v > 0ul && v <= 255ul) {
+                        option.max_registers = static_cast<uint>(v);
+                    }
+                }
+            }
             auto stage = luisa::format("wavefront_resume_{}/{}", i,
                                        coro.graph().node(i).name);
             if (_config.shader_compile_threads <= 1u) {
@@ -1699,7 +1708,11 @@ private:
         Stream &stream, uint3 dispatch_size,
         compute::detail::prototype_to_shader_invocation_t<Args>... args) noexcept override {
         _finalize_extension_handlers();
-        auto pending_commands = CommandList::create(16u);
+        // Wavefront iterations commonly encode several producer, count, and
+        // consumer commands before each transport commit. Reserve the normal
+        // frame-heavy command footprint up front so repeated iteration growth
+        // does not rebuild the command storage on the host.
+        auto pending_commands = CommandList::create(128u);
         auto flush_pending = [&]() noexcept {
             if (!pending_commands.empty()) {
                 stream << pending_commands.commit();
@@ -1905,6 +1918,7 @@ private:
                     luisa::vector<uint> actual(nq);
                     pending_commands << _resume_offset.copy_to(luisa::span{actual});
                     sync_pending();
+                    auto expected_empty = scan_count;
                     for (size_t i = 1u; i < nq; ++i) {
                         LUISA_ASSERT(
                             actual[i] == _host_count[i],
@@ -1912,7 +1926,14 @@ private:
                             "at iteration {}, continuation {}: maintained "
                             "count {} differs from materialized count {}.",
                             iteration_count, i, _host_count[i], actual[i]);
+                        LUISA_ASSERT(actual[i] <= expected_empty,
+                                     "Wavefront queue counts exceed the scanned range.");
+                        expected_empty -= actual[i];
                     }
+                    LUISA_ASSERT(actual[0u] == expected_empty,
+                                 "Wavefront empty-slot conservation violation at iteration {}: "
+                                 "found {} token-zero slots in the scanned range, expected {}.",
+                                 iteration_count, actual[0u], expected_empty);
                 }
             } else if (_config.gather_by_sorting) {
                 _encode_sort_token_buckets(pending_commands, stream, scan_count);
@@ -2293,17 +2314,24 @@ private:
             auto should_refill =
                 active_count == 0u ||
                 (active_count < refill_threshold && !deferred_backpressure);
-            if (dispatch_auxiliary == _auxiliary_work.size() &&
-                should_refill && refill_aligned &&
-                dispatch_counter < N) {
-                auto gen_count = std::min(N - dispatch_counter, empty_count);
+            auto refill = dispatch_auxiliary == _auxiliary_work.size() &&
+                          should_refill && refill_aligned && dispatch_counter < N;
+            // A sparse range can outlive many resume gathers after the last
+            // refill or while admission is deferred. Repack only on a geometric
+            // decrease so the extra scan work is bounded between refills.
+            auto shrink_for_resume =
+                !refill && dispatch_auxiliary == _auxiliary_work.size() &&
+                _config.incremental_continuation_counts &&
+                _config.frame_buffer_compaction && active_count != 0u &&
+                active_count <= scan_count / 2u;
+            if (refill || shrink_for_resume) {
                 auto frame_offset = active_count;
+                auto relocate = _config.frame_buffer_compaction &&
+                                frame_offset != 0u && compact_empty_count != 0u;
                 auto gather_incremental_free_slots =
                     _config.incremental_continuation_counts &&
-                    ((!_config.frame_buffer_compaction && empty_count != 0u &&
-                      dispatch_counter != 0u) ||
-                     (_config.frame_buffer_compaction && active_count != 0u &&
-                      compact_empty_count != 0u));
+                    (relocate || (!_config.frame_buffer_compaction &&
+                                  empty_count != 0u && dispatch_counter != 0u));
                 uint verified_hole_count = 0u;
                 if (gather_incremental_free_slots) {
                     // A fixed-slot scheduler never relocates frames. Refill
@@ -2354,7 +2382,7 @@ private:
                         }
                     }
                 }
-                if (_config.frame_buffer_compaction && active_count != 0u && compact_empty_count != 0u) {
+                if (relocate) {
                     auto count_slot = global_count_slot;
                     global_count_slot ^= 1u;
                     auto max_holes = _config.incremental_continuation_counts ?
@@ -2380,8 +2408,40 @@ private:
                             "sources into {} prefix holes.",
                             iteration_count, relocated_count,
                             verified_hole_count);
+                        // The source counter measures attempted relocations.
+                        // Verify the destination prefix before consuming it.
+                        pending_commands << _clear_count_shader(
+                                                _resume_offset, static_cast<uint>(nq))
+                                                .dispatch(static_cast<uint>(nq));
+                        pending_commands << _count_shader(
+                                                _config.thread_count, _resume_offset,
+                                                frame_offset).dispatch(frame_offset);
+                        luisa::vector<uint> packed(nq);
+                        pending_commands << _resume_offset.copy_to(luisa::span{packed});
+                        sync_pending();
+                        LUISA_ASSERT(packed[0u] == 0u,
+                                     "Wavefront compaction left {} prefix holes at iteration {}.",
+                                     packed[0u], iteration_count);
+                        for (size_t i = 1u; i < nq; ++i) {
+                            LUISA_ASSERT(packed[i] == _host_count[i],
+                                         "Wavefront compaction at iteration {} packed {} of {} frames from queue {}.",
+                                         iteration_count, packed[i], _host_count[i], i);
+                        }
                     }
                 }
+            }
+            if (shrink_for_resume) {
+                // Relocation is ordered ahead of the selected-token gather.
+                // No consumers retain indices from the old scan range.
+                scan_count = _used_frame_count = active_count;
+                _host_count[0u] = 0u;
+                for (size_t i = 1u; i < nq; ++i) {
+                    _host_offset[i] -= compact_empty_count;
+                }
+            }
+            if (refill) {
+                auto gen_count = std::min(N - dispatch_counter, empty_count);
+                auto frame_offset = active_count;
                 pending_commands << _gen_kernel(_config.thread_count,
                                                 _resume_index,
                                                 _host_offset[0u], frame_offset,
@@ -2405,6 +2465,15 @@ private:
                 generated_count += gen_count;
                 if (_config.frame_buffer_compaction) {
                     _used_frame_count = frame_offset + gen_count;
+                }
+                if (_config.incremental_continuation_counts &&
+                    _config.fused_continuation_counts && !verify_queues &&
+                    nc > 1u && _extension_routes[0u].empty()) {
+                    const auto *det_env = std::getenv("LUISA_CORO_WAVEFRONT_ENTRY_TARGET_1");
+                    if (det_env != nullptr && det_env[0] == '1' && det_env[1] == '\0') {
+                        _host_count[1u] += gen_count;
+                        counts_known_on_host = true;
+                    }
                 }
             } else {
                 if (dispatch_auxiliary != _auxiliary_work.size()) {
@@ -2784,25 +2853,23 @@ public:
                 "Wavefront auxiliary producer '{}' for queue '{}' must "
                 "have a positive emission bound.",
                 producer.continuation, registered.work->name());
-            auto node_index =
-                _last_dispatch_stats.continuations.size();
+            bool matched = false;
             for (size_t i = 1u;
                  i < _last_dispatch_stats.continuations.size(); ++i) {
                 if (_last_dispatch_stats.continuations[i].name ==
                     producer.continuation) {
-                    node_index = i;
-                    break;
+                    LUISA_ASSERT(registered.max_emitted_per_continuation[i] == 0u,
+                                 "Wavefront auxiliary queue '{}' repeats producer '{}'.",
+                                 registered.work->name(), producer.continuation);
+                    registered.max_emitted_per_continuation[i] = producer.max_emitted_per_invocation;
+                    matched = true;
                 }
             }
             LUISA_ASSERT(
-                node_index < _last_dispatch_stats.continuations.size(),
+                matched,
                 "Wavefront auxiliary producer '{}' for queue '{}' does "
                 "not name a non-entry coroutine continuation.",
                 producer.continuation, registered.work->name());
-            LUISA_ASSERT(
-                registered.max_emitted_per_continuation[node_index] == 0u,
-                "Wavefront auxiliary queue '{}' repeats producer '{}'.",
-                registered.work->name(), producer.continuation);
             auto maximum_full_queue_emission =
                 static_cast<uint64_t>(_config.thread_count) *
                 producer.max_emitted_per_invocation;
@@ -2815,8 +2882,6 @@ public:
                 "the proven full-queue emission bound {} from '{}'.",
                 registered.work->name(), registered.work->capacity(),
                 maximum_full_queue_emission, producer.continuation);
-            registered.max_emitted_per_continuation[node_index] =
-                producer.max_emitted_per_invocation;
         }
         LUISA_ASSERT(
             !registered.work->producers().empty(),

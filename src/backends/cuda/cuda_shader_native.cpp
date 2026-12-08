@@ -76,7 +76,7 @@ namespace cuda_shader_native_detail {
 }
 
 [[nodiscard]] CUresult load_relocatable_ptx(CUmodule *module, luisa::vector<std::byte> &image,
-                                          uint32_t arch, luisa::string_view source) noexcept {
+                                          uint32_t arch, uint32_t max_register_count, luisa::string_view source) noexcept {
     auto start = std::chrono::steady_clock::now();
     if (!source.empty() && source.back() == '\0') { source.remove_suffix(1u); }
     nvPTXCompilerHandle compiler{};
@@ -85,9 +85,15 @@ namespace cuda_shader_native_detail {
         return CUDA_ERROR_INVALID_PTX;
     }
     auto target = luisa::format("--gpu-name=sm_{}", arch);
-    const char *options[]{target.c_str(), "--compile-only", "--opt-level=3",
-                          "--disable-optimizer-constants"};
-    auto status = nvPTXCompilerCompile(compiler, 4, options);
+    luisa::string maxrreg;
+    const char *options[5]{target.c_str(), "--compile-only", "--opt-level=3",
+                           "--disable-optimizer-constants", nullptr};
+    unsigned option_count = 4u;
+    if (max_register_count != 0u) {
+        maxrreg = luisa::format("--maxrregcount={}", std::clamp(max_register_count, 0u, 255u));
+        options[option_count++] = maxrreg.c_str();
+    }
+    auto status = nvPTXCompilerCompile(compiler, option_count, options);
     size_t bytes{};
     luisa::vector<std::byte> object;
     if (status == NVPTXCOMPILE_SUCCESS) {
@@ -161,12 +167,21 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
         }
         return false;
     };
+    auto load_module_ptx = [&](const void *src) noexcept {
+        if (metadata.max_register_count != 0u) {
+            CUjit_option opts[1] = {CU_JIT_MAX_REGISTERS};
+            void *vals[1] = {reinterpret_cast<void *>(static_cast<uintptr_t>(
+                std::clamp(metadata.max_register_count, 0u, 255u)))};
+            return cuModuleLoadDataEx(&_module, src, 1u, opts, vals);
+        }
+        return cuModuleLoadData(&_module, src);
+    };
     auto load_ptx = [&](const void *ptx, size_t ptx_size) noexcept {
         auto devrt = device->cudadevrt_library();
         auto requires_devrt = requires_device_runtime(
             luisa::string_view{static_cast<const char *>(ptx), ptx_size});
         if (!requires_devrt) {
-            if (auto ret = cuModuleLoadData(&_module, ptx); ret != CUDA_SUCCESS) { return ret; }
+            if (auto ret = load_module_ptx(ptx); ret != CUDA_SUCCESS) { return ret; }
             LUISA_CHECK_CUDA(cuModuleGetFunction(&_function, _module, entry));
             return CUDA_SUCCESS;
         }
@@ -175,14 +190,21 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
                 "CUDA Device Runtime library is not linked. "
                 "Indirect dispatch and device-side graph control will not be "
                 "available for this kernel.");
-            if (auto ret = cuModuleLoadData(&_module, ptx); ret != CUDA_SUCCESS) { return ret; }
+            if (auto ret = load_module_ptx(ptx); ret != CUDA_SUCCESS) { return ret; }
             LUISA_CHECK_CUDA(cuModuleGetFunction(&_function, _module, entry));
             return CUDA_SUCCESS;
         }
         CUlinkState link_state{};
         size_t cubin_size;
         void *cubin = nullptr;
-        LUISA_CHECK_CUDA(cuLinkCreate(0u, nullptr, nullptr, &link_state));
+        if (metadata.max_register_count != 0u) {
+            CUjit_option opts[1] = {CU_JIT_MAX_REGISTERS};
+            void *vals[1] = {reinterpret_cast<void *>(static_cast<uintptr_t>(
+                std::clamp(metadata.max_register_count, 0u, 255u)))};
+            LUISA_CHECK_CUDA(cuLinkCreate(1u, opts, vals, &link_state));
+        } else {
+            LUISA_CHECK_CUDA(cuLinkCreate(0u, nullptr, nullptr, &link_state));
+        }
         if (!devrt.empty()) {
             LUISA_CHECK_CUDA(cuLinkAddData(link_state, CU_JIT_INPUT_LIBRARY,
                                            const_cast<char *>(device->cudadevrt_library().data()),
@@ -220,7 +242,7 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
     luisa::string_view source{reinterpret_cast<const char *>(ptx.data()), ptx.size()};
     if (cuda_shader_native_detail::use_relocatable_ptx(source) && !requires_device_runtime(source)) {
         LUISA_CHECK_CUDA(cuda_shader_native_detail::load_relocatable_ptx(
-            &_module, _module_image, device->handle().compute_capability(), source));
+            &_module, _module_image, device->handle().compute_capability(), metadata.max_register_count, source));
         LUISA_CHECK_CUDA(cuModuleGetFunction(&_function, _module, entry));
         return;
     }
