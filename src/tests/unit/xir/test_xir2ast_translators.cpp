@@ -14,6 +14,7 @@
 #include <luisa/luisa-compute.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/instructions/ray_query.h>
+#include <luisa/xir/metadata/curve_basis.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/passes/mem2reg.h>
 #include <luisa/xir/translators/ast2xir.h>
@@ -1572,6 +1573,36 @@ void reg_xir2ast_direct() {
 }
 
 void reg_xir2ast_ast_roundtrip() {
+    "xir_to_ast_preserves_trace_curve_bases"_test = [] {
+        Kernel1D kernel = [](AccelVar accel, BufferUInt output) {
+            auto ray = make_ray(make_float3(0.f), make_float3(0.f, 0.f, 1.f));
+            auto closest = accel->intersect(ray, {.curve_bases = {CurveBasis::CUBIC_BSPLINE}});
+            auto any_hit = accel->intersect_any(ray, {.curve_bases = {CurveBasis::PIECEWISE_LINEAR}});
+            output->write(0u, closest.inst);
+            output->write(1u, cast<uint>(any_hit));
+        };
+
+        auto original = ast_to_xir_translate(kernel.function()->function(), {});
+        auto ast = xir_to_ast_translate(*first_kernel_definition(original.get()), {});
+        const auto required = CurveBasisSet::make(CurveBasis::CUBIC_BSPLINE, CurveBasis::PIECEWISE_LINEAR);
+        expect(ast->function().required_curve_bases() == required);
+
+        auto rebuilt = ast_to_xir_translate(ast->function(), {});
+        uint traces = 0u;
+        for (auto block : first_kernel_definition(rebuilt.get())->basic_blocks()) {
+            for (auto inst : block->instructions()) {
+                if (auto metadata = inst->find_metadata<CurveBasisMD>()) {
+                    auto query = static_cast<const ResourceQueryInst *>(inst);
+                    const auto closest = query->op() == ResourceQueryOp::RAY_TRACING_TRACE_CLOSEST;
+                    const auto expected = CurveBasisSet::make(closest ? CurveBasis::CUBIC_BSPLINE :
+                                                                        CurveBasis::PIECEWISE_LINEAR);
+                    expect(metadata->curve_basis_set() == expected);
+                    traces++;
+                }
+            }
+        }
+        expect(traces == 2u);
+    };
 
     "xir_to_ast_ast_xir_arithmetic_roundtrip"_test = [] {
         Kernel1D kernel = [](BufferFloat buffer) {

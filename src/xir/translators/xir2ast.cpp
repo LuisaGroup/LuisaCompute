@@ -65,6 +65,7 @@
 #include <luisa/xir/passes/sroa.h>
 #include <luisa/xir/passes/unused_callable_removal.h>
 #include <luisa/xir/translators/xir2ast.h>
+#include <luisa/xir/metadata/curve_basis.h>
 #include <luisa/xir/metadata/no_inline.h>
 #include <luisa/xir/translators/coro_xir2ast.h>
 #include <luisa/xir/verifier.h>
@@ -1122,19 +1123,25 @@ private:
 
     [[nodiscard]] const Expression *_resource_query(
         const ResourceQueryInst *inst) noexcept {
+        auto builder = _current_builder();
         auto args = _operands(inst);
         if (inst->op() == ResourceQueryOp::BINDLESS_BYTE_BUFFER_SIZE) {
             // AST represents byte-buffer size with the element-size query and
             // an explicit one-byte stride. Preserve the XIR byte unit instead
             // of silently emitting a malformed two-argument AST call.
-            args.emplace_back(
-                _current_builder()->literal(Type::of<uint32_t>(), 1u));
+            args.emplace_back(builder->literal(Type::of<uint32_t>(), 1u));
         }
-        return _current_builder()->call(
+        auto curve_bases = CurveBasisSet::make_none();
+        if (auto metadata = inst->find_metadata<CurveBasisMD>()) {
+            // Preserve the trace's curve bases for codegen and the pipeline.
+            curve_bases = metadata->curve_basis_set();
+            builder->mark_required_curve_basis_set(curve_bases);
+        }
+        return builder->call(
             inst->type(),
             detail::xir2ast_resource_query_op(
                 inst->op(), inst->bindless_access()),
-            args);
+            args, curve_bases);
     }
 
     template<typename F>
