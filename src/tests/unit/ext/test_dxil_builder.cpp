@@ -2693,6 +2693,63 @@ void register_builder_regressions() {
                 << literal_zeros << ": " << luisa::string{plain_call}.c_str();
         }
     };
+
+    "emits_llvm_ident_metadata_for_driver_compatibility"_test = [] {
+        auto assert_ident_present = [](const BuildOptions &options, bool check_raw_bitcode) {
+            auto result = build_worked_example(options);
+            expect(result.ok()) << result.diagnostics.format_all().c_str();
+            if (!result.ok()) { return; }
+
+            auto validation = Builder::validate(result.container_bytes);
+            expect(validation.ok()) << validation.diagnostics.format_all().c_str();
+
+            auto container = Builder::disassemble(result.container_bytes);
+            expect(container.ok()) << container.diagnostics.format_all().c_str();
+            if (container.ok()) {
+                auto text = text_of(container);
+                expect(contains(text, "!llvm.ident ="))
+                    << "container DXIL must include !llvm.ident metadata";
+                expect(contains(text, "luisa-dxil"))
+                    << "container DXIL must carry the luisa-dxil identifier";
+            }
+
+            if (check_raw_bitcode) {
+                expect(!result.bitcode_bytes.empty());
+                auto raw = Builder::disassemble(result.bitcode_bytes);
+                expect(raw.ok()) << raw.diagnostics.format_all().c_str();
+                if (raw.ok()) {
+                    auto text = text_of(raw);
+                    expect(contains(text, "!llvm.ident ="))
+                        << "raw bitcode must include !llvm.ident metadata";
+                    expect(contains(text, "luisa-dxil"))
+                        << "raw bitcode must carry the luisa-dxil identifier";
+                }
+            }
+        };
+
+        {
+            BuildOptions options;
+            options.emit_bitcode = true;
+            assert_ident_present(options, true);
+        }
+        {
+            BuildOptions options;
+            options.strip_reflection = true;
+            assert_ident_present(options, false);
+        }
+        {
+            BuildOptions options;
+            options.emit_reflection = true;
+            options.strip_reflection = true;
+            assert_ident_present(options, false);
+        }
+        {
+            BuildOptions options;
+            options.opt_level = OptLevel::O0;
+            options.skip_optimization = true;
+            assert_ident_present(options, false);
+        }
+    };
 }
 
 // ===========================================================================

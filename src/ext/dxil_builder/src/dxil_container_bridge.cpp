@@ -39,6 +39,7 @@
 #include "dxc/DxilValidation/DxilValidation.h"
 
 #include "llvm/Bitcode/ReaderWriter.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -205,6 +206,19 @@ bool serialize_and_validate_container(llvm::Module &module,
         // ------------------------------------------------------------------
         // 1. Canonical LLVM 3.7 bitcode (preserving use-list order, as DXC does).
         // ------------------------------------------------------------------
+        // Ensure `!llvm.ident` is always present in serialized DXIL modules.
+        // AMD's D3D12 shader compiler (`amdxc64.dll`) crashes with an access
+        // violation (0xC0000005) during `CreateComputePipelineState` when
+        // `!llvm.ident` is absent, even though DXIL validation accepts it.
+        // DXC always emits `!llvm.ident`, and DxilValidation allowlists it.
+        if (module.getNamedMetadata("llvm.ident") == nullptr) {
+            auto &ctx = module.getContext();
+            auto *ident = module.getOrInsertNamedMetadata("llvm.ident");
+            llvm::Metadata *operands[1] = {
+                llvm::MDString::get(ctx, "luisa-dxil 1.0")};
+            ident->addOperand(llvm::MDNode::get(ctx, operands));
+        }
+
         CComPtr<hlsl::AbstractMemoryStream> bitcode_stream;
         HRESULT hr = hlsl::CreateMemoryStream(imalloc, &bitcode_stream);
         if (FAILED(hr) || bitcode_stream.p == nullptr) {
