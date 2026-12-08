@@ -122,6 +122,19 @@ static_assert(sizeof(CoroCacheFileHeader) == 104u);
     return kDefaultXirMaxInsts;
 }
 
+[[nodiscard]] size_t count_module_instructions(const xir::Module *xir_module) noexcept {
+    if (xir_module == nullptr) { return 0u; }
+    size_t total_insts = 0u;
+    for (auto *f : xir_module->function_list()) {
+        if (auto *def = f->definition()) {
+            for (auto *bb : def->basic_blocks()) {
+                total_insts += bb->instructions().count_size();
+            }
+        }
+    }
+    return total_insts;
+}
+
 [[nodiscard]] luisa::filesystem::path resolve_cache_dir() noexcept {
     if (auto override_dir = luisa::get_environment_variable("LUISA_CORO_COMPILE_CACHE_DIR");
         override_dir && !override_dir->empty()) {
@@ -1170,6 +1183,15 @@ struct CoroCompileCacheCodec {
     }
 };
 
+bool coro_compile_cache_should_retain_xir(
+    bool store_allowed,
+    const xir::Module *xir_module) noexcept {
+    if (!store_allowed) { return true; }
+    const auto max_insts = coro_compile_cache_detail::xir_cache_max_insts();
+    return max_insts > 0u && xir_module != nullptr &&
+           coro_compile_cache_detail::count_module_instructions(xir_module) <= max_insts;
+}
+
 CoroCompileCacheLookup coro_compile_cache_try_load(
     const FunctionBuilder &source_builder,
     CoroutineCompileResult &out_result) noexcept {
@@ -1306,29 +1328,24 @@ void coro_compile_cache_store(
     luisa::vector<std::byte> xir_bytes;
     const auto max_insts = coro_compile_cache_detail::xir_cache_max_insts();
     if (max_insts > 0u && xir_module != nullptr &&
-        continuation_definitions.size() == result.subroutines.size()) {
-        size_t total_insts = 0u;
+        continuation_definitions.size() == result.subroutines.size() &&
+        coro_compile_cache_detail::count_module_instructions(xir_module) <= max_insts) {
         luisa::unordered_map<const xir::FunctionDefinition *, size_t> def_to_idx;
         size_t fn_idx = 0u;
         for (auto *f : xir_module->function_list()) {
             if (auto *def = f->definition()) {
                 def_to_idx.emplace(def, fn_idx);
-                for (auto *bb : def->basic_blocks()) {
-                    total_insts += bb->instructions().count_size();
-                }
             }
             ++fn_idx;
         }
-        if (total_insts <= max_insts) {
-            auto bitcode = xir::xir_to_bitcode(xir_module);
-            if (bitcode.succeeded() && !bitcode.bitcode.empty()) {
-                xir_bytes = std::move(bitcode.bitcode);
-                for (size_t i = 0u; i < continuation_definitions.size(); ++i) {
-                    if (result.subroutines[i]->xir_cache_hash() != 0u) {
-                        if (auto it = def_to_idx.find(continuation_definitions[i]);
-                            it != def_to_idx.end()) {
-                            xir_func_indices[i] = it->second;
-                        }
+        auto bitcode = xir::xir_to_bitcode(xir_module);
+        if (bitcode.succeeded() && !bitcode.bitcode.empty()) {
+            xir_bytes = std::move(bitcode.bitcode);
+            for (size_t i = 0u; i < continuation_definitions.size(); ++i) {
+                if (result.subroutines[i]->xir_cache_hash() != 0u) {
+                    if (auto it = def_to_idx.find(continuation_definitions[i]);
+                        it != def_to_idx.end()) {
+                        xir_func_indices[i] = it->second;
                     }
                 }
             }

@@ -1210,6 +1210,8 @@ CoroutineCompileResult compile_coroutine_pipeline(
         result.subroutine_source_argument_indices.emplace_back(
             subroutine->source_argument_indices);
     }
+    const bool retain_xir = coro_compile_cache_should_retain_xir(
+        cache_lookup.store_allowed, module.get());
     xir::XIR2ASTTranslationStatistics xir_to_ast_statistics;
     auto continuation_asts =
         xir::xir_to_ast_translate_continuations(
@@ -1220,7 +1222,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
                      "LUISA_XIR2AST_VERIFY_VALUE_MAP_CHECKPOINTS"),
              .verification_transaction =
                  &verification_transaction,
-             .cache_transformed_functions = true});
+             .cache_transformed_functions = retain_xir});
     LUISA_ASSERT(
         verification_transaction.output_boundary_checked(),
         "Coroutine XIR-to-AST translation did not close the enclosing pass "

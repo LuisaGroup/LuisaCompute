@@ -4,12 +4,18 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 #include <luisa/luisa-compute.h>
+#include <luisa/ast/callable_library.h>
+#include <luisa/core/platform.h>
+#include <luisa/core/stl/filesystem.h>
 #include <luisa/dsl/coro_func.h>
 #include <luisa/dsl/func.h>
 #include <luisa/dsl/sugar.h>
+#include <luisa/xir/builder.h>
 #include <luisa/xir/translators/ast2xir.h>
+#include <luisa/xir/translators/xir2ast.h>
 #include <luisa/xir/verifier.h>
 
 using namespace luisa;
@@ -27,6 +33,66 @@ namespace {
     }
     return nullptr;
 }
+
+class ScopedEnvVar {
+    std::string _name;
+    bool _had_prev{false};
+    std::string _prev;
+
+public:
+    ScopedEnvVar(const char *name, const char *value)
+        : _name{name} {
+        if (const char *old = std::getenv(name); old != nullptr) {
+            _had_prev = true;
+            _prev = old;
+        }
+#ifdef _WIN32
+        _putenv_s(name, value == nullptr ? "" : value);
+#else
+        if (value == nullptr) {
+            ::unsetenv(name);
+        } else {
+            ::setenv(name, value, 1);
+        }
+#endif
+    }
+
+    ~ScopedEnvVar() {
+#ifdef _WIN32
+        _putenv_s(_name.c_str(), _had_prev ? _prev.c_str() : "");
+#else
+        if (_had_prev) {
+            ::setenv(_name.c_str(), _prev.c_str(), 1);
+        } else {
+            ::unsetenv(_name.c_str());
+        }
+#endif
+    }
+};
+
+class ScopedTempDir {
+    luisa::filesystem::path _path;
+
+public:
+    explicit ScopedTempDir(luisa::string_view suffix) {
+        std::error_code ec;
+        auto base = luisa::filesystem::temp_directory_path(ec);
+        auto ticks = static_cast<unsigned long long>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        _path = base / luisa::platform::path_from_narrow(
+                           luisa::format("luisa_{}_{}", suffix, ticks));
+        luisa::filesystem::create_directories(_path, ec);
+    }
+
+    ~ScopedTempDir() {
+        std::error_code ec;
+        luisa::filesystem::remove_all(_path, ec);
+    }
+
+    [[nodiscard]] luisa::string narrow() const {
+        return luisa::platform::path_to_narrow(_path);
+    }
+};
 
 }// namespace
 
@@ -141,6 +207,130 @@ int main(int argc, char *argv[]) {
                             totals.ast_function_translations, totals.cached_function_imports,
                             totals.function_reuses);
             }
+        }
+    };
+
+    "deserialize_function_graph_without_xir_provider_clears_xir_hash_and_rehashes"_test = [] {
+        xir::Module module;
+        xir::XIRBuilder builder;
+        auto *root = module.create_callable(Type::of<uint>());
+        root->set_name("cached_root");
+        root->add_comment("xir_retained_metadata");
+        auto *x = root->create_value_argument(Type::of<uint>());
+        builder.set_insertion_point(root->create_body_block());
+        auto *sum = builder.call(Type::of<uint>(), xir::ArithmeticOp::BINARY_ADD,
+                                 {x, module.create_constant_one(Type::of<uint>())});
+        builder.return_(sum);
+
+        auto retained = xir::xir_to_ast_translate(*root, {.cache_transformed_functions = true});
+        auto plain = xir::xir_to_ast_translate(*root, {.cache_transformed_functions = false});
+        expect(retained != nullptr && plain != nullptr) << fatal;
+        expect(retained->has_xir_cache());
+        expect(retained->xir_cache_hash() != 0_u64);
+        expect(!plain->has_xir_cache());
+        expect(plain->xir_cache_hash() == 0_u64);
+        expect(retained->hash() != plain->hash());
+
+        Callable<uint(uint)> call_retained_ast{retained};
+        Callable<uint(uint)> call_plain_ast{plain};
+        Callable outer_retained = [&](UInt v) { return call_retained_ast(v) + 7u; };
+        Callable outer_plain = [&](UInt v) { return call_plain_ast(v) + 7u; };
+        const auto &outer_retained_fb = outer_retained.function_builder();
+        const auto &outer_plain_fb = outer_plain.function_builder();
+        expect(outer_retained_fb->hash() != outer_plain_fb->hash());
+
+        std::array roots_in{retained, outer_retained_fb};
+        auto bytes = CallableLibrary::serialize_function_graph(roots_in);
+        expect(!bytes.empty()) << fatal;
+
+        luisa::vector<luisa::shared_ptr<const luisa::compute::detail::FunctionBuilder>> roots_out;
+        expect(CallableLibrary::deserialize_function_graph(bytes, roots_out, nullptr, {})) << fatal;
+        expect(roots_out.size() == 2_u) << fatal;
+
+        const auto &deser_root = roots_out[0];
+        const auto &deser_outer = roots_out[1];
+        expect(!deser_root->has_xir_cache());
+        expect(deser_root->xir_cache_hash() == 0_u64);
+        expect(deser_root->resolve_xir_cache() == nullptr);
+        expect(deser_root->hash() == plain->hash());
+        expect(deser_outer->hash() == outer_plain_fb->hash());
+    };
+
+    "coro_compile_cache_cold_vs_warm_consistency_with_and_without_xir_tail"_test = [] {
+        auto make_coro = [] {
+            return Coroutine<void(Buffer<uint>)>{[](BufferUInt output) {
+                UInt v = dispatch_x() ^ 0x1357u;
+                $suspend("split_a");
+                v += 11u;
+                output.write(dispatch_x(), v);
+                $suspend("split_b");
+                output.write(dispatch_x(), v * 5u);
+            }};
+        };
+        auto continuation_of = [](const Coroutine<void(Buffer<uint>)> &coro, size_t idx) {
+            auto f = coro[idx].function();
+            expect(f.custom_callables().size() == 1_u) << fatal;
+            return *f.custom_callables().begin();
+        };
+        auto run_scheduler_xir_stats = [](const Coroutine<void(Buffer<uint>)> &coro) {
+            Kernel1D sched = [&](BufferUInt output) {
+                auto frame = coro.instantiate(dispatch_id(), dispatch_size());
+                coro.entry()(frame, output);
+                coro.subroutine("split_a")(frame, output);
+                coro.subroutine("split_b")(frame, output);
+            };
+            xir::AST2XIRTranslationStatistics stats{};
+            auto ir = xir::ast_to_xir_translate(sched.function()->function(), {.statistics = &stats});
+            expect(xir::xir_verify_module(ir.get()).succeeded());
+            return stats;
+        };
+
+        // Sub-case A: XIR bitcode persistence disabled (mirrors large coroutines exceeding max insts).
+        std::array<uint64_t, 3u> ast_only_hashes{};
+        {
+            ScopedTempDir cache_dir{"coro_cache_ast_only"};
+            auto cache_dir_str = cache_dir.narrow();
+            ScopedEnvVar env_enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+            ScopedEnvVar env_dir{"LUISA_CORO_COMPILE_CACHE_DIR", cache_dir_str.c_str()};
+            ScopedEnvVar env_max{"LUISA_CORO_COMPILE_CACHE_XIR_MAX_INSTS", "0"};
+
+            auto cold = make_coro();
+            auto warm = make_coro();
+            expect(cold.subroutine_count() == 3_u && warm.subroutine_count() == 3_u) << fatal;
+            for (size_t i = 0u; i < 3u; ++i) {
+                auto c = continuation_of(cold, i);
+                auto w = continuation_of(warm, i);
+                expect(!c->has_xir_cache() && c->xir_cache_hash() == 0_u64 && c->resolve_xir_cache() == nullptr);
+                expect(!w->has_xir_cache() && w->xir_cache_hash() == 0_u64 && w->resolve_xir_cache() == nullptr);
+                expect(c->hash() == w->hash());
+                expect(cold[i].function().hash() == warm[i].function().hash());
+                ast_only_hashes[i] = c->hash();
+            }
+            expect(run_scheduler_xir_stats(cold).cached_function_imports == 0_u);
+            expect(run_scheduler_xir_stats(warm).cached_function_imports == 0_u);
+        }
+
+        // Sub-case B: XIR bitcode persisted and restored lazily on warm hit.
+        {
+            ScopedTempDir cache_dir{"coro_cache_with_xir"};
+            auto cache_dir_str = cache_dir.narrow();
+            ScopedEnvVar env_enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+            ScopedEnvVar env_dir{"LUISA_CORO_COMPILE_CACHE_DIR", cache_dir_str.c_str()};
+            ScopedEnvVar env_max{"LUISA_CORO_COMPILE_CACHE_XIR_MAX_INSTS", "16384"};
+
+            auto cold = make_coro();
+            auto warm = make_coro();
+            expect(cold.subroutine_count() == 3_u && warm.subroutine_count() == 3_u) << fatal;
+            for (size_t i = 0u; i < 3u; ++i) {
+                auto c = continuation_of(cold, i);
+                auto w = continuation_of(warm, i);
+                expect(c->has_xir_cache() && c->xir_cache_hash() != 0_u64 && c->resolve_xir_cache() != nullptr);
+                expect(w->has_xir_cache() && w->xir_cache_hash() == c->xir_cache_hash() && w->resolve_xir_cache() != nullptr);
+                expect(c->hash() == w->hash());
+                expect(cold[i].function().hash() == warm[i].function().hash());
+                expect(c->hash() != ast_only_hashes[i]);
+            }
+            expect(run_scheduler_xir_stats(warm).cached_function_imports == 3_u);
         }
     };
 }

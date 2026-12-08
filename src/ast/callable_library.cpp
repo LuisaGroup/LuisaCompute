@@ -3057,6 +3057,98 @@ bool CallableLibrary::deserialize_function_graph(
         }
     }
 
+    // Never publish a non-zero _xir_cache_hash (or a hash derived from it) on a
+    // deserialized builder that has no backing xir_provider: cold retained-XIR
+    // and warm AST-fallback representations would otherwise collide under one
+    // backend shader cache key.
+    auto reset_stmt_hashes = [](auto &self, const Statement &stmt) noexcept -> void {
+        stmt._hash_computed = false;
+        switch (stmt._tag) {
+            case Statement::Tag::SCOPE: {
+                for (auto *child : static_cast<const ScopeStmt &>(stmt)._statements) {
+                    if (child != nullptr) { self(self, *child); }
+                }
+                break;
+            }
+            case Statement::Tag::IF: {
+                auto const &ifs = static_cast<const IfStmt &>(stmt);
+                self(self, ifs._true_branch);
+                self(self, ifs._false_branch);
+                break;
+            }
+            case Statement::Tag::LOOP:
+                self(self, static_cast<const LoopStmt &>(stmt)._body);
+                break;
+            case Statement::Tag::SWITCH:
+                self(self, static_cast<const SwitchStmt &>(stmt)._body);
+                break;
+            case Statement::Tag::SWITCH_CASE:
+            case Statement::Tag::SWITCH_CASE_GROUP:
+                self(self, static_cast<const SwitchCaseStmt &>(stmt)._body);
+                break;
+            case Statement::Tag::SWITCH_DEFAULT:
+                self(self, static_cast<const SwitchDefaultStmt &>(stmt)._body);
+                break;
+            case Statement::Tag::FOR:
+                self(self, static_cast<const ForStmt &>(stmt)._body);
+                break;
+            case Statement::Tag::RAY_QUERY: {
+                auto const &rq = static_cast<const RayQueryStmt &>(stmt);
+                self(self, rq._on_triangle_candidate);
+                self(self, rq._on_procedural_candidate);
+                break;
+            }
+            case Statement::Tag::AUTO_DIFF:
+                self(self, static_cast<const AutoDiffStmt &>(stmt)._body);
+                break;
+            default:
+                break;
+        }
+    };
+
+    luisa::unordered_set<const detail::FunctionBuilder *> rehashed;
+    for (auto &fb : ctx.functions) {
+        const bool dropped_xir_hash =
+            fb->_xir_cache_hash != 0u && fb->_xir_cache_provider == nullptr;
+        bool callee_rehashed = false;
+        for (auto const &callee : fb->_used_custom_callables) {
+            if (rehashed.contains(callee.get())) {
+                callee_rehashed = true;
+                break;
+            }
+        }
+        if (!callee_rehashed) {
+            for (auto const &expr : fb->_all_expressions) {
+                if (expr != nullptr && expr->_tag == Expression::Tag::CALL) {
+                    auto const *call = static_cast<const CallExpr *>(expr.get());
+                    if (call->_op == CallOp::CUSTOM) {
+                        if (auto const *callee = luisa::get_if<CallExpr::CustomCallee>(&call->_func);
+                            callee != nullptr && rehashed.contains(*callee)) {
+                            callee_rehashed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!dropped_xir_hash && !callee_rehashed) { continue; }
+        if (dropped_xir_hash) {
+            fb->_xir_cache_hash = 0u;
+        }
+        if (callee_rehashed) {
+            for (auto &expr : fb->_all_expressions) {
+                if (expr != nullptr) { expr->_hash_computed = false; }
+            }
+            for (auto &stmt : fb->_all_statements) {
+                if (stmt != nullptr) { stmt->_hash_computed = false; }
+            }
+            reset_stmt_hashes(reset_stmt_hashes, fb->_body);
+        }
+        fb->_hash_computed = false;
+        fb->_compute_hash();
+        rehashed.emplace(fb.get());
+    }
+
     out_roots.reserve(root_count);
     for (uint32_t rid : root_ids) {
         out_roots.emplace_back(ctx.functions[rid]);

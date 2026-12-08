@@ -19,6 +19,10 @@ struct CoroCompileCacheLookup {
     uint64_t key_lo{0u};
 };
 
+[[nodiscard]] bool coro_compile_cache_should_retain_xir(
+    bool store_allowed,
+    const xir::Module *xir_module) noexcept;
+
 [[nodiscard]] CoroCompileCacheLookup coro_compile_cache_try_load(
     const FunctionBuilder &source_builder,
     CoroutineCompileResult &out_result) noexcept;
