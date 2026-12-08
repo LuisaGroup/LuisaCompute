@@ -688,12 +688,17 @@ install(TARGETS glslang EXPORT LuisaComputeTargets
 # transitive edge: every real glslang consumer links it explicitly
 # (luisa-compute-backend-vk, luisa-compute-spirv, test_native_shader_reflection).
 if (TARGET glslang AND LUISA_VSTL)
-        # NOTE: plain signature (no PRIVATE/INTERFACE keyword) to match the
-        # upstream glslang CMakeLists (e.g. Threads::Threads below), which uses
-        # the plain form -- CMake rejects mixing the two on the same target.
-        target_link_libraries(glslang luisa-compute-include luisa-compute-core)
+        # NOTE: keyword signature, because upstream glslang already links its own
+        # dependencies that way (`PUBLIC SPIRV-Tools-opt` under ENABLE_OPT and
+        # `PRIVATE Threads::Threads` on UNIX/Fuchsia/Android). CMake rejects
+        # mixing the plain and keyword forms on the same target ("The keyword
+        # signature for target_link_libraries has already been used..."), so
+        # these edges must stay keyword-form too. PUBLIC keeps the propagation
+        # the previous plain form had: consumers still inherit the usage
+        # requirements of luisa-compute-include/core and EASTL-interface.
+        target_link_libraries(glslang PUBLIC luisa-compute-include luisa-compute-core)
         if (NOT LUISA_COMPUTE_USE_SYSTEM_STL)
-                target_link_libraries(glslang EASTL-interface)
+                target_link_libraries(glslang PUBLIC EASTL-interface)
         endif ()
         set_property(TARGET glslang PROPERTY CXX_STANDARD 20)
 endif ()
