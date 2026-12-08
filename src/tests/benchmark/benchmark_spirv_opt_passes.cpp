@@ -1635,7 +1635,10 @@ void run_bm5a(BenchContext &context, CaseResult &result) {
 
     std::vector<float> host_in(bm5a_n);
     for (auto i = 0u; i < bm5a_n; i++) {
-        host_in[i] = static_cast<float>(i % 4096u) * 0.0005f;
+        // Distinct, exactly representable values make every wrong index visible
+        // to the bit-exact oracle. The former period-4096 input hid precisely
+        // the address errors this case is meant to detect.
+        host_in[i] = static_cast<float>(i);
     }
 
     Kernel2D kernel = [](BufferFloat in, BufferFloat out, UInt w) noexcept {
@@ -1660,11 +1663,19 @@ void run_bm5a(BenchContext &context, CaseResult &result) {
     stream << out.copy_to(luisa::span{host_out}) << synchronize();
 
     Checker checker;
+    auto collapsed_mask_is_observable = false;
     for (auto index : sampled_indices(bm5a_n, 4096u, 256u)) {
         auto px = static_cast<uint32_t>(index % bm5a_dim);
         auto py = static_cast<uint32_t>(index / bm5a_dim);
-        auto expected = host_in[bm5a_index(px, py)];
+        auto source_index = bm5a_index(px, py);
+        auto expected = host_in[source_index];
+        collapsed_mask_is_observable |=
+            expected != host_in[source_index & 4095u];
         checker.exact_float("out", index, host_out[index], expected);
+    }
+    if (!collapsed_mask_is_observable) {
+        result.fail("BM-5a fixture is degenerate: replacing the final mask "
+                    "with 4095 leaves every sampled oracle value unchanged");
     }
     if (!checker.first_error.empty()) {
         result.fail("BM-5a correctness: " + checker.first_error);
@@ -1766,10 +1777,10 @@ void run_bm5b(BenchContext &context, CaseResult &result) {
         result.fail("BM-5b fixture is degenerate: fma == mul+add on this host");
     }
 
-    // Kahan summation fixture: four terms where naive accumulation loses the
-    // small addends.
+    // Kahan summation fixture: 1e8 + 4 rounds away the addend, and the
+    // following -8 makes naive accumulation produce 99999992 rather than 1e8.
     std::array<float, 4> kahan_terms{
-        1.0e8f, 1.0f, -1.0e8f, 1.0f};
+        1.0e8f, 4.0f, -8.0f, 0.0f};
     auto kahan_reference = [&kahan_terms]() noexcept {
         auto sum = 0.0f;
         auto compensation = 0.0f;
@@ -1781,6 +1792,15 @@ void run_bm5b(BenchContext &context, CaseResult &result) {
         }
         return sum;
     }();
+    auto naive_reference = [&kahan_terms]() noexcept {
+        volatile float sum = 0.0f;
+        for (auto term : kahan_terms) { sum = sum + term; }
+        return sum;
+    }();
+    if (bits_from_float(kahan_reference) == bits_from_float(naive_reference)) {
+        result.fail("BM-5b fixture is degenerate: Kahan and naive summation "
+                    "produce the same bits on this host");
+    }
     // The reference values are baked into the kernel as literals below, so they
     // must be reproducible from the same constants on the device.
     Kernel1D kernel = [](BufferFloat in_float, BufferUInt in_uint,
@@ -1797,9 +1817,9 @@ void run_bm5b(BenchContext &context, CaseResult &result) {
         Float correction = def(0.0f);
         ArrayFloat<4> terms;
         terms[0] = 1.0e8f;
-        terms[1] = 1.0f;
-        terms[2] = -1.0e8f;
-        terms[3] = 1.0f;
+        terms[1] = 4.0f;
+        terms[2] = -8.0f;
+        terms[3] = 0.0f;
         $for (i, 0u, 4u) {
             auto y = terms[i] - correction;
             auto t = compensated + y;

@@ -52,8 +52,8 @@ struct SpirvOptimizerReport {
     // For `compute` and, since the W0.3 convergence fix, for `full` as well,
     // reports whether the input module carries explicit `Unroll` loop control,
     // which is the only condition that registers the explicit-`Unroll`-only
-    // LoopUnrollPass(true). Neither preset runs the stock unconditional
-    // unroll of `LoopControl None` loops.
+    // LoopUnrollPass(true). Neither preset registers loop-unroll for a module
+    // without explicit `Unroll` loop control.
     bool loop_unroll_registered{false};
     bool capability_trim_registered{false};
     bool output_validated{false};

@@ -4862,8 +4862,10 @@ uint64_t data[] = {
           // Bump the tag whenever the emitted SPIR-V or the registered
           // optimization pipeline changes in a way that the per-run inputs above
           // cannot express (codegen peepholes, preset composition). v22: no LICM
-          // in `compute`, `OpBitFieldSExtract` / redundant-mask folds.
-          luisa::hash_value("luisa-vk-xir-spv-cache-v22"sv),
+          // in `compute`, `OpBitFieldSExtract` / redundant-mask folds. v23:
+          // genuine fixed-point iteration and conservative memory effects for
+          // cooperative accesses and split barriers.
+          luisa::hash_value("luisa-vk-xir-spv-cache-v23"sv),
         kernel.hash(),
         kernel.body()->hash(),
         luisa::hash_value(block_size),

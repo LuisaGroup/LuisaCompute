@@ -1436,6 +1436,39 @@ $extra_functions
         return build_w2a_module(w2a_memory_module_template, parts);
     }
 
+    // A cooperative-vector view of storage that may alias the scalar SSBO in
+    // the ordinary memory fixture. Both declarations are deliberately Aliased:
+    // a memory pass may not assume that distinct descriptor numbers make their
+    // backing ranges disjoint.
+    [[nodiscard]] std::string make_cooperative_vector_memory_module(
+        std::string_view body) {
+        return make_w2a_memory_module(
+            {.capabilities = "OpCapability CooperativeVectorNV\n"
+                             "OpCapability CooperativeVectorTrainingNV",
+             .extensions = "OpExtension \"SPV_NV_cooperative_vector\"",
+             .interfaces = " %1002",
+             .decorations = "OpDecorate %1000 Aliased\n"
+                            "OpDecorate %1002 Aliased\n"
+                            "OpDecorate %24 ArrayStride 4\n"
+                            "OpDecorate %25 Block\n"
+                            "OpMemberDecorate %25 0 Offset 0\n"
+                            "OpDecorate %1002 DescriptorSet 0\n"
+                            "OpDecorate %1002 Binding 2",
+             .types = "%20 = OpTypeInt 32 0\n"
+                      "%21 = OpConstant %20 1\n"
+                      "%22 = OpConstant %20 0\n"
+                      "%23 = OpTypeCooperativeVectorNV %4 %21\n"
+                      "%24 = OpTypeRuntimeArray %4\n"
+                      "%25 = OpTypeStruct %24\n"
+                      "%26 = OpTypePointer StorageBuffer %25\n"
+                      "%27 = OpTypePointer StorageBuffer %24\n"
+                      "%28 = OpConstantFalse %5",
+             .globals = "%1002 = OpVariable %26 StorageBuffer",
+             .header = "%110 = OpAccessChain %27 %1002 %6\n"
+                       "%111 = OpUndef %23",
+             .body = body});
+    }
+
     // R6 + R9 for a single-pass case: the output must be the pass's own fixed
     // point and a fresh run from the same input must reproduce it byte for byte.
     template<typename PassT>
@@ -1612,6 +1645,19 @@ int main(int argc, char *argv[]) {
             << validation_diagnostics;
         expect(output.size() < input.size())
             << "the CLI flag must actually remove the declaration";
+    };
+
+    "strip_dead_prototypes_invalidates_function_keyed_analyses"_test = [] {
+        spvtools::opt::StripDeadPrototypesPass pass;
+        const auto actual = static_cast<int>(pass.GetPreservedAnalyses());
+        const auto expected = static_cast<int>(
+            spvtools::opt::IRContext::kAnalysisDefUse |
+            spvtools::opt::IRContext::kAnalysisConstants |
+            spvtools::opt::IRContext::kAnalysisTypes);
+        expect(eq(actual, expected))
+            << "deleting Function objects must invalidate CFG, dominator and "
+               "loop analyses keyed by Function* while retaining the analyses "
+               "that EliminateFunction explicitly maintains";
     };
 
     // --- 7. A17: QueryAlias identity, access chains, copy/bitcast -----------
@@ -4828,5 +4874,163 @@ OpFunctionEnd
                                         "bool access");
         expect(outcome.words == input)
             << "a bool access must stay byte-identical";
+    };
+
+    "mem_dependence_hazard_scan_models_cooperative_vector_accesses"_test = [] {
+        {
+            auto fixture = make_cooperative_vector_memory_module(
+                "%112 = OpLoad %3 %102\n"
+                "OpCooperativeVectorStoreNV %110 %6 %111\n"
+                "%113 = OpLoad %3 %102\n"
+                "OpStore %104 %113");
+            auto context = build_context(fixture, vulkan_env);
+            expect(context != nullptr);
+            if (!context) { return; }
+            auto *def_use = context->get_def_use_mgr();
+            expect(spvtools::opt::HasMemoryHazardBetween(
+                def_use->GetDef(112u), def_use->GetDef(113u), 102u,
+                false, context.get()))
+                << "a cooperative-vector store is a write hazard";
+        }
+        {
+            auto fixture = make_cooperative_vector_memory_module(
+                "%112 = OpCooperativeVectorLoadNV %23 %110 %6\n"
+                "%113 = OpLoad %3 %102\n"
+                "OpStore %104 %113");
+            auto context = build_context(fixture, vulkan_env);
+            expect(context != nullptr);
+            if (!context) { return; }
+            auto *def_use = context->get_def_use_mgr();
+            expect(spvtools::opt::HasMemoryHazardBetween(
+                def_use->GetDef(112u), def_use->GetDef(113u), 102u,
+                true, context.get()))
+                << "a cooperative-vector load is a read hazard";
+        }
+        {
+            auto fixture = make_cooperative_vector_memory_module(
+                "%112 = OpCooperativeVectorMatrixMulAddNV %23 %111 %22 %110 "
+                "%6 %22 %110 %6 %22 %21 %21 %22 %28\n"
+                "%113 = OpLoad %3 %102\n"
+                "OpStore %104 %113");
+            auto context = build_context(fixture, vulkan_env);
+            expect(context != nullptr);
+            if (!context) { return; }
+            auto *def_use = context->get_def_use_mgr();
+            expect(spvtools::opt::HasMemoryHazardBetween(
+                def_use->GetDef(112u), def_use->GetDef(113u), 102u,
+                true, context.get()))
+                << "matrix and bias storage are read hazards";
+        }
+    };
+
+    "load_cse_preserves_loads_across_cooperative_vector_writes"_test = [] {
+        const std::string operations[] = {
+            "OpCooperativeVectorStoreNV %110 %6 %111",
+            "OpCooperativeVectorReduceSumAccumulateNV %110 %6 %111",
+            "OpCooperativeVectorOuterProductAccumulateNV "
+            "%110 %6 %111 %111 %22 %22"};
+        for (const auto &operation : operations) {
+            auto body = std::string{"%112 = OpLoad %3 %102\n"} +
+                        operation +
+                        "\n%113 = OpLoad %3 %102\n"
+                        "%114 = OpIAdd %3 %112 %113\n"
+                        "OpStore %104 %114";
+            auto fixture = make_cooperative_vector_memory_module(body);
+            auto input = assemble_words(fixture, vulkan_env);
+            auto outcome = run_pass<spvtools::opt::LoadCSEPass>(
+                fixture, vulkan_env);
+            expect_status(outcome, Pass::Status::SuccessWithoutChange,
+                          operation);
+            expect_preserved_contract(outcome);
+            expect(outcome.words == input)
+                << operation
+                << " must invalidate the cached scalar load byte-for-byte";
+        }
+    };
+
+    "dead_store_elim_preserves_store_observed_by_cooperative_vector_load"_test = [] {
+        auto fixture = make_cooperative_vector_memory_module(
+            "OpStore %102 %6\n"
+            "%112 = OpCooperativeVectorLoadNV %23 %110 %6\n"
+            "OpStore %102 %7\n"
+            "OpStore %104 %6");
+        auto input = assemble_words(fixture, vulkan_env);
+        auto outcome = run_pass<spvtools::opt::DeadStoreElimPass>(
+            fixture, vulkan_env);
+        expect_status(outcome, Pass::Status::SuccessWithoutChange,
+                      "cooperative-vector load between two stores");
+        expect_preserved_contract(outcome);
+        expect(outcome.words == input)
+            << "an intervening cooperative-vector read must keep both stores";
+    };
+
+    "dead_store_elim_preserves_stores_observed_by_matrix_products"_test = [] {
+        const std::string operations[] = {
+            "%112 = OpCooperativeVectorMatrixMulNV %23 %111 %22 %110 %6 %22 "
+            "%21 %21 %22 %28",
+            "%112 = OpCooperativeVectorMatrixMulAddNV %23 %111 %22 %110 %6 "
+            "%22 %110 %6 %22 %21 %21 %22 %28"};
+        for (const auto &operation : operations) {
+            auto fixture = make_cooperative_vector_memory_module(
+                std::string{"OpStore %102 %6\n"} + operation +
+                "\nOpStore %102 %7\nOpStore %104 %6");
+            auto input = assemble_words(fixture, vulkan_env);
+            auto outcome = run_pass<spvtools::opt::DeadStoreElimPass>(
+                fixture, vulkan_env);
+            expect_status(outcome, Pass::Status::SuccessWithoutChange,
+                          operation);
+            expect_preserved_contract(outcome);
+            expect(outcome.words == input)
+                << "matrix/bias storage reads must preserve the first store";
+        }
+    };
+
+    "memory_passes_respect_split_barrier_semantics"_test = [] {
+        auto make_fixture = [](std::string_view body) {
+            auto fixture = make_w2a_memory_module(
+                {.capabilities = "OpCapability VulkanMemoryModelKHR\n"
+                                 "OpCapability SplitBarrierEXT",
+                 .extensions = "OpExtension \"SPV_KHR_vulkan_memory_model\"\n"
+                               "OpExtension \"SPV_EXT_split_barrier\"",
+                 .types = "%20 = OpTypeInt 32 0\n"
+                          "%21 = OpConstant %20 2\n"
+                          "%22 = OpConstant %20 324\n"
+                          "%23 = OpConstant %20 322",
+                 .body = body});
+            return substitute(std::move(fixture),
+                              "OpMemoryModel Logical GLSL450",
+                              "OpMemoryModel Logical VulkanKHR");
+        };
+        constexpr std::string_view barriers =
+            "OpControlBarrierArriveEXT %21 %21 %22\n"
+            "OpControlBarrierWaitEXT %21 %21 %23\n";
+        {
+            auto fixture = make_fixture(
+                std::string{"OpStore %102 %6\n"} + std::string{barriers} +
+                "OpStore %102 %7\nOpStore %104 %6");
+            auto input = assemble_words(fixture, vulkan_env);
+            auto outcome = run_pass<spvtools::opt::DeadStoreElimPass>(
+                fixture, vulkan_env);
+            expect_status(outcome, Pass::Status::SuccessWithoutChange,
+                          "split barrier between two stores");
+            expect_preserved_contract(outcome);
+            expect(outcome.words == input)
+                << "release/acquire split barriers must preserve the first store";
+        }
+        {
+            auto fixture = make_fixture(
+                std::string{"%112 = OpLoad %3 %102\n"} + std::string{barriers} +
+                "%113 = OpLoad %3 %102\n"
+                "%114 = OpIAdd %3 %112 %113\n"
+                "OpStore %104 %114");
+            auto input = assemble_words(fixture, vulkan_env);
+            auto outcome = run_pass<spvtools::opt::LoadCSEPass>(
+                fixture, vulkan_env);
+            expect_status(outcome, Pass::Status::SuccessWithoutChange,
+                          "split barrier between two loads");
+            expect_preserved_contract(outcome);
+            expect(outcome.words == input)
+                << "release/acquire split barriers must invalidate cached loads";
+        }
     };
 }

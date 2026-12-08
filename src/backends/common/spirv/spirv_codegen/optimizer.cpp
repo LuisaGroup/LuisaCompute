@@ -135,8 +135,8 @@ spirv_opt_sroa_limit_from_environment() noexcept {
 
 // `full` is SPIRV-Tools' stock performance pipeline with the three structural
 // passes that violate spirv_codegen's invocation-convergence contract removed,
-// and with loop unrolling turned into an explicit-`Unroll`-gated step instead
-// of the stock unconditional LoopUnrollPass(true).
+// and with loop-unroll registration gated on explicit `Unroll` control instead
+// of the stock unconditional LoopUnrollPass(true) registration.
 //
 // Why the omissions (see also register_compute_passes below):
 // * `wrap-op-kill` rewrites OpKill into an OpDemoteToHelperInvocation region and
@@ -154,10 +154,10 @@ spirv_opt_sroa_limit_from_environment() noexcept {
 //   pressure because the callee's locals join the caller's live ranges.
 //   `--inline-entry-points-exhaustive` / `--inline-entry-points-opaque` remain
 //   available through LUISA_SPIRV_OPT_PASS_FLAGS for explicit A/B experiments.
-// * unconditional `loop-unroll`: the stock pipeline unrolls every loop it can
-//   cost, i.e. it clones bodies the kernel never asked to unroll. `full`
-//   instead runs the same explicit-`Unroll`-only pass as `compute`, gated on
-//   `has_unroll_loop_control()` and therefore on `register_loop_unroll`.
+// * unconditional `loop-unroll` registration: the stock pipeline registers
+//   LoopUnrollPass(true) even when no loop carries explicit `Unroll` control.
+//   `full` instead registers the same pass as `compute` only when
+//   `has_unroll_loop_control()` is true.
 void register_full_convergence_safe_passes(spvtools::Optimizer &optimizer,
                                            SpirvOptimizerReport &report,
                                            bool register_loop_unroll) {
@@ -839,9 +839,6 @@ SpirvOptimizerReport optimize_spirv(
                     stage, path));
             }
         };
-    spvtools::Optimizer optimizer{SPV_ENV_VULKAN_1_2};
-    optimizer.SetMessageConsumer(append_diagnostic);
-
     // Preset selection: `lightweight` stays minimal; `compute` runs the
     // compute pipeline with conditional explicit-Unroll and bounded SROA
     // (`LUISA_SPIRV_OPT_SROA_LIMIT`, default 100); `full` runs the stock
@@ -850,73 +847,69 @@ SpirvOptimizerReport optimize_spirv(
     // auto-unroll of `LoopControl None`, and with loop-unroll gated exactly as
     // in `compute`). Unknown names fall back to `compute`.
     auto post_fma_eligible = false;
-    if (report.effective_preset == "lightweight") {
-        register_pass(optimizer, report, "adce",
-                      spvtools::CreateAggressiveDCEPass());
-        register_pass(optimizer, report, "block-merge",
-                      spvtools::CreateBlockMergePass());
-        register_pass(optimizer, report, "simplification",
-                      spvtools::CreateSimplificationPass());
-        register_pass(optimizer, report, "dead-branch-elim",
-                      spvtools::CreateDeadBranchElimPass());
-    } else if (report.effective_preset == "full") {
+    if (report.effective_preset == "full" ||
+        report.effective_preset == "compute") {
         post_fma_eligible = true;
-        // `full` used to call RegisterPerformancePasses(false), which runs
-        // wrap-op-kill, merge-return and exhaustive inlining and then unrolls
-        // every loop unconditionally. The explicit convergence-safe sequence
-        // keeps the rest of the stock pipeline, gates loop-unroll on the input
-        // carrying explicit `Unroll` control, and therefore preserves outlined
-        // callables that sit inside a barrier/subgroup loop.
-        report.loop_unroll_registered =
-            has_unroll_loop_control(words.data(), words.size());
-        register_full_convergence_safe_passes(
-            optimizer, report, report.loop_unroll_registered);
-        register_full_safe_tail(optimizer, report, options.enable_fast_math);
-    } else {
-        if (report.effective_preset != "compute") {
-            report.diagnostics.append(luisa::format(
-                "Unknown SPIR-V optimization preset '{}'; using compute.\n",
-                report.effective_preset));
-            report.effective_preset = "compute";
-        }
+    } else if (report.effective_preset != "lightweight") {
+        report.diagnostics.append(luisa::format(
+            "Unknown SPIR-V optimization preset '{}'; using compute.\n",
+            report.effective_preset));
+        report.effective_preset = "compute";
         post_fma_eligible = true;
-        report.loop_unroll_registered =
-            has_unroll_loop_control(words.data(), words.size());
-        register_compute_passes(
-            optimizer, report, report.loop_unroll_registered,
-            spirv_opt_sroa_limit_from_environment(),
-            options.enable_fast_math);
     }
-
-    // DCE can remove the last use of an optional capability, but ordinary
-    // optimization passes deliberately do not edit module capabilities. Use
-    // SPIRV-Tools' grammar-aware proof only inside its audited input domain;
-    // outside that domain retaining a conservative requirement is preferable
-    // to trusting an incomplete trim. Never strip capabilities with an ad-hoc
-    // binary rewrite.
-    if (can_safely_trim_capabilities(words.data(), words.size())) {
-        register_pass(optimizer, report, "trim-capabilities",
-                      spvtools::CreateTrimCapabilitiesPass());
-        report.capability_trim_registered = true;
-    }
-
-    // Optional -Oconfig-style custom pass list appended after the preset
-    // (policy #5). Invalid flags fail closed and retain the input binary,
-    // matching DXC's behavior of aborting on an invalid -Oconfig list.
+    report.loop_unroll_registered =
+        post_fma_eligible &&
+        has_unroll_loop_control(words.data(), words.size());
+    report.capability_trim_registered =
+        can_safely_trim_capabilities(words.data(), words.size());
+    const auto sroa_limit = spirv_opt_sroa_limit_from_environment();
+    luisa::string custom_pass_flags;
     if (auto env = luisa::get_environment_variable("LUISA_SPIRV_OPT_PASS_FLAGS")) {
-        if (!env->empty() &&
-            !register_custom_pass_flags(optimizer, report, *env)) {
-            report.diagnostics.append(
-                "LUISA_SPIRV_OPT_PASS_FLAGS contains an invalid pass flag; "
-                "aborting optimization and retaining the input binary.\n");
-            // Registration is part of the optimization attempt. Reporting this
-            // as a successful skip makes entry.cpp suppress the diagnostic and
-            // silently hide a misspelled pass flag.
-            report.attempted = true;
-            report.succeeded = false;
-            return report;
-        }
+        custom_pass_flags = *env;
     }
+
+    // PassManager::Run consumes and clears its pass instances. Rebuild the
+    // complete pipeline for every fixed-point iteration instead of letting
+    // iteration two run an empty optimizer and report a false convergence.
+    // Only the first registration contributes to the public pass inventory.
+    auto register_pipeline = [&](spvtools::Optimizer &optimizer,
+                                 SpirvOptimizerReport &registration_report) {
+        if (report.effective_preset == "lightweight") {
+            register_pass(optimizer, registration_report, "adce",
+                          spvtools::CreateAggressiveDCEPass());
+            register_pass(optimizer, registration_report, "block-merge",
+                          spvtools::CreateBlockMergePass());
+            register_pass(optimizer, registration_report, "simplification",
+                          spvtools::CreateSimplificationPass());
+            register_pass(optimizer, registration_report, "dead-branch-elim",
+                          spvtools::CreateDeadBranchElimPass());
+        } else if (report.effective_preset == "full") {
+            // The explicit convergence-safe sequence omits wrap-op-kill,
+            // merge-return and exhaustive inlining, and gates loop-unroll on
+            // the input carrying explicit `Unroll` control.
+            register_full_convergence_safe_passes(
+                optimizer, registration_report, report.loop_unroll_registered);
+            register_full_safe_tail(
+                optimizer, registration_report, options.enable_fast_math);
+        } else {
+            register_compute_passes(
+                optimizer, registration_report, report.loop_unroll_registered,
+                sroa_limit, options.enable_fast_math);
+        }
+
+        // DCE can remove the last use of an optional capability, but ordinary
+        // optimization passes deliberately do not edit module capabilities.
+        // Use the grammar-aware proof only inside its audited input domain.
+        if (report.capability_trim_registered) {
+            register_pass(optimizer, registration_report, "trim-capabilities",
+                          spvtools::CreateTrimCapabilitiesPass());
+        }
+
+        // Optional -Oconfig-style custom pass list appended after the preset.
+        return custom_pass_flags.empty() ||
+               register_custom_pass_flags(
+                   optimizer, registration_report, custom_pass_flags);
+    };
 
     report.attempted = true;
     report.max_iterations = spirv_opt_max_iterations_from_environment();
@@ -973,6 +966,21 @@ SpirvOptimizerReport optimize_spirv(
     std::vector<uint32_t> optimized;
     for (report.iterations = 1u;
          report.iterations <= report.max_iterations; ++report.iterations) {
+        spvtools::Optimizer optimizer{SPV_ENV_VULKAN_1_2};
+        optimizer.SetMessageConsumer(append_diagnostic);
+        SpirvOptimizerReport subsequent_registration;
+        auto &registration_report = report.iterations == 1u ?
+                                        report : subsequent_registration;
+        if (!register_pipeline(optimizer, registration_report)) {
+            report.diagnostics.append(
+                "LUISA_SPIRV_OPT_PASS_FLAGS contains an invalid pass flag; "
+                "aborting optimization and retaining the input binary.\n");
+            report.succeeded = false;
+            report.iterations = 0u;
+            words = std::move(original);
+            report.output_word_count = words.size();
+            return report;
+        }
         optimizer_clock.tic();
         report.succeeded = optimizer.Run(
             words.data(), words.size(), &optimized, optimizer_options);

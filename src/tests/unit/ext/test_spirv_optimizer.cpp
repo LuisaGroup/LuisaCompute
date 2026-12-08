@@ -3153,8 +3153,8 @@ OpFunctionEnd
     // --- W0.3: `full` gates loop-unroll on explicit control ---------------
     "spirv_w0_full_preset_gates_loop_unroll_on_explicit_control"_test = [] {
         ScopedDefaultOptimizerEnvironment defaults;
-        // A `LoopControl None` loop must stay compact: the stock pipeline
-        // unrolled it unconditionally, which is the code-blowup half of B12.
+        // A `LoopControl None` loop must not register the unroller: native
+        // loop expansion requires an explicit kernel request.
         auto ordinary = assemble_test_module(
             make_accumulator_loop_module("None"));
         auto ordinary_report = lc::spirv::optimize_spirv(
@@ -3233,39 +3233,27 @@ OpFunctionEnd
                       0u))
                 << "the explicit opt-in must still inline the call:\n"
                 << disassemble(inlined_words);
-            // The barrier now exists twice: once in the inlined copy inside the
-            // loop and once in the still-present (but unreferenced) callee.
-            expect(eq(count_instructions(inlined_words,
-                                         spv::Op::OpControlBarrier),
-                      2u))
-                << disassemble(inlined_words);
-            // `spvtools::Optimizer::Run` is single-use: the pass manager
-            // destroys every registered pass at the end of the first run, so a
-            // second Run inside optimize_spirv's fixed-point loop executes an
-            // empty pipeline and reports "converged". Removing the callee that
-            // this inlining just orphaned therefore needs another
-            // optimize_spirv() call, which is exactly what the assertion below
-            // does (the single-use optimizer is a pre-existing defect, reported
-            // separately; it is not introduced by this change).
-            expect(eq(count_instructions(inlined_words, spv::Op::OpFunction),
-                      2u))
-                << "the orphaned callee definition survives the single pipeline "
-                   "run of one optimize_spirv call:\n"
-                << disassemble(inlined_words);
-            auto second = lc::spirv::optimize_spirv(
-                inlined_words, {.level = 2, .preset = "compute"});
-            expect_optimizer_report_ok(second);
-            expect(second.changed);
+            // Inlining orphans the callee only near the end of the first
+            // pipeline. A genuine fixed point must run a freshly registered
+            // pipeline again so eliminate-dead-functions can remove that callee
+            // in the same optimize_spirv() call.
+            expect(inlined_report.converged);
+            expect(inlined_report.iterations >= 2u)
+                << "the inlining iteration must be followed by a cleanup iteration";
             expect(eq(count_instructions(inlined_words, spv::Op::OpFunction),
                       1u))
-                << "the tail eliminate-dead-functions must remove the "
-                   "unreferenced callee on the next pipeline run:\n"
+                << "the fixed point must remove the unreferenced callee:\n"
                 << disassemble(inlined_words);
             expect(eq(count_instructions(inlined_words,
                                          spv::Op::OpControlBarrier),
                       1u))
                 << "only the inlined barrier must remain:\n"
                 << disassemble(inlined_words);
+            auto second = lc::spirv::optimize_spirv(
+                inlined_words, {.level = 3, .preset = "full"});
+            expect_optimizer_report_ok(second);
+            expect(!second.changed)
+                << "the result must already be a fixed point of the same preset";
         }
     };
 
