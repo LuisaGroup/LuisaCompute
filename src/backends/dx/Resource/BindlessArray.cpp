@@ -207,10 +207,15 @@ void BindlessArray::Bind(vstd::span<const BindlessArrayUpdateCommand::BufferModi
         Deref(indices);
         if (mod.buffer.op == Ope::EMPLACE) {
             auto v = bindless_buffer_view(mod.buffer);
+            LUISA_ASSERT(
+                (v.offset & 15ull) == 0ull,
+                "DirectX bindless buffer view offset {} must be 16-byte aligned for raw SRV.",
+                v.offset);
             auto newIdx = device->global_heap->GetSubAllocOffset(_buffer_node) + mod.slot;
             auto desc = v.buffer->GetColorSrvDesc(
                 v.offset,
-                v.byteSize);
+                v.byteSize,
+                true);
 #ifndef NDEBUG
             if (!desc) {
                 LUISA_ERROR("illagel buffer");
@@ -325,10 +330,15 @@ void BindlessArray::Bind(vstd::span<const BindlessArrayUpdateCommand::Modificati
             case Ope::EMPLACE: {
                 TryReturnIndex(indices.buffer, bindGrp.buffer);
                 auto v = bindless_buffer_view(mod.buffer);
+                LUISA_ASSERT(
+                    (v.offset & 15ull) == 0ull,
+                    "DirectX bindless buffer view offset {} must be 16-byte aligned for raw SRV.",
+                    v.offset);
                 auto newIdx = device->global_heap->AllocateIndex();
                 auto desc = v.buffer->GetColorSrvDesc(
                     v.offset,
-                    v.byteSize);
+                    v.byteSize,
+                    true);
 #ifndef NDEBUG
                 if (!desc) {
                     LUISA_ERROR("illagel buffer");

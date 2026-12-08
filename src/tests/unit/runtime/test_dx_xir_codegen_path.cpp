@@ -1909,22 +1909,42 @@ check(mismatches == 0u)
         auto &device = shared_device().device;
         auto stream = device.create_stream();
         auto arr = device.create_bindless_array(8u);
+        auto arr_buf_only = device.create_bindless_array(8u, BindlessSlotType::BUFFER_ONLY);
         auto bf_f32 = device.create_buffer<float>(37u);
         auto bf_u4 = device.create_buffer<uint4>(19u);
+        luisa::vector<uint4> init_u4(19u);
+        for (uint i = 0u; i < 19u; ++i) {
+            init_u4[i] = make_uint4(i * 4u + 1u, i * 4u + 2u, i * 4u + 3u, i * 4u + 4u);
+        }
         arr.emplace_on_update(2u, bf_f32);
         arr.emplace_on_update(5u, bf_u4);
-        stream << arr.update() << synchronize();
+        arr.emplace_on_update(6u, bf_u4.view(3u, 11u));
+        arr_buf_only.emplace_on_update(1u, bf_f32);
+        arr_buf_only.emplace_on_update(4u, bf_u4.view(3u, 11u));
+        stream << bf_u4.copy_from(init_u4.data())
+               << arr.update()
+               << arr_buf_only.update()
+               << synchronize();
 
-        auto sizes_out = device.create_buffer<uint>(4u);
+        auto sizes_out = device.create_buffer<uint>(9u);
+        auto read_out = device.create_buffer<uint4>(2u);
         auto img_int = device.create_image<int>(PixelStorage::INT4, 4u, 4u);
         auto img_uint = device.create_image<uint>(PixelStorage::INT4, 4u, 4u);
         auto tex_out = device.create_buffer<int4>(2u);
 
-        Kernel1D size_kernel = [&](BindlessVar bindless, BufferUInt out) noexcept {
+        Kernel1D size_kernel = [&](BindlessVar bindless, BindlessVar buf_only,
+                                   BufferUInt out, BufferUInt4 reads) noexcept {
             out.write(0u, bindless.buffer<float>(2u).size());
             out.write(1u, bindless.buffer<uint4>(5u).size());
             out.write(2u, bindless.byte_buffer(2u).size());
             out.write(3u, bindless.byte_buffer(5u).size());
+            out.write(4u, bindless.buffer<uint4>(6u).size());
+            out.write(5u, bindless.byte_buffer(6u).size());
+            out.write(6u, buf_only.buffer<float>(1u, true).size());
+            out.write(7u, buf_only.buffer<uint4>(4u, true).size());
+            out.write(8u, buf_only.byte_buffer(4u, true).size());
+            reads.write(0u, bindless.buffer<uint4>(6u).read(0u));
+            reads.write(1u, buf_only.buffer<uint4>(4u, true).read(0u));
         };
         Kernel2D write_tex_kernel = [&](ImageInt i_img, ImageUInt u_img) noexcept {
             auto p = dispatch_id().xy();
@@ -1944,12 +1964,14 @@ check(mismatches == 0u)
         auto size_shader = device.compile(size_kernel);
         auto write_tex_shader = device.compile(write_tex_kernel);
         auto read_tex_shader = device.compile(read_tex_kernel);
-        luisa::vector<uint> host_sizes(4u, 0u);
+        luisa::vector<uint> host_sizes(9u, 0u);
+        luisa::vector<uint4> host_reads(2u, make_uint4(0u));
         luisa::vector<int4> host_tex(2u, make_int4(0));
-        stream << size_shader(arr, sizes_out).dispatch(1u)
+        stream << size_shader(arr, arr_buf_only, sizes_out, read_out).dispatch(1u)
                << write_tex_shader(img_int, img_uint).dispatch(4u, 4u)
                << read_tex_shader(img_int, img_uint, tex_out).dispatch(1u)
                << sizes_out.copy_to(luisa::span{host_sizes})
+               << read_out.copy_to(luisa::span{host_reads})
                << tex_out.copy_to(luisa::span{host_tex})
                << synchronize();
         check(host_sizes[0] == 37u) << luisa::format(
@@ -1960,6 +1982,22 @@ check(mismatches == 0u)
             "bindless byte_buffer.size() got {}, expected {}", host_sizes[2], 37u * sizeof(float));
         check(host_sizes[3] == 19u * sizeof(uint4)) << luisa::format(
             "bindless byte_buffer.size() got {}, expected {}", host_sizes[3], 19u * sizeof(uint4));
+        check(host_sizes[4] == 11u) << luisa::format(
+            "bindless buffer<uint4> view .size() got {}, expected 11", host_sizes[4]);
+        check(host_sizes[5] == 11u * sizeof(uint4)) << luisa::format(
+            "bindless byte_buffer view .size() got {}, expected {}", host_sizes[5], 11u * sizeof(uint4));
+        check(host_sizes[6] == 37u) << luisa::format(
+            "BUFFER_ONLY bindless buffer<float>.size() got {}, expected 37", host_sizes[6]);
+        check(host_sizes[7] == 11u) << luisa::format(
+            "BUFFER_ONLY bindless buffer<uint4> view .size() got {}, expected 11", host_sizes[7]);
+        check(host_sizes[8] == 11u * sizeof(uint4)) << luisa::format(
+            "BUFFER_ONLY bindless byte_buffer view .size() got {}, expected {}", host_sizes[8], 11u * sizeof(uint4));
+        check(all(host_reads[0] == init_u4[3])) << luisa::format(
+            "bindless buffer<uint4> view .read(0) got ({},{},{},{}), expected (13,14,15,16)",
+            host_reads[0].x, host_reads[0].y, host_reads[0].z, host_reads[0].w);
+        check(all(host_reads[1] == init_u4[3])) << luisa::format(
+            "BUFFER_ONLY bindless buffer<uint4> view .read(0) got ({},{},{},{}), expected (13,14,15,16)",
+            host_reads[1].x, host_reads[1].y, host_reads[1].z, host_reads[1].w);
         check(host_tex[0].x == 1 && host_tex[0].y == 17 && host_tex[0].z == -42 && host_tex[0].w == 77)
             << "direct Image<int> read/write/size mismatch";
         check(host_tex[1].x == 101 && host_tex[1].y == 202 && host_tex[1].z == 4 && host_tex[1].w == 4)
