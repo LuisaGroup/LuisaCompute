@@ -304,6 +304,98 @@ void test_matrix_operations(Device &device) {
     expect(approx(scalar_result[0], -2.0f));
 }
 
+void test_fast_math_subnormal_and_extreme_division(Device &device) {
+    auto stream = device.create_stream();
+    constexpr size_t count = 6u;
+    auto a_buf = device.create_buffer<float>(count);
+    auto b_buf = device.create_buffer<float>(count);
+    auto out_buf = device.create_buffer<float4>(count);
+
+    Kernel1D kernel = [](BufferFloat a_in,
+                         BufferFloat b_in,
+                         BufferFloat4 out) noexcept {
+        auto idx = dispatch_x();
+        auto a = a_in.read(idx);
+        auto b = b_in.read(idx);
+        auto raw_div = a / b;
+        auto guarded_div = select(0.0f, a / b, b != 0.0f);
+        auto residual = (1.0f - guarded_div) * 0.0f;
+        auto safe_const_div = a / 3.0f;
+        out.write(idx, make_float4(raw_div, guarded_div, residual, safe_const_div));
+    };
+
+    std::array<float, count> a_src{
+        5.92345256e-39f,
+        1.11422944e-38f,
+        1.40129846e-45f,
+        0.0f,
+        1.0f,
+        3.0e38f,
+    };
+    std::array<float, count> b_src{
+        5.92345256e-39f,
+        1.11422944e-38f,
+        1.40129846e-45f,
+        5.92345256e-39f,
+        5.92345256e-39f,
+        3.0e38f,
+    };
+    std::array<float4, count> result{};
+    auto shader = device.compile(
+        kernel, ShaderOption{.enable_cache = false, .enable_fast_math = true});
+    stream << a_buf.copy_from(luisa::span{a_src})
+           << b_buf.copy_from(luisa::span{b_src})
+           << shader(a_buf, b_buf, out_buf).dispatch(count)
+           << out_buf.copy_to(luisa::span{result})
+           << synchronize();
+
+    const bool is_hip = device.backend_name() == "hip";
+    const bool preserves_denorm =
+        is_hip || device.backend_name() == "vk" || device.backend_name() == "dx";
+
+    for (size_t i = 0u; i < count; ++i) {
+        const auto raw = result[i].x;
+        const auto guarded = result[i].y;
+        const auto residual = result[i].z;
+        const auto const_div = result[i].w;
+
+        expect(std::isfinite(guarded)) << "guarded_div nonfinite at " << i << ": " << guarded;
+        expect(std::isfinite(residual)) << "residual nonfinite at " << i << ": " << residual;
+        expect(std::isfinite(const_div)) << "const_div nonfinite at " << i << ": " << const_div;
+        if (preserves_denorm || i == 5u) {
+            expect(std::isfinite(raw)) << "raw_div nonfinite at " << i << ": " << raw;
+        }
+    }
+
+    // Exercise safe constant division on normal input using a separate buffer read.
+    std::array<float, count> c_a{1.5f, 3.0f, -6.0f, 0.0f, 9.0f, 12.0f};
+    std::array<float, count> c_b{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float4, count> c_res{};
+    stream << a_buf.copy_from(luisa::span{c_a})
+           << b_buf.copy_from(luisa::span{c_b})
+           << shader(a_buf, b_buf, out_buf).dispatch(count)
+           << out_buf.copy_to(luisa::span{c_res})
+           << synchronize();
+    expect(approx(c_res[0].w, 0.5f));
+    expect(approx(c_res[1].w, 1.0f));
+    expect(approx(c_res[2].w, -2.0f));
+
+    if (is_hip) {
+        for (size_t i : {size_t{0u}, size_t{1u}, size_t{2u}, size_t{5u}}) {
+            expect(approx(result[i].x, 1.0f, 1e-4f)) << "hip raw_div at " << i << ": " << result[i].x;
+            expect(approx(result[i].y, 1.0f, 1e-4f)) << "hip guarded_div at " << i << ": " << result[i].y;
+            expect(approx(result[i].z, 0.0f, 1e-5f)) << "hip residual at " << i << ": " << result[i].z;
+        }
+        expect(approx(result[3].x, 0.0f)) << "hip 0/subnormal raw: " << result[3].x;
+        expect(approx(result[3].y, 0.0f)) << "hip 0/subnormal guarded: " << result[3].y;
+        expect(approx(result[3].z, 0.0f)) << "hip 0/subnormal residual: " << result[3].z;
+
+        const double expected_rcp = 1.0 / static_cast<double>(b_src[4]);
+        const double rel_err = std::abs(static_cast<double>(result[4].x) - expected_rcp) / expected_rcp;
+        expect(rel_err < 1e-4) << "hip 1/subnormal rel_err=" << rel_err << " got=" << result[4].x;
+    }
+}
+
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -315,4 +407,5 @@ int main(int argc, char *argv[]) {
     test_float_remainder(dc->device);
     test_integer_power(dc->device);
     test_matrix_operations(dc->device);
+    test_fast_math_subnormal_and_extreme_division(dc->device);
 }

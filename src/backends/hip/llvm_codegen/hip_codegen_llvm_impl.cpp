@@ -20,6 +20,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/Support/CommandLine.h>
@@ -34,6 +35,7 @@
 #include <llvm/MC/MCSubtargetInfo.h>
 
 #include <algorithm>
+#include <cmath>
 
 #include <luisa/core/clock.h>
 #include <luisa/core/stl/hash.h>
@@ -1098,6 +1100,43 @@ void HIPCodegenLLVMImpl::_run_optimization_passes() noexcept {
     for (auto &function : *_llvm_module) {
         luisa::compute::detail::apply_llvm_fp_function_options(function, luisa::compute::detail::LLVMFPOpFusion::Standard);
     }
+    auto is_safe_fp_constant = [](const llvm::ConstantFP *cfp) noexcept {
+        const auto &apf = cfp->getValueAPF();
+        if (apf.isNaN() || apf.isInfinity()) { return false; }
+        const auto &sem = apf.getSemantics();
+        if (&sem == &llvm::APFloat::IEEEsingle() ||
+            &sem == &llvm::APFloat::IEEEdouble() ||
+            &sem == &llvm::APFloat::IEEEhalf()) {
+            auto copy = apf;
+            bool loses_info = false;
+            copy.convert(llvm::APFloat::IEEEdouble(),
+                         llvm::APFloat::rmNearestTiesToEven, &loses_info);
+            const auto abs_val = std::abs(copy.convertToDouble());
+            return abs_val >= 1e-30 && abs_val <= 1e30;
+        }
+        return false;
+    };
+    auto is_safe_reciprocal_constant = [&](const llvm::Value *rhs) noexcept {
+        if (auto *cfp = llvm::dyn_cast<llvm::ConstantFP>(rhs)) {
+            return is_safe_fp_constant(cfp);
+        }
+        if (auto *vty = llvm::dyn_cast<llvm::FixedVectorType>(rhs->getType())) {
+            if (auto *c = llvm::dyn_cast<llvm::Constant>(rhs)) {
+                const auto n = vty->getNumElements();
+                for (unsigned i = 0u; i < n; ++i) {
+                    auto *elem = llvm::dyn_cast_or_null<llvm::ConstantFP>(
+                        c->getAggregateElement(i));
+                    if (elem == nullptr || !is_safe_fp_constant(elem)) {
+                        return false;
+                    }
+                }
+                return n > 0u;
+            }
+        }
+        return false;
+    };
+    auto *fpmath_25_md =
+        _config.enable_fast_math ? llvm::MDBuilder{_llvm_context}.createFPMath(2.5f) : nullptr;
     if (_config.enable_fast_math) {
         // Enable fast reciprocal, contraction, approximate intrinsics,
         // reassociation, and signed-zero elision without `nnan`/`ninf` poison.
@@ -1107,12 +1146,24 @@ void HIPCodegenLLVMImpl::_run_optimization_passes() noexcept {
         // miscompiling bounded device loops or OCML range reduction into
         // unbounded GPU loops. Also leave linked OCML/OCKL library bitcode
         // functions untouched so their range-reduction predicates stay intact.
+        //
+        // In addition, AMDGPU leaves FP32 denormals enabled by default, whereas
+        // `fdiv arcp afn` lowers to unguarded `v_rcp_f32 + v_mul_f32`. `v_rcp_f32`
+        // flushes any subnormal divisor (`0 < |b| < FLT_MIN`) to 0 and returns
+        // +/-Inf, breaking `b != 0.0f` guarded ratios (`subnormal / subnormal`
+        // -> +Inf and `(1 - ratio) * 0` -> NaN) and underflowing `FLT_MAX / FLT_MAX`
+        // to 0. Keep `arcp` only for safe-range constants, and lower dynamic
+        // FP32 divisions with `!fpmath !{float 2.5}` (range-safe frexp/rcp/ldexp).
         llvm::FastMathFlags fmf;
         fmf.setAllowReciprocal(true);
         fmf.setAllowContract(true);
         fmf.setApproxFunc(true);
         fmf.setAllowReassoc(true);
         fmf.setNoSignedZeros(true);
+        llvm::FastMathFlags fdiv_fmf;
+        fdiv_fmf.setAllowContract(true);
+        fdiv_fmf.setAllowReassoc(true);
+        fdiv_fmf.setNoSignedZeros(true);
         for (auto &f : *_llvm_module) {
             if (f.isDeclaration() ||
                 f.getName().starts_with("__ocml_") ||
@@ -1124,7 +1175,15 @@ void HIPCodegenLLVMImpl::_run_optimization_passes() noexcept {
                     if (llvm::isa<llvm::FPMathOperator>(inst) &&
                         inst.getOpcode() != llvm::Instruction::FRem &&
                         !llvm::isa<llvm::FCmpInst>(inst)) {
-                        inst.setFastMathFlags(fmf);
+                        if (inst.getOpcode() == llvm::Instruction::FDiv &&
+                            !is_safe_reciprocal_constant(inst.getOperand(1))) {
+                            inst.setFastMathFlags(fdiv_fmf);
+                            if (inst.getType()->getScalarType()->isFloatTy()) {
+                                inst.setMetadata(llvm::LLVMContext::MD_fpmath, fpmath_25_md);
+                            }
+                        } else {
+                            inst.setFastMathFlags(fmf);
+                        }
                     }
                 }
             }
@@ -1325,6 +1384,30 @@ void HIPCodegenLLVMImpl::_run_optimization_passes() noexcept {
         MPM = std::move(canonical_mpm);
     }
     MPM.run(*_llvm_module, MAM);
+    if (_config.enable_fast_math) {
+        for (auto &f : *_llvm_module) {
+            if (f.isDeclaration() ||
+                f.getName().starts_with("__ocml_") ||
+                f.getName().starts_with("__ockl_")) {
+                continue;
+            }
+            for (auto &bb : f) {
+                for (auto &inst : bb) {
+                    if (inst.getOpcode() == llvm::Instruction::FDiv &&
+                        !is_safe_reciprocal_constant(inst.getOperand(1))) {
+                        auto flags = inst.getFastMathFlags();
+                        flags.setAllowReciprocal(false);
+                        flags.setApproxFunc(false);
+                        inst.setFastMathFlags(flags);
+                        if (inst.getType()->getScalarType()->isFloatTy() &&
+                            !inst.getMetadata(llvm::LLVMContext::MD_fpmath)) {
+                            inst.setMetadata(llvm::LLVMContext::MD_fpmath, fpmath_25_md);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // make hiprt/hiprtc happy
     // Resolve by the stable IR spelling instead of referring to the generated
