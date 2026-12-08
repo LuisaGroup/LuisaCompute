@@ -131,7 +131,7 @@ int main(int argc, char *argv[]) {
     };
 
     "gpu_bug2_dynamic_subelement_buffer_atomics"_test = [&] {
-        constexpr uint32_t kSlots = 64u;
+        static constexpr uint32_t kSlots = 64u;
         constexpr uint32_t kThreads = 4096u;
         auto buf_u4 = device.create_buffer<uint4>(kSlots);
         auto buf_st = device.create_buffer<GpuAtomicArrayStruct>(kSlots);
@@ -178,7 +178,7 @@ int main(int argc, char *argv[]) {
     "gpu_bug3_early_return_buffer_callable_before_warp_and_sync_block"_test = [&] {
         // Exercises pointer_legalization inlining a Buffer-taking Callable with a loop +
         // early $return into a kernel that subsequently runs warp_active_* and sync_block().
-        constexpr uint32_t kTableSize = 128u;
+        static constexpr uint32_t kTableSize = 128u;
         constexpr uint32_t N = 1024u;
         std::vector<uint32_t> h_table_a(kTableSize, 0xffffffffu);
         std::vector<uint32_t> h_table_b(kTableSize, 0xffffffffu);
@@ -284,7 +284,7 @@ int main(int argc, char *argv[]) {
         // Non-atomic, non-volatile storage buffer written by thread tid, followed by
         // sync_block(), read by neighbor thread (tid + 1) % 64 across 16 rounds.
         constexpr uint32_t kGroups = 64u;
-        constexpr uint32_t kGroupSize = 64u;
+        static constexpr uint32_t kGroupSize = 64u;
         constexpr uint32_t N = kGroups * kGroupSize;
         auto buf = device.create_buffer<uint4>(N);
         auto out = device.create_buffer<uint4>(N);
@@ -349,10 +349,10 @@ int main(int argc, char *argv[]) {
         //   - CAS insert/probe Callable with loop + early $break/$return + retry counter
         //   - Warp-aggregated queue push + double-buffered work queues
         //   - IndirectDispatchBuffer driving subsequent frontier passes until convergence
-        constexpr uint32_t kTableCap = 4096u;
+        static constexpr uint32_t kTableCap = 4096u;
         constexpr uint32_t kQueueCap = 4096u;
         constexpr uint32_t kSeedCount = 32u;
-        constexpr uint32_t kMaxDepth = 4u;
+        static constexpr uint32_t kMaxDepth = 4u;
 
         auto d_keys = device.create_buffer<uint32_t>(kTableCap);
         auto d_vals = device.create_buffer<uint4>(kTableCap);
