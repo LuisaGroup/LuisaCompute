@@ -1030,4 +1030,174 @@ AccelArchiveResult AccelArchiveExt::import_mesh_archive_file(
 #endif
 }
 
+void AccelArchiveExt::import_mesh_archive_batch(
+    uint64_t stream_handle,
+    luisa::span<const AccelArchiveBatchImportItem> items,
+    const AccelArchiveImportOptions &options,
+    luisa::span<AccelArchiveResult> out_results) noexcept {
+    const size_t count = std::min(items.size(), out_results.size());
+    for (size_t i = 0u; i < count; ++i) {
+        out_results[i] = {};
+    }
+    if (count == 0u) {
+        return;
+    }
+
+    // Group non-zero file slices by unique file_path so packed archives are opened once per batch.
+    struct SliceRef {
+        size_t item_index{};
+        uint64_t offset{};
+        uint64_t size{};
+    };
+    luisa::vector<size_t> single_indices;
+    luisa::vector<std::pair<luisa::string_view, luisa::vector<SliceRef>>> file_groups;
+    single_indices.reserve(count);
+
+    for (size_t i = 0u; i < count; ++i) {
+        const auto &item = items[i];
+        if (!item.file_path.empty() && item.file_size > 0u) {
+            auto found = std::find_if(file_groups.begin(), file_groups.end(), [&](const auto &g) noexcept {
+                return g.first == item.file_path;
+            });
+            if (found == file_groups.end()) {
+                file_groups.emplace_back(item.file_path, luisa::vector<SliceRef>{});
+                found = std::prev(file_groups.end());
+            }
+            found->second.push_back(SliceRef{
+                .item_index = i,
+                .offset = item.file_offset,
+                .size = item.file_size});
+        } else {
+            single_indices.push_back(i);
+        }
+    }
+
+    for (auto &group : file_groups) {
+        std::sort(group.second.begin(), group.second.end(), [](const SliceRef &a, const SliceRef &b) noexcept {
+            return a.offset < b.offset;
+        });
+        luisa::vector<std::byte> scratch;
+
+#ifdef _WIN32
+        const std::string path_str(group.first);
+        const int wlen = MultiByteToWideChar(
+            CP_UTF8, 0u, path_str.c_str(), static_cast<int>(path_str.size()), nullptr, 0);
+        std::vector<wchar_t> wpath(static_cast<size_t>(wlen) + 1u, L'\0');
+        if (wlen > 0) {
+            MultiByteToWideChar(
+                CP_UTF8, 0u, path_str.c_str(), static_cast<int>(path_str.size()), wpath.data(), wlen);
+        }
+        HANDLE h = CreateFileW(
+            wpath.data(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            const auto err = accel_archive::make_archive_error(
+                AccelArchiveStatus::BACKEND_ERROR,
+                "Failed to open acceleration-structure pack file for reading.");
+            for (const auto &s : group.second) {
+                out_results[s.item_index] = err;
+            }
+            continue;
+        }
+        for (const auto &s : group.second) {
+            const auto &item = items[s.item_index];
+            scratch.resize(static_cast<size_t>(s.size));
+            std::byte *dst = scratch.data();
+            size_t total = 0u;
+            bool ok = true;
+            while (total < s.size) {
+                const uint64_t pos = s.offset + total;
+                OVERLAPPED ov{};
+                ov.Offset = static_cast<DWORD>(pos & 0xffffffffull);
+                ov.OffsetHigh = static_cast<DWORD>((pos >> 32u) & 0xffffffffull);
+                const DWORD req = static_cast<DWORD>(std::min<uint64_t>(s.size - total, 32ull * 1024ull * 1024ull));
+                DWORD got = 0u;
+                if (!ReadFile(h, dst + total, req, &got, &ov) || got == 0u) {
+                    ok = false;
+                    break;
+                }
+                total += got;
+            }
+            if (!ok || total != s.size) {
+                out_results[s.item_index] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::BACKEND_ERROR,
+                    "Failed reading archive slice from pack file.");
+                continue;
+            }
+            out_results[s.item_index] = import_mesh_archive_with_options(
+                stream_handle,
+                item.mesh_handle,
+                item.expected_desc,
+                item.geometry_binding,
+                luisa::span<const std::byte>{dst, static_cast<size_t>(s.size)},
+                options);
+        }
+        CloseHandle(h);
+#else
+        std::ifstream ifs(std::string(group.first), std::ios::binary);
+        if (!ifs.is_open()) {
+            const auto err = accel_archive::make_archive_error(
+                AccelArchiveStatus::BACKEND_ERROR,
+                "Failed to open acceleration-structure pack file for reading.");
+            for (const auto &s : group.second) {
+                out_results[s.item_index] = err;
+            }
+            continue;
+        }
+        for (const auto &s : group.second) {
+            const auto &item = items[s.item_index];
+            scratch.resize(static_cast<size_t>(s.size));
+            std::byte *dst = scratch.data();
+            ifs.seekg(static_cast<std::streamoff>(s.offset), std::ios::beg);
+            if (!ifs.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(s.size))) {
+                ifs.clear();
+                out_results[s.item_index] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::BACKEND_ERROR,
+                    "Failed reading archive slice from pack file.");
+                continue;
+            }
+            out_results[s.item_index] = import_mesh_archive_with_options(
+                stream_handle,
+                item.mesh_handle,
+                item.expected_desc,
+                item.geometry_binding,
+                luisa::span<const std::byte>{dst, static_cast<size_t>(s.size)},
+                options);
+        }
+#endif
+    }
+
+    for (const size_t idx : single_indices) {
+        const auto &item = items[idx];
+        if (!item.file_path.empty()) {
+            out_results[idx] = import_mesh_archive_file(
+                stream_handle,
+                item.mesh_handle,
+                item.expected_desc,
+                item.geometry_binding,
+                item.file_path,
+                options);
+        } else {
+            out_results[idx] = import_mesh_archive_with_options(
+                stream_handle,
+                item.mesh_handle,
+                item.expected_desc,
+                item.geometry_binding,
+                item.archive_bytes,
+                options);
+        }
+    }
+}
+
+void AccelArchiveExt::invalidate_cached_file(luisa::string_view) noexcept {}
+
+void AccelArchiveExt::release_mesh_blas_batch(
+    uint64_t,
+    luisa::span<const uint64_t>) noexcept {}
+
 }// namespace luisa::compute

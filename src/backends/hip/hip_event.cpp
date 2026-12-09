@@ -31,6 +31,22 @@ constexpr auto kHsaSignedOrderBit = uint64_t{1u} << 63u;
     return luisa::bit_cast<uint64_t>(value) ^ kHsaSignedOrderBit;
 }
 
+void apply_fence_max(int64_t *semaphore_ptr, uint64_t value) noexcept {
+    auto semaphore = std::atomic_ref<int64_t>{*semaphore_ptr};
+    auto encoded_current = semaphore.load(std::memory_order_acquire);
+    for (;;) {
+        auto current = decode_fence(encoded_current);
+        if (current >= value) { break; }
+        auto encoded_desired = encode_fence(value);
+        if (semaphore.compare_exchange_weak(
+                encoded_current, encoded_desired,
+                std::memory_order_release,
+                std::memory_order_acquire)) {
+            break;
+        }
+    }
+}
+
 class HIPEventSignalUpdate {
 
 private:
@@ -51,19 +67,7 @@ public:
     }
 
     void apply() noexcept {
-        auto semaphore = std::atomic_ref<int64_t>{*_semaphore};
-        auto encoded_current = semaphore.load(std::memory_order_acquire);
-        for (;;) {
-            auto current = decode_fence(encoded_current);
-            if (current >= _value) { break; }
-            auto encoded_desired = encode_fence(_value);
-            if (semaphore.compare_exchange_weak(
-                    encoded_current, encoded_desired,
-                    std::memory_order_release,
-                    std::memory_order_acquire)) {
-                break;
-            }
-        }
+        apply_fence_max(_semaphore, _value);
         recycle();
     }
 
@@ -132,6 +136,10 @@ void HIPEvent::signal(hipStream_t stream, uint64_t value) noexcept {
     LUISA_CHECK_HIP(result);
     // Flush WDDM/PAL submission so event-only waiters observe completion without stream.synchronize().
     static_cast<void>(hipStreamQuery(stream));
+}
+
+void HIPEvent::signal_host(uint64_t value) noexcept {
+    apply_fence_max(_semaphore_host_ptr, value);
 }
 
 void HIPEvent::wait(hipStream_t stream, uint64_t value) noexcept {

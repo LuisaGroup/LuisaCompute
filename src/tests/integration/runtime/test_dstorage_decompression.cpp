@@ -188,10 +188,10 @@ void check_cross_backend_interop(Device &device, DStorageExt &ext,
     luisa::string sibling;
     if (backend == "dx") {
         sibling = "vk";
-    } else if (backend == "vk") {
+    } else if (backend == "vk" || backend == "hip") {
         sibling = "dx";
     } else {
-        return;// the cross-backend check only pairs DX with VK
+        return;
     }
     if (!ext.supports_compression(DStorageCompression::GDeflate)) {
         LUISA_INFO("cross-backend interop: '{}' has no GDeflate codec; skipping.", backend);

@@ -24,6 +24,7 @@ public:
     ~HIPEvent() noexcept;
     [[nodiscard]] auto handle() const noexcept { return _semaphore_device_ptr; }
     void signal(hipStream_t stream, uint64_t value) noexcept;
+    void signal_host(uint64_t value) noexcept;
     void wait(hipStream_t stream, uint64_t value) noexcept;
     void synchronize(uint64_t value) const noexcept;
     [[nodiscard]] bool has_signaled(uint64_t value) const noexcept;

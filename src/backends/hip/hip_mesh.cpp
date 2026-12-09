@@ -1014,4 +1014,10 @@ void HIPMesh::replace_geometry_from_archive(
     _last_triangle_count = triangle_count;
 }
 
+void HIPMesh::release_geometry_after_external_sync() noexcept {
+    std::scoped_lock lock{_mutex};
+    _destroy_geometry_no_lock(_hiprt_ctx);
+    _built = false;
+}
+
 }// namespace luisa::compute::hip

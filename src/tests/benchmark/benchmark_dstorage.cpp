@@ -295,7 +295,7 @@ int main(int argc, char *argv[]) {
     luisa::fiber::scheduler fiber_scheduler;
 
     if (argc < 2) {
-        LUISA_INFO("Usage: {} <backend:cuda|dx|vk> [options]", argc > 0 ? argv[0] : "benchmark_dstorage");
+        LUISA_INFO("Usage: {} <backend:cuda|dx|hip|vk> [options]", argc > 0 ? argv[0] : "benchmark_dstorage");
         LUISA_INFO("Options: --rounds N --warmup N --large-mb N --staging-mb N --frag-count N "
                "--small-files N --strict-count N --dir PATH --keep-files --no-verify "
                "--batch [--batch-unordered] --csv PATH");
@@ -393,7 +393,7 @@ int main(int argc, char *argv[]) {
     if (ext == nullptr) {
         LUISA_ERROR_WITH_LOCATION(
             "Backend \"{}\" does not implement DStorageExt: this benchmark needs "
-            "the cuda, dx or vk backend.",
+            "the cuda, dx, hip or vk backend.",
             device.backend_name());
         return 1;
     }

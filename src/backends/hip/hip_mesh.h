@@ -87,6 +87,7 @@ public:
         uint64_t triangle_count,
         bool is_compacted,
         bool owns_direct_device_geom = false) noexcept;
+    void release_geometry_after_external_sync() noexcept;
     [[nodiscard]] bool is_static_triangle_mesh() const noexcept override {
         return !_option.motion.is_enabled();
     }

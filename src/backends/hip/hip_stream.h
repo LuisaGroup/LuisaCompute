@@ -104,9 +104,12 @@ private:
     void _drain_profile_events_after_sync() noexcept;
     void _drain_deferred_downloads_after_sync() noexcept;
 
+protected:
+    HIPStream(HIPDevice *device, bool allocate_stage_pools, bool high_priority = false) noexcept;
+
 public:
     explicit HIPStream(HIPDevice *device) noexcept;
-    ~HIPStream() noexcept;
+    virtual ~HIPStream() noexcept;
     [[nodiscard]] auto device() const noexcept { return _device; }
     [[nodiscard]] auto handle() const noexcept { return _stream; }
     [[nodiscard]] bool profiling_enabled() const noexcept {
@@ -130,7 +133,8 @@ public:
     void sync_if_overlapping_host_download_locked(
         const void *data, size_t size,
         luisa::vector<DeferredDownloadCopy> &encoder_deferred) noexcept;
-    void signal(class HIPEvent *event, uint64_t value) noexcept;
+    virtual void signal(class HIPEvent *event, uint64_t value) noexcept;
+    virtual void wait(class HIPEvent *event, uint64_t value) noexcept;
     // Temporary acceleration-structure builders on one stream are totally
     // ordered, so they share one allocation whose lifetime is the stream.
     [[nodiscard]] hipDeviceptr_t rt_scratch_buffer(size_t required_size) noexcept;
@@ -139,8 +143,8 @@ public:
     // preventing cross-stream aliasing.
     [[nodiscard]] hiprtGlobalStackBuffer
     rt_global_stack_buffer(size_t required_thread_count) noexcept;
-    void dispatch(CommandList &&command_list) noexcept;
-    void synchronize() noexcept;
+    virtual void dispatch(CommandList &&command_list) noexcept;
+    virtual void synchronize() noexcept;
     void mark_hiprt_build_submitted() noexcept {
         // Completion is published only after this exact stream is drained.
         _hiprt_build_pending.store(true, std::memory_order_release);

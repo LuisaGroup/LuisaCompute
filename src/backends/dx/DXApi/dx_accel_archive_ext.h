@@ -56,6 +56,14 @@ public:
         luisa::string_view file_path,
         const luisa::compute::AccelArchiveImportOptions &options = {}) noexcept override;
 
+    void import_mesh_archive_batch(
+        uint64_t stream_handle,
+        luisa::span<const luisa::compute::AccelArchiveBatchImportItem> items,
+        const luisa::compute::AccelArchiveImportOptions &options,
+        luisa::span<luisa::compute::AccelArchiveResult> out_results) noexcept override;
+
+    void invalidate_cached_file(luisa::string_view file_path) noexcept override;
+
 private:
     struct Impl;
     struct CompatInfo {
@@ -77,6 +85,13 @@ private:
         uint64_t expected_payload_size,
         uint64_t meta_unpacked_size,
         uint64_t &out_deserialized_size) const noexcept;
+
+    void _import_mesh_archive_batch_impl(
+        uint64_t stream_handle,
+        luisa::span<const luisa::compute::AccelArchiveBatchImportItem> items,
+        const luisa::compute::AccelArchiveImportOptions &options,
+        luisa::span<luisa::compute::AccelArchiveResult> out_results,
+        bool cache_open_files) noexcept;
 
     LCDevice *_device{nullptr};
     luisa::string _device_fingerprint;

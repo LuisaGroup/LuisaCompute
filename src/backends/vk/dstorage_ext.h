@@ -20,6 +20,7 @@
 namespace lc::vk {
 
 class VkDStorageExt;
+class VkAccelArchiveExt;
 
 /// File-local copy-engine types.  The engine itself (worker threads, job
 /// publication, wake-up protocol) is entirely inside
@@ -699,6 +700,7 @@ class VkDStorageExt final : public DStorageExt {
     uint32_t _configured_io_threads{0u};
 
 public:
+    friend class VkAccelArchiveExt;
     explicit VkDStorageExt(Device *device) noexcept : _device{device} {}
     ~VkDStorageExt() noexcept;
 

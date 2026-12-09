@@ -426,11 +426,11 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     LUISA_INFO("DStorage on '{}': supports_compression(None) = {}, supports_compression(GDeflate) = {}.",
                device.backend_name(), supports_none, supports_gdeflate);
     expect(supports_none) << "DStorageCompression::None must always be supported";
-    if (requested_backend == "dx" || requested_backend == "vk") {
+    if (requested_backend == "dx" || requested_backend == "vk" || requested_backend == "hip") {
         // Both decode the standard DirectStorage GDeflate 1.0 wire format (DX on
-        // the GPU through `dstorage.dll`, VK with the shared CPU codec).
+        // the GPU through `dstorage.dll`, VK/HIP with the shared CPU codec).
         expect(supports_gdeflate)
-            << "DX and the Vulkan fallback must advertise GDeflate";
+            << "DX, VK and HIP fallbacks must advertise GDeflate";
     }
     if (requested_backend == "cuda" && !supports_gdeflate) {
         LUISA_INFO("CUDA was built without nvCOMP; GDeflate cases will be skipped.");
@@ -438,10 +438,10 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     // No backend implements LZMA, so it must be reported as unsupported...
     expect(!ext->supports_compression(DStorageCompression::LZMA))
         << "no backend implements DStorageCompression::LZMA";
-    if (requested_backend == "vk") {
+    if (requested_backend == "vk" || requested_backend == "hip") {
         // ...and dispatching it must fail closed instead of producing garbage.
         expect(negative_case_rejected(requested_backend, kNegativeDiagnostic))
-            << "an unsupported codec on the Vulkan fallback must be rejected";
+            << "an unsupported codec on the VK/HIP fallback must be rejected";
     }
 
     // ---- 1b. Phase 1: explicit configuration + capability probing --------
@@ -507,9 +507,9 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                 << "the host-staged fallbacks report no direct I/O";
             expect(!caps.gpu_decompression)
                 << "the host-staged fallbacks report no GPU decompression";
-            if (requested_backend == "vk") {
+            if (requested_backend == "vk" || requested_backend == "hip") {
                 expect(caps.preferred_texture_row_pitch == 1u)
-                    << "the VK fallback repacks texture rows, so tightly packed is preferred";
+                    << "the VK/HIP fallback repacks texture rows, so tightly packed is preferred";
                 // A mip chain is lowered into one texture upload per level.
                 expect(!caps.supports_sparse_texture && caps.supports_multi_subresource);
             }

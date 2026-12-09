@@ -2,21 +2,35 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#endif
 
 #include <hip/hip_runtime.h>
 #include <hiprt/hiprt.h>
 
+#include <luisa/backends/ext/dstorage_cmd.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/format.h>
 #include <luisa/vstl/functional.h>
 
 #include "hip_accel_archive_builtin_embedded.h"
+#include "hip_buffer.h"
 #include "hip_check.h"
 #include "hip_device.h"
+#include "hip_dstorage.h"
 #include "hip_geometry.h"
 #include "hip_mesh.h"
 #include "hip_stream.h"
@@ -28,8 +42,29 @@ namespace {
 constexpr uint32_t kHipCompatMagic = 0x50484341u;// "ACHP"
 constexpr luisa::string_view kHipLayoutTag = "hiprt_geom_header_v1";
 constexpr uint64_t kMaxGeomArchiveBytes = 4ull << 30u;
-constexpr size_t kHipMaxPoolSlots = 16u;
+constexpr size_t kHipMaxPoolSlots = 32u;
 constexpr size_t kHipMaxPoolBytes = 2ull << 30u;
+constexpr size_t kHipBatchSuperSlabBytes = 64ull << 20u;
+constexpr size_t kHipMaxCachedDsFiles = 64u;
+
+[[nodiscard]] bool hip_accel_archive_use_dstorage_ext_enabled() noexcept {
+    const char *env = std::getenv("LUISA_ACCEL_ARCHIVE_USE_DSTORAGE_EXT");
+    if (env == nullptr || *env == '\0') {
+        return true;
+    }
+    auto eq_ci = [](const char *a, const char *b) noexcept {
+        while (*a != '\0' && *b != '\0') {
+            if (std::tolower(static_cast<unsigned char>(*a)) !=
+                std::tolower(static_cast<unsigned char>(*b))) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return !(eq_ci(env, "0") || eq_ci(env, "false") || eq_ci(env, "off") || eq_ci(env, "no"));
+}
 
 // Binary layout of hiprt::GeomHeader as written by hiprt::Context::saveGeometry
 // (src/ext/HIPRT/hiprt/impl/Header.h & Context.cpp). m_boxNodes and m_primNodes
@@ -208,6 +243,113 @@ struct HIPAccelArchiveExt::Impl {
     hipFunction_t csum_fn{nullptr};
     hipDeviceptr_t d_hash{nullptr};
     unsigned int *h_hash{nullptr};
+
+    std::mutex ds_mtx;
+    HIPDStorageExt *ds_ext{nullptr};
+    uint64_t ds_stream_handle{invalid_resource_handle};
+    uint64_t ds_event_handle{invalid_resource_handle};
+    uint64_t ds_fence_value{0u};
+    bool ds_attempted{false};
+    std::unordered_map<std::string, std::pair<uint64_t, size_t>> ds_file_cache;
+
+    [[nodiscard]] bool ensure_dstorage(HIPDevice *dev) noexcept {
+        std::lock_guard lck{ds_mtx};
+        if (ds_attempted) {
+            return ds_ext != nullptr &&
+                   ds_stream_handle != invalid_resource_handle &&
+                   ds_event_handle != invalid_resource_handle;
+        }
+        ds_attempted = true;
+        if (dev == nullptr) {
+            return false;
+        }
+        auto *ext = static_cast<HIPDStorageExt *>(dev->extension(DStorageExt::name));
+        if (ext == nullptr) {
+            return false;
+        }
+        DStorageStreamOption opt{};
+        opt.source = DStorageStreamSource::FileSource;
+        auto sinfo = ext->create_stream_handle(opt);
+        if (!sinfo.valid()) {
+            return false;
+        }
+        auto einfo = dev->create_event();
+        if (!einfo.valid()) {
+            dev->destroy_stream(sinfo.handle);
+            return false;
+        }
+        ds_ext = ext;
+        ds_stream_handle = sinfo.handle;
+        ds_event_handle = einfo.handle;
+        return true;
+    }
+
+    [[nodiscard]] AccelArchiveResult get_or_open_ds_file(
+        luisa::string_view file_path,
+        bool bypass_os_cache,
+        bool cache_open_files,
+        std::unordered_map<std::string, std::pair<uint64_t, size_t>> &local_temp_files,
+        uint64_t &out_handle,
+        size_t &out_size) noexcept {
+        out_handle = invalid_resource_handle;
+        out_size = 0u;
+        std::string key;
+        key.reserve(file_path.size() + 2u);
+        key.append(bypass_os_cache ? "1:" : "0:");
+        key.append(file_path.data(), file_path.size());
+        if (!cache_open_files) {
+            if (auto it = local_temp_files.find(key); it != local_temp_files.end()) {
+                out_handle = it->second.first;
+                out_size = it->second.second;
+                return {};
+            }
+        }
+        std::lock_guard lck{ds_mtx};
+        if (ds_ext == nullptr) {
+            return accel_archive::make_archive_error(
+                AccelArchiveStatus::BACKEND_ERROR,
+                "HIP DStorageExt is unavailable.");
+        }
+        if (cache_open_files) {
+            if (auto it = ds_file_cache.find(key); it != ds_file_cache.end()) {
+                out_handle = it->second.first;
+                out_size = it->second.second;
+                return {};
+            }
+        }
+        DStorageFileOpenOption open_opt{};
+        open_opt.sequential_access = true;
+        open_opt.bypass_os_cache = bypass_os_cache;
+        open_opt.allow_full_mmap = !bypass_os_cache;
+        auto finfo = ds_ext->open_file_handle(file_path, open_opt);
+        if (!finfo.valid()) {
+            return accel_archive::make_archive_error(
+                AccelArchiveStatus::BACKEND_ERROR,
+                luisa::format("Failed to open archive file: {}", file_path));
+        }
+        if (finfo.size_bytes == 0u) {
+            ds_ext->close_file_handle(finfo.handle);
+            return accel_archive::make_archive_error(
+                AccelArchiveStatus::CORRUPT_HEADER,
+                "Archive file is empty or size query failed.");
+        }
+        if (cache_open_files) {
+            if (ds_file_cache.size() >= kHipMaxCachedDsFiles) {
+                for (const auto &kv : ds_file_cache) {
+                    if (kv.second.first != invalid_resource_handle) {
+                        ds_ext->close_file_handle(kv.second.first);
+                    }
+                }
+                ds_file_cache.clear();
+            }
+            ds_file_cache.emplace(std::move(key), std::make_pair(finfo.handle, finfo.size_bytes));
+        } else {
+            local_temp_files.emplace(std::move(key), std::make_pair(finfo.handle, finfo.size_bytes));
+        }
+        out_handle = finfo.handle;
+        out_size = finfo.size_bytes;
+        return {};
+    }
 
     explicit Impl(HIPDevice *dev) noexcept : device{dev} {}
 
@@ -514,6 +656,41 @@ struct HIPAccelArchiveExt::Impl {
             }
         }
     }
+
+    static void detach_stream_slots_locked(luisa::vector<PinnedSlot> &vec,
+                                           hipStream_t dying_stream) noexcept {
+        for (auto &s : vec) {
+            if (s.last_stream == dying_stream) {
+                if (s.event != nullptr) {
+                    if (s.in_flight) {
+                        (void)hipEventSynchronize(s.event);
+                        s.in_flight = false;
+                    }
+                    (void)hipEventDestroy(s.event);
+                    s.event = nullptr;
+                    hipEvent_t fresh = nullptr;
+                    if (hipEventCreateWithFlags(&fresh, hipEventDisableTiming) == hipSuccess) {
+                        s.event = fresh;
+                    }
+                }
+                s.last_stream = nullptr;
+            }
+        }
+    }
+
+    void on_stream_destroy(void *raw_stream) noexcept {
+        if (raw_stream == nullptr) {
+            return;
+        }
+        const auto dying_stream = static_cast<hipStream_t>(raw_stream);
+        std::lock_guard lck{mtx};
+        if (device == nullptr || device->_hip_context == nullptr) {
+            return;
+        }
+        ScopedHipContext ctx_guard{device->_hip_context};
+        detach_stream_slots_locked(data_slots, dying_stream);
+        detach_stream_slots_locked(hdr_slots, dying_stream);
+    }
 };
 
 HIPAccelArchiveExt::HIPAccelArchiveExt(HIPDevice *device) noexcept
@@ -568,7 +745,51 @@ HIPAccelArchiveExt::HIPAccelArchiveExt(HIPDevice *device) noexcept
 }
 
 HIPAccelArchiveExt::~HIPAccelArchiveExt() noexcept {
+    if (_impl) {
+        luisa::vector<uint64_t> handles_to_close;
+        HIPDStorageExt *ds_ext = nullptr;
+        uint64_t ds_stream = invalid_resource_handle;
+        uint64_t ds_event = invalid_resource_handle;
+        {
+            std::lock_guard lck{_impl->ds_mtx};
+            handles_to_close.reserve(_impl->ds_file_cache.size());
+            for (const auto &kv : _impl->ds_file_cache) {
+                if (kv.second.first != invalid_resource_handle) {
+                    handles_to_close.push_back(kv.second.first);
+                }
+            }
+            _impl->ds_file_cache.clear();
+            ds_ext = _impl->ds_ext;
+            ds_stream = _impl->ds_stream_handle;
+            ds_event = _impl->ds_event_handle;
+            _impl->ds_ext = nullptr;
+            _impl->ds_stream_handle = invalid_resource_handle;
+            _impl->ds_event_handle = invalid_resource_handle;
+        }
+        if (_device != nullptr && ds_stream != invalid_resource_handle) {
+            _device->synchronize_stream(ds_stream);
+        }
+        if (ds_ext != nullptr) {
+            for (const uint64_t h : handles_to_close) {
+                ds_ext->close_file_handle(h);
+            }
+        }
+        if (_device != nullptr) {
+            if (ds_stream != invalid_resource_handle) {
+                _device->destroy_stream(ds_stream);
+            }
+            if (ds_event != invalid_resource_handle) {
+                _device->destroy_event(ds_event);
+            }
+        }
+    }
     _impl.reset();
+}
+
+void HIPAccelArchiveExt::on_stream_destroy(void *dying_stream) noexcept {
+    if (_impl != nullptr) {
+        _impl->on_stream_destroy(dying_stream);
+    }
 }
 
 AccelArchiveCapabilities HIPAccelArchiveExt::capabilities() const noexcept {
@@ -625,6 +846,16 @@ AccelArchiveResult HIPAccelArchiveExt::_check_compat_and_geom_header(
     luisa::span<const std::byte> payload,
     uint64_t meta_unpacked_size,
     uint64_t &out_geom_size) const noexcept {
+    return _check_compat_and_geom_header_prefix(
+        compat_blob, payload, payload.size(), meta_unpacked_size, out_geom_size);
+}
+
+AccelArchiveResult HIPAccelArchiveExt::_check_compat_and_geom_header_prefix(
+    luisa::span<const std::byte> compat_blob,
+    luisa::span<const std::byte> payload,
+    uint64_t expected_payload_size,
+    uint64_t meta_unpacked_size,
+    uint64_t &out_geom_size) const noexcept {
     if (compat_blob.size() != sizeof(CompatInfo)) {
         return accel_archive::make_archive_error(
             AccelArchiveStatus::CORRUPT_HEADER,
@@ -655,7 +886,9 @@ AccelArchiveResult HIPAccelArchiveExt::_check_compat_and_geom_header(
             "HIP runtime/driver, HIPRT version, or RTIP version mismatch.");
     }
 
-    if (payload.size() < sizeof(HiprtGeomHeaderLayout) || payload.size() > kMaxGeomArchiveBytes) {
+    if (payload.size() < sizeof(HiprtGeomHeaderLayout) ||
+        expected_payload_size < sizeof(HiprtGeomHeaderLayout) ||
+        expected_payload_size > kMaxGeomArchiveBytes) {
         return accel_archive::make_archive_error(
             AccelArchiveStatus::CORRUPT_PAYLOAD,
             "HIPRT serialized geometry payload has invalid byte size.");
@@ -663,7 +896,7 @@ AccelArchiveResult HIPAccelArchiveExt::_check_compat_and_geom_header(
 
     HiprtGeomHeaderLayout hdr{};
     std::memcpy(&hdr, payload.data(), sizeof(hdr));
-    if (hdr.total_size != payload.size() ||
+    if (hdr.total_size != expected_payload_size ||
         hdr.total_size != info.geometry_size ||
         hdr.total_size != meta_unpacked_size) {
         return accel_archive::make_archive_error(
@@ -1247,6 +1480,923 @@ AccelArchiveResult HIPAccelArchiveExt::import_mesh_archive_with_options(
     res.is_compacted = view.meta.is_compacted;
     res.message = is_pinned_zero_copy ? "imported_pinned_on_stream" : "imported_on_stream";
     return res;
+}
+
+void HIPAccelArchiveExt::release_mesh_blas_batch(
+    uint64_t stream_handle,
+    luisa::span<const uint64_t> mesh_handles) noexcept {
+    if (!_supported || _device == nullptr ||
+        stream_handle == invalid_resource_handle || mesh_handles.empty()) {
+        return;
+    }
+    auto *stream = reinterpret_cast<HIPStream *>(stream_handle);
+    if (stream->device() != _device) {
+        return;
+    }
+    ScopedHipContext ctx_guard{_device->_hip_context};
+    LUISA_CHECK_HIP(hipStreamSynchronize(stream->handle()));
+    for (uint64_t mh : mesh_handles) {
+        if (mh == invalid_resource_handle) {
+            continue;
+        }
+        auto *prim = reinterpret_cast<HIPPrimitive *>(mh);
+        if (prim->is_static_triangle_mesh()) {
+            static_cast<HIPMesh *>(prim)->release_geometry_after_external_sync();
+        }
+    }
+}
+
+void HIPAccelArchiveExt::invalidate_cached_file(luisa::string_view file_path) noexcept {
+    if (!_impl) {
+        return;
+    }
+    luisa::vector<uint64_t> to_close;
+    HIPDStorageExt *ds_ext = nullptr;
+    uint64_t ds_stream = invalid_resource_handle;
+    {
+        std::lock_guard lck{_impl->ds_mtx};
+        ds_ext = _impl->ds_ext;
+        ds_stream = _impl->ds_stream_handle;
+        if (file_path.empty()) {
+            to_close.reserve(_impl->ds_file_cache.size());
+            for (const auto &kv : _impl->ds_file_cache) {
+                if (kv.second.first != invalid_resource_handle) {
+                    to_close.push_back(kv.second.first);
+                }
+            }
+            _impl->ds_file_cache.clear();
+        } else {
+            for (const char *prefix : {"0:", "1:"}) {
+                std::string key{prefix};
+                key.append(file_path.data(), file_path.size());
+                if (auto it = _impl->ds_file_cache.find(key); it != _impl->ds_file_cache.end()) {
+                    if (it->second.first != invalid_resource_handle) {
+                        to_close.push_back(it->second.first);
+                    }
+                    _impl->ds_file_cache.erase(it);
+                }
+            }
+        }
+    }
+    if (!to_close.empty()) {
+        if (ds_ext != nullptr) {
+            for (const uint64_t h : to_close) {
+                ds_ext->close_file_handle(h);
+            }
+        }
+        if (_device != nullptr && ds_stream != invalid_resource_handle) {
+            _device->synchronize_stream(ds_stream);
+        }
+    }
+}
+
+AccelArchiveResult HIPAccelArchiveExt::import_mesh_archive_file(
+    uint64_t stream_handle,
+    uint64_t mesh_handle,
+    const AccelArchiveMeshDesc &expected_desc,
+    const AccelArchiveGeometryBinding &geometry_binding,
+    luisa::string_view file_path,
+    const AccelArchiveImportOptions &options) noexcept {
+    if (!options.verify_payload_checksum && hip_accel_archive_use_dstorage_ext_enabled()) {
+        AccelArchiveBatchImportItem item{};
+        item.mesh_handle = mesh_handle;
+        item.expected_desc = expected_desc;
+        item.geometry_binding = geometry_binding;
+        item.file_path = file_path;
+        AccelArchiveResult result{};
+        _import_mesh_archive_batch_impl(
+            stream_handle,
+            luisa::span<const AccelArchiveBatchImportItem>{&item, 1u},
+            options,
+            luisa::span<AccelArchiveResult>{&result, 1u},
+            /*cache_open_files=*/false);
+        return result;
+    }
+    return AccelArchiveExt::import_mesh_archive_file(
+        stream_handle,
+        mesh_handle,
+        expected_desc,
+        geometry_binding,
+        file_path,
+        options);
+}
+
+void HIPAccelArchiveExt::import_mesh_archive_batch(
+    uint64_t stream_handle,
+    luisa::span<const AccelArchiveBatchImportItem> items,
+    const AccelArchiveImportOptions &options,
+    luisa::span<AccelArchiveResult> out_results) noexcept {
+    _import_mesh_archive_batch_impl(
+        stream_handle, items, options, out_results, /*cache_open_files=*/true);
+}
+
+void HIPAccelArchiveExt::_import_mesh_archive_batch_impl(
+    uint64_t stream_handle,
+    luisa::span<const AccelArchiveBatchImportItem> items,
+    const AccelArchiveImportOptions &options,
+    luisa::span<AccelArchiveResult> out_results,
+    bool cache_open_files) noexcept {
+    const size_t count = std::min(items.size(), out_results.size());
+    for (size_t i = 0u; i < count; ++i) {
+        out_results[i] = {};
+    }
+    if (count == 0u) {
+        return;
+    }
+    if (!_supported || !_impl) {
+        const auto err = accel_archive::make_archive_error(
+            AccelArchiveStatus::UNSUPPORTED_BACKEND,
+            "HIP AccelArchiveExt is unavailable.");
+        for (size_t i = 0u; i < count; ++i) {
+            out_results[i] = err;
+        }
+        return;
+    }
+    if (stream_handle == invalid_resource_handle) {
+        const auto err = accel_archive::make_archive_error(
+            AccelArchiveStatus::INVALID_ARGUMENT,
+            "Invalid stream handle passed to HIPAccelArchiveExt::import_mesh_archive_batch.");
+        for (size_t i = 0u; i < count; ++i) {
+            out_results[i] = err;
+        }
+        return;
+    }
+    auto *stream = reinterpret_cast<HIPStream *>(stream_handle);
+    if (stream->device() != _device) {
+        const auto err = accel_archive::make_archive_error(
+            AccelArchiveStatus::INVALID_ARGUMENT,
+            "Stream belongs to a different HIP device.");
+        for (size_t i = 0u; i < count; ++i) {
+            out_results[i] = err;
+        }
+        return;
+    }
+    const hipStream_t hip_stream = stream->handle();
+
+#ifdef _WIN32
+    using BatchFileHandle = HANDLE;
+    std::unordered_map<std::string, BatchFileHandle> open_handles;
+    auto close_handles = vstd::scope_exit([&]() noexcept {
+        for (auto &kv : open_handles) {
+            if (kv.second != INVALID_HANDLE_VALUE) {
+                CloseHandle(kv.second);
+            }
+        }
+        open_handles.clear();
+    });
+    auto get_file_size = [&](luisa::string_view file_path, BatchFileHandle &out_h, uint64_t &out_total_size) noexcept -> AccelArchiveResult {
+        std::string key{file_path};
+        if (auto it = open_handles.find(key); it != open_handles.end()) {
+            out_h = it->second;
+        } else {
+            const int wlen = MultiByteToWideChar(
+                CP_UTF8, 0u, key.c_str(), static_cast<int>(key.size()), nullptr, 0);
+            if (wlen <= 0) {
+                return accel_archive::make_archive_error(
+                    AccelArchiveStatus::INVALID_ARGUMENT,
+                    "Invalid UTF-8 archive file path.");
+            }
+            luisa::vector<wchar_t> wpath(static_cast<size_t>(wlen) + 1u, L'\0');
+            MultiByteToWideChar(
+                CP_UTF8, 0u, key.c_str(), static_cast<int>(key.size()), wpath.data(), wlen);
+            HANDLE h = CreateFileW(
+                wpath.data(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                return accel_archive::make_archive_error(
+                    AccelArchiveStatus::BACKEND_ERROR,
+                    luisa::format("Failed to open archive file: {}", file_path));
+            }
+            open_handles.emplace(std::move(key), h);
+            out_h = h;
+        }
+        LARGE_INTEGER li{};
+        if (!GetFileSizeEx(out_h, &li) || li.QuadPart <= 0) {
+            return accel_archive::make_archive_error(
+                AccelArchiveStatus::CORRUPT_HEADER,
+                "Archive file is empty or size query failed.");
+        }
+        out_total_size = static_cast<uint64_t>(li.QuadPart);
+        return {};
+    };
+    auto read_file_range = [](BatchFileHandle h, uint64_t offset, std::byte *dst, size_t bytes) noexcept -> bool {
+        size_t total = 0u;
+        while (total < bytes) {
+            uint64_t const pos = offset + total;
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(pos & 0xffffffffull);
+            ov.OffsetHigh = static_cast<DWORD>((pos >> 32u) & 0xffffffffull);
+            DWORD const chunk = static_cast<DWORD>(std::min<size_t>(bytes - total, 32ull << 20u));
+            DWORD got = 0u;
+            if (!ReadFile(h, dst + total, chunk, &got, &ov) || got == 0u) {
+                return false;
+            }
+            total += got;
+        }
+        return total == bytes;
+    };
+#else
+    using BatchFileHandle = std::ifstream *;
+    std::unordered_map<std::string, std::ifstream> open_handles;
+    auto close_handles = vstd::scope_exit([&]() noexcept {
+        open_handles.clear();
+    });
+    auto get_file_size = [&](luisa::string_view file_path, BatchFileHandle &out_ifs, uint64_t &out_total_size) noexcept -> AccelArchiveResult {
+        std::string key{file_path};
+        auto it = open_handles.find(key);
+        if (it == open_handles.end()) {
+            std::ifstream ifs(key, std::ios::binary | std::ios::ate);
+            if (!ifs.is_open()) {
+                return accel_archive::make_archive_error(
+                    AccelArchiveStatus::BACKEND_ERROR,
+                    luisa::format("Failed to open archive file: {}", file_path));
+            }
+            it = open_handles.emplace(std::move(key), std::move(ifs)).first;
+        }
+        it->second.seekg(0, std::ios::end);
+        const auto pos = it->second.tellg();
+        if (pos <= 0) {
+            return accel_archive::make_archive_error(
+                AccelArchiveStatus::CORRUPT_HEADER,
+                "Archive file is empty or size query failed.");
+        }
+        out_ifs = &it->second;
+        out_total_size = static_cast<uint64_t>(pos);
+        return {};
+    };
+    auto read_file_range = [](BatchFileHandle ifs, uint64_t offset, std::byte *dst, size_t bytes) noexcept -> bool {
+        ifs->clear();
+        ifs->seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        return static_cast<bool>(ifs->read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(bytes)));
+    };
+#endif
+
+    struct DsBatchEntry {
+        size_t item_index{0u};
+        HIPMesh *mesh{nullptr};
+        uint64_t triangle_count{0u};
+        bool is_compacted{false};
+        uint64_t geom_size{0u};
+        uint64_t ds_file_handle{invalid_resource_handle};
+        uint64_t file_payload_offset{0u};
+        HiprtGeomHeaderLayout hdr{};
+    };
+
+    struct BatchEntry {
+        size_t item_index{0u};
+        HIPMesh *mesh{nullptr};
+        uint64_t triangle_count{0u};
+        bool is_compacted{false};
+        bool is_file_backed{false};
+        uint64_t geom_size{0u};
+        luisa::string_view file_path{};
+        uint64_t file_payload_offset{0u};
+        luisa::span<const std::byte> payload_span{};
+        uint8_t expected_checksum[16]{};
+        luisa::vector<std::byte> owned_slice_bytes{};
+        size_t slab_offset{0u};
+    };
+
+    std::unordered_map<std::string, std::pair<uint64_t, size_t>> local_ds_files;
+    auto close_local_ds_files = vstd::scope_exit([&]() noexcept {
+        if (local_ds_files.empty()) {
+            return;
+        }
+        HIPDStorageExt *ds_ext = nullptr;
+        {
+            std::lock_guard lck{_impl->ds_mtx};
+            ds_ext = _impl->ds_ext;
+        }
+        if (ds_ext != nullptr) {
+            for (const auto &kv : local_ds_files) {
+                if (kv.second.first != invalid_resource_handle) {
+                    ds_ext->close_file_handle(kv.second.first);
+                }
+            }
+        }
+        local_ds_files.clear();
+    });
+
+    const bool can_ds = !options.verify_payload_checksum &&
+                        hip_accel_archive_use_dstorage_ext_enabled() &&
+                        _impl->ensure_dstorage(_device);
+
+    luisa::vector<DsBatchEntry> ds_entries;
+    luisa::vector<BatchEntry> entries;
+    ds_entries.reserve(count);
+    entries.reserve(count);
+
+    for (size_t i = 0u; i < count; ++i) {
+        const auto &item = items[i];
+        HIPStream *ignored_stream = nullptr;
+        HIPMesh *mesh = nullptr;
+        auto handle_res = check_stream_and_mesh(_device, stream_handle, item.mesh_handle, ignored_stream, mesh);
+        if (!handle_res) {
+            out_results[i] = std::move(handle_res);
+            continue;
+        }
+        if (!options_match(mesh->option(), item.expected_desc.option)) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::OPTIONS_MISMATCH,
+                "Target HIPMesh AccelOption does not match archive AccelOption.");
+            continue;
+        }
+
+        if (!item.archive_bytes.empty()) {
+            accel_archive::AccelArchiveEnvelopeView view{};
+            uint8_t csum[16]{};
+            auto env_res = accel_archive::decode_envelope_header_and_compat(
+                item.archive_bytes, AccelArchiveBackendKind::HIP, item.expected_desc, view, csum);
+            if (!env_res) {
+                out_results[i] = std::move(env_res);
+                continue;
+            }
+            uint64_t geom_size = 0u;
+            auto chk = _check_compat_and_geom_header(view.compat_blob, view.payload, view.meta.unpacked_as_size, geom_size);
+            if (!chk) {
+                out_results[i] = std::move(chk);
+                continue;
+            }
+            uint64_t caller_tok = 0u;
+            const bool caller_pinned = _impl->match_caller_buffer(view.payload.data(), view.payload.size(), hip_stream, caller_tok);
+            if (caller_pinned) {
+                _impl->release_idle_immediately(_impl->data_slots, caller_tok);
+            }
+            if (caller_pinned || geom_size > kHipBatchSuperSlabBytes) {
+                out_results[i] = import_mesh_archive_with_options(
+                    stream_handle, item.mesh_handle, item.expected_desc, item.geometry_binding, item.archive_bytes, options);
+                continue;
+            }
+            BatchEntry e{};
+            e.item_index = i;
+            e.mesh = mesh;
+            e.triangle_count = item.expected_desc.triangle_count;
+            e.is_compacted = view.meta.is_compacted;
+            e.is_file_backed = false;
+            e.geom_size = geom_size;
+            e.payload_span = view.payload;
+            std::memcpy(e.expected_checksum, csum, 16u);
+            entries.push_back(std::move(e));
+            continue;
+        }
+
+        if (item.file_path.empty()) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::INVALID_ARGUMENT,
+                "Batch import item has neither archive_bytes nor file_path.");
+            continue;
+        }
+
+        if (can_ds) {
+            uint64_t ds_handle = invalid_resource_handle;
+            size_t total_file_size_sz = 0u;
+            auto fres = _impl->get_or_open_ds_file(
+                item.file_path,
+                options.bypass_os_file_cache,
+                cache_open_files,
+                local_ds_files,
+                ds_handle,
+                total_file_size_sz);
+            if (!fres) {
+                out_results[i] = std::move(fres);
+                continue;
+            }
+            const uint64_t total_file_size = static_cast<uint64_t>(total_file_size_sz);
+            auto *hip_file = reinterpret_cast<HIPDStorageFile *>(ds_handle);
+
+            if (item.has_prevalidated_meta) {
+                if (item.known_payload_size < sizeof(HiprtGeomHeaderLayout) ||
+                    item.known_payload_size != item.known_unpacked_size ||
+                    item.known_payload_offset > total_file_size ||
+                    item.known_payload_size > total_file_size - item.known_payload_offset ||
+                    (item.file_size > 0u &&
+                     (item.known_payload_offset < item.file_offset ||
+                      item.known_payload_size > (item.file_offset + item.file_size - item.known_payload_offset)))) {
+                    out_results[i] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::CORRUPT_HEADER,
+                        "Prevalidated HIP archive slice bounds are invalid.");
+                    continue;
+                }
+                HiprtGeomHeaderLayout hdr{};
+                if (!hip_file->read(item.known_payload_offset, sizeof(hdr), &hdr)) {
+                    out_results[i] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::BACKEND_ERROR,
+                        "Failed to read HIPRT geometry header from archive.");
+                    continue;
+                }
+                if (hdr.total_size != item.known_payload_size ||
+                    hdr.rtip != _compat.rtip ||
+                    hdr.box_nodes_offset < sizeof(HiprtGeomHeaderLayout) ||
+                    hdr.box_nodes_offset > hdr.total_size ||
+                    hdr.prim_nodes_offset < sizeof(HiprtGeomHeaderLayout) ||
+                    hdr.prim_nodes_offset > hdr.total_size) {
+                    out_results[i] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::CORRUPT_PAYLOAD,
+                        "HIPRT geometry header bounds or RTIP mismatch in packed batch import.");
+                    continue;
+                }
+                DsBatchEntry dse{};
+                dse.item_index = i;
+                dse.mesh = mesh;
+                dse.triangle_count = item.expected_desc.triangle_count;
+                dse.is_compacted = item.known_is_compacted;
+                dse.geom_size = item.known_payload_size;
+                dse.ds_file_handle = ds_handle;
+                dse.file_payload_offset = item.known_payload_offset;
+                dse.hdr = hdr;
+                ds_entries.push_back(std::move(dse));
+                continue;
+            }
+
+            uint64_t slice_size = item.file_size;
+            if (slice_size == 0u) {
+                if (item.file_offset >= total_file_size) {
+                    out_results[i] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::TRUNCATED,
+                        "Archive file offset exceeds file size.");
+                    continue;
+                }
+                slice_size = total_file_size - item.file_offset;
+            } else if (item.file_offset + slice_size > total_file_size) {
+                out_results[i] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::TRUNCATED,
+                    "Archive slice extends beyond end of file.");
+                continue;
+            }
+
+            const size_t prefix_cap = static_cast<size_t>(std::min<uint64_t>(slice_size, 4096ull));
+            luisa::vector<std::byte> prefix(prefix_cap);
+            if (!hip_file->read(item.file_offset, prefix.size(), prefix.data())) {
+                out_results[i] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::CORRUPT_HEADER,
+                    "Failed to read archive envelope header.");
+                continue;
+            }
+            if (prefix.size() >= sizeof(accel_archive::AccelArchiveEnvelopeHeader)) {
+                accel_archive::AccelArchiveEnvelopeHeader hdr_preview{};
+                std::memcpy(&hdr_preview, prefix.data(), sizeof(hdr_preview));
+                const size_t min_prefix_needed =
+                    static_cast<size_t>(hdr_preview.header_size) +
+                    static_cast<size_t>(hdr_preview.compat_blob_size) +
+                    sizeof(HiprtGeomHeaderLayout);
+                if (min_prefix_needed > prefix.size() &&
+                    min_prefix_needed <= slice_size &&
+                    min_prefix_needed <= (1ull << 20u)) {
+                    prefix.resize(min_prefix_needed);
+                    if (!hip_file->read(item.file_offset, min_prefix_needed, prefix.data())) {
+                        out_results[i] = accel_archive::make_archive_error(
+                            AccelArchiveStatus::CORRUPT_HEADER,
+                            "Failed to read extended archive envelope prefix.");
+                        continue;
+                    }
+                }
+            }
+
+            AccelArchiveMetadata meta{};
+            uint64_t rel_payload_off = 0u;
+            luisa::span<const std::byte> compat_blob;
+            uint8_t ignored_csum[16]{};
+            auto pre_res = accel_archive::decode_envelope_prefix(
+                prefix, slice_size, AccelArchiveBackendKind::HIP,
+                item.expected_desc, meta, rel_payload_off, compat_blob, ignored_csum);
+            if (!pre_res) {
+                out_results[i] = std::move(pre_res);
+                continue;
+            }
+            if (prefix.size() < rel_payload_off + sizeof(HiprtGeomHeaderLayout)) {
+                out_results[i] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::CORRUPT_PAYLOAD,
+                    "Archive slice prefix does not cover HIPRT geometry header.");
+                continue;
+            }
+            uint64_t geom_size = 0u;
+            luisa::span<const std::byte> payload_hdr_span{
+                prefix.data() + rel_payload_off,
+                prefix.size() - static_cast<size_t>(rel_payload_off)};
+            auto chk = _check_compat_and_geom_header_prefix(
+                compat_blob, payload_hdr_span, meta.payload_size, meta.unpacked_as_size, geom_size);
+            if (!chk) {
+                out_results[i] = std::move(chk);
+                continue;
+            }
+            if (meta.payload_size != geom_size) {
+                out_results[i] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::CORRUPT_PAYLOAD,
+                    "HIPRT geometry payload size does not match archive metadata.");
+                continue;
+            }
+            HiprtGeomHeaderLayout hdr{};
+            std::memcpy(&hdr, prefix.data() + rel_payload_off, sizeof(hdr));
+            DsBatchEntry dse{};
+            dse.item_index = i;
+            dse.mesh = mesh;
+            dse.triangle_count = item.expected_desc.triangle_count;
+            dse.is_compacted = meta.is_compacted;
+            dse.geom_size = geom_size;
+            dse.ds_file_handle = ds_handle;
+            dse.file_payload_offset = item.file_offset + rel_payload_off;
+            dse.hdr = hdr;
+            ds_entries.push_back(std::move(dse));
+            continue;
+        }
+
+        if (item.has_prevalidated_meta && !options.verify_payload_checksum &&
+            item.known_payload_size <= kHipBatchSuperSlabBytes) {
+            if (item.known_payload_size < sizeof(HiprtGeomHeaderLayout) ||
+                item.known_payload_size != item.known_unpacked_size ||
+                (item.file_size > 0u &&
+                 (item.known_payload_offset < item.file_offset ||
+                  item.known_payload_size > (item.file_offset + item.file_size - item.known_payload_offset)))) {
+                out_results[i] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::CORRUPT_HEADER,
+                    "Prevalidated HIP archive slice bounds are invalid.");
+                continue;
+            }
+            BatchEntry e{};
+            e.item_index = i;
+            e.mesh = mesh;
+            e.triangle_count = item.expected_desc.triangle_count;
+            e.is_compacted = item.known_is_compacted;
+            e.is_file_backed = true;
+            e.geom_size = item.known_payload_size;
+            e.file_path = item.file_path;
+            e.file_payload_offset = item.known_payload_offset;
+            entries.push_back(std::move(e));
+            continue;
+        }
+
+        BatchFileHandle fh{};
+        uint64_t total_file_size = 0u;
+        auto fres = get_file_size(item.file_path, fh, total_file_size);
+        if (!fres) {
+            out_results[i] = std::move(fres);
+            continue;
+        }
+        uint64_t slice_size = item.file_size;
+        if (slice_size == 0u) {
+            if (item.file_offset >= total_file_size) {
+                out_results[i] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::TRUNCATED,
+                    "Archive file offset exceeds file size.");
+                continue;
+            }
+            slice_size = total_file_size - item.file_offset;
+        } else if (item.file_offset + slice_size > total_file_size) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::TRUNCATED,
+                "Archive slice extends beyond end of file.");
+            continue;
+        }
+        BatchEntry e{};
+        e.owned_slice_bytes.resize(static_cast<size_t>(slice_size));
+        if (!read_file_range(fh, item.file_offset, e.owned_slice_bytes.data(), e.owned_slice_bytes.size())) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::BACKEND_ERROR,
+                "Failed to read archive slice from file.");
+            continue;
+        }
+        accel_archive::AccelArchiveEnvelopeView view{};
+        uint8_t csum[16]{};
+        auto env_res = accel_archive::decode_envelope_header_and_compat(
+            e.owned_slice_bytes, AccelArchiveBackendKind::HIP, item.expected_desc, view, csum);
+        if (!env_res) {
+            out_results[i] = std::move(env_res);
+            continue;
+        }
+        uint64_t geom_size = 0u;
+        auto chk = _check_compat_and_geom_header(view.compat_blob, view.payload, view.meta.unpacked_as_size, geom_size);
+        if (!chk) {
+            out_results[i] = std::move(chk);
+            continue;
+        }
+        if (geom_size > kHipBatchSuperSlabBytes) {
+            out_results[i] = import_mesh_archive_with_options(
+                stream_handle, item.mesh_handle, item.expected_desc, item.geometry_binding, e.owned_slice_bytes, options);
+            continue;
+        }
+        e.item_index = i;
+        e.mesh = mesh;
+        e.triangle_count = item.expected_desc.triangle_count;
+        e.is_compacted = view.meta.is_compacted;
+        e.is_file_backed = false;
+        e.geom_size = geom_size;
+        e.payload_span = view.payload;
+        std::memcpy(e.expected_checksum, csum, 16u);
+        entries.push_back(std::move(e));
+    }
+
+    if (!ds_entries.empty()) {
+        std::sort(ds_entries.begin(), ds_entries.end(), [](const DsBatchEntry &a, const DsBatchEntry &b) noexcept {
+            if (a.ds_file_handle != b.ds_file_handle) {
+                return a.ds_file_handle < b.ds_file_handle;
+            }
+            return a.file_payload_offset < b.file_payload_offset;
+        });
+
+        size_t hdr_idx = 0u;
+        std::byte *hdr_ptr = nullptr;
+        size_t hdr_cap = 0u;
+        uint64_t hdr_tok = 0u;
+        const size_t hdr_needed = ds_entries.size() * 64u;
+        if (!_impl->acquire_slot(_impl->hdr_slots, hdr_needed, false, false, hdr_idx, hdr_ptr, hdr_cap, hdr_tok)) {
+            const auto err = accel_archive::make_archive_error(
+                AccelArchiveStatus::BACKEND_ERROR,
+                "Failed to acquire pinned HIP header staging slot for DStorage batch.");
+            for (const auto &e : ds_entries) {
+                out_results[e.item_index] = err;
+            }
+        } else {
+            luisa::vector<void *> dev_geoms(ds_entries.size(), nullptr);
+            luisa::vector<size_t> alloc_indices;
+            alloc_indices.reserve(ds_entries.size());
+            luisa::vector<HIPBuffer *> temp_ext_bufs;
+            temp_ext_bufs.reserve(ds_entries.size());
+            luisa::vector<DStorageReadDesc> descs;
+            descs.reserve(ds_entries.size());
+
+            {
+                ScopedHipContext ctx_guard{_device->_hip_context};
+                for (size_t k = 0u; k < ds_entries.size(); ++k) {
+                    const auto &e = ds_entries[k];
+                    void *dev_geom = nullptr;
+                    if (hipMalloc(&dev_geom, e.geom_size) != hipSuccess || dev_geom == nullptr) {
+                        out_results[e.item_index] = accel_archive::make_archive_error(
+                            AccelArchiveStatus::BACKEND_ERROR,
+                            "hipMalloc failed allocating restored HIPRT geometry buffer.");
+                        continue;
+                    }
+                    HiprtGeomHeaderLayout patched_hdr = e.hdr;
+                    const uint64_t base_addr = reinterpret_cast<uint64_t>(dev_geom);
+                    patched_hdr.box_nodes_offset += base_addr;
+                    patched_hdr.prim_nodes_offset += base_addr;
+                    std::memcpy(hdr_ptr + k * 64u, &patched_hdr, sizeof(patched_hdr));
+
+                    if (e.geom_size > sizeof(HiprtGeomHeaderLayout)) {
+                        HIPBuffer *ext_buf = HIPBuffer::import_external_device_buffer(
+                            reinterpret_cast<hipDeviceptr_t>(dev_geom),
+                            static_cast<size_t>(e.geom_size));
+                        if (ext_buf == nullptr) {
+                            (void)hipFree(dev_geom);
+                            out_results[e.item_index] = accel_archive::make_archive_error(
+                                AccelArchiveStatus::BACKEND_ERROR,
+                                "Failed to wrap HIPRT destination buffer for DStorage batch.");
+                            continue;
+                        }
+                        temp_ext_bufs.push_back(ext_buf);
+                        DStorageReadDesc desc{};
+                        desc.source = DStorageReadCommand::FileSource{
+                            .handle = e.ds_file_handle,
+                            .offset_bytes = static_cast<size_t>(e.file_payload_offset + sizeof(HiprtGeomHeaderLayout)),
+                            .size_bytes = static_cast<size_t>(e.geom_size - sizeof(HiprtGeomHeaderLayout))};
+                        desc.request = DStorageReadCommand::BufferRequest{
+                            .handle = reinterpret_cast<uint64_t>(ext_buf),
+                            .offset_bytes = sizeof(HiprtGeomHeaderLayout),
+                            .size_bytes = static_cast<size_t>(e.geom_size - sizeof(HiprtGeomHeaderLayout))};
+                        desc.compression = DStorageCompression::None;
+                        descs.push_back(std::move(desc));
+                    }
+                    dev_geoms[k] = dev_geom;
+                    alloc_indices.push_back(k);
+                }
+            }
+
+            if (!descs.empty()) {
+                CommandList ds_cmds;
+                ds_cmds << luisa::make_unique<DStorageReadBatchCommand>(
+                    std::move(descs),
+                    DStorageBatchFlags::UnorderedDestinations);
+                uint64_t sig_val = 0u;
+                {
+                    std::lock_guard lck{_impl->ds_mtx};
+                    _device->dispatch(_impl->ds_stream_handle, ds_cmds.commit().command_list());
+                    sig_val = ++_impl->ds_fence_value;
+                    _device->signal_event(_impl->ds_event_handle, _impl->ds_stream_handle, sig_val);
+                }
+                for (HIPBuffer *ext_buf : temp_ext_bufs) {
+                    HIPBuffer::destroy(ext_buf);
+                }
+                temp_ext_bufs.clear();
+                _device->wait_event(_impl->ds_event_handle, stream_handle, sig_val);
+            } else {
+                for (HIPBuffer *ext_buf : temp_ext_bufs) {
+                    HIPBuffer::destroy(ext_buf);
+                }
+                temp_ext_bufs.clear();
+            }
+
+            bool any_launched = false;
+            {
+                ScopedHipContext ctx_guard{_device->_hip_context};
+                for (size_t k : alloc_indices) {
+                    void *dev_geom = dev_geoms[k];
+                    if (dev_geom == nullptr) {
+                        continue;
+                    }
+                    const auto &e = ds_entries[k];
+                    if (hipMemcpyHtoDAsync(
+                            reinterpret_cast<hipDeviceptr_t>(dev_geom),
+                            hdr_ptr + k * 64u,
+                            sizeof(HiprtGeomHeaderLayout),
+                            hip_stream) != hipSuccess) {
+                        (void)hipFree(dev_geom);
+                        out_results[e.item_index] = accel_archive::make_archive_error(
+                            AccelArchiveStatus::BACKEND_ERROR,
+                            "hipMemcpyHtoDAsync failed streaming patched HIPRT geometry header.");
+                        continue;
+                    }
+                    any_launched = true;
+                    e.mesh->replace_geometry_from_archive(
+                        _device->hiprt_context(),
+                        hip_stream,
+                        reinterpret_cast<hiprtGeometry>(dev_geom),
+                        e.triangle_count,
+                        e.is_compacted,
+                        /*owns_direct_device_geom=*/true);
+
+                    AccelArchiveResult res{};
+                    res.status = AccelArchiveStatus::OK;
+                    res.readiness = AccelArchiveReadiness::READY_ON_STREAM;
+                    res.unpacked_as_size = e.geom_size;
+                    res.serialized_payload_size = e.geom_size;
+                    res.is_compacted = e.is_compacted;
+                    res.message = "imported_dstorage_batch_on_stream";
+                    out_results[e.item_index] = std::move(res);
+                }
+                if (any_launched) {
+                    _impl->record_stream_event(_impl->hdr_slots, hdr_tok, hip_stream);
+                }
+            }
+            if (!any_launched) {
+                _impl->release_idle_immediately(_impl->hdr_slots, hdr_tok);
+            }
+        }
+    }
+
+    if (entries.empty()) {
+        return;
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const BatchEntry &a, const BatchEntry &b) noexcept {
+        if (a.is_file_backed != b.is_file_backed) {
+            return a.is_file_backed > b.is_file_backed;
+        }
+        if (a.is_file_backed) {
+            if (a.file_path != b.file_path) {
+                return a.file_path < b.file_path;
+            }
+            if (a.file_payload_offset != b.file_payload_offset) {
+                return a.file_payload_offset < b.file_payload_offset;
+            }
+        }
+        return a.item_index < b.item_index;
+    });
+
+    size_t idx = 0u;
+    while (idx < entries.size()) {
+        size_t slab_begin = idx;
+        size_t slab_bytes = 0u;
+        while (idx < entries.size()) {
+            auto &e = entries[idx];
+            size_t const aligned_off = (slab_bytes + 63ull) & (~63ull);
+            size_t const next_bytes = aligned_off + static_cast<size_t>(e.geom_size);
+            if (idx > slab_begin && next_bytes > kHipBatchSuperSlabBytes) {
+                break;
+            }
+            e.slab_offset = aligned_off;
+            slab_bytes = next_bytes;
+            ++idx;
+        }
+
+        size_t st_idx = 0u;
+        std::byte *st_ptr = nullptr;
+        size_t st_cap = 0u;
+        uint64_t st_tok = 0u;
+        if (!_impl->acquire_slot(_impl->data_slots, slab_bytes, true, false, st_idx, st_ptr, st_cap, st_tok)) {
+            const auto err = accel_archive::make_archive_error(
+                AccelArchiveStatus::BACKEND_ERROR,
+                "Failed to acquire pooled HIP pinned super-slab staging buffer.");
+            for (size_t k = slab_begin; k < idx; ++k) {
+                out_results[entries[k].item_index] = err;
+            }
+            continue;
+        }
+
+        luisa::vector<size_t> valid_indices;
+        valid_indices.reserve(idx - slab_begin);
+        for (size_t k = slab_begin; k < idx; ++k) {
+            const auto &e = entries[k];
+            if (e.is_file_backed) {
+                BatchFileHandle fh{};
+                uint64_t total_sz = 0u;
+                auto fres = get_file_size(e.file_path, fh, total_sz);
+                if (!fres) {
+                    out_results[e.item_index] = std::move(fres);
+                    continue;
+                }
+                if (e.file_payload_offset + e.geom_size > total_sz) {
+                    out_results[e.item_index] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::TRUNCATED,
+                        "Prevalidated HIP archive payload slice exceeds file size.");
+                    continue;
+                }
+                if (!read_file_range(fh, e.file_payload_offset, st_ptr + e.slab_offset, static_cast<size_t>(e.geom_size))) {
+                    out_results[e.item_index] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::BACKEND_ERROR,
+                        "Failed to read prevalidated HIP archive payload slice.");
+                    continue;
+                }
+                HiprtGeomHeaderLayout hdr{};
+                std::memcpy(&hdr, st_ptr + e.slab_offset, sizeof(hdr));
+                if (hdr.total_size != e.geom_size ||
+                    hdr.rtip != _compat.rtip ||
+                    hdr.box_nodes_offset > hdr.total_size ||
+                    hdr.prim_nodes_offset > hdr.total_size) {
+                    out_results[e.item_index] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::CORRUPT_PAYLOAD,
+                        "HIPRT geometry header bounds or RTIP mismatch in packed batch import.");
+                    continue;
+                }
+            } else {
+                if (!accel_archive::copy_payload_optimized(
+                        st_ptr + e.slab_offset,
+                        e.payload_span,
+                        options.verify_payload_checksum,
+                        e.expected_checksum)) {
+                    out_results[e.item_index] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::CORRUPT_PAYLOAD,
+                        "Native payload checksum mismatch.");
+                    continue;
+                }
+            }
+            valid_indices.push_back(k);
+        }
+
+        if (valid_indices.empty()) {
+            _impl->release_idle_immediately(_impl->data_slots, st_tok);
+            continue;
+        }
+
+        bool any_launched = false;
+        {
+            ScopedHipContext ctx_guard{_device->_hip_context};
+            for (size_t k : valid_indices) {
+                const auto &e = entries[k];
+                void *dev_geom = nullptr;
+                if (hipMalloc(&dev_geom, e.geom_size) != hipSuccess || dev_geom == nullptr) {
+                    out_results[e.item_index] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::BACKEND_ERROR,
+                        "hipMalloc failed allocating restored HIPRT geometry buffer.");
+                    continue;
+                }
+                HiprtGeomHeaderLayout patched_hdr{};
+                std::memcpy(&patched_hdr, st_ptr + e.slab_offset, sizeof(patched_hdr));
+                const uint64_t base_addr = reinterpret_cast<uint64_t>(dev_geom);
+                patched_hdr.box_nodes_offset += base_addr;
+                patched_hdr.prim_nodes_offset += base_addr;
+                std::memcpy(st_ptr + e.slab_offset, &patched_hdr, sizeof(patched_hdr));
+
+                if (hipMemcpyHtoDAsync(
+                        reinterpret_cast<hipDeviceptr_t>(dev_geom),
+                        st_ptr + e.slab_offset,
+                        static_cast<size_t>(e.geom_size),
+                        hip_stream) != hipSuccess) {
+                    (void)hipFree(dev_geom);
+                    out_results[e.item_index] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::BACKEND_ERROR,
+                        "hipMemcpyHtoDAsync failed streaming pooled HIPRT geometry.");
+                    continue;
+                }
+                any_launched = true;
+                e.mesh->replace_geometry_from_archive(
+                    _device->hiprt_context(),
+                    hip_stream,
+                    reinterpret_cast<hiprtGeometry>(dev_geom),
+                    e.triangle_count,
+                    e.is_compacted,
+                    /*owns_direct_device_geom=*/true);
+
+                AccelArchiveResult res{};
+                res.status = AccelArchiveStatus::OK;
+                res.readiness = AccelArchiveReadiness::READY_ON_STREAM;
+                res.unpacked_as_size = e.geom_size;
+                res.serialized_payload_size = e.geom_size;
+                res.is_compacted = e.is_compacted;
+                res.message = "imported_batch_on_stream";
+                out_results[e.item_index] = std::move(res);
+            }
+            if (any_launched) {
+                _impl->record_stream_event(_impl->data_slots, st_tok, hip_stream);
+            }
+        }
+        if (!any_launched) {
+            _impl->release_idle_immediately(_impl->data_slots, st_tok);
+        }
+    }
 }
 
 }// namespace luisa::compute::hip

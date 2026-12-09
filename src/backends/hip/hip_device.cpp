@@ -23,6 +23,7 @@
 #include "hip_procedural_primitive.h"
 #include "hip_accel.h"
 #include "hip_pinned_memory.h"
+#include "hip_dstorage.h"
 #include "hip_accel_archive_ext.h"
 #include "hip_device.h"
 
@@ -779,6 +780,7 @@ HIPDevice::~HIPDevice() noexcept {
     {
         std::scoped_lock lock{_extension_mutex};
         _accel_archive_ext.reset();
+        _dstorage_ext.reset();
     }
     LUISA_CHECK_HIP(hipDevicePrimaryCtxRelease(_hip_device));
     _hip_context = nullptr;
@@ -953,6 +955,13 @@ DeviceExtension *HIPDevice::extension(luisa::string_view name) noexcept {
             _pinned_memory_ext = luisa::make_unique<HIPPinnedMemoryExt>(this);
         }
         return _pinned_memory_ext.get();
+    }
+    if (name == DStorageExt::name) {
+        std::scoped_lock lock{_extension_mutex};
+        if (_dstorage_ext == nullptr) {
+            _dstorage_ext = luisa::make_unique<HIPDStorageExt>(this);
+        }
+        return _dstorage_ext.get();
     }
     if (name == AccelArchiveExt::name) {
         std::scoped_lock lock{_extension_mutex};
@@ -1134,6 +1143,9 @@ ResourceCreationInfo HIPDevice::create_stream(StreamTag stream_tag) noexcept {
 void HIPDevice::destroy_stream(uint64_t handle) noexcept {
     with_device([&] {
         auto stream = reinterpret_cast<HIPStream *>(handle);
+        if (_accel_archive_ext != nullptr) {
+            _accel_archive_ext->on_stream_destroy(stream->handle());
+        }
         delete_with_allocator(stream);
     });
 }
@@ -1718,7 +1730,7 @@ void HIPDevice::wait_event(uint64_t handle, uint64_t stream_handle, uint64_t fen
     auto event = reinterpret_cast<HIPEvent *>(handle);
     auto stream = reinterpret_cast<HIPStream *>(stream_handle);
     with_device([&] {
-        event->wait(stream->handle(), fence_value);
+        stream->wait(event, fence_value);
     });
 }
 

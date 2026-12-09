@@ -247,6 +247,10 @@ void HIPStream::signal(HIPEvent *event, uint64_t value) noexcept {
     event->signal(_stream, value);
 }
 
+void HIPStream::wait(HIPEvent *event, uint64_t value) noexcept {
+    event->wait(_stream, value);
+}
+
 void HIPStream::_drain_deferred_downloads_after_sync() noexcept {
     luisa::vector<DeferredDownloadCopy> pending;
     {
@@ -270,12 +274,33 @@ void HIPStream::_notify_hiprt_build_completed_after_synchronize() noexcept {
 }
 
 HIPStream::HIPStream(HIPDevice *device) noexcept
+    : HIPStream{device, true, false} {}
+
+HIPStream::HIPStream(HIPDevice *device, bool allocate_stage_pools, bool high_priority) noexcept
     : _device{device}, _stream{},
-      _upload_pool{64_M, true},
-      _download_pool{64_M, false} {
-    LUISA_CHECK_HIP(hipStreamCreate(&_stream));
+      _upload_pool{allocate_stage_pools ? 64_M : 0u, true},
+      _download_pool{allocate_stage_pools ? 64_M : 0u, false} {
+    if (high_priority) {
+        int least_prio = 0;
+        int greatest_prio = 0;
+        if (hipDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) == hipSuccess &&
+            greatest_prio != least_prio) {
+            if (hipStreamCreateWithPriority(&_stream, hipStreamNonBlocking, greatest_prio) != hipSuccess) {
+                static_cast<void>(hipGetLastError());
+                _stream = nullptr;
+            }
+        } else {
+            static_cast<void>(hipGetLastError());
+        }
+        if (_stream == nullptr) {
+            LUISA_CHECK_HIP(hipStreamCreateWithFlags(&_stream, hipStreamNonBlocking));
+        }
+    } else {
+        LUISA_CHECK_HIP(hipStreamCreate(&_stream));
+    }
     _create_callback_semaphore();
     _spawn_callback_thread();
+    _device->on_stream_created();
     if (auto env = std::getenv("LUISA_HIP_PROFILE"); env != nullptr) {
         const auto mode = luisa::string_view{env};
         if (mode == "summary" || mode == "Summary" || mode == "SUMMARY") {
@@ -376,6 +401,7 @@ HIPStream::~HIPStream() noexcept {
     }
     _destroy_callback_semaphore();
     LUISA_CHECK_HIP(hipStreamDestroy(_stream));
+    _device->on_stream_destroyed();
 }
 
 hipDeviceptr_t HIPStream::rt_scratch_buffer(size_t required_size) noexcept {

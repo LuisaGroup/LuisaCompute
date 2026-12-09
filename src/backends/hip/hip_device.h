@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 
 #include <hip/hip_runtime.h>
@@ -16,11 +17,13 @@
 namespace luisa::compute::hip {
 
 class HIPPinnedMemoryExt;
+class HIPDStorageExt;
 class HIPAccelArchiveExt;
 class HIPMotionMeshBuiltin;
 
 class HIPDevice final : public luisa::compute::DeviceInterface {
     friend class HIPAccelArchiveExt;
+    friend class HIPDStorageExt;
 
 private:
     luisa::unique_ptr<DefaultBinaryIO> _default_io{nullptr};
@@ -35,11 +38,13 @@ private:
     mutable bool _hiprt_global_stack_buffer_initialized{false};
     std::mutex _extension_mutex;
     luisa::unique_ptr<HIPPinnedMemoryExt> _pinned_memory_ext{nullptr};
+    luisa::unique_ptr<HIPDStorageExt> _dstorage_ext{nullptr};
     luisa::unique_ptr<HIPAccelArchiveExt> _accel_archive_ext{nullptr};
     mutable std::mutex _motion_mesh_builtin_mutex;
     mutable luisa::unique_ptr<HIPMotionMeshBuiltin> _motion_mesh_builtin{nullptr};
     std::mutex _shader_module_retirement_mutex;
     luisa::vector<hipModule_t> _retired_shader_modules;
+    std::atomic<uint32_t> _live_stream_count{0u};
     bool _hiprt_build_completed{false};
 
     template<typename F>
@@ -50,6 +55,7 @@ public:
     HIPDevice(Context &&ctx, const DeviceConfig *config) noexcept;
     ~HIPDevice() noexcept override;
     [[nodiscard]] auto device_id() const noexcept { return _device_id; }
+    [[nodiscard]] auto hip_context() const noexcept { return _hip_context; }
     [[nodiscard]] auto amdgpu_arch() const noexcept { return luisa::string_view{_amdgpu_arch}; }
     [[nodiscard]] auto uses_hardware_rt_stack() const noexcept {
         return _amdgpu_arch == "gfx1200" || _amdgpu_arch == "gfx1201";
@@ -59,6 +65,15 @@ public:
     [[nodiscard]] HIPMotionMeshBuiltin &motion_mesh_builtin() const noexcept;
     void retire_shader_module(hipModule_t module) noexcept;
     void notify_hiprt_build_completed() noexcept;
+    void on_stream_created() noexcept {
+        _live_stream_count.fetch_add(1u, std::memory_order_relaxed);
+    }
+    void on_stream_destroyed() noexcept {
+        _live_stream_count.fetch_sub(1u, std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint32_t live_stream_count() const noexcept {
+        return _live_stream_count.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] hipUUID_t device_uuid() const noexcept;
     [[nodiscard]] hipUUID_t device_uuid_for_vulkan() const noexcept;
     [[nodiscard]] void *native_handle() const noexcept override;

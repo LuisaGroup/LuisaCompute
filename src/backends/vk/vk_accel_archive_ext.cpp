@@ -1,15 +1,29 @@
 #include "vk_accel_archive_ext.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#endif
 
 #include <volk.h>
+#include <luisa/backends/ext/dstorage_cmd.h>
 #include <luisa/vstl/functional.h>
 
 #include "blas.h"
 #include "command_buffer_sync.h"
 #include "default_buffer.h"
 #include "device.h"
+#include "dstorage_ext.h"
 #include "log.h"
 #include "primitive_base.h"
 #include "stream.h"
@@ -23,6 +37,27 @@ using namespace luisa::compute;
 
 constexpr uint32_t kVkCompatMagic = 0x4B564341u;// 'ACVK'
 constexpr size_t kVkSerializedHeaderBytes = 2u * VK_UUID_SIZE + 3u * sizeof(uint64_t);
+constexpr size_t kVkBatchSuperSlabBytes = 64ull << 20u;
+constexpr size_t kVkMaxCachedDsFiles = 64u;
+
+[[nodiscard]] bool vk_accel_archive_use_dstorage_ext_enabled() noexcept {
+    const char *env = std::getenv("LUISA_ACCEL_ARCHIVE_USE_DSTORAGE_EXT");
+    if (env == nullptr || *env == '\0') {
+        return true;
+    }
+    auto eq_ci = [](const char *a, const char *b) noexcept {
+        while (*a != '\0' && *b != '\0') {
+            if (std::tolower(static_cast<unsigned char>(*a)) !=
+                std::tolower(static_cast<unsigned char>(*b))) {
+                return false;
+            }
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return !(eq_ci(env, "0") || eq_ci(env, "false") || eq_ci(env, "off") || eq_ci(env, "no"));
+}
 
 struct VkAccelArchiveCompatBlob {
     uint32_t magic;
@@ -171,10 +206,11 @@ struct VkSlotLease {
     return blob;
 }
 
-[[nodiscard]] AccelArchiveResult check_vk_compat_and_header(
+[[nodiscard]] AccelArchiveResult check_vk_compat_and_header_prefix(
     Device const *device,
     luisa::span<const std::byte> compat_blob,
     luisa::span<const std::byte> payload,
+    uint64_t expected_payload_size,
     uint64_t expected_unpacked_size,
     uint64_t &out_deserialized_size) noexcept {
     if (compat_blob.size() != sizeof(VkAccelArchiveCompatBlob)) {
@@ -206,14 +242,15 @@ struct VkSlotLease {
             "Vulkan AS archive driverVersion/apiVersion/pipelineCacheUUID does not match active device.");
     }
 
-    if (payload.size() < sizeof(VkSerializedASHeader)) {
+    if (payload.size() < sizeof(VkSerializedASHeader) ||
+        expected_payload_size < sizeof(VkSerializedASHeader)) {
         return accel_archive::make_archive_error(
             AccelArchiveStatus::CORRUPT_PAYLOAD,
             "Vulkan serialized BLAS payload is smaller than 56-byte header.");
     }
     VkSerializedASHeader hdr{};
     std::memcpy(&hdr, payload.data(), sizeof(hdr));
-    if (hdr.serialized_size != payload.size() ||
+    if (hdr.serialized_size != expected_payload_size ||
         hdr.bottom_level_count != 0u ||
         hdr.deserialized_size == 0u ||
         hdr.deserialized_size != expected_unpacked_size ||
@@ -245,12 +282,62 @@ struct VkSlotLease {
     return {};
 }
 
+[[nodiscard]] AccelArchiveResult check_vk_compat_and_header(
+    Device const *device,
+    luisa::span<const std::byte> compat_blob,
+    luisa::span<const std::byte> payload,
+    uint64_t expected_unpacked_size,
+    uint64_t &out_deserialized_size) noexcept {
+    return check_vk_compat_and_header_prefix(
+        device, compat_blob, payload, payload.size(), expected_unpacked_size, out_deserialized_size);
+}
+
 }// namespace
 
 VkAccelArchiveExt::VkAccelArchiveExt(Device *device) noexcept
     : _device{device} {}
 
 VkAccelArchiveExt::~VkAccelArchiveExt() noexcept {
+    {
+        luisa::vector<uint64_t> handles_to_close;
+        uint64_t ds_stream = invalid_resource_handle;
+        uint64_t ds_event = invalid_resource_handle;
+        VkDStorageExt *ds_ext = nullptr;
+        {
+            std::lock_guard lck{_ds_mtx};
+            handles_to_close.reserve(_ds_file_cache.size());
+            for (const auto &kv : _ds_file_cache) {
+                if (kv.second.first != invalid_resource_handle) {
+                    handles_to_close.push_back(kv.second.first);
+                }
+            }
+            _ds_file_cache.clear();
+            ds_ext = _ds_ext;
+            ds_stream = _ds_stream_handle;
+            ds_event = _ds_event_handle;
+            _ds_ext = nullptr;
+            _ds_stream_handle = invalid_resource_handle;
+            _ds_event_handle = invalid_resource_handle;
+        }
+        if (_device != nullptr && ds_stream != invalid_resource_handle &&
+            _device->find_custom_stream(ds_stream) != nullptr) {
+            _device->synchronize_stream(ds_stream);
+        }
+        if (ds_ext != nullptr) {
+            for (const uint64_t h : handles_to_close) {
+                ds_ext->close_file_handle(h);
+            }
+        }
+        if (_device != nullptr) {
+            if (ds_stream != invalid_resource_handle &&
+                _device->find_custom_stream(ds_stream) != nullptr) {
+                _device->destroy_stream(ds_stream);
+            }
+            if (ds_event != invalid_resource_handle) {
+                _device->destroy_event(ds_event);
+            }
+        }
+    }
     _destroy_all_pools();
 }
 
@@ -266,6 +353,7 @@ void VkAccelArchiveExt::_destroy_all_pools() noexcept {
             if (!slot) {
                 continue;
             }
+            slot->ext_buffer.reset();
             if (slot->mapped != nullptr && slot->memory != VK_NULL_HANDLE) {
                 vkUnmapMemory(vk_dev, slot->memory);
                 slot->mapped = nullptr;
@@ -683,6 +771,7 @@ std::shared_ptr<VkAccelArchiveExt::StagingSlot> VkAccelArchiveExt::_acquire_pool
             slot->gpu_refs.load(std::memory_order_acquire) == 0u &&
             slot->capacity < wanted) {
             const auto vk_dev = _device->logic_device();
+            slot->ext_buffer.reset();
             if (slot->mapped != nullptr && slot->memory != VK_NULL_HANDLE) {
                 vkUnmapMemory(vk_dev, slot->memory);
                 slot->mapped = nullptr;
@@ -1699,6 +1788,1173 @@ AccelArchiveResult VkAccelArchiveExt::import_mesh_archive_with_options(
     res.is_compacted = view.meta.is_compacted;
     res.message = "imported_on_stream";
     return res;
+}
+
+bool VkAccelArchiveExt::_ensure_dstorage_locked() noexcept {
+    if (_ds_init_attempted) {
+        return _ds_ext != nullptr &&
+               _ds_stream_handle != invalid_resource_handle &&
+               _ds_event_handle != invalid_resource_handle;
+    }
+    _ds_init_attempted = true;
+    if (_device == nullptr) {
+        return false;
+    }
+    auto *ds_ext = static_cast<VkDStorageExt *>(_device->extension(DStorageExt::name));
+    if (ds_ext == nullptr) {
+        return false;
+    }
+    DStorageStreamOption opt{};
+    opt.source = DStorageStreamSource::FileSource;
+    auto sinfo = ds_ext->create_stream_handle(opt);
+    if (!sinfo.valid()) {
+        return false;
+    }
+    auto einfo = _device->create_event();
+    if (!einfo.valid()) {
+        if (_device->find_custom_stream(sinfo.handle) != nullptr) {
+            _device->destroy_stream(sinfo.handle);
+        }
+        return false;
+    }
+    _ds_ext = ds_ext;
+    _ds_stream_handle = sinfo.handle;
+    _ds_event_handle = einfo.handle;
+    return true;
+}
+
+AccelArchiveResult VkAccelArchiveExt::_open_or_get_ds_file(
+    luisa::string_view file_path,
+    bool bypass_os_cache,
+    bool cache_open_files,
+    std::unordered_map<std::string, std::pair<uint64_t, size_t>> &local_temp_files,
+    uint64_t &out_handle,
+    size_t &out_size) noexcept {
+    out_handle = invalid_resource_handle;
+    out_size = 0u;
+    std::string cache_key;
+    cache_key.reserve(file_path.size() + 2u);
+    cache_key.append(bypass_os_cache ? "1:" : "0:");
+    cache_key.append(file_path.data(), file_path.size());
+
+    if (!cache_open_files) {
+        if (auto it = local_temp_files.find(cache_key); it != local_temp_files.end()) {
+            out_handle = it->second.first;
+            out_size = it->second.second;
+            return {};
+        }
+    }
+
+    std::lock_guard lck{_ds_mtx};
+    if (!_ensure_dstorage_locked()) {
+        return accel_archive::make_archive_error(
+            AccelArchiveStatus::BACKEND_ERROR,
+            "Vulkan DStorageExt is unavailable.");
+    }
+    if (cache_open_files) {
+        if (auto it = _ds_file_cache.find(cache_key); it != _ds_file_cache.end()) {
+            out_handle = it->second.first;
+            out_size = it->second.second;
+            return {};
+        }
+    }
+
+    DStorageFileOpenOption open_opt{};
+    open_opt.sequential_access = true;
+    open_opt.bypass_os_cache = bypass_os_cache;
+    open_opt.allow_full_mmap = !bypass_os_cache;
+    auto finfo = _ds_ext->open_file_handle(file_path, open_opt);
+    if (!finfo.valid()) {
+        return accel_archive::make_archive_error(
+            AccelArchiveStatus::BACKEND_ERROR,
+            luisa::format("Failed to open archive file: {}", file_path));
+    }
+    if (finfo.size_bytes == 0u) {
+        _ds_ext->close_file_handle(finfo.handle);
+        return accel_archive::make_archive_error(
+            AccelArchiveStatus::CORRUPT_HEADER,
+            "Archive file is empty or size query failed.");
+    }
+    if (cache_open_files) {
+        if (_ds_file_cache.size() >= kVkMaxCachedDsFiles) {
+            for (const auto &kv : _ds_file_cache) {
+                if (kv.second.first != invalid_resource_handle) {
+                    _ds_ext->close_file_handle(kv.second.first);
+                }
+            }
+            _ds_file_cache.clear();
+        }
+        _ds_file_cache.emplace(std::move(cache_key), std::make_pair(finfo.handle, finfo.size_bytes));
+    } else {
+        local_temp_files.emplace(std::move(cache_key), std::make_pair(finfo.handle, finfo.size_bytes));
+    }
+    out_handle = finfo.handle;
+    out_size = finfo.size_bytes;
+    return {};
+}
+
+void VkAccelArchiveExt::invalidate_cached_file(luisa::string_view file_path) noexcept {
+    luisa::vector<uint64_t> to_close;
+    VkDStorageExt *ds_ext = nullptr;
+    uint64_t ds_stream = invalid_resource_handle;
+    {
+        std::lock_guard lck{_ds_mtx};
+        ds_ext = _ds_ext;
+        ds_stream = _ds_stream_handle;
+        if (file_path.empty()) {
+            to_close.reserve(_ds_file_cache.size());
+            for (const auto &kv : _ds_file_cache) {
+                if (kv.second.first != invalid_resource_handle) {
+                    to_close.push_back(kv.second.first);
+                }
+            }
+            _ds_file_cache.clear();
+        } else {
+            for (const char *prefix : {"0:", "1:"}) {
+                std::string key{prefix};
+                key.append(file_path.data(), file_path.size());
+                if (auto it = _ds_file_cache.find(key); it != _ds_file_cache.end()) {
+                    if (it->second.first != invalid_resource_handle) {
+                        to_close.push_back(it->second.first);
+                    }
+                    _ds_file_cache.erase(it);
+                }
+            }
+        }
+    }
+    if (!to_close.empty()) {
+        if (ds_ext != nullptr) {
+            for (const uint64_t h : to_close) {
+                ds_ext->close_file_handle(h);
+            }
+        }
+        if (_device != nullptr && ds_stream != invalid_resource_handle &&
+            _device->find_custom_stream(ds_stream) != nullptr) {
+            _device->synchronize_stream(ds_stream);
+        }
+    }
+}
+
+AccelArchiveResult VkAccelArchiveExt::import_mesh_archive_file(
+    uint64_t stream_handle,
+    uint64_t mesh_handle,
+    const AccelArchiveMeshDesc &expected_desc,
+    const AccelArchiveGeometryBinding &geometry_binding,
+    luisa::string_view file_path,
+    const AccelArchiveImportOptions &options) noexcept {
+    if (!options.verify_payload_checksum && vk_accel_archive_use_dstorage_ext_enabled()) {
+        AccelArchiveBatchImportItem item{};
+        item.mesh_handle = mesh_handle;
+        item.expected_desc = expected_desc;
+        item.geometry_binding = geometry_binding;
+        item.file_path = file_path;
+        AccelArchiveResult result{};
+        _import_mesh_archive_batch_impl(
+            stream_handle,
+            luisa::span<const AccelArchiveBatchImportItem>{&item, 1u},
+            options,
+            luisa::span<AccelArchiveResult>{&result, 1u},
+            /*cache_open_files=*/false);
+        return result;
+    }
+    return AccelArchiveExt::import_mesh_archive_file(
+        stream_handle,
+        mesh_handle,
+        expected_desc,
+        geometry_binding,
+        file_path,
+        options);
+}
+
+void VkAccelArchiveExt::import_mesh_archive_batch(
+    uint64_t stream_handle,
+    luisa::span<const AccelArchiveBatchImportItem> items,
+    const AccelArchiveImportOptions &options,
+    luisa::span<AccelArchiveResult> out_results) noexcept {
+    _import_mesh_archive_batch_impl(
+        stream_handle, items, options, out_results, /*cache_open_files=*/true);
+}
+
+void VkAccelArchiveExt::_import_mesh_archive_batch_impl(
+    uint64_t stream_handle,
+    luisa::span<const AccelArchiveBatchImportItem> items,
+    const AccelArchiveImportOptions &options,
+    luisa::span<AccelArchiveResult> out_results,
+    bool cache_open_files) noexcept {
+    const size_t count = std::min(items.size(), out_results.size());
+    for (size_t i = 0u; i < count; ++i) {
+        out_results[i] = {};
+    }
+    if (count == 0u) {
+        return;
+    }
+    if (!capabilities().supported) {
+        const auto err = accel_archive::make_archive_error(
+            AccelArchiveStatus::UNSUPPORTED_BACKEND,
+            "Vulkan KHR AS archive extension is not supported on this device.");
+        for (size_t i = 0u; i < count; ++i) {
+            out_results[i] = err;
+        }
+        return;
+    }
+    if (stream_handle == invalid_resource_handle) {
+        const auto err = accel_archive::make_archive_error(
+            AccelArchiveStatus::INVALID_ARGUMENT,
+            "Invalid stream handle passed to VkAccelArchiveExt::import_mesh_archive_batch.");
+        for (size_t i = 0u; i < count; ++i) {
+            out_results[i] = err;
+        }
+        return;
+    }
+    auto *stream = reinterpret_cast<Stream *>(stream_handle);
+    if (stream->device() != _device) {
+        const auto err = accel_archive::make_archive_error(
+            AccelArchiveStatus::INVALID_ARGUMENT,
+            "Stream belongs to a different Vulkan device.");
+        for (size_t i = 0u; i < count; ++i) {
+            out_results[i] = err;
+        }
+        return;
+    }
+    if (stream->stream_tag() == StreamTag::COPY) {
+        const auto err = accel_archive::make_archive_error(
+            AccelArchiveStatus::INVALID_ARGUMENT,
+            "Vulkan AS archive operations require a compute or graphics stream.");
+        for (size_t i = 0u; i < count; ++i) {
+            out_results[i] = err;
+        }
+        return;
+    }
+
+#ifdef _WIN32
+    using BatchFileHandle = HANDLE;
+    std::unordered_map<std::string, BatchFileHandle> open_handles;
+    auto close_handles = vstd::scope_exit([&]() noexcept {
+        for (auto &kv : open_handles) {
+            if (kv.second != INVALID_HANDLE_VALUE) {
+                CloseHandle(kv.second);
+            }
+        }
+        open_handles.clear();
+    });
+    auto get_file_size = [&](luisa::string_view file_path, BatchFileHandle &out_h, uint64_t &out_total_size) noexcept -> AccelArchiveResult {
+        std::string key{file_path};
+        if (auto it = open_handles.find(key); it != open_handles.end()) {
+            out_h = it->second;
+        } else {
+            const int wlen = MultiByteToWideChar(
+                CP_UTF8, 0u, key.c_str(), static_cast<int>(key.size()), nullptr, 0);
+            if (wlen <= 0) {
+                return accel_archive::make_archive_error(
+                    AccelArchiveStatus::INVALID_ARGUMENT,
+                    "Invalid UTF-8 archive file path.");
+            }
+            luisa::vector<wchar_t> wpath(static_cast<size_t>(wlen) + 1u, L'\0');
+            MultiByteToWideChar(
+                CP_UTF8, 0u, key.c_str(), static_cast<int>(key.size()), wpath.data(), wlen);
+            HANDLE h = CreateFileW(
+                wpath.data(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                return accel_archive::make_archive_error(
+                    AccelArchiveStatus::BACKEND_ERROR,
+                    luisa::format("Failed to open archive file: {}", file_path));
+            }
+            open_handles.emplace(std::move(key), h);
+            out_h = h;
+        }
+        LARGE_INTEGER li{};
+        if (!GetFileSizeEx(out_h, &li) || li.QuadPart <= 0) {
+            return accel_archive::make_archive_error(
+                AccelArchiveStatus::CORRUPT_HEADER,
+                "Archive file is empty or size query failed.");
+        }
+        out_total_size = static_cast<uint64_t>(li.QuadPart);
+        return {};
+    };
+    auto read_file_range = [](HANDLE h, uint64_t offset, std::byte *dst, size_t bytes) noexcept -> bool {
+        size_t total = 0u;
+        while (total < bytes) {
+            uint64_t const pos = offset + total;
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(pos & 0xffffffffull);
+            ov.OffsetHigh = static_cast<DWORD>((pos >> 32u) & 0xffffffffull);
+            DWORD const chunk = static_cast<DWORD>(std::min<size_t>(bytes - total, 32ull << 20u));
+            DWORD got = 0u;
+            if (!ReadFile(h, dst + total, chunk, &got, &ov) || got == 0u) {
+                return false;
+            }
+            total += got;
+        }
+        return total == bytes;
+    };
+#else
+    using BatchFileHandle = std::ifstream *;
+    std::unordered_map<std::string, std::ifstream> open_handles;
+    auto close_handles = vstd::scope_exit([&]() noexcept {
+        open_handles.clear();
+    });
+    auto get_file_size = [&](luisa::string_view file_path, BatchFileHandle &out_ifs, uint64_t &out_total_size) noexcept -> AccelArchiveResult {
+        std::string key{file_path};
+        auto it = open_handles.find(key);
+        if (it == open_handles.end()) {
+            std::ifstream ifs(key, std::ios::binary | std::ios::ate);
+            if (!ifs.is_open()) {
+                return accel_archive::make_archive_error(
+                    AccelArchiveStatus::BACKEND_ERROR,
+                    luisa::format("Failed to open archive file: {}", file_path));
+            }
+            it = open_handles.emplace(std::move(key), std::move(ifs)).first;
+        }
+        it->second.seekg(0, std::ios::end);
+        const auto pos = it->second.tellg();
+        if (pos <= 0) {
+            return accel_archive::make_archive_error(
+                AccelArchiveStatus::CORRUPT_HEADER,
+                "Archive file is empty or size query failed.");
+        }
+        out_ifs = &it->second;
+        out_total_size = static_cast<uint64_t>(pos);
+        return {};
+    };
+    auto read_file_range = [](BatchFileHandle ifs, uint64_t offset, std::byte *dst, size_t bytes) noexcept -> bool {
+        ifs->clear();
+        ifs->seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        return static_cast<bool>(ifs->read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(bytes)));
+    };
+#endif
+
+    struct DsBatchEntry {
+        size_t item_index{0u};
+        Blas *blas{nullptr};
+        uint64_t triangle_count{0u};
+        bool is_compacted{false};
+        uint64_t deserialized_size{0u};
+        uint64_t payload_size{0u};
+        uint64_t ds_file_handle{invalid_resource_handle};
+        uint64_t file_payload_offset{0u};
+        size_t slab_offset{0u};
+    };
+
+    struct BatchEntry {
+        size_t item_index{0u};
+        Blas *blas{nullptr};
+        uint64_t triangle_count{0u};
+        bool is_compacted{false};
+        bool is_file_backed{false};
+        uint64_t deserialized_size{0u};
+        uint64_t payload_size{0u};
+        luisa::string_view file_path{};
+        uint64_t file_payload_offset{0u};
+        luisa::span<const std::byte> payload_span{};
+        uint8_t expected_checksum[16]{};
+        luisa::vector<std::byte> owned_slice_bytes{};
+        size_t slab_offset{0u};
+    };
+
+    std::unordered_map<std::string, std::pair<uint64_t, size_t>> local_ds_files;
+    auto close_local_ds_files = vstd::scope_exit([&]() noexcept {
+        if (local_ds_files.empty()) {
+            return;
+        }
+        VkDStorageExt *ds_ext = nullptr;
+        {
+            std::lock_guard lck{_ds_mtx};
+            ds_ext = _ds_ext;
+        }
+        if (ds_ext != nullptr) {
+            for (const auto &kv : local_ds_files) {
+                if (kv.second.first != invalid_resource_handle) {
+                    ds_ext->close_file_handle(kv.second.first);
+                }
+            }
+        }
+        local_ds_files.clear();
+    });
+
+    bool can_ds = !options.verify_payload_checksum && vk_accel_archive_use_dstorage_ext_enabled();
+    if (can_ds) {
+        std::lock_guard lck{_ds_mtx};
+        can_ds = _ensure_dstorage_locked();
+    }
+
+    luisa::vector<DsBatchEntry> ds_entries;
+    luisa::vector<BatchEntry> entries;
+    ds_entries.reserve(count);
+    entries.reserve(count);
+
+    for (size_t i = 0u; i < count; ++i) {
+        const auto &item = items[i];
+        Stream *ignored_stream = nullptr;
+        Blas *blas = nullptr;
+        auto handle_res = check_stream_and_blas(_device, stream_handle, item.mesh_handle, ignored_stream, blas);
+        if (!handle_res) {
+            out_results[i] = std::move(handle_res);
+            continue;
+        }
+        const auto &blas_opt = blas->option();
+        if (blas_opt.allow_update != item.expected_desc.option.allow_update ||
+            blas_opt.hint != item.expected_desc.option.hint ||
+            blas_opt.allow_compaction != item.expected_desc.option.allow_compaction ||
+            blas_opt.motion.keyframe_count != item.expected_desc.option.motion.keyframe_count) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::OPTIONS_MISMATCH,
+                "Target Vulkan Mesh AccelOption does not match archive AccelOption.");
+            continue;
+        }
+
+        if (!item.archive_bytes.empty()) {
+            accel_archive::AccelArchiveEnvelopeView view{};
+            uint8_t csum[16]{};
+            auto env_res = accel_archive::decode_envelope_header_and_compat(
+                item.archive_bytes,
+                AccelArchiveBackendKind::VULKAN,
+                item.expected_desc,
+                view,
+                csum);
+            if (!env_res) {
+                out_results[i] = std::move(env_res);
+                continue;
+            }
+            uint64_t deserialized_size = 0u;
+            auto chk = check_vk_compat_and_header(
+                _device, view.compat_blob, view.payload, view.meta.unpacked_as_size, deserialized_size);
+            if (!chk) {
+                out_results[i] = std::move(chk);
+                continue;
+            }
+            size_t pinned_off = 0u;
+            auto caller_slot = _find_caller_pinned_slot(view.payload.data(), view.payload.size(), pinned_off);
+            if (caller_slot || view.payload.size() > kVkBatchSuperSlabBytes) {
+                caller_slot.reset();
+                out_results[i] = import_mesh_archive_with_options(
+                    stream_handle, item.mesh_handle, item.expected_desc, item.geometry_binding, item.archive_bytes, options);
+                continue;
+            }
+            BatchEntry e{};
+            e.item_index = i;
+            e.blas = blas;
+            e.triangle_count = item.expected_desc.triangle_count;
+            e.is_compacted = view.meta.is_compacted;
+            e.is_file_backed = false;
+            e.deserialized_size = deserialized_size;
+            e.payload_size = view.payload.size();
+            e.payload_span = view.payload;
+            std::memcpy(e.expected_checksum, csum, 16u);
+            entries.push_back(std::move(e));
+            continue;
+        }
+
+        if (item.file_path.empty()) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::INVALID_ARGUMENT,
+                "Batch import item has neither archive_bytes nor file_path.");
+            continue;
+        }
+
+        if (can_ds) {
+            uint64_t ds_handle = invalid_resource_handle;
+            size_t total_file_size_sz = 0u;
+            auto fres = _open_or_get_ds_file(
+                item.file_path,
+                options.bypass_os_file_cache,
+                cache_open_files,
+                local_ds_files,
+                ds_handle,
+                total_file_size_sz);
+            if (!fres) {
+                out_results[i] = std::move(fres);
+                continue;
+            }
+            const uint64_t total_file_size = static_cast<uint64_t>(total_file_size_sz);
+            if (item.has_prevalidated_meta) {
+                if (item.known_payload_size < kVkSerializedHeaderBytes ||
+                    item.known_unpacked_size == 0u ||
+                    item.known_payload_offset > total_file_size ||
+                    item.known_payload_size > total_file_size - item.known_payload_offset ||
+                    (item.file_size > 0u &&
+                     (item.known_payload_offset < item.file_offset ||
+                      item.known_payload_size > (item.file_offset + item.file_size - item.known_payload_offset)))) {
+                    out_results[i] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::CORRUPT_HEADER,
+                        "Prevalidated Vulkan archive slice bounds are invalid.");
+                    continue;
+                }
+                DsBatchEntry dse{};
+                dse.item_index = i;
+                dse.blas = blas;
+                dse.triangle_count = item.expected_desc.triangle_count;
+                dse.is_compacted = item.known_is_compacted;
+                dse.deserialized_size = item.known_unpacked_size;
+                dse.payload_size = item.known_payload_size;
+                dse.ds_file_handle = ds_handle;
+                dse.file_payload_offset = item.known_payload_offset;
+                ds_entries.push_back(std::move(dse));
+                continue;
+            }
+
+            uint64_t slice_size = item.file_size;
+            if (slice_size == 0u) {
+                if (item.file_offset >= total_file_size) {
+                    out_results[i] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::TRUNCATED,
+                        "Archive file offset exceeds file size.");
+                    continue;
+                }
+                slice_size = total_file_size - item.file_offset;
+            } else if (item.file_offset + slice_size > total_file_size) {
+                out_results[i] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::TRUNCATED,
+                    "Archive slice extends beyond end of file.");
+                continue;
+            }
+
+            auto *vk_file = reinterpret_cast<VkDStorageFile *>(ds_handle);
+            const size_t prefix_cap = static_cast<size_t>(std::min<uint64_t>(slice_size, 4096ull));
+            luisa::vector<std::byte> prefix(prefix_cap);
+            if (!vk_file->read(item.file_offset, prefix.size(), prefix.data())) {
+                out_results[i] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::CORRUPT_HEADER,
+                    "Failed to read archive envelope header.");
+                continue;
+            }
+            if (prefix.size() >= sizeof(accel_archive::AccelArchiveEnvelopeHeader)) {
+                accel_archive::AccelArchiveEnvelopeHeader hdr_preview{};
+                std::memcpy(&hdr_preview, prefix.data(), sizeof(hdr_preview));
+                const size_t min_prefix_needed =
+                    static_cast<size_t>(hdr_preview.header_size) +
+                    static_cast<size_t>(hdr_preview.compat_blob_size) +
+                    kVkSerializedHeaderBytes;
+                if (min_prefix_needed > prefix.size() &&
+                    min_prefix_needed <= slice_size &&
+                    min_prefix_needed <= (1ull << 20u)) {
+                    prefix.resize(min_prefix_needed);
+                    if (!vk_file->read(item.file_offset, min_prefix_needed, prefix.data())) {
+                        out_results[i] = accel_archive::make_archive_error(
+                            AccelArchiveStatus::CORRUPT_HEADER,
+                            "Failed to read extended archive envelope prefix.");
+                        continue;
+                    }
+                }
+            }
+
+            AccelArchiveMetadata meta{};
+            uint64_t rel_payload_off = 0u;
+            luisa::span<const std::byte> compat_blob;
+            uint8_t ignored_csum[16]{};
+            auto pre_res = accel_archive::decode_envelope_prefix(
+                prefix, slice_size, AccelArchiveBackendKind::VULKAN,
+                item.expected_desc, meta, rel_payload_off, compat_blob, ignored_csum);
+            if (!pre_res) {
+                out_results[i] = std::move(pre_res);
+                continue;
+            }
+            if (prefix.size() < rel_payload_off + kVkSerializedHeaderBytes) {
+                out_results[i] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::CORRUPT_PAYLOAD,
+                    "Archive slice prefix does not cover Vulkan AS serialized header.");
+                continue;
+            }
+            uint64_t deserialized_size = 0u;
+            luisa::span<const std::byte> payload_hdr_span{
+                prefix.data() + rel_payload_off,
+                prefix.size() - static_cast<size_t>(rel_payload_off)};
+            auto chk = check_vk_compat_and_header_prefix(
+                _device, compat_blob, payload_hdr_span, meta.payload_size, meta.unpacked_as_size, deserialized_size);
+            if (!chk) {
+                out_results[i] = std::move(chk);
+                continue;
+            }
+
+            DsBatchEntry dse{};
+            dse.item_index = i;
+            dse.blas = blas;
+            dse.triangle_count = item.expected_desc.triangle_count;
+            dse.is_compacted = meta.is_compacted;
+            dse.deserialized_size = deserialized_size;
+            dse.payload_size = meta.payload_size;
+            dse.ds_file_handle = ds_handle;
+            dse.file_payload_offset = item.file_offset + rel_payload_off;
+            ds_entries.push_back(std::move(dse));
+            continue;
+        }
+
+        if (item.has_prevalidated_meta && !options.verify_payload_checksum &&
+            item.known_payload_size <= kVkBatchSuperSlabBytes) {
+            if (item.known_payload_size < kVkSerializedHeaderBytes ||
+                item.known_unpacked_size == 0u ||
+                (item.file_size > 0u &&
+                 (item.known_payload_offset < item.file_offset ||
+                  item.known_payload_size > (item.file_offset + item.file_size - item.known_payload_offset)))) {
+                out_results[i] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::CORRUPT_HEADER,
+                    "Prevalidated Vulkan archive slice bounds are invalid.");
+                continue;
+            }
+            BatchEntry e{};
+            e.item_index = i;
+            e.blas = blas;
+            e.triangle_count = item.expected_desc.triangle_count;
+            e.is_compacted = item.known_is_compacted;
+            e.is_file_backed = true;
+            e.deserialized_size = item.known_unpacked_size;
+            e.payload_size = item.known_payload_size;
+            e.file_path = item.file_path;
+            e.file_payload_offset = item.known_payload_offset;
+            entries.push_back(std::move(e));
+            continue;
+        }
+
+        decltype(open_handles)::mapped_type fh{};
+        uint64_t total_file_size = 0u;
+        auto fres = get_file_size(item.file_path, fh, total_file_size);
+        if (!fres) {
+            out_results[i] = std::move(fres);
+            continue;
+        }
+        uint64_t slice_size = item.file_size;
+        if (slice_size == 0u) {
+            if (item.file_offset >= total_file_size) {
+                out_results[i] = accel_archive::make_archive_error(
+                    AccelArchiveStatus::TRUNCATED,
+                    "Archive file offset exceeds file size.");
+                continue;
+            }
+            slice_size = total_file_size - item.file_offset;
+        } else if (item.file_offset + slice_size > total_file_size) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::TRUNCATED,
+                "Archive slice extends beyond end of file.");
+            continue;
+        }
+        BatchEntry e{};
+        e.owned_slice_bytes.resize(static_cast<size_t>(slice_size));
+        if (!read_file_range(fh, item.file_offset, e.owned_slice_bytes.data(), e.owned_slice_bytes.size())) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::BACKEND_ERROR,
+                "Failed to read archive slice from file.");
+            continue;
+        }
+        accel_archive::AccelArchiveEnvelopeView view{};
+        uint8_t csum[16]{};
+        auto env_res = accel_archive::decode_envelope_header_and_compat(
+            e.owned_slice_bytes, AccelArchiveBackendKind::VULKAN, item.expected_desc, view, csum);
+        if (!env_res) {
+            out_results[i] = std::move(env_res);
+            continue;
+        }
+        uint64_t deserialized_size = 0u;
+        auto chk = check_vk_compat_and_header(
+            _device, view.compat_blob, view.payload, view.meta.unpacked_as_size, deserialized_size);
+        if (!chk) {
+            out_results[i] = std::move(chk);
+            continue;
+        }
+        if (view.payload.size() > kVkBatchSuperSlabBytes) {
+            out_results[i] = import_mesh_archive_with_options(
+                stream_handle, item.mesh_handle, item.expected_desc, item.geometry_binding, e.owned_slice_bytes, options);
+            continue;
+        }
+        e.item_index = i;
+        e.blas = blas;
+        e.triangle_count = item.expected_desc.triangle_count;
+        e.is_compacted = view.meta.is_compacted;
+        e.is_file_backed = false;
+        e.deserialized_size = deserialized_size;
+        e.payload_size = view.payload.size();
+        e.payload_span = view.payload;
+        std::memcpy(e.expected_checksum, csum, 16u);
+        entries.push_back(std::move(e));
+    }
+
+    if (!ds_entries.empty()) {
+        std::sort(ds_entries.begin(), ds_entries.end(), [](const DsBatchEntry &a, const DsBatchEntry &b) noexcept {
+            if (a.ds_file_handle != b.ds_file_handle) {
+                return a.ds_file_handle < b.ds_file_handle;
+            }
+            return a.file_payload_offset < b.file_payload_offset;
+        });
+
+        size_t ds_idx = 0u;
+        while (ds_idx < ds_entries.size()) {
+            const size_t slab_begin = ds_idx;
+            size_t slab_bytes = 0u;
+            while (ds_idx < ds_entries.size()) {
+                auto &e = ds_entries[ds_idx];
+                const size_t aligned_off = (slab_bytes + 255ull) & (~255ull);
+                const size_t next_bytes = aligned_off + static_cast<size_t>(e.payload_size);
+                if (ds_idx > slab_begin && next_bytes > kVkBatchSuperSlabBytes) {
+                    break;
+                }
+                e.slab_offset = aligned_off;
+                slab_bytes = next_bytes;
+                ++ds_idx;
+            }
+
+            auto dma_slot = _acquire_pool_slot(
+                _vram_pool,
+                slab_bytes + 256u,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                /*map_host=*/false,
+                /*need_device_address=*/true,
+                /*mark_caller_held=*/false,
+                /*mark_gpu_ref=*/true);
+            VkSlotLease dma_lease{dma_slot};
+            if (!dma_slot || dma_slot->buffer == VK_NULL_HANDLE) {
+                const auto err = accel_archive::make_archive_error(
+                    AccelArchiveStatus::BACKEND_ERROR,
+                    "Failed to allocate Vulkan VRAM super-slab for DStorage batch.");
+                for (size_t k = slab_begin; k < ds_idx; ++k) {
+                    out_results[ds_entries[k].item_index] = err;
+                }
+                continue;
+            }
+            if (!dma_slot->ext_buffer) {
+                dma_slot->ext_buffer = std::make_unique<ExternalBuffer>(
+                    _device, dma_slot->buffer, dma_slot->capacity);
+            }
+
+            const uint64_t raw_addr = dma_slot->device_address;
+            const uint64_t aligned_base_offset = (256u - (raw_addr & 255u)) & 255u;
+            const uint64_t base_device_addr = raw_addr + aligned_base_offset;
+            const uint64_t dst_ext_handle = reinterpret_cast<uint64_t>(dma_slot->ext_buffer.get());
+
+            luisa::vector<DStorageReadDesc> descs;
+            descs.reserve(ds_idx - slab_begin);
+            for (size_t k = slab_begin; k < ds_idx; ++k) {
+                const auto &e = ds_entries[k];
+                DStorageReadDesc desc{};
+                desc.source = DStorageReadCommand::FileSource{
+                    .handle = e.ds_file_handle,
+                    .offset_bytes = static_cast<size_t>(e.file_payload_offset),
+                    .size_bytes = static_cast<size_t>(e.payload_size)};
+                desc.request = DStorageReadCommand::BufferRequest{
+                    .handle = dst_ext_handle,
+                    .offset_bytes = static_cast<size_t>(aligned_base_offset + e.slab_offset),
+                    .size_bytes = static_cast<size_t>(e.payload_size)};
+                desc.compression = DStorageCompression::None;
+                descs.push_back(std::move(desc));
+            }
+
+            CommandList ds_cmds;
+            ds_cmds << luisa::make_unique<DStorageReadBatchCommand>(
+                std::move(descs),
+                DStorageBatchFlags::UnorderedDestinations);
+
+            uint64_t sig_val = 0u;
+            {
+                std::lock_guard lck{_ds_mtx};
+                _device->dispatch(_ds_stream_handle, ds_cmds.commit().command_list());
+                sig_val = ++_ds_fence_value;
+                _device->signal_event(_ds_event_handle, _ds_stream_handle, sig_val);
+            }
+            _device->wait_event(_ds_event_handle, stream_handle, sig_val);
+
+            luisa::vector<vstd::unique_ptr<DefaultBuffer>> accel_buffers;
+            luisa::vector<VkAccelerationStructureKHR> accel_handles;
+            accel_buffers.reserve(ds_idx - slab_begin);
+            accel_handles.reserve(ds_idx - slab_begin);
+
+            for (size_t k = slab_begin; k < ds_idx; ++k) {
+                const auto &e = ds_entries[k];
+                const VkDeviceSize dst_size = e.deserialized_size;
+                const size_t dst_buf_bytes = std::max<size_t>((dst_size + 255u) & (~255ull), 256u);
+                auto new_accel_buffer = vstd::make_unique<DefaultBuffer>(
+                    _device,
+                    dst_buf_bytes,
+                    false,
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
+                VkAccelerationStructureCreateInfoKHR ci{};
+                ci.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+                ci.buffer = new_accel_buffer->vk_buffer();
+                ci.offset = 0u;
+                ci.size = dst_size;
+                ci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+                VkAccelerationStructureKHR new_accel = VK_NULL_HANDLE;
+                VK_CHECK_RESULT(vkCreateAccelerationStructureKHR(
+                    _device->logic_device(), &ci, Device::alloc_callbacks(), &new_accel));
+                accel_buffers.push_back(std::move(new_accel_buffer));
+                accel_handles.push_back(new_accel);
+            }
+
+            stream->execute_immediate([&](CommandBuffer &cb) {
+                for (const auto &buf : accel_buffers) {
+                    cb.resource_barrier->record(
+                        buf.get(),
+                        ResourceBarrier::Usage::kCopyAccelDst);
+                }
+                cb.resource_barrier->update_states(cb.cmdbuffer());
+
+                VkBufferMemoryBarrier2 xfer_to_as{};
+                xfer_to_as.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+                xfer_to_as.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                xfer_to_as.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                xfer_to_as.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
+                xfer_to_as.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                           VK_ACCESS_2_TRANSFER_READ_BIT;
+                xfer_to_as.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                xfer_to_as.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                xfer_to_as.buffer = dma_slot->buffer;
+                xfer_to_as.offset = aligned_base_offset;
+                xfer_to_as.size = slab_bytes;
+                VkDependencyInfo dep_x2a{};
+                dep_x2a.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_x2a.bufferMemoryBarrierCount = 1u;
+                dep_x2a.pBufferMemoryBarriers = &xfer_to_as;
+                detail::cmd_pipeline_barrier(cb.cmdbuffer(), _device, &dep_x2a);
+
+                cb.states()->dispose_after_flush(std::move(dma_lease));
+
+                for (size_t vi = 0u; vi < ds_idx - slab_begin; ++vi) {
+                    const auto &e = ds_entries[slab_begin + vi];
+                    VkCopyMemoryToAccelerationStructureInfoKHR copy_info{};
+                    copy_info.sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR;
+                    copy_info.src.deviceAddress = base_device_addr + e.slab_offset;
+                    copy_info.dst = accel_handles[vi];
+                    copy_info.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR;
+                    vkCmdCopyMemoryToAccelerationStructureKHR(cb.cmdbuffer(), &copy_info);
+
+                    e.blas->replace_from_archive(
+                        cb,
+                        accel_handles[vi],
+                        std::move(accel_buffers[vi]),
+                        e.deserialized_size,
+                        e.is_compacted,
+                        static_cast<uint32_t>(e.triangle_count));
+                }
+            }, /*wait_after=*/false);
+
+            for (size_t k = slab_begin; k < ds_idx; ++k) {
+                const auto &e = ds_entries[k];
+                AccelArchiveResult res{};
+                res.status = AccelArchiveStatus::OK;
+                res.readiness = AccelArchiveReadiness::READY_ON_STREAM;
+                res.unpacked_as_size = e.deserialized_size;
+                res.serialized_payload_size = e.payload_size;
+                res.is_compacted = e.is_compacted;
+                res.message = "imported_dstorage_batch_on_stream";
+                out_results[e.item_index] = std::move(res);
+            }
+        }
+    }
+
+    if (entries.empty()) {
+        return;
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const BatchEntry &a, const BatchEntry &b) noexcept {
+        if (a.is_file_backed != b.is_file_backed) {
+            return a.is_file_backed > b.is_file_backed;
+        }
+        if (a.is_file_backed) {
+            if (a.file_path != b.file_path) {
+                return a.file_path < b.file_path;
+            }
+            if (a.file_payload_offset != b.file_payload_offset) {
+                return a.file_payload_offset < b.file_payload_offset;
+            }
+        }
+        return a.item_index < b.item_index;
+    });
+
+    luisa::vector<std::byte> io_scratch;
+    size_t idx = 0u;
+    while (idx < entries.size()) {
+        size_t slab_begin = idx;
+        size_t slab_bytes = 0u;
+        while (idx < entries.size()) {
+            auto &e = entries[idx];
+            size_t const aligned_off = (slab_bytes + 255ull) & (~255ull);
+            size_t const next_bytes = aligned_off + static_cast<size_t>(e.payload_size);
+            if (idx > slab_begin && next_bytes > kVkBatchSuperSlabBytes) {
+                break;
+            }
+            e.slab_offset = aligned_off;
+            slab_bytes = next_bytes;
+            ++idx;
+        }
+
+        auto direct_slot = _acquire_pool_slot(
+            _rebar_pool,
+            slab_bytes + 256u,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            /*map_host=*/true,
+            /*need_device_address=*/true,
+            /*mark_caller_held=*/false,
+            /*mark_gpu_ref=*/true);
+        VkSlotLease direct_lease{direct_slot};
+        VkSlotLease pinned_lease{};
+        VkSlotLease dma_lease{};
+        std::shared_ptr<StagingSlot> pinned_slot;
+        std::shared_ptr<StagingSlot> dma_slot;
+
+        bool use_rebar = false;
+        std::byte *dst_base = nullptr;
+        uint64_t aligned_base_offset = 0u;
+        uint64_t base_device_addr = 0u;
+
+        if (direct_slot && direct_slot->mapped != nullptr) {
+            use_rebar = true;
+            const uint64_t raw_addr = direct_slot->device_address;
+            aligned_base_offset = (256u - (raw_addr & 255u)) & 255u;
+            base_device_addr = raw_addr + aligned_base_offset;
+            dst_base = static_cast<std::byte *>(direct_slot->mapped) + aligned_base_offset;
+        } else {
+            direct_lease = VkSlotLease{};
+            direct_slot.reset();
+            pinned_slot = _acquire_pool_slot(
+                _pinned_pool,
+                slab_bytes,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                /*map_host=*/true,
+                /*need_device_address=*/false,
+                /*mark_caller_held=*/false,
+                /*mark_gpu_ref=*/true);
+            pinned_lease = VkSlotLease{pinned_slot};
+            dma_slot = _acquire_pool_slot(
+                _vram_pool,
+                slab_bytes + 256u,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                /*map_host=*/false,
+                /*need_device_address=*/true,
+                /*mark_caller_held=*/false,
+                /*mark_gpu_ref=*/true);
+            dma_lease = VkSlotLease{dma_slot};
+            if (!pinned_slot || pinned_slot->mapped == nullptr || !dma_slot) {
+                const auto err = accel_archive::make_archive_error(
+                    AccelArchiveStatus::BACKEND_ERROR,
+                    "Failed to allocate Vulkan super-slab staging pool slots.");
+                for (size_t k = slab_begin; k < idx; ++k) {
+                    out_results[entries[k].item_index] = err;
+                }
+                continue;
+            }
+            dst_base = static_cast<std::byte *>(pinned_slot->mapped);
+            const uint64_t raw_addr = dma_slot->device_address;
+            aligned_base_offset = (256u - (raw_addr & 255u)) & 255u;
+            base_device_addr = raw_addr + aligned_base_offset;
+        }
+
+        luisa::vector<size_t> valid_indices;
+        valid_indices.reserve(idx - slab_begin);
+        uint8_t dummy_csum[16]{};
+        for (size_t k = slab_begin; k < idx; ++k) {
+            const auto &e = entries[k];
+            if (e.is_file_backed) {
+                decltype(open_handles)::mapped_type fh{};
+                uint64_t total_sz = 0u;
+                auto fres = get_file_size(e.file_path, fh, total_sz);
+                if (!fres) {
+                    out_results[e.item_index] = std::move(fres);
+                    continue;
+                }
+                if (e.file_payload_offset + e.payload_size > total_sz) {
+                    out_results[e.item_index] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::TRUNCATED,
+                        "Prevalidated archive payload slice exceeds file size.");
+                    continue;
+                }
+                io_scratch.resize(static_cast<size_t>(e.payload_size));
+                if (!read_file_range(fh, e.file_payload_offset, io_scratch.data(), io_scratch.size())) {
+                    out_results[e.item_index] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::BACKEND_ERROR,
+                        "Failed to read prevalidated archive payload slice.");
+                    continue;
+                }
+                (void)accel_archive::copy_payload_optimized(
+                    dst_base + e.slab_offset,
+                    io_scratch,
+                    false,
+                    dummy_csum);
+            } else {
+                if (!accel_archive::copy_payload_optimized(
+                        dst_base + e.slab_offset,
+                        e.payload_span,
+                        options.verify_payload_checksum,
+                        e.expected_checksum)) {
+                    out_results[e.item_index] = accel_archive::make_archive_error(
+                        AccelArchiveStatus::CORRUPT_PAYLOAD,
+                        "Native payload checksum mismatch.");
+                    continue;
+                }
+            }
+            valid_indices.push_back(k);
+        }
+
+        if (valid_indices.empty()) {
+            continue;
+        }
+
+        auto flush_non_coherent = [&](const std::shared_ptr<StagingSlot> &slot) noexcept {
+            if (slot && !slot->host_coherent && slot->memory != VK_NULL_HANDLE) {
+                VkMappedMemoryRange range{};
+                range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                range.memory = slot->memory;
+                range.offset = 0u;
+                range.size = VK_WHOLE_SIZE;
+                vkFlushMappedMemoryRanges(_device->logic_device(), 1u, &range);
+            }
+        };
+        if (use_rebar) {
+            flush_non_coherent(direct_slot);
+        } else {
+            flush_non_coherent(pinned_slot);
+        }
+
+        luisa::vector<vstd::unique_ptr<DefaultBuffer>> accel_buffers;
+        luisa::vector<VkAccelerationStructureKHR> accel_handles;
+        accel_buffers.reserve(valid_indices.size());
+        accel_handles.reserve(valid_indices.size());
+
+        for (size_t k : valid_indices) {
+            const auto &e = entries[k];
+            const VkDeviceSize dst_size = e.deserialized_size;
+            const size_t dst_buf_bytes = std::max<size_t>((dst_size + 255u) & (~255ull), 256u);
+            auto new_accel_buffer = vstd::make_unique<DefaultBuffer>(
+                _device,
+                dst_buf_bytes,
+                false,
+                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
+            VkAccelerationStructureCreateInfoKHR ci{};
+            ci.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+            ci.buffer = new_accel_buffer->vk_buffer();
+            ci.offset = 0u;
+            ci.size = dst_size;
+            ci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+            VkAccelerationStructureKHR new_accel = VK_NULL_HANDLE;
+            VK_CHECK_RESULT(vkCreateAccelerationStructureKHR(
+                _device->logic_device(), &ci, Device::alloc_callbacks(), &new_accel));
+            accel_buffers.push_back(std::move(new_accel_buffer));
+            accel_handles.push_back(new_accel);
+        }
+
+        stream->execute_immediate([&](CommandBuffer &cb) {
+            for (const auto &buf : accel_buffers) {
+                cb.resource_barrier->record(
+                    buf.get(),
+                    ResourceBarrier::Usage::kCopyAccelDst);
+            }
+            cb.resource_barrier->update_states(cb.cmdbuffer());
+
+            if (!use_rebar) {
+                VkMemoryBarrier2 host_to_transfer{};
+                host_to_transfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                host_to_transfer.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+                host_to_transfer.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+                host_to_transfer.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                host_to_transfer.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                VkDependencyInfo dep_h2t{};
+                dep_h2t.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_h2t.memoryBarrierCount = 1u;
+                dep_h2t.pMemoryBarriers = &host_to_transfer;
+                detail::cmd_pipeline_barrier(cb.cmdbuffer(), _device, &dep_h2t);
+
+                VkBufferCopy2 region{};
+                region.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
+                region.srcOffset = 0u;
+                region.dstOffset = aligned_base_offset;
+                region.size = slab_bytes;
+                VkCopyBufferInfo2 copy_buf{};
+                copy_buf.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
+                copy_buf.srcBuffer = pinned_slot->buffer;
+                copy_buf.dstBuffer = dma_slot->buffer;
+                copy_buf.regionCount = 1u;
+                copy_buf.pRegions = &region;
+                detail::cmd_copy_buffer(cb.cmdbuffer(), _device, &copy_buf);
+
+                VkBufferMemoryBarrier2 xfer_to_as{};
+                xfer_to_as.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+                xfer_to_as.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                xfer_to_as.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                xfer_to_as.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
+                xfer_to_as.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                           VK_ACCESS_2_TRANSFER_READ_BIT;
+                xfer_to_as.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                xfer_to_as.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                xfer_to_as.buffer = dma_slot->buffer;
+                xfer_to_as.offset = aligned_base_offset;
+                xfer_to_as.size = slab_bytes;
+                VkDependencyInfo dep_x2a{};
+                dep_x2a.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_x2a.bufferMemoryBarrierCount = 1u;
+                dep_x2a.pBufferMemoryBarriers = &xfer_to_as;
+                detail::cmd_pipeline_barrier(cb.cmdbuffer(), _device, &dep_x2a);
+
+                cb.states()->dispose_after_flush(std::move(pinned_lease));
+                cb.states()->dispose_after_flush(std::move(dma_lease));
+            } else {
+                VkMemoryBarrier2 host_to_copy{};
+                host_to_copy.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                host_to_copy.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+                host_to_copy.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+                host_to_copy.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
+                host_to_copy.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                             VK_ACCESS_2_TRANSFER_READ_BIT;
+                VkDependencyInfo dep{};
+                dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep.memoryBarrierCount = 1u;
+                dep.pMemoryBarriers = &host_to_copy;
+                detail::cmd_pipeline_barrier(cb.cmdbuffer(), _device, &dep);
+
+                cb.states()->dispose_after_flush(std::move(direct_lease));
+            }
+
+            for (size_t vi = 0u; vi < valid_indices.size(); ++vi) {
+                const auto &e = entries[valid_indices[vi]];
+                VkCopyMemoryToAccelerationStructureInfoKHR copy_info{};
+                copy_info.sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR;
+                copy_info.src.deviceAddress = base_device_addr + e.slab_offset;
+                copy_info.dst = accel_handles[vi];
+                copy_info.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR;
+                vkCmdCopyMemoryToAccelerationStructureKHR(cb.cmdbuffer(), &copy_info);
+
+                e.blas->replace_from_archive(
+                    cb,
+                    accel_handles[vi],
+                    std::move(accel_buffers[vi]),
+                    e.deserialized_size,
+                    e.is_compacted,
+                    static_cast<uint32_t>(e.triangle_count));
+            }
+        }, /*wait_after=*/false);
+
+        for (size_t k : valid_indices) {
+            const auto &e = entries[k];
+            AccelArchiveResult res{};
+            res.status = AccelArchiveStatus::OK;
+            res.readiness = AccelArchiveReadiness::READY_ON_STREAM;
+            res.unpacked_as_size = e.deserialized_size;
+            res.serialized_payload_size = e.payload_size;
+            res.is_compacted = e.is_compacted;
+            res.message = "imported_batch_on_stream";
+            out_results[e.item_index] = std::move(res);
+        }
+    }
 }
 
 }// namespace lc::vk

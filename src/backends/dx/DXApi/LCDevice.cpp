@@ -248,7 +248,12 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
             delete static_cast<DxAccelArchiveExt *>(ext);
         });
 }
-LCDevice::~LCDevice() = default;
+LCDevice::~LCDevice() {
+    if (auto ite = exts.find(AccelArchiveExt::name); ite != exts.end()) {
+        exts.erase(ite);
+    }
+    exts.clear();
+}
 //Hash128 LCDevice::device_hash() const noexcept {
 //    vstd::MD5::MD5Data const &md5 = native_device.adapter_id.to_binary();
 //    Hash128 r;

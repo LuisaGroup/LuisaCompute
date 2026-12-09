@@ -5,13 +5,19 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
 
 #include <volk.h>
 #include <luisa/backends/ext/accel_archive_ext_interface.h>
 
+#include "buffer.h"
+
 namespace lc::vk {
 
 class Device;
+class VkDStorageExt;
 
 class VkAccelArchiveExt final : public luisa::compute::AccelArchiveExt {
 public:
@@ -25,6 +31,7 @@ public:
         bool host_coherent{false};
         std::atomic<uint32_t> gpu_refs{0u};
         bool caller_held{false};
+        std::unique_ptr<ExternalBuffer> ext_buffer;
     };
 
 private:
@@ -73,6 +80,29 @@ private:
         bool mark_caller_held,
         bool mark_gpu_ref = false) noexcept;
 
+    std::mutex _ds_mtx;
+    VkDStorageExt *_ds_ext{nullptr};
+    uint64_t _ds_stream_handle{luisa::compute::invalid_resource_handle};
+    uint64_t _ds_event_handle{luisa::compute::invalid_resource_handle};
+    uint64_t _ds_fence_value{0u};
+    bool _ds_init_attempted{false};
+    std::unordered_map<std::string, std::pair<uint64_t, size_t>> _ds_file_cache;
+
+    [[nodiscard]] bool _ensure_dstorage_locked() noexcept;
+    [[nodiscard]] luisa::compute::AccelArchiveResult _open_or_get_ds_file(
+        luisa::string_view file_path,
+        bool bypass_os_cache,
+        bool cache_open_files,
+        std::unordered_map<std::string, std::pair<uint64_t, size_t>> &local_temp_files,
+        uint64_t &out_handle,
+        size_t &out_size) noexcept;
+    void _import_mesh_archive_batch_impl(
+        uint64_t stream_handle,
+        luisa::span<const luisa::compute::AccelArchiveBatchImportItem> items,
+        const luisa::compute::AccelArchiveImportOptions &options,
+        luisa::span<luisa::compute::AccelArchiveResult> out_results,
+        bool cache_open_files) noexcept;
+
     [[nodiscard]] std::shared_ptr<StagingSlot> _find_caller_pinned_slot(
         const void *ptr,
         size_t bytes,
@@ -117,6 +147,22 @@ public:
         const luisa::compute::AccelArchiveGeometryBinding &geometry_binding,
         luisa::span<const std::byte> archive_bytes,
         const luisa::compute::AccelArchiveImportOptions &options) noexcept override;
+
+    [[nodiscard]] luisa::compute::AccelArchiveResult import_mesh_archive_file(
+        uint64_t stream_handle,
+        uint64_t mesh_handle,
+        const luisa::compute::AccelArchiveMeshDesc &expected_desc,
+        const luisa::compute::AccelArchiveGeometryBinding &geometry_binding,
+        luisa::string_view file_path,
+        const luisa::compute::AccelArchiveImportOptions &options = {}) noexcept override;
+
+    void import_mesh_archive_batch(
+        uint64_t stream_handle,
+        luisa::span<const luisa::compute::AccelArchiveBatchImportItem> items,
+        const luisa::compute::AccelArchiveImportOptions &options,
+        luisa::span<luisa::compute::AccelArchiveResult> out_results) noexcept override;
+
+    void invalidate_cached_file(luisa::string_view file_path) noexcept override;
 };
 
 }// namespace lc::vk

@@ -3936,6 +3936,9 @@ Device::~Device() {
         // handle, so a shader destroyed later cannot touch it.
         _pipeline_cache.release(this);
     }
+    if (auto ite = _exts.find(AccelArchiveExt::name); ite != _exts.end()) {
+        _exts.erase(ite);
+    }
     _exts.clear();
     _default_file_io = nullptr;
 #ifndef LC_NO_HLSL_BUILTIN

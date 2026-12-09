@@ -48,6 +48,28 @@ public:
         luisa::span<const std::byte> archive_bytes,
         const AccelArchiveImportOptions &options) noexcept override;
 
+    [[nodiscard]] AccelArchiveResult import_mesh_archive_file(
+        uint64_t stream_handle,
+        uint64_t mesh_handle,
+        const AccelArchiveMeshDesc &expected_desc,
+        const AccelArchiveGeometryBinding &geometry_binding,
+        luisa::string_view file_path,
+        const AccelArchiveImportOptions &options = {}) noexcept override;
+
+    void import_mesh_archive_batch(
+        uint64_t stream_handle,
+        luisa::span<const AccelArchiveBatchImportItem> items,
+        const AccelArchiveImportOptions &options,
+        luisa::span<AccelArchiveResult> out_results) noexcept override;
+
+    void invalidate_cached_file(luisa::string_view file_path) noexcept override;
+
+    void release_mesh_blas_batch(
+        uint64_t stream_handle,
+        luisa::span<const uint64_t> mesh_handles) noexcept override;
+
+    void on_stream_destroy(void *dying_stream) noexcept;
+
 private:
     struct Impl;
     struct CompatInfo {
@@ -68,6 +90,20 @@ private:
         luisa::span<const std::byte> payload,
         uint64_t meta_unpacked_size,
         uint64_t &out_geom_size) const noexcept;
+
+    [[nodiscard]] AccelArchiveResult _check_compat_and_geom_header_prefix(
+        luisa::span<const std::byte> compat_blob,
+        luisa::span<const std::byte> payload_prefix,
+        uint64_t expected_payload_size,
+        uint64_t meta_unpacked_size,
+        uint64_t &out_geom_size) const noexcept;
+
+    void _import_mesh_archive_batch_impl(
+        uint64_t stream_handle,
+        luisa::span<const AccelArchiveBatchImportItem> items,
+        const AccelArchiveImportOptions &options,
+        luisa::span<AccelArchiveResult> out_results,
+        bool cache_open_files) noexcept;
 
     HIPDevice *_device{nullptr};
     luisa::string _device_fingerprint;

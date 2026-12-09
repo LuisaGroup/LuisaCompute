@@ -66,6 +66,22 @@ public:
         const AccelArchiveGeometryBinding &geometry_binding,
         luisa::string_view file_path,
         const AccelArchiveImportOptions &options) noexcept override;
+
+    void import_mesh_archive_batch(
+        uint64_t stream_handle,
+        luisa::span<const AccelArchiveBatchImportItem> items,
+        const AccelArchiveImportOptions &options,
+        luisa::span<AccelArchiveResult> out_results) noexcept override;
+
+    void invalidate_cached_file(luisa::string_view file_path) noexcept override {
+        _native->invalidate_cached_file(file_path);
+    }
+
+    void release_mesh_blas_batch(
+        uint64_t stream_handle,
+        luisa::span<const uint64_t> mesh_handles) noexcept override {
+        _native->release_mesh_blas_batch(stream_handle, mesh_handles);
+    }
 };
 
 }// namespace lc::validation
