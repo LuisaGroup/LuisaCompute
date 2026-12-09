@@ -7,11 +7,14 @@
 // - Variable declarations and type casting
 // - Constant values and shared memory
 // - Bindless array access
+// - Direct 2D/3D texture sampling with an explicit sampler filter and address mode
 
 #include "luisa/dsl/struct.h"
 #include "ut/ut.hpp"
 #include "test_device.h"
 #include <array>
+#include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <chrono>
 #include <numeric>
@@ -172,7 +175,7 @@ LUISA_TEMPLATE_STRUCT(LUISA_KEY_VALUE_PAIR_TEMPLATE, LUISA_KEY_VALUE_PAIR, key, 
     Constant int_consts = const_vector;
 
     // Main kernel definition demonstrating various DSL features
-    auto kernel_def = [&](BufferVar<float> buffer_float, Var<uint> count, Var<BindlessArray> heap, BufferVar<int3> b0, ImageVar<float> img2d, BufferVar<float4x4> b1, Var<ByteBuffer> bb, VolumeVar<float> vol3d) noexcept -> void {
+    auto kernel_def = [&](BufferVar<float> buffer_float, Var<uint> count, Var<BindlessArray> heap, BufferVar<int3> b0, ImageVar<float> img2d, BufferVar<float4x4> b1, Var<ByteBuffer> bb, VolumeVar<float> vol3d, ImageVar<float> img2d_sampled, VolumeVar<float> vol3d_sampled) noexcept -> void {
         using namespace dsl_literals;
 
         // Test volatile read/write operations on different buffer types
@@ -287,9 +290,35 @@ LUISA_TEMPLATE_STRUCT(LUISA_KEY_VALUE_PAIR_TEMPLATE, LUISA_KEY_VALUE_PAIR, key, 
         Var<float4> tex_val = img2d->read(img_coord);
         img2d->write(img_coord, tex_val + make_float4(0.1f));
 
+        // Texture operations: direct sampling with an explicit sampler filter and
+        // address mode (CallOp::TEXTURE2D_SAMPLE*). All four flavours are
+        // exercised: plain, explicit mip level, explicit gradients, and explicit
+        // gradients with a mip-level clamp. A dedicated sample-only texture is
+        // used because some backends refuse to bind one texture as both a
+        // sampled SRV and a storage UAV.
+        Var img_uv = make_float2(0.5f, 0.5f) + cast<float2>(img_coord) * 1.0e-4f;
+        Var img_dpdx = make_float2(1.0e-3f, 0.0f);
+        Var img_dpdy = make_float2(0.0f, 1.0e-3f);
+        Var sampled2d = img2d_sampled->sample(img_uv, SamplerFilter::POINT, SamplerAddress::EDGE);
+        sampled2d += img2d_sampled->sample(img_uv, cast<float>(dispatch_x() % 3u), SamplerFilter::LINEAR_POINT, SamplerAddress::REPEAT);
+        sampled2d += img2d_sampled->sample(img_uv, img_dpdx, img_dpdy, SamplerFilter::LINEAR_LINEAR, SamplerAddress::MIRROR);
+        sampled2d += img2d_sampled->sample(img_uv, img_dpdx, img_dpdy, 2.0f, SamplerFilter::POINT, SamplerAddress::ZERO);
+        tex_val += sampled2d;
+        img2d->write(img_coord, tex_val + make_float4(0.1f));
+
         // Texture operations: read 3D volume
         Var vol_coord = make_uint3(dispatch_x() % 256u, 0u, 0u);
         Var<float4> vol_val = vol3d->read(vol_coord);
+
+        // Texture operations: direct sampling of a volume (CallOp::TEXTURE3D_SAMPLE*)
+        Var vol_uvw = make_float3(0.5f) + cast<float3>(vol_coord) * 1.0e-4f;
+        Var vol_dpdx = make_float3(1.0e-3f, 0.0f, 0.0f);
+        Var vol_dpdy = make_float3(0.0f, 1.0e-3f, 0.0f);
+        Var sampled3d = vol3d_sampled->sample(vol_uvw, SamplerFilter::POINT, SamplerAddress::ZERO);
+        sampled3d += vol3d_sampled->sample(vol_uvw, cast<float>(dispatch_x() % 3u), SamplerFilter::LINEAR_POINT, SamplerAddress::EDGE);
+        sampled3d += vol3d_sampled->sample(vol_uvw, vol_dpdx, vol_dpdy, SamplerFilter::LINEAR_LINEAR, SamplerAddress::MIRROR);
+        sampled3d += vol3d_sampled->sample(vol_uvw, vol_dpdx, vol_dpdy, 2.0f, SamplerFilter::POINT, SamplerAddress::REPEAT);
+        vol_val += sampled3d;
         vol3d->write(vol_coord, vol_val + make_float4(0.1f));
     };
     auto t1 = clock.toc();
@@ -471,6 +500,160 @@ LUISA_TEMPLATE_STRUCT(LUISA_KEY_VALUE_PAIR_TEMPLATE, LUISA_KEY_VALUE_PAIR, key, 
         }
     }
     expect(all_correct) << "DSL callable, constant, struct, loop, branch, and switch results must match the host oracle";
+
+    // Direct texture sampling exposed by the image / volume expression API
+    // (`sample` with an explicit SamplerFilter + SamplerAddress, i.e.
+    // CallOp::TEXTURE2D_SAMPLE* / CallOp::TEXTURE3D_SAMPLE*). The 2D and 3D
+    // payloads are affine in texel coordinates, so hardware POINT fetches must
+    // reproduce the exact texel while hardware bilinear/trilinear filtering must
+    // reproduce the affine function evaluated at the texel-space position
+    // `uv * size - 0.5`. Gradients are only asserted on single-mip textures,
+    // where every backend must resolve to level 0.
+    {
+        constexpr uint32_t side = 4u;
+        constexpr float tolerance = 1.0e-3f;
+
+        auto texel2d = [](uint32_t x, uint32_t y) noexcept {
+            return make_float4(static_cast<float>(x + 1u) * 0.125f,
+                               static_cast<float>(y + 1u) * 0.125f,
+                               static_cast<float>((x << 2u) + y + 1u) * (1.0f / 64.0f),
+                               1.0f);
+        };
+        auto texel3d = [](uint32_t x, uint32_t y, uint32_t z) noexcept {
+            return make_float4(static_cast<float>(x + 1u) * 0.125f,
+                               static_cast<float>(y + 1u) * 0.125f,
+                               static_cast<float>(z + 1u) * 0.125f,
+                               1.0f);
+        };
+        // Affine payloads: bilinear/trilinear filtering equals the payload at
+        // the fractional texel-space position.
+        auto bilinear2d = [](float2 st) noexcept {
+            return make_float4((st.x + 1.0f) * 0.125f,
+                               (st.y + 1.0f) * 0.125f,
+                               (st.x * 4.0f + st.y + 1.0f) * (1.0f / 64.0f),
+                               1.0f);
+        };
+        auto trilinear3d = [](float3 st) noexcept {
+            return make_float4((st.x + 1.0f) * 0.125f,
+                               (st.y + 1.0f) * 0.125f,
+                               (st.z + 1.0f) * 0.125f,
+                               1.0f);
+        };
+
+        luisa::vector<float4> pixels2d(static_cast<size_t>(side) * side);
+        for (uint32_t y = 0u; y < side; ++y) {
+            for (uint32_t x = 0u; x < side; ++x) {
+                pixels2d[y * side + x] = texel2d(x, y);
+            }
+        }
+        luisa::vector<float4> voxels3d(static_cast<size_t>(side) * side * side);
+        for (uint32_t z = 0u; z < side; ++z) {
+            for (uint32_t y = 0u; y < side; ++y) {
+                for (uint32_t x = 0u; x < side; ++x) {
+                    voxels3d[(z * side + y) * side + x] = texel3d(x, y, z);
+                }
+            }
+        }
+        // Solid per-level colours make the selected mip level unambiguous.
+        const std::array<float4, 3u> mip_colors{
+            make_float4(0.9f, 0.1f, 0.1f, 1.0f),
+            make_float4(0.1f, 0.9f, 0.1f, 1.0f),
+            make_float4(0.1f, 0.1f, 0.9f, 1.0f)};
+
+        auto image = device.create_image<float>(PixelStorage::FLOAT4, make_uint2(side), 1u);
+        auto mip_image = device.create_image<float>(PixelStorage::FLOAT4, make_uint2(side), 3u);
+        auto volume = device.create_volume<float>(PixelStorage::FLOAT4, make_uint3(side), 1u);
+        // Sampled through the captured-resource proxy instead of a kernel argument.
+        auto captured_image = device.create_image<float>(PixelStorage::FLOAT4, make_uint2(side), 1u);
+
+        // POINT at 0.375 * 4 == 1.5 fetches texel 1; -0.125 * 4 == -0.5 and
+        // 1.125 * 4 == 4.5 fall outside the image and exercise the address mode.
+        constexpr auto point_uv = make_float2(0.375f, 0.375f);
+        constexpr auto border_uv = make_float2(-0.125f, 1.125f);
+        constexpr auto linear_uv = make_float2(0.3125f, 0.3125f);// texel space (0.75, 0.75)
+        constexpr auto center_uv = make_float2(0.5f, 0.5f);
+        constexpr auto point_uvw = make_float3(0.375f);
+        constexpr auto linear_uvw = make_float3(0.3125f);
+        constexpr auto grad_uv_dx = make_float2(0.125f, 0.0f);
+        constexpr auto grad_uv_dy = make_float2(0.0f, 0.125f);
+        constexpr auto grad_uvw_dx = make_float3(0.125f, 0.0f, 0.0f);
+        constexpr auto grad_uvw_dy = make_float3(0.0f, 0.125f, 0.0f);
+
+        constexpr auto output_count = 15u;
+        Kernel1D sample_kernel = [&](ImageFloat img, ImageFloat mip_img, VolumeFloat vol,
+                                     BufferFloat4 out) noexcept {
+            // 2D: plain sample, explicit level, explicit gradients, gradients + level
+            out.write(0u, img.sample(point_uv, SamplerFilter::POINT, SamplerAddress::EDGE));
+            out.write(1u, img.sample(linear_uv, SamplerFilter::LINEAR_LINEAR, SamplerAddress::EDGE));
+            out.write(2u, img.sample(border_uv, SamplerFilter::POINT, SamplerAddress::EDGE));
+            out.write(3u, img.sample(border_uv, SamplerFilter::POINT, SamplerAddress::REPEAT));
+            out.write(4u, img.sample(point_uv, 0.0f, SamplerFilter::POINT, SamplerAddress::EDGE));
+            out.write(5u, img.sample(point_uv, grad_uv_dx, grad_uv_dy, SamplerFilter::POINT, SamplerAddress::EDGE));
+            out.write(6u, img.sample(point_uv, grad_uv_dx, grad_uv_dy, 0.0f, SamplerFilter::POINT, SamplerAddress::EDGE));
+            // 2D mip chain: explicit level selection
+            out.write(7u, mip_img.sample(center_uv, 1.0f, SamplerFilter::POINT, SamplerAddress::EDGE));
+            out.write(8u, mip_img.sample(center_uv, 2.0f, SamplerFilter::POINT, SamplerAddress::EDGE));
+            // 3D: plain sample, explicit level, explicit gradients, gradients + level
+            out.write(9u, vol.sample(point_uvw, SamplerFilter::POINT, SamplerAddress::EDGE));
+            out.write(10u, vol.sample(linear_uvw, SamplerFilter::LINEAR_LINEAR, SamplerAddress::EDGE));
+            out.write(11u, vol.sample(point_uvw, 0.0f, SamplerFilter::POINT, SamplerAddress::EDGE));
+            out.write(12u, vol.sample(point_uvw, grad_uvw_dx, grad_uvw_dy, SamplerFilter::POINT, SamplerAddress::EDGE));
+            out.write(13u, vol.sample(point_uvw, grad_uvw_dx, grad_uvw_dy, 0.0f, SamplerFilter::POINT, SamplerAddress::EDGE));
+            // The same API is reachable on a captured host resource through the
+            // `Image<T>::operator->` proxy.
+            out.write(14u, captured_image->sample(point_uv, SamplerFilter::POINT, SamplerAddress::EDGE));
+        };
+
+        luisa::vector<float4> mip1(4u, mip_colors[1u]);
+        luisa::vector<float4> mip2(1u, mip_colors[2u]);
+
+        auto out = device.create_buffer<float4>(output_count);
+        std::array<float4, output_count> host{};
+        auto shader = device.compile(sample_kernel);
+        stream << image.copy_from(luisa::span{pixels2d})
+               << captured_image.copy_from(luisa::span{pixels2d})
+               << mip_image.view(0u).copy_from(luisa::span{pixels2d})
+               << mip_image.view(1u).copy_from(luisa::span{mip1})
+               << mip_image.view(2u).copy_from(luisa::span{mip2})
+               << volume.copy_from(luisa::span{voxels3d})
+               << shader(image, mip_image, volume, out).dispatch(1u)
+               << out.copy_to(luisa::span{host})
+               << synchronize();
+
+        const auto texel_1_1 = texel2d(1u, 1u);
+        std::array<float4, output_count> expected{};
+        expected[0u] = texel_1_1;
+        expected[1u] = bilinear2d(make_float2(linear_uv.x * static_cast<float>(side) - 0.5f,
+                                              linear_uv.y * static_cast<float>(side) - 0.5f));
+        expected[2u] = texel2d(0u, 3u);// EDGE clamps (-1, 4) to (0, 3)
+        expected[3u] = texel2d(3u, 0u);// REPEAT wraps (-1, 4) to (3, 0)
+        expected[4u] = texel_1_1;
+        expected[5u] = texel_1_1;
+        expected[6u] = texel_1_1;
+        expected[7u] = mip_colors[1u];
+        expected[8u] = mip_colors[2u];
+        expected[9u] = texel3d(1u, 1u, 1u);
+        expected[10u] = trilinear3d(make_float3(linear_uvw.x * static_cast<float>(side) - 0.5f));
+        expected[11u] = texel3d(1u, 1u, 1u);
+        expected[12u] = texel3d(1u, 1u, 1u);
+        expected[13u] = texel3d(1u, 1u, 1u);
+        expected[14u] = texel_1_1;// captured-resource proxy path
+
+        for (auto i = 0u; i < output_count; ++i) {
+            auto d = host[i] - expected[i];
+            auto error = std::max(std::max(std::abs(d.x), std::abs(d.y)),
+                                  std::max(std::abs(d.z), std::abs(d.w)));
+            if (error > tolerance) {
+                LUISA_WARNING("Texture sample mismatch at {}: "
+                              "got ({}, {}, {}, {}), "
+                              "expected ({}, {}, {}, {}).",
+                              i, host[i].x, host[i].y, host[i].z, host[i].w,
+                              expected[i].x, expected[i].y, expected[i].z, expected[i].w);
+                all_correct = false;
+            }
+        }
+        expect(all_correct) << "image/volume `sample` must honor the sampler filter, address mode, mip level, and gradients";
+    }
     return all_correct ? 0 : 1;
 }
 int main(int argc, char *argv[]) {

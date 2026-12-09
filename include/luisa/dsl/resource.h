@@ -43,6 +43,20 @@ template<typename T>
     requires is_custom_struct_v<T>
 struct BufferExprAsAtomic<T> {};
 
+/// Constant expression for the `filter` argument of the direct texture
+/// sampling call ops (CallOp::TEXTURE{,2D,3D}_SAMPLE*).
+[[nodiscard]] inline const Expression *sampler_filter_literal(SamplerFilter filter) noexcept {
+    return FunctionBuilder::current()->literal(
+        Type::of<uint>(), static_cast<uint>(filter));
+}
+
+/// Constant expression for the `address` argument of the direct texture
+/// sampling call ops (CallOp::TEXTURE{,2D,3D}_SAMPLE*).
+[[nodiscard]] inline const Expression *sampler_address_literal(SamplerAddress address) noexcept {
+    return FunctionBuilder::current()->literal(
+        Type::of<uint>(), static_cast<uint>(address));
+}
+
 }// namespace detail
 
 /// Class of Expr<Buffer<T>>
@@ -253,6 +267,60 @@ public:
                     {_expression, uv.expression()}));
     };
 
+    /// Sample at (u, v) with the given sampler filter and address mode
+    [[nodiscard]] auto sample(Expr<float2> uv,
+                              SamplerFilter filter,
+                              SamplerAddress address) const noexcept {
+        auto f = detail::FunctionBuilder::current();
+        return def<float4>(
+            f->call(Type::of<float4>(), CallOp::TEXTURE2D_SAMPLE,
+                    {_expression, uv.expression(),
+                     detail::sampler_filter_literal(filter),
+                     detail::sampler_address_literal(address)}));
+    }
+
+    /// Sample at (u, v) at mip level with the given sampler filter and address mode
+    [[nodiscard]] auto sample(Expr<float2> uv,
+                              Expr<float> level,
+                              SamplerFilter filter,
+                              SamplerAddress address) const noexcept {
+        auto f = detail::FunctionBuilder::current();
+        return def<float4>(
+            f->call(Type::of<float4>(), CallOp::TEXTURE2D_SAMPLE_LEVEL,
+                    {_expression, uv.expression(), level.expression(),
+                     detail::sampler_filter_literal(filter),
+                     detail::sampler_address_literal(address)}));
+    }
+
+    /// Sample at (u, v) with explicit gradients dpdx/dpdy and the given sampler filter and address mode
+    [[nodiscard]] auto sample(Expr<float2> uv,
+                              Expr<float2> dpdx, Expr<float2> dpdy,
+                              SamplerFilter filter,
+                              SamplerAddress address) const noexcept {
+        auto f = detail::FunctionBuilder::current();
+        return def<float4>(
+            f->call(Type::of<float4>(), CallOp::TEXTURE2D_SAMPLE_GRAD,
+                    {_expression, uv.expression(),
+                     dpdx.expression(), dpdy.expression(),
+                     detail::sampler_filter_literal(filter),
+                     detail::sampler_address_literal(address)}));
+    }
+
+    /// Sample at (u, v) with explicit gradients dpdx/dpdy and a mip-level clamp
+    [[nodiscard]] auto sample(Expr<float2> uv,
+                              Expr<float2> dpdx, Expr<float2> dpdy,
+                              Expr<float> min_mip,
+                              SamplerFilter filter,
+                              SamplerAddress address) const noexcept {
+        auto f = detail::FunctionBuilder::current();
+        return def<float4>(
+            f->call(Type::of<float4>(), CallOp::TEXTURE2D_SAMPLE_GRAD_LEVEL,
+                    {_expression, uv.expression(),
+                     dpdx.expression(), dpdy.expression(), min_mip.expression(),
+                     detail::sampler_filter_literal(filter),
+                     detail::sampler_address_literal(address)}));
+    }
+
     /// Write T4 at (u, v)
     void write(Expr<uint2> uv, Expr<Vector<T, 4>> value) const noexcept {
         detail::FunctionBuilder::current()->call(
@@ -314,6 +382,60 @@ public:
                 Type::of<Vector<T, 4>>(), CallOp::TEXTURE_READ,
                 {_expression, uvw.expression()}));
     };
+
+    /// Sample at (u, v, w) with the given sampler filter and address mode
+    [[nodiscard]] auto sample(Expr<float3> uvw,
+                              SamplerFilter filter,
+                              SamplerAddress address) const noexcept {
+        auto f = detail::FunctionBuilder::current();
+        return def<float4>(
+            f->call(Type::of<float4>(), CallOp::TEXTURE3D_SAMPLE,
+                    {_expression, uvw.expression(),
+                     detail::sampler_filter_literal(filter),
+                     detail::sampler_address_literal(address)}));
+    }
+
+    /// Sample at (u, v, w) at mip level with the given sampler filter and address mode
+    [[nodiscard]] auto sample(Expr<float3> uvw,
+                              Expr<float> level,
+                              SamplerFilter filter,
+                              SamplerAddress address) const noexcept {
+        auto f = detail::FunctionBuilder::current();
+        return def<float4>(
+            f->call(Type::of<float4>(), CallOp::TEXTURE3D_SAMPLE_LEVEL,
+                    {_expression, uvw.expression(), level.expression(),
+                     detail::sampler_filter_literal(filter),
+                     detail::sampler_address_literal(address)}));
+    }
+
+    /// Sample at (u, v, w) with explicit gradients dpdx/dpdy and the given sampler filter and address mode
+    [[nodiscard]] auto sample(Expr<float3> uvw,
+                              Expr<float3> dpdx, Expr<float3> dpdy,
+                              SamplerFilter filter,
+                              SamplerAddress address) const noexcept {
+        auto f = detail::FunctionBuilder::current();
+        return def<float4>(
+            f->call(Type::of<float4>(), CallOp::TEXTURE3D_SAMPLE_GRAD,
+                    {_expression, uvw.expression(),
+                     dpdx.expression(), dpdy.expression(),
+                     detail::sampler_filter_literal(filter),
+                     detail::sampler_address_literal(address)}));
+    }
+
+    /// Sample at (u, v, w) with explicit gradients dpdx/dpdy and a mip-level clamp
+    [[nodiscard]] auto sample(Expr<float3> uvw,
+                              Expr<float3> dpdx, Expr<float3> dpdy,
+                              Expr<float> min_mip,
+                              SamplerFilter filter,
+                              SamplerAddress address) const noexcept {
+        auto f = detail::FunctionBuilder::current();
+        return def<float4>(
+            f->call(Type::of<float4>(), CallOp::TEXTURE3D_SAMPLE_GRAD_LEVEL,
+                    {_expression, uvw.expression(),
+                     dpdx.expression(), dpdy.expression(), min_mip.expression(),
+                     detail::sampler_filter_literal(filter),
+                     detail::sampler_address_literal(address)}));
+    }
 
     /// Write T4 at (u, v, w)
     void write(Expr<uint3> uvw, Expr<Vector<T, 4>> value) const noexcept {
@@ -755,6 +877,18 @@ public:
     [[nodiscard]] auto read(Expr<uint2> uv) const noexcept {
         return Expr<T>{_img}.read(uv);
     }
+    [[nodiscard]] auto sample(Expr<float2> uv, SamplerFilter filter, SamplerAddress address) const noexcept {
+        return Expr<T>{_img}.sample(uv, filter, address);
+    }
+    [[nodiscard]] auto sample(Expr<float2> uv, Expr<float> level, SamplerFilter filter, SamplerAddress address) const noexcept {
+        return Expr<T>{_img}.sample(uv, level, filter, address);
+    }
+    [[nodiscard]] auto sample(Expr<float2> uv, Expr<float2> dpdx, Expr<float2> dpdy, SamplerFilter filter, SamplerAddress address) const noexcept {
+        return Expr<T>{_img}.sample(uv, dpdx, dpdy, filter, address);
+    }
+    [[nodiscard]] auto sample(Expr<float2> uv, Expr<float2> dpdx, Expr<float2> dpdy, Expr<float> min_mip, SamplerFilter filter, SamplerAddress address) const noexcept {
+        return Expr<T>{_img}.sample(uv, dpdx, dpdy, min_mip, filter, address);
+    }
     template<typename V>
     void write(Expr<uint2> uv, V &&value) const noexcept {
         Expr<T>{_img}.write(uv, std::forward<V>(value));
@@ -776,6 +910,18 @@ public:
 public:
     [[nodiscard]] auto read(Expr<uint3> uv) const noexcept {
         return Expr<T>{_img}.read(uv);
+    }
+    [[nodiscard]] auto sample(Expr<float3> uvw, SamplerFilter filter, SamplerAddress address) const noexcept {
+        return Expr<T>{_img}.sample(uvw, filter, address);
+    }
+    [[nodiscard]] auto sample(Expr<float3> uvw, Expr<float> level, SamplerFilter filter, SamplerAddress address) const noexcept {
+        return Expr<T>{_img}.sample(uvw, level, filter, address);
+    }
+    [[nodiscard]] auto sample(Expr<float3> uvw, Expr<float3> dpdx, Expr<float3> dpdy, SamplerFilter filter, SamplerAddress address) const noexcept {
+        return Expr<T>{_img}.sample(uvw, dpdx, dpdy, filter, address);
+    }
+    [[nodiscard]] auto sample(Expr<float3> uvw, Expr<float3> dpdx, Expr<float3> dpdy, Expr<float> min_mip, SamplerFilter filter, SamplerAddress address) const noexcept {
+        return Expr<T>{_img}.sample(uvw, dpdx, dpdy, min_mip, filter, address);
     }
     template<typename V>
     void write(Expr<uint3> uv, V &&value) const noexcept {
