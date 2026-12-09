@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdlib>
 #include <limits>
 #include <utility>
@@ -320,7 +321,8 @@ private:
             _shader_infos.back().stage);
     }
 
-    void _create_shader(Device &device, const Coro &coro) {
+    void _create_shader(Device &device, const Coro &coro,
+                        luisa::span<const std::pair<luisa::string_view, uint>> register_limits) {
         _shader_structure_hashes.clear();
         _shader_infos.clear();
         auto nc = coro.subroutine_count();
@@ -990,17 +992,28 @@ private:
             auto option = detail::coro_scheduler_shader_option(
                 _config.shader_option,
                 luisa::format("wavefront_resume_{}", i));
-            if (option.max_registers == 0u && coro.graph().node(i).name == "trace") {
-                if (const auto *trace_regs = std::getenv("LUISA_CORO_TRACE_MAX_REGISTERS")) {
+            const auto &node_name = coro.graph().node(i).name;
+            auto limit = std::find_if(register_limits.begin(), register_limits.end(),
+                                      [&](const auto &entry) { return entry.first == node_name; });
+            if (limit != register_limits.end()) {
+                LUISA_ASSERT(limit->second <= 255u, "Invalid register limit for '{}'.", node_name);
+                if (limit->second != 0u) {
+                    option.max_registers = limit->second;
+                }
+            } else if (option.max_registers == 0u && node_name == "trace") {
+                if (const auto *value = std::getenv("LUISA_CORO_TRACE_MAX_REGISTERS")) {
                     char *end = nullptr;
-                    const auto v = std::strtoul(trace_regs, &end, 10);
-                    if (end != trace_regs && *end == '\0' && v > 0ul && v <= 255ul) {
+                    const auto v = std::strtoul(value, &end, 10);
+                    if (end != value && *end == '\0' && v > 0ul && v <= 255ul) {
                         option.max_registers = static_cast<uint>(v);
                     }
                 }
             }
             auto stage = luisa::format("wavefront_resume_{}/{}", i,
                                        coro.graph().node(i).name);
+            if (std::getenv("LUISA_CUDA_REPORT_OCCUPANCY") != nullptr) {
+                LUISA_INFO("Wavefront stage '{}' max_registers={}.", stage, option.max_registers);
+            }
             if (_config.shader_compile_threads <= 1u) {
                 _resume_kernels[i] = _compile_shader(
                     device, k_cont, std::move(option), std::move(stage));
@@ -2919,7 +2932,8 @@ public:
         return {_shader_infos.data(), _shader_infos.size()};
     }
 
-    WavefrontCoroScheduler(Device &device, const Coro &coro, const Config &config) noexcept
+    WavefrontCoroScheduler(Device &device, const Coro &coro, const Config &config,
+                           luisa::span<const std::pair<luisa::string_view, uint>> register_limits = {}) noexcept
         : _config{config}, _device{&device} {
         LUISA_ASSERT(_config.thread_count != 0u,
                      "Wavefront coroutine frame capacity must be positive.");
@@ -2939,7 +2953,7 @@ public:
                 _config.incremental_continuation_counts,
             "Fused wavefront continuation counts require incremental "
             "continuation accounting.");
-        _create_shader(device, coro);
+        _create_shader(device, coro, register_limits);
     }
     WavefrontCoroScheduler(Device &device, const Coro &coro) noexcept
         : WavefrontCoroScheduler{device, coro, Config{}} {}
