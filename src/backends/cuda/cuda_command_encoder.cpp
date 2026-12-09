@@ -865,7 +865,11 @@ void CUDACommandEncoder::_flush_dstorage_copies() noexcept {
     // for ~21 GB/s zero-CPU-copy throughput.  When batching is unavailable,
     // extend the gather cap to 16 KiB to offset ~6 us/copy WDDM overhead.
     size_t const gather_max_entry_size = batch_usable ? (8ull * 1024ull) : (16ull * 1024ull);
-    constexpr size_t kGatherChunkSize = 4ull * 1024ull * 1024ull;
+    // A gather slice is filled on the CPU and only then handed to an
+    // asynchronous HtoD copy, so a small slice lets the DMA of slice k run
+    // while slice k + 1 is filled.  At 4 MiB the 4 KiB-fragment case (4 MiB
+    // of payload) fitted in exactly one slice and stayed a serial fill + DMA.
+    constexpr size_t kGatherChunkSize = 1ull * 1024ull * 1024ull;
 
     auto gatherable = [&copies, gather_max_entry_size](size_t i) noexcept {
         return copies[i].size <= gather_max_entry_size &&

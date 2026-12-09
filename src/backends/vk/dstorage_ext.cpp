@@ -15,12 +15,6 @@
 #include <thread>
 #include <vector>
 #include <luisa/core/intrin.h>
-// Vulkan can include Xlib first, whose None macro collides with marl::Task::Flags::None.
-// Hide it for both the direct and transitive marl includes, then restore it.
-#pragma push_macro("None")
-#undef None
-#include <luisa/core/fiber.h>
-#pragma pop_macro("None")
 #include <luisa/core/magic_enum.h>
 #include <luisa/runtime/rhi/pixel.h>
 // `StreamSignalEventCommand` signals the staging ring's timeline event in the very
@@ -653,6 +647,13 @@ bool VkImportedHostBuffer::try_import(Device *device, const void *ptr, size_t si
 //
 // Threads are started lazily by the first job that actually needs them, so a stream
 // that only ever copies a few KiB spawns nothing.
+//
+// This pool is the *only* executor, also when a marl fiber scheduler
+// (`luisa::fiber`) is bound on the calling thread: one `fiber::schedule` per flushed
+// slot pays a scheduler hop for every slot of a burst, and 8 fibers measured 14.5 ms
+// on the 256 MiB disk case against 10.4 ms for eight dedicated threads.  Over 40
+// alternating runs per arm the fiber executor put 12 of its runs into the >11.2 ms
+// mode of that case, this pool none (an earlier 50-pair sweep measured 25 against 6).
 
 /// Upper bound of `LUISA_VK_DSTORAGE_COPY_THREADS`.
 constexpr uint32_t kMaxCopyThreads = 16u;
@@ -668,18 +669,6 @@ constexpr uint32_t kMaxCopyThreads = 16u;
 /// 3.03 ms, `multifile` 0.80 vs 0.85 ms).  Past eight the fill saturates the memory
 /// fabric again (12 threads measure equal to 8 within noise).
 constexpr uint32_t kDefaultCopyThreads = 8u;
-/// Threads used as the `LUISA_VK_DSTORAGE_COPY_THREADS` default when the marl
-/// fiber scheduler (`luisa::fiber`) is active, instead of
-/// `kDefaultCopyThreads`.
-///
-/// Two - the calling thread plus one fiber: fanning 8 fibers across all
-/// hardware threads for a ~150 us 4 MiB slot bounces the `cached` staging
-/// ring's lines across CCD L3 slices and piles onto the marl wake-up path,
-/// which measured 12.3-14.5 ms on the 256 MiB disk case against 10.38 ms with
-/// caller + 1 fiber.  The dedicated `std::thread` pool keeps
-/// `kDefaultCopyThreads`: its workers spin on one published job at a time and
-/// never pay the scheduler hop.
-constexpr uint32_t kDefaultFiberCopyThreads = 2u;
 /// Staged bytes of a whole `dispatch()` below which the batch is copied inline by the
 /// calling thread, and `LUISA_VK_DSTORAGE_PARALLEL_KB`'s default.
 ///
@@ -696,6 +685,16 @@ constexpr uint32_t kDefaultFiberCopyThreads = 2u;
 /// request (0.4% of a slot) still stays inline.  0 disables the deferred path
 /// entirely.
 constexpr size_t kDefaultParallelKb = 1024u;
+/// Smallest adaptive flush unit of a `dispatch()`, i.e. the lower clamp of the
+/// per-dispatch submission granularity (see the gate in `dispatch()`).
+///
+/// A batch whose buffer destinations are spread over the ring submits partially filled
+/// slots, so the DMA of one unit overlaps the host fill of the next one instead of the
+/// batch being "fill a slot, then DMA it".  The unit has to stay a real DMA burst (one
+/// submission is only ~1 us, and a shorter unit also shortens the DMA that is in
+/// flight), and 256 KiB is the smallest ring slot a stream can be configured with, so
+/// the unit never drops below the smallest legal slot geometry.
+constexpr size_t kMinAdaptiveFlushBytes = 256ull << 10;
 /// How long a worker keeps spinning for the next generation before it blocks. Two
 /// milliseconds covers the gap between two slots of a 16-slot burst many times
 /// over, and costs nothing once the burst ends (the worker then sleeps on the
@@ -711,26 +710,16 @@ constexpr uint32_t kPollPauses = 8u;
 /// removes the QPC overhead from the hot poll loop entirely.
 constexpr uint32_t kPollsPerClockCheck = 64u;
 
-/// True when a marl fiber scheduler (`luisa::fiber::scheduler`) is bound on the
-/// current thread.
-[[nodiscard]] bool fiber_scheduler_enabled() noexcept {
-    return marl::Scheduler::get() != nullptr;
-}
-
 /// Default of `LUISA_VK_DSTORAGE_COPY_THREADS`, capped by the machine: the calling
 /// thread already does one share of every job, so the default is half the hardware
 /// threads (the copy is bandwidth-bound, and leaving the other half to the driver,
 /// the validation layer and the OS keeps the fill from being descheduled) clamped to
-/// `kDefaultCopyThreads` - or to `kDefaultFiberCopyThreads` when the marl fiber
-/// scheduler is active - and a single-core host must not spawn a worker at all
+/// `kDefaultCopyThreads` - and a single-core host must not spawn a worker at all
 /// (that would only steal cycles from the one core doing the copies).
 [[nodiscard]] uint32_t default_copy_threads() noexcept {
-    auto const fiber = fiber_scheduler_enabled();
-    auto const hw = fiber ? luisa::fiber::worker_thread_count() :
-                            std::thread::hardware_concurrency();
+    auto const hw = std::thread::hardware_concurrency();
     if (hw == 0u) { return 1u; }
-    return std::clamp(hw / 2u, 1u,
-                      fiber ? kDefaultFiberCopyThreads : kDefaultCopyThreads);
+    return std::clamp(hw / 2u, 1u, kDefaultCopyThreads);
 }
 
 /// `LUISA_VK_DSTORAGE_COPY_THREADS` (1 = purely inline, no worker threads).
@@ -796,8 +785,6 @@ private:
 
     void _ensure_workers() noexcept;
     void _worker_main(uint32_t index) noexcept;
-    void _run_fiber(std::byte *base, StagingCopyTask const *tasks,
-                    WorkerSlice const *slices) noexcept;
 
 public:
     explicit CopyWorkerPool(uint32_t thread_count) noexcept
@@ -888,45 +875,12 @@ void CopyWorkerPool::_worker_main(uint32_t index) noexcept {
     }
 }
 
-void CopyWorkerPool::_run_fiber(std::byte *base, StagingCopyTask const *tasks,
-                                WorkerSlice const *slices) noexcept {
-    if (luisa::fiber::worker_thread_count() == 0u) {
-        for (auto i = uint32_t{0u}; i < _thread_count; ++i) {
-            copy_slice(base, tasks, slices[i]);
-        }
-        return;
-    }
-    uint32_t active = 0u;
-    for (auto i = uint32_t{1u}; i < _thread_count; ++i) {
-        if (slices[i].begin < slices[i].end) { ++active; }
-    }
-    if (active == 0u) {
-        copy_slice(base, tasks, slices[0]);
-        return;
-    }
-    luisa::fiber::counter wg{active};
-    for (auto i = uint32_t{1u}; i < _thread_count; ++i) {
-        auto const slice = slices[i];
-        if (slice.begin >= slice.end) { continue; }
-        luisa::fiber::schedule([base, tasks, slice, wg]() noexcept {
-            copy_slice(base, tasks, slice);
-            wg.done();
-        });
-    }
-    copy_slice(base, tasks, slices[0]);
-    wg.wait();
-}
-
 void CopyWorkerPool::run(std::byte *base, StagingCopyTask const *tasks,
                          WorkerSlice const *slices) noexcept {
     // Single-threaded pool: the whole job is this thread's slice, and there is nothing
     // to publish (no worker can ever be woken).
     if (_thread_count <= 1u) {
         copy_slice(base, tasks, slices[0]);
-        return;
-    }
-    if (fiber_scheduler_enabled()) {
-        _run_fiber(base, tasks, slices);
         return;
     }
     std::lock_guard run_lock{_run_mtx};
@@ -1913,6 +1867,9 @@ VkDStorageStream::StagingSlot &VkDStorageStream::_acquire_slot() noexcept {
         slot.pending_fence = 0u;
         slot.pending_marker = 0u;
     }
+    // Whatever the previous owner submitted retired above (or never existed), and the
+    // next dispatch fills this slot from offset 0 again.
+    slot.submitted = 0u;
     return slot;
 }
 
@@ -2183,6 +2140,12 @@ void VkDStorageStream::_flush_slot(
     // always before `flush_range` publishes them.
     _materialize_slot_copies(slot);
     if (!has_copies && !has_callbacks) { return; }
+    // `slot_used` is this slot's cumulative watermark, so the bytes carried by *this*
+    // submission - what it accounts as backlog and what the host has to publish - start
+    // where the slot's previous submission ended (`slot.submitted`, 0 for the first one).
+    // Everything below uses that range instead of the whole used prefix.
+    auto const flush_begin = slot.submitted;
+    auto const flush_bytes = slot_used - flush_begin;
     luisa::vector<luisa::move_only_function<void()>> callbacks;
     if (has_callbacks) {
         callbacks = std::move(*final_callbacks);
@@ -2196,10 +2159,14 @@ void VkDStorageStream::_flush_slot(
             return;
         }
         // ---- direct transfer-queue submission ----------------------------------
-        // Publish the host writes to the device before the copies are submitted
-        // (a no-op for HOST_COHERENT staging memory, which is decided once at
-        // allocation time).
-        slot.buffer->flush_range(0u, slot_used);
+        // Publish the host writes of *this* submission to the device before the copies
+        // are submitted (a no-op for HOST_COHERENT staging memory, which is decided once
+        // at allocation time).  Only the range added since this slot's previous
+        // submission is published - the bytes below it have not changed since their own
+        // flush, and a non-coherent VMA flush rounds the range out to the atom size
+        // anyway, so at most one shared atom is written back with the values it already
+        // holds.
+        slot.buffer->flush_range(flush_begin, slot_used);
         auto const acquired = _acquire_cmd();
         auto const cb = acquired.cmd;
         // No explicit `vkResetCommandBuffer`: the pool carries
@@ -2279,24 +2246,27 @@ void VkDStorageStream::_flush_slot(
             dst_max_end = std::max(dst_max_end, copy.dst_offset + copy.size);
         }
         flush_regions();
-        auto const staged_bytes = static_cast<uint64_t>(slot_used);
+        auto const staged_bytes = static_cast<uint64_t>(flush_bytes);
         auto const staged_requests = static_cast<uint32_t>(_pending_copies.size());
         _pending_copies.clear();
         // A staged submission reads only the staging slot, and its bytes were
         // copied on the host *before* the submit, so no source is retained here;
         // only the backlog counters are updated.
         _submit_direct_cmd(cb, acquired.index, &slot, staged_bytes, staged_requests);
-        // The stream's timeline now holds that submission's signal value, so this
-        // waits for exactly this batch before running the callbacks.
+        // Recorded, so the next submission of this slot starts where this one ended.
+        slot.submitted = slot_used;
+        // The stream's timeline now holds that submission's signal value, so this waits
+        // for exactly this batch before running the callbacks.
         _run_callbacks_after_drain(callbacks);
         return;
     }
     // ---- fallback: the internal COPY stream records and submits ----------------
     luisa::vector<luisa::unique_ptr<Command>> batch_cmds;
     if (has_copies) {
-        // Publish the host writes to the device before the copies are submitted
-        // (a no-op for HOST_COHERENT staging memory).
-        slot.buffer->flush_range(0u, slot_used);
+        // Publish the host writes of this submission to the device (a no-op for
+        // HOST_COHERENT staging memory); like the direct path, only the range added since
+        // this slot's previous submission.
+        slot.buffer->flush_range(flush_begin, slot_used);
         batch_cmds.reserve(_pending_copies.size() + 1u);
         for (auto const &copy : _pending_copies) {
             batch_cmds.emplace_back(luisa::make_unique<BufferCopyCommand>(
@@ -2319,6 +2289,9 @@ void VkDStorageStream::_flush_slot(
             vstd::span<const luisa::unique_ptr<Command>>{
                 batch_cmds.data(), batch_cmds.size()},
             std::move(callbacks), {}, /*inqueue_limit=*/false);
+        // Recorded, so the next submission of this slot starts here (unchanged when
+        // this flush only carried callbacks and submitted nothing).
+        slot.submitted = slot_used;
         if (has_copies && _ring_event_handle == 0u) {
             // Without a timeline value there is no way to tell when this slot is
             // free again, so fall back to waiting for the stream right away.
@@ -2824,6 +2797,90 @@ for (auto &&item : items) {
     bool const defer_copies =
         _copy_threads > 1u && _parallel_threshold != 0u &&
         total_buffer_bytes >= _parallel_threshold;
+    // ---- adaptive submission granularity ----------------------------------
+    // A batch that stages much less than one ring slot (e.g. 1024 x 4 KiB = 4 MiB into a
+    // 4 MiB slot) used to fill the slot and submit it once, so its host fill and its DMA
+    // never overlapped.  Where the split below cannot be observed, `flush_unit` lowers the
+    // flush point so a partially filled slot is submitted while the host keeps filling the
+    // next unit of the same slot; slot allocation, ring geometry, alignment, deferred-copy
+    // materialisation, the flush/record/submit order and the retirement rules are
+    // unchanged.
+    //
+    // The invariant: two copies issued by *different* submissions must never write the same
+    // destination byte.  Vulkan orders the submissions of a queue, but overlapping
+    // destination ranges across two submissions have no defined result, and
+    // `order_overlapping_batch` can only serialise overlaps within one submission.
+    //
+    // So this conservative gate has to hold for the whole dispatch: every participating
+    // request (not skipped/cancelled, non-zero transfer) is an uncompressed
+    // `BufferRequest`; all of them address one destination buffer whose ranges are
+    // ascending and pairwise disjoint; and (belt and braces) they carry one uniform
+    // ordering promise - the disjointness proof already makes those flags unobservable, so
+    // that check only keeps the accepted set small and reviewable.  Anything else keeps
+    // `flush_unit == _slot_size`, i.e. the historical one-submission-per-slot behaviour
+    // byte for byte.  The walk runs at the first slot acquisition (so a dispatch that
+    // stages nothing never runs it) and is skipped when the unit would clamp to the slot
+    // size; a rejected batch pays one O(items) walk and nothing else.
+    size_t flush_unit = _slot_size;
+    bool flush_unit_ready = false;
+    // The unit is resolved at the first slot acquisition below, so a dispatch that
+    // stages nothing (every zero-copy memory source, texture upload, mip chain or host
+    // destination) never pays for the walk over the items.
+    auto resolve_flush_unit = [&]() noexcept {
+        flush_unit_ready = true;
+        // Skipped when the computed share cannot be smaller than one slot, i.e. when
+        // ceil(total / slots) >= slot size: the clamp would only return the slot size.  The
+        // bound is exact (one byte less still rounds up to the slot size), and the product
+        // cannot overflow (_ring_slot_count <= 16, _slot_size <= 16 MiB).
+        if (total_buffer_bytes > _ring_slot_count * _slot_size - _ring_slot_count) { return; }
+        uint64_t dst_handle = 0u;
+        size_t dst_end = 0u;
+        bool first = true;
+        bool any_ordered = false;
+        bool any_unordered = false;
+        bool safe = total_buffer_bytes != 0u;
+        for (auto &&item : items) {
+            if (!safe) { break; }
+            if (item.skip || item.transfer == 0u) { continue; }
+            auto const *dst = luisa::get_if<DStorageReadCommand::BufferRequest>(&*item.request);
+            // `effective_transfer_size()` is already clamped by the destination size, so these
+            // two guards only reject a malformed request: `transfer <= size_bytes` is the
+            // sane-size check, and the second one keeps `dst_end` below from wrapping for an
+            // `offset_bytes` near `SIZE_MAX` (a wrapped `dst_end` would make the ascending test
+            // accept two overlapping ranges).
+            if (dst == nullptr || item.compressed ||
+                item.transfer > dst->size_bytes ||
+                dst->offset_bytes > std::numeric_limits<size_t>::max() - item.transfer) {
+                safe = false;
+                break;
+            }
+            if (first) {
+                dst_handle = dst->handle;
+                first = false;
+            } else if (dst->handle != dst_handle || dst->offset_bytes < dst_end) {
+                // A second destination buffer, or a range that starts before the end of
+                // the previous one: two submissions could write the same bytes.
+                safe = false;
+                break;
+            }
+            dst_end = dst->offset_bytes + item.transfer;
+            any_unordered = any_unordered || item.unordered;
+            any_ordered = any_ordered || !item.unordered;
+        }
+        if (any_ordered && any_unordered) { safe = false; }
+        if (safe) {
+            // The dispatch's buffer bytes (including the ones served zero-copy, which is why
+            // this can only be larger than the staged share) spread over the ring, rounded up
+            // and 16-byte aligned, then clamped to [kMinAdaptiveFlushBytes, slot capacity].
+            // Both roundings can only make the unit larger, i.e. more conservative; a batch
+            // that reaches the slot size keeps full-slot submissions.
+            auto const share = total_buffer_bytes / _ring_slot_count +
+                               (total_buffer_bytes % _ring_slot_count != 0u ? 1u : 0u);
+            flush_unit = std::clamp(vk_dstorage_detail::align_up(share, 16u),
+                                    vk_dstorage_detail::kMinAdaptiveFlushBytes,
+                                    _slot_size);
+        }
+    };
     // ---- host staging + command emission (pass 2) --------------------------
     // `_pending_copies` / `_copy_regions` are stream members: a batch of 1024
     // fragments must not grow two vectors per staged slot.
@@ -3082,6 +3139,10 @@ StagingSlot *cur_slot = nullptr;
                         size_t consumed = 0u;
                         while (consumed < transfer) {
                             if (cur_slot == nullptr) {
+                                // Resolve the adaptive flush unit before the first slot
+                                // of this dispatch is taken: from here on `unit_end` in
+                                // this loop may lower the flush point below the slot size.
+                                if (!flush_unit_ready) { resolve_flush_unit(); }
                                 cur_slot = &_acquire_slot();
                                 slot_used = 0u;
                             }
@@ -3104,7 +3165,20 @@ StagingSlot *cur_slot = nullptr;
                                 write_off = 0u;
                                 contiguous = false;// the flushed copies are gone
                             }
-                            auto space = cur_slot->capacity - write_off;
+                            // End of the submission unit this write belongs to: the slot capacity
+                            // (historical cadence), or the next multiple of `flush_unit` above
+                            // `write_off` after the gate accepted the batch.  Units are numbered from the
+                            // slot start, so the cadence cannot drift; the last unit is the short one and is
+                            // submitted by the full-slot flush below.  `write_off` is below capacity here and
+                            // `flush_unit <= capacity`, so the value cannot overflow and is always greater
+                            // than `write_off` (a take is never 0, so the loop always progresses).
+                            auto const unit_end =
+                                flush_unit >= cur_slot->capacity ?
+                                    cur_slot->capacity :
+                                    std::min(cur_slot->capacity,
+                                             (write_off / flush_unit + 1u) * flush_unit);
+                            auto space = std::min(cur_slot->capacity - write_off,
+                                                  unit_end - write_off);
                             auto take = std::min(transfer - consumed, space);
                             auto *dst_ptr = static_cast<std::byte *>(
                                                 cur_slot->buffer->mapped_ptr()) +
@@ -3160,6 +3234,18 @@ StagingSlot *cur_slot = nullptr;
                                 _flush_slot(*cur_slot, slot_used, nullptr);
                                 cur_slot = nullptr;
                                 slot_used = 0u;
+                            } else if (slot_used >= unit_end) {
+                                // Adaptive flush of a partially filled slot (only
+                                // reachable while `flush_unit < capacity`): submit this
+                                // unit and keep the slot, so its DMA overlaps the host
+                                // fill of the next unit.  `slot_used` stays monotone and
+                                // the next write starts at or after `unit_end`, so the new
+                                // bytes never overlap the ones just submitted; the slot is
+                                // handed out again only after the last submission that
+                                // read it retired (`_acquire_slot`), and the final partial
+                                // unit of the dispatch is flushed by the
+                                // `cur_slot != nullptr && !_pending_copies.empty()` tail below.
+                                _flush_slot(*cur_slot, slot_used, nullptr);
                             }
                         }
                     }
@@ -3522,8 +3608,8 @@ ResourceCreationInfo VkDStorageExt::create_stream_handle(const DStorageStreamOpt
     LUISA_INFO(
         "Vulkan DirectStorage stream created: host-staged reads on {}, "
         "staging_buffer_size = {} byte(s), ring = {} x {} byte(s), "
-        "sync_spin_us = {}, staging_mem = {}, copy_threads = {} (>= {} byte(s), "
-        "executor = {}), host_import = {}, host_marker = {}, source hint = {}.",
+        "sync_spin_us = {}, staging_mem = {}, copy_threads = {} (>= {} byte(s)), "
+        "host_import = {}, host_marker = {}, source hint = {}.",
         stream->uses_direct_transfer() ?
             "the device transfer queue (direct vkQueueSubmit2 path)" :
             "an internal COPY stream",
@@ -3532,7 +3618,6 @@ ResourceCreationInfo VkDStorageExt::create_stream_handle(const DStorageStreamOpt
         stream->sync_spin_us(),
         stream->staging_memory_mode_name(),
         stream->copy_threads(), stream->parallel_threshold_bytes(),
-        vk_dstorage_detail::fiber_scheduler_enabled() ? "fiber" : "std::thread",
         _device->external_memory_host_enabled() &&
                 vk_dstorage_detail::host_import_enabled_from_env() ?
             "on" :

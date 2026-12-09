@@ -268,6 +268,13 @@ public:
         /// `_acquire_slot()` can observe completion with one atomic load
         /// instead of a semaphore counter query.
         uint32_t pending_marker{0u};
+        /// Bytes of this slot already carried by submitted copies, i.e. the start of the
+        /// range the next submission adds.  Reset when `_acquire_slot()` hands the slot
+        /// out and advanced after every successful submission, so
+        /// `slot_used - submitted` is both the byte count and the host-flush range of one
+        /// submission (a partial flush submits a suffix of the slot, never the whole used
+        /// prefix again).
+        size_t submitted{0u};
     };
 
     /// One staged buffer-to-buffer copy.  Consecutive chunks of the same request

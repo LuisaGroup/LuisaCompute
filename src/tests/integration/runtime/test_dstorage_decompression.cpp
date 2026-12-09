@@ -13,6 +13,7 @@
 #include "ut/ut.hpp"
 #include "test_device.h"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 
@@ -200,6 +201,14 @@ void check_cross_backend_interop(Device &device, DStorageExt &ext,
     // read the streams produced by the current backend (declared before the device
     // so it is destroyed after it).
     Context sibling_context{program_path};
+    // An uninstalled backend plugin aborts inside `create_device()`, so its
+    // availability has to be checked first; the null guard below only covers a
+    // backend that is installed but cannot create a device here.
+    auto installed = sibling_context.installed_backends();
+    if (std::find(installed.begin(), installed.end(), sibling) == installed.end()) {
+        LUISA_INFO("cross-backend interop: '{}' backend is not installed; skipping.", sibling);
+        return;
+    }
     auto sibling_device = sibling_context.create_device(sibling);
     if (!sibling_device) {
         LUISA_INFO("cross-backend interop: '{}' device unavailable; skipping.", sibling);
