@@ -1,0 +1,75 @@
+[2026-12-11 05:33:26.786] [console] [info] Created context for program 'benchmark_dstorage.exe'.
+[2026-12-11 05:33:26.786] [console] [info] Runtime directory: D:\semevia\thirdparty\LuisaCompute\bin\release.
+[2026-12-11 05:33:26.791] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-backend-dx.dll' in 3.449 ms.
+[2026-12-11 05:33:26.804] [console] [info] Select device: nvidia geforce rtx 4080 super
+[2026-12-11 05:33:26.991] [console] [info] Test device backend: dx.
+[2026-12-11 05:33:26.991] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\dstoragecore.dll' in 0.5043 ms.
+[2026-12-11 05:33:26.992] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\dstorage.dll' in 0.33699999999999997 ms.
+[2026-12-11 05:33:26.992] [console] [info] ===========================================================================================
+[2026-12-11 05:33:26.992] [console] [info] DStorageExt benchmark
+[2026-12-11 05:33:26.992] [console] [info]   backend           dx
+[2026-12-11 05:33:26.992] [console] [info]   large_mb          16 MiB (16777216 byte(s))
+[2026-12-11 05:33:26.992] [console] [info]   staging_mb        64 MiB (67108864 byte(s))
+[2026-12-11 05:33:26.992] [console] [info]   frag_count        16
+[2026-12-11 05:33:26.992] [console] [info]   small_files       4
+[2026-12-11 05:33:26.992] [console] [info]   strict_count      16
+[2026-12-11 05:33:26.992] [console] [info]   rounds            20
+[2026-12-11 05:33:26.992] [console] [info]   warmup            3
+[2026-12-11 05:33:26.992] [console] [info]   direction         download
+[2026-12-11 05:33:26.992] [console] [info]   upload file route (requested)Legacy
+[2026-12-11 05:33:26.992] [console] [info]   download file route (requested)HostStaged
+[2026-12-11 05:33:26.992] [console] [info]   supports_gdeflate yes
+[2026-12-11 05:33:26.992] [console] [info]   supports_download yes
+[2026-12-11 05:33:26.992] [console] [info]   download hw-directno
+[2026-12-11 05:33:26.992] [console] [info]   native file downloadno
+[2026-12-11 05:33:26.992] [console] [info]   upload host-stagedno
+[2026-12-11 05:33:26.992] [console] [info]   native-effect gateNOT ESTABLISHED: this backend reports no native file route (supports_native_file_download/upload), so there is no native row and no zero-counter proof of a native path
+[2026-12-11 05:33:26.992] [console] [info]   temp dir          C:\Users\vip\AppData\Local\Temp\luisa_dstorage_bench
+[2026-12-11 05:33:26.992] [console] [info]   verification      on
+[2026-12-11 05:33:26.992] [console] [info]   csv metadata      extended
+[2026-12-11 05:33:26.992] [console] [info]   cache mode (requested)warm
+[2026-12-11 05:33:26.992] [console] [info]   cache mode (effective)warm-page-cache
+[2026-12-11 05:33:26.992] [console] [info]   schedule (requested)pipelined
+[2026-12-11 05:33:26.992] [console] [info]   download staging  16 MiB
+[2026-12-11 05:33:26.992] [console] [info]   download queue cap4
+[2026-12-11 05:33:26.992] [console] [info]   chunk size        4096 KiB
+[2026-12-11 05:33:26.992] [console] [info]   ring slots        4
+[2026-12-11 05:33:26.992] [console] [info]   io threads        2 (configured before the first stream)
+[2026-12-11 05:33:26.992] [console] [info]   growth quantum    4 MiB
+[2026-12-11 05:33:26.992] [console] [info]   append reservations16
+[2026-12-11 05:33:26.992] [console] [info]   flush on completionoff
+[2026-12-11 05:33:26.992] [console] [info]   stage trace       off
+[2026-12-11 05:33:26.992] [console] [info]   build             release
+[2026-12-11 05:33:26.992] [console] [info]   budget readback   16 MiB (requested)
+[2026-12-11 05:33:26.992] [console] [info]   budget device stg 16 MiB (requested)
+[2026-12-11 05:33:26.992] [console] [info]   budget pinned     75497472 byte(s) (requested)
+[2026-12-11 05:33:26.992] [console] [info]   budget op depth   4 (requested)
+[2026-12-11 05:33:26.992] [console] [info]   budget workers    2 (requested)
+[2026-12-11 05:33:26.992] [console] [info]   budget evidence   readback=counter:peak_readback_bytes;pinned=harness-accounting(backend-peak-pinned=descriptive-only);device_staging=geometry:staging_buffer_size(peak-device-staging-bytes=descriptive-only);slots=geometry:ring-slots;depth=counter:peak_operation_depth;workers=geometry:io_threads(peak-worker-queue-depth=descriptive-only)
+[2026-12-11 05:33:26.992] [console] [info] ===========================================================================================
+[2026-12-11 05:33:27.035] [console] [info] Download stream route: type = Download, ring = 4 slot(s), chunk = 4194304 byte(s), budget = 16777216 byte(s), queue capacity = 4, io threads = 2.
+[2026-12-11 05:33:27.035] [console] [info] Download budgets: readback <= 16777216 byte(s) (requested), device staging <= 16777216 byte(s) (requested), pinned <= 75497472 byte(s) (requested), slots <= 4 (derived:max(request,geometry)), operation depth <= 4 (requested), workers <= 2 (requested).
+[2026-12-11 05:33:27.035] [console] [info] Download workloads: 16 MiB payload each, 4194304 guard byte(s), 20 round(s) + 3 warmup.
+[2026-12-11 05:33:27.035] [console] [info] Case                          |Source|Pattern                   |  Reqs|   ReqSize| TotalMiB| First(ms)|   Min(ms)|   Med(ms)|  Mean(ms)|   Max(ms)| Med(GB/s)|       Req/s| Verify
+[2026-12-11 05:33:27.035] [console] [info] -----------------------------------------------------------------------------------------------------------------------------------------------------------
+[2026-12-11 05:33:27.163] [console] [info] dl_file_fixed_whole           |device|file fixed whole          |     1|  16777216|   16.000|     5.161|     2.817|     3.879|     3.570|     4.954|      4.33|       257.8|     ok
+[2026-12-11 05:33:27.291] [console] [info] dl_file_chunked_ordered       |device|file chunked ordered      |     1|  16777216|   16.000|     4.097|     2.952|     3.985|     3.874|     4.728|      4.21|       251.0|     ok
+[2026-12-11 05:33:28.405] [console] [info] dl_file_fixed_strict          |device|file fixed strict         |    16|     65536|    1.000|    45.969|    41.996|    43.997|    44.127|    46.989|      0.02|       363.7|     ok
+[2026-12-11 05:33:28.569] [console] [info] dl_file_grow_whole            |device|file grow whole           |     1|  16777216|   16.000|     4.426|     4.260|     4.879|     5.067|     6.961|      3.44|       205.0|     ok
+[2026-12-11 05:33:28.732] [console] [info] dl_file_grow_gap              |device|file grow gap             |     1|  16777216|   16.000|     5.360|     4.019|     4.785|     4.853|     5.950|      3.51|       209.0|     ok
+[2026-12-11 05:33:29.130] [console] [info] dl_file_append                |device|file append               |    16|   1048576|   16.000|    14.752|    10.090|    14.885|    14.326|    16.078|      1.13|      1074.9|     ok
+[2026-12-11 05:33:29.192] [console] [info] dl_host_owned                 |device|host owned                |     1|  16777216|   16.000|     1.366|     1.370|     1.383|     1.681|     2.405|     12.13|       723.3|     ok
+[2026-12-11 05:33:29.278] [console] [info] dl_host_raw                   |device|host raw                  |     1|  16777216|   16.000|     3.394|     2.338|     2.383|     2.380|     2.429|      7.04|       419.6|     ok
+[2026-12-11 05:33:29.363] [console] [info] dl_host_pinned                |device|host pinned               |     1|  16777216|   16.000|     2.367|     2.345|     2.385|     2.477|     3.365|      7.04|       419.3|     ok
+[2026-12-11 05:33:29.363] [console] [info] -----------------------------------------------------------------------------------------------------------------------------------------------------------
+[2026-12-11 05:33:29.367] [console] [info] Frozen references: 16 MiB contiguous, 4 slot(s), 4096 KiB chunk(s), versions ref-simple-v1 / ref-ring-v2 / ref-d2h-only-v2 / ref-write-only-v1.
+[2026-12-11 05:33:29.565] [console] [info] ref_simple_whole            |device|reference simple            |     4|   4194304|   16.000|     4.822|     2.891|     2.952|     3.440|     5.113|      5.68|      1354.8|     ok
+[2026-12-11 05:33:29.777] [console] [info] ref_pinned_ring_whole       |device|reference pinned ring       |     4|   4194304|   16.000|     2.537|     2.422|     3.045|     3.696|     5.189|      5.51|      1313.5|     ok
+[2026-12-11 05:33:29.801] [console] [info] Reference "ref_d2h_only_whole" is a diagnostic: it measures the readback ring only and is never an end-to-end throughput result.
+[2026-12-11 05:33:29.828] [console] [info] ref_d2h_only_whole          |device|reference d2h only          |     4|   4194304|   16.000|     1.226|     0.968|     0.978|     0.980|     1.014|     17.16|      4091.7|     ok
+[2026-12-11 05:33:30.062] [console] [info] ref_async_write_whole       |device|reference async write       |     4|   4194304|   16.000|     2.030|     1.644|     4.274|     3.068|     4.360|      3.93|       935.9|     ok
+[2026-12-11 05:33:30.067] [console] [info] Wrote 13 of 13 row(s) to the CSV file "D:\compute\.kimix_cache\phase07\full_download\dx.csv" (extended metadata).
+[2026-12-11 05:33:30.072] [console] [info] Removed the temporary directory "C:\Users\vip\AppData\Local\Temp\luisa_dstorage_bench".
+[2026-12-11 05:33:30.072] [console] [info] Resource budgets: harness/reference pinned 20.000 MiB (20971520 byte(s)), 0 violation(s), 0 row(s) with an unverifiable maximum.
+[2026-12-11 05:33:30.072] [console] [info] Native-effect gate: NOT ESTABLISHED - none of the 13 measured row(s) reports a registered native stream, so this recording contains no native route and no zero-counter proof of one (counter_d2h_bytes = 0 without a valid mask means "not reported").
+[2026-12-11 05:33:30.072] [console] [info] DStorage benchmark finished: 13 case(s) measured, all verified.

@@ -167,6 +167,29 @@ static_assert(kStreamInfo.effective_download_queue_capacity == 0u);
 static_assert(kStreamInfo.effective_download_chunk_size == 0u);
 static_assert(kStreamInfo.effective_download_ring_slots == 0u);
 static_assert(kStreamInfo.effective_io_threads == 0u);
+// Performance diagnostics are appended value fields: old aggregate initialisers
+// keep their meaning, the neutral backend report claims neither counters nor a
+// schedule/timestamp source, and no new virtual is needed behind validation.
+static_assert(std::is_aggregate_v<DStorageStreamCounters>);
+static_assert(std::is_trivially_copyable_v<DStorageStreamCounters>);
+static_assert(std::is_aggregate_v<DStorageStreamInfo>);
+static_assert(std::is_trivially_copyable_v<DStorageStreamInfo>);
+static_assert(!kStreamInfo.counters_reported);
+static_assert(kStreamInfo.schedule == DStorageStreamSchedule::NotReported);
+static_assert(kStreamInfo.timestamp_source == DStorageTimestampSource::NotReported);
+static_assert(kStreamInfo.timestamp_valid_bits == 0u);
+static_assert(kStreamInfo.counters.commands == 0u);
+static_assert(kStreamInfo.counters.d2h_bytes == 0u);
+static_assert(kStreamInfo.counters.host_retired_bytes == 0u);
+static_assert(kStreamInfo.counters.delay_injections == 0u);
+static_assert(kStreamInfo.counters.peak_readback_bytes == 0u);
+static_assert(kStreamInfo.counter_validity_mask == 0u);
+static_assert(!dstorage_counter_is_reported(kStreamInfo, DStorageCounterField::D2hBytes));
+static_assert(dstorage_counter_bit(DStorageCounterField::BlockOperations) ==
+              (1ull << 49u));
+static_assert(static_cast<uint8_t>(DStorageStreamSchedule::Pipelined) == 1u);
+static_assert(static_cast<uint8_t>(DStorageStreamSchedule::Serial) == 2u);
+static_assert(static_cast<uint8_t>(DStorageTimestampSource::GpuTimestamp) == 4u);
 
 inline constexpr DStorageFileInfo kFileInfo{};
 static_assert(kFileInfo.access == DStorageFileAccess::ReadOnly);

@@ -743,6 +743,156 @@ struct DStorageQueueStatus {
     uint64_t pending_bytes{0u};
 };
 
+/// Diagnostic scheduling mode of one direct-storage stream.  This reports an
+/// experiment selected through a backend diagnostic control; it never changes
+/// the public stream option or turns a serial diagnostic into an Auto policy.
+enum class DStorageStreamSchedule : uint8_t {
+    NotReported = 0,
+    Pipelined = 1,
+    Serial = 2,
+};
+
+/// Timing evidence available for backend-internal DStorage traces.  Host marker
+/// and fence observations are deliberately distinct from real GPU timestamps:
+/// fence-only evidence cannot claim an exact active-union of GPU and host work.
+enum class DStorageTimestampSource : uint8_t {
+    NotReported = 0,
+    HostMarker = 1,
+    Fence = 2,
+    Event = 3,
+    GpuTimestamp = 4,
+};
+
+/// Stable bit indices of `DStorageStreamInfo::counter_validity_mask`.  Keep these
+/// values synchronized with the counter block below; the mask is what separates
+/// a measured zero from an unimplemented counter.
+enum class DStorageCounterField : uint8_t {
+    Commands = 0,
+    Descriptors = 1,
+    CoalescedCopies = 2,
+    CopySubmissions = 3,
+    IoSubmissions = 4,
+    IoWrites = 5,
+    CommandBuffers = 6,
+    Fences = 7,
+    Events = 8,
+    Callbacks = 9,
+    SlotAcquires = 10,
+    SlotWaits = 11,
+    SlotWaitMicroseconds = 12,
+    SlotReuses = 13,
+    GpuReadyRequests = 14,
+    GpuReadyBytes = 15,
+    HostRetiredRequests = 16,
+    HostRetiredBytes = 17,
+    AllocationOperations = 18,
+    RegistrationOperations = 19,
+    StagedFallbacks = 20,
+    DirectIoFailures = 21,
+    D2hCopies = 22,
+    D2hBytes = 23,
+    HostMemcpyBytes = 24,
+    RepitchBytes = 25,
+    ZeroFillBytes = 26,
+    BytesRead = 27,
+    BytesWritten = 28,
+    ShortWrites = 29,
+    TextureStagingAllocations = 30,
+    SparseTileCopies = 31,
+    MetadataOperations = 32,
+    PreallocationOperations = 33,
+    AppendReservations = 34,
+    CommitStalls = 35,
+    FlushOperations = 36,
+    FlushMicroseconds = 37,
+    DelayInjections = 38,
+    InjectedDelayMicroseconds = 39,
+    PeakReadbackBytes = 40,
+    PeakPinnedBytes = 41,
+    PeakDeviceStagingBytes = 42,
+    PeakOperationDepth = 43,
+    PeakWorkerQueueDepth = 44,
+    LockWaitMicroseconds = 45,
+    LockHoldMicroseconds = 46,
+    PollOperations = 47,
+    SpinOperations = 48,
+    BlockOperations = 49,
+};
+
+[[nodiscard]] constexpr uint64_t dstorage_counter_bit(
+    DStorageCounterField field) noexcept {
+    return 1ull << static_cast<uint8_t>(field);
+}
+
+/// Cumulative, monotonic diagnostics of one direct-storage stream.
+///
+/// Every field is appended to the reporting contract as a plain integer so the
+/// existing by-value query and its validation-layer forward need no new virtual.
+/// Zero means either "no activity yet" or "not reported";
+/// `DStorageStreamInfo::counters_reported` distinguishes those cases.  Backends
+/// update their private storage atomically (or with an equivalent short,
+/// measurement-safe protocol) and return a snapshot.  Durations use microseconds
+/// and all byte counts include only the named stage, never a harmonic estimate.
+struct DStorageStreamCounters {
+    uint64_t commands{0u};
+    uint64_t descriptors{0u};
+    uint64_t coalesced_copies{0u};
+    uint64_t copy_submissions{0u};
+    uint64_t io_submissions{0u};
+    uint64_t io_writes{0u};
+    uint64_t command_buffers{0u};
+    uint64_t fences{0u};
+    uint64_t events{0u};
+    uint64_t callbacks{0u};
+
+    uint64_t slot_acquires{0u};
+    uint64_t slot_waits{0u};
+    uint64_t slot_wait_microseconds{0u};
+    uint64_t slot_reuses{0u};
+    uint64_t gpu_ready_requests{0u};
+    uint64_t gpu_ready_bytes{0u};
+    uint64_t host_retired_requests{0u};
+    uint64_t host_retired_bytes{0u};
+
+    uint64_t allocation_operations{0u};
+    uint64_t registration_operations{0u};
+    uint64_t staged_fallbacks{0u};
+    uint64_t direct_io_failures{0u};
+
+    uint64_t d2h_copies{0u};
+    uint64_t d2h_bytes{0u};
+    uint64_t host_memcpy_bytes{0u};
+    uint64_t repitch_bytes{0u};
+    uint64_t zero_fill_bytes{0u};
+    uint64_t bytes_read{0u};
+    uint64_t bytes_written{0u};
+    uint64_t short_writes{0u};
+    uint64_t texture_staging_allocations{0u};
+    uint64_t sparse_tile_copies{0u};
+
+    uint64_t metadata_operations{0u};
+    uint64_t preallocation_operations{0u};
+    uint64_t append_reservations{0u};
+    uint64_t commit_stalls{0u};
+    uint64_t flush_operations{0u};
+    uint64_t flush_microseconds{0u};
+
+    uint64_t delay_injections{0u};
+    uint64_t injected_delay_microseconds{0u};
+
+    uint64_t peak_readback_bytes{0u};
+    uint64_t peak_pinned_bytes{0u};
+    uint64_t peak_device_staging_bytes{0u};
+    uint64_t peak_operation_depth{0u};
+    uint64_t peak_worker_queue_depth{0u};
+
+    uint64_t lock_wait_microseconds{0u};
+    uint64_t lock_hold_microseconds{0u};
+    uint64_t poll_operations{0u};
+    uint64_t spin_operations{0u};
+    uint64_t block_operations{0u};
+};
+
 /// Route a single stream actually took, reported by
 /// `DStorageExt::query_stream_info()`.
 ///
@@ -761,31 +911,44 @@ struct DStorageStreamInfo {
     /// True when the stream has a registered native download stream of its own.
     /// Never inferred from `native_upload_stream_registered`: the two
     /// directions register independently even for the same file.
-bool native_download_stream_registered{false};
-      size_t effective_download_staging_buffer_size{0u};
-      uint32_t effective_download_queue_capacity{0u};
-      size_t effective_download_chunk_size{0u};
-      uint32_t effective_download_ring_slots{0u};
-      /// Worker threads this stream's IO engine actually uses (0 = not reported /
-      /// worker-free path).  Never silently overrides the process-wide
-      /// `DStorageConfig::io_threads` budget.
-      uint32_t effective_io_threads{0u};
-      /// Bytes of the *upload* staging ring this stream actually allocated
-      /// (`0` when the backend has no upload ring - i.e. on a download stream,
-      /// whose readback ring is reported through
-      /// `effective_download_staging_buffer_size` - or does not report it, and also
-      /// while a backend that creates its upload ring lazily has not created it
-      /// yet: CUDA only pins staging for a `Legacy`/`Auto` stream once a positional
-      /// (streaming) read needs it, and eagerly for a forced `HostStaged` stream).
-      /// This is the geometry a `DStorageConfig::staging_buffer_size` /
-      /// `DStorageStreamOption::staging_buffer_size` resolves to, i.e. the value a
-      /// caller can compare against its request.
-      ///
-      /// Appended after every pre-existing field, exactly like the other fields
-      /// this phase added, so no positional aggregate initialiser of an older
-      /// caller can shift.
-      size_t effective_staging_buffer_size{0u};
-  };
+    bool native_download_stream_registered{false};
+    size_t effective_download_staging_buffer_size{0u};
+    uint32_t effective_download_queue_capacity{0u};
+    size_t effective_download_chunk_size{0u};
+    uint32_t effective_download_ring_slots{0u};
+    /// Worker threads this stream's IO engine actually uses (0 = not reported /
+    /// worker-free path).  Never silently overrides the process-wide
+    /// `DStorageConfig::io_threads` budget.
+    uint32_t effective_io_threads{0u};
+    /// Bytes of the *upload* staging ring this stream actually allocated
+    /// (`0` when the backend has no upload ring - i.e. on a download stream,
+    /// whose readback ring is reported through
+    /// `effective_download_staging_buffer_size` - or does not report it, and also
+    /// while a backend that creates its upload ring lazily has not created it
+    /// yet: CUDA only pins staging for a `Legacy`/`Auto` stream once a positional
+    /// (streaming) read needs it, and eagerly for a forced `HostStaged` stream).
+    /// This is the geometry a `DStorageConfig::staging_buffer_size` /
+    /// `DStorageStreamOption::staging_buffer_size` resolves to, i.e. the value a
+    /// caller can compare against its request.
+    size_t effective_staging_buffer_size{0u};
+
+    /// ---- appended in the performance phase -------------------------------
+    bool counters_reported{false};
+    DStorageStreamSchedule schedule{DStorageStreamSchedule::NotReported};
+    DStorageTimestampSource timestamp_source{DStorageTimestampSource::NotReported};
+    /// Nonzero only for a real GPU timestamp source on the selected queue.
+    uint32_t timestamp_valid_bits{0u};
+    DStorageStreamCounters counters{};
+    /// Bitset of `DStorageCounterField`.  A counter-based acceptance gate must
+    /// test its required bit before interpreting a zero as an actual measurement.
+    uint64_t counter_validity_mask{0u};
+};
+
+[[nodiscard]] constexpr bool dstorage_counter_is_reported(
+    const DStorageStreamInfo &info, DStorageCounterField field) noexcept {
+    return info.counters_reported &&
+           (info.counter_validity_mask & dstorage_counter_bit(field)) != 0u;
+}
 
 /// Route and access state of one `DStorageFile`, reported by
 /// `DStorageExt::query_file_info()`.

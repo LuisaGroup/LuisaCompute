@@ -1005,7 +1005,12 @@ DStorageFileInfo DStorageExtImpl::query_file_info_handle(
     info.reserved_size = reserved;
     info.growth_failed = failed;
     info.selected_upload_mode = DStorageUploadFileIOMode::Legacy;
-    info.selected_download_mode = DStorageFileIOMode::Auto;
+    // DirectStorage has no GPU-to-file write API: every writable handle's
+    // download route is the readback + positional host writer.  Read-only handles
+    // cannot be destinations and keep the neutral Auto value.
+    info.selected_download_mode = file->writable()
+                                      ? DStorageFileIOMode::HostStaged
+                                      : DStorageFileIOMode::Auto;
     info.hardware_direct_upload = false;
     info.hardware_direct_download = false;
     info.physical_preallocation_completed =

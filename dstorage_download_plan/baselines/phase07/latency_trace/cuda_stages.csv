@@ -1,0 +1,512 @@
+backend,case,phase,evidence,start_us,duration_us,bytes,notes
+cuda,dl_file_fixed_strict,cold-first,host-marker,25866.600,1022.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,cold-first,host-marker,26889.200,10.500,1048576,command recording
+cuda,dl_file_fixed_strict,cold-first,host-marker,26899.700,371.300,1048576,commit
+cuda,dl_file_fixed_strict,cold-first,host-wait,27271.000,556.000,1048576,synchronize
+cuda,dl_file_fixed_strict,cold-first,host-marker,25866.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,warmup,host-marker,27829.600,2.900,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,warmup,host-marker,27832.500,2.700,1048576,command recording
+cuda,dl_file_fixed_strict,warmup,host-marker,27835.200,245.900,1048576,commit
+cuda,dl_file_fixed_strict,warmup,host-wait,28081.100,296.700,1048576,synchronize
+cuda,dl_file_fixed_strict,warmup,host-marker,27829.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,28381.700,2.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,28384.100,2.200,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,28386.300,222.500,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,28608.800,296.000,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,28381.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,28909.100,3.300,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,28912.400,3.200,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,28915.600,240.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,29155.600,268.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,28909.100,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,29433.700,6.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,29440.200,6.000,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,29446.200,227.800,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,29674.000,297.600,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,29433.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,29972.200,3.200,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,29975.400,3.100,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,29978.500,195.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,30173.900,286.400,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,29972.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,30468.600,4.300,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,30472.900,4.000,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,30476.900,125.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,30601.900,336.600,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,30468.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,30939.200,3.100,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,30942.300,3.100,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,30945.400,121.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,31067.000,336.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,30939.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,31404.300,2.200,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,31406.500,2.100,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,31408.600,122.100,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,31530.700,331.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,31404.300,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,31868.100,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,31869.700,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,31871.300,112.100,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,31983.400,349.400,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,31868.100,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,32334.300,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,32336.000,1.700,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,32337.700,111.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,32448.900,337.800,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,32334.300,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,32788.900,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,32790.500,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,32792.100,111.100,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,32903.200,337.400,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,32788.900,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,33242.100,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,33243.700,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,33245.200,111.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,33356.600,340.000,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,33242.100,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,33703.500,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,33705.100,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,33706.500,115.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,33821.900,334.700,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,33703.500,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,34161.700,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,34163.400,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,34164.900,134.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,34299.300,318.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,34161.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,34619.800,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,34621.400,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,34623.000,110.700,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,34733.700,338.700,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,34619.800,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,35075.100,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,35076.700,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,35078.200,115.700,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,35193.900,333.400,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,35075.100,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,35529.000,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,35530.600,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,35532.200,113.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,35645.600,334.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,35529.000,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,35982.100,1.800,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,35983.900,1.700,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,35985.600,117.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,36103.000,336.800,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,35982.100,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,36444.600,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,36446.200,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,36447.600,111.100,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,36558.700,330.000,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,36444.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,36890.200,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,36891.800,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,36893.400,115.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,37008.400,325.700,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,36890.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,37336.100,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,37337.700,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,37339.200,109.800,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,37449.000,331.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,37336.100,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,37782.100,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,37783.800,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,37785.400,158.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,37943.800,357.700,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,37782.100,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,38306.800,4.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,38311.500,4.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,38316.000,186.500,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,38502.500,318.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,38306.800,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,38823.200,3.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,38826.900,3.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,38830.400,116.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,38946.600,339.400,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,38823.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,39285.400,2.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,39287.900,2.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,39290.300,115.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,39405.300,346.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,39285.400,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,39752.000,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,39753.600,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,39755.200,114.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,39869.800,338.200,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,39752.000,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,40210.400,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,40212.100,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,40213.700,139.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,40352.900,308.400,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,40210.400,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,40663.300,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,40665.000,1.700,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,40666.700,111.800,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,40778.500,323.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,40663.300,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,41110.400,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,41112.000,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,41113.500,112.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,41226.100,328.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,41110.400,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,41556.100,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,41557.800,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,41559.400,114.500,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,41673.900,325.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,41556.100,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,42000.800,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,42002.400,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,42003.900,118.300,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,42122.200,315.800,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,42000.800,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,42439.600,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,42441.200,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,42442.800,111.900,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,42554.700,327.400,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,42439.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,42884.500,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,42886.000,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,42887.500,111.800,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,42999.300,323.800,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,42884.500,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,43326.600,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,43328.200,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,43329.700,112.300,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,43442.000,325.600,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,43326.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,43769.200,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,43770.800,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,43772.400,111.900,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,43884.300,323.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,43769.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,44209.100,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,44210.800,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,44212.300,116.900,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,44329.200,328.600,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,44209.100,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,44660.100,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,44661.800,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,44663.300,110.800,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,44774.100,324.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,44660.100,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,45100.000,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,45101.500,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,45103.000,114.700,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,45217.700,349.600,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,45100.000,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,45568.700,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,45570.400,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,45572.000,101.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,45673.200,339.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,45568.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,46013.200,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,46014.900,1.700,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,46016.600,110.300,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,46126.900,338.200,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,46013.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,46468.300,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,46469.900,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,46471.500,112.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,46583.700,336.700,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,46468.300,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,46921.400,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,46923.000,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,46924.500,111.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,47035.500,334.700,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,46921.400,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,47385.500,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,47387.000,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,47388.500,110.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,47498.700,341.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,47385.500,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,47843.700,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,47845.400,1.700,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,47847.100,112.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,47959.700,322.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,47843.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,48282.900,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,48284.500,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,48286.100,131.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,48417.700,300.800,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,48282.900,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,48720.100,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,48721.800,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,48723.400,113.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,48836.800,332.200,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,48720.100,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,49170.400,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,49172.000,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,49173.500,110.800,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,49284.300,350.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,49170.400,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,49640.900,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,49642.600,1.700,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,49644.300,111.900,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,49756.200,329.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,49640.900,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,50088.600,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,50090.200,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,50091.800,112.300,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,50204.100,323.200,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,50088.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,50528.600,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,50530.300,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,50531.900,111.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,50642.900,325.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,50528.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,50969.300,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,50971.000,1.700,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,50972.700,110.900,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,51083.600,351.700,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,50969.300,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,51437.300,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,51439.000,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,51440.500,161.100,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,51601.600,345.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,51437.300,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,51950.300,3.300,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,51953.600,3.100,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,51956.700,136.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,52093.300,323.600,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,51950.300,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,52419.200,1.700,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,52420.900,1.700,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,52422.600,117.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,52539.600,327.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,52419.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,52869.400,2.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,52872.000,2.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,52874.400,110.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,52985.000,325.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,52869.400,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,53310.400,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,53311.900,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,53313.400,111.700,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,53425.100,333.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,53310.400,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,53759.700,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,53761.200,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,53762.700,110.100,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,53872.800,324.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,53759.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,54199.200,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,54200.800,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,54202.400,111.300,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,54313.700,326.600,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,54199.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,54641.500,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,54643.100,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,54644.600,110.300,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,54754.900,324.600,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,54641.500,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,55081.300,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,55082.800,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,55084.200,111.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,55195.200,321.700,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,55081.300,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,55518.900,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,55520.300,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,55521.700,136.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,55657.700,301.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,55518.900,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,55960.700,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,55962.200,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,55963.600,111.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,56074.800,323.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,55960.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,56399.700,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,56401.100,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,56402.400,114.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,56517.000,328.000,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,56399.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,56864.000,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,56865.500,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,56867.000,111.900,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,56978.900,325.000,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,56864.000,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,57305.200,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,57306.600,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,57308.000,118.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,57426.600,322.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,57305.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,57750.700,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,57752.200,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,57753.600,115.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,57869.000,325.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,57750.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,58197.600,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,58199.100,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,58200.600,112.900,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,58313.500,325.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,58197.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,58640.800,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,58642.200,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,58643.600,112.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,58755.800,324.400,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,58640.800,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,59081.400,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,59082.900,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,59084.300,109.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,59193.700,321.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,59081.400,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,59516.700,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,59518.100,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,59519.400,110.900,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,59630.300,328.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,59516.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,59960.400,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,59961.800,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,59963.200,110.500,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,60073.700,323.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,59960.400,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,60400.200,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,60401.600,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,60403.000,112.500,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,60515.500,328.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,60400.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,60845.600,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,60847.100,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,60848.500,110.800,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,60959.300,323.400,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,60845.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,61283.900,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,61285.300,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,61286.700,112.100,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,61398.800,346.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,61283.900,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,61747.700,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,61749.200,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,61750.600,111.100,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,61861.700,326.400,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,61747.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,62189.700,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,62191.100,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,62192.500,116.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,62308.700,328.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,62189.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,62640.200,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,62641.600,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,62642.900,111.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,62754.100,325.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,62640.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,63081.500,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,63082.900,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,63084.200,112.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,63196.800,331.800,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,63081.500,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,63530.200,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,63531.600,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,63533.000,110.700,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,63643.700,337.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,63530.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,63982.700,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,63984.100,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,63985.500,111.500,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,64097.000,326.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,63982.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,64425.000,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,64426.500,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,64427.900,111.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,64539.500,338.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,64425.000,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,64880.400,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,64881.900,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,64883.300,110.700,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,64994.000,335.000,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,64880.400,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,65332.200,1.300,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,65333.500,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,65334.800,111.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,65446.000,352.000,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,65332.200,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,65800.000,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,65801.600,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,65803.000,111.500,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,65914.500,333.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,65800.000,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,66249.300,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,66250.700,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,66252.000,111.300,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,66363.300,343.600,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,66249.300,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,66708.500,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,66709.900,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,66711.200,112.800,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,66824.000,326.700,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,66708.500,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,67152.300,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,67153.700,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,67155.000,133.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,67288.000,335.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,67152.300,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,67626.500,1.600,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,67628.100,1.600,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,67629.700,111.500,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,67741.200,319.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,67626.500,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,68063.000,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,68064.400,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,68065.700,110.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,68176.300,323.600,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,68063.000,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,68501.600,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,68503.000,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,68504.400,112.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,68616.400,324.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,68501.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,68942.600,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,68944.000,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,68945.400,111.200,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,69056.600,322.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,68942.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,69380.300,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,69381.700,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,69383.100,115.500,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,69498.600,322.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,69380.300,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,69821.900,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,69823.300,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,69824.700,110.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,69935.100,323.500,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,69821.900,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,70260.000,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,70261.400,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,70262.700,113.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,70376.100,328.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,70260.000,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,70732.700,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,70734.200,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,70735.600,113.700,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,70849.300,324.600,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,70732.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,71175.700,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,71177.100,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,71178.400,111.400,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,71289.800,331.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,71175.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,71623.900,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,71625.400,1.500,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,71626.900,111.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,71737.900,322.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,71623.900,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,72061.600,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,72063.100,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,72064.500,111.300,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,72175.800,328.100,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,72061.600,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,72506.700,1.500,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,72508.200,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,72509.600,111.600,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,72621.200,328.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,72506.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,72951.500,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,72952.900,1.400,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,72954.300,111.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,73065.300,319.900,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,72951.500,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,timed,host-marker,73386.700,1.400,1048576,destination reset + sentinel fill (setup)
+cuda,dl_file_fixed_strict,timed,host-marker,73388.100,1.300,1048576,command recording
+cuda,dl_file_fixed_strict,timed,host-marker,73389.400,115.000,1048576,commit
+cuda,dl_file_fixed_strict,timed,host-wait,73504.400,323.300,1048576,synchronize
+cuda,dl_file_fixed_strict,timed,host-marker,73386.700,0.000,1052672,committed_logical_size after the round
+cuda,dl_file_fixed_strict,verify,host-marker,75216.800,689.600,1048576,sentinel replay + byte comparison (off the clock)

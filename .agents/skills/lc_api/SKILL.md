@@ -1939,8 +1939,13 @@ positional path, so switching the mode never changes the bytes, only the route.
   is a file query and those handles have no file route.
   `query_queue_status(stream)` reports the live backlog
   (`pending_requests` / `available_slots` / `pending_bytes`); sample it when it means
-  something (e.g. after the last submission of a measurement) instead of treating it as
-  a per-stage timing.
+  something instead of treating it as a per-stage timing.  `DStorageStreamInfo` also
+  carries the measured schedule, timestamp evidence and cumulative
+  `DStorageStreamCounters`.  Before interpreting any counter, test
+  `dstorage_counter_is_reported(info, DStorageCounterField::...)`; a zero without its
+  validity bit is unreported, never a native-zero-copy proof.  Counter deltas include
+  the measured case's cold/warm/timed work, while `peak_*` fields are stream-lifetime
+  high-water marks.
 * `set_error_callback(stream, cb)` makes recoverable I/O/decompression/cancellation
   failures non-fatal (`DStorageErrorRecord{code, failure_count,
   native_error_code, cancellation_tag, message}`); without a callback a rejected
@@ -1988,6 +1993,12 @@ codec fails loudly instead of producing garbage.
   DirectStorage runtime; `LUISA_DX_DSTORAGE_HOST_DELAY_MS`,
   `LUISA_DX_DSTORAGE_IO_DELAY_MS`/`..._IO_DELAY_FILE` and
   `LUISA_DX_DSTORAGE_FAULT_STAGE` inject publication/I/O delays and stage faults.
+* `LUISA_<DX|VK|CUDA>_DSTORAGE_SCHEDULE=serial` selects a measured, non-default
+  diagnostic baseline, and `..._DELAY_US` (plus the backend's stage selector) arms a
+  real worker-side I/O/metadata delay.  Both are sampled at stream creation and must be
+  checked through `query_stream_info()`; arming alone is not an injection.  DX write
+  delays are completion-side; VK/CUDA currently retain a single ordered publication
+  worker, so do not claim same-stream independence there.
 * Stream-level knobs (preferred over env vars): `download_staging_buffer_size`,
   `download_ring_slots`, `download_chunk_size`, `download_queue_capacity`,
   `DStorageConfig::io_threads`, `DStorageConfig::native_io`.
@@ -2006,17 +2017,19 @@ codec fails loudly instead of producing garbage.
   the parent with and without `--validation`).
 * `src/tests/benchmark/benchmark_dstorage.cpp` -
   `benchmark_dstorage cuda|dx|vk [--direction upload|download|both] [--csv PATH]`
-  reuses the 20 upload cases and adds device -> host workloads with a truthful
-  route/geometry CSV.
+  reuses the 20 upload cases and adds device -> host workloads, frozen simple/tuned
+  references, cold-first and percentile reporting, guard replay, validity-masked
+  counters, cache/schedule/delay controls and declared budgets.  Use
+  `scripts/benchmark/dstorage_compare.py` for repeated paired A/B and route reports;
+  `dstorage_download_plan/07_performance_evidence.md` records which gates passed,
+  failed or remain unestablished.
 * Pass `--validation` to the two integration binaries to run them through the
   validation layer; unlike `LUISA_ENABLE_VALIDATION` (which only affects
   `Context::create_device`'s environment-reading overload), the flag selects the
   explicit `create_device(argv[1], config, true)` overload the tests use. The flag
-  is also forwarded to every child process of the negative matrix.  Known blocker: the
-  *device* part of `test_dstorage_download` currently aborts under `--validation`
-  (`Type Stream instance not found.` on dx/vk, `custom-stream "un-named" do not support
-  function "Copy"` on cuda) - the child matrix itself already runs both modes, but do not
-  read a validated *suite* pass out of it until that is fixed.
+  is also forwarded to every child process of the negative matrix.  Both the device
+  suite and child matrix pass with and without validation on DX/Vulkan/CUDA; keep the
+  normal and validated logs as separate evidence.
 
 ### Complete Runtime Example
 

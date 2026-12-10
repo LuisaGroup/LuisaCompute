@@ -46,6 +46,182 @@ constexpr uint64_t dxdl_no_sequence = std::numeric_limits<uint64_t>::max();
     return completed != std::numeric_limits<uint64_t>::max() && completed >= value;
 }
 
+/// How often the coordinator probes `GetDeviceRemovedReason()` while a readback
+/// fence value is still pending.
+///
+/// The removal *sentinel* (`GetCompletedValue() == UINT64_MAX`) is checked on
+/// every poll and is the authoritative removal signal; the reason itself is only
+/// needed for the diagnostic message, and `GetDeviceRemovedReason()` is a
+/// kernel-mode query.  Probing it once per record per millisecond (the old
+/// behaviour: one call per pending record per coordinator tick) dominated the
+/// coordinator's profile without adding information, so it is rate limited to one
+/// probe per `dxdl_device_probe_ticks` readiness polls of the whole stream.
+constexpr uint32_t dxdl_device_probe_ticks = 32u;
+
+/// Microseconds between two steady-clock samples (saturating on a negative span).
+[[nodiscard]] uint64_t dxdl_elapsed_us(std::chrono::steady_clock::time_point begin,
+                                       std::chrono::steady_clock::time_point end) noexcept {
+    if (end <= begin) { return 0u; }
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count());
+}
+
+void dxdl_count_add(std::atomic_uint64_t &counter, uint64_t value = 1u) noexcept {
+    counter.fetch_add(value, std::memory_order_relaxed);
+}
+
+/// Raise a peak counter to `value` (monotonic maximum, lock free).
+void dxdl_count_peak(std::atomic_uint64_t &peak, uint64_t value) noexcept {
+    auto current = peak.load(std::memory_order_relaxed);
+    while (current < value &&
+           !peak.compare_exchange_weak(current, value, std::memory_order_relaxed)) {
+    }
+}
+
+/// Field list of `DStorageStreamCounters` (name-for-name), so the atomic storage
+/// below and its snapshot can never drift from the reporting contract.
+#define DXDL_COUNTER_FIELDS(F)     \
+    F(commands)                    \
+    F(descriptors)                 \
+    F(coalesced_copies)            \
+    F(copy_submissions)            \
+    F(io_submissions)              \
+    F(io_writes)                   \
+    F(command_buffers)             \
+    F(fences)                      \
+    F(events)                      \
+    F(callbacks)                   \
+    F(slot_acquires)               \
+    F(slot_waits)                  \
+    F(slot_wait_microseconds)      \
+    F(slot_reuses)                 \
+    F(gpu_ready_requests)          \
+    F(gpu_ready_bytes)             \
+    F(host_retired_requests)       \
+    F(host_retired_bytes)          \
+    F(allocation_operations)       \
+    F(registration_operations)     \
+    F(staged_fallbacks)            \
+    F(direct_io_failures)          \
+    F(d2h_copies)                  \
+    F(d2h_bytes)                   \
+    F(host_memcpy_bytes)           \
+    F(repitch_bytes)               \
+    F(zero_fill_bytes)             \
+    F(bytes_read)                  \
+    F(bytes_written)               \
+    F(short_writes)                \
+    F(texture_staging_allocations) \
+    F(sparse_tile_copies)          \
+    F(metadata_operations)         \
+    F(preallocation_operations)    \
+    F(append_reservations)         \
+    F(commit_stalls)               \
+    F(flush_operations)            \
+    F(flush_microseconds)          \
+    F(delay_injections)            \
+    F(injected_delay_microseconds) \
+    F(peak_readback_bytes)         \
+    F(peak_pinned_bytes)           \
+    F(peak_device_staging_bytes)   \
+    F(peak_operation_depth)        \
+    F(peak_worker_queue_depth)     \
+    F(lock_wait_microseconds)      \
+    F(lock_hold_microseconds)      \
+    F(poll_operations)             \
+    F(spin_operations)             \
+    F(block_operations)
+
+/// Lock-free, monotonic diagnostics of one download stream.
+///
+/// The counters are plain atomics: the reporting layer takes a snapshot without
+/// any lock, so measuring never becomes the bottleneck.  A counter that this
+/// backend does not instrument stays zero *and* is absent from
+/// `DStorageStreamInfo::counter_validity_mask` (see
+/// `dxdl_counter_validity_mask`), which is what separates "no activity" from
+/// "not instrumented"; `counters_reported` alone only says that a block was
+/// filled in.
+///
+/// Deliberately left at zero by this backend (they are unmeasurable here instead
+/// of being estimated):
+///  * `coalesced_copies`  - no adjacent-range copy fusion exists on this path;
+///  * `direct_io_failures`/`staged_fallbacks` - a download stream has no native
+///    GPU-to-storage route and no direct-I/O route to fall back from or to;
+///  * `registration_operations` - no registration based API is used;
+///  * `bytes_read`        - a download stream never reads;
+///  * `flush_microseconds`/`commit_stalls` - the flush/commit bodies run inside
+///    the file scheduler, which does not hand its per-operation timing back.
+struct DxdlCounters {
+#define DXDL_COUNTER_DECL(name) std::atomic_uint64_t name{0u};
+    DXDL_COUNTER_FIELDS(DXDL_COUNTER_DECL)
+#undef DXDL_COUNTER_DECL
+
+    void snapshot(DStorageStreamCounters &out) const noexcept {
+#define DXDL_COUNTER_COPY(name) \
+    out.name = name.load(std::memory_order_relaxed);
+        DXDL_COUNTER_FIELDS(DXDL_COUNTER_COPY)
+#undef DXDL_COUNTER_COPY
+    }
+};
+#undef DXDL_COUNTER_FIELDS
+
+/// `counter_validity_mask` of this backend: one bit per counter `DxdlCounters`
+/// really maintains.
+///
+/// The deliberately-zero fields listed above are *not* set, so a consumer can tell
+/// "measured zero" from "not instrumented" through
+/// `dstorage_counter_is_reported()`; `counters_reported` alone only says that a
+/// counter block was filled in.
+[[nodiscard]] uint64_t dxdl_counter_validity_mask() noexcept {
+    using Field = DStorageCounterField;
+    constexpr Field fields[]{
+        Field::Commands,
+        Field::Descriptors,
+        Field::CopySubmissions,
+        Field::IoSubmissions,
+        Field::IoWrites,
+        Field::CommandBuffers,
+        Field::Fences,
+        Field::Events,
+        Field::Callbacks,
+        Field::SlotAcquires,
+        Field::SlotWaits,
+        Field::SlotWaitMicroseconds,
+        Field::SlotReuses,
+        Field::GpuReadyRequests,
+        Field::GpuReadyBytes,
+        Field::HostRetiredRequests,
+        Field::HostRetiredBytes,
+        Field::AllocationOperations,
+        Field::D2hCopies,
+        Field::D2hBytes,
+        Field::HostMemcpyBytes,
+        Field::RepitchBytes,
+        Field::ZeroFillBytes,
+        Field::BytesWritten,
+        Field::ShortWrites,
+        Field::TextureStagingAllocations,
+        Field::SparseTileCopies,
+        Field::MetadataOperations,
+        Field::PreallocationOperations,
+        Field::AppendReservations,
+        Field::FlushOperations,
+        Field::DelayInjections,
+        Field::InjectedDelayMicroseconds,
+        Field::PeakReadbackBytes,
+        Field::PeakPinnedBytes,
+        Field::PeakOperationDepth,
+        Field::PeakWorkerQueueDepth,
+        Field::LockWaitMicroseconds,
+        Field::LockHoldMicroseconds,
+        Field::PollOperations,
+        Field::SpinOperations,
+        Field::BlockOperations,
+    };
+    auto mask = uint64_t{0u};
+    for (auto field : fields) { mask |= dstorage_counter_bit(field); }
+    return mask;
+}
 
 /// Keeps the backend file object (and therefore its OS handles and growth
 /// state) alive until every stage of the request that wrote it retired.
@@ -341,6 +517,12 @@ struct DxdlPublication {
     size_t next_stage{0u};
     /// Asynchronous file stages dispatched but not finished yet (any thread).
     std::atomic_size_t jobs_left{0u};
+    /// Ring credits of this record were already returned to the stream.
+    /// Set exactly once: a record whose GPU readback finished and whose last host
+    /// stage retired returns its slots *before* the ordered head publication (so a
+    /// delayed file write of an earlier record cannot keep the ring hostage), and
+    /// `finalize` must not hand the same slot back a second time.
+    std::atomic_bool slot_credits_retired{false};
     /// Set when the GPU proof or a host stage failed: nothing of this record is
     /// published as a success (no publication watermark, no event, no signal)
     /// and no further stage is dispatched.
@@ -527,7 +709,8 @@ struct DxDownloadEngine::Impl {
     uint32_t io_dispatch_window{4u};
     /// Bound of `outstanding_jobs` before another publication is admitted.
     uint32_t io_record_limit{64u};
-    /// Poll tick of the coordinator's GPU-readiness check (device-lost probe).
+    /// Readiness polls the coordinator performed since the last device-removal probe
+    /// (device-lost probe cadence, see `dxdl_device_probe_ticks`).
     uint32_t gpu_poll_ticks{0u};
     /// Bound of the credit wait of a *re-entrant* submission (a callback on the
     /// coordinator thread submitting to this same full stream).  The normal case
@@ -556,16 +739,68 @@ struct DxDownloadEngine::Impl {
     FaultKind fault_kind{FaultKind::Any};
     uint32_t fault_ordinal{0u};
     std::atomic_uint32_t fault_counters[static_cast<size_t>(FaultKind::Count)]{};
-    /// Test-only determinism knob (`LUISA_DX_DSTORAGE_HOST_DELAY_MS`): delays
-    /// every host stage of this stream (on the I/O worker, never on the
-    /// coordinator), so a test can prove that a deferred host publication really
-    /// is pending while unrelated GPU work runs.  Never set in production; a set
-    /// value is logged.
+    /// Test-only determinism knob (`LUISA_DX_DSTORAGE_HOST_DELAY_MS`): stalls the
+    /// stage before the file scheduler queues it (`delay_ms` of the job), so a test
+    /// can prove that a deferred host publication really is pending while unrelated
+    /// GPU work runs.  It runs on whichever thread drains the scheduler (in
+    /// practice the submitting thread, because `submit_job` drains inline), *not* on
+    /// an I/O worker: use `delay_us` below for a worker-side injection.  Never set
+    /// in production; a set value is logged.
     uint32_t host_delay_ms{0u};
+    /// Test-only *stage-typed* delay in microseconds (`LUISA_DX_DSTORAGE_DELAY_US`,
+    /// optionally restricted by `LUISA_DX_DSTORAGE_DELAY_STAGE`).  It is armed on
+    /// the file job and executed by the I/O worker that owns the stage's real wait
+    /// point: before the OS/metadata call of a metadata stage, and at the
+    /// completion dequeue of a write/zero-fill stage (whose `WriteFile` is issued
+    /// by the scheduler thread).  It is reported through
+    /// `DStorageStreamCounters::delay_injections` / `injected_delay_microseconds`
+    /// only after a worker really slept.  It is never applied to an inline
+    /// (host-memory) stage, which runs on the coordinator: sleeping there would
+    /// stall the whole stream instead of exercising the file/worker stage the
+    /// bubble belongs to.
+    uint32_t delay_us{0u};
+    FaultKind delay_kind{FaultKind::Any};
+    /// Worker-updated delay accounting of this stream (see `DxFileIoDelayCounter`).
+    DxFileIoDelayCounter delay_counter{};
+    /// Diagnostic scheduling mode: `serial` retires every record of one submission
+    /// (GPU readback, host stages, ordered publication) before the next
+    /// submission's GPU copies are recorded, which is the measured serial baseline.
+    bool serial_schedule{false};
+    /// Read the diagnostic schedule/delay configuration of this stream.
+    void configure_diagnostics() noexcept;
+    /// Arm (or leave disabled) the typed delay of one file job.
+    void apply_delay_hook(DxFileJob &job, DxFileJob::Kind kind) noexcept;
     /// Read the fault spec of this stream (see `FaultKind`).
     void configure_fault_hook() noexcept;
     /// Apply the fault spec to one job (test only; a no-op when unconfigured).
     void apply_fault_hook(DxFileJob &job, DxFileJob::Kind kind) noexcept;
+    /// ---- performance diagnostics -----------------------------------------
+    /// Lock-free monotonic counters reported through `info()`.
+    DxdlCounters counters;
+    /// Persistent host-visible auxiliary staging bytes of this stream (CPU-writable
+    /// bounce + GPU zero source).  Folded into `peak_pinned_bytes` together with the
+    /// live assembled payloads, so the reported peak can never be mistaken for the
+    /// ring-only figure of `effective_download_staging_buffer_size`.
+    uint64_t aux_staging_bytes{0u};
+    /// Assembled (re-pitched / sparse tile) payloads held by in-flight jobs.
+    std::atomic_uint64_t live_scratch_bytes{0u};
+    /// Account `bytes` of an assembled payload that an in-flight job now holds and
+    /// raise the auxiliary-staging peak with the live total.  The bytes are given
+    /// back when the record's jobs are freed (see `finalize`).
+    void track_scratch(size_t bytes) noexcept {
+        auto live = live_scratch_bytes.fetch_add(static_cast<uint64_t>(bytes),
+                                                 std::memory_order_acq_rel) +
+                    static_cast<uint64_t>(bytes);
+        dxdl_count_peak(counters.peak_pinned_bytes, aux_staging_bytes + live);
+    }
+    /// Give `bytes` of an assembled payload back: the job holding it was dropped
+    /// before it was queued (`submit_file_stage` early return), so those bytes never
+    /// reach the `finalize` accounting that pays the rest back.
+    void release_scratch(size_t bytes) noexcept {
+        if (bytes == 0u) { return; }
+        live_scratch_bytes.fetch_sub(static_cast<uint64_t>(bytes),
+                                     std::memory_order_acq_rel);
+    }
 
     struct RingAllocator {
         ComPtr<ID3D12CommandAllocator> allocator;
@@ -578,6 +813,12 @@ struct DxDownloadEngine::Impl {
     std::mutex slot_mtx;
     std::condition_variable slot_cv;
     luisa::vector<size_t> free_slots;
+    /// Latched (guarded by `slot_mtx`) once no ring credit can arrive any more:
+    /// teardown, a device removal, or a record whose credits were deliberately
+    /// dropped.  A submitter waiting for a credit therefore fails closed instead of
+    /// sleeping forever, and because both the flag and the predicate are evaluated
+    /// under `slot_mtx`, the wakeup can never be lost.
+    bool credits_closed{false};
 
     std::mutex encode_mtx;
     luisa::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> pending_waits;
@@ -593,8 +834,20 @@ struct DxDownloadEngine::Impl {
     std::deque<std::shared_ptr<DxdlPublication>> pending;
     uint64_t enqueued_sequence{0u};
     uint64_t published_sequence{0u};
-    bool stopping{false};
-    luisa::vector<std::pair<uint64_t, uint64_t>> frame_history;
+    /// Teardown latch.  Atomic because a submitter reads it to leave a bounded wait
+    /// (`ensure_list`) without holding `pub_mtx`; the condition-variable predicates
+    /// still read it under `pub_mtx`, which is what makes their wakeup exact.
+    std::atomic_bool stopping{false};
+    /// `frame -> last sequence of that frame` of the submissions that are not
+    /// published yet, in ascending sequence order.
+    ///
+    /// A deque, not a vector, because the history is *pruned from the front*: an
+    /// entry whose publication already happened can never be needed again (the
+    /// wait of `complete()` is monotone in `published_sequence`, so such an entry
+    /// only maps to a target that is trivially satisfied).  Pruning the published
+    /// prefix on every enqueue keeps the history bounded by the admitted backlog
+    /// instead of growing with the lifetime of the stream.
+    std::deque<std::pair<uint64_t, uint64_t>> frame_history;
     std::thread coordinator;
 
     std::atomic_uint64_t frame_counter{0u};
@@ -696,7 +949,43 @@ mutable std::mutex error_mtx;
     /// stream record order: pending GPU waits recorded since the last submission
     /// are applied first, so the publication can never run before them.
     void enqueue_host_boundary(std::shared_ptr<DxdlPublication> publication) noexcept;
-    void enqueue_publication(std::shared_ptr<DxdlPublication> publication) noexcept;
+    /// Queue one record; returns the sequence it was assigned (0 when the stream
+    /// is stopping and the record was dropped).  The encoder needs the value for
+    /// the serial-schedule barrier, which is taken *after* the encoder lock was
+    /// released.
+    uint64_t enqueue_publication(
+        std::shared_ptr<DxdlPublication> publication) noexcept;
+    /// Block until `sequence` was published (serial diagnostic schedule only).
+    /// Never waits when called from the coordinator thread: a re-entrant
+    /// submission would wait for work only itself can publish.
+    void wait_publication(uint64_t sequence) noexcept;
+    /// Return the ring credits of `publication` exactly once.
+    ///
+    /// `recycle == false` (device removed) drops the slots instead of returning
+    /// them: a DMA may still be writing them, so a credit must never reappear.
+    /// Both the early retirement of the coordinator and `finalize()` call this;
+    /// the per-record flag makes the second call a no-op.
+    void retire_slots(DxdlPublication &publication, bool recycle) noexcept;
+    /// Return the credits of every record whose slots can no longer be read
+    /// (GPU ready, every stage dispatched, no file job in flight), independently
+    /// of its position in the ordered publication queue.  Coordinator only.
+    void retire_ready_slots() noexcept;
+    /// Latch that no ring credit can arrive any more (teardown, device removal, a
+    /// record whose credits were deliberately dropped) and wake every blocked
+    /// credit waiter.  Takes `slot_mtx` itself, so the latch and the credit-wait
+    /// predicate are one synchronized protocol: a waiter either observes the flag
+    /// before it sleeps or is woken by the notify.
+    void close_slot_credits() noexcept;
+    /// Latch the device-removal state and close the ring credits: a submitter that
+    /// waits for a credit of a removed device would otherwise never return.
+    void mark_device_lost() noexcept;
+    /// Drop the frame-history entries whose publication already happened and
+    /// merge the oldest entries if the history somehow exceeded its bound.
+    /// `pub_mtx` must be held.
+    void prune_frame_history_locked() noexcept;
+    /// Probe `GetDeviceRemovedReason()` (rate limited; see
+    /// `dxdl_device_probe_ticks`) and remember the value for the message.
+    [[nodiscard]] HRESULT probe_removal_reason() noexcept;
     /// Publication coordinator: dispatches stages, then finalizes the completed
     /// publications in sequence order.  It never performs a blocking file
     /// operation itself (those run on the I/O workers).
@@ -754,6 +1043,20 @@ DxDownloadEngine::Impl::Impl(
         }
     }
     configure_fault_hook();
+    configure_diagnostics();
+    if (serial_schedule && geometry.valid()) {
+        // A frame-level barrier alone is not a serial baseline: the encoder may
+        // already have recorded several D2H copies into that frame.  One ring
+        // credit forces acquisition of chunk N+1 to flush and retire chunk N;
+        // together with the post-submission publication barrier this makes the
+        // measured order D2H(N) -> host consumer(N) -> D2H(N+1).
+        geometry.ring_slots = 1u;
+        geometry.queue_capacity = 1u;
+        geometry.budget_bytes = geometry.chunk_size;
+        LUISA_WARNING("DirectX download serial diagnostic: effective ring and "
+                      "queue capacity are both 1, forcing final host retirement "
+                      "between consecutive readback chunks.");
+    }
     if (!geometry.valid()) { return; }
     // Every stage that writes a file runs on the shared completion-record
     // service, never on the coordinator: the service is created here so the
@@ -771,6 +1074,12 @@ DxDownloadEngine::Impl::Impl(
     io_dispatch_window = std::clamp<uint32_t>(geometry.ring_slots, 2u, 8u);
     auto window_publications = std::min<uint32_t>(geometry.queue_capacity, 8u);
     io_record_limit = std::max<uint32_t>(8u, io_dispatch_window * window_publications);
+    if (serial_schedule) {
+        // Serial diagnostic schedule: one file stage of one record at a time (the
+        // coordinator already only looks at the head record), so the serial baseline
+        // really has no host-stage concurrency of its own.
+        io_dispatch_window = 1u;
+    }
     // The configured `DirectXDeviceConfigExt::CreateQueue` hook owns queue
     // creation when it implements it (a vendor/interop configuration has to see
     // the COPY queue its fences are signalled/waited on); the native queue is
@@ -844,6 +1153,16 @@ DxDownloadEngine::Impl::Impl(
             return;
         }
         std::memset(zero_source_mapped, 0, geometry.chunk_size);
+        // Reported peaks: the ring is the readback memory the stream really owns,
+        // while the CPU-writable bounce and the GPU zero source are *auxiliary*
+        // host-visible staging that the reported effective staging size must not
+        // hide (see `peak_pinned_bytes` below and in `info()`).
+        dxdl_count_peak(counters.peak_readback_bytes, readback_size);
+        aux_staging_bytes = static_cast<uint64_t>(geometry.chunk_size) * 2ull;
+        dxdl_count_peak(counters.peak_pinned_bytes, aux_staging_bytes);
+        // Three committed resources; flat afterwards (the budget gate checks that
+        // this does not grow per request).
+        dxdl_count_add(counters.allocation_operations, 3u);
         if (FAILED(device->device->CreateCommandAllocator(
                 D3D12_COMMAND_LIST_TYPE_COPY,
                 IID_PPV_ARGS(fixup_allocator.GetAddressOf()))) ||
@@ -890,6 +1209,15 @@ DxDownloadEngine::Impl::~Impl() noexcept {
         stopping = true;
     }
     pub_cv.notify_all();
+    // A submission thread can be blocked on a ring credit (a record whose slots can
+    // never be recycled after a device removal, or a full ring at teardown) or on the
+    // serial-schedule publication barrier.  The credit wait is released through the
+    // `slot_mtx`-guarded `credits_closed` latch, which is set *before* the notify and
+    // under the same mutex its predicate reads: a waiter that has not entered the wait
+    // yet observes the latch, so the wakeup cannot be lost.  Without this the join
+    // below would wait for a coordinator that is waiting for the encoder.
+    close_slot_credits();
+    pub_done_cv.notify_all();
     // The coordinator drains every queued/pending record (including its awaited
     // completion records) before it exits, so no OVERLAPPED operation can still
     // reference this engine, a ring slot or a source after the join.
@@ -972,6 +1300,7 @@ size_t DxDownloadEngine::Impl::acquire_slot() noexcept {
     if (free_slots.empty()) { return dxdl_no_slot; }
     auto slot = free_slots.back();
     free_slots.pop_back();
+    dxdl_count_add(counters.slot_acquires);
     return slot;
 }
 
@@ -981,6 +1310,9 @@ void DxDownloadEngine::Impl::release_slot(size_t slot) noexcept {
         std::lock_guard lck{slot_mtx};
         free_slots.emplace_back(slot);
     }
+    // One ring slot became reusable (early retirement and ordered retirement both
+    // land here; `retire_slots` guarantees it happens once per slot).
+    dxdl_count_add(counters.slot_reuses);
     slot_cv.notify_all();
 }
 
@@ -989,9 +1321,40 @@ uint32_t DxDownloadEngine::Impl::free_credits() noexcept {
     return static_cast<uint32_t>(free_slots.size());
 }
 
+void DxDownloadEngine::Impl::close_slot_credits() noexcept {
+    {
+        std::lock_guard lck{slot_mtx};
+        credits_closed = true;
+    }
+    slot_cv.notify_all();
+}
+
+void DxDownloadEngine::Impl::mark_device_lost() noexcept {
+    device_lost.store(true, std::memory_order_release);
+    // No credit of a removed device can ever be handed back safely (a DMA may still
+    // be writing the slots), so the credit pool is closed here: a submitter waiting
+    // for one fails closed instead of blocking for the life of the stream.
+    close_slot_credits();
+}
+
 bool DxDownloadEngine::Impl::wait_for_slot_credit() noexcept {
     std::unique_lock lck{slot_mtx};
-    auto ready = [this] { return !free_slots.empty() || stopping; };
+    // Both the predicate and `credits_closed` are guarded by `slot_mtx` (the latch
+    // is set under this mutex by teardown, device removal, or a dropped credit), so
+    // a wakeup cannot be lost and no unsynchronized read of `stopping` is needed.
+    auto ready = [this] { return !free_slots.empty() || credits_closed; };
+    if (ready()) {
+        // A credit arrived between the failed `acquire_slot()` and this lock: the
+        // call never blocked, so it is not reported as a credit wait.
+        return !credits_closed;
+    }
+    auto wait_begin = std::chrono::steady_clock::now();
+    auto account = [this, wait_begin]() noexcept {
+        // Counted only after a wait that really had to block.
+        dxdl_count_add(counters.slot_waits);
+        dxdl_count_add(counters.slot_wait_microseconds,
+                       dxdl_elapsed_us(wait_begin, std::chrono::steady_clock::now()));
+    };
     if (std::this_thread::get_id() == coordinator.get_id()) {
         // A re-entrant submission: the caller is a user callback running on this
         // very coordinator, so the credits are released by *this* thread.  Waiting
@@ -999,14 +1362,14 @@ bool DxDownloadEngine::Impl::wait_for_slot_credit() noexcept {
         // so the wait is bounded and a pathological submit either succeeds (the
         // usual case: the finalized record already released its slots) or fails
         // closed.
-        if (!slot_cv.wait_for(lck, std::chrono::milliseconds{reentrant_slot_timeout_ms},
-                              ready)) {
-            return false;
-        }
-        return !stopping;
+        auto got = slot_cv.wait_for(
+            lck, std::chrono::milliseconds{reentrant_slot_timeout_ms}, ready);
+        account();
+        return got && !credits_closed;
     }
     slot_cv.wait(lck, ready);
-    return !stopping;
+    account();
+    return !credits_closed;
 }
 
 std::byte *DxDownloadEngine::Impl::slot_pointer(size_t slot) const noexcept {
@@ -1020,7 +1383,7 @@ bool DxDownloadEngine::Impl::acquire_recording(DxdlBatch &batch) noexcept {
         // Device removed: the sentinel would read as "every allocator retired",
         // recycling the command allocators of a submission whose DMA state is
         // unknown.  Fail closed instead.
-        device_lost.store(true, std::memory_order_release);
+        mark_device_lost();
         report_error(DStorageErrorCode::DeviceError,
                      static_cast<int64_t>(device->device->GetDeviceRemovedReason()),
                      0u,
@@ -1100,7 +1463,7 @@ bool DxDownloadEngine::Impl::wait_fence_unbounded(ID3D12Fence *fence,
     // treating it as readiness is exactly how a removed device used to publish
     // garbage as a success.
     if (dxdl_fence_removed(fence)) {
-        device_lost.store(true, std::memory_order_release);
+        mark_device_lost();
         report_error(DStorageErrorCode::DeviceError,
                      static_cast<int64_t>(device->device->GetDeviceRemovedReason()),
                      0u,
@@ -1117,7 +1480,7 @@ bool DxDownloadEngine::Impl::wait_fence_unbounded(ID3D12Fence *fence,
         // Re-check the sentinel: a configuration that returns true on a removed
         // device must not be read as "the data is ready" either.
         if (dxdl_fence_removed(fence)) {
-            device_lost.store(true, std::memory_order_release);
+            mark_device_lost();
             report_error(DStorageErrorCode::DeviceError,
                          static_cast<int64_t>(device->device->GetDeviceRemovedReason()),
                          0u,
@@ -1154,7 +1517,7 @@ bool DxDownloadEngine::Impl::wait_fence_unbounded(ID3D12Fence *fence,
             // timeout is never a readiness proof and the sentinel is never one
             // either.
             if (dxdl_fence_removed(fence)) {
-                device_lost.store(true, std::memory_order_release);
+                mark_device_lost();
                 report_error(DStorageErrorCode::DeviceError,
                              static_cast<int64_t>(
                                  device->device->GetDeviceRemovedReason()),
@@ -1188,7 +1551,7 @@ bool DxDownloadEngine::Impl::wait_fence_unbounded(ID3D12Fence *fence,
                                        "while waiting for fence value {} "
                                        "(reason 0x{:08x}).",
                                        value, static_cast<uint32_t>(reason)));
-            device_lost.store(true, std::memory_order_release);
+            mark_device_lost();
             return cleanup(false);
         }
     }
@@ -1202,7 +1565,7 @@ bool DxDownloadEngine::Impl::run_owned_copy(ID3D12Resource *dst, size_t dst_offs
     }
     if (device_lost.load(std::memory_order_acquire) ||
         dxdl_fence_removed(copy_fence.Get())) {
-        device_lost.store(true, std::memory_order_release);
+        mark_device_lost();
         return false;
     }
     auto *source = zero ? zero_source.Get() : bounce.Get();
@@ -1227,7 +1590,10 @@ bool DxDownloadEngine::Impl::run_owned_copy(ID3D12Resource *dst, size_t dst_offs
     }
     ID3D12CommandList *lists[] = {fixup_list.Get()};
     copy_queue->ExecuteCommandLists(1u, lists);
+    dxdl_count_add(counters.copy_submissions);
+    dxdl_count_add(counters.command_buffers);
     auto value = ++fixup_submitted;
+    dxdl_count_add(counters.fences);
     if (FAILED(copy_queue->Signal(fixup_fence.Get(), value))) {
         report_error(DStorageErrorCode::DeviceError, 0u, 0u,
                      "DirectX download: cannot signal the fixup fence.");
@@ -1314,6 +1680,114 @@ void DxDownloadEngine::Impl::apply_fault_hook(DxFileJob &job,
         short_ordinal != 0u && fault_ordinal == short_ordinal) {
         job.force_short = true;
     }
+}
+
+void DxDownloadEngine::Impl::configure_diagnostics() noexcept {
+    // Diagnostic controls are sampled once, at stream creation: a schedule must
+    // never change under a running measurement, and a per-request environment read
+    // is exactly the kind of hidden cost these knobs exist to measure.
+    if (auto *schedule = std::getenv("LUISA_DX_DSTORAGE_SCHEDULE")) {
+        if (std::strcmp(schedule, "serial") == 0) {
+            serial_schedule = true;
+            LUISA_WARNING("DirectX download: LUISA_DX_DSTORAGE_SCHEDULE=serial waits "
+                          "for the ordered publication of a submission before the "
+                          "next one records GPU copies (diagnostic serial baseline, "
+                          "never an Auto policy).");
+        } else if (std::strcmp(schedule, "pipelined") == 0) {
+            serial_schedule = false;
+        } else {
+            LUISA_WARNING("DirectX download: unknown LUISA_DX_DSTORAGE_SCHEDULE '{}' "
+                          "(expected pipelined|serial); the stream stays pipelined.",
+                          luisa::string{schedule});
+        }
+    }
+    auto *delay = std::getenv("LUISA_DX_DSTORAGE_DELAY_US");
+    if (delay == nullptr || delay[0] == '\0') { return; }
+    auto *scan = delay;
+    auto kind = FaultKind::Any;
+    auto parse_kind = [](char const *name, size_t length) noexcept {
+        auto matches = [&](char const *candidate) noexcept {
+            return std::strlen(candidate) == length &&
+                   std::strncmp(name, candidate, length) == 0;
+        };
+        if (matches("write")) { return FaultKind::Write; }
+        if (matches("zero")) { return FaultKind::Zero; }
+        if (matches("flush")) { return FaultKind::Flush; }
+        if (matches("prepare")) { return FaultKind::Prepare; }
+        if (matches("commit")) { return FaultKind::Commit; }
+        if (matches("any")) { return FaultKind::Any; }
+        return FaultKind::Count;
+    };
+    if (auto *colon = std::strchr(delay, ':')) {
+        kind = parse_kind(delay, static_cast<size_t>(colon - delay));
+        if (kind == FaultKind::Count) {
+            LUISA_WARNING("DirectX download: unknown stage in "
+                          "LUISA_DX_DSTORAGE_DELAY_US ('{}'); the delay stays "
+                          "disabled.",
+                          luisa::string{delay, static_cast<size_t>(colon - delay)});
+            return;
+        }
+        scan = colon + 1;
+    }
+    if (auto *stage = std::getenv("LUISA_DX_DSTORAGE_DELAY_STAGE")) {
+        if (stage[0] != '\0') {
+            auto parsed = parse_kind(stage, std::strlen(stage));
+            if (parsed == FaultKind::Count) {
+                LUISA_WARNING("DirectX download: unknown LUISA_DX_DSTORAGE_DELAY_STAGE "
+                              "'{}'; the delay stays disabled.",
+                              luisa::string{stage});
+                return;
+            }
+            kind = parsed;
+        }
+    }
+    auto value = std::strtoul(scan, nullptr, 10);
+    if (value == 0ul) {
+        // Zero means "no delay": a requested but empty delay is not an armed hook
+        // and is therefore never counted as one.
+        return;
+    }
+    constexpr unsigned long max_delay_us = 60ul * 1000ul * 1000ul;
+    if (value > max_delay_us) {
+        LUISA_WARNING("DirectX download: LUISA_DX_DSTORAGE_DELAY_US is clamped from "
+                      "{} to {} microseconds.",
+                      value, max_delay_us);
+        value = max_delay_us;
+    }
+    delay_us = static_cast<uint32_t>(value);
+    delay_kind = kind;
+    LUISA_WARNING("DirectX download: LUISA_DX_DSTORAGE_DELAY_US delays every file "
+                  "stage of kind {} by {} microseconds on the I/O worker: before the "
+                  "OS/metadata call of a metadata stage, and at the completion "
+                  "dequeue of a write/zero-fill stage (test only; counted only after "
+                  "the worker really slept).",
+                  static_cast<uint32_t>(delay_kind), delay_us);
+}
+
+void DxDownloadEngine::Impl::apply_delay_hook(DxFileJob &job,
+                                              DxFileJob::Kind kind) noexcept {
+    if (delay_us == 0u) { return; }
+    auto selected = [this, kind]() noexcept {
+        switch (delay_kind) {
+            case FaultKind::Any: return true;
+            case FaultKind::Write: return kind == DxFileJob::Kind::Write;
+            case FaultKind::Zero: return kind == DxFileJob::Kind::ZeroFill;
+            case FaultKind::Flush: return kind == DxFileJob::Kind::Flush;
+            case FaultKind::Prepare: return kind == DxFileJob::Kind::PrepareCapacity;
+            case FaultKind::Commit: return kind == DxFileJob::Kind::CommitGrowth;
+            default: return false;
+        }
+    };
+    if (!selected()) { return; }
+    // Arming only: the I/O worker executes (*and* counts) the delay at the stage's
+    // real wait point, so arming must not touch the counters.
+    job.delay_us = delay_us;
+    job.delay_counter = &delay_counter;
+}
+
+HRESULT DxDownloadEngine::Impl::probe_removal_reason() noexcept {
+    if (device == nullptr || device->device == nullptr) { return E_FAIL; }
+    return device->device->GetDeviceRemovedReason();
 }
 
 void DxDownloadEngine::Impl::fail_publication(
@@ -1410,7 +1884,7 @@ void DxDownloadEngine::Impl::drain_deferred_errors() noexcept {
     }
 }
 
-  void DxDownloadEngine::Impl::enqueue_host_boundary(
+void DxDownloadEngine::Impl::enqueue_host_boundary(
     std::shared_ptr<DxdlPublication> publication) noexcept {
     // The encoder lock is only needed when a GPU wait recorded since the last
     // submission has to be applied in front of this publication.  A re-entrant
@@ -1423,6 +1897,7 @@ void DxDownloadEngine::Impl::drain_deferred_errors() noexcept {
         if (!pending_waits.empty()) {
             apply_pending_waits();
             auto value = copy_submitted.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            dxdl_count_add(counters.fences);
             if (FAILED(copy_queue->Signal(copy_fence.Get(), value))) {
                 report_error(DStorageErrorCode::DeviceError, 0u, 0u,
                              "DirectX download: cannot signal the wait boundary fence.");
@@ -1432,12 +1907,17 @@ void DxDownloadEngine::Impl::drain_deferred_errors() noexcept {
             }
         }
     }
-    enqueue_publication(std::move(publication));
+    auto sequence = enqueue_publication(std::move(publication));
+    // Serial diagnostic schedule: an ordered host boundary (a fence signal or an
+    // event value) also retires before the next submission records GPU work.  The
+    // wait holds neither the publication nor the encoder lock.
+    if (serial_schedule) { wait_publication(sequence); }
 }
 
-void DxDownloadEngine::Impl::enqueue_publication(
+uint64_t DxDownloadEngine::Impl::enqueue_publication(
     std::shared_ptr<DxdlPublication> publication) noexcept {
     bool abandoned = false;
+    uint64_t sequence = 0u;
     {
         std::unique_lock lck{pub_mtx};
         // A callback that runs on the coordinator may publish again
@@ -1453,10 +1933,17 @@ void DxDownloadEngine::Impl::enqueue_publication(
             abandoned = true;
         } else {
             publication->sequence = ++enqueued_sequence;
+            sequence = publication->sequence;
             if (publication->frame != 0u) {
                 frame_history.emplace_back(publication->frame, publication->sequence);
+                prune_frame_history_locked();
             }
             publications.emplace_back(std::move(publication));
+            // Only `publications` is readable here: `pending` belongs to the
+            // coordinator thread (see the admission step of the loop, which raises
+            // the peak with the total admitted backlog).
+            dxdl_count_peak(counters.peak_operation_depth,
+                            static_cast<uint64_t>(publications.size()));
         }
     }
     if (abandoned) {
@@ -1470,8 +1957,11 @@ void DxDownloadEngine::Impl::enqueue_publication(
                 publication->event->release();
                 publication->event = nullptr;
             }
-            for (auto slot : publication->slots) { release_slot(slot); }
-            publication->slots.clear();
+            // The record never reached the GPU: its credits are clean.
+            retire_slots(*publication, true);
+            dxdl_count_add(counters.host_retired_requests,
+                           publication->retire_requests);
+            dxdl_count_add(counters.host_retired_bytes, publication->retire_bytes);
             publication->stages.clear();
             publication->async_jobs.clear();
             publication->ops.clear();
@@ -1486,13 +1976,113 @@ void DxDownloadEngine::Impl::enqueue_publication(
             }
             auto callbacks = std::move(publication->callbacks);
             for (auto &callback : callbacks) {
-                if (callback) { callback(); }
+                if (callback) {
+                    dxdl_count_add(counters.callbacks);
+                    callback();
+                }
             }
         }
         pub_done_cv.notify_all();
-        return;
+        return 0u;
     }
     pub_cv.notify_one();
+    return sequence;
+}
+
+void DxDownloadEngine::Impl::wait_publication(uint64_t sequence) noexcept {
+    if (sequence == 0u) { return; }
+    if (coordinator.joinable() &&
+        std::this_thread::get_id() == coordinator.get_id()) {
+        // A re-entrant publication waits for work only this thread can publish.
+        return;
+    }
+    std::unique_lock lck{pub_mtx};
+    dxdl_count_add(counters.block_operations);
+    pub_done_cv.wait(lck, [this, sequence] {
+        return stopping || published_sequence >= sequence;
+    });
+}
+
+void DxDownloadEngine::Impl::retire_slots(DxdlPublication &publication,
+                                          bool recycle) noexcept {
+    // Exactly-once: the early coordinator path and `finalize()` both call this,
+    // and a credit must never be returned twice (two `free_slots` entries would
+    // hand one ring slot to two concurrent records).
+    if (publication.slot_credits_retired.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (recycle) {
+        for (auto slot : publication.slots) { release_slot(slot); }
+    } else {
+        // The credits of this record are dropped, so no submitter can receive one on
+        // its behalf: close the pool so a blocked credit wait fails instead of
+        // waiting for a credit that can never arrive (every dropped-credit path is a
+        // removed device, i.e. the whole stream fails closed).
+        close_slot_credits();
+    }
+    // Also clears the list when the credits were deliberately dropped: the record
+    // is failed closed and a slot a DMA may still touch never becomes a credit.
+    publication.slots.clear();
+}
+
+void DxDownloadEngine::Impl::retire_ready_slots() noexcept {
+    // `pending` is only mutated by the coordinator, but the container is read
+    // under its lock so the invariant stays obvious; the publications' own stage
+    // state is coordinator-owned, so the credits are returned outside the lock.
+    luisa::vector<DxdlPublication *> ready;
+    {
+        std::lock_guard lck{pub_mtx};
+        for (auto &&record : pending) {
+            if (record->finalized || record->slots.empty()) { continue; }
+            if (!record->gpu_ready) { continue; }
+            // No stage can be dispatched any more: either all of them were, or the
+            // record already failed (a failed record dispatches nothing further).
+            if (!record->failed.load(std::memory_order_acquire) &&
+                record->next_stage < record->stages.size()) {
+                continue;
+            }
+            // No file job is in flight, so no worker still reads a ring slot.  The
+            // inline host stages already ran on this thread, before `jobs_left`
+            // was ever incremented for them.
+            if (record->jobs_left.load(std::memory_order_acquire) != 0u) { continue; }
+            ready.emplace_back(record.get());
+        }
+    }
+    if (ready.empty()) { return; }
+    auto recycle = !device_lost.load(std::memory_order_acquire);
+    for (auto *record : ready) { retire_slots(*record, recycle); }
+}
+
+void DxDownloadEngine::Impl::prune_frame_history_locked() noexcept {
+    // A frame entry whose publication already happened can never produce a target
+    // `complete()` still has to wait for: the wait is monotone in
+    // `published_sequence`, so dropping it keeps older-frame completion exact.
+    // Entries are ordered by *sequence*, never by frame: two threads take their
+    // frame before `encode_mtx` and their sequence inside it, so `first` is not
+    // necessarily ascending.  Only `second` may therefore drive the pruning.
+    while (!frame_history.empty() &&
+           frame_history.front().second <= published_sequence) {
+        frame_history.pop_front();
+    }
+    // Defensive bound: the admitted backlog already caps this history (an entry
+    // exists only while its record is queued or pending), and the merged floor entry
+    // keeps a pathological stream from growing it without limit.  The merge keeps the
+    // *minimum* frame as its key and the *maximum* sequence as its bound: `complete()`
+    // accepts every entry with `entry.first <= frame`, so a floor keyed by the lowest
+    // merged frame still matches all the older frames of the block and makes them wait
+    // for the whole collapsed range (conservative), while a key of the largest frame
+    // would silently skip them and let an older frame report completion early.
+    constexpr size_t max_frame_history = 4096u;
+    if (frame_history.size() <= max_frame_history) { return; }
+    auto merge = frame_history.size() - max_frame_history;
+    auto frame = frame_history.front().first;
+    auto sequence = frame_history.front().second;
+    for (size_t i = 0u; i < merge; ++i) {
+        frame = std::min(frame, frame_history.front().first);
+        sequence = std::max(sequence, frame_history.front().second);
+        frame_history.pop_front();
+    }
+    frame_history.emplace_front(frame, sequence);
 }
 
 bool DxDownloadEngine::Impl::check_gpu_ready(DxdlPublication &publication) noexcept {
@@ -1504,6 +2094,7 @@ bool DxDownloadEngine::Impl::check_gpu_ready(DxdlPublication &publication) noexc
                          "published from a slot a DMA may still write.");
         return true;
     }
+    dxdl_count_add(counters.poll_operations);
     auto completed = copy_fence->GetCompletedValue();
     if (completed != std::numeric_limits<uint64_t>::max() &&
         completed >= publication.copy_value) {
@@ -1513,10 +2104,23 @@ bool DxDownloadEngine::Impl::check_gpu_ready(DxdlPublication &publication) noexc
     // runs with DISABLE_GPU_TIMEOUT, so a slow DMA is legal and must never be
     // turned into "the slot is ready" (that would read a slot a DMA may still be
     // writing).  `GetCompletedValue() == UINT64_MAX` *is* the removal sentinel and
-    // is therefore always a failure, never a readiness signal.
-    auto reason = device->device->GetDeviceRemovedReason();
+    // is therefore always a failure, never a readiness signal -- and it is checked
+    // on *every* poll, so the removal itself is never delayed by the rate limit
+    // below.
+    auto reason = S_OK;
+    if (completed == std::numeric_limits<uint64_t>::max()) {
+        // The sentinel is authoritative: probe the reason once for the message.
+        reason = probe_removal_reason();
+    } else if ((++gpu_poll_ticks % dxdl_device_probe_ticks) == 0u) {
+        // `GetDeviceRemovedReason()` is a kernel-mode query.  Probing it once per
+        // pending record per coordinator tick (the old behaviour) put one
+        // device-level call into every millisecond of every record's wait; the
+        // sentinel above already reports the removal, so the reason is sampled on a
+        // fixed cadence instead.
+        reason = probe_removal_reason();
+    }
     if (completed == std::numeric_limits<uint64_t>::max() || reason != S_OK) {
-        device_lost.store(true, std::memory_order_release);
+        mark_device_lost();
         fail_publication(
             publication, DStorageErrorCode::DeviceError,
             luisa::format("DirectX download: the device was removed while the "
@@ -1526,7 +2130,6 @@ bool DxDownloadEngine::Impl::check_gpu_ready(DxdlPublication &publication) noexc
                           static_cast<uint32_t>(reason), publication.copy_value));
         return true;
     }
-    (void)++gpu_poll_ticks;
     return false;
 }
 
@@ -1534,6 +2137,11 @@ void DxDownloadEngine::Impl::assemble_texture_payload(DxdlStage const &stage,
                                                        std::byte *dst) noexcept {
     auto const &layout = stage.layout;
     auto row_bytes = stage.payload_row_bytes;
+    // Reported as a re-pitch/repack: this is the host-side formation of the external
+    // row layout (including the padding and the row tail it zeroes), counted by the
+    // bytes it produces rather than by the bytes the GPU copied.
+    dxdl_count_add(counters.repitch_bytes,
+                   static_cast<uint64_t>(stage.payload_rows) * row_bytes);
     auto full_row = row_bytes == layout.ext_row && stage.payload_column == 0u;
     for (uint32_t r = 0u; r < stage.payload_rows; ++r) {
         auto *row = dst + static_cast<size_t>(r) * row_bytes;
@@ -1579,6 +2187,16 @@ void DxDownloadEngine::Impl::run_inline_stage(DxdlPublication &publication,
     // coordinator must never be blocked by a (test-injected) slow host stage.  An
     // inline stage is a plain memcpy / GPU fixup; the file stages carry the delay
     // into the I/O worker.
+    //
+    // The payload copies below stay on the coordinator on purpose.  A worker cannot
+    // run them safely today: a `CopyToRaw`/`SparseTile` destination is a raw caller
+    // pointer with no lifetime token of its own, and an owned destination shares the
+    // single persistent bounce resource plus `run_owned_copy`'s GPU submit-and-wait.
+    // Moving the copy to the I/O pool would therefore need a per-job bounce buffer
+    // *and* a slot lifetime that survives a worker (which `jobs_left` alone does not
+    // express for an inline stage).  Until that exists, the bounded work is kept
+    // here and the cost is reported as `host_memcpy_bytes`/`repitch_bytes`/
+    // `zero_fill_bytes` instead of being hidden.
     auto fail = [&](DStorageErrorCode code, uint32_t native) noexcept {
         fail_stage_operation(
             publication, stage, code, native,
@@ -1611,6 +2229,7 @@ void DxDownloadEngine::Impl::run_inline_stage(DxdlPublication &publication,
                     assemble_texture_payload(stage, bounce_bytes);
                 } else if (src != nullptr) {
                     std::memcpy(bounce_bytes, src, stage.bytes);
+                    dxdl_count_add(counters.host_memcpy_bytes, stage.bytes);
                 } else {
                     fail(DStorageErrorCode::IoError, 0u);
                     break;
@@ -1631,6 +2250,7 @@ void DxDownloadEngine::Impl::run_inline_stage(DxdlPublication &publication,
                 assemble_texture_payload(stage, static_cast<std::byte *>(stage.raw));
             } else if (src != nullptr) {
                 std::memcpy(stage.raw, src, stage.bytes);
+                dxdl_count_add(counters.host_memcpy_bytes, stage.bytes);
             } else {
                 fail(DStorageErrorCode::IoError, 0u);
                 break;
@@ -1643,6 +2263,9 @@ void DxDownloadEngine::Impl::run_inline_stage(DxdlPublication &publication,
                 break;
             }
             luisa::vector<std::byte> tile(dstorage_sparse_tile_size, std::byte{0});
+            dxdl_count_add(counters.host_memcpy_bytes,
+                           static_cast<uint64_t>(stage.clip.depth) *
+                               stage.clip.rows * stage.clip.row_bytes);
             for (uint32_t z = 0u; z < stage.clip.depth; ++z) {
                 for (uint32_t r = 0u; r < stage.clip.rows; ++r) {
                     auto offset = (static_cast<size_t>(z) * stage.tile_rows + r) *
@@ -1663,6 +2286,7 @@ void DxDownloadEngine::Impl::run_inline_stage(DxdlPublication &publication,
                     break;
                 }
                 std::memcpy(bounce_bytes, tile.data(), tile.size());
+                dxdl_count_add(counters.host_memcpy_bytes, tile.size());
                 if (!run_owned_copy(stage.owned_resource, stage.owned_offset,
                                     tile.size(), false)) {
                     fail_publication(publication, DStorageErrorCode::DeviceError,
@@ -1673,6 +2297,7 @@ void DxDownloadEngine::Impl::run_inline_stage(DxdlPublication &publication,
             }
             if (stage.raw != nullptr) {
                 std::memcpy(stage.raw, tile.data(), tile.size());
+                dxdl_count_add(counters.host_memcpy_bytes, tile.size());
             } else {
                 fail(DStorageErrorCode::IoError, 0u);
             }
@@ -1693,6 +2318,7 @@ void DxDownloadEngine::Impl::run_inline_stage(DxdlPublication &publication,
                 break;
             }
             std::memset(stage.raw, 0, stage.bytes);
+            dxdl_count_add(counters.zero_fill_bytes, stage.bytes);
             break;
         }
         default:
@@ -1706,6 +2332,11 @@ void DxDownloadEngine::Impl::submit_file_stage(DxdlPublication &publication,
                                                DxFileJob::Kind kind) noexcept {
     auto *file = stage.file;
     if (file == nullptr) {
+        // `dispatch_stages` already accounted the assembled payload of this stage as
+        // live; the stage is destroyed with this early return, so the bytes have to
+        // be given back or the reported auxiliary-staging peak keeps a phantom
+        // payload for the rest of the stream's life.
+        release_scratch(stage.scratch.size());
         fail_stage_operation(publication, stage, DStorageErrorCode::IoError, 0u,
                              "DirectStorage download file stage carries no handle.");
         return;
@@ -1734,6 +2365,7 @@ void DxDownloadEngine::Impl::submit_file_stage(DxdlPublication &publication,
             job.bytes = payload.scratch.size();
         } else {
             if (readback_mapped == nullptr || payload.slot == dxdl_no_slot) {
+                release_scratch(payload.scratch.size());
                 fail_stage_operation(publication, payload,
                                      DStorageErrorCode::IoError, 0u,
                                      "DirectStorage download file stage has no "
@@ -1744,10 +2376,15 @@ void DxDownloadEngine::Impl::submit_file_stage(DxdlPublication &publication,
         }
     }
     apply_fault_hook(job, kind);
+    apply_delay_hook(job, kind);
     // Counted before the file can complete it synchronously; the completion
     // handler decrements both counters.
     publication.jobs_left.fetch_add(1u, std::memory_order_acq_rel);
-    outstanding_jobs.fetch_add(1u, std::memory_order_acq_rel);
+    dxdl_count_peak(counters.peak_worker_queue_depth,
+                    static_cast<uint64_t>(
+                        outstanding_jobs.fetch_add(1u, std::memory_order_acq_rel) + 1u));
+    dxdl_count_add(counters.io_submissions);
+    if (kind == DxFileJob::Kind::Write) { dxdl_count_add(counters.io_writes); }
     auto *raw = &async->job;
     publication.async_jobs.emplace_back(std::move(async));
     if (!file->submit_job(raw)) {
@@ -1811,6 +2448,11 @@ bool DxDownloadEngine::Impl::dispatch_stages(DxdlPublication &publication) noexc
                     stage.scratch.resize(payload);
                     stage.bytes = payload;
                     assemble_texture_payload(stage, stage.scratch.data());
+                    // The assembled payload is auxiliary host staging: its live bytes
+                    // are tracked so the reported peak covers it instead of pretending
+                    // the ring is the only staging of this stream.
+                    dxdl_count_add(counters.texture_staging_allocations);
+                    track_scratch(payload);
                 }
                 submit_file_stage(publication, std::move(stage),
                                   DxFileJob::Kind::Write);
@@ -1832,6 +2474,9 @@ bool DxDownloadEngine::Impl::dispatch_stages(DxdlPublication &publication) noexc
                     break;
                 }
                 stage.scratch.assign(dstorage_sparse_tile_size, std::byte{0});
+                dxdl_count_add(counters.host_memcpy_bytes,
+                               static_cast<uint64_t>(stage.clip.depth) *
+                                   stage.clip.rows * stage.clip.row_bytes);
                 for (uint32_t z = 0u; z < stage.clip.depth; ++z) {
                     for (uint32_t r = 0u; r < stage.clip.rows; ++r) {
                         auto offset =
@@ -1841,6 +2486,13 @@ bool DxDownloadEngine::Impl::dispatch_stages(DxdlPublication &publication) noexc
                                     stage.clip.row_bytes);
                     }
                 }
+                // One 64 KiB tile template (clipped rows plus the zero padding the
+                // native copy does not establish) is written to the file: the sparse
+                // tile copy this stream really performs.  The GPU `CopyTiles` that
+                // produced it is a D2H copy and is counted at its recording site.
+                dxdl_count_add(counters.sparse_tile_copies);
+                dxdl_count_add(counters.texture_staging_allocations);
+                track_scratch(stage.scratch.size());
                 submit_file_stage(publication, std::move(stage),
                                   DxFileJob::Kind::Write);
                 break;
@@ -1850,6 +2502,7 @@ bool DxDownloadEngine::Impl::dispatch_stages(DxdlPublication &publication) noexc
                 break;
             case DxdlStage::Kind::ZeroDestination: {
                 if (stage.file != nullptr) {
+                    dxdl_count_add(counters.zero_fill_bytes, stage.bytes);
                     submit_file_stage(publication, std::move(stage),
                                       DxFileJob::Kind::ZeroFill);
                 } else {
@@ -1858,18 +2511,23 @@ bool DxDownloadEngine::Impl::dispatch_stages(DxdlPublication &publication) noexc
                 break;
             }
             case DxdlStage::Kind::PrepareCapacity:
+                dxdl_count_add(counters.metadata_operations);
+                dxdl_count_add(counters.preallocation_operations);
                 submit_file_stage(publication, std::move(stage),
                                   DxFileJob::Kind::PrepareCapacity);
                 break;
             case DxdlStage::Kind::ZeroFill:
+                dxdl_count_add(counters.zero_fill_bytes, stage.bytes);
                 submit_file_stage(publication, std::move(stage),
                                   DxFileJob::Kind::ZeroFill);
                 break;
             case DxdlStage::Kind::CommitGrowth:
+                dxdl_count_add(counters.metadata_operations);
                 submit_file_stage(publication, std::move(stage),
                                   DxFileJob::Kind::CommitGrowth);
                 break;
             case DxdlStage::Kind::Flush:
+                dxdl_count_add(counters.flush_operations);
                 submit_file_stage(publication, std::move(stage),
                                   DxFileJob::Kind::Flush);
                 break;
@@ -1888,6 +2546,21 @@ void DxDownloadEngine::Impl::stage_job_done(DxFileJob *job,
     auto &impl = *static_cast<DxDownloadEngine::Impl *>(async->impl);
     auto &publication = *async->publication;
     auto &stage = async->stage;
+    // Bytes the worker really moved.  A chained zero fill reports only its final
+    // chunk, and then the whole range is written; a failed write reports the byte
+    // count it really transferred, which is what makes a short write visible.
+    if (job->kind == DxFileJob::Kind::Write ||
+        job->kind == DxFileJob::Kind::ZeroFill) {
+        if (status == DxFileJob::Status::Ok) {
+            dxdl_count_add(impl.counters.bytes_written,
+                           job->kind == DxFileJob::Kind::ZeroFill ? job->bytes : bytes);
+        } else {
+            dxdl_count_add(impl.counters.bytes_written, bytes);
+            if (bytes != 0u && bytes < job->bytes) {
+                dxdl_count_add(impl.counters.short_writes);
+            }
+        }
+    }
     // A failure is marked *synchronously* (operation abort flag, receipt, growth
     // state) so every later chunk/stage of the same request is skipped, but the user
     // error handler is *not* invoked from this I/O worker: a handler is allowed to call
@@ -1932,6 +2605,8 @@ void DxDownloadEngine::Impl::stage_job_done(DxFileJob *job,
 void DxDownloadEngine::Impl::publish_event_record(DxdlPublication &publication) noexcept {
     auto *evt = publication.event;
     if (evt == nullptr) { return; }
+    // One ordered event-value publication attempt of this stream.
+    dxdl_count_add(counters.events);
     auto *mirror = publication.event_mirror;
     if (mirror == nullptr) {
         evt->poison();
@@ -2005,14 +2680,28 @@ void DxDownloadEngine::Impl::finalize(DxdlPublication &publication) noexcept {
     // submission would wait for a credit only this finalize could produce and the
     // stream would dead-lock.
     auto release_owned = [this](DxdlPublication &p, bool recycle_slots) noexcept {
+        // Assembled payloads of the record are freed together with its jobs: give
+        // their live bytes back so the auxiliary-staging peak stays truthful.
+        auto scratch_released = size_t{0u};
+        for (auto &job : p.async_jobs) {
+            if (job != nullptr) { scratch_released += job->stage.scratch.size(); }
+        }
+        if (scratch_released != 0u) {
+            live_scratch_bytes.fetch_sub(static_cast<uint64_t>(scratch_released),
+                                         std::memory_order_acq_rel);
+        }
         p.async_jobs.clear();
         p.stages.clear();
-        if (recycle_slots) {
-            for (auto slot : p.slots) { release_slot(slot); }
-        }
-        p.slots.clear();
+        // Exactly-once credit retirement: the coordinator may already have returned
+        // them as soon as the last stage retired (see `retire_ready_slots`), in which
+        // case `slots` is empty and this call is a no-op.
+        retire_slots(p, recycle_slots);
         p.resources.reset();
         p.ops.clear();
+        // Ordered host retirement watermark: monotonic, and updated for a failed
+        // record too (its requests leave the backlog exactly like a successful one).
+        dxdl_count_add(counters.host_retired_requests, p.retire_requests);
+        dxdl_count_add(counters.host_retired_bytes, p.retire_bytes);
         if (p.retire_requests != 0u) {
             pending_requests.fetch_sub(p.retire_requests, std::memory_order_relaxed);
             p.retire_requests = 0u;
@@ -2022,11 +2711,14 @@ void DxDownloadEngine::Impl::finalize(DxdlPublication &publication) noexcept {
             p.retire_bytes = 0u;
         }
     };
-    auto run_callbacks = [](DxdlPublication &p) noexcept {
+    auto run_callbacks = [this](DxdlPublication &p) noexcept {
         // Ordered after the release above: a callback may re-enter the stream.
         auto callbacks = std::move(p.callbacks);
         for (auto &callback : callbacks) {
-            if (callback) { callback(); }
+            if (callback) {
+                dxdl_count_add(counters.callbacks);
+                callback();
+            }
         }
     };
     if (publication.failed.load(std::memory_order_acquire)) {
@@ -2052,6 +2744,7 @@ void DxDownloadEngine::Impl::finalize(DxdlPublication &publication) noexcept {
     // of this record finished.  A failed signal is reported instead of being
     // silently dropped (`publication_submitted` is diagnostics only).
     if (publication_fence) {
+        dxdl_count_add(counters.fences);
         if (FAILED(publication_fence->Signal(publication.sequence))) {
             report_error(DStorageErrorCode::DeviceError, 0u, 0u,
                          luisa::format("DirectX download: cannot signal the "
@@ -2066,6 +2759,7 @@ void DxDownloadEngine::Impl::finalize(DxdlPublication &publication) noexcept {
         publish_event_record(publication);
     }
     if (publication.is_signal && publication.signal_fence != nullptr) {
+        dxdl_count_add(counters.fences);
         if (FAILED(publication.signal_fence->Signal(publication.signal_value))) {
             report_error(DStorageErrorCode::DeviceError, 0u, 0u,
                          luisa::format("DirectX download: cannot signal the stream "
@@ -2112,6 +2806,10 @@ void DxDownloadEngine::Impl::coordinator_loop() noexcept {
                 front->finalized = true;
                 published_sequence = front->sequence;
                 pending.pop_front();
+                // Drop the frame entries this publication just satisfied (see
+                // `prune_frame_history_locked`): the history then only holds the
+                // admitted backlog instead of growing with the stream's lifetime.
+                prune_frame_history_locked();
             }
             pub_done_cv.notify_all();
             slot_cv.notify_all();
@@ -2122,11 +2820,28 @@ void DxDownloadEngine::Impl::coordinator_loop() noexcept {
             luisa::vector<DxdlPublication *> worklist;
             {
                 std::lock_guard lck{pub_mtx};
-                for (auto &&record : pending) {
-                    if (!record->gpu_ready ||
-                        (!record->failed.load(std::memory_order_acquire) &&
-                         record->next_stage < record->stages.size())) {
-                        worklist.emplace_back(record.get());
+                if (serial_schedule) {
+                    // Diagnostic serial schedule: only the record at the head of the
+                    // ordered queue may poll its GPU proof and run its host stages, so
+                    // no later record's file/memcpy stage can ever be in flight while
+                    // an earlier one is still pending.  This is a real execution
+                    // change, not a label: the loop below simply never looks at the
+                    // rest of the queue.
+                    if (!pending.empty()) {
+                        auto &front = *pending.front();
+                        if (!front.gpu_ready ||
+                            (!front.failed.load(std::memory_order_acquire) &&
+                             front.next_stage < front.stages.size())) {
+                            worklist.emplace_back(&front);
+                        }
+                    }
+                } else {
+                    for (auto &&record : pending) {
+                        if (!record->gpu_ready ||
+                            (!record->failed.load(std::memory_order_acquire) &&
+                             record->next_stage < record->stages.size())) {
+                            worklist.emplace_back(record.get());
+                        }
                     }
                 }
             }
@@ -2134,6 +2849,15 @@ void DxDownloadEngine::Impl::coordinator_loop() noexcept {
                 if (!record->gpu_ready) {
                     if (!check_gpu_ready(*record)) { continue; }
                     record->gpu_ready = true;
+                    // Monotonic GPU-ready progress: the readback proof of this
+                    // record's requests was observed (a record with no copy at all
+                    // is trivially ready and counts as such).  A record failed by a
+                    // device removal returns "ready" from the check *without* any
+                    // proof, so it must not be reported as GPU-ready progress.
+                    if (!record->failed.load(std::memory_order_acquire)) {
+                        dxdl_count_add(counters.gpu_ready_requests, record->retire_requests);
+                        dxdl_count_add(counters.gpu_ready_bytes, record->retire_bytes);
+                    }
                     did_work = true;
                 }
                 // `dispatch_stages` reports whether it really consumed a stage, so
@@ -2142,6 +2866,14 @@ void DxDownloadEngine::Impl::coordinator_loop() noexcept {
                 if (dispatch_stages(*record)) { did_work = true; }
             }
         }
+        // ---- (2b) return ring credits independently of the ordered head ------
+        // A record whose GPU readback completed and whose last slot-reading stage
+        // retired hands its slots back *now*, even while an earlier record's file
+        // write is still delayed.  The ordered publication (watermark, event values,
+        // callbacks, queue accounting) is untouched: only the credits move, so the
+        // submitter stops waiting for a ring that a later, independent record already
+        // finished with.
+        retire_ready_slots();
         // ---- (3) admit the next record ---------------------------------------
         std::shared_ptr<DxdlPublication> admitted;
         {
@@ -2158,12 +2890,22 @@ void DxDownloadEngine::Impl::coordinator_loop() noexcept {
             {
                 std::lock_guard lck{pub_mtx};
                 pending.emplace_back(std::move(admitted));
+                // Total admitted backlog: queued records plus the records the
+                // coordinator already owns (the deepest point of the pipeline).
+                dxdl_count_peak(counters.peak_operation_depth,
+                                static_cast<uint64_t>(publications.size() +
+                                                      pending.size()));
             }
             continue;
         }
-        if (did_work) { continue; }
+        if (did_work) {
+            // A busy coordinator iteration that did not have to block.
+            dxdl_count_add(counters.spin_operations);
+            continue;
+        }
         std::unique_lock lck{pub_mtx};
         if (stopping && publications.empty() && pending.empty()) { return; }
+        dxdl_count_add(counters.block_operations);
         if (pending.empty()) {
             // Nothing admitted yet: wait for a record (or for the teardown flag).
             pub_cv.wait(lck, [this] {
@@ -2209,7 +2951,12 @@ struct DxDownloadEngine::Impl::Encoder {
                 std::unique_lock lck{impl.pub_mtx};
                 impl.pub_done_cv.wait_for(lck, std::chrono::milliseconds{1});
             }
-            if (impl.stopping) { return false; }
+            // Both latches are terminal for a submission: a torn-down stream and a
+            // removed device can never hand an allocator back, so retrying would be an
+            // endless wait instead of a failure.
+            if (impl.stopping || impl.device_lost.load(std::memory_order_acquire)) {
+                return false;
+            }
             // An allocator whose fence completed is free again; loop and retry.
         }
     }
@@ -2253,6 +3000,7 @@ struct DxDownloadEngine::Impl::Encoder {
                 // would run before the wait.
                 impl.apply_pending_waits();
                 auto value = impl.copy_submitted.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                dxdl_count_add(impl.counters.fences);
                 if (FAILED(impl.copy_queue->Signal(impl.copy_fence.Get(), value))) {
                     impl.fail_publication(
                         *publication, DStorageErrorCode::DeviceError,
@@ -2299,7 +3047,10 @@ struct DxDownloadEngine::Impl::Encoder {
         if (batch.has_copy) {
             ID3D12CommandList *lists[] = {batch.list.Get()};
             impl.copy_queue->ExecuteCommandLists(1u, lists);
+            dxdl_count_add(impl.counters.copy_submissions);
+            dxdl_count_add(impl.counters.command_buffers);
             auto value = impl.copy_submitted.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            dxdl_count_add(impl.counters.fences);
             if (FAILED(impl.copy_queue->Signal(impl.copy_fence.Get(), value))) {
                 auto reason = static_cast<uint32_t>(
                     impl.device->device->GetDeviceRemovedReason());
@@ -2312,7 +3063,7 @@ struct DxDownloadEngine::Impl::Encoder {
                                   "fence (device removed reason 0x{:08x}).",
                                   reason));
                 if (reason != 0u) {
-                    impl.device_lost.store(true, std::memory_order_release);
+                    impl.mark_device_lost();
                 }
             }
             publication->copy_value = value;
@@ -2327,13 +3078,16 @@ struct DxDownloadEngine::Impl::Encoder {
         impl.enqueue_publication(std::move(publication));
     }
 
-    void submit_frame(uint64_t frame,
-                      luisa::vector<luisa::move_only_function<void()>> &&callbacks) noexcept {
+    /// Flush the last batch and queue the frame boundary; returns the boundary's
+    /// publication sequence (0 when the stream already stopped), which the caller
+    /// needs for the serial-schedule barrier taken outside the encoder lock.
+    uint64_t submit_frame(uint64_t frame,
+                          luisa::vector<luisa::move_only_function<void()>> &&callbacks) noexcept {
         flush();
         auto boundary = std::make_shared<DxdlPublication>();
         boundary->frame = frame;
         boundary->callbacks = std::move(callbacks);
-        impl.enqueue_publication(std::move(boundary));
+        return impl.enqueue_publication(std::move(boundary));
     }
 
     /// Emit one buffer-to-destination chunk (direct readback copy or ring + stage).
@@ -2369,6 +3123,8 @@ struct DxDownloadEngine::Impl::Encoder {
             batch.list->CopyBufferRegion(dst.readback, dst.readback_offset + dst_offset,
                                          source, source_offset, bytes);
             batch.has_copy = true;
+            dxdl_count_add(impl.counters.d2h_copies);
+            dxdl_count_add(impl.counters.d2h_bytes, bytes);
             return true;
         }
         auto slot = obtain_slot();
@@ -2376,8 +3132,8 @@ struct DxDownloadEngine::Impl::Encoder {
             impl.fail_request(DStorageErrorCode::IoError, 0,
                               op != nullptr ? op->cancellation_tag : 0u,
                               "DStorage download cannot obtain a readback ring "
-                              "slot (the stream is stopping or a re-entrant "
-                              "submission cannot make progress).");
+                              "slot (the stream is stopping, the device was removed, "
+                              "or a re-entrant submission cannot make progress).");
             return false;
         }
         if (!ensure_list()) {
@@ -2395,6 +3151,8 @@ struct DxDownloadEngine::Impl::Encoder {
         batch.list->CopyBufferRegion(impl.readback.Get(), impl.slot_base(slot),
                                      source, source_offset, bytes);
         batch.has_copy = true;
+        dxdl_count_add(impl.counters.d2h_copies);
+        dxdl_count_add(impl.counters.d2h_bytes, bytes);
         DxdlStage stage{};
         stage.op = op;
         stage.slot = slot;
@@ -2458,7 +3216,8 @@ struct DxDownloadEngine::Impl::Encoder {
             impl.fail_request(DStorageErrorCode::IoError, 0,
                               op != nullptr ? op->cancellation_tag : 0u,
                               "DStorage download cannot obtain a readback ring "
-                              "slot for a texture piece.");
+                              "slot for a texture piece (the stream is stopping or "
+                              "the device was removed).");
             return false;
         }
         if (!ensure_list()) {
@@ -2479,6 +3238,11 @@ struct DxDownloadEngine::Impl::Encoder {
         destination.PlacedFootprint.Offset = impl.slot_base(slot);
         batch.list->CopyTextureRegion(&destination, 0u, 0u, 0u, &source, &box);
         batch.has_copy = true;
+        // The destination footprint is what the copy touches (rows times the
+        // aligned pitch); the external payload may be narrower than that.
+        dxdl_count_add(impl.counters.d2h_copies);
+        dxdl_count_add(impl.counters.d2h_bytes,
+                       static_cast<uint64_t>(band_placed_row) * footprint_height);
         batch.slots.emplace_back(slot);
         piece = DxdlTexturePiece{};
         piece.slot = slot;
@@ -2533,6 +3297,9 @@ struct DxDownloadEngine::Impl::Encoder {
         }
         batch.list->CopyTextureRegion(&destination, 0u, 0u, 0u, &source, &box);
         batch.has_copy = true;
+        dxdl_count_add(impl.counters.d2h_copies);
+        dxdl_count_add(impl.counters.d2h_bytes,
+                       static_cast<uint64_t>(band_placed_row) * footprint_height);
         (void)rows;
         (void)layout;
         return true;
@@ -2550,7 +3317,8 @@ struct DxDownloadEngine::Impl::Encoder {
             impl.fail_request(DStorageErrorCode::IoError, 0,
                               op != nullptr ? op->cancellation_tag : 0u,
                               "DStorage download cannot obtain a readback ring "
-                              "slot for a sparse tile.");
+                              "slot for a sparse tile (the stream is stopping or "
+                              "the device was removed).");
             return false;
         }
         if (!ensure_list()) {
@@ -2592,7 +3360,7 @@ struct DxDownloadEngine::Impl::Encoder {
                       return false;
                   }
                   if (status == SparseMappingTokenResult::DeviceRemoved) {
-                      impl.device_lost.store(true, std::memory_order_release);
+                      impl.mark_device_lost();
                       impl.fail_request(DStorageErrorCode::DeviceError, 0,
                                         op != nullptr ? op->cancellation_tag : 0u,
                                         "DirectX download: a mapping fence of this sparse "
@@ -2607,7 +3375,7 @@ struct DxDownloadEngine::Impl::Encoder {
                           // sentinel read as "completed" is how a removed device used to
                           // be turned into a success.
                           if (dxdl_fence_removed(token.fence.Get())) {
-                              impl.device_lost.store(true, std::memory_order_release);
+                              impl.mark_device_lost();
                               impl.fail_request(DStorageErrorCode::DeviceError, 0,
                                                 op != nullptr ? op->cancellation_tag : 0u,
                                                 "DirectX download: the device was removed "
@@ -2667,6 +3435,8 @@ struct DxDownloadEngine::Impl::Encoder {
             impl.slot_base(slot),
             D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
         batch.has_copy = true;
+        dxdl_count_add(impl.counters.d2h_copies);
+        dxdl_count_add(impl.counters.d2h_bytes, dstorage_sparse_tile_size);
         DxdlStage stage{};
         stage.kind = DxdlStage::Kind::SparseTile;
         stage.op = op;
@@ -3490,6 +4260,9 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
     DStorageWriteDestinationState state{};
     luisa::shared_ptr<DStorageFileControl> control;
     luisa::shared_ptr<DStorageAppendReceipt> receipt;
+    // One DStorage write descriptor is being encoded (a batch contributes one per
+    // request, the same way the frontend counts them).
+    dxdl_count_add(impl.counters.descriptors);
     if (!dxdl_resolve_destination(impl.ext, destination, file, dst, state,
                                   control, receipt)) {
         impl.fail_request(DStorageErrorCode::Unsupported, 0, cancellation_tag,
@@ -3561,6 +4334,7 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
         }
         if (file == nullptr) { return true; }
         auto reservation = append->control->reserve_append(0u);
+        dxdl_count_add(impl.counters.append_reservations);
         if (!reservation.ok()) {
             (void)append->receipt->set_failed();
             impl.fail_request(DStorageErrorCode::IoError, 0, cancellation_tag,
@@ -3625,6 +4399,9 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
                               cancellation_tag,
                               "DStorage growing write could not reserve its range.");
             return false;
+        }
+        if (append != nullptr) {
+            dxdl_count_add(impl.counters.append_reservations);
         }
         data_offset = reservation.offset_bytes;
         frontier = reservation.frontier_after;
@@ -3771,7 +4548,14 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
 uint64_t DxDownloadEngine::Impl::execute(
     vstd::span<const luisa::unique_ptr<Command>> commands,
     luisa::vector<luisa::move_only_function<void()>> &&funcs) noexcept {
-    std::lock_guard encode_lock{encode_mtx};
+    // Only the encoder lock is timed (two clock reads per *submission*, never per
+    // byte or per record): it is the one lock a submitter waits on in a steady
+    // stream, so its wait/hold time is what the "submitter wait" split reports.
+    auto lock_begin = std::chrono::steady_clock::now();
+    std::unique_lock encode_lock{encode_mtx};
+    auto lock_acquired = std::chrono::steady_clock::now();
+    dxdl_count_add(counters.lock_wait_microseconds,
+                   dxdl_elapsed_us(lock_begin, lock_acquired));
     auto frame = frame_counter.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     last_frame.store(frame, std::memory_order_release);
     Encoder encoder{*this};
@@ -3812,7 +4596,17 @@ uint64_t DxDownloadEngine::Impl::execute(
                 "Only DStorage commands are allowed in this stream.");
         }
     }
-    encoder.submit_frame(frame, std::move(funcs));
+    dxdl_count_add(counters.commands, static_cast<uint64_t>(commands.size()));
+    auto boundary_sequence = encoder.submit_frame(frame, std::move(funcs));
+    dxdl_count_add(counters.lock_hold_microseconds,
+                   dxdl_elapsed_us(lock_acquired, std::chrono::steady_clock::now()));
+    // The serial diagnostic schedule has to retire this submission before the next
+    // one records GPU copies.  The wait is taken *after* `encode_mtx` is released:
+    // a callback that re-enters this stream would otherwise block on the encoder
+    // lock while the coordinator (which has to run that callback before the
+    // publication watermark advances) is the only thread that could release it.
+    encode_lock.unlock();
+    if (serial_schedule) { wait_publication(boundary_sequence); }
     return frame;
 }
 
@@ -3900,7 +4694,52 @@ DStorageStreamInfo DxDownloadEngine::info() const noexcept {
     info.effective_download_chunk_size = _impl->geometry.chunk_size;
     info.effective_download_ring_slots = _impl->geometry.ring_slots;
     info.effective_io_threads = _impl->geometry.io_threads;
+    // This backend has no upload ring of its own; the readback ring is reported
+    // through `effective_download_staging_buffer_size`, and the auxiliary staging
+    // (bounce, zero source, assembled payloads) through the counters below, so the
+    // effective staging size is never mistaken for the whole host footprint.
     info.effective_staging_buffer_size = 0u;
+    if (!_impl->valid) {
+        // A stream that failed to create reports nothing: its counters would be
+        // indistinguishable from an idle stream's.
+        return info;
+    }
+    info.counters_reported = true;
+    info.schedule = _impl->serial_schedule
+                        ? DStorageStreamSchedule::Serial
+                        : DStorageStreamSchedule::Pipelined;
+    // The only timeline evidence this engine has is a D3D12 fence: the readback COPY
+    // fence for the GPU proof and the host publication fence/mirror.  The COPY queue
+    // is not queried for timestamps and no GPU timestamps are collected, so no
+    // valid-bit count is claimed.
+    info.timestamp_source = DStorageTimestampSource::Fence;
+    info.timestamp_valid_bits = 0u;
+    // Which counters of this block are real: the bits are exactly the fields this
+    // backend maintains, so a gate must ask `dstorage_counter_is_reported()` and
+    // never read `counters_reported` as "every field is instrumented".
+    info.counter_validity_mask = dxdl_counter_validity_mask();
+    _impl->counters.snapshot(info.counters);
+    // The injected-delay counters are owned by the I/O workers (a delay is only
+    // counted where it really blocked a worker), so they are read from their own
+    // storage instead of from the coordinator's copy.
+    info.counters.delay_injections =
+        _impl->delay_counter.injections.load(std::memory_order_relaxed);
+    info.counters.injected_delay_microseconds =
+        _impl->delay_counter.microseconds.load(std::memory_order_relaxed);
+    // `peak_device_staging_bytes` stays 0 (and is not marked as valid) because this
+    // engine allocates no device-local staging: the readback ring is a READBACK
+    // resource (reported as `peak_readback_bytes`) and the bounce/zero source are
+    // host-visible UPLOAD resources (reported through `peak_pinned_bytes` together
+    // with the assembled payloads).
+    // A live sample of the auxiliary staging peak, so a caller that polls the info
+    // while a large re-pitched payload is in flight sees it.  The write only raises a
+    // monotonic atomic high-water mark, so sampling from a `const` query never
+    // changes stream behaviour.
+    auto live_scratch = _impl->live_scratch_bytes.load(std::memory_order_relaxed);
+    if (live_scratch != 0u) {
+        dxdl_count_peak(_impl->counters.peak_pinned_bytes,
+                        _impl->aux_staging_bytes + live_scratch);
+    }
     return info;
 }
 
@@ -3950,7 +4789,7 @@ void DxDownloadEngine::wait(ID3D12Fence *fence, uint64_t value) noexcept {
         // The removal sentinel reads as "already complete" but proves nothing: the
         // wait is not recorded (the request fails closed through the copy proof)
         // and the stream is flagged.
-        _impl->device_lost.store(true, std::memory_order_release);
+        _impl->mark_device_lost();
         return;
     }
     _impl->pending_waits.emplace_back(ComPtr<ID3D12Fence>{fence}, value);

@@ -153,6 +153,28 @@ void dstorage_sync_io_complete(DxFileIoRecord *record, bool ok, size_t bytes,
     ::SetEvent(wait->event);
 }
 
+/// Apply the test-only injected stage delay of one job
+/// (`LUISA_DX_DSTORAGE_DELAY_US`, armed by the download engine).
+///
+/// *Caller contract*: this runs on a `DxFileIoService` worker thread, at a point
+/// where that worker is about to block on (or has just been handed) the real OS
+/// call of the stage -- never in the file scheduler, whose drain loop may run on
+/// the submitting/coordinator thread.  The stream counters are updated with the
+/// measured span only *after* the sleep returned, so arming a delay (a job that is
+/// skipped, rejected, or never dispatched) is never counted as a worker stall.
+void dstorage_run_injected_delay(DxFileJob &job) noexcept {
+    if (job.delay_us == 0u) { return; }
+    auto begin = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(std::chrono::microseconds{job.delay_us});
+    if (job.delay_counter == nullptr) { return; }
+    auto held = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - begin)
+                    .count();
+    job.delay_counter->injections.fetch_add(1u, std::memory_order_relaxed);
+    job.delay_counter->microseconds.fetch_add(static_cast<uint64_t>(held),
+                                              std::memory_order_relaxed);
+}
+
 }// namespace
 
 DStorageFileImpl::DStorageFileImpl(ComPtr<IDStorageFile> &&f, size_t size,
@@ -526,6 +548,12 @@ DStorageFileImpl::JobStart DStorageFileImpl::start_job(DxFileJob *job, uint32_t 
             return JobStart::Skipped;
         }
     }
+    // `delay_us` is deliberately *not* applied here: this drain loop runs on
+    // whichever thread entered the file scheduler (in practice the submitting or
+    // coordinator thread, because `submit_job` drains inline), so a sleep here
+    // would stall the submitter instead of an I/O worker.  The worker-only
+    // injection points are `job_record_work` (metadata, before the OS call) and
+    // `job_record_complete` (range stages, at the completion dequeue).
     if (job->force_short) {
         short_bytes = job->bytes / 2u;
         short_write_bytes.store(short_bytes, std::memory_order_release);
@@ -631,6 +659,19 @@ void DStorageFileImpl::job_record_complete(DxFileIoRecord *record, bool ok,
     if (job == nullptr) { return; }
     auto *file = job->file;
     if (file == nullptr) { return; }
+    if (job->kind == DxFileJob::Kind::Write ||
+        job->kind == DxFileJob::Kind::ZeroFill) {
+        // Test-only stage delay (`LUISA_DX_DSTORAGE_DELAY_US`) of a *range* stage.
+        // Its `WriteFile` is issued by the file scheduler inside `start_job`, which
+        // may run on the submitting/coordinator thread, so no worker-only point can
+        // sit in front of that OS call.  The genuine worker point of such a stage is
+        // this completion, dequeued by the I/O pool: the injection blocks that
+        // worker (and, through it, the ordered job queue of this handle) and must be
+        // read as "a completion worker was busy", not as "the write started late".
+        // Metadata stages are delayed in `job_record_work` instead, which runs
+        // before their OS call.
+        dstorage_run_injected_delay(*job);
+    }
     // Test-only delayed-I/O hook (`LUISA_DX_DSTORAGE_IO_DELAY_MS`): the
     // *completion* of every write of this file is held back, so the publication
     // stays pending while the bytes are already on their way.  One delayed
@@ -680,6 +721,12 @@ void DStorageFileImpl::job_record_work(DxFileIoRecord *record) noexcept {
     auto *job = static_cast<DxFileJob *>(record->owner);
     if (job == nullptr || job->file == nullptr) { return; }
     auto *file = job->file;
+    // Test-only stage delay (`LUISA_DX_DSTORAGE_DELAY_US`): this body only ever
+    // runs on a `DxFileIoService` worker, and the OS metadata calls below
+    // (`SetFileInformationByHandle`/`SetEndOfFile`/`FlushFileBuffers`) are the
+    // actual wait point of the stage, so the injection provably blocks a worker
+    // there -- never the coordinator or a submitter.
+    dstorage_run_injected_delay(*job);
     switch (job->kind) {
         case DxFileJob::Kind::PrepareCapacity:
             job->work_ok = file->prepare_capacity(job->frontier);

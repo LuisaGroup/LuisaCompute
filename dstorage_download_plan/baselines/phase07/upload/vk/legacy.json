@@ -1,0 +1,28 @@
+{
+  "case_set": "upload20",
+  "rounds": 100,
+  "warmup": 5,
+  "build": "release",
+  "large_mb": 16,
+  "frag_count": 16,
+  "small_files": 4,
+  "strict_count": 128,
+  "staging_mb": 64,
+  "chunk_kb": 0,
+  "download_staging_mb": 0,
+  "download_queue_capacity": 0,
+  "ring_slots": 0,
+  "io_threads": "default",
+  "growth_quantum_mb": 0,
+  "append_count": 4,
+  "batch_mode": "off",
+  "flush": "false",
+  "delay_io_us": "off",
+  "cache_mode": "warm",
+  "schedule": "default",
+  "case_filter": "all",
+  "columns": {
+    "cold_first_enabled": "false",
+    "trace_stages": "false"
+  }
+}

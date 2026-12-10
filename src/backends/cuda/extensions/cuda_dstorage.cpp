@@ -333,9 +333,11 @@ namespace cuda_dstorage_detail {
 /// Positional, synchronous `WriteFile` (the handle is opened without
 /// `FILE_FLAG_OVERLAPPED`, so an `OVERLAPPED` with an explicit offset writes at
 /// that offset without moving the file pointer).  `nNumberOfBytesToWrite` is
-/// 32-bit, so long writes are issued in slices.
+/// 32-bit, so long writes are issued in slices.  `stats` (optional) receives the
+/// actual syscall/byte accounting, including the calls a failure already issued.
 [[nodiscard]] static bool write_at(HANDLE handle, uint64_t offset,
-                                   const void *src, size_t size) noexcept {
+                                   const void *src, size_t size,
+                                   CUDAMappedFile::IOStats *stats) noexcept {
     auto *bytes = static_cast<const std::byte *>(src);
     size_t done = 0u;
     while (done < size) {
@@ -345,10 +347,15 @@ namespace cuda_dstorage_detail {
         overlapped.OffsetHigh = static_cast<DWORD>(position >> 32u);
         auto slice = static_cast<DWORD>(std::min<size_t>(size - done, 0x40000000ull));
         DWORD transferred = 0u;
+        if (stats != nullptr) { stats->calls++; }
         if (::WriteFile(handle, bytes + done, slice, &transferred, &overlapped) == FALSE) {
             return false;
         }
         if (transferred == 0u) { return false; }
+        if (stats != nullptr) {
+            stats->completed++;
+            stats->bytes += static_cast<uint64_t>(transferred);
+        }
         done += static_cast<size_t>(transferred);
     }
     return true;
@@ -364,13 +371,19 @@ namespace cuda_dstorage_detail {
 }
 #else
 [[nodiscard]] static bool write_at(int fd, uint64_t offset,
-                                   const void *src, size_t size) noexcept {
+                                   const void *src, size_t size,
+                                   CUDAMappedFile::IOStats *stats) noexcept {
     auto *bytes = static_cast<const std::byte *>(src);
     size_t done = 0u;
     while (done < size) {
+        if (stats != nullptr) { stats->calls++; }
         auto written = ::pwrite(fd, bytes + done, size - done,
                                 static_cast<off_t>(offset + done));
         if (written <= 0) { return false; }
+        if (stats != nullptr) {
+            stats->completed++;
+            stats->bytes += static_cast<uint64_t>(written);
+        }
         done += static_cast<size_t>(written);
     }
     return true;
@@ -637,31 +650,39 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path,
                   _device_address);
 }
 
-bool CUDAMappedFile::write(uint64_t offset, size_t size, const void *src) noexcept {
+bool CUDAMappedFile::write(uint64_t offset, size_t size, const void *src,
+                           IOStats *stats) noexcept {
     if (!writable() || _file_handle == nullptr) { return false; }
     if (offset > _size_bytes || size > _size_bytes - offset) { return false; }
     if (size == 0u) { return true; }
     if (src == nullptr) { return false; }
 #ifdef LUISA_PLATFORM_WINDOWS
     return cuda_dstorage_detail::write_at(static_cast<HANDLE>(_file_handle),
-                                          offset, src, size);
+                                          offset, src, size, stats);
 #else
     return cuda_dstorage_detail::write_at(
-        static_cast<int>(reinterpret_cast<uint64_t>(_file_handle)), offset, src, size);
+        static_cast<int>(reinterpret_cast<uint64_t>(_file_handle)), offset, src,
+        size, stats);
 #endif
 }
 
-bool CUDAMappedFile::zero_range(uint64_t offset, size_t size) noexcept {
+bool CUDAMappedFile::zero_range(uint64_t offset, size_t size,
+                                IOStats *stats) noexcept {
     if (size == 0u) { return true; }
     auto page_size = size_t{0u};
     auto *page = cuda_dstorage_detail::zero_page(page_size);
     auto done = size_t{0u};
+    auto total = IOStats{};
     while (done < size) {
         auto chunk = std::min(page_size, size - done);
-        if (!write(offset + done, chunk, page)) { return false; }
+        // The gap is written from one shared zero page; every slice is its own
+        // positional OS write, so the caller sees the real syscall count and the
+        // bytes that really reached the file (also when a slice fails).
+        if (!write(offset + done, chunk, page, &total)) { break; }
         done += chunk;
     }
-    return true;
+    if (stats != nullptr) { *stats = total; }
+    return done >= size;
 }
 
 bool CUDAMappedFile::set_size(size_t size_bytes) noexcept {
@@ -691,20 +712,30 @@ bool CUDAMappedFile::flush() noexcept {
 #endif
 }
 
-bool CUDAMappedFile::prepare_capacity(size_t frontier_bytes) noexcept {
+bool CUDAMappedFile::prepare_capacity(size_t frontier_bytes,
+                                      CapacityStats *stats) noexcept {
     std::scoped_lock lock{_growth_mutex};
+    if (stats != nullptr) { *stats = CapacityStats{}; }
     if (frontier_bytes <= _prepared_physical_size) { return true; }
     // The plan allows a `growth_quantum_bytes` lookahead, but extending the OS
     // file past the requested frontier would also extend its on-disk EOF (which
     // `SetEndOfFile`/`ftruncate` *do* change immediately).  Uncommitted bytes must
     // not become readable, so this build prepares exactly the requested frontier
     // and keeps the quantum as a reported hint only.
+    //
+    // This is the only place that issues the size metadata call, so it is also the
+    // only place that can report the real metadata operation count: a preparation
+    // that is a no-op (another reservation of the same handle already grew the
+    // file) does *not* count, which is what makes the counter scale with growth
+    // quanta instead of with the append count.
+    if (stats != nullptr) { stats->resized = true; }
     if (!set_size(frontier_bytes)) {
         LUISA_WARNING_WITH_LOCATION(
             "Failed to prepare {} byte(s) of direct-storage file capacity.",
             frontier_bytes);
         return false;
     }
+    if (stats != nullptr) { stats->grew = true; }
     _prepared_physical_size = frontier_bytes;
     return true;
 }
@@ -1368,14 +1399,16 @@ void dstorage_download_failure(CUDADStorageStream *stream, DStorageErrorCode cod
 class CUDADStorageRawStage final : public CUDADStorageDownloadStage {
 
 private:
+    CUDADStorageDownloadEngine *_engine;
     luisa::shared_ptr<CUDADStorageDownloadOperation> _operation;
     std::byte *_destination;
     size_t _size;
 
 public:
-    CUDADStorageRawStage(luisa::shared_ptr<CUDADStorageDownloadOperation> operation,
+    CUDADStorageRawStage(CUDADStorageDownloadEngine *engine,
+                         luisa::shared_ptr<CUDADStorageDownloadOperation> operation,
                          void *destination, size_t size) noexcept
-        : _operation{std::move(operation)},
+        : _engine{engine}, _operation{std::move(operation)},
           _destination{static_cast<std::byte *>(destination)}, _size{size} {}
 
     void run(const std::byte *data, size_t bytes) noexcept override {
@@ -1383,7 +1416,18 @@ public:
         // the caller's memory (a later chunk cannot repair an earlier failure).
         if (_operation != nullptr && _operation->failed()) { return; }
         auto size = std::min(bytes, _size);
-        if (size != 0u && data != nullptr) { std::memcpy(_destination, data, size); }
+        if (size == 0u || data == nullptr) { return; }
+        // Diagnostic fault injection at the real host-memory consumer (worker only).
+        if (_engine != nullptr) { _engine->inject_delay(CUDADStorageDownloadDelay::host); }
+        std::memcpy(_destination, data, size);
+        if (_engine != nullptr) {
+            _engine->counters().host_memcpy_bytes.fetch_add(size, std::memory_order_relaxed);
+        }
+    }
+    /// The bytes only reached the caller's memory when no chunk of this request had
+    /// already failed (a later chunk cannot repair an earlier failure).
+    [[nodiscard]] bool host_consumer_succeeded() const noexcept override {
+        return _operation == nullptr || !_operation->failed();
     }
 };
 
@@ -1392,6 +1436,7 @@ public:
 class CUDADStorageFileStage final : public CUDADStorageDownloadStage {
 
 private:
+    CUDADStorageDownloadEngine *_engine;
     CUDADStorageStream *_stream;
     CUDAMappedFile *_file;///< one retained reference, released by this stage
     luisa::shared_ptr<CUDADStorageDownloadOperation> _operation;
@@ -1426,14 +1471,15 @@ private:
     }
 
 public:
-    CUDADStorageFileStage(CUDADStorageStream *stream, CUDAMappedFile *file,
+    CUDADStorageFileStage(CUDADStorageDownloadEngine *engine,
+                          CUDADStorageStream *stream, CUDAMappedFile *file,
                           luisa::shared_ptr<CUDADStorageDownloadOperation> operation,
                           size_t offset, size_t size, bool flush,
                           bool prepare_capacity, bool finalize, bool has_growth,
                           size_t frontier, size_t zero_fill_offset,
                           size_t zero_fill_size,
                           uint64_t growth_sequence) noexcept
-        : _stream{stream}, _file{file}, _operation{std::move(operation)},
+        : _engine{engine}, _stream{stream}, _file{file}, _operation{std::move(operation)},
           _offset{offset}, _size{size}, _flush{flush},
           _prepare_capacity{prepare_capacity}, _finalize{finalize},
           _has_growth{has_growth}, _frontier{frontier},
@@ -1443,17 +1489,21 @@ public:
         // The stage owns the reference the encoder took for it.
         _file->retain();
     }
-
     ~CUDADStorageFileStage() noexcept override {
         _file->release();
     }
-
     /// The GPU copy failed: report it like a write failure so the handle is
     /// poisoned and the receipt is failed instead of completed with stale bytes.
     void cancel() noexcept override {
         fail("copy", DStorageErrorCode::DeviceError, 0);
     }
-
+    /// Whether this chunk's bytes really reached the file / receipt: false when the
+    /// shared operation already failed (this chunk's own write, capacity preparation,
+    /// flush or receipt publication, or an earlier chunk of the same request), so a
+    /// successful GPU fence never makes a failed host consumer look published.
+    [[nodiscard]] bool host_consumer_succeeded() const noexcept override {
+        return _operation == nullptr || !_operation->failed();
+    }
     void run(const std::byte *data, size_t bytes) noexcept override {
         // An earlier chunk of the same request failed: never write or finalise
         // behind it (a partial request must not publish an EOF or a receipt).
@@ -1466,31 +1516,99 @@ public:
             if (_operation->mark_failed()) { _operation->poison(); }
             return;
         }
-        if (_prepare_capacity && !_file->prepare_capacity(_frontier)) {
-            fail("capacity preparation", DStorageErrorCode::IoError, 0);
-            return;
+        // ---- ordered capacity preparation --------------------------------
+        // Every counter/delay below runs on the download worker, at the real
+        // host I/O / metadata / commit wait (never on the submitting thread).
+        if (_prepare_capacity) {
+            if (_engine != nullptr) { _engine->inject_delay(CUDADStorageDownloadDelay::prepare); }
+            // The counters come from what the handle *actually did*: a preparation
+            // that is a no-op for this handle (already grown by an earlier
+            // reservation) issues no metadata syscall and is not counted, so
+            // `metadata_operations` scales with growth quanta instead of the append
+            // count.  A call that was issued but failed is still one operation, and
+            // only a call that really grew the OS file is a preallocation.
+            auto capacity = CUDAMappedFile::CapacityStats{};
+            auto prepared = _file->prepare_capacity(_frontier, &capacity);
+            if (_engine != nullptr) {
+                if (capacity.resized) {
+                    _engine->counters().metadata_operations.fetch_add(1u, std::memory_order_relaxed);
+                }
+                if (capacity.grew) {
+                    _engine->counters().preallocation_operations.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+            if (!prepared) {
+                fail("capacity preparation", DStorageErrorCode::IoError, 0);
+                return;
+            }
         }
-        if (bytes != 0u && (data == nullptr || !_file->write(_offset, bytes, data))) {
-            fail("write", DStorageErrorCode::IoError, 0);
-            return;
+        // ---- positional data write ---------------------------------------
+        if (bytes != 0u) {
+            if (_engine != nullptr) {
+                // Diagnostic fault injection at the real OS write.
+                _engine->inject_delay(CUDADStorageDownloadDelay::write);
+            }
+            // `write_at` loops until the range is complete and reports the syscalls
+            // it really issued, so the counters describe the OS calls instead of
+            // one "request": a failed write is not counted as a success, and only
+            // the slices that completed contribute bytes.
+            auto io = CUDAMappedFile::IOStats{};
+            auto written = data != nullptr && _file->write(_offset, bytes, data, &io);
+            if (_engine != nullptr) {
+                _engine->counters().io_submissions.fetch_add(io.calls, std::memory_order_relaxed);
+                _engine->counters().io_writes.fetch_add(io.completed, std::memory_order_relaxed);
+                _engine->counters().bytes_written.fetch_add(io.bytes, std::memory_order_relaxed);
+            }
+            if (!written) {
+                fail("write", DStorageErrorCode::IoError, 0);
+                return;
+            }
         }
         if (!_finalize) { return; }
         // The zero-fill gap of this reservation never overlaps its own data, and
         // it lies above every earlier reservation, so writing it last cannot
         // erase data an earlier operation owns.
-        if (_zero_fill_size != 0u && !_file->zero_range(_zero_fill_offset, _zero_fill_size)) {
-            fail("zero-fill", DStorageErrorCode::IoError, 0);
-            return;
+        if (_zero_fill_size != 0u) {
+            if (_engine != nullptr) { _engine->inject_delay(CUDADStorageDownloadDelay::zero); }
+            // One 64 KiB zero page per OS write, so a N byte gap is
+            // `ceil(N / 64 KiB)` real syscalls; the counters publish exactly that
+            // (and only the slices that completed, so a failed zero fill cannot
+            // inflate the zero-fill byte count).
+            auto io = CUDAMappedFile::IOStats{};
+            auto zeroed = _file->zero_range(_zero_fill_offset, _zero_fill_size, &io);
+            if (_engine != nullptr) {
+                _engine->counters().io_submissions.fetch_add(io.calls, std::memory_order_relaxed);
+                _engine->counters().io_writes.fetch_add(io.completed, std::memory_order_relaxed);
+                _engine->note_zero_fill(io.bytes);
+            }
+            if (!zeroed) {
+                fail("zero-fill", DStorageErrorCode::IoError, 0);
+                return;
+            }
         }
-        if (_flush && !_file->flush()) {
-            fail("flush", DStorageErrorCode::IoError, 0);
-            return;
+        if (_flush) {
+            if (_engine != nullptr) { _engine->inject_delay(CUDADStorageDownloadDelay::flush); }
+            auto flush_begin = std::chrono::steady_clock::now();
+            auto flushed = _file->flush();
+            if (_engine != nullptr) {
+                _engine->counters().flush_operations.fetch_add(1u, std::memory_order_relaxed);
+                _engine->counters().flush_microseconds.fetch_add(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now() - flush_begin)
+                                              .count()),
+                    std::memory_order_relaxed);
+            }
+            if (!flushed) {
+                fail("flush", DStorageErrorCode::IoError, 0);
+                return;
+            }
         }
         if (_has_growth) {
             // Only the *contiguous* growth prefix may be published: the file
             // coordinator commits the watermark and completes the append receipts
             // in reservation order, so this call is safe even when a later
             // operation already finished.
+            if (_engine != nullptr) { _engine->inject_delay(CUDADStorageDownloadDelay::commit); }
             _file->complete_growth(_growth_sequence);
         }
     }
@@ -1499,13 +1617,15 @@ public:
 }// namespace
 
 luisa::unique_ptr<CUDADStorageDownloadStage>
-cuda_dstorage_make_raw_stage(luisa::shared_ptr<CUDADStorageDownloadOperation> operation,
+cuda_dstorage_make_raw_stage(CUDADStorageDownloadEngine *engine,
+                             luisa::shared_ptr<CUDADStorageDownloadOperation> operation,
                              void *dst, size_t size) noexcept {
-    return luisa::make_unique<CUDADStorageRawStage>(std::move(operation), dst, size);
+    return luisa::make_unique<CUDADStorageRawStage>(engine, std::move(operation), dst, size);
 }
 
 luisa::unique_ptr<CUDADStorageDownloadStage>
-cuda_dstorage_make_file_stage(CUDADStorageStream *stream, CUDAMappedFile *file,
+cuda_dstorage_make_file_stage(CUDADStorageDownloadEngine *engine,
+                              CUDADStorageStream *stream, CUDAMappedFile *file,
                               luisa::shared_ptr<CUDADStorageDownloadOperation> operation,
                               size_t offset, size_t size, bool flush,
                               bool prepare_capacity, bool finalize, bool has_growth,
@@ -1513,14 +1633,249 @@ cuda_dstorage_make_file_stage(CUDADStorageStream *stream, CUDAMappedFile *file,
                               size_t zero_fill_size,
                               uint64_t growth_sequence) noexcept {
     return luisa::make_unique<CUDADStorageFileStage>(
-        stream, file, std::move(operation), offset, size, flush,
+        engine, stream, file, std::move(operation), offset, size, flush,
         prepare_capacity, finalize, has_growth, frontier, zero_fill_offset,
         zero_fill_size, growth_sequence);
 }
 
+namespace {
+
+/// Case-insensitive ASCII comparison of two diagnostic control values.
+[[nodiscard]] inline bool ascii_iequals(luisa::string_view a, luisa::string_view b) noexcept {
+    if (a.size() != b.size()) { return false; }
+    auto lower = [](char c) noexcept {
+        return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    };
+    for (auto i = size_t{0u}; i < a.size(); ++i) {
+        if (lower(a[i]) != lower(b[i])) { return false; }
+    }
+    return true;
+}
+
+/// Strip the whitespace a shell-quoted list may leave around a token.
+[[nodiscard]] inline luisa::string_view trim_ascii(luisa::string_view value) noexcept {
+    constexpr auto is_space = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!value.empty() && is_space(value.front())) { value.remove_prefix(1u); }
+    while (!value.empty() && is_space(value.back())) { value.remove_suffix(1u); }
+    return value;
+}
+
+/// Upper bound of the injected delay (60 s): a diagnostic hook must not be able
+/// to turn into an unbounded stall or overflow the microsecond count.
+constexpr auto kMaxInjectedDelayMicroseconds = uint32_t{60u * 1000u * 1000u};
+
+/// `LUISA_CUDA_DSTORAGE_SCHEDULE` (`pipelined` - the default - or `serial`),
+/// sampled **once** at stream creation.
+///
+/// `serial` is the measured serial baseline the performance plan asks for: every
+/// stage is fully retired by the worker before the next one is accepted, so the
+/// pipeline produces exactly the same bytes in strict sequence.  It is a
+/// diagnostic control, never a production fallback and never an `Auto` policy,
+/// and it is reported as `DStorageStreamSchedule::Serial` by
+/// `query_stream_info()` so a CSV row cannot silently claim the pipelined mode.
+[[nodiscard]] DStorageStreamSchedule sample_download_schedule() noexcept {
+    auto *env = std::getenv("LUISA_CUDA_DSTORAGE_SCHEDULE");
+    if (env == nullptr) { return DStorageStreamSchedule::Pipelined; }
+    auto value = trim_ascii(luisa::string_view{env});
+    if (value.empty() || ascii_iequals(value, "pipelined")) {
+        return DStorageStreamSchedule::Pipelined;
+    }
+    if (ascii_iequals(value, "serial")) {
+        LUISA_WARNING_WITH_LOCATION(
+            "LUISA_CUDA_DSTORAGE_SCHEDULE=serial: the download stream retires every "
+            "stage before the next submission.  This is a measured serial diagnostic "
+            "baseline, not a production mode.");
+        return DStorageStreamSchedule::Serial;
+    }
+    LUISA_WARNING_WITH_LOCATION(
+        "LUISA_CUDA_DSTORAGE_SCHEDULE='{}' is neither 'pipelined' nor 'serial'; the "
+        "stream keeps the default pipelined schedule.",
+        value);
+    return DStorageStreamSchedule::Pipelined;
+}
+
+/// `LUISA_CUDA_DSTORAGE_DELAY_US` + optional `LUISA_CUDA_DSTORAGE_DELAY_STAGE`,
+/// sampled **once** at stream creation.
+///
+/// A malformed value is reported loudly and disables the hook instead of being
+/// silently rounded to "no delay", because a fault-injection run that did not
+/// arm would otherwise look like a successful experiment.
+[[nodiscard]] CUDADStorageDownloadDelay sample_download_delay() noexcept {
+    CUDADStorageDownloadDelay delay{};
+    auto *env = std::getenv("LUISA_CUDA_DSTORAGE_DELAY_US");
+    if (env == nullptr) { return delay; }
+    auto value = trim_ascii(luisa::string_view{env});
+    uint64_t microseconds = 0u;
+    auto digits_only = !value.empty();
+    for (auto c : value) {
+        if (c < '0' || c > '9') {
+            digits_only = false;
+            break;
+        }
+        microseconds = microseconds * 10u + static_cast<uint64_t>(c - '0');
+        if (microseconds > kMaxInjectedDelayMicroseconds) { break; }
+    }
+    if (!digits_only) {
+        LUISA_WARNING_WITH_LOCATION(
+            "LUISA_CUDA_DSTORAGE_DELAY_US='{}' is not a non-negative integer; the "
+            "download delay injection stays disabled.",
+            value);
+        return delay;
+    }
+    if (microseconds == 0u) {
+        // An explicit 0 is the documented way to disable an inherited setting.
+        return delay;
+    }
+    if (microseconds > kMaxInjectedDelayMicroseconds) {
+        LUISA_WARNING_WITH_LOCATION(
+            "LUISA_CUDA_DSTORAGE_DELAY_US={} is above the {} us bound and is clamped.",
+            microseconds, kMaxInjectedDelayMicroseconds);
+        microseconds = kMaxInjectedDelayMicroseconds;
+    }
+    delay.microseconds = static_cast<uint32_t>(microseconds);
+    // Default: every host stage of the pipeline is delayed, so
+    // `DELAY_US` alone produces a real "slow backend" trace.
+    delay.stages = CUDADStorageDownloadDelay::all;
+    if (auto *stage_env = std::getenv("LUISA_CUDA_DSTORAGE_DELAY_STAGE")) {
+        auto remaining = trim_ascii(luisa::string_view{stage_env});
+        auto stages = uint32_t{CUDADStorageDownloadDelay::none};
+        auto saw_token = false;
+        while (!remaining.empty()) {
+            auto separator = remaining.find_first_of(",|;+ \t");
+            auto token = trim_ascii(remaining.substr(0u, separator));
+            remaining = separator == luisa::string_view::npos
+                            ? luisa::string_view{}
+                            : trim_ascii(remaining.substr(separator + 1u));
+            if (token.empty()) { continue; }
+            saw_token = true;
+            using Delay = CUDADStorageDownloadDelay;
+            if (ascii_iequals(token, "all")) {
+                stages |= Delay::all;
+            } else if (ascii_iequals(token, "none")) {
+                stages = Delay::none;
+            } else if (ascii_iequals(token, "write")) {
+                stages |= Delay::write;
+            } else if (ascii_iequals(token, "prepare")) {
+                stages |= Delay::prepare;
+            } else if (ascii_iequals(token, "commit")) {
+                stages |= Delay::commit;
+            } else if (ascii_iequals(token, "flush")) {
+                stages |= Delay::flush;
+            } else if (ascii_iequals(token, "zero")) {
+                stages |= Delay::zero;
+            } else if (ascii_iequals(token, "host")) {
+                stages |= Delay::host;
+            } else {
+                LUISA_WARNING_WITH_LOCATION(
+                    "LUISA_CUDA_DSTORAGE_DELAY_STAGE token '{}' is not one of "
+                    "write|prepare|commit|flush|zero|host|all|none; it is ignored.",
+                    token);
+            }
+        }
+        if (!saw_token) {
+            LUISA_WARNING_WITH_LOCATION(
+                "LUISA_CUDA_DSTORAGE_DELAY_STAGE='{}' names no stage; every host "
+                "stage is delayed instead.",
+                luisa::string_view{stage_env});
+        }
+        delay.stages = stages;
+    }
+    if (delay.stages != CUDADStorageDownloadDelay::none) {
+        LUISA_INFO("CUDA DStorage download stream: diagnostic delay injection armed "
+                   "with {} us per selected host stage (stage mask {:#x}).",
+                   delay.microseconds, delay.stages);
+    }
+    return delay;
+}
+
+/// Microseconds elapsed since `begin` (host steady clock).
+[[nodiscard]] inline uint64_t elapsed_microseconds(
+    std::chrono::steady_clock::time_point begin) noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - begin)
+            .count());
+}
+
+}// namespace
+
+void CUDADStorageDownloadCounters::snapshot(DStorageStreamCounters &out) const noexcept {
+    auto read = [](const std::atomic<uint64_t> &value) noexcept {
+        return value.load(std::memory_order_relaxed);
+    };
+    // ---- tracked: encode side -------------------------------------------
+    out.commands = read(commands);
+    out.descriptors = read(descriptors);
+    out.copy_submissions = read(copy_submissions);
+    out.events = read(events);
+    out.slot_acquires = read(slot_acquires);
+    out.slot_waits = read(slot_waits);
+    out.slot_wait_microseconds = read(slot_wait_microseconds);
+    out.slot_reuses = read(slot_reuses);
+    out.staged_fallbacks = read(staged_fallbacks);
+    out.append_reservations = read(append_reservations);
+    out.zero_fill_bytes = read(zero_fill_bytes);
+    out.peak_readback_bytes = read(peak_readback_bytes);
+    out.peak_pinned_bytes = read(peak_pinned_bytes);
+    out.peak_operation_depth = read(peak_operation_depth);
+    out.peak_worker_queue_depth = read(peak_worker_queue_depth);
+    out.allocation_operations = read(allocation_operations);
+    // ---- tracked: download worker ---------------------------------------
+    out.fences = read(fences);
+    out.gpu_ready_requests = read(gpu_ready_requests);
+    out.gpu_ready_bytes = read(gpu_ready_bytes);
+    out.d2h_copies = read(d2h_copies);
+    out.d2h_bytes = read(d2h_bytes);
+    out.host_retired_requests = read(host_retired_requests);
+    out.host_retired_bytes = read(host_retired_bytes);
+    out.io_submissions = read(io_submissions);
+    out.io_writes = read(io_writes);
+    out.bytes_written = read(bytes_written);
+    out.host_memcpy_bytes = read(host_memcpy_bytes);
+    out.metadata_operations = read(metadata_operations);
+    out.preallocation_operations = read(preallocation_operations);
+    out.flush_operations = read(flush_operations);
+    out.flush_microseconds = read(flush_microseconds);
+    out.delay_injections = read(delay_injections);
+    out.injected_delay_microseconds = read(injected_delay_microseconds);
+    out.block_operations = read(block_operations);
+    // ---- deliberately untracked on this route (honest zeros) -------------
+    // No descriptor lists / command buffers exist for a CUDA staged copy, no native
+    // (cuFile) or registered file I/O is performed, nothing is read from a file on
+    // the download direction, and the staged writer has no re-pitch, sparse-tile,
+    // texture-staging, preallocation-quantum or commit-stall path.  The engine never
+    // spins or polls, and it does not time its own short critical sections, so those
+    // counters stay zero rather than being estimated - and
+    // `CUDADStorageDownloadEngine::counter_validity_mask()` deliberately leaves
+    // their bits clear, so a gate cannot read these zeros as measurements.
+    out.coalesced_copies = 0u;
+    out.command_buffers = 0u;
+    out.callbacks = 0u;
+    out.registration_operations = 0u;
+    out.direct_io_failures = 0u;
+    out.repitch_bytes = 0u;
+    out.bytes_read = 0u;
+    out.short_writes = 0u;
+    out.texture_staging_allocations = 0u;
+    out.sparse_tile_copies = 0u;
+    out.commit_stalls = 0u;
+    out.peak_device_staging_bytes = 0u;
+    out.lock_wait_microseconds = 0u;
+    out.lock_hold_microseconds = 0u;
+    out.poll_operations = 0u;
+    out.spin_operations = 0u;
+}
+
 CUDADStorageDownloadEngine::CUDADStorageDownloadEngine(
-    CUDADStorageStream *stream, const DStorageStreamOption &option) noexcept
+    CUDADStorageStream *stream, const DStorageStreamOption &option,
+    uint32_t io_threads) noexcept
     : _stream{stream} {
+    // Diagnostic controls are sampled exactly once, here, so a stream's schedule
+    // and fault injection cannot change underneath a running pipeline.
+    _schedule = sample_download_schedule();
+    _delay = sample_download_delay();
 
     constexpr auto kDefaultBudget = size_t{16u} * 1024u * 1024u;
     constexpr auto kDefaultChunk = size_t{4u} * 1024u * 1024u;
@@ -1624,16 +1979,66 @@ CUDADStorageDownloadEngine::CUDADStorageDownloadEngine(
         return;
     }
     _free_credits.store(_slot_count, std::memory_order_relaxed);
+    // Diagnostics: the ring allocation is the only steady-state allocation of
+    // this stream, and the arena size is the pinned watermark it occupies.
+    _counters.allocation_operations.store(1u, std::memory_order_relaxed);
+    update_peak(_counters.peak_pinned_bytes, _arena_size);
+    // Exactly one worker per download stream drains the ring.  The process-wide
+    // `DStorageConfig::io_threads` budget is an upper bound the engine must never
+    // exceed, so a budget of any size still maps to a single worker here.  This is
+    // a documented limitation of the download direction, not a pass of the plan's
+    // worker-count gate: see the class comment (`io_threads` is honoured by the
+    // upload ring only, and a strict FIFO with one worker makes a delayed file stage
+    // head-of-line blocking for the whole stream).  The number that is actually
+    // running is what `query_stream_info()` reports.
+    (void)io_threads;
+    // Publish the worker count *before* the thread exists: `io_threads()` is a
+    // plain read from any thread, so it must never observe the unstarted zero.
+    _io_threads = 1u;
+    _worker = std::thread{[this] { worker_loop(); }};
     _valid = true;
     LUISA_VERBOSE("CUDA DStorage download ring: {} slot(s) x {} byte(s) "
-                  "({} byte(s) of pinned memory), queue capacity {}.",
-                  _slot_count, _chunk, _arena_size, _queue_capacity);
+                  "({} byte(s) of pinned memory), queue capacity {}, {} worker(s), "
+                  "schedule {}.",
+                  _slot_count, _chunk, _arena_size, _queue_capacity, _io_threads,
+                  _schedule == DStorageStreamSchedule::Serial ? "serial" : "pipelined");
 }
 
 CUDADStorageDownloadEngine::~CUDADStorageDownloadEngine() noexcept {
-    // Nothing may outlive the stream: run whatever is queued so the file writes,
-    // receipts and growth commits of already submitted commands complete.
-    drain(true);
+    // Nothing may outlive the stream: the worker retires whatever is still queued
+    // (file writes, growth commits and receipts of already submitted commands)
+    // before it is joined, so the arena and the events can be released safely.
+    {
+        std::scoped_lock lock{_mutex};
+        _stopping = true;
+    }
+    _work_cv.notify_all();
+    if (_worker.joinable()) { _worker.join(); }
+    // Post-join invariants.  The worker retires the whole queue before it observes
+    // `_stopping`, so a stage can no longer hold a slot, a lease or a file
+    // reference here: `has_pending()` must have collapsed, no lease may be
+    // outstanding (the encoder is single-threaded and joined its own work), the
+    // queue must be drained and every credit must be home.  A violation means a
+    // credit was leaked, which would free the arena and the events while a stage
+    // still uses them.
+    LUISA_ASSERT(!has_pending(),
+                 "A staged download stream still has an unretired host stage at "
+                 "teardown.");
+    {
+        std::scoped_lock lock{_mutex};
+        LUISA_ASSERT(_leased_not_enqueued == 0u,
+                     "A staged download stream still owns {} leased ring slot(s) at "
+                     "teardown.",
+                     _leased_not_enqueued);
+        LUISA_ASSERT(_pending_head >= _pending.size(),
+                     "A staged download stream still has a queued host stage at "
+                     "teardown.");
+        LUISA_ASSERT(!_valid || _free_credits.load(std::memory_order_relaxed) == _slot_count,
+                     "A staged download stream lost a ring credit ({} of {} free).",
+                     _free_credits.load(std::memory_order_relaxed), _slot_count);
+    }
+    // The worker retires the whole queue before it observes `_stopping`, so no
+    // host stage can still hold a slot, a stage object or a file reference here.
     for (auto &slot : _slots) {
         if (slot.event != nullptr) { cuEventDestroy(slot.event); }
     }
@@ -1642,11 +2047,84 @@ CUDADStorageDownloadEngine::~CUDADStorageDownloadEngine() noexcept {
     if (_arena_host != nullptr) { cuMemFreeHost(_arena_host); }
 }
 
-void CUDADStorageDownloadEngine::run_front() noexcept {
-    if (_pending_head >= _pending.size()) { return; }
-    auto &entry = _pending[_pending_head];
+void CUDADStorageDownloadEngine::update_peak(std::atomic<uint64_t> &peak,
+                                             uint64_t value) noexcept {
+    auto current = peak.load(std::memory_order_relaxed);
+    while (current < value) {
+        if (peak.compare_exchange_weak(current, value, std::memory_order_relaxed,
+                                       std::memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+size_t CUDADStorageDownloadEngine::find_free_slot_locked() noexcept {
+    for (auto i = 0u; i < _slots.size(); ++i) {
+        if (!_slots[i].busy) { return static_cast<size_t>(i); }
+    }
+    return std::numeric_limits<size_t>::max();
+}
+
+void CUDADStorageDownloadEngine::worker_loop() noexcept {
+    // Bind this device context for the whole lifetime of the worker: every CUDA
+    // call below (the slot event wait) needs it, and `ContextGuard` keeps it
+    // bound for a thread that had none, so back-to-back waits do not switch
+    // contexts.  The worker never takes the stream's dispatch lock, so a
+    // submitting thread waiting for it can never deadlock.
+    _stream->device()->with_handle([this] {
+        for (;;) {
+            PendingStage entry;
+            {
+                std::unique_lock lock{_mutex};
+                while (_pending_head >= _pending.size() && !_stopping) {
+                    _counters.block_operations.fetch_add(1u, std::memory_order_relaxed);
+                    _work_cv.wait(lock, [this] noexcept {
+                        return _stopping || _pending_head < _pending.size();
+                    });
+                }
+                if (_pending_head >= _pending.size()) {
+                    // `_stopping` and nothing left: the queue was fully retired.
+                    return;
+                }
+                entry = std::move(_pending[_pending_head]);
+                ++_pending_head;
+                // Sample the queue depth here as well: a submitter blocked in
+                // `acquire()` cannot enqueue anything, so an enqueue-time sample
+                // alone never sees the depth that pressure actually reached.
+                update_peak(_counters.peak_worker_queue_depth,
+                            static_cast<uint64_t>(_pending.size() - _pending_head));
+                // Compact the consumed prefix *after* the entry was moved out, so
+                // no reference into the vector survives the move and the backlog
+                // stays `O(ring depth)` instead of growing with the request count.
+                if (_pending_head == _pending.size()) {
+                    _pending.clear();
+                    _pending_head = 0u;
+                } else if (_pending_head >= _slot_count + 1u) {
+                    _pending.erase(_pending.begin(),
+                                   _pending.begin() + static_cast<ptrdiff_t>(_pending_head));
+                    _pending_head = 0u;
+                }
+            }
+            // Execute outside the lock: the stage performs the file I/O, the
+            // growth commit and the receipt publication, none of which may block
+            // the submitting thread's `acquire()`/`enqueue()` short sections.
+            run_entry(entry);
+            {
+                std::scoped_lock lock{_mutex};
+                _retired_sequence.store(entry.sequence, std::memory_order_release);
+            }
+            // Publish *after* the state update so a waiter that re-checks its
+            // predicate under `_mutex` can never miss the wakeup.
+            _retire_cv.notify_all();
+        }
+    });
+}
+
+void CUDADStorageDownloadEngine::run_entry(PendingStage &entry) noexcept {
+    // ---- two-phase retirement, phase 1: the GPU produced the bytes --------
     auto copy_failed = false;
     if (entry.event != nullptr) {
+        _counters.fences.fetch_add(1u, std::memory_order_relaxed);
         if (auto result = cuEventSynchronize(entry.event); result != CUDA_SUCCESS) {
             copy_failed = true;
             const char *error_name = nullptr;
@@ -1655,36 +2133,103 @@ void CUDADStorageDownloadEngine::run_front() noexcept {
                 _stream, DStorageErrorCode::DeviceError, static_cast<int64_t>(result),
                 luisa::format("CUDA download copy failed ({}).",
                               error_name == nullptr ? "unknown error" : error_name));
+        } else if (entry.copy_bytes != 0u) {
+            // Bytes are counted as ready only once the event proved it, and they
+            // are counted exactly once (never from an estimate).  The slot-less
+            // direct-D2H retirement carries its real byte count too, so a staged
+            // download into registered pinned memory can never be mistaken for the
+            // native zero-copy route (`native_download_stream_registered` is what
+            // proves that, never a zero here).
+            _counters.gpu_ready_requests.fetch_add(1u, std::memory_order_relaxed);
+            _counters.gpu_ready_bytes.fetch_add(entry.copy_bytes, std::memory_order_relaxed);
+            _counters.d2h_copies.fetch_add(entry.copy_count != 0u ? entry.copy_count : 1u,
+                                           std::memory_order_relaxed);
+            _counters.d2h_bytes.fetch_add(entry.copy_bytes, std::memory_order_relaxed);
         }
     }
+    // ---- the host consumer (file write / memcpy / receipt publication) ----
+    // Bytes are host-retired only when their host consumer really finished: a
+    // successful GPU fence is *not* enough, because a failed write / capacity
+    // preparation / flush / receipt publication publishes no bytes.
+    auto host_consumed = !copy_failed;
     if (entry.stage != nullptr) {
         if (copy_failed) {
             // Nothing arrived in the slot: never publish bytes that were never
             // copied (the file/receipt stages poison the handle instead).
             entry.stage->cancel();
         } else {
-            auto data = entry.slot < _slots.size() ? static_cast<const std::byte *>(_slots[entry.slot].host) : nullptr;
+            auto data = entry.slot < _slots.size()
+                            ? static_cast<const std::byte *>(_slots[entry.slot].host)
+                            : nullptr;
             entry.stage->run(data, entry.copy_bytes);
+            // The consumer's own verdict, not the fence: a stage that failed - or
+            // that skipped its consumer behind an earlier failed chunk of the same
+            // request - published nothing.
+            host_consumed = entry.stage->host_consumer_succeeded();
         }
     }
+    // ---- two-phase retirement, phase 2: the credit returns after the ------
+    //      *final* consumer of the slot's bytes, never at the GPU fence.
     if (entry.slot < _slots.size()) {
-        _slots[entry.slot].busy = false;
+        // The credit is published under the same lock that owns `Slot::busy`, so a
+        // concurrent `free_slots()` (a relaxed atomic read behind
+        // `query_queue_status()`) can never observe the transient underflow of an
+        // increment issued after the unlock - which would look like the
+        // `0xffffffff` "unbounded" sentinel.
+        std::scoped_lock lock{_mutex};
+        auto &slot = _slots[entry.slot];
+        slot.busy = false;
+        slot.generation++;
+        _leased_bytes -= _chunk;
         _free_credits.fetch_add(1u, std::memory_order_release);
     }
-    _stream->account_completed(entry.retire_requests, entry.retire_bytes);
-    ++_pending_head;
-    if (_pending_head == _pending.size()) {
-        // Every queued stage ran: drop the consumed entries instead of letting
-        // the backpressure path (`acquire`) grow the vector without bound.
-        _pending.clear();
-        _pending_head = 0u;
+    if (entry.retire_requests != 0u || entry.retire_bytes != 0u) {
+        // The backlog (`query_queue_status`) drops only after the host consumer,
+        // so a caller that sees the request retired also sees its bytes published.
+        _stream->account_completed(entry.retire_requests, entry.retire_bytes);
+    }
+    if (entry.copy_bytes != 0u && host_consumed) {
+        // Only bytes whose host consumer finished inflate the watermark: a failed
+        // copy never produced them, and a failed or skipped host consumer never
+        // published them (a failure row must never read as host-retired bytes).
+        _counters.host_retired_requests.fetch_add(1u, std::memory_order_relaxed);
+        _counters.host_retired_bytes.fetch_add(entry.copy_bytes, std::memory_order_relaxed);
     }
 }
 
-void CUDADStorageDownloadEngine::drain(bool) noexcept {
-    while (_pending_head < _pending.size()) { run_front(); }
-    _pending.clear();
-    _pending_head = 0u;
+void CUDADStorageDownloadEngine::wait_retired(uint64_t sequence) noexcept {
+    std::unique_lock lock{_mutex};
+    while (_retired_sequence.load(std::memory_order_acquire) < sequence) {
+        _counters.block_operations.fetch_add(1u, std::memory_order_relaxed);
+        _retire_cv.wait(lock);
+    }
+}
+
+void CUDADStorageDownloadEngine::wait_all() noexcept {
+    // Everything enqueued before this call has to be retired.  The submitter and
+    // the drain are serialized by the stream's dispatch lock, so no newer stage
+    // can be added while this waits.
+    auto target = _submitted_sequence.load(std::memory_order_acquire);
+    std::unique_lock lock{_mutex};
+    while (_retired_sequence.load(std::memory_order_acquire) < target) {
+        _counters.block_operations.fetch_add(1u, std::memory_order_relaxed);
+        _retire_cv.wait(lock);
+    }
+}
+
+void CUDADStorageDownloadEngine::await_admission(uint32_t capacity) noexcept {
+    if (capacity == 0u) { return; }
+    std::unique_lock lock{_mutex};
+    // The worker decrements the stream's outstanding-request count after each host
+    // consumer and notifies this condition variable, so the wait is bounded by the
+    // configured capacity and never runs a stage on the submitting thread.  The
+    // `has_queued` term makes the loop deadlock-free by construction: with nothing
+    // left to retire the backlog can only be this submission's own accounting,
+    // which is not yet queued here.
+    while (_stream->pending_requests() >= capacity && _pending_head < _pending.size()) {
+        _counters.block_operations.fetch_add(1u, std::memory_order_relaxed);
+        _retire_cv.wait(lock);
+    }
 }
 
 CUDADStorageDownloadEngine::Lease CUDADStorageDownloadEngine::acquire(size_t bytes) noexcept {
@@ -1694,44 +2239,133 @@ CUDADStorageDownloadEngine::Lease CUDADStorageDownloadEngine::acquire(size_t byt
                  "A DStorage download chunk of {} byte(s) does not fit the {} "
                  "byte(s) ring slot.",
                  bytes, _chunk);
+    std::unique_lock lock{_mutex};
+    // The encoder acquires one slot at a time and enqueues it before it asks for
+    // the next one, so a lease left over here would be a caller bug that could
+    // only surface as a silent wait for a credit that will never return.
+    LUISA_ASSERT(_leased_not_enqueued == 0u,
+                 "DStorage download ring acquired a slot that was never queued.");
+    auto waited = false;
+    auto wait_begin = std::chrono::steady_clock::time_point{};
     for (;;) {
-        for (auto i = 0u; i < _slots.size(); ++i) {
-            if (!_slots[i].busy) {
-                _slots[i].busy = true;
-                _free_credits.fetch_sub(1u, std::memory_order_release);
-                return Lease{i, _slots[i].host, _slots[i].device, _chunk};
+        if (auto index = find_free_slot_locked();
+            index != std::numeric_limits<size_t>::max()) {
+            auto &slot = _slots[index];
+            slot.busy = true;
+            if (slot.generation != 0u) {
+                _counters.slot_reuses.fetch_add(1u, std::memory_order_relaxed);
             }
+            _leased_not_enqueued++;
+            _leased_bytes += _chunk;
+            _free_credits.fetch_sub(1u, std::memory_order_release);
+            _counters.slot_acquires.fetch_add(1u, std::memory_order_relaxed);
+            if (waited) {
+                _counters.slot_waits.fetch_add(1u, std::memory_order_relaxed);
+                _counters.slot_wait_microseconds.fetch_add(
+                    elapsed_microseconds(wait_begin), std::memory_order_relaxed);
+            }
+            update_peak(_counters.peak_readback_bytes, _leased_bytes);
+            return Lease{index, slot.host, slot.device, _chunk};
         }
-        if (_pending_head >= _pending.size()) {
-            // Not reachable: a busy slot always has a queued stage (a slot is
-            // only marked busy by `acquire`, and the caller that acquired it
-            // enqueues its stage before anything else can drain the ring).
-            LUISA_ERROR_WITH_LOCATION(
-                "DStorage download ring has no free slot and no pending stage.");
+        // Ring pressure: every busy slot belongs to a queued or running stage, so
+        // the only thing that can free one is the worker.  Wait for its credit -
+        // the submitting thread never runs a host stage, which is why a slow file
+        // write stalls the pipeline here instead of becoming an inline write.
+        if (!waited) {
+            waited = true;
+            wait_begin = std::chrono::steady_clock::now();
         }
-        run_front();
+        _counters.block_operations.fetch_add(1u, std::memory_order_relaxed);
+        _retire_cv.wait(lock);
     }
-    return {};
 }
 
 void CUDADStorageDownloadEngine::enqueue(
     const Lease &lease, luisa::unique_ptr<CUDADStorageDownloadStage> stage,
     size_t copy_bytes, uint32_t retire_requests, uint64_t retire_bytes) noexcept {
-    LUISA_ASSERT(lease.index < _slots.size() && _slots[lease.index].busy,
+    // The event is recorded *before* the entry becomes visible to the worker, and
+    // the credit of this slot cannot be handed out again until the worker retired
+    // this stage, so re-recording the slot event can never race a pending wait.
+    LUISA_ASSERT(lease.index < _slots.size(),
                  "DStorage download stage must be queued on an acquired slot.");
-    auto &slot = _slots[lease.index];
-    LUISA_CHECK_CUDA(cuEventRecord(slot.event, _stream->handle()));
-    _pending.emplace_back(PendingStage{lease.index, slot.event, copy_bytes,
-                                       retire_requests, retire_bytes,
-                                       std::move(stage)});
+    LUISA_CHECK_CUDA(cuEventRecord(_slots[lease.index].event, _stream->handle()));
+    _counters.events.fetch_add(1u, std::memory_order_relaxed);
+    uint64_t sequence = 0u;
+    {
+        std::scoped_lock lock{_mutex};
+        LUISA_ASSERT(_leased_not_enqueued != 0u && _slots[lease.index].busy,
+                     "DStorage download stage must be queued on an acquired slot.");
+        sequence = _submitted_sequence.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        _pending.emplace_back(PendingStage{lease.index, _slots[lease.index].event,
+                                           copy_bytes, copy_bytes != 0u ? 1u : 0u,
+                                           retire_requests, retire_bytes,
+                                           sequence, std::move(stage)});
+        _leased_not_enqueued--;
+        update_peak(_counters.peak_worker_queue_depth,
+                    static_cast<uint64_t>(_pending.size() - _pending_head));
+    }
+    _work_cv.notify_one();
+    if (_schedule == DStorageStreamSchedule::Serial) {
+        // Serial diagnostic baseline: this stage is fully retired (bytes written,
+        // growth committed, receipt published, credit returned) before the next
+        // submission is accepted.  The submitting thread only waits - the worker
+        // still executes the stage.
+        wait_retired(sequence);
+    }
+}
+
+void CUDADStorageDownloadEngine::abandon(const Lease &lease) noexcept {
+    if (lease.index >= _slots.size()) { return; }// never acquired
+    auto released = false;
+    {
+        std::scoped_lock lock{_mutex};
+        // Nothing leased: the caller's lease was already queued (or it never had
+        // one), so there is no credit to return and touching the slot would clear
+        // one that a queued stage still owns.
+        if (_leased_not_enqueued == 0u || !_slots[lease.index].busy) { return; }
+        auto &slot = _slots[lease.index];
+        slot.busy = false;
+        slot.generation++;
+        _leased_bytes -= _chunk;
+        _leased_not_enqueued--;
+        // Same lock as `Slot::busy`, so `free_slots()` can never observe the
+        // transient underflow (see `run_entry`).
+        _free_credits.fetch_add(1u, std::memory_order_release);
+        released = true;
+    }
+    if (released) { _retire_cv.notify_all(); }
 }
 
 void CUDADStorageDownloadEngine::enqueue_without_slot(
     luisa::unique_ptr<CUDADStorageDownloadStage> stage, CUevent event,
+    size_t copy_bytes, uint32_t copy_count,
     uint32_t retire_requests, uint64_t retire_bytes) noexcept {
-    _pending.emplace_back(PendingStage{std::numeric_limits<size_t>::max(), event, 0u,
-                                       retire_requests, retire_bytes,
-                                       std::move(stage)});
+    uint64_t sequence = 0u;
+    {
+        std::scoped_lock lock{_mutex};
+        sequence = _submitted_sequence.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        _pending.emplace_back(PendingStage{std::numeric_limits<size_t>::max(), event,
+                                           copy_bytes, copy_count, retire_requests,
+                                           retire_bytes, sequence, std::move(stage)});
+        update_peak(_counters.peak_worker_queue_depth,
+                    static_cast<uint64_t>(_pending.size() - _pending_head));
+    }
+    _work_cv.notify_one();
+    if (_schedule == DStorageStreamSchedule::Serial) {
+        wait_retired(sequence);
+    }
+}
+
+void CUDADStorageDownloadEngine::inject_delay(uint32_t stage) noexcept {
+    // One predictable branch when the hook is not armed: no clock read, no
+    // syscall, no counter update.
+    if (!_delay.armed(stage)) { return; }
+    // Worker-only by construction (only host stages reach this), so the sleep is
+    // never charged to the submitting thread or to a benchmark harness.
+    std::this_thread::sleep_for(std::chrono::microseconds{_delay.microseconds});
+    _counters.delay_injections.fetch_add(1u, std::memory_order_relaxed);
+    _counters.injected_delay_microseconds.fetch_add(_delay.microseconds,
+                                                     std::memory_order_relaxed);
 }
 
 CUDADStorageStream::CUDADStorageStream(CUDADevice *device,
@@ -1741,7 +2375,10 @@ CUDADStorageStream::CUDADStorageStream(CUDADevice *device,
     _page_aligned_io = option.page_aligned_io;
     if (_type == DStorageStreamType::Download) {
         _download_file_io_mode = option.download_file_io_mode;
-        _download_engine = luisa::make_unique<CUDADStorageDownloadEngine>(this, option);
+        // The download engine allocates the ring, samples its diagnostic schedule
+        // and delay hook once and starts its single worker thread; from then on
+        // only that worker waits events and executes the host/file stages.
+        _download_engine = luisa::make_unique<CUDADStorageDownloadEngine>(this, option, io_threads);
         if (!_download_engine->valid()) {
             LUISA_WARNING_WITH_LOCATION(
                 "CUDA DStorage could not create the download staging ring; the "
@@ -1764,26 +2401,23 @@ CUDADStorageStream::CUDADStorageStream(CUDADevice *device,
 }
 
 CUDADStorageStream::~CUDADStorageStream() noexcept {
-    // Stop acceptance, then run every queued host stage so an already submitted
-    // download still reaches its file/receipt.  The engine's own destructor
-    // drains again (idempotent) and releases the ring.
+    // Stop acceptance, then let the download worker retire every queued host stage
+    // so an already submitted download still reaches its file/receipt.  The
+    // engine's own destructor insists on an empty queue again (idempotent), joins
+    // the worker and only then releases the ring.
     drain_download_stages();
 }
 
 void CUDADStorageStream::drain_download_stages() noexcept {
-    if (_download_engine != nullptr) { _download_engine->drain(true); }
+    if (_download_engine != nullptr) { _download_engine->wait_all(); }
 }
 
 void CUDADStorageStream::await_download_capacity() noexcept {
     if (_download_engine == nullptr) { return; }
-    auto capacity = std::max(_download_engine->queue_capacity(), 1u);
-    // Retire queued operations until this submission fits the configured bound.
-    // `drain` runs the host stages in submission order, so an operation that was
-    // admitted here is never overtaken by a later one.
-    while (_pending_requests.load(std::memory_order_acquire) >= capacity &&
-           _download_engine->has_pending()) {
-        _download_engine->drain(true);
-    }
+    // Backpressure is a bounded wait for the download worker's retirement
+    // notifications.  It never runs a host stage on this (submitting) thread, so a
+    // slow file write cannot turn a `submit()` into a synchronous write.
+    _download_engine->await_admission(std::max(_download_engine->queue_capacity(), 1u));
 }
 
 bool CUDADStorageStream::cancelled(uint64_t tag) const noexcept {
@@ -1802,18 +2436,32 @@ void CUDADStorageStream::report_error(DStorageErrorCode code, int64_t native_cod
     record.native_error_code = native_code;
     record.cancellation_tag = tag;
     record.message = std::move(message);
-    std::lock_guard lck{_error_mtx};
-    if (_last_record.code == DStorageErrorCode::Ok) {
-        // The first failure is what `poll_last_error()` reports; later ones only
-        // accumulate the count.
-        _last_record = record;
-    } else {
-        _last_record.failure_count += 1u;
+    // Snapshot the handler *under* `_error_mtx` and invoke it *after* the lock is
+    // released.  `DStorageErrorCallback` is move-only, so the snapshot is a
+    // `shared_ptr` copy: a concurrent `set_error_callback()` may replace the slot,
+    // but the callback object this thread is about to run stays alive.
+    luisa::shared_ptr<luisa::compute::DStorageErrorCallback> callback;
+    {
+        std::lock_guard lck{_error_mtx};
+        if (_last_record.code == DStorageErrorCode::Ok) {
+            // The first failure is what `poll_last_error()` reports; later ones only
+            // accumulate the count.
+            _last_record = record;
+        } else {
+            _last_record.failure_count += 1u;
+        }
+        callback = _error_callback;
     }
-    if (_has_error_handler.load(std::memory_order_acquire) && _error_callback) {
-        // Invoked with `_error_mtx` held (never under a stream lock): the handler
-        // must be thread-safe and must not call back into this stream's error API.
-        _error_callback(record);
+    if (callback != nullptr && *callback) {
+        // Never under `_error_mtx`: a handler that calls `poll_last_error()`,
+        // `set_error_callback()` or `cancel_requests()` would otherwise deadlock on
+        // the non-recursive mutex.  A staged download reports from its *download
+        // worker*, so that deadlock would wedge every later retirement of this
+        // stream (credits, `await_download_capacity()`, `wait_all()`, teardown).
+        // The handler still must not synchronize this stream (public contract) and
+        // has to be thread-safe, because the submitting thread and the download
+        // worker may both report.
+        (*callback)(record);
     }
 }
 
@@ -1849,7 +2497,29 @@ DStorageStreamInfo CUDADStorageExt::query_stream_info_handle(uint64_t stream_han
         info.effective_download_chunk_size = engine->chunk_size();
         info.effective_download_ring_slots = engine->slot_count();
         info.effective_download_queue_capacity = engine->queue_capacity();
+        // The worker count this stream actually runs: exactly one staged writer per
+        // download stream.  The download direction does **not** honour
+        // `DStorageConfig::io_threads` (only the upload ring does), so this is the
+        // documented unmet worker-count gate and not a configured value - see the
+        // `CUDADStorageDownloadEngine` class comment.
         info.effective_io_threads = engine->io_threads();
+        // ---- performance-phase diagnostics -------------------------------
+        // This stream maintains real counters, so it says so, and the snapshot is
+        // a relaxed read of atomics that neither blocks nor reorders the pipeline.
+        info.counters_reported = true;
+        info.schedule = engine->schedule();
+        // Completion is observed through `CUevent`s recorded on the stream.  Those
+        // events are created with `CU_EVENT_DISABLE_TIMING`, so no GPU duration is
+        // claimed: the source is `Event` and `timestamp_valid_bits` stays 0.  The
+        // engine never reports `GpuTimestamp`.
+        info.timestamp_source = DStorageTimestampSource::Event;
+        info.timestamp_valid_bits = 0u;
+        engine->counters().snapshot(info.counters);
+        // `counters_reported` alone cannot separate a measured zero from an
+        // unimplemented counter, so the engine publishes the per-field mask of the
+        // counters it really maintains (see `counter_validity_mask()`).  A gate
+        // must test the bit of every field it interprets.
+        info.counter_validity_mask = CUDADStorageDownloadEngine::counter_validity_mask();
     }
     if (auto *engine = stream->upload_engine(); engine != nullptr) {
         // The upload ring reports its own geometry through the *upload* fields:
@@ -1865,9 +2535,19 @@ DStorageStreamInfo CUDADStorageExt::query_stream_info_handle(uint64_t stream_han
         info.effective_staging_buffer_size = engine->arena_bytes();
         info.effective_io_threads = engine->reader_count();
     }
+    // An *upload* stream keeps `counters_reported == false` and
+    // `schedule == NotReported`: this phase instruments the download pipeline only,
+    // and a set of zeros would look like measurement instead of "not reported".
+    // Its `timestamp_source` therefore also stays `NotReported` - it has no
+    // download completion event to observe.
+    //
     // No native (cuFile) stream registration exists in this build, and the two
     // directions are reported independently instead of being inferred from one
-    // another.
+    // another.  This is also the *only* proof of a native route: the staged engine
+    // publishes the real D2H byte count for every route it serves (including the
+    // slot-less direct copy into registered pinned memory), so a CSV or gate must
+    // never read `d2h_bytes == 0` (or `host_memcpy_bytes == 0`) as "native" - it
+    // must test `native_download_stream_registered` and the capability flags.
     info.native_upload_stream_registered = false;
     info.native_download_stream_registered = false;
     return info;
@@ -1889,7 +2569,9 @@ DStorageFileInfo CUDADStorageExt::query_file_info_handle(uint64_t file_handle) c
     // Downloads always go through the staged D2H + positional OS writer here.
     // A read-only handle cannot be a write destination at all, but it also never
     // claims a native/direct download route.
-    info.selected_download_mode = DStorageFileIOMode::Auto;
+    info.selected_download_mode = file->writable()
+                                      ? DStorageFileIOMode::HostStaged
+                                      : DStorageFileIOMode::Auto;
     // Growth state of the shared file control block: reporting 0 here (the struct
     // default) would tell a caller that a grown output is empty.
     file->growth_snapshot(info.committed_logical_size, info.reserved_size,

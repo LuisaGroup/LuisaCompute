@@ -1,0 +1,29 @@
+mode                : paired A/B gate (10 interleaved run pairs)
+metric              : median_ms (lower is better)
+case set            : 20 case(s)
+reference rows      : none found
+configuration       : 24 column(s) identical on both sides
+declared budgets    : readback<=0, device_staging<=6.71089e+07, pinned<=1.70394e+07, slots<=0, operation_depth<=0, workers<=0, harness_pinned_peak<=1.70394e+07 (largest effective maximum over all rows; the per-row `budget_source`/`budget_status` cells say which route declared what)
+budget declaration  : upload: readback<=0, device_staging<=67108864, pinned<=17039360, slots<=0, operation_depth<=0, workers<=0 (identical on both sides)
+
+geomean ratio       : 1.043702 (-4.37%)
+bootstrap 95% CI    : [0.950925, 1.059574]  (-5.96% .. +4.91%, 20000 run indices resampled, 10 pairs, seed 0)
+MDD (95%)           : 5.20%  (smallest geomean change this many runs can distinguish from run-to-run noise)
+
+regressions beyond 5.00%:
+  disk_frag_64k_strict_ordered [upload]       -5.75%
+  host_frag_64k_unordered [upload]            -6.02%
+  disk_frag_4k_unordered [upload]             -6.25%
+  disk_multifile_64k_ordered [upload]         -6.74%
+  disk_multifile_64k_unordered [upload]       -8.04%
+  host_frag_4k_ordered [upload]               -11.04%
+  host_multibuf_64k_ordered [upload]          -11.48%
+  host_frag_4k_unordered [upload]             -18.07%
+investigate beyond 3.00% (below the regression gate):
+  disk_frag_64k_unordered [upload]            -3.95%
+  disk_frag_4k_ordered [upload]               -4.15%
+  host_frag_64k_ordered [upload]              -4.88%
+geomean gate        : investigate (-4.37%)
+wrote paired table to D:\compute\.kimix_cache\phase07\aa_null\dx\paired.csv
+
+FAILED: a case or the geomean regressed beyond 5.00%

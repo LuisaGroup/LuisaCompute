@@ -1,10 +1,11 @@
 # Phase 06 — testing, benchmark harness and rollout evidence
 
-Status: **final working-tree evidence**. The implementation, the tests, the benchmark
-harness, the tutorial and these documents are in the working tree and **not committed**;
-what remains is the commit, not implementation work. This document is the phase-06 record:
-what was added, how the pre-06 upload numbers stay comparable, which guarantees the
-coverage proves, and what was *not* verified.
+Status: **committed phase-06 record** (commit `9a6d4e24e`). This document preserves the
+implementation, tests, benchmark harness, tutorial and working-tree evidence at that
+cutoff: what was added, how the pre-06 upload numbers stay comparable, which guarantees
+the coverage proves, and what was *not* verified. Phase 07 subsequently extended the
+counters and benchmark schema; see 07_performance_evidence.md for the current results
+and explicitly unmet performance gates.
 
 Scope note: phase 06 covers the test / benchmark / tutorial / documentation slice of the
 download feature, the CUDA upload changes the same phase needed (`cuda_command_encoder.*`,

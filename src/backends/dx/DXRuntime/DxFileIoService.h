@@ -39,6 +39,20 @@ struct DxFileIoRecord {
 static_assert(offsetof(DxFileIoRecord, overlapped) == 0u,
               "an IOCP completion packet must map onto the record");
 
+/// Delay accounting of one download stream, updated by an I/O worker that really
+/// blocked in an injected stage delay.
+///
+/// The counters are incremented *after* the worker returned from the sleep, i.e.
+/// only when a delay actually occupied the worker; arming one (a job that is
+/// skipped, rejected, or never dispatched) is never counted.  The owning engine
+/// keeps the object alive for the whole life of every job that points at it (a
+/// job's payload is freed only after its completion ran, which is before the
+/// engine drops its coordinator/jobs).
+struct DxFileIoDelayCounter {
+    std::atomic_uint64_t injections{0u};
+    std::atomic_uint64_t microseconds{0u};
+};
+
 /// One ordered file job of a download stream.
 ///
 /// The caller owns the job until `done` ran; the target file only queues the
@@ -80,9 +94,26 @@ struct DxFileJob {
     size_t frontier{0u};
     /// `CommitGrowth` reservation sequence.
     uint64_t growth_sequence{0u};
-    /// Test-only per-stage delay (`LUISA_DX_DSTORAGE_HOST_DELAY_MS`), applied on
-    /// the worker before the OS call so it never blocks the coordinator.
+    /// Test-only per-stage delay (`LUISA_DX_DSTORAGE_HOST_DELAY_MS`), applied by
+    /// the file scheduler inside `start_job` (before the job is queued, *not* on an
+    /// I/O worker: the drain loop may run on the submitting thread).  Use
+    /// `delay_us` below for a delay that provably blocks a worker.
     uint32_t delay_ms{0u};
+    /// Test-only injected stage delay in microseconds
+    /// (`LUISA_DX_DSTORAGE_DELAY_US`).  Armed by the engine (which leaves the field
+    /// zero for the stages a typed selector does not match) and always applied by
+    /// an I/O worker, never by the scheduler/submitting thread:
+    ///  * a metadata stage (`PrepareCapacity`/`Flush`/`CommitGrowth`) is delayed in
+    ///    `job_record_work`, immediately before its real OS/metadata call;
+    ///  * a range stage (`Write`/`ZeroFill`) is *issued* by the scheduler thread
+    ///    inside `start_job`, so its only worker-only point is the completion
+    ///    dequeue in `job_record_complete`, which is where it is delayed.
+    /// In both cases the sleep blocks a real `DxFileIoService` worker, so a
+    /// measured pipeline bubble is attributable to a blocked worker.
+    uint32_t delay_us{0u};
+    /// Stream counters the worker updates *after* it really slept; arming a delay
+    /// (see `apply_delay_hook`) never touches them.
+    DxFileIoDelayCounter *delay_counter{nullptr};
     /// Test-only fault injection (`LUISA_DX_DSTORAGE_FAULT_STAGE`): complete the
     /// job as failed without issuing the OS call.
     bool force_fail{false};

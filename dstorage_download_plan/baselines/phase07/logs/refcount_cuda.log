@@ -1,0 +1,7 @@
+[2026-12-11 05:32:12.487] [console] [info] Created context for program 'test_resource_ref_count.exe'.
+[2026-12-11 05:32:12.488] [console] [info] Runtime directory: D:\semevia\thirdparty\LuisaCompute\bin\release.
+[2026-12-11 05:32:12.490] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-backend-cuda.dll' in 0.7288 ms.
+[2026-12-11 05:32:12.504] [console] [info] Created CUDA device at index 0: NVIDIA GeForce RTX 4080 SUPER (driver = 13050, capability = 8.9, uuid = ab5f8efa-fd39-7211-e97d-cdf44ee9ba8c).
+[2026-12-11 05:32:12.706] [console] [info] Test device backend: cuda.
+[2026-12-11 05:32:13.012] [console] [info] CUDA host callbacks: spin-wait mode (cuLaunchHostFunc, versioned).
+[32mSuite 'global': all tests passed[0m (348 asserts in 10 tests)

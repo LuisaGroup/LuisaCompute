@@ -1,0 +1,65 @@
+[2026-12-11 05:22:29.163] [console] [info] Created context for program 'test_dstorage_download.exe'.
+[2026-12-11 05:22:29.163] [console] [info] Runtime directory: D:\semevia\thirdparty\LuisaCompute\bin\release.
+[2026-12-11 05:22:29.167] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-backend-dx.dll' in 2.4280999999999997 ms.
+[2026-12-11 05:22:29.180] [console] [info] Select device: nvidia geforce rtx 4080 super
+[2026-12-11 05:22:29.368] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-validation-layer.dll' in 0.24719999999999998 ms.
+[2026-12-11 05:22:29.441] [console] [info] Test device backend: dx.
+[2026-12-11 05:22:29.441] [console] [info] Direct-storage download test running with the validation layer enabled.
+[2026-12-11 05:22:29.453] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\dstoragecore.dll' in 0.8231999999999999 ms.
+[2026-12-11 05:22:29.454] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\dstorage.dll' in 0.43489999999999995 ms.
+[2026-12-11 05:22:29.636] [console] [info] Texture (tight) download wrote 8192 byte(s) to 'C:\Users\vip\AppData\Local\Temp\lc_dstorage_download_tex_tight.bin'.
+[2026-12-11 05:22:29.639] [console] [info] Texture (aligned256) download wrote 8192 byte(s) to 'C:\Users\vip\AppData\Local\Temp\lc_dstorage_download_tex_aligned256.bin'.
+[2026-12-11 05:22:29.808] [console] [warning] allocate_host_memory(262144) requested Download usage together with write_combined=true; write-combined memory cannot be read back on the CPU, so the range is allocated as ordinary CPU-readable memory instead. [include\luisa/backends/ext/dstorage_ext.hpp:2171]
+[2026-12-11 05:22:29.811] [console] [warning] DirectStorage configuration is process-global and is already latched (supports_hdd=false, staging_buffer_size=67108864, io_threads=0, disable_gpu_decompression=false); ignoring the request for (supports_hdd=false, staging_buffer_size=8388608, io_threads=0, disable_gpu_decompression=false).
+[2026-12-11 05:22:29.829] [console] [warning] DirectStorage download error (6): DirectStorage download request was cancelled.
+[2026-12-11 05:22:30.574] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 250 ms (test only).
+[2026-12-11 05:22:30.849] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 120 ms (test only).
+[2026-12-11 05:22:31.024] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_FAULT_STAGE injects a failure into host stage 1 of kind 1 (test only).
+[2026-12-11 05:22:31.099] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_FAULT_STAGE injects a failure into host stage 1 of kind 1 (test only).
+[2026-12-11 05:22:31.106] [console] [warning] DirectStorage download error (3): DirectStorage download host stage 1 failed at file offset 0 (4096 byte(s) requested, 0 transferred, 0 short byte(s), native code 29).
+[2026-12-11 05:22:31.153] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_FAULT_STAGE injects a failure into host stage 1 of kind 1 (test only).
+[2026-12-11 05:22:31.170] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 250 ms (test only).
+[2026-12-11 05:22:31.449] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 200 ms (test only).
+[2026-12-11 05:22:31.678] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 250 ms (test only).
+[2026-12-11 05:22:31.955] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 250 ms (test only).
+[2026-12-11 05:22:32.261] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 250 ms (test only).
+[2026-12-11 05:22:32.531] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 250 ms (test only).
+[2026-12-11 05:22:32.818] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 60 ms (test only).
+[2026-12-11 05:22:32.969] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 250 ms (test only).
+[2026-12-11 05:22:33.749] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 250 ms (test only).
+[2026-12-11 05:22:34.016] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_HOST_DELAY_MS delays every host stage of this stream by 250 ms (test only).
+[2026-12-11 05:22:38.043] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_FAULT_STAGE injects a failure into host stage 1 of kind 1 (test only).
+[2026-12-11 05:22:38.057] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_FAULT_STAGE injects a failure into host stage 2 of kind 1 (test only).
+[2026-12-11 05:22:38.072] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_FAULT_STAGE injects a failure into host stage 1 of kind 2 (test only).
+[2026-12-11 05:22:38.080] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_FAULT_STAGE injects a failure into host stage 1 of kind 3 (test only).
+[2026-12-11 05:22:38.093] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_FAULT_STAGE injects a failure into host stage 1 of kind 6 (test only).
+[2026-12-11 05:22:38.106] [console] [warning] DirectX download: file #78 delays every write completion by 150 ms (LUISA_DX_DSTORAGE_IO_DELAY_MS, test only).
+[2026-12-11 05:22:38.587] [console] [warning] DirectX download: file #80 delays every write completion by 80 ms (LUISA_DX_DSTORAGE_IO_DELAY_MS, test only).
+[2026-12-11 05:22:39.391] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_SCHEDULE=serial waits for the ordered publication of a submission before the next one records GPU copies (diagnostic serial baseline, never an Auto policy).
+[2026-12-11 05:22:39.391] [console] [warning] DirectX download serial diagnostic: effective ring and queue capacity are both 1, forcing final host retirement between consecutive readback chunks.
+[2026-12-11 05:22:39.417] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_DELAY_US delays every file stage of kind 1 by 1000 microseconds on the I/O worker: before the OS/metadata call of a metadata stage, and at the completion dequeue of a write/zero-fill stage (test only; counted only after the worker really slept).
+[2026-12-11 05:22:39.431] [console] [warning] DirectX download: LUISA_DX_DSTORAGE_DELAY_US delays every file stage of kind 0 by 20000 microseconds on the I/O worker: before the OS/metadata call of a metadata stage, and at the completion dequeue of a write/zero-fill stage (test only; counted only after the worker really slept).
+[2026-12-11 05:22:39.501] [console] [info] Direct-storage download test finished on ''.
+[2026-12-11 05:22:42.023] [console] [info] negative case 'read-on-download' (validation false): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:22:44.941] [console] [info] negative case 'read-on-download' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:22:48.118] [console] [info] negative case 'write-on-upload' (validation false): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:22:51.702] [console] [info] negative case 'write-on-upload' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:22:54.109] [console] [info] negative case 'unknown-direction' (validation false): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:22:57.009] [console] [info] negative case 'unknown-direction' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:22:59.833] [console] [info] negative case 'download-native-io' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:02.654] [console] [info] negative case 'download-hardware-direct' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:05.569] [console] [info] negative case 'upload-host-staged' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:08.481] [console] [info] negative case 'write-readonly-file' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:11.295] [console] [info] negative case 'write-const-pinned' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:14.093] [console] [info] negative case 'upload-download-only-memory' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:17.010] [console] [info] negative case 'raw-destination-too-small' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:19.823] [console] [info] negative case 'upload-native-io' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:22.752] [console] [info] negative case 'upload-hardware-direct' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:25.552] [console] [info] negative case 'write-fixed-view-too-large' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:28.457] [console] [info] negative case 'grow-pinned-range' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:31.368] [console] [info] negative case 'append-receipt-offset-early' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:34.173] [console] [info] negative case 'append-receipt-committed-early' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:34.173] [console] [info] Fail-closed matrix on 'dx': 19 child process(es) verified, 0 case(s) not applicable to this backend.
+[2026-12-11 05:23:34.174] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-backend-cuda.dll' in 1.0986 ms.
+[2026-12-11 05:23:34.174] [console] [info] Created CUDA device at index 0: NVIDIA GeForce RTX 4080 SUPER (driver = 13050, capability = 8.9, uuid = ab5f8efa-fd39-7211-e97d-cdf44ee9ba8c).
+[32mSuite 'global': all tests passed[0m (670 asserts in 0 tests)

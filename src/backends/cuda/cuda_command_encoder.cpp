@@ -1427,8 +1427,11 @@ static void append_texture_level_runs(luisa::vector<DStorageTextureRun> &out,
 }
 
 /// Emit one piece into a host destination (`dst` is the piece's first byte).
+/// `engine` (non-null) only receives the "one GPU copy was submitted" counter of
+/// the download stream; it never changes the copy itself.
 static void emit_host_copy(const DStorageTexturePiece &piece, void *dst,
-                           CUstream stream) noexcept {
+                           CUstream stream,
+                           CUDADStorageDownloadEngine *engine) noexcept {
     CUDA_MEMCPY3D memcpy{};
     memcpy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
     memcpy.srcArray = piece.array;
@@ -1443,6 +1446,7 @@ static void emit_host_copy(const DStorageTexturePiece &piece, void *dst,
     memcpy.Height = piece.height;
     memcpy.Depth = piece.depth;
     LUISA_CHECK_CUDA(cuMemcpy3DAsync(&memcpy, stream));
+    if (engine != nullptr) { engine->note_copy_submission(); }
 }
 
 /// Emit the pieces of `run` that fall inside the window `[window_begin,
@@ -1623,13 +1627,21 @@ void dstorage_write_reject(CUDADStorageStream *stream, DStorageErrorCode code,
 }// namespace
 
 void CUDACommandEncoder::visit(DStorageWriteCommand *command) noexcept {
+    // One submitted download command with one descriptor (diagnostics only).
+    if (auto *dstream = static_cast<CUDADStorageStream *>(_stream);
+        dstream->is_download() && dstream->download_engine() != nullptr) {
+        dstream->download_engine()->counters().commands.fetch_add(1u, std::memory_order_relaxed);
+    }
     _encode_dstorage_write(command->source(), command->destination(),
                            command->flush_on_completion(),
                            command->cancellation_tag());
 }
-
 void CUDACommandEncoder::visit(DStorageWriteBatchCommand *command) noexcept {
     auto tag = command->cancellation_tag();
+    if (auto *dstream = static_cast<CUDADStorageStream *>(_stream);
+        dstream->is_download() && dstream->download_engine() != nullptr) {
+        dstream->download_engine()->counters().commands.fetch_add(1u, std::memory_order_relaxed);
+    }
     for (auto &&desc : command->requests()) {
         _encode_dstorage_write(desc.source, desc.destination,
                                desc.flush_on_completion(), tag);
@@ -1668,9 +1680,14 @@ void CUDACommandEncoder::_encode_dstorage_write(
                               "The download stream has no usable readback ring.", true);
         return;
     }
+    // One encoded download descriptor (diagnostics only): a single write command
+    // carries one descriptor, a write batch one per request.
+    engine->counters().descriptors.fetch_add(1u, std::memory_order_relaxed);
     // `download_queue_capacity` bounds outstanding download work: apply the
     // backpressure before this request reserves anything, so a caller that
     // queues thousands of writes pays for a bounded ring, not unbounded memory.
+    // The wait is served by the download worker's retirement notifications; this
+    // thread never runs a host stage.
     dstream->await_download_capacity();
     if (cancellation_tag != 0u && dstream->cancelled(cancellation_tag)) {
         // Same contract as the read path: dropped before any work. An append
@@ -1919,6 +1936,11 @@ void CUDACommandEncoder::_encode_dstorage_write(
         }
         destination_offset = reservation.offset_bytes;
         frontier = reservation.frontier_after;
+        // Diagnostics: one append reservation was accepted for this stream (the
+        // positioned-growth case reserves a range too, but is not an append).
+        if (luisa::holds_alternative<DStorageWriteCommand::AppendFileDestination>(destination)) {
+            engine->counters().append_reservations.fetch_add(1u, std::memory_order_relaxed);
+        }
         // The gap is the leading interval `[previous_reserved, min(offset,
         // frontier))`; the data range is written separately and never overlaps it.
         zero_fill_offset = reservation.previous_reserved_size;
@@ -1967,10 +1989,15 @@ void CUDACommandEncoder::_encode_dstorage_write(
 
     // A buffer source is one linear device range, so a chunk is one D2H copy at
     // its external offset; a texture source is served by the pieces below.
+    // `direct_copies` counts the GPU copies the slot-less direct route emits, so
+    // the retirement entry can publish the real copy count instead of an estimate.
+    auto direct_copies = uint32_t{0u};
     auto copy_buffer_chunk = [&](void *chunk_base, size_t begin, size_t bytes) noexcept {
         if (!runs.empty() || bytes == 0u) { return; }
         LUISA_CHECK_CUDA(cuMemcpyDtoHAsync(
             chunk_base, buffer_source_address + begin, bytes, stream));
+        direct_copies++;
+        engine->note_copy_submission();
     };
 
     // One ring chunk: acquire a slot, zero the whole window, emit the pieces that
@@ -1984,15 +2011,20 @@ void CUDACommandEncoder::_encode_dstorage_write(
             [&](size_t begin, size_t bytes, bool) noexcept {
                 chunk_begin = begin;
                 chunk_bytes = bytes;
+                // Ring pressure is a bounded wait for the download worker to
+                // return a credit: the submitting thread never runs a host stage.
                 lease = engine->acquire(bytes);
                 // The whole staged chunk is zeroed, so every padding byte of the
                 // external layout that this window covers is published as zero.
-                if (zero_padding) { std::memset(lease.host, 0, bytes); }
+                if (zero_padding) {
+                    std::memset(lease.host, 0, bytes);
+                    engine->note_zero_fill(bytes);
+                }
                 copy_buffer_chunk(lease.host, begin, bytes);
             },
             [&](size_t dst_offset, const DStorageTexturePiece &piece) noexcept {
                 emit_host_copy(piece, static_cast<std::byte *>(lease.host) + dst_offset,
-                               stream);
+                               stream, engine);
             },
             [&](bool last) noexcept {
                 engine->enqueue(
@@ -2015,44 +2047,69 @@ void CUDACommandEncoder::_encode_dstorage_write(
         _stream->record_pending_host_download(host, transfer);
         if (pinned->registered()) {
             auto device = pinned->device_address() + memory->offset_bytes;
+            // A texture piece is addressed *relative to the window that emitted it*
+            // (`emit_run_pieces` reports `dst = begin - window_begin`), so the base
+            // of the caller's range has to get that window offset back exactly once:
+            // the destination is `host + begin + dst_offset`.  Adding only the
+            // piece-relative offset would make every window of a multi-window texture
+            // download land on `[0, window_bytes)`, overwriting the previous window's
+            // rows while the correctly placed zero fill above leaves the tail stale.
+            auto window_begin = size_t{0u};
             encoded = walk_download_chunks(
                 transfer, capacity, runs, block_bytes,
                 [&](size_t begin, size_t bytes, bool) noexcept {
+                    window_begin = begin;
                     if (zero_padding) {
                         // Stream ordered: caller memory is never memset from the
                         // host at encode time (that would race an in-flight copy
                         // into the same range).
                         LUISA_CHECK_CUDA(cuMemsetD8Async(device + begin, 0, bytes, stream));
+                        engine->note_zero_fill(bytes);
                     }
                     copy_buffer_chunk(host + begin, begin, bytes);
                 },
                 [&](size_t dst_offset, const DStorageTexturePiece &piece) noexcept {
-                    emit_host_copy(piece, host + dst_offset, stream);
+                    emit_host_copy(piece, host + window_begin + dst_offset, stream, engine);
+                    direct_copies++;
                 },
                 [](bool) noexcept {});
-            // No host stage is needed (the bytes went straight into caller-visible
-            // memory), but the request still has to retire after its copies.
-            auto event = engine->retire_event();
-            LUISA_CHECK_CUDA(cuEventRecord(event, stream));
-            engine->enqueue_without_slot(nullptr, event, 1u, transfer);
+            if (encoded) {
+                // No host stage is needed (the bytes went straight into
+                // caller-visible memory), but the request still has to retire after
+                // its copies.  The entry carries the real byte count and the real
+                // copy count, so this route is *not* reported as a native zero-copy
+                // one (that is `native_download_stream_registered`, never a zero
+                // here).
+                auto event = engine->retire_event();
+                LUISA_CHECK_CUDA(cuEventRecord(event, stream));
+                engine->counters().events.fetch_add(1u, std::memory_order_relaxed);
+                engine->enqueue_without_slot(nullptr, event, transfer, direct_copies,
+                                             1u, transfer);
+            }
         } else {
             // `cuMemHostRegister` refused this caller range, so it is pageable: a
             // "direct" async D2H would silently be a synchronous pageable copy.
             // Route it through the bounded ring and publish it from the deferred
             // host stage instead.
+            engine->counters().staged_fallbacks.fetch_add(1u, std::memory_order_relaxed);
             encoded = encode_via_ring(
-                host, [&operation](std::byte *destination_host, size_t,
-                                   size_t bytes, bool) noexcept {
-                    return cuda_dstorage_make_raw_stage(operation, destination_host, bytes);
+                host, [&operation, engine](std::byte *destination_host, size_t,
+                                           size_t bytes, bool) noexcept {
+                    return cuda_dstorage_make_raw_stage(engine, operation,
+                                                        destination_host, bytes);
                 });
         }
     } else if (raw != nullptr) {
         auto *host = static_cast<std::byte *>(raw->data);
         _stream->record_pending_host_download(host, transfer);
+        // A raw pageable destination is served by the staged ring, which is the
+        // documented fallback for a range the device cannot address.
+        engine->counters().staged_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         encoded = encode_via_ring(
-            host, [&operation](std::byte *destination_host, size_t,
-                               size_t bytes, bool) noexcept {
-                return cuda_dstorage_make_raw_stage(operation, destination_host, bytes);
+            host, [&operation, engine](std::byte *destination_host, size_t,
+                                       size_t bytes, bool) noexcept {
+                return cuda_dstorage_make_raw_stage(engine, operation,
+                                                    destination_host, bytes);
             });
     } else {
         LUISA_ASSERT(file != nullptr, "A file destination must have been resolved.");
@@ -2060,12 +2117,12 @@ void CUDACommandEncoder::_encode_dstorage_write(
         // from it (`CUDADStorageFileStage` retains once per stage).
         _retain_dstorage_file(file);
         encoded = encode_via_ring(
-            nullptr, [&, stream_ptr = dstream,
+            nullptr, [&, stream_ptr = dstream, engine_ptr = engine,
                       file_offset = destination_offset](std::byte *, size_t begin,
                                                         size_t bytes,
                                                         bool last) noexcept {
                 return cuda_dstorage_make_file_stage(
-                    stream_ptr, file, operation, file_offset + begin, bytes,
+                    engine_ptr, stream_ptr, file, operation, file_offset + begin, bytes,
                     /*flush=*/flush && last,
                     /*prepare_capacity=*/begin == 0u && has_growth,
                     /*finalize=*/last, has_growth, frontier,
@@ -2077,18 +2134,29 @@ void CUDACommandEncoder::_encode_dstorage_write(
             // of leaving both the request accounting and receipt pending.
             auto event = engine->retire_event();
             LUISA_CHECK_CUDA(cuEventRecord(event, stream));
+            engine->counters().events.fetch_add(1u, std::memory_order_relaxed);
             engine->enqueue_without_slot(
                 cuda_dstorage_make_file_stage(
-                    dstream, file, operation, destination_offset, 0u, flush,
+                    engine, dstream, file, operation, destination_offset, 0u, flush,
                     /*prepare_capacity=*/false, /*finalize=*/true, has_growth,
                     frontier, zero_fill_offset, zero_fill_size, growth_sequence),
-                event, 1u, 0u);
+                event, /*copy_bytes=*/0u, /*copy_count=*/0u, 1u, 0u);
         }
     }
     if (!encoded) {
-        // Unreachable: the identical walk was validated before the reservation.
-        // If it ever happens, fail the request instead of leaving a half-encoded
-        // one (never a `Reserved` receipt that can no longer commit).
+        // Defensive: the identical walk was validated before the reservation, so a
+        // divergence means the plan changed underneath this encode.  Fail the
+        // request instead of leaving a half-encoded one - and do it without
+        // leaking any of the three pieces of state the encode consumed:
+        //
+        //  * the ring credit of a lease that will never be queued (`abandon()`;
+        //    the next `acquire()` would otherwise trip the
+        //    `_leased_not_enqueued` contract assertion),
+        //  * the backlog entry of `account_submitted()` (no later chunk carries
+        //    the final retire, so `pending_requests` would never return to zero),
+        //  * the growth control block / append receipt (poisoned below).
+        engine->abandon(lease);
+        dstream->account_completed(1u, transfer);
         if (operation->mark_failed()) {
             if (operation->poisons_growth()) {
                 if (file != nullptr) { file->report_growth_failure(); }

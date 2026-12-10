@@ -1,0 +1,16 @@
+mode                : paired A/B gate (10 interleaved run pairs)
+metric              : median_ms (lower is better)
+case set            : 20 case(s)
+reference rows      : none found
+configuration       : 24 column(s) identical on both sides
+declared budgets    : readback<=0, device_staging<=6.71089e+07, pinned<=1.70394e+07, slots<=0, operation_depth<=0, workers<=0, harness_pinned_peak<=1.70394e+07 (largest effective maximum over all rows; the per-row `budget_source`/`budget_status` cells say which route declared what)
+budget declaration  : upload: readback<=0, device_staging<=67108864, pinned<=17039360, slots<=0, operation_depth<=0, workers<=0 (identical on both sides)
+
+geomean ratio       : 0.999068 (+0.09%)
+bootstrap 95% CI    : [0.996732, 1.002922]  (-0.29% .. +0.33%, 20000 run indices resampled, 10 pairs, seed 0)
+MDD (95%)           : 0.31%  (smallest geomean change this many runs can distinguish from run-to-run noise)
+
+regressions beyond 5.00%: none
+investigate beyond 3.00%: none
+geomean gate        : pass (+0.09%)
+wrote paired table to D:\compute\.kimix_cache\phase07\aa_null\cuda\paired.csv

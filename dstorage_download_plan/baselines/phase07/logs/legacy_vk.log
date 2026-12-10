@@ -1,0 +1,96 @@
+[2026-12-11 05:32:03.281] [console] [info] Created context for program 'test_dstorage.exe'.
+[2026-12-11 05:32:03.281] [console] [info] Runtime directory: D:\semevia\thirdparty\LuisaCompute\bin\release.
+[2026-12-11 05:32:03.285] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-backend-vk.dll' in 2.8169999999999997 ms.
+[2026-12-11 05:32:03.403] [console] [info] Select device: NVIDIA GeForce RTX 4080 SUPER (device ID: 0x00002702, type: DISCRETE_GPU, API 1.4.357, bindless capacity: 262144)
+[2026-12-11 05:32:03.406] [console] [info] Vulkan 32-bit denormal control: preserve=false, flush=false
+[2026-12-11 05:32:03.406] [console] [info] Vulkan core limits: maxMemoryAllocationCount=4294967295, subgroupOps=0x7ff, subgroupSizeControl=true (32-32), maxComputeWorkgroupCount=[2147483647,65535,65535], maxComputeWorkgroupSize=[1024,1024,64], maxComputeSharedMemoryBytes=49152, nonCoherentAtomSize=64, minStorageBufferOffsetAlignment=16, maxStorageBufferRange=4294967295
+[2026-12-11 05:32:03.406] [console] [info] VK_KHR_shader_bfloat16 type support enabled on device (shaderBFloat16CooperativeMatrix=true).
+[2026-12-11 05:32:03.406] [console] [info] VK_KHR_shader_integer_dot_product: shaderIntegerDotProduct=true (DP4A available).
+[2026-12-11 05:32:03.406] [console] [info] VK_KHR_shader_untyped_pointers enabled on device.
+[2026-12-11 05:32:03.406] [console] [info] VK_NV_cuda_kernel_launch enabled on device.
+[2026-12-11 05:32:03.406] [console] [info] VK_KHR_cooperative_matrix: 21 configuration(s) enumerated (bf16=16x16x16, fp16_16x16x16=true, int8=16x16x32).
+[2026-12-11 05:32:03.406] [console] [info]   CooperativeVector config[0]: inputType=0, inputInterp=0, matrixInterp=0, biasInterp=0, resultType=0, transpose=1
+[2026-12-11 05:32:03.406] [console] [info]   CooperativeVector config[1]: inputType=3, inputInterp=3, matrixInterp=3, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:32:03.406] [console] [info]   CooperativeVector config[2]: inputType=5, inputInterp=3, matrixInterp=3, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:32:03.406] [console] [info]   CooperativeVector config[3]: inputType=1, inputInterp=3, matrixInterp=3, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:32:03.406] [console] [info]   CooperativeVector config[5]: inputType=7, inputInterp=7, matrixInterp=3, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:32:03.406] [console] [info]   CooperativeVector config[6]: inputType=5, inputInterp=7, matrixInterp=3, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:32:03.406] [console] [info]   CooperativeVector config[8]: inputType=7, inputInterp=7, matrixInterp=7, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:32:03.406] [console] [info]   CooperativeVector config[9]: inputType=5, inputInterp=7, matrixInterp=7, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:32:03.406] [console] [info]   CooperativeVector config[11]: inputType=3, inputInterp=3, matrixInterp=7, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:32:03.406] [console] [info]   CooperativeVector config[12]: inputType=5, inputInterp=3, matrixInterp=7, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:32:03.406] [console] [info] VK_NV_cooperative_vector: FP32 float config NOT supported (quantized configs only).
+[2026-12-11 05:32:03.406] [console] [info] VK_NV_cooperative_vector extension enabled on device.
+[2026-12-11 05:32:03.406] [console] [info] Vulkan optional device extensions:
+VK_EXT_descriptor_heap [enabled]
+VK_KHR_device_address_commands [enabled]
+VK_KHR_unified_image_layouts [enabled]
+VK_KHR_copy_memory_indirect [enabled]
+VK_EXT_memory_decompression [enabled]
+VK_EXT_zero_initialize_device_memory [enabled]
+VK_KHR_internally_synchronized_queues [enabled]
+VK_KHR_extended_flags [enabled]
+VK_KHR_present_id2 [enabled]
+VK_KHR_present_wait2 [enabled]
+VK_KHR_present_mode_fifo_latest_ready [enabled]
+VK_KHR_surface_maintenance1 [enabled]
+VK_KHR_swapchain_maintenance1 [enabled]
+VK_EXT_present_timing [enabled]
+VK_KHR_shader_fma [enabled]
+VK_EXT_shader_64bit_indexing [enabled]
+VK_EXT_shader_uniform_buffer_unsized_array [enabled]
+VK_EXT_shader_long_vector [enabled]
+VK_EXT_shader_subgroup_partitioned [enabled]
+VK_EXT_shader_split_barrier [enabled]
+VK_KHR_shader_constant_data [enabled]
+VK_KHR_shader_abort [enabled]
+VK_EXT_ray_tracing_invocation_reorder [enabled]
+VK_EXT_opacity_micromap [enabled]
+VK_EXT_custom_resolve [enabled]
+VK_EXT_primitive_restart_index [enabled]
+VK_EXT_pipeline_library_group_handles [enabled]
+VK_KHR_depth_clamp_zero_one [enabled]
+VK_KHR_maintenance8 [enabled]
+VK_KHR_maintenance9 [enabled]
+VK_KHR_maintenance10 [enabled]
+VK_KHR_maintenance11 [enabled]
+VK_KHR_robustness2 [supported, off]
+VK_NV_partitioned_acceleration_structure [enabled]
+VK_KHR_descriptor_update_template [supported, off]
+VK_KHR_push_descriptor [supported, off]
+VK_KHR_shader_expect_assume [enabled]
+
+[2026-12-11 05:32:03.488] [console] [info] Vulkan per-dispatch descriptor updates: vkUpdateDescriptorSets
+[2026-12-11 05:32:03.488] [console] [info] Vulkan set-0 descriptor binding: classic allocate/update/bind (maxPushDescriptors=0)
+[2026-12-11 05:32:03.488] [console] [info] Vulkan VK_EXT_external_memory_host enabled (minImportedHostPointerAlignment = 4096 byte(s)).
+[2026-12-11 05:32:03.490] [console] [info] Vulkan device pipeline cache: seeded 113489 bytes from 'luisa-vk-device-pso-9cf7e85f4c421c86315d0287d354fa2d.bin'.
+[2026-12-11 05:32:03.491] [console] [info] Test device backend: vk.
+[2026-12-11 05:32:03.491] [console] [info] DStorage on 'vk': supports_compression(None) = true, supports_compression(GDeflate) = true.
+[2026-12-11 05:32:06.398] [console] [info] negative case 'vk': child status = -1073740791, documented diagnostic captured = true, log tail = 6376 byte(s).
+[2026-12-11 05:32:06.398] [console] [info] DStorage capabilities on 'vk': compressions = 0x3, staging = 1048576, max_compressed = 4294901760, max_queue = 0, file_align = 1, host_align = 4096, row_pitch = 1, direct_io = false, gpu_decompression = false, sparse = false, multi_subresource = true, host_alloc = true.
+[2026-12-11 05:32:06.399] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 1048576 byte(s), ring = 4 x 262144 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = AnySource.
+[2026-12-11 05:32:06.399] [console] [warning] Vulkan DirectStorage fallback could not open file 'C:\Users\vip\AppData\Local\Temp\luisa_dstorage_test\does_not_exist.bin'.
+[2026-12-11 05:32:06.403] [console] [info] Vulkan DirectStorage staging slot memory: requested cached, allocated VkMemoryPropertyFlags=0xe (HOST_COHERENT=true, HOST_CACHED=true, DEVICE_LOCAL=false), slot_size=262144 byte(s).
+[2026-12-11 05:32:06.436] [console] [info] Vulkan DirectStorage zero-copy host import active: handleType=0x80, memType=3 (flags=0xe), imported_size=1056768 byte(s), base_offset=2432 byte(s).
+[2026-12-11 05:32:06.438] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 1048576 byte(s), ring = 4 x 262144 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = MemorySource.
+[2026-12-11 05:32:06.444] [console] [info] GDeflate: 65536 byte(s) -> 51752 byte(s).
+[2026-12-11 05:32:06.480] [console] [info] DStorage event sync 9a: Event RAW+WAR ping-pong...
+[2026-12-11 05:32:06.492] [console] [info] DStorage event sync 9b: Event WAW file+memory...
+[2026-12-11 05:32:06.500] [console] [info] DStorage event sync 9c: TimelineEvent 4-round ping-pong...
+[2026-12-11 05:32:06.518] [console] [info] DStorage event sync 9d: multi-stream wait + relay...
+[2026-12-11 05:32:06.520] [console] [info] DStorage event sync 9e: Texture2D Event sync...
+[2026-12-11 05:32:06.521] [console] [info] DStorage event sync 9f: dedicated FileSource/MemorySource streams...
+[2026-12-11 05:32:06.521] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 1048576 byte(s), ring = 4 x 262144 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = FileSource.
+[2026-12-11 05:32:06.521] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 1048576 byte(s), ring = 4 x 262144 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = MemorySource.
+[2026-12-11 05:32:06.556] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 1048576 byte(s), ring = 4 x 262144 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = AnySource.
+[2026-12-11 05:32:06.629] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 1048576 byte(s), ring = 4 x 262144 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = AnySource.
+[2026-12-11 05:32:06.629] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 1048576 byte(s), ring = 4 x 262144 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = AnySource.
+[2026-12-11 05:32:06.680] [console] [info] DStorage deferred retirement (fire-and-forget lifetime) verified on 'vk'.
+[2026-12-11 05:32:06.680] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 1048576 byte(s), ring = 4 x 262144 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = AnySource.
+[2026-12-11 05:32:06.681] [console] [info] DStorage async error callback: code = 4, native = 0, tag = 0x0, failures = 1, message = 'Corrupt or truncated GDeflate payload (65536 byte(s), 0 tile(s)): the container header could not be parsed.'.
+[2026-12-11 05:32:06.683] [console] [info] DStorage cancellation error reporting exercised on 'vk' (callback records = 0).
+[2026-12-11 05:32:06.683] [console] [info] DStorage non-fatal error reporting verified on 'vk'.
+[2026-12-11 05:32:06.683] [console] [info] DStorage queue status on 'vk': pending_requests = 0, available_slots = 0xffffffff, pending_bytes = 0.
+[2026-12-11 05:32:06.683] [console] [info] DStorage cancel/backpressure section verified on 'vk'.
+[2026-12-11 05:32:06.683] [console] [info] Direct-storage test finished on backend 'vk'.
+[32mSuite 'global': all tests passed[0m (310 asserts in 0 tests)

@@ -1,0 +1,37 @@
+[2026-12-11 05:32:12.195] [console] [info] Created context for program 'tutorial_12_dstorage.exe'.
+[2026-12-11 05:32:12.196] [console] [info] Runtime directory: D:\semevia\thirdparty\LuisaCompute\bin\release.
+[2026-12-11 05:32:12.197] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-backend-cuda.dll' in 0.7449 ms.
+[2026-12-11 05:32:12.214] [console] [info] Created CUDA device at index 0: NVIDIA GeForce RTX 4080 SUPER (driver = 13050, capability = 8.9, uuid = ab5f8efa-fd39-7211-e97d-cdf44ee9ba8c).
+[2026-12-11 05:32:12.410] [console] [info] =================================================================
+[2026-12-11 05:32:12.410] [console] [info] DStorageExt on 'cuda'
+[2026-12-11 05:32:12.410] [console] [info]   supports_download             true
+[2026-12-11 05:32:12.410] [console] [info]   supports_sparse_download      false
+[2026-12-11 05:32:12.410] [console] [info]   supports_host_allocation      true
+[2026-12-11 05:32:12.410] [console] [info]   supports_zero_copy_host       true
+[2026-12-11 05:32:12.410] [console] [info]   supports_external_host        true
+[2026-12-11 05:32:12.410] [console] [info]   supports_native_file_upload   false
+[2026-12-11 05:32:12.410] [console] [info]   supports_native_file_download false
+[2026-12-11 05:32:12.410] [console] [info]   download hw-direct            false
+[2026-12-11 05:32:12.410] [console] [info]   download staging budget       16777216
+[2026-12-11 05:32:12.410] [console] [info] =================================================================
+[2026-12-11 05:32:12.411] [console] [info] CUDA DStorage Upload stream created with source = FileSource.
+[2026-12-11 05:32:12.421] [console] [info] Uploaded 262144 byte(s) from "C:\Users\vip\AppData\Local\Temp\luisa_tutorial_12_dstorage\input.bin" into a device buffer.
+[2026-12-11 05:32:12.421] [console] [info] CUDA DStorage Download stream created with source = FileSource.
+[2026-12-11 05:32:12.429] [console] [info] CUDA DStorage download ring uses 4 slot(s) x 4194304 byte(s) (requested 0 x 4194304, budget 16777216).
+[2026-12-11 05:32:12.430] [console] [info] Download stream: type = Download, ring slots = 4, chunk = 4194304 byte(s), budget = 16777216 byte(s), io threads = 1.
+[2026-12-11 05:32:12.431] [console] [info]   [ ok ] device buffer -> backend-owned host memory
+[2026-12-11 05:32:12.431] [console] [info]   [ ok ] device buffer -> raw host memory (every guard byte preserved)
+[2026-12-11 05:32:12.432] [console] [info]   [ ok ] a fixed write never changes the file size
+[2026-12-11 05:32:12.433] [console] [info]   [ ok ] device buffer -> fixed file view
+[2026-12-11 05:32:12.433] [console] [info]   [ ok ] a created zero-length file is an append/grow output
+[2026-12-11 05:32:12.433] [console] [info]   [ ok ] the growing write commits the new size
+[2026-12-11 05:32:12.434] [console] [info]   [ ok ] the grown file holds the exact bytes
+[2026-12-11 05:32:12.434] [console] [info]   [ ok ] an append receipt starts pending
+[2026-12-11 05:32:12.435] [console] [info]   [ ok ] the first append reserved [0, half) and committed it
+[2026-12-11 05:32:12.435] [console] [info]   [ ok ] the second append continued at the frontier
+[2026-12-11 05:32:12.436] [console] [info]   [ ok ] the appended file holds both halves in order
+[2026-12-11 05:32:12.445] [console] [info]   [ ok ] download -> upload round trip through the file system
+[2026-12-11 05:32:12.445] [console] [info]   file route: access = ReadOnly, committed = 262144 byte(s), upload mode = Legacy, download mode = Auto.
+[2026-12-11 05:32:12.448] [console] [info] Skipping the sparse-tile download: supports_sparse_download = false, supports_sparse_texture = false on 'cuda'.
+[2026-12-11 05:32:12.454] [console] [info] =================================================================
+[2026-12-11 05:32:12.454] [console] [info] Tutorial 12 finished: every check passed on 'cuda'.

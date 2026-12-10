@@ -1,0 +1,202 @@
+[2026-12-11 05:23:34.433] [console] [info] Created context for program 'test_dstorage_download.exe'.
+[2026-12-11 05:23:34.433] [console] [info] Runtime directory: D:\semevia\thirdparty\LuisaCompute\bin\release.
+[2026-12-11 05:23:34.437] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-backend-vk.dll' in 2.5686 ms.
+[2026-12-11 05:23:34.554] [console] [info] Select device: NVIDIA GeForce RTX 4080 SUPER (device ID: 0x00002702, type: DISCRETE_GPU, API 1.4.357, bindless capacity: 262144)
+[2026-12-11 05:23:34.561] [console] [info] Vulkan 32-bit denormal control: preserve=false, flush=false
+[2026-12-11 05:23:34.561] [console] [info] Vulkan core limits: maxMemoryAllocationCount=4294967295, subgroupOps=0x7ff, subgroupSizeControl=true (32-32), maxComputeWorkgroupCount=[2147483647,65535,65535], maxComputeWorkgroupSize=[1024,1024,64], maxComputeSharedMemoryBytes=49152, nonCoherentAtomSize=64, minStorageBufferOffsetAlignment=16, maxStorageBufferRange=4294967295
+[2026-12-11 05:23:34.561] [console] [info] VK_KHR_shader_bfloat16 type support enabled on device (shaderBFloat16CooperativeMatrix=true).
+[2026-12-11 05:23:34.561] [console] [info] VK_KHR_shader_integer_dot_product: shaderIntegerDotProduct=true (DP4A available).
+[2026-12-11 05:23:34.561] [console] [info] VK_KHR_shader_untyped_pointers enabled on device.
+[2026-12-11 05:23:34.561] [console] [info] VK_NV_cuda_kernel_launch enabled on device.
+[2026-12-11 05:23:34.561] [console] [info] VK_KHR_cooperative_matrix: 21 configuration(s) enumerated (bf16=16x16x16, fp16_16x16x16=true, int8=16x16x32).
+[2026-12-11 05:23:34.561] [console] [info]   CooperativeVector config[0]: inputType=0, inputInterp=0, matrixInterp=0, biasInterp=0, resultType=0, transpose=1
+[2026-12-11 05:23:34.561] [console] [info]   CooperativeVector config[1]: inputType=3, inputInterp=3, matrixInterp=3, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:23:34.561] [console] [info]   CooperativeVector config[2]: inputType=5, inputInterp=3, matrixInterp=3, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:23:34.561] [console] [info]   CooperativeVector config[3]: inputType=1, inputInterp=3, matrixInterp=3, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:23:34.561] [console] [info]   CooperativeVector config[5]: inputType=7, inputInterp=7, matrixInterp=3, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:23:34.561] [console] [info]   CooperativeVector config[6]: inputType=5, inputInterp=7, matrixInterp=3, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:23:34.561] [console] [info]   CooperativeVector config[8]: inputType=7, inputInterp=7, matrixInterp=7, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:23:34.561] [console] [info]   CooperativeVector config[9]: inputType=5, inputInterp=7, matrixInterp=7, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:23:34.561] [console] [info]   CooperativeVector config[11]: inputType=3, inputInterp=3, matrixInterp=7, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:23:34.561] [console] [info]   CooperativeVector config[12]: inputType=5, inputInterp=3, matrixInterp=7, biasInterp=5, resultType=5, transpose=0
+[2026-12-11 05:23:34.561] [console] [info] VK_NV_cooperative_vector: FP32 float config NOT supported (quantized configs only).
+[2026-12-11 05:23:34.561] [console] [info] VK_NV_cooperative_vector extension enabled on device.
+[2026-12-11 05:23:34.561] [console] [info] Vulkan optional device extensions:
+VK_EXT_descriptor_heap [enabled]
+VK_KHR_device_address_commands [enabled]
+VK_KHR_unified_image_layouts [enabled]
+VK_KHR_copy_memory_indirect [enabled]
+VK_EXT_memory_decompression [enabled]
+VK_EXT_zero_initialize_device_memory [enabled]
+VK_KHR_internally_synchronized_queues [enabled]
+VK_KHR_extended_flags [enabled]
+VK_KHR_present_id2 [enabled]
+VK_KHR_present_wait2 [enabled]
+VK_KHR_present_mode_fifo_latest_ready [enabled]
+VK_KHR_surface_maintenance1 [enabled]
+VK_KHR_swapchain_maintenance1 [enabled]
+VK_EXT_present_timing [enabled]
+VK_KHR_shader_fma [enabled]
+VK_EXT_shader_64bit_indexing [enabled]
+VK_EXT_shader_uniform_buffer_unsized_array [enabled]
+VK_EXT_shader_long_vector [enabled]
+VK_EXT_shader_subgroup_partitioned [enabled]
+VK_EXT_shader_split_barrier [enabled]
+VK_KHR_shader_constant_data [enabled]
+VK_KHR_shader_abort [enabled]
+VK_EXT_ray_tracing_invocation_reorder [enabled]
+VK_EXT_opacity_micromap [enabled]
+VK_EXT_custom_resolve [enabled]
+VK_EXT_primitive_restart_index [enabled]
+VK_EXT_pipeline_library_group_handles [enabled]
+VK_KHR_depth_clamp_zero_one [enabled]
+VK_KHR_maintenance8 [enabled]
+VK_KHR_maintenance9 [enabled]
+VK_KHR_maintenance10 [enabled]
+VK_KHR_maintenance11 [enabled]
+VK_KHR_robustness2 [supported, off]
+VK_NV_partitioned_acceleration_structure [enabled]
+VK_KHR_descriptor_update_template [supported, off]
+VK_KHR_push_descriptor [supported, off]
+VK_KHR_shader_expect_assume [enabled]
+
+[2026-12-11 05:23:34.651] [console] [info] Vulkan per-dispatch descriptor updates: vkUpdateDescriptorSets
+[2026-12-11 05:23:34.651] [console] [info] Vulkan set-0 descriptor binding: classic allocate/update/bind (maxPushDescriptors=0)
+[2026-12-11 05:23:34.651] [console] [info] Vulkan VK_EXT_external_memory_host enabled (minImportedHostPointerAlignment = 4096 byte(s)).
+[2026-12-11 05:23:34.653] [console] [info] Vulkan device pipeline cache: seeded 113489 bytes from 'luisa-vk-device-pso-9cf7e85f4c421c86315d0287d354fa2d.bin'.
+[2026-12-11 05:23:34.654] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-validation-layer.dll' in 0.3149 ms.
+[2026-12-11 05:23:34.711] [console] [info] Test device backend: vk.
+[2026-12-11 05:23:34.711] [console] [info] Direct-storage download test running with the validation layer enabled.
+[2026-12-11 05:23:34.712] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.712] [console] [info] Vulkan DirectStorage download ring created: 4 x 4194304 byte(s) (budget 16777216 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.712] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 4 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.712] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 4 x 4194304 byte(s) (16777216 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.712] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 67108864 byte(s), ring = 4 x 4194304 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = FileSource.
+[2026-12-11 05:23:34.722] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.723] [console] [info] Vulkan DirectStorage download ring created: 4 x 65536 byte(s) (budget 262144 byte(s)), queue_capacity = 8, coherent.
+[2026-12-11 05:23:34.723] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 4 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.723] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 4 x 65536 byte(s) (262144 byte(s)), queue_capacity = 8, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.760] [console] [info] Texture (tight) download wrote 8192 byte(s) to 'C:\Users\vip\AppData\Local\Temp\lc_dstorage_download_tex_tight.bin'.
+[2026-12-11 05:23:34.761] [console] [info] Texture (aligned256) download wrote 8192 byte(s) to 'C:\Users\vip\AppData\Local\Temp\lc_dstorage_download_tex_aligned256.bin'.
+[2026-12-11 05:23:34.768] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.768] [console] [info] Vulkan DirectStorage download ring created: 2 x 4096 byte(s) (budget 8192 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.768] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 2 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.768] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 2 x 4096 byte(s) (8192 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.771] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.771] [console] [info] Vulkan DirectStorage download ring created: 2 x 4096 byte(s) (budget 8192 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.771] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 2 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.771] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 2 x 4096 byte(s) (8192 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.774] [console] [warning] Vulkan DirectStorage sparse download: the requested tile box is not provably mapped; the stage fails closed.
+[2026-12-11 05:23:34.776] [console] [warning] Vulkan DirectStorage sparse download: the requested tile box is not provably mapped; the stage fails closed.
+[2026-12-11 05:23:34.790] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.790] [console] [info] Vulkan DirectStorage download ring created: 1 x 65536 byte(s) (budget 65536 byte(s)), queue_capacity = 4096, coherent.
+[2026-12-11 05:23:34.790] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 1 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.790] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 1 x 65536 byte(s) (65536 byte(s)), queue_capacity = 4096, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.793] [console] [info] Vulkan DirectStorage zero-copy host import active: handleType=0x80, memType=3 (flags=0xe), imported_size=65536 byte(s), base_offset=0 byte(s).
+[2026-12-11 05:23:34.794] [console] [warning] allocate_host_memory(262144) requested Download usage together with write_combined=true; write-combined memory cannot be read back on the CPU, so the range is allocated as ordinary CPU-readable memory instead. [include\luisa/backends/ext/dstorage_ext.hpp:2171]
+[2026-12-11 05:23:34.794] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 8388608 byte(s), ring = 4 x 2097152 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = FileSource.
+[2026-12-11 05:23:34.794] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 2097152 byte(s), ring = 4 x 524288 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = FileSource.
+[2026-12-11 05:23:34.795] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.795] [console] [info] Vulkan DirectStorage download ring created: 1 x 4096 byte(s) (budget 4096 byte(s)), queue_capacity = 1, coherent.
+[2026-12-11 05:23:34.795] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 1 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.795] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 1 x 4096 byte(s) (4096 byte(s)), queue_capacity = 1, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.795] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.795] [console] [info] Vulkan DirectStorage download ring created: 2 x 65536 byte(s) (budget 131072 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.795] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 2 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.795] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 2 x 65536 byte(s) (131072 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.798] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.798] [console] [info] Vulkan DirectStorage download ring created: 4 x 4194304 byte(s) (budget 16777216 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.798] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 4 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.798] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 4 x 4194304 byte(s) (16777216 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.810] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.811] [console] [info] Vulkan DirectStorage download ring created: 4 x 4194304 byte(s) (budget 16777216 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.811] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 4 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.811] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 4 x 4194304 byte(s) (16777216 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.813] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.813] [console] [warning] Vulkan DirectStorage download stage 1 is forced to fail (LUISA_VK_DSTORAGE_FAULT_STAGE=1).
+[2026-12-11 05:23:34.814] [console] [info] Vulkan DirectStorage download ring created: 4 x 4194304 byte(s) (budget 16777216 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.814] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 4 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.814] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 4 x 4194304 byte(s) (16777216 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.815] [console] [warning] Vulkan DirectStorage download stage failed: injected fault (LUISA_VK_DSTORAGE_FAULT_STAGE).
+[2026-12-11 05:23:34.817] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.818] [console] [info] Vulkan DirectStorage download ring created: 4 x 4194304 byte(s) (budget 16777216 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.818] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 4 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.818] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 4 x 4194304 byte(s) (16777216 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.829] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.830] [console] [info] Vulkan DirectStorage download ring created: 16 x 4194304 byte(s) (budget 67108864 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.830] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 16 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.830] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 16 x 4194304 byte(s) (67108864 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.830] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.831] [console] [info] Vulkan DirectStorage download ring created: 4 x 4194304 byte(s) (budget 16777216 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.831] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 4 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.831] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 4 x 4194304 byte(s) (16777216 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.853] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.853] [console] [info] Vulkan DirectStorage download ring created: 1 x 4096 byte(s) (budget 4096 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.853] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 1 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.853] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 1 x 4096 byte(s) (4096 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.853] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.854] [console] [info] Vulkan DirectStorage download ring created: 1 x 67108864 byte(s) (budget 67108864 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.854] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 1 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.854] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 1 x 67108864 byte(s) (67108864 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.855] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 18446744073709551615 byte(s), ring = 4 x 4194304 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = FileSource.
+[2026-12-11 05:23:34.857] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.858] [console] [info] Vulkan DirectStorage download ring created: 1 x 4096 byte(s) (budget 4096 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.858] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 1 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.858] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 1 x 4096 byte(s) (4096 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.860] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.860] [console] [info] Vulkan DirectStorage download ring created: 1 x 65536 byte(s) (budget 65536 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.860] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 1 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.860] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 1 x 65536 byte(s) (65536 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.864] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.864] [console] [warning] Vulkan DirectStorage download stage 2 is forced to fail (LUISA_VK_DSTORAGE_FAULT_STAGE=2).
+[2026-12-11 05:23:34.864] [console] [info] Vulkan DirectStorage download ring created: 1 x 4096 byte(s) (budget 4096 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.864] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 1 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.864] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 1 x 4096 byte(s) (4096 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.864] [console] [warning] Vulkan DirectStorage download stage failed: injected fault (LUISA_VK_DSTORAGE_FAULT_STAGE).
+[2026-12-11 05:23:34.864] [console] [warning] Vulkan DirectStorage download stage failed: an earlier chunk of the same request failed.
+[2026-12-11 05:23:34.864] [console] [warning] Vulkan DirectStorage download stage failed: an earlier chunk of the same request failed.
+[2026-12-11 05:23:34.870] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.870] [console] [info] Vulkan DirectStorage download ring created: 1 x 65536 byte(s) (budget 65536 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.870] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 1 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.870] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 1 x 65536 byte(s) (65536 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.873] [console] [warning] Vulkan DirectStorage fallback could not open file 'C:\Users\vip\AppData\Local\Temp\lc_dstorage_download_empty.bin'.
+[2026-12-11 05:23:34.873] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.874] [console] [info] Vulkan DirectStorage download ring created: 4 x 4194304 byte(s) (budget 16777216 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.874] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 4 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.874] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 4 x 4194304 byte(s) (16777216 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.879] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.879] [console] [info] Vulkan DirectStorage download schedule: serial (diagnostic forced-serial baseline; LUISA_VK_DSTORAGE_SCHEDULE=serial).
+[2026-12-11 05:23:34.879] [console] [info] Vulkan DirectStorage download ring created: 4 x 65536 byte(s) (budget 262144 byte(s)), queue_capacity = 4, coherent.
+[2026-12-11 05:23:34.879] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 4 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.879] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 4 x 65536 byte(s) (262144 byte(s)), queue_capacity = 4, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.886] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.886] [console] [warning] Vulkan DirectStorage download delay injection: 1000 us at the worker's file-write point (LUISA_VK_DSTORAGE_DELAY_US).
+[2026-12-11 05:23:34.886] [console] [info] Vulkan DirectStorage download ring created: 4 x 65536 byte(s) (budget 262144 byte(s)), queue_capacity = 4, coherent.
+[2026-12-11 05:23:34.886] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 4 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.886] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 4 x 65536 byte(s) (262144 byte(s)), queue_capacity = 4, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:34.893] [console] [info] Direct-storage download test finished on ''.
+[2026-12-11 05:23:34.896] [console] [info] Vulkan DirectStorage stream created: host-staged reads on the device transfer queue (direct vkQueueSubmit2 path), staging_buffer_size = 8388608 byte(s), ring = 4 x 2097152 byte(s), sync_spin_us = 500, staging_mem = cached, copy_threads = 8 (>= 1048576 byte(s)), host_import = on, host_marker = on, source hint = FileSource.
+[2026-12-11 05:23:34.896] [console] [info] Vulkan DirectStorage download: COPY queue family 1 reports minImageTransferGranularity 1x1x1 and 64 timestamp bit(s).
+[2026-12-11 05:23:34.896] [console] [info] Vulkan DirectStorage download ring created: 4 x 4194304 byte(s) (budget 16777216 byte(s)), queue_capacity = 0, coherent.
+[2026-12-11 05:23:34.896] [console] [info] Vulkan DirectStorage download engine: direct transfer-queue buffer engine, internal COPY-stream image engine, 4 readback slot(s), 1 publication worker(s).
+[2026-12-11 05:23:34.896] [console] [info] Vulkan DirectStorage download stream created on the device transfer queue (direct buffer path) + the internal COPY stream (image path), download_ring = 4 x 4194304 byte(s) (16777216 byte(s)), queue_capacity = 0, publication_workers = 1, host_import = on, source hint = FileSource.
+[2026-12-11 05:23:37.701] [console] [info] negative case 'read-on-download' (validation false): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:41.117] [console] [info] negative case 'read-on-download' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:43.977] [console] [info] negative case 'write-on-upload' (validation false): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:47.260] [console] [info] negative case 'write-on-upload' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:50.121] [console] [info] negative case 'unknown-direction' (validation false): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:53.380] [console] [info] negative case 'unknown-direction' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:23:56.728] [console] [info] negative case 'download-native-io' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:00.100] [console] [info] negative case 'download-hardware-direct' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:03.473] [console] [info] negative case 'write-readonly-file' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:06.859] [console] [info] negative case 'write-const-pinned' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:10.137] [console] [info] negative case 'upload-download-only-memory' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:13.249] [console] [info] negative case 'raw-destination-too-small' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:16.398] [console] [info] negative case 'upload-native-io' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:19.623] [console] [info] negative case 'upload-hardware-direct' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:22.754] [console] [info] negative case 'write-fixed-view-too-large' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:25.884] [console] [info] negative case 'grow-pinned-range' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:29.219] [console] [info] negative case 'append-receipt-offset-early' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:32.461] [console] [info] negative case 'append-receipt-committed-early' (validation true): child status = -1073740791, documented diagnostic captured = true.
+[2026-12-11 05:24:32.461] [console] [info] Fail-closed matrix on 'vk': 18 child process(es) verified, 1 case(s) not applicable to this backend.
+[32mSuite 'global': all tests passed[0m (419 asserts in 0 tests)

@@ -1,0 +1,6 @@
+[2026-12-11 05:32:30.283] [console] [info] Created context for program 'test_dstorage_download.exe'.
+[2026-12-11 05:32:30.284] [console] [info] Runtime directory: D:\semevia\thirdparty\LuisaCompute\bin\release.
+[2026-12-11 05:32:30.288] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-backend-dx.dll' in 2.4404 ms.
+[2026-12-11 05:32:30.302] [console] [info] Select device: nvidia geforce rtx 4080 super
+[2026-12-11 05:32:30.497] [console] [info] Test device backend: dx.
+[32mSuite 'global': all tests passed[0m (7 asserts in 0 tests)

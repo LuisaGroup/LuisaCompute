@@ -32,8 +32,9 @@ read as a claim beyond that evidence.
   `baselines/pre06_*_upload.csv` files remain one-round **smoke baselines** without labels;
   machine/driver/NTFS/route metadata for the multi-round and current runs is recorded in
   [baselines/README.md](baselines/README.md) and in the extended CSV labels.
-* **Final but uncommitted**: this is final working-tree evidence - what is pending is the
-  commit, not the implementation. No native cuFile route and no sanitizer coverage is
+* **Committed phase-06 cutoff**: this is the final phase-06 working-tree evidence, now
+  recorded in commit 9a6d4e24e; later results and phase-07 limitations are in
+  07_performance_evidence.md. No native cuFile route and no sanitizer coverage is
   claimed: cuFile stays fail-closed (this SDK has no `cufile.h`), and ASan/TSan,
   compute-sanitizer, the D3D12 debug layer/DRED/device removal, cross-vendor sparse, long
   stress, native cuFile/GDS, nvCOMP decompression and multithreaded destroy+dispatch stress

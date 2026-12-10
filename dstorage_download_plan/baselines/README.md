@@ -1,5 +1,9 @@
 # DStorage upload baselines (pre-06 and post-06)
 
+Phase-07 recordings are separated under `phase07/`; read
+`phase07/README.md` and `../07_performance_evidence.md` for their paired protocols and
+explicitly unmet gates.  The files below remain the unchanged phase-06 archive.
+
 This directory holds the archived benchmark CSVs of the phase-06 work, in two kinds:
 one-round **smoke** files, and the multi-round **pre/post upload pair** that the
 comparability statement is based on. Every file was produced on the same machine with the

@@ -402,9 +402,20 @@ public:
     /// lands back on the write-combined number - took 14.1 ms, so pipeline depth is
     /// *not* worth the extra footprint in this mode.
     static constexpr size_t kCachedRingSlots = 4u;
-    /// Command buffers of the direct transfer ring.  Matches `kMaxRingSlots` so
-    /// every in-flight slot submission always finds a free command buffer.
+    /// Command buffers of the direct transfer ring *base* allocation.  Matches
+    /// `kMaxRingSlots` so every in-flight upload slot submission always finds a free
+    /// command buffer; the download direction owns a deeper readback ring
+    /// (`kMaxDownloadSlots`), so a download stream grows this ring up to
+    /// `kMaxCmdSlots` on first use (`_reserve_cmd_capacity_for_download()`) instead of
+    /// letting the command ring become its depth limiter.  The base allocation is what
+    /// an upload stream keeps: the extra buffers are allocated lazily and only for a
+    /// direct download stream.
     static constexpr size_t kCmdSlots = 16u;
+    /// Upper bound of the command-buffer ring: the deeper of the two data rings, so
+    /// neither direction's `_acquire_download_slot`/`_acquire_slot` depth is capped by
+    /// command-buffer reuse.  `_cmd_slot_count` is the number actually allocated.
+    static constexpr size_t kMaxCmdSlots =
+        kMaxRingSlots > kMaxDownloadSlots ? kMaxRingSlots : kMaxDownloadSlots;
 
     struct StagingSlot {
         vstd::unique_ptr<UploadBuffer> buffer;
@@ -523,6 +534,15 @@ public:
         DirectTimeline = 2,
         /// The internal COPY stream's timeline event (`_ring_event`).
         CopyStreamEvent = 3,
+        /// Claimed by the thread that owns the submission section right now
+        /// (`_dl_submitting`): its command buffer is being recorded and submitted
+        /// with `_dl_mtx` *released*.  Exactly like `Pending` this is "not
+        /// runnable", so the publication worker never publishes a copy that is not
+        /// in flight yet and no second flusher submits the same stage twice.  A
+        /// claimed stage can never be dropped by the queue compaction either,
+        /// because publication (and therefore `_download_pending_head`) stops at
+        /// the first stage that is not runnable - which is exactly this one.
+        Submitting = 4,
     };
 
     /// One `vkCmdCopyImageToBuffer` region of a texture chunk: the chunk is a
@@ -703,6 +723,116 @@ private:
         size_t index{0u};
     };
 
+    /// Everything one direct-engine queue submission has to resolve *under*
+    /// `_dl_mtx`, so that the driver work itself (`vkBeginCommandBuffer`,
+    /// `vkCmdCopyBuffer`, the marker tail, `vkEndCommandBuffer`, `vkQueueSubmit`)
+    /// runs with the lock released.
+    ///
+    /// The split is safe because of `_dl_submitting`: at most one such submission
+    /// exists at a time, which is what keeps the reserved timeline values in
+    /// submission order (a later submitter can never take a lower value and signal
+    /// it first) and stops a second flusher from submitting the same stages.  Every
+    /// field below is *copied* under the lock; nothing here points into
+    /// `_download_pending` or `_download_pieces`, both of which the owning thread may
+    /// still be appending to while the lock is released.
+    struct DirectSubmission {
+        VkCommandBuffer cmd{VK_NULL_HANDLE};
+        size_t cmd_index{0u};
+        /// Timeline value this submission signals (reserved under the lock).
+        uint64_t signal_value{0u};
+        /// Host-marker sequence at the tail of the command buffer (0 = no marker).
+        uint32_t marker_seq{0u};
+        /// Timeline value that has to retire before the command buffer may be
+        /// recorded into again (0 = free).  Waited for outside the lock, *before*
+        /// the value this submission signals is reserved.
+        uint64_t cmd_reuse_fence{0u};
+        /// `_wait_chain_fence` as it was when the submission was resolved.
+        uint64_t wait_chain_fence{0u};
+        /// Resolved *tail* wait of `_pending_waits` (an external event this
+        /// submission has to wait for on the GPU).
+        VkSemaphore wait_semaphore{VK_NULL_HANDLE};
+        uint64_t wait_value{0u};
+        VkFence wait_fence{VK_NULL_HANDLE};
+        Event *wait_event{nullptr};
+        EventWaitEntry tail_entry{};
+        std::shared_ptr<EventWaitToken> token;
+        /// `token->mtx` / `event->_submission_mtx`, held from the resolution until the
+        /// submission that carries the wait recorded its fence (the semaphore must not
+        /// be destroyed in between: VUID-vkDestroySemaphore-semaphore-05149).
+        std::unique_lock<std::mutex> token_lock;
+        std::unique_lock<std::mutex> submission_lock;
+        /// Drops both event locks; never called before `vkQueueSubmit` recorded the
+        /// wait fence.
+        void release_event_locks() noexcept {
+            if (submission_lock.owns_lock()) { submission_lock.unlock(); }
+            if (token_lock.owns_lock()) { token_lock.unlock(); }
+        }
+    };
+
+    /// Private, always-atomic home of `DStorageStreamCounters`.
+    ///
+    /// `query_stream_info_handle()` must never take a lock (it may run while the
+    /// encoder or the publication worker holds `_dl_mtx`), so every reported number
+    /// is one relaxed `std::atomic<uint64_t>`: the snapshot it returns is a set of
+    /// individually monotonic reads, not one atomic instant, which the public
+    /// contract explicitly allows.  Fields that this engine cannot observe stay 0 and
+    /// are documented at their increment site.
+    struct CounterSet {
+        std::atomic<uint64_t> commands{0u};
+        std::atomic<uint64_t> descriptors{0u};
+        std::atomic<uint64_t> coalesced_copies{0u};
+        std::atomic<uint64_t> copy_submissions{0u};
+        std::atomic<uint64_t> io_submissions{0u};
+        std::atomic<uint64_t> io_writes{0u};
+        std::atomic<uint64_t> command_buffers{0u};
+        std::atomic<uint64_t> fences{0u};
+        std::atomic<uint64_t> events{0u};
+        std::atomic<uint64_t> callbacks{0u};
+        std::atomic<uint64_t> slot_acquires{0u};
+        std::atomic<uint64_t> slot_waits{0u};
+        std::atomic<uint64_t> slot_wait_microseconds{0u};
+        std::atomic<uint64_t> slot_reuses{0u};
+        std::atomic<uint64_t> gpu_ready_requests{0u};
+        std::atomic<uint64_t> gpu_ready_bytes{0u};
+        std::atomic<uint64_t> host_retired_requests{0u};
+        std::atomic<uint64_t> host_retired_bytes{0u};
+        std::atomic<uint64_t> allocation_operations{0u};
+        std::atomic<uint64_t> registration_operations{0u};
+        std::atomic<uint64_t> staged_fallbacks{0u};
+        std::atomic<uint64_t> direct_io_failures{0u};
+        std::atomic<uint64_t> d2h_copies{0u};
+        std::atomic<uint64_t> d2h_bytes{0u};
+        std::atomic<uint64_t> host_memcpy_bytes{0u};
+        std::atomic<uint64_t> repitch_bytes{0u};
+        std::atomic<uint64_t> zero_fill_bytes{0u};
+        std::atomic<uint64_t> bytes_read{0u};
+        std::atomic<uint64_t> bytes_written{0u};
+        std::atomic<uint64_t> short_writes{0u};
+        std::atomic<uint64_t> texture_staging_allocations{0u};
+        std::atomic<uint64_t> sparse_tile_copies{0u};
+        std::atomic<uint64_t> metadata_operations{0u};
+        std::atomic<uint64_t> preallocation_operations{0u};
+        std::atomic<uint64_t> append_reservations{0u};
+        std::atomic<uint64_t> commit_stalls{0u};
+        std::atomic<uint64_t> flush_operations{0u};
+        std::atomic<uint64_t> flush_microseconds{0u};
+        std::atomic<uint64_t> delay_injections{0u};
+        std::atomic<uint64_t> injected_delay_microseconds{0u};
+        std::atomic<uint64_t> peak_readback_bytes{0u};
+        std::atomic<uint64_t> peak_pinned_bytes{0u};
+        std::atomic<uint64_t> peak_device_staging_bytes{0u};
+        std::atomic<uint64_t> peak_operation_depth{0u};
+        std::atomic<uint64_t> peak_worker_queue_depth{0u};
+        std::atomic<uint64_t> lock_wait_microseconds{0u};
+        std::atomic<uint64_t> lock_hold_microseconds{0u};
+        std::atomic<uint64_t> poll_operations{0u};
+        std::atomic<uint64_t> spin_operations{0u};
+        std::atomic<uint64_t> block_operations{0u};
+        /// Copy every field into `out` with relaxed loads (no lock, no ordering
+        /// claim beyond "each field is monotonic on its own").
+        void snapshot(DStorageStreamCounters &out) const noexcept;
+    };
+
     Device *_device{nullptr};
     /// Back-pointer to the owning extension, cleared by
     /// `VkDStorageExt::~VkDStorageExt` through `detach_ext()`.  Atomic because
@@ -719,9 +849,14 @@ private:
     VkQueue _copy_queue{VK_NULL_HANDLE};
     VkCommandPool _cmd_pool{VK_NULL_HANDLE};
     /// Primary command buffers of the ring; `_cmd_fences[i]` is the timeline value
-    /// of the submission that last used buffer `i` (0 when it is free).
-    VkCommandBuffer _cmd_buffers[kCmdSlots]{};
-    uint64_t _cmd_fences[kCmdSlots]{};
+    /// of the submission that last used buffer `i` (0 when it is free).  Only the
+    /// first `_cmd_slot_count` entries are allocated.
+    VkCommandBuffer _cmd_buffers[kMaxCmdSlots]{};
+    uint64_t _cmd_fences[kMaxCmdSlots]{};
+    /// Number of allocated command buffers of the ring: `kCmdSlots` by default (the
+    /// upload geometry, where ring depth == command depth), grown to the readback ring
+    /// depth by `_reserve_cmd_capacity_for_download()` on a direct download stream.
+    size_t _cmd_slot_count{kCmdSlots};
     size_t _next_cmd{0u};
     /// Native timeline semaphore that retires direct submissions, its next value
     /// and the host's cached completion watermark.  The watermark is atomic because
@@ -730,6 +865,13 @@ private:
     VkSemaphore _timeline_sem{VK_NULL_HANDLE};
     uint64_t _timeline_value{0u};
     std::atomic<uint64_t> _completed_value{0u};
+    /// Highest timeline value whose `vkQueueSubmit` already returned (0 before the
+    /// first submission).  `_timeline_value` is *reserved* in
+    /// `_begin_direct_submission_locked()` and signalled only later, outside the lock,
+    /// so a reader that must not wait for work it does not control - the publication
+    /// worker's re-entrant `synchronize()`, whose caller is still encoding - waits on
+    /// this value instead: everything in flight, nothing merely reserved.
+    std::atomic<uint64_t> _last_submitted_timeline{0u};
     /// GPU host-coherent completion marker of the direct engine
     /// (`LUISA_VK_DSTORAGE_HOST_MARKER`, created in `_init_direct_engine()`):
     /// every direct command buffer ends with a `vkCmdFillBuffer` of the next
@@ -873,6 +1015,54 @@ private:
     /// direction per stream is what makes the two locks safe to keep apart.
     mutable std::mutex _dl_mtx;
     std::condition_variable _dl_cv;
+    /// True while a thread owns the *unlocked* driver section of
+    /// `_flush_download_submission` (guarded by `_dl_mtx`).
+    ///
+    /// It is the single "one submission in flight" token: a second flusher returns
+    /// immediately instead of submitting the same stages twice, and the owner
+    /// rescans `_download_pending` after it re-takes the lock, so a stage queued
+    /// during the unlocked window is never stranded.  It also freezes
+    /// `_trim_download_pieces_locked()`, because the owner holds absolute
+    /// `_download_pieces` indices across the window and a compaction would move
+    /// them under it.
+    bool _dl_submitting{false};
+    /// Thread that owns the section above (meaningful only while `_dl_submitting`).
+    ///
+    /// A bare flag cannot tell "another thread owns the driver section" from "I own
+    /// it": a re-entrant `synchronize()`/`dispatch()` from a completion callback that
+    /// runs on the *owning* thread (the COPY-stream dispatch, a deferred signal) would
+    /// then wait for itself forever.  `_drain_download_submissions_locked()` therefore
+    /// returns instead of waiting when this is the calling thread.
+    std::thread::id _dl_submit_owner{};
+    /// `LUISA_VK_DSTORAGE_SCHEDULE=serial`: a *diagnostic* schedule that completes the
+    /// GPU readback and the host stage of one submission before the next one is
+    /// issued.  Never a production policy, never selected by `Auto`, and reported by
+    /// `DStorageStreamInfo::schedule` so a measured serial baseline is labelled.
+    bool _dl_serial{false};
+    /// `LUISA_VK_DSTORAGE_DELAY_US=<us>[:write|metadata|flush|all]`: a real delay
+    /// injected at the publication worker's file write / metadata / flush point (the
+    /// only place a sleep is allowed; no submitter or coordinator ever sleeps).
+    /// `_dl_delay_mask == 0` (the default) disables the hook completely.
+    uint64_t _dl_delay_us{0u};
+    uint32_t _dl_delay_mask{0u};
+    /// Relaxed, lock-free diagnostics of this stream (see `CounterSet`).
+    CounterSet _counters;
+    /// Bytes of native (imported/pinned) download destinations currently in flight,
+    /// so `peak_pinned_bytes` is an observed high-water mark instead of a guess.
+    std::atomic<uint64_t> _inflight_native_bytes{0u};
+    /// Reusable region/run lists of one direct download submission: members (not
+    /// locals) so a batch of thousands of fragments allocates nothing per flush, and
+    /// safe to reuse because `_dl_submitting` allows one submission at a time.
+    luisa::vector<VkBufferCopy> _download_copy_regions;
+    /// One coalesced `vkCmdCopyBuffer` call: a consecutive region of
+    /// `[region_begin, region_end)` in `_download_copy_regions`.
+    struct DownloadCopyRun {
+        VkBuffer src{VK_NULL_HANDLE};
+        VkBuffer dst{VK_NULL_HANDLE};
+        size_t region_begin{0u};
+        size_t region_end{0u};
+    };
+    luisa::vector<DownloadCopyRun> _download_copy_runs;
     /// The single publication worker of this stream: it waits for a stage's GPU
     /// fence, runs the host side (positional write / raw memcpy / invalidation),
     /// releases its slot credit and advances the publication watermark.  Nothing on
@@ -917,14 +1107,21 @@ private:
     /// dedicated mutex (not `_mtx`) so a callback can never deadlock against the
     /// stream lock, and so `set_error_callback()` from another thread is safe.
     mutable std::mutex _error_mtx;
-    DStorageErrorCallback _error_callback;
+    /// The installed handler, owned through a `shared_ptr` so `_deliver_pending_errors()`
+    /// can *snapshot* it under `_error_mtx` and then call it with **no lock held**:
+    /// replacing the callback (from another thread, or re-entrantly from the handler
+    /// itself) then only drops one reference instead of destroying the very functor that
+    /// is being executed.
+    std::shared_ptr<DStorageErrorCallback> _error_callback;
     /// Atomic so the hot path can ask "may this failure be reported instead of
     /// aborting?" without taking `_error_mtx`.
     std::atomic_bool _has_error_handler{false};
     DStorageErrorRecord _last_error;
     /// Records collected while `_mtx` is held, delivered by
     /// `_deliver_pending_errors()` right after it has been released, so a user
-    /// callback never runs under the stream lock.  Guarded by `_error_mtx`.
+    /// callback never runs under the stream lock.  Guarded by `_error_mtx`: the
+    /// delivery *swaps* them out under that lock and only then runs user code, so the
+    /// handler never observes `_error_mtx` held against it.
     luisa::vector<DStorageErrorRecord> _pending_error_records;
     /// Native copy regions of the run currently being recorded.
     luisa::vector<VkBufferCopy> _copy_regions;
@@ -1001,12 +1198,18 @@ luisa::DefaultBlob<> _reusable_file_scratch;
     [[nodiscard]] bool _await_download_request_credit(
         std::unique_lock<std::mutex> &lk) noexcept;
     /// Submit every stage that is recorded but not submitted yet, in encode order.
-    /// Requires `_dl_mtx`.
+    ///
+    /// The lock is held for every decision (which stages form the next run, their
+    /// `Submitting` claim, the wait chain, the timeline value, the command buffer) and
+    /// released for the driver work: command recording, `vkQueueSubmit` and the
+    /// COPY-stream dispatch all run with `_dl_mtx` released.  Requires `_dl_mtx` on
+    /// entry and returns with it held.
     void _flush_download_submission(std::unique_lock<std::mutex> &lk) noexcept;
     /// True when a queued stage still has to be submitted.
     [[nodiscard]] bool _has_unsubmitted_stage_locked() const noexcept;
     /// True when a queued stage can be published (its copy retired or it carries
-    /// no GPU copy at all).
+    /// no GPU copy at all).  A `Submitting` stage is *not* ready: its copy is being
+    /// submitted by the thread that owns `_dl_submitting`.
     [[nodiscard]] bool _stage_ready_locked(DownloadStage const &stage) const noexcept;
     /// Wait for a stage's GPU copy to retire (blocking, no lock held).
     void _wait_download_stage_gpu(DownloadStage const &stage) noexcept;
@@ -1043,7 +1246,54 @@ luisa::DefaultBlob<> _reusable_file_scratch;
     void _dispatch_download(CommandList &&list) noexcept;
     /// Blocks until every queued stage published and the engine drained; used by
     /// `synchronize()`, `drain_timeline()` and the destructor.
+    ///
+    /// The re-entrancy test (`tls_download_publisher`) is the *first* thing this does:
+    /// a call from a publication callback / error handler must never submit and must
+    /// never wait for *publication*, because the calling worker is the only thread that
+    /// can publish the stages a submitting encoder is waiting for (deadlock in the
+    /// serial schedule).  Waiting for GPU work that is already in flight - the direct
+    /// timeline and the internal COPY stream - is allowed and is all the re-entrant
+    /// branch does; the publication accounting itself stays untouched there.
     void _synchronize_download() noexcept;
+    /// Submit every pending stage, waiting out a submission that another thread
+    /// currently owns (`_dl_submitting`).  Used by `synchronize()` and the destructor,
+    /// which must not leave a recorded stage unsubmitted (the publication worker
+    /// could never publish it).  Requires `_dl_mtx`; returns with it held.
+    ///
+    /// Two callers are *not* waiters and return immediately:
+    ///  * the publication worker (`tls_download_publisher`) - it must never wait for
+    ///    `_dl_submitting`, which the encoder owns while it waits for that very worker;
+    ///  * the thread that owns `_dl_submit_owner` (a re-entrant drain from a callback
+    ///    running on the submitting thread) - the owner's own flush loop submits what
+    ///    is left, so waiting here would be waiting on itself.
+    void _drain_download_submissions_locked(std::unique_lock<std::mutex> &lk) noexcept;
+    /// One real wait point of the publication worker at which
+    /// `LUISA_VK_DSTORAGE_DELAY_US` may inject a delay.  A bitmask, so the selector
+    /// can cover several points; `0` (the default) disables the hook entirely.
+    enum DownloadDelayPoint : uint32_t {
+        DelayMetadata = 1u << 0u,
+        DelayWrite = 1u << 1u,
+        DelayFlush = 1u << 2u,
+        DelayAll = DelayMetadata | DelayWrite | DelayFlush,
+    };
+    /// Sleep for the configured delay when `point` is selected, and count it (both the
+    /// number of injections and the injected microseconds) so a trace proves the delay
+    /// really fired.  Runs only on the publication worker.
+    void _inject_download_delay(DownloadDelayPoint point) noexcept;
+    /// Bump `peak` up to `value` with a compare-exchange loop (a plain
+    /// `fetch_max`-style helper: `std::atomic::fetch_max` is C++26).
+    static void _bump_peak(std::atomic<uint64_t> &peak, uint64_t value) noexcept;
+    /// True when the backend's shared Vulkan tracer is enabled
+    /// (`LUISA_VK_GPU_TIMELINE_PATH`).  Call sites test it *before* formatting a tag,
+    /// so a disabled tracer costs one predictable branch and no allocation.
+    [[nodiscard]] bool _tracing() const noexcept {
+        return _device != nullptr && _device->gpu_timeline() != nullptr;
+    }
+    /// Emit one DStorage marker on the backend's existing `VkGpuTimeline` tracer
+    /// (`LUISA_VK_GPU_TIMELINE_PATH`); a no-op when that tracer is disabled.  Host
+    /// markers are diagnostic evidence only: they can never stand in for GPU
+    /// timestamps in an overlap claim.
+    void _trace_marker(luisa::string_view tag) noexcept;
     /// Creates the command pool, the command buffer ring and the timeline
     /// semaphore.  Returns false (leaving the direct engine unusable) when the
     /// device refuses any of them, so the constructor falls back to the COPY
@@ -1067,6 +1317,11 @@ luisa::DefaultBlob<> _reusable_file_scratch;
     void _wait_marker_or_timeline(uint64_t target_timeline,
                                   uint32_t target_seq) noexcept;
     /// Next free command buffer of the ring, together with its index.
+    ///
+    /// Upload-only, and only valid on the *base* ring: it advances `_next_cmd` modulo
+    /// `kCmdSlots` rather than `_cmd_slot_count`, so it asserts
+    /// `_cmd_slot_count == kCmdSlots`.  A download stream must submit through
+    /// `_reserve_cmd()`, which honours the grown ring.
     [[nodiscard]] CmdSlot _acquire_cmd() noexcept;
     /// Satisfies every outstanding wait on the host and clears the list.
     void _drain_pending_waits_on_host() noexcept;
@@ -1088,6 +1343,31 @@ luisa::DefaultBlob<> _reusable_file_scratch;
     /// signal) with the optional callbacks attached to that very batch.
     void _flush_slot(StagingSlot &slot, size_t slot_used,
                      luisa::vector<luisa::move_only_function<void()>> *final_callbacks) noexcept;
+    /// Reserve the next command buffer of the ring *without* waiting for its previous
+    /// submission: the value it still has to retire is returned through
+    /// `cmd_reuse_fence`, so the download engine can wait for it outside `_dl_mtx`.
+    [[nodiscard]] CmdSlot _reserve_cmd(uint64_t &cmd_reuse_fence) noexcept;
+    /// Allocate the command buffers a direct *download* stream needs beyond the base
+    /// `kCmdSlots` ring, up to the readback ring depth (never beyond `kMaxCmdSlots`).
+    /// Called once from `_init_download_ring()`, i.e. after the direction of the stream
+    /// and its ring depth are known, so an upload stream pays nothing for it.  Returns
+    /// the number of command buffers actually available afterwards; on allocation
+    /// failure the ring depth is clamped to that number (with a warning) instead of
+    /// letting the submitter exceed the command capacity.
+    size_t _reserve_cmd_capacity_for_download(size_t wanted) noexcept;
+    /// Resolve everything one direct submission needs while the caller holds the lock
+    /// (`_mtx` on the upload path, `_dl_mtx` on the download path): the host-marker
+    /// sequence, the wait chain, the tail wait with its event locks, the timeline
+    /// value, the `_pending_waits` handover and the command-buffer bookkeeping.
+    /// Performs no driver call other than the non-blocking `_refresh_wait_chain()`
+    /// poll and (for a *multi*-entry `_pending_waits`) the GPU-only wait-only chaining
+    /// submissions, which keep their historical place inside the lock.
+    void _begin_direct_submission_locked(DirectSubmission &submission) noexcept;
+    /// Record the marker tail, end the command buffer and submit it (plus the waits
+    /// `_begin_direct_submission_locked` resolved).  Performs no stream-state
+    /// mutation, so it must run with the stream lock *released* when the caller is the
+    /// download engine.
+    void _execute_direct_submission(DirectSubmission &submission) noexcept;
     /// Submit coalesced zero-copy transfers from imported host buffers / mapped files
     /// in a single direct transfer command buffer, then run `final_callbacks` if any.
     void _flush_direct_copies(
@@ -1128,11 +1408,16 @@ luisa::DefaultBlob<> _reusable_file_scratch;
                               uint64_t tag, luisa::string message) noexcept;
     /// Hand every collected record to the installed callback.
     ///
-    /// The stream lock (`_mtx` / `_dl_mtx`) is never held here, so a handler can
-    /// freely dispatch, synchronize, or query the stream.  It runs under the small
-    /// `_error_mtx` that guards the callback itself, so the callback must not call
-    /// `poll_last_error()` / `set_error_callback()` on *this* stream from inside
-    /// itself (that would revisit `_error_mtx`).
+    /// The pending records and the handler are *snapshotted* under `_error_mtx`, and the
+    /// user code then runs with **no lock held** - neither the stream lock (`_mtx` /
+    /// `_dl_mtx`) nor `_error_mtx`.  A handler may therefore dispatch, synchronize or
+    /// query the stream, and it may also call `poll_last_error()` /
+    /// `set_error_callback()` on *this* stream (or trigger a nested delivery) without
+    /// deadlocking and without invalidating the functor it is running in.  Records
+    /// pending at the snapshot go to the handler that was installed at that moment.
+    /// Every record is delivered exactly once; records appended after the snapshot are
+    /// taken by the next call - from any thread - so two concurrent deliveries may
+    /// interleave (publication order is not part of the contract).
     void _deliver_pending_errors() noexcept;
 
 public:
@@ -1185,6 +1470,23 @@ public:
     /// marker (`LUISA_VK_DSTORAGE_HOST_MARKER`), so host-side completion is
     /// observed with an atomic load instead of a semaphore counter query.
     [[nodiscard]] bool uses_host_marker() const noexcept { return _marker_ptr != nullptr; }
+    /// True when this stream runs the diagnostic forced-serial schedule
+    /// (`LUISA_VK_DSTORAGE_SCHEDULE=serial`).  Reported through
+    /// `DStorageStreamInfo::schedule`, so a measured serial baseline is labelled
+    /// instead of being mistaken for the pipelined default.
+    [[nodiscard]] bool serial_schedule() const noexcept { return _dl_serial; }
+    /// Which evidence the DStorage timestamps of this stream are based on.  Never
+    /// `GpuTimestamp`: this engine records no DStorage GPU timestamps, so it reports
+    /// the host-coherent completion marker when one exists and a fence/timeline
+    /// observation otherwise.  `DStorageStreamInfo::timestamp_valid_bits` consequently
+    /// stays 0 - the COPY family's `timestampValidBits` is a capability of the queue,
+    /// not proof that DStorage measures anything with it.
+    [[nodiscard]] DStorageTimestampSource timestamp_source() const noexcept {
+        return _marker_ptr != nullptr ? DStorageTimestampSource::HostMarker
+                                      : DStorageTimestampSource::Fence;
+    }
+    /// Relaxed snapshot of the private counters (no lock taken, no stream state read).
+    void snapshot_counters(DStorageStreamCounters &out) const noexcept;
     [[nodiscard]] VkQueue queue() const noexcept {
         return _copy_queue != VK_NULL_HANDLE ?
                    _copy_queue :
@@ -1224,6 +1526,9 @@ public:
     /// While one is installed a recoverable I/O / decompression / cancellation
     /// failure is reported through it and the offending request is skipped;
     /// without one the historical fail-loud `LUISA_ERROR` diagnostic is kept.
+    /// The handler always runs with **no stream lock and no `_error_mtx` held**
+    /// (on the caller's thread or on the publication worker), so it may query,
+    /// synchronize or reinstall this stream's handler from inside itself.
     void set_error_callback(DStorageErrorCallback callback) noexcept;
     /// Pop and clear this stream's last asynchronous error.
     [[nodiscard]] DStorageErrorRecord poll_last_error() noexcept;

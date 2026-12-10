@@ -1,0 +1,6 @@
+[2026-12-11 05:32:58.021] [console] [info] Created context for program 'benchmark_dstorage.exe'.
+[2026-12-11 05:32:58.022] [console] [info] Runtime directory: D:\semevia\thirdparty\LuisaCompute\bin\release.
+[2026-12-11 05:32:58.024] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-backend-cuda.dll' in 1.2754999999999999 ms.
+[2026-12-11 05:32:58.040] [console] [info] Created CUDA device at index 0: NVIDIA GeForce RTX 4080 SUPER (driver = 13050, capability = 8.9, uuid = ab5f8efa-fd39-7211-e97d-cdf44ee9ba8c).
+[2026-12-11 05:32:58.240] [console] [info] Test device backend: cuda.
+[2026-12-11 05:32:58.240] [console] [warning] --upload-mode native needs DStorageCapabilities::supports_native_file_upload, which backend "cuda" reports as false. Refusing to measure the backend's default upload route under a "native" label; use --upload-mode legacy or host-staged.

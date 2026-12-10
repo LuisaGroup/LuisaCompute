@@ -2994,6 +2994,605 @@ void test_dx_cuda_interop_timeline(Device &device, Context &context,
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// Phase 07: performance-phase diagnostics
+// ---------------------------------------------------------------------------
+// The rows below only *observe* the public by-value report
+// (`DStorageStreamInfo::counters_reported` / `schedule` / `timestamp_source` /
+// `timestamp_valid_bits` / `counters`) and the two creation-scoped backend controls
+// `LUISA_<BACKEND>_DSTORAGE_SCHEDULE` and `_DELAY_US`.  Both controls are sampled
+// exactly once, at `create_stream()`, so each row arms the environment for that one
+// call and restores the previous state immediately: a leaked setting would silently
+// change every later stream of this suite.  No row sleeps in the harness to fake a
+// slow stage - the delay rows require the backend's own `delay_injections` /
+// `injected_delay_microseconds` counters, i.e. proof that the hook blocked the
+// pipeline at the real OS/metadata wait point.
+
+/// Diagnostic environment variable name of one backend
+/// (`LUISA_<BACKEND>_DSTORAGE_<suffix>`), i.e. the exact spelling the backends
+/// sample at stream creation.
+[[nodiscard]] std::string dstorage_diag_env_name(luisa::string_view backend,
+                                                 luisa::string_view suffix) noexcept {
+    std::string name{"LUISA_"};
+    for (auto i = 0u; i < backend.size(); ++i) {
+        auto c = backend[i];
+        if (c >= 'a' && c <= 'z') { c = static_cast<char>(c - 'a' + 'A'); }
+        name.push_back(c);
+    }
+    name += "_DSTORAGE_";
+    name.append(suffix.data(), suffix.size());
+    return name;
+}
+
+/// True for the backends that implement the phase 07 diagnostic controls.
+[[nodiscard]] bool dstorage_diag_env_supported(luisa::string_view backend) noexcept {
+    return backend == "cuda" || backend == "vk" || backend == "dx";
+}
+
+/// Set one backend diagnostic variable for exactly one stream-creation window and
+/// restore the previous state (its value, or its absence) in the destructor.
+class ScopedDiagEnv {
+
+private:
+    std::string _name;
+    std::string _previous;
+    bool _had_previous{false};
+
+public:
+    ScopedDiagEnv(std::string name, std::string value) noexcept
+        : _name{std::move(name)} {
+        if (auto *previous = std::getenv(_name.c_str()); previous != nullptr) {
+            _had_previous = true;
+            _previous = previous;
+        }
+#if defined(_WIN32)
+        _putenv_s(_name.c_str(), value.c_str());
+#else
+        ::setenv(_name.c_str(), value.c_str(), 1);
+#endif
+    }
+    ScopedDiagEnv(ScopedDiagEnv const &) = delete;
+    ScopedDiagEnv &operator=(ScopedDiagEnv const &) = delete;
+    ~ScopedDiagEnv() noexcept {
+#if defined(_WIN32)
+        // An empty value is how `_putenv_s` removes the variable again.
+        _putenv_s(_name.c_str(), _had_previous ? _previous.c_str() : "");
+#else
+        if (_had_previous) {
+            ::setenv(_name.c_str(), _previous.c_str(), 1);
+        } else {
+            ::unsetenv(_name.c_str());
+        }
+#endif
+    }
+};
+
+/// True when every byte at or above `guard_offset` still holds `kPoison`, i.e. a
+/// download published exactly the requested range of a raw destination.
+[[nodiscard]] bool raw_guard_intact(luisa::span<const uint8_t> bytes,
+                                    size_t guard_offset) noexcept {
+    for (auto i = guard_offset; i < bytes.size(); ++i) {
+        if (bytes[i] != kPoison) { return false; }
+    }
+    return true;
+}
+
+/// Phase 07 (1): the counter report of a default download stream.
+///
+/// A fresh stream has to *say* that it measures (`counters_reported`), report the
+/// production pipelined schedule and never claim a GPU timestamp (its completion
+/// evidence is a host marker / fence / recorded event, so `timestamp_valid_bits`
+/// stays 0, exactly like the plan requires from a path that collects none).  Real,
+/// byte-verified traffic then has to advance the command, D2H / GPU-ready,
+/// host-retired and OS-write counters, while the reported peaks stay inside the
+/// effective geometry (and cover the backend's documented auxiliary staging) and
+/// repeated identical rounds allocate nothing new.
+void test_download_stream_counters(Device &device, DStorageExt *ext,
+                                   luisa::string_view backend,
+                                   Stream &staging_stream) {
+    constexpr auto kSize = size_t{256u} * 1024u;
+    constexpr auto kGuard = size_t{512u};
+    constexpr auto kRounds = 2u;
+    auto stream = ext->create_stream(
+        DStorageStreamOption{.type = DStorageStreamType::Download});
+    expect(static_cast<bool>(stream))
+        << "a default download stream is creatable for the counter report";
+    if (!stream) { return; }
+    auto info = ext->query_stream_info(stream);
+    expect(info.counters_reported)
+        << "the download engine reports its performance counters";
+    expect(info.schedule == DStorageStreamSchedule::Pipelined)
+        << "the default diagnostic schedule is the production pipelined one";
+    expect(info.timestamp_source != DStorageTimestampSource::NotReported &&
+           info.timestamp_source != DStorageTimestampSource::GpuTimestamp)
+        << "completion evidence is a host marker / fence / recorded event, never "
+           "a GPU timestamp";
+    expect(info.timestamp_valid_bits == 0u)
+        << "without a GPU timestamp source there are no valid timestamp bits";
+    auto const budget = info.effective_download_staging_buffer_size;
+    auto const chunk = info.effective_download_chunk_size;
+    expect(budget != 0u && chunk != 0u &&
+           info.effective_download_ring_slots != 0u)
+        << "the reported geometry is real before any peak is compared with it";
+    auto const baseline = info.counters;
+    expect(baseline.commands == 0u && baseline.d2h_copies == 0u &&
+           baseline.d2h_bytes == 0u && baseline.gpu_ready_requests == 0u &&
+           baseline.host_retired_requests == 0u && baseline.io_writes == 0u &&
+           baseline.bytes_written == 0u && baseline.delay_injections == 0u)
+        << "a fresh stream reports zero traffic instead of an estimate";
+    auto pattern = make_pattern(kSize, 0x51c0ffe1u);
+    Buffer<float> source = device.create_buffer<float>(kSize / sizeof(float));
+    staging_stream << source.copy_from(luisa::span<const float>{
+                          reinterpret_cast<const float *>(pattern.data()),
+                          kSize / sizeof(float)})
+                   << synchronize();
+    DStorageDeviceView view{source};
+    auto path = temp_path("lc_dstorage_download_counters.bin");
+    auto file = ext->create_file(path.string(), kSize);
+    expect(static_cast<bool>(file))
+        << "a counter-report file of the requested size is creatable";
+    if (!file) { return; }
+    // Identical verified rounds: the counters of the second one may only add
+    // traffic, never another allocation.
+    for (auto round = 0u; round < kRounds; ++round) {
+        stream << view.copy_to(file.view()) << synchronize();
+        expect(bytes_equal(read_host_file(path), pattern))
+            << "every counted round writes the exact file bytes";
+    }
+    auto const after_file_rounds = ext->query_stream_info(stream).counters;
+    // A raw pageable destination (bounded ring + deferred host copy) with a poisoned
+    // guard tail the request must never touch.
+    auto raw = luisa::vector<uint8_t>(kSize + kGuard, kPoison);
+    stream << view.copy_to(raw.data(), kSize) << synchronize();
+    expect(bytes_equal(luisa::span<const uint8_t>{raw.data(), kSize}, pattern))
+        << "a counted raw download publishes the exact bytes";
+    expect(raw_guard_intact(luisa::span<const uint8_t>{raw.data(), raw.size()}, kSize))
+        << "a counted raw download never writes past its requested range";
+    auto const after = ext->query_stream_info(stream).counters;
+    auto const requests = static_cast<uint64_t>(kRounds) + 1u;
+    auto const traffic_bytes = static_cast<uint64_t>(kSize) * requests;
+    expect(after.commands > baseline.commands)
+        << "every submitted download command is counted";
+    expect(after.d2h_copies > baseline.d2h_copies)
+        << "the staged device-to-host copies are counted";
+    expect(after.d2h_bytes >= traffic_bytes)
+        << "every staged D2H byte is counted";
+    expect(after.gpu_ready_requests > baseline.gpu_ready_requests)
+        << "the GPU-ready watermark advances with real readbacks";
+    expect(after.gpu_ready_bytes >= traffic_bytes)
+        << "the GPU-ready byte watermark covers the submitted requests";
+    expect(after.host_retired_requests > baseline.host_retired_requests)
+        << "the host-retired watermark advances with real publications";
+    expect(after.host_retired_bytes >= traffic_bytes)
+        << "the host-retired byte watermark covers the published requests";
+    expect(after.io_writes >= static_cast<uint64_t>(kRounds))
+        << "each verified file write is one positional OS write";
+    expect(after.io_submissions >= after.io_writes);
+    expect(after.bytes_written >= static_cast<uint64_t>(kSize) * kRounds)
+        << "the written file bytes are counted";
+    expect(after.short_writes == baseline.short_writes)
+        << "a verified download reports no short write";
+    expect(after.delay_injections == baseline.delay_injections)
+        << "the normal run never arms the injected-delay hook";
+    expect(after.peak_readback_bytes != 0u && after.peak_readback_bytes <= budget)
+        << "the readback peak is reported and stays inside the effective budget";
+    expect(after.peak_readback_bytes == after_file_rounds.peak_readback_bytes)
+        << "the peak is a high-water mark, not a running sum";
+    expect(after.allocation_operations == baseline.allocation_operations &&
+           after.allocation_operations == after_file_rounds.allocation_operations)
+        << "repeated identical rounds allocate nothing new";
+    if (backend == "cuda") {
+        // The staged writer owns one pinned readback arena; it is the only steady
+        // allocation and it has to fit the budget the stream reports.
+        expect(after.peak_pinned_bytes != 0u && after.peak_pinned_bytes <= budget)
+            << "the pinned readback arena is reported inside the budget";
+    } else if (backend == "vk") {
+        expect(after.peak_readback_bytes == budget)
+            << "the Vulkan readback ring is exactly the reported budget";
+        expect(after.peak_pinned_bytes == 0u &&
+               after.peak_device_staging_bytes == 0u)
+            << "the Vulkan engine owns no additional pinned/device staging";
+    } else if (backend == "dx") {
+        expect(after.peak_readback_bytes == budget)
+            << "the DirectX readback ring is exactly the reported budget";
+        expect(after.peak_pinned_bytes >= static_cast<uint64_t>(chunk * 2u))
+            << "the auxiliary bounce and zero source are reported as pinned staging";
+        expect(after.peak_device_staging_bytes == 0u)
+            << "the DirectX engine allocates no device-local staging";
+    }
+    expect(ext->query_queue_status(stream).pending_requests == 0u)
+        << "the counted requests all retired at their final completion";
+}
+
+/// Phase 07 (2): the creation-scoped diagnostic schedule.
+///
+/// `serial` is a *measured* baseline, so a backend asked for it has to report it
+/// back and still produce the exact bytes of a multi-chunk transfer: a schedule
+/// that deadlocks (or silently runs pipelined) is not a baseline.  The variable is
+/// armed only around `create_stream()` and restored immediately afterwards.
+void test_download_serial_schedule(Device &device, DStorageExt *ext,
+                                   luisa::string_view backend,
+                                   Stream &staging_stream) {
+    constexpr auto kChunk = size_t{64u} * 1024u;
+    constexpr auto kSize = kChunk * 3u;
+    constexpr auto kGuard = size_t{512u};
+    auto const env_name = dstorage_diag_env_name(backend, "SCHEDULE");
+    auto const *previous = std::getenv(env_name.c_str());
+    auto const had_previous = previous != nullptr;
+    auto const saved = had_previous ? std::string{previous} : std::string{};
+    auto pattern = make_pattern(kSize, 0x5e71a1u);
+    Buffer<float> source = device.create_buffer<float>(kSize / sizeof(float));
+    staging_stream << source.copy_from(luisa::span<const float>{
+                          reinterpret_cast<const float *>(pattern.data()),
+                          kSize / sizeof(float)})
+                   << synchronize();
+    DStorageDeviceView view{source};
+    auto path = temp_path("lc_dstorage_download_serial_schedule.bin");
+    auto file = ext->create_file(path.string(), kSize);
+    expect(static_cast<bool>(file)) << "a serial-schedule file is creatable";
+    if (!file) { return; }
+    auto raw = std::make_shared<luisa::vector<uint8_t>>(kSize + kGuard, kPoison);
+    Stream stream;
+    {
+        ScopedDiagEnv serial{env_name, std::string{"serial"}};
+        stream = ext->create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download,
+            .download_staging_buffer_size = kChunk * 4u,
+            .download_queue_capacity = 4u,
+            .download_chunk_size = kChunk,
+            .download_ring_slots = 4u});
+    }
+    auto const *restored = std::getenv(env_name.c_str());
+    expect(had_previous ? (restored != nullptr && saved == restored)
+                        : restored == nullptr)
+        << "the creation-scoped schedule variable is restored immediately";
+    expect(static_cast<bool>(stream)) << "a serial-schedule stream is creatable";
+    if (!stream) { return; }
+    auto info = ext->query_stream_info(stream);
+    expect(info.counters_reported) << "the serial stream still reports its counters";
+    expect(info.schedule == DStorageStreamSchedule::Serial)
+        << "the backend reports the serial diagnostic schedule it was created under";
+    expect(info.effective_download_chunk_size != 0u &&
+           kSize > info.effective_download_chunk_size)
+        << "the serial transfer really spans several readback chunks";
+    if (backend == "dx") {
+        expect(info.effective_download_ring_slots == 1u &&
+               info.effective_download_queue_capacity == 1u &&
+               info.effective_download_staging_buffer_size == info.effective_download_chunk_size)
+            << "the DX serial baseline really forces final host retirement between chunks";
+    }
+    auto file_command = view.copy_to(file.view());
+    auto raw_command = view.copy_to(raw->data(), kSize);
+    // A hang is a failure of the row, not of the suite: the transfer runs off the
+    // main thread under a bound (the documented `run_bounded` pattern).
+    auto completed = run_bounded(
+        60000u, [stream_copy = stream, file_command = std::move(file_command),
+                 raw_command = std::move(raw_command),
+                 backend_copy = std::string{backend}]() mutable {
+            // Two separate dispatches (each `<<` commits its own command list), so the
+            // serial schedule really has to order two independent submissions.  The
+            // second carries a same-stream callback on Vulkan to exercise the
+            // publication worker's re-entrant synchronize path as well.
+            stream_copy << std::move(file_command);
+            if (backend_copy == "vk") {
+                CommandList raw_list;
+                raw_list << std::move(raw_command);
+                raw_list.add_callback([callback_stream = stream_copy]() mutable {
+                    callback_stream << synchronize();
+                });
+                stream_copy << raw_list.commit();
+            } else {
+                // This probe is specifically for Vulkan's publication-worker
+                // re-entrancy contract; do not turn it into a new CUDA callback
+                // requirement unrelated to the download worker.
+                stream_copy << std::move(raw_command);
+            }
+            stream_copy << synchronize();
+        });
+    expect(completed) << "the serial diagnostic schedule completes a multi-chunk "
+                         "transfer without deadlock";
+    if (completed) {
+        expect(bytes_equal(read_host_file(path), pattern))
+            << "the serial schedule publishes the exact multi-chunk file bytes";
+        expect(bytes_equal(luisa::span<const uint8_t>{raw->data(), kSize}, pattern))
+            << "the serial schedule publishes the exact multi-chunk raw bytes";
+        expect(raw_guard_intact(luisa::span<const uint8_t>{raw->data(), raw->size()},
+                                kSize))
+            << "the serial schedule never writes past the requested raw range";
+        expect(ext->query_queue_status(stream).pending_requests == 0u)
+            << "the serial transfer retired its backlog";
+    }
+}
+
+/// Phase 07 (3): the creation-scoped stage-delay hook.
+///
+/// The plan forbids a harness sleep: the backend has to inject the delay at its
+/// real OS-write wait point and *count* it.  The value syntax is backend specific
+/// (Vulkan/DirectX append a stage selector after a colon, CUDA uses a second
+/// variable), so the row arms exactly the documented spelling of `backend`.
+void test_download_delay_injection(Device &device, DStorageExt *ext,
+                                   luisa::string_view backend,
+                                   Stream &staging_stream) {
+    constexpr auto kChunk = size_t{64u} * 1024u;
+    constexpr auto kSize = kChunk * 3u;
+    constexpr auto kDelayUs = uint32_t{1000u};
+    auto const delay_env = dstorage_diag_env_name(backend, "DELAY_US");
+    auto const stage_env = dstorage_diag_env_name(backend, "DELAY_STAGE");
+    auto delay_value = std::string{};
+    auto uses_stage_env = false;
+    if (backend == "vk") {
+        // `<us>:<stage>` (Vulkan stage selector suffix).
+        delay_value = std::to_string(kDelayUs) + ":write";
+    } else if (backend == "dx") {
+        // `<stage>:<us>` (DirectX stage selector prefix).
+        delay_value = std::string{"write:"} + std::to_string(kDelayUs);
+    } else {
+        // CUDA: a plain integer plus `LUISA_CUDA_DSTORAGE_DELAY_STAGE`.
+        delay_value = std::to_string(kDelayUs);
+        uses_stage_env = true;
+    }
+    auto const *previous_delay = std::getenv(delay_env.c_str());
+    auto const had_delay = previous_delay != nullptr;
+    auto const saved_delay = had_delay ? std::string{previous_delay} : std::string{};
+    auto const *previous_stage = std::getenv(stage_env.c_str());
+    auto const had_stage = previous_stage != nullptr;
+    auto const saved_stage = had_stage ? std::string{previous_stage} : std::string{};
+    auto pattern = make_pattern(kSize, 0x1d1a7u);
+    Buffer<float> source = device.create_buffer<float>(kSize / sizeof(float));
+    staging_stream << source.copy_from(luisa::span<const float>{
+                          reinterpret_cast<const float *>(pattern.data()),
+                          kSize / sizeof(float)})
+                   << synchronize();
+    DStorageDeviceView view{source};
+    auto path = temp_path("lc_dstorage_download_delay_injection.bin");
+    auto file = ext->create_file(path.string(), kSize);
+    expect(static_cast<bool>(file)) << "a delayed-write file is creatable";
+    if (!file) { return; }
+    DStorageStreamOption const option{
+        .type = DStorageStreamType::Download,
+        .download_staging_buffer_size = kChunk * 4u,
+        .download_queue_capacity = 4u,
+        .download_chunk_size = kChunk,
+        .download_ring_slots = 4u};
+    Stream stream;
+    {
+        ScopedDiagEnv delay{delay_env, delay_value};
+        if (uses_stage_env) {
+            ScopedDiagEnv stage{stage_env, std::string{"write"}};
+            stream = ext->create_stream(option);
+        } else {
+            stream = ext->create_stream(option);
+        }
+    }
+    auto const *restored_delay = std::getenv(delay_env.c_str());
+    expect(had_delay ? (restored_delay != nullptr && saved_delay == restored_delay)
+                     : restored_delay == nullptr)
+        << "the creation-scoped delay variable is restored immediately";
+    if (uses_stage_env) {
+        auto const *restored_stage = std::getenv(stage_env.c_str());
+        expect(had_stage ? (restored_stage != nullptr && saved_stage == restored_stage)
+                         : restored_stage == nullptr)
+            << "the creation-scoped delay-stage variable is restored immediately";
+    }
+    expect(static_cast<bool>(stream)) << "a delayed-write stream is creatable";
+    if (!stream) { return; }
+    auto info = ext->query_stream_info(stream);
+    expect(info.counters_reported) << "the delayed stream reports its counters";
+    auto const baseline = info.counters;
+    expect(info.effective_download_chunk_size != 0u &&
+           kSize > info.effective_download_chunk_size)
+        << "the delayed request really spans several file stages";
+    expect(baseline.delay_injections == 0u)
+        << "arming the hook is not an injection";
+    stream << view.copy_to(file.view()) << synchronize();
+    expect(bytes_equal(read_host_file(path), pattern))
+        << "the injected delay still publishes the exact file bytes";
+    auto const after = ext->query_stream_info(stream).counters;
+    expect(after.delay_injections > baseline.delay_injections)
+        << "the injected delay really blocked the backend worker at its documented "
+           "metadata/write-completion wait point";
+    expect(after.injected_delay_microseconds > 0u)
+        << "the injected microseconds are counted, not estimated";
+    expect(after.injected_delay_microseconds >=
+           after.delay_injections * (kDelayUs / 2u))
+        << "every counted injection covers at least half the requested delay";
+    expect(after.io_writes > baseline.io_writes)
+        << "the delayed request still performs its positional OS writes";
+    expect(after.bytes_written >= static_cast<uint64_t>(kSize))
+        << "the delayed request still publishes every byte";
+    expect(ext->query_queue_status(stream).pending_requests == 0u);
+}
+
+#if defined(_WIN32)
+/// Phase 07 (4): DirectX same-stream independence of an injected file stage.
+///
+/// A delayed file stage may only hold back *its own* publication.  The row arms
+/// `LUISA_DX_DSTORAGE_DELAY_US` for the stream's creation and submits a growing file
+/// write, whose ordered `PrepareCapacity` -> data writes -> `CommitGrowth` jobs are
+/// the delayed ones.  Once the injection counter proves that a worker really
+/// blocked, a later, independent raw host request is submitted to the *same*
+/// multi-slot stream; its GPU-ready observation and final-consumer credit must
+/// arrive while the earlier file request is still unpublished (pending queue,
+/// unfinished event, no ordered host retirement).  Only the final `synchronize()`
+/// publishes both and reads the raw bytes, avoiding a host-side polling race.
+void test_dx_download_delay_independence(Device &device, DStorageExt *ext,
+                                         Stream &staging_stream) {
+    constexpr auto kChunk = size_t{4096u};
+    constexpr auto kChunks = 3u;
+    constexpr auto kSize = kChunk * kChunks;
+    constexpr auto kRawSize = kChunk;
+    constexpr auto kGuard = size_t{512u};
+    constexpr auto kDelayUs = uint32_t{20000u};
+    auto const delay_env = dstorage_diag_env_name("dx", "DELAY_US");
+    auto pattern = make_pattern(kSize, 0x1ad5c0deu);
+    Buffer<float> source = device.create_buffer<float>(kSize / sizeof(float));
+    staging_stream << source.copy_from(luisa::span<const float>{
+                          reinterpret_cast<const float *>(pattern.data()),
+                          kSize / sizeof(float)})
+                   << synchronize();
+    DStorageDeviceView view{source};
+    auto path = temp_path("lc_dx_download_delay_independence.bin");
+    // A growing destination: `create_file(path, 0)` makes the append reserve and
+    // commit a real growth, whose barrier stages are the ordered (delayed) tail that
+    // keeps the publication pending after the last data write.
+    auto file = ext->create_file(path.string(), 0u);
+    expect(static_cast<bool>(file)) << "the delayed growth file is creatable";
+    if (!file) { return; }
+    auto const *previous_delay = std::getenv(delay_env.c_str());
+    auto const had_delay = previous_delay != nullptr;
+    auto const saved_delay = had_delay ? std::string{previous_delay} : std::string{};
+    Stream stream;
+    {
+        // No stage selector: every file stage of this stream is delayed, so the
+        // ordered prepare/write/commit chain really blocks the pipeline.
+        ScopedDiagEnv delay{delay_env, std::to_string(kDelayUs)};
+        ScopedDiagEnv stage{dstorage_diag_env_name("dx", "DELAY_STAGE"), "any"};
+        stream = ext->create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download,
+            .download_staging_buffer_size = kChunk * 4u,
+            .download_queue_capacity = 4u,
+            .download_chunk_size = kChunk,
+            .download_ring_slots = 4u});
+    }
+    auto const *restored_delay = std::getenv(delay_env.c_str());
+    expect(had_delay ? (restored_delay != nullptr && saved_delay == restored_delay)
+                     : restored_delay == nullptr)
+        << "the creation-scoped delay variable is restored immediately";
+    expect(static_cast<bool>(stream)) << "the independence stream is creatable";
+    if (!stream) { return; }
+    auto info = ext->query_stream_info(stream);
+    expect(info.counters_reported && info.effective_download_ring_slots == 4u)
+        << "the row runs on a reported four-slot stream";
+    expect(info.counters.delay_injections == 0u);
+    auto file_event = device.create_event();
+    ScopedEventRetain file_event_retain{file_event};
+    auto request = file.append_from(view);
+    auto receipt = request.receipt;
+    stream << std::move(request.command) << file_event.signal();
+    auto const file_value = file_event.last_fence();
+    // ---- (a) the injected file stage really blocked, and the file request is still
+    // unpublished: the delay counter can only advance once a worker was really held.
+    expect(poll_until(
+               [&] {
+                   return ext->query_stream_info(stream).counters.delay_injections > 0u;
+               },
+               std::chrono::milliseconds{10000}))
+        << "the injected file-stage delay really fired";
+    expect(!file_event.is_completed(file_value))
+        << "the delayed file publication is still pending after the injection fired";
+    expect(ext->query_queue_status(stream).pending_requests != 0u)
+        << "the queue still counts the earlier file request";
+    expect(receipt != nullptr && !receipt->complete())
+        << "the append receipt stays reserved while its growth commit is pending";
+    // ---- (b) a later, independent raw request on the *same* multi-slot stream: a
+    // raw pageable host destination (ring slot + inline host copy) with a poisoned
+    // guard tail the request must never touch.
+    auto raw = std::make_shared<luisa::vector<uint8_t>>(kRawSize + kGuard, kPoison);
+    DStorageDeviceView raw_view{source.view(0u, kRawSize / sizeof(float))};
+    stream << raw_view.copy_to(raw->data(), raw->size());
+    auto const expected_raw = luisa::span<const uint8_t>{pattern.data(), kRawSize};
+    // Do not read the raw bytes while the coordinator may memcpy into them: that
+    // would be a host data race.  A returned ring credit is the backend's proof
+    // that the raw request's final consumer finished, while gpu_ready_requests==2
+    // proves that the later independent D2H was observed during the file delay.
+    expect(poll_until(
+               [&] {
+                   return ext->query_stream_info(stream).counters.gpu_ready_requests == 2u &&
+                          ext->query_queue_status(stream).available_slots >= 1u;
+               },
+               std::chrono::milliseconds{10000}))
+        << "the later raw request completed D2H and returned its final-consumer "
+           "credit while the delayed file stage was still in flight";
+    auto const pending_info = ext->query_stream_info(stream);
+    auto const pending_status = ext->query_queue_status(stream);
+    expect(!file_event.is_completed(file_value))
+        << "the earlier file publication is still pending";
+    expect(pending_status.pending_requests != 0u)
+        << "the queue still counts the earlier file request";
+    expect(pending_info.counters.gpu_ready_requests == 2u)
+        << "both requests' GPU readback was observed, so the raw copy was produced";
+    expect(pending_info.counters.host_retired_requests == 0u)
+        << "ordered retirement has not published the earlier file request";
+    expect(receipt != nullptr && !receipt->complete())
+        << "the append receipt is still unpublished while the raw bytes are complete";
+    // ---- the final synchronization publishes both requests ----
+    stream << synchronize();
+    expect(file_event.is_completed(file_value))
+        << "the file publication completes once the injected stages really retired";
+    expect(receipt != nullptr && receipt->complete())
+        << "the append receipt commits after the delayed growth stages";
+    expect(bytes_equal(read_host_file(path), pattern))
+        << "the delayed growth publishes the exact file bytes";
+    expect(bytes_equal(luisa::span<const uint8_t>{raw->data(), kRawSize},
+                       expected_raw))
+        << "the independent raw destination is byte exact after the final sync";
+    expect(raw_guard_intact(luisa::span<const uint8_t>{raw->data(), raw->size()},
+                            kRawSize))
+        << "the independent raw destination never wrote past its request";
+    auto const final_info = ext->query_stream_info(stream);
+    expect(final_info.counters.delay_injections >= 3u)
+        << "the growth stages (capacity preparation, data writes, commit) each "
+           "really blocked a worker";
+    expect(final_info.counters.injected_delay_microseconds >=
+           final_info.counters.delay_injections * (kDelayUs / 2u))
+        << "every counted injection covers at least half the requested delay";
+    expect(final_info.counters.host_retired_requests == 2u)
+        << "both requests retired exactly once";
+    expect(final_info.counters.host_retired_bytes >=
+           static_cast<uint64_t>(kSize + kRawSize))
+        << "the retired bytes cover both requests";
+    auto const final_status = ext->query_queue_status(stream);
+    expect(final_status.pending_requests == 0u)
+        << "the delayed stream retires its whole backlog";
+    expect(final_status.available_slots == 4u)
+        << "every ring slot of the delayed stream is returned";
+}
+#endif
+
+/// CUDA's registered-pinned texture route emits one slot-less retirement entry
+/// for the whole texture, while its copies are split into ring-sized windows.
+/// Four windows catch accidental use of a window-relative destination without
+/// the window base (which leaves the tail stale and overwrites earlier windows).
+void test_cuda_multwindow_pinned_texture(Device &device, DStorageExt *ext,
+                                         Stream &staging_stream) {
+    constexpr auto kWidth = 2048u;
+    constexpr auto kHeight = 2048u;
+    constexpr auto kBytes = size_t{kWidth} * kHeight * 4u;
+    constexpr auto kGuard = size_t{512u};
+    auto pattern = make_pattern(kBytes, 0x77c0de12u);
+    auto image = device.create_image<float>(PixelStorage::BYTE4, kWidth, kHeight);
+    staging_stream << image.copy_from(luisa::span<const uint8_t>{pattern})
+                   << synchronize();
+    auto output = ext->allocate_host_memory(
+        kBytes + kGuard,
+        DStorageHostMemoryOption{.usage = DStorageHostMemoryUsage::Download});
+    expect(static_cast<bool>(output)) << "the multi-window pinned output is allocatable";
+    if (!output) { return; }
+    std::memset(output.data(), kPoison, kBytes + kGuard);
+    Stream stream = ext->create_stream(DStorageStreamOption{
+        .type = DStorageStreamType::Download});
+    auto const info = ext->query_stream_info(stream);
+    expect(info.effective_download_chunk_size != 0u &&
+           kBytes > info.effective_download_chunk_size)
+        << "the texture spans several registered-pinned copy windows";
+    DStorageDeviceView source{image, DStorageTextureLayout::Tight, 0u, 0u};
+    expect(source.required_destination_size_bytes() == kBytes);
+    stream << source.copy_to(output) << synchronize();
+    expect(std::memcmp(output.data(), pattern.data(), kBytes) == 0)
+        << "every registered-pinned texture window lands at its absolute offset";
+    expect(raw_guard_intact(
+        luisa::span<const uint8_t>{static_cast<const uint8_t *>(output.data()),
+                                   kBytes + kGuard}, kBytes))
+        << "the multi-window texture leaves the guard tail untouched";
+    auto const after = ext->query_stream_info(stream);
+    expect(after.counters.gpu_ready_bytes == kBytes &&
+           after.counters.d2h_bytes == kBytes)
+        << "all four windows contribute their real D2H bytes exactly once";
+    expect(after.counters.host_retired_requests == 1u &&
+           after.counters.host_retired_bytes == kBytes)
+        << "the slot-less registered route retires its one request exactly once";
+}
+
 void test_download(Device &device, luisa::string_view requested_backend,
                    bool enable_validation) {
 
@@ -3179,7 +3778,8 @@ void test_download(Device &device, luisa::string_view requested_backend,
             auto file_info = ext->query_file_info(file);
             expect(file_info.access == DStorageFileAccess::WriteOnly);
             expect(!file_info.hardware_direct_download);
-            expect(file_info.selected_download_mode == DStorageFileIOMode::Auto);
+            expect(file_info.selected_download_mode == DStorageFileIOMode::HostStaged)
+                << "a writable handle reports the actual staged download route";
             auto view = file.view();
             expect(view.is_writable());
             {
@@ -5888,6 +6488,30 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
           // host-stage fault injection and its delayed-write progress contract.
           test_dx_async_file_io(device, ext, staging_stream);
       }
+#endif
+    // ---- 12. phase07 performance diagnostics ------------------------------
+    // These rows only read the public by-value report plus the two creation-scoped
+    // backend controls; they never change a row above and run on every backend that
+    // implements the staged download engine.
+    test_download_stream_counters(device, ext, requested_backend, staging_stream);
+    if (requested_backend == "cuda") {
+        test_cuda_multwindow_pinned_texture(device, ext, staging_stream);
+    }
+    if (dstorage_diag_env_supported(requested_backend)) {
+        test_download_serial_schedule(device, ext, requested_backend, staging_stream);
+        test_download_delay_injection(device, ext, requested_backend, staging_stream);
+    } else {
+        LUISA_INFO("Skipping the diagnostic schedule/delay rows: backend '{}' does not "
+                   "implement LUISA_<BACKEND>_DSTORAGE_SCHEDULE / _DELAY_US.",
+                   requested_backend);
+    }
+#if defined(_WIN32)
+    // DirectX same-stream independence of an injected file stage (the raw publica-
+    // tion of a later request must not wait for a delayed file write of the same
+    // stream, while the ordered publication of that stream still does).
+    if (requested_backend == "dx") {
+        test_dx_download_delay_independence(device, ext, staging_stream);
+    }
 #endif
     LUISA_INFO("Direct-storage download test finished on '{}'.", device.backend_name());
 }

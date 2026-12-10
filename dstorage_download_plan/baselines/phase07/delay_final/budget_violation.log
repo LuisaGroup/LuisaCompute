@@ -1,0 +1,58 @@
+[2026-12-11 05:32:58.289] [console] [info] Created context for program 'benchmark_dstorage.exe'.
+[2026-12-11 05:32:58.290] [console] [info] Runtime directory: D:\semevia\thirdparty\LuisaCompute\bin\release.
+[2026-12-11 05:32:58.293] [console] [info] Loaded dynamic module 'D:\semevia\thirdparty\LuisaCompute\bin\release\luisa-backend-dx.dll' in 3.0747999999999998 ms.
+[2026-12-11 05:32:58.307] [console] [info] Select device: nvidia geforce rtx 4080 super
+[2026-12-11 05:32:58.471] [console] [info] Test device backend: dx.
+[2026-12-11 05:32:58.472] [console] [info] ===========================================================================================
+[2026-12-11 05:32:58.472] [console] [info] DStorageExt benchmark
+[2026-12-11 05:32:58.472] [console] [info]   backend           dx
+[2026-12-11 05:32:58.472] [console] [info]   large_mb          16 MiB (16777216 byte(s))
+[2026-12-11 05:32:58.472] [console] [info]   staging_mb        64 MiB (67108864 byte(s))
+[2026-12-11 05:32:58.472] [console] [info]   frag_count        1024
+[2026-12-11 05:32:58.472] [console] [info]   small_files       256
+[2026-12-11 05:32:58.472] [console] [info]   strict_count      128
+[2026-12-11 05:32:58.472] [console] [info]   rounds            1
+[2026-12-11 05:32:58.472] [console] [info]   warmup            0
+[2026-12-11 05:32:58.472] [console] [info]   direction         download
+[2026-12-11 05:32:58.472] [console] [info]   upload file route (requested)Legacy
+[2026-12-11 05:32:58.472] [console] [info]   download file route (requested)Auto
+[2026-12-11 05:32:58.472] [console] [info]   supports_gdeflate yes
+[2026-12-11 05:32:58.472] [console] [info]   supports_download yes
+[2026-12-11 05:32:58.472] [console] [info]   download hw-directno
+[2026-12-11 05:32:58.472] [console] [info]   native file downloadno
+[2026-12-11 05:32:58.472] [console] [info]   upload host-stagedno
+[2026-12-11 05:32:58.472] [console] [info]   native-effect gateNOT ESTABLISHED: this backend reports no native file route (supports_native_file_download/upload), so there is no native row and no zero-counter proof of a native path
+[2026-12-11 05:32:58.472] [console] [info]   temp dir          C:\Users\vip\AppData\Local\Temp\luisa_dstorage_bench
+[2026-12-11 05:32:58.472] [console] [info]   verification      on
+[2026-12-11 05:32:58.472] [console] [info]   csv metadata      extended
+[2026-12-11 05:32:58.472] [console] [info]   cache mode (requested)warm
+[2026-12-11 05:32:58.472] [console] [info]   cache mode (effective)warm-page-cache
+[2026-12-11 05:32:58.472] [console] [info]   schedule (requested)default
+[2026-12-11 05:32:58.472] [console] [info]   download staging  16 MiB
+[2026-12-11 05:32:58.472] [console] [info]   chunk size        4096 KiB
+[2026-12-11 05:32:58.472] [console] [info]   ring slots        4
+[2026-12-11 05:32:58.472] [console] [info]   append reservations4
+[2026-12-11 05:32:58.472] [console] [info]   flush on completionoff
+[2026-12-11 05:32:58.472] [console] [info]   stage trace       off
+[2026-12-11 05:32:58.472] [console] [info]   case filters      dl_file_fixed_whole
+[2026-12-11 05:32:58.472] [console] [info]   build             release
+[2026-12-11 05:32:58.472] [console] [info]   budget readback   1 MiB (requested)
+[2026-12-11 05:32:58.472] [console] [info]   budget device stg derive: --download-staging-mb / --staging-mb / reported
+[2026-12-11 05:32:58.472] [console] [info]   budget pinned     41943040 byte(s) (derived:geometry)
+[2026-12-11 05:32:58.472] [console] [info]   budget op depth   derive: --download-queue-capacity / reported capacity / slots
+[2026-12-11 05:32:58.472] [console] [info]   budget workers    derive: --io-threads / reported worker count
+[2026-12-11 05:32:58.472] [console] [info]   budget evidence   readback=counter:peak_readback_bytes;pinned=harness-accounting(backend-peak-pinned=descriptive-only);device_staging=geometry:staging_buffer_size(peak-device-staging-bytes=descriptive-only);slots=geometry:ring-slots;depth=counter:peak_operation_depth;workers=geometry:io_threads(peak-worker-queue-depth=descriptive-only)
+[2026-12-11 05:32:58.472] [console] [info] ===========================================================================================
+[2026-12-11 05:32:58.493] [console] [info] Download stream route: type = Download, ring = 4 slot(s), chunk = 4194304 byte(s), budget = 16777216 byte(s), queue capacity = 16, io threads = 8.
+[2026-12-11 05:32:58.493] [console] [info] Download budgets: readback <= 1048576 byte(s) (requested), device staging <= 16777216 byte(s) (derived:max(request,geometry)), pinned <= 41943040 byte(s) (derived:geometry), slots <= 4 (derived:max(request,geometry)), operation depth <= 16 (derived:geometry), workers <= 8 (derived:geometry).
+[2026-12-11 05:32:58.493] [console] [info] Download workloads: 16 MiB payload each, 4194304 guard byte(s), 1 round(s) + 0 warmup.
+[2026-12-11 05:32:58.493] [console] [info] Case                          |Source|Pattern                   |  Reqs|   ReqSize| TotalMiB| First(ms)|   Min(ms)|   Med(ms)|  Mean(ms)|   Max(ms)| Med(GB/s)|       Req/s| Verify
+[2026-12-11 05:32:58.493] [console] [info] -----------------------------------------------------------------------------------------------------------------------------------------------------------
+[2026-12-11 05:32:58.561] [console] [warning] download workload "dl_file_fixed_whole": a declared resource budget was exceeded (readback=violated(16777216>1048576)); the row is not gate-eligible and the run fails.
+[2026-12-11 05:32:58.561] [console] [info] dl_file_fixed_whole           |device|file fixed whole          |     1|  16777216|   16.000|    17.947|    17.947|    17.947|    17.947|    17.947|      0.93|        55.7|     ok
+[2026-12-11 05:32:58.561] [console] [info] -----------------------------------------------------------------------------------------------------------------------------------------------------------
+[2026-12-11 05:32:58.566] [console] [info] Removed the temporary directory "C:\Users\vip\AppData\Local\Temp\luisa_dstorage_bench".
+[2026-12-11 05:32:58.566] [console] [warning] 1 case(s) exceeded a declared resource budget. A bounded run may not exceed its own declared maximum, so this recording is not an acceptance result (see `budget_status` of the rows).
+[2026-12-11 05:32:58.566] [console] [info] Resource budgets: harness/reference pinned 0.000 MiB (0 byte(s)), 1 violation(s), 0 row(s) with an unverifiable maximum.
+[2026-12-11 05:32:58.566] [console] [info] Native-effect gate: NOT ESTABLISHED - none of the 1 measured row(s) reports a registered native stream, so this recording contains no native route and no zero-counter proof of one (counter_d2h_bytes = 0 without a valid mask means "not reported").
+[2026-12-11 05:32:58.566] [console] [warning] DStorage benchmark FAILED: at least one case did not reproduce its source data, or a requested diagnostic control did not take effect (see the warnings above).

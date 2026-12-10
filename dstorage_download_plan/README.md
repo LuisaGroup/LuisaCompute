@@ -2,7 +2,7 @@
 
 Status and scope
 
-Implementation in progress, phase by phase, in supervised increments. The documents in this directory remain the design of record, but the source tree is now changing as the phases land, so this section records what has actually been implemented and what is still design only.
+Implementation phases 01-07 have landed in sequential commits. The early sections below preserve phase-by-phase snapshots; the current correctness record is in 06_rollout_evidence.md and the qualified performance status is in 07_performance_evidence.md. Functional download support is implemented on DX, Vulkan and CUDA, but native CUDA file I/O remains unavailable and not every performance acceptance gate passed.
 
 Implemented so far -- phase 1, the cross-cutting stream-direction foundation:
 
@@ -24,7 +24,9 @@ Implemented so far -- phase 2, the public API slice and its shared frontend stat
 
 Still design only, i.e. not implemented by phase 2: reservation at submission, growth-sequence ordering, zero-fill execution, commit publication (`commit(frontier_after)` is a monotone publish primitive only - the coordinator that calls it after every predecessor is plan 02), receipt completion and flush ordering inside a backend (the frontend primitives exist and are tested, nothing calls them yet); `create_file()` in any backend, so writable and zero-length writable files still return invalid handles in practice; the backend `query_stream_info_handle()` / `query_file_info_handle()` reports, `Auto` route/coherence diagnostics, per-file alignment proofs and the CUDA OS-file-identity guard; write-command scheduling, validation and hazard tracking, `UnorderedDestinations` enforcement, sparse-tile copies, `HostImageCopy` execution and multi-subresource downloads; the CUDA cuFile/native upload migration; the CUDA bounded positional-read upload ring and DX's staged upload route (so forced upload `HostStaged` stays rejected there); the DX/Vulkan/CUDA download engines; the benchmark expansion; and rollout/performance work. Those arrive with the phases below.
 
-*(Phase-06 update: these items have since landed - the DX/Vulkan/CUDA download engines in the preceding commits, and the CUDA bounded positional-read upload ring, the validation fixes, the benchmark expansion, the tutorial and the rollout evidence in the current working tree. The paragraph above is kept as the phase-2 snapshot; see [06_testing_and_rollout.md](06_testing_and_rollout.md) and [06_rollout_evidence.md](06_rollout_evidence.md).)*
+(Phase-06 update: these items have since landed - the DX/Vulkan/CUDA download engines in the preceding commits, and the CUDA bounded positional-read upload ring, the validation fixes, the benchmark expansion, the tutorial and the rollout evidence in phase-06 commit 9a6d4e24e. The paragraph above is kept as the phase-2 snapshot; see 06_testing_and_rollout.md (06_testing_and_rollout.md) and 06_rollout_evidence.md (06_rollout_evidence.md).)
+
+Phase-07 measurement and the first measured pipeline corrections are implemented: validity-masked stream counters, cold-first/percentile/trace reporting, frozen ordinary/tuned references, paired A/B statistics, real backend serial/delay controls, and explicit resource-budget cells.  CUDA host consumption moved off the submitter, Vulkan driver submission moved out of the publication lock, and DX credits can retire before ordered head publication.  This is not a blanket performance sign-off: the executed gate table in 07_performance_evidence.md (07_performance_evidence.md) records DX's missed reference gate, the inconclusive DX upload MDD, missing GPU timestamps, VK/CUDA same-stream HOL limits and unavailable native cuFile.  Raw recordings are under baselines/phase07/ (baselines/phase07/).
 
 The work extends the existing DStorageExt in include/luisa/backends/ext/; it does not add a parallel extension. The expanded scope covers device-to-host/file downloads, growing and append-only file output, sparse-tile downloads where the resource foundation exists, native CUDA upload migration, and systematic pipeline optimization on DX, Vulkan, and CUDA.
 
@@ -72,7 +74,8 @@ Direction is part of the stream contract: upload and download streams are compos
 - [04_vulkan_backend.md](04_vulkan_backend.md): Vulkan readback, host imports, sparse tile copies, asynchronous file output, and growth coordination.
 - [05_directx_backend.md](05_directx_backend.md): D3D12 readback, `CopyTiles`, overlapped writes, append/growth, and host-signaled events.
 - [06_testing_and_rollout.md](06_testing_and_rollout.md): implementation stages, XMake/test/debug workflows, correctness coverage, and rollout gates.
-- [07_performance_optimization.md](07_performance_optimization.md): benchmark expansion, pipeline-bubble diagnosis, backend optimizations, and performance acceptance criteria.
+- 07_performance_optimization.md (07_performance_optimization.md): benchmark expansion, pipeline-bubble diagnosis, backend optimizations, and performance acceptance criteria.
+- 07_performance_evidence.md (07_performance_evidence.md): implemented phase-07 changes, raw-evidence layout, correctness runs, paired statistics, experiment decisions and explicit unmet gates.
 
 ## Non-goals after the expanded scope
 
