@@ -1145,7 +1145,7 @@ public:
                 .storage = storage,
                 .tile_offset = {tile_offset.x, tile_offset.y, 0u},
                 .tile_count = {tile_count.x, tile_count.y, 1u}},
-            uint3{shape.x, shape.y, 1u});
+            uint3{shape.x, shape.y, 1u}, image.tile_size_bytes());
         return view;
     }
 
@@ -1178,7 +1178,7 @@ public:
                 .storage = storage,
                 .tile_offset = {tile_offset.x, tile_offset.y, tile_offset.z},
                 .tile_count = {tile_count.x, tile_count.y, tile_count.z}},
-            volume.tile_size());
+            volume.tile_size(), volume.tile_size_bytes());
         return view;
     }
 
@@ -1297,12 +1297,14 @@ private:
     }
 
     void _set_sparse_source(DStorageReadCommand::SparseTileRequest request,
-                            uint3 tile_shape) noexcept {
-        // The existing sparse read/upload contract is a hard-coded 64 KiB tile
-        // stride; a backend whose native sparse block size differs (Vulkan)
-        // reports its own value through `DStorageSparseTileLayout` when it
-        // implements sparse downloads.
-        auto tile_size_bytes = dstorage_sparse_tile_size;
+                            uint3 tile_shape, size_t tile_size_bytes) noexcept {
+        // The output stride of one tile is the *resource's own* tile size, which the
+        // caller reads from `SparseImage::tile_size_bytes()` /
+        // `SparseVolume::tile_size_bytes()`: 64 KiB on DX and the driver-reported
+        // sparse block size on Vulkan.  A resource that reports no tile size cannot
+        // describe a packed output, so the historical 64 KiB contract is kept (and
+        // the backend then has to match it or reject the request).
+        if (tile_size_bytes == 0u) { tile_size_bytes = dstorage_sparse_tile_size; }
         _set_source(DStorageWriteCommand::SparseTileSource{
             .request = request,
             .tile_shape = {tile_shape.x, tile_shape.y, tile_shape.z},

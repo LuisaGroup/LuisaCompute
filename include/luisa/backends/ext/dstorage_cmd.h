@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <limits>
 
@@ -181,11 +182,48 @@ enum class DStorageTextureLayout : uint8_t {
 inline constexpr size_t dstorage_sparse_tile_size = 64u * 1024u;
 
 /// Tight (unpadded) row pitch of one source row of `width` texels, i.e. the
-/// pitch of a block row for BC/ASTC storage.
-[[nodiscard]] constexpr size_t dstorage_texture_tight_row_pitch(
-    PixelStorage storage, uint width) noexcept {
-    return pixel_storage_size(storage, uint3{width, 1u, 1u});
-}
+  /// pitch of a block row for BC/ASTC storage.
+  [[nodiscard]] constexpr size_t dstorage_texture_tight_row_pitch(
+      PixelStorage storage, uint width) noexcept {
+      return pixel_storage_size(storage, uint3{width, 1u, 1u});
+  }
+
+  /// Pure predicate: is one image-to-buffer copy region legal under a queue
+  /// family's `VkQueueFamilyProperties::minImageTransferGranularity`?
+  ///
+  /// Vulkan requires the transfer granularity of the *queue family that executes
+  /// the copy* to divide the region offset on every axis, and to divide the region
+  /// extent on every axis unless the region reaches the edge of the mip level on
+  /// that axis (the mip-edge exception); a violation is an invalid copy
+  /// (VUID-VkBufferImageCopy2-imageOffset-07738) with undefined results.  The
+  /// granularity is expressed in texels for an uncompressed format and in texel
+  /// *blocks* for a block-compressed one, which is why `block_size` (see
+  /// `dstorage_texture_block_size`) is part of the check.
+  ///
+  /// `granularity` of `{1, 1, 1}` accepts everything.  A granularity component of
+  /// `0` (an unusable/unknown value) accepts nothing on that axis: the caller has
+  /// to treat the route as unproven rather than issuing an invalid copy.
+  [[nodiscard]] constexpr bool dstorage_image_transfer_granularity_is_legal(
+      uint3 granularity, uint3 block_size,
+      uint3 region_offset, uint3 region_size, uint3 mip_size) noexcept {
+      auto const g = std::array<uint32_t, 3u>{granularity.x, granularity.y, granularity.z};
+      auto const b = std::array<uint32_t, 3u>{block_size.x == 0u ? 1u : block_size.x,
+                                             block_size.y == 0u ? 1u : block_size.y,
+                                             1u};
+      auto const o = std::array<uint64_t, 3u>{region_offset.x, region_offset.y, region_offset.z};
+      auto const s = std::array<uint64_t, 3u>{region_size.x, region_size.y, region_size.z};
+      auto const m = std::array<uint64_t, 3u>{mip_size.x, mip_size.y, mip_size.z};
+      for (auto axis = 0u; axis < 3u; axis++) {
+          if (g[axis] == 1u) { continue; }
+          if (g[axis] == 0u) { return false; }
+          auto const unit = static_cast<uint64_t>(b[axis]);
+          if ((o[axis] / unit) % g[axis] != 0u) { return false; }
+          if ((s[axis] / unit) % g[axis] != 0u && o[axis] + s[axis] != m[axis]) {
+              return false;
+          }
+      }
+      return true;
+  }
 
 /// Row pitch (in bytes) of a texture source for `width` texels under `layout`.
 /// `custom_row_pitch` is only consulted for `DStorageTextureLayout::Custom`
@@ -711,6 +749,15 @@ enum class DStorageWriteBatchFlags : uint32_t {
 /// not a texel region.  The raw output has no header, so a caller must keep this
 /// record next to the bytes: it is the only description of the packed order and
 /// stride, and it is not a universal cross-backend file format.
+///
+/// Intra-tile layout (canonical, backend independent): a tile is stored at the
+/// *native* tile-shape pitch, i.e. row `r` of slice `s` starts at
+/// `(s * tile_shape.y + r) * dstorage_texture_tight_row_pitch(storage,
+/// tile_shape.x)` bytes inside the tile's `tile_size_bytes` slot.  An edge tile
+/// only *fills* the texels inside the mip level; every texel outside the clipped
+/// extent - the row remainder, the rest of the tile rows and every byte up to
+/// `tile_size_bytes` - is zero, so a consumer that knows only `tile_shape` and
+/// `tile_size_bytes` can decode the whole box without knowing the mip size.
 struct DStorageSparseTileLayout {
     /// Pixel storage of the source resource.
     PixelStorage storage{PixelStorage::BYTE1};

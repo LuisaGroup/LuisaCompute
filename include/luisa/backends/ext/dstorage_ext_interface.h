@@ -758,16 +758,28 @@ struct DStorageStreamInfo {
     /// True when the stream has a registered native download stream of its own.
     /// Never inferred from `native_upload_stream_registered`: the two
     /// directions register independently even for the same file.
-    bool native_download_stream_registered{false};
-    size_t effective_download_staging_buffer_size{0u};
-    uint32_t effective_download_queue_capacity{0u};
-    size_t effective_download_chunk_size{0u};
-    uint32_t effective_download_ring_slots{0u};
-    /// Worker threads this stream's IO engine actually uses (0 = not reported /
-    /// worker-free path).  Never silently overrides the process-wide
-    /// `DStorageConfig::io_threads` budget.
-    uint32_t effective_io_threads{0u};
-};
+bool native_download_stream_registered{false};
+      size_t effective_download_staging_buffer_size{0u};
+      uint32_t effective_download_queue_capacity{0u};
+      size_t effective_download_chunk_size{0u};
+      uint32_t effective_download_ring_slots{0u};
+      /// Worker threads this stream's IO engine actually uses (0 = not reported /
+      /// worker-free path).  Never silently overrides the process-wide
+      /// `DStorageConfig::io_threads` budget.
+      uint32_t effective_io_threads{0u};
+      /// Bytes of the *upload* staging ring this stream actually allocated
+      /// (`0` when the backend has no upload ring - i.e. on a download stream,
+      /// whose readback ring is reported through
+      /// `effective_download_staging_buffer_size` - or does not report it).  This
+      /// is the geometry a `DStorageConfig::staging_buffer_size` /
+      /// `DStorageStreamOption::staging_buffer_size` resolves to, i.e. the value a
+      /// caller can compare against its request.
+      ///
+      /// Appended after every pre-existing field, exactly like the other fields
+      /// this phase added, so no positional aggregate initialiser of an older
+      /// caller can shift.
+      size_t effective_staging_buffer_size{0u};
+  };
 
 /// Route and access state of one `DStorageFile`, reported by
 /// `DStorageExt::query_file_info()`.

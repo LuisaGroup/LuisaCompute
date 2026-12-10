@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -72,10 +74,49 @@ struct SparseResidencyMapping {
 [[nodiscard]] const char *sparse_residency_registry_status_name(
     SparseResidencyRegistryStatus status) noexcept;
 
+/// A read-only residency *lease* of one image box.
+///
+/// A sparse-tile download proves its tiles are mapped at submission time, but the GPU
+/// reads them later, so the proof has to survive until the copy's fence completed -
+/// otherwise a later `unmap_tile()` could release exactly the tiles the GPU is still
+/// reading.  The lease is that proof:
+///
+///  * it is acquired under the registry lock *together with* the residency check, so
+///    no map/unmap can commit between the proof and the lease;
+///  * every `Transaction::commit()` waits for all leases to drain before it replaces
+///    the state, so a queued unmap blocks until the GPU consumed the tiles;
+///  * it is released from *any* thread (the fence-completion thread), which a
+///    `std::unique_lock`-carrying transaction cannot do, and it holds no lock of its
+///    own, so it can never deadlock against the stream's submission paths.
+class SparseResidencyReadLease {
+    friend class SparseResidencyRegistry;
+
+private:
+    SparseResidencyRegistry *_registry{nullptr};
+
+    explicit SparseResidencyReadLease(SparseResidencyRegistry &registry) noexcept
+        : _registry{&registry} {}
+
+public:
+    SparseResidencyReadLease(SparseResidencyReadLease const &) = delete;
+    SparseResidencyReadLease &operator=(SparseResidencyReadLease const &) = delete;
+    SparseResidencyReadLease(SparseResidencyReadLease &&) noexcept = delete;
+    SparseResidencyReadLease &operator=(SparseResidencyReadLease &&) noexcept = delete;
+    ~SparseResidencyReadLease() noexcept { release(); }
+    /// True when the lease still holds the registry's read count.
+    [[nodiscard]] bool active() const noexcept { return _registry != nullptr; }
+    /// Ends the lease; safe from any thread.  Ownership is shared and immutable,
+    /// so a lease can be released by a GPU-completion callback without holding
+    /// the submitting stream's lock.
+    void release() noexcept;
+};
+
 // Device-wide ownership registry for sparse bindings. Transactions retain the
 // registry lock through native queue submission, so validation and commit form
 // one serializable operation across every stream on the Device.
 class SparseResidencyRegistry {
+    friend class SparseResidencyReadLease;
+
 private:
     struct State {
         std::unordered_set<uint64_t> heaps;
@@ -85,6 +126,11 @@ private:
 
     mutable std::mutex _mutex;
     State _state;
+    /// Read-only leases currently alive (see `SparseResidencyReadLease`).  Guarded by
+    /// `_reader_mutex`; a `Transaction::commit()` drains it before it publishes.
+    mutable std::mutex _reader_mutex;
+    mutable std::condition_variable _reader_cv;
+    mutable uint32_t _active_readers{0u};
 
 public:
     class Transaction {
@@ -134,6 +180,18 @@ public:
             SparseImageResidencyBox const &box) noexcept;
         [[nodiscard]] SparseResidencyRegistryResult commit() noexcept;
         [[nodiscard]] auto result() const noexcept { return _result; }
+        /// True when `resource` is a registered image resource and every texel of
+        /// `box` is covered by a committed image mapping of the *candidate* state this
+        /// transaction holds the registry lock on.
+        ///
+        /// This is the "is this box provably resident *right now*" query a reader
+        /// (a sparse-tile download) needs: because the transaction keeps the registry
+        /// lock, no map/unmap can commit between this check and a submission issued
+        /// while the transaction is alive, and an unmapped or unknown range answers
+        /// `false` instead of being read as arbitrary image contents.
+        [[nodiscard]] bool image_is_fully_mapped(
+            uint64_t resource,
+            SparseImageResidencyBox const &box) const noexcept;
     };
 
     SparseResidencyRegistry() noexcept = default;
@@ -154,6 +212,16 @@ public:
         uint64_t resource) noexcept;
 
     [[nodiscard]] Transaction begin_transaction() noexcept;
+    /// Acquire a read-only residency lease of `box` on `resource`.
+    ///
+    /// The residency check and the lease are one step under the registry lock, so a
+    /// concurrent commit cannot slip in between.  Returns `nullptr` when the box is not
+    /// provably mapped (the caller fails closed).  The returned lease may be released
+    /// from any thread, which is what lets a GPU-copy publication worker end it after
+    /// the copy's fence completed.
+    [[nodiscard]] std::shared_ptr<SparseResidencyReadLease>
+    acquire_image_read_lease(uint64_t resource,
+                             SparseImageResidencyBox const &box) noexcept;
     [[nodiscard]] std::vector<SparseResidencyMapping>
     mapping_snapshot() const noexcept;
     [[nodiscard]] bool contains_heap(uint64_t heap) const noexcept;

@@ -530,15 +530,28 @@ Event::~Event() {
         // and is still executing `_finished_event.notify_all()` under `_event_mtx`.
         std::lock_guard lck(_event_mtx);
     }
-    _host_wait(_signaled_event.load(std::memory_order_relaxed));
+    // The final wait and the semaphore destruction must be *one* critical section
+    // against a concurrent deferred signal.  A deferred signal (`Stream::signal`, and
+    // the DirectStorage publication worker) signals under `token->mtx`, so:
+    //   * clearing `token->evt` first stops any signal that would start now, and
+    //   * waiting for `_signaled_event` *after* the clear covers a signal that already
+    //     started (its `_signal` bumped the counter before returning).
+    // Sampled before taking the lock (the previous order), the counter could miss a
+    // signal issued inside that window, and the timeline semaphore was then destroyed
+    // while a submitted batch still signalled it
+    // (VUID-vkDestroySemaphore-semaphore-05149).
+    std::unique_lock<std::mutex> token_lck;
     if (_wait_token) {
-        std::lock_guard token_lck{_wait_token->mtx};
+        token_lck = std::unique_lock<std::mutex>{_wait_token->mtx};
         _wait_token->evt = nullptr;
     }
+    _host_wait(_signaled_event.load(std::memory_order_relaxed));
     // A batch that only waited on this timeline still refers to the semaphore until
     // it retires, so every queued wait submission has to be drained first: a
     // semaphore may only be destroyed once all submitted batches that refer to it
-    // have completed execution (VUID-vkDestroySemaphore-semaphore-05149).
+    // have completed execution (VUID-vkDestroySemaphore-semaphore-05149).  The fences
+    // are drained under the token lock as well, so no wait can be recorded for this
+    // timeline while they are destroyed.
     _reap_wait_fences(true);
     vkDestroySemaphore(device()->logic_device(), _semaphore, Device::alloc_callbacks());
 }

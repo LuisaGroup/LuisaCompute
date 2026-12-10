@@ -1,4 +1,8 @@
 #include "dstorage_ext.h"
+// The frontend control block (`DStorageFileControl`) and the append receipt are only
+// forward declared in the backend header, so the growth coordinator needs the
+// complete types here.
+#include <luisa/backends/ext/dstorage_ext.hpp>
         // The shared Microsoft-compatible GDeflate 1.0 codec: the fallback decodes
         // (and produces) exactly the wire format `dstorage.dll` uses.
         #include "../common/dstorage_gdeflate_cpu.h"
@@ -114,6 +118,24 @@ constexpr size_t kDefaultSlotSize = 4ull << 20;
 constexpr size_t kSlotAlignment = 4096u;
 // Staging budget when the caller passes `staging_buffer_size == 0`.
 constexpr size_t kDefaultStagingBudget = 32ull << 20;
+// Download readback ring: an independent budget (a device-to-host staging ring is
+// filled by the GPU and drained by the OS I/O, so it is sized - and bounded - on its
+// own), a 4 MiB chunk (one chunk is one queue submission, i.e. one DMA burst that
+// still pipelines with the host stage of the previous chunk) and four slots by
+// default, which is enough to overlap the copy of chunk N+1 with the file write of
+// chunk N without turning the ring into a memory hog.
+constexpr size_t kDefaultDownloadBudget = 32ull << 20;
+constexpr size_t kDefaultDownloadChunk = 4ull << 20;
+constexpr size_t kMinDownloadChunk = 4096u;
+constexpr size_t kDefaultDownloadSlots = 4u;
+// Documented clamps of the download ring geometry.  A caller-supplied
+// `download_staging_buffer_size` / `download_chunk_size` is a *request*: the ring
+// never allocates outside the value reported back through
+// `DStorageStreamInfo`, and a hostile geometry (`SIZE_MAX`, or a chunk larger than
+// the budget) resolves to these bounds instead of overflowing the slot count.
+constexpr size_t kMaxDownloadChunk = 64ull << 20;
+constexpr size_t kMaxDownloadBudget = 1ull << 30;
+constexpr uint32_t kMaxDownloadQueueCapacity = 4096u;
 // Busy-poll window of `VkDStorageStream::_wait_timeline_sem` /
 // `_wait_marker_or_timeline`, in microseconds.  A
 // timeline query costs ~1 us, a block/wakeup pair on Windows costs ~20-50 us, and
@@ -137,9 +159,16 @@ constexpr size_t kSlotKbMax = 16384u;
 // overlap host fill with DMA at all).
 constexpr size_t kMaxCachedRingBytes = 16ull << 20;
 
-[[nodiscard]] constexpr size_t align_up(size_t value, size_t alignment) noexcept {
-    return (value + (alignment - 1u)) & ~(alignment - 1u);
-}
+/// Round `value` up to a multiple of `alignment` (a power of two), saturating at
+    /// the largest representable multiple instead of wrapping.  A hostile geometry
+    /// (`SIZE_MAX` bytes / chunk) must never turn into a division by zero or an
+    /// allocation outside the documented clamps.
+    [[nodiscard]] constexpr size_t align_up(size_t value, size_t alignment) noexcept {
+        auto const room = std::numeric_limits<size_t>::max() - (alignment - 1u);
+        return value > room
+                   ? (std::numeric_limits<size_t>::max() & ~(alignment - 1u))
+                   : (value + (alignment - 1u)) & ~(alignment - 1u);
+    }
 
 // Escape hatch of the direct transfer engine, in the style of the backend's other
 // `LUISA_VK_*` knobs: `LUISA_VK_DSTORAGE_DIRECT=0` keeps the historical
@@ -469,7 +498,7 @@ void VkImportedHostBuffer::reset() noexcept {
 }
 
 bool VkImportedHostBuffer::try_import(Device *device, const void *ptr, size_t size_bytes,
-                                      bool is_file_mapping) noexcept {
+                                      bool is_file_mapping, bool writable) noexcept {
     reset();
     if (!host_import_enabled_from_env() || device == nullptr ||
         !device->external_memory_host_enabled() || ptr == nullptr || size_bytes == 0u ||
@@ -519,7 +548,13 @@ bool VkImportedHostBuffer::try_import(Device *device, const void *ptr, size_t si
     buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     buffer_info.pNext = &external_info;
     buffer_info.size = static_cast<VkDeviceSize>(aligned_size);
-    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    // A `Download`/`Bidirectional` range is a legal `vkCmdCopyBuffer` *destination*
+    // only when the imported buffer was created with TRANSFER_DST
+    // (VUID-vkCmdCopyBuffer-dstBuffer-00032); an upload source keeps the exact
+    // previous mask.
+    buffer_info.usage = static_cast<VkBufferUsageFlags>(
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        (writable ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0u));
     buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer buf = VK_NULL_HANDLE;
     if (vkCreateBuffer(vk_device, &buffer_info, Device::alloc_callbacks(), &buf) != VK_SUCCESS) {
@@ -937,15 +972,22 @@ CopyWorkerPool::~CopyWorkerPool() noexcept {
 // ---------------------------------------------------------------------------
 
 VkDStoragePinnedMemory::VkDStoragePinnedMemory(
-    Device *device, const void *ptr, size_t size_bytes) noexcept
-    : _host_ptr{static_cast<const std::byte *>(ptr)}, _size_bytes{size_bytes} {
-    (void)_imported.try_import(device, ptr, size_bytes, /*is_file_mapping=*/false);
+    Device *device, const void *ptr, size_t size_bytes,
+    DStorageHostMemoryUsage usage) noexcept
+    : _host_ptr{static_cast<const std::byte *>(ptr)}, _size_bytes{size_bytes},
+      _usage{usage} {
+    // The role decides the import's usage mask: only a `Download`/`Bidirectional`
+    // range is imported with `TRANSFER_DST`, so a write destination always has a
+    // legally writable `VkBuffer` behind it (a caller that pins a `const` range for
+    // upload can never import it for writing).
+    (void)_imported.try_import(device, ptr, size_bytes, /*is_file_mapping=*/false,
+                               dstorage_host_memory_is_cpu_readable(usage));
 }
 
 VkDStoragePinnedMemory::VkDStoragePinnedMemory(
     Device *device, size_t size_bytes,
     const DStorageHostMemoryOption &option) noexcept
-    : _size_bytes{size_bytes} {
+    : _size_bytes{size_bytes}, _usage{option.usage} {
     // A backend-owned host range is a host-visible `VkBuffer`, so it is natively
     // DMA-ready on the transfer queue: no `VK_EXT_external_memory_host` import
     // and no CPU staging copy are involved at all.
@@ -953,10 +995,14 @@ VkDStoragePinnedMemory::VkDStoragePinnedMemory(
     // `write_combined` asks for memory the CPU only ever writes, which is what
     // the VMA `kUpload` (write-combined / uncached) type is for; the default is
     // plain cached host memory (`kHostCachedUpload`), which the CPU can also
-    // read back cheaply.
+    // read back cheaply.  A `Download`/`Bidirectional` range additionally carries
+    // `VK_BUFFER_USAGE_TRANSFER_DST_BIT`, because that is the role it will be used
+    // in; an `Upload` range keeps its exact previous usage mask.
     auto access = option.write_combined ? AccessType::kUpload
                                         : AccessType::kHostCachedUpload;
-    auto upload = vstd::make_unique<UploadBuffer>(device, size_bytes, access);
+    auto const download_destination = dstorage_host_memory_is_cpu_readable(option.usage);
+    auto upload = vstd::make_unique<UploadBuffer>(device, size_bytes, access,
+                                                 download_destination);
     if (upload == nullptr || upload->mapped_ptr() == nullptr ||
         upload->vk_buffer() == VK_NULL_HANDLE) [[unlikely]] {
         LUISA_WARNING("Vulkan DirectStorage fallback could not allocate {} byte(s) of "
@@ -973,6 +1019,9 @@ VkBuffer VkDStoragePinnedMemory::native_vk_buffer() const noexcept {
         return _owned_upload->vk_buffer();
     }
     return _imported.valid() ? _imported.vk_buffer() : VK_NULL_HANDLE;
+}
+VmaAllocation VkDStoragePinnedMemory::native_vma_allocation() const noexcept {
+    return _owned_upload != nullptr ? _owned_upload->allocation() : VK_NULL_HANDLE;
 }
 
 size_t VkDStoragePinnedMemory::native_vk_offset() const noexcept {
@@ -1040,6 +1089,12 @@ VkDStorageFile::VkDStorageFile(Device *device, luisa::string_view path,
     // straight into the staging ring, so a multi-gigabyte file never exhausts
     // the address space and never fills the OS page cache.
     constexpr size_t kMaxFullMmapBytes = 256ull * 1024ull * 1024ull;
+    _access = option.access;
+    _growth_quantum_bytes = option.growth_quantum_bytes;
+    // A writable handle is opened positionally and is *never* mapped: a `ReadWrite`
+    // file must not carry a stale whole-file read view (the plan's §7), and a mapped
+    // *writable* view would be exactly the driver-fragile import the plan defers.
+    auto const map_readable = option.access == DStorageFileAccess::ReadOnly;
 #if defined(_WIN32)
     auto wide_path = vk_utf8_to_wide_path(path);
     if (wide_path.empty()) { return; }
@@ -1051,7 +1106,12 @@ VkDStorageFile::VkDStorageFile(Device *device, luisa::string_view path,
     if (option.sequential_access && !option.bypass_os_cache) {
         flags |= FILE_FLAG_SEQUENTIAL_SCAN;
     }
-    auto handle = CreateFileW(wide_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+    // `FILE_SHARE_WRITE` is required for a writable handle: the download engine
+    // writes through this very handle while a second handle of the same OS file may
+    // legitimately exist (the test suite checks exactly that).
+    auto const desired_access = map_readable ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE);
+    auto handle = CreateFileW(wide_path.c_str(), desired_access,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE,
                               nullptr, OPEN_EXISTING, flags, nullptr);
     if (handle == INVALID_HANDLE_VALUE) { return; }
     LARGE_INTEGER size{};
@@ -1060,14 +1120,23 @@ VkDStorageFile::VkDStorageFile(Device *device, luisa::string_view path,
         return;
     }
     _file_handle = handle;
-    _size_bytes = static_cast<size_t>(size.QuadPart);
-    if (_size_bytes == 0u) {
+    _size_bytes.store(static_cast<size_t>(size.QuadPart), std::memory_order_relaxed);
+    _committed_frontier.store(_size_bytes.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+    _reserved_frontier = _committed_frontier.load(std::memory_order_relaxed);
+    _prepared_physical_size = _reserved_frontier;
+    if (!map_readable) {
+        // Writable: positional reads/writes only, no mapping at all.
+        _streaming = true;
+        return;
+    }
+    if (_size_bytes.load(std::memory_order_relaxed) == 0u) {
         // Nothing to map: the handle alone keeps the (empty) file open, which is
         // what `open_file_handle` reports as an unusable file.
         return;
     }
     if (!option.allow_full_mmap &&
-        (_size_bytes > kMaxFullMmapBytes || option.bypass_os_cache)) {
+        (_size_bytes.load(std::memory_order_relaxed) > kMaxFullMmapBytes || option.bypass_os_cache)) {
         _streaming = true;
         return;
     }
@@ -1084,7 +1153,7 @@ VkDStorageFile::VkDStorageFile(Device *device, luisa::string_view path,
     _file_mapping = mapping;
     _mapped_data = static_cast<const std::byte *>(view);
 #else
-    auto fd = ::open(_path.c_str(), O_RDONLY);
+    auto fd = ::open(_path.c_str(), map_readable ? O_RDONLY : O_RDWR);
     if (fd < 0) { return; }
     struct stat st{};
     if (::fstat(fd, &st) != 0 || st.st_size < 0) {
@@ -1092,31 +1161,101 @@ VkDStorageFile::VkDStorageFile(Device *device, luisa::string_view path,
         return;
     }
     _file_handle = reinterpret_cast<void *>(static_cast<std::intptr_t>(fd));
-    _size_bytes = static_cast<size_t>(st.st_size);
+    _size_bytes.store(static_cast<size_t>(st.st_size), std::memory_order_relaxed);
+    _committed_frontier.store(_size_bytes.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+    _reserved_frontier = _committed_frontier.load(std::memory_order_relaxed);
+    _prepared_physical_size = _reserved_frontier;
     if (option.sequential_access) {
         // Advisory only (and unavailable on some filesystems): ignore the result.
         (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
     }
-    if (_size_bytes == 0u) { return; }
+    if (!map_readable) {
+        _streaming = true;
+        return;
+    }
+    if (_size_bytes.load(std::memory_order_relaxed) == 0u) { return; }
     if (!option.allow_full_mmap &&
-        (_size_bytes > kMaxFullMmapBytes || option.bypass_os_cache)) {
+        (_size_bytes.load(std::memory_order_relaxed) > kMaxFullMmapBytes || option.bypass_os_cache)) {
         // Streaming mode: keep the descriptor, map nothing.
         _streaming = true;
         return;
     }
-    auto mapping = ::mmap(nullptr, _size_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    auto mapping = ::mmap(nullptr, _size_bytes.load(std::memory_order_relaxed),
+                          PROT_READ, MAP_PRIVATE, fd, 0);
     if (mapping == MAP_FAILED) {
         // Keep the descriptor: every read falls back to positional `pread`.
         return;
     }
     _mapped_data = static_cast<const std::byte *>(mapping);
-#endif
     if (_mapped_data != nullptr) {
         // Zero-copy import of the read-only mapping; a refusal just keeps the
         // staging ring path, so the result is deliberately ignored.
-        (void)_imported.try_import(device, _mapped_data, _size_bytes,
-                                   /*is_file_mapping=*/true);
+        (void)_imported.try_import(device, _mapped_data,
+                                   _size_bytes.load(std::memory_order_relaxed),
+                                   /*is_file_mapping=*/true, /*writable=*/false);
     }
+#endif
+}
+
+VkDStorageFile::VkDStorageFile(Device *, luisa::string_view path,
+                               size_t initial_size_bytes,
+                               const DStorageFileCreateOption &option) noexcept {
+    _path = luisa::string{path};
+    _access = DStorageFileAccess::WriteOnly;
+    _growth_quantum_bytes = option.growth_quantum_bytes;
+    // A created output is never mapped and never imported: every byte reaches it
+    // through a positional write, so nothing has to be invalidated or flushed on the
+    // host side.
+    _streaming = true;
+#if defined(_WIN32)
+    auto wide_path = vk_utf8_to_wide_path(path);
+    if (wide_path.empty()) { return; }
+    auto const flags = FILE_ATTRIBUTE_NORMAL;
+    auto handle = CreateFileW(wide_path.c_str(),
+                              GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              CREATE_ALWAYS, flags, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) { return; }
+    _file_handle = handle;
+    _size_bytes.store(0u, std::memory_order_relaxed);
+    if (!set_size(initial_size_bytes)) {
+        CloseHandle(handle);
+        _file_handle = nullptr;
+        return;
+    }
+    // Creation *is* a commit of the initial size: the file's contents are the
+    // caller-visible logical size from the very first byte.
+    _committed_frontier.store(initial_size_bytes, std::memory_order_release);
+    if (option.preallocate && initial_size_bytes != 0u) {
+        // Physical reservation *without* the privileged `SetFileValidData`: growing
+        // the allocation is enough to keep the metadata work off the write path.
+        FILE_ALLOCATION_INFO info{};
+        info.AllocationSize.QuadPart = static_cast<LONGLONG>(initial_size_bytes);
+        if (SetFileInformationByHandle(handle, FileAllocationInfo, &info,
+                                       sizeof(info))) {
+            _physical_preallocation_done.store(true, std::memory_order_release);
+        }
+        _prepared_physical_size = initial_size_bytes;
+    }
+#else
+    auto fd = ::open(_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { return; }
+    _file_handle = reinterpret_cast<void *>(static_cast<std::intptr_t>(fd));
+    _size_bytes.store(0u, std::memory_order_relaxed);
+    if (!set_size(initial_size_bytes)) {
+        ::close(fd);
+        _file_handle = nullptr;
+        return;
+    }
+    _committed_frontier.store(initial_size_bytes, std::memory_order_release);
+    if (option.preallocate && initial_size_bytes != 0u) {
+        if (::posix_fallocate(fd, 0, static_cast<off_t>(initial_size_bytes)) == 0) {
+            _physical_preallocation_done.store(true, std::memory_order_release);
+        }
+        _prepared_physical_size = initial_size_bytes;
+    }
+#endif
 }
 
 VkDStorageFile::~VkDStorageFile() noexcept {
@@ -1140,7 +1279,8 @@ VkDStorageFile::~VkDStorageFile() noexcept {
     }
 #else
     if (_mapped_data != nullptr) {
-        ::munmap(const_cast<std::byte *>(_mapped_data), _size_bytes);
+        ::munmap(const_cast<std::byte *>(_mapped_data),
+                   _size_bytes.load(std::memory_order_relaxed));
         _mapped_data = nullptr;
     }
     if (_file_handle != nullptr) {
@@ -1152,7 +1292,12 @@ VkDStorageFile::~VkDStorageFile() noexcept {
 
 bool VkDStorageFile::read(uint64_t offset, size_t size, void *dst) noexcept {
     if (_file_handle == nullptr) { return false; }
-    if (offset > _size_bytes || size > _size_bytes - offset) { return false; }
+    // Only the contiguous *published* prefix is part of the file's visible contents:
+    // a reservation that `prepare_capacity()` already made addressable (and that the
+    // OS logical size therefore covers) must not be readable before its
+    // `complete_growth()` commit.
+    auto const committed = _committed_frontier.load(std::memory_order_acquire);
+    if (offset > committed || size > committed - offset) { return false; }
     if (size == 0u) { return true; }
     if (dst == nullptr) { return false; }
     if (_mapped_data != nullptr) {
@@ -1198,6 +1343,257 @@ bool VkDStorageFile::read(uint64_t offset, size_t size, void *dst) noexcept {
     }
     return true;
 #endif
+}
+
+bool VkDStorageFile::write(uint64_t offset, size_t size, const void *src) noexcept {
+    if (_file_handle == nullptr || !writable()) { return false; }
+    if (size == 0u) { return true; }
+    if (src == nullptr) { return false; }
+    {
+        std::lock_guard lck{_growth_mtx};
+        if (offset > _reserved_frontier || size > _reserved_frontier - offset) {
+            // The growth step must have prepared capacity first: a write past the
+            // reservation would either fail short or expose uninitialised bytes.
+            return false;
+        }
+    }
+#if defined(_WIN32)
+    // Positional write through an `OVERLAPPED` offset: the handle is synchronous, so
+    // this never moves the file pointer and never resolves a shared OS cursor.
+    auto handle = static_cast<HANDLE>(_file_handle);
+    auto const *bytes = static_cast<const std::byte *>(src);
+    size_t done = 0u;
+    while (done < size) {
+        auto position = offset + done;
+        OVERLAPPED overlapped{};
+        overlapped.Offset = static_cast<DWORD>(position & 0xffffffffull);
+        overlapped.OffsetHigh = static_cast<DWORD>(position >> 32u);
+        auto slice = static_cast<DWORD>(std::min<size_t>(size - done, 0x40000000ull));
+        DWORD transferred = 0u;
+        if (WriteFile(handle, bytes + done, slice, &transferred, &overlapped) == FALSE) {
+            return false;
+        }
+        if (transferred == 0u) { return false; }
+        done += static_cast<size_t>(transferred);
+    }
+#else
+    auto fd = static_cast<int>(reinterpret_cast<std::intptr_t>(_file_handle));
+    auto const *bytes = static_cast<const std::byte *>(src);
+    size_t done = 0u;
+    while (done < size) {
+        auto transferred = ::pwrite(fd, bytes + done, size - done,
+                                    static_cast<off_t>(offset + done));
+        if (transferred < 0) {
+            if (errno == EINTR) { continue; }
+            return false;
+        }
+        if (transferred == 0) { return false; }
+        done += static_cast<size_t>(transferred);
+    }
+#endif
+    return true;
+}
+
+bool VkDStorageFile::zero_range(uint64_t offset, size_t size) noexcept {
+    if (size == 0u) { return true; }
+    // A bounded scratch buffer: the gap of a reservation is normally small, and a
+    // large one simply costs several bounded writes instead of a huge allocation.
+    constexpr size_t kScratch = 64u * 1024u;
+    auto zeros = luisa::vector<std::byte>(kScratch, std::byte{0u});
+    size_t done = 0u;
+    while (done < size) {
+        auto slice = std::min(kScratch, size - done);
+        if (!write(offset + done, slice, zeros.data())) { return false; }
+        done += slice;
+    }
+    return true;
+}
+
+bool VkDStorageFile::set_size(size_t size_bytes) noexcept {
+    if (_file_handle == nullptr) { return false; }
+    // The OS metadata operation is serialised on its own lock (`_os_mtx`), so two
+    // streams growing this handle can never interleave a truncate with the other
+    // stream's write or reservation.
+    std::lock_guard os_lock{_os_mtx};
+    auto const current = _size_bytes.load(std::memory_order_acquire);
+    if (size_bytes < current) { return false; }// never shrink a download output
+#if defined(_WIN32)
+    auto handle = static_cast<HANDLE>(_file_handle);
+    if (size_bytes != current) {
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(size_bytes);
+        if (!SetFilePointerEx(handle, position, nullptr, FILE_BEGIN)) { return false; }
+        if (!SetEndOfFile(handle)) { return false; }
+    }
+#else
+    auto fd = static_cast<int>(reinterpret_cast<std::intptr_t>(_file_handle));
+    if (size_bytes != current &&
+        ::ftruncate(fd, static_cast<off_t>(size_bytes)) != 0) {
+        return false;
+    }
+#endif
+    _size_bytes.store(size_bytes, std::memory_order_release);
+    // NOTE: `_committed_frontier` is deliberately *not* advanced here.  Making the
+    // logical size addressable is the metadata half of growth; only
+    // `complete_growth()` may publish the committed watermark, and it publishes the
+    // contiguous completed prefix.
+    std::lock_guard lck{_growth_mtx};
+    if (_reserved_frontier < size_bytes) { _reserved_frontier = size_bytes; }
+    return true;
+}
+
+bool VkDStorageFile::prepare_capacity(size_t frontier_bytes) noexcept {
+    if (_file_handle == nullptr) { return false; }
+    // Two streams may grow this handle, and publication is per-stream in submission
+    // order: stream A's reservation can be *prepared* after stream B already grew the
+    // file past it.  The requested frontier is then already addressable, so this is a
+    // success - treating it as a shrink attempt is what used to fail a perfectly legal
+    // request (and poison the handle).  The committed EOF still only advances through
+    // `complete_growth()`'s contiguous prefix, never here.
+    if (frontier_bytes <= _size_bytes.load(std::memory_order_acquire)) { return true; }
+    // `growth_quantum_bytes` lookahead: round the *physical* preparation up so a
+    // stream of small appends does not pay one metadata operation each.
+    size_t target = frontier_bytes;
+    auto quantum = _growth_quantum_bytes != 0u ? _growth_quantum_bytes : size_t{1u} << 20u;
+    auto rounded = frontier_bytes + (quantum - 1u);
+    if (rounded >= frontier_bytes) { target = (rounded / quantum) * quantum; }
+    if (target < frontier_bytes) { target = frontier_bytes; }
+    auto reserve_physical = [&]() noexcept -> bool {
+        // Serialised with every other metadata operation of this handle.
+        std::lock_guard os_lock{_os_mtx};
+        bool granted = false;
+#if defined(_WIN32)
+        auto handle = static_cast<HANDLE>(_file_handle);
+        FILE_ALLOCATION_INFO info{};
+        info.AllocationSize.QuadPart = static_cast<LONGLONG>(target);
+        granted = SetFileInformationByHandle(
+                      handle, FileAllocationInfo, &info, sizeof(info)) != FALSE;
+#else
+        auto fd = static_cast<int>(reinterpret_cast<std::intptr_t>(_file_handle));
+        granted = ::posix_fallocate(fd, 0, static_cast<off_t>(target)) == 0;
+#endif
+        if (granted) { _physical_preallocation_done.store(true, std::memory_order_release); }
+        {
+            std::lock_guard lck{_growth_mtx};
+            if (_prepared_physical_size < target) { _prepared_physical_size = target; }
+        }
+        return granted;
+    };
+    // A filesystem that cannot reserve keeps the old allocation; that is not a
+    // failure of the write (the logical growth below still makes the range
+    // addressable), but it must not be *reported* as completed.
+    (void)reserve_physical();
+    // Logical growth last: `[0, frontier)` must be addressable before the first
+    // write of the reserved range.
+    return set_size(frontier_bytes);
+}
+
+bool VkDStorageFile::flush() noexcept {
+    if (_file_handle == nullptr) { return false; }
+#if defined(_WIN32)
+    // `FlushFileBuffers` covers the data *and* the size metadata of the handle,
+    // which is what `DStorageWriteFlags::FlushOnCompletion` promises.
+    return FlushFileBuffers(static_cast<HANDLE>(_file_handle)) != FALSE;
+#else
+    auto fd = static_cast<int>(reinterpret_cast<std::intptr_t>(_file_handle));
+    if (::fsync(fd) != 0) { return false; }
+    // The directory entry carries the size metadata, so a flush that only covered
+    // the data would not make a grown file durable.
+    auto dir_end = _path.rfind('/');
+    auto dir = dir_end == luisa::string::npos ? luisa::string{"."} : _path.substr(0u, dir_end);
+    auto dir_fd = ::open(dir.c_str(), O_RDONLY);
+    if (dir_fd >= 0) {
+        (void)::fsync(dir_fd);
+        ::close(dir_fd);
+    }
+    return true;
+#endif
+}
+
+uint64_t VkDStorageFile::begin_growth(
+    size_t frontier_bytes, luisa::shared_ptr<DStorageFileControl> control,
+    luisa::shared_ptr<DStorageAppendReceipt> receipt) noexcept {
+    std::lock_guard lck{_growth_mtx};
+    if (_growth_failed.load(std::memory_order_acquire)) { return invalid_growth_sequence; }
+    auto sequence = _next_growth_sequence++;
+    if (frontier_bytes > _reserved_frontier) { _reserved_frontier = frontier_bytes; }
+    _pending_growth.emplace_back(GrowthEntry{
+        .sequence = sequence,
+        .frontier = frontier_bytes,
+        .done = false,
+        .control = std::move(control),
+        .receipt = std::move(receipt)});
+    return sequence;
+}
+
+void VkDStorageFile::complete_growth(uint64_t sequence) noexcept {
+    luisa::vector<GrowthEntry> published;
+    {
+        std::lock_guard lck{_growth_mtx};
+        bool found = false;
+        for (auto &entry : _pending_growth) {
+            if (entry.sequence == sequence) {
+                entry.done = true;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            // An unknown/duplicate sequence is a coordinator bug, not a caller error:
+            // report it instead of silently dropping the reservation.
+            LUISA_WARNING("Vulkan DirectStorage growth sequence {} is not pending on "
+                          "'{}'; the commit is ignored.",
+                          sequence, _path);
+            return;
+        }
+        // Publish the contiguous completed prefix only: a later sequence that
+        // finished early can never expose EOF (or `Complete`) past an unfinished
+        // predecessor.
+        while (!_pending_growth.empty()) {
+            auto &front = _pending_growth.front();
+            if (front.sequence != _next_commit_sequence || !front.done) { break; }
+            if (front.frontier > _committed_frontier.load(std::memory_order_relaxed)) {
+                _committed_frontier.store(front.frontier, std::memory_order_release);
+            }
+            published.emplace_back(std::move(front));
+            _pending_growth.erase(_pending_growth.begin());
+            ++_next_commit_sequence;
+        }
+    }
+    for (auto &entry : published) {
+        if (entry.control != nullptr) { entry.control->commit(entry.frontier); }
+        if (entry.receipt != nullptr) { (void)entry.receipt->set_completed(entry.frontier); }
+    }
+}
+
+void VkDStorageFile::report_growth_failure() noexcept {
+    luisa::vector<GrowthEntry> failed;
+    {
+        std::lock_guard lck{_growth_mtx};
+        _growth_failed.store(true, std::memory_order_release);
+        failed = std::move(_pending_growth);
+        _pending_growth.clear();
+    }
+    // Every reservation still waiting for its commit is failed rather than left
+    // `Reserved` forever: a receipt that never publishes would deadlock a caller
+    // that waits for it.
+    for (auto &entry : failed) {
+        if (entry.control != nullptr) { entry.control->report_growth_failure(); }
+        if (entry.receipt != nullptr) { (void)entry.receipt->set_failed(); }
+    }
+}
+
+void VkDStorageFile::growth_snapshot(size_t &committed_size_bytes,
+                                     size_t &reserved_size_bytes,
+                                     bool &failed) noexcept {
+    std::lock_guard lck{_growth_mtx};
+    committed_size_bytes = _committed_frontier.load(std::memory_order_acquire);
+    reserved_size_bytes = _reserved_frontier;
+    failed = _growth_failed.load(std::memory_order_acquire);
+}
+
+bool VkDStorageFile::growth_failed() const noexcept {
+    return _growth_failed.load(std::memory_order_acquire);
 }
 
 // ---------------------------------------------------------------------------
@@ -1312,6 +1708,113 @@ VkDStorageStream::VkDStorageStream(
     }
 }
 
+VkDStorageStream::VkDStorageStream(
+    Device *device, VkDStorageExt *ext, const DStorageStreamOption &option,
+    std::shared_ptr<vk_dstorage_detail::CopyWorkerPool> copy_pool) noexcept
+    : VkDStorageStream{device, ext, option.staging_buffer_size, std::move(copy_pool)} {
+    _type = option.type;
+    if (_type != DStorageStreamType::Download) { return; }
+    // ---- download direction -------------------------------------------------
+    // A download stream never uses the upload staging ring, so it is released right
+    // away: the readback ring below is the only memory this stream owns.
+    for (auto &slot : _slots) {
+        slot.buffer.reset();
+        slot.capacity = 0u;
+        slot.pending_fence = 0u;
+        slot.pending_marker = 0u;
+        slot.submitted = 0u;
+    }
+    _download_file_io_mode = option.download_file_io_mode;
+    _page_aligned_io = option.page_aligned_io;
+    // ---- image-copy legality of the selected engine -------------------------
+    // Every image copy of this stream (texture, mip level, sparse tile) is submitted
+    // on the COPY family: the internal COPY stream and the direct engine's
+    // `_copy_queue` are both `Device::copy_queue()`, which falls back to the graphics
+    // family when the device has no dedicated transfer family.  That family's
+    // `minImageTransferGranularity` is the only legal offset/extent grid for those
+    // copies, and its `timestampValidBits` is the plan's second recorded property
+    // (this path waits on timeline semaphores, so it needs no timestamp - recording it
+    // keeps the selected engine's capability known instead of assumed).
+    if (_device != nullptr) {
+        auto const family = _device->copy_queue_index();
+        auto const family_properties = _device->queue_family_properties();
+        if (family != VK_QUEUE_FAMILY_IGNORED && family < family_properties.size()) {
+            auto const &properties = family_properties[family];
+            auto const &granularity = properties.minImageTransferGranularity;
+            _image_transfer_granularity =
+                uint3{granularity.width, granularity.height, granularity.depth};
+            _image_transfer_timestamp_valid_bits = properties.timestampValidBits;
+            _image_copy_granularity_proven =
+                granularity.width != 0u && granularity.height != 0u && granularity.depth != 0u;
+            LUISA_INFO("Vulkan DirectStorage download: COPY queue family {} reports "
+                       "minImageTransferGranularity {}x{}x{} and {} timestamp bit(s).",
+                       family, granularity.width, granularity.height, granularity.depth,
+                       properties.timestampValidBits);
+        } else {
+            LUISA_WARNING("Vulkan DirectStorage download: the COPY queue family could not "
+                          "be resolved (index {:#x}); image downloads fail closed.",
+                          static_cast<uint32_t>(family));
+        }
+    }
+    // Test-only fault injection: `LUISA_VK_DSTORAGE_FAULT_STAGE=<n>` makes the n-th
+    // host stage of this stream fail exactly like a failing OS write.  It exists so
+    // the "a failed fixed write must not poison growth" and "a worker failure reaches
+    // the error handler" contracts are testable without a real short write; the
+    // default (and only production mode) is 0 = disabled.
+    if (auto const *env = std::getenv("LUISA_VK_DSTORAGE_FAULT_STAGE"); env != nullptr) {
+        auto value = std::strtoull(env, nullptr, 10);
+        if (value > 0u && value <= std::numeric_limits<uint32_t>::max()) {
+            _fault_stage = static_cast<uint32_t>(value);
+            LUISA_WARNING("Vulkan DirectStorage download stage {} is forced to fail "
+                          "(LUISA_VK_DSTORAGE_FAULT_STAGE={}).",
+                          _fault_stage, _fault_stage);
+        }
+    }
+    _download_queue_capacity = std::min(
+        option.download_queue_capacity, vk_dstorage_detail::kMaxDownloadQueueCapacity);
+    if (_download_file_io_mode == DStorageFileIOMode::Native) {
+        // Fail closed: Vulkan has no portable GPU-to-file write, so a forced native
+        // download is rejected by `create_stream_handle` before it gets here.  Keeping
+        // the guard makes the constructor safe on its own too.
+        LUISA_WARNING("Vulkan DirectStorage cannot create a native-file download "
+                      "stream; the request is rejected instead of being staged.");
+        return;
+    }
+    // One engine is selected here and never changes: the direct transfer queue when
+    // the device lets this backend submit to it, the internal COPY queue otherwise.
+    // Buffer chunks follow that choice; image (texture/mip) chunks always use the
+    // COPY stream, because only its command list owns the image-layout state and the
+    // barrier pass.  Both submit on the *same* `VkQueue`, so their order is the record
+    // order.
+    if (_copy_stream == nullptr && _ensure_copy_stream() == nullptr) {
+        LUISA_WARNING("Vulkan DirectStorage download could not create its internal COPY "
+                      "stream.");
+        return;
+    }
+    if (_ring_event == nullptr && _copy_stream_handle != 0u) {
+        // The COPY-stream submissions (image chunks, and every chunk of the fallback)
+        // are retired through this timeline event; without it a submission could only
+        // be retired by draining the whole stream.
+        auto evt_info = _device->create_event();
+        if (evt_info.handle != 0u &&
+            evt_info.handle != luisa::compute::invalid_resource_handle) {
+            _ring_event_handle = evt_info.handle;
+            _ring_event = reinterpret_cast<Event *>(evt_info.handle);
+        }
+    }
+    if (!_init_download_ring(option.download_staging_buffer_size,
+                             option.download_chunk_size,
+                             option.download_ring_slots)) {
+        LUISA_WARNING("Vulkan DirectStorage could not create its download ring.");
+        return;
+    }
+    _start_download_worker();
+    LUISA_INFO("Vulkan DirectStorage download engine: {} buffer engine, {} image "
+               "engine, {} readback slot(s), {} publication worker(s).",
+               _direct_mode ? "direct transfer-queue" : "internal COPY-stream",
+               "internal COPY-stream", _download_slot_count, 1u);
+}
+
 bool VkDStorageStream::_init_direct_engine() noexcept {
     auto const device = _device->logic_device();
     VkCommandPoolCreateInfo pool_info{};
@@ -1418,12 +1921,12 @@ Stream *VkDStorageStream::_ensure_copy_stream() noexcept {
 }
 
 void VkDStorageStream::_wait_timeline_sem(uint64_t target, bool allow_spin) noexcept {
-    if (target == 0u || _completed_value >= target) { return; }
+    if (target == 0u || _completed_value.load(std::memory_order_acquire) >= target) { return; }
     auto const vk_device = _device->logic_device();
     uint64_t current = 0u;
     VK_CHECK_RESULT(vkGetSemaphoreCounterValue(vk_device, _timeline_sem, &current));
     if (current >= target) {
-        _completed_value = current;
+        _completed_value.store(current, std::memory_order_release);
         return;
     }
     if (allow_spin && _spin_us > 0u) {
@@ -1439,7 +1942,7 @@ void VkDStorageStream::_wait_timeline_sem(uint64_t target, bool allow_spin) noex
             VK_CHECK_RESULT(vkGetSemaphoreCounterValue(
                 vk_device, _timeline_sem, &current));
             if (current >= target) {
-                _completed_value = current;
+                _completed_value.store(current, std::memory_order_release);
                 return;
             }
             if (std::chrono::steady_clock::now() >= deadline) { break; }
@@ -1453,12 +1956,14 @@ void VkDStorageStream::_wait_timeline_sem(uint64_t target, bool allow_spin) noex
     VK_CHECK_RESULT(vkWaitSemaphores(
         vk_device, &wait_info,
         std::numeric_limits<uint64_t>::max()));
-    _completed_value = std::max(_completed_value, target);
+    auto const previous = _completed_value.load(std::memory_order_relaxed);
+    if (target > previous) { _completed_value.store(target, std::memory_order_release); }
 }
 
 void VkDStorageStream::_wait_marker_or_timeline(uint64_t target_timeline,
                                                 uint32_t target_seq) noexcept {
-    if (target_timeline == 0u || _completed_value >= target_timeline) { return; }
+    if (target_timeline == 0u ||
+        _completed_value.load(std::memory_order_acquire) >= target_timeline) { return; }
     if (_marker_ptr != nullptr && target_seq != 0u) {
         // The marker is filled at the tail of the same command buffer, after
         // every copy it carried, so its sequence reaching `target_seq` proves
@@ -1533,13 +2038,17 @@ void VkDStorageStream::_drain_pending_waits_on_host() noexcept {
 
 void VkDStorageStream::_refresh_wait_chain() noexcept {
     if (_wait_chain_fence == 0u) { return; }
-    if (_completed_value < _wait_chain_fence && _timeline_sem != VK_NULL_HANDLE) {
+    auto completed = _completed_value.load(std::memory_order_acquire);
+    if (completed < _wait_chain_fence && _timeline_sem != VK_NULL_HANDLE) {
         uint64_t current = 0u;
         VK_CHECK_RESULT(vkGetSemaphoreCounterValue(
             _device->logic_device(), _timeline_sem, &current));
-        if (current > _completed_value) { _completed_value = current; }
+        if (current > completed) {
+            _completed_value.store(current, std::memory_order_release);
+            completed = current;
+        }
     }
-    if (_completed_value >= _wait_chain_fence) {
+    if (completed >= _wait_chain_fence) {
         _wait_chain_fence = 0u;
         _active_ext_waits.clear();
     }
@@ -1635,9 +2144,9 @@ void VkDStorageStream::_run_callbacks_after_drain(
     // Nothing consults a retirement thread on the direct path, so the stream's own
     // timeline (plus the COPY stream, when it was used) is what completion means.
     _wait_timeline_sem(_timeline_value);
-    if (_copy_stream_dirty && _copy_stream_handle != 0u) {
+    if (_copy_stream_dirty.load(std::memory_order_acquire) && _copy_stream_handle != 0u) {
         _device->synchronize_stream(_copy_stream_handle);
-        _copy_stream_dirty = false;
+        _copy_stream_dirty.store(false, std::memory_order_release);
     }
     for (auto &callback : callbacks) { callback(); }
     callbacks.clear();
@@ -1659,15 +2168,56 @@ VkDStorageStream::~VkDStorageStream() noexcept {
     // stream's timeline), so the device has to be completely drained before either
     // the slots, the command pool or the semaphores are released
     // (VUID-vkDestroySemaphore-semaphore-05149 / -vkDestroyBuffer).
+    // ---- download engine teardown ------------------------------------------
+    // Order: submit what was recorded, let the *device* retire it, let the
+    // publication worker publish it, stop the worker, and only then release the
+    // handles a published stage retained.  Nothing is submitted after the device
+    // drained below.
+    if (_type == DStorageStreamType::Download) {
+        {
+            std::unique_lock lk{_dl_mtx};
+            _flush_download_submission(lk);
+        }
+        if (_device != nullptr) {
+            if (_direct_mode && _timeline_sem != VK_NULL_HANDLE) {
+                _wait_timeline_sem(_timeline_value);
+            }
+            if (_copy_stream_dirty.load(std::memory_order_acquire) &&
+                _copy_stream_handle != 0u) {
+                _device->synchronize_stream(_copy_stream_handle);
+                _copy_stream_dirty.store(false, std::memory_order_release);
+            }
+        }
+        // Every GPU copy retired above, so the worker can publish the whole queue and
+        // then exit; a stage that was queued but never submitted was submitted by the
+        // flush above.
+        _stop_download_worker();
+        {
+            std::lock_guard lk{_dl_mtx};
+            _download_pending.clear();
+            _download_pending_head = 0u;
+            _download_pieces.clear();
+            _download_publish_ops.clear();
+            // Retained sources registered by the final drain are released here - before
+            // the ring buffers and the retained handles go (finding: a dispatch aborted
+            // mid-way used to leak the last file/pinned reference).
+            _release_all_retired_sources();
+        }
+        _destroy_download_ring();
+    }
     if (_device != nullptr) {
-        if (_direct_mode) { _wait_timeline_sem(_timeline_value); }
+        if (_direct_mode && _type != DStorageStreamType::Download) {
+            _wait_timeline_sem(_timeline_value);
+        }
         if (_copy_stream_handle != 0u) {
             _device->synchronize_stream(_copy_stream_handle);
         }
         // The device is drained, so every source this stream retained can be
         // released: the last reference to a file unmaps it (and closes its OS
         // handle), the last reference to a pinned range releases its VkBuffer.
-        _release_all_retired_sources();
+        if (_type != DStorageStreamType::Download) {
+            _release_all_retired_sources();
+        }
         // The timeline wait above retired every submission whose command buffer
         // writes the host completion marker, so its storage is released here -
         // before the command pool and the semaphore, like every other resource
@@ -1680,7 +2230,7 @@ VkDStorageStream::~VkDStorageStream() noexcept {
             _marker_ptr = nullptr;
         }
     }
-    _copy_stream_dirty = false;
+    _copy_stream_dirty.store(false, std::memory_order_release);
     // Waits no submission ever carried do not refer to anything on the device, so
     // dropping them here is safe (the token stays alive as long as the event).
     _pending_waits.clear();
@@ -1723,6 +2273,13 @@ VkDStorageStream::~VkDStorageStream() noexcept {
 }
 
 void VkDStorageStream::synchronize() noexcept {
+    if (_type == DStorageStreamType::Download) {
+        // `synchronize()` means "the published bytes are final": the deferred host
+        // stages (positional writes, growth commits, raw memcpys) and the deferred
+        // callbacks/event signals are part of the operation.
+        _synchronize_download();
+        return;
+    }
     std::lock_guard lck{_mtx};
     if (_direct_mode) {
         if (_wait_chain_fence == 0u &&
@@ -1739,9 +2296,9 @@ void VkDStorageStream::synchronize() noexcept {
             _active_ext_waits.clear();
         }
     }
-    if (_copy_stream_dirty && _copy_stream_handle != 0u) {
+    if (_copy_stream_dirty.load(std::memory_order_acquire) && _copy_stream_handle != 0u) {
         _device->synchronize_stream(_copy_stream_handle);
-        _copy_stream_dirty = false;
+        _copy_stream_dirty.store(false, std::memory_order_release);
     }
     // A wait with no following submission is never carried by anything, so it is
     // satisfied here - exactly like `Stream::sync()` does for its dangling waits.
@@ -1750,11 +2307,55 @@ void VkDStorageStream::synchronize() noexcept {
     // go (this is also what makes closing a file *and then* deleting it from disk
     // safe on Windows, where the OS handle is only released with the object).
     _release_all_retired_sources();
-    // A cancellation filter only applies to work that is still in flight.
-    _cancel_rules.clear();
+    {
+        // A cancellation filter only applies to work that is still in flight.
+        std::lock_guard cancel_lock{_cancel_mtx};
+        _cancel_rules.clear();
+    }
 }
 
 void VkDStorageStream::signal(Event *event, uint64_t fence) noexcept {
+    if (_type == DStorageStreamType::Download) {
+        // A public event is a *final* completion proof: it is signalled on the internal
+        // COPY stream (same `VkQueue`, i.e. strictly after everything this stream
+        // submitted), and only once every deferred host stage queued before it
+        // published - otherwise a later GPU value could overtake the host publication
+        // of an earlier download.  A signal with nothing pending keeps the immediate
+        // path so `signal()` never blocks on an unrelated slow write.
+        auto *stream = _copy_stream != nullptr ? _copy_stream : _ensure_copy_stream();
+        if (stream == nullptr) [[unlikely]] {
+            LUISA_WARNING(
+                "Vulkan DirectStorage stream cannot signal: its internal COPY "
+                "stream could not be created.");
+            return;
+        }
+        {
+            std::unique_lock lk{_dl_mtx};
+            _flush_download_submission(lk);
+            // `_download_ops_running` is part of the condition: a publish op that is
+            // *executing* (a callback, or a deferred signal for an earlier `signal()`)
+            // has already left the queue, so checking the queue alone would let this
+            // later event be signalled first and overtake that earlier op.
+            if (_download_pending_head < _download_pending.size() ||
+                !_download_publish_ops.empty() || _download_ops_running != 0u) {
+                DownloadPublishOp op{};
+                op.after_stages = _download_stages_queued;
+                // The token (not the pointer) keeps the deferred signal safe: the
+                // caller may destroy its event wrapper right after `signal()` returns,
+                // and `~Event` clears `token->evt` under the token's own lock.
+                op.event_token = event->wait_token();
+                op.event_fence = fence;
+                _download_publish_ops.emplace_back(std::move(op));
+                _dl_cv.notify_all();
+                // The publication worker signals the event once the watermark is
+                // reached, i.e. after the host stage of every earlier download.
+                return;
+            }
+        }
+        _copy_stream_dirty.store(true, std::memory_order_release);
+        stream->signal(event, fence);
+        return;
+    }
     std::lock_guard lck{_mtx};
     auto *stream = _ensure_copy_stream();
     if (stream == nullptr) [[unlikely]] {
@@ -1774,12 +2375,20 @@ void VkDStorageStream::signal(Event *event, uint64_t fence) noexcept {
     // `VkQueue` with an ALL_COMMANDS wait, so every direct transfer submission
     // issued before this point completes first (Vulkan spec §7.4.2, queue
     // submission order).
-    _copy_stream_dirty = true;
+    _copy_stream_dirty.store(true, std::memory_order_release);
     stream->signal(event, fence);
 }
 
 void VkDStorageStream::wait(Event *event, uint64_t fence) noexcept {
     if (event == nullptr) { return; }
+    if (_type == DStorageStreamType::Download) {
+        std::lock_guard lk{_dl_mtx};
+        if (event->gpu_completed(fence)) { return; }
+        // Kept here until a direct submission can carry it (its tail wait) or until
+        // `synchronize()` satisfies it on the host.
+        _pending_waits.emplace_back(EventWaitEntry{event->wait_token(), fence});
+        return;
+    }
     std::lock_guard lck{_mtx};
     if (!_direct_mode) {
         if (auto *stream = _ensure_copy_stream()) { stream->wait(event, fence); }
@@ -1797,6 +2406,14 @@ void VkDStorageStream::set_log_callback(const DeviceInterface::StreamLogCallback
 }
 
 void VkDStorageStream::drain_timeline() noexcept {
+    if (_type == DStorageStreamType::Download) {
+        // Draining "the timeline" of a download stream means the *published* bytes are
+        // final, so the deferred host stages are part of it.  The backlog counters are
+        // only cleared once every one of them published (the old implementation zeroed
+        // them here, which made a later stage retirement underflow).
+        _synchronize_download();
+        return;
+    }
     std::lock_guard lck{_mtx};
     if (_direct_mode) { _wait_timeline_sem(_timeline_value); }
     _release_all_retired_sources();
@@ -1880,13 +2497,14 @@ VkDStorageStream::StagingSlot &VkDStorageStream::_acquire_slot() noexcept {
 uint64_t VkDStorageStream::_poll_completed_timeline() noexcept {
     if (_timeline_sem != VK_NULL_HANDLE) {
         uint64_t current = 0u;
+        auto const completed = _completed_value.load(std::memory_order_relaxed);
         if (vkGetSemaphoreCounterValue(_device->logic_device(), _timeline_sem,
                                       &current) == VK_SUCCESS &&
-            current > _completed_value) {
-            _completed_value = current;
+            current > completed) {
+            _completed_value.store(current, std::memory_order_release);
         }
     }
-    return _completed_value;
+    return _completed_value.load(std::memory_order_acquire);
 }
 
 void VkDStorageStream::_reap_retired_sources_locked() noexcept {
@@ -2011,7 +2629,7 @@ DStorageErrorRecord VkDStorageStream::poll_last_error() noexcept {
 }
 
 void VkDStorageStream::cancel_requests(uint64_t mask, uint64_t value) noexcept {
-    std::lock_guard lck{_mtx};
+    std::lock_guard lck{_cancel_mtx};
     // `mask == 0` with `value == 0` would match every request, including the
     // untagged ones; DirectStorage allows it, so it is accepted here as well.
     _cancel_rules.emplace_back(CancelRule{.mask = mask, .value = value});
@@ -2019,6 +2637,21 @@ void VkDStorageStream::cancel_requests(uint64_t mask, uint64_t value) noexcept {
 
 DStorageQueueStatus VkDStorageStream::query_status() const noexcept {
     DStorageQueueStatus status{};
+    if (_type == DStorageStreamType::Download) {
+        // A download status query never blocks on a running dispatch or on the
+        // publication worker: it either takes the engine lock or reports the atomics.
+        if (std::unique_lock lk{const_cast<VkDStorageStream *>(this)->_dl_mtx,
+                                std::try_to_lock};
+            lk.owns_lock()) {
+            const_cast<VkDStorageStream *>(this)->_reap_retired_sources_locked();
+        }
+        status.pending_requests = _pending_requests.load(std::memory_order_relaxed);
+        status.pending_bytes = _pending_bytes.load(std::memory_order_relaxed);
+        // The free readback credits are the backpressure a caller can observe: exactly
+        // the number of further chunks the ring can accept without retiring anything.
+        status.available_slots = download_free_credits();
+        return status;
+    }
     {
         std::lock_guard lck{_mtx};
         const_cast<VkDStorageStream *>(this)->_reap_retired_sources_locked();
@@ -2284,7 +2917,7 @@ void VkDStorageStream::_flush_slot(
     if (auto *stream = _ensure_copy_stream()) {
         // No `inqueue_limit` here: the ring itself bounds the work in flight, and
         // the device-wide in-flight cap would serialize the slots.
-        _copy_stream_dirty = true;
+        _copy_stream_dirty.store(true, std::memory_order_release);
         stream->dispatch(
             vstd::span<const luisa::unique_ptr<Command>>{
                 batch_cmds.data(), batch_cmds.size()},
@@ -2638,10 +3271,2583 @@ uint64_t VkDStorageStream::_submit_direct_cmd(VkCommandBuffer cb, size_t cmd_ind
     return signal_value;
 }
 
+
+// ---------------------------------------------------------------------------
+// VkDStorageStream: download ring, deferred host publication and encode
+// ---------------------------------------------------------------------------
+// A download stream owns a bounded readback ring that is *separate* from the upload
+// staging ring: the slots are host-visible `VK_BUFFER_USAGE_TRANSFER_DST_BIT` buffers
+// (the upload slots are TRANSFER_SRC), they are filled by the GPU and read by the
+// host, and a slot only becomes reusable after *both* phases finished - the GPU copy
+// (`gpu_fence`) and the host consumption that publishes the bytes (`host_pending`).
+//
+// Nothing here follows a host stage inline on the submitting thread: one publication
+// worker per stream waits for a stage's GPU fence, runs the positional write / raw
+// memcpy / invalidation and only then advances the publication watermark.  The
+// submitting thread returns with the work pending; it only ever waits for a *ring
+// slot* (never for the whole device) when the ring is exhausted, which is exactly the
+// backpressure `download_staging_buffer_size` / `download_ring_slots` describe.
+//
+// Two engines exist, and one of them is selected once at stream creation:
+//   * `DownloadGpu::DirectTimeline`: `vkCmdCopyBuffer` recorded into the direct
+//     transfer ring and submitted with `_timeline_sem` (plus the host marker).
+//   * `DownloadGpu::CopyStreamEvent`: `BufferCopyCommand` /
+//     `TextureToBufferCopyCommand` dispatched on the internal COPY stream and
+//     retired through its timeline event.
+// Image (texture/mip) sources always use the COPY stream, because that is the engine
+// whose command list owns the image-layout state and the barrier pass; both engines
+// submit on the *same* `VkQueue`, so their submission order is still the record
+// order (Vulkan spec §7.4.2).
+//
+// NOTE: that "same queue" argument - and therefore every ordering claim in this
+// section that relies on submission order - assumes the backend routes the batches
+// itself.  It holds while `device()->config_ext() == nullptr`; with a command-reorder
+// extension installed, `Stream::dispatch` may route COPY work through
+// `execute_command_buffer` and the two engines are no longer ordered by the queue
+// alone.  The download stream does not require the reorder extension, so a device
+// that has one must be created without it (or the download engine falls back to the
+// COPY stream for buffers as well, which keeps a single engine).
+
+namespace {
+/// True on the thread that runs `VkDStorageStream`'s publication worker.  A user
+/// callback that re-enters the stream from there (for instance by calling
+/// `synchronize()`) must not wait for the publication queue it is itself draining.
+thread_local bool tls_download_publisher = false;
+}// namespace
+
+bool VkDStorageStream::_init_download_ring(size_t budget, size_t chunk,
+                                           size_t slots) noexcept {
+    if (_device == nullptr) { return false; }
+    // ---- checked, documented geometry -------------------------------------
+    // The budget is clamped into [one page, kMaxDownloadBudget] *first*, so the
+    // later `std::clamp(chunk, kMinDownloadChunk, budget)` can never be called with
+    // `lo > hi` (undefined behaviour) and a `SIZE_MAX` request cannot turn into a
+    // gigantic allocation.  The chunk is then clamped into
+    // [one page, min(budget, kMaxDownloadChunk)] and rounded up to a page, staying
+    // inside the (page-rounded) budget, so a hostile geometry always resolves to a
+    // *reported* geometry instead of overflowing the slot count or dividing by
+    // zero.  `align_up` saturates, so no arithmetic here can wrap.
+    auto const budget_bytes = std::clamp(
+        budget == 0u ? vk_dstorage_detail::kDefaultDownloadBudget : budget,
+        vk_dstorage_detail::kMinDownloadChunk,
+        vk_dstorage_detail::kMaxDownloadBudget);
+    auto const chunk_limit = std::min(budget_bytes, vk_dstorage_detail::kMaxDownloadChunk);
+    auto const chunk_bytes = std::max(
+        vk_dstorage_detail::kMinDownloadChunk,
+        std::min(vk_dstorage_detail::align_up(
+                     std::clamp(chunk == 0u ? vk_dstorage_detail::kDefaultDownloadChunk : chunk,
+                                vk_dstorage_detail::kMinDownloadChunk, chunk_limit),
+                     vk_dstorage_detail::kMinDownloadChunk),
+                 budget_bytes & ~(vk_dstorage_detail::kMinDownloadChunk - 1u)));
+    auto const max_slots = std::max<size_t>(1u, budget_bytes / chunk_bytes);
+    auto const slot_count = std::clamp<size_t>(
+        slots == 0u ? std::min<size_t>(vk_dstorage_detail::kDefaultDownloadSlots, max_slots) : slots,
+        1u, std::min<size_t>(kMaxDownloadSlots, max_slots));
+    for (auto i = size_t{0u}; i < slot_count; i++) {
+        auto &slot = _download_slots[i];
+        // `download_destination`: TRANSFER_SRC | TRANSFER_DST | UBO/SSBO, i.e. both a
+        // legal `vkCmdCopyBuffer`/`vkCmdCopyImageToBuffer` target and a handle the
+        // COPY-stream fallback can address as a plain buffer.  `kReadBack` asks the
+        // allocator for host-cached, host-visible memory.
+        slot.buffer = vstd::make_unique<UploadBuffer>(
+            _device, chunk_bytes, AccessType::kReadBack,
+            /*download_destination=*/true);
+        if (slot.buffer == nullptr || slot.buffer->vk_buffer() == VK_NULL_HANDLE ||
+            slot.buffer->mapped_ptr() == nullptr) [[unlikely]] {
+            LUISA_WARNING("Vulkan DirectStorage download ring: the device refused a {} "
+                          "byte(s) readback buffer.",
+                          chunk_bytes);
+            // Partial initialisation: give the already-created slots back instead of
+            // leaking them until the (never created) stream is destroyed.
+            _destroy_download_ring();
+            return false;
+        }
+        slot.mapped = slot.buffer->mapped_ptr();
+        // A HOST_CACHED readback allocation is normally also coherent; a write-combined
+        // one is not, and then every published range has to be invalidated first.
+        slot.coherent = slot.buffer->is_host_coherent();
+        slot.capacity = chunk_bytes;
+        slot.host_pending = false;
+    }
+    _download_budget = chunk_bytes * slot_count;
+    _download_chunk = chunk_bytes;
+    _download_slot_count = slot_count;
+    _download_free_credits.store(static_cast<uint32_t>(slot_count),
+                                 std::memory_order_relaxed);
+    // `download_queue_capacity` bounds the number of *requests* in flight; a value of
+    // zero keeps the historical unbounded behaviour.
+    _download_request_credits = _download_queue_capacity;
+    LUISA_INFO("Vulkan DirectStorage download ring created: {} x {} byte(s) "
+               "(budget {} byte(s)), queue_capacity = {}, {}.",
+               slot_count, chunk_bytes, _download_budget,
+               _download_queue_capacity,
+               _download_slots[0].coherent ? "coherent" : "needs invalidation");
+    return true;
+}
+
+void VkDStorageStream::_destroy_download_ring() noexcept {
+    for (auto i = size_t{0u}; i < kMaxDownloadSlots; i++) {
+        auto &slot = _download_slots[i];
+        slot.mapped = nullptr;
+        slot.buffer.reset();
+        slot.capacity = 0u;
+        slot.host_pending = false;
+    }
+    _download_free_credits.store(0u, std::memory_order_relaxed);
+}
+
+void VkDStorageStream::_start_download_worker() noexcept {
+    if (_dl_worker_running) { return; }
+    _dl_stop = false;
+    _dl_worker = std::thread{[this] { _run_download_worker(); }};
+    _dl_worker_running = true;
+}
+
+void VkDStorageStream::_stop_download_worker() noexcept {
+    if (!_dl_worker_running) { return; }
+    {
+        std::lock_guard lk{_dl_mtx};
+        _dl_stop = true;
+    }
+    _dl_cv.notify_all();
+    if (_dl_worker.joinable()) { _dl_worker.join(); }
+    _dl_worker_running = false;
+    _dl_stop = false;
+}
+
+bool VkDStorageStream::_has_unsubmitted_stage_locked() const noexcept {
+    for (auto i = _download_pending_head; i < _download_pending.size(); i++) {
+        if (_download_pending[i].gpu == DownloadGpu::Pending) { return true; }
+    }
+    return false;
+}
+
+bool VkDStorageStream::_stage_ready_locked(DownloadStage const &stage) const noexcept {
+    // A stage that was never submitted cannot run yet; every other engine state is
+    // either "no GPU copy" or "wait for this fence", and the wait happens outside the
+    // lock.
+    return stage.gpu != DownloadGpu::Pending;
+}
+
+VkDStorageStream::DownloadSlot *VkDStorageStream::_acquire_download_slot(
+    std::unique_lock<std::mutex> &lk) noexcept {
+    for (;;) {
+        for (auto i = size_t{0u}; i < _download_slot_count; i++) {
+            auto const index = (_next_download_slot + i) % _download_slot_count;
+            auto &slot = _download_slots[index];
+            if (!slot.host_pending) {
+                // The slot is owned by the stage that is about to be queued: it stays
+                // out of the free list until that stage published its bytes.
+                slot.host_pending = true;
+                _next_download_slot = (index + 1u) % _download_slot_count;
+                _download_free_credits.fetch_sub(1u, std::memory_order_relaxed);
+                return &slot;
+            }
+        }
+        // The ring is exhausted: publish what is queued (through the worker, which is
+        // exactly the backpressure the credits advertise) instead of allocating
+        // without limit.  Everything recorded so far has to be submitted first,
+        // because its slots only become publishable once they are in flight.
+        _flush_download_submission(lk);
+        if (_download_pending_head >= _download_pending.size() ||
+            !_stage_ready_locked(_download_pending[_download_pending_head])) {
+            if (_download_pending_head >= _download_pending.size()) {
+                // No stage owns a slot: this cannot happen unless a copy was recorded
+                // without queueing its stage.  Fail closed instead of silently
+                // dropping bytes.
+                LUISA_WARNING("Vulkan DirectStorage download ring made no progress "
+                              "({} slot(s), {} pending stage(s)).",
+                              _download_slot_count, _download_pending.size());
+                return nullptr;
+            }
+        }
+        _dl_cv.wait(lk);
+    }
+}
+
+bool VkDStorageStream::_await_download_request_credit(
+    std::unique_lock<std::mutex> &lk) noexcept {
+    if (_download_queue_capacity == 0u) { return true; }
+    for (;;) {
+        if (_download_request_credits != 0u) {
+            --_download_request_credits;
+            return true;
+        }
+        // No credit: publish older work (never the whole stream) until one returns.
+        _flush_download_submission(lk);
+        if (_download_pending_head >= _download_pending.size() &&
+            !_has_unsubmitted_stage_locked()) {
+            // Nothing in flight that could ever return a credit: fail closed rather
+            // than blocking forever.
+            LUISA_WARNING("Vulkan DirectStorage download queue capacity ({} request(s)) "
+                          "is exhausted with no work in flight.",
+                          _download_queue_capacity);
+            return false;
+        }
+        _dl_cv.wait(lk);
+    }
+}
+
+void VkDStorageStream::_flush_download_submission(std::unique_lock<std::mutex> &lk) noexcept {
+    auto index = _download_pending_head;
+    while (index < _download_pending.size()) {
+        if (_download_pending[index].gpu != DownloadGpu::Pending) {
+            ++index;
+            continue;
+        }
+        auto const use_copy_stream =
+            _download_pending[index].is_texture || !_direct_mode;
+        auto end = index;
+        while (end < _download_pending.size() &&
+               _download_pending[end].gpu == DownloadGpu::Pending &&
+               (_download_pending[end].is_texture || !_direct_mode) == use_copy_stream) {
+            ++end;
+        }
+        // --- one submission for the consecutive run [index, end) ---
+        if (use_copy_stream) {
+            // Prove sparse residency *before* constructing the command batch: a rejected
+            // stage must not leave an image copy in the submission.  Leases are retained
+            // by the COPY stream's GPU-completion callback below, so their release never
+            // needs `_dl_mtx`.  A concurrent registry commit may therefore drain them
+            // even while this encoder holds `_dl_mtx` and waits for the registry mutex.
+            luisa::vector<std::shared_ptr<detail::SparseResidencyReadLease>> residency_leases;
+            for (auto k = index; k < end; k++) {
+                auto &stage = _download_pending[k];
+                if (!stage.sparse || stage.texture == nullptr || stage.failed) { continue; }
+                auto box = detail::SparseImageResidencyBox{};
+                if (auto lease =
+                        _download_stage_residency_box(stage, box)
+                            ? _device->sparse_residency_registry().acquire_image_read_lease(
+                                  reinterpret_cast<uint64_t>(stage.texture), box)
+                            : nullptr) {
+                    residency_leases.emplace_back(std::move(lease));
+                    continue;
+                }
+                stage.gpu = DownloadGpu::None;
+                stage.failed = true;
+                if (stage.operation != nullptr) {
+                    (void)stage.operation->failed.exchange(true, std::memory_order_acq_rel);
+                }
+                LUISA_WARNING("Vulkan DirectStorage sparse download: the requested tile box "
+                              "is not provably mapped; the stage fails closed.");
+                _report_error_locked(
+                    DStorageErrorCode::Unsupported, 0, stage.cancellation_tag,
+                    luisa::string{"DirectStorage sparse download tile box is not provably "
+                                  "resident for the copy (unmapped, unknown or changed "
+                                  "since the request was encoded)."});
+            }
+            luisa::vector<luisa::unique_ptr<Command>> batch;
+            batch.reserve(end - index + 1u);
+            for (auto k = index; k < end; k++) {
+                auto &stage = _download_pending[k];
+                // A stage the residency pass rejected records no copy.
+                if (stage.failed) { continue; }
+                auto const slot_handle =
+                    stage.slot == DownloadStage::kNoSlot
+                        ? 0u
+                        : reinterpret_cast<uint64_t>(_download_slots[stage.slot].buffer.get());
+                if (stage.is_texture) {
+                    if (slot_handle == 0u || stage.texture == nullptr) { continue; }
+                    for (auto p = stage.piece_begin; p < stage.piece_end; p++) {
+                        auto const &piece = _download_pieces[p];
+                        batch.emplace_back(luisa::make_unique<TextureToBufferCopyCommand>(
+                            slot_handle, piece.slot_offset,
+                            reinterpret_cast<uint64_t>(stage.texture), piece.storage,
+                            piece.level, piece.tex_size, piece.tex_offset,
+                            piece.buffer_row_pitch, piece.buffer_image_height));
+                    }
+                } else if (slot_handle != 0u && stage.copy_bytes != 0u) {
+                    batch.emplace_back(luisa::make_unique<BufferCopyCommand>(
+                        stage.src_handle, slot_handle, stage.src_offset, 0u,
+                        stage.copy_bytes));
+                }
+            }
+            auto *stream = _copy_stream;
+            if (stream == nullptr) {
+                // The COPY stream is the only engine for image copies and the fallback
+                // engine for buffer copies.  Without it these stages cannot be
+                // submitted, so they are failed *closed*: publishing the slot as
+                // "complete" would hand uninitialised readback bytes to the caller.
+                // The receipt/growth state is failed by the worker through the same
+                // terminal path every other stage failure uses.
+                LUISA_WARNING("Vulkan DirectStorage download: the internal COPY stream is "
+                              "unavailable; {} queued stage(s) fail closed.",
+                              end - index);
+                _report_error_locked(
+                    DStorageErrorCode::IoError, 0, 0,
+                    luisa::string{"DirectStorage download stage could not be submitted: "
+                                  "the internal COPY stream is unavailable."});
+                for (auto k = index; k < end; k++) {
+                    auto &stage = _download_pending[k];
+                    stage.gpu = DownloadGpu::None;
+                    stage.failed = true;
+                }
+                index = end;
+                continue;
+            }
+            // An empty *copy* list is legal (a window that covers only padding of a
+            // `Custom` layout records no region at all; its bytes are published as
+            // zeros).  Only a run whose every stage was already failed is skipped: such
+            // a run has nothing to submit and the worker publishes the stages as
+            // failures, which is also what resolves their growth commitments.
+            auto any_live_stage = false;
+            for (auto k = index; k < end; k++) {
+                if (!_download_pending[k].failed) {
+                    any_live_stage = true;
+                    break;
+                }
+            }
+            if (!any_live_stage) {
+                index = end;
+                continue;
+            }
+            uint64_t fence = 0u;
+            if (_ring_event_handle != 0u) {
+                fence = ++_ring_fence;
+                batch.emplace_back(luisa::make_unique<StreamSignalEventCommand>(
+                    _ring_event_handle, fence));
+            }
+            _copy_stream_dirty.store(true, std::memory_order_release);
+            // No `inqueue_limit`: the ring itself bounds the work in flight, and the
+            // device-wide in-flight cap would serialize the slots.
+            luisa::vector<luisa::move_only_function<void()>> completion_callbacks;
+            if (!residency_leases.empty()) {
+                // Stream callbacks run only after their GPU work completes.  Capturing the
+                // leases here keeps every proven mapping alive through GPU consumption and
+                // releases it on the COPY stream's completion thread without `_dl_mtx`.
+                completion_callbacks.emplace_back(
+                    [leases = std::move(residency_leases)]() mutable noexcept {
+                        leases.clear();
+                    });
+            }
+            stream->dispatch(
+                vstd::span<const luisa::unique_ptr<Command>>{
+                    batch.data(), batch.size()},
+                std::move(completion_callbacks), {}, /*inqueue_limit=*/false);
+            if (fence == 0u) {
+                // No timeline value to observe: the only sound completion proof is a
+                // full drain of that stream.  Degenerate and documented.
+                _device->synchronize_stream(_copy_stream_handle);
+                for (auto k = index; k < end; k++) {
+                    if (_download_pending[k].failed) { continue; }
+                    _download_pending[k].gpu = DownloadGpu::None;
+                }
+            } else {
+                for (auto k = index; k < end; k++) {
+                    auto &stage = _download_pending[k];
+                    if (stage.failed) { continue; }
+                    stage.gpu = DownloadGpu::CopyStreamEvent;
+                    stage.gpu_fence = fence;
+                    stage.gpu_marker = 0u;
+                }
+            }
+        } else {
+            auto const acquired = _acquire_cmd();
+            auto const cb = acquired.cmd;
+            VkCommandBufferBeginInfo begin_info{};
+            begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            VK_CHECK_RESULT(vkBeginCommandBuffer(cb, &begin_info));
+            // Make every write earlier submissions/graphics work made available to this
+            // queue visible to the transfer *reads* below, and make the transfer's own
+            // writes visible to the later transfer stages.  This is an
+            // execution+memory dependency, not a queue-family ownership transfer: the
+            // backend creates its buffers CONCURRENT across the graphics/compute/
+            // transfer families whenever those differ
+            // (`VkAllocator::apply_queue_sharing`).
+            //
+            // The destination scope must contain `TRANSFER_READ`: a device-to-host
+            // copy *reads* the source buffer in the transfer stage, so without it the
+            // producer's writes are not made visible to those reads and the copy may
+            // observe stale bytes (Vulkan spec §7.1: the dst access mask is the set of
+            // accesses the barrier makes the prior writes available *to*).
+            {
+                VkMemoryBarrier barrier{};
+                barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 1u, &barrier,
+                                     0u, nullptr, 0u, nullptr);
+            }
+            // Coalesce consecutive regions of the same source/destination pair into one
+            // native call; a run ends as soon as either buffer changes.
+            VkBuffer run_src = VK_NULL_HANDLE;
+            VkBuffer run_dst = VK_NULL_HANDLE;
+            luisa::vector<VkBufferCopy> regions;
+            auto flush_run = [&]() noexcept {
+                if (regions.empty()) { return; }
+                vkCmdCopyBuffer(cb, run_src, run_dst,
+                                static_cast<uint32_t>(regions.size()), regions.data());
+                regions.clear();
+            };
+            for (auto k = index; k < end; k++) {
+                auto &stage = _download_pending[k];
+                if (stage.copy_bytes == 0u) { continue; }
+                auto src = reinterpret_cast<Buffer const *>(stage.src_handle)->vk_buffer();
+                VkBuffer dst = VK_NULL_HANDLE;
+                size_t dst_offset = 0u;
+                if (stage.native_buffer != VK_NULL_HANDLE) {
+                    dst = stage.native_buffer;
+                    dst_offset = stage.native_offset;
+                } else if (stage.slot != DownloadStage::kNoSlot) {
+                    dst = _download_slots[stage.slot].buffer->vk_buffer();
+                    dst_offset = 0u;
+                }
+                if (dst == VK_NULL_HANDLE) { continue; }
+                if (src != run_src || dst != run_dst) {
+                    flush_run();
+                    run_src = src;
+                    run_dst = dst;
+                }
+                regions.emplace_back(VkBufferCopy{stage.src_offset, dst_offset,
+                                                  stage.copy_bytes});
+            }
+            flush_run();
+            // One submission per run, through the same single funnel the upload path
+            // uses (tail waits, timeline signal, command-buffer retirement); the
+            // backlog is retired by the *host publication* of the stages, not here.
+            auto const fence = _submit_direct_cmd(cb, acquired.index, nullptr, 0u, 0u);
+            auto const marker = _last_marked_timeline == fence ? _last_marked_seq : 0u;
+            for (auto k = index; k < end; k++) {
+                auto &stage = _download_pending[k];
+                stage.gpu = DownloadGpu::DirectTimeline;
+                stage.gpu_fence = fence;
+                stage.gpu_marker = marker;
+            }
+        }
+        index = end;
+    }
+    // Newly submitted stages may be runnable now.
+    _dl_cv.notify_all();
+}
+
+void VkDStorageStream::_wait_download_stage_gpu(DownloadStage const &stage) noexcept {
+    switch (stage.gpu) {
+        case DownloadGpu::DirectTimeline:
+            // Only this stream's own timeline value: the marker (when the submission
+            // carried one) proves the copies landed, and the semaphore wait is the
+            // fallback.  Never a device-wide wait.
+            _wait_marker_or_timeline(stage.gpu_fence, stage.gpu_marker);
+            break;
+        case DownloadGpu::CopyStreamEvent:
+            if (_ring_event == nullptr) { break; }
+            if (stage.gpu_fence != 0u && !_ring_event->gpu_completed(stage.gpu_fence)) {
+                VkSemaphore semaphore = _ring_event->semaphore();
+                uint64_t value = stage.gpu_fence;
+                VkSemaphoreWaitInfo wait_info{};
+                wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+                wait_info.semaphoreCount = 1u;
+                wait_info.pSemaphores = &semaphore;
+                wait_info.pValues = &value;
+                VK_CHECK_RESULT(vkWaitSemaphores(
+                    _device->logic_device(), &wait_info,
+                    std::numeric_limits<uint64_t>::max()));
+            }
+            break;
+        case DownloadGpu::None:
+        case DownloadGpu::Pending:
+        default:
+            break;
+    }
+}
+
+bool VkDStorageStream::_download_pieces_granularity_legal(
+    Texture *texture, size_t begin, size_t end) const noexcept {
+    if (begin >= end) { return true; }
+    if (texture == nullptr) { return false; }
+    if (!_image_copy_granularity_proven) {
+        // The selected COPY family could not be resolved, so *no* image copy can be
+        // proven legal: reject instead of assuming a 1x1x1 granularity.
+        return false;
+    }
+    for (auto p = begin; p < end; p++) {
+        auto const &piece = _download_pieces[p];
+        auto const block = dstorage_texture_block_size(piece.storage);
+        if (!dstorage_image_transfer_granularity_is_legal(
+                _image_transfer_granularity, uint3{block.x, block.y, 1u},
+                piece.tex_offset, piece.tex_size, texture->mip_extent(piece.level))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VkDStorageStream::_download_stage_residency_box(
+    DownloadStage const &stage, detail::SparseImageResidencyBox &box) const noexcept {
+    if (!stage.sparse || stage.piece_begin >= stage.piece_end ||
+        stage.piece_end > _download_pieces.size()) {
+        return false;
+    }
+    uint64_t lo[3]{~uint64_t{0u}, ~uint64_t{0u}, ~uint64_t{0u}};
+    uint64_t hi[3]{0u, 0u, 0u};
+    for (auto p = stage.piece_begin; p < stage.piece_end; p++) {
+        auto const &piece = _download_pieces[p];
+        auto const o = std::array<uint64_t, 3u>{piece.tex_offset.x, piece.tex_offset.y,
+                                                piece.tex_offset.z};
+        auto const e = std::array<uint64_t, 3u>{piece.tex_size.x, piece.tex_size.y,
+                                                piece.tex_size.z};
+        for (auto axis = 0u; axis < 3u; axis++) {
+            lo[axis] = std::min(lo[axis], o[axis]);
+            hi[axis] = std::max(hi[axis], o[axis] + e[axis]);
+        }
+    }
+    for (auto axis = 0u; axis < 3u; axis++) {
+        if (hi[axis] <= lo[axis]) { return false; }
+        box.offset[axis] = lo[axis];
+        box.extent[axis] = hi[axis] - lo[axis];
+    }
+    box.mip_level = stage.piece_begin < stage.piece_end
+                        ? _download_pieces[stage.piece_begin].level
+                        : 0u;
+    return true;
+}
+
+void VkDStorageStream::_fail_download_stage(DownloadStage const &stage,
+                                            luisa::string_view what) noexcept {
+    LUISA_WARNING("Vulkan DirectStorage download stage failed: {}.", what);
+    // Failure is *operation*-scoped: the first failing chunk of a request marks the
+    // whole request, so every later chunk fails closed instead of publishing (the
+    // last chunk of a growing append must never expose the bytes of a request whose
+    // middle chunk failed), and the user sees exactly one error per request.
+    auto first_failure = true;
+    if (stage.operation != nullptr) {
+        first_failure = !stage.operation->failed.exchange(true, std::memory_order_acq_rel);
+    }
+    // Growth is only poisoned when this stage actually owns a growth commitment - for
+    // *every* chunk of the request (`growth_owned`/`operation->growth_owned`), not only
+    // the first/last one.  A fixed (`FileWriteMode::Fixed`) write, a failed `flush()`
+    // or a transient ring/credit failure owns no reservation and must not brick every
+    // later append of the handle: that is what `report_growth_failure()` does (it fails
+    // *every* pending reservation of the handle and makes the planner reject later
+    // growth forever).
+    if (first_failure && stage.file != nullptr &&
+        (stage.growth_owned ||
+         (stage.operation != nullptr && stage.operation->growth_owned))) {
+        // Poisoning is idempotent but logs, so it happens on the operation's first
+        // failure only.
+        stage.file->report_growth_failure();
+    }
+    if (first_failure) {
+        _report_error_locked(DStorageErrorCode::IoError, 0, stage.cancellation_tag,
+                             luisa::format("Download stage failed: {}", what));
+    }
+}
+
+void VkDStorageStream::_execute_download_stage(DownloadStage const &stage) noexcept {
+    if (stage.operation != nullptr &&
+        stage.operation->failed.load(std::memory_order_acquire)) {
+        // An earlier chunk of the same request failed: publish nothing (a partial
+        // request must never look like a successful one), and do not write the
+        // request's later bytes into the file either - the range beyond the committed
+        // watermark would otherwise become addressable by the OS extension alone.
+        _fail_download_stage(stage, "an earlier chunk of the same request failed");
+        return;
+    }
+    if (_fault_stage != 0u) {
+        auto const executed = _dl_stages_executed.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (executed == _fault_stage) {
+            _fail_download_stage(stage, "injected fault (LUISA_VK_DSTORAGE_FAULT_STAGE)");
+            return;
+        }
+    }
+    auto const allocator = _device->allocator().allocator();
+    auto *slot = stage.slot != DownloadStage::kNoSlot ? &_download_slots[stage.slot]
+                                                     : nullptr;
+    auto const slot_bytes = stage.repitch ? stage.repitch_info.slot_offset +
+                                                static_cast<size_t>(stage.repitch_info.rows) *
+                                                    stage.repitch_info.tight_row
+                                          : stage.copy_bytes;
+    // `vkInvalidateMappedMemoryRanges` only accepts ranges that are aligned to
+    // `VkPhysicalDeviceLimits::nonCoherentAtomSize` - or one range that covers the whole
+    // allocation.  Neither the ring range (a multiple of 4 bytes) nor a native
+    // destination offset (also only 4-byte aligned) is guaranteed to be atom aligned, so
+    // the range is widened and the result checked instead of ignored: a non-coherent
+    // allocation the host never really invalidated would hand stale bytes to the caller.
+    auto const invalidation_atom = std::max<size_t>(
+        1u, static_cast<size_t>(_device->properties().limits.nonCoherentAtomSize));
+    auto invalidate_host_range = [&](VmaAllocation allocation, size_t offset,
+                                     size_t bytes) noexcept -> bool {
+        if (allocation == VK_NULL_HANDLE || bytes == 0u) { return true; }
+        VmaAllocationInfo info{};
+        vmaGetAllocationInfo(allocator, allocation, &info);
+        auto const total = static_cast<size_t>(info.size);
+        if (offset > total || bytes > total - offset) { return false; }
+        auto const begin = (offset / invalidation_atom) * invalidation_atom;
+        auto const end = std::min(
+            vk_dstorage_detail::align_up(offset + bytes, invalidation_atom), total);
+        if (begin == 0u && end == total) {
+            // Whole-allocation coverage is always legal and needs no alignment.
+            return vmaInvalidateAllocation(allocator, allocation, 0u, VK_WHOLE_SIZE) == VK_SUCCESS;
+        }
+        if (end <= begin) { return false; }
+        return vmaInvalidateAllocation(allocator, allocation,
+                                       static_cast<VkDeviceSize>(begin),
+                                       static_cast<VkDeviceSize>(end - begin)) == VK_SUCCESS;
+    };
+    auto const *bytes = slot != nullptr ? static_cast<const std::byte *>(slot->mapped)
+                                        : nullptr;
+    auto const fail = [&](luisa::string_view what) noexcept {
+        _fail_download_stage(stage, what);
+    };
+    // Invalidate the range the GPU wrote before the host reads it.  A coherent
+    // allocation needs nothing (the driver already made the write host-visible).
+    if (slot != nullptr && !slot->coherent && slot_bytes != 0u &&
+        !invalidate_host_range(slot->buffer->allocation(), 0u, slot_bytes)) {
+        fail("the readback slot could not be invalidated for the host");
+        return;
+    }
+    // The bytes of a `RawCopy`/`FileWrite` stage that may have to be re-pitched.
+    // `_reusable_tight_scratch` is only used on the (rare) repitch path, so a normal
+    // download keeps its zero-allocation host stage.
+    auto published_bytes = [&](luisa::string_view what) noexcept -> const std::byte * {
+        if (!stage.repitch) { return bytes; }
+        auto const &info = stage.repitch_info;
+        if (bytes == nullptr) { return nullptr; }
+        auto const src_bytes = static_cast<size_t>(info.rows) * info.tight_row;
+        if (info.slot_offset > slot_bytes || src_bytes > slot_bytes - info.slot_offset ||
+            info.window_bytes > std::numeric_limits<size_t>::max() / 2u) [[unlikely]] {
+            _fail_download_stage(stage, what);
+            return nullptr;
+        }
+        // The window is published as one contiguous run: zero it (row/slice padding
+        // and the slice tail stay zero) and scatter the tight rows into the external
+        // row grid.
+        _reusable_tight_scratch.resize(info.window_bytes);
+        auto *out = _reusable_tight_scratch.data();
+        std::memset(out, 0, info.window_bytes);
+        for (auto row = uint32_t{0u}; row < info.rows; row++) {
+            std::memcpy(out + static_cast<size_t>(row) * info.eff_row,
+                        bytes + info.slot_offset + static_cast<size_t>(row) * info.tight_row,
+                        info.tight_row);
+        }
+        return out;
+    };
+    switch (stage.kind) {
+        case DownloadStageKind::RawCopy: {
+            if (stage.raw_dst == nullptr) {
+                if (stage.copy_bytes != 0u) { fail("a raw destination disappeared"); }
+                return;
+            }
+            if (stage.copy_bytes != 0u) {
+                auto const *source = published_bytes("the readback slot is not mapped");
+                if (source == nullptr) {
+                    // The bytes live in the slot; without a mapping there is nothing to
+                    // publish and silently skipping would corrupt the output.
+                    fail("the readback slot is not mapped");
+                    return;
+                }
+                std::memcpy(stage.raw_dst, source, stage.copy_bytes);
+            }
+            return;
+        }
+        case DownloadStageKind::FileWrite: {
+            auto *file = stage.file;
+            if (file == nullptr) {
+                fail("a file destination disappeared");
+                return;
+            }
+            // The metadata preparation and the zero-fill gap of a reservation run in
+            // the stage that starts the request, i.e. in reservation order and before
+            // the first write of the range.
+            if (stage.growth_frontier != 0u &&
+                !file->prepare_capacity(stage.growth_frontier)) {
+                fail("the growth metadata preparation failed");
+                return;// every failure is terminal for this stage
+            }
+            if (stage.zero_fill_size != 0u &&
+                !file->zero_range(stage.zero_fill_offset, stage.zero_fill_size)) {
+                fail("the reserved gap could not be zero-filled");
+                return;
+            }
+            if (stage.copy_bytes != 0u) {
+                auto const *source = published_bytes("the readback slot is not mapped");
+                if (source == nullptr) {
+                    fail("the readback slot is not mapped");
+                    return;
+                }
+                if (!file->write(stage.file_offset, stage.copy_bytes, source)) {
+                    fail("the positional write failed");
+                    return;
+                }
+            }
+            if (stage.flush && !file->flush()) {
+                fail("the requested flush failed");
+                return;
+            }
+            if (stage.growth_sequence != 0u) {
+                // Publish the contiguous completed prefix only; a poisoned handle fails
+                // every reservation still waiting for its commit.
+                if (file->growth_failed()) {
+                    fail("the handle is poisoned for growth");
+                    return;
+                }
+                file->complete_growth(stage.growth_sequence);
+            }
+            return;
+        }
+        case DownloadStageKind::NativeDestination: {
+            // The bytes went straight into the destination `VkBuffer`; only the
+            // non-coherent range has to be made host-visible.  An imported range is
+            // always imported into HOST_COHERENT memory (see `try_import`), so this
+            // only ever fires for a backend-owned allocation.
+            if (stage.native_allocation != VK_NULL_HANDLE && stage.copy_bytes != 0u) {
+                VkMemoryPropertyFlags mem_flags = 0u;
+                vmaGetAllocationMemoryProperties(allocator, stage.native_allocation, &mem_flags);
+                if ((mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0u &&
+                    !invalidate_host_range(stage.native_allocation, stage.native_offset,
+                                           stage.copy_bytes)) {
+                    // The bytes are in the destination allocation but the host cannot be
+                    // proven to observe them: publishing would hand out stale data.
+                    fail("the native host destination could not be invalidated");
+                    return;
+                }
+            }
+            if (stage.flush && stage.file != nullptr && !stage.file->flush()) {
+                fail("the requested flush failed");
+            }
+            return;
+        }
+    }
+}
+
+void VkDStorageStream::_trim_download_pieces_locked() noexcept {
+    // The encoder records a texture window's pieces *before* it can block for a ring
+    // slot (`queue_stage` -> `_acquire_download_slot` -> `_dl_cv.wait`), so "a stage
+    // was published" never proves that a piece index is unused.  `_download_pieces_live`
+    // is the encoder's own hold on the ranges it has recorded but not yet queued; while
+    // it is non-zero nothing is trimmed at all.
+    if (_download_pieces_live != 0u || _download_pieces.empty()) { return; }
+    // Lowest piece index still reachable by a queued stage.  Only texture stages have
+    // piece ranges; the others leave `piece_begin` at 0.
+    auto lower = _download_pieces.size();
+    for (auto i = _download_pending_head; i < _download_pending.size(); i++) {
+        auto const &stage = _download_pending[i];
+        if (stage.is_texture) { lower = std::min(lower, stage.piece_begin); }
+    }
+    if (lower == 0u) { return; }
+    if (lower >= _download_pieces.size()) {
+        // Nothing references the list: a texture request never straddles two
+        // dispatch calls (its stages and their pieces are queued together), so this
+        // is the common "everything published" case.
+        _download_pieces.clear();
+        return;
+    }
+    _download_pieces.erase(_download_pieces.begin(),
+                           _download_pieces.begin() +
+                               static_cast<std::ptrdiff_t>(lower));
+    for (auto i = _download_pending_head; i < _download_pending.size(); i++) {
+        auto &stage = _download_pending[i];
+        if (!stage.is_texture) { continue; }
+        stage.piece_begin -= lower;
+        stage.piece_end -= lower;
+    }
+}
+
+void VkDStorageStream::_publish_download_stage_locked(DownloadStage const &stage) noexcept {
+    if (stage.slot != DownloadStage::kNoSlot) {
+        auto &slot = _download_slots[stage.slot];
+        if (slot.host_pending) {
+            slot.host_pending = false;
+            _download_free_credits.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+    // The references the stage took at encode time go back *here*, not through
+    // `_retired_sources`: publication only ever runs after this stage's GPU fence was
+    // observed (`_wait_download_stage_gpu`), i.e. the copy really finished with the
+    // file / pinned range, and the download engine's fence values are not comparable
+    // with `_poll_completed_timeline()` (they belong to `_timeline_sem` or to the COPY
+    // stream's `_ring_event`, depending on the engine - and the COPY fallback has no
+    // `_timeline_sem` at all, which used to leak every retained range forever).
+    if (stage.retained_file != nullptr) { stage.retained_file->release(); }
+    if (stage.retained_pinned != nullptr) { stage.retained_pinned->release(); }
+    // The backlog retires at the *final* publication of the request, so a caller that
+    // observes `pending_requests == 0` also observes the published bytes.
+    if (stage.retire_requests != 0u) {
+        _pending_requests.fetch_sub(stage.retire_requests, std::memory_order_relaxed);
+        if (_download_queue_capacity != 0u) { ++_download_request_credits; }
+    }
+    if (stage.retire_bytes != 0u) {
+        _pending_bytes.fetch_sub(stage.retire_bytes, std::memory_order_relaxed);
+    }
+    ++_download_pending_head;
+    ++_download_stages_published;
+    if (_download_pending_head >= _download_pending.size()) {
+        _download_pending.clear();
+        _download_pending_head = 0u;
+    }
+    // The piece list is *not* cleared here: the encoder may have recorded (or be
+    // blocked on a ring slot while holding) a range it has not queued yet, so a
+    // published stage cannot prove anything about it.  `_trim_download_pieces_locked`
+    // releases exactly the unreachable prefix, and only when no such range is live.
+    _trim_download_pieces_locked();
+    _reap_retired_sources_locked();
+    _dl_cv.notify_all();
+}
+
+void VkDStorageStream::_run_download_publish_ops_locked(
+    std::unique_lock<std::mutex> &lk) noexcept {
+    while (!_download_publish_ops.empty() &&
+           _download_publish_ops.front().after_stages <= _download_stages_published) {
+        auto op = std::move(_download_publish_ops.front());
+        _download_publish_ops.erase(_download_publish_ops.begin());
+        // The op is *running* from here on: a concurrent `synchronize()` must not
+        // observe "queue empty" and return while the callback has not finished.
+        ++_download_ops_running;
+        lk.unlock();
+        for (auto &callback : op.callbacks) {
+            if (callback) { callback(); }
+        }
+        if (op.event_token != nullptr) {
+            // A public event is a *final* completion proof: it is signalled on the
+            // internal COPY stream (same `VkQueue`), i.e. strictly after everything
+            // this stream submitted, and only now that the host stage published.
+            //
+            // The caller may have destroyed its event wrapper while this op was
+            // queued, so the pointer is resolved through the event's wait token and
+            // the signal happens under `token->mtx`: `~Event` clears `token->evt`
+            // under that same lock before it destroys the timeline semaphore, so this
+            // either signals a live event or observes `nullptr` and skips - never a
+            // use-after-free and never a destroyed semaphore.
+            if (auto *stream = _copy_stream) {
+                std::lock_guard token_lock{op.event_token->mtx};
+                if (auto *event = op.event_token->evt) {
+                    _copy_stream_dirty.store(true, std::memory_order_release);
+                    stream->signal(event, op.event_fence);
+                }
+            }
+        }
+        _deliver_pending_errors();
+        lk.lock();
+        --_download_ops_running;
+        _dl_cv.notify_all();
+    }
+}
+
+void VkDStorageStream::_run_download_worker() noexcept {
+    tls_download_publisher = true;
+    std::unique_lock lk{_dl_mtx};
+    for (;;) {
+        if (_dl_stop && _download_pending_head >= _download_pending.size()) {
+            // Nothing left to publish: the destructor drained the queue.
+            break;
+        }
+        if (_download_pending_head < _download_pending.size() &&
+            _stage_ready_locked(_download_pending[_download_pending_head])) {
+            // Publication order is submission order: only the oldest stage may
+            // publish, so a later reservation can never expose EOF past an unfinished
+            // predecessor.
+            auto stage = _download_pending[_download_pending_head];
+            lk.unlock();
+            if (stage.failed) {
+                // The engine could not even submit this stage (no usable COPY stream)
+                // and already recorded that error exactly once.  Only the terminal
+                // growth state is left: a stage that owns a growth commitment - any
+                // chunk of a growing request - must not leave its receipt `Reserved`
+                // forever.
+                auto const first_failure =
+                    stage.operation == nullptr ||
+                    !stage.operation->failed.exchange(true, std::memory_order_acq_rel);
+                if (first_failure && stage.file != nullptr &&
+                    (stage.growth_owned ||
+                     (stage.operation != nullptr && stage.operation->growth_owned))) {
+                    stage.file->report_growth_failure();
+                }
+            } else {
+                _wait_download_stage_gpu(stage);
+                // Sparse residency leases are released independently by the COPY stream's
+                // GPU-completion callback; no registry lease needs `_dl_mtx` to drain.
+                _execute_download_stage(stage);
+            }
+            // Worker-side failures must reach the installed handler: a batch without a
+            // callback or a deferred event has no other `_deliver_pending_errors()`
+            // call, so without this the user callback never fires and the record list
+            // grows without bound on repeated failures.
+            _deliver_pending_errors();
+            lk.lock();
+            _publish_download_stage_locked(stage);
+            continue;
+        }
+        if (!_download_publish_ops.empty() &&
+            _download_publish_ops.front().after_stages <= _download_stages_published) {
+            _run_download_publish_ops_locked(lk);
+            continue;
+        }
+        _dl_cv.wait(lk);
+    }
+    // Any op whose watermark was reached while the queue emptied.
+    if (!_download_publish_ops.empty()) {
+        _run_download_publish_ops_locked(lk);
+    }
+    tls_download_publisher = false;
+}
+
+void VkDStorageStream::_synchronize_download() noexcept {
+    std::unique_lock lk{_dl_mtx};
+    _flush_download_submission(lk);
+    if (tls_download_publisher) {
+        // Re-entrant call from a publication callback: the queue this call would wait
+        // for is the one the calling worker is draining, so only the *GPU* engines are
+        // drained here.  The publication accounting must not be touched at all: stages
+        // are still queued and their later `fetch_sub` would underflow the backlog
+        // counters if they were zeroed here (and `_timeline_value` may be advancing
+        // under a submitting thread, so it is captured under the lock first).
+        auto const direct_timeline = _direct_mode && _timeline_sem != VK_NULL_HANDLE;
+        auto const timeline_value = _timeline_value;
+        auto const copy_dirty = _copy_stream_dirty.exchange(false, std::memory_order_acq_rel);
+        auto const copy_handle = _copy_stream_handle;
+        auto waits = std::move(_pending_waits);
+        _pending_waits.clear();
+        _wait_chain_fence = 0u;
+        _active_ext_waits.clear();
+        lk.unlock();
+        for (auto const &w : waits) {
+            if (!w.token) { continue; }
+            std::lock_guard token_lock{w.token->mtx};
+            if (w.token->evt == nullptr || w.token->evt->gpu_completed(w.value)) { continue; }
+            w.token->evt->_host_wait(w.value);
+        }
+        if (direct_timeline) { _wait_timeline_sem(timeline_value); }
+        if (copy_dirty && copy_handle != 0u) {
+            _device->synchronize_stream(copy_handle);
+        }
+        return;
+    }
+    // Wait until every queued stage published *and* every deferred completion action
+    // ran.
+    while (_download_pending_head < _download_pending.size() ||
+           !_download_publish_ops.empty() || _download_ops_running != 0u) {
+        _dl_cv.wait(lk);
+        _flush_download_submission(lk);
+    }
+    // Waits with no following submission are satisfied on the host, exactly like
+    // `Stream::sync()` does for its dangling waits.
+    auto waits = std::move(_pending_waits);
+    _pending_waits.clear();
+    _wait_chain_fence = 0u;
+    _active_ext_waits.clear();
+    auto const direct_timeline = _direct_mode && _timeline_sem != VK_NULL_HANDLE;
+    auto const timeline_value = _timeline_value;
+    auto const copy_dirty = _copy_stream_dirty.exchange(false, std::memory_order_acq_rel);
+    auto const copy_handle = _copy_stream_handle;
+    lk.unlock();
+    for (auto const &w : waits) {
+        if (!w.token) { continue; }
+        std::lock_guard token_lock{w.token->mtx};
+        if (w.token->evt == nullptr || w.token->evt->gpu_completed(w.value)) { continue; }
+        w.token->evt->_host_wait(w.value);
+    }
+    if (direct_timeline) {
+        _wait_timeline_sem(timeline_value);
+    }
+    if (copy_dirty && copy_handle != 0u) {
+        _device->synchronize_stream(copy_handle);
+    }
+    lk.lock();
+    // Everything this stream submitted has completed and every host stage published,
+    // so every retained source can go (this is also what makes closing a file *and
+    // then* deleting it from disk safe on Windows).
+    _release_all_retired_sources();
+    if (auto cancel_lock = std::unique_lock{_cancel_mtx}; true) {
+        _cancel_rules.clear();
+    }
+}
+
+// ---- destination state and encode -----------------------------------------
+
+namespace {
+/// Resolve the frontend/validation state of a write destination.  A file destination
+/// is read from the shared `DStorageFileControl` the command carries (the frontend is
+/// authoritative); a host range from its recorded usage/size; a raw pointer has no
+/// recorded state, which is what `known == false` reports.
+[[nodiscard]] luisa::compute::DStorageWriteDestinationState download_destination_state(
+    luisa::compute::DStorageWriteCommand::Destination const &destination,
+    luisa::compute::DStorageWriteCommand::Source const &) noexcept {
+    using namespace luisa::compute;
+    DStorageWriteDestinationState state{};
+    if (auto file = luisa::get_if<DStorageWriteCommand::FileDestination>(&destination)) {
+        if (file->control != nullptr) {
+            state.known = true;
+            state.handle = file->control->handle();
+            state.access = file->control->access();
+            state.committed_size_bytes = file->control->committed_size();
+            state.reserved_size_bytes = file->control->reserved_size();
+            state.growth_failed = file->control->growth_failed();
+        }
+        return state;
+    }
+    if (auto append = luisa::get_if<DStorageWriteCommand::AppendFileDestination>(&destination)) {
+        if (append->control != nullptr) {
+            state.known = true;
+            state.handle = append->control->handle();
+            state.access = append->control->access();
+            state.committed_size_bytes = append->control->committed_size();
+            state.reserved_size_bytes = append->control->reserved_size();
+            state.growth_failed = append->control->growth_failed();
+        }
+        return state;
+    }
+    if (auto memory = luisa::get_if<DStorageWriteCommand::MemoryDestination>(&destination)) {
+        auto const *pinned = reinterpret_cast<VkDStoragePinnedMemory const *>(memory->handle);
+        if (pinned != nullptr) {
+            state.known = true;
+            state.handle = memory->handle;
+            state.access = dstorage_host_memory_access(pinned->usage());
+            state.committed_size_bytes = pinned->size_bytes();
+            state.reserved_size_bytes = pinned->size_bytes();
+        }
+        return state;
+    }
+    return state;
+}
+}// namespace
+
+namespace {
+
+/// One mip level (or sub-region) of a texture write source, expressed in the
+/// request's *external* byte layout (see `dstorage_texture_source_size`).
+struct DownloadTextureRun {
+    uint32_t level{0u};
+    PixelStorage storage{PixelStorage::BYTE1};
+    /// First byte of this run in the request's external layout.
+    size_t external_offset{0u};
+    size_t external_bytes{0u};
+    size_t eff_row{0u};
+    size_t tight_row{0u};
+    size_t eff_slice{0u};
+    /// Native (block) rows of the region and its slice count.
+    uint32_t rows{0u};
+    uint32_t depth{0u};
+    /// Requested region offset/extent in texels.
+    uint32_t tex_offset[3]{0u, 0u, 0u};
+    uint32_t tex_size[3]{0u, 0u, 0u};
+    /// Bytes and texels of one copy unit: a whole block for a compressed
+    /// format, one texel otherwise.
+    uint32_t unit_bytes{1u};
+    uint32_t unit_texels{1u};
+    /// Texel height of one "row" (1, or `block.y` for a compressed format).
+    uint32_t row_texels{1u};
+};
+
+/// Append the runs of one mip level (or region) of a texture to `out`.
+///
+/// A run is only *rejected* here when its external layout is self-contradictory.  A
+/// layout whose row/slice pitch is not a 4-byte multiple is **not** rejected: the
+/// caller marks such a request `re-pitch` (`download_runs_need_repitch`) and serves it
+/// with one tight GPU copy plus one host re-pitch, which is exactly what the shared
+/// planner contract promises for a non-expressible `DStorageTextureLayout::Custom`
+/// layout (`dstorage_write_plan.h`).
+[[nodiscard]] inline bool append_texture_level_runs(
+    luisa::vector<DownloadTextureRun> &out, PixelStorage storage, uint32_t level,
+    uint3 region_offset, uint3 region_size, size_t external_base,
+    DStorageTextureLayout layout, uint32_t row_pitch,
+    uint32_t slice_pitch) noexcept {
+    if (region_size.x == 0u || region_size.y == 0u || region_size.z == 0u) { return false; }
+    auto const block = dstorage_texture_block_size(storage);
+    auto const tight_row = dstorage_texture_tight_row_pitch(storage, region_size.x);
+    auto const rows = dstorage_texture_row_count(storage, region_size.y);
+    auto const eff_row = dstorage_texture_effective_row_pitch(
+        storage, region_size.x, layout, row_pitch);
+    auto const eff_slice = dstorage_texture_effective_slice_pitch(
+        storage, region_size.xy(), layout, row_pitch, slice_pitch);
+    if (tight_row == 0u || eff_row == 0u || eff_slice == 0u) { return false; }
+    // The external layout has to be able to hold the tight rows it describes.
+    if (eff_row < tight_row || eff_slice < eff_row * rows) { return false; }
+    DownloadTextureRun run{};
+    run.level = level;
+    run.storage = storage;
+    run.external_offset = external_base;
+    run.external_bytes = eff_slice * static_cast<size_t>(region_size.z);
+    run.eff_row = eff_row;
+    run.tight_row = tight_row;
+    run.eff_slice = eff_slice;
+    run.rows = static_cast<uint32_t>(rows);
+    run.depth = region_size.z;
+    run.tex_offset[0] = region_offset.x;
+    run.tex_offset[1] = region_offset.y;
+    run.tex_offset[2] = region_offset.z;
+    run.tex_size[0] = region_size.x;
+    run.tex_size[1] = region_size.y;
+    run.tex_size[2] = region_size.z;
+    run.unit_bytes = static_cast<uint32_t>(pixel_storage_size(storage, uint3{1u, 1u, 1u}));
+    run.unit_texels = block.x;
+    run.row_texels = block.y;
+    out.emplace_back(run);
+    return true;
+}
+
+/// True when at least one run's external row/slice start is not a 4-byte multiple,
+/// i.e. when `VkBufferImageCopy2::bufferOffset` cannot describe the row grid.  Such a
+/// request is served by a tight GPU copy plus one host re-pitch instead of being
+/// rejected (the planner contract, `dstorage_write_plan.h`: a non-expressible custom
+/// layout is "a tight GPU copy plus one host re-pitch").
+[[nodiscard]] inline bool download_runs_need_repitch(
+    luisa::span<const DownloadTextureRun> runs) noexcept {
+    for (auto const &run : runs) {
+        if (run.eff_row % 4u != 0u || run.eff_slice % 4u != 0u) { return true; }
+    }
+    return false;
+}
+
+/// End (in external bytes) of the chunk window that starts at `begin`.
+///
+/// The window is capped by `chunk_capacity` and its end is snapped down to a data
+/// row boundary of the run that contains it, unless a single row is larger than the
+/// chunk - then the row itself is split on unit (texel / whole block) granularity.
+/// The result is always `> begin` and `<= transfer`, so the window walk always makes
+/// progress; a position inside a row or slice *gap* is a legal window end (the gap is
+/// pure padding, so any split inside it is harmless).
+[[nodiscard]] inline size_t texture_chunk_end(
+    luisa::span<const DownloadTextureRun> runs, size_t transfer,
+    size_t chunk_capacity, size_t begin) noexcept {
+    auto const raw_end = begin + std::min(chunk_capacity, transfer - begin);
+    if (raw_end >= transfer) { return raw_end; }
+    for (auto const &run : runs) {
+        if (run.external_offset > raw_end) { break; }
+        auto const run_end = run.external_offset + run.external_bytes;
+        if (raw_end >= run_end) { continue; }
+        auto const rel = raw_end - run.external_offset;
+        auto const slice = rel / run.eff_slice;
+        auto const within = rel - slice * run.eff_slice;
+        if (within >= static_cast<size_t>(run.rows) * run.eff_row) {
+            // The window ends inside the slice tail gap of this run: any split is
+            // legal there, so the requested end is kept.
+            return raw_end;
+        }
+        auto const row = within / run.eff_row;
+        auto const row_start = run.external_offset + slice * run.eff_slice + row * run.eff_row;
+        if (row_start > begin) { return row_start; }
+        if (row_start < begin) {
+            // `begin` is inside this row already (a caller-supplied split point):
+            // keep the requested end instead of walking backwards.
+            return raw_end;
+        }
+        // The window is exactly one row and the row is larger than the chunk: split
+        // the row itself on unit granularity (a compressed unit is one whole block).
+        auto const room = std::min(chunk_capacity, run.tight_row);
+        auto const unit = std::max<size_t>(run.unit_bytes, 4u);
+        auto const length = room - room % unit;
+        return length == 0u ? begin : begin + length;
+    }
+    return raw_end;
+}
+
+/// Append every image->buffer region of `run` that falls inside the window
+/// `[window_begin, window_end)` of the external layout, offset by `window_begin`.
+///
+/// A window that covers only padding (a slice gap of a `Custom` layout, for example)
+/// emits **no** region and returns true: those bytes are zero-filled by the caller,
+/// and emitting a copy for them would either read the next slice into the wrong slot
+/// offset or underflow `rows - row`.
+[[nodiscard]] inline bool emit_texture_run_pieces(
+    DownloadTextureRun const &run, size_t window_begin, size_t window_end,
+    luisa::vector<VkDStorageStream::DownloadPiece> &out) noexcept {
+    auto const run_end = run.external_offset + run.external_bytes;
+    auto const begin = std::max(window_begin, run.external_offset);
+    auto const end = std::min(window_end, run_end);
+    if (begin >= end) { return true; }
+    auto const rel = begin - run.external_offset;
+    auto slice = rel / run.eff_slice;
+    auto within = rel - slice * run.eff_slice;
+    auto row = within / run.eff_row;
+    auto x = within - row * run.eff_row;
+    // The slot offset of a piece is its position in the *external* layout minus the
+    // window start: a padded row pitch means the pieces are NOT contiguous, so the
+    // offset is recomputed from `(slice, row, x)` instead of accumulated.
+    auto position = [&run](size_t row_index, size_t slice_index,
+                           size_t x_bytes) noexcept {
+        return run.external_offset + slice_index * run.eff_slice +
+               row_index * run.eff_row + x_bytes;
+    };
+    auto emit = [&](uint32_t texel_x, uint32_t row_index, uint32_t slice_index,
+                    uint32_t texels, uint32_t rows_here,
+                    size_t slot_offset) noexcept -> bool {
+        if (slot_offset % 4u != 0u) { return false; }
+        VkDStorageStream::DownloadPiece piece{};
+        piece.level = run.level;
+        piece.storage = run.storage;
+        auto const texel_y = static_cast<size_t>(row_index) * run.row_texels;
+        if (texel_y > run.tex_size[1]) { return false; }
+        // As with x, a compressed block row occupies a full external row even
+        // when the mip's bottom edge clips its texel extent.  Clamp the Vulkan
+        // image extent to the requested region rather than rounding past it.
+        auto const texel_rows = std::min<size_t>(
+            static_cast<size_t>(rows_here) * run.row_texels,
+            static_cast<size_t>(run.tex_size[1]) - texel_y);
+        if (texel_rows == 0u || texel_y > std::numeric_limits<uint32_t>::max() ||
+            texel_rows > std::numeric_limits<uint32_t>::max()) {
+            return false;
+        }
+        piece.tex_offset = uint3{run.tex_offset[0] + texel_x,
+                                 run.tex_offset[1] + static_cast<uint32_t>(texel_y),
+                                 run.tex_offset[2] + slice_index};
+        piece.tex_size = uint3{texels, static_cast<uint32_t>(texel_rows), 1u};
+        piece.slot_offset = slot_offset;
+        out.emplace_back(piece);
+        return true;
+    };
+    // Move the cursor forward to the next byte that really belongs to a row: a window
+    // can start in the row gap (`eff_row > tight_row`) or in the slice tail gap
+    // (`eff_slice > rows * eff_row`) of a `Custom` layout.
+    auto advance_to_data = [&]() noexcept {
+        for (;;) {
+            if (slice >= run.depth) { return false; }
+            if (row >= run.rows) {
+                ++slice;
+                row = 0u;
+                x = 0u;
+                continue;
+            }
+            if (x >= run.tight_row) {
+                ++row;
+                x = 0u;
+                continue;
+            }
+            return true;
+        }
+    };
+    for (;;) {
+        if (!advance_to_data()) { break; }
+        auto const pos = position(row, slice, x);
+        if (pos >= end || pos >= run_end) { break; }
+        // Whole *tight* rows are one region; a padded layout needs one region per row
+        // so the gaps between the rows stay untouched (and are zeroed by the caller).
+        if (x == 0u && run.eff_row == run.tight_row) {
+            auto const rows_left = std::min<size_t>(
+                run.rows - row, (end - pos) / run.tight_row);
+            if (rows_left != 0u) {
+                if (!emit(0u, static_cast<uint32_t>(row), static_cast<uint32_t>(slice),
+                          run.tex_size[0], static_cast<uint32_t>(rows_left),
+                          pos - window_begin)) {
+                    return false;
+                }
+                row += rows_left;
+                if (row == run.rows) {
+                    row = 0u;
+                    ++slice;
+                }
+                continue;
+            }
+        }
+        auto const piece_bytes = std::min<size_t>(end - pos, run.tight_row - x);
+        if (piece_bytes % run.unit_bytes != 0u || x % run.unit_bytes != 0u) { return false; }
+        // `x` and `piece_bytes` are in external bytes.  Vulkan image offsets and
+        // extents are texels (whole compressed blocks), so scale *both* by the
+        // block's texel width.  The final block of an edge-clipped mip still
+        // occupies a full block in the tight layout, but its image extent must
+        // stop at the actual mip edge rather than being rounded past it.
+        auto const texel_x = x / run.unit_bytes * run.unit_texels;
+        if (texel_x > run.tex_size[0]) { return false; }
+        auto const texels = std::min<size_t>(
+            piece_bytes / run.unit_bytes * run.unit_texels,
+            static_cast<size_t>(run.tex_size[0]) - texel_x);
+        if (texels == 0u || texel_x > std::numeric_limits<uint32_t>::max() ||
+            texels > std::numeric_limits<uint32_t>::max()) {
+            return false;
+        }
+        if (!emit(static_cast<uint32_t>(texel_x),
+                  static_cast<uint32_t>(row), static_cast<uint32_t>(slice),
+                  static_cast<uint32_t>(texels), 1u, pos - window_begin)) {
+            return false;
+        }
+        x += piece_bytes;
+        if (x == run.tight_row) {
+            x = 0u;
+            if (++row == run.rows) {
+                row = 0u;
+                ++slice;
+            }
+        }
+    }
+    return true;
+}
+
+/// One window of the re-pitch walk: whole rows of one slice of one run, copied
+/// tightly into the slot and expanded by the host stage.
+struct DownloadRepitchWindow {
+    size_t begin{0u};
+    size_t bytes{0u};
+    size_t tight_row{0u};
+    size_t eff_row{0u};
+    /// Rows the GPU copy produces (0 for a pure padding window).
+    uint32_t rows{0u};
+    uint32_t slice{0u};
+    uint32_t row{0u};
+    /// Index of the run the window belongs to.
+    size_t run{0u};
+};
+
+/// Plan the next re-pitch window at or after `begin` (an external byte offset).
+///
+/// Every byte of the external layout belongs to exactly one window, including the
+/// row padding inside a slice and the slice tail padding, so the published output
+/// never keeps stale destination bytes.  Returns false when the window cannot be
+/// represented (a single external row larger than the readback chunk).
+[[nodiscard]] inline bool plan_repitch_window(
+    luisa::span<const DownloadTextureRun> runs, size_t transfer,
+    size_t chunk_capacity, size_t begin, DownloadRepitchWindow &window) noexcept {
+    for (auto i = size_t{0u}; i < runs.size(); i++) {
+        auto const &run = runs[i];
+        if (begin < run.external_offset ||
+            begin >= run.external_offset + run.external_bytes) {
+            continue;
+        }
+        auto const rel = begin - run.external_offset;
+        auto const slice = rel / run.eff_slice;
+        auto const within = rel - slice * run.eff_slice;
+        window.run = i;
+        window.slice = static_cast<uint32_t>(slice);
+        window.begin = begin;
+        window.tight_row = run.tight_row;
+        window.eff_row = run.eff_row;
+        if (within >= static_cast<size_t>(run.rows) * run.eff_row) {
+            // The slice tail padding: publish zeros for as much of it as one chunk
+            // holds (it can be arbitrarily large for a `Custom` slice pitch).
+            window.rows = 0u;
+            window.row = 0u;
+            window.bytes = std::min({chunk_capacity, run.eff_slice - within,
+                                     transfer - begin});
+            return window.bytes != 0u;
+        }
+        auto const row = within / run.eff_row;
+        if (run.eff_row > chunk_capacity) {
+            // A single external row does not fit one readback chunk: the tight copy
+            // would have to be split across slots, which the re-pitch cannot express.
+            return false;
+        }
+        auto const rows_left = run.rows - row;
+        auto const rows_fit = std::max<size_t>(1u, chunk_capacity / run.eff_row);
+        auto const rows_here = std::min<size_t>(rows_left, rows_fit);
+        auto const natural_end = row + rows_here == run.rows
+                                     ? run.eff_slice
+                                     : (row + rows_here) * run.eff_row;
+        window.row = static_cast<uint32_t>(row);
+        window.rows = static_cast<uint32_t>(rows_here);
+        window.bytes = std::min({natural_end - within, chunk_capacity, transfer - begin});
+        return window.bytes != 0u;
+    }
+    return false;
+}
+
+/// Resolved geometry of one packed sparse-tile download.
+///
+/// The output is the resource's own tile layout: tile `ordinal` (x fastest, then y,
+/// then z) occupies `[ordinal * stride, (ordinal + 1) * stride)`, its tight
+/// footprint starts at that offset, and every remaining byte up to the stride is
+/// zero.
+struct DownloadSparsePlan {
+    uint32_t level{0u};
+    PixelStorage storage{PixelStorage::BYTE1};
+    /// Native tile stride in bytes (`Texture::sparse_block_size()`).
+    size_t stride{0u};
+    /// Tight byte footprint of one full tile.
+    size_t tight_tile{0u};
+    uint3 tile_shape{uint3::zero()};
+    uint3 tile_offset{uint3::zero()};
+    uint3 tile_count{uint3::zero()};
+    uint3 mip_extent{uint3::zero()};
+    size_t tile_total{0u};
+
+    [[nodiscard]] uint3 texel_origin(size_t ordinal) const noexcept {
+        auto const xy = static_cast<size_t>(tile_count.x) * tile_count.y;
+        auto const z = ordinal / xy;
+        auto const rem = ordinal - z * xy;
+        auto const y = rem / tile_count.x;
+        auto const x = rem - y * tile_count.x;
+        return uint3{(tile_offset.x + static_cast<uint32_t>(x)) * tile_shape.x,
+                     (tile_offset.y + static_cast<uint32_t>(y)) * tile_shape.y,
+                     (tile_offset.z + static_cast<uint32_t>(z)) * tile_shape.z};
+    }
+    /// Texel extent of tile `ordinal`, clipped at the mip edge.
+    [[nodiscard]] uint3 texel_extent(size_t ordinal) const noexcept {
+        auto const origin = texel_origin(ordinal);
+        auto axis = [](uint32_t shape, uint32_t offset, uint32_t extent) noexcept {
+            auto const remaining = offset < extent ? extent - offset : 0u;
+            return shape < remaining ? shape : remaining;
+        };
+        return uint3{axis(tile_shape.x, origin.x, mip_extent.x),
+                     axis(tile_shape.y, origin.y, mip_extent.y),
+                     axis(tile_shape.z, origin.z, mip_extent.z)};
+    }
+};
+
+/// Append the pieces of the sparse tiles `[first, first + count)` of one window.
+///
+/// Each piece is stored at the tile's *native* tile shape pitch while its
+/// `imageExtent` stays clipped at the mip edge, i.e. row `r` of slice `s` of the tile
+/// lands at `(s * tile_shape.y + r) * tight_row(tile_shape.x)` bytes inside the
+/// tile's `stride` slot.  A consumer that only knows `DStorageSparseTileLayout`
+/// (`tile_shape` + `tile_size_bytes`) can therefore decode edge tiles as well as
+/// interior ones, and every texel outside the clipped extent stays zero.
+[[nodiscard]] inline bool append_sparse_tile_pieces(
+    DownloadSparsePlan const &plan, size_t first, size_t count,
+    size_t window_begin, size_t window_bytes,
+    luisa::vector<VkDStorageStream::DownloadPiece> &out) noexcept {
+    for (auto i = size_t{0u}; i < count; i++) {
+        auto const ordinal = first + i;
+        auto const offset = ordinal * plan.stride;
+        if (offset < window_begin || offset - window_begin >= window_bytes) { return false; }
+        auto const extent = plan.texel_extent(ordinal);
+        if (extent.x == 0u || extent.y == 0u || extent.z == 0u) { return false; }
+        VkDStorageStream::DownloadPiece piece{};
+        piece.level = plan.level;
+        piece.storage = plan.storage;
+        piece.tex_offset = plan.texel_origin(ordinal);
+        piece.tex_size = extent;
+        piece.slot_offset = offset - window_begin;
+        piece.buffer_row_pitch = plan.tile_shape.x;
+        piece.buffer_image_height = plan.tile_shape.y;
+        out.emplace_back(piece);
+    }
+    return true;
+}
+
+/// True when a block-compressed copy extent is legal: `region_size` must be a
+/// multiple of the block size on every axis **or** reach the edge of the mip level on
+/// that axis (VUID-VkBufferImageCopy2-imageExtent-00207 / -00208).
+[[nodiscard]] inline bool dstorage_block_extent_is_legal(
+    PixelStorage storage, uint3 region_offset, uint3 region_size,
+    uint3 mip_size) noexcept {
+    auto const block = dstorage_texture_block_size(storage);
+    if (block.x == 1u && block.y == 1u) { return true; }
+    if (region_size.x % block.x != 0u &&
+        static_cast<size_t>(region_offset.x) + region_size.x != mip_size.x) {
+        return false;
+    }
+    if (region_size.y % block.y != 0u &&
+        static_cast<size_t>(region_offset.y) + region_size.y != mip_size.y) {
+        return false;
+    }
+    return true;
+}
+
+/// Error classification of a shared-planner rejection: a range/growth problem is an
+/// `OutOfRange` request error, everything else is `Unsupported`.
+[[nodiscard]] inline DStorageErrorCode download_reject_code(
+    DStorageWriteReject reject) noexcept {
+    switch (reject) {
+        case DStorageWriteReject::DestinationTooSmall:
+        case DStorageWriteReject::DestinationOffsetOverflow:
+        case DStorageWriteReject::FixedBeyondCommitted:
+        case DStorageWriteReject::SparseTileOutOfRange:
+            return DStorageErrorCode::OutOfRange;
+        default:
+            return DStorageErrorCode::Unsupported;
+    }
+}
+
+/// RAII hold on the encoder's absolute indices into
+/// `VkDStorageStream::_download_pieces`.
+///
+/// The encoder appends a texture window's pieces *before* `queue_stage` acquires a
+/// ring slot, and acquiring one may sleep on `_dl_cv`.  The publication worker runs
+/// in exactly that window, so it must not compact the piece list while the hold is
+/// alive: the indices this frame still uses would otherwise be shifted (or the
+/// entries dropped outright) under a valid stage.
+struct DownloadPieceHold {
+    uint32_t &counter;
+    explicit DownloadPieceHold(uint32_t &c) noexcept : counter{c} { ++counter; }
+    ~DownloadPieceHold() noexcept { --counter; }
+    DownloadPieceHold(DownloadPieceHold const &) = delete;
+    DownloadPieceHold &operator=(DownloadPieceHold const &) = delete;
+    DownloadPieceHold(DownloadPieceHold &&) = delete;
+    DownloadPieceHold &operator=(DownloadPieceHold &&) = delete;
+};
+
+}// namespace
+
+void VkDStorageStream::_dispatch_download(CommandList &&list) noexcept {
+    auto commands = list.steal_commands();
+    auto callbacks = list.steal_callbacks();
+    auto presents = list.steal_presents();
+    if (!presents.empty()) [[unlikely]] {
+        LUISA_ERROR_WITH_LOCATION("Present commands are not allowed on a DirectStorage stream.");
+    }
+    struct Item {
+        DStorageWriteCommand::Source const *source;
+        DStorageWriteCommand::Destination const *destination;
+        DStorageTextureDownloadMode texture_mode;
+        bool flush;
+        uint64_t cancellation_tag;
+        /// `DStorageWriteBatchFlags::UnorderedDestinations` of the command this item
+        /// came from, and that command's index (so the disjointness promise is
+        /// re-checked per batch instead of being trusted).
+        bool unordered{false};
+        uint32_t command_index{0u};
+    };
+    luisa::vector<Item> items;
+    items.reserve(commands.size());
+    for (auto &&command : commands) {
+        if (command->tag() != Command::Tag::ECustomCommand) [[unlikely]] {
+            LUISA_ERROR_WITH_LOCATION(
+                "Only DStorageWriteCommand / DStorageWriteBatchCommand is allowed on a "
+                "download DirectStorage stream.");
+        }
+        auto *custom = static_cast<CustomCommand const *>(command.get());
+        auto uuid = custom->custom_cmd_uuid();
+        if (uuid == to_underlying(CustomCommandUUID::DSTORAGE_READ) ||
+            uuid == to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH)) [[unlikely]] {
+            LUISA_ERROR_WITH_LOCATION(
+                "A DStorageReadCommand is an upload command and cannot be submitted to a "
+                "Download stream; create an Upload stream for it.");
+        }
+        if (uuid != to_underlying(CustomCommandUUID::DSTORAGE_WRITE) &&
+            uuid != to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH)) [[unlikely]] {
+            LUISA_ERROR_WITH_LOCATION(
+                "Only DStorageWriteCommand / DStorageWriteBatchCommand is allowed on a "
+                "download DirectStorage stream.");
+        }
+        auto const command_index = static_cast<uint32_t>(items.size());
+        if (uuid == to_underlying(CustomCommandUUID::DSTORAGE_WRITE)) {
+            auto *cmd = static_cast<DStorageWriteCommand const *>(command.get());
+            items.emplace_back(Item{&cmd->source(), &cmd->destination(),
+                                    cmd->texture_download_mode(),
+                                    cmd->flush_on_completion(),
+                                    cmd->cancellation_tag(),
+                                    /*unordered=*/false, command_index});
+        } else {
+            auto *cmd = static_cast<DStorageWriteBatchCommand const *>(command.get());
+            auto tag = cmd->cancellation_tag();
+            auto batch_flush = cmd->flush_on_completion();
+            auto unordered = cmd->unordered_destinations();
+            // `desc.flush_on_completion()` already folds in the batch mode, so a
+            // per-descriptor `FlushOnCompletion` is honoured exactly like a batch-wide
+            // one instead of being silently dropped.
+            for (auto &&desc : cmd->requests()) {
+                items.emplace_back(Item{&desc.source, &desc.destination,
+                                        desc.texture_download_mode,
+                                        batch_flush || desc.flush_on_completion(),
+                                        tag, unordered, command_index});
+            }
+        }
+    }
+    std::unique_lock lk{_dl_mtx};
+    if (!valid()) [[unlikely]] {
+        LUISA_ERROR_WITH_LOCATION(
+            "Vulkan DirectStorage download stream is invalid (no usable transfer "
+            "engine).");
+    }
+    // A dispatch boundary is the only place piece ranges can be released in bulk:
+    // every stage that referenced one has published and no encoder is inside a
+    // window (this thread *is* the only encoder, and it holds no range yet).
+    _trim_download_pieces_locked();
+    // A snapshot of the cancellation filters: the encoder only ever consults them,
+    // and `cancel_requests()` may be called from another thread.
+    luisa::vector<CancelRule> cancel_rules;
+    {
+        std::lock_guard cancel_lock{_cancel_mtx};
+        cancel_rules = _cancel_rules;
+    }
+    auto is_cancelled = [&cancel_rules](uint64_t tag) noexcept {
+        for (auto const &rule : cancel_rules) {
+            if ((tag & rule.mask) == rule.value) { return true; }
+        }
+        return false;
+    };
+    auto fail_append_receipt = [](DStorageWriteCommand::Destination const &destination) noexcept {
+        if (auto append = luisa::get_if<DStorageWriteCommand::AppendFileDestination>(&destination);
+            append != nullptr && append->receipt != nullptr) {
+            (void)append->receipt->set_failed();
+        }
+    };
+    // Record-order reservation simulation: two appends of one file plan at disjoint
+    // offsets even though nothing is reserved by the planning pass.
+    DStorageWriteReservationCursor cursor;
+    auto const chunk_capacity = _download_chunk;
+    // Re-check of the `UnorderedDestinations` promise: the backend never relies on the
+    // optional validation layer for a contract it would otherwise *use*, so an actual
+    // overlap inside one unordered batch is rejected here.
+    struct ResolvedRange {
+        uint64_t handle;
+        size_t begin;
+        size_t end;
+    };
+    luisa::vector<ResolvedRange> unordered_ranges;
+    uint32_t unordered_command = ~0u;
+    for (auto &&item : items) {
+        if (!cancel_rules.empty() && is_cancelled(item.cancellation_tag)) {
+            // A cancelled request is dropped before any work, but an append receipt
+            // still needs a terminal state (a `Pending` receipt would hang a caller
+            // that polls it).
+            fail_append_receipt(*item.destination);
+            _report_error_locked(DStorageErrorCode::Cancelled, 0, item.cancellation_tag,
+                                 luisa::format("DirectStorage download request was "
+                                               "cancelled (tag {:#x} matched an active "
+                                               "filter).",
+                                               item.cancellation_tag));
+            continue;
+        }
+        auto state = download_destination_state(*item.destination, *item.source);
+        DStorageWritePlan plan;
+        auto reject = cursor.plan_write(*item.source, *item.destination, state, plan);
+        // A contract violation the planner classifies is a *runtime* error: it is
+        // reported through the handler when one is installed (and the request is
+        // skipped), exactly like on CUDA/DX.  Returns true when encoding may continue.
+        auto reject_request = [&](DStorageErrorCode code, luisa::string message) noexcept -> bool {
+            fail_append_receipt(*item.destination);
+            if (_has_error_handler.load(std::memory_order_acquire)) {
+                _report_error_locked(code, 0, item.cancellation_tag, std::move(message));
+                return false;
+            }
+            LUISA_ERROR_WITH_LOCATION("{}", message);
+        };
+        if (reject != DStorageWriteReject::None) {
+            if (!reject_request(download_reject_code(reject),
+                                luisa::format("DirectStorage download request rejected: {}.",
+                                              dstorage_write_reject_name(reject)))) {
+                continue;
+            }
+        }
+        if (item.texture_mode == DStorageTextureDownloadMode::HostImageCopy) {
+            // `VK_EXT_host_image_copy` is not implemented by this backend; a forced
+            // host copy fails closed instead of silently using GPU readback.
+            if (!reject_request(DStorageErrorCode::Unsupported,
+                                luisa::string{"DirectStorage texture download mode "
+                                              "HostImageCopy is not available on the Vulkan "
+                                              "backend (DStorageCapabilities::"
+                                              "supports_host_image_copy is false)."})) {
+                continue;
+            }
+        }
+        // ---- destination ----
+        auto *file_dest = luisa::get_if<DStorageWriteCommand::FileDestination>(item.destination);
+        auto *append_dest = luisa::get_if<DStorageWriteCommand::AppendFileDestination>(item.destination);
+        auto *memory_dest = luisa::get_if<DStorageWriteCommand::MemoryDestination>(item.destination);
+        auto *raw_dest = luisa::get_if<DStorageWriteCommand::RawMemoryDestination>(item.destination);
+        // ---- source ----
+        auto const *buffer_source = luisa::get_if<DStorageWriteCommand::BufferSource>(item.source);
+        Buffer const *source_buffer = nullptr;
+        Texture *source_texture = nullptr;
+        bool texture_source = false;
+        bool needs_zero = false;
+        luisa::vector<DownloadTextureRun> runs;
+        /// Resolved sparse-tile box (only meaningful when `sparse_source`).
+        bool sparse_source = false;
+        DownloadSparsePlan sparse_plan{};
+        if (buffer_source != nullptr) {
+            auto const handle = buffer_source->handle;
+            source_buffer = reinterpret_cast<Buffer const *>(handle);
+            if (source_buffer == nullptr || handle == invalid_resource_handle) {
+                if (!reject_request(DStorageErrorCode::Unsupported,
+                                    luisa::string{"DirectStorage download buffer source handle "
+                                                  "is invalid."})) {
+                    continue;
+                }
+            }
+            if (buffer_source->offset_bytes > source_buffer->byte_size() ||
+                buffer_source->size_bytes > source_buffer->byte_size() - buffer_source->offset_bytes) {
+                if (!reject_request(
+                        DStorageErrorCode::OutOfRange,
+                        luisa::format("DirectStorage download buffer source [{}, {}) is outside "
+                                      "the {} byte(s) buffer.",
+                                      buffer_source->offset_bytes,
+                                      buffer_source->offset_bytes + buffer_source->size_bytes,
+                                      source_buffer->byte_size()))) {
+                    continue;
+                }
+            }
+            // `vkCmdCopyBuffer` requires 4-byte multiples on both offsets and the
+            // size.  A non-conforming request is rejected through the error-handler
+            // contract instead of aborting the process.
+            if (source_buffer->byte_size() % 4u != 0u ||
+                buffer_source->offset_bytes % 4u != 0u ||
+                buffer_source->size_bytes % 4u != 0u) {
+                if (!reject_request(
+                        DStorageErrorCode::Unsupported,
+                        luisa::format("Vulkan cannot stage a {} byte(s) download from buffer "
+                                      "offset {}: vkCmdCopyBuffer requires 4-byte multiples.",
+                                      buffer_source->size_bytes, buffer_source->offset_bytes))) {
+                    continue;
+                }
+            }
+        } else if (auto texture = luisa::get_if<DStorageWriteCommand::TextureSource>(item.source)) {
+            texture_source = true;
+            auto *texture_resource = reinterpret_cast<Texture *>(texture->handle);
+            if (texture_resource == nullptr || texture->handle == invalid_resource_handle) {
+                if (!reject_request(DStorageErrorCode::Unsupported,
+                                    luisa::string{"DirectStorage download texture handle is "
+                                                  "invalid."})) {
+                    continue;
+                }
+            }
+            source_texture = texture_resource;
+            auto const mip_size = luisa::max(texture_resource->size() >> texture->level, 1u);
+            auto const region_offset = uint3{texture->offset[0], texture->offset[1], texture->offset[2]};
+            auto const region = uint3{texture->size[0], texture->size[1], texture->size[2]};
+            if (!luisa::all(region_offset + region <= mip_size)) {
+                if (!reject_request(
+                        DStorageErrorCode::OutOfRange,
+                        luisa::format("DirectStorage download texture region (offset {}, size {}) "
+                                      "exceeds mip {} of size {}.",
+                                      region_offset, region, texture->level, mip_size))) {
+                    continue;
+                }
+            }
+            auto const block = dstorage_texture_block_size(texture->storage);
+            if ((block.x != 1u || block.y != 1u) &&
+                (region_offset.x % block.x != 0u || region_offset.y % block.y != 0u)) {
+                if (!reject_request(
+                        DStorageErrorCode::Unsupported,
+                        luisa::format("DirectStorage download region offset ({}, {}) of a "
+                                      "block-compressed texture must be a multiple of its "
+                                      "{}x{} block.",
+                                      region_offset.x, region_offset.y, block.x, block.y))) {
+                    continue;
+                }
+            }
+            // A `vkCmdCopyImageToBuffer2` extent of a block-compressed image must be a
+            // multiple of the block size on every axis *or* reach the mip edge on that
+            // axis (VUID-VkBufferImageCopy2-imageExtent-00207 / -00208).  A 5x5 region
+            // of a BC7 mip is legal for the frontend and the planner but illegal for
+            // the copy, so it is rejected here instead of issuing an invalid command.
+            if (!dstorage_block_extent_is_legal(texture->storage, region_offset, region,
+                                                mip_size)) {
+                if (!reject_request(
+                        DStorageErrorCode::Unsupported,
+                        luisa::format("DirectStorage download region (offset {}, size {}) of a "
+                                      "block-compressed texture is not a multiple of its {}x{} "
+                                      "block and does not reach the edge of mip {} ({}).",
+                                      region_offset, region, block.x, block.y,
+                                      texture->level, mip_size))) {
+                    continue;
+                }
+            }
+            if (!append_texture_level_runs(runs, texture->storage, texture->level,
+                                           region_offset, region, 0u, texture->layout,
+                                           texture->row_pitch_bytes,
+                                           texture->slice_pitch_bytes)) {
+                if (!reject_request(
+                        DStorageErrorCode::Unsupported,
+                        luisa::string{"DirectStorage download texture layout is self-"
+                                      "contradictory (the effective row pitch is smaller than a "
+                                      "tight row, or the slice pitch cannot hold the rows it "
+                                      "describes)."})) {
+                    continue;
+                }
+            }
+        } else if (auto mips = luisa::get_if<DStorageWriteCommand::MultiSubresourceTextureSource>(item.source)) {
+            texture_source = true;
+            auto *texture_resource = reinterpret_cast<Texture *>(mips->handle);
+            if (texture_resource == nullptr || mips->handle == invalid_resource_handle) {
+                if (!reject_request(DStorageErrorCode::Unsupported,
+                                    luisa::string{"DirectStorage download texture handle is "
+                                                  "invalid."})) {
+                    continue;
+                }
+            }
+            source_texture = texture_resource;
+            auto const base = uint3{mips->base_size[0], mips->base_size[1], mips->base_size[2]};
+            auto consumed = size_t{0u};
+            auto const end_level = mips->first_level + mips->level_count;
+            auto ok = true;
+            for (auto level = mips->first_level; level < end_level && ok; level++) {
+                auto const mip = luisa::max(base >> level, 1u);
+                ok = append_texture_level_runs(runs, mips->storage, level, uint3::zero(),
+                                               mip, consumed, mips->layout, 0u, 0u);
+                consumed += dstorage_texture_source_size(mips->storage, mip, mips->layout);
+            }
+            if (!ok) {
+                reject_request(DStorageErrorCode::Unsupported,
+                               luisa::string{"DirectStorage download mip chain layout cannot be "
+                                             "expressed as image-to-buffer regions."});
+                continue;
+            }
+        } else if (auto sparse = luisa::get_if<DStorageWriteCommand::SparseTileSource>(item.source)) {
+            // ---- sparse tile box -------------------------------------------
+            // One piece per tile into `ordinal * native_stride`, x fastest then y
+            // then z, clipped to the mip extent at the edges, with every byte up to
+            // the stride zero-filled.  The route only exists for a resource whose
+            // native tile shape/stride the request actually describes and whose
+            // every requested tile is provably mapped for the copy, so anything else
+            // fails closed instead of reading arbitrary (unmapped) image contents.
+            auto *texture_resource = reinterpret_cast<Texture *>(sparse->request.handle);
+            if (texture_resource == nullptr || sparse->request.handle == invalid_resource_handle) {
+                if (!reject_request(DStorageErrorCode::Unsupported,
+                                    luisa::string{"DirectStorage sparse download handle is "
+                                                  "invalid."})) {
+                    continue;
+                }
+                continue;
+            }
+            auto const native_tile = texture_resource->tile_size();
+            if (native_tile.x == 0u || native_tile.y == 0u || native_tile.z == 0u) {
+                if (!reject_request(DStorageErrorCode::Unsupported,
+                                    luisa::string{"DirectStorage sparse download requires a "
+                                                  "sparse (tile-resident) resource; this handle "
+                                                  "was not created as one."})) {
+                    continue;
+                }
+                continue;
+            }
+            auto const native_stride = static_cast<size_t>(texture_resource->sparse_block_size());
+            auto const request_stride = sparse->tile_size_bytes != 0u
+                                            ? sparse->tile_size_bytes
+                                            : dstorage_sparse_tile_size;
+            auto const requested_tile = uint3{sparse->tile_shape[0], sparse->tile_shape[1],
+                                              sparse->tile_shape[2]};
+            if (request_stride != native_stride || !luisa::all(requested_tile == native_tile)) {
+                if (!reject_request(
+                        DStorageErrorCode::Unsupported,
+                        luisa::format("DirectStorage sparse download describes a {} texel tile "
+                                      "of {} byte(s), but the resource's native sparse block is "
+                                      "{} texel(s) of {} byte(s).",
+                                      requested_tile, request_stride, native_tile,
+                                      native_stride))) {
+                    continue;
+                }
+                continue;
+            }
+            auto const level = sparse->request.level;
+            auto const tile_offset = uint3{sparse->request.tile_offset[0],
+                                           sparse->request.tile_offset[1],
+                                           sparse->request.tile_offset[2]};
+            auto const tile_count = uint3{sparse->request.tile_count[0],
+                                          sparse->request.tile_count[1],
+                                          sparse->request.tile_count[2]};
+            if (dstorage_check_sparse_tile_grid(
+                    texture_resource->size(), native_tile, texture_resource->mip(),
+                    level, tile_offset, tile_count) != DStorageWriteReject::None) {
+                if (!reject_request(
+                        DStorageErrorCode::OutOfRange,
+                        luisa::format("DirectStorage sparse tile box (offset {}, count {}) is "
+                                      "not inside the tile grid of mip {}.",
+                                      tile_offset, tile_count, level))) {
+                    continue;
+                }
+                continue;
+            }
+            // A mip-tail level has no per-tile binding, so its texels cannot be
+            // proven resident by the tile API (`Texture::init_as_sparse` already
+            // rejects such a resource, and this is the backend's own belt).
+            if (texture_resource->sparse_memory_requirements().imageMipTailFirstLod != 0u &&
+                level >= texture_resource->sparse_memory_requirements().imageMipTailFirstLod) {
+                if (!reject_request(DStorageErrorCode::Unsupported,
+                                    luisa::string{"DirectStorage sparse download of a mip-tail "
+                                                  "level is not representable by the tile API."})) {
+                    continue;
+                }
+                continue;
+            }
+            auto const tight_tile = pixel_storage_size(
+                sparse->request.storage, requested_tile);
+            if (tight_tile == 0u || tight_tile > request_stride) {
+                if (!reject_request(
+                        DStorageErrorCode::Unsupported,
+                        luisa::format("DirectStorage sparse download cannot represent a {} byte "
+                                      "tile footprint inside a {} byte stride.",
+                                      tight_tile, request_stride))) {
+                    continue;
+                }
+                continue;
+            }
+            // The readback chunk has to hold at least one whole tile, because a tile
+            // is one `vkCmdCopyImageToBuffer2` region with a fixed stride offset.
+            if (request_stride > chunk_capacity) {
+                if (!reject_request(
+                        DStorageErrorCode::Unsupported,
+                        luisa::format("DirectStorage sparse download tile stride {} exceeds the "
+                                      "{} byte(s) readback chunk.",
+                                      request_stride, chunk_capacity))) {
+                    continue;
+                }
+                continue;
+            }
+            // A block-compressed sparse source needs its own granularity unit/layout
+            // proof (the backend's sparse binding treats the driver granularity as
+            // texels, not blocks), so it is rejected explicitly instead of packing
+            // block units as if they were texels.
+            auto const sparse_block = dstorage_texture_block_size(sparse->request.storage);
+            if (sparse_block.x != 1u || sparse_block.y != 1u) {
+                if (!reject_request(
+                        DStorageErrorCode::Unsupported,
+                        luisa::format("DirectStorage sparse download of a block-compressed "
+                                      "source ({}x{} texel blocks) is not supported: its "
+                                      "native granularity unit/layout is not proven.",
+                                      sparse_block.x, sparse_block.y))) {
+                    continue;
+                }
+                continue;
+            }
+            // Every tile of the box has to be expressible under the selected COPY
+            // family's transfer granularity.  The box is validated up front - it is
+            // pure arithmetic - so a rejection happens before any reservation.
+            {
+                DownloadSparsePlan check{};
+                check.storage = sparse->request.storage;
+                check.tile_shape = native_tile;
+                check.tile_offset = tile_offset;
+                check.tile_count = tile_count;
+                check.mip_extent = texture_resource->mip_extent(level);
+                check.tile_total = static_cast<size_t>(tile_count.x) *
+                                   static_cast<size_t>(tile_count.y) *
+                                   static_cast<size_t>(tile_count.z);
+                auto granularity_ok = _image_copy_granularity_proven;
+                for (auto ordinal = size_t{0u}; granularity_ok && ordinal < check.tile_total;
+                     ordinal++) {
+                    granularity_ok = dstorage_image_transfer_granularity_is_legal(
+                        _image_transfer_granularity,
+                        uint3{sparse_block.x, sparse_block.y, 1u},
+                        check.texel_origin(ordinal), check.texel_extent(ordinal),
+                        check.mip_extent);
+                }
+                if (!granularity_ok) {
+                    if (!reject_request(
+                            DStorageErrorCode::Unsupported,
+                            luisa::format("DirectStorage sparse download tile box is not "
+                                          "expressible under the COPY queue family's "
+                                          "minImageTransferGranularity {}x{}x{}.",
+                                          _image_transfer_granularity.x,
+                                          _image_transfer_granularity.y,
+                                          _image_transfer_granularity.z))) {
+                        continue;
+                    }
+                    continue;
+                }
+            }
+            sparse_source = true;
+            sparse_plan.level = level;
+            sparse_plan.storage = sparse->request.storage;
+            sparse_plan.stride = request_stride;
+            sparse_plan.tight_tile = tight_tile;
+            sparse_plan.tile_shape = native_tile;
+            sparse_plan.tile_offset = tile_offset;
+            sparse_plan.tile_count = tile_count;
+            sparse_plan.mip_extent = texture_resource->mip_extent(level);
+            sparse_plan.tile_total = static_cast<size_t>(tile_count.x) *
+                                     static_cast<size_t>(tile_count.y) *
+                                     static_cast<size_t>(tile_count.z);
+            texture_source = true;
+            source_texture = texture_resource;
+        } else {
+            // A source the frontend cannot produce: fail closed instead of staging
+            // bytes the caller did not ask for.
+            if (!reject_request(DStorageErrorCode::Unsupported,
+                                luisa::string{"DirectStorage download source variant is not "
+                                              "supported by the Vulkan backend."})) {
+                continue;
+            }
+        }
+        auto const size = plan.no_op ? size_t{0u} : plan.data_size_bytes;
+        if (sparse_source && size != 0u) {
+            // The packed layout is `tile_total * stride`; the planner already sized
+            // the request from the same source, so a disagreement means the two
+            // descriptions do not match and the copy would land outside the output.
+            auto const expected = sparse_plan.tile_total * sparse_plan.stride;
+            if (expected != size || sparse_plan.tile_total == 0u) {
+                if (!reject_request(
+                        DStorageErrorCode::Unsupported,
+                        luisa::format("DirectStorage sparse tile layout describes {} byte(s) "
+                                      "but the request needs {}.",
+                                      expected, size))) {
+                    continue;
+                }
+            }
+            // Every tile slot is zeroed before the copy lands in it: the tight
+            // footprint is normally smaller than the native stride, and an edge tile
+            // is smaller than a full tile, so the padding between them must be zero
+            // rather than whatever the ring held.
+            needs_zero = true;
+        } else if (texture_source && size != 0u) {
+            auto total = size_t{0u};
+            for (auto const &run : runs) {
+                total += run.external_bytes;
+                if (run.eff_row != run.tight_row ||
+                    run.eff_slice != run.tight_row * run.rows) {
+                    // Interior row/slice padding (or a trailing tail) exists, so a
+                    // chunk window has to be zeroed before the copies land in it.
+                    needs_zero = true;
+                }
+            }
+            if (total != size || runs.empty()) {
+                if (!reject_request(
+                        DStorageErrorCode::Unsupported,
+                        luisa::format("DirectStorage download texture layout describes {} byte(s) "
+                                      "but the request needs {}.",
+                                      total, size))) {
+                    continue;
+                }
+            }
+        }
+        if (item.unordered && append_dest == nullptr && size != 0u) {
+            if (item.command_index != unordered_command) {
+                unordered_command = item.command_index;
+                unordered_ranges.clear();
+            }
+            auto const handle = file_dest != nullptr
+                                    ? file_dest->handle
+                                    : (memory_dest != nullptr
+                                           ? memory_dest->handle
+                                           : reinterpret_cast<uint64_t>(raw_dest));
+            auto const begin = plan.data_offset_bytes;
+            auto const end = begin + size;
+            auto overlaps = false;
+            for (auto const &range : unordered_ranges) {
+                if (range.handle == handle && begin < range.end && range.begin < end) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps) {
+                if (!reject_request(
+                        DStorageErrorCode::Unsupported,
+                        luisa::format("DStorageWriteBatchFlags::UnorderedDestinations "
+                                      "promised pairwise disjoint destinations, but this "
+                                      "batch writes [{}, {}) twice.",
+                                      begin, end))) {
+                    continue;
+                }
+            }
+            unordered_ranges.emplace_back(ResolvedRange{handle, begin, end});
+        }
+        // `page_aligned_io` is a caller promise; a violation is an error, never a
+        // silent unaligned transfer (same contract as CUDA).
+        if (_page_aligned_io) {
+            constexpr auto kPageAlignment = size_t{4096u};
+            auto aligned = [](size_t value) noexcept { return value % kPageAlignment == 0u; };
+            auto source_offset = size_t{0u};
+            if (buffer_source != nullptr) { source_offset = buffer_source->offset_bytes; }
+            auto destination_offset = size_t{0u};
+            if (memory_dest != nullptr) {
+                destination_offset = memory_dest->offset_bytes;
+            } else if (append_dest != nullptr) {
+                // The *resolved* plan offset, not the pre-batch frontier snapshot:
+                // `DStorageWriteReservationCursor` has already simulated every earlier
+                // append of this batch, so an append that follows an unaligned one is
+                // checked at the offset it will really land on.
+                destination_offset = plan.data_offset_bytes;
+            } else if (file_dest != nullptr) {
+                destination_offset = file_dest->offset_bytes;
+            }
+            if (!aligned(size) || !aligned(source_offset) || !aligned(destination_offset)) {
+                if (!reject_request(
+                        DStorageErrorCode::OutOfRange,
+                        luisa::format("DStorageStreamOption::page_aligned_io promised 4 KiB "
+                                      "aligned offsets and sizes, but this request uses source "
+                                      "offset {}, destination offset {} and {} byte(s).",
+                                      source_offset, destination_offset, size))) {
+                    continue;
+                }
+            }
+        }
+        // ---- reservation ----
+        size_t dst_offset = plan.data_offset_bytes;
+        size_t growth_frontier = 0u;
+        size_t zero_offset = 0u;
+        size_t zero_size = 0u;
+        uint64_t growth_sequence = 0u;
+        VkDStorageFile *file = nullptr;
+        if (file_dest != nullptr || append_dest != nullptr) {
+            auto const handle = file_dest != nullptr ? file_dest->handle : append_dest->handle;
+            file = handle == invalid_resource_handle
+                       ? nullptr
+                       : reinterpret_cast<VkDStorageFile *>(handle);
+            if (file == nullptr || !file->writable()) [[unlikely]] {
+                LUISA_ERROR_WITH_LOCATION(
+                    "DirectStorage download destination '{}' is not a writable file "
+                    "handle.",
+                    file != nullptr ? file->path() : luisa::string_view{"<null>"});
+            }
+            auto control = file_dest != nullptr ? file_dest->control : append_dest->control;
+            luisa::shared_ptr<DStorageAppendReceipt> receipt =
+                append_dest != nullptr ? append_dest->receipt : nullptr;
+            if (plan.grows) {
+                // The reservation is what fixes the offset before any I/O reordering;
+                // it happens here, in record order, and never at completion time.
+                auto reservation = append_dest != nullptr
+                                       ? control->reserve_append(size)
+                                       : control->reserve_positioned(plan.data_offset_bytes, size);
+                if (!reservation.ok()) {
+                    file->report_growth_failure();
+                    fail_append_receipt(*item.destination);
+                    auto message = luisa::format(
+                        "DirectStorage download reservation on '{}' failed (status {}).",
+                        file->path(), static_cast<uint32_t>(reservation.status));
+                    if (_has_error_handler.load(std::memory_order_acquire)) {
+                        _report_error_locked(
+                            reservation.status == DStorageFileControl::Reservation::Status::Overflow
+                                ? DStorageErrorCode::OutOfRange
+                                : DStorageErrorCode::Unsupported,
+                            0, item.cancellation_tag, std::move(message));
+                        continue;
+                    }
+                    LUISA_ERROR_WITH_LOCATION("{}", message);
+                }
+                dst_offset = reservation.offset_bytes;
+                growth_frontier = reservation.frontier_after;
+                if (append_dest != nullptr) { (void)receipt->set_reserved(dst_offset); }
+                // The newly exposed gap is `[previous frontier, dst_offset)`; the data
+                // range itself is written by this request.
+                if (dst_offset > reservation.previous_reserved_size) {
+                    zero_offset = reservation.previous_reserved_size;
+                    zero_size = std::min(dst_offset, reservation.fill_end_bytes()) - zero_offset;
+                }
+                growth_sequence = file->begin_growth(growth_frontier, control, receipt);
+                if (growth_sequence == VkDStorageFile::invalid_growth_sequence) {
+                    file->report_growth_failure();
+                    fail_append_receipt(*item.destination);
+                    auto message = luisa::format(
+                        "DirectStorage growth on '{}' is poisoned; the request is "
+                        "rejected.",
+                        file->path());
+                    if (_has_error_handler.load(std::memory_order_acquire)) {
+                        _report_error_locked(DStorageErrorCode::Unsupported, 0,
+                                             item.cancellation_tag, std::move(message));
+                        continue;
+                    }
+                    LUISA_ERROR_WITH_LOCATION("{}", message);
+                }
+            }
+        }
+        // ---- host destination (native zero-copy vs staged) --------------------
+        VkDStoragePinnedMemory *pinned = nullptr;
+        VkBuffer native_dst = VK_NULL_HANDLE;
+        size_t native_offset = 0u;
+        size_t request_offset = 0u;
+        std::byte *raw_dst = nullptr;
+        if (memory_dest != nullptr) {
+            pinned = reinterpret_cast<VkDStoragePinnedMemory *>(memory_dest->handle);
+            if (pinned == nullptr || !pinned->writable()) [[unlikely]] {
+                LUISA_ERROR_WITH_LOCATION(
+                    "DirectStorage download host destination is not writable (its role "
+                    "must be Download or Bidirectional).");
+            }
+            if (memory_dest->offset_bytes > pinned->size_bytes() ||
+                size > pinned->size_bytes() - memory_dest->offset_bytes) [[unlikely]] {
+                LUISA_ERROR_WITH_LOCATION(
+                    "DirectStorage download host range [{}, {}) is outside the {} byte(s) "
+                    "destination.",
+                    memory_dest->offset_bytes, memory_dest->offset_bytes + size,
+                    pinned->size_bytes());
+            }
+            request_offset = memory_dest->offset_bytes;
+            // A native (owned or successfully imported) host `VkBuffer` is written by
+            // the copy itself - but only on the direct engine, because the COPY-stream
+            // fallback has no command that targets an arbitrary `VkBuffer` handle, and
+            // only for buffer sources (a texture chunk is published from the ring so
+            // that its padding is zeroed exactly).
+            if (_direct_mode && !texture_source) {
+                native_dst = pinned->native_vk_buffer();
+                native_offset = pinned->native_vk_offset() + request_offset;
+                if (native_dst != VK_NULL_HANDLE && native_offset % 4u != 0u) {
+                    // A native destination whose base is not 4-byte aligned cannot be
+                    // the target of `vkCmdCopyBuffer`; fall back to the ring and say so.
+                    native_dst = VK_NULL_HANDLE;
+                }
+            }
+            if (native_dst == VK_NULL_HANDLE) {
+                raw_dst = const_cast<std::byte *>(pinned->host_ptr() + request_offset);
+            }
+        } else if (raw_dest != nullptr) {
+            if (raw_dest->data == nullptr || raw_dest->size_bytes < size) [[unlikely]] {
+                LUISA_ERROR_WITH_LOCATION("DirectStorage raw download destination is too small.");
+            }
+            raw_dst = static_cast<std::byte *>(raw_dest->data);
+        }
+        // The request state every chunk of this request shares: a failure anywhere in it is
+        // terminal for the whole request, and only a request that really took a growth
+        // reservation may poison the handle's growth (see `DownloadOperation`).  It is
+        // created before the first stage (including the zero-byte append stage) so that
+        // *every* chunk carries it, not only the first and last.
+        auto operation = std::make_shared<DownloadOperation>();
+        // A zero-byte request is not a no-op for an append: the receipt still has to be
+        // reserved and completed (that is what an empty fragment of an ordered run
+        // means), and a growing reservation still commits its frontier.
+        if (size == 0u) {
+            if (append_dest != nullptr && file != nullptr && !plan.grows) {
+                // The pure plan returns `no_op` before resolving the range, so the
+                // reservation is taken here - the shared planner deliberately leaves it
+                // to the backend.
+                auto reservation = append_dest->control->reserve_append(0u);
+                if (reservation.ok()) {
+                    dst_offset = reservation.offset_bytes;
+                    (void)append_dest->receipt->set_reserved(dst_offset);
+                    growth_frontier = reservation.frontier_after;
+                    growth_sequence = file->begin_growth(
+                        growth_frontier, append_dest->control, append_dest->receipt);
+                    if (growth_sequence == VkDStorageFile::invalid_growth_sequence) {
+                        // A poisoned handle must fail the receipt instead of leaving it
+                        // `Reserved` forever.
+                        growth_sequence = 0u;
+                        growth_frontier = 0u;
+                        file->report_growth_failure();
+                        fail_append_receipt(*item.destination);
+                        _report_error_locked(
+                            DStorageErrorCode::Unsupported, 0, item.cancellation_tag,
+                            luisa::format("DirectStorage empty append on '{}': the handle is "
+                                          "poisoned for growth.",
+                                          file->path()));
+                    }
+                } else {
+                    file->report_growth_failure();
+                    fail_append_receipt(*item.destination);
+                    _report_error_locked(
+                        DStorageErrorCode::OutOfRange, 0, item.cancellation_tag,
+                        luisa::format("DirectStorage empty append on '{}' could not reserve its "
+                                      "range (status {}).",
+                                      file->path(), static_cast<uint32_t>(reservation.status)));
+                }
+            }
+            if (file != nullptr) {
+                if (!_await_download_request_credit(lk)) {
+                    fail_append_receipt(*item.destination);
+                    if (growth_sequence != 0u) { file->report_growth_failure(); }
+                    _report_error_locked(
+                        DStorageErrorCode::Unsupported, 0, item.cancellation_tag,
+                        luisa::string{"DirectStorage download queue capacity is exhausted "
+                                      "and no work is in flight."});
+                    continue;
+                }
+                file->retain();
+                DownloadStage stage{};
+                stage.kind = DownloadStageKind::FileWrite;
+                stage.slot = DownloadStage::kNoSlot;
+                stage.file = file;
+                stage.copy_bytes = 0u;
+                stage.file_offset = dst_offset;
+                stage.flush = item.flush;
+                stage.growth_sequence = growth_sequence;
+                stage.growth_frontier = growth_frontier;
+                stage.growth_owned = growth_sequence != 0u;
+                stage.operation = operation;
+                if (stage.growth_owned) { operation->growth_owned = true; }
+                stage.zero_fill_offset = zero_offset;
+                stage.zero_fill_size = zero_size;
+                stage.retire_requests = 1u;
+                stage.cancellation_tag = item.cancellation_tag;
+                stage.retained_file = file;
+                // No GPU copy to wait for: the worker may run it immediately, still in
+                // submission order.
+                stage.gpu = DownloadGpu::None;
+                _download_pending.emplace_back(stage);
+                ++_download_stages_queued;
+                _pending_requests.fetch_add(1u, std::memory_order_relaxed);
+                _dl_cv.notify_all();
+            }
+            continue;
+        }
+        // `download_queue_capacity` backpressure: bounds the outstanding *requests*,
+        // before any ring slot is taken.
+        if (!_await_download_request_credit(lk)) {
+            fail_append_receipt(*item.destination);
+            // A transient credit shortage is not a growth failure: only a request that
+            // owns a reservation has to stop the coordinator.
+            if (file != nullptr && growth_sequence != 0u) { file->report_growth_failure(); }
+            _report_error_locked(DStorageErrorCode::Unsupported, 0, item.cancellation_tag,
+                                 luisa::string{"DirectStorage download queue capacity is "
+                                               "exhausted and no work is in flight."});
+            continue;
+        }
+        // Accounted before the first stage is queued: a publication inside the loop may
+        // retire the last chunk of this request immediately, and the backlog must never
+        // go negative.
+        _pending_requests.fetch_add(1u, std::memory_order_relaxed);
+        _pending_bytes.fetch_add(size, std::memory_order_relaxed);
+          // The request state every chunk of this request shares: a failure anywhere
+          // in it is terminal for the whole request, and only a request that really
+          // took a growth reservation may poison the handle's growth (see
+          // `DownloadOperation`).  Created before the first stage (including the
+          // zero-byte append stage below) so every chunk carries it.
+          operation->growth_owned = growth_sequence != 0u;
+          bool first_stage = true;
+          bool encoded = true;
+          // Set when the request was rejected *after* it started encoding (a region
+          // that the selected COPY family's transfer granularity cannot express): the
+          // chunks already queued must then fail closed instead of publishing, and the
+          // error is reported with the right classification.
+          auto encoded_reject = DStorageErrorCode::IoError;
+          luisa::string encoded_reject_message;
+          auto rollback_request = [&]() noexcept {
+              // A request that could not be encoded at all must not leak a counter or a
+              // receipt: fail it closed.
+              _pending_requests.fetch_sub(1u, std::memory_order_relaxed);
+              _pending_bytes.fetch_sub(size, std::memory_order_relaxed);
+              if (_download_queue_capacity != 0u) { ++_download_request_credits; }
+              fail_append_receipt(*item.destination);
+              // Only a request that already registered a growth reservation has to stop
+              // the handle's growth coordinator: a fixed write (or a request that never
+              // reached `begin_growth()`) has no reservation to resolve, and poisoning
+              // the handle would make every later append fail with `GrowthFailed`.
+              if (file != nullptr && growth_sequence != 0u) { file->report_growth_failure(); }
+              _report_error_locked(
+                  encoded_reject, 0, item.cancellation_tag,
+                  encoded_reject_message.empty()
+                        ? luisa::string{"DirectStorage download could not acquire a "
+                                        "readback slot."}
+                        : std::move(encoded_reject_message));
+          };
+          // A window whose recorded image regions cannot respect the selected COPY
+          // family's transfer granularity is rejected *fail-closed*: recording it would
+          // be an invalid `vkCmdCopyImageToBuffer2` with undefined results, and this
+          // backend has no whole-mip scratch copy to fall back to.  Every chunk already
+          // queued for the request fails closed through the operation flag, so a
+          // partially encoded request can never publish half its bytes.
+          auto reject_encoded_window = [&](luisa::string message) noexcept {
+              encoded_reject = DStorageErrorCode::Unsupported;
+              encoded_reject_message = std::move(message);
+              operation->failed.store(true, std::memory_order_release);
+          };
+          auto granularity_reject_message = [&]() noexcept {
+              return luisa::format(
+                  "DirectStorage download image region is not expressible under the COPY "
+                  "queue family's minImageTransferGranularity {}x{}x{}; the request is "
+                  "rejected instead of recording an invalid copy.",
+                  _image_transfer_granularity.x, _image_transfer_granularity.y,
+                  _image_transfer_granularity.z);
+          };
+          // Queue one chunk stage: the first one prepares the growth metadata and
+          // fills the reservation gap, the last one commits the growth.
+        auto queue_stage = [&](size_t begin, size_t bytes, bool last,
+                               size_t piece_begin, size_t piece_end,
+                               DownloadRepitch const *repitch_or_null = nullptr) noexcept -> bool {
+            DownloadSlot *slot = nullptr;
+            size_t slot_index = DownloadStage::kNoSlot;
+            if (native_dst == VK_NULL_HANDLE) {
+                slot = _acquire_download_slot(lk);
+                if (slot == nullptr) { return false; }
+                slot_index = static_cast<size_t>(slot - _download_slots);
+                if (needs_zero && slot->mapped != nullptr) {
+                    // Zero the whole window first: interior row/slice padding, the
+                    // trailing tail of a mapped layout and every byte a copy does not
+                    // overwrite then read as zero even over a destination that already
+                    // held data (the GPU copies land on top of it).
+                    std::memset(slot->mapped, 0, bytes);
+                    // Host zeroes must reach the device before the image/buffer copy.
+                    // This is a no-op for coherent memory; on a non-coherent ring VMA
+                    // flushes the exact dirty allocation range with its atom rounding.
+                    slot->buffer->flush_range(0u, bytes);
+                }
+            }
+            DownloadStage stage{};
+            stage.kind = native_dst != VK_NULL_HANDLE
+                             ? DownloadStageKind::NativeDestination
+                             : (raw_dst != nullptr ? DownloadStageKind::RawCopy
+                                                   : DownloadStageKind::FileWrite);
+            stage.slot = slot_index;
+            stage.sparse = sparse_source;
+            if (texture_source) {
+                stage.is_texture = true;
+                stage.texture = source_texture;
+                stage.piece_begin = piece_begin;
+                stage.piece_end = piece_end;
+            } else {
+                stage.src_handle = buffer_source->handle;
+                stage.src_offset = buffer_source->offset_bytes + begin;
+                if (native_dst != VK_NULL_HANDLE) {
+                    stage.native_buffer = native_dst;
+                    stage.native_allocation = pinned != nullptr
+                                                  ? pinned->native_vma_allocation()
+                                                  : VK_NULL_HANDLE;
+                    stage.native_offset = native_offset + begin;
+                }
+            }
+            stage.raw_dst = raw_dst != nullptr ? raw_dst + begin : nullptr;
+            stage.file = file;
+            stage.file_offset = dst_offset + begin;
+            stage.copy_bytes = bytes;
+            stage.flush = item.flush && last;
+            stage.growth_sequence = last ? growth_sequence : 0u;
+            stage.growth_frontier = first_stage ? growth_frontier : 0u;
+            // Every chunk of a growing request carries the ownership, so a middle
+            // chunk that fails still stops the watermark and fails the receipt.
+            stage.growth_owned = growth_sequence != 0u;
+            stage.operation = operation;
+            if (stage.growth_owned) { operation->growth_owned = true; }
+            stage.zero_fill_offset = first_stage ? zero_offset : 0u;
+            stage.zero_fill_size = first_stage ? zero_size : 0u;
+            stage.retire_requests = last ? 1u : 0u;
+            stage.retire_bytes = last ? size : 0u;
+            if (file != nullptr) {
+                file->retain();
+                stage.retained_file = file;
+            }
+            if (pinned != nullptr) {
+                pinned->retain();
+                stage.retained_pinned = pinned;
+            }
+            if (repitch_or_null != nullptr) {
+                stage.repitch = true;
+                stage.repitch_info = *repitch_or_null;
+            }
+            stage.cancellation_tag = item.cancellation_tag;
+            stage.gpu = DownloadGpu::Pending;
+            _download_pending.emplace_back(stage);
+            ++_download_stages_queued;
+            first_stage = false;
+            _flush_download_submission(lk);
+            return true;
+        };
+        if (buffer_source != nullptr) {
+            auto const chunk_count = (size + chunk_capacity - 1u) / chunk_capacity;
+            for (auto i = size_t{0u}; encoded && i < chunk_count; i++) {
+                auto const begin = i * chunk_capacity;
+                auto const bytes = std::min(chunk_capacity, size - begin);
+                encoded = queue_stage(begin, bytes, i + 1u == chunk_count, 0u, 0u);
+            }
+        } else if (sparse_source) {
+            // One window per group of whole tiles: a tile is one region written at
+            // `ordinal * stride`, so the window has to be tile aligned.
+            auto const per_window = std::max<size_t>(1u, chunk_capacity / sparse_plan.stride);
+            auto begin = size_t{0u};
+            while (encoded && begin < size) {
+                auto const first = begin / sparse_plan.stride;
+                auto const count = std::min(per_window, sparse_plan.tile_total - first);
+                auto const end = (first + count) * sparse_plan.stride;
+                auto const piece_begin = _download_pieces.size();
+                DownloadPieceHold piece_hold{_download_pieces_live};
+                auto ok = append_sparse_tile_pieces(sparse_plan, first, count, begin,
+                                                   end - begin, _download_pieces);
+                auto const piece_end = _download_pieces.size();
+                if (ok && !_download_pieces_granularity_legal(
+                              source_texture, piece_begin, piece_end)) {
+                    reject_encoded_window(granularity_reject_message());
+                    ok = false;
+                }
+                if (!ok || piece_end == piece_begin) {
+                    _download_pieces.resize(piece_begin);
+                    encoded = false;
+                    break;
+                }
+                if (!queue_stage(begin, end - begin, end == size, piece_begin, piece_end)) {
+                    _download_pieces.resize(piece_begin);
+                    encoded = false;
+                    break;
+                }
+                begin = end;
+            }
+        } else if (download_runs_need_repitch(runs)) {
+            // A row/slice pitch that is not a 4-byte multiple cannot be expressed as
+            // a `VkBufferImageCopy2` offset grid, so the request is served by tight
+            // GPU copies plus one host re-pitch per window (the planner contract).
+            // Every window is whole rows of one slice, and every byte of the external
+            // layout - including row and slice padding - belongs to exactly one
+            // window.
+            auto begin = size_t{0u};
+            while (encoded && begin < size) {
+                DownloadRepitchWindow window{};
+                if (!plan_repitch_window(runs, size, chunk_capacity, begin, window)) {
+                    encoded = false;
+                    break;
+                }
+                auto const pieces_from = _download_pieces.size();
+                DownloadPieceHold piece_hold{_download_pieces_live};
+                if (window.rows != 0u) {
+                    auto const &run = runs[window.run];
+                    DownloadPiece piece{};
+                    piece.level = run.level;
+                    piece.storage = run.storage;
+                    piece.tex_offset = uint3{run.tex_offset[0],
+                                             run.tex_offset[1] + window.row * run.row_texels,
+                                             run.tex_offset[2] + window.slice};
+                    piece.tex_size = uint3{run.tex_size[0],
+                                           window.rows * run.row_texels, 1u};
+                    piece.slot_offset = 0u;
+                    _download_pieces.emplace_back(piece);
+                }
+                auto const pieces_to = _download_pieces.size();
+                if (!_download_pieces_granularity_legal(
+                        source_texture, pieces_from, pieces_to)) {
+                    reject_encoded_window(granularity_reject_message());
+                    _download_pieces.resize(pieces_from);
+                    encoded = false;
+                    break;
+                }
+                DownloadRepitch repitch{};
+                repitch.window_offset = begin;
+                repitch.window_bytes = window.bytes;
+                repitch.slot_offset = 0u;
+                repitch.tight_row = window.tight_row;
+                repitch.eff_row = window.eff_row;
+                repitch.rows = window.rows;
+                if (!queue_stage(begin, window.bytes, begin + window.bytes == size,
+                                 pieces_from, pieces_to, &repitch)) {
+                    _download_pieces.resize(pieces_from);
+                    encoded = false;
+                    break;
+                }
+                begin += window.bytes;
+            }
+        } else {
+            auto begin = size_t{0u};
+            while (encoded && begin < size) {
+                auto end = texture_chunk_end(runs, size, chunk_capacity, begin);
+                if (end <= begin) {
+                    encoded = false;
+                    break;
+                }
+                // Record this window's regions into the piece list first, then queue
+                // the stage that owns them; a window that cannot be expressed is
+                // rejected before a slot is taken.
+                auto const piece_begin = _download_pieces.size();
+                DownloadPieceHold piece_hold{_download_pieces_live};
+                auto ok = true;
+                for (auto const &run : runs) {
+                    if (!ok) { break; }
+                    ok = emit_texture_run_pieces(run, begin, end, _download_pieces);
+                }
+                if (!ok) {
+                    _download_pieces.resize(piece_begin);
+                    encoded = false;
+                    break;
+                }
+                auto const piece_end = _download_pieces.size();
+                if (!_download_pieces_granularity_legal(
+                        source_texture, piece_begin, piece_end)) {
+                    reject_encoded_window(granularity_reject_message());
+                    _download_pieces.resize(piece_begin);
+                    encoded = false;
+                    break;
+                }
+                // A window with no region at all is a pure padding window (a slice gap
+                // of a `Custom` layout): its bytes are published as zeros, which is
+                // exactly what the external layout requires there.
+                if (!queue_stage(begin, end - begin, end == size, piece_begin, piece_end)) {
+                    _download_pieces.resize(piece_begin);
+                    encoded = false;
+                    break;
+                }
+                begin = end;
+            }
+        }
+        if (!encoded) { rollback_request(); }
+    }
+    _flush_download_submission(lk);
+    if (!callbacks.empty()) {
+        // A user callback is a completion observation, so it runs on the publication
+        // worker once every stage queued so far published - never inline here and never
+        // under the stream lock.
+        DownloadPublishOp op{};
+        op.after_stages = _download_stages_queued;
+        op.callbacks = std::move(callbacks);
+        _download_publish_ops.emplace_back(std::move(op));
+        _dl_cv.notify_all();
+    }
+    lk.unlock();
+    _deliver_pending_errors();
+}
+
 void VkDStorageStream::dispatch(CommandList &&list) noexcept {
+    // A stream carries exactly one direction: a download stream only ever records
+    // device-to-host work, and the upload path below never sees a write command.
+    if (_type == DStorageStreamType::Download) {
+        _dispatch_download(std::move(list));
+        return;
+    }
     // `unique_lock` (not `lock_guard`): the collected error records are delivered
     // to the user callback only after the stream lock has been released.
     std::unique_lock lck{_mtx};
+    // `cancel_requests()` may be called from any thread, so the filters are read as
+    // a snapshot instead of through the stream lock.
+    luisa::vector<CancelRule> cancel_rules;
+    {
+        std::lock_guard cancel_lock{_cancel_mtx};
+        cancel_rules = _cancel_rules;
+    }
+    auto is_cancelled = [&cancel_rules](uint64_t tag) noexcept {
+        for (auto const &rule : cancel_rules) {
+            if ((tag & rule.mask) == rule.value) { return true; }
+        }
+        return false;
+    };
     if (!valid()) [[unlikely]] {
         LUISA_ERROR_WITH_LOCATION(
             "Vulkan DirectStorage fallback stream is invalid "
@@ -2744,7 +5950,7 @@ for (auto &&item : items) {
         // recorded: a cancelled request transfers nothing (DirectStorage leaves it
         // open whether a cancelled request completed, so the destination simply
         // keeps whatever it held).
-        if (!_cancel_rules.empty() && _is_cancelled_locked(item.cancellation_tag)) {
+        if (!cancel_rules.empty() && is_cancelled(item.cancellation_tag)) {
             item.skip = true;
             _report_error_locked(
                 DStorageErrorCode::Cancelled, 0, item.cancellation_tag,
@@ -2948,8 +6154,8 @@ StagingSlot *cur_slot = nullptr;
                     }
                     file = reinterpret_cast<VkDStorageFile *>(src.handle);
                     src_offset = src.offset_bytes;
-                    if (src_offset > file->size_bytes() ||
-                        transfer > file->size_bytes() - src_offset) [[unlikely]] {
+                    if (src_offset > file->committed_size_bytes() ||
+                        transfer > file->committed_size_bytes() - src_offset) [[unlikely]] {
                         LUISA_ERROR_WITH_LOCATION(
                             "Failed to read {} byte(s) at offset {} from '{}'.",
                             transfer, src_offset, file->path());
@@ -3005,8 +6211,8 @@ StagingSlot *cur_slot = nullptr;
         auto const *compressed_ptr = src_ptr;
         if (compressed_ptr == nullptr) {
             if (file == nullptr ||
-                src_offset > file->size_bytes() ||
-                item.source_size > file->size_bytes() - src_offset) [[unlikely]] {
+                src_offset > file->committed_size_bytes() ||
+                item.source_size > file->committed_size_bytes() - src_offset) [[unlikely]] {
                 LUISA_ERROR_WITH_LOCATION(
                     "DStorage compressed source is out of range: offset {} + size {} "
                     "exceeds the file size.", src_offset, item.source_size);
@@ -3338,7 +6544,7 @@ const void *data = tex_src;
                     // Throttled like any other batch: a texture upload does not own a
                     // staging slot, so only the stream-wide in-flight bound keeps a
                     // long list of uploads from growing without limit.
-                    _copy_stream_dirty = true;
+                    _copy_stream_dirty.store(true, std::memory_order_release);
                     upload_stream->dispatch(
                         vstd::span<const luisa::unique_ptr<Command>>{
                             upload_cmds.data(), upload_cmds.size()},
@@ -3450,7 +6656,7 @@ const void *data = tex_src;
             _forward_waits_to_copy_stream(upload_stream, _pending_waits);
             _pending_waits.clear();
         }
-        _copy_stream_dirty = true;
+        _copy_stream_dirty.store(true, std::memory_order_release);
         upload_stream->dispatch(
             vstd::span<const luisa::unique_ptr<Command>>{
                 upload_cmds.data(), upload_cmds.size()},
@@ -3508,7 +6714,7 @@ const void *data = tex_src;
             // An empty batch on the same stream still runs the callbacks in strict
             // stream order.
             luisa::vector<luisa::unique_ptr<Command>> empty_cmds;
-            _copy_stream_dirty = true;
+            _copy_stream_dirty.store(true, std::memory_order_release);
             stream->dispatch(
                 vstd::span<const luisa::unique_ptr<Command>>{
                     empty_cmds.data(), empty_cmds.size()},
@@ -3597,33 +6803,77 @@ ResourceCreationInfo VkDStorageExt::create_stream_handle(const DStorageStreamOpt
         option.staging_buffer_size == DStorageStreamOption::default_staging_buffer_size) {
         staging_buffer_size = _configured_staging_buffer_size;
     }
+    // The *resolved* value is forwarded: without it a
+    // `configure(DStorageConfig{.staging_buffer_size = N})` followed by a stream with
+    // the default option silently kept the 64 MiB default ring while reporting N (a
+    // regression of the legacy upload geometry).  A `Download` stream ignores it for
+    // its own readback ring and only uses the direction/`download_*` fields.
+    auto resolved_option = option;
+    resolved_option.staging_buffer_size = staging_buffer_size;
     auto *stream = new VkDStorageStream{
-        _device, this, staging_buffer_size, std::move(pool)};
+        _device, this, resolved_option, std::move(pool)};
+    if (stream->is_download()) {
+        if (option.download_file_io_mode == DStorageFileIOMode::Native) {
+            // Fail closed instead of silently staging a caller who demanded native I/O.
+            LUISA_WARNING_WITH_LOCATION(
+                "Vulkan DirectStorage has no native GPU-to-file write path, so a "
+                "download stream with file_io_mode = Native is rejected.");
+            delete stream;
+            return ResourceCreationInfo::make_invalid();
+        }
+        if (option.require_hardware_direct_io) {
+            LUISA_WARNING_WITH_LOCATION(
+                "Vulkan DirectStorage cannot prove hardware-direct download I/O; "
+                "require_hardware_direct_io is rejected.");
+            delete stream;
+            return ResourceCreationInfo::make_invalid();
+        }
+    }
     if (!stream->valid()) [[unlikely]] {
         delete stream;
         return ResourceCreationInfo::make_invalid();
     }
     register_stream(stream);
     _device->add_custom_stream(reinterpret_cast<uint64_t>(stream), stream);
-    LUISA_INFO(
-        "Vulkan DirectStorage stream created: host-staged reads on {}, "
-        "staging_buffer_size = {} byte(s), ring = {} x {} byte(s), "
-        "sync_spin_us = {}, staging_mem = {}, copy_threads = {} (>= {} byte(s)), "
-        "host_import = {}, host_marker = {}, source hint = {}.",
-        stream->uses_direct_transfer() ?
-            "the device transfer queue (direct vkQueueSubmit2 path)" :
-            "an internal COPY stream",
-        staging_buffer_size,
-        stream->ring_slot_count(), stream->slot_size(),
-        stream->sync_spin_us(),
-        stream->staging_memory_mode_name(),
-        stream->copy_threads(), stream->parallel_threshold_bytes(),
-        _device->external_memory_host_enabled() &&
-                vk_dstorage_detail::host_import_enabled_from_env() ?
-            "on" :
-            "off",
-        stream->uses_host_marker() ? "on" : "off",
-        to_string(option.source));
+    // A download stream reports its *readback* geometry: it owns no upload ring, so
+    // logging the upload ring geometry would describe memory that does not exist.
+    if (stream->is_download()) {
+        LUISA_INFO(
+            "Vulkan DirectStorage download stream created on {}, download_ring = {} x "
+            "{} byte(s) ({} byte(s)), queue_capacity = {}, publication_workers = 1, "
+            "host_import = {}, source hint = {}.",
+            stream->uses_direct_transfer() ?
+                "the device transfer queue (direct buffer path) + the internal COPY "
+                "stream (image path)" :
+                "the internal COPY stream",
+            stream->download_slot_count(), stream->download_chunk_bytes(),
+            stream->download_budget_bytes(), stream->download_queue_capacity(),
+            _device->external_memory_host_enabled() &&
+                    vk_dstorage_detail::host_import_enabled_from_env() ?
+                "on" :
+                "off",
+            to_string(option.source));
+    } else {
+        LUISA_INFO(
+            "Vulkan DirectStorage stream created: host-staged reads on {}, "
+            "staging_buffer_size = {} byte(s), ring = {} x {} byte(s), "
+            "sync_spin_us = {}, staging_mem = {}, copy_threads = {} (>= {} byte(s)), "
+            "host_import = {}, host_marker = {}, source hint = {}.",
+            stream->uses_direct_transfer() ?
+                "the device transfer queue (direct vkQueueSubmit2 path)" :
+                "an internal COPY stream",
+            staging_buffer_size,
+            stream->ring_slot_count(), stream->slot_size(),
+            stream->sync_spin_us(),
+            stream->staging_memory_mode_name(),
+            stream->copy_threads(), stream->parallel_threshold_bytes(),
+            _device->external_memory_host_enabled() &&
+                    vk_dstorage_detail::host_import_enabled_from_env() ?
+                "on" :
+                "off",
+            stream->uses_host_marker() ? "on" : "off",
+            to_string(option.source));
+    }
     ResourceCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(stream);
     info.native_handle = stream->queue();
@@ -3684,23 +6934,125 @@ caps.supports_sparse_texture = false;
     // so a forced upload `HostStaged` is honest here.  `Native` stays unsupported
     // and is rejected by the capability guard.
     caps.supports_upload_host_staged_io = true;
+    // ---- download direction ------------------------------------------------
+    // A `Download` stream is the staged readback engine: the GPU copies into a bounded
+    // host-visible ring and the completion worker performs the positional file
+    // writes / raw memcpys.  Vulkan has no portable GPU-to-file write, so the native
+    // and hardware-direct download claims stay false even though the staged route is
+    // fully functional.
+    caps.supports_download = true;
+    caps.supports_native_file_download = false;
+    caps.supports_native_file_upload = false;
+    caps.download_hardware_direct_io = false;
+    caps.upload_hardware_direct_io = false;
+    // A backend-owned (or successfully imported) host range is written by the copy
+    // itself (`vkCmdCopyBuffer` into its own `VkBuffer`), which is exactly the
+    // zero-copy guarantee; a raw/pageable pointer still goes through the ring.
+    // Backend-owned host allocations are always natively DMA-visible; an imported
+    // caller range is only usable when `VK_EXT_external_memory_host` accepted it, and
+    // the encoder falls back to the ring for the ranges it did not.
+    //
+    // The route needs the *direct* engine (only it can target an arbitrary
+    // `VkBuffer`), so the escape hatch that forces the COPY-stream engine must not
+    // leave a zero-copy claim behind: under `LUISA_VK_DSTORAGE_DIRECT=0` every host
+    // destination is staged, and the capability says so.
+    caps.supports_zero_copy_host_download = vk_dstorage_detail::direct_engine_enabled();
+    // A caller-owned range stays an accepted destination either way: when the
+    // zero-copy route is unavailable it is published through the readback ring, which
+    // is exactly what this flag promises (it never claimed to be zero-copy).
+    caps.supports_external_host_download = true;
+    // Textures, mip chains and block-compressed layouts are read back through
+    // `vkCmdCopyImageToBuffer2` on the internal COPY stream (which owns the image
+    // layout state and the barrier pass), one copy per level for a mip chain packed in
+    // ascending order.
+    caps.supports_multi_subresource_download = true;
+    // Sparse-tile downloads are implemented (one `vkCmdCopyImageToBuffer2` per tile at
+    // `ordinal * sparse_block_size()`, residency proven through the device's sparse
+    // registry), so the flag is truthful: it means *at least one* native tile layout
+    // is supported, and a request whose tile shape/stride/layout the backend cannot
+    // represent still fails closed (`DStorageWriteReject::InvalidSparseLayout` or a
+    // runtime `Unsupported`).
+    caps.supports_sparse_download = true;
+    // `VK_EXT_host_image_copy` is not negotiated; a forced host copy fails closed.
+    caps.supports_host_image_copy = false;
+    caps.download_staging_buffer_size = vk_dstorage_detail::kDefaultDownloadBudget;
+    caps.download_file_offset_alignment = 1u;
+    caps.download_file_size_alignment = 1u;
+    // `vkCmdCopyBuffer` requires 4-byte multiples on both offsets and the size, which
+    // is the real device-side alignment of a buffer download.  An image copy honours
+    // the selected queue family's `minImageTransferGranularity` additionally, which is
+    // validated per request (a full-mip copy of a 1x1x1-level format always is).
+    caps.download_device_offset_alignment = 4u;
     return caps;
+}
+
+DStorageStreamInfo VkDStorageExt::query_stream_info_handle(uint64_t stream_handle) const noexcept {
+    DStorageStreamInfo info{};
+    auto const *stream = reinterpret_cast<VkDStorageStream const *>(stream_handle);
+    if (stream == nullptr) { return info; }
+    info.type = stream->type();
+    // This backend has no native file engine at all, so neither direction registers a
+    // native stream; reporting it honestly is what tells a caller the staged route is
+    // the only one.
+    info.native_upload_stream_registered = false;
+    info.native_download_stream_registered = false;
+    if (!stream->is_download()) {
+        // The *allocated* upload ring (`slot size x slot count`), not the requested
+        // budget: a caller can compare it with its `staging_buffer_size` request.  It
+        // is deliberately 0 on a download stream, which releases the upload slots in
+        // its constructor and reports its own readback ring through
+        // `effective_download_staging_buffer_size`.
+        info.effective_staging_buffer_size = stream->ring_slot_count() * stream->slot_size();
+    }
+    if (stream->is_download()) {
+        info.effective_download_staging_buffer_size = stream->download_budget_bytes();
+        info.effective_download_queue_capacity = stream->download_queue_capacity();
+        info.effective_download_chunk_size = stream->download_chunk_bytes();
+        info.effective_download_ring_slots = static_cast<uint32_t>(stream->download_slot_count());
+        // One publication worker per download stream (the submitting thread never
+        // runs a host stage inline).
+        info.effective_io_threads = 1u;
+    }
+    return info;
+}
+
+DStorageFileInfo VkDStorageExt::query_file_info_handle(uint64_t file_handle) const noexcept {
+    DStorageFileInfo info{};
+    auto *file = reinterpret_cast<VkDStorageFile *>(file_handle);
+    if (file == nullptr) { return info; }
+    info.access = file->access();
+    file->growth_snapshot(info.committed_logical_size, info.reserved_size,
+                          info.growth_failed);
+    if (info.committed_logical_size == 0u && !info.growth_failed) {
+        info.committed_logical_size = file->size_bytes();
+        if (info.reserved_size < info.committed_logical_size) {
+            info.reserved_size = info.committed_logical_size;
+        }
+    }
+    // The upload direction keeps the documented host-staged route (`Legacy` is its
+    // default); the download direction reports the mode the stream would select.
+    info.selected_upload_mode = DStorageUploadFileIOMode::Legacy;
+    info.selected_download_mode = DStorageFileIOMode::Auto;
+    info.hardware_direct_upload = false;
+    info.hardware_direct_download = false;
+    // A *proof*, not the request hint: only a granted OS reservation is reported.
+    info.physical_preallocation_completed = file->physical_preallocation_completed();
+    info.route_limited_by_mapping_coherence = false;
+    info.upload_file_offset_alignment = 1u;
+    info.download_file_offset_alignment = 1u;
+    info.download_file_size_alignment = 1u;
+    return info;
 }
 
 DStorageExt::FileCreationInfo VkDStorageExt::open_file_handle(
     luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
-    // The fallback opens a read-only mapping (or a positional-read handle): there
-    // is no writable file path in this backend yet, so anything but `ReadOnly` is
-    // rejected instead of being served as a read-only handle.
-    if (option.access != DStorageFileAccess::ReadOnly) {
-        LUISA_WARNING_WITH_LOCATION(
-            "Vulkan DirectStorage fallback cannot open '{}' with {} access; the "
-            "open is rejected instead of being downgraded.",
-            path, dstorage_file_access_name(option.access));
-        return FileCreationInfo::make_invalid();
-    }
+    // `ReadOnly` keeps the legacy mapping/positional-read handle; a writable handle is
+    // opened positionally and is never mapped (so a `ReadWrite` file never carries a
+    // stale whole-file read view).  An empty file is only accepted for a writable
+    // handle, exactly like `create_file()`: the legacy read-only rule is unchanged.
     auto *file = new (std::nothrow) VkDStorageFile{_device, path, option};
-    if (file == nullptr || !file->valid() || file->size_bytes() == 0u) {
+    if (file == nullptr || !file->valid() ||
+        (file->size_bytes() == 0u && !file->writable())) {
         LUISA_WARNING("Vulkan DirectStorage fallback could not open file '{}'.", path);
         delete file;
         return FileCreationInfo::make_invalid();
@@ -3715,6 +7067,27 @@ DStorageExt::FileCreationInfo VkDStorageExt::open_file_handle(
     info.handle = reinterpret_cast<uint64_t>(file);
     info.native_handle = nullptr;
     info.size_bytes = file->size_bytes();
+    // The granted access is authoritative for the frontend control block.
+    info.access = file->access();
+    return info;
+}
+
+DStorageExt::FileCreationInfo VkDStorageExt::create_file_handle(
+    luisa::string_view path, size_t initial_size_bytes,
+    const DStorageFileCreateOption &option) noexcept {
+    auto *file = new (std::nothrow) VkDStorageFile{_device, path, initial_size_bytes, option};
+    if (file == nullptr || !file->valid() || !file->writable()) {
+        LUISA_WARNING("Vulkan DirectStorage fallback could not create file '{}' ({} "
+                      "byte(s)).",
+                      path, initial_size_bytes);
+        delete file;
+        return FileCreationInfo::make_invalid();
+    }
+    FileCreationInfo info{};
+    info.handle = reinterpret_cast<uint64_t>(file);
+    info.native_handle = nullptr;
+    info.size_bytes = file->size_bytes();
+    info.access = file->access();
     return info;
 }
 
@@ -3762,6 +7135,29 @@ DStorageExt::PinnedMemoryInfo VkDStorageExt::pin_host_memory(void *ptr, size_t s
     PinnedMemoryInfo info{};
     info.handle = reinterpret_cast<uint64_t>(pinned);
     // The raw pointer stays available to callers that map the range themselves.
+    info.native_handle = ptr;
+    info.size_bytes = size_bytes;
+    return info;
+}
+
+DStorageExt::PinnedMemoryInfo VkDStorageExt::pin_host_memory(
+    void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
+    if (ptr == nullptr || size_bytes == 0u) [[unlikely]] {
+        LUISA_WARNING("Cannot pin a null or empty host range "
+                      "(pointer = {}, size = {} byte(s), usage = {}).",
+                      ptr, size_bytes, dstorage_host_memory_usage_name(usage));
+        return PinnedMemoryInfo::make_invalid();
+    }
+    // The role is recorded on the registration object, so the download encoder can
+    // check that a write destination really was pinned as one instead of inferring it
+    // from the bare address.
+    auto *pinned = new (std::nothrow) VkDStoragePinnedMemory{_device, ptr, size_bytes, usage};
+    if (pinned == nullptr) [[unlikely]] {
+        LUISA_WARNING("Cannot pin the host range {}+{}: out of memory.", ptr, size_bytes);
+        return PinnedMemoryInfo::make_invalid();
+    }
+    PinnedMemoryInfo info{};
+    info.handle = reinterpret_cast<uint64_t>(pinned);
     info.native_handle = ptr;
     info.size_bytes = size_bytes;
     return info;

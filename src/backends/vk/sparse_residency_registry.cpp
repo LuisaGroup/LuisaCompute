@@ -294,6 +294,7 @@ SparseResidencyRegistry::Transaction::Transaction(
       _lock{registry._mutex},
       _candidate{registry._state} {}
 
+
 SparseResidencyRegistryResult
 SparseResidencyRegistry::Transaction::_fail(
     SparseResidencyRegistryStatus status,
@@ -523,6 +524,19 @@ SparseResidencyRegistry::Transaction::unmap_image(
     return {};
 }
 
+bool SparseResidencyRegistry::Transaction::image_is_fully_mapped(
+    uint64_t resource,
+    SparseImageResidencyBox const &box) const noexcept {
+    if (_registry == nullptr || !_lock.owns_lock()) { return false; }
+    if (!valid_image_box(box)) { return false; }
+    auto ite = _candidate.resources.find(resource);
+    if (ite == _candidate.resources.end() ||
+        ite->second != SparseResidencyResourceKind::IMAGE) {
+        return false;
+    }
+    return image_box_fully_covered(_candidate.mappings, resource, box);
+}
+
 SparseResidencyRegistryResult
 SparseResidencyRegistry::Transaction::commit() noexcept {
     if (!_result) { return _result; }
@@ -530,6 +544,18 @@ SparseResidencyRegistry::Transaction::commit() noexcept {
         return _fail(
             SparseResidencyRegistryStatus::TRANSACTION_INACTIVE,
             0u, 0u);
+    }
+    {
+        // A read-only residency lease (a sparse-tile download whose GPU copy may still
+        // be running) is the proof that the tiles it reads stay mapped: the commit -
+        // i.e. the map/unmap that would change exactly those mappings - only becomes
+        // visible once every lease drained.  The wait happens under `_mutex` (so no new
+        // lease can be granted) but leases are released through `_reader_mutex` only, so
+        // a fence-completion thread never needs `_mutex` to make progress.
+        std::unique_lock reader_lock{_registry->_reader_mutex};
+        _registry->_reader_cv.wait(reader_lock, [this] {
+            return _registry->_active_readers == 0u;
+        });
     }
     _registry->_state = std::move(_candidate);
     _registry = nullptr;
@@ -619,6 +645,43 @@ SparseResidencyRegistryResult SparseResidencyRegistry::unregister_resource(
 SparseResidencyRegistry::Transaction
 SparseResidencyRegistry::begin_transaction() noexcept {
     return Transaction{*this};
+}
+
+void SparseResidencyReadLease::release() noexcept {
+    if (_registry == nullptr) { return; }
+    auto *registry = _registry;
+    _registry = nullptr;
+    {
+        std::lock_guard reader_lock{registry->_reader_mutex};
+        if (registry->_active_readers != 0u) { --registry->_active_readers; }
+    }
+    // A commit that is waiting for this lease to drain can proceed now.
+    registry->_reader_cv.notify_all();
+}
+
+std::shared_ptr<SparseResidencyReadLease>
+SparseResidencyRegistry::acquire_image_read_lease(
+    uint64_t resource, SparseImageResidencyBox const &box) noexcept {
+    if (resource == 0u || !valid_image_box(box)) { return nullptr; }
+    std::shared_ptr<SparseResidencyReadLease> lease;
+    {
+        // One critical section: prove the box and take the lease.  A commit either
+        // happened before (and this check sees its result) or waits for this lease.
+        std::lock_guard state_lock{_mutex};
+        auto resource_iter = _state.resources.find(resource);
+        if (resource_iter == _state.resources.end() ||
+            resource_iter->second != SparseResidencyResourceKind::IMAGE ||
+            !image_box_fully_covered(_state.mappings, resource, box)) {
+            return nullptr;
+        }
+        {
+            std::lock_guard reader_lock{_reader_mutex};
+            ++_active_readers;
+        }
+        lease = std::shared_ptr<SparseResidencyReadLease>{
+            new SparseResidencyReadLease{*this}};
+    }
+    return lease;
 }
 
 std::vector<SparseResidencyMapping>

@@ -185,7 +185,8 @@ void vma_defragment(Device *device) {
                    stats.deviceMemoryBlocksFreed);
     }
 }
-UploadBuffer::UploadBuffer(Device *device, size_t size_bytes, AccessType access)
+UploadBuffer::UploadBuffer(Device *device, size_t size_bytes, AccessType access,
+                           bool download_destination)
     : Buffer{device, size_bytes, word_addressable_size(size_bytes),
              device->enable_device_address()},
       _res{
@@ -196,6 +197,7 @@ UploadBuffer::UploadBuffer(Device *device, size_t size_bytes, AccessType access)
                       static_cast<uint>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) |
                       static_cast<uint>(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) |
                       static_cast<uint>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) |
+                      (download_destination ? static_cast<uint>(VK_BUFFER_USAGE_TRANSFER_DST_BIT) : 0u) |
                       (device->enable_device_address() ?
                            static_cast<uint>(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) :
                            0u)),

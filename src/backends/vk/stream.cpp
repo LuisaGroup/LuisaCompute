@@ -2464,9 +2464,17 @@ Stream::Stream(Device *device, StreamTag tag)
                                   i();
                               }
                           } else if constexpr (std::is_same_v<T, SyncExt>) {
-                              t.evt->_host_wait(t.value);
-                              if (this->device()->gpu_timeline() != nullptr) {
-                                  last_sync_complete_ns = VkGpuTimeline::steady_ns();
+                              // Resolved through the token under the token's own lock: a destroyed event
+                              // is observed as `nullptr` (and skipped), never dereferenced.  The lock is
+                              // held across the wait, so `~Event` cannot destroy the timeline in between.
+                              {
+                                  std::lock_guard token_lock{t.token->mtx};
+                                  if (auto *evt = t.token->evt) {
+                                      evt->_host_wait(t.value);
+                                      if (this->device()->gpu_timeline() != nullptr) {
+                                          last_sync_complete_ns = VkGpuTimeline::steady_ns();
+                                      }
+                                  }
                               }
                           } else if constexpr (std::is_same_v<T, NotifyEvt>) {
                               // Phase 3B (opt C): notify first, recycle after. The host-visible half of
@@ -2474,7 +2482,10 @@ Stream::Stream(Device *device, StreamTag tag)
                               // entry always precedes the `NotifyEvt` of its batch), so `Stream::sync()`
                               // may return now; the recycling that follows is invisible to it and
                               // overlaps with the caller encoding its next batch.
-                              t.evt->_notify(t.value);
+                              {
+                                  std::lock_guard token_lock{t.token->mtx};
+                                  if (auto *evt = t.token->evt) { evt->_notify(t.value); }
+                              }
                               recycle_pending();
                           } else if constexpr (std::is_same_v<T, CommandBuffer>) {
                               if (this->device()->gpu_timeline() != nullptr) {
@@ -2662,14 +2673,10 @@ uint64_t Stream::execute_immediate(
         }
         _evt._signal(*this, fence, cb_ptr);
         _mtx.lock();
-        _exec.enqueue(SyncExt{
-            .evt = &_evt,
-            .value = fence});
+        _exec.enqueue(SyncExt{_evt.wait_token(), fence});
         cmdbuffer.states()->host_retire_fence = fence;
         _exec.enqueue(std::move(cmdbuffer));
-        _exec.enqueue(NotifyEvt{
-            .evt = &_evt,
-            .value = fence});
+        _exec.enqueue(NotifyEvt{_evt.wait_token(), fence});
         // Phase 3B (opt C) / phase 3C (defect 2): publish the new work while still
         // holding `_mtx` (the enqueue and the epoch bump are then one indivisible step
         // for the retirement thread) and notify only after the lock is released.
@@ -2794,9 +2801,7 @@ void Stream::present(
             // Update fence and enqueue notification to match normal completion path
             _evt._update_fence(fence);
             _mtx.lock();
-            _exec.enqueue(NotifyEvt{
-                .evt = &_evt,
-                .value = fence});
+            _exec.enqueue(NotifyEvt{_evt.wait_token(), fence});
             // Phase 3B (opt C) / phase 3C (defect 2): publish the new work while still
             // holding `_mtx` (the enqueue and the epoch bump are then one indivisible step
             // for the retirement thread) and notify only after the lock is released.
@@ -2883,14 +2888,10 @@ void Stream::present(
         }
         _evt._signal(*this, fence);
         _mtx.lock();
-        _exec.enqueue(SyncExt{
-            .evt = &_evt,
-            .value = fence});
+        _exec.enqueue(SyncExt{_evt.wait_token(), fence});
         cmdbuffer.states()->host_retire_fence = fence;
         _exec.enqueue(std::move(cmdbuffer));
-        _exec.enqueue(NotifyEvt{
-            .evt = &_evt,
-            .value = fence});
+        _exec.enqueue(NotifyEvt{_evt.wait_token(), fence});
 
         // Phase 3B (opt C) / phase 3C (defect 2): publish the new work while still
         // holding `_mtx` (the enqueue and the epoch bump are then one indivisible step
@@ -3226,9 +3227,7 @@ uint64_t Stream::_dispatch_chunk(
                 cb_ptr = nullptr;
                 _evt._signal(*this, fence, cb_ptr);
                 _mtx.lock();
-                _exec.enqueue(SyncExt{
-                    .evt = &_evt,
-                    .value = fence});
+                _exec.enqueue(SyncExt{_evt.wait_token(), fence});
                 cmdbuffer.states()->host_retire_fence = fence;
                 _exec.enqueue(std::move(cmdbuffer));
             } else {
@@ -3242,9 +3241,7 @@ uint64_t Stream::_dispatch_chunk(
                     _flush_pending_waits();
                     _evt._signal(*this, fence, cb_ptr);
                     _mtx.lock();
-                    _exec.enqueue(SyncExt{
-                        .evt = &_evt,
-                        .value = fence});
+                    _exec.enqueue(SyncExt{_evt.wait_token(), fence});
                     cmdbuffer.states()->host_retire_fence = fence;
                     _exec.enqueue(std::move(cmdbuffer));
                 } else {
@@ -3257,17 +3254,15 @@ uint64_t Stream::_dispatch_chunk(
                 for (auto const &s : extra_signals) {
                     if (s.evt != nullptr) {
                         s.evt->_signal(*this, s.value);
-                        _exec.enqueue(SyncExt{.evt = s.evt, .value = s.value});
-                        _exec.enqueue(NotifyEvt{.evt = s.evt, .value = s.value});
+                        _exec.enqueue(SyncExt{s.evt->wait_token(), s.value});
+                        _exec.enqueue(NotifyEvt{s.evt->wait_token(), s.value});
                     }
                 }
                 // Enqueue callbacks and completion notification
                 if (!callbacks.empty()) {
                     _exec.enqueue(std::move(callbacks));
                 }
-                _exec.enqueue(NotifyEvt{
-                    .evt = &_evt,
-                    .value = fence});
+                _exec.enqueue(NotifyEvt{_evt.wait_token(), fence});
                 // Phase 3B (opt C) / phase 3C (defect 2): publish the new work while still
                 // holding `_mtx` (the enqueue and the epoch bump are then one indivisible step
                 // for the retirement thread) and notify only after the lock is released.
@@ -3280,17 +3275,15 @@ uint64_t Stream::_dispatch_chunk(
             for (auto const &s : extra_signals) {
                 if (s.evt != nullptr) {
                     s.evt->_signal(*this, s.value);
-                    _exec.enqueue(SyncExt{.evt = s.evt, .value = s.value});
-                    _exec.enqueue(NotifyEvt{.evt = s.evt, .value = s.value});
+                    _exec.enqueue(SyncExt{s.evt->wait_token(), s.value});
+                    _exec.enqueue(NotifyEvt{s.evt->wait_token(), s.value});
                 }
             }
             // Enqueue callbacks and completion notification for successful prefix
             if (!callbacks.empty()) {
                 _exec.enqueue(std::move(callbacks));
             }
-            _exec.enqueue(NotifyEvt{
-                .evt = &_evt,
-                .value = fence});
+            _exec.enqueue(NotifyEvt{_evt.wait_token(), fence});
 
             // Phase 3B (opt C) / phase 3C (defect 2): publish the new work while still
             // holding `_mtx` (the enqueue and the epoch bump are then one indivisible step
@@ -3353,15 +3346,13 @@ uint64_t Stream::_dispatch_chunk(
         }
         submit_profile::timing_end_submit(profile_submit_begin);
         _mtx.lock();
-        _exec.enqueue(SyncExt{
-            .evt = &_evt,
-            .value = fence});
+        _exec.enqueue(SyncExt{_evt.wait_token(), fence});
         cmdbuffer.states()->host_retire_fence = fence;
         _exec.enqueue(std::move(cmdbuffer));
         for (auto const &s : extra_signals) {
             if (s.evt != nullptr) {
-                _exec.enqueue(SyncExt{.evt = s.evt, .value = s.value});
-                _exec.enqueue(NotifyEvt{.evt = s.evt, .value = s.value});
+                _exec.enqueue(SyncExt{s.evt->wait_token(), s.value});
+                _exec.enqueue(NotifyEvt{s.evt->wait_token(), s.value});
             }
         }
     } else {
@@ -3382,13 +3373,11 @@ uint64_t Stream::_dispatch_chunk(
                 }
             }
             _mtx.lock();
-            _exec.enqueue(SyncExt{
-                .evt = &_evt,
-                .value = fence});
+            _exec.enqueue(SyncExt{_evt.wait_token(), fence});
             for (auto const &s : extra_signals) {
                 if (s.evt != nullptr) {
-                    _exec.enqueue(SyncExt{.evt = s.evt, .value = s.value});
-                    _exec.enqueue(NotifyEvt{.evt = s.evt, .value = s.value});
+                    _exec.enqueue(SyncExt{s.evt->wait_token(), s.value});
+                    _exec.enqueue(NotifyEvt{s.evt->wait_token(), s.value});
                 }
             }
         } else {
@@ -3399,9 +3388,7 @@ uint64_t Stream::_dispatch_chunk(
     if (!callbacks.empty()) {
         _exec.enqueue(std::move(callbacks));
     }
-    _exec.enqueue(NotifyEvt{
-        .evt = &_evt,
-        .value = fence});
+    _exec.enqueue(NotifyEvt{_evt.wait_token(), fence});
 
     // Phase 3B (opt C) / phase 3C (defect 2): publish the new work while still
     // holding `_mtx` (the enqueue and the epoch bump are then one indivisible step
@@ -3556,12 +3543,8 @@ uint64_t Stream::submit_recorded(VkCommandBuffer command_buffer,
     submit_profile::timing_end_submit(profile_submit_begin);
     submit_profile::record_replay_submit();
     _mtx.lock();
-    _exec.enqueue(SyncExt{
-        .evt = &_evt,
-        .value = fence});
-    _exec.enqueue(NotifyEvt{
-        .evt = &_evt,
-        .value = fence});
+    _exec.enqueue(SyncExt{_evt.wait_token(), fence});
+    _exec.enqueue(NotifyEvt{_evt.wait_token(), fence});
     // Phase 3B (opt C) / phase 3C (defect 2): publish the new work while still
     // holding `_mtx` (the enqueue and the epoch bump are then one indivisible step
     // for the retirement thread) and notify only after the lock is released.
@@ -3990,9 +3973,7 @@ void Stream::update_sparse_resources(luisa::vector<SparseUpdateTile> &&textures_
     // FIFO executor so those host-only operations retain their ordering, while
     // the host wait above still makes every later GPU submission safe.
     _mtx.lock();
-    _exec.enqueue(NotifyEvt{
-        .evt = &_evt,
-        .value = fence});
+    _exec.enqueue(NotifyEvt{_evt.wait_token(), fence});
     // Phase 3B (opt C) / phase 3C (defect 2): publish the new work while still
     // holding `_mtx` (the enqueue and the epoch bump are then one indivisible step
     // for the retirement thread) and notify only after the lock is released.
@@ -4189,10 +4170,10 @@ void Stream::signal(Event *event, uint64_t value) {
             vstd::span<const EventSignalEntry>{&extra, 1u});
         _pending_waits.clear();
         _mtx.lock();
-        _exec.enqueue(SyncExt{&_evt, fence});
-        _exec.enqueue(SyncExt{event, value});
-        _exec.enqueue(NotifyEvt{event, value});
-        _exec.enqueue(NotifyEvt{&_evt, fence});
+        _exec.enqueue(SyncExt{_evt.wait_token(), fence});
+        _exec.enqueue(SyncExt{event->wait_token(), value});
+        _exec.enqueue(NotifyEvt{event->wait_token(), value});
+        _exec.enqueue(NotifyEvt{_evt.wait_token(), fence});
         _bump_work_epoch_locked();
         _mtx.unlock();
         _notify_retirement_thread();
@@ -4201,8 +4182,8 @@ void Stream::signal(Event *event, uint64_t value) {
     _flush_pending_waits();
     event->_signal(*this, value);
     _mtx.lock();
-    _exec.enqueue(SyncExt{event, value});
-    _exec.enqueue(NotifyEvt{event, value});
+    _exec.enqueue(SyncExt{event->wait_token(), value});
+    _exec.enqueue(NotifyEvt{event->wait_token(), value});
     // Phase 3B (opt C) / phase 3C (defect 2): publish the new work while still
     // holding `_mtx` (the enqueue and the epoch bump are then one indivisible step
     // for the retirement thread) and notify only after the lock is released.
@@ -6855,8 +6836,11 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                         VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
                         nullptr,
                         c->buffer_offset(),
-                        0,
-                        0,
+                        // Optional native-pitch override of the region (a sparse tile is
+                        // packed at its full tile shape while the extent stays clipped);
+                        // 0 keeps the historical tightly packed destination.
+                        c->buffer_row_pitch(),
+                        c->buffer_image_height(),
                         VkImageSubresourceLayers{tex->get_aspect(), c->level(), 0, 1},
                         VkOffset3D{tex_offset.x, tex_offset.y, tex_offset.z},
                         VkExtent3D{size.x, size.y, size.z}};

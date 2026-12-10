@@ -23,6 +23,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #include <filesystem>
 #include <fstream>
 
@@ -31,7 +35,13 @@
 #include <luisa/runtime/stream.h>
 #include <luisa/runtime/buffer.h>
 #include <luisa/runtime/image.h>
+#include <luisa/runtime/volume.h>
 #include <luisa/runtime/event.h>
+#include <luisa/runtime/command_list.h>
+#include <luisa/runtime/sparse_image.h>
+#include <luisa/runtime/sparse_volume.h>
+#include <luisa/runtime/sparse_heap.h>
+#include <luisa/runtime/sparse_command_list.h>
 #include <luisa/core/logging.h>
 #include <luisa/backends/ext/dstorage_ext.hpp>
 
@@ -45,6 +55,31 @@ constexpr uint32_t kPatternSeed = 0x9e3779b9u;
 /// Byte every destination is pre-filled with, so padding/tail bytes that a
 /// download fails to publish cannot pass on a zero-filled file or buffer.
 constexpr uint8_t kPoison = 0x5a;
+
+/// Page-aligned host scratch: a mutable `pin_memory(void *, size)` range only takes
+/// the zero-copy import path when the pointer honours the device's minimum imported
+/// host pointer alignment.
+struct AlignedHostScratch {
+    void *ptr{nullptr};
+    explicit AlignedHostScratch(size_t size, size_t alignment = 4096u) noexcept {
+#if defined(_WIN32)
+        ptr = _aligned_malloc(size, alignment);
+#else
+        if (::posix_memalign(&ptr, alignment, size) != 0) { ptr = nullptr; }
+#endif
+    }
+    ~AlignedHostScratch() noexcept {
+        if (ptr != nullptr) {
+#if defined(_WIN32)
+            _aligned_free(ptr);
+#else
+            std::free(ptr);
+#endif
+        }
+    }
+    AlignedHostScratch(AlignedHostScratch const &) = delete;
+    AlignedHostScratch &operator=(AlignedHostScratch const &) = delete;
+};
 
 [[nodiscard]] luisa::vector<uint8_t> make_pattern(size_t size, uint32_t seed = kPatternSeed) noexcept {
     luisa::vector<uint8_t> data(size);
@@ -85,6 +120,14 @@ void write_host_file_range(luisa::filesystem::path const &path, size_t offset,
                                luisa::span<const uint8_t> b) noexcept {
     return a.size() == b.size() &&
            (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
+}
+
+/// Submit one sparse map/unmap operation on `stream` and wait for it.
+template<typename Update>
+void submit_sparse_update(Stream &stream, Update &&update) noexcept {
+    SparseCommandList list;
+    list << std::forward<Update>(update);
+    stream << list.commit() << synchronize();
 }
 
 /// Expected bytes of one mip level in the external layout of
@@ -138,26 +181,65 @@ void test_download(Device &device, luisa::string_view requested_backend) {
     auto caps = ext->query_capabilities();
 
     // ---- 1. capabilities ---------------------------------------------------
-    if (requested_backend != "cuda") {
-        // Upload-only backends must keep failing closed, and nothing below may
-        // pretend otherwise.
-        expect(!caps.supports_download)
-            << "only the CUDA backend advertises download support in this phase";
+    // The test is backend-generic: every row below runs on a backend that really
+    // implements the staged download engine (CUDA and Vulkan), and an upload-only
+    // backend keeps failing closed instead of being silently skipped.
+    if (!caps.supports_download) {
+        expect(!caps.supports_zero_copy_host_download)
+            << "an upload-only backend must not claim a host download route";
+        expect(!caps.supports_external_host_download)
+            << "an upload-only backend must not accept raw host destinations";
+        expect(!caps.supports_multi_subresource_download);
         LUISA_INFO("Skipping download section: backend '{}' reports no download "
-                   "engine.",
-                   device.backend_name());
+            "engine.",
+            device.backend_name());
         return;
     }
-    expect(caps.supports_download) << "CUDA must advertise the staged download engine";
-    expect(caps.supports_zero_copy_host_download) << "pinned destinations are direct D2H";
+    expect(caps.supports_download) << "a download engine is advertised";
     expect(caps.supports_external_host_download) << "raw/pinned destinations are accepted";
-    expect(caps.supports_multi_subresource_download) << "mip chains are one copy per level";
-    expect(!caps.supports_native_file_download) << "no cuFile engine is claimed";
-    expect(!caps.supports_native_file_upload) << "no cuFile engine is claimed";
+    expect(!caps.supports_native_file_upload)
+        << "no native file-read engine is claimed";
+    expect(!caps.supports_native_file_download)
+        << "no native file-write engine is claimed";
     expect(!caps.download_hardware_direct_io) << "staged output is never hardware-direct";
-    expect(!caps.supports_sparse_download) << "CUDA has no sparse download";
-    expect(!caps.supports_device_registration) << "no native buffer registration";
+    expect(!caps.upload_hardware_direct_io) << "staged input is never hardware-direct";
     expect(caps.download_staging_buffer_size != 0u) << "the ring budget is reported";
+    if (requested_backend == "cuda") {
+        expect(caps.supports_zero_copy_host_download) << "pinned destinations are direct D2H";
+        expect(caps.supports_multi_subresource_download) << "mip chains are one copy per level";
+        expect(!caps.supports_sparse_download) << "CUDA has no sparse download";
+        expect(!caps.supports_device_registration) << "no native buffer registration";
+    } else if (requested_backend == "vk") {
+        // Vulkan: a backend-owned host allocation (and a successful
+        // `VK_EXT_external_memory_host` import) is written by the copy itself.  The
+        // route needs the *direct* engine, so the debug escape hatch that forces the
+        // COPY-stream engine must be reflected in the capability instead of claiming
+        // a zero-copy route the stream cannot take.
+        auto const direct_env = std::getenv("LUISA_VK_DSTORAGE_DIRECT");
+        auto const direct_enabled =
+            direct_env == nullptr || !(direct_env[0] == '0' && direct_env[1] == '\0');
+        expect(caps.supports_zero_copy_host_download == direct_enabled)
+            << "the zero-copy host claim follows the engine that can honour it";
+        expect(!caps.supports_device_registration)
+            << "Vulkan has no native buffer registration";
+        expect(!caps.supports_host_image_copy)
+            << "VK_EXT_host_image_copy is never claimed without an implementation";
+        expect(caps.download_device_offset_alignment == 4u)
+            << "vkCmdCopyBuffer requires 4-byte multiples";
+        // Texture / mip-chain / block-compressed sources are read back through
+        // `vkCmdCopyImageToBuffer2` on the internal COPY stream, so the whole shared
+        // texture matrix runs on Vulkan too, and sparse-tile downloads use the same
+        // engine with the resource's own tile stride.
+        expect(caps.supports_multi_subresource_download)
+            << "the Vulkan engine reads back textures and mip chains";
+        expect(caps.supports_sparse_download)
+            << "Vulkan implements packed sparse-tile downloads";
+    }
+
+    // A backend that can download a mip chain can download one level, so this is the
+    // flag every texture row below is gated on: a backend that reports it false fails
+    // such a request closed instead of being probed at dispatch.
+    auto const texture_download_supported = caps.supports_multi_subresource_download;
 
     // ---- 2. stream direction and route ------------------------------------
     auto stream = ext->create_stream(DStorageStreamOption{
@@ -395,6 +477,7 @@ void test_download(Device &device, luisa::string_view requested_backend) {
                 append_bytes);
         }
 
+        if (texture_download_supported) {
         // ---- 6c. a texture larger than one ring chunk on the small ring -----
         // 400 FLOAT1 texels are a 1600-byte tight row, so a 64 KiB chunk ends in
         // the middle of a row: the engine has to split the row itself (and, for
@@ -428,6 +511,7 @@ void test_download(Device &device, luisa::string_view requested_backend) {
                 << "every texture chunk retired";
         }
 
+        }
         // ---- 6d. two multi-chunk appends in one submission -------------------
         auto grow_multi_path = temp_path("lc_dstorage_download_grow_multi.bin");
         constexpr auto kAppendChunk = size_t{256u} * 1024u;
@@ -501,6 +585,16 @@ void test_download(Device &device, luisa::string_view requested_backend) {
         }
     }
 
+    // The texture / mip-chain / block-compressed rows need a texture readback engine; a
+    // backend that reports `supports_multi_subresource_download == false` fails such a
+    // request closed, so the rows are skipped instead of asserting on a route the
+    // backend explicitly does not claim.
+    if (!texture_download_supported) {
+        LUISA_INFO("Skipping the texture/mip/BC download rows: backend '{}' does not "
+                   "report a texture readback engine.",
+                   device.backend_name());
+    }
+    if (texture_download_supported) {
     // ---- 7. texture -> file, tight and pitch-aligned layouts ---------------
     constexpr auto kWidth = 64u;
     constexpr auto kHeight = 32u;
@@ -749,6 +843,579 @@ void test_download(Device &device, luisa::string_view requested_backend) {
         expect(bytes_equal(bytes, region_expected))
             << "a block-aligned sub-region must be read from whole block rows";
     }
+    // A BC1 row larger than one slot forces a split in external-byte space.
+    // The second chunk must convert its byte offset to a *texel* offset, and the
+    // non-block-wide mip edge must clamp the final image extent instead of
+    // rounding it beyond the subresource.
+    {
+        constexpr auto kWideBcWidth = 4093u;
+        constexpr auto kWideBcHeight = 4u;
+        auto const wide_row = dstorage_texture_tight_row_pitch(
+            PixelStorage::BC1, kWideBcWidth);
+        auto const wide_rows = dstorage_texture_row_count(
+            PixelStorage::BC1, kWideBcHeight);
+        expect(wide_row == 8192u && wide_rows == 1u)
+            << "the BC1 split-row fixture has two 4 KiB chunks";
+        luisa::vector<uint8_t> wide_blocks(wide_row * wide_rows);
+        for (auto i = 0u; i < wide_blocks.size(); ++i) {
+            wide_blocks[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xffu);
+        }
+        auto wide_image = device.create_image<float>(
+            PixelStorage::BC1, kWideBcWidth, kWideBcHeight);
+        staging_stream << wide_image.copy_from(luisa::span<const uint8_t>{
+                              wide_blocks.data(), wide_blocks.size()})
+                       << synchronize();
+        auto split_stream = ext->create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download,
+            .download_staging_buffer_size = 8192u,
+            .download_chunk_size = 4096u,
+            .download_ring_slots = 2u});
+        luisa::vector<uint8_t> destination(wide_blocks.size(), kPoison);
+        DStorageDeviceView source{wide_image};
+        auto command = source.copy_to(destination.data(), destination.size());
+        split_stream << std::move(command) << synchronize();
+        auto complete_blocks_equal = true;
+        constexpr auto bc1_block_bytes = 8u;
+        for (auto row = 0u; row < wide_rows; ++row) {
+            auto const block_count = wide_row / bc1_block_bytes;
+            for (auto block = 0u; block + 1u < block_count; ++block) {
+                auto const offset = row * wide_row + block * bc1_block_bytes;
+                complete_blocks_equal &=
+                    std::memcmp(destination.data() + offset,
+                                wide_blocks.data() + offset,
+                                bc1_block_bytes) == 0;
+            }
+        }
+        // Texels outside the image in the final partial block have no portable
+        // bit-pattern contract.  Every complete block must nevertheless match,
+        // including those in the second slot.
+        expect(complete_blocks_equal)
+            << "a split BC1 row must use texel offsets and preserve every complete block";
+    }
+    if (requested_backend == "vk") {
+        // The same clipping rule applies to block rows: 66 texel rows produce
+        // 17 external BC7 rows, but Vulkan's final image extent must be 66, not 68.
+        constexpr auto kEdgeBcHeight = 66u;
+        auto const edge_rows = dstorage_texture_row_count(
+            PixelStorage::BC7, kEdgeBcHeight);
+        luisa::vector<uint8_t> edge_blocks(bc_tight_row * edge_rows);
+        for (auto i = 0u; i < edge_blocks.size(); ++i) {
+            edge_blocks[i] = static_cast<uint8_t>((i * 29u + 5u) & 0xffu);
+        }
+        auto edge_image = device.create_image<float>(
+            PixelStorage::BC7, kBcWidth, kEdgeBcHeight);
+        staging_stream << edge_image.copy_from(luisa::span<const uint8_t>{
+                              edge_blocks.data(), edge_blocks.size()})
+                       << synchronize();
+        luisa::vector<uint8_t> destination(edge_blocks.size(), kPoison);
+        DStorageDeviceView source{edge_image, DStorageTextureLayout::Tight};
+        auto command = source.copy_to(destination.data(), destination.size());
+        stream << std::move(command) << synchronize();
+        auto const complete_row_count = kEdgeBcHeight / 4u;
+        expect(std::memcmp(destination.data(), edge_blocks.data(),
+                           complete_row_count * bc_tight_row) == 0)
+            << "a bottom-edge BC7 copy must clamp its block-row image extent";
+    }
+
+    // ---- 7d. custom layouts whose pitches are not Vulkan-expressible --------
+    // A `Custom` row/slice pitch that is not a 4-byte multiple cannot be described
+    // by a `VkBufferImageCopy2::bufferOffset` grid, so the engine has to record one
+    // *tight* copy and re-pitch it on the host (the planner contract).  61 R8 texels
+    // are a 61-byte tight row and a 61-byte custom row pitch, i.e. neither the row
+    // nor the slice start is 4-byte aligned.
+    {
+        constexpr auto kOddWidth = 61u;
+        constexpr auto kOddHeight = 17u;
+        constexpr auto kOddDepth = 3u;
+        auto odd_tight_row = dstorage_texture_tight_row_pitch(PixelStorage::BYTE1, kOddWidth);
+        auto odd_rows = dstorage_texture_row_count(PixelStorage::BYTE1, kOddHeight);
+        expect(odd_tight_row % 4u != 0u)
+            << "the unaligned row pitch really is not a 4-byte multiple";
+        luisa::vector<uint8_t> odd_texels(odd_tight_row * odd_rows);
+        for (auto i = 0u; i < odd_texels.size(); ++i) {
+            odd_texels[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
+        }
+        Image<float> odd_image = device.create_image<float>(
+            PixelStorage::BYTE1, kOddWidth, kOddHeight);
+        staging_stream << odd_image.copy_from(luisa::span<const uint8_t>{
+                              odd_texels.data(), odd_texels.size()})
+                       << synchronize();
+        // (a) 2D image, custom row pitch equal to the tight (unaligned) row.
+        {
+            auto expected = expected_texture_bytes(
+                luisa::span<const uint8_t>{odd_texels.data(), odd_texels.size()},
+                PixelStorage::BYTE1, kOddWidth, kOddHeight,
+                DStorageTextureLayout::Custom, 0u, kOddWidth, 0u);
+            auto path = temp_path("lc_dstorage_download_odd_row.bin");
+            auto file = ext->create_file(path.string(), expected.size());
+            expect(static_cast<bool>(file))
+                << "an unaligned custom output file is creatable";
+            if (file) {
+                write_host_file(path, luisa::span<const uint8_t>{
+                                          luisa::vector<uint8_t>(expected.size(), kPoison)});
+                DStorageDeviceView source{odd_image, DStorageTextureLayout::Custom,
+                                          kOddWidth, 0u};
+                expect(source.required_destination_size_bytes() == expected.size())
+                    << "the unaligned custom layout sizes the request";
+                auto command = source.copy_to(file.view());
+                stream << std::move(command) << synchronize();
+                auto bytes = read_host_file(path);
+                expect(bytes_equal(bytes, expected))
+                    << "a custom row pitch that is not a 4-byte multiple must be "
+                       "re-pitched on the host, not rejected";
+            }
+        }
+        // (b) 3D volume with an unaligned slice pitch (`row_pitch * rows + 5`).
+        constexpr auto kOddSlicePitch = uint32_t{61u * 17u + 5u};
+        luisa::vector<uint8_t> odd_volume_texels(
+            size_t{kOddWidth} * kOddHeight * kOddDepth);
+        for (auto i = 0u; i < odd_volume_texels.size(); ++i) {
+            odd_volume_texels[i] = static_cast<uint8_t>((i * 97u + 3u) & 0xffu);
+        }
+        Volume<float> odd_volume = device.create_volume<float>(
+            PixelStorage::BYTE1, kOddWidth, kOddHeight, kOddDepth);
+        staging_stream << odd_volume.copy_from(luisa::span<const uint8_t>{
+                              odd_volume_texels.data(), odd_volume_texels.size()})
+                       << synchronize();
+        {
+            auto eff_row = dstorage_texture_effective_row_pitch(
+                PixelStorage::BYTE1, kOddWidth, DStorageTextureLayout::Custom, 0u);
+            auto eff_slice = dstorage_texture_effective_slice_pitch(
+                PixelStorage::BYTE1, uint2{kOddWidth, kOddHeight},
+                DStorageTextureLayout::Custom, 0u, kOddSlicePitch);
+            auto total = dstorage_texture_source_size(
+                PixelStorage::BYTE1, uint3{kOddWidth, kOddHeight, kOddDepth},
+                DStorageTextureLayout::Custom, 0u, kOddSlicePitch);
+            expect(kOddSlicePitch % 4u != 0u)
+                << "the unaligned slice pitch really is not a 4-byte multiple";
+            luisa::vector<uint8_t> expected(total, 0u);
+            for (auto z = 0u; z < kOddDepth; ++z) {
+                for (auto y = 0u; y < odd_rows; ++y) {
+                    std::memcpy(expected.data() + z * eff_slice + y * eff_row,
+                                odd_volume_texels.data() + (z * odd_rows + y) * odd_tight_row,
+                                odd_tight_row);
+                }
+            }
+            luisa::vector<uint8_t> destination(expected.size(), kPoison);
+            DStorageDeviceView source{odd_volume, DStorageTextureLayout::Custom,
+                                      0u, kOddSlicePitch};
+            expect(source.required_destination_size_bytes() == expected.size())
+                << "the unaligned custom slice pitch sizes the request";
+            auto command = source.copy_to(destination.data(), destination.size());
+            stream << std::move(command) << synchronize();
+            expect(bytes_equal(destination, expected))
+                << "an unaligned custom slice pitch must be re-pitched on the host";
+        }
+
+        // ---- 7e. custom slice gap: gap-only chunk windows -------------------
+        // `slice_pitch` = 8 KiB with 128 bytes of real data per slice leaves an
+        // 8064-byte hole after every slice.  A 4 KiB readback chunk therefore has
+        // windows that contain only hole, which must be published as *zeros* and must
+        // not emit an image copy at all (a copy there would read the next slice into
+        // the wrong slot offset).  The destination is pre-poisoned, so a gap the
+        // engine forgets to zero fails the comparison.
+        constexpr auto kGapSliceWidth = 8u;
+        constexpr auto kGapSliceHeight = 4u;
+        constexpr auto kGapSliceDepth = 3u;
+        constexpr auto kGapSlicePitch = uint32_t{8192u};
+        auto gap_tight_row = dstorage_texture_tight_row_pitch(
+            PixelStorage::FLOAT1, kGapSliceWidth);
+        auto gap_rows = dstorage_texture_row_count(
+            PixelStorage::FLOAT1, kGapSliceHeight);
+        luisa::vector<float> gap_volume_texels(
+            size_t{kGapSliceWidth} * kGapSliceHeight * kGapSliceDepth);
+        for (auto i = 0u; i < gap_volume_texels.size(); ++i) {
+            gap_volume_texels[i] = static_cast<float>(i) * 1.25f - 9.0f;
+        }
+        Volume<float> gap_volume = device.create_volume<float>(
+            PixelStorage::FLOAT1, kGapSliceWidth, kGapSliceHeight, kGapSliceDepth);
+        staging_stream << gap_volume.copy_from(luisa::span<const float>{
+                              gap_volume_texels.data(), gap_volume_texels.size()})
+                       << synchronize();
+        {
+            luisa::vector<uint8_t> gap_expected(
+                size_t{kGapSlicePitch} * kGapSliceDepth, 0u);
+            for (auto z = 0u; z < kGapSliceDepth; ++z) {
+                std::memcpy(gap_expected.data() + z * kGapSlicePitch,
+                            gap_volume_texels.data() + z * kGapSliceWidth * kGapSliceHeight,
+                            gap_tight_row * gap_rows);
+            }
+            auto gap_path = temp_path("lc_dstorage_download_slice_gap.bin");
+            auto gap_file = ext->create_file(gap_path.string(), gap_expected.size());
+            expect(static_cast<bool>(gap_file))
+                << "a custom-slice-gap output file is creatable";
+            // A 4 KiB chunk turns every hole into a window of its own.
+            auto gap_stream = ext->create_stream(DStorageStreamOption{
+                .type = DStorageStreamType::Download,
+                .download_staging_buffer_size = 8u * 1024u,
+                .download_chunk_size = 4096u,
+                .download_ring_slots = 2u});
+            expect(static_cast<bool>(gap_stream))
+                << "a 4 KiB-chunk download stream is creatable";
+            if (gap_file && gap_stream) {
+                write_host_file(gap_path, luisa::span<const uint8_t>{
+                                              luisa::vector<uint8_t>(
+                                                  gap_expected.size(), kPoison)});
+                DStorageDeviceView source{gap_volume, DStorageTextureLayout::Custom,
+                                          0u, kGapSlicePitch};
+                expect(source.required_destination_size_bytes() == gap_expected.size())
+                    << "the slice-gap layout sizes the request";
+                auto command = source.copy_to(gap_file.view());
+                gap_stream << std::move(command) << synchronize();
+                auto bytes = read_host_file(gap_path);
+                expect(bytes_equal(bytes, gap_expected))
+                    << "a custom slice gap must be published as zeros, not as an "
+                       "out-of-region copy";
+            }
+            // The same request into a pre-poisoned raw destination.
+            luisa::vector<uint8_t> gap_raw(gap_expected.size(), kPoison);
+            {
+                DStorageDeviceView source{gap_volume, DStorageTextureLayout::Custom,
+                                          0u, kGapSlicePitch};
+                auto command = source.copy_to(gap_raw.data(), gap_raw.size());
+                stream << std::move(command) << synchronize();
+            }
+            expect(bytes_equal(gap_raw, gap_expected))
+                << "a custom slice gap must be zero over a poisoned raw destination";
+        }
+
+        // ---- 7f. block-compressed extents that the copy cannot express ------
+        // A 5x5 BC7 region at (0, 0) of a 100x64 mip is accepted by the frontend and
+        // the planner, but `vkCmdCopyImageToBuffer2` requires the extent to be a
+        // multiple of the block size unless it reaches the mip edge on that axis.
+        if (requested_backend == "vk") {
+            std::atomic_bool reported{false};
+            std::atomic<uint32_t> code{0xffffffffu};
+            ext->set_error_callback(
+                stream, [&](const DStorageErrorRecord &record) noexcept {
+                    reported.store(true, std::memory_order_release);
+                    code.store(static_cast<uint32_t>(record.code),
+                               std::memory_order_release);
+                });
+            constexpr auto kSubBlockWidth = 5u;
+            auto sub_row = dstorage_texture_tight_row_pitch(PixelStorage::BC7, kSubBlockWidth);
+            auto sub_rows = dstorage_texture_row_count(PixelStorage::BC7, kSubBlockWidth);
+            luisa::vector<uint8_t> sub_destination(sub_row * sub_rows, kPoison);
+            {
+                DStorageDeviceView source{bc_image, uint2{0u, 0u},
+                                          uint2{kSubBlockWidth, kSubBlockWidth}, 0u,
+                                          DStorageTextureLayout::Tight};
+                auto command = source.copy_to(sub_destination.data(),
+                                              sub_destination.size());
+                stream << std::move(command) << synchronize();
+            }
+            expect(reported.load(std::memory_order_acquire))
+                << "a sub-block region of a block-compressed texture is rejected";
+            expect(code.load(std::memory_order_acquire) ==
+                   static_cast<uint32_t>(DStorageErrorCode::Unsupported))
+                << "a sub-block region is an Unsupported request error";
+            auto all_poison = true;
+            for (auto byte : sub_destination) {
+                if (byte != kPoison) {
+                    all_poison = false;
+                    break;
+                }
+            }
+            expect(all_poison)
+                << "a rejected block-compressed region must not write anything";
+            ext->set_error_callback(stream, nullptr);
+        }
+    }
+    }
+
+// ---- 7g. sparse-tile downloads ----------------------------------------
+    // The packed output is the resource's own tile layout: tile `ordinal` at
+    // `ordinal * tile_size_bytes`, x fastest and then y/z, with the tight footprint
+    // first and every remaining byte up to the stride zero.  The reference is the
+    // frontend's own tile readback (`SparseImage::copy_to`), i.e. a trusted
+    // image-to-buffer copy of the very same tiles.
+    if (caps.supports_sparse_download) {
+        // Downloads one tile box into the packed layout and compares every tile
+        // against the frontend readback of that tile.  Returns nothing; every step
+        // asserts.
+        auto check_sparse_image_2d = [&](SparseImage<float> &image, uint32_t level,
+                                         uint2 mip_extent,
+                                         luisa::span<const float> texels) noexcept {
+            auto tile = image.tile_size();
+            auto stride = image.tile_size_bytes();
+            auto grid = uint2{(mip_extent.x + tile.x - 1u) / tile.x,
+                              (mip_extent.y + tile.y - 1u) / tile.y};
+            expect(stride != 0u) << "the resource reports its native tile size";
+            auto heap = device.allocate_sparse_texture_heap(
+                stride * size_t{grid.x} * grid.y);
+            expect(static_cast<bool>(heap)) << "a sparse heap is allocatable";
+            if (!heap) { return; }
+            submit_sparse_update(staging_stream, image.map_tile(uint2{0u, 0u}, grid, level, heap));
+            staging_stream << image.copy_from(uint2{0u, 0u}, grid, level, texels.data())
+                           << synchronize();
+            auto view = DStorageDeviceView::tiles(image, uint2{0u, 0u}, grid, level);
+            auto const &layout = view.sparse_layout();
+            expect(view.is_sparse_tiles()) << "the view is a sparse tile box";
+            expect(layout.tile_size_bytes == stride)
+                << "sparse_layout().tile_size_bytes is the resource's tile size";
+            expect(luisa::all(layout.tile_shape == make_uint3(tile, 1u)))
+                << "sparse_layout().tile_shape is the resource's tile shape";
+            auto required = size_t{grid.x} * grid.y * stride;
+            expect(view.required_destination_size_bytes() == required)
+                << "the packed output is tile_count * native tile size";
+            luisa::vector<uint8_t> packed(required, kPoison);
+            {
+                auto command = view.copy_to(packed.data(), packed.size());
+                stream << std::move(command) << synchronize();
+            }
+            luisa::vector<uint8_t> reference(size_t{mip_extent.x} * mip_extent.y *
+                                             sizeof(float));
+            staging_stream << image.copy_to(uint2{0u, 0u}, grid, level, reference.data())
+                           << synchronize();
+            auto tight_row = dstorage_texture_tight_row_pitch(
+                PixelStorage::FLOAT1, mip_extent.x);
+            // The consumer below decodes the packed output from
+            // `DStorageSparseTileLayout` *only* (`tile_shape` + `tile_size_bytes`): every
+            // tile is stored at its full native tile-shape pitch, and every texel outside
+            // the clipped extent - the row remainder, the rest of the tile rows and the
+            // whole tail up to the stride - is zero.  It deliberately knows nothing about
+            // the clipped-extent packing the backend used before.
+            auto const unit = sizeof(float);
+            auto const native_row = size_t{layout.tile_shape.x} * unit;
+            auto const native_slice = size_t{layout.tile_shape.y} * native_row;
+            auto tiles_ok = true;
+            auto padding_ok = true;
+            for (auto ty = 0u; ty < grid.y; ++ty) {
+                for (auto tx = 0u; tx < grid.x; ++tx) {
+                    auto ordinal = size_t{ty} * grid.x + tx;
+                    auto ox = tx * tile.x;
+                    auto oy = ty * tile.y;
+                    auto w = std::min(tile.x, mip_extent.x - ox);
+                    auto h = std::min(tile.y, mip_extent.y - oy);
+                    auto *out = packed.data() + ordinal * layout.tile_size_bytes;
+                    for (auto row = 0u; row < h; ++row) {
+                        auto *want = reference.data() +
+                                     (size_t{oy + row} * tight_row +
+                                      size_t{ox} * unit);
+                        if (std::memcmp(out + size_t{row} * native_row, want,
+                                        size_t{w} * unit) != 0) {
+                            tiles_ok = false;
+                        }
+                    }
+                    // Row `row` is filled up to `w` texels; every byte after that (and
+                    // every row past the clipped height) must have stayed zero.
+                    for (auto row = 0u; row < layout.tile_shape.y; ++row) {
+                        auto const filled = row < h ? size_t{w} * unit : size_t{0u};
+                        auto const *row_bytes = out + size_t{row} * native_row;
+                        for (auto i = filled; i < native_row; ++i) {
+                            if (row_bytes[i] != 0u) {
+                                padding_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    for (auto i = std::min(stride, native_slice); i < stride; ++i) {
+                        if (out[i] != 0u) {
+                            padding_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            expect(tiles_ok)
+                << "every sparse tile holds its own texels at the native tile pitch";
+            expect(padding_ok)
+                << "every byte outside the clipped extent up to the stride is zero";
+            // An unmapped tile in the box is rejected, never read.
+            std::atomic_bool unmapped_reported{false};
+            std::atomic<uint32_t> unmapped_code{0xffffffffu};
+            ext->set_error_callback(stream,
+                                    [&](const DStorageErrorRecord &record) noexcept {
+                                        unmapped_reported.store(true, std::memory_order_release);
+                                        unmapped_code.store(static_cast<uint32_t>(record.code),
+                                                            std::memory_order_release);
+                                    });
+            auto top_row_unmapped = false;
+            if (grid.y > 1u) {
+                top_row_unmapped = true;
+                auto top = uint2{0u, grid.y - 1u};
+                submit_sparse_update(staging_stream, image.unmap_tile(top, uint2{grid.x, 1u}, level));
+                luisa::vector<uint8_t> rejected(required, kPoison);
+                {
+                    auto command = view.copy_to(rejected.data(), rejected.size());
+                    stream << std::move(command) << synchronize();
+                }
+                expect(unmapped_reported.load(std::memory_order_acquire))
+                    << "a sparse tile box with an unmapped tile is reported";
+                expect(unmapped_code.load(std::memory_order_acquire) ==
+                       static_cast<uint32_t>(DStorageErrorCode::Unsupported))
+                    << "an unproven residency is an Unsupported request error";
+                auto untouched = true;
+                for (auto byte : rejected) {
+                    if (byte != kPoison) {
+                        untouched = false;
+                        break;
+                    }
+                }
+                expect(untouched)
+                    << "a rejected sparse request must not publish any bytes";
+                ext->set_error_callback(stream, nullptr);
+            }
+            // Release exactly the tiles that are still resident: a heap can only back
+            // one live range, so the row above is not remapped just to unmap it again.
+            submit_sparse_update(
+                staging_stream,
+                image.unmap_tile(uint2{0u, 0u},
+                                 top_row_unmapped ? uint2{grid.x, grid.y - 1u} : grid,
+                                 level));
+        };
+        // (a) 2D, edge tiles clipped at the mip edge (200x136 with a 64x64 tile grid).
+        {
+            auto image = device.create_sparse_image<float>(
+                PixelStorage::FLOAT1, 200u, 136u, 1u);
+            expect(static_cast<bool>(image))
+                << "a sparse download test resource is creatable";
+            if (image) {
+                luisa::vector<float> texels(size_t{200u} * 136u);
+                for (auto i = 0u; i < texels.size(); ++i) {
+                    texels[i] = static_cast<float>(i) * 0.5f - 4.0f;
+                }
+                check_sparse_image_2d(image, 0u, uint2{200u, 136u},
+                                      luisa::span<const float>{texels});
+            }
+        }
+        // (b) a nonzero mip level.  512x512 with two levels keeps level 1 (256x256)
+        // tile-resident: a level smaller than one tile is a mip *tail*, which the tile
+        // API cannot represent and which the resource creation rejects.
+        {
+            auto image = device.create_sparse_image<float>(
+                PixelStorage::FLOAT1, 512u, 512u, 2u);
+            expect(static_cast<bool>(image))
+                << "a multi-level sparse image is creatable";
+            if (image) {
+                luisa::vector<float> texels(size_t{256u} * 256u);
+                for (auto i = 0u; i < texels.size(); ++i) {
+                    texels[i] = static_cast<float>(i) * -0.5f + 2.0f;
+                }
+                check_sparse_image_2d(image, 1u, uint2{256u, 256u},
+                                      luisa::span<const float>{texels});
+            }
+        }
+        // (c) a 3D sparse volume: x/y/z-fastest tile order, z-fastest innermost.
+        {
+            auto volume = device.create_sparse_volume<float>(
+                PixelStorage::FLOAT1, 128u, 128u, 16u, 1u);
+            expect(static_cast<bool>(volume)) << "a sparse test volume is creatable";
+            if (volume) {
+                auto tile = volume.tile_size();
+                auto stride = volume.tile_size_bytes();
+                auto grid = uint3{(128u + tile.x - 1u) / tile.x,
+                                  (128u + tile.y - 1u) / tile.y,
+                                  (16u + tile.z - 1u) / tile.z};
+                auto tiles = size_t{grid.x} * grid.y * grid.z;
+                auto heap = device.allocate_sparse_texture_heap(stride * tiles);
+                expect(static_cast<bool>(heap))
+                    << "a sparse volume heap is allocatable";
+                if (heap) {
+                    submit_sparse_update(staging_stream, volume.map_tile(uint3{0u}, grid, 0u, heap));
+                    luisa::vector<float> texels(size_t{128u} * 128u * 16u);
+                    for (auto i = 0u; i < texels.size(); ++i) {
+                        texels[i] = static_cast<float>(i) * 0.25f + 1.0f;
+                    }
+                    staging_stream << volume.copy_from(uint3{0u}, grid, 0u, texels.data())
+                                   << synchronize();
+                    auto view = DStorageDeviceView::tiles(volume, uint3{0u}, grid, 0u);
+                    expect(view.sparse_layout().tile_size_bytes == stride)
+                        << "the volume's native tile size drives the layout";
+                    auto required = tiles * stride;
+                    expect(view.required_destination_size_bytes() == required);
+                    luisa::vector<uint8_t> packed(required, kPoison);
+                    {
+                        auto command = view.copy_to(packed.data(), packed.size());
+                        stream << std::move(command) << synchronize();
+                    }
+                    luisa::vector<uint8_t> reference(texels.size() * sizeof(float));
+                    staging_stream << volume.copy_to(uint3{0u}, grid, 0u, reference.data())
+                                   << synchronize();
+                    expect(std::memcmp(reference.data(), texels.data(),
+                                       texels.size() * sizeof(float)) == 0)
+                        << "the sparse volume upload/readback round trip is exact";
+                    auto ok = true;
+                    auto padding_ok = true;
+                    auto tight_row = dstorage_texture_tight_row_pitch(
+                        PixelStorage::FLOAT1, 128u);
+                    // Native-pitch decode (see the 2D check above): rows are stored at
+                    // the full tile width, slices of a tile at the full tile height.
+                    auto const &volume_layout = view.sparse_layout();
+                    auto const volume_unit = sizeof(float);
+                    auto const native_row = size_t{volume_layout.tile_shape.x} * volume_unit;
+                    auto const native_slice = size_t{volume_layout.tile_shape.y} * native_row;
+                    for (size_t ordinal = 0; ordinal < tiles; ++ordinal) {
+                        auto z = ordinal / (size_t{grid.x} * grid.y);
+                        auto rem = ordinal % (size_t{grid.x} * grid.y);
+                        auto y = rem / grid.x;
+                        auto x = rem % grid.x;
+                        auto ox = x * tile.x;
+                        auto oy = y * tile.y;
+                        auto oz = z * tile.z;
+auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
+            auto h = std::min<uint32_t>(tile.y, 128u - static_cast<uint32_t>(oy));
+            auto d = std::min<uint32_t>(tile.z, 16u - static_cast<uint32_t>(oz));
+                        auto *out = packed.data() + ordinal * volume_layout.tile_size_bytes;
+                        for (auto slice = 0u; slice < d; ++slice) {
+                            for (auto row = 0u; row < h; ++row) {
+                                auto *want = reference.data() +
+                                             (((size_t{oz + slice} * 128u) + oy + row) *
+                                                  tight_row + size_t{ox} * sizeof(float));
+                                auto const off = size_t{slice} * native_slice +
+                                                 size_t{row} * native_row;
+                                if (std::memcmp(out + off, want,
+                                                size_t{w} * sizeof(float)) != 0) {
+                                    ok = false;
+                                }
+                            }
+                        }
+                        // Everything outside the clipped extent stays zero: the row
+                        // remainder, the rest of the tile rows, the slices past the
+                        // clipped depth and the tail up to the stride.  A 3D tile covers
+                        // `tile_shape.z` slices, each `tile_shape.y` rows at the native
+                        // row pitch.
+                        for (auto slice = 0u; slice < volume_layout.tile_shape.z; ++slice) {
+                            for (auto row = 0u; row < volume_layout.tile_shape.y; ++row) {
+                                auto const filled = (slice < d && row < h)
+                                                        ? size_t{w} * volume_unit
+                                                        : size_t{0u};
+                                auto const *row_bytes = out + size_t{slice} * native_slice +
+                                                        size_t{row} * native_row;
+                                for (auto i = filled; i < native_row; ++i) {
+                                    if (row_bytes[i] != 0u) {
+                                        padding_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        for (auto i = std::min(stride, size_t{volume_layout.tile_shape.z} *
+                                                          native_slice);
+                             i < stride; ++i) {
+                            if (out[i] != 0u) {
+                                padding_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!ok) {
+                        LUISA_INFO("3D sparse mismatch: tile={} grid={} stride={} tiles={}",
+                                   tile, grid, stride, tiles);
+                    }
+                    expect(ok) << "a 3D sparse tile box is packed x/y/z-fastest";
+                    expect(padding_ok)
+                        << "a 3D sparse tile's padding up to the stride is zero";
+                    submit_sparse_update(staging_stream, volume.unmap_tile(uint3{0u}, grid, 0u));
+                }
+            }
+        }
+    } else {
+        // A backend that does not advertise sparse downloads must reject a
+        // sparse-tile request instead of producing bytes.
+        expect(requested_backend != "vk")
+            << "the Vulkan backend implements sparse-tile downloads";
+    }
 
     // ---- 8. payload-before-event ordering ---------------------------------
     auto event_path = temp_path("lc_dstorage_download_event.bin");
@@ -795,6 +1462,12 @@ void test_download(Device &device, luisa::string_view requested_backend) {
         }
     }
 
+    // A command of the opposite direction is a *contract violation* on a Vulkan download
+    // stream (the plan requires a stream to be exactly Upload or Download), so the
+    // mixed upload+download batch below is only submitted on a backend whose stream
+    // accepts both.  Vulkan rejects it loudly, which is what its direction guard is
+    // for.
+    if (requested_backend != "vk") {
     // ---- 8c. a queued upload must not read a download destination early ---
     // The raw destination is published by a deferred host stage, so an upload that
     // is encoded afterwards in the *same* dispatch must first synchronize and drain
@@ -828,6 +1501,8 @@ void test_download(Device &device, luisa::string_view requested_backend) {
             << "an upload queued after a download must observe the published bytes";
     }
 
+    }
+
     // ---- 8d. hostile ring geometry is clamped, never allocated ------------
     auto clamped_stream = ext->create_stream(DStorageStreamOption{
         .type = DStorageStreamType::Download,
@@ -856,7 +1531,10 @@ void test_download(Device &device, luisa::string_view requested_backend) {
         // A single 8 KiB texture row on a 4 KiB ring chunk: the row itself has to
         // be split (an uncompressed row can be split at any byte), which is the
         // case that used to overrun the slot or reject the whole transfer.
-        constexpr auto kRowSplitWidth = 2048u;
+        if (texture_download_supported) {
+        // 32768 FLOAT1 texels are a 128 KiB tight row, i.e. twice the 64 KiB chunk of
+        // the clamped stream: the engine has to split the row itself.
+        constexpr auto kRowSplitWidth = 32768u;
         constexpr auto kRowSplitHeight = 8u;
         luisa::vector<float> row_split_texels(
             size_t{kRowSplitWidth} * kRowSplitHeight);
@@ -884,6 +1562,1071 @@ void test_download(Device &device, luisa::string_view requested_backend) {
         expect(bytes_equal(row_split_destination, row_split_expected))
             << "a row larger than one slot must be split, not truncated";
     }
+        }
+
+    // ---- 8e. mutable pinned host destination (zero-copy or staged) --------
+    // `pin_memory(void *, size)` grants a *writable* range: on Vulkan a page-aligned
+    // range is imported as a `VkBuffer` with `TRANSFER_DST` (the copy writes it
+    // directly), and a range the import refuses (an unaligned pointer, or the import
+    // disabled) has to be published through the readback ring instead.
+    constexpr auto kPinSize = size_t{64u} * 1024u;
+    {
+        auto pin_pattern = make_pattern(kPinSize, 0x13572468u);
+        Buffer<float> pin_source = device.create_buffer<float>(kPinSize / sizeof(float));
+        staging_stream << pin_source.copy_from(luisa::span<const float>{
+                              reinterpret_cast<const float *>(pin_pattern.data()),
+                              kPinSize / sizeof(float)})
+                       << synchronize();
+        AlignedHostScratch scratch{kPinSize};
+        expect(scratch.ptr != nullptr) << "a page-aligned host scratch is allocatable";
+        if (scratch.ptr != nullptr) {
+            auto *raw = static_cast<uint8_t *>(scratch.ptr);
+            auto download_into = [&](void *ptr, size_t pin_size, size_t bytes) noexcept {
+                auto pinned_file = ext->pin_memory(ptr, pin_size);
+                expect(static_cast<bool>(pinned_file)) << "a mutable pin is accepted";
+                expect(!pinned_file || pinned_file.is_writable())
+                    << "a mutable pin is a legal write destination";
+                if (pinned_file) {
+                    DStorageDeviceView source{pin_source.view(0u, bytes / sizeof(float))};
+                    auto command = source.copy_to(pinned_file.view().subview(0u, bytes));
+                    stream << std::move(command) << synchronize();
+                }
+            };
+            // (a) page-aligned: the zero-copy import (when the device has the
+            // extension) or the ring publishes the same bytes.
+            std::memset(raw, kPoison, kPinSize);
+            download_into(raw, kPinSize, kPinSize);
+            expect(std::memcmp(raw, pin_pattern.data(), kPinSize) == 0)
+                << "a mutable pinned destination must receive the exact bytes";
+            // (b) an unaligned view of the same buffer: the import refuses it, so the
+            // request must still be correct through the ring.
+            std::memset(raw, kPoison, kPinSize);
+            download_into(raw + 8u, kPinSize / 2u, kPinSize / 2u);
+            expect(std::memcmp(raw + 8u, pin_pattern.data(), kPinSize / 2u) == 0)
+                << "an unaligned pinned range must be staged, not corrupted";
+            expect(raw[0] == kPoison && raw[7] == kPoison)
+                << "an unaligned pinned range must not spill below its first byte";
+            // (c) the same range with the host import disabled: the staged route is the
+            // only one left, and it has to stay byte exact.
+            if (requested_backend == "vk") {
+                auto restore = [](const char *name) noexcept {
+#if defined(_WIN32)
+                    _putenv_s(name, "");
+#else
+                    ::unsetenv(name);
+#endif
+                };
+#if defined(_WIN32)
+                _putenv_s("LUISA_VK_DSTORAGE_HOST_IMPORT", "0");
+#else
+                ::setenv("LUISA_VK_DSTORAGE_HOST_IMPORT", "0", 1);
+#endif
+                std::memset(raw, kPoison, kPinSize);
+                download_into(raw, kPinSize, kPinSize);
+                restore("LUISA_VK_DSTORAGE_HOST_IMPORT");
+                expect(std::memcmp(raw, pin_pattern.data(), kPinSize) == 0)
+                    << "a pinned destination must be staged when the import is off";
+            }
+        }
+    }
+
+    // ---- 8f. non-coherent host allocation invalidation --------------------
+    // A write-combined backend-owned range is not HOST_COHERENT, so the bytes a D2H
+    // copy wrote are only visible after the engine invalidates the exact range it
+    // published.  Reading it immediately after the copy is what proves that.
+    if (ext->query_capabilities().supports_host_allocation) {
+        constexpr auto kNonCoherentSize = size_t{256u} * 1024u;
+        auto nc_pattern = make_pattern(kNonCoherentSize, 0x24681357u);
+        Buffer<float> nc_source = device.create_buffer<float>(
+            kNonCoherentSize / sizeof(float));
+        staging_stream << nc_source.copy_from(luisa::span<const float>{
+                              reinterpret_cast<const float *>(nc_pattern.data()),
+                              kNonCoherentSize / sizeof(float)})
+                       << synchronize();
+        auto nc_host = ext->allocate_host_memory(
+            kNonCoherentSize,
+            DStorageHostMemoryOption{.write_combined = true,
+                                     .gpu_read_only = false,
+                                     .usage = DStorageHostMemoryUsage::Download});
+        expect(static_cast<bool>(nc_host))
+            << "a write-combined download allocation is available";
+        if (nc_host) {
+            {
+                DStorageDeviceView source{nc_source};
+                auto command = source.copy_to(nc_host);
+                stream << std::move(command) << synchronize();
+            }
+            auto *got = static_cast<const uint8_t *>(nc_host.native_handle());
+            expect(got != nullptr &&
+                   std::memcmp(got, nc_pattern.data(), kNonCoherentSize) == 0)
+                << "a non-coherent destination must be invalidated before the host "
+                   "reads it";
+        }
+    }
+
+    // ---- 8g. configured upload ring geometry ------------------------------
+    // `configure(staging_buffer_size)` has to reach the *stream* the caller creates
+    // afterwards, not only the capability report (the ring used to keep its default
+    // depth while both the report and the created-stream log claimed the configured
+    // value).
+    {
+        constexpr auto kConfiguredBudget = size_t{8u} * 1024u * 1024u;
+        DStorageConfig config{};
+        config.staging_buffer_size = kConfiguredBudget;
+        if (ext->configure(config)) {
+            expect(ext->query_capabilities().effective_staging_buffer_size ==
+                   kConfiguredBudget)
+                << "configure() is reported by the capabilities";
+            auto configured_upload = ext->create_stream(DStorageStreamOption{});
+            expect(static_cast<bool>(configured_upload))
+                << "an upload stream after configure() is creatable";
+            if (configured_upload) {
+                auto geometry = ext->query_stream_info(configured_upload);
+                expect(geometry.type == DStorageStreamType::Upload);
+                // Only a backend that reports its allocated upload ring can be held to
+                // the budget; the Vulkan engine is the one this row is a regression for.
+                if (requested_backend == "vk") {
+                    expect(geometry.effective_staging_buffer_size != 0u)
+                        << "the upload ring geometry is reported";
+                    expect(geometry.effective_staging_buffer_size <= kConfiguredBudget)
+                        << "the configured staging budget bounds the actual ring";
+                }
+            }
+            // A per-stream option still wins over the configured default.
+            auto explicit_upload = ext->create_stream(DStorageStreamOption{
+                .staging_buffer_size = 2u * 1024u * 1024u});
+            expect(static_cast<bool>(explicit_upload))
+                << "an explicit staging_buffer_size stream is creatable";
+            if (explicit_upload && requested_backend == "vk") {
+                expect(ext->query_stream_info(explicit_upload).effective_staging_buffer_size <=
+                       2u * 1024u * 1024u)
+                    << "an explicit per-stream budget bounds the actual ring";
+            }
+        }
+    }
+
+    // ---- 8h. ring/queue backpressure on a single-slot stream --------------
+    // One credit, one 4 KiB slot and four independent requests: the encoder has to
+    // block until a credit/slot returns (never allocate, never truncate) and every
+    // byte must still arrive.
+    {
+        auto tiny_stream = ext->create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download,
+            .download_staging_buffer_size = 4096u,
+            .download_queue_capacity = 1u,
+            .download_chunk_size = 4096u,
+            .download_ring_slots = 1u});
+        expect(static_cast<bool>(tiny_stream)) << "a single-slot download stream is creatable";
+        if (tiny_stream) {
+            auto info_tiny = ext->query_stream_info(tiny_stream);
+            expect(info_tiny.effective_download_ring_slots == 1u);
+            expect(info_tiny.effective_download_queue_capacity == 1u);
+            constexpr auto kTinySize = size_t{4u} * 4096u;
+            auto tiny_pattern = make_pattern(kTinySize, 0x0f0f0f0fu);
+            Buffer<float> tiny_source = device.create_buffer<float>(
+                kTinySize / sizeof(float));
+            staging_stream << tiny_source.copy_from(luisa::span<const float>{
+                                  reinterpret_cast<const float *>(tiny_pattern.data()),
+                                  kTinySize / sizeof(float)})
+                           << synchronize();
+            // Four separate 4 KiB requests: one credit and one slot, so each request
+            // waits for the publication of the previous one.
+            luisa::vector<uint8_t> tiny_dst(kTinySize, kPoison);
+            constexpr auto kTinyElements = 4096u / sizeof(float);
+            for (auto i = 0u; i < 4u; ++i) {
+                DStorageDeviceView view{
+                    tiny_source.view(i * kTinyElements, kTinyElements)};
+                auto command = view.copy_to(tiny_dst.data() + i * 4096u, 4096u);
+                tiny_stream << std::move(command);
+            }
+            tiny_stream << synchronize();
+            expect(bytes_equal(tiny_dst, tiny_pattern))
+                << "a single-slot, single-credit stream must not truncate or reorder";
+            expect(ext->query_queue_status(tiny_stream).pending_requests == 0u)
+                << "every backpressured request retires";
+            expect(ext->query_queue_status(tiny_stream).available_slots == 1u)
+                << "the slot credit returns";
+        }
+    }
+
+    // ---- 8i. positioned grow with a gap larger than one chunk -------------
+    if (true) {
+        auto gap_path = temp_path("lc_dstorage_download_gap.bin");
+        constexpr auto kGapChunk = size_t{64u} * 1024u;
+        auto gap_stream = ext->create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download,
+            .download_staging_buffer_size = 256u * 1024u,
+            .download_chunk_size = kGapChunk,
+            .download_ring_slots = 2u});
+        expect(static_cast<bool>(gap_stream)) << "a gap-test download stream is creatable";
+        if (gap_stream) {
+            auto gap_bytes = make_pattern(kGapChunk, 0x0badf00du);
+            Buffer<float> gap_source = device.create_buffer<float>(
+                kGapChunk / sizeof(float));
+            staging_stream << gap_source.copy_from(luisa::span<const float>{
+                                  reinterpret_cast<const float *>(gap_bytes.data()),
+                                  kGapChunk / sizeof(float)})
+                           << synchronize();
+            // A 192 KiB hole (three chunks) before the data: the metadata preparation
+            // and the gap fill have to happen before the *first* data chunk, and a hole
+            // that spans several chunks must be zero anyway.
+            constexpr auto kGapOffset = size_t{3u} * kGapChunk;
+            auto gap_file = ext->create_file(gap_path.string(), 0u);
+            expect(static_cast<bool>(gap_file)) << "a gap-test file is creatable";
+            if (gap_file) {
+                DStorageDeviceView gap_view{gap_source};
+                auto request = gap_file.copy_from(kGapOffset, gap_view);
+                expect(request != nullptr) << "a multi-chunk-gap grow is manufacturable";
+                if (request != nullptr) {
+                    gap_stream << std::move(request) << synchronize();
+                }
+                expect(gap_file.size_bytes() == kGapOffset + kGapChunk)
+                    << "the gap frontier commits";
+            }
+            auto gap_out = read_host_file(gap_path);
+            expect(gap_out.size() == 4u * kGapChunk) << "the grown file has the reserved size";
+            if (gap_out.size() == 4u * kGapChunk) {
+                auto gap_zero = true;
+                for (auto i = size_t{0u}; i < kGapOffset; ++i) {
+                    if (gap_out[i] != 0u) {
+                        gap_zero = false;
+                        break;
+                    }
+                }
+                expect(gap_zero)
+                    << "a gap larger than one chunk must be zero-filled end to end";
+                expect(std::memcmp(gap_out.data() + kGapOffset, gap_bytes.data(),
+                                   kGapChunk) == 0)
+                    << "the positioned grow writes the exact bytes";
+            }
+        }
+    }
+
+    // ---- 8j. a failed (cancelled) zero-byte append is terminal ------------
+    // A zero-byte append only exists to publish an ordered receipt, so a dropped one
+    // must still reach a terminal state instead of leaving the caller polling a
+    // `Pending` receipt forever.
+    {
+        auto cancel_path = temp_path("lc_dstorage_download_cancel.bin");
+        auto cancel_file = ext->create_file(cancel_path.string(), 0u);
+        expect(static_cast<bool>(cancel_file)) << "a cancel-test file is creatable";
+        if (cancel_file) {
+            DStorageDeviceView empty_source{append_buffer.view(0u, 0u)};
+            auto request = cancel_file.append_from(empty_source);
+            auto receipt = request.receipt;
+            auto command = std::move(request.command);
+            command->set_cancellation_tag(0xc0deu);
+            ext->cancel_requests(stream, 0xffffu, 0xc0deu);
+            stream << std::move(command) << synchronize();
+            expect(!receipt->pending())
+                << "a cancelled zero-byte append must reach a terminal state";
+            expect(receipt->failed())
+                << "a cancelled zero-byte append reports the cancellation";
+            expect(cancel_file.size_bytes() == 0u)
+                << "a cancelled append must not grow the file";
+        }
+    }
+
+    // ---- 8k. destroying a stream without synchronizing --------------------
+    // The destructor is a completion point: every dispatched request has to be
+    // published before the retained file handle is released (and the bytes are on
+    // disk), so a caller never has to call synchronize() just to tear down.
+    {
+        auto teardown_path = temp_path("lc_dstorage_download_teardown.bin");
+        auto teardown_file = ext->create_file(teardown_path.string(), kRawSize);
+        expect(static_cast<bool>(teardown_file)) << "a teardown file is creatable";
+        if (teardown_file) {
+            auto teardown_stream = ext->create_stream(DStorageStreamOption{
+                .type = DStorageStreamType::Download});
+            expect(static_cast<bool>(teardown_stream))
+                << "a teardown download stream is creatable";
+            if (teardown_stream) {
+                DStorageDeviceView source{buffer};
+                auto command = source.copy_to(teardown_file.view());
+                teardown_stream << std::move(command);
+                // No synchronize: the stream goes away with work pending.
+            }
+            auto teardown_stream_info = ext->query_file_info(teardown_file);
+            expect(!teardown_stream_info.growth_failed);
+        }
+        auto teardown_out = read_host_file(teardown_path);
+        expect(bytes_equal(teardown_out, pattern))
+            << "destroying a stream without synchronize still publishes the bytes";
+    }
+
+    // ---- 8l. page_aligned_io is enforced, never silently rounded ---------
+    {
+        auto aligned_stream = ext->create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download,
+            .page_aligned_io = true});
+        expect(static_cast<bool>(aligned_stream))
+            << "a page_aligned_io download stream is creatable";
+        if (aligned_stream) {
+            std::atomic_bool reported{false};
+            std::atomic<uint32_t> code{0xffffffffu};
+            ext->set_error_callback(aligned_stream,
+                                    [&](const DStorageErrorRecord &record) noexcept {
+                                        reported.store(true);
+                                        code.store(static_cast<uint32_t>(record.code));
+                                    });
+            // A 4 KiB-aligned stream rejects a request whose size is not a multiple of
+            // 4 KiB (the odd byte count also proves the engine does not round).  The
+            // Vulkan engine reports it through the stream's error handler; the CUDA
+            // encoder treats it as a fatal contract error instead, which this test
+            // cannot observe without aborting, so the row is Vulkan-specific.
+            auto aligned_path = temp_path("lc_dstorage_download_aligned.bin");
+            auto aligned_file = ext->create_file(aligned_path.string(), 4096u);
+            expect(static_cast<bool>(aligned_file))
+                << "a page_aligned_io output file is creatable";
+            if (aligned_file && requested_backend == "vk") {
+                // 1000 texels are 4000 bytes: a valid request, but not 4 KiB aligned.
+                DStorageDeviceView source{buffer.view(0u, 1000u)};
+                auto command = source.copy_to(aligned_file.view().subview(0u, 4000u));
+                aligned_stream << std::move(command) << synchronize();
+                expect(reported.load(std::memory_order_acquire))
+                    << "an unaligned request on a page_aligned_io stream is reported";
+                expect(code.load(std::memory_order_acquire) ==
+                       static_cast<uint32_t>(DStorageErrorCode::OutOfRange))
+                    << "an unaligned page_aligned_io request is an OutOfRange error";
+            }
+            // The aligned case still works.
+            reported.store(false);
+            {
+                auto aligned_file = ext->create_file(aligned_path.string(), 4096u);
+                if (aligned_file) {
+                    DStorageDeviceView source{buffer.view(0u, 1024u)};
+                    auto command = source.copy_to(aligned_file.view());
+                    aligned_stream << std::move(command) << synchronize();
+                }
+            }
+            expect(!reported.load(std::memory_order_acquire))
+                << "an aligned request on a page_aligned_io stream is accepted";
+            expect(ext->query_queue_status(aligned_stream).pending_requests == 0u)
+                << "a rejected aligned request leaks no backlog counter";
+            ext->set_error_callback(aligned_stream, nullptr);
+        }
+    }
+
+// ---- 8m. injected publication failure: terminal, reported, non-poisoning ---
+    // A *fixed* write that fails must reach the error handler and must not poison the
+    // handle's growth (only a stage that owns a growth commitment may do that), and a
+    // failed publication must be terminal rather than leaving the receipt/backlog
+    // behind.  `LUISA_VK_DSTORAGE_FAULT_STAGE` makes the n-th host stage of a stream
+    // fail exactly like a failing OS write.
+    if (requested_backend == "vk") {
+        auto set_env = [](const char *name, const char *value) noexcept {
+#if defined(_WIN32)
+            _putenv_s(name, value);
+#else
+            ::setenv(name, value, 1);
+#endif
+        };
+        auto clear_env = [](const char *name) noexcept {
+#if defined(_WIN32)
+            _putenv_s(name, "");
+#else
+            ::unsetenv(name);
+#endif
+        };
+        auto fault_path = temp_path("lc_dstorage_download_fault.bin");
+        auto fault_file = ext->create_file(fault_path.string(), 4096u);
+        expect(static_cast<bool>(fault_file)) << "a fault-test file is creatable";
+        set_env("LUISA_VK_DSTORAGE_FAULT_STAGE", "1");
+        auto fault_stream = ext->create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download});
+        clear_env("LUISA_VK_DSTORAGE_FAULT_STAGE");
+        expect(static_cast<bool>(fault_stream))
+            << "a fault-injecting download stream is creatable";
+        if (fault_stream && fault_file) {
+            std::atomic_bool fault_reported{false};
+            std::atomic<uint32_t> fault_code{0xffffffffu};
+            ext->set_error_callback(fault_stream,
+                                    [&](const DStorageErrorRecord &record) noexcept {
+                                        fault_reported.store(true, std::memory_order_release);
+                                        fault_code.store(static_cast<uint32_t>(record.code),
+                                                         std::memory_order_release);
+                                    });
+            // 1. the injected failure of the *fixed* write
+            {
+                DStorageDeviceView source{buffer.view(0u, 1024u)};
+                auto command = source.copy_to(fault_file.view());
+                fault_stream << std::move(command) << synchronize();
+            }
+            expect(fault_reported.load(std::memory_order_acquire))
+                << "a publication failure must reach the installed handler";
+            expect(fault_code.load(std::memory_order_acquire) ==
+                   static_cast<uint32_t>(DStorageErrorCode::IoError))
+                << "a failed host stage is an IoError";
+            auto last_error = ext->poll_last_error(fault_stream);
+            expect(last_error.code == DStorageErrorCode::IoError)
+                << "poll_last_error reports the publication failure";
+            expect(!ext->query_file_info(fault_file).growth_failed)
+                << "a failed fixed write must not poison the handle's growth";
+            expect(ext->query_queue_status(fault_stream).pending_requests == 0u)
+                << "a failed stage still retires its backlog";
+            // 2. a later append on the same handle still succeeds
+            auto request = fault_file.append_from(append_source);
+            auto receipt = request.receipt;
+            fault_stream << std::move(request.command) << synchronize();
+            expect(receipt->complete())
+                << "an append after a failed fixed write must still complete";
+            expect(receipt->offset_bytes() == 4096u)
+                << "the append lands at the committed frontier";
+            expect(!ext->query_file_info(fault_file).growth_failed)
+                << "the handle is still growable";
+            ext->set_error_callback(fault_stream, nullptr);
+        }
+        auto fault_bytes = read_host_file(fault_path);
+        expect(fault_bytes.size() == 4096u + kAppendSize)
+            << "the failed write leaves the reserved range and the append grows it";
+        if (fault_bytes.size() == 4096u + kAppendSize) {
+            auto failed_write_is_zero = true;
+            for (auto i = size_t{0u}; i < 4096u; ++i) {
+                if (fault_bytes[i] != 0u) {
+                    failed_write_is_zero = false;
+                    break;
+                }
+            }
+            expect(failed_write_is_zero)
+                << "a failed fixed write must not publish the readback slot";
+            expect(std::memcmp(fault_bytes.data() + 4096u, append_bytes.data(),
+                               kAppendSize) == 0)
+                << "the append after the failure writes its exact bytes";
+        }
+    }
+
+    // The rows below pin down Vulkan-specific engine contracts (the deferred
+    // publication worker, its event hand-off, the per-stream growth coordinator and
+    // the readback-ring clamps), so they only run on the backend they describe.
+    if (requested_backend == "vk") {
+    // ---- 8n. re-entrant synchronize() from a publication callback ----------
+    // The callback runs on the stream's own publication worker, so a
+    // `synchronize()` from there must not wait for the queue it is draining and must
+    // not zero the live backlog counters (a later stage retirement would underflow
+    // them to ~4e9).
+    {
+        auto reentrant_path = temp_path("lc_dstorage_download_reentrant.bin");
+        auto reentrant_file = ext->create_file(reentrant_path.string(), kRawSize);
+        expect(static_cast<bool>(reentrant_file))
+            << "a re-entrancy output file is creatable";
+        if (reentrant_file) {
+            auto reentrant_stream = ext->create_stream(DStorageStreamOption{
+                .type = DStorageStreamType::Download});
+            expect(static_cast<bool>(reentrant_stream))
+                << "a re-entrancy download stream is creatable";
+            if (reentrant_stream) {
+                std::atomic_bool callback_ran{false};
+                DStorageDeviceView source{buffer};
+                auto command = source.copy_to(reentrant_file.view());
+                CommandList list;
+                list << std::move(command);
+                auto self = reentrant_stream;
+                list.add_callback([&callback_ran, self]() mutable {
+                    self.synchronize();
+                    callback_ran.store(true, std::memory_order_release);
+                });
+                reentrant_stream << list.commit() << synchronize();
+                expect(callback_ran.load(std::memory_order_acquire))
+                    << "a re-entrant synchronize() must return";
+                expect(ext->query_queue_status(reentrant_stream).pending_requests == 0u)
+                    << "a re-entrant synchronize() must not corrupt the backlog counters";
+                auto reentrant_bytes = read_host_file(reentrant_path);
+                expect(bytes_equal(reentrant_bytes, pattern))
+                    << "a re-entrant synchronize() must not lose the published bytes";
+            }
+        }
+    }
+
+    // ---- 8o. an event destroyed right after a deferred signal -------------
+    // The publication of that download is still queued when the `Event` wrapper goes
+    // out of scope, so the deferred signal must not keep a raw pointer to it (the
+    // backend resolves the event through its wait token under the token's lock).
+    {
+        auto event_path_destroyed = temp_path("lc_dstorage_download_event_uaf.bin");
+        auto event_file = ext->create_file(event_path_destroyed.string(), kRawSize);
+        expect(static_cast<bool>(event_file))
+            << "an event-lifetime output file is creatable";
+        if (event_file) {
+            {
+                auto event = device.create_event();
+                DStorageDeviceView source{buffer};
+                auto command = source.copy_to(event_file.view());
+                stream << std::move(command) << event.signal();
+                // `event` is destroyed here while the deferred signal is still queued.
+            }
+            stream << synchronize();
+            auto event_bytes = read_host_file(event_path_destroyed);
+            expect(bytes_equal(event_bytes, pattern))
+                << "destroying the event wrapper must not drop the publication";
+        }
+    }
+
+// ---- 8p. two streams growing one file, inverted publication order -----
+    // Stream A reserves `[0, 64 KiB)` before stream B reserves `[64 KiB, 128 KiB)`,
+    // but A's host stage only runs after a 64 MiB download it queued in front of the
+    // append, so B publishes first and the file is already 128 KiB when A's metadata
+    // step runs.  `prepare_capacity(64 KiB)` then targets an *already addressable*
+    // frontier: that is a success, not a shrink attempt (the old code failed it and
+    // poisoned the handle for growth).
+    {
+        auto cross_path = temp_path("lc_dstorage_download_cross_stream.bin");
+        auto cross_file = ext->create_file(cross_path.string(), 0u);
+        expect(static_cast<bool>(cross_file))
+            << "a cross-stream growth file is creatable";
+        constexpr auto kCrossChunk = size_t{64u} * 1024u;
+        auto cross_first = make_pattern(kCrossChunk, 0x13579bdfu);
+        auto cross_second = make_pattern(kCrossChunk, 0x2468ace0u);
+        Buffer<float> cross_first_buffer = device.create_buffer<float>(
+            kCrossChunk / sizeof(float));
+        Buffer<float> cross_second_buffer = device.create_buffer<float>(
+            kCrossChunk / sizeof(float));
+        staging_stream << cross_first_buffer.copy_from(luisa::span<const float>{
+                              reinterpret_cast<const float *>(cross_first.data()),
+                              kCrossChunk / sizeof(float)})
+                       << cross_second_buffer.copy_from(luisa::span<const float>{
+                              reinterpret_cast<const float *>(cross_second.data()),
+                              kCrossChunk / sizeof(float)})
+                       << synchronize();
+        if (cross_file) {
+            // A large ring keeps the ring from serialising the filler, so the only
+            // thing that delays A's append is the GPU/host work already queued.
+            auto stream_a = ext->create_stream(DStorageStreamOption{
+                .type = DStorageStreamType::Download,
+                .download_staging_buffer_size = 64u * 1024u * 1024u,
+                .download_chunk_size = 4u * 1024u * 1024u,
+                .download_ring_slots = 16u});
+            auto stream_b = ext->create_stream(DStorageStreamOption{
+                .type = DStorageStreamType::Download});
+            expect(static_cast<bool>(stream_a) && static_cast<bool>(stream_b))
+                << "two download streams on one file are creatable";
+            constexpr auto kSlowChunks = 64u;
+            auto slow_path = temp_path("lc_dstorage_download_cross_slow.bin");
+            auto slow_file = ext->create_file(slow_path.string(),
+                                              kRawSize * kSlowChunks);
+            expect(static_cast<bool>(slow_file))
+                << "a slow filler file is creatable";
+            if (stream_a && stream_b && slow_file) {
+                auto slow_view = slow_file.view();
+                DStorageDeviceView slow_source{buffer};
+                // 64 x 1 MiB of independent filler downloads in front of the append.
+                for (auto i = 0u; i < kSlowChunks; ++i) {
+                    stream_a << slow_source.copy_to(
+                        slow_view.subview(i * kRawSize, kRawSize));
+                }
+                DStorageDeviceView first_source{cross_first_buffer};
+                auto request_a = cross_file.append_from(first_source);
+                auto receipt_a = request_a.receipt;
+                DStorageDeviceView second_source{cross_second_buffer};
+                auto request_b = cross_file.append_from(second_source);
+                auto receipt_b = request_b.receipt;
+                // A reserves [0, 64 KiB) and queues the append behind the filler.
+                stream_a << std::move(request_a.command);
+                // B reserves [64 KiB, 128 KiB) and publishes it.
+                stream_b << std::move(request_b.command) << synchronize();
+                expect(receipt_b->reserved() && !receipt_b->failed())
+                    << "the later reservation is taken";
+                expect(receipt_b->offset_bytes() == kCrossChunk)
+                    << "the second stream appends after the first reservation";
+                // The *reservation* frontier is already 128 KiB, but the committed
+                // watermark (and therefore the append receipt) may only advance over
+                // the contiguous completed prefix, and A's reservation is older.
+                expect(ext->query_file_info(cross_file).reserved_size ==
+                       2u * kCrossChunk)
+                    << "the physical/metadata frontier is already past A's frontier";
+                expect(!receipt_a->complete() && !receipt_a->failed())
+                    << "the earlier reservation is still in flight, i.e. publication "
+                       "order is really inverted";
+                expect(ext->query_queue_status(stream_a).pending_requests != 0u)
+                    << "the earlier stream is still draining while the later one "
+                       "published";
+                stream_a << synchronize();
+                expect(receipt_a->complete())
+                    << "an earlier smaller frontier prepared after a later larger "
+                       "physical size must succeed";
+                expect(receipt_a->offset_bytes() == 0u);
+                expect(receipt_a->committed_size() == kCrossChunk)
+                    << "the receipt publishes its own reservation";
+                expect(cross_file.size_bytes() == 2u * kCrossChunk)
+                    << "committed EOF never shrinks";
+                expect(!ext->query_file_info(cross_file).growth_failed)
+                    << "the cross-stream growth is not poisoned";
+            }
+        }
+        auto cross_bytes = read_host_file(cross_path);
+        expect(cross_bytes.size() == 2u * kCrossChunk);
+        if (cross_bytes.size() == 2u * kCrossChunk) {
+            expect(std::memcmp(cross_bytes.data(), cross_first.data(), kCrossChunk) == 0)
+                << "the earlier reservation wrote its range";
+            expect(std::memcmp(cross_bytes.data() + kCrossChunk, cross_second.data(),
+                               kCrossChunk) == 0)
+                << "the later reservation wrote its range";
+        }
+    }
+
+    // ---- 8q. hostile ring geometry is clamped, never crashed -------------
+    // A sub-page budget is clamped *up* to one page (and reported as such), and a
+    // `SIZE_MAX` geometry resolves to the documented clamps instead of an `align_up`
+    // overflow, a `clamp(lo > hi)` or a division by zero.
+    {
+        auto page_path = temp_path("lc_dstorage_download_1k_ring.bin");
+        auto page_file = ext->create_file(page_path.string(), 4096u);
+        auto page_stream = ext->create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download,
+            .download_staging_buffer_size = 1024u,
+            .download_chunk_size = 1024u,
+            .download_ring_slots = 1u});
+        expect(static_cast<bool>(page_stream))
+            << "a 1 KiB download ring must still create a bounded stream";
+        if (page_stream) {
+            auto page_info = ext->query_stream_info(page_stream);
+            expect(page_info.effective_download_chunk_size == 4096u)
+                << "a sub-page chunk is clamped up to one page";
+            expect(page_info.effective_download_ring_slots == 1u);
+            expect(page_info.effective_download_staging_buffer_size == 4096u)
+                << "the reported budget is the allocated one, not the request";
+            if (page_file) {
+                DStorageDeviceView source{buffer.view(0u, 1024u)};
+                auto command = source.copy_to(page_file.view());
+                page_stream << std::move(command) << synchronize();
+                auto page_bytes = read_host_file(page_path);
+                expect(page_bytes.size() == 4096u &&
+                       std::memcmp(page_bytes.data(), pattern.data(), 4096u) == 0)
+                    << "a 1 KiB ring still downloads correctly";
+            }
+        }
+        auto huge_stream = ext->create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download,
+            .download_staging_buffer_size = std::numeric_limits<size_t>::max(),
+            .download_chunk_size = std::numeric_limits<size_t>::max(),
+            .download_ring_slots = 1u});
+        expect(static_cast<bool>(huge_stream))
+            << "a SIZE_MAX ring geometry must resolve to a bounded stream";
+        if (huge_stream) {
+            auto huge_info = ext->query_stream_info(huge_stream);
+            expect(huge_info.effective_download_chunk_size >= 4096u);
+            expect(huge_info.effective_download_chunk_size == 64u * 1024u * 1024u)
+                << "a SIZE_MAX chunk is clamped to the documented maximum";
+            expect(huge_info.effective_download_staging_buffer_size ==
+                   size_t{huge_info.effective_download_ring_slots} *
+                       huge_info.effective_download_chunk_size)
+                << "the reported budget is exactly slot_count * chunk";
+            expect(huge_info.effective_download_staging_buffer_size <=
+                   (size_t{1u} << 30u))
+                << "the ring stays inside the documented budget clamp";
+        }
+        // The same hostile values on the *upload* side must not break either.
+        auto huge_upload = ext->create_stream(DStorageStreamOption{
+            .staging_buffer_size = std::numeric_limits<size_t>::max()});
+        expect(static_cast<bool>(huge_upload))
+            << "a SIZE_MAX staging budget must resolve to a bounded upload ring";
+        if (huge_upload && requested_backend == "vk") {
+            auto upload_geometry = ext->query_stream_info(huge_upload);
+            expect(upload_geometry.effective_staging_buffer_size != 0u);
+        }
+    }
+
+    // ---- 8r. a download stream reports no upload staging ring -------------
+    if (requested_backend == "vk") {
+        expect(info.effective_staging_buffer_size == 0u)
+            << "a download stream allocates no upload staging ring";
+        expect(upload_info.effective_staging_buffer_size != 0u)
+            << "an upload stream reports the ring it allocated";
+    }
+
+    // ---- 8s. a D2H copy sees an earlier same-queue submission -------------
+    // The readback copy *reads* the source in the transfer stage, so the barrier's
+    // destination scope must contain `TRANSFER_READ` (the previous pass only listed
+    // `TRANSFER_WRITE`, which does not make the producer's writes visible to those
+    // reads).  The upload below is recorded on the COPY stream, which submits to the
+    // same `VkQueue` as the download engine, so the only thing that can break this is
+    // the missing memory dependency.
+    {
+        constexpr auto kOrderSize = size_t{1u} << 20u;
+        auto order_pattern = make_pattern(kOrderSize, 0x5150a5a5u);
+        Buffer<float> order_buffer = device.create_buffer<float>(
+            kOrderSize / sizeof(float));
+        // Deliberately no `synchronize()` between the upload and the download.
+        staging_stream << order_buffer.copy_from(luisa::span<const float>{
+                              reinterpret_cast<const float *>(order_pattern.data()),
+                              kOrderSize / sizeof(float)});
+        luisa::vector<uint8_t> order_destination(kOrderSize, kPoison);
+        {
+            DStorageDeviceView source{order_buffer};
+            auto command = source.copy_to(order_destination.data(),
+                                          order_destination.size());
+            stream << std::move(command) << synchronize();
+        }
+        expect(bytes_equal(order_destination, order_pattern))
+            << "a D2H copy must observe the writes of an earlier same-queue "
+               "submission";
+    }
+
+        }
+
+    // ---- 8t. one readback slot: many windows, no stale piece range --------
+    // With a single ring slot the encoder blocks for the slot *after* it recorded the
+    // window's pieces, and the publication worker runs the previous stage inside that
+    // wait.  The piece list must therefore never be released from the publication
+    // path: the previous implementation cleared it there, which made the next window's
+    // already-recorded range either stale (a texture read out of range) or absent
+    // (a sparse box failing its residency proof, deterministically, because the range
+    // check bounds it against the list size).
+    if (requested_backend == "vk") {
+        constexpr auto kOneSlotWidth = 64u;
+        constexpr auto kOneSlotHeight = 64u;
+        luisa::vector<float> one_slot_texels(size_t{kOneSlotWidth} * kOneSlotHeight);
+        for (auto i = 0u; i < one_slot_texels.size(); ++i) {
+            one_slot_texels[i] = static_cast<float>(i) * 0.25f - 3.0f;
+        }
+        Image<float> one_slot_image = device.create_image<float>(
+            PixelStorage::FLOAT1, kOneSlotWidth, kOneSlotHeight);
+        staging_stream << one_slot_image.copy_from(luisa::span<const float>{one_slot_texels})
+                       << synchronize();
+        // 4 KiB windows of a 16 KiB plane: four windows, one slot.
+        auto one_slot_stream = ext->create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download,
+            .download_staging_buffer_size = 4096u,
+            .download_chunk_size = 4096u,
+            .download_ring_slots = 1u});
+        expect(static_cast<bool>(one_slot_stream))
+            << "a one-slot download ring is creatable";
+        if (one_slot_stream) {
+            expect(ext->query_stream_info(one_slot_stream)
+                       .effective_download_ring_slots == 1u)
+                << "the ring really has a single slot";
+            auto expected = expected_float_texture_bytes(
+                luisa::span<const float>{one_slot_texels},
+                kOneSlotWidth, kOneSlotHeight, DStorageTextureLayout::Tight);
+            luisa::vector<uint8_t> one_slot_output(expected.size(), kPoison);
+            {
+                DStorageDeviceView source{one_slot_image};
+                auto command = source.copy_to(one_slot_output.data(),
+                                              one_slot_output.size());
+                one_slot_stream << std::move(command) << synchronize();
+            }
+            expect(bytes_equal(one_slot_output, expected))
+                << "a multi-window texture download with one ring slot is exact";
+            expect(ext->query_queue_status(one_slot_stream).pending_requests == 0u)
+                << "a multi-window one-slot texture download retires its backlog";
+        }
+        // The sparse equivalent: one tile per window (chunk == native tile stride), so
+        // a 2x2 tile box is four windows with one slot, i.e. the same "record pieces,
+        // then block for the slot" interleaving - and a stale range is a hard
+        // `Unsupported` failure here, not a silent pass.
+        if (caps.supports_sparse_download) {
+            auto one_slot_sparse = device.create_sparse_image<float>(
+                PixelStorage::FLOAT1, 512u, 512u, 1u);
+            expect(static_cast<bool>(one_slot_sparse))
+                << "a sparse image for the one-slot test is creatable";
+            if (one_slot_sparse) {
+                auto tile = one_slot_sparse.tile_size();
+                auto stride = one_slot_sparse.tile_size_bytes();
+                auto grid = uint2{(512u + tile.x - 1u) / tile.x,
+                                  (512u + tile.y - 1u) / tile.y};
+                auto tiles = size_t{grid.x} * grid.y;
+                // The point of this row is a *multi-window* sparse download, so the box
+                // must span more than one tile whatever the driver's tile shape is.
+                expect(tiles >= 4u) << "the sparse box spans several tile windows";
+                auto heap = device.allocate_sparse_texture_heap(stride * tiles);
+                expect(static_cast<bool>(heap))
+                    << "a sparse heap for the one-slot test is allocatable";
+                if (heap) {
+                    submit_sparse_update(
+                        staging_stream,
+                        one_slot_sparse.map_tile(uint2{0u, 0u}, grid, 0u, heap));
+                    luisa::vector<float> sparse_texels(size_t{512u} * 512u);
+                    for (auto i = 0u; i < sparse_texels.size(); ++i) {
+                        sparse_texels[i] = static_cast<float>(i) * -0.125f + 1.5f;
+                    }
+                    staging_stream << one_slot_sparse.copy_from(
+                                          uint2{0u, 0u}, grid, 0u, sparse_texels.data())
+                                   << synchronize();
+                    auto view = DStorageDeviceView::tiles(
+                        one_slot_sparse, uint2{0u, 0u}, grid, 0u);
+                    auto const &layout = view.sparse_layout();
+                    auto packed_size = view.required_destination_size_bytes();
+                    luisa::vector<uint8_t> packed(packed_size, kPoison);
+                    auto const chunk = std::max<size_t>(stride, 4096u);
+                    auto sparse_one_slot = ext->create_stream(DStorageStreamOption{
+                        .type = DStorageStreamType::Download,
+                        .download_staging_buffer_size = chunk,
+                        .download_chunk_size = chunk,
+                        .download_ring_slots = 1u});
+                    expect(static_cast<bool>(sparse_one_slot))
+                        << "a one-slot sparse download stream is creatable";
+                    if (sparse_one_slot) {
+                        if (chunk == stride) {
+                            expect(ext->query_stream_info(sparse_one_slot)
+                                       .effective_download_ring_slots == 1u);
+                        }
+                        auto command = view.copy_to(packed.data(), packed.size());
+                        sparse_one_slot << std::move(command) << synchronize();
+                        expect(ext->query_queue_status(sparse_one_slot).pending_requests == 0u)
+                            << "a multi-window one-slot sparse download retires its "
+                               "backlog";
+                    }
+                    luisa::vector<uint8_t> sparse_reference(
+                        size_t{512u} * 512u * sizeof(float));
+                    staging_stream << one_slot_sparse.copy_to(
+                                          uint2{0u, 0u}, grid, 0u,
+                                          reinterpret_cast<float *>(
+                                              sparse_reference.data()))
+                                   << synchronize();
+                    // Decode from the layout record only (native tile pitch).
+                    auto const unit = sizeof(float);
+                    auto const native_row = size_t{layout.tile_shape.x} * unit;
+                    auto const tight_row = dstorage_texture_tight_row_pitch(
+                        PixelStorage::FLOAT1, 512u);
+                    auto tiles_ok = true;
+                    auto padding_ok = true;
+                    for (auto ty = 0u; ty < grid.y; ++ty) {
+                        for (auto tx = 0u; tx < grid.x; ++tx) {
+                            auto ordinal = size_t{ty} * grid.x + tx;
+                            auto ox = tx * tile.x;
+                            auto oy = ty * tile.y;
+                            auto w = std::min(tile.x, 512u - ox);
+                            auto h = std::min(tile.y, 512u - oy);
+                            auto *out = packed.data() + ordinal * layout.tile_size_bytes;
+                            for (auto row = 0u; row < h; ++row) {
+                                auto *want = sparse_reference.data() +
+                                             ((size_t{oy + row} * tight_row +
+                                               size_t{ox} * unit));
+                                if (std::memcmp(out + size_t{row} * native_row, want,
+                                                size_t{w} * unit) != 0) {
+                                    tiles_ok = false;
+                                }
+                            }
+                            for (auto row = 0u; row < layout.tile_shape.y; ++row) {
+                                auto const filled = row < h ? size_t{w} * unit : size_t{0u};
+                                auto const *row_bytes = out + size_t{row} * native_row;
+                                for (auto i = filled; i < native_row; ++i) {
+                                    if (row_bytes[i] != 0u) {
+                                        padding_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    expect(tiles_ok)
+                        << "a one-slot sparse download packs the native tile pitch";
+                    expect(padding_ok)
+                        << "a one-slot sparse download zeroes everything outside the "
+                           "clipped extent";
+                    submit_sparse_update(
+                        staging_stream,
+                        one_slot_sparse.unmap_tile(uint2{0u, 0u}, grid, 0u));
+                }
+            }
+        }
+    }
+
+    // ---- 8u. a middle-chunk failure of a multi-chunk append poisons growth ---
+    // Every chunk of a growing request owns the growth commitment, so a failure in the
+    // *middle* of the request has to stop the committed watermark and fail the receipt;
+    // the previous code only marked the first/last chunk, so the last chunk committed
+    // the reservation (and the OS extended the file over the hole) after a middle chunk
+    // had failed.
+    if (requested_backend == "vk") {
+        auto set_env = [](const char *name, const char *value) noexcept {
+#if defined(_WIN32)
+            _putenv_s(name, value);
+#else
+            ::setenv(name, value, 1);
+#endif
+        };
+        auto clear_env = [](const char *name) noexcept {
+#if defined(_WIN32)
+            _putenv_s(name, "");
+#else
+            ::unsetenv(name);
+#endif
+        };
+        auto multi_path = temp_path("lc_dstorage_download_multi_fault.bin");
+        auto multi_file = ext->create_file(multi_path.string(), 0u);
+        expect(static_cast<bool>(multi_file)) << "a multi-chunk fault file is creatable";
+        constexpr auto kMultiChunk = size_t{4096u};
+        constexpr auto kMultiSize = size_t{16u} * 1024u;// four chunks
+        auto multi_bytes = make_pattern(kMultiSize, 0x5a5aa5a5u);
+        Buffer<float> multi_buffer = device.create_buffer<float>(kMultiSize / sizeof(float));
+        staging_stream << multi_buffer.copy_from(luisa::span<const float>{
+                              reinterpret_cast<const float *>(multi_bytes.data()),
+                              kMultiSize / sizeof(float)})
+                       << synchronize();
+        if (multi_file) {
+            // The fault hits the *second* host stage of this fresh stream, i.e. chunk 2
+            // of 4 - neither the first nor the last chunk.
+            set_env("LUISA_VK_DSTORAGE_FAULT_STAGE", "2");
+            auto multi_stream = ext->create_stream(DStorageStreamOption{
+                .type = DStorageStreamType::Download,
+                .download_staging_buffer_size = kMultiChunk,
+                .download_chunk_size = kMultiChunk,
+                .download_ring_slots = 1u});
+            clear_env("LUISA_VK_DSTORAGE_FAULT_STAGE");
+            expect(static_cast<bool>(multi_stream))
+                << "a multi-chunk fault stream is creatable";
+            if (multi_stream) {
+                std::atomic_bool multi_reported{false};
+                ext->set_error_callback(multi_stream,
+                                        [&](const DStorageErrorRecord &) noexcept {
+                                            multi_reported.store(true,
+                                                                 std::memory_order_release);
+                                        });
+                DStorageDeviceView multi_source{multi_buffer};
+                auto request = multi_file.append_from(multi_source);
+                auto receipt = request.receipt;
+                multi_stream << std::move(request.command) << synchronize();
+                expect(receipt->failed())
+                    << "a middle-chunk failure fails the append receipt";
+                expect(!receipt->complete());
+                expect(multi_reported.load(std::memory_order_acquire))
+                    << "a middle-chunk failure reaches the installed handler";
+                auto multi_info = ext->query_file_info(multi_file);
+                expect(multi_info.growth_failed)
+                    << "a middle chunk of a growing request poisons growth";
+                expect(multi_info.committed_logical_size == 0u)
+                    << "the committed watermark never advances over a hole";
+                expect(ext->query_queue_status(multi_stream).pending_requests == 0u)
+                    << "a failed multi-chunk request still retires its backlog";
+                ext->set_error_callback(multi_stream, nullptr);
+            }
+            // The reservation made the whole range *addressable* (`prepare_capacity`), so
+            // the file may already be `kMultiSize` bytes; what matters is that no later
+            // chunk published its payload: everything after the failed chunk is still the
+            // zero the OS produced, and only the chunks before the failure carry data.
+            auto multi_out = read_host_file(multi_path);
+            expect(multi_out.size() == kMultiSize)
+                << "the reservation sizes the addressable range, never the committed one";
+            if (multi_out.size() == kMultiSize) {
+                expect(bytes_equal(luisa::span<const uint8_t>{multi_out.data(), kMultiChunk},
+                                   luisa::span<const uint8_t>{multi_bytes.data(), kMultiChunk}))
+                    << "the chunk that published before the failure is exact";
+                auto later_chunks_are_zero = true;
+                for (auto i = kMultiChunk; i < kMultiSize; ++i) {
+                    if (multi_out[i] != 0u) {
+                        later_chunks_are_zero = false;
+                        break;
+                    }
+                }
+                expect(later_chunks_are_zero)
+                    << "no chunk after the failed one publishes its bytes";
+            }
+        }
+    }
+
+    // ---- 8v. an event destroyed immediately after signal(), in a loop -----
+    // The publication worker defers the signal, the retirement entries carry the
+    // event's wait token, and `~Event` takes that token's lock around its final
+    // signaled-value wait *and* the timeline destruction.  Looping it under
+    // LUISA_VULKAN_VALIDATION makes the ordering observable: a signal issued after the
+    // snapshot used to destroy a semaphore a submitted batch still signalled.
+    if (requested_backend == "vk") {
+        auto stress_path = temp_path("lc_dstorage_download_event_stress.bin");
+        auto stress_file = ext->create_file(stress_path.string(), 4096u);
+        expect(static_cast<bool>(stress_file)) << "an event-stress file is creatable";
+        if (stress_file) {
+            constexpr auto kStressIterations = 128u;
+            for (auto i = 0u; i < kStressIterations; ++i) {
+                auto event = device.create_event();
+                // `view()` takes element counts, so 1024 floats are the 4096 bytes of
+                // the fixed destination.
+                auto command = DStorageDeviceView{buffer.view(0u, 1024u)}
+                                   .copy_to(stress_file.view());
+                stream << std::move(command) << event.signal();
+                // `event` dies here, while its deferred signal is still queued.
+            }
+            stream << synchronize();
+            auto stress_bytes = read_host_file(stress_path);
+            expect(stress_bytes.size() == 4096u &&
+                   std::memcmp(stress_bytes.data(), pattern.data(), 4096u) == 0)
+                << "every immediate-destruction iteration still published its bytes";
+        }
+    }
+
+    // ---- 8w. a queued unmap cannot release tiles a submitted copy reads ---
+    // The sparse download keeps its read-only residency transaction (and therefore the
+    // device-wide sparse registry lock) until the copy's fence completed, exactly like
+    // the sparse-binding path.  An unmap queued right after the encode therefore cannot
+    // commit while the GPU is still reading the tiles: this row must neither deadlock
+    // nor lose a byte.
+    if (requested_backend == "vk" && caps.supports_sparse_download) {
+        auto race_image = device.create_sparse_image<float>(
+            PixelStorage::FLOAT1, 512u, 512u, 1u);
+        expect(static_cast<bool>(race_image)) << "a sparse race image is creatable";
+        if (race_image) {
+            auto tile = race_image.tile_size();
+            auto stride = race_image.tile_size_bytes();
+            auto grid = uint2{(512u + tile.x - 1u) / tile.x,
+                              (512u + tile.y - 1u) / tile.y};
+            auto tiles = size_t{grid.x} * grid.y;
+            expect(tiles >= 4u) << "the raced box spans several tile windows";
+            auto heap = device.allocate_sparse_texture_heap(stride * tiles);
+            expect(static_cast<bool>(heap)) << "a sparse race heap is allocatable";
+            if (heap) {
+                submit_sparse_update(
+                    staging_stream,
+                    race_image.map_tile(uint2{0u, 0u}, grid, 0u, heap));
+                luisa::vector<float> race_texels(size_t{512u} * 512u);
+                for (auto i = 0u; i < race_texels.size(); ++i) {
+                    race_texels[i] = static_cast<float>(i) * 0.5f - 7.0f;
+                }
+                staging_stream << race_image.copy_from(uint2{0u, 0u}, grid, 0u,
+                                                       race_texels.data())
+                               << synchronize();
+                auto view = DStorageDeviceView::tiles(race_image, uint2{0u, 0u}, grid, 0u);
+                luisa::vector<uint8_t> race_packed(
+                    view.required_destination_size_bytes(), kPoison);
+                auto const chunk = std::max<size_t>(stride, 4096u);
+                auto race_stream = ext->create_stream(DStorageStreamOption{
+                    .type = DStorageStreamType::Download,
+                    .download_staging_buffer_size = chunk,
+                    .download_chunk_size = chunk,
+                    .download_ring_slots = 1u});
+                expect(static_cast<bool>(race_stream))
+                    << "a sparse race stream is creatable";
+                if (race_stream) {
+                    // Encoded (and submitted) but not synchronized: the unmap below is
+                    // queued while the copy may still be reading the tiles.
+                    auto command = view.copy_to(race_packed.data(), race_packed.size());
+                    race_stream << std::move(command);
+                    submit_sparse_update(
+                        staging_stream,
+                        race_image.unmap_tile(uint2{0u, 0u}, grid, 0u));
+                    race_stream << synchronize();
+                    auto const unit = sizeof(float);
+                    auto const native_row = size_t{tile.x} * unit;
+                    auto const tight_row = dstorage_texture_tight_row_pitch(
+                        PixelStorage::FLOAT1, 512u);
+                    auto const *loaded = reinterpret_cast<const uint8_t *>(race_texels.data());
+                    auto race_ok = true;
+                    for (auto ty = 0u; ty < grid.y; ++ty) {
+                        for (auto tx = 0u; tx < grid.x; ++tx) {
+                            auto ordinal = size_t{ty} * grid.x + tx;
+                            auto ox = tx * tile.x;
+                            auto oy = ty * tile.y;
+                            auto w = std::min(tile.x, 512u - ox);
+                            auto h = std::min(tile.y, 512u - oy);
+                            auto const *out = race_packed.data() +
+                                              ordinal * view.sparse_layout().tile_size_bytes;
+                            for (auto row = 0u; row < h; ++row) {
+                                auto const *want = loaded +
+                                                   (size_t{oy + row} * tight_row +
+                                                    size_t{ox} * unit);
+                                if (std::memcmp(out + size_t{row} * native_row, want,
+                                                size_t{w} * unit) != 0) {
+                                    race_ok = false;
+                                }
+                            }
+                        }
+                    }
+                    expect(race_ok)
+                        << "a copy whose residency was proven through its fence is exact "
+                           "even with an unmap queued right behind it";
+                }
+            }
+        }
+    }
+
 
     // ---- 9. negative capability checks ------------------------------------
     // Creating a stream with an unsupported option is a fatal contract error in
@@ -902,12 +2645,15 @@ void test_download(Device &device, luisa::string_view requested_backend) {
                                          caps)
                 .empty())
         << "require_hardware_direct_io must fail without a native engine";
-    expect(!dstorage_stream_option_error(DStorageStreamOption{
-                                             .type = DStorageStreamType::Upload,
-                                             .upload_file_io_mode = DStorageUploadFileIOMode::HostStaged},
-                                         caps)
-                .empty())
-        << "the upload HostStaged ring is not advertised and must be rejected";
+    // A forced upload `HostStaged` request is legal exactly on a backend that
+    // advertises the staged upload ring (Vulkan does, CUDA does not).
+    expect(dstorage_stream_option_error(
+               DStorageStreamOption{
+                   .type = DStorageStreamType::Upload,
+                   .upload_file_io_mode = DStorageUploadFileIOMode::HostStaged},
+               caps)
+               .empty() == caps.supports_upload_host_staged_io)
+        << "a forced upload HostStaged request follows the advertised capability";
     expect(dstorage_stream_option_error(DStorageStreamOption{
                                             .type = DStorageStreamType::Download},
                                         caps)
@@ -915,9 +2661,12 @@ void test_download(Device &device, luisa::string_view requested_backend) {
         << "the staged Auto/HostStaged download options stay legal";
     expect(ext->supports_stream_type(DStorageStreamType::Download))
         << "the backend reports Download as supported";
-    // Sparse download is not claimed, so a sparse-tile request has no route (the
-    // dispatch rejects it instead of producing bytes).
-    expect(!caps.supports_sparse_download);
+    // Sparse download is claimed exactly where a real route exists (the rows above
+    // prove the route on Vulkan); a backend that does not claim it must reject a
+    // sparse-tile request instead of producing bytes.
+    if (requested_backend != "vk") {
+        expect(!caps.supports_sparse_download);
+    }
 
     // Legacy read-only opening is untouched: an empty file is still invalid.
     auto empty_path = temp_path("lc_dstorage_download_empty.bin");

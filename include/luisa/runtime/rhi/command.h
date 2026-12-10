@@ -310,6 +310,16 @@ private:
     uint _texture_level{};
     uint _texture_offset[3]{};
     uint _texture_size[3]{};
+    /// Optional `VkBufferImageCopy2` pitch override (`bufferRowLength`), in texels
+    /// (or texel blocks) of `storage`.  `0` keeps the historical tightly packed
+    /// destination, i.e. rows are `size.x` texels apart.  Only the Vulkan
+    /// sparse-tile download sets it (to store each tile at its *native* tile-shape
+    /// pitch while the `imageExtent` stays clipped at the mip edge); the remote
+    /// command codec does not serialize it, because that route is backend-local.
+    uint _buffer_row_pitch{};
+    /// Optional `VkBufferImageCopy2.bufferImageHeight` override, in texel rows.
+    /// `0` keeps the tightly packed destination.
+    uint _buffer_image_height{};
 
 private:
     TextureToBufferCopyCommand() noexcept
@@ -318,12 +328,16 @@ private:
 public:
     TextureToBufferCopyCommand(uint64_t buffer, size_t buffer_offset,
                                uint64_t texture, PixelStorage storage,
-                               uint level, uint3 size, uint3 texture_offset = uint3::zero()) noexcept
+                               uint level, uint3 size, uint3 texture_offset = uint3::zero(),
+                               uint buffer_row_pitch = 0u,
+                               uint buffer_image_height = 0u) noexcept
         : Command{Command::Tag::ETextureToBufferCopyCommand},
           _buffer_handle{buffer}, _buffer_offset{buffer_offset},
           _texture_handle{texture}, _pixel_storage{storage}, _texture_level{level},
           _texture_offset{texture_offset.x, texture_offset.y, texture_offset.z},
-          _texture_size{size.x, size.y, size.z} {}
+          _texture_size{size.x, size.y, size.z},
+          _buffer_row_pitch{buffer_row_pitch},
+          _buffer_image_height{buffer_image_height} {}
     void set_buffer_handle(uint64_t handle) noexcept { _buffer_handle = handle; }
     void set_buffer_offset(uint64_t offset) noexcept { _buffer_offset = offset; }
     void set_texture_handle(uint64_t handle) noexcept { _texture_handle = handle; }
@@ -334,6 +348,8 @@ public:
     [[nodiscard]] auto level() const noexcept { return _texture_level; }
     [[nodiscard]] auto texture_offset() const noexcept { return uint3(_texture_offset[0], _texture_offset[1], _texture_offset[2]); }
     [[nodiscard]] auto size() const noexcept { return uint3(_texture_size[0], _texture_size[1], _texture_size[2]); }
+    [[nodiscard]] auto buffer_row_pitch() const noexcept { return _buffer_row_pitch; }
+    [[nodiscard]] auto buffer_image_height() const noexcept { return _buffer_image_height; }
     LUISA_MAKE_COMMAND_COMMON(StreamTag::COPY)
 };
 

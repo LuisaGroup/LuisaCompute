@@ -1157,6 +1157,56 @@ int main(int argc, char *argv[]) {
         expect(!dstorage_stream_option_error(contradiction, caps).empty());
     };
 
+    "dstorage_image_transfer_granularity_rules"_test = [] {
+        // Pure Vulkan rule (VUID-VkBufferImageCopy2-imageOffset-07738): a region
+        // offset must be a multiple of the selected COPY family's
+        // `minImageTransferGranularity` on every axis, and the extent must be a
+        // multiple too unless it reaches the mip edge on that axis.  The granularity is
+        // in texels for an uncompressed format and in texel *blocks* for a compressed
+        // one.  The runtime cannot force a device granularity, so the predicate is
+        // pinned here with synthetic values (4x4x1 and an unusable 0).
+        auto const one = uint3{1u, 1u, 1u};
+        auto const block = uint3{1u, 1u, 1u};
+        // 1x1x1 accepts everything: the runtime check is a no-op on such a device.
+        expect(dstorage_image_transfer_granularity_is_legal(
+            one, block, uint3{0u}, uint3{200u, 136u, 1u}, uint3{200u, 136u, 1u}));
+        expect(dstorage_image_transfer_granularity_is_legal(
+            one, block, uint3{3u, 5u, 0u}, uint3{7u, 9u, 1u}, uint3{200u, 136u, 1u}));
+        auto const four = uint3{4u, 4u, 1u};
+        auto const mip = uint3{64u, 64u, 1u};
+        // Offset not a multiple of the granularity: rejected on both axes.
+        expect(!dstorage_image_transfer_granularity_is_legal(
+            four, block, uint3{2u, 0u, 0u}, uint3{4u, 4u, 1u}, mip));
+        expect(!dstorage_image_transfer_granularity_is_legal(
+            four, block, uint3{0u, 6u, 0u}, uint3{4u, 4u, 1u}, mip));
+        expect(dstorage_image_transfer_granularity_is_legal(
+            four, block, uint3{4u, 8u, 0u}, uint3{4u, 4u, 1u}, mip));
+        // Extent not a multiple of the granularity and not at the mip edge.
+        expect(!dstorage_image_transfer_granularity_is_legal(
+            four, block, uint3{0u, 0u, 0u}, uint3{6u, 4u, 1u}, mip));
+        expect(!dstorage_image_transfer_granularity_is_legal(
+            four, block, uint3{0u, 0u, 0u}, uint3{8u, 6u, 1u}, uint3{64u, 66u, 1u}));
+        // The mip-edge exception: an extent that reaches the mip edge on that axis is
+        // legal even when it is not a multiple (a 62x4 row band of a 62 texel mip).
+        expect(dstorage_image_transfer_granularity_is_legal(
+            four, block, uint3{0u, 0u, 0u}, uint3{62u, 4u, 1u}, uint3{62u, 64u, 1u}));
+        expect(dstorage_image_transfer_granularity_is_legal(
+            four, block, uint3{0u, 0u, 0u}, uint3{200u, 4u, 1u}, uint3{200u, 136u, 1u}));
+        // Block-compressed: the granularity counts texel *blocks*, so a 16 block row
+        // is 4 units and legal, while a single block (4 texels) is one unit and only
+        // legal at the mip edge.
+        auto const bc_block = uint3{4u, 4u, 1u};
+        expect(dstorage_image_transfer_granularity_is_legal(
+            four, bc_block, uint3{0u, 0u, 0u}, uint3{64u, 16u, 1u}, uint3{64u, 16u, 1u}));
+        expect(!dstorage_image_transfer_granularity_is_legal(
+            four, bc_block, uint3{0u, 0u, 0u}, uint3{4u, 4u, 1u}, uint3{64u, 64u, 1u}));
+        expect(dstorage_image_transfer_granularity_is_legal(
+            four, bc_block, uint3{0u, 0u, 0u}, uint3{4u, 4u, 1u}, uint3{4u, 4u, 1u}));
+        // An unusable (0) granularity component accepts nothing: the route is unproven
+        // rather than silently assumed to be 1x1x1.
+        expect(!dstorage_image_transfer_granularity_is_legal(
+            uint3{0u, 1u, 1u}, block, uint3{0u}, uint3{4u, 4u, 1u}, uint3{4u, 4u, 1u}));
+    };
     "dstorage_sparse_overflow_and_short_fixed_destination"_test = [] {
         // A tile product that does not fit in size_t is reported instead of
         // wrapping into a small, believable byte count.

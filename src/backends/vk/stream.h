@@ -395,12 +395,19 @@ struct ReorderFuncTable {
 };
 
 class Stream : public Resource {
+    // Both deferred retirement entries refer to an event through its *wait token*
+    // (never a bare `Event *`): a caller may destroy its `Event` wrapper right after
+    // `signal()` returns, while the entry is still queued.  `~Event` clears
+    // `token->evt` under `token->mtx` before it destroys the timeline semaphore, and
+    // the retirement thread resolves the pointer under that same lock, so it either
+    // notifies a live event or observes `nullptr` - never a freed object.  The token
+    // itself is a `shared_ptr`, so it outlives both.
     struct SyncExt {
-        Event *evt;
+        std::shared_ptr<EventWaitToken> token;
         uint64_t value;
     };
     struct NotifyEvt {
-        Event *evt;
+        std::shared_ptr<EventWaitToken> token;
         uint64_t value;
     };
     using Callbacks = luisa::vector<luisa::move_only_function<void()>>;

@@ -5,6 +5,9 @@
 #include "sparse_residency_registry.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdint>
 #include <luisa/core/stl/algorithm.h>
 
@@ -274,7 +277,77 @@ int main(int argc, char *argv[]) {
         expect(eq(registry.mapping_snapshot().size(), size_t{4u}));
     };
 
-    "vk_sparse_registry_guards_heap_and_resource_destruction"_test = [] {
+    "vk_sparse_registry_holds_a_read_lease_until_release"_test = [] {
+      SparseResidencyRegistry registry;
+      register_heap(registry, heap_a);
+      register_resource(
+          registry, image_a,
+          SparseResidencyResourceKind::IMAGE);
+      auto whole = SparseImageResidencyBox{
+          .mip_level = 0u,
+          .offset = {0u, 0u, 0u},
+          .extent = {4u, 4u, 1u}};
+      auto hole = SparseImageResidencyBox{
+          .mip_level = 0u,
+          .offset = {1u, 1u, 0u},
+          .extent = {2u, 2u, 1u}};
+      auto outside = SparseImageResidencyBox{
+          .mip_level = 0u,
+          .offset = {8u, 0u, 0u},
+          .extent = {4u, 4u, 1u}};
+      {
+          auto transaction = registry.begin_transaction();
+          expect(static_cast<bool>(transaction.map_image(image_a, heap_a, whole)));
+          expect(static_cast<bool>(transaction.commit()));
+      }
+      // A box nothing proved mapped never gets a lease: the reader fails closed instead
+      // of reading tiles nobody vouched for.
+      expect(registry.acquire_image_read_lease(image_a, outside) == nullptr)
+          << "an unmapped box never gets a read lease";
+      // A sub-box of a mapped range does (coverage is a union, not one mapping).
+      {
+          auto sub = registry.acquire_image_read_lease(image_a, hole);
+          expect(sub != nullptr)
+              << "a covered sub-box gets a read lease";
+          sub->release();
+          expect(!sub->active());
+      }
+      // The lease is the proof a sparse *reader* (a download copy) needs.  While it is
+      // alive a commit that would change those mappings waits for it to drain - the
+      // exact protocol that keeps a queued unmap away from tiles the GPU is still
+      // reading - and it is released from another thread, which a `std::mutex`-carrying
+      // transaction could not do.
+      auto lease = registry.acquire_image_read_lease(image_a, whole);
+      expect(lease != nullptr);
+      expect(lease != nullptr && lease->active());
+      std::atomic_bool commit_done{false};
+      std::atomic_bool commit_ok{true};
+      std::thread commit_thread{[&] {
+          auto transaction = registry.begin_transaction();
+          if (!transaction.unmap_image(image_a, whole)) {
+              commit_ok.store(false, std::memory_order_release);
+          }
+          if (!transaction.commit()) {
+              commit_ok.store(false, std::memory_order_release);
+          }
+          commit_done.store(true, std::memory_order_release);
+      }};
+      std::this_thread::sleep_for(std::chrono::milliseconds{150});
+      expect(!commit_done.load(std::memory_order_acquire))
+          << "a commit waits for the live read lease";
+      lease->release();
+      expect(!lease->active());
+      lease.reset();
+      commit_thread.join();
+      expect(commit_done.load(std::memory_order_acquire))
+          << "releasing the lease lets the commit through";
+      expect(commit_ok.load(std::memory_order_acquire))
+          << "the drained commit succeeds";
+      expect(registry.acquire_image_read_lease(image_a, whole) == nullptr)
+          << "the drained commit invalidated the mapping";
+  };
+
+  "vk_sparse_registry_guards_heap_and_resource_destruction"_test = [] {
         SparseResidencyRegistry registry;
         register_heap(registry, heap_a);
         register_resource(

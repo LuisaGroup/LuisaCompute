@@ -13,7 +13,13 @@ class UploadBuffer : public Buffer {
     bool _host_coherent{false};
 
 public:
-    UploadBuffer(Device *device, size_t size_bytes, AccessType access = AccessType::kUpload);
+    /// `download_destination` additionally sets `VK_BUFFER_USAGE_TRANSFER_DST_BIT`,
+    /// so the same mapped range can be the target of a device-to-host copy (a
+    /// `DStorageHostMemoryUsage::Download`/`Bidirectional` range).  Upload-only
+    /// ranges keep their exact previous usage mask, so the legacy upload path is
+    /// unchanged.
+    UploadBuffer(Device *device, size_t size_bytes, AccessType access = AccessType::kUpload,
+                 bool download_destination = false);
     ~UploadBuffer();
     void copy_from(void const *data, size_t offset, size_t size) const;
     VkBuffer vk_buffer() const override { return _res.buffer; }
