@@ -1,6 +1,8 @@
 // Test for luisa STL container wrappers and helpers.
 // Covers: vector + helpers (enlarge_by, size_bytes, vector_resize),
-//         string + format, map/set, unordered_map/set, optional, lru_cache.
+//         string + format, map/set, unordered_map/set, optional, lru_cache,
+//         self-aliasing growth paths, and - in a bundled-EASTL build - the
+//         hashtable / segmented_vector / tuple_vector / vector_map fixes.
 
 // Keep this first: the memory wrapper must provide its own trait dependencies.
 #include <luisa/core/stl/memory.h>
@@ -19,8 +21,84 @@ static_assert(alignof(luisa::aligned_storage_t<32u, 16u>) == 16u);
 #include <luisa/core/stl/lru_cache.h>
 #include <luisa/core/logging.h>
 
+// The regression tests at the bottom of this file cover defects that were fixed in
+// the bundled EASTL (src/ext/EASTL). They are only meaningful - and only compilable,
+// because the EASTL headers are on the include path - when the bundled EASTL is the
+// STL implementation, so the whole section is guarded by LUISA_USE_SYSTEM_STL.
+#ifndef LUISA_USE_SYSTEM_STL
+#include <cmath>
+#include <EASTL/hash_map.h>
+#include <EASTL/hash_set.h>
+#include <EASTL/internal/hashtable.h>
+#include <EASTL/segmented_vector.h>
+#include <EASTL/vector_map.h>
+#include <EASTL/bonus/tuple_vector.h>
+#endif
+
 using namespace boost::ut;
 using namespace boost::ut::literals;
+
+#ifndef LUISA_USE_SYSTEM_STL
+namespace {
+
+// A value type whose move constructor marks the source, so that a container reading
+// an element after it has been moved out of produces an observable -1 instead of
+// silently producing the "right" answer (which a trivially copyable type would).
+struct MoveMarked {
+    int value = -1;
+    MoveMarked() = default;
+    explicit MoveMarked(int v) : value{v} {}
+    MoveMarked(const MoveMarked &) = default;
+    MoveMarked(MoveMarked &&other) noexcept : value{other.value} { other.value = -1; }
+    MoveMarked &operator=(const MoveMarked &) = default;
+    MoveMarked &operator=(MoveMarked &&other) noexcept {
+        value = other.value;
+        other.value = -1;
+        return *this;
+    }
+};
+
+bool values_are(const eastl::vector<MoveMarked> &v, std::initializer_list<int> expected) {
+    if (v.size() != expected.size()) { return false; }
+    auto it = expected.begin();
+    for (const auto &value : v) {
+        if (value.value != *it) { return false; }
+        ++it;
+    }
+    return true;
+}
+
+// Counts self-assignments: erase_unsorted() used to assign the last element to itself
+// before destroying it.
+struct SelfAssignDetector {
+    static int self_assignments;
+    int value = 0;
+    SelfAssignDetector() = default;
+    explicit SelfAssignDetector(int v) : value{v} {}
+    SelfAssignDetector(const SelfAssignDetector &) = default;
+    SelfAssignDetector &operator=(const SelfAssignDetector &other) {
+        if (this == &other) { ++self_assignments; }
+        value = other.value;
+        return *this;
+    }
+};
+int SelfAssignDetector::self_assignments = 0;
+
+// A range-hashing policy that is not mod_range_hashing: find_as() used to assume
+// 'hash % bucket_count' and looked into a different bucket than find().
+struct ShiftRangeHash {
+    uint32_t operator()(size_t r, uint32_t n) const {
+        return static_cast<uint32_t>((r ^ (r >> 13)) % n);
+    }
+};
+
+using ShiftedHashSet = eastl::hashtable<int, int, eastl::allocator, eastl::use_self<int>,
+                                        eastl::equal_to<int>, eastl::hash<int>, ShiftRangeHash,
+                                        eastl::default_ranged_hash, eastl::prime_rehash_policy,
+                                        false, false, true>;
+
+}// namespace
+#endif
 
 // ---- vector helpers ----
 
@@ -523,6 +601,344 @@ void reg_size_literals() {
     };
 }
 
+// ---- EASTL regression tests (bundled EASTL only) ----
+
+#ifndef LUISA_USE_SYSTEM_STL
+
+// vector::insert(pos, n, v[i]) / resize(n, v[i]) / push_back(v[i]) must not read from
+// a moved-from element when the insertion reallocates: the inserted elements have to
+// be constructed before the existing ones are moved out of the old buffer.
+void reg_eastl_vector_self_alias() {
+
+    "eastl_vector_insert_self_alias_across_reallocation"_test = [] {
+        eastl::vector<MoveMarked> v;
+        v.push_back(MoveMarked{1});
+        v.push_back(MoveMarked{2});
+        v.push_back(MoveMarked{3});
+        v.set_capacity(v.size());// exact capacity: the insert below must reallocate
+        expect(v.capacity() == v.size()) << "test setup: the insert must reallocate";
+        v.insert(v.begin() + 1, 3, v[0]);// 'value' aliases v[0]
+        expect(values_are(v, {1, 1, 1, 1, 2, 3}))
+            << "insert(pos, n, v[0]) read a moved-from element";
+    };
+
+    "eastl_vector_insert_self_alias_after_position"_test = [] {
+        // the aliased element is moved by the *second* move of the old buffer
+        eastl::vector<MoveMarked> v;
+        v.push_back(MoveMarked{1});
+        v.push_back(MoveMarked{2});
+        v.push_back(MoveMarked{3});
+        v.set_capacity(v.size());
+        v.insert(v.begin(), 2, v[2]);
+        expect(values_are(v, {3, 3, 1, 2, 3}))
+            << "insert(begin(), n, v[last]) read a moved-from element";
+    };
+
+    "eastl_vector_push_back_self_alias_across_reallocation"_test = [] {
+        eastl::vector<MoveMarked> v;
+        v.push_back(MoveMarked{1});
+        v.push_back(MoveMarked{2});
+        v.set_capacity(v.size());
+        v.push_back(v[0]);
+        expect(values_are(v, {1, 2, 1})) << "push_back(v[0]) read a moved-from element";
+    };
+
+    "eastl_vector_resize_self_alias_across_reallocation"_test = [] {
+        eastl::vector<MoveMarked> v;
+        v.push_back(MoveMarked{1});
+        v.push_back(MoveMarked{2});
+        v.set_capacity(v.size());
+        v.resize(4, v[0]);
+        expect(values_are(v, {1, 2, 1, 1})) << "resize(n, v[0]) read a moved-from element";
+
+        // the same call without reallocation must stay correct
+        eastl::vector<MoveMarked> w;
+        w.push_back(MoveMarked{1});
+        w.push_back(MoveMarked{2});
+        w.reserve(16);
+        w.resize(5, w[0]);
+        expect(values_are(w, {1, 2, 1, 1, 1})) << "resize(n, v[0]) within capacity";
+    };
+
+    "eastl_vector_insert_self_alias_within_capacity"_test = [] {
+        eastl::vector<MoveMarked> v;
+        v.push_back(MoveMarked{1});
+        v.push_back(MoveMarked{2});
+        v.push_back(MoveMarked{3});
+        v.reserve(64);// already used a local copy of 'value': must stay correct
+        v.insert(v.begin() + 1, 3, v[0]);
+        expect(values_are(v, {1, 1, 1, 1, 2, 3})) << "insert within capacity";
+    };
+}
+
+// rehash(0)/rehash(1) used to make bucket_count 0 (division by zero) or 1 (breaking the
+// shared empty-bucket invariant), reserve() used to shrink, and an explicit rehash()
+// did not update the policy's next-resize threshold.
+void reg_eastl_hashtable_rehash_and_reserve() {
+
+    "eastl_hashtable_rehash_zero_and_one"_test = [] {
+        eastl::hash_map<int, int> m;
+        m.rehash(0);// "shrink to fit": must not produce an unusable bucket count
+        expect(m.bucket_count() >= 2u) << "rehash(0) on an empty table must keep >= 2 buckets";
+        expect(m.validate()) << "rehash(0) broke the empty-bucket invariant";
+        m.insert(eastl::pair<const int, int>(7, 7));// used to divide by zero
+        expect(m.find(7) != m.end()) << "the table must be usable after rehash(0)";
+
+        m.rehash(1);
+        expect(m.bucket_count() >= 2u) << "rehash(1) must keep >= 2 buckets";
+        expect(m.validate()) << "rehash(1) broke the empty-bucket invariant";
+        expect(m.find(7) != m.end()) << "rehash(1) must keep the existing elements";
+        m.insert(eastl::pair<const int, int>(8, 8));
+        expect(m.find(7) != m.end()) << "element 7 lost after rehash(1)";
+        expect(m.find(8) != m.end()) << "element 8 lost after rehash(1)";
+    };
+
+    "eastl_hashtable_rehash_zero_keeps_elements"_test = [] {
+        eastl::hash_set<int> s;
+        for (int i = 0; i < 100; ++i) { s.insert(i); }
+        s.rehash(0);// shrink to the smallest bucket count that fits 100 elements
+        expect(s.size() == 100u) << "rehash(0) changed the element count";
+        expect(s.bucket_count() >= 2u) << "rehash(0) produced an unusable bucket count";
+        expect(s.validate()) << "the table is inconsistent after rehash(0)";
+        auto found = 0;
+        for (int i = 0; i < 100; ++i) { found += s.find(i) != s.end() ? 1 : 0; }
+        expect(found == 100) << "rehash(0) lost elements";
+    };
+
+    "eastl_hashtable_reserve_does_not_shrink"_test = [] {
+        eastl::hash_map<int, int> m;
+        for (int i = 0; i < 1000; ++i) { m.insert(eastl::pair<const int, int>(i, i)); }
+        const auto bucket_count = m.bucket_count();
+        m.reserve(0);// used to collapse the table to 2 buckets
+        expect(m.bucket_count() == bucket_count)
+            << "reserve(0) shrank the table instead of keeping its bucket count";
+        expect(m.validate()) << "the table is inconsistent after reserve(0)";
+        auto found = 0;
+        for (int i = 0; i < 1000; ++i) { found += m.find(i) != m.end() ? 1 : 0; }
+        expect(found == 1000) << "reserve(0) lost elements";
+
+        m.reserve(5000);
+        expect(m.bucket_count() >= 5000u) << "reserve(5000) did not grow the table";
+        found = 0;
+        for (int i = 0; i < 1000; ++i) { found += m.find(i) != m.end() ? 1 : 0; }
+        expect(found == 1000) << "reserve(5000) lost elements";
+    };
+
+    "eastl_hashtable_explicit_rehash_syncs_next_resize"_test = [] {
+        eastl::hash_set<int> s;
+        for (int i = 0; i < 100; ++i) { s.insert(i); }
+        s.rehash(2);
+        expect(s.bucket_count() == 2u) << "rehash(2) must use exactly 2 buckets";
+        s.insert(1000);
+        expect(s.bucket_count() > 2u)
+            << "a stale next-resize threshold kept an overloaded table at 2 buckets";
+        expect(s.size() == 101u) << "the insert after a shrinking rehash was lost";
+    };
+}
+
+// find_as() used to assume 'hash % bucket_count' (mod_range_hashing) and silently
+// looked into the wrong bucket with any other range-hashing policy.
+void reg_eastl_hashtable_find_as() {
+
+    "eastl_hashtable_find_as_default_policy"_test = [] {
+        eastl::hash_map<int, int> m;
+        for (int i = 0; i < 100; ++i) { m.emplace(eastl::pair<const int, int>(i, i * 3)); }
+        auto found = 0;
+        for (int i = 0; i < 100; ++i) {
+            const auto it = m.find_as(i, eastl::hash<int>(), eastl::equal_to<int>());
+            found += (it != m.end() && it->second == i * 3) ? 1 : 0;
+        }
+        expect(found == 100) << "find_as disagrees with find for the default policy";
+        expect(m.find_as(-1, eastl::hash<int>(), eastl::equal_to<int>()) == m.end())
+            << "find_as must not find an absent key";
+    };
+
+    "eastl_hashtable_find_as_custom_range_hash"_test = [] {
+        ShiftedHashSet t(2, eastl::hash<int>(), ShiftRangeHash(), eastl::default_ranged_hash(),
+                         eastl::equal_to<int>(), eastl::use_self<int>(), eastl::allocator());
+        // keys >= 2^13, so ShiftRangeHash() really differs from 'hash % bucket_count'
+        for (int i = 0; i < 100; ++i) { t.insert(i * 8192 + 7); }
+        auto found = 0;
+        for (int i = 0; i < 100; ++i) {
+            found += t.find_as(i * 8192 + 7, eastl::hash<int>(), eastl::equal_to<int>()) != t.end() ? 1 : 0;
+        }
+        expect(found == 100) << "find_as looked into the wrong bucket for a custom range hash";
+    };
+}
+
+// segmented_vector: the const iterator must walk across segment boundaries, and
+// erase_unsorted() must not assign the last element to itself.
+void reg_eastl_segmented_vector() {
+
+    "eastl_segmented_vector_const_iteration"_test = [] {
+        eastl::segmented_vector<int, 4> sv;
+        for (int i = 0; i < 10; ++i) { sv.push_back(i); }
+        const auto &csv = sv;
+        auto sum = 0;
+        auto count = 0;
+        const eastl::segmented_vector<int, 4>::const_iterator end = csv.end();
+        for (auto it = csv.begin(); it != end; ++it) {
+            sum += *it;
+            ++count;
+        }
+        expect(count == 10) << "const iteration stopped early at a segment boundary";
+        expect(sum == 45) << "const iteration read the wrong elements";
+        expect(csv.begin() != csv.end()) << "a non-empty const view has begin() != end()";
+
+        const eastl::segmented_vector<int, 4> cempty;
+        expect(cempty.begin() == cempty.end()) << "an empty const view must have begin() == end()";
+    };
+
+    "eastl_segmented_vector_non_const_iteration"_test = [] {
+        eastl::segmented_vector<int, 4> sv;
+        for (int i = 0; i < 9; ++i) { sv.push_back(i); }
+        auto count = 0;
+        for (auto it = sv.begin(); it != sv.end(); ++it) {
+            *it += 100;
+            ++count;
+        }
+        expect(count == 9) << "mutable iteration stopped early";
+        expect(sv.front() == 100) << "mutable iteration did not write through";
+        expect(sv.back() == 108) << "mutable iteration did not reach the last element";
+    };
+
+    "eastl_segmented_vector_erase_unsorted_last"_test = [] {
+        // erasing the last element of the final segment must not move-assign it to
+        // itself, and must return a valid end()
+        eastl::segmented_vector<SelfAssignDetector, 4> sv;
+        SelfAssignDetector::self_assignments = 0;
+        sv.push_back(SelfAssignDetector(0));
+        sv.push_back(SelfAssignDetector(1));
+        auto it = sv.begin();
+        ++it;
+        const auto ret = sv.erase_unsorted(it);
+        expect(SelfAssignDetector::self_assignments == 0)
+            << "erase_unsorted assigned the last element to itself";
+        expect(ret == sv.end()) << "erase_unsorted(last) must return end()";
+        expect(sv.size() == 1u) << "erase_unsorted(last) must shrink the vector by one";
+        expect(sv.begin()->value == 0) << "erase_unsorted removed the wrong element";
+    };
+
+    "eastl_segmented_vector_erase_unsorted_only_element"_test = [] {
+        eastl::segmented_vector<SelfAssignDetector, 4> sv;
+        SelfAssignDetector::self_assignments = 0;
+        sv.push_back(SelfAssignDetector(7));
+        const auto ret = sv.erase_unsorted(sv.begin());
+        expect(SelfAssignDetector::self_assignments == 0) << "self-assignment on the only element";
+        expect(ret == sv.end()) << "erasing the only element must return end()";
+        expect(sv.empty()) << "the vector must be empty";
+        expect(sv.size() == 0u) << "the vector must be empty";
+    };
+
+    "eastl_segmented_vector_erase_unsorted_middle"_test = [] {
+        // erasing an element that is not last moves the tail element into the hole
+        eastl::segmented_vector<SelfAssignDetector, 4> sv;
+        for (int i = 0; i < 6; ++i) { sv.push_back(SelfAssignDetector(i)); }
+        auto it = sv.begin();
+        ++it;
+        const auto ret = sv.erase_unsorted(it);
+        expect(sv.size() == 5u) << "erase_unsorted(middle) must shrink the vector by one";
+        expect(sv.begin()->value == 0) << "erase_unsorted(middle) removed the wrong element";
+        expect(ret->value == 5) << "erase_unsorted(middle) must move the tail element into the hole";
+    };
+}
+
+// tuple_vector::DoGrow doubled the *required* capacity instead of growing from the
+// current one: max(GetNewCapacity(old), required). Reserve at least what is required,
+// and never more than twice the current capacity.
+void reg_eastl_tuple_vector_growth() {
+
+    "eastl_tuple_vector_push_back_growth"_test = [] {
+        eastl::tuple_vector<int, float> tv;
+        expect(tv.capacity() == 0u) << "a fresh tuple_vector has no capacity";
+        tv.push_back(0, 0.5f);
+        expect(tv.capacity() == 1u) << "growth from an empty vector must allocate exactly one element";
+        tv.push_back(1, 1.5f);
+        expect(tv.capacity() == 2u) << "growth from one element must allocate two";
+        tv.push_back(2, 2.5f);
+        expect(tv.capacity() == 4u) << "growth from two elements must allocate twice the current capacity";
+        tv.push_back(3, 3.5f);
+        expect(tv.capacity() == 4u) << "an element that fits must not reallocate";
+        tv.push_back(4, 4.5f);
+        expect(tv.capacity() == 8u) << "growth must continue from the current capacity";
+        expect(tv.size() == 5u) << "push_back must not lose elements";
+        for (auto i = 0u; i < tv.size(); ++i) {
+            expect(eastl::get<0>(tv[i]) == static_cast<int>(i)) << "element " << i << " of the int leaf";
+            expect(std::abs(eastl::get<1>(tv[i]) - (static_cast<float>(i) + 0.5f)) < 1e-6f)
+                << "element " << i << " of the float leaf";
+        }
+    };
+
+    "eastl_tuple_vector_resize_growth"_test = [] {
+        eastl::tuple_vector<int, float> tv;
+        tv.resize(5, 7, 0.25f);
+        expect(tv.size() == 5u) << "resize must set the size";
+        expect(tv.capacity() >= 5u) << "resize must reserve at least the requested size";
+        for (auto i = 0u; i < tv.size(); ++i) {
+            expect(eastl::get<0>(tv[i]) == 7) << "resize filled the int leaf incorrectly";
+            expect(std::abs(eastl::get<1>(tv[i]) - 0.25f) < 1e-6f)
+                << "resize filled the float leaf incorrectly";
+        }
+    };
+
+    "eastl_tuple_vector_reserve_does_not_shrink"_test = [] {
+        eastl::tuple_vector<int, float> tv;
+        tv.reserve(32);
+        const auto capacity = tv.capacity();
+        expect(capacity >= 32u) << "reserve must allocate at least the requested capacity";
+        tv.reserve(1);
+        expect(tv.capacity() == capacity) << "reserve must not shrink the capacity";
+    };
+}
+
+// vector_map's hinted range insertion must keep the sorted invariant, keep the first
+// value of a duplicated key, and accept unsorted input.
+void reg_eastl_vector_map_range_insert() {
+
+    "eastl_vector_map_range_insert_ascending"_test = [] {
+        eastl::vector_map<int, int> m;
+        const eastl::pair<int, int> ascending[] = {{1, 10}, {3, 30}, {5, 50}, {7, 70}};
+        m.insert(ascending, ascending + 4);
+        expect(m.size() == 4u) << "an ascending range must insert every element";
+        auto expected_key = 1;
+        for (const auto &entry : m) {
+            expect(entry.first == expected_key) << "the map must stay sorted by key";
+            expect(entry.second == expected_key * 10) << "the mapped value was mixed up";
+            expected_key += 2;
+        }
+        expect(m.find(5) != m.end() && m.find(5)->second == 50) << "find() lost an inserted element";
+    };
+
+    "eastl_vector_map_range_insert_duplicate_keeps_first"_test = [] {
+        eastl::vector_map<int, int> m;
+        const eastl::pair<int, int> first[] = {{2, 20}, {4, 40}};
+        m.insert(first, first + 2);
+        const eastl::pair<int, int> second[] = {{2, 999}, {6, 60}};
+        m.insert(second, second + 2);
+        expect(m.size() == 3u) << "a duplicated key must not be inserted twice";
+        expect(m.find(2) != m.end() && m.find(2)->second == 20)
+            << "vector_map must keep the value of the first insertion";
+        expect(m.find(6) != m.end() && m.find(6)->second == 60) << "the new key was not inserted";
+    };
+
+    "eastl_vector_map_range_insert_unsorted"_test = [] {
+        eastl::vector_map<int, int> m;
+        const eastl::pair<int, int> unsorted[] = {{8, 80}, {2, 20}, {6, 60}, {4, 40}};
+        m.insert(unsorted, unsorted + 4);
+        expect(m.size() == 4u) << "an unsorted range must insert every element";
+        auto sorted = true;
+        auto previous = -1;
+        for (const auto &entry : m) {
+            sorted = sorted && entry.first > previous;
+            previous = entry.first;
+        }
+        expect(sorted) << "an unsorted range broke the sorted invariant";
+        expect(m.find(4) != m.end() && m.find(4)->second == 40) << "find() lost an inserted element";
+    };
+}
+
+#endif// LUISA_USE_SYSTEM_STL
+
 int main(int argc, char *argv[]) {
 
     // CTest checks fatal preconditions in fresh processes and requires the
@@ -574,5 +990,13 @@ int main(int argc, char *argv[]) {
     reg_allocator_helpers();
     reg_new_delete_allocator();
     reg_size_literals();
+#ifndef LUISA_USE_SYSTEM_STL
+    reg_eastl_vector_self_alias();
+    reg_eastl_hashtable_rehash_and_reserve();
+    reg_eastl_hashtable_find_as();
+    reg_eastl_segmented_vector();
+    reg_eastl_tuple_vector_growth();
+    reg_eastl_vector_map_range_insert();
+#endif
     return 0;
 }

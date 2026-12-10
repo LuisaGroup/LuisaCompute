@@ -131,7 +131,7 @@ on_load(function(target)
     end
     target:add("headerfiles", path.normalize(path.join(os.scriptdir(), "../common/default_binary_io.h")))
     -- Official host headers only; do not add them to the NVRTC/device source bundle.
-    local optix_include = path.join(os.scriptdir(), "../../ext/optix/include")
+    local optix_include = path.relative(path.absolute("../../ext/optix/include", os.scriptdir()), os.projectdir())
     assert(os.isfile(path.join(optix_include, "optix_function_table.h")),
            "OptiX headers are missing. Run git submodule update --init src/ext/optix")
     target:add("includedirs", optix_include, {system = true})

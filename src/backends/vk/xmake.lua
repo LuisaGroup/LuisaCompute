@@ -1,4 +1,4 @@
-local vk_xmake_dir = os.scriptdir()
+local vk_xmake_dir = path.relative(os.scriptdir(), os.projectdir())
 
 -- When cross-compiling for Android, the built-in SPIR-V generator tools must
 -- be host executables: they run glslang/spirv-tools/embedder on the developer

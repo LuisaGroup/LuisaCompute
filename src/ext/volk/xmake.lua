@@ -8,7 +8,7 @@ add_defines("VK_NO_PROTOTYPES", {
 })
 add_files("volk.c")
 on_load(function(target)
-    target:add("includedirs", path.join(os.scriptdir(), "include"), {
+    target:add("includedirs", path.relative(path.absolute("include", os.scriptdir()), os.projectdir()), {
         public = true
     })
     if target:is_plat("linux") then

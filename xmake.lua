@@ -179,6 +179,10 @@ option("lc_glfw_use_xrepo", {default = false})
 option("lc_disable_win_message_box", {default = true})
 
 option("lc_yyjson_use_xrepo", {default = false})
+-- Internal project paths stay relative to os.projectdir(). Absolute paths
+-- captured through a junction/subst drive differ from the same checkout's real
+-- path and would invalidate every compiler dependency value when switching
+-- between the two invocations.
 -- internal: xmake scripts directory path
 option("lc_scripts_path")
 
@@ -191,7 +195,7 @@ end
 set_showmenu(false)
 set_default(false)
 after_check(function(option)
-    option:set_value(path.join(os.scriptdir(), 'scripts'))
+    option:set_value(path.relative(path.join(os.scriptdir(), 'scripts'), os.projectdir()))
 end)
 option_end()
 -- internal: external dependencies directory path
@@ -199,7 +203,7 @@ option("lc_ext_path")
 set_showmenu(false)
 set_default(false)
 after_check(function(option)
-    option:set_value(path.join(os.scriptdir(), 'src/ext'))
+    option:set_value(path.relative(path.join(os.scriptdir(), 'src/ext'), os.projectdir()))
 end)
 option_end()
 

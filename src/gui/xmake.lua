@@ -7,7 +7,7 @@ if not has_config("lc_glfw_use_xrepo") then
 
     on_load(function(target)
         local function rela(p)
-            return path.normalize(path.join(os.scriptdir(), p))
+            return path.relative(path.absolute(p, os.scriptdir()), os.projectdir())
         end
         target:add("headerfiles", rela("../ext/glfw/include/**.h"))
         target:add("files", rela("../ext/glfw/src/*.c"))
@@ -41,7 +41,7 @@ if has_config("lc_enable_imgui") and not has_config("lc_imgui_use_xrepo") then
     })
     on_load(function(target)
         local function rela(p)
-            return path.normalize(path.join(os.scriptdir(), p))
+            return path.relative(path.absolute(p, os.scriptdir()), os.projectdir())
         end
         target:add("headerfiles", rela("../ext/imgui/*.h"), rela("../ext/imgui/backends/*.h"))
         target:add("files", rela("../ext/imgui/*.cpp"), rela("../ext/imgui/backends/imgui_impl_glfw.cpp"))
@@ -77,7 +77,7 @@ _config_project({
 })
 on_load(function(target)
     local function rela(p)
-        return path.normalize(path.join(os.scriptdir(), p))
+        return path.relative(path.absolute(p, os.scriptdir()), os.projectdir())
     end
     target:add("headerfiles", rela("../../include/luisa/gui/**.h"))
     if has_config("lc_glfw_use_xrepo") then
