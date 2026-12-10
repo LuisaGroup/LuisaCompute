@@ -6,7 +6,7 @@ _config_project({
 })
 on_load(function(target)
     local function rela(p)
-        return path.normalize(path.join(os.scriptdir(), p))
+        return path.relative(path.absolute(p, os.scriptdir()), os.projectdir())
     end
     -- NOTE: the bundled submodule directory is src/ext/xxHash (mixed case, as
     -- upstream names it); keep the casing in sync or case-sensitive platforms
@@ -64,7 +64,7 @@ on_load(function(target)
             public = true
         })
     end
-    local marl_path = path.join(os.scriptdir(), "../ext/marl")
+    local marl_path = rela("../ext/marl")
     if (not has_config("lc_external_marl")) and (os.exists(marl_path)) then
         target:add("defines", "MARL_DLL", {
             public = true

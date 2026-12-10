@@ -194,7 +194,7 @@ if has_config("lc_vk_backend") and
         -- (source/opt/build_module.h) instead of going through a whole backend
         -- compile, so it needs the vendored SPIRV-Tools internal headers and
         -- their generated tables.
-        add_includedirs("$(projectdir)/src/ext/SPIRV-Tools/build_generated")
+        add_includedirs("../ext/SPIRV-Tools/build_generated")
     end)
     test_proj("test_spirv_bitfield_peepholes", "unit/ext/test_spirv_bitfield_peepholes.cpp", false, function()
         add_deps("lc-spirv")
@@ -488,7 +488,7 @@ test_proj("test_ast", "unit/ast/test_ast.cpp")
 test_proj("test_ast_basic", "unit/ast/test_ast_basic.cpp")
 test_proj("test_ast_json_serde", "unit/ast/test_ast_json_serde.cpp")
 test_proj("test_builtin_kernel", "unit/ast/test_builtin_kernel.cpp", false, function()
-    add_includedirs("$(projectdir)/src/runtime")
+    add_includedirs("../runtime")
 end)
 test_proj("test_manual_ast", "unit/ast/test_manual_ast.cpp")
 test_proj("test_cooperative_vector", "unit/ast/test_cooperative_vector.cpp")
@@ -647,7 +647,7 @@ end)
 for _, standard in ipairs({20, 23}) do
     test_proj("test_tile_values_cpp" .. standard, "unit/tile/test_tile_values.cpp", false, function()
         add_deps("lc-tile")
-        add_includedirs("$(projectdir)/docs/source/tile")
+        add_includedirs("../../docs/source/tile")
         -- Keep the C++23 compatibility target opt-in on older toolchains.
         if standard == 23 then
             set_default(false)

@@ -207,7 +207,7 @@ on_config(function(target)
     for _, include_dir in ipairs(llvm_include_dirs) do
         target:add("includedirs", include_dir)
     end
-    target:add("includedirs", path.join(os.scriptdir(), ".."), {public = true})
+    target:add("includedirs", path.relative(path.absolute("..", os.scriptdir()), os.projectdir()), {public = true})
     target:add("linkdirs", llvm_libdir, {public = true})
 
     if llvm_glibcxx_abi then

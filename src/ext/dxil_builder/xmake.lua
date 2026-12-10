@@ -52,20 +52,22 @@ on_load(function(target)
               .. "--dxc-root <DXC checkout> --apply-patches`")
     end
     -- xmake resolves add_files()/add_includedirs() in on_load() against the
-    -- *project* directory, so make the sources.lua entries absolute first
-    -- (sources.lua is generated relative to this directory).
+    -- project directory. Resolve sources.lua entries against this directory,
+    -- then emit project-relative paths so junction/real-path invocation does
+    -- not change compiler flags or dependency values.
     local root = os.scriptdir()
-    local function to_abs(list)
+    local function to_project_relative(list)
         local out = {}
         for _, item in ipairs(list) do
-            out[#out + 1] = path.absolute(path.join(root, item))
+            local absolute = path.absolute(path.join(root, item))
+            out[#out + 1] = path.relative(absolute, os.projectdir())
         end
         return out
     end
     -- config/, generated/, vendor/include/,
     -- vendor/include/llvm/llvm_assert, vendor/lib/Support
-    target:add("includedirs", to_abs(srcs.get_includedirs()), {public = false})
-    target:add("files", to_abs(srcs.get_all()))
+    target:add("includedirs", to_project_relative(srcs.get_includedirs()), {public = false})
+    target:add("files", to_project_relative(srcs.get_all()))
     target:add("defines", "DXC_DISABLE_ALLOCATOR_OVERRIDES=1",
                "__STDC_LIMIT_MACROS", "__STDC_CONSTANT_MACROS",
                "__STDC_FORMAT_MACROS", {public = false})
@@ -121,7 +123,7 @@ on_load(function(target)
         -- Hide every LLVM 3.7 / DXC symbol behind the version script and bind
         -- internal references to this copy of them (-Bsymbolic), so an
         -- LLVM 22 in the same process can never interpose.
-        local map_file = path.join(os.scriptdir(), "exports.map")
+        local map_file = path.relative(path.absolute("exports.map", os.scriptdir()), os.projectdir())
         target:add("shflags",
                    "-Wl,--version-script=" .. map_file,
                    "-Wl,--exclude-libs,ALL",

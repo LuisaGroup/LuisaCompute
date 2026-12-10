@@ -1,4 +1,4 @@
-local fallback_xmake_dir = os.scriptdir()
+local fallback_xmake_dir = path.relative(os.scriptdir(), os.projectdir())
 
 -- Resolve the Embree library and binary directories from an installation root.
 -- A standard Embree install exposes lib/ (import libs + shared libs on Linux)

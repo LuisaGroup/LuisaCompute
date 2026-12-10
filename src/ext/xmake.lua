@@ -39,7 +39,7 @@ if not has_config("lc_yyjson_use_xrepo") then
         project_kind = "static"
     })
     on_load(function(target)
-        local src_path = path.join(os.scriptdir(), "yyjson/src")
+        local src_path = path.relative(path.absolute("yyjson/src", os.scriptdir()), os.projectdir())
         target:add("files", path.join(src_path, "yyjson.c"))
         target:add("includedirs", src_path, {
             public = true
@@ -95,7 +95,7 @@ end
 -- Only configured when lc_tile_tirx_bridge is enabled and the submodule is
 -- checked out.
 -- ============================================================================
-local lc_tvm_root = path.join(os.scriptdir(), "tvm")
+local lc_tvm_root = path.relative(path.absolute("tvm", os.scriptdir()), os.projectdir())
 local lc_tirx_root = path.join(lc_tvm_root, "tirx")
 local lc_tvm_enabled = has_config("lc_tile_tirx_bridge") or has_config("lc_tvm_stack")
 if lc_tvm_enabled and os.exists(path.join(lc_tvm_root, "CMakeLists.txt")) then

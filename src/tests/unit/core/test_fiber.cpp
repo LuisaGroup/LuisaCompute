@@ -1,5 +1,7 @@
 // Test for luisa::fiber utilities.
-// Covers: scheduler, event, counter, Future<T>, parallel, async, async_parallel.
+// Covers: scheduler, event, counter, Future<T> (including result lifetime and the
+// ownership hand-over on assignment), parallel, async, async_parallel, and the
+// marl primitives luisa::fiber is built on (Ticket::Queue, bounded/unbounded pools).
 
 #include "ut/ut.hpp"
 
@@ -7,11 +9,47 @@
 #include <luisa/core/fiber.h>
 #include <luisa/core/logging.h>
 
+// The regression tests for marl::Ticket::Queue and the marl pools at the bottom of
+// this file use these headers directly. They are header-only and are always on the
+// include path (marl is a hard dependency of luisa-compute-core), so the same
+// source compiles with and without MARL_USE_SYSTEM_STL.
+#include <marl/pool.h>
+#include <marl/ticket.h>
+
 using namespace boost::ut;
 using namespace boost::ut::literals;
 
 // All fiber tests need a scheduler, so we create one for the process lifetime.
 static luisa::fiber::scheduler global_scheduler;
+
+namespace {
+
+// Counts live instances so a test can tell whether a Future released a result that
+// nobody observed (and must therefore be gone) or kept one alive (because a caller
+// still holds the reference returned by wait()).
+struct TrackedResult {
+    static int constructions;
+    static int destructions;
+    static int alive() { return constructions - destructions; }
+    static void reset() {
+        constructions = 0;
+        destructions = 0;
+    }
+    int value = 0;
+    explicit TrackedResult(int v) : value{v} { ++constructions; }
+    TrackedResult(const TrackedResult &other) : value{other.value} { ++constructions; }
+    TrackedResult(TrackedResult &&other) noexcept : value{other.value} { ++constructions; }
+    TrackedResult &operator=(const TrackedResult &) = default;
+    TrackedResult &operator=(TrackedResult &&) = default;
+    ~TrackedResult() {
+        ++destructions;
+        value = -1;// poison, so a dangling reference is observable
+    }
+};
+int TrackedResult::constructions = 0;
+int TrackedResult::destructions = 0;
+
+}// namespace
 
 // ---- scheduler ----
 
@@ -152,6 +190,165 @@ void reg_future_signal_overwrite() {
     };
 }
 
+// wait() returns a reference to the published result. That reference has to stay
+// valid until the last Future sharing the state is destroyed, even if the state is
+// cleared or signalled again in the meantime; only results that were never handed
+// out may be destroyed as soon as they are replaced.
+void reg_future_result_lifetime() {
+
+    "future_result_reference_stability"_test = [] {
+        TrackedResult::reset();
+        {
+            luisa::fiber::Future<TrackedResult> future;
+            future.signal(1);
+            auto &first = future.wait();
+            expect(first.value == 1_i);
+            expect(&future.wait() == &first) << "wait() must return the same published object";
+
+            future.signal(2);
+            expect(first.value == 1_i) << "a reference from an earlier wait() was invalidated by signal()";
+            auto &second = future.wait();
+            expect(second.value == 2_i);
+            expect(&second != &first) << "signal() must publish a new object";
+
+            future.clear();
+            expect(first.value == 1_i) << "clear() invalidated a reference returned by wait()";
+            expect(second.value == 2_i) << "clear() invalidated a reference returned by wait()";
+            expect(!future.isSignalled());
+            expect(!future.test());
+
+            future.signal(3);
+            expect(first.value == 1_i) << "a later signal() invalidated a reference returned by wait()";
+            expect(second.value == 2_i) << "a later signal() invalidated a reference returned by wait()";
+            expect(future.wait().value == 3_i);
+        }
+        expect(TrackedResult::alive() == 0_i) << "every published result must be released with the future state";
+    };
+
+    "future_unobserved_result_released"_test = [] {
+        TrackedResult::reset();
+        {
+            luisa::fiber::Future<TrackedResult> future;
+            future.signal(1);
+            auto &observed = future.wait();
+            expect(TrackedResult::alive() == 1_i);
+
+            // An unobserved result is released as soon as it is replaced: signalling
+            // (or clearing) without waiting retains O(1) results, only the distinct
+            // results that were actually handed out survive.
+            const auto destroyed_before = TrackedResult::destructions;
+            future.signal(2);
+            future.signal(3);
+            expect(TrackedResult::destructions == destroyed_before + 1)
+                << "only the unobserved result may be destroyed while 2 is replaced by 3";
+            expect(observed.value == 1_i) << "the observed result must still be alive";
+            expect(future.wait().value == 3_i);
+        }
+        expect(TrackedResult::alive() == 0_i);
+    };
+
+    "future_clear_releases_unobserved_result"_test = [] {
+        TrackedResult::reset();
+        {
+            luisa::fiber::Future<TrackedResult> future;
+            future.signal(1);
+            future.clear();
+            expect(TrackedResult::destructions == 1_i) << "clear() must release a result nobody observed";
+            expect(!future.isSignalled());
+        }
+        expect(TrackedResult::alive() == 0_i);
+    };
+
+    // A bounded number of signal() calls without any wait() must not accumulate
+    // results: the state keeps at most the current one.
+    "future_signal_without_wait_stays_bounded"_test = [] {
+        TrackedResult::reset();
+        {
+            luisa::fiber::Future<TrackedResult> future;
+            constexpr int signal_count = 1000;
+            for (int i = 0; i < signal_count; ++i) {
+                future.signal(i);
+            }
+            expect(TrackedResult::alive() == 1_i)
+                << "signal() without wait() retained " << TrackedResult::alive() << " results";
+            expect(future.wait().value == signal_count - 1) << "the last signalled value must be published";
+        }
+        expect(TrackedResult::alive() == 0_i);
+    };
+
+    "future_assignment_shares_state"_test = [] {
+        luisa::fiber::Future<int> a;
+        luisa::fiber::Future<int> b;
+        a.signal(1);
+        b.signal(2);
+
+        a = b;// copy assignment: both futures now share b's state
+        expect(a.wait() == 2_i) << "copy assignment must adopt the source state";
+        expect(&a.wait() == &b.wait()) << "assigned futures must share the published state";
+
+        luisa::fiber::Future<int> c;
+        c = std::move(b);// move assignment
+        expect(c.wait() == 2_i) << "move assignment must adopt the source state";
+
+        a = luisa::fiber::Future<int>();// assigning a fresh future rebinds the state
+        expect(!a.isSignalled());
+        a.signal(3);
+        expect(a.wait() == 3_i) << "a rebinding future must be usable again";
+    };
+}
+
+// marl::Ticket::Queue and the marl pools are the primitives behind luisa::fiber.
+// The checks below are single-threaded: they only exercise the ownership and
+// ordering contracts (no cross-thread hand-over), so they cannot be flaky.
+void reg_marl_ticket_queue() {
+
+    "marl_ticket_queue_take_zero"_test = [] {
+        marl::Ticket::Queue queue;
+        int calls = 0;
+        queue.take(0, [&](marl::Ticket &&) { ++calls; });
+        expect(calls == 0) << "take(0) must not invoke the callback";
+
+        // the queue must still be usable and ordered after a zero-count take
+        auto first = queue.take();
+        auto second = queue.take();
+        first.wait();// the head ticket is already in the called state
+        first.done();// done() on the head calls the next ticket
+        second.wait();
+        int dropped = 0;
+        queue.take(3, [&](marl::Ticket &&) { ++dropped; });// immediate drops (implicit done)
+        expect(dropped == 3) << "take(n) must invoke the callback once per ticket";
+        second.done();
+    };
+}
+
+void reg_marl_pool_immediate_drop() {
+
+    "marl_pool_immediate_drop"_test = [] {
+        // Dropping the loan inside the callback returns the item to the pool while
+        // borrow() would otherwise hold the pool's own mutex (self-deadlock).
+        marl::UnboundedPool<int> unbounded;
+        int calls = 0;
+        unbounded.borrow(4, [&](marl::Loan<int> &&) { ++calls; });
+        expect(calls == 4) << "UnboundedPool::borrow() self-deadlocked or skipped an item";
+        calls = 0;
+        unbounded.borrow(4, [&](marl::Loan<int> &&loan) { *loan = calls++; });
+        expect(calls == 4) << "the pool must be reusable after immediate drops";
+
+        marl::BoundedPool<int, 4> bounded;
+        calls = 0;
+        bounded.borrow(4, [&](marl::Loan<int> &&) { ++calls; });
+        bounded.borrow(4, [&](marl::Loan<int> &&) { ++calls; });
+        expect(calls == 8) << "BoundedPool::borrow() self-deadlocked or skipped an item";
+
+        // Preserve policy: items keep their state across immediate drops
+        marl::BoundedPool<int, 2, marl::PoolPolicy::Preserve> preserve;
+        preserve.borrow(2, [](marl::Loan<int> &&loan) { *loan = 7; });
+        int sum = 0;
+        preserve.borrow(2, [&](marl::Loan<int> &&loan) { sum += *loan; });
+        expect(sum == 14) << "Preserve items lost their state across an immediate drop";
+    };
+}
+
 void reg_async_void() {
 
     "async_void_return"_test = [] {
@@ -253,6 +450,7 @@ int main(int argc, char *argv[]) {
     reg_future_async();
     reg_future_clear();
     reg_future_signal_overwrite();
+    reg_future_result_lifetime();
     reg_async_void();
     reg_parallel_basic();
     reg_parallel_single_job();
@@ -260,5 +458,7 @@ int main(int argc, char *argv[]) {
     reg_parallel_range();
     reg_async_parallel();
     reg_async_parallel_with_counter();
+    reg_marl_ticket_queue();
+    reg_marl_pool_immediate_drop();
     return 0;
 }
