@@ -471,12 +471,16 @@ struct DStorageCapabilities {
     ///
     /// Appended and defaulted to `false`, because a forced `HostStaged` request
     /// must never be silently served by another route: DX has no staged upload
-    /// path at all, CUDA's bounded positional-read ring is not implemented yet,
-    /// and Metal/Metal4 have no upload ring either.  Vulkan's existing
-    /// transfer/staging route is exactly the documented host-staged path, so it
-    /// reports `true`.  `dstorage_stream_option_error(option, capabilities)`
-    /// rejects a forced upload `HostStaged` on every backend that leaves this
-    /// `false`.
+    /// path at all and Metal/Metal4 have no upload ring either.  Vulkan's existing
+    /// transfer/staging route is exactly the documented host-staged path, and
+    /// CUDA's bounded positional-reader/H2D ring (`CUDADStorageUploadEngine`) is
+    /// the staged upload route of that backend, so both report `true`.  A backend
+    /// that implements the ring only lazily still reports `true`: the capability is
+    /// about the route, not about staging memory that a `Legacy` stream never pins
+    /// (CUDA creates the ring eagerly exactly when `HostStaged` is forced, and
+    /// rejects the stream creation if it cannot).  `dstorage_stream_option_error(
+    /// option, capabilities)` rejects a forced upload `HostStaged` on every backend
+    /// that leaves this `false`.
     bool supports_upload_host_staged_io{false};
 };
 
@@ -489,12 +493,11 @@ struct DStorageCapabilities {
 /// `require_hardware_direct_io` on the selected direction is rejected unless the
 /// backend reports the matching capability.  On top of that, a forced upload
 /// `HostStaged` request needs `supports_upload_host_staged_io`: DX has no staged
-/// upload path and CUDA's bounded positional-read ring is not implemented yet, so
-/// such a request must fail closed instead of being served by the backend's
-/// normal (native/mmap) route.  `Auto`, `Legacy`, download `HostStaged` and the
-/// download geometry fields need no generic capability: they select a documented
-/// staging path that a download-capable backend must provide.  A backend still
-/// repeats its own checks at dispatch, because validation is optional.
+/// upload path, so such a request must fail closed instead of being served by the
+/// backend's normal (native/mmap) route.  `Auto`, `Legacy`, download `HostStaged`
+/// and the download geometry fields need no generic capability: they select a
+/// documented staging path that a download-capable backend must provide.  A backend
+/// still repeats its own checks at dispatch, because validation is optional.
 [[nodiscard]] constexpr luisa::string_view dstorage_stream_option_error(
     const DStorageStreamOption &option, const DStorageCapabilities &caps) noexcept {
     if (auto self = dstorage_stream_option_error(option); !self.empty()) {
@@ -770,8 +773,11 @@ bool native_download_stream_registered{false};
       /// Bytes of the *upload* staging ring this stream actually allocated
       /// (`0` when the backend has no upload ring - i.e. on a download stream,
       /// whose readback ring is reported through
-      /// `effective_download_staging_buffer_size` - or does not report it).  This
-      /// is the geometry a `DStorageConfig::staging_buffer_size` /
+      /// `effective_download_staging_buffer_size` - or does not report it, and also
+      /// while a backend that creates its upload ring lazily has not created it
+      /// yet: CUDA only pins staging for a `Legacy`/`Auto` stream once a positional
+      /// (streaming) read needs it, and eagerly for a forced `HostStaged` stream).
+      /// This is the geometry a `DStorageConfig::staging_buffer_size` /
       /// `DStorageStreamOption::staging_buffer_size` resolves to, i.e. the value a
       /// caller can compare against its request.
       ///

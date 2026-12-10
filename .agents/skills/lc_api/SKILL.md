@@ -1761,105 +1761,262 @@ stream << std::move(launcher).build(thread_count) << synchronize();
 
 ### Direct Storage (`DStorageExt`)
 
-Streams file-system reads (and reads from pinned host memory) directly into buffers, textures
-and raw memory, bypassing the regular upload path. Header:
-`include/luisa/backends/ext/dstorage_ext.hpp` (interface in `dstorage_ext_interface.h`,
-command in `dstorage_cmd.h`).
+Moves bytes between the file system / pinned host memory and the GPU without going
+through the ordinary upload commands, in **two independent directions**. Headers:
+`include/luisa/backends/ext/dstorage_ext.hpp` (interface in
+`dstorage_ext_interface.h`, commands in `dstorage_cmd.h`, the shared write planner
+in `dstorage_write_plan.h`).
 
 ```cpp
 #include <luisa/backends/ext/dstorage_ext.hpp>
-
-auto *ext = device.extension<DStorageExt>();          // nullptr on backends without it
+auto *ext = device.extension<DStorageExt>();          // nullptr without the extension
 if (ext == nullptr) { return; }
+auto caps = ext->query_capabilities();                // probe, never guess
 
-DStorageStreamOption option;
-option.source = DStorageStreamSource::AnySource;       // FileSource | MemorySource | AnySource
-option.staging_buffer_size = 4ull * 1024ull * 1024ull; // process-global hint on DX
-auto dstream = ext->create_stream(option);             // StreamTag::CUSTOM stream
+// One stream per direction; a stream accepts exactly one direction's commands.
+auto upload = ext->create_stream(DStorageStreamOption{
+    .source = DStorageStreamSource::FileSource,       // FileSource | MemorySource | AnySource
+    .type = DStorageStreamType::Upload});             // default
+auto download = ext->create_stream(DStorageStreamOption{
+    .type = DStorageStreamType::Download,             // needs caps.supports_download
+    .download_file_io_mode = DStorageFileIOMode::Auto});
 
-auto file = ext->open_file("data.bin");                // RAII: closes on scope exit
-if (!file) { /* invalid path / empty file */ }
+auto file = ext->open_file("data.bin");               // read-only, RAII
+if (!file) { /* missing / unreadable / empty file */ }
 auto buffer = device.create_buffer<uint8_t>(file.size_bytes());
-dstream << file.copy_to(buffer) << synchronize();      // file -> buffer
-dstream << file.view(1024u, 512u).copy_to(buffer.view(0u, 512u)) << synchronize();
+upload << file.copy_to(buffer) << synchronize();      // file -> device (read command)
 
-auto image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(w, h));
-dstream << file.copy_to(image) << synchronize();       // file -> image (pitch-aligned source)
-dstream << file.view().copy_to(image, uint2{32u, 16u}, uint2{64u, 48u}, 0u) << synchronize();
-
-auto host = luisa::vector<uint8_t>(n);
-auto pinned = ext->pin_memory(host.data(), host.size_bytes());
-dstream << pinned.copy_to(buffer) << synchronize();    // pinned host memory -> buffer
-dstream << pinned.copy_to(out.data(), out.size()) << synchronize(); // -> raw memory
-
-luisa::vector<std::byte> compressed;
-if (ext->supports_compression(DStorageCompression::GDeflate)) {
-    ext->compress(src.data(), src.size(), DStorageCompression::GDeflate,
-                  DStorageCompressionQuality::Default, compressed);
-}
-dstream << compressed_file.copy_to(image, DStorageCompression::GDeflate) << synchronize();
+auto out = ext->create_file("out.bin", file.size_bytes());            // writable, exact size (0 = grow/append output)
+download << DStorageDeviceView{buffer}.copy_to(out.view()) << synchronize();  // fixed write
 ```
 
-* **Command flow**: `copy_to(...)` does not submit anything; it manufactures a
-  `DStorageReadCommand` (a `CustomCommand`, UUID `CustomCommandUUID::DSTORAGE_READ`) that is
-  appended to the stream with `<<`. `dstream << read << synchronize()` blocks until the transfer
-  is done; `dstream << event.signal(v)` / `other_stream << event.wait(v)` order it against other
-  streams. A DStorage stream only accepts DStorage commands.
-* **Source layout contract** (see the header of `dstorage_cmd.h`):
-  * Buffer / raw-memory destinations take contiguous source bytes from `source.offset_bytes`; the
-    transfer size is `min(source size, destination size)` and is **clamped at construction**, so a
-    short file view can never read past the end of the source.
-  * Texture destinations require the source rows to be padded to a 256-byte pitch
-    (`D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`): use
-    `dstorage_texture_row_pitch(storage, width)` and `dstorage_texture_source_size(storage, size)`
-    (free functions in `dstorage_ext.hpp`) to lay data out. `TextureRequest::storage` makes the
-    request self-describing. The VK fallback repacks the padded rows into the tightly packed rows
-    its upload path needs; DX/CUDA read the padded source directly.
-  * Compressed requests are *not* byte-sliceable: the whole compressed blob is one request and
-    `UncompressedSize` is the copyable footprint of the destination (the pitch-aligned size for
-    textures). DX requires `UncompressedSize <= staging_buffer_size`.
-* **`DStorageFile` / `DStorageFileView`**: `view(offset)` / `view(offset, size)` / `subview(...)`
-  are zero-copy windows (`offset == size_bytes` and zero-size views are legal). `size_bytes()`
-  round-trips through `open_file`. `pin_memory` returns a `DStorageFile` with tag
-  `DSTORAGE_PINNED_MEMORY` whose handle is whatever `pin_host_memory` returned - the value is
-  **opaque and backend-private** (DX and the VK fallback use the raw host pointer, CUDA/Metal use
-  an internal object), so never interpret it.
-* **Staging buffer**: DirectStorage applies `IDStorageFactory::SetStagingBufferSize` once,
-  process-globally, before the first queue exists. The first stream decides; a later stream asking
-  for a different size is ignored with a warning. Requests larger than the applied size are split
-  transparently (buffers/memory) or rejected with a clear error (compressed requests). The VK
-  fallback stages through host memory and has no such limit.
-* **Backend support matrix**:
+#### Directions and streams
 
-  | backend | implementation | Notes |
-  |---|---|---|
-  | `dx` | real DirectStorage (`IDStorageQueue2`), one native queue per source type | requires `dstorage.dll`/`dstoragecore.dll` next to the app; GDeflate is the only compressor |
-  | `vk` | host-staged fallback on an internal `COPY` stream (`src/backends/vk/dstorage_ext.cpp`) | reads are synchronous on the dispatching thread, then uploaded with normal commands; `None` compression only |
-  | `cuda` | mapped files + `cuMemHostRegister`-pinned host memory | `nvcomp` compressors when `LUISA_COMPUTE_ENABLE_NVCOMP` |
-  | `metal` | MTLIO | `None` and the Apple compression codecs |
+* `DStorageStreamType` has exactly two values. `Upload` takes the read commands
+  (`DStorageReadCommand` / `DStorageReadBatchCommand`); `Download` takes the write
+  commands (`DStorageWriteCommand` / `DStorageWriteBatchCommand`). A command of the
+  wrong direction is rejected twice, and only one of the two rejections is
+  unconditional:
+  - with validation enabled, the validation layer does not register the other
+    direction's custom UUIDs on that stream: a fatal
+    `"... do not support function \"Custom\""` diagnostic;
+  - every backend re-checks the direction at dispatch, because validation is
+    optional.  DX reports the misuse through its stream error path, i.e. it is
+    *recoverable* once a `DStorageErrorCallback` is installed (the callback sees
+    `DStorageErrorCode::Unsupported`) and *fail-loud/fatal* without one.  A caller
+    that wants an observable error must install the callback; the child-process
+    cases of `test_dstorage_download` deliberately do not install one, so what
+    they observe is exactly the no-callback, fail-loud contract.
+* Ordering between the two directions is explicit: `event.signal(v)` on the
+  producing stream, `event.wait(v)` on the consuming one, or `synchronize()`. The
+  CUDA `Event` implementation needs a Vulkan ICD for the same physical device, so
+  hosts without one must use `synchronize()`.  (The device tests skip the
+  event-only section in their own code; that is a test switch, not a backend control.)
+* `create_stream()` fails closed in the frontend for a `Download` request when
+  `DStorageCapabilities::supports_download` is false, for an out-of-range
+  `DStorageStreamType`, and for every forced route the backend cannot honour. Use
+  `DStorageCapabilities::supports_download` / `DStorageExt::supports_stream_type()`
+  to *probe* without risking a fatal diagnostic.
+* Upload file route: `DStorageStreamOption::upload_file_io_mode`
+  (`Legacy` default / `Auto` / `Native` / `HostStaged`); download file route:
+  `download_file_io_mode` (`Auto` / `Native` / `HostStaged`). Geometry knobs:
+  `download_staging_buffer_size`, `download_queue_capacity`, `download_chunk_size`,
+  `download_ring_slots`, `page_aligned_io`, `require_hardware_direct_io`.
+* The same-stream/global hints of the upload phase keep their old meaning:
+  `staging_buffer_size` is process-global on DX (latched by the first
+  `create_stream()`), `supports_hdd` latches the spinning-disk profile, and
+  `DStorageExt::configure()` must run before the first stream/file.
 
-  `supports_compression(algorithm)` is the capability probe (forwarded through the validation
-  layer); `compress()` fails loudly for everything else instead of silently producing garbage.
-* **Not supported** (reported, never silently ignored): sparse-texture/tile destinations,
-  custom decompression queues, `CancelRequestsWithTag`.
-  * **Linux / WSL notes**:
-    * `LUISA_CUDA_DSTORAGE_FILE_REGISTER` (`auto` default / `1` / `0`) decides whether the CUDA
-      backend hands a mapped file to `cuMemHostRegister` for zero-copy device reads. `auto`
-      enables it everywhere except WSL2, where the paravirtualized driver spins forever *inside*
-      that call when the file's page-cache pages are large folios (which any large sequential
-      write leaves behind) - a hang no return-code check can recover from. With registration off
-      the file stays mapped and reads are served with `cuMemcpyHtoDAsync` from the mapping, so the
-      same bytes move through one extra DMA. `LUISA_CUDA_DSTORAGE_FILE_REGISTER=1` forces the
-      zero-copy path on a host whose driver handles it.
-    * The CUDA backend implements `Event`/`TimelineEvent` with Vulkan timeline semaphores, so it
-      needs a Vulkan ICD for the *same* physical device (`create_event()` aborts otherwise; WSL2
-      ships no NVIDIA Vulkan ICD). On such a host run the test with
-      `LUISA_DSTORAGE_SKIP_EVENT_SYNC=1` to skip only the device-only Event section; everything
-      else (file/pinned -> buffer, image, volume and raw memory) runs normally.
-* See `examples/extension/dstorage.cpp` for a runnable demo (`dx`/`vk`/`cuda`) and
-  `src/tests/integration/runtime/test_dstorage.cpp` for the coverage test
+#### Files: access, fixed views, growth, appends
+
+* `open_file(path)` is the legacy **read-only** open; it still rejects a 0-byte
+  file. `open_file(path, DStorageFileOpenOption{.access = ...})` may request
+  `WriteOnly`/`ReadWrite`, and `create_file(path, size, option)` truncates/creates a
+  writable handle (`create_file(path, 0)` is the way to start an append output).
+  The *granted* access (`FileCreationInfo::access`) is authoritative; a grant that
+  does not cover the request closes the handle instead of widening it.
+* `DStorageFileView` (`view(offset)`, `view(offset, size)`, `subview(...)`) is an
+  **immutable snapshot** of a committed range: a fixed write
+  (`DStorageDeviceView{...}.copy_to(file.view())`) writes inside it, never grows the
+  file, and rejects a short destination (a fixed destination is never truncated).
+  A read view created before a growth keeps its old bounds; a view created after the
+  completion event sees the new committed size.
+* `DStorageFile::size_bytes()` is the **committed** logical size;
+  `reserved_size_bytes()` is the reservation frontier (reserved bytes are not
+  readable through new views until they commit). `copy_from(offset, source)` is a
+  positioned **grow**: it reserves `max(frontier, required)`, zero-fills the gap it
+  exposes, and commits the new frontier. `append_from(source)` reserves at
+  submission time and returns `DStorageAppendRequest{command, receipt}`.
+* `DStorageAppendReceipt`: `pending()` before submission, `reserved()/offset_bytes()`
+  after the backend reserved the range, `complete()/committed_size()` only once the
+  ordered event / `synchronize()` passed. A receipt is reserved at most once and
+  reaches one terminal state; a growth failure poisons the handle
+  (`DStorageFile::growth_failed()`), after which further growth/append fails closed
+  while the committed prefix stays valid.
+* A command keeps the handle's shared `DStorageFileControl` alive, so destroying
+  every `DStorageFile` wrapper right after dispatch is safe; a manually built file
+  destination without that control block is fail-closed
+  (`DStorageWriteCommand::has_file_control()`).
+
+#### Textures, mips and sparse tiles
+
+* Texture sources use the pitch contract in `dstorage_cmd.h`:
+  `DStorageTextureLayout::RowPitchAligned256` (default, D3D12 pitch alignment, the
+  zero-copy DX route), `Tight` (no padding) or `Custom` (`row_pitch_bytes` /
+  `slice_pitch_bytes`; 0 means tight). Helpers: `dstorage_texture_row_pitch`,
+  `dstorage_texture_tight_row_pitch`, `dstorage_texture_row_count`,
+  `dstorage_texture_source_size`, `dstorage_multi_subresource_source_size`,
+  `dstorage_texture_block_size` (BC/ASTC block rows),
+  `dstorage_image_transfer_granularity_is_legal` (Vulkan
+  `minImageTransferGranularity`). Texture **download** padding is always zero.
+* `DStorageDeviceView::mips(texture, first_level, level_count, layout)` packs a mip
+  chain back to back; `DStorageDeviceView::tiles(image_or_volume, tile_offset,
+  tile_count, level)` addresses a box of the resource's **tile grid**.
+* Sparse output is the *resource's own* packed layout: x fastest, then y, then z,
+  every tile stored at `DStorageSparseTileLayout::tile_size_bytes` (64 KiB on DX,
+  the driver-reported sparse block size on Vulkan - never assume 64 KiB) with row
+  `r` at the native tile-shape pitch and every byte outside the clipped extent
+  zeroed. Keep `sparse_layout()` next to the bytes: the raw output has no header and
+  is **not** a cross-backend file format. Every requested tile must be resident and
+  mapped for the whole copy (map/bind with a `SparseCommandList` before the
+  download); an unmapped tile is an error, never silently zero. CUDA has no sparse
+  resources: it reports `supports_sparse_download == false` and rejects a sparse
+  request instead of emulating one.
+
+#### Capability / support matrix (query, do not assume)
+
+| backend | upload | download | file route | sparse download | host destinations |
+|---|---|---|---|---|---|
+| `dx` | native `IDStorageQueue2` (needs `dstorage.dll`/`dstoragecore.dll`) | D3D12 COPY queue + Win32 writer, no DirectStorage runtime needed | staged (no native file write; `supports_native_file_download == false`) | yes (`CopyTiles`), 64 KiB tiles | owned readback + staged raw/pinned |
+| `vk` | host-staged transfer on an internal COPY stream | readback ring + worker, `LUISA_VK_DSTORAGE_*` knobs | staged; optional `VK_EXT_external_memory_host` import | yes, driver tile size | owned host-visible buffer, imported pinned/raw |
+| `cuda` | **legacy** mmap/pinning/positional-read (+nvCOMP) by default; opt-in `HostStaged` positional-reader ring | staged D2H ring + positional writes | staged; **no cuFile in this SDK** | no | `cuMemHostAlloc` owned + pinned/raw |
+| `metal` | MTLIO | not supported | - | no | - |
+
+`supports_native_file_upload` / `supports_native_file_download` /
+`download_hardware_direct_io` / `upload_hardware_direct_io` are `false` on every
+backend of this SDK, so a stream that forces `DStorageFileIOMode::Native` or
+`require_hardware_direct_io` is rejected by `create_stream()` (fail closed, never
+silently served by the staged path). Forcing upload `HostStaged` is only legal on a
+backend that reports `supports_upload_host_staged_io` (Vulkan's transfer route, and
+CUDA's bounded positional-reader/pinned-H2D ring); DX has no staged upload path and
+rejects the request.
+
+Forced CUDA `HostStaged` (`upload_file_io_mode = DStorageUploadFileIOMode::HostStaged`,
+`supports_upload_host_staged_io == true`) is served by the bounded positional-reader /
+pinned-H2D ring for every **uncompressed** file request. Requests that ring cannot serve
+correctly are *rejected at dispatch*, never silently re-routed to the legacy mmap path:
+a **compressed** (nvCOMP) file read and a sparse-tile request are the documented
+rejections. So `--upload-mode host-staged` on CUDA is a real A/B of the ring only for
+uncompressed reads; keep the compressed cases on the `Legacy`/`Auto` route.
+
+The CUDA upload ring is **lazy**: stream creation only resolves and bounds the geometry,
+so a `Legacy` / `Auto` stream whose files keep their mapping pins nothing and starts no
+thread. `query_stream_info()` therefore reports the ring through the *upload* fields -
+`effective_staging_buffer_size` is the pinned staging the stream actually allocated, i.e.
+`0` until the ring exists, and `effective_io_threads` is the configured reader-pool size -
+while the download fields stay `0` on an upload stream. A forced `HostStaged` stream is
+the one case that creates the ring eagerly, because it promises never to take the legacy
+route. Do not read a `0` staging size as "no staging"; it means "not created yet".
+CUDA keeps `Legacy` as its **default and rollback** upload route (mmap/pinning plus
+positional reads, nvCOMP unchanged): only an explicit `upload_file_io_mode = Auto`
+(measured choice) or `HostStaged` (forced positional-reader ring) leaves it, and no native
+cuFile route exists in this SDK. Files that cannot be mapped keep working through the
+positional path, so switching the mode never changes the bytes, only the route.
+
+#### Reporting, errors and flow control
+
+* `query_capabilities()`, `query_stream_info(stream)` (direction, native
+  registration, effective download ring/chunk/budget/queue geometry, io threads) and
+  `query_file_info(file)` (access, committed/reserved size, `growth_failed`, the
+  *selected* per-direction route, hardware-direct flags, alignments,
+  `route_limited_by_mapping_coherence`) are the public reports - prefer them to
+  inferring a route from the option you passed.
+  `query_file_info()` is a **per-file backend report**: the backend may select a
+  different route per file, and a stream that was forced onto a route does not relabel
+  every handle it serves. There is no "per-stream forced route" getter, so keep the
+  *requested* stream mode and the *reported* file route apart in diagnostics and
+  benchmarks, and never call `query_file_info()` on a pinned/owned `MemorySource` - it
+  is a file query and those handles have no file route.
+  `query_queue_status(stream)` reports the live backlog
+  (`pending_requests` / `available_slots` / `pending_bytes`); sample it when it means
+  something (e.g. after the last submission of a measurement) instead of treating it as
+  a per-stage timing.
+* `set_error_callback(stream, cb)` makes recoverable I/O/decompression/cancellation
+  failures non-fatal (`DStorageErrorRecord{code, failure_count,
+  native_error_code, cancellation_tag, message}`); without a callback a rejected
+  request is fail-loud. A *contract* error (wrong direction, illegal growth,
+  destination not writable, sparse unsupported) stays fatal even with a callback.
+  `poll_last_error()`, `cancel_requests(stream, mask, value)` and
+  `query_queue_status()` complete the flow-control surface.
+* `DStorageErrorCode` (Ok/FileNotFound/OutOfRange/IoError/DecompressionError/
+  QueueOverflow/Cancelled/Unsupported/DeviceError) is backend independent.
+
+#### Host memory
+
+* `pin_memory(void *, size)` is `Bidirectional` (may be a download destination);
+  `pin_memory(const void *, size)` is `Upload`/`ReadOnly` and stays upload-only -
+  using it as a write destination is a frontend assert.
+* `allocate_host_memory(size, DStorageHostMemoryOption{.usage = ...})` is a
+  backend-owned DMA range (`Download` for download destinations, `Upload` for
+  memory sources, `Bidirectional` for both); `supports_host_allocation` gates it.
+  A raw `void *` destination is staged by the backend and must stay alive and
+  unmodified until the ordered completion.
+
+#### Compression
+
+`supports_compression(algorithm)` is the probe (`None` always works; DX advertises
+GDeflate only, CUDA adds the nvCOMP codecs when built with
+`LUISA_COMPUTE_ENABLE_NVCOMP`, Vulkan ships the CPU GDeflate codec).
+`compress()` / `create_compressor()` produce the payload; a read request with
+`DStorageCompression` is one indivisible blob (no byte slicing), and an unsupported
+codec fails loudly instead of producing garbage.
+
+#### Environment / performance controls
+
+* `LUISA_VK_DSTORAGE_DIRECT` (=0 keeps the COPY-stream engine instead of submitting
+  straight to the transfer queue), `LUISA_VK_DSTORAGE_HOST_MARKER`,
+  `LUISA_VK_DSTORAGE_HOST_IMPORT`, `LUISA_VK_DSTORAGE_STAGING_MEM`
+  (`upload|wc|cached|auto`), `LUISA_VK_DSTORAGE_SLOT_KB` (256..16384),
+  `LUISA_VK_DSTORAGE_RING_SLOTS` (2..16), `LUISA_VK_DSTORAGE_COPY_THREADS`,
+  `LUISA_VK_DSTORAGE_PARALLEL_KB`, `LUISA_VK_DSTORAGE_SYNC_SPIN_US`,
+  `LUISA_VK_DSTORAGE_FAULT_STAGE` (fault injection).
+* `LUISA_CUDA_DSTORAGE_FILE_REGISTER` (`auto`/`1`/`0`) selects the CUDA legacy
+  zero-copy `cuMemHostRegister` upload path; `auto` disables it on WSL2, where the
+  call hangs inside the paravirtualized driver. Never change it to make a failure
+  disappear - it only selects a byte-identical slower route.
+* `LUISA_DX_DSTORAGE_DOWNLOAD_ONLY_NO_DLL=1` proves the DX download route needs no
+  DirectStorage runtime; `LUISA_DX_DSTORAGE_HOST_DELAY_MS`,
+  `LUISA_DX_DSTORAGE_IO_DELAY_MS`/`..._IO_DELAY_FILE` and
+  `LUISA_DX_DSTORAGE_FAULT_STAGE` inject publication/I/O delays and stage faults.
+* Stream-level knobs (preferred over env vars): `download_staging_buffer_size`,
+  `download_ring_slots`, `download_chunk_size`, `download_queue_capacity`,
+  `DStorageConfig::io_threads`, `DStorageConfig::native_io`.
+
+#### Runnable examples and coverage
+
+* `tutorials/12_dstorage/main.cpp` - both directions end to end: separate
+  upload/download streams, buffer -> owned/raw host, fixed/growing/append file
+  output with receipts, a download -> upload round trip and a capability-guarded
+  sparse-tile download. Run `tutorial_12_dstorage dx|vk|cuda [--keep-files]`
+  (`fallback` has no `DStorageExt` and exits with a message).
+* `src/tests/integration/runtime/test_dstorage.cpp` - upload/API coverage
   (`test_dstorage dx|vk|cuda [--validation]`).
-
+* `src/tests/integration/runtime/test_dstorage_download.cpp` - the whole download
+  matrix plus a fail-closed child-process matrix (`--negative <case>`, spawned by
+  the parent with and without `--validation`).
+* `src/tests/benchmark/benchmark_dstorage.cpp` -
+  `benchmark_dstorage cuda|dx|vk [--direction upload|download|both] [--csv PATH]`
+  reuses the 20 upload cases and adds device -> host workloads with a truthful
+  route/geometry CSV.
+* Pass `--validation` to the two integration binaries to run them through the
+  validation layer; unlike `LUISA_ENABLE_VALIDATION` (which only affects
+  `Context::create_device`'s environment-reading overload), the flag selects the
+  explicit `create_device(argv[1], config, true)` overload the tests use. The flag
+  is also forwarded to every child process of the negative matrix.  Known blocker: the
+  *device* part of `test_dstorage_download` currently aborts under `--validation`
+  (`Type Stream instance not found.` on dx/vk, `custom-stream "un-named" do not support
+  function "Copy"` on cuda) - the child matrix itself already runs both modes, but do not
+  read a validated *suite* pass out of it until that is fixed.
 
 ### Complete Runtime Example
 
@@ -1943,8 +2100,8 @@ stream << buf.copy_to(luisa::span{host_data}) << synchronize();
 | `luisa/runtime/rtx/ray.h` | Ray, hit types |
 | `luisa/runtime/raster/raster_shader.h` | RasterShader |
 | `luisa/runtime/raster/raster_scene.h` | RasterMesh, VertexBufferView |
-| `luisa/backends/ext/dstorage_ext.hpp` | DStorageExt, DStorageFile, DStorageFileView |
-| `luisa/backends/ext/dstorage_cmd.h` | DStorageReadCommand, source-layout helpers |
+| `luisa/backends/ext/dstorage_ext.hpp` | DStorageExt, DStorageFile, DStorageFileView, DStorageHostMemory, DStorageDeviceView, DStorageAppendReceipt |
+| `luisa/backends/ext/dstorage_cmd.h` | DStorageReadCommand/DStorageWriteCommand (+ batch forms), source-layout helpers, sparse-tile layout |
 
 ## VSTL: Containers and Utilities
 

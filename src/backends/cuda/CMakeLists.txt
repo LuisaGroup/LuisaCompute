@@ -110,6 +110,7 @@ if (CUDAToolkit_FOUND)
             extensions/cuda_pinned_memory.cpp extensions/cuda_pinned_memory.h
             extensions/cuda_accel_archive_ext.cpp extensions/cuda_accel_archive_ext.h extensions/cuda_accel_archive_codec.h
             extensions/cuda_dstorage.cpp extensions/cuda_dstorage.h
+            extensions/cuda_dstorage_upload_engine.h
             extensions/cuda_denoiser.cpp extensions/cuda_denoiser.h
             extensions/cuda_graph_ext.cpp extensions/cuda_graph_ext.h
             extensions/cuda_pdl_stream.cpp extensions/cuda_pdl_stream.h)

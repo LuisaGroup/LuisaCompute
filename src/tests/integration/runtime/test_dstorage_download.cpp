@@ -13,15 +13,21 @@
 // 7. texture -> file with the `Tight`/`RowPitchAligned256`/`Custom` layouts,
 //    mip chains, block-compressed edge clipping and sparse tiles
 // 8. payload-before-event ordering (`stream << write << event.signal`)
-// 9. negative capability checks (forced `Native` download stream)
+// 9. negative capability checks (forced `Native`/hardware-direct stream options,
+//    fixed-view/growth/receipt contract asserts) and the fail-closed child-process
+//    matrix that observes every one of them as a non-zero exit plus its documented
+//    diagnostic
 //
 // Backends without download support skip the device part after pinning the
 // documented "no download" capability.  A few rows describe a contract that only
 // one backend's stream object can express (mixed-direction commands on CUDA,
 // the sparse residency registry on Vulkan, the runtime-DLL fault injection on
 // Vulkan); they stay gated to that backend.  On DirectX, a mixed-direction
-// command is a fatal direction violation by design, and a sparse unmap while a
-// download is in flight is rejected fail-closed instead of being serialized.
+// command is a direction violation by design: the download engine reports it through
+// the stream error path, i.e. recoverable once a `DStorageErrorCallback` is installed
+// and fail-loud (fatal) without one - which is what the child-process cases observe.
+// A sparse unmap while a download is in flight is rejected fail-closed instead of
+// being serialized.
 
 #include "ut/ut.hpp"
 #include "test_device.h"
@@ -34,6 +40,9 @@
 #include <limits>
 #include <memory>
 #include <thread>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #if defined(_WIN32)
 #include <malloc.h>
 #define NOMINMAX
@@ -135,6 +144,464 @@ void write_host_file_range(luisa::filesystem::path const &path, size_t offset,
                                luisa::span<const uint8_t> b) noexcept {
     return a.size() == b.size() &&
            (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed boundary (observed from a child process)
+// ---------------------------------------------------------------------------
+// Every case below terminates the process, and each one for a *documented* reason:
+//  * a wrong-direction command reaches an `LUISA_ERROR` in the validation layer
+//    (when it is enabled) or in the backend that re-checks the direction (because
+//    validation is optional);
+//  * an unsupported forced route hits the generic `create_stream()` guard;
+//  * an access/growth/receipt violation hits a frontend `LUISA_ASSERT` while the
+//    request is being manufactured.  `LUISA_ASSERT` is not compiled out in release
+//    builds (unlike `LUISA_DEBUG_ASSERT`), so those cases are portable and do not
+//    depend on the build mode - they are still only claimed where the frontend really
+//    asserts instead of returning a recoverable error.
+// A process cannot testify about its own abort, so the parent spawns this binary
+// again with `--negative <case>` and checks the exit status plus the documented
+// diagnostic.
+//
+// The child deliberately installs *no* error callback.  That is what makes the
+// observation meaningful: `DStorageErrorCallback` is exactly the opt-in that turns a
+// recoverable request/I-O failure into a *report*.  On DX the download engine reports
+// a read submitted to a Download stream through that path, i.e. it is recoverable
+// *with* a callback and fail-loud without one; the child observes the latter.  Nothing
+// here converts a recoverable failure into an expected abort.
+//
+// `--validation` is forwarded when the parent runs with it: the same misuse must be
+// rejected with *and* without the validation layer, and the two layers print
+// different (each documented) diagnostics.
+constexpr auto kNegativeFlag = "--negative";
+
+/// Absolute path of this process's own executable, resolved in `main()` before the
+/// negative matrix runs.
+///
+/// The child is spawned through `system()`, i.e. through a shell, so a bare file name
+/// would be resolved against `PATH` instead of the loader search the parent used.
+/// Windows asks the loader, Linux reads `/proc/self/exe`, and both fall back to
+/// `std::filesystem::absolute(argv[0])`.
+std::string g_executable_path;
+
+[[nodiscard]] std::string resolve_executable_path(const char *argv0) noexcept {
+#ifdef _WIN32
+    char buffer[MAX_PATH]{};
+    if (::GetModuleFileNameA(nullptr, buffer, static_cast<DWORD>(sizeof(buffer))) != 0u) {
+        return std::string{buffer};
+    }
+#else
+    char buffer[4096]{};
+    auto length = ::readlink("/proc/self/exe", buffer, sizeof(buffer) - 1u);
+    if (length > 0) {
+        return std::string{buffer, static_cast<size_t>(length)};
+    }
+#endif
+    std::error_code ec;
+    auto absolute = std::filesystem::absolute(argv0 == nullptr ? "" : argv0, ec);
+    if (ec || absolute.empty()) {
+        return argv0 == nullptr ? std::string{} : std::string{argv0};
+    }
+    return absolute.string();
+}
+
+[[nodiscard]] std::string read_text_file(const std::filesystem::path &path) noexcept {
+    std::ifstream in{path, std::ios::binary};
+    return {std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+}
+
+/// Process id, used to make the per-case child log unique.
+[[nodiscard]] unsigned long current_process_id() noexcept {
+#ifdef _WIN32
+    return static_cast<unsigned long>(::GetCurrentProcessId());
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
+
+/// Deletes a file when it goes out of scope.
+///
+/// The fail-closed matrix runs one child per case, so every early return of
+/// `negative_case_rejected()` has to remove its log: a stale log from a previous run
+/// must never be mistaken for this run's diagnostics.
+class ScopedFileRemoval {
+
+private:
+    std::filesystem::path _path;
+
+public:
+    explicit ScopedFileRemoval(std::filesystem::path path) noexcept
+        : _path{std::move(path)} {}
+    ScopedFileRemoval(ScopedFileRemoval const &) = delete;
+    ScopedFileRemoval &operator=(ScopedFileRemoval const &) = delete;
+    ~ScopedFileRemoval() noexcept {
+        std::error_code ec;
+        std::filesystem::remove(_path, ec);
+    }
+    [[nodiscard]] auto const &path() const noexcept { return _path; }
+};
+
+/// Unique log path of one child run: backend, case, mode and *this* process.
+///
+/// A single fixed name would let two concurrent runs (or two backends of one run)
+/// overwrite each other's child log and pass with a foreign diagnostic.
+[[nodiscard]] std::filesystem::path negative_log_path(luisa::string_view backend,
+                                                    luisa::string_view case_name,
+                                                    bool validation) noexcept {
+    auto name = std::string{"lc_dsd_dl_neg_"} + std::string{backend} + '_' +
+                std::string{case_name} + (validation ? "_val_" : "_raw_") +
+                std::to_string(current_process_id()) + ".log";
+    return temp_path(name);
+}
+
+/// Runs `this <backend> [--validation] --negative <case>` in a child process and
+/// reports whether it died with the documented diagnostic and a non-zero status.
+///
+/// The command line is built for the host shell because `system()` runs it through
+/// one on every platform (`/bin/sh -c`, `cmd /c`).  The *executable* is quoted on both
+/// platforms: the shell would otherwise split a checkout path with spaces into several
+/// "commands".  Windows needs the whole line quoted on top of that: MSVC's
+/// `std::system` wraps its argument in quotes and `cmd.exe` strips the outer pair,
+/// which would swallow the redirect.
+[[nodiscard]] bool negative_case_rejected(luisa::string_view backend,
+                                         luisa::string_view case_name, bool validation,
+                                         luisa::string_view expected_diagnostic) noexcept {
+    auto log_path = negative_log_path(backend, case_name, validation);
+    {
+        // Never inherit a log of an earlier (possibly crashed) run.
+        std::error_code ec;
+        std::filesystem::remove(log_path, ec);
+    }
+    ScopedFileRemoval log_cleanup{log_path};
+    auto command = "\"" + g_executable_path + "\" " + std::string{backend};
+    if (validation) { command += " --validation"; }
+    command += " ";
+    command += kNegativeFlag;
+    command += " ";
+    command += std::string{case_name};
+    command += " > \"";
+    command += log_path.string();
+    command += "\" 2>&1";
+#ifdef _WIN32
+    command = "\"" + command + "\"";
+#endif
+    auto status = std::system(command.c_str());
+    auto log = read_text_file(log_path);
+    auto saw_diagnostic =
+        log.find(std::string{expected_diagnostic.data(), expected_diagnostic.size()}) !=
+        std::string::npos;
+    LUISA_INFO("negative case '{}' (validation {}): child status = {}, documented "
+               "diagnostic captured = {}.",
+               case_name, validation, status, saw_diagnostic);
+    if (!saw_diagnostic) {
+        LUISA_WARNING("negative case '{}': the child did not report \"{}\"; the log \"{}\" "
+                      "held {} byte(s).",
+                      case_name, expected_diagnostic, log_path.string(), log.size());
+        LUISA_WARNING("child log tail: {}",
+                      log.size() > 400u ? log.substr(log.size() - 400u) : log);
+    }
+    return status != 0 && saw_diagnostic;
+}
+
+/// Child mode: performs exactly one operation that must be rejected, so this must
+/// never return normally.
+void run_download_negative_case(Device &device, DStorageExt &ext,
+                                luisa::string_view case_name) noexcept {
+    constexpr auto kSize = size_t{64u} * 1024u;
+    auto pattern = make_pattern(kSize, 0x2468aceu);
+    auto scratch_stream = device.create_stream(StreamTag::COPY);
+    Buffer<float> source = device.create_buffer<float>(kSize / sizeof(float));
+    scratch_stream << source.copy_from(luisa::span<const float>{
+                          reinterpret_cast<const float *>(pattern.data()),
+                          kSize / sizeof(float)})
+                   << synchronize();
+    DStorageDeviceView source_view{source};
+    auto input_path = temp_path("lc_dstorage_download_negative_in.bin");
+    write_host_file(input_path, pattern);
+    auto output_path = temp_path("lc_dstorage_download_negative_out.bin");
+    LUISA_INFO("negative case '{}': performing the operation that must be rejected.",
+               case_name);
+    if (case_name == "read-on-download") {
+        // A read command on a Download stream: the upload direction owns reads.
+        auto file = ext.open_file(input_path.string());
+        if (!file) { LUISA_ERROR("negative case: could not open its input file."); }
+        auto download_stream = ext.create_stream(
+            DStorageStreamOption{.type = DStorageStreamType::Download});
+        if (!download_stream) { LUISA_ERROR("negative case: no Download stream."); }
+        download_stream << file.copy_to(source) << synchronize();
+    } else if (case_name == "write-on-upload") {
+        // A write command on an Upload stream: the download direction owns writes.
+        auto file = ext.create_file(output_path.string(), kSize);
+        if (!file) { LUISA_ERROR("negative case: could not create its output file."); }
+        auto upload_stream = ext.create_stream();
+        if (!upload_stream) { LUISA_ERROR("negative case: no Upload stream."); }
+        upload_stream << source_view.copy_to(file.view()) << synchronize();
+    } else if (case_name == "unknown-direction") {
+        // An out-of-range direction is rejected instead of degenerating into Upload.
+        auto stream = ext.create_stream(DStorageStreamOption{
+            .type = static_cast<DStorageStreamType>(7)});
+        (void)stream;
+    } else if (case_name == "download-native-io") {
+        auto stream = ext.create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download,
+            .download_file_io_mode = DStorageFileIOMode::Native});
+        (void)stream;
+    } else if (case_name == "download-hardware-direct") {
+        auto stream = ext.create_stream(DStorageStreamOption{
+            .type = DStorageStreamType::Download,
+            .require_hardware_direct_io = true});
+        (void)stream;
+    } else if (case_name == "upload-host-staged") {
+        auto stream = ext.create_stream(DStorageStreamOption{
+            .upload_file_io_mode = DStorageUploadFileIOMode::HostStaged});
+        (void)stream;
+    } else if (case_name == "write-readonly-file") {
+        // A read-only handle may not be a growing write destination.
+        auto file = ext.open_file(input_path.string());
+        if (!file) { LUISA_ERROR("negative case: could not open its input file."); }
+        auto command = file.copy_from(0u, source_view);
+        (void)command;
+    } else if (case_name == "write-const-pinned") {
+        // A `const void *` pin is upload-only, so it may not be a destination.
+        auto pinned = ext.pin_memory(static_cast<const void *>(pattern.data()),
+                                     pattern.size());
+        if (!pinned) { LUISA_ERROR("negative case: could not pin its host range."); }
+        auto command = source_view.copy_to(pinned);
+        (void)command;
+    } else if (case_name == "upload-download-only-memory") {
+        // A Download-only host allocation may not be read as a MemorySource.
+        auto memory = ext.allocate_host_memory(
+            kSize, DStorageHostMemoryOption{.usage = DStorageHostMemoryUsage::Download});
+        if (!memory) { LUISA_ERROR("negative case: could not allocate host memory."); }
+        auto view = memory.view();
+        (void)view;
+    } else if (case_name == "raw-destination-too-small") {
+        // A fixed destination is never truncated: a short raw range is an error.
+        luisa::vector<uint8_t> too_small(kSize / 2u, 0u);
+        auto command = source_view.copy_to(too_small.data(), too_small.size());
+        (void)command;
+    } else if (case_name == "upload-native-io") {
+        // A forced Native *upload* route needs `supports_native_file_upload`; no
+        // backend of this SDK reports it, so the request must fail closed instead of
+        // being served by the legacy mmap route.
+        auto stream = ext.create_stream(DStorageStreamOption{
+            .upload_file_io_mode = DStorageUploadFileIOMode::Native});
+        (void)stream;
+    } else if (case_name == "upload-hardware-direct") {
+        // A forced hardware-direct *upload* needs `upload_hardware_direct_io`, which
+        // no backend of this SDK can prove: a documented contradiction.
+        auto stream = ext.create_stream(DStorageStreamOption{
+            .require_hardware_direct_io = true});
+        (void)stream;
+    } else if (case_name == "write-fixed-view-too-large") {
+        // A file view is an immutable snapshot of a *committed* range: a view that
+        // reaches past the committed size is a frontend assert, on every backend and
+        // in every build (`LUISA_ASSERT` is not compiled out).
+        auto file = ext.create_file(output_path.string(), kSize);
+        if (!file) { LUISA_ERROR("negative case: could not create its output file."); }
+        auto view = file.view(0u, kSize + 1u);
+        (void)view;
+    } else if (case_name == "grow-pinned-range") {
+        // Positioned growth applies only to OS files.  A pinned host range is a fixed
+        // memory destination, so asking it to grow is a frontend assert - again
+        // backend independent and not a recoverable I/O failure.
+        luisa::vector<uint8_t> mutable_host(kSize, 0u);
+        auto pinned = ext.pin_memory(mutable_host.data(), mutable_host.size());
+        if (!pinned) { LUISA_ERROR("negative case: could not pin its host range."); }
+        auto command = pinned.copy_from(0u, source_view);
+        (void)command;
+    } else if (case_name == "append-receipt-offset-early") {
+        // The reserved offset is only known after the reservation happened, so reading
+        // it from a still pending receipt is a frontend assert.
+        auto file = ext.create_file(output_path.string(), 0u);
+        if (!file) { LUISA_ERROR("negative case: could not create its output file."); }
+        auto request = file.append_from(source_view);
+        auto offset = request.receipt->offset_bytes();
+        (void)offset;
+    } else if (case_name == "append-receipt-committed-early") {
+        // The committed size is only valid once the append completed.
+        auto file = ext.create_file(output_path.string(), 0u);
+        if (!file) { LUISA_ERROR("negative case: could not create its output file."); }
+        auto request = file.append_from(source_view);
+        auto committed = request.receipt->committed_size();
+        (void)committed;
+
+    } else {
+        LUISA_ERROR("negative case '{}' is not a known case.", case_name);
+    }
+    LUISA_ERROR("negative case '{}' was accepted, but it must be rejected "
+                "(fail-closed contract).",
+                case_name);
+}
+
+/// Documented diagnostic of one negative case, or `nullptr` when the case does not
+/// apply to `backend`/`validation`.
+[[nodiscard]] const char *negative_expected_diagnostic(luisa::string_view backend,
+                                                      luisa::string_view case_name,
+                                                      bool validation,
+                                                      const DStorageCapabilities &caps) noexcept {
+    if (case_name == "read-on-download" || case_name == "write-on-upload") {
+        if (!caps.supports_download) { return nullptr; }
+        if (validation) {
+            // The validation layer registers exactly one direction's custom commands
+            // per stream, so a command of the other direction is not a supported
+            // stream function.
+            return "do not support function";
+        }
+        if (case_name == "read-on-download") {
+            // DX / VK: "... cannot be submitted to a Download stream ...";
+            // CUDA: "... was submitted to a Download stream ...".
+            return "a Download stream";
+        }
+        if (backend == "dx") {
+            // The upload queue has no write path at all.
+            return "DStorage write commands";
+        }
+        if (backend == "vk") {
+            // The upload path only accepts the read commands.
+            return "Only DStorageReadCommand";
+        }
+        return "submitted to an Upload stream";
+    }
+    if (case_name == "unknown-direction") { return "cannot be created"; }
+    if (case_name == "download-native-io") {
+        return caps.supports_download ? "download Native file I/O requires" : nullptr;
+    }
+    if (case_name == "download-hardware-direct") {
+        return caps.supports_download ? "download_hardware_direct_io" : nullptr;
+    }
+    if (case_name == "upload-host-staged") {
+        // Only a backend without a staged upload ring has to reject the request.
+        return !caps.supports_upload_host_staged_io ? "supports_upload_host_staged_io"
+                                                    : nullptr;
+    }
+    if (case_name == "upload-native-io") {
+        // Forced Native upload without `supports_native_file_upload`.
+        return !caps.supports_native_file_upload ? "upload Native file I/O requires"
+                                                 : nullptr;
+    }
+    if (case_name == "upload-hardware-direct") {
+        // Forced hardware-direct upload without a hard proof.
+        return !caps.upload_hardware_direct_io
+                   ? "require_hardware_direct_io on an upload stream requires"
+                   : nullptr;
+    }
+    if (case_name == "write-fixed-view-too-large") { return "Size out of range"; }
+    if (case_name == "grow-pinned-range") {
+        return "Positioned growth applies only to OS files";
+    }
+    if (case_name == "append-receipt-offset-early") { return "needs a reservation"; }
+    if (case_name == "append-receipt-committed-early") {
+        return "only valid after the append completed";
+    }
+    if (case_name == "write-readonly-file") { return "WriteOnly"; }
+    if (case_name == "write-const-pinned") { return "upload-only"; }
+    if (case_name == "upload-download-only-memory") {
+        return caps.supports_host_allocation ? "cannot be a MemorySource" : nullptr;
+    }
+    if (case_name == "raw-destination-too-small") { return "raw destination"; }
+    return nullptr;
+}
+
+/// Drives the whole fail-closed matrix for `backend`.
+///
+/// The direction cases run twice (with and without `--validation`) because the two
+/// layers reject them independently; the forced-route and access cases are decided
+/// by the frontend before any layer is involved, so they run once in the parent's
+/// own mode.
+void test_negative_download_cases(DStorageExt &ext, luisa::string_view backend, bool validation,
+                                 const DStorageCapabilities &caps) noexcept {
+    // A case is only run when this process can actually build the fixture it needs:
+    // a DX upload stream needs the DirectStorage runtime, so a download-only host
+    // (the documented `LUISA_DX_DSTORAGE_DOWNLOAD_ONLY_NO_DLL` configuration) must
+    // skip that case instead of reporting a wrong-direction failure that comes from
+    // the missing runtime.
+    auto can_create = [&ext](DStorageStreamType type) noexcept {
+        auto stream = ext.create_stream(DStorageStreamOption{.type = type});
+        return static_cast<bool>(stream);
+    };
+    auto const upload_available = can_create(DStorageStreamType::Upload);
+    auto const download_available = caps.supports_download &&
+                                    can_create(DStorageStreamType::Download);
+    if (!upload_available || !download_available) {
+        LUISA_INFO("Fail-closed matrix: upload stream available = {}, download stream "
+                   "available = {}; the cases that need a missing side are skipped.",
+                   upload_available, download_available);
+    }
+    // Cases whose rejection the *validation layer* owns: both modes are mandatory.
+    constexpr const char *kBothModeCases[] = {
+        "read-on-download",
+        "write-on-upload",
+        "unknown-direction",
+    };
+    // Cases rejected by the frontend guard / asserts: one run in the parent's mode.
+    constexpr const char *kSingleModeCases[] = {
+        "download-native-io",
+        "download-hardware-direct",
+        "upload-host-staged",
+        "write-readonly-file",
+        "write-const-pinned",
+        "upload-download-only-memory",
+        "raw-destination-too-small",
+        "upload-native-io",
+        "upload-hardware-direct",
+        "write-fixed-view-too-large",
+        "grow-pinned-range",
+        "append-receipt-offset-early",
+        "append-receipt-committed-early",
+    };
+    auto checked = size_t{0u};
+    auto skipped = size_t{0u};
+    for (auto const *name : kBothModeCases) {
+        auto const case_name = luisa::string_view{name};
+        // `unknown-direction` needs no fixture at all: the frontend rejects the enum
+        // before a stream is involved.
+        auto const usable = case_name == "write-on-upload" ? upload_available
+                          : case_name == "read-on-download" ? download_available
+                                                            : true;
+        if (!usable) {
+            skipped += 2u;
+            continue;
+        }
+        for (auto mode : {false, true}) {
+            if (auto expected = negative_expected_diagnostic(backend, name, mode, caps)) {
+                expect(negative_case_rejected(backend, name, mode, expected))
+                    << "a wrong-direction command must be rejected";
+                checked++;
+            } else {
+                skipped++;
+            }
+        }
+    }
+    for (auto const *name : kSingleModeCases) {
+        auto const case_name = luisa::string_view{name};
+        // A forced-route rejection needs a *Download* stream the backend would
+        // otherwise create: on an upload-only backend the direction guard fires
+        // first and the case is not applicable.  The upload-side cases need an
+        // upload stream, the frontend-only asserts need no stream at all.
+        auto const needs_download = case_name == "download-native-io" ||
+                                    case_name == "download-hardware-direct";
+        auto const needs_upload = case_name == "upload-native-io" ||
+                                  case_name == "upload-hardware-direct";
+        auto const usable = needs_download ? download_available
+                            : needs_upload ? upload_available
+                                           : true;
+        if (!usable) {
+            skipped++;
+            continue;
+        }
+        if (auto expected = negative_expected_diagnostic(backend, name, validation, caps)) {
+            expect(negative_case_rejected(backend, name, validation, expected))
+                << "an unsupported or illegal request must be rejected";
+            checked++;
+        } else {
+            skipped++;
+        }
+    }
+    expect(checked != 0u) << "the fail-closed matrix runs at least one case";
+    LUISA_INFO("Fail-closed matrix on '{}': {} child process(es) verified, {} case(s) "
+               "not applicable to this backend.",
+               backend, checked, skipped);
 }
 
 /// Submit one sparse map/unmap operation on `stream` and wait for it.
@@ -1213,6 +1680,12 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                               kSize / sizeof(float)})
                        << synchronize();
         auto path = temp_path("lc_dx_async_io_delay.bin");
+        // The fixture is reused across process runs.  Seed it with bytes that
+        // differ from the payload so the early "still pending" check measures
+        // this run's delayed writes rather than accidentally comparing against
+        // the previous run's already-complete output.
+        luisa::vector<uint8_t> pending_poison(kSize, kPoison);
+        write_host_file(path, luisa::span<const uint8_t>{pending_poison});
         auto file = make_io_delayed_file(ext, path.string(), kSize, 150u);
         expect(static_cast<bool>(file)) << "a delayed-write file is creatable";
         auto slow = ext->create_stream(DStorageStreamOption{
@@ -2521,7 +2994,8 @@ void test_dx_cuda_interop_timeline(Device &device, Context &context,
 }
 #endif
 
-void test_download(Device &device, luisa::string_view requested_backend) {
+void test_download(Device &device, luisa::string_view requested_backend,
+                   bool enable_validation) {
 
     auto *ext = device.extension<DStorageExt>();
     if (ext == nullptr) {
@@ -3872,8 +4346,11 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
   // object also carries ordinary commands (CUDA's stream *is* a normal
   // `CUDAStream`).  Vulkan and DirectX reject it loudly, which is exactly what
   // their direction guards exist for: DX has no mixed-direction state machine
-  // inside one stream.
-  if (requested_backend == "cuda") {
+  // inside one stream.  The validation layer intentionally applies that same
+  // DStorage-only command allow-list to CUDA, so this raw-backend compatibility
+  // probe runs only without the layer; the opposite-direction custom commands
+  // themselves are still exercised in both modes by the child-process matrix.
+  if (requested_backend == "cuda" && !enable_validation) {
     // ---- 8c. a queued upload must not read a download destination early ---
     // The raw destination is published by a deferred host stage, so an upload that
     // is encoded afterwards in the *same* dispatch must first synchronize and drain
@@ -5469,9 +5946,36 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
 #endif
 
 int main(int argc, char *argv[]) {
-    auto dc = luisa::test::create_device_from_ut(argc, argv);
+    // Resolve the executable before anything else: the fail-closed child processes
+    // have to be spawned by absolute path (see `negative_case_rejected`).
+    g_executable_path = resolve_executable_path(argc > 0 ? argv[0] : nullptr);
+    // `--validation` runs everything through the validation-layer device and is
+    // *forwarded* to every child process, so the direction guard is verified behind
+    // the layer and on the raw backend.  The default is the raw backend; the
+    // environment variable is deliberately not used here, because this helper's
+    // explicit overload does not read it (see the test skill).
+    auto enable_validation = false;
+    luisa::string negative_case;
+    for (auto i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--validation") == 0) {
+            enable_validation = true;
+        } else if (std::strcmp(argv[i], kNegativeFlag) == 0 && i + 1 < argc) {
+            negative_case = argv[++i];
+        }
+    }
+    auto dc = luisa::test::create_device_from_ut(argc, argv, nullptr, enable_validation);
     if (!dc) { return 0; }
     auto &device = dc->device;
+    if (!negative_case.empty()) {
+        // Child mode: perform only the operation that must be rejected.
+        auto *ext = device.extension<DStorageExt>();
+        if (ext == nullptr) {
+            LUISA_ERROR("negative case '{}': backend '{}' does not provide DStorageExt.",
+                        negative_case, argc > 1 && argv[1] != nullptr ? argv[1] : "");
+        }
+        run_download_negative_case(device, *ext, negative_case);
+        return 0;
+    }
     boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));
 #if defined(_WIN32)
     if (auto *mode = std::getenv("LUISA_DX_DSTORAGE_DOWNLOAD_ONLY_NO_DLL");
@@ -5485,7 +5989,16 @@ int main(int argc, char *argv[]) {
     auto requested_backend = argc > 1 && argv[1] != nullptr
                                   ? luisa::string_view{argv[1]}
                                   : luisa::string_view{};
-    test_download(device, requested_backend);
+    if (enable_validation) {
+        LUISA_INFO("Direct-storage download test running with the validation layer enabled.");
+    }
+    test_download(device, requested_backend, enable_validation);
+    if (auto *ext = device.extension<DStorageExt>(); ext != nullptr) {
+        // Every rejection below is fatal by contract, so it is observed from a child
+        // process instead of aborting this (already large) suite.
+        test_negative_download_cases(*ext, requested_backend, enable_validation,
+                                     ext->query_capabilities());
+    }
 #if defined(_WIN32)
     // The DirectX <-> CUDA timeline-event round trip needs a CUDA device next to the
     // DirectX one, so it runs here where the context is available (and never on the

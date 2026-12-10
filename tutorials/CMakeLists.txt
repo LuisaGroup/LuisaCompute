@@ -1,5 +1,5 @@
 # Tutorials for LuisaCompute
-# 11 step-by-step tutorials aligned with the documentation structure.
+# 12 step-by-step tutorials aligned with the documentation structure.
 # Each tutorial is in its own subdirectory with a main.cpp.
 
 function(luisa_compute_add_tutorial name)
@@ -51,6 +51,13 @@ if (LUISA_COMPUTE_ENABLE_GUI)
     luisa_compute_add_tutorial(tutorial_10_voxel_raytracer 10_voxel_raytracer/main.cpp)
     luisa_compute_add_tutorial(tutorial_11_black_hole      11_black_hole/main.cpp)
 endif ()
+
+# Tutorial 12 needs a backend that implements DStorageExt (dx / vk / cuda).  It is
+# built here whether or not the GUI is enabled, but deliberately NOT registered with
+# CTest: the offline tutorial test backend defaults to `fallback`, which has no
+# DStorageExt, so a CTest entry would only ever fail.  Run it by hand instead:
+#   tutorial_12_dstorage dx|vk|cuda [--keep-files]
+luisa_compute_add_tutorial(tutorial_12_dstorage 12_dstorage/main.cpp)
 
 # --- CTest registrations (all run in offline mode) ---
 luisa_compute_register_tutorial_ctest(tutorial_01_mandelbrot)

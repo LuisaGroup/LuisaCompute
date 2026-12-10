@@ -311,6 +311,10 @@ ResourceCreationInfo Device::create_stream(StreamTag stream_tag) noexcept {
 }
 void Device::destroy_stream(uint64_t handle) noexcept {
     RWResource::get<Stream>(handle)->sync();
+    // Resource histories key usage by the backend handle.  Retire those entries
+    // before disposal so a later stream cannot inherit this stream's unfinished
+    // frames when the backend recycles the handle value.
+    Stream::retire(handle);
     RWResource::dispose(handle);
     {
         std::lock_guard lck{stream_mtx};

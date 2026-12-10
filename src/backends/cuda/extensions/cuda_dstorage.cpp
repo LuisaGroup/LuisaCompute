@@ -972,18 +972,23 @@ ResourceCreationInfo CUDADStorageExt::create_stream_handle(const DStorageStreamO
         }
         // Upload-only options are ignored by documented rule; only the download
         // geometry is read by the engine below.
-    } else if (option.upload_file_io_mode == DStorageUploadFileIOMode::HostStaged) {
-        // Forced upload `HostStaged` means "bounded positional-read ring feeding
-        // the upload path", which this pass does not implement.  The existing
-        // streaming-file fallback is a positional-read route, but it does not
-        // honour this stream option's ring geometry/credits, so claiming it here
-        // would be a fallback masquerading as the requested mode.
+    } else if (option.upload_file_io_mode == DStorageUploadFileIOMode::Native) {
+        // This build has no cuFile engine, so a forced native upload has to fail
+        // rather than read the file another way.  The generic capability guard
+        // above already rejects it (`supports_native_file_upload` is false); the
+        // check is repeated here because validation is optional.
         LUISA_WARNING_WITH_LOCATION(
-            "CUDA DirectStorage has no upload HostStaged implementation yet (the "
-            "bounded positional-read ring is not landed); the request is "
-            "rejected instead of being served by the mmap/streaming route.");
+            "CUDA DirectStorage cannot create an upload stream with Native file "
+            "I/O: {}",
+            cufile::unavailable_reason());
         return ResourceCreationInfo::make_invalid();
     }
+    // Forced upload `HostStaged` is accepted: every uncompressed file request of
+    // such a stream is served by the bounded positional-reader/H2D ring (see
+    // `CUDADStorageUploadEngine`), which is exactly the documented host-staged
+    // route.  Requests the ring cannot serve correctly (nvCOMP input, sparse
+    // tiles) are rejected at dispatch instead of being silently served by the
+    // legacy mmap route.
     // The CUDA upload path maps files into host memory and registers pinned host
     // memory, so a single stream handles both source types transparently: the
     // `source` option is honored by accepting every value (there is no native
@@ -991,17 +996,53 @@ ResourceCreationInfo CUDADStorageExt::create_stream_handle(const DStorageStreamO
     LUISA_INFO("CUDA DStorage {} stream created with source = {}.",
                dstorage_stream_type_name(option.type),
                to_string(option.source));
-    auto p = _device->with_handle([this, &option] {
+    auto p = _device->with_handle([this, &option, io_threads = _io_threads] {
         // `CUDADStorageStream` is a plain `CUDAStream` (nvCOMP-capable when the
         // backend is built with it) with the Phase-3 error/backlog state on top.
         // `CUDADevice::destroy_stream` deletes it through the virtual
         // `~CUDAStream`, so nothing else has to change.
-        return luisa::new_with_allocator<CUDADStorageStream>(_device, option);
+        return luisa::new_with_allocator<CUDADStorageStream>(_device, option, io_threads);
     });
     if (p->is_download() &&
         (p->download_engine() == nullptr || !p->download_engine()->valid())) {
         LUISA_WARNING_WITH_LOCATION(
             "CUDA DirectStorage could not create the download staging ring.");
+        _device->with_handle([p] { luisa::delete_with_allocator(p); });
+        return ResourceCreationInfo::make_invalid();
+    }
+    if (auto *engine = p->is_download() ? nullptr : p->upload_engine()) {
+        // An upload stream whose ring geometry cannot be honoured is only usable on
+        // the legacy route: a mapped-file read never allocates the ring, so the
+        // stream stays as cheap as before, but a positional (streaming) read of that
+        // stream has to fail at dispatch instead of pinning more than the caller
+        // allowed.  Only a *forced* `HostStaged` stream has to be rejectable here,
+        // because it promises the ring for every file request.
+        if (!engine->geometry_valid()) {
+            if (p->upload_host_staged()) {
+                LUISA_WARNING_WITH_LOCATION(
+                    "CUDA DirectStorage cannot create an upload stream that forces "
+                    "DStorageUploadFileIOMode::HostStaged: {}.",
+                    engine->geometry_error());
+                _device->with_handle([p] { luisa::delete_with_allocator(p); });
+                return ResourceCreationInfo::make_invalid();
+            }
+        } else if (p->upload_host_staged()) {
+            // Forced `HostStaged`: the ring is the stream's only upload route, so a
+            // failure to create it now is a stream-creation failure (and the pinned
+            // arena is created where the caller expects it, not on first use).
+            if (!_device->with_handle([engine] { return engine->ensure_ring(); })) {
+                LUISA_WARNING_WITH_LOCATION(
+                    "CUDA DirectStorage could not create the upload staging ring of "
+                    "a forced HostStaged stream: {}.",
+                    engine->ring_error());
+                _device->with_handle([p] { luisa::delete_with_allocator(p); });
+                return ResourceCreationInfo::make_invalid();
+            }
+        }
+    } else if (!p->is_download()) {
+        LUISA_WARNING_WITH_LOCATION(
+            "CUDA DirectStorage could not create an upload stream: the upload "
+            "engine is missing.");
         _device->with_handle([p] { luisa::delete_with_allocator(p); });
         return ResourceCreationInfo::make_invalid();
     }
@@ -1195,8 +1236,16 @@ DStorageCapabilities CUDADStorageExt::query_capabilities() const noexcept {
     caps.download_file_offset_alignment = 1u;
     caps.download_file_size_alignment = 1u;
     caps.download_device_offset_alignment = 1u;
-    // The bounded positional-read upload ring is not implemented in this pass.
-    caps.supports_upload_host_staged_io = false;
+    // The bounded positional-reader/H2D ring
+    // (`CUDADStorageUploadEngine`) is what serves a forced upload `HostStaged`, and
+    // it also replaces the old pageable/synchronizing streaming fallback, so the
+    // capability is real.  It never claims native (cuFile) reads or hardware-direct
+    // I/O: `supports_native_file_upload` and `upload_hardware_direct_io` stay false.
+    //
+    // The ring is created lazily for `Legacy`/`Auto` streams (a mapped legacy read
+    // never allocates it) and eagerly for the forced `HostStaged` stream that this
+    // capability advertises, so reporting it costs a `Legacy` stream nothing.
+    caps.supports_upload_host_staged_io = true;
     return caps;
 }
 
@@ -1686,7 +1735,8 @@ void CUDADStorageDownloadEngine::enqueue_without_slot(
 }
 
 CUDADStorageStream::CUDADStorageStream(CUDADevice *device,
-                                       const DStorageStreamOption &option) noexcept
+                                       const DStorageStreamOption &option,
+                                       uint32_t io_threads) noexcept
     : CUDACompressionStream{device}, _type{option.type} {
     _page_aligned_io = option.page_aligned_io;
     if (_type == DStorageStreamType::Download) {
@@ -1697,7 +1747,20 @@ CUDADStorageStream::CUDADStorageStream(CUDADevice *device,
                 "CUDA DStorage could not create the download staging ring; the "
                 "stream will reject its creation.");
         }
+        return;
     }
+    // An upload stream owns the bounded positional-reader/H2D ring; a download
+    // stream never allocates it (upload-only options are ignored by documented
+    // rule and must not size an unused engine).
+    //
+    // The engine only resolves its geometry here.  A `Legacy`/`Auto` stream keeps
+    // the historical footprint (no pinned arena, no reader thread) until its first
+    // positional read needs the ring; only a *forced* `HostStaged` stream creates
+    // it eagerly, because such a stream promises that no request takes the legacy
+    // route, and the creation is then owned by `create_stream_handle()`, which can
+    // still reject the stream.
+    _upload_file_io_mode = option.upload_file_io_mode;
+    _upload_engine = luisa::make_unique<CUDADStorageUploadEngine>(this, option, io_threads);
 }
 
 CUDADStorageStream::~CUDADStorageStream() noexcept {
@@ -1788,6 +1851,20 @@ DStorageStreamInfo CUDADStorageExt::query_stream_info_handle(uint64_t stream_han
         info.effective_download_queue_capacity = engine->queue_capacity();
         info.effective_io_threads = engine->io_threads();
     }
+    if (auto *engine = stream->upload_engine(); engine != nullptr) {
+        // The upload ring reports its own geometry through the *upload* fields:
+        // `effective_staging_buffer_size` is the bytes of pinned staging this
+        // stream actually allocated, and the worker count is the reader pool.  The
+        // download fields above are never repurposed for it.
+        //
+        // The ring is created lazily for `Legacy`/`Auto`, so a stream that has not
+        // served a positional read yet reports `0` bytes and `0` readers (the
+        // documented "nothing allocated" value) instead of a geometry it does not
+        // occupy; a forced `HostStaged` stream always has it and reports the actual
+        // values.  `arena_bytes()`/`reader_count()` answer exactly that way.
+        info.effective_staging_buffer_size = engine->arena_bytes();
+        info.effective_io_threads = engine->reader_count();
+    }
     // No native (cuFile) stream registration exists in this build, and the two
     // directions are reported independently instead of being inferred from one
     // another.
@@ -1802,7 +1879,12 @@ DStorageFileInfo CUDADStorageExt::query_file_info_handle(uint64_t file_handle) c
     if (file == nullptr) { return info; }
     info.access = file->access();
     // A mapped read-only file uses the legacy upload route; a positional handle
-    // (streaming read, or any writable open) reads positionally.
+    // (streaming read, or any writable open) is served by the bounded
+    // positional-reader/H2D ring, i.e. the host-staged route.  This is the route of
+    // the *file object*: a stream that forces
+    // `DStorageUploadFileIOMode::HostStaged` moves even a mapped file onto the ring,
+    // and that is reported on the stream (`query_stream_info()`), not by relabeling
+    // the shared file handle for every other stream that still uses its mapping.
     info.selected_upload_mode = file->has_mapping() ? DStorageUploadFileIOMode::Legacy : DStorageUploadFileIOMode::HostStaged;
     // Downloads always go through the staged D2H + positional OS writer here.
     // A read-only handle cannot be a write destination at all, but it also never
@@ -1824,6 +1906,546 @@ DStorageFileInfo CUDADStorageExt::query_file_info_handle(uint64_t file_handle) c
     info.download_file_offset_alignment = 1u;
     info.download_file_size_alignment = 1u;
     return info;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded positional-reader / pinned-H2D upload ring (§8 of plan 03)
+// ---------------------------------------------------------------------------
+// The engine is declared in `cuda_dstorage_upload_engine.h` and implemented
+// here instead of in its own translation unit: adding one file to this target
+// changes the unity-build grouping, which exposes a pre-existing
+// `luisa::compute::cuda::detail` collision between cuda_texture.cpp and
+// native_shader_ext.cpp (unrelated to this engine, reported for follow-up).
+// The same reason folded the native `cuFile` surface into this file.
+
+namespace {
+
+/// Geometry bounds of the upload ring.  `DStorageStreamOption::staging_buffer_size`
+/// and `DStorageConfig::io_threads` are caller input, so every derived value is
+/// bounded before it sizes an allocation or a thread: a hostile (or merely
+/// nonsensical) request must not wrap a multiplication, allocate more than the
+/// budget or spawn an unbounded worker pool.
+constexpr auto kUploadRingDefaultBudget = DStorageStreamOption::default_staging_buffer_size;
+constexpr auto kUploadRingGranularity = size_t{4096u};
+constexpr auto kUploadRingMaxBudget = size_t{1u} << 30u;///< 1 GiB of pinned staging
+constexpr auto kUploadRingMaxChunk = size_t{16u} * 1024u * 1024u;
+constexpr auto kUploadRingMaxSlots = uint32_t{8u};
+constexpr auto kUploadRingMaxReaders = uint32_t{4u};
+
+/// Align `value` down to the ring granularity (never up: the caller's budget is an
+/// upper bound).
+[[nodiscard]] constexpr size_t align_down_to_ring_granularity(size_t value) noexcept {
+    return value - value % kUploadRingGranularity;
+}
+
+/// Compact the consumed head prefix of a bounded FIFO queue.
+///
+/// Both upload-ring queues are FIFO backlogs whose *live* length is bounded by the
+/// ring (`<= slot_count` entries: one queued read / one in-flight copy per slot),
+/// but the vectors used to be compacted only when the head caught up with the end,
+/// i.e. only when the queue emptied completely.  A producer that stays one entry
+/// ahead - exactly what the prefetch pipeline does - therefore grew the vector
+/// forever while the live set stayed constant.  Compacting at `head >= bound` keeps
+/// the vector at `O(bound)` and costs one bounded move per `bound` pops.
+///
+/// It is only ever called with the engine mutex held, and it moves entries, so no
+/// caller may keep a reference or an iterator into `queue` across it; every caller
+/// pops the value it needs *before* compacting.
+template<typename T>
+void compact_consumed_prefix(luisa::vector<T> &queue, size_t &head, size_t bound) noexcept {
+    if (head >= queue.size()) {
+        // Empty: drop the tail too, so a burst cannot keep a large vector alive.
+        queue.clear();
+        head = 0u;
+    } else if (head != 0u && head >= bound) {
+        queue.erase(queue.begin(), queue.begin() + head);
+        head = 0u;
+    }
+}
+
+}// namespace
+
+CUDADStorageUploadEngine::CUDADStorageUploadEngine(
+    CUDADStorageStream *stream, const DStorageStreamOption &option,
+    uint32_t io_threads) noexcept
+    : _stream{stream} {
+
+    // Geometry only: nothing is pinned and no thread starts here, so a `Legacy`
+    // or `Auto` stream that never serves a positional (streaming) read keeps its
+    // historical footprint.  `ensure_ring()` allocates on first use.
+    //
+    // `staging_buffer_size == 0` means "the backend default".  An explicit value is
+    // an upper bound: a request below one page cannot be split into page-aligned
+    // ring slots, so it is rejected here instead of being rounded up to a ring that
+    // pins (and reports) more than the caller asked for.
+    auto requested_budget = option.staging_buffer_size;
+    if (requested_budget != 0u && requested_budget < kUploadRingGranularity) {
+        _geometry_error = luisa::format(
+            "the requested staging_buffer_size ({} byte(s)) is below the {} byte(s) "
+            "upload ring granularity; pass 0 for the backend default or at least one "
+            "page",
+            requested_budget, kUploadRingGranularity);
+        LUISA_WARNING_WITH_LOCATION(
+            "CUDA DStorage cannot configure an upload staging ring: {}.",
+            _geometry_error);
+        return;
+    }
+    if (requested_budget == 0u) { requested_budget = kUploadRingDefaultBudget; }
+    auto budget = align_down_to_ring_granularity(
+        std::min(requested_budget, kUploadRingMaxBudget));
+    if (budget != requested_budget) {
+        LUISA_INFO("CUDA DStorage upload ring budget {} byte(s) clamped to {} "
+                   "byte(s) (allowed range [{}, {}]).",
+                   requested_budget, budget, kUploadRingGranularity, kUploadRingMaxBudget);
+    }
+    // One eighth of the budget per chunk keeps a useful number of slots while the
+    // chunk stays large enough that the per-copy overhead does not dominate; both
+    // factors stay inside the budget so the pinned footprint can never exceed what
+    // the caller configured.
+    auto chunk = align_down_to_ring_granularity(
+        std::min(std::max(budget / 8u, kUploadRingGranularity), kUploadRingMaxChunk));
+    auto slots = static_cast<uint32_t>(
+        std::min<size_t>(std::max<size_t>(budget / chunk, 1u), kUploadRingMaxSlots));
+    // The final chunk is `budget / slots` so that `chunk * slots <= budget`, and it
+    // is clamped to the maximum chunk size *again*: `budget / slots` alone can
+    // exceed it (a 1 GiB budget with eight slots would copy 128 MiB per H2D).
+    chunk = std::min(align_down_to_ring_granularity(budget / slots), kUploadRingMaxChunk);
+    if (chunk < kUploadRingGranularity) {
+        // Defensive: a budget that cannot be split into page-sized slots becomes
+        // one slot of the whole budget.  It is still a bounded ring (never a
+        // pageable fallback), only without prefetch.
+        chunk = budget;
+        slots = 1u;
+    }
+    // A single-slot ring cannot prefetch, but it is still correct: `acquire()`
+    // retires the in-flight copy before handing the slot out again.
+    auto max_readers = std::min(kUploadRingMaxReaders, std::max(slots - 1u, 1u));
+    auto readers = io_threads != 0u ? io_threads : 1u;
+    readers = std::clamp(readers, 1u, max_readers);
+    _budget = budget;
+    _chunk = chunk;
+    _slot_count = slots;
+    _reader_count = readers;
+    _prefetch_depth = slots > 1u ? std::min(slots - 1u, readers) : 0u;
+    // Both factors are bounded above, so the product cannot wrap, and the final
+    // chunk is bounded by `budget / slots`, so it can never exceed the budget.
+    _arena_size = chunk * slots;
+    LUISA_VERBOSE("CUDA DStorage upload ring configured: {} slot(s) x {} byte(s) "
+                  "({} byte(s) of pinned memory, budget {}), {} reader(s), "
+                  "prefetch depth {}; the ring itself is created on first use.",
+                  _slot_count, _chunk, _arena_size, _budget, _reader_count,
+                  _prefetch_depth);
+}
+
+CUDADStorageUploadEngine::~CUDADStorageUploadEngine() noexcept {
+    // Serialize against a lazy creation: the encoder is single-threaded, so this
+    // only closes the teardown race.
+    std::scoped_lock init_lock{_init_mutex};
+    // 1. Stop the readers.  A worker inside a positional read finishes that read
+    //    before it exits, so no thread can still write into the arena afterwards.
+    {
+        std::scoped_lock lock{_mutex};
+        _stopping = true;
+    }
+    _job_cv.notify_all();
+    for (auto &reader : _readers) {
+        if (reader.joinable()) { reader.join(); }
+    }
+    _readers.clear();
+    // 2. The arena may only be released once no device copy still reads it.
+    drain();
+    // 3. Release the ring.  Abandoned reads (there can be none in normal
+    //    operation) leave their slot `queued`; the whole ring is destroyed here.
+    release_partial_ring();
+    _has_ring.store(false, std::memory_order_release);
+}
+
+void CUDADStorageUploadEngine::release_partial_ring() noexcept {
+    for (auto &slot : _slots) {
+        if (slot.event != nullptr) {
+            cuEventDestroy(slot.event);
+            slot.event = nullptr;
+        }
+    }
+    _slots.clear();
+    if (_arena_host != nullptr) {
+        cuMemFreeHost(_arena_host);
+        _arena_host = nullptr;
+    }
+    _jobs.clear();
+    _jobs_head = 0u;
+    _in_flight.clear();
+    _in_flight_head = 0u;
+    _free_credits.store(0u, std::memory_order_relaxed);
+}
+
+bool CUDADStorageUploadEngine::fail_ring(luisa::string_view what) noexcept {
+    _ring_error = luisa::string{what};
+    release_partial_ring();
+    LUISA_WARNING_WITH_LOCATION("CUDA DirectStorage could not create the upload "
+                                "staging ring: {}.",
+                                _ring_error);
+    return false;
+}
+
+bool CUDADStorageUploadEngine::fail_ring(luisa::string_view what,
+                                         CUresult result) noexcept {
+    const char *error_name = nullptr;
+    cuGetErrorName(result, &error_name);
+    return fail_ring(luisa::format("{} ({})", what,
+                                   error_name == nullptr ? "unknown error" : error_name));
+}
+
+bool CUDADStorageUploadEngine::ensure_ring() noexcept {
+    if (_has_ring.load(std::memory_order_acquire)) { return true; }
+    std::scoped_lock init_lock{_init_mutex};
+    if (_has_ring.load(std::memory_order_relaxed)) { return true; }
+    if (!geometry_valid() || !_ring_error.empty()) {
+        // Nothing to attempt: the geometry was rejected at construction (already
+        // logged) or a previous attempt failed, and its reason is what every later
+        // request has to report.
+        return false;
+    }
+    // The pinned arena is the only upload allocation of this stream, and it is
+    // bounded by the configured budget (`chunk * slot_count <= budget`).
+    if (auto result = cuMemHostAlloc(&_arena_host, _arena_size, CU_MEMHOSTALLOC_DEVICEMAP);
+        result != CUDA_SUCCESS) {
+        _arena_host = nullptr;
+        return fail_ring(luisa::format("cuMemHostAlloc of {} byte(s) of pinned staging "
+                                       "memory failed",
+                                       _arena_size),
+                         result);
+    }
+    _slots.resize(_slot_count);
+    for (auto i = 0u; i < _slot_count; ++i) {
+        auto &slot = _slots[i];
+        slot.host = static_cast<std::byte *>(_arena_host) + i * _chunk;
+        if (auto result = cuMemHostGetDevicePointer(&slot.device, slot.host, 0u);
+            result != CUDA_SUCCESS) {
+            return fail_ring(luisa::format("slot {} could not be mapped into the "
+                                           "device address space",
+                                           i),
+                             result);
+        }
+        if (auto result = cuEventCreate(&slot.event, CU_EVENT_DISABLE_TIMING);
+            result != CUDA_SUCCESS) {
+            return fail_ring("a slot event could not be created", result);
+        }
+    }
+    // Both lists hold at most one live entry per slot and their consumed prefixes
+    // are compacted, so `2 * slot_count` bounds their size: the reserved capacity is
+    // never outgrown.
+    _jobs.reserve(static_cast<size_t>(_slot_count) * 2u);
+    _in_flight.reserve(static_cast<size_t>(_slot_count) * 2u);
+    _free_credits.store(_slot_count, std::memory_order_relaxed);
+    _readers.reserve(_reader_count);
+    for (auto i = 0u; i < _reader_count; ++i) {
+        // The backend is built without exceptions, so a thread that cannot be
+        // started terminates exactly like every other allocation failure here.
+        _readers.emplace_back([this] { reader_loop(); });
+    }
+    // Publish last: every slot and every reader is ready, so a reader can never
+    // observe a half-built ring and a request can never see a partial arena.
+    _has_ring.store(true, std::memory_order_release);
+    LUISA_VERBOSE("CUDA DStorage upload ring created: {} slot(s) x {} byte(s) "
+                  "({} byte(s) of pinned memory, budget {}), {} reader(s), "
+                  "prefetch depth {}.",
+                  _slot_count, _chunk, _arena_size, _budget, _reader_count,
+                  _prefetch_depth);
+    return true;
+}
+
+void CUDADStorageUploadEngine::reader_loop() noexcept {
+    std::unique_lock lock{_mutex};
+    for (;;) {
+        _job_cv.wait(lock, [this] noexcept {
+            return _stopping || _jobs_head < _jobs.size();
+        });
+        if (_jobs_head >= _jobs.size()) {
+            if (_stopping) { return; }
+            continue;
+        }
+        auto index = _jobs[_jobs_head++];
+        // Consumed entries are dropped in bounded batches (and the whole tail once
+        // the queue is empty), so the job list stays `O(slot_count)` even when a
+        // producer keeps it permanently non-empty.
+        compact_consumed_prefix(_jobs, _jobs_head, _slot_count);
+        auto &slot = _slots[index];
+        slot.state = Slot::State::reading;
+        auto *file = slot.file;
+        auto offset = slot.offset;
+        auto bytes = slot.bytes;
+        lock.unlock();
+        // Positional read: no CUDA API here, so a worker never needs the context.
+        auto ok = file != nullptr && file->read(offset, bytes, slot.host);
+        lock.lock();
+        slot.io_ok = ok;
+        slot.state = Slot::State::ready;
+        _slot_cv.notify_all();
+    }
+}
+
+void CUDADStorageUploadEngine::retire(size_t index) noexcept {
+    LUISA_ASSERT(index < _slots.size(),
+                 "DStorage upload ring retire of an out-of-range slot.");
+    if (auto result = cuEventSynchronize(_slots[index].event); result != CUDA_SUCCESS) {
+        report_device_failure(result, "copy");
+    }
+    {
+        std::scoped_lock lock{_mutex};
+        auto &slot = _slots[index];
+        slot.state = Slot::State::free;
+        slot.file = nullptr;
+        slot.io_ok = false;
+        _free_credits.fetch_add(1u, std::memory_order_release);
+    }
+    _slot_cv.notify_all();
+}
+
+void CUDADStorageUploadEngine::report_read_failure(
+    uint64_t offset, size_t bytes, uint64_t cancellation_tag) noexcept {
+    auto message = luisa::format(
+        "Failed to read {} byte(s) at offset {} from a direct-storage file source.",
+        bytes, offset);
+    if (_stream != nullptr && _stream->has_error_handler()) {
+        _stream->report_error(DStorageErrorCode::IoError, 0, cancellation_tag,
+                              std::move(message));
+        return;
+    }
+    LUISA_ERROR_WITH_LOCATION("{}", message);
+}
+
+void CUDADStorageUploadEngine::report_device_failure(
+    CUresult result, luisa::string_view what) noexcept {
+    const char *error_name = nullptr;
+    cuGetErrorName(result, &error_name);
+    auto message = luisa::format("CUDA upload ring {} failed ({}).", what,
+                                 error_name == nullptr ? "unknown error" : error_name);
+    if (_stream != nullptr && _stream->has_error_handler()) {
+        _stream->report_error(DStorageErrorCode::DeviceError,
+                              static_cast<int64_t>(result), 0u, std::move(message));
+        return;
+    }
+    LUISA_ERROR_WITH_LOCATION("{}", message);
+}
+
+CUDADStorageUploadEngine::Lease CUDADStorageUploadEngine::acquire() noexcept {
+    for (;;) {
+        auto retire_index = std::numeric_limits<size_t>::max();
+        {
+            std::scoped_lock lock{_mutex};
+            for (auto i = 0u; i < _slots.size(); ++i) {
+                auto &slot = _slots[i];
+                if (slot.state != Slot::State::free) { continue; }
+                slot.state = Slot::State::leased;
+                slot.file = nullptr;
+                slot.io_ok = false;
+                _free_credits.fetch_sub(1u, std::memory_order_release);
+                return Lease{i, slot.host, slot.device, _chunk};
+            }
+            if (_in_flight_head < _in_flight.size()) {
+                // Close the oldest copy outside the lock: it is the weakest wait
+                // that can free a slot, and it never synchronizes the stream.
+                retire_index = _in_flight[_in_flight_head++];
+                compact_consumed_prefix(_in_flight, _in_flight_head, _slot_count);
+            }
+        }
+        if (retire_index == std::numeric_limits<size_t>::max()) {
+            LUISA_ERROR_WITH_LOCATION(
+                "DStorage upload ring has no free slot and no in-flight copy: the "
+                "encoder holds all {} slot(s).",
+                _slot_count);
+            return {};
+        }
+        retire(retire_index);
+    }
+}
+
+void CUDADStorageUploadEngine::post_read(
+    const Lease &lease, CUDAMappedFile *file, uint64_t offset, size_t bytes) noexcept {
+    LUISA_ASSERT(lease.index < _slots.size() && bytes <= _chunk,
+                 "A DStorage upload read of {} byte(s) does not fit the {} byte(s) "
+                 "ring slot.",
+                 bytes, _chunk);
+    {
+        std::scoped_lock lock{_mutex};
+        auto &slot = _slots[lease.index];
+        LUISA_ASSERT(slot.state == Slot::State::leased,
+                     "DStorage upload read must be posted on an acquired slot.");
+        slot.file = file;
+        slot.offset = offset;
+        slot.bytes = bytes;
+        slot.io_ok = false;
+        slot.state = Slot::State::queued;
+        _jobs.emplace_back(lease.index);
+    }
+    _job_cv.notify_one();
+}
+
+bool CUDADStorageUploadEngine::wait_ready(const Lease &lease) noexcept {
+    if (lease.index >= _slots.size()) { return false; }
+    std::unique_lock lock{_mutex};
+    _slot_cv.wait(lock, [this, &lease] noexcept {
+        auto state = _slots[lease.index].state;
+        return state == Slot::State::ready || state == Slot::State::free;
+    });
+    auto &slot = _slots[lease.index];
+    if (slot.state != Slot::State::ready) { return false; }
+    if (!slot.io_ok) {
+        // A failed read publishes nothing: return the slot to the ring so the
+        // remaining chunks of the request are not blocked by it.
+        slot.state = Slot::State::free;
+        slot.file = nullptr;
+        _free_credits.fetch_add(1u, std::memory_order_release);
+        lock.unlock();
+        _slot_cv.notify_all();
+        return false;
+    }
+    return true;
+}
+
+void CUDADStorageUploadEngine::cancel(const Lease &lease) noexcept {
+    if (lease.index >= _slots.size()) { return; }
+    std::unique_lock lock{_mutex};
+    auto &slot = _slots[lease.index];
+    switch (slot.state) {
+        case Slot::State::free:
+        case Slot::State::in_flight:
+            // Owned by the ring (or already returned): nothing to do.
+            return;
+        case Slot::State::queued:
+        case Slot::State::reading:
+            // A worker is writing into the slot: wait for it before the slot can
+            // serve another read, but never wait for the device here.
+            _slot_cv.wait(lock, [&slot] noexcept {
+                return slot.state == Slot::State::ready;
+            });
+            break;
+        case Slot::State::leased:
+        case Slot::State::ready:
+            break;
+    }
+    slot.state = Slot::State::free;
+    slot.file = nullptr;
+    slot.io_ok = false;
+    _free_credits.fetch_add(1u, std::memory_order_release);
+    lock.unlock();
+    _slot_cv.notify_all();
+}
+
+void CUDADStorageUploadEngine::enqueue_copy(
+    const Lease &lease, CUdeviceptr dst, size_t bytes, CUstream stream) noexcept {
+    LUISA_ASSERT(lease.index < _slots.size() && bytes <= _chunk,
+                 "A DStorage upload copy of {} byte(s) does not fit the {} byte(s) "
+                 "ring slot.",
+                 bytes, _chunk);
+    auto &slot = _slots[lease.index];
+    LUISA_ASSERT(slot.state == Slot::State::ready,
+                 "DStorage upload copy must run on a slot whose read completed.");
+    LUISA_CHECK_CUDA(cuMemcpyHtoDAsync(dst, slot.host, bytes, stream));
+    // The event is recorded after the copy, so it is the two-stage retirement:
+    // host read done (state changed to `ready` before this call) *and* device read
+    // done (event completion) before the slot may be written again.
+    LUISA_CHECK_CUDA(cuEventRecord(slot.event, stream));
+    {
+        std::scoped_lock lock{_mutex};
+        slot.state = Slot::State::in_flight;
+        _in_flight.emplace_back(lease.index);
+    }
+}
+
+bool CUDADStorageUploadEngine::read_into_device(
+    CUDAMappedFile *file, uint64_t offset, size_t bytes, CUdeviceptr dst,
+    CUstream stream, uint64_t cancellation_tag) noexcept {
+    if (bytes == 0u) { return true; }
+    LUISA_ASSERT(file != nullptr && dst != 0u && _chunk != 0u && has_ring(),
+                 "A DStorage upload read needs a file source, a device "
+                 "destination and a created chunk-sized ring.");
+    constexpr auto kMaxWindow = static_cast<size_t>(kUploadRingMaxSlots);
+    Lease window[kMaxWindow];
+    auto window_head = size_t{0u};
+    auto window_size = size_t{0u};
+    auto chunk_count = (bytes + _chunk - 1u) / _chunk;
+    // At most one chunk per ring slot is ever held here, so `kMaxWindow` is a hard
+    // bound (never an overflow) and the container never grows.
+    auto window_limit = std::min(chunk_count,
+                                 static_cast<size_t>(_prefetch_depth) + 1u);
+    LUISA_ASSERT(window_limit <= kMaxWindow,
+                 "DStorage upload ring window of {} chunk(s) exceeds its {} slots.",
+                 window_limit, kMaxWindow);
+    auto post = [&](size_t index) noexcept {
+        auto begin = index * _chunk;
+        auto size = std::min(_chunk, bytes - begin);
+        auto lease = acquire();
+        if (!lease.valid()) { return false; }
+        post_read(lease, file, offset + begin, size);
+        window[(window_head + window_size) % kMaxWindow] = lease;
+        ++window_size;
+        return true;
+    };
+    auto ok = true;
+    auto posted = size_t{0u};
+    auto consumed = size_t{0u};
+    while (posted < window_limit) {
+        if (!post(posted)) {
+            ok = false;
+            break;
+        }
+        ++posted;
+    }
+    while (ok && consumed < chunk_count) {
+        // Prefetch before waiting: the positional read of chunk N + 1 runs on a
+        // reader worker while the H2D copy of chunk N is being encoded, which is
+        // the whole point of the ring.  The window is a hard bound: with a
+        // single-slot ring (`window_limit == 1`) the refill therefore happens after
+        // the copy of the previous chunk was enqueued, and `acquire()` retires that
+        // in-flight copy before it hands the slot out again.
+        if (posted < chunk_count && window_size < window_limit) {
+            if (!post(posted)) {
+                ok = false;
+                break;
+            }
+            ++posted;
+        }
+        auto lease = window[window_head];
+        window_head = (window_head + 1u) % kMaxWindow;
+        --window_size;
+        auto begin = consumed * _chunk;
+        auto size = std::min(_chunk, bytes - begin);
+        if (!wait_ready(lease)) {
+            report_read_failure(offset + begin, size, cancellation_tag);
+            ok = false;
+            break;
+        }
+        enqueue_copy(lease, dst + begin, size, stream);
+        ++consumed;
+    }
+    // Release whatever was prefetched but never copied, so the ring is not left
+    // with slots that nobody owns.
+    while (window_size != 0u) {
+        auto lease = window[window_head];
+        window_head = (window_head + 1u) % kMaxWindow;
+        --window_size;
+        cancel(lease);
+    }
+    return ok;
+}
+
+void CUDADStorageUploadEngine::drain() noexcept {
+    for (;;) {
+        auto index = std::numeric_limits<size_t>::max();
+        {
+            std::scoped_lock lock{_mutex};
+            if (_in_flight_head >= _in_flight.size()) {
+                _in_flight.clear();
+                _in_flight_head = 0u;
+                return;
+            }
+            index = _in_flight[_in_flight_head++];
+            compact_consumed_prefix(_in_flight, _in_flight_head, _slot_count);
+        }
+        retire(index);
+    }
 }
 
 namespace cufile {
@@ -1872,8 +2494,8 @@ namespace {
 #else
     return "the cuFile SDK header (<cufile.h>) is not available to this build, so "
            "the native (GPUDirect Storage) route is compiled out; downloads use "
-           "the staged D2H + OS-I/O engine and uploads keep the legacy "
-           "mmap/positional route.";
+           "the staged D2H + OS-I/O ring, and uploads use the file mapping for a "
+           "mapped file and the bounded positional-reader/H2D ring otherwise.";
 #endif
 }
 

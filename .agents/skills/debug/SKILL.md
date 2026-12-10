@@ -279,6 +279,7 @@ Kernel1D<BufferVar<float>, BufferVar<uint>> checked{
 | `LUISA_VULKAN_VALIDATION=1` | Force the Vulkan instance validation layers on (they are already on by default in `NDEBUG`-off builds). | `src/backends/vk/device.cpp:220-232` |
 | `LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1` | Fail instead of silently falling back to HLSL→SPIR-V for a user compute kernel. | `src/backends/vk/device.cpp:71-74,3346` |
 | `LUISA_DISABLE_COMMAND_REORDER=1` | Process-wide kill switch for DX/Vulkan command reordering → strict submission order (A/B a reorder bug). | `src/backends/common/command_reorder_switch.h:17-36` |
+| `LUISA_*_DSTORAGE_*` | Backend side controls of `DStorageExt` (test-only switches are deliberately not listed here). Download: `LUISA_DX_DSTORAGE_HOST_DELAY_MS`, `LUISA_DX_DSTORAGE_IO_DELAY_MS` / `..._IO_DELAY_FILE`, `LUISA_DX_DSTORAGE_FAULT_STAGE=<stage>:<n>`, `LUISA_VK_DSTORAGE_DIRECT=0` (keep the COPY-stream engine), `LUISA_VK_DSTORAGE_HOST_IMPORT=0`, `LUISA_VK_DSTORAGE_HOST_MARKER=0`, `LUISA_VK_DSTORAGE_STAGING_MEM=upload\|wc\|cached\|auto`, `LUISA_VK_DSTORAGE_SLOT_KB`, `LUISA_VK_DSTORAGE_RING_SLOTS`, `LUISA_VK_DSTORAGE_COPY_THREADS`, `LUISA_VK_DSTORAGE_SYNC_SPIN_US`, `LUISA_VK_DSTORAGE_FAULT_STAGE`. Upload (legacy CUDA route): `LUISA_CUDA_DSTORAGE_FILE_REGISTER=auto\|1\|0` (`auto` disables the zero-copy registration on WSL2, where it hangs in the driver). | `src/backends/dx/DXRuntime/DxDownloadEngine.cpp`, `src/backends/dx/DXRuntime/DxFileIoService.cpp`, `src/backends/vk/dstorage_ext.cpp`, `src/backends/cuda/extensions/cuda_dstorage.cpp` |
 | `LUISA_DUMP_XIR=1` (+ `LUISA_DUMP_XIR_DIR`) | Dump XIR (`kernel.<hash>.xir`, `.opt.xir`, …); CUDA/XIR, Metal4, fallback. | `src/backends/fallback/fallback_shader.cpp:66-71`, `src/backends/cuda/cuda_device.cpp:79-100` |
 | `LUISA_DUMP_LLVM_IR=1` / `LUISA_DUMP_ASM=1` | Dump LLVM IR (`kernel.<hash>.ll`, `.opt.ll`) / assembly (`.s`) — fallback JIT and the LLVM codegen paths. | `src/backends/fallback/fallback_shader.cpp:73-85,766,845,856` |
 | `LUISA_DUMP_SPV=1` | Dump the pre-validation SPIR-V binary (hard-coded path `/tmp/opencode/kernel_<hash>.spv`). | `src/backends/common/spirv/spirv_codegen/entry.cpp:486-490` |
@@ -294,6 +295,21 @@ Kernel1D<BufferVar<float>, BufferVar<uint>> checked{
 | remaining families | `LUISA_SPIRV_OPT_LEVEL`/`_PASSES`/`_PASS_FLAGS`/`_MAX_ITERATIONS`/`_SROA_LIMIT`/`_MAX_ID_BOUND`/`_PRESERVE_BINDINGS` (bisect spv-opt; `_PASS_FLAGS` is additive, `_MAX_ITERATIONS` defaults to 5, `_SROA_LIMIT` defaults to 100), `LUISA_XIR_DISABLE_OPTIMIZATION`, `LUISA_XIR_ENABLE_SCALARIZER`, `LUISA_VK_DUMP_FALLBACK_HLSL`, `LUISA_EXPERIMENTAL_LLVM_CODEGEN` (CUDA LLVM route; autodiff always requires LLVM), `LUISA_CORO_*` coroutine-pass dumps, `LUISA_GUI_RASTER*`, `LUISA_REMOTE_TOKEN`. | `src/backends/common/spirv/spirv_codegen/optimizer.cpp`, `.../utils.cpp:491-505`, `src/backends/vk/device.cpp:3157`, `src/backends/cuda/cuda_device.cpp:65-86`, `src/xir/passes/coro_alloca_scope.cpp:546` |
 
 (`luisa::log_level_verbose()` etc. are the programmatic equivalents, `include/luisa/core/logging.h:136-142`. Build-time switches are *not* env vars: CMake `LUISA_COMPUTE_*` options and xmake `lc_*` options.)
+
+**DStorage direction/route failures** are almost never a kernel bug: the same
+bytes move through a different engine. Check, in this order, (1) the stream
+direction (a read command on a `Download` stream and a write on an `Upload`
+stream are a contract violation: fatal behind the validation layer and, on DX,
+recoverable through `DStorageErrorCallback` but fail-loud without one), (2) the
+*reported* route (`DStorageExt::query_file_info()` / `query_stream_info()`) instead of
+you passed, (3) the reported capabilities (`supports_native_file_download` and
+`download_hardware_direct_io` are `false` on every backend of this SDK, so a
+forced `Native`/`require_hardware_direct_io` stream must be rejected, not
+silently staged), and (4) sparse residency (every requested tile must be mapped
+when the download runs). `test_dstorage_download` keeps those rejections in
+child processes (`--negative <case>`, forwarded `--validation`), so a failing
+row names the exact contract that broke; run one case by hand with
+`xmake run test_dstorage_download dx --negative read-on-download`.
 
 Use `LUISA_DUMP_SOURCE=1` when you suspect a code-generation bug (wrong instruction, missing binding, incorrect type).
 

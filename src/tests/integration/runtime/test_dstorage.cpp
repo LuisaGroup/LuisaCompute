@@ -353,7 +353,13 @@ bool g_skip_event_sync = false;
 /// redirect.
 [[nodiscard]] bool negative_case_rejected(luisa::string_view backend,
                                          luisa::string_view expected_diagnostic) noexcept {
-    auto log_path = temp_root() / "negative_case.log";
+#ifdef _WIN32
+    auto process_id = static_cast<uint32_t>(::GetCurrentProcessId());
+#else
+    auto process_id = static_cast<uint32_t>(::getpid());
+#endif
+    auto log_path = temp_root() / luisa::format(
+        "negative_case_{}_{}.log", backend, process_id);
     std::error_code ec;
     std::filesystem::remove(log_path, ec);
     auto command = luisa::format(
@@ -1564,6 +1570,50 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         expect(bytes_equal(readback_image(compute_stream, image), source.tight,
                            "streaming file -> image"))
             << "a streamed file must fill a texture destination";
+
+    // ---- 13b. CUDA bounded positional-upload ring geometry ----------------
+    // Legacy stays lazy: mapped files never allocate the ring.  The first
+    // positional read initializes it on demand, while forced HostStaged creates
+    // it eagerly.  A one-page/one-slot stream must sustain the whole multi-MiB
+    // payload without the removed pageable+stream-synchronize fallback.
+    if (device.backend_name() == "cuda" &&
+        ext->query_capabilities().supports_upload_host_staged_io) {
+        auto lazy_stream = ext->create_stream(DStorageStreamOption{});
+        expect(static_cast<bool>(lazy_stream)) << "a lazy Legacy upload stream is creatable";
+        if (lazy_stream) {
+            expect(ext->query_stream_info(lazy_stream).effective_staging_buffer_size == 0u)
+                << "Legacy does not allocate a positional ring before its first use";
+            lazy_stream << file.copy_to(buffer) << synchronize();
+            expect(bytes_equal(readback_buffer(compute_stream, buffer), payload,
+                               "lazy positional file -> buffer"))
+                << "the first positional use initializes a correct ring";
+            auto lazy_info = ext->query_stream_info(lazy_stream);
+            expect(lazy_info.effective_staging_buffer_size != 0u)
+                << "the initialized Legacy ring reports its actual geometry";
+            expect(lazy_info.effective_io_threads != 0u)
+                << "the initialized ring reports its reader count";
+        }
+
+        DStorageStreamOption single_slot_option;
+        single_slot_option.staging_buffer_size = 4096u;
+        single_slot_option.upload_file_io_mode = DStorageUploadFileIOMode::HostStaged;
+        auto single_slot = ext->create_stream(single_slot_option);
+        expect(static_cast<bool>(single_slot)) << "a one-page HostStaged ring is creatable";
+        if (single_slot) {
+            expect(ext->query_stream_info(single_slot).effective_staging_buffer_size == 4096u)
+                << "forced HostStaged eagerly allocates exactly the one-page budget";
+            single_slot << file.copy_to(buffer) << synchronize();
+            expect(bytes_equal(readback_buffer(compute_stream, buffer), payload,
+                               "single-slot positional file -> buffer"))
+                << "a single slot sustains hundreds of reads and H2D copies";
+        }
+
+        auto sub_page_option = single_slot_option;
+        sub_page_option.staging_buffer_size = 100u;
+        auto sub_page = ext->create_stream(sub_page_option);
+        expect(!sub_page)
+            << "a sub-page explicit HostStaged budget is rejected, never rounded up";
+    }
     }
 
     // ---- 14. stream priority + queue capacity -----------------------------

@@ -809,6 +809,16 @@ end)
 
 The real helper is `local function test_proj(name, source, gui_dep, callable, kind, cxx_standard)` in `src/tests/xmake.lua`; it always adds `lc-runtime`, `lc-dsl`, `lc-vstl`, `stb-image` and `lc-backends-dummy` (with `{inherit = false, links = false}`), calls `_config_project({...})` for the mode/standard settings, and skips the target when `gui_dep` is set but `lc_enable_gui` is off. Test target names are `test_*` and benchmark names `benchmark_*` (most created through that helper; a few, e.g. `test_reproc_win32_contract`, are plain `target(...)` blocks), so `xmake build test_dsl` / `xmake run benchmark_tile_native` work directly.
 
+Tutorials use the parallel `local function tutorial_proj(name, source, gui_dep, callable)` in `tutorials/xmake.lua` (same dependency set, `add_includedirs("../src/tests/", "../src/tests/common/")`). A tutorial that needs a *device extension* rather than a plain compute device must still be a plain `tutorial_proj(...)` target and must **not** be registered for CTest in `tutorials/CMakeLists.txt`: the offline tutorial test backend defaults to `fallback`, so a GPU-extension tutorial would only ever fail there. `tutorial_12_dstorage` (DStorageExt, `dx|vk|cuda` only) follows exactly that rule, e.g.
+
+```bash
+xmake build tutorial_12_dstorage
+xmake run tutorial_12_dstorage dx --keep-files
+xmake run test_dstorage dx --validation            # upload/API suite
+xmake run test_dstorage_download vk --validation   # download suite + child matrix
+xmake run benchmark_dstorage dx --direction both --csv dstorage_dl.csv
+```
+
 ### 10.7 Object Target (Intermediate objects only)
 
 ```lua

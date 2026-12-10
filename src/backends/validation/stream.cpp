@@ -90,8 +90,12 @@ void Stream::check_compete() {
     for (auto &&iter : res_usages) {
         auto res = iter.first;
         for (auto &&stream_iter : res->info()) {
-            auto other_stream = RWResource::get<Stream>(stream_iter.first);
-            if (!other_stream || other_stream == this) continue;
+                // A resource's usage history can outlive another stream that
+                // previously accessed it.  Destroying that stream removes its
+                // validation record, so treat the stale handle as absent rather
+                // than turning a later, unrelated dispatch into a fatal lookup.
+                auto other_stream = RWResource::try_get<Stream>(stream_iter.first);
+                if (!other_stream || other_stream == this) continue;
             auto synced_frame = stream_synced_frame(other_stream);
             if (stream_iter.second.last_frame > synced_frame) {
                 // Texture type
@@ -226,6 +230,12 @@ void Stream::mark_shader_dispatch(DeviceInterface *dev, ShaderDispatchCommandBas
 void Stream::mark_handle(uint64_t v, Usage usage, Range range) {
     if (v != invalid_resource_handle) {
         RWResource::get<RWResource>(v)->set(this, usage, range);
+    }
+}
+
+void Stream::mark_deferred_handle(uint64_t v, Usage usage, Range range) {
+    if (v != invalid_resource_handle) {
+        RWResource::get<RWResource>(v)->set_deferred(this, usage, range);
     }
 }
 
@@ -618,7 +628,16 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
                                 }
                             }
                         }
-                        mark_handle(r.handle, Usage::READ, Range{r.level, 1u});
+                        // DX retains the native sparse resource and its residency
+                        // proof until CopyTiles completes.  Record that fact on
+                        // this use itself; ordinary commands in the same or a
+                        // later frame remain subject to the strict lifetime rule.
+                        if (_device->underlying_device()->backend_name() == "dx") {
+                            mark_deferred_handle(r.handle, Usage::READ,
+                                                 Range{r.level, 1u});
+                        } else {
+                            mark_handle(r.handle, Usage::READ, Range{r.level, 1u});
+                        }
                     }
                 },
                 source);
@@ -1253,6 +1272,11 @@ void Stream::sync_layer(uint64_t layer) {
 
 void Stream::sync() {
     sync_layer(_executed_layer);
+}
+
+void Stream::retire(uint64_t handle) noexcept {
+    std::lock_guard lck{stream_global_lock};
+    RWResource::retire_stream(handle);
 }
 
 void Event::sync(uint64_t fence) {

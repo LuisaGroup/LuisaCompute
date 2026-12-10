@@ -565,8 +565,15 @@ end)
 -- A/B benchmark for the vk/dx command-reordering pass; run with
 -- `xmake run benchmark_command_reorder vk` (or dx).
 test_proj("benchmark_command_reorder", "benchmark/benchmark_command_reorder.cpp")
--- Benchmark for DStorageExt (large/small fragment, ordered/unordered, disk/host -> GPU);
--- run with `xmake run benchmark_dstorage <cuda|dx|vk>`.
+-- Transfer benchmark for DStorageExt: the ten upload patterns (large/small fragments,
+-- ordered/unordered, disk/host -> GPU) that the archived pre-06 baselines cover, plus the
+-- opt-in download workloads (`--direction download|both`) and the route/geometry metadata
+-- CSV.  Run with `xmake run benchmark_dstorage <cuda|dx|vk>`; a default run writes the
+-- historical 15-column CSV, e.g.
+--   xmake run benchmark_dstorage dx --csv pre06_dx_upload.csv
+--   xmake run benchmark_dstorage dx --direction both --machine LABEL --driver LABEL
+--       --filesystem LABEL --route-label LABEL --csv dstorage_dl.csv
+-- No GPU is required to *build* it, but every case needs one to run, so it stays out of CTest.
 test_proj("benchmark_dstorage", "benchmark/benchmark_dstorage.cpp")
 -- Host-side counterpart measuring pure submission cost (GPU-idle kernels);
 -- run with `xmake run benchmark_command_reorder_host vk` (or dx).

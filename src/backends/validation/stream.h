@@ -50,6 +50,7 @@ private:
     uint64_t stream_synced_frame(Stream *stream) const;
     void check_align(uint64_t offset, uint64_t align = 16) const noexcept;
     void mark_handle(uint64_t v, Usage usage, Range range);
+    void mark_deferred_handle(uint64_t v, Usage usage, Range range);
     void custom(DeviceInterface *dev, Command *cmd);
     void mark_shader_dispatch(DeviceInterface *dev, ShaderDispatchCommandBase *cmd, bool contain_bindings);
 
@@ -67,6 +68,9 @@ public:
     void dispatch();
     void dispatch(DeviceInterface *dev, CommandList &cmd_list);
     void sync();
+    /// Erase a destroyed stream from resource histories under the same global
+    /// lock used by dispatch and conflict checks.
+    static void retire(uint64_t handle) noexcept;
     void sync_layer(uint64_t layer);
     void signal(Event *evt, uint64_t fence);
     void wait(Event *evt, uint64_t fence);

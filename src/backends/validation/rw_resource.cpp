@@ -19,7 +19,8 @@ RWResource::RWResource(uint64_t handle, Tag tag, bool non_simultaneous)
     std::lock_guard lck{mtx};
     res_map.map[handle] = this;
 }
-void RWResource::set_usage(Stream *stream, RWResource *res, Usage usage, Range range) {
+void RWResource::set_usage(Stream *stream, RWResource *res, Usage usage,
+                           Range range, bool deferred) noexcept {
     std::lock_guard lck{mtx};
     if (usage == Usage::NONE) [[likely]]
         return;
@@ -40,10 +41,20 @@ void RWResource::set_usage(Stream *stream, RWResource *res, Usage usage, Range r
         if (stream->executed_layer() > info.last_frame) {
             info.last_frame = stream->executed_layer();
             info.usage = usage;
+            info.strict_use = false;
+            info.deferred_use = false;
         } else {
             info.usage = static_cast<Usage>(luisa::to_underlying(info.usage) | luisa::to_underlying(usage));
         }
+        if (deferred) {
+            info.deferred_use = true;
+        } else {
+            info.strict_use = true;
+        }
     }
+}
+void RWResource::set_deferred(Stream *stream, Usage usage, Range range) noexcept {
+    set_usage(stream, this, usage, range, true);
 }
 RWResource::~RWResource() {
     // A handle whose backend keeps the underlying object alive for every
@@ -56,8 +67,13 @@ RWResource::~RWResource() {
     if (!_deferred_retire) {
         for (auto &&i : _info) {
             auto ptr = RWResource::try_get<Stream>(i.first);
-            if (ptr && i.second.last_frame > ptr->synced_layer()) {
-                LUISA_ERROR("Resource {} destroyed when {} is still using it.", get_name(), ptr->get_name());
+            auto only_deferred_uses = i.second.deferred_use && !i.second.strict_use;
+            if (!only_deferred_uses && ptr &&
+                i.second.last_frame > ptr->synced_layer()) {
+                LUISA_ERROR("Resource {} (handle {}) destroyed when {} (handle {}) "
+                            "is still using it (last frame {}, synced frame {}).",
+                            get_name(), _handle, ptr->get_name(), i.first,
+                            i.second.last_frame, ptr->synced_layer());
             }
         }
     }
@@ -69,6 +85,13 @@ void RWResource::dispose(uint64_t handle) {
     if (iter != res_map.map.end()) {
         delete iter->second;
         res_map.map.erase(iter);
+    }
+}
+void RWResource::retire_stream(uint64_t stream_handle) noexcept {
+    std::lock_guard lck{mtx};
+    for (auto &&[handle, resource] : res_map.map) {
+        static_cast<void>(handle);
+        resource->_info.erase(stream_handle);
     }
 }
 RWResource *RWResource::_get(uint64_t handle) {

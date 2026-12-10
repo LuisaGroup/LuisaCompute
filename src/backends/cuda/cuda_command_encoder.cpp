@@ -1051,6 +1051,27 @@ void CUDACommandEncoder::_retain_dstorage_pinned(CUDAPinnedMemory *pinned) noexc
             device, nullptr, pinned));
 }
 
+namespace {
+
+/// Report a read request that cannot be executed on this stream.
+///
+/// A request variant the stream's selected upload route cannot serve (nvCOMP input
+/// on a forced `HostStaged` stream, a compressed read whose source has no device
+/// address, a missing ring) is *rejected explicitly*: it is never silently handed
+/// to another route, in particular never to the legacy mmap path behind the
+/// caller's back.  Without an error handler the rejection is fatal, which is the
+/// documented direct-storage fail-closed contract.
+void dstorage_read_reject(CUDADStorageStream *stream, DStorageErrorCode code,
+                          uint64_t cancellation_tag, luisa::string message) noexcept {
+    if (stream->has_error_handler()) {
+        stream->report_error(code, 0, cancellation_tag, std::move(message));
+        return;
+    }
+    LUISA_ERROR_WITH_LOCATION("{}", message);
+}
+
+}// namespace
+
 void CUDACommandEncoder::_encode_dstorage_read(
     const DStorageReadCommand::Source &source,
     const DStorageReadCommand::Request &request,
@@ -1099,20 +1120,55 @@ void CUDACommandEncoder::_encode_dstorage_read(
             _retain_dstorage_pinned(reinterpret_cast<CUDAPinnedMemory *>(memory_source->handle));
         }
     }
-    // device-to-device queue below at all: it is served by positional reads
-    // into staging memory.  Everything already queued has to reach the
-    // stream first to keep the command order.
-    if (compression == DStorageCompression::None) {
-        if (auto *file_source = luisa::get_if<DStorageReadCommand::FileSource>(&source);
-            file_source != nullptr &&
-            file_source->handle != invalid_resource_handle) {
-            auto *streaming_file = reinterpret_cast<CUDAMappedFile *>(file_source->handle);
-            if (streaming_file->is_streaming()) {
-                _flush_dstorage_copies();
-                _encode_streaming_file_read(streaming_file, file_source->offset_bytes,
-                                            transfer, request, cancellation_tag);
+    // A positional (streaming) file is not part of the device-to-device queue
+    // below at all: it is served by positional reads into staging memory.
+    // Everything already queued has to reach the stream first to keep the
+    // command order.
+    if (auto *file_source = luisa::get_if<DStorageReadCommand::FileSource>(&source);
+        file_source != nullptr && file_source->handle != invalid_resource_handle) {
+        auto *source_file = reinterpret_cast<CUDAMappedFile *>(file_source->handle);
+        if (compression != DStorageCompression::None) {
+            // nvCOMP decompression reads a *device-addressable* source.  A
+            // positional (streaming) file has none, and a forced upload
+            // `HostStaged` stream promises never to take the mmap/registration
+            // route, so both cases are rejected explicitly instead of being
+            // silently served by another route or aborting in the copy path below.
+            //
+            // Note the limitation this states rather than hides: the bounded
+            // positional-read ring is a *plain byte* H2D route, so a compressed
+            // request on a forced `HostStaged` stream (or on a positional file) is
+            // unsupported in this build - decompression would need the source in
+            // device memory, i.e. a staging round trip that this route does not
+            // implement.  The request is rejected with that reason; it is never
+            // silently served by the legacy mmap path.
+            if (dstream->upload_host_staged() || source_file->device_address() == 0u) {
+                dstorage_read_reject(
+                    dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+                    luisa::format(
+                        "DStorage upload stream cannot serve a {} compressed file read: "
+                        "decompression needs a device-addressable source, and {}. That "
+                        "combination is unsupported here (and is not silently re-routed "
+                        "to the mmap path): either read the file uncompressed through "
+                        "DStorageUploadFileIOMode::HostStaged, or keep the file mapped "
+                        "(Legacy/Auto) so its registration can feed the decompressor.",
+                        to_string(compression),
+                        dstream->upload_host_staged() ?
+                            "this stream forces DStorageUploadFileIOMode::HostStaged, "
+                            "whose ring is a plain host-to-device staging route with no "
+                            "device-addressable view" :
+                            "this request's source is a positional file without a "
+                            "registration"));
                 return;
             }
+        } else if (source_file->is_streaming() || dstream->upload_host_staged()) {
+            // A streaming file has no mapping/registration at all, and a stream
+            // that forces `HostStaged` must not use one even when the file has it:
+            // both are served by the bounded positional-reader/H2D ring, so neither
+            // can exhaust a shared staging pool into pageable memory.
+            _flush_dstorage_copies();
+            _encode_streaming_file_read(source_file, file_source->offset_bytes,
+                                        transfer, request, cancellation_tag);
+            return;
         }
     }
     auto [device_ptr, host_ptr, size] = luisa::visit(
@@ -2053,73 +2109,81 @@ void CUDACommandEncoder::_encode_streaming_file_read(
     const DStorageReadCommand::Request &request,
     uint64_t cancellation_tag) noexcept {
     auto *dstream = static_cast<CUDADStorageStream *>(_stream);
-    constexpr size_t kStreamChunk = 4ull * 1024ull * 1024ull;
     auto stream = _stream->handle();
     if (size == 0u) { return; }
+    // ---- route --------------------------------------------------------------
+    // The request is served by this stream's bounded positional-reader/H2D ring:
+    // fixed-size pinned slots, positional reads on reader workers and one
+    // `cuMemcpyHtoDAsync` per chunk, pipelined so the read of chunk N + 1 overlaps
+    // the copy of chunk N.  There is no pageable staging fallback and no
+    // stream-wide `cuStreamSynchronize` when the ring is exhausted: ring pressure
+    // waits for the oldest in-flight copy of this stream only (see
+    // `CUDADStorageUploadEngine`).
+    auto *engine = dstream->upload_engine();
+    if (engine == nullptr) {
+        dstorage_read_reject(
+            dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+            "The CUDA DStorage upload stream has no positional-read ring, so this "
+            "file read cannot be served without pageable staging.");
+        return;
+    }
+    // Only a request that feeds an H2D copy needs the ring: a host-destination read
+    // (`MemoryRequest`) is one positional read straight into caller memory, so it
+    // must neither pin staging memory nor be rejected by a ring configuration it
+    // never uses.  This is decided before any backlog accounting below, so a
+    // rejected request never leaves a submission that nothing retires.
+    auto const needs_ring =
+        !luisa::holds_alternative<DStorageReadCommand::MemoryRequest>(request);
+    // The ring is created lazily (`Legacy`/`Auto`) so that a stream whose files keep
+    // their mapping never pins staging memory nor starts a reader thread.  This is
+    // the first point where the ring is actually needed, and the context is current
+    // here, so this is where it is created.  A failure is a *request*-level,
+    // recoverable error (reported through the stream's error contract, fatal only
+    // without a handler): it must not take down the stream, whose legacy reads still
+    // work, and it must not dereference a missing ring.
+    if (needs_ring && !engine->ensure_ring()) {
+        // A rejected geometry is the caller's option (Unsupported); a failed
+        // allocation of a usable geometry is a device error.
+        auto const geometry_ok = engine->geometry_valid();
+        auto const reason = geometry_ok ? engine->ring_error() : engine->geometry_error();
+        dstorage_read_reject(
+            dstream,
+            geometry_ok ? DStorageErrorCode::DeviceError : DStorageErrorCode::Unsupported,
+            cancellation_tag,
+            luisa::format("The CUDA DStorage upload stream could not create its "
+                          "positional-read ring for this request: {}.",
+                          reason.empty() ? luisa::string_view{"unknown reason"} : reason));
+        return;
+    }
+    // Backend recheck of the shared source contract: a write-only handle is not a
+    // read source, and the request's *fixed* range has to lie inside the file.  The
+    // range is taken from the request, never re-derived from a file that another
+    // stream may have grown in the meantime, so a request can only ever observe the
+    // bytes its own read view covers.
+    if (!file->readable()) {
+        dstorage_read_reject(
+            dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+            luisa::format("DStorage read source is not a readable file handle "
+                          "(access = {}).",
+                          dstorage_file_access_name(file->access())));
+        return;
+    }
+    if (offset > file->size_bytes() || size > file->size_bytes() - offset) {
+        dstorage_read_reject(
+            dstream, DStorageErrorCode::OutOfRange, cancellation_tag,
+            luisa::format("DStorage read range [{}, {}) exceeds the {} byte(s) of a "
+                          "direct-storage file source.",
+                          offset, offset + size, file->size_bytes()));
+        return;
+    }
     _dstorage_backlog_requests += 1u;
     _dstorage_backlog_bytes += size;
     dstream->account_submitted(size);
-    // Reads are issued in `kStreamChunk` slices so a large file never needs one
-    // huge staging allocation; each slice becomes one `cuMemcpyHtoDAsync`.
+    // One ring pass per device destination.  A failed positional read publishes one
+    // error and stops the request: no later chunk is read or copied behind it.
     auto read_into_device = [&](CUdeviceptr dst, size_t bytes) noexcept {
-        size_t done = 0u;
-        while (done < bytes) {
-            auto chunk = std::min(kStreamChunk, bytes - done);
-            if (auto *staging = _stream->upload_pool()->allocate(chunk, false)) {
-                if (!file->read(offset + done, chunk, staging->address())) [[unlikely]] {
-                    // The staging view is reclaimed by the stream event of this
-                    // submission either way.
-                    _deferred.emplace_back(staging);
-                    if (dstream->has_error_handler()) {
-                        dstream->report_error(
-                            DStorageErrorCode::IoError, 0, cancellation_tag,
-                            luisa::format("Failed to read {} byte(s) at offset {} from a "
-                                          "streaming direct-storage file.",
-                                          chunk, offset + done));
-                        return;
-                    }
-                    LUISA_ERROR_WITH_LOCATION(
-                        "Failed to read {} byte(s) at offset {} from a streaming "
-                        "direct-storage file.",
-                        chunk, offset + done);
-                }
-                LUISA_CHECK_CUDA(cuMemcpyHtoDAsync(
-                    dst + done, staging->address(), chunk, stream));
-                // Recycled by the stream event recorded in commit().
-                _deferred.emplace_back(staging);
-            } else {
-                // The pinned pool is exhausted: stage through pageable memory
-                // (the driver copies synchronously) instead of failing the read.
-                auto *scratch = static_cast<std::byte *>(std::malloc(chunk));
-                if (scratch == nullptr) [[unlikely]] {
-                    LUISA_ERROR_WITH_LOCATION(
-                        "Out of memory staging a {} byte(s) streaming "
-                        "direct-storage read.",
-                        chunk);
-                }
-                auto ok = file->read(offset + done, chunk, scratch);
-                if (!ok) [[unlikely]] {
-                    std::free(scratch);
-                    if (dstream->has_error_handler()) {
-                        dstream->report_error(
-                            DStorageErrorCode::IoError, 0, cancellation_tag,
-                            luisa::format("Failed to read {} byte(s) at offset {} from a "
-                                          "streaming direct-storage file.",
-                                          chunk, offset + done));
-                        return;
-                    }
-                    LUISA_ERROR_WITH_LOCATION(
-                        "Failed to read {} byte(s) at offset {} from a streaming "
-                        "direct-storage file.",
-                        chunk, offset + done);
-                }
-                LUISA_CHECK_CUDA(cuMemcpyHtoDAsync(
-                    dst + done, scratch, chunk, stream));
-                LUISA_CHECK_CUDA(cuStreamSynchronize(stream));
-                std::free(scratch);
-            }
-            done += chunk;
-        }
+        return engine->read_into_device(file, offset, bytes, dst, stream,
+                                        cancellation_tag);
     };
     if (luisa::holds_alternative<DStorageReadCommand::SparseTileRequest>(request)) [[unlikely]] {
         LUISA_ERROR_WITH_LOCATION(
@@ -2162,12 +2226,15 @@ void CUDACommandEncoder::_encode_streaming_file_read(
 
         auto temp_buffer = static_cast<CUdeviceptr>(0u);
         LUISA_CHECK_CUDA(cuMemAllocAsync(&temp_buffer, size, stream));
-        read_into_device(temp_buffer, size);
-        detail::cuda_command_encoder_detail::memcpy_buffer_to_texture(
-            temp_buffer, 0u, size,
-            texture->level(dst->level), storage, region, stream,
-            src_pitch, size, region_offset,
-            /*source_is_host=*/false, slice_height);
+        // The linear staging buffer is retained until the 3D copy consumed it: the
+        // free below is stream ordered, after every copy of this request.
+        if (read_into_device(temp_buffer, size)) {
+            detail::cuda_command_encoder_detail::memcpy_buffer_to_texture(
+                temp_buffer, 0u, size,
+                texture->level(dst->level), storage, region, stream,
+                src_pitch, size, region_offset,
+                /*source_is_host=*/false, slice_height);
+        }
         LUISA_CHECK_CUDA(cuMemFreeAsync(temp_buffer, stream));
     } else if (auto *dst = luisa::get_if<DStorageReadCommand::MultiSubresourceTextureRequest>(&request)) {
         // One device copy per mip level on the same stream (the chain is packed
@@ -2177,36 +2244,43 @@ void CUDACommandEncoder::_encode_streaming_file_read(
         auto storage = dst->storage;
         auto temp_buffer = static_cast<CUdeviceptr>(0u);
         LUISA_CHECK_CUDA(cuMemAllocAsync(&temp_buffer, size, stream));
-        read_into_device(temp_buffer, size);
-        auto consumed = size_t{0u};
-        auto const end_level = dst->first_level + dst->level_count;
-        for (auto level = dst->first_level; level < end_level; level++) {
-            auto shift = level >= 32u ? 31u : level;
-            auto mip = max(base >> shift, 1u);
-            auto required = dstorage_texture_source_size(storage, mip, dst->layout);
-            LUISA_ASSERT(consumed <= size && required <= size - consumed,
-                         "DStorage mip chain source is too small for level {} "
-                         "(needs {} byte(s) at offset {} of {}).",
-                         level, required, consumed, size);
-            auto tight_row = dstorage_texture_tight_row_pitch(storage, mip.x);
-            auto eff_row = dstorage_texture_effective_row_pitch(
-                storage, mip.x, dst->layout);
-            auto src_pitch = eff_row == tight_row ? size_t{0u} : eff_row;
-            detail::cuda_command_encoder_detail::memcpy_buffer_to_texture(
-                temp_buffer, consumed, size,
-                texture->level(level), storage, mip, stream,
-                src_pitch, required, uint3::zero(),
-                /*source_is_host=*/false);
-            consumed += required;
+        if (read_into_device(temp_buffer, size)) {
+            auto consumed = size_t{0u};
+            auto const end_level = dst->first_level + dst->level_count;
+            for (auto level = dst->first_level; level < end_level; level++) {
+                auto shift = level >= 32u ? 31u : level;
+                auto mip = max(base >> shift, 1u);
+                auto required = dstorage_texture_source_size(storage, mip, dst->layout);
+                LUISA_ASSERT(consumed <= size && required <= size - consumed,
+                             "DStorage mip chain source is too small for level {} "
+                             "(needs {} byte(s) at offset {} of {}).",
+                             level, required, consumed, size);
+                auto tight_row = dstorage_texture_tight_row_pitch(storage, mip.x);
+                auto eff_row = dstorage_texture_effective_row_pitch(
+                    storage, mip.x, dst->layout);
+                auto src_pitch = eff_row == tight_row ? size_t{0u} : eff_row;
+                detail::cuda_command_encoder_detail::memcpy_buffer_to_texture(
+                    temp_buffer, consumed, size,
+                    texture->level(level), storage, mip, stream,
+                    src_pitch, required, uint3::zero(),
+                    /*source_is_host=*/false);
+                consumed += required;
+            }
         }
         LUISA_CHECK_CUDA(cuMemFreeAsync(temp_buffer, stream));
     } else if (auto *dst = luisa::get_if<DStorageReadCommand::MemoryRequest>(&request)) {
-        // Host destination: no CUDA work at all.
+        // Host destination: the bytes never touch the device, so this stays one
+        // positional read (the ring exists to feed H2D copies, not host memory).  A
+        // failure follows the same reporting contract as a failed ring read.
         auto bytes = std::min(dst->size_bytes, size);
-        LUISA_ASSERT(file->read(offset, bytes, dst->data),
-                     "Failed to read {} byte(s) at offset {} from a streaming "
-                     "direct-storage file.",
-                     bytes, offset);
+        if (!file->read(offset, bytes, dst->data)) {
+            dstorage_read_reject(
+                dstream, DStorageErrorCode::IoError, cancellation_tag,
+                luisa::format("Failed to read {} byte(s) at offset {} from a "
+                              "direct-storage file source.",
+                              bytes, offset));
+        }
     }
 }
+
 }// namespace luisa::compute::cuda

@@ -15,6 +15,11 @@ using namespace luisa::compute;
 struct RWInfo {
     Usage usage{Usage::NONE};
     uint64_t last_frame{0};
+    /// Usage kinds in the latest frame.  A frame containing both an ordinary
+    /// command and a backend-retained DStorage command remains strict: the
+    /// deferred use must not hide a different pending ordinary use.
+    bool strict_use{false};
+    bool deferred_use{false};
 };
 
 class RWResource : public Resource {
@@ -56,6 +61,9 @@ public:
     /// Mark this resource as safely deferrable (see `_deferred_retire`).
     void set_deferred_retire(bool v) noexcept { _deferred_retire = v; }
     [[nodiscard]] auto deferred_retire() const noexcept { return _deferred_retire; }
+    /// Record a use whose backend retains the native resource after the
+    /// frontend wrapper is released (DX DStorage sparse-download proofs).
+    void set_deferred(Stream *stream, Usage usage, Range range) noexcept;
     /// Access a `DStorageFile` handle was opened/created with.
     void set_dstorage_access(DStorageFileAccess access) noexcept { _dstorage_access = access; }
     [[nodiscard]] auto dstorage_access() const noexcept { return _dstorage_access; }
@@ -73,7 +81,8 @@ public:
     [[nodiscard]] auto dstorage_host_size() const noexcept { return _dstorage_host_size_bytes; }
     void set_dstorage_host_ptr(void *ptr) noexcept { _dstorage_host_ptr = ptr; }
     [[nodiscard]] auto dstorage_host_ptr() const noexcept { return _dstorage_host_ptr; }
-    static void set_usage(Stream *stream, RWResource *res, Usage usage, Range range);
+    static void set_usage(Stream *stream, RWResource *res, Usage usage, Range range,
+                          bool deferred = false) noexcept;
     virtual void set(Stream *stream, Usage usage, Range range) {
         set_usage(stream, this, usage, range);
     }
@@ -83,6 +92,11 @@ public:
     RWResource(RWResource const &) = delete;
     RWResource(uint64_t handle, Tag tag, bool non_simultaneous);
     static void dispose(uint64_t handle);
+    /// Forget a retired stream in every resource usage history.  Handles are
+    /// backend-owned and may be reused; keeping the old entry would either
+    /// diagnose a dead stream or attribute its old frames to a new stream that
+    /// happens to receive the same handle.
+    static void retire_stream(uint64_t stream_handle) noexcept;
     template<typename T>
         requires(std::is_same_v<T, RWResource> || std::is_base_of_v<RWResource, T>)
     static T *get(uint64_t handle) {

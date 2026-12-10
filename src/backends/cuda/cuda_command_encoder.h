@@ -93,8 +93,12 @@ private:
                                bool compressed, size_t source_size,
                                size_t transfer, bool unordered,
                                uint64_t cancellation_tag = 0u) noexcept;
-    /// Serve one request of a *streaming* file (no mapping, no registration):
-    /// positional reads into staging memory plus `cuMemcpyHtoDAsync`.
+    /// Serve one file request through the stream's bounded positional-reader/H2D ring
+    /// (`CUDADStorageUploadEngine`): positional reads into fixed-size pinned slots on
+    /// reader workers, one `cuMemcpyHtoDAsync` per chunk, pipelined and without any
+    /// pageable staging or stream-wide synchronization.  Used for every *streaming*
+    /// file (no mapping/registration) and for every uncompressed file request of a
+    /// stream that forces `DStorageUploadFileIOMode::HostStaged`.
     void _encode_streaming_file_read(CUDAMappedFile *file, size_t offset, size_t size,
                                      const DStorageReadCommand::Request &request,
                                      uint64_t cancellation_tag = 0u) noexcept;

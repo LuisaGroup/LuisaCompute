@@ -1,0 +1,21 @@
+backend,case,source,pattern,requests,req_bytes,total_bytes,first_ms,min_ms,median_ms,mean_ms,max_ms,median_gbps,req_per_s,verified
+vk,disk_large_single_ordered,disk,large single ordered,1,16777216,16777216,2.653900,0.701700,0.708800,0.716380,0.740200,23.670,1410.8,true
+vk,disk_large_chunked_ordered,disk,large chunked ordered,1,16777216,16777216,0.746700,0.701700,0.704400,0.703900,0.705000,23.818,1419.6,true
+vk,disk_large_chunked_unordered,disk,large chunked unordered,1,16777216,16777216,0.770400,0.702500,0.704700,0.704660,0.706100,23.808,1419.0,true
+vk,disk_frag_4k_ordered,disk,frag 4k ordered,16,4096,65536,0.043700,0.016500,0.017000,0.017360,0.019500,3.855,941176.5,true
+vk,disk_frag_4k_unordered,disk,frag 4k unordered,16,4096,65536,0.025700,0.016400,0.017500,0.017400,0.018600,3.745,914285.7,true
+vk,disk_frag_64k_ordered,disk,frag 64k ordered,16,65536,1048576,0.128700,0.088100,0.105700,0.109460,0.133200,9.920,151371.8,true
+vk,disk_frag_64k_unordered,disk,frag 64k unordered,16,65536,1048576,0.114800,0.108400,0.109600,0.117000,0.130200,9.567,145985.4,true
+vk,disk_multifile_64k_ordered,disk,multifile 64k ordered,4,65536,262144,0.101900,0.026700,0.027400,0.029620,0.033700,9.567,145985.4,true
+vk,disk_multifile_64k_unordered,disk,multifile 64k unordered,4,65536,262144,0.034600,0.027700,0.030700,0.029840,0.030900,8.539,130293.2,true
+vk,disk_frag_64k_strict_ordered,disk,frag 64k strict ordered,4,65536,262144,0.087800,0.068700,0.080700,0.078840,0.085000,3.248,49566.3,true
+vk,host_large_single_ordered,host,large single ordered,1,16777216,16777216,0.689600,0.665000,0.666700,0.667940,0.673900,25.165,1499.9,true
+vk,host_large_chunked_ordered,host,large chunked ordered,1,16777216,16777216,0.689100,0.665700,0.673200,0.670900,0.674500,24.922,1485.4,true
+vk,host_large_chunked_unordered,host,large chunked unordered,1,16777216,16777216,0.687200,0.667000,0.679300,0.676120,0.683800,24.698,1472.1,true
+vk,host_frag_4k_ordered,host,frag 4k ordered,16,4096,65536,0.033000,0.014300,0.014400,0.014520,0.015100,4.551,1111111.1,true
+vk,host_frag_4k_unordered,host,frag 4k unordered,16,4096,65536,0.024600,0.015000,0.015500,0.015400,0.015700,4.228,1032258.1,true
+vk,host_frag_64k_ordered,host,frag 64k ordered,16,65536,1048576,0.057500,0.051100,0.051900,0.051960,0.052900,20.204,308285.2,true
+vk,host_frag_64k_unordered,host,frag 64k unordered,16,65536,1048576,0.060400,0.051700,0.052200,0.052180,0.052700,20.088,306513.4,true
+vk,host_multibuf_64k_ordered,host,multibuf 64k ordered,4,65536,262144,0.029600,0.021700,0.022000,0.022300,0.023700,11.916,181818.2,true
+vk,host_multibuf_64k_unordered,host,multibuf 64k unordered,4,65536,262144,0.029000,0.020900,0.021500,0.021760,0.023000,12.193,186046.5,true
+vk,host_frag_64k_strict_ordered,host,frag 64k strict ordered,4,65536,262144,0.064900,0.056900,0.068400,0.069020,0.082400,3.833,58479.5,true

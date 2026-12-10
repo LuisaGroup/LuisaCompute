@@ -515,8 +515,18 @@ luisa_compute_add_test(test_dstorage_write_plan unit/ext/test_dstorage_write_pla
 # A/B benchmark for the vk/dx command-reordering pass (needs a GPU device, so it
 # is not CTest-registered): benchmark_command_reorder <dx|vk> [dispatches] [threads] [iters] [rounds]
 luisa_compute_add_test(benchmark_command_reorder benchmark/benchmark_command_reorder.cpp)
-# Transfer benchmark for the DStorageExt extension (large/small fragments, ordered/unordered,
-# disk/host -> GPU): benchmark_dstorage <cuda|dx|vk> [--rounds N] [--csv PATH]
+# Transfer benchmark for the DStorageExt extension.  Upload: the historical ten patterns
+# (large/small fragments, ordered/unordered, disk/host -> GPU) whose archived pre-06 CSVs
+# stay comparable; download: opt-in device -> file/host workloads (--direction download|both),
+# including fixed views, positioned growth, appends with receipts, and the
+# backend-owned/raw host destinations.  Usage:
+#   benchmark_dstorage <cuda|dx|vk> [--rounds N] [--warmup N] [--large-mb N] [--staging-mb N]
+#       [--direction upload|download|both] [--upload-mode legacy|host-staged]
+#       [--download-file-io auto|host-staged] [--download-guard-mb N] [--no-verify]
+#       [--machine LABEL --driver LABEL --filesystem LABEL --route-label LABEL] [--csv PATH]
+# A default run writes the historical 15-column CSV; download runs (and labelled runs) append
+# the requested route, the per-file backend route report, the stream geometry and the final
+# queue-status columns.  It needs a GPU device and is therefore not CTest-registered.
 luisa_compute_add_test(benchmark_dstorage benchmark/benchmark_dstorage.cpp)
 # Host-side counterpart (GPU-idle kernels) measuring pure submission cost.
 # The descriptor-path A/B switches and the restore-cost report this benchmark grew

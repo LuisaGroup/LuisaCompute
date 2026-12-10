@@ -9,6 +9,7 @@
 
 #include <luisa/backends/ext/dstorage_ext_interface.h>
 #include "../cuda_device.h"
+#include "cuda_dstorage_upload_engine.h"
 
 #ifdef LUISA_COMPUTE_ENABLE_NVCOMP
 
@@ -387,11 +388,27 @@ private:
     /// command UUIDs are rejected at dispatch before any work.
     DStorageStreamType _type{DStorageStreamType::Upload};
     /// The bounded readback/output ring of a `Download` stream; null on an
-    /// `Upload` stream (which keeps the legacy mmap/positional upload engine).
+    /// `Upload` stream (whose file requests use either their mapping or, for a
+    /// positional/streaming file and a forced `HostStaged` stream, the bounded
+    /// positional-read ring below).
     luisa::unique_ptr<CUDADStorageDownloadEngine> _download_engine;
     /// Selected download file I/O mode (`Auto`/`HostStaged` are the modes this
     /// build can honour; `Native` is rejected at creation).
     DStorageFileIOMode _download_file_io_mode{DStorageFileIOMode::Auto};
+    /// Selected upload file I/O mode.  `Legacy`/`Auto` keep the historical
+    /// mmap/registration route for a mapped file; `HostStaged` forces every
+    /// uncompressed file request through the bounded positional-read ring.
+    DStorageUploadFileIOMode _upload_file_io_mode{DStorageUploadFileIOMode::Legacy};
+    /// The bounded positional-reader / pinned-H2D ring of an `Upload` stream; null
+    /// on a `Download` stream (whose readback ring is `_download_engine`).
+    ///
+    /// It exists on every `Upload` stream, but it is *lazy*: it only holds geometry
+    /// until `ensure_ring()` succeeds, which happens on the first positional
+    /// (streaming) read - or at creation for a stream that forces
+    /// `DStorageUploadFileIOMode::HostStaged`.  A `Legacy`/`Auto` stream that only
+    /// ever reads mapped files therefore pins no staging memory and starts no
+    /// reader thread.
+    luisa::unique_ptr<CUDADStorageUploadEngine> _upload_engine;
     /// `DStorageStreamOption::page_aligned_io` of this stream.  It is a caller
     /// promise ("every native file/device offset and byte count is 4 KiB
     /// aligned"), so the download encoder verifies it instead of silently
@@ -402,8 +419,19 @@ public:
     explicit CUDADStorageStream(CUDADevice *device,
                                 DStorageStreamType type = DStorageStreamType::Upload) noexcept
         : CUDACompressionStream{device}, _type{type} {}
-    /// Construct a download stream and its bounded ring.
-    CUDADStorageStream(CUDADevice *device, const DStorageStreamOption &option) noexcept;
+    /// Construct a stream of `option.type` plus its direction-specific engine: the
+    /// bounded readback/output ring for a `Download` stream (allocated eagerly), the
+    /// geometry of the bounded positional-reader/H2D ring for an `Upload` stream
+    /// (allocated on first use, see `_upload_engine`).  `io_threads` is the
+    /// configured worker budget (`DStorageConfig::io_threads`, 0 = backend
+    /// default) and never silently overrides the per-stream geometry.
+    ///
+    /// Construction itself never allocates pinned memory for an upload stream, so
+    /// the historical `Legacy` route keeps its cost; `create_stream_handle()` is what
+    /// creates the ring eagerly (and can reject the stream) for a forced
+    /// `HostStaged` stream.
+    CUDADStorageStream(CUDADevice *device, const DStorageStreamOption &option,
+                       uint32_t io_threads = 0u) noexcept;
     ~CUDADStorageStream() noexcept override;
     [[nodiscard]] auto type() const noexcept { return _type; }
     [[nodiscard]] bool is_download() const noexcept {
@@ -412,7 +440,21 @@ public:
     [[nodiscard]] CUDADStorageDownloadEngine *download_engine() noexcept {
         return _download_engine.get();
     }
+    /// The upload engine of this stream (its ring may still be uncreated; ask
+    /// `upload_engine()->has_ring()`).  Null only on a `Download` stream.
+    [[nodiscard]] CUDADStorageUploadEngine *upload_engine() noexcept {
+        return _upload_engine.get();
+    }
     [[nodiscard]] auto download_file_io_mode() const noexcept { return _download_file_io_mode; }
+    [[nodiscard]] auto upload_file_io_mode() const noexcept { return _upload_file_io_mode; }
+    /// True when the caller forced positional host reads for every file request of
+    /// this upload stream (`DStorageUploadFileIOMode::HostStaged`), i.e. no request
+    /// may take the legacy mmap/registration route behind its back.  Such a stream
+    /// creates its ring at stream creation; every other upload stream creates it on
+    /// the first positional read.
+    [[nodiscard]] bool upload_host_staged() const noexcept {
+        return _upload_file_io_mode == DStorageUploadFileIOMode::HostStaged;
+    }
     /// Whether the caller promised 4 KiB alignment for this stream.
     [[nodiscard]] bool page_aligned_io() const noexcept { return _page_aligned_io; }
     /// Host stages of this stream that must finish before a stream-ordered event
