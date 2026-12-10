@@ -37,6 +37,15 @@ class RWResource : public Resource {
     /// rejects a request it cannot honour, it never widens these.
     DStorageFileAccess _dstorage_access{DStorageFileAccess::ReadOnly};
     DStorageHostMemoryUsage _dstorage_usage{DStorageHostMemoryUsage::Upload};
+    /// Size in bytes of a direct-storage host range (`pin_memory()` /
+    /// `allocate_host_memory()`), so a write destination can be range-checked
+    /// without asking the backend.  0 means "not recorded" and never widens a
+    /// check.
+    size_t _dstorage_host_size_bytes{0u};
+    /// CPU base address of a pinned/allocated host range, when known.  This lets
+    /// unordered validation detect overlap between registered and raw host views
+    /// of the same allocation instead of treating handle and pointer as unrelated.
+    void *_dstorage_host_ptr{nullptr};
 
 protected:
     virtual ~RWResource();
@@ -59,6 +68,11 @@ public:
     /// Intended role of a `DStorageHostMemory` / pinned DStorage handle.
     void set_dstorage_usage(DStorageHostMemoryUsage usage) noexcept { _dstorage_usage = usage; }
     [[nodiscard]] auto dstorage_usage() const noexcept { return _dstorage_usage; }
+    /// Byte size of the host range behind this handle (0 = not recorded).
+    void set_dstorage_host_size(size_t size_bytes) noexcept { _dstorage_host_size_bytes = size_bytes; }
+    [[nodiscard]] auto dstorage_host_size() const noexcept { return _dstorage_host_size_bytes; }
+    void set_dstorage_host_ptr(void *ptr) noexcept { _dstorage_host_ptr = ptr; }
+    [[nodiscard]] auto dstorage_host_ptr() const noexcept { return _dstorage_host_ptr; }
     static void set_usage(Stream *stream, RWResource *res, Usage usage, Range range);
     virtual void set(Stream *stream, Usage usage, Range range) {
         set_usage(stream, this, usage, range);

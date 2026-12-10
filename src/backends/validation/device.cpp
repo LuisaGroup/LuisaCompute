@@ -571,7 +571,8 @@ SparseTextureCreationInfo Device::create_sparse_texture(
     auto tex = _native->create_sparse_texture(format, dimension, width, height, depth, mipmap_levels, simultaneous_access);
       new Texture{tex.handle, dimension, simultaneous_access,
                   tex.tile_size, format, tex.tile_size_bytes,
-                  uint3(width, height, depth), mipmap_levels};
+                  uint3(width, height, depth), mipmap_levels,
+                  /* is_sparse */ true};
     return tex;
 }
 void Device::destroy_sparse_texture(uint64_t handle) noexcept {

@@ -85,15 +85,26 @@ ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamO
     }
     auto p = _impl->create_stream_handle(option);
     if (!p.valid()) return p;
-    new Stream(_self, p.handle, StreamTag::CUSTOM);
+    auto *stream = new Stream(_self, p.handle, StreamTag::CUSTOM);
+    // A stream carries data in exactly one direction, so it registers exactly
+    // that direction's commands: an upload stream accepts the read commands and a
+    // download stream the write commands.  Anything else is rejected before it
+    // reaches a backend that would have to guess what an opaque command means
+    // (the backend still re-checks the UUID, because validation is optional).
+    stream->set_dstorage_type(option.type);
     StreamOption opt;
     opt.func = static_cast<StreamFunc>(
         luisa::to_underlying(StreamFunc::Custom) |
         luisa::to_underlying(StreamFunc::Signal) |
         luisa::to_underlying(StreamFunc::Wait) |
         luisa::to_underlying(StreamFunc::Sync));
-    opt.supported_custom.emplace(to_underlying(CustomCommandUUID::DSTORAGE_READ));
-    opt.supported_custom.emplace(to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH));
+    if (option.type == DStorageStreamType::Download) {
+        opt.supported_custom.emplace(to_underlying(CustomCommandUUID::DSTORAGE_WRITE));
+        opt.supported_custom.emplace(to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH));
+    } else {
+        opt.supported_custom.emplace(to_underlying(CustomCommandUUID::DSTORAGE_READ));
+        opt.supported_custom.emplace(to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH));
+    }
     Device::add_custom_stream(p.handle, std::move(opt));
     return p;
 }
@@ -123,6 +134,11 @@ DStorageExt::PinnedMemoryInfo DStorageExtImpl::pin_host_memory(
         // validation.
         res->set_dstorage_usage(usage);
         res->set_dstorage_access(dstorage_host_memory_access(usage));
+        // The recorded size is what a write destination's range is checked
+        // against; a backend handle cannot be asked without widening the
+        // validation/backend boundary.
+        res->set_dstorage_host_size(size_bytes);
+        res->set_dstorage_host_ptr(ptr);
     }
     return p;
 }
@@ -143,6 +159,8 @@ DStorageExt::HostMemoryInfo DStorageExtImpl::allocate_host_memory_handle(
         res->set_deferred_retire(true);
         res->set_dstorage_usage(option.usage);
         res->set_dstorage_access(dstorage_host_memory_access(option.usage));
+        res->set_dstorage_host_size(size_bytes);
+        res->set_dstorage_host_ptr(info.host_ptr);
     }
     return info;
 }

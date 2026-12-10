@@ -19,6 +19,10 @@
 #include <luisa/runtime/rtx/aabb.h>
 #include <luisa/backends/ext/raster_cmd.h>
 #include <luisa/backends/ext/dstorage_cmd.h>
+// The complete `DStorageFileControl` (access / committed size / reservation
+// frontier / growth failure) is needed to check a write destination against the
+// state every `DStorageFile` wrapper shares.
+#include <luisa/backends/ext/dstorage_ext.hpp>
 #include <luisa/backends/ext/batch_copy_cmd.h>
 
 namespace lc::validation {
@@ -32,6 +36,11 @@ void Stream::check_align(uint64_t offset, uint64_t align) const noexcept {
     if (_device->underlying_device()->backend_name() == "vk" && offset % align != 0) [[unlikely]] {
         LUISA_WARNING("Buffer offset {} is not aligned to {}.", offset, align);
     }
+}
+
+void Stream::set_dstorage_type(DStorageStreamType type) noexcept {
+    _dstorage_type = type;
+    _has_dstorage_type = true;
 }
 
 static std::recursive_mutex stream_global_lock;
@@ -258,12 +267,12 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
         if (handle == invalid_resource_handle) { return nullptr; }
         auto *res = RWResource::try_get<RWResource>(handle);
         if (res == nullptr) {
-            LUISA_ERROR("DStorageReadCommand {} handle {} is not a "
+            LUISA_ERROR("DStorage {} handle {} is not a "
                         "registered resource.",
                         what, handle);
         }
         if (res->tag() != expected) {
-            LUISA_ERROR("DStorageReadCommand {} handle {} has resource "
+            LUISA_ERROR("DStorage {} handle {} has resource "
                         "tag {}, but {} is required.",
                         what, handle,
                         luisa::to_underlying(res->tag()),
@@ -280,18 +289,54 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
         auto any_zero = size[0] == 0u || size[1] == 0u || size[2] == 0u;
         if (auto levels = tex->mip_levels(); levels != 0u && !any_zero) {
             if (level >= levels) {
-                LUISA_ERROR("DStorageReadCommand {} handle {} addresses mip "
+                LUISA_ERROR("DStorage {} handle {} addresses mip "
                             "level {}, but the texture has {} level(s).",
                             what, handle, level, levels);
             }
             auto mip = luisa::max(tex->size() >> level, 1u);
             auto region_offset = uint3{offset[0], offset[1], offset[2]};
             auto region_size = uint3{size[0], size[1], size[2]};
-            if (luisa::any(region_offset + region_size > mip)) {
-                LUISA_ERROR("DStorageReadCommand {} region ({} + {}) exceeds "
+            // Bounds are per-axis `offset > mip || size > mip - offset`: `offset +
+            // size` would wrap a hostile `uint32`/`uint` pair into a small value
+            // and accept a region that is not inside the mip at all.
+            if (region_offset.x > mip.x || region_size.x > mip.x - region_offset.x ||
+                region_offset.y > mip.y || region_size.y > mip.y - region_offset.y ||
+                region_offset.z > mip.z || region_size.z > mip.z - region_offset.z) {
+                LUISA_ERROR("DStorage {} region ({} + {}) exceeds "
                             "mip {} of handle {} (size {}).",
                             what, region_offset, region_size, level, handle, mip);
             }
+        }
+    };
+    // A sparse-tile DStorage request must address a real sparse texture.  Validation
+    // registers a sparse texture as a `TEXTURE` (so every existing texture check
+    // keeps working) and records `is_sparse()` on it; requiring both keeps a normal
+    // texture out of the sparse branches, which the resource tag alone cannot do.
+    auto require_sparse_texture = [&](uint64_t handle,
+                                      luisa::string_view what) -> Texture * {
+        auto *res = require_tag(handle, Resource::Tag::TEXTURE, what);
+        if (res == nullptr) { return nullptr; }
+        auto *tex = static_cast<Texture *>(res);
+        if (!tex->is_sparse()) [[unlikely]] {
+            LUISA_ERROR("DStorage {} handle {} is a normal texture, but a "
+                        "sparse texture is required.",
+                        what, handle);
+        }
+        return tex;
+    };
+    // A texture/mip source describes the external bytes of *this* storage; a
+    // request for another storage would reinterpret the texels.
+    auto check_texture_source_storage = [&](Texture *tex, uint64_t handle,
+                                            PixelStorage storage,
+                                            luisa::string_view what) {
+        if (tex == nullptr) { return; }
+        if (auto recorded = pixel_format_to_storage(tex->format());
+            recorded != storage) [[unlikely]] {
+            LUISA_ERROR("DStorage {} handle {} stores {} but the texture has "
+                        "format {} (storage {}).",
+                        what, handle, luisa::to_underlying(storage),
+                        luisa::to_underlying(tex->format()),
+                        luisa::to_underlying(recorded));
         }
     };
     auto check_buffer_range = [&](uint64_t handle, size_t offset, size_t size,
@@ -301,7 +346,7 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
         auto *buffer = static_cast<Buffer *>(res);
         if (auto bytes = buffer->size_bytes(); bytes != 0u) {
             if (offset > bytes || size > bytes - offset) {
-                LUISA_ERROR("DStorageReadCommand {} (handle {}, offset {}, "
+                LUISA_ERROR("DStorage {} (handle {}, offset {}, "
                             "size {}) exceeds the buffer size {}.",
                             what, handle, offset, size, bytes);
             }
@@ -380,9 +425,9 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
                 } else if constexpr (std::is_same_v<DStorageReadCommand::MultiSubresourceTextureRequest, T>) {
                     // A mip chain writes `level_count` whole subresources, one per level.
                     auto *chain = require_tag(t.handle, Resource::Tag::TEXTURE,
-                                             "multi-subresource texture destination");
+                                              "multi-subresource texture destination");
                     auto chain_levels = chain == nullptr ? 0u :
-                                       static_cast<Texture *>(chain)->mip_levels();
+                                                           static_cast<Texture *>(chain)->mip_levels();
                     for (auto i = 0u; i < t.level_count; i++) {
                         auto level = t.first_level + i;
                         if (chain_levels != 0u && level >= chain_levels) [[unlikely]] {
@@ -395,10 +440,10 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
                         check_dst_range(t.handle, Range{level, 1});
                     }
                 } else if constexpr (std::is_same_v<DStorageReadCommand::SparseTileRequest, T>) {
-                    auto *sparse = require_tag(t.handle, Resource::Tag::SPARSE_TEXTURE,
-                                              "sparse-tile texture destination");
+                    auto *sparse = require_sparse_texture(
+                        t.handle, "sparse-tile texture destination");
                     auto sparse_levels = sparse == nullptr ? 0u :
-                                        static_cast<Texture *>(sparse)->mip_levels();
+                                                             sparse->mip_levels();
                     if (sparse_levels != 0u && t.level >= sparse_levels) [[unlikely]] {
                         LUISA_ERROR_WITH_LOCATION(
                             "DStorage sparse-tile request addresses level {} but the "
@@ -411,6 +456,376 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
             },
             request);
     };
+
+    // ---- shared direct-storage *write* validation --------------------------
+    // A write command moves bytes out of the device, so it is validated in two
+    // parts: its device source is a read (exact buffer/texture/sparse range) and
+    // its destination is a write of the *pre-reservation* data range plus the
+    // zero-fill gap a growing request would expose.  The checked arithmetic and
+    // the ordered/unordered overlap policy live in `dstorage_write_plan.h`, so
+    // validation and the later backend engines reject exactly the same requests.
+    //
+    // Nothing here reserves, grows or commits: the reservation transaction stays
+    // the backend's job, and the validation layer neither locks the device nor
+    // participates in it.
+    auto dstorage_direction_name = [&]() noexcept -> luisa::string_view {
+        if (!_has_dstorage_type) { return "a non-DirectStorage stream"; }
+        return _dstorage_type == DStorageStreamType::Download
+                   ? luisa::string_view{"a DirectStorage Download stream"}
+                   : luisa::string_view{"a DirectStorage Upload stream"};
+    };
+    auto require_download_direction = [&](luisa::string_view command) {
+        if (!_has_dstorage_type ||
+            _dstorage_type != DStorageStreamType::Download) [[unlikely]] {
+            LUISA_ERROR_WITH_LOCATION(
+                "{} may only be submitted to a DirectStorage Download stream, but "
+                "this stream is {}.",
+                command, dstorage_direction_name());
+        }
+    };
+    auto validate_dstorage_write =
+        [&](DStorageWriteCommand::Source const &source,
+            DStorageWriteCommand::Destination const &destination,
+            DStorageWriteRangeSet &ranges, luisa::string_view command) {
+            // ---- source: a device range that is read -----------------------
+            // A source that moves bytes must name a real handle: an invalid one is
+            // rejected here instead of silently skipping every resource check.  The
+            // single exception is a *zero-byte* buffer source, which is a no-op.
+            luisa::visit(
+                [&]<typename T>(T const &s) {
+                    using S = std::remove_cvref_t<T>;
+                    if constexpr (std::is_same_v<S, DStorageWriteCommand::BufferSource>) {
+                        if (s.handle == invalid_resource_handle) {
+                            if (s.size_bytes == 0u) { return; }
+                            LUISA_ERROR_WITH_LOCATION(
+                                "{} buffer source carries no handle but moves {} "
+                                "byte(s).",
+                                command, s.size_bytes);
+                        }
+                        check_buffer_range(s.handle, s.offset_bytes, s.size_bytes,
+                                           "buffer source");
+                        mark_handle(s.handle, Usage::READ,
+                                    Range{s.offset_bytes, s.size_bytes});
+                    } else if constexpr (std::is_same_v<S, DStorageWriteCommand::TextureSource>) {
+                        if (s.handle == invalid_resource_handle) [[unlikely]] {
+                            LUISA_ERROR_WITH_LOCATION(
+                                "{} texture source carries no handle.", command);
+                        }
+                        check_texture_region(Resource::Tag::TEXTURE, s.handle,
+                                             s.level, s.offset, s.size,
+                                             "texture source");
+                        auto *tex = RWResource::try_get<RWResource>(s.handle);
+                        check_texture_source_storage(
+                            tex == nullptr ? nullptr : static_cast<Texture *>(tex),
+                            s.handle, s.storage, "texture source");
+                        mark_handle(s.handle, Usage::READ, Range{s.level, 1u});
+                    } else if constexpr (std::is_same_v<S, DStorageWriteCommand::MultiSubresourceTextureSource>) {
+                        if (s.handle == invalid_resource_handle) [[unlikely]] {
+                            LUISA_ERROR_WITH_LOCATION(
+                                "{} multi-subresource texture source carries no "
+                                "handle.",
+                                command);
+                        }
+                        // The layout contract is checked *before* any level is
+                        // iterated: a hostile `level_count` must never drive the loop.
+                        if (auto reject = dstorage_check_multi_subresource_write_layout(s);
+                            reject != DStorageWriteReject::None) [[unlikely]] {
+                            LUISA_ERROR_WITH_LOCATION(
+                                "{} multi-subresource texture source is invalid: {}.",
+                                command, dstorage_write_reject_name(reject));
+                        }
+                        auto *res = require_tag(s.handle, Resource::Tag::TEXTURE,
+                                                "multi-subresource texture source");
+                        auto *chain = res == nullptr ? nullptr : static_cast<Texture *>(res);
+                        auto levels = chain == nullptr ? 0u : chain->mip_levels();
+                        check_texture_source_storage(
+                            chain, s.handle, s.storage,
+                            "multi-subresource texture source");
+                        for (auto i = 0u; i < s.level_count; i++) {
+                            auto level = s.first_level + i;
+                            if (levels != 0u && level >= levels) [[unlikely]] {
+                                LUISA_ERROR_WITH_LOCATION(
+                                    "{} mip chain covers level {} but the texture "
+                                    "has {} level(s).",
+                                    command, level, levels);
+                            }
+                            mark_handle(s.handle, Usage::READ, Range{level, 1u});
+                        }
+                    } else if constexpr (std::is_same_v<S, DStorageWriteCommand::SparseTileSource>) {
+                        auto const &r = s.request;
+                        if (r.handle == invalid_resource_handle) [[unlikely]] {
+                            LUISA_ERROR_WITH_LOCATION(
+                                "{} sparse-tile source carries no handle.", command);
+                        }
+                        auto *sparse = require_sparse_texture(r.handle,
+                                                              "sparse-tile source");
+                        if (sparse != nullptr) {
+                            // The source describes the *actual* sparse resource:
+                            // storage, tile shape, tile stride, mip and grid must
+                            // all agree, otherwise the packed output would not be
+                            // the layout the caller was promised.
+                            if (pixel_format_to_storage(sparse->format()) != r.storage) [[unlikely]] {
+                                LUISA_ERROR_WITH_LOCATION(
+                                    "{} sparse-tile source stores {} but the sparse "
+                                    "texture has format {} (storage {}).",
+                                    command, luisa::to_underlying(r.storage),
+                                    luisa::to_underlying(sparse->format()),
+                                    luisa::to_underlying(pixel_format_to_storage(sparse->format())));
+                            }
+                            auto shape = uint3{s.tile_shape[0], s.tile_shape[1],
+                                               s.tile_shape[2]};
+                            if (luisa::any(shape != sparse->tile_size())) [[unlikely]] {
+                                LUISA_ERROR_WITH_LOCATION(
+                                    "{} sparse-tile shape ({}, {}, {}) does not match "
+                                    "the resource's tile shape ({}, {}, {}).",
+                                    command, shape.x, shape.y, shape.z,
+                                    sparse->tile_size().x, sparse->tile_size().y,
+                                    sparse->tile_size().z);
+                            }
+                            // The *effective* source stride is compared with a known
+                            // resource stride: a source stride of 0 means "the 64 KiB
+                            // sparse contract", so it must not silently accept a
+                            // resource whose own tile stride is something else.
+                            auto resource_stride = sparse->tile_size_bytes();
+                            auto source_stride = s.tile_size_bytes != 0u ?
+                                                     s.tile_size_bytes :
+                                                     dstorage_sparse_tile_size;
+                            if (resource_stride != 0u &&
+                                resource_stride != source_stride) [[unlikely]] {
+                                LUISA_ERROR_WITH_LOCATION(
+                                    "{} sparse-tile stride {} does not match the "
+                                    "resource's tile size {}.",
+                                    command, source_stride, resource_stride);
+                            }
+                            auto levels = sparse->mip_levels();
+                            auto size = sparse->size();
+                            if (levels != 0u && luisa::any(size != uint3{0u})) {
+                                auto tile_offset = uint3{r.tile_offset[0],
+                                                         r.tile_offset[1],
+                                                         r.tile_offset[2]};
+                                auto tile_count = uint3{r.tile_count[0],
+                                                        r.tile_count[1],
+                                                        r.tile_count[2]};
+                                if (auto reject = dstorage_check_sparse_tile_grid(
+                                        size, shape, levels, r.level,
+                                        tile_offset, tile_count);
+                                    reject != DStorageWriteReject::None) [[unlikely]] {
+                                    LUISA_ERROR_WITH_LOCATION(
+                                        "{} sparse-tile box (offset {}, count {}) is "
+                                        "not inside the tile grid of level {}: {}.",
+                                        command, tile_offset, tile_count, r.level,
+                                        dstorage_write_reject_name(reject));
+                                }
+                            }
+                        }
+                        mark_handle(r.handle, Usage::READ, Range{r.level, 1u});
+                    }
+                },
+                source);
+
+            // ---- destination: the checked pre-reservation range ------------
+            auto state = DStorageWriteDestinationState{};
+            void *dstorage_host_pointer = nullptr;
+            if (auto file = luisa::get_if<DStorageWriteCommand::FileDestination>(&destination)) {
+                auto *res = require_tag(file->handle, Resource::Tag::DSTORAGE_FILE,
+                                        "file destination");
+                if (res != nullptr && !res->dstorage_writable()) [[unlikely]] {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "{} file destination was created {} and needs write access.",
+                        command, dstorage_file_access_name(res->dstorage_access()));
+                }
+                // A destination without the handle's shared control block cannot
+                // be verified (access/growth), so it is fail-closed.
+                if (file->control == nullptr ||
+                    file->control->handle() != file->handle) [[unlikely]] {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "{} file destination (handle {}) does not carry the "
+                        "handle's shared DStorageFileControl, so its access and "
+                        "growth state cannot be verified; the request is rejected.",
+                        command, file->handle);
+                }
+                state = dstorage_write_destination_state(*file->control);
+            } else if (auto append = luisa::get_if<DStorageWriteCommand::AppendFileDestination>(&destination)) {
+                auto *res = require_tag(append->handle, Resource::Tag::DSTORAGE_FILE,
+                                        "append destination");
+                if (res != nullptr && !res->dstorage_writable()) [[unlikely]] {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "{} append destination was created {} and needs write access.",
+                        command, dstorage_file_access_name(res->dstorage_access()));
+                }
+                if (append->control == nullptr ||
+                    append->control->handle() != append->handle) [[unlikely]] {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "{} append destination (handle {}) does not carry the "
+                        "handle's shared DStorageFileControl, so its access and "
+                        "growth state cannot be verified; the request is rejected.",
+                        command, append->handle);
+                }
+                if (append->receipt == nullptr) [[unlikely]] {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "{} append destination has no receipt; the reservation "
+                        "could not be published.",
+                        command);
+                }
+                state = dstorage_write_destination_state(*append->control);
+            } else if (luisa::holds_alternative<DStorageWriteCommand::MemoryDestination>(destination)) {
+                auto const &memory = luisa::get<DStorageWriteCommand::MemoryDestination>(destination);
+                if (memory.handle == invalid_resource_handle) [[unlikely]] {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "{} host-memory destination carries no handle; a pinned/"
+                        "allocated DStorageHostMemory handle is required (raw caller "
+                        "memory uses a RawMemoryDestination).",
+                        command);
+                }
+                auto *res = require_tag(memory.handle, Resource::Tag::DSTORAGE_PINNED_MEMORY,
+                                        "host-memory destination");
+                if (res != nullptr) {
+                    if (!dstorage_host_memory_is_cpu_readable(res->dstorage_usage())) [[unlikely]] {
+                        LUISA_ERROR_WITH_LOCATION(
+                            "{} host destination has {} usage; only Download or "
+                            "Bidirectional memory can be a download destination.",
+                            command, dstorage_host_memory_usage_name(res->dstorage_usage()));
+                    }
+                    state.known = true;
+                    state.handle = memory.handle;
+                    state.access = dstorage_host_memory_access(res->dstorage_usage());
+                    state.committed_size_bytes = res->dstorage_host_size();
+                    state.reserved_size_bytes = res->dstorage_host_size();
+                    dstorage_host_pointer = res->dstorage_host_ptr();
+                }
+            }
+
+            auto plan = DStorageWritePlan{};
+            // The plan is checked against the *tentative* frontier this dispatch has
+            // planned so far (a second append of one file must start where the first
+            // one would end) and, when it grows, only the cursor advances - no
+            // `DStorageFileControl` is reserved, zeroed or committed here.
+            if (auto reject = dstorage_write_cursor.plan_write(source, destination, state, plan);
+                reject != DStorageWriteReject::None) [[unlikely]] {
+                // `plan.data_size_bytes` is only assigned once the source checks
+                // passed, so the diagnostic reports the source's own checked size
+                // (and whether that size overflowed) instead of a value that was
+                // never set.
+                auto source_bytes = DStorageWriteCommand::required_source_size_bytes(source);
+                LUISA_ERROR_WITH_LOCATION(
+                    "{} is rejected before submission: {} (source {} byte(s){}, "
+                    "destination offset {}, capacity {}, committed/bound {}).",
+                    command, dstorage_write_reject_name(reject), source_bytes,
+                    DStorageWriteCommand::source_size_overflow(source) ?
+                        ", a size that overflows size_t" :
+                        "",
+                    plan.data_offset_bytes,
+                    DStorageWriteCommand::destination_capacity_bytes(destination),
+                    state.committed_size_bytes);
+            }
+            // A zero-byte buffer request is a no-op: it records no destination
+            // range, so it cannot conflict with anything.
+            if (plan.no_op) { return; }
+
+            // ---- record the destination ranges -----------------------------
+            // The set is the *command's*: `UnorderedDestinations` is a promise about
+            // the entries of one batch, never about two separate commands.
+            auto record = [&](DStorageWriteRange range) {
+                if (range.size_bytes == 0u) { return; }
+                if (auto *conflict = ranges.add(range)) {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "{} destination ranges overlap illegally: the {} range "
+                        "({}, {} byte(s)) collides with an earlier {} range "
+                        "({}, {} byte(s)) of {} destination {}. An "
+                        "UnorderedDestinations batch promises pairwise disjoint "
+                        "destinations; ordered writes may overlap.",
+                        command, range.zero_fill ? "zero-fill" : "data",
+                        range.offset_bytes, range.size_bytes,
+                        conflict->zero_fill ? "zero-fill" : "data",
+                        conflict->offset_bytes, conflict->size_bytes,
+                        conflict->has_address ? "raw host" : "handle",
+                        conflict->has_address ? conflict->address : conflict->key);
+                }
+            };
+            auto record_handle = [&](uint64_t key) {
+                auto data = DStorageWriteRange{};
+                data.key = key;
+                data.offset_bytes = plan.data_offset_bytes;
+                data.size_bytes = plan.data_size_bytes;
+                record(data);
+                auto fill = DStorageWriteRange{};
+                fill.key = key;
+                fill.offset_bytes = plan.zero_fill_offset_bytes;
+                fill.size_bytes = plan.zero_fill_size_bytes;
+                fill.zero_fill = true;
+                record(fill);
+            };
+            auto record_raw = [&](void *data_pointer) {
+                auto push = [&](size_t offset_bytes, size_t size_bytes,
+                                bool zero_fill) {
+                    if (size_bytes == 0u) { return; }
+                    DStorageWriteRange range{};
+                    if (!dstorage_write_raw_range(data_pointer, offset_bytes,
+                                                  size_bytes, zero_fill,
+                                                  range)) [[unlikely]] {
+                        LUISA_ERROR_WITH_LOCATION(
+                            "{} raw host destination interval ({} + {}) overflows "
+                            "the address space.",
+                            command, offset_bytes, size_bytes);
+                    }
+                    record(range);
+                };
+                push(plan.data_offset_bytes, plan.data_size_bytes, false);
+                push(plan.zero_fill_offset_bytes, plan.zero_fill_size_bytes, true);
+            };
+            auto record_host = [&](uint64_t key, void *base_pointer) {
+                auto push = [&](size_t offset_bytes, size_t size_bytes,
+                                bool zero_fill) {
+                    if (size_bytes == 0u) { return; }
+                    DStorageWriteRange range{};
+                    if (base_pointer != nullptr) {
+                        if (!dstorage_write_raw_range(base_pointer, offset_bytes,
+                                                      size_bytes, zero_fill,
+                                                      range)) [[unlikely]] {
+                            LUISA_ERROR_WITH_LOCATION(
+                                "{} registered host destination interval ({} + {}) "
+                                "overflows the address space.",
+                                command, offset_bytes, size_bytes);
+                        }
+                        // Keep both identities: another view may use the same
+                        // registered handle, a different handle of the same
+                        // allocation, or a raw pointer into that allocation.
+                        range.key = key;
+                    } else {
+                        range.key = key;
+                        range.offset_bytes = offset_bytes;
+                        range.size_bytes = size_bytes;
+                        range.zero_fill = zero_fill;
+                    }
+                    record(range);
+                };
+                push(plan.data_offset_bytes, plan.data_size_bytes, false);
+                push(plan.zero_fill_offset_bytes, plan.zero_fill_size_bytes, true);
+            };
+            if (auto file = luisa::get_if<DStorageWriteCommand::FileDestination>(&destination)) {
+                mark_handle(file->handle, Usage::WRITE,
+                            Range{plan.data_offset_bytes, plan.data_size_bytes});
+                if (plan.zero_fills()) {
+                    mark_handle(file->handle, Usage::WRITE,
+                                Range{plan.zero_fill_offset_bytes,
+                                      plan.zero_fill_size_bytes});
+                }
+                record_handle(file->handle);
+            } else if (auto append = luisa::get_if<DStorageWriteCommand::AppendFileDestination>(&destination)) {
+                mark_handle(append->handle, Usage::WRITE,
+                            Range{plan.data_offset_bytes, plan.data_size_bytes});
+                record_handle(append->handle);
+            } else if (auto memory = luisa::get_if<DStorageWriteCommand::MemoryDestination>(&destination)) {
+                mark_handle(memory->handle, Usage::WRITE,
+                            Range{plan.data_offset_bytes, plan.data_size_bytes});
+                record_host(memory->handle, dstorage_host_pointer);
+            } else {
+                // Raw host memory has no registered handle: it participates as the
+                // absolute address interval `[p, p + size)`, so two *different*
+                // pointers that cover the same bytes are still reported.
+                record_raw(luisa::get<DStorageWriteCommand::RawMemoryDestination>(destination).data);
+            }
+        };
 
     switch (static_cast<CustomCommand *>(cmd)->custom_cmd_uuid()) {
         case to_underlying(CustomCommandUUID::RASTER_CLEAR_DEPTH): {
@@ -566,29 +981,53 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
             mark_handle(c->handle(), Usage::READ, Range{});
         } break;
 
-    case to_underlying(CustomCommandUUID::DSTORAGE_READ): {
-        auto c = static_cast<DStorageReadCommand *>(cmd);
-        validate_dstorage_desc(c->source(), c->request(), true);
-        dstorage_flush_cmd_ranges();
-    } break;
-    case to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH): {
-        auto c = static_cast<DStorageReadBatchCommand *>(cmd);
-        // An `UnorderedDestinations` batch gives the backend permission to
-        // reorder (and, on some paths, re-submit) its transfers, so an
-        // overlapping destination range is a usage error there and has to be
-        // reported immediately; an ordered batch keeps record semantics.
-        auto same_command_overlap_is_error = c->unordered_destinations();
-        for (auto &&desc : c->requests()) {
-            validate_dstorage_desc(desc.source, desc.request,
-                                   same_command_overlap_is_error);
-        }
-        dstorage_flush_cmd_ranges();
-    } break;
+        case to_underlying(CustomCommandUUID::DSTORAGE_READ): {
+            auto c = static_cast<DStorageReadCommand *>(cmd);
+            validate_dstorage_desc(c->source(), c->request(), true);
+            dstorage_flush_cmd_ranges();
+        } break;
+        case to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH): {
+            auto c = static_cast<DStorageReadBatchCommand *>(cmd);
+            // An `UnorderedDestinations` batch gives the backend permission to
+            // reorder (and, on some paths, re-submit) its transfers, so an
+            // overlapping destination range is a usage error there and has to be
+            // reported immediately; an ordered batch keeps record semantics.
+            auto same_command_overlap_is_error = c->unordered_destinations();
+            for (auto &&desc : c->requests()) {
+                validate_dstorage_desc(desc.source, desc.request,
+                                       same_command_overlap_is_error);
+            }
+            dstorage_flush_cmd_ranges();
+        } break;
+        case to_underlying(CustomCommandUUID::DSTORAGE_WRITE): {
+            require_download_direction("DStorageWriteCommand");
+            auto c = static_cast<DStorageWriteCommand *>(cmd);
+            // One destination, so no overlap is possible: the set only exists to keep
+            // the single and the batched form on the same code path.
+            auto ranges = DStorageWriteRangeSet{/* unordered */ false};
+            validate_dstorage_write(c->source(), c->destination(), ranges,
+                                    "DStorageWriteCommand");
+        } break;
+        case to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH): {
+            require_download_direction("DStorageWriteBatchCommand");
+            auto c = static_cast<DStorageWriteBatchCommand *>(cmd);
+            // `UnorderedDestinations` promises pairwise disjoint final destinations
+            // *inside this command*: an overlap of its own entries (data or newly
+            // reserved zero-fill) is a usage error, while an ordered batch keeps record
+            // semantics and may legitimately rewrite earlier bytes.  A separate command
+            // - ordered or unordered, before or after - may write the same ranges, and
+            // stream record order then decides which write lands last.
+            auto ranges = DStorageWriteRangeSet{c->unordered_destinations()};
+            for (auto &&desc : c->requests()) {
+                validate_dstorage_write(desc.source, desc.destination, ranges,
+                                        "DStorageWriteBatchCommand");
+            }
+        } break;
 
-            case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
-            case to_underlying(CustomCommandUUID::VK_CUSTOM_DISPATCH):
-            case to_underlying(CustomCommandUUID::DX_CUSTOM_DISPATCH):
-            case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL): {
+        case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
+        case to_underlying(CustomCommandUUID::VK_CUSTOM_DISPATCH):
+        case to_underlying(CustomCommandUUID::DX_CUSTOM_DISPATCH):
+        case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL): {
             auto c = static_cast<CustomDispatchCommand *>(cmd);
             CustomDispatchArgumentVisitor visitor{this};
             c->traverse_arguments(visitor);
@@ -615,6 +1054,9 @@ void Stream::dispatch(DeviceInterface *dev, CommandList &cmd_list) {
     _executed_layer++;
     res_usages.clear();
     dstorage_range_check.clear();
+    // Same-stream reservation order spans commands, so the tentative per-file
+    // frontiers live for exactly one dispatch.
+    dstorage_write_cursor.clear();
     using CmdTag = luisa::compute::Command::Tag;
     for (auto &&cmd_ptr : cmd_list.commands()) {
         Command *cmd = cmd_ptr.get();
@@ -756,6 +1198,8 @@ void Stream::dispatch(DeviceInterface *dev, CommandList &cmd_list) {
                         break;
                     case to_underlying(CustomCommandUUID::DSTORAGE_READ):
                     case to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH):
+                    case to_underlying(CustomCommandUUID::DSTORAGE_WRITE):
+                    case to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH):
                         Device::check_stream(handle(), StreamFunc::Custom, custom_cmd->custom_cmd_uuid());
                         break;
                     case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL):

@@ -95,6 +95,12 @@ test_proj("test_dstorage_stream_option", "unit/ext/test_dstorage_stream_option.c
 -- views): again no device, no driver and no file, so it runs in every
 -- configuration.
 test_proj("test_dstorage_public_api", "unit/ext/test_dstorage_public_api.cpp")
+-- Host-only contract test for the write command/validation phase: the appended
+-- write UUIDs, the checked size/layout planning shared by validation and backend
+-- dispatch (buffer/texture/mip/sparse, fixed/grow/append destinations), the
+-- ordered-versus-unordered destination overlap policy and the write batch
+-- representation.  No device, driver or file.
+test_proj("test_dstorage_write_plan", "unit/ext/test_dstorage_write_plan.cpp")
 
 test_proj("test_vk_cuda_launch_command", "unit/ext/test_vk_cuda_launch_command.cpp")
 test_proj("test_vk_cuda_command_owns_blob", "unit/ext/test_vk_cuda_command_owns_blob.cpp")

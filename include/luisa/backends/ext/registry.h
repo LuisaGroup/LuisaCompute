@@ -32,11 +32,13 @@ enum struct CustomCommandUUID : uint32_t {
     DSTORAGE_WRITE,
     /// A batch of writes carried by one `DStorageWriteBatchCommand` (0x0203u).
     ///
-    /// No backend of this version registers either write UUID in
-    /// `opt.supported_custom` yet, so submitting a write command fails closed at
-    /// the stream's custom-command check instead of being accepted and silently
-    /// dropped.  A backend registers them in the same change that adds its
-    /// download engine.
+    /// A stream carries exactly one direction: the validation layer registers the
+    /// read UUIDs for an `Upload` stream and the write UUIDs for a `Download`
+    /// stream, so the wrong direction fails closed at the stream's custom-command
+    /// check instead of being accepted and silently dropped.  A backend registers
+    /// them in the same change that adds its download engine, and a backend
+    /// without one rejects the UUID loudly (it never reinterprets a write as a
+    /// read).
     DSTORAGE_WRITE_BATCH,
 
     DENOISER_EXT_BEGIN = 0x0300u,
@@ -71,7 +73,7 @@ namespace luisa {
         case compute::CustomCommandUUID::RASTER_CLEAR_DEPTH: return "RASTER_CLEAR_DEPTH";
         case compute::CustomCommandUUID::DSTORAGE_READ: return "DSTORAGE_READ";
         case compute::CustomCommandUUID::DSTORAGE_READ_BATCH: return "DSTORAGE_READ_BATCH";
-            case compute::CustomCommandUUID::DSTORAGE_WRITE: return "DSTORAGE_WRITE";
+        case compute::CustomCommandUUID::DSTORAGE_WRITE: return "DSTORAGE_WRITE";
         case compute::CustomCommandUUID::DSTORAGE_WRITE_BATCH: return "DSTORAGE_WRITE_BATCH";
         case compute::CustomCommandUUID::DENOISER_DENOISE: return "DENOISER_DENOISE";
         case compute::CustomCommandUUID::CUDA_LCUB_COMMAND: return "CUDA_LCUB_COMMAND";

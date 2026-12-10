@@ -60,6 +60,15 @@ namespace DStorageCommandQueue_detail {
     return uuid == luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_READ) ||
            uuid == luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_READ_BATCH);
 }
+/// Whether `cmd` is a direct-storage *write* command, in either form.  This
+/// DirectX backend has no download engine yet, so a write is rejected with a
+/// diagnostic that names it instead of the generic "not a DStorage command".
+[[nodiscard]] bool dstorage_is_write_command(luisa::compute::Command const *cmd) noexcept {
+    if (cmd->tag() != luisa::compute::Command::Tag::ECustomCommand) { return false; }
+    auto uuid = static_cast<luisa::compute::CustomCommand const *>(cmd)->custom_cmd_uuid();
+    return uuid == luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_WRITE) ||
+           uuid == luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_WRITE_BATCH);
+}
 /// Publish `value` into `target` if it is larger (monotonic "last frame"
 /// bookkeeping shared between the submitting thread and the callback thread).
 /// Returns whether `target` actually changed.
@@ -1211,6 +1220,12 @@ uint64_t DStorageCommandQueue::Execute(
         };
         for (auto &&i : commands) {
             if (!DStorageCommandQueue_detail::dstorage_is_read_command(i.get())) [[unlikely]] {
+                if (DStorageCommandQueue_detail::dstorage_is_write_command(i.get())) {
+                    // Fail loudly: this backend has no download engine, and a write must
+                    // never be reinterpreted as (or silently dropped like) a read.
+                    LUISA_ERROR_WITH_LOCATION(
+                        "DStorage write commands (DSTORAGE_WRITE / DSTORAGE_WRITE_BATCH) are not supported by this DirectX backend; only DStorageReadCommand / DStorageReadBatchCommand can be submitted to a DirectStorage stream here.");
+                }
                 LUISA_ERROR_WITH_LOCATION("Only DStorage commands are allowed in this stream.");
             }
             auto *custom = static_cast<luisa::compute::CustomCommand const *>(i.get());

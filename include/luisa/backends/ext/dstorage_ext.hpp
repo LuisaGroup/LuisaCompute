@@ -14,6 +14,7 @@
 
 #include <luisa/backends/ext/dstorage_ext_interface.h>
 #include <luisa/backends/ext/dstorage_cmd.h>
+#include <luisa/backends/ext/dstorage_write_plan.h>
 
 namespace luisa::compute {
 
@@ -576,9 +577,11 @@ public:// ---------------------------------------------------------------------
             }
         }
         LUISA_ASSERT(level_count != 0u, "A mip chain needs at least one level.");
-        LUISA_ASSERT(!mip_levels_known || first_level + level_count <= mip_levels,
-                     "Mip range [{}, {}) is out of range (the texture has {} level(s)).",
-                     first_level, first_level + level_count, mip_levels);
+        LUISA_ASSERT(!mip_levels_known ||
+                         (first_level <= mip_levels &&
+                          level_count <= mip_levels - first_level),
+                     "Mip range (first {}, count {}) is out of range (the texture has {} level(s)).",
+                     first_level, level_count, mip_levels);
         if (compression == DStorageCompression::None) {
             auto required = dstorage_multi_subresource_source_size(
                 storage, uint3{base_size[0], base_size[1], base_size[2]},
@@ -939,14 +942,19 @@ private:
 private:
     void _set_source(DStorageWriteCommand::Source source) noexcept {
         _source = std::move(source);
-        // Checked arithmetic: a tile/mip product that does not fit in `size_t`
-        // must never become a small, believable byte count.  A manually built
-        // command reports the same condition through
-        // `DStorageWriteCommand::source_size_overflow()` for dispatch/validation.
-        LUISA_ASSERT(!DStorageWriteCommand::source_size_overflow(_source),
-                     "DStorage source size overflows size_t (tile product too "
-                     "large); the request is rejected.");
-        _required_bytes = DStorageWriteCommand::required_source_size_bytes(_source);
+        // The same checked size/layout contract the write plan applies: a tile/mip
+        // or pitch product that does not fit in `size_t`, or a layout that cannot
+        // describe the bytes, must never become a small, believable `_required_bytes`
+        // before validation/dispatch sees it.  A manually built command reports the
+        // same conditions through `DStorageWriteCommand::source_size_overflow()` and
+        // the plan's own reject.
+        size_t required = 0u;
+        if (auto reject = dstorage_check_write_source(_source, required);
+            reject != DStorageWriteReject::None) [[unlikely]] {
+            LUISA_ERROR("DStorage device view source is invalid: {}.",
+                        dstorage_write_reject_name(reject));
+        }
+        _required_bytes = required;
     }
 
     [[nodiscard]] luisa::unique_ptr<DStorageWriteCommand> _make(
@@ -991,9 +999,11 @@ private:
             }
         }
         LUISA_ASSERT(level_count != 0u, "A mip chain needs at least one level.");
-        LUISA_ASSERT(!mip_levels_known || first_level + level_count <= mip_levels,
-                     "Mip range [{}, {}) is out of range (the texture has {} level(s)).",
-                     first_level, first_level + level_count, mip_levels);
+        LUISA_ASSERT(!mip_levels_known ||
+                         (first_level <= mip_levels &&
+                          level_count <= mip_levels - first_level),
+                     "Mip range (first {}, count {}) is out of range (the texture has {} level(s)).",
+                     first_level, level_count, mip_levels);
         // The external byte contract is the read path's: a custom pitch cannot
         // describe a whole mip chain, because the request carries no per-level
         // pitch fields.
@@ -1046,7 +1056,11 @@ public:
                      "Mip level {} is out of range (the image has {} level(s)).",
                      mip_level, image.mip_levels());
         auto mip_size = luisa::max(image.size() >> mip_level, 1u);
-        LUISA_ASSERT(all(offset + size <= mip_size), "Out of range.");
+        // Per-axis `offset <= mip && size <= mip - offset`: `offset + size`
+        // would wrap a hostile pair into an in-range-looking region.
+        LUISA_ASSERT(offset.x <= mip_size.x && size.x <= mip_size.x - offset.x &&
+                         offset.y <= mip_size.y && size.y <= mip_size.y - offset.y,
+                     "Out of range.");
         LUISA_ASSERT(size.x != 0u && size.y != 0u,
                      "A zero-extent texture download is not a valid request.");
         _set_source(_make_texture_region_source(
@@ -1066,7 +1080,11 @@ public:
                      "Mip level {} is out of range (the volume has {} level(s)).",
                      mip_level, volume.mip_levels());
         auto mip_size = luisa::max(volume.size() >> mip_level, 1u);
-        LUISA_ASSERT(all(offset + size <= mip_size), "Out of range.");
+        // Per-axis, overflow-safe variant of `offset + size <= mip_size`.
+        LUISA_ASSERT(offset.x <= mip_size.x && size.x <= mip_size.x - offset.x &&
+                         offset.y <= mip_size.y && size.y <= mip_size.y - offset.y &&
+                         offset.z <= mip_size.z && size.z <= mip_size.z - offset.z,
+                     "Out of range.");
         LUISA_ASSERT(size.x != 0u && size.y != 0u && size.z != 0u,
                      "A zero-extent texture download is not a valid request.");
         _set_source(_make_texture_region_source(
@@ -1106,9 +1124,20 @@ public:
                      mip_level, image.mip_levels());
         LUISA_ASSERT(tile_count.x != 0u && tile_count.y != 0u,
                      "A sparse-tile download needs at least one tile per axis.");
+        // The requested box must lie inside the mip's logical tile grid, exactly
+        // like `SparseImage::map_tile` (checked arithmetic, no wrap).
         auto storage = image.storage();
         auto shape = image.tile_size();
         DStorageDeviceView view;
+        LUISA_ASSERT(dstorage_check_sparse_tile_grid(
+                         uint3{image.size().x, image.size().y, 1u},
+                         uint3{shape.x, shape.y, 1u}, image.mip_levels(),
+                         mip_level, uint3{tile_offset.x, tile_offset.y, 0u},
+                         uint3{tile_count.x, tile_count.y, 1u}) ==
+                         DStorageWriteReject::None,
+                     "Sparse-tile box (offset {}, count {}) is not inside the tile "
+                     "grid of level {} of a {} texel sparse image with tile shape {}.",
+                     tile_offset, tile_count, mip_level, image.size(), shape);
         view._set_sparse_source(
             DStorageReadCommand::SparseTileRequest{
                 .handle = image.handle(),
@@ -1131,8 +1160,17 @@ public:
                      mip_level, volume.mip_levels());
         LUISA_ASSERT(tile_count.x != 0u && tile_count.y != 0u && tile_count.z != 0u,
                      "A sparse-tile download needs at least one tile per axis.");
+        // Same tile-grid contract as the image overload, including the z axis.
         auto storage = volume.storage();
         DStorageDeviceView view;
+        LUISA_ASSERT(dstorage_check_sparse_tile_grid(
+                         volume.size(), volume.tile_size(), volume.mip_levels(),
+                         mip_level, tile_offset, tile_count) ==
+                         DStorageWriteReject::None,
+                     "Sparse-tile box (offset {}, count {}) is not inside the tile "
+                     "grid of level {} of a {} texel sparse volume with tile shape {}.",
+                     tile_offset, tile_count, mip_level, volume.size(),
+                     volume.tile_size());
         view._set_sparse_source(
             DStorageReadCommand::SparseTileRequest{
                 .handle = volume.handle(),
@@ -2453,6 +2491,59 @@ inline bool DStorageWriteDesc::has_file_control() const noexcept {
         return append->control != nullptr && append->control->handle() == append->handle;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Destination state and checked planning
+// ---------------------------------------------------------------------------
+
+/// Snapshot the frontend state a write plan is checked against.
+[[nodiscard]] inline DStorageWriteDestinationState dstorage_write_destination_state(
+    DStorageFileControl const &control) noexcept {
+    return DStorageWriteDestinationState{
+        .known = true,
+        .access = control.access(),
+        .committed_size_bytes = control.committed_size(),
+        .reserved_size_bytes = control.reserved_size(),
+        .growth_failed = control.growth_failed(),
+        .handle = control.handle()};
+}
+
+/// Same as above for a retained control block; a null block leaves the state
+/// unknown, which makes a file destination fail closed (`MissingFileControl`).
+[[nodiscard]] inline DStorageWriteDestinationState dstorage_write_destination_state(
+    DStorageFileControl const *control) noexcept {
+    return control == nullptr ? DStorageWriteDestinationState{} : dstorage_write_destination_state(*control);
+}
+
+/// Checked, pre-reservation plan of a write command that resolves its own file
+/// destination's control block.  Nothing is reserved, zeroed or committed.
+[[nodiscard]] inline DStorageWritePlan dstorage_plan_write(
+    DStorageWriteCommand const &command) noexcept {
+    auto state = DStorageWriteDestinationState{};
+    if (auto file = command.file_destination()) {
+        state = dstorage_write_destination_state(file->control.get());
+    } else if (auto append = command.append_destination()) {
+        state = dstorage_write_destination_state(append->control.get());
+    }
+    auto plan = DStorageWritePlan{};
+    dstorage_plan_write(command.source(), command.destination(), state, plan);
+    return plan;
+}
+
+/// Checked plan of one batch entry.  A destination whose control block is null
+/// or belongs to another handle cannot be verified and is rejected.
+[[nodiscard]] inline DStorageWritePlan dstorage_plan_write(
+    DStorageWriteDesc const &desc) noexcept {
+    auto state = DStorageWriteDestinationState{};
+    if (auto file = desc.file_destination()) {
+        state = dstorage_write_destination_state(file->control.get());
+    } else if (auto append = desc.append_destination()) {
+        state = dstorage_write_destination_state(append->control.get());
+    }
+    auto plan = DStorageWritePlan{};
+    dstorage_plan_write(desc.source, desc.destination, state, plan);
+    return plan;
 }
 
 // ---------------------------------------------------------------------------

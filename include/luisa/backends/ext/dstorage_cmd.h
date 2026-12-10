@@ -655,10 +655,13 @@ DStorageReadDesc::sparse_tile_request() const noexcept {
 // describes the request, so it owns no GPU resource and never submits.
 //
 // Phase note: the command/descriptor surface below is public API and is what the
-// backend download engines (and their validation) are written against.  No
-// backend in this version accepts `DSTORAGE_WRITE` / `DSTORAGE_WRITE_BATCH` yet,
-// so submitting one fails closed at the stream's custom-command check instead of
-// pretending to write.
+// backend download engines (and their validation) are written against; see
+// `dstorage_write_plan.h` for the checked, pre-reservation planning shared by
+// both.  A stream carries one direction only: validation registers
+// `DSTORAGE_WRITE` / `DSTORAGE_WRITE_BATCH` for a `Download` stream only, and no
+// backend implements a download engine yet, so a write is rejected loudly (by the
+// direction check or by the backend's custom-command path) instead of pretending
+// to write.
 
 /// How a texture download is served.
 enum class DStorageTextureDownloadMode : uint8_t {

@@ -5,6 +5,7 @@
 #include <luisa/vstl/common.h>
 #include <luisa/runtime/rhi/command.h>
 #include <luisa/runtime/command_list.h>
+#include <luisa/backends/ext/dstorage_write_plan.h>
 #include "range.h"
 
 namespace lc::validation {
@@ -35,6 +36,17 @@ private:
     // other streams waiting for this stream
     vstd::unordered_map<Stream *, uint64_t> waited_stream;
     vstd::unordered_map<uint64_t, vstd::vector<Range>> dstorage_range_check;
+    /// Direction of a direct-storage stream, recorded when the extension creates
+    /// it.  A `DStorageReadCommand` is only legal on `Upload` and a
+    /// `DStorageWriteCommand` only on `Download`; the UUID registration already
+    /// enforces that, and this record lets the diagnostic name the direction.
+    DStorageStreamType _dstorage_type{DStorageStreamType::Upload};
+    bool _has_dstorage_type{false};
+    /// Tentative per-file reservation frontiers of the current dispatch, in stream
+    /// record order.  Same-stream reservation order spans commands, so one cursor
+    /// serves the whole dispatch and is cleared per dispatch; it never mutates a
+    /// real `DStorageFileControl` (see `DStorageWriteReservationCursor`).
+    DStorageWriteReservationCursor dstorage_write_cursor;
     uint64_t stream_synced_frame(Stream *stream) const;
     void check_align(uint64_t offset, uint64_t align = 16) const noexcept;
     void mark_handle(uint64_t v, Usage usage, Range range);
@@ -47,6 +59,10 @@ public:
     auto synced_layer() const { return _synced_layer; }
     auto tag_value() const noexcept { return _stream_tag; }
     vstd::string stream_tag() const;
+    /// Record the direct-storage direction this stream was created with.
+    void set_dstorage_type(DStorageStreamType type) noexcept;
+    [[nodiscard]] bool is_dstorage_stream() const noexcept { return _has_dstorage_type; }
+    [[nodiscard]] auto dstorage_type() const noexcept { return _dstorage_type; }
     Stream(Device *device, uint64_t handle, StreamTag stream_tag);
     void dispatch();
     void dispatch(DeviceInterface *dev, CommandList &cmd_list);
