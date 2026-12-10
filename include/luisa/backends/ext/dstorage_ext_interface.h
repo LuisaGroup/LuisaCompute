@@ -329,6 +329,36 @@ struct DStorageStreamOption {
     return {};
 }
 
+/// Driver polling policy of a backend's native file I/O engine.
+///
+/// `Default` leaves the driver's own default untouched; `Disabled`/`Enabled`
+/// only take effect on a backend whose native API actually exposes the knob.
+enum class DStorageNativePollMode : uint8_t {
+    Default = 0,
+    Disabled = 1,
+    Enabled = 2
+};
+
+/// Explicit configuration of the native file I/O engine (CUDA: cuFile).
+///
+/// Every field is a hint that a backend applies *before* it opens its native
+/// driver state; a backend without a native engine records the values and
+/// reports that no native route exists instead of pretending to apply them.  A
+/// zero value means "leave the driver default", which is also what a backend
+/// that cannot apply the field must keep.
+struct DStorageNativeIOConfig {
+    /// Upper bound of one direct I/O request in KiB (0 = driver default).
+    size_t max_direct_io_size_kb{0u};
+    /// Upper bound of the native engine's pinned memory budget in KiB (0 =
+    /// driver default).
+    size_t max_pinned_memory_size_kb{0u};
+    /// Driver polling policy.
+    DStorageNativePollMode poll_mode{DStorageNativePollMode::Default};
+    /// Request size, in KiB, above which the driver may poll instead of
+    /// interrupting (0 = driver default).
+    size_t poll_threshold_size_kb{0u};
+};
+
 /// Process-wide configuration of the extension, applied through
 /// `DStorageExt::configure()`.  A backend latches these values the first time a
 /// native queue (DX) or a stream (VK/CUDA) is created; a later, *conflicting*
@@ -342,6 +372,10 @@ struct DStorageConfig {
     uint32_t io_threads{0u};
     /// Do not use the GPU decompression path even when the backend can.
     bool disable_gpu_decompression{false};
+    /// Native (cuFile) engine configuration.  Appended after every
+    /// pre-existing field and defaulted, so existing aggregate initialisations
+    /// keep their old meaning.
+    DStorageNativeIOConfig native_io;
 };
 
 /// What the extension on the current device can actually do.  Every field is a

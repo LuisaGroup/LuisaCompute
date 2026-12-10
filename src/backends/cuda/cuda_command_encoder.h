@@ -74,20 +74,30 @@ private:
 private:
     void visit(DStorageReadCommand *command) noexcept;
     void visit(DStorageReadBatchCommand *command) noexcept;
+    void visit(DStorageWriteCommand *command) noexcept;
+    void visit(DStorageWriteBatchCommand *command) noexcept;
+    /// Encode one device-to-file/host request on a `Download` stream.  The
+    /// destination kind decides the route: pinned/backend-owned host memory is a
+    /// direct D2H, a raw pageable span and a file destination both go through the
+    /// stream's bounded readback ring plus a deferred host stage.
+    void _encode_dstorage_write(const DStorageWriteCommand::Source &source,
+                                const DStorageWriteCommand::Destination &destination,
+                                bool flush, uint64_t cancellation_tag) noexcept;
+
     /// Shared implementation of the two `visit` overloads above: encode one
     /// read descriptor.  `unordered` is the batch promise of the descriptor's
     /// `DStorageReadBatchCommand` (always false for a single read).
     void _encode_dstorage_read(const DStorageReadCommand::Source &source,
-                              const DStorageReadCommand::Request &request,
-                              DStorageCompression compression,
-                              bool compressed, size_t source_size,
-                              size_t transfer, bool unordered,
-                                uint64_t cancellation_tag = 0u) noexcept;
+                               const DStorageReadCommand::Request &request,
+                               DStorageCompression compression,
+                               bool compressed, size_t source_size,
+                               size_t transfer, bool unordered,
+                               uint64_t cancellation_tag = 0u) noexcept;
     /// Serve one request of a *streaming* file (no mapping, no registration):
     /// positional reads into staging memory plus `cuMemcpyHtoDAsync`.
     void _encode_streaming_file_read(CUDAMappedFile *file, size_t offset, size_t size,
                                      const DStorageReadCommand::Request &request,
-                                       uint64_t cancellation_tag = 0u) noexcept;
+                                     uint64_t cancellation_tag = 0u) noexcept;
     void _flush_dstorage_copies() noexcept;
     // Direct-storage reads that may join the queue instead of forcing a flush.
     [[nodiscard]] static bool _is_dstorage_read(const Command *command) noexcept {
@@ -176,4 +186,3 @@ public:
 };
 
 }// namespace luisa::compute::cuda
-

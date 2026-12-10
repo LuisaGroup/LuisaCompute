@@ -277,6 +277,17 @@ void CUDAStream::synchronize() noexcept {
     // copies that use it are still queued.
     _reclaim_staging(false);
     _drain_deferred_downloads_after_sync(dl_seq);
+    {
+        // Extension host stages (direct-storage downloads) are part of "the stream
+        // is complete": their bytes have to reach the file/host destination before
+        // synchronize() returns.  The ring they run from is stream state that a
+        // *concurrent* dispatch() mutates under the dispatch lock, so the drain is
+        // taken under the same lock - a encode that is recording a chunk right now
+        // either completed its `enqueue` (and is drained here) or has not started.
+        // The lock is released before waiting for the user callbacks below.
+        std::scoped_lock lock{_dispatch_mutex};
+        drain_host_stages();
+    }
     auto wait_iterations = 0u;
     constexpr auto max_wait_iterations_before_yield = 1024u;
     for (;;) {// TODO: is spinning good enough?
@@ -290,6 +301,13 @@ void CUDAStream::synchronize() noexcept {
 
 void CUDAStream::callback(CUDAStream::CallbackContainer &&callbacks) noexcept {
     if (!callbacks.empty()) {
+        // Payload before completion: the host stages of already submitted
+        // direct-storage downloads publish bytes that a user callback is allowed
+        // to observe, so they have to be complete before the callback can run.
+        // The host function below is launched after this drain, which makes the
+        // callback ticket a full completion proof.  `callback()` runs with the
+        // dispatch lock held, so this must not take it again.
+        drain_host_stages();
         // signal that the stream has been dispatched
         auto ticket = 1u + _current_ticket.fetch_add(1u, std::memory_order_relaxed);
         // signal via a host function so the driver orders the host write after
@@ -333,7 +351,7 @@ void CUDAStream::defer_recycle(luisa::vector<CUDACallbackContext *> &&contexts) 
     // must not be relaxed against it.
     note_pdl_predecessor(false);
     _pending_staging.emplace_back(StagingBatch{.event = event,
-                                                .contexts = std::move(contexts)});
+                                               .contexts = std::move(contexts)});
 }
 
 void CUDAStream::_reclaim_staging(bool all) noexcept {
@@ -404,6 +422,7 @@ void CUDAStream::record_deferred_host_download(
     std::scoped_lock lock{_host_download_mutex};
     if (_pending_host_downloads.size() >= 64u &&
         _deferred_downloads.empty() &&
+        !has_host_stages() &&
         cuStreamQuery(_stream) == CUDA_SUCCESS) {
         _pending_host_downloads.clear();
     }
@@ -445,6 +464,7 @@ void CUDAStream::record_pending_host_download(
     std::scoped_lock lock{_host_download_mutex};
     if (_pending_host_downloads.size() >= 64u &&
         _deferred_downloads.empty() &&
+        !has_host_stages() &&
         cuStreamQuery(_stream) == CUDA_SUCCESS) {
         _pending_host_downloads.clear();
     }
@@ -470,11 +490,23 @@ bool CUDAStream::sync_if_overlapping_host_download(
     clear_pdl_predecessor();
     _reclaim_staging(false);
     _drain_deferred_downloads_after_sync(target_seq);
+    // A direct-storage download publishes its destination range from a *host*
+    // stage that runs after the copy event, so the CUDA drain above is not enough
+    // for a later reader of that memory: drain those stages now, before the
+    // caller's encode-time host read.  This is called under the dispatch lock, so
+    // `drain_host_stages()` must not take it again.
+    drain_host_stages();
     return true;
 }
 
 void CUDAStream::signal(CUDAEvent *event, uint64_t value) noexcept {
     std::scoped_lock lock{_dispatch_mutex};
+    // Payload before state: the host stages of already submitted downloads must be
+    // complete before the event that covers their bytes may be signalled.  There
+    // is therefore no host-deferred value pending when the native semaphore
+    // signal runs, which is exactly the ordering contract of the shared
+    // completion plan.
+    drain_host_stages();
     flush_deferred_downloads_inline_locked();
     event->signal(_stream, value);
     // A semaphore write is not a kernel launch.

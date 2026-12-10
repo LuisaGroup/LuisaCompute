@@ -1018,6 +1018,7 @@ test_proj("test_device_debugger", "integration/runtime/test_device_debugger.cpp"
 test_proj("test_function_debugger", "integration/runtime/test_function_debugger.cpp")
   test_proj("test_dstorage_decompression", "integration/runtime/test_dstorage_decompression.cpp", true)
   test_proj("test_dstorage", "integration/runtime/test_dstorage.cpp")
+  test_proj("test_dstorage_download", "integration/runtime/test_dstorage_download.cpp")
 test_proj("test_procedural_callable", "integration/runtime/test_procedural_callable.cpp")
   test_proj("test_procedural_sampling", "integration/runtime/test_procedural_sampling.cpp")
 test_proj("test_rtx", "integration/runtime/test_rtx.cpp", false, function()

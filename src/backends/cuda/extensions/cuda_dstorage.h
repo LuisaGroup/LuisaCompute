@@ -54,6 +54,14 @@ namespace luisa::compute::cuda::detail {
 
 #endif
 
+namespace luisa::compute {
+// Forward declarations of the download growth/receipt state: the file control
+// block and append receipt are only needed through `luisa::shared_ptr` here, so
+// the backend header stays free of the frontend `dstorage_ext.hpp` include.
+class DStorageFileControl;
+class DStorageAppendReceipt;
+}// namespace luisa::compute
+
 namespace luisa::compute::cuda {
 
 #ifdef LUISA_COMPUTE_ENABLE_NVCOMP
@@ -149,6 +157,200 @@ public:
 using CUDACompressionStream = CUDAStream;
 #endif
 
+class CUDADStorageStream;
+class CUDAMappedFile;
+
+/// One submitted download request, shared by every chunk stage it is split into.
+///
+/// A request larger than one ring chunk becomes several stages that run in
+/// submission order.  They must behave as *one* operation: the first failure has
+/// to stop the remaining chunks from writing/finalising, and it has to publish
+/// exactly one error, poison the frontend growth state of a growing request and
+/// fail that request's append receipt.  Every stage therefore points at the same
+/// instance of this object instead of carrying its own copy of the control
+/// block.
+class CUDADStorageDownloadOperation {
+
+private:
+    std::atomic_bool _failed{false};
+    /// True for a `Grow`/`Append` request, i.e. for the only kind of request
+    /// whose failure may poison the file's growth state (a failed fixed write or
+    /// flush must not disable later appends).
+    bool _poisons_growth{false};
+    luisa::shared_ptr<DStorageFileControl> _control;
+    luisa::shared_ptr<DStorageAppendReceipt> _receipt;
+
+public:
+    CUDADStorageDownloadOperation(bool poisons_growth,
+                                  luisa::shared_ptr<DStorageFileControl> control,
+                                  luisa::shared_ptr<DStorageAppendReceipt> receipt) noexcept
+        : _poisons_growth{poisons_growth},
+          _control{std::move(control)}, _receipt{std::move(receipt)} {}
+    CUDADStorageDownloadOperation(const CUDADStorageDownloadOperation &) = delete;
+    CUDADStorageDownloadOperation &operator=(const CUDADStorageDownloadOperation &) = delete;
+    [[nodiscard]] bool failed() const noexcept {
+        return _failed.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool poisons_growth() const noexcept { return _poisons_growth; }
+    /// Mark the whole request failed.  Returns true for the first caller only, so
+    /// the failure is published exactly once.
+    [[nodiscard]] bool mark_failed() noexcept {
+        return !_failed.exchange(true, std::memory_order_acq_rel);
+    }
+    /// Poison the frontend growth state of a growing request and fail its append
+    /// receipt.  A fixed write never calls this.  Defined out of line because the
+    /// frontend control/receipt classes are only forward declared here.
+    void poison() noexcept;
+};
+
+/// One deferred host stage of a download operation.
+///
+/// The CUDA side of a download (D2H or a 3D texture copy) is encoded on the
+/// stream; the bytes then have to reach a raw host pointer or a file, which the
+/// GPU cannot do for a pageable/file destination.  Each such stage is queued
+/// with the ring slot it reads and is executed after that slot's CUDA event
+/// completed, strictly in submission order.  Ordering, zero-fill and growth
+/// commit therefore never depend on thread scheduling.
+class CUDADStorageDownloadStage {
+
+public:
+    virtual ~CUDADStorageDownloadStage() noexcept = default;
+    /// Run the host side.  `data` points at the first valid byte of the slot (or
+    /// is null for a stage that only finalises an operation) and `bytes` is the
+    /// number of bytes the GPU wrote into it.
+    virtual void run(const std::byte *data, size_t bytes) noexcept = 0;
+    /// The GPU copy of this stage failed: publish the failure (poison growth,
+    /// fail the receipt) instead of writing bytes that never arrived.
+    virtual void cancel() noexcept {}
+};
+
+/// Pageable/raw host destination stage: copies the slot bytes to `dst` after the
+/// GPU copy completed.
+[[nodiscard]] luisa::unique_ptr<CUDADStorageDownloadStage>
+cuda_dstorage_make_raw_stage(luisa::shared_ptr<CUDADStorageDownloadOperation> operation,
+                             void *dst, size_t size) noexcept;
+
+/// File destination stage: positional write of the slot bytes plus, for a
+/// growing/append request, the ordered capacity preparation (`prepare_capacity`),
+/// zero-fill of the reservation gap and contiguous growth commit
+/// (`finalize`), the optional flush and the append-receipt publication.
+[[nodiscard]] luisa::unique_ptr<CUDADStorageDownloadStage>
+cuda_dstorage_make_file_stage(CUDADStorageStream *stream, CUDAMappedFile *file,
+                              luisa::shared_ptr<CUDADStorageDownloadOperation> operation,
+                              size_t offset, size_t size, bool flush,
+                              bool prepare_capacity, bool finalize, bool has_growth,
+                              size_t frontier, size_t zero_fill_offset,
+                              size_t zero_fill_size,
+                              uint64_t growth_sequence) noexcept;
+
+/// Bounded readback/output ring of one download stream.
+///
+/// It is deliberately *not* `CUDAStream::_download_pool`: that fixed 32 MiB arena
+/// serves unrelated commands and cannot express DStorage sizing/retirement.  The
+/// ring owns one pinned allocation, `slots` fixed-size chunks of `chunk` bytes,
+/// one `CUevent` per slot and a submission-ordered list of pending host stages.
+class CUDADStorageDownloadEngine {
+
+public:
+    struct Slot {
+        void *host{nullptr};
+        CUdeviceptr device{0u};
+        CUevent event{nullptr};
+        bool busy{false};
+    };
+
+    /// A slot handed out for one copy.  `capacity` is the chunk size.
+    struct Lease {
+        size_t index{std::numeric_limits<size_t>::max()};
+        void *host{nullptr};
+        CUdeviceptr device{0u};
+        size_t capacity{0u};
+        [[nodiscard]] bool valid() const noexcept { return host != nullptr; }
+    };
+
+    /// A queued stage together with the slot event it waits for.
+    struct PendingStage {
+        size_t slot{std::numeric_limits<size_t>::max()};
+        CUevent event{nullptr};
+        /// Bytes the GPU wrote into the slot (0 for a stage that needs none).
+        size_t copy_bytes{0u};
+        uint32_t retire_requests{0u};
+        uint64_t retire_bytes{0u};
+        luisa::unique_ptr<CUDADStorageDownloadStage> stage;
+    };
+
+private:
+    CUDADStorageStream *_stream;
+    size_t _budget{0u};
+    size_t _chunk{0u};
+    uint32_t _slot_count{0u};
+    uint32_t _queue_capacity{0u};
+    uint32_t _io_threads{0u};
+    void *_arena_host{nullptr};
+    size_t _arena_size{0u};
+    luisa::vector<Slot> _slots;
+    luisa::vector<PendingStage> _pending;
+    size_t _pending_head{0u};
+    bool _valid{false};
+    CUevent _retire_event{nullptr};
+    /// Free ring credits, i.e. `slots` minus the currently leased ones.  Encodes
+    /// and drains serialize on the stream's dispatch lock, but
+    /// `query_queue_status()` reads this from any thread, so the count is an
+    /// atomic instead of a scan of `_slots` (which the encoder mutates).
+    std::atomic<uint32_t> _free_credits{0u};
+
+public:
+    CUDADStorageDownloadEngine(CUDADStorageStream *stream,
+                               const DStorageStreamOption &option) noexcept;
+    ~CUDADStorageDownloadEngine() noexcept;
+    CUDADStorageDownloadEngine(const CUDADStorageDownloadEngine &) = delete;
+    CUDADStorageDownloadEngine &operator=(const CUDADStorageDownloadEngine &) = delete;
+
+    [[nodiscard]] bool valid() const noexcept { return _valid; }
+    [[nodiscard]] size_t budget_bytes() const noexcept { return _budget; }
+    [[nodiscard]] size_t chunk_size() const noexcept { return _chunk; }
+    [[nodiscard]] uint32_t slot_count() const noexcept { return _slot_count; }
+    [[nodiscard]] uint32_t queue_capacity() const noexcept { return _queue_capacity; }
+    [[nodiscard]] uint32_t io_threads() const noexcept { return _io_threads; }
+    [[nodiscard]] bool has_pending() const noexcept { return _pending_head < _pending.size(); }
+    /// Free output credits (a slot is a credit).  Race-free for a concurrent
+    /// `query_queue_status()`.
+    [[nodiscard]] uint32_t free_slots() const noexcept {
+        return _free_credits.load(std::memory_order_relaxed);
+    }
+
+    /// Acquire a free slot of `bytes` (<= `chunk_size()`) worth of capacity.
+    /// Blocks by running older host stages when the ring is exhausted: it never
+    /// allocates without limit and never synchronises the whole stream.  A
+    /// request larger than one slot is a caller bug (the encoder splits the
+    /// transfer), so it is asserted instead of being truncated into a
+    /// buffer overrun.
+    [[nodiscard]] Lease acquire(size_t bytes) noexcept;
+    /// Queue `stage` for `lease`, after recording the slot's CUDA event.
+    void enqueue(const Lease &lease, luisa::unique_ptr<CUDADStorageDownloadStage> stage,
+                 size_t copy_bytes, uint32_t retire_requests, uint64_t retire_bytes) noexcept;
+    /// Queue a stage that needs no slot (its bytes already went into caller
+    /// visible pinned memory); only its CUDA event has to retire.
+    void enqueue_without_slot(luisa::unique_ptr<CUDADStorageDownloadStage> stage,
+                              CUevent event, uint32_t retire_requests,
+                              uint64_t retire_bytes) noexcept;
+    /// Run queued host stages in submission order.  `all == false` stops as soon
+    /// as every currently queued stage is done (there is nothing else to do), so
+    /// the flag only exists to document intent at the call sites.
+    void drain(bool all) noexcept;
+    /// Event used to retire a request whose bytes went straight into pinned
+    /// caller memory (no slot, no host stage): it is re-recorded in stream order,
+    /// so waiting on it can only be conservative.
+    [[nodiscard]] CUevent retire_event() const noexcept { return _retire_event; }
+
+private:
+    /// Complete the oldest queued stage (wait its event, run its host side,
+    /// release the slot and retire the accounting).  Consumed entries are
+    /// compacted away as soon as the queue is empty, so using it as the ring's
+    /// backpressure path never grows `_pending` without bound.
+    void run_front() noexcept;
+};
+
 /// The stream a `CUDADStorageExt` hands out: a normal `CUDAStream` (an
 /// `nvCOMP`-capable `CUDACompressionStream` when nvCOMP is enabled) plus the
 /// per-stream asynchronous-error and backlog state Phase 3 needs.
@@ -180,10 +382,54 @@ private:
     /// that the stream event of the same submission runs.
     std::atomic_uint32_t _pending_requests{0u};
     std::atomic_uint64_t _pending_bytes{0u};
+    /// ---- direction and download engine -----------------------------------
+    /// A stream is created as exactly one direction; the other direction's
+    /// command UUIDs are rejected at dispatch before any work.
+    DStorageStreamType _type{DStorageStreamType::Upload};
+    /// The bounded readback/output ring of a `Download` stream; null on an
+    /// `Upload` stream (which keeps the legacy mmap/positional upload engine).
+    luisa::unique_ptr<CUDADStorageDownloadEngine> _download_engine;
+    /// Selected download file I/O mode (`Auto`/`HostStaged` are the modes this
+    /// build can honour; `Native` is rejected at creation).
+    DStorageFileIOMode _download_file_io_mode{DStorageFileIOMode::Auto};
+    /// `DStorageStreamOption::page_aligned_io` of this stream.  It is a caller
+    /// promise ("every native file/device offset and byte count is 4 KiB
+    /// aligned"), so the download encoder verifies it instead of silently
+    /// accepting an unaligned transfer.
+    bool _page_aligned_io{false};
 
 public:
-    explicit CUDADStorageStream(CUDADevice *device) noexcept
-        : CUDACompressionStream{device} {}
+    explicit CUDADStorageStream(CUDADevice *device,
+                                DStorageStreamType type = DStorageStreamType::Upload) noexcept
+        : CUDACompressionStream{device}, _type{type} {}
+    /// Construct a download stream and its bounded ring.
+    CUDADStorageStream(CUDADevice *device, const DStorageStreamOption &option) noexcept;
+    ~CUDADStorageStream() noexcept override;
+    [[nodiscard]] auto type() const noexcept { return _type; }
+    [[nodiscard]] bool is_download() const noexcept {
+        return _type == DStorageStreamType::Download;
+    }
+    [[nodiscard]] CUDADStorageDownloadEngine *download_engine() noexcept {
+        return _download_engine.get();
+    }
+    [[nodiscard]] auto download_file_io_mode() const noexcept { return _download_file_io_mode; }
+    /// Whether the caller promised 4 KiB alignment for this stream.
+    [[nodiscard]] bool page_aligned_io() const noexcept { return _page_aligned_io; }
+    /// Host stages of this stream that must finish before a stream-ordered event
+    /// may be signalled (or before `synchronize()` returns / the stream dies).
+    void drain_download_stages() noexcept;
+    /// Apply `download_queue_capacity` backpressure: while the outstanding
+    /// download count reached the configured capacity, complete older operations
+    /// instead of allocating without limit.  It never synchronizes the whole
+    /// stream; it only retires what is already queued.
+    void await_download_capacity() noexcept;
+    /// Alias kept for the generic `CUDAStream` hook.
+    void drain_host_stages() noexcept { drain_download_stages(); }
+    /// Conservative retirement guard for the ordinary host-download tracker.
+    /// A completed CUDA stream does not imply that deferred raw/file stages ran.
+    [[nodiscard]] bool has_host_stages() const noexcept override {
+        return _download_engine != nullptr && _download_engine->has_pending();
+    }
 
     [[nodiscard]] bool has_error_handler() const noexcept {
         return _has_error_handler.load(std::memory_order_acquire);
@@ -225,12 +471,34 @@ public:
         luisa::compute::DStorageQueueStatus status{};
         status.pending_requests = _pending_requests.load(std::memory_order_relaxed);
         status.pending_bytes = _pending_bytes.load(std::memory_order_relaxed);
-        // No native queue on this backend: nothing ever rejects a request.
+        if (_download_engine != nullptr) {
+            // A staged download reports its free readback/output credits: that is
+            // the backpressure a caller can actually observe (plan 01 §1).
+            status.available_slots = _download_engine->free_slots();
+            return status;
+        }
+        // No native queue on the upload direction: nothing ever rejects a request.
         status.available_slots = 0xffffffffu;
         return status;
     }
 };
 
+/// One direct-storage file object.
+///
+/// Phase 03 kept the historical `CUDAMappedFile` name (every upload path and the
+/// legacy mmap/registration behaviour below is unchanged) but widened the object
+/// into the shared *file control block* the download plan asks for:
+///
+/// * a read-only handle keeps exactly the legacy state (OS handle, mapping,
+///   `cuMemHostRegister` device address, streaming fallback, intrusive
+///   refcount);
+/// * a writable handle (`WriteOnly`/`ReadWrite`) is opened positionally: nothing
+///   is mapped and nothing is registered, so a `ReadWrite` file never carries a
+///   stale whole-file read view.  It serves uploads through the existing
+///   positional `read()` path and downloads through `write()`;
+/// * the growth coordinator (reservation sequence -> contiguous committed
+///   watermark) lives here, i.e. in the backend object every wrapper copy of one
+///   handle shares.
 class CUDAMappedFile {
 
 private:
@@ -238,7 +506,45 @@ private:
     void *_file_mapping;
     void *_mapped_pointer;
     CUdeviceptr _device_address;
-    size_t _size_bytes;
+    /// Physical size/capacity snapshot. Growth on independent download streams
+    /// may prepare capacity concurrently with positional reads/writes.
+    std::atomic<size_t> _size_bytes;
+    /// Access this handle was granted (authoritative, see `FileCreationInfo`).
+    DStorageFileAccess _access{DStorageFileAccess::ReadOnly};
+    /// Physical growth granularity of this handle (0 = backend default).
+    size_t _growth_quantum_bytes{0u};
+    /// ---- growth coordinator (download direction) ---------------------------
+    /// Guards the four fields below.  Every growing/append request of this
+    /// handle records its sequence and frontier at submission and completes it
+    /// when its data, zero-fill gap and metadata are done; the *commit* value is
+    /// only ever the contiguous prefix, so a later sequence that finishes early
+    /// cannot expose EOF past an unfinished predecessor.
+    mutable std::mutex _growth_mutex;
+    uint64_t _next_growth_sequence{0u};
+    uint64_t _next_commit_sequence{0u};
+    struct GrowthEntry {
+        uint64_t sequence{0u};
+        size_t frontier{0u};
+        bool done{false};
+        /// Frontend growth state and append receipt of the operation, so the
+        /// coordinator publishes the watermark/`Complete` in reservation order
+        /// instead of letting a later operation overtake an unfinished one.
+        luisa::shared_ptr<DStorageFileControl> control;
+        luisa::shared_ptr<DStorageAppendReceipt> receipt;
+    };
+    luisa::vector<GrowthEntry> _pending_growth;
+    /// Logical/physical capacity already prepared by the metadata step.
+    size_t _prepared_physical_size{0u};
+    /// Highest contiguous frontier the coordinator already published, so the
+    /// value handed to `DStorageFileControl::commit()` is exactly the new
+    /// watermark.
+    size_t _committed_frontier{0u};
+    /// Highest reservation frontier ever recorded, retained even after a failure
+    /// clears the pending sequence list so route diagnostics cannot shrink it.
+    size_t _reserved_frontier{0u};
+    /// True once a growing/append write of this handle failed (`GrowthFailed`
+    /// poisons further growth).
+    bool _growth_failed{false};
     /// True when the file was opened in *streaming* mode: nothing is mapped and
     /// nothing is registered with CUDA, every request is served by a positional
     /// read into pinned scratch plus a `cuMemcpyHtoDAsync`.  A whole-file
@@ -261,6 +567,12 @@ public:
     CUDAMappedFile(CUdevice device, luisa::string_view path) noexcept;
     CUDAMappedFile(CUdevice device, luisa::string_view path,
                    const DStorageFileOpenOption &option) noexcept;
+    /// Create (or truncate) `path` to exactly `initial_size_bytes` and open it
+    /// writable.  Nothing is mapped: a created output is never pinned as a whole
+    /// file, so the first download writes into a positional handle.
+    CUDAMappedFile(CUdevice device, luisa::string_view path,
+                   size_t initial_size_bytes,
+                   const DStorageFileCreateOption &option) noexcept;
     ~CUDAMappedFile() noexcept;
     CUDAMappedFile(CUDAMappedFile &&) noexcept = delete;
     CUDAMappedFile(const CUDAMappedFile &) noexcept = delete;
@@ -268,13 +580,64 @@ public:
     CUDAMappedFile &operator=(const CUDAMappedFile &) noexcept = delete;
     [[nodiscard]] auto mapped_pointer() const noexcept { return _mapped_pointer; }
     [[nodiscard]] auto device_address() const noexcept { return _device_address; }
-    [[nodiscard]] auto size_bytes() const noexcept { return _size_bytes; }
+    [[nodiscard]] auto size_bytes() const noexcept {
+        return _size_bytes.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool is_valid() const noexcept { return _file_handle != nullptr; }
+    [[nodiscard]] auto access() const noexcept { return _access; }
+    [[nodiscard]] bool writable() const noexcept { return dstorage_file_access_writable(_access); }
+    [[nodiscard]] bool readable() const noexcept { return dstorage_file_access_readable(_access); }
     /// True when the file is served by positional reads into scratch memory
     /// instead of a registered mapping (see `_streaming`).
     [[nodiscard]] bool is_streaming() const noexcept { return _streaming; }
+    /// True when this handle owns a file mapping (i.e. a legacy read-only view).
+    [[nodiscard]] bool has_mapping() const noexcept { return _mapped_pointer != nullptr; }
     /// Positional read of `size` bytes at `offset` into `dst`.  Returns false
     /// without touching `dst` when the range is out of bounds or the read fails.
     [[nodiscard]] bool read(uint64_t offset, size_t size, void *dst) noexcept;
+    /// Positional write of `size` bytes at `offset`.  Never extends the file: the
+    /// caller prepares capacity first (`set_size`), so a short write is an error.
+    [[nodiscard]] bool write(uint64_t offset, size_t size, const void *src) noexcept;
+    /// Write `size` zero bytes at `offset` (the growth gap of a reservation).
+    [[nodiscard]] bool zero_range(uint64_t offset, size_t size) noexcept;
+    /// Ensure the OS file can hold `size_bytes` (grow only, never shrinks).
+    [[nodiscard]] bool set_size(size_t size_bytes) noexcept;
+    /// Ask the OS to flush this file's data *and* its size metadata.
+    [[nodiscard]] bool flush() noexcept;
+    /// Ensure physical/logical capacity for `frontier_bytes`, rounding the
+    /// physical size up to the growth quantum when the file system allows it.
+    [[nodiscard]] bool prepare_capacity(size_t frontier_bytes) noexcept;
+    /// Record one growing/append request; returns its growth sequence, or
+    /// `invalid_growth_sequence` when this handle is already poisoned for growth
+    /// (a previous growing write failed).  The caller must then fail its own
+    /// receipt/control instead of queueing stages, so a poisoned coordinator can
+    /// never leave a receipt `Reserved` forever or leak a `GrowthEntry`.
+    ///
+    /// The reservation's frontend control block and (for an append) its receipt are
+    /// retained with the entry, because only the *contiguous* prefix may publish
+    /// them.
+    static constexpr uint64_t invalid_growth_sequence = ~uint64_t{0u};
+    [[nodiscard]] uint64_t begin_growth(
+        size_t frontier_bytes,
+        luisa::shared_ptr<DStorageFileControl> control = nullptr,
+        luisa::shared_ptr<DStorageAppendReceipt> receipt = nullptr) noexcept;
+    /// Mark growth sequence `sequence` complete.  Every sequence that now forms a
+    /// contiguous completed prefix publishes its frontier through
+    /// `DStorageFileControl::commit()` and completes its append receipt, in
+    /// reservation order.  A later sequence that finished early therefore never
+    /// exposes EOF, or `Complete`, past an unfinished predecessor.  An unknown or
+    /// already-failed sequence is reported instead of being dropped silently.
+    void complete_growth(uint64_t sequence) noexcept;
+    /// Poison further growth of this handle (a failed growing write) and fail
+    /// every reservation still waiting for its commit.
+    void report_growth_failure() noexcept;
+    /// Diagnostic snapshot of the growth coordinator: the committed watermark,
+    /// the reserved (frontier) size and the poison flag.  Reported by
+    /// `query_file_info_handle()` so a caller sees the actual growth watermarks.
+    void growth_snapshot(size_t &committed_size_bytes, size_t &reserved_size_bytes,
+                         bool &failed) noexcept;
+    /// Whether a growing operation has already poisoned this handle.
+    [[nodiscard]] bool growth_failed() const noexcept;
     /// Take one more reference (a submitted copy now reads the mapping).
     void retain() const noexcept { _ref_count.fetch_add(1u, std::memory_order_relaxed); }
     /// Give one reference back; the last one unmaps the file, unregisters it and
@@ -299,6 +662,9 @@ private:
     /// (`allocate_host_memory()`), i.e. destruction has to `cuMemFreeHost` it
     /// instead of `cuMemHostUnregister`ing a caller-owned pointer.
     bool _owned{false};
+    /// Role of the range: only `Download`/`Bidirectional` memory is a legal write
+    /// destination, so the backend repeats that check at dispatch.
+    DStorageHostMemoryUsage _usage{DStorageHostMemoryUsage::Upload};
     /// Intrusive reference count, same contract as `CUDAMappedFile`: the frontend
     /// handle owns one reference, every in-flight copy one more.  Unpinning (or
     /// freeing a backend allocation) therefore never has to wait for the GPU.
@@ -306,7 +672,8 @@ private:
 
 public:
     /// Register a caller-owned host range (`pin_host_memory`).
-    CUDAPinnedMemory(CUdevice device, void *p, size_t size) noexcept;
+    CUDAPinnedMemory(CUdevice device, void *p, size_t size,
+                     DStorageHostMemoryUsage usage = DStorageHostMemoryUsage::Upload) noexcept;
     /// Allocate a backend-owned range (`allocate_host_memory`).
     CUDAPinnedMemory(CUdevice device, size_t size,
                      const DStorageHostMemoryOption &option) noexcept;
@@ -318,6 +685,17 @@ public:
     [[nodiscard]] auto host_pointer() const noexcept { return _host_pointer; }
     [[nodiscard]] auto device_address() const noexcept { return _device_address; }
     [[nodiscard]] auto size_bytes() const noexcept { return _size_bytes; }
+    [[nodiscard]] auto usage() const noexcept { return _usage; }
+    /// Whether the driver pinned this range and gave it a device address.  A
+    /// caller-owned range whose `cuMemHostRegister` was refused is *pageable*, so
+    /// a download into it must go through the bounded ring plus a deferred host
+    /// copy instead of a direct "async" D2H (which the driver would silently
+    /// serialize).
+    [[nodiscard]] bool registered() const noexcept { return _device_address != 0u; }
+    /// Whether the range may be a download destination.
+    [[nodiscard]] bool writable() const noexcept {
+        return dstorage_host_memory_is_cpu_readable(_usage);
+    }
     /// Take one more reference (a submitted copy now reads this range).
     void retain() const noexcept { _ref_count.fetch_add(1u, std::memory_order_relaxed); }
     /// Give one reference back; the last one unregisters (or frees) the range.
@@ -360,6 +738,10 @@ private:
     size_t _staging_buffer_size{DStorageStreamOption::default_staging_buffer_size};
     uint32_t _io_threads{0u};
     bool _disable_gpu_decompression{false};
+    /// Latched copy of `DStorageConfig::native_io`.  This build has no native
+    /// (cuFile) engine, so the values are recorded for diagnostics only and
+    /// `cufile::apply_config()` reports that they could not be applied.
+    DStorageNativeIOConfig _native_io;
 
 public:
     explicit CUDADStorageExt(CUDADevice *device) noexcept
@@ -394,42 +776,58 @@ protected:
     [[nodiscard]] ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept override;
     [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path) noexcept override;
     [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path,
-                                                   const DStorageFileOpenOption &option) noexcept override;
+                                                    const DStorageFileOpenOption &option) noexcept override;
+    [[nodiscard]] FileCreationInfo create_file_handle(
+        luisa::string_view path, size_t initial_size_bytes,
+        const DStorageFileCreateOption &option) noexcept override;
     void close_file_handle(uint64_t handle) noexcept override;
     [[nodiscard]] PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept override;
+    /// Usage-aware pin: a mutable (`Bidirectional`) range is a legal download
+    /// destination, a `Upload` one is not.
+    [[nodiscard]] PinnedMemoryInfo pin_host_memory(
+        void *ptr, size_t size_bytes,
+        DStorageHostMemoryUsage usage) noexcept override;
     void unpin_host_memory(uint64_t handle) noexcept override;
-[[nodiscard]] HostMemoryInfo allocate_host_memory_handle(size_t size_bytes,
-                                                                 const DStorageHostMemoryOption &option) noexcept override;
-        void free_host_memory_handle(uint64_t handle) noexcept override;
-        // ---- Phase 3: error reporting & flow control -----------------------
-        // The handle of a DStorage stream is its `CUDADStorageStream` (see
-        // `create_stream_handle`), so every one of these is one cast plus a
-        // forward.
-        void set_stream_error_callback(uint64_t stream_handle,
-                                       DStorageErrorCallback callback) noexcept override;
-        [[nodiscard]] DStorageErrorRecord poll_stream_last_error(
-            uint64_t stream_handle) noexcept override;
-        void cancel_stream_requests(uint64_t stream_handle,
-                                    uint64_t mask, uint64_t value) noexcept override;
-        [[nodiscard]] DStorageQueueStatus query_stream_queue_status(
-            uint64_t stream_handle) const noexcept override;
+    [[nodiscard]] HostMemoryInfo allocate_host_memory_handle(size_t size_bytes,
+                                                             const DStorageHostMemoryOption &option) noexcept override;
+    void free_host_memory_handle(uint64_t handle) noexcept override;
+    // ---- Phase 3: error reporting & flow control -----------------------
+    // The handle of a DStorage stream is its `CUDADStorageStream` (see
+    // `create_stream_handle`), so every one of these is one cast plus a
+    // forward.
+    void set_stream_error_callback(uint64_t stream_handle,
+                                   DStorageErrorCallback callback) noexcept override;
+    [[nodiscard]] DStorageErrorRecord poll_stream_last_error(
+        uint64_t stream_handle) noexcept override;
+    void cancel_stream_requests(uint64_t stream_handle,
+                                uint64_t mask, uint64_t value) noexcept override;
+    [[nodiscard]] DStorageQueueStatus query_stream_queue_status(
+        uint64_t stream_handle) const noexcept override;
+    /// Route of one direct-storage stream: direction plus the effective
+    /// download ring geometry.  Native registration is reported honestly
+    /// (`false`) because this build has no cuFile engine.
+    [[nodiscard]] DStorageStreamInfo query_stream_info_handle(
+        uint64_t stream_handle) const noexcept override;
+    /// Route of one file handle: selected per-direction file I/O mode,
+    /// hardware-direct proof (never claimed) and alignments.
+    [[nodiscard]] DStorageFileInfo query_file_info_handle(
+        uint64_t file_handle) const noexcept override;
 
-    public:
-        /// `None` gets a zero-allocation copy compressor.  Every other format is an
-        /// nvCOMP codec whose manager needs a live CUDA context and a per-instance
-        /// working set; `compress()` remains the single implementation for those
-        /// (it is the nvCOMP stream path), so they fall back to the forwarding
-        /// compressor instead of duplicating it here.
-        [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_compressor(
-            Compression algorithm,
-            CompressionQuality quality = CompressionQuality::Default,
-            uint32_t threads = 0u) noexcept override {
-            if (algorithm == Compression::None) {
-                return luisa::make_unique<CUDACopyDStorageCompressor>();
-            }
-            return DStorageExt::create_compressor(algorithm, quality, threads);
+public:
+    /// `None` gets a zero-allocation copy compressor.  Every other format is an
+    /// nvCOMP codec whose manager needs a live CUDA context and a per-instance
+    /// working set; `compress()` remains the single implementation for those
+    /// (it is the nvCOMP stream path), so they fall back to the forwarding
+    /// compressor instead of duplicating it here.
+    [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_compressor(
+        Compression algorithm,
+        CompressionQuality quality = CompressionQuality::Default,
+        uint32_t threads = 0u) noexcept override {
+        if (algorithm == Compression::None) {
+            return luisa::make_unique<CUDACopyDStorageCompressor>();
         }
-        };
+        return DStorageExt::create_compressor(algorithm, quality, threads);
+    }
+};
 
 }// namespace luisa::compute::cuda
-

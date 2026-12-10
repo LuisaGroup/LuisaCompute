@@ -112,8 +112,7 @@ public:
     }
     void note_pdl_predecessor(bool is_kernel) noexcept {
         _pdl_predecessor.store(
-            is_kernel ? cuda_pdl_detail::PdlPredecessor::kernel_launch
-                      : cuda_pdl_detail::PdlPredecessor::non_kernel,
+            is_kernel ? cuda_pdl_detail::PdlPredecessor::kernel_launch : cuda_pdl_detail::PdlPredecessor::non_kernel,
             std::memory_order_release);
     }
     // The stream no longer holds a known predecessor (a drain happened).
@@ -123,6 +122,19 @@ public:
     }
     void dispatch(CommandList &&command_list) noexcept;
     void synchronize() noexcept;
+    /// Extension hook for work that completes on the *host* after the GPU copies
+    /// of this stream (direct-storage downloads).
+    ///
+    /// It is called before an event signal, after the CUDA drain of
+    /// `synchronize()` and by an extension's own teardown, so an event that
+    /// covers downloaded bytes is never signalled ahead of the host stage that
+    /// publishes them, and `synchronize()` really means "the file/host
+    /// destination is complete".  The default is empty: every other command is
+    /// done when the GPU is done.
+    virtual void drain_host_stages() noexcept {}
+    /// Whether extension host stages are still queued. The host-range tracker
+    /// uses this to avoid retiring ranges merely because the CUDA stream is idle.
+    [[nodiscard]] virtual bool has_host_stages() const noexcept { return false; }
     void signal(CUDAEvent *event, uint64_t value) noexcept;
     void wait(CUDAEvent *event, uint64_t value) noexcept;
     void callback(CallbackContainer &&callbacks) noexcept;

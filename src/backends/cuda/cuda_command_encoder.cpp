@@ -18,6 +18,7 @@
 #include "cuda_command_encoder.h"
 #include "native_shader_ext.h"
 
+#include <luisa/backends/ext/dstorage_ext.hpp>
 #include "extensions/cuda_dstorage.h"
 
 #undef None
@@ -237,11 +238,11 @@ namespace detail {
 namespace cuda_command_encoder_detail {
 static void memcpy_buffer_to_texture(CUdeviceptr buffer, size_t buffer_offset, size_t buffer_total_size,
                                      CUarray array, PixelStorage array_storage, uint3 array_size,
-CUstream stream, size_t source_pitch = 0u,
-            size_t source_bytes = 0u,
-            uint3 array_offset = uint3::zero(),
-            bool source_is_host = false,
-            size_t source_slice_height = 0u) noexcept {
+                                     CUstream stream, size_t source_pitch = 0u,
+                                     size_t source_bytes = 0u,
+                                     uint3 array_offset = uint3::zero(),
+                                     bool source_is_host = false,
+                                     size_t source_slice_height = 0u) noexcept {
     CUDA_MEMCPY3D copy{};
     auto tight_row = pixel_storage_size(array_storage, make_uint3(array_size.x, 1u, 1u));
     auto pitch = source_pitch == 0u ? tight_row : source_pitch;
@@ -267,11 +268,11 @@ CUstream stream, size_t source_pitch = 0u,
     } else {
         copy.srcDevice = buffer + buffer_offset;
     }
-copy.srcPitch = pitch;
-        // `srcHeight` is the number of *pitch rows* between two slices.  It only
-        // differs from the block-row count when the source has an explicit slice
-        // pitch (`DStorageTextureLayout::Custom`).
-        copy.srcHeight = source_slice_height == 0u ? height : source_slice_height;
+    copy.srcPitch = pitch;
+    // `srcHeight` is the number of *pitch rows* between two slices.  It only
+    // differs from the block-row count when the source has an explicit slice
+    // pitch (`DStorageTextureLayout::Custom`).
+    copy.srcHeight = source_slice_height == 0u ? height : source_slice_height;
     copy.dstMemoryType = CU_MEMORYTYPE_ARRAY;
     copy.dstArray = array;
     copy.dstXInBytes = static_cast<size_t>(array_offset.x) * element_size;
@@ -283,7 +284,7 @@ copy.srcPitch = pitch;
     LUISA_CHECK_CUDA(cuMemcpy3DAsync(&copy, stream));
 }
 
-}  // namespace cuda_command_encoder_detail
+}// namespace cuda_command_encoder_detail
 }// namespace detail
 
 void CUDACommandEncoder::visit(BufferToTextureCopyCommand *command) noexcept {
@@ -472,6 +473,14 @@ void CUDACommandEncoder::visit(CustomCommand *command) noexcept {
             visit(ds_command);
             break;
         }
+        case to_underlying(CustomCommandUUID::DSTORAGE_WRITE): {
+            visit(static_cast<DStorageWriteCommand *>(command));
+            break;
+        }
+        case to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH): {
+            visit(static_cast<DStorageWriteBatchCommand *>(command));
+            break;
+        }
         case to_underlying(CustomCommandUUID::CUDA_LCUB_COMMAND): {
             auto lcub_command = static_cast<CudaLCubCommand *>(command);
             LUISA_ASSERT(lcub_command != nullptr, "Invalid CudaLCuBCommand.");
@@ -624,7 +633,7 @@ static void dstorage_copy(const void *input_host_ptr,
                      "DStorageReadCommand region (offset {} + size {}) exceeds the "
                      "destination mip ({}).",
                      offset, size, mip_size);
-auto array = texture->level(dst.level);
+        auto array = texture->level(dst.level);
         // Explicit source layout: the effective pitches decide the source
         // stride, so a `Tight` source is copied with no repacking at all and a
         // `Custom` one honours the caller's pitches (including a slice pitch
@@ -652,7 +661,7 @@ auto array = texture->level(dst.level);
             /*source_is_host=*/input_device_ptr == 0u,
             slice_height);
 
-} else if (luisa::holds_alternative<DStorageReadCommand::MultiSubresourceTextureRequest>(output_request)) {
+    } else if (luisa::holds_alternative<DStorageReadCommand::MultiSubresourceTextureRequest>(output_request)) {
         // The mips are packed back to back in the source (see
         // `dstorage_multi_subresource_source_size`), so each level is one
         // `cuMemcpy3DAsync` on the same stream: no host round trip.
@@ -687,7 +696,7 @@ auto array = texture->level(dst.level);
             "CUDA direct storage does not support SparseTileRequest: sparse (64 KiB "
             "tiled) resources are not implemented by this backend.");
 
-  } else if (luisa::holds_alternative<DSMemoryRequest>(output_request)) {
+    } else if (luisa::holds_alternative<DSMemoryRequest>(output_request)) {
         auto dst = luisa::get<DSMemoryRequest>(output_request);
         auto p = static_cast<std::byte *>(dst.data);
         if (dst.size_bytes != input_size) {
@@ -713,7 +722,7 @@ auto array = texture->level(dst.level);
     }
 }
 
-}  // namespace cuda_command_encoder_detail
+}// namespace cuda_command_encoder_detail
 #ifdef LUISA_COMPUTE_ENABLE_NVCOMP
 
 namespace cuda_command_encoder_detail {
@@ -790,9 +799,7 @@ static void dstorage_decompress(DStorageCompression algorithm,
                      decomp_size, tight_size, padded_size,
                      size.x, size.y, size.z, dst.level);
         auto temp_buffer_size = decomp_size;
-        auto src_pitch = (decomp_size >= padded_size && padded_size != tight_size)
-                             ? dstorage_texture_row_pitch(storage, size.x)
-                             : 0u;
+        auto src_pitch = (decomp_size >= padded_size && padded_size != tight_size) ? dstorage_texture_row_pitch(storage, size.x) : 0u;
         auto temp_buffer = static_cast<CUdeviceptr>(0ull);
         LUISA_CHECK_CUDA(cuMemAllocAsync(&temp_buffer, temp_buffer_size, stream));
         decompress_to_buffer(input_size, temp_buffer, temp_buffer_size);
@@ -801,12 +808,12 @@ static void dstorage_decompress(DStorageCompression algorithm,
             array, storage, size, stream,
             src_pitch, temp_buffer_size, offset);
         LUISA_CHECK_CUDA(cuMemFreeAsync(temp_buffer, stream));
-} else if (luisa::holds_alternative<DStorageReadCommand::MultiSubresourceTextureRequest>(output_request) ||
-           luisa::holds_alternative<DStorageReadCommand::SparseTileRequest>(output_request)) {
-    LUISA_ERROR_WITH_LOCATION(
-        "CUDA direct storage does not support MultiSubresourceTextureRequest or "
-        "SparseTileRequest yet.");
-  } else if (luisa::holds_alternative<DSMemoryRequest>(output_request)) {
+    } else if (luisa::holds_alternative<DStorageReadCommand::MultiSubresourceTextureRequest>(output_request) ||
+               luisa::holds_alternative<DStorageReadCommand::SparseTileRequest>(output_request)) {
+        LUISA_ERROR_WITH_LOCATION(
+            "CUDA direct storage does not support MultiSubresourceTextureRequest or "
+            "SparseTileRequest yet.");
+    } else if (luisa::holds_alternative<DSMemoryRequest>(output_request)) {
         auto dst = luisa::get<DSMemoryRequest>(output_request);
         auto decomp_size = static_cast<size_t>(config.decomp_data_size);
         LUISA_ASSERT(decomp_size <= dst.size_bytes,
@@ -824,7 +831,7 @@ static void dstorage_decompress(DStorageCompression algorithm,
     }
 }
 
-}  // namespace cuda_command_encoder_detail
+}// namespace cuda_command_encoder_detail
 #endif
 
 }// namespace detail
@@ -1050,7 +1057,18 @@ void CUDACommandEncoder::_encode_dstorage_read(
     DStorageCompression compression, bool compressed,
     size_t source_size, size_t transfer, bool unordered,
     uint64_t cancellation_tag) noexcept {
-        auto *dstream = static_cast<CUDADStorageStream *>(_stream);
+    auto *dstream = static_cast<CUDADStorageStream *>(_stream);
+    // ---- direction guard --------------------------------------------------
+    // A stream is created as exactly one direction.  Validation is optional and
+    // a custom command reaches this visitor directly, so the wrong direction is
+    // rejected here as well, before any byte is encoded.
+    if (dstream->is_download()) {
+        LUISA_ERROR_WITH_LOCATION(
+            "A direct-storage read command was submitted to a Download stream. "
+            "Reads require an Upload stream; the two directions use separate "
+            "streams and events.");
+        return;
+    }
     // The DStorage extension only ever hands out `CUDADStorageStream`s (see
     // `CUDADStorageExt::create_stream_handle`).
     // ---- Phase 3: flow control -------------------------------------------
@@ -1108,8 +1126,8 @@ void CUDACommandEncoder::_encode_dstorage_read(
                                  request_size_bytes <= source->size_bytes() - request_offset_bytes,
                              "DStorageReadCommand out of range.");
                 return std::make_tuple(source->device_address() == 0u ?
-                                          CUdeviceptr{0u} :
-                                          source->device_address() + request_offset_bytes,
+                                           CUdeviceptr{0u} :
+                                           source->device_address() + request_offset_bytes,
                                        static_cast<const std::byte *>(source->mapped_pointer()) + request_offset_bytes,
                                        request_size_bytes);
             } else if (std::is_same_v<T, DStorageReadCommand::MemorySource>) {
@@ -1118,8 +1136,8 @@ void CUDACommandEncoder::_encode_dstorage_read(
                                  request_size_bytes <= source->size_bytes() - request_offset_bytes,
                              "DStorageReadCommand out of range.");
                 return std::make_tuple(source->device_address() == 0u ?
-                                          CUdeviceptr{0u} :
-                                          source->device_address() + request_offset_bytes,
+                                           CUdeviceptr{0u} :
+                                           source->device_address() + request_offset_bytes,
                                        static_cast<const std::byte *>(source->host_pointer()) + request_offset_bytes,
                                        request_size_bytes);
             } else {
@@ -1132,9 +1150,7 @@ void CUDACommandEncoder::_encode_dstorage_read(
     // source size (and, for texture destinations, to the pitch-aligned source
     // layout), so transfer exactly that many bytes.  Compressed requests carry
     // the whole compressed blob on the source, untouched by the clamp.
-    size = compressed
-               ? source_size
-               : transfer;
+    size = compressed ? source_size : transfer;
     // Backlog accounting: `commit()` moves this into a recycler that subtracts
     // it again once the stream event retired the copies.
     _dstorage_backlog_requests += 1u;
@@ -1227,7 +1243,6 @@ void CUDACommandEncoder::_encode_dstorage_read(
     }
 }
 
-
 void CUDACommandEncoder::visit(DStorageReadCommand *command) noexcept {
     _encode_dstorage_read(command->source(), command->request(),
                           command->compression(), command->is_compressed(),
@@ -1250,11 +1265,794 @@ void CUDACommandEncoder::visit(DStorageReadBatchCommand *command) noexcept {
     }
 }
 
+namespace detail {
+
+namespace cuda_command_encoder_detail {
+
+/// One contiguous run of the *external* byte layout of a texture source.
+///
+/// The run is tightly packed inside itself: `rows_per_slice` rows of `row_bytes`
+/// bytes per slice and `slices` slices, so byte `k` of the run lives in block row
+/// `(k / row_bytes) % rows_per_slice` of slice `k / (row_bytes * rows_per_slice)`.
+/// A tightly packed level is exactly one run; a padded
+/// (`RowPitchAligned256`/`Custom`) layout is one run per (block) row, because
+/// `cuMemcpy3D` cannot stride host rows of an array copy differently from the
+/// array's own pitch.
+struct DStorageTextureRun {
+    CUarray array{nullptr};
+    /// Byte offset of the run inside the source's external layout.
+    size_t external_offset{0u};
+    size_t bytes{0u};
+    size_t src_x_bytes{0u};
+    size_t src_y{0u};
+    size_t src_z{0u};
+    size_t row_bytes{0u};
+    size_t rows_per_slice{1u};
+    size_t slices{1u};
+};
+
+/// One `cuMemcpy3D` piece of a run: `height` rows of `width_bytes` bytes,
+/// `depth` slices, starting at `(src_x_bytes, src_y, src_z)` of the array.
+struct DStorageTexturePiece {
+    CUarray array{nullptr};
+    size_t src_x_bytes{0u};
+    size_t src_y{0u};
+    size_t src_z{0u};
+    size_t width_bytes{0u};
+    size_t height{1u};
+    size_t depth{1u};
+    size_t dst_pitch{0u};
+};
+
+/// Block size, in bytes, of one block of `storage`.  A horizontal split of a
+/// block-compressed row is only expressible on block granularity, so this is the
+/// alignment a chunk boundary must respect for such a format.
+[[nodiscard]] static size_t dstorage_texture_block_bytes(PixelStorage storage) noexcept {
+    auto block = dstorage_texture_block_size(storage);
+    return block.x == 1u && block.y == 1u ? size_t{1u} : pixel_storage_size(storage, uint3{1u, 1u, 1u});
+}
+
+/// Append the runs of one mip level to `out`.
+///
+/// The external layout is the one described by `layout`/`row_pitch`/
+/// `slice_pitch` (see `dstorage_cmd.h`), which starts at `external_base` of the
+/// request's output bytes.
+static void append_texture_level_runs(luisa::vector<DStorageTextureRun> &out,
+                                      CUarray array, PixelStorage storage,
+                                      uint3 size, uint3 offset,
+                                      size_t external_base,
+                                      DStorageTextureLayout layout,
+                                      uint32_t row_pitch,
+                                      uint32_t slice_pitch) noexcept {
+    auto tight_row = dstorage_texture_tight_row_pitch(storage, size.x);
+    auto rows = dstorage_texture_row_count(storage, size.y);
+    auto eff_row = dstorage_texture_effective_row_pitch(storage, size.x, layout, row_pitch);
+    auto eff_slice = dstorage_texture_effective_slice_pitch(
+        storage, size.xy(), layout, row_pitch, slice_pitch);
+    auto block = dstorage_texture_block_size(storage);
+    // `srcXInBytes` is a byte offset, and a texel offset only converts to one for
+    // a format whose block is one texel wide.  `pixel_storage_size` rounds up to
+    // whole blocks, so the caller's `offset.x` has to be block aligned for it to
+    // describe the same texel (the encoder rejects the other case up front).
+    auto src_x_bytes = pixel_storage_size(storage, uint3{offset.x, 1u, 1u});
+    auto src_row = offset.y / block.y;
+    if (eff_row == tight_row && eff_slice == rows * eff_row) {
+        // Tightly packed level: one run whose rows and slices are contiguous.
+        // `rows` (not `size.y`) is the number of array rows, i.e. the number of
+        // *block* rows for a BC/ASTC format.
+        out.emplace_back(DStorageTextureRun{
+            .array = array,
+            .external_offset = external_base,
+            .bytes = eff_slice * size.z,
+            .src_x_bytes = src_x_bytes,
+            .src_y = src_row,
+            .src_z = offset.z,
+            .row_bytes = tight_row,
+            .rows_per_slice = rows,
+            .slices = size.z});
+        return;
+    }
+    // Padded external rows: one run per (block) row, so the gaps between the
+    // rows stay visible to the chunk walk and are zeroed with the chunk.
+    for (auto z = 0u; z < size.z; ++z) {
+        for (auto y = 0u; y < rows; ++y) {
+            out.emplace_back(DStorageTextureRun{
+                .array = array,
+                .external_offset = external_base + z * eff_slice + y * eff_row,
+                .bytes = tight_row,
+                .src_x_bytes = src_x_bytes,
+                .src_y = src_row + y,
+                .src_z = offset.z + z,
+                .row_bytes = tight_row,
+                .rows_per_slice = 1u,
+                .slices = 1u});
+        }
+    }
+}
+
+/// Emit one piece into a host destination (`dst` is the piece's first byte).
+static void emit_host_copy(const DStorageTexturePiece &piece, void *dst,
+                           CUstream stream) noexcept {
+    CUDA_MEMCPY3D memcpy{};
+    memcpy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+    memcpy.srcArray = piece.array;
+    memcpy.srcXInBytes = piece.src_x_bytes;
+    memcpy.srcY = piece.src_y;
+    memcpy.srcZ = piece.src_z;
+    memcpy.dstMemoryType = CU_MEMORYTYPE_HOST;
+    memcpy.dstHost = dst;
+    memcpy.dstPitch = piece.dst_pitch;
+    memcpy.dstHeight = piece.height;
+    memcpy.WidthInBytes = piece.width_bytes;
+    memcpy.Height = piece.height;
+    memcpy.Depth = piece.depth;
+    LUISA_CHECK_CUDA(cuMemcpy3DAsync(&memcpy, stream));
+}
+
+/// Emit the pieces of `run` that fall inside the window `[window_begin,
+/// window_end)` (both in external bytes), at their offset inside the window.
+///
+/// Returns false when the intersection can only start or end inside a block of a
+/// block-compressed row, i.e. when it cannot be expressed as a `cuMemcpy3D`
+/// without silently copying the wrong bytes.
+template<typename Emit>
+[[nodiscard]] static bool emit_run_pieces(const DStorageTextureRun &run,
+                                          size_t window_begin, size_t window_end,
+                                          size_t block_bytes,
+                                          Emit &&emit) noexcept {
+    auto begin = std::max(window_begin, run.external_offset);
+    auto end = std::min(window_end, run.external_offset + run.bytes);
+    if (begin >= end) { return true; }
+    auto block_aligned = [block_bytes](size_t value) noexcept {
+        return block_bytes <= 1u || value % block_bytes == 0u;
+    };
+    auto skip = begin - run.external_offset;
+    auto remaining = end - begin;
+    auto dst = begin - window_begin;
+    auto slice_bytes = run.row_bytes * run.rows_per_slice;
+    auto slice = skip / slice_bytes;
+    auto within_slice = skip - slice * slice_bytes;
+    auto row = within_slice / run.row_bytes;
+    auto x = within_slice - row * run.row_bytes;
+    while (remaining != 0u) {
+        if (x != 0u) {
+            // The window starts (or a previous piece ended) inside this row: one
+            // single-row copy for the tail of the row.
+            auto piece = std::min(remaining, run.row_bytes - x);
+            if (!block_aligned(x) || !block_aligned(piece)) { return false; }
+            emit(dst, DStorageTexturePiece{run.array, run.src_x_bytes + x,
+                                           run.src_y + row, run.src_z + slice,
+                                           piece, 1u, 1u, run.row_bytes});
+            remaining -= piece;
+            dst += piece;
+            x = 0u;
+            if (++row == run.rows_per_slice) {
+                row = 0u;
+                ++slice;
+            }
+            continue;
+        }
+        if (remaining < run.row_bytes) {
+            // A partial last row.
+            if (!block_aligned(remaining)) { return false; }
+            emit(dst, DStorageTexturePiece{run.array, run.src_x_bytes,
+                                           run.src_y + row, run.src_z + slice,
+                                           remaining, 1u, 1u, run.row_bytes});
+            return true;
+        }
+        auto rows_total = remaining / run.row_bytes;
+        if (row == 0u && rows_total >= run.rows_per_slice) {
+            // Whole slices: one depth copy.
+            auto slices = rows_total / run.rows_per_slice;
+            auto bytes = slices * slice_bytes;
+            emit(dst, DStorageTexturePiece{run.array, run.src_x_bytes,
+                                           run.src_y, run.src_z + slice,
+                                           run.row_bytes, run.rows_per_slice,
+                                           slices, run.row_bytes});
+            remaining -= bytes;
+            dst += bytes;
+            slice += slices;
+            continue;
+        }
+        auto rows_here = std::min(rows_total, run.rows_per_slice - row);
+        auto bytes = rows_here * run.row_bytes;
+        emit(dst, DStorageTexturePiece{run.array, run.src_x_bytes,
+                                       run.src_y + row, run.src_z + slice,
+                                       run.row_bytes, rows_here, 1u, run.row_bytes});
+        remaining -= bytes;
+        dst += bytes;
+        row += rows_here;
+        if (row == run.rows_per_slice) {
+            row = 0u;
+            ++slice;
+        }
+    }
+    return true;
+}
+
+/// Walk the output of one download in *external byte space* `[0, transfer)`.
+///
+/// Every chunk is a contiguous window of the external layout, so zeroing the whole
+/// window (which each sink does in `begin`) covers the entire output: interior row
+/// and slice padding as well as the trailing padding after the last row, even over
+/// a destination that already held data.  Window boundaries are snapped down to a
+/// row boundary (and, for a block-compressed format, to a block boundary) unless a
+/// single row is larger than the ring chunk - then the row itself is split, which
+/// needs block-granular splits to be expressible.
+///
+/// Returns false when the plan cannot be expressed (a block-compressed row that
+/// cannot be split at the chunk granularity); nothing is encoded in that case, so
+/// the caller can reject the request before it reserves anything.
+template<typename BeginChunk, typename EmitPiece, typename EndChunk>
+[[nodiscard]] static bool walk_download_chunks(
+    size_t transfer, size_t chunk_capacity,
+    const luisa::vector<DStorageTextureRun> &runs, size_t block_bytes,
+    BeginChunk &&begin_chunk, EmitPiece &&emit_piece,
+    EndChunk &&end_chunk) noexcept {
+
+    auto find_run = [&runs](size_t &cursor, size_t position) noexcept -> const DStorageTextureRun * {
+        while (cursor < runs.size() &&
+               runs[cursor].external_offset + runs[cursor].bytes <= position) { ++cursor; }
+        if (cursor < runs.size() && runs[cursor].external_offset <= position) {
+            return &runs[cursor];
+        }
+        return nullptr;
+    };
+    auto cursor = size_t{0u};
+    auto begin = size_t{0u};
+    while (begin < transfer) {
+        auto end = begin + std::min(chunk_capacity, transfer - begin);
+        if (end < transfer) {
+            auto probe = cursor;
+            if (auto *run = find_run(probe, end); run != nullptr) {
+                auto within = end - run->external_offset;
+                if (within % run->row_bytes != 0u) {
+                    auto row_start = end - within % run->row_bytes;
+                    if (row_start > begin) {
+                        // Prefer a row boundary: the whole chunk is then made of
+                        // whole rows and no piece needs a horizontal split.
+                        end = row_start;
+                    } else {
+                        // The row itself is larger than one chunk: split it, but
+                        // only on a boundary the format can express.
+                        auto room = std::min(chunk_capacity, run->row_bytes - (begin - row_start));
+                        auto length = room - room % std::max<size_t>(block_bytes, 1u);
+                        if (length == 0u) { return false; }
+                        end = begin + length;
+                    }
+                }
+            }
+        }
+        auto last = end >= transfer;
+        begin_chunk(begin, end - begin, last);
+        if (!runs.empty()) {
+            auto piece_cursor = cursor;
+            while (piece_cursor < runs.size() &&
+                   runs[piece_cursor].external_offset < end) {
+                if (!emit_run_pieces(runs[piece_cursor], begin, end, block_bytes,
+                                     emit_piece)) {
+                    return false;
+                }
+                ++piece_cursor;
+            }
+        }
+        end_chunk(last);
+        while (cursor < runs.size() &&
+               runs[cursor].external_offset + runs[cursor].bytes <= end) { ++cursor; }
+        begin = end;
+    }
+    return true;
+}
+
+}
+
+}// namespace detail::cuda_command_encoder_detail
+
+namespace {
+
+/// Report a write request that cannot be executed.  A wrong direction / invalid
+/// layout / illegal growth is a *runtime contract* error (fail loud), while an
+/// asynchronous I/O failure keeps the recoverable callback contract.  Both paths
+/// are centralized here so no rejection is ever silently dropped.
+void dstorage_write_reject(CUDADStorageStream *stream, DStorageErrorCode code,
+                           uint64_t cancellation_tag, luisa::string message,
+                           bool contract_error) noexcept {
+    if (!contract_error && stream->has_error_handler()) {
+        stream->report_error(code, 0, cancellation_tag, std::move(message));
+        return;
+    }
+    LUISA_ERROR_WITH_LOCATION("{}", message);
+}
+
+}// namespace
+
+void CUDACommandEncoder::visit(DStorageWriteCommand *command) noexcept {
+    _encode_dstorage_write(command->source(), command->destination(),
+                           command->flush_on_completion(),
+                           command->cancellation_tag());
+}
+
+void CUDACommandEncoder::visit(DStorageWriteBatchCommand *command) noexcept {
+    auto tag = command->cancellation_tag();
+    for (auto &&desc : command->requests()) {
+        _encode_dstorage_write(desc.source, desc.destination,
+                               desc.flush_on_completion(), tag);
+    }
+}
+
+void CUDACommandEncoder::_encode_dstorage_write(
+    const DStorageWriteCommand::Source &source,
+    const DStorageWriteCommand::Destination &destination,
+    bool flush, uint64_t cancellation_tag) noexcept {
+
+    using namespace detail::cuda_command_encoder_detail;
+    using Source = DStorageWriteCommand::Source;
+    using Destination = DStorageWriteCommand::Destination;
+
+    auto *dstream = static_cast<CUDADStorageStream *>(_stream);
+    auto fail_append_receipt = [&destination] noexcept {
+        if (auto append = luisa::get_if<DStorageWriteCommand::AppendFileDestination>(&destination);
+            append != nullptr && append->receipt != nullptr) {
+            append->receipt->set_failed();
+        }
+    };
+    // Validation is optional and a custom command reaches this visitor directly,
+    // so the direction is re-checked here: an upload stream never accepts a
+    // write, and a download stream never accepts an upload-source command.
+    if (!dstream->is_download()) {
+        LUISA_ERROR_WITH_LOCATION(
+            "A direct-storage write command was submitted to an Upload stream. "
+            "Writes require a Download stream (DStorageStreamType::Download); "
+            "uploads and downloads use separate streams and events.");
+        return;
+    }
+    auto *engine = dstream->download_engine();
+    if (engine == nullptr || !engine->valid()) {
+        dstorage_write_reject(dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+                              "The download stream has no usable readback ring.", true);
+        return;
+    }
+    // `download_queue_capacity` bounds outstanding download work: apply the
+    // backpressure before this request reserves anything, so a caller that
+    // queues thousands of writes pays for a bounded ring, not unbounded memory.
+    dstream->await_download_capacity();
+    if (cancellation_tag != 0u && dstream->cancelled(cancellation_tag)) {
+        // Same contract as the read path: dropped before any work. An append
+        // receipt still needs a terminal state even though no range is reserved.
+        fail_append_receipt();
+        dstream->note_cancelled();
+        if (dstream->has_error_handler()) {
+            dstream->report_error(DStorageErrorCode::Cancelled, 0, cancellation_tag,
+                                  luisa::format("DirectStorage write was cancelled "
+                                                "(tag {:#x} matched an active filter).",
+                                                cancellation_tag));
+        }
+        return;
+    }
+
+    // ---- 1. shared plan (pure: no reservation, no zero-fill) --------------
+    luisa::shared_ptr<DStorageFileControl> control;
+    luisa::shared_ptr<DStorageAppendReceipt> receipt;
+    if (auto file = luisa::get_if<DStorageWriteCommand::FileDestination>(&destination)) {
+        control = file->control;
+    } else if (auto append = luisa::get_if<DStorageWriteCommand::AppendFileDestination>(&destination)) {
+        control = append->control;
+        receipt = append->receipt;
+    }
+    DStorageWriteDestinationState state{};
+    if (control != nullptr) { state = dstorage_write_destination_state(*control); }
+    DStorageWritePlan plan{};
+    if (auto reject = dstorage_plan_write(source, destination, state, plan);
+        reject != DStorageWriteReject::None) {
+        dstorage_write_reject(
+            dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+            luisa::format("DStorage write rejected ({}): {} byte(s) requested.",
+                          dstorage_write_reject_name(reject),
+                          DStorageWriteCommand::required_source_size_bytes(source)),
+            true);
+        return;
+    }
+    // A zero-byte fixed/growing write is a true no-op. A zero-byte append still
+    // carries a receipt, so it becomes an ordered completion marker below. The
+    // shared pure planner returns before destination resolution for zero bytes,
+    // hence supply the append-only mode/frontier here without changing the plan.
+    if (plan.no_op) {
+        if (receipt == nullptr) { return; }
+        plan.grows = true;
+        plan.data_offset_bytes = state.reserved_size_bytes;
+    }
+    if (luisa::holds_alternative<DStorageWriteCommand::SparseTileSource>(source)) {
+        // CUDA has no sparse resources, so a sparse-tile download cannot be
+        // produced at all: report it as unsupported instead of writing bytes that
+        // do not describe a tile.
+        fail_append_receipt();
+        dstorage_write_reject(
+            dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+            "CUDA direct storage does not support sparse-tile downloads "
+            "(DStorageCapabilities::supports_sparse_download is false).",
+            false);
+        return;
+    }
+
+    // ---- 2. destination handle (never dereference an invalid handle) ------
+    auto is_file_destination =
+        luisa::holds_alternative<DStorageWriteCommand::FileDestination>(destination) ||
+        luisa::holds_alternative<DStorageWriteCommand::AppendFileDestination>(destination);
+    CUDAMappedFile *file = nullptr;
+    if (auto f = luisa::get_if<DStorageWriteCommand::FileDestination>(&destination)) {
+        file = f->handle == invalid_resource_handle ? nullptr : reinterpret_cast<CUDAMappedFile *>(f->handle);
+    } else if (auto a = luisa::get_if<DStorageWriteCommand::AppendFileDestination>(&destination)) {
+        file = a->handle == invalid_resource_handle ? nullptr : reinterpret_cast<CUDAMappedFile *>(a->handle);
+    }
+    if (is_file_destination && (file == nullptr || !file->is_valid() || !file->writable())) {
+        dstorage_write_reject(
+            dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+            "DStorage write destination is not a writable file handle.", true);
+        return;
+    }
+    CUDAPinnedMemory *pinned = nullptr;
+    if (auto m = luisa::get_if<DStorageWriteCommand::MemoryDestination>(&destination)) {
+        pinned = m->handle == invalid_resource_handle ? nullptr : reinterpret_cast<CUDAPinnedMemory *>(m->handle);
+        if (pinned == nullptr || pinned->host_pointer() == nullptr || !pinned->writable()) {
+            dstorage_write_reject(
+                dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+                pinned == nullptr ? luisa::string{"DStorage write destination is not a valid host "
+                                                  "memory handle."} :
+                                    luisa::format("DStorage write destination is not a writable host "
+                                                  "range (usage = {}).",
+                                                  dstorage_host_memory_usage_name(pinned->usage())),
+                true);
+            return;
+        }
+        if (m->offset_bytes > pinned->size_bytes() ||
+            plan.data_size_bytes > pinned->size_bytes() - m->offset_bytes) {
+            dstorage_write_reject(
+                dstream, DStorageErrorCode::OutOfRange, cancellation_tag,
+                luisa::format("DStorage write range [{}, {}) exceeds the pinned "
+                              "destination of {} byte(s).",
+                              m->offset_bytes, m->offset_bytes + plan.data_size_bytes,
+                              pinned->size_bytes()),
+                true);
+            return;
+        }
+    }
+    auto *raw = luisa::get_if<DStorageWriteCommand::RawMemoryDestination>(&destination);
+    // `page_aligned_io` is a caller promise ("every native file/device offset and
+    // byte count of this stream is 4 KiB aligned", see `DStorageStreamOption`); a
+    // violation is an error, never a silent unaligned transfer.
+    if (dstream->page_aligned_io()) {
+        constexpr auto kPageAlignment = size_t{4096u};
+        auto aligned = [](size_t value) noexcept { return value % kPageAlignment == 0u; };
+        auto source_offset = size_t{0u};
+        if (auto buffer = luisa::get_if<DStorageWriteCommand::BufferSource>(&source)) {
+            source_offset = buffer->offset_bytes;
+        }
+        auto destination_offset = size_t{0u};
+        if (pinned != nullptr) {
+            destination_offset = luisa::get<DStorageWriteCommand::MemoryDestination>(destination).offset_bytes;
+        } else if (luisa::holds_alternative<DStorageWriteCommand::AppendFileDestination>(destination)) {
+            // The append's actual offset is the reservation frontier, not the
+            // zero-initialized local variable used before reserve_append().
+            destination_offset = state.reserved_size_bytes;
+        } else if (is_file_destination) {
+            destination_offset = luisa::get<DStorageWriteCommand::FileDestination>(destination).offset_bytes;
+        }
+        if (!aligned(plan.data_size_bytes) || !aligned(source_offset) ||
+            !aligned(destination_offset)) {
+            dstorage_write_reject(
+                dstream, DStorageErrorCode::OutOfRange, cancellation_tag,
+                luisa::format("DStorageStreamOption::page_aligned_io promised 4 KiB "
+                              "aligned offsets and sizes, but this request uses "
+                              "source offset {}, destination offset {} and {} byte(s).",
+                              source_offset, destination_offset, plan.data_size_bytes),
+                true);
+            return;
+        }
+    }
+
+    // ---- 3. source geometry and chunk plan (fallible, before reserving) ---
+    auto transfer = plan.data_size_bytes;
+    luisa::vector<DStorageTextureRun> runs;
+    CUdeviceptr buffer_source_address{0u};
+    // Byte granularity a horizontal split of one texture row has to respect.
+    auto block_bytes = size_t{1u};
+    if (auto texture = luisa::get_if<DStorageWriteCommand::TextureSource>(&source)) {
+        auto *array_texture = reinterpret_cast<const CUDATexture *>(texture->handle);
+        // The region has to address the selected mip: the shared plan checks the
+        // layout/size, this checks the actual resource.
+        auto mip_size = max(array_texture->size() >> texture->level, 1u);
+        auto region_offset = uint3{texture->offset[0], texture->offset[1], texture->offset[2]};
+        auto region = uint3{texture->size[0], texture->size[1], texture->size[2]};
+        LUISA_ASSERT(all(region_offset + region <= mip_size),
+                     "DStorageWriteCommand region (offset {} + size {}) exceeds the "
+                     "source mip ({}).",
+                     region_offset, region, mip_size);
+        // A block-compressed region offset is expressed in texels while the copy
+        // is expressed in bytes and block rows, so only a block-aligned offset
+        // describes the same bytes.  Anything else is rejected instead of being
+        // rounded into a different sub-region.
+        auto block = dstorage_texture_block_size(texture->storage);
+        if (block.x != 1u || block.y != 1u) {
+            if (region_offset.x % block.x != 0u || region_offset.y % block.y != 0u) {
+                dstorage_write_reject(
+                    dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+                    luisa::format("DStorage download region offset ({}, {}) of a "
+                                  "block-compressed texture must be a multiple of "
+                                  "its {}x{} block.",
+                                  region_offset.x, region_offset.y, block.x, block.y),
+                    true);
+                return;
+            }
+            block_bytes = dstorage_texture_block_bytes(texture->storage);
+        }
+        append_texture_level_runs(
+            runs, array_texture->level(texture->level), texture->storage,
+            region, region_offset, 0u, texture->layout,
+            texture->row_pitch_bytes, texture->slice_pitch_bytes);
+    } else if (auto mips = luisa::get_if<DStorageWriteCommand::MultiSubresourceTextureSource>(&source)) {
+        // A mip chain is packed in ascending level order (see
+        // `dstorage_multi_subresource_source_size`), so the external offsets the
+        // runs record are the packed ones and each level becomes its own runs.
+        auto *array_texture = reinterpret_cast<const CUDATexture *>(mips->handle);
+        auto base = uint3{mips->base_size[0], mips->base_size[1], mips->base_size[2]};
+        auto block = dstorage_texture_block_size(mips->storage);
+        if (block.x != 1u || block.y != 1u) {
+            block_bytes = dstorage_texture_block_bytes(mips->storage);
+        }
+        auto consumed = size_t{0u};
+        auto end_level = mips->first_level + mips->level_count;
+        for (auto level = mips->first_level; level < end_level; ++level) {
+            auto shift = level >= 32u ? 31u : level;
+            auto mip = max(base >> shift, 1u);
+            append_texture_level_runs(
+                runs, array_texture->level(level), mips->storage, mip,
+                uint3::zero(), consumed, mips->layout, 0u, 0u);
+            consumed += dstorage_texture_source_size(mips->storage, mip, mips->layout);
+        }
+    } else if (auto buffer = luisa::get_if<DStorageWriteCommand::BufferSource>(&source)) {
+        auto *source_buffer = reinterpret_cast<const CUDABuffer *>(buffer->handle);
+        LUISA_ASSERT(buffer->offset_bytes <= source_buffer->size_bytes() &&
+                         transfer <= source_buffer->size_bytes() - buffer->offset_bytes,
+                     "DStorageWriteCommand source buffer is too small.");
+        buffer_source_address = source_buffer->device_address() + buffer->offset_bytes;
+    }
+    auto stream = _stream->handle();
+    auto capacity = engine->chunk_size();
+    // Validate the whole chunk plan *before* anything is reserved: a chunk that
+    // cannot be expressed (a block-compressed row that cannot be split at the
+    // configured chunk size) must not leave a reservation, a growth entry or a
+    // `Reserved` receipt behind.
+    if (!walk_download_chunks(
+            transfer, capacity, runs, block_bytes,
+            [](size_t, size_t, bool) noexcept {},
+            [](size_t, const DStorageTexturePiece &) noexcept {},
+            [](bool) noexcept {})) {
+        dstorage_write_reject(
+            dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+            luisa::format("DStorage download cannot split a {} byte block row at the "
+                          "configured download_chunk_size of {} byte(s); increase "
+                          "download_chunk_size.",
+                          block_bytes, capacity),
+            true);
+        return;
+    }
+
+    // ---- 4. reservation (submission order, no waiting) --------------------
+    auto destination_offset = plan.data_offset_bytes;
+    auto frontier = size_t{0u};
+    auto growth_sequence = uint64_t{0u};
+    auto has_growth = false;
+    auto zero_fill_offset = size_t{0u};
+    auto zero_fill_size = size_t{0u};
+    if (plan.grows) {
+        LUISA_ASSERT(file != nullptr,
+                     "A growing direct-storage write needs a file destination.");
+        DStorageFileControl::Reservation reservation{};
+        if (luisa::holds_alternative<DStorageWriteCommand::AppendFileDestination>(destination)) {
+            reservation = control->reserve_append(transfer);
+        } else {
+            reservation = control->reserve_positioned(plan.data_offset_bytes, transfer);
+        }
+        if (!reservation.ok()) {
+            dstorage_write_reject(
+                dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+                luisa::format("DStorage write reservation failed ({}).",
+                              reservation.status == DStorageFileControl::Reservation::Status::GrowthFailed ? "GrowthFailed" : "Overflow"),
+                true);
+            return;
+        }
+        destination_offset = reservation.offset_bytes;
+        frontier = reservation.frontier_after;
+        // The gap is the leading interval `[previous_reserved, min(offset,
+        // frontier))`; the data range is written separately and never overlaps it.
+        zero_fill_offset = reservation.previous_reserved_size;
+        auto zero_end = std::min(reservation.offset_bytes, reservation.frontier_after);
+        zero_fill_size = zero_end > zero_fill_offset ? zero_end - zero_fill_offset : 0u;
+        if (reservation.extends_frontier() || (receipt != nullptr && transfer == 0u)) {
+            // A zero append reserves no new range, but still needs a sequence
+            // marker so its receipt cannot complete ahead of earlier appends.
+            // The growth sequence is what lets *this* operation publish its
+            // frontier only after every predecessor finished.  A coordinator that
+            // is already poisoned fails closed *here*, before any stage exists.
+            growth_sequence = file->begin_growth(frontier, control, receipt);
+            if (growth_sequence == CUDAMappedFile::invalid_growth_sequence) {
+                control->report_growth_failure();
+                if (receipt != nullptr) { receipt->set_failed(); }
+                dstorage_write_reject(
+                    dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+                    "DStorage write rejected (GrowthFailed): the file's growth "
+                    "coordinator is already poisoned, so this reservation can never "
+                    "commit.",
+                    true);
+                return;
+            }
+            has_growth = true;
+        }
+        if (receipt != nullptr && !receipt->set_reserved(destination_offset)) {
+            // The plan proved the receipt pending, so only a concurrent reservation
+            // of the same receipt can get here: fail closed without publishing.
+            file->report_growth_failure();
+            control->report_growth_failure();
+            receipt->set_failed();
+            dstorage_write_reject(
+                dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+                "DStorage append receipt was already reserved by another request.", true);
+            return;
+        }
+    }
+
+    // ---- 5. encode the chunks --------------------------------------------
+    auto operation = luisa::make_shared<CUDADStorageDownloadOperation>(
+        plan.grows, control, receipt);
+    // A texture output has to be zeroed because its padding is part of the
+    // external layout; a buffer source covers every byte of the range.
+    auto zero_padding = !runs.empty();
+    dstream->account_submitted(transfer);
+
+    // A buffer source is one linear device range, so a chunk is one D2H copy at
+    // its external offset; a texture source is served by the pieces below.
+    auto copy_buffer_chunk = [&](void *chunk_base, size_t begin, size_t bytes) noexcept {
+        if (!runs.empty() || bytes == 0u) { return; }
+        LUISA_CHECK_CUDA(cuMemcpyDtoHAsync(
+            chunk_base, buffer_source_address + begin, bytes, stream));
+    };
+
+    // One ring chunk: acquire a slot, zero the whole window, emit the pieces that
+    // fall inside it and queue the stage of the destination kind.
+    auto lease = CUDADStorageDownloadEngine::Lease{};
+    auto chunk_begin = size_t{0u};
+    auto chunk_bytes = size_t{0u};
+    auto encode_via_ring = [&](void *destination_host, auto &&make_stage) noexcept {
+        return walk_download_chunks(
+            transfer, capacity, runs, block_bytes,
+            [&](size_t begin, size_t bytes, bool) noexcept {
+                chunk_begin = begin;
+                chunk_bytes = bytes;
+                lease = engine->acquire(bytes);
+                // The whole staged chunk is zeroed, so every padding byte of the
+                // external layout that this window covers is published as zero.
+                if (zero_padding) { std::memset(lease.host, 0, bytes); }
+                copy_buffer_chunk(lease.host, begin, bytes);
+            },
+            [&](size_t dst_offset, const DStorageTexturePiece &piece) noexcept {
+                emit_host_copy(piece, static_cast<std::byte *>(lease.host) + dst_offset,
+                               stream);
+            },
+            [&](bool last) noexcept {
+                engine->enqueue(
+                    lease,
+                    make_stage(static_cast<std::byte *>(destination_host) + chunk_begin,
+                               chunk_begin, chunk_bytes, last),
+                    chunk_bytes, last ? 1u : 0u, last ? transfer : 0u);
+            });
+    };
+
+    auto encoded = true;
+    if (auto memory = luisa::get_if<DStorageWriteCommand::MemoryDestination>(&destination)) {
+        LUISA_ASSERT(pinned != nullptr, "A memory destination must have been resolved.");
+        // Retain the range so the caller may drop the wrapper right after the
+        // dispatch; `_retain_dstorage_pinned` collapses a run on one handle.
+        _retain_dstorage_pinned(pinned);
+        auto *host = static_cast<std::byte *>(pinned->host_pointer()) + memory->offset_bytes;
+        // A later ordinary upload that reads this range must observe the published
+        // bytes, exactly like a `BufferDownloadCommand` destination.
+        _stream->record_pending_host_download(host, transfer);
+        if (pinned->registered()) {
+            auto device = pinned->device_address() + memory->offset_bytes;
+            encoded = walk_download_chunks(
+                transfer, capacity, runs, block_bytes,
+                [&](size_t begin, size_t bytes, bool) noexcept {
+                    if (zero_padding) {
+                        // Stream ordered: caller memory is never memset from the
+                        // host at encode time (that would race an in-flight copy
+                        // into the same range).
+                        LUISA_CHECK_CUDA(cuMemsetD8Async(device + begin, 0, bytes, stream));
+                    }
+                    copy_buffer_chunk(host + begin, begin, bytes);
+                },
+                [&](size_t dst_offset, const DStorageTexturePiece &piece) noexcept {
+                    emit_host_copy(piece, host + dst_offset, stream);
+                },
+                [](bool) noexcept {});
+            // No host stage is needed (the bytes went straight into caller-visible
+            // memory), but the request still has to retire after its copies.
+            auto event = engine->retire_event();
+            LUISA_CHECK_CUDA(cuEventRecord(event, stream));
+            engine->enqueue_without_slot(nullptr, event, 1u, transfer);
+        } else {
+            // `cuMemHostRegister` refused this caller range, so it is pageable: a
+            // "direct" async D2H would silently be a synchronous pageable copy.
+            // Route it through the bounded ring and publish it from the deferred
+            // host stage instead.
+            encoded = encode_via_ring(
+                host, [&operation](std::byte *destination_host, size_t,
+                                   size_t bytes, bool) noexcept {
+                    return cuda_dstorage_make_raw_stage(operation, destination_host, bytes);
+                });
+        }
+    } else if (raw != nullptr) {
+        auto *host = static_cast<std::byte *>(raw->data);
+        _stream->record_pending_host_download(host, transfer);
+        encoded = encode_via_ring(
+            host, [&operation](std::byte *destination_host, size_t,
+                               size_t bytes, bool) noexcept {
+                return cuda_dstorage_make_raw_stage(operation, destination_host, bytes);
+            });
+    } else {
+        LUISA_ASSERT(file != nullptr, "A file destination must have been resolved.");
+        // One retained reference for the whole operation; the stages take their own
+        // from it (`CUDADStorageFileStage` retains once per stage).
+        _retain_dstorage_file(file);
+        encoded = encode_via_ring(
+            nullptr, [&, stream_ptr = dstream,
+                      file_offset = destination_offset](std::byte *, size_t begin,
+                                                        size_t bytes,
+                                                        bool last) noexcept {
+                return cuda_dstorage_make_file_stage(
+                    stream_ptr, file, operation, file_offset + begin, bytes,
+                    /*flush=*/flush && last,
+                    /*prepare_capacity=*/begin == 0u && has_growth,
+                    /*finalize=*/last, has_growth, frontier,
+                    zero_fill_offset, zero_fill_size, growth_sequence);
+            });
+        if (transfer == 0u) {
+            // walk_download_chunks() intentionally emits no chunk for an empty
+            // append. Retire its receipt through a stream-ordered marker instead
+            // of leaving both the request accounting and receipt pending.
+            auto event = engine->retire_event();
+            LUISA_CHECK_CUDA(cuEventRecord(event, stream));
+            engine->enqueue_without_slot(
+                cuda_dstorage_make_file_stage(
+                    dstream, file, operation, destination_offset, 0u, flush,
+                    /*prepare_capacity=*/false, /*finalize=*/true, has_growth,
+                    frontier, zero_fill_offset, zero_fill_size, growth_sequence),
+                event, 1u, 0u);
+        }
+    }
+    if (!encoded) {
+        // Unreachable: the identical walk was validated before the reservation.
+        // If it ever happens, fail the request instead of leaving a half-encoded
+        // one (never a `Reserved` receipt that can no longer commit).
+        if (operation->mark_failed()) {
+            if (operation->poisons_growth()) {
+                if (file != nullptr) { file->report_growth_failure(); }
+                operation->poison();
+            }
+            dstorage_write_reject(
+                dstream, DStorageErrorCode::Unsupported, cancellation_tag,
+                luisa::format("The DStorage download chunk plan of {} byte(s) changed "
+                              "between validation and encoding.",
+                              transfer),
+                false);
+        }
+    }
+}
+
 void CUDACommandEncoder::_encode_streaming_file_read(
     CUDAMappedFile *file, size_t offset, size_t size,
     const DStorageReadCommand::Request &request,
     uint64_t cancellation_tag) noexcept {
-        auto *dstream = static_cast<CUDADStorageStream *>(_stream);
+    auto *dstream = static_cast<CUDADStorageStream *>(_stream);
     constexpr size_t kStreamChunk = 4ull * 1024ull * 1024ull;
     auto stream = _stream->handle();
     if (size == 0u) { return; }
@@ -1323,7 +2121,7 @@ void CUDACommandEncoder::_encode_streaming_file_read(
             done += chunk;
         }
     };
-if (luisa::holds_alternative<DStorageReadCommand::SparseTileRequest>(request)) [[unlikely]] {
+    if (luisa::holds_alternative<DStorageReadCommand::SparseTileRequest>(request)) [[unlikely]] {
         LUISA_ERROR_WITH_LOCATION(
             "CUDA direct storage does not support SparseTileRequest: sparse (64 KiB "
             "tiled) resources are not implemented by this backend.");
@@ -1345,7 +2143,7 @@ if (luisa::holds_alternative<DStorageReadCommand::SparseTileRequest>(request)) [
                      "DStorageReadCommand region (offset {} + size {}) exceeds the "
                      "destination mip ({}).",
                      region_offset, region, mip_size);
-auto storage = dst->storage;
+        auto storage = dst->storage;
         // Explicit source layout (see `DStorageTextureLayout`).
         auto tight_row = dstorage_texture_tight_row_pitch(storage, region.x);
         auto eff_row = dstorage_texture_effective_row_pitch(
@@ -1365,7 +2163,7 @@ auto storage = dst->storage;
         auto temp_buffer = static_cast<CUdeviceptr>(0u);
         LUISA_CHECK_CUDA(cuMemAllocAsync(&temp_buffer, size, stream));
         read_into_device(temp_buffer, size);
-detail::cuda_command_encoder_detail::memcpy_buffer_to_texture(
+        detail::cuda_command_encoder_detail::memcpy_buffer_to_texture(
             temp_buffer, 0u, size,
             texture->level(dst->level), storage, region, stream,
             src_pitch, size, region_offset,
@@ -1410,6 +2208,5 @@ detail::cuda_command_encoder_detail::memcpy_buffer_to_texture(
                      "direct-storage file.",
                      bytes, offset);
     }
-
 }
 }// namespace luisa::compute::cuda
