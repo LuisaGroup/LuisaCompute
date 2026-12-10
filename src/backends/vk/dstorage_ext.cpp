@@ -3679,11 +3679,26 @@ caps.supports_sparse_texture = false;
         caps.supports_multi_subresource = true;
     // `allocate_host_memory()` is backed by a real host-visible VkBuffer.
     caps.supports_host_allocation = true;
+    // The only upload route this backend has *is* the documented host-staged one
+    // (staging ring + worker reads/positional reads feeding the transfer queue),
+    // so a forced upload `HostStaged` is honest here.  `Native` stays unsupported
+    // and is rejected by the capability guard.
+    caps.supports_upload_host_staged_io = true;
     return caps;
 }
 
 DStorageExt::FileCreationInfo VkDStorageExt::open_file_handle(
     luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
+    // The fallback opens a read-only mapping (or a positional-read handle): there
+    // is no writable file path in this backend yet, so anything but `ReadOnly` is
+    // rejected instead of being served as a read-only handle.
+    if (option.access != DStorageFileAccess::ReadOnly) {
+        LUISA_WARNING_WITH_LOCATION(
+            "Vulkan DirectStorage fallback cannot open '{}' with {} access; the "
+            "open is rejected instead of being downgraded.",
+            path, dstorage_file_access_name(option.access));
+        return FileCreationInfo::make_invalid();
+    }
     auto *file = new (std::nothrow) VkDStorageFile{_device, path, option};
     if (file == nullptr || !file->valid() || file->size_bytes() == 0u) {
         LUISA_WARNING("Vulkan DirectStorage fallback could not open file '{}'.", path);

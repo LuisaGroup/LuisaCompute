@@ -562,6 +562,17 @@ MetalDStorageExt::MetalDStorageExt(MetalDevice *device) noexcept
 DeviceInterface *MetalDStorageExt::device() const noexcept { return _device; }
 
 [[nodiscard]] ResourceCreationInfo MetalDStorageExt::create_stream_handle(const DStorageStreamOption &option) noexcept {
+    // This backend is upload-only: MTLIO reads files into the device and there
+    // is no device-to-host/file download engine.  `DStorageExt::create_stream()`
+    // rejects `Download` through its generic guard already; the explicit check
+    // keeps a direct `create_stream_handle()` call (validation off) fail-closed
+    // instead of silently building an upload stream for a download request.
+    if (option.type != DStorageStreamType::Upload) {
+        LUISA_ERROR_WITH_LOCATION(
+            "Metal DirectStorage is upload-only; a DStorageStreamType::{} stream "
+            "is not supported.",
+            dstorage_stream_type_name(option.type));
+    }
     return with_autorelease_pool([this] {
         auto p = luisa::new_with_allocator<MetalIOStream>(_device->handle());
         if (!p->valid()) {

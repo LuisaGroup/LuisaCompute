@@ -230,6 +230,19 @@ DStorageExtImpl::~DStorageExtImpl() noexcept {
     _owned_host_allocs.clear();
 }
 ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamOption &option) noexcept {
+    // DX upload has exactly one documented route: the native DirectStorage
+    // reader.  A forced `HostStaged` upload (positional reads feeding a host
+    // staging ring) is not implemented, so it is rejected here instead of being
+    // served by the native queue: a forced mode must never silently take another
+    // path.  The generic capability guard rejects it before this point as well;
+    // this check is the backend's own fail-closed repeat.
+    if (option.type == DStorageStreamType::Upload &&
+        option.upload_file_io_mode == DStorageUploadFileIOMode::HostStaged) {
+        LUISA_WARNING_WITH_LOCATION(
+            "DirectStorage on DX has no upload HostStaged route; the request is "
+            "rejected instead of being served by the native reader.");
+        return ResourceCreationInfo::make_invalid();
+    }
     _set_config(option.supports_hdd);
     if (!_init_factory()) {
         return ResourceCreationInfo::make_invalid();
@@ -384,7 +397,10 @@ DStorageExtImpl::FileCreationInfo DStorageExtImpl::open_file_handle(
     // `sequential_access` / `allow_full_mmap` have no equivalent in the
     // DirectStorage API: requests are explicit (offset, size) pairs, so there is
     // nothing to map and no readahead hint to give.
-    return open_file_handle(path);
+    // DirectStorage has no GPU-to-file or writable file request at all, so a
+    // non-read-only access is rejected by the shared gate instead of being
+    // forwarded to the read-only opener and silently downgraded.
+    return open_file_handle_read_only_forward(path, option);
 }
 
 DStorageExtImpl::HostMemoryInfo DStorageExtImpl::allocate_host_memory_handle(

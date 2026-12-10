@@ -3,6 +3,7 @@
 #include "resource.h"
 #include <luisa/core/logging.h>
 #include <luisa/ast/usage.h>
+#include <luisa/backends/ext/dstorage_ext_interface.h>
 #include "range.h"
 
 namespace lc::validation {
@@ -30,6 +31,12 @@ class RWResource : public Resource {
     /// caller owns, a destination buffer or texture - keeps the strict
     /// "destroyed while a stream is still using it" check.
     bool _deferred_retire{false};
+    /// Direct-storage role recorded at creation time, so the validation layer
+    /// never has to ask a backend what an opaque DStorage handle means.  It is
+    /// the *caller's* contract (requested access / intended usage); the backend
+    /// rejects a request it cannot honour, it never widens these.
+    DStorageFileAccess _dstorage_access{DStorageFileAccess::ReadOnly};
+    DStorageHostMemoryUsage _dstorage_usage{DStorageHostMemoryUsage::Upload};
 
 protected:
     virtual ~RWResource();
@@ -40,6 +47,18 @@ public:
     /// Mark this resource as safely deferrable (see `_deferred_retire`).
     void set_deferred_retire(bool v) noexcept { _deferred_retire = v; }
     [[nodiscard]] auto deferred_retire() const noexcept { return _deferred_retire; }
+    /// Access a `DStorageFile` handle was opened/created with.
+    void set_dstorage_access(DStorageFileAccess access) noexcept { _dstorage_access = access; }
+    [[nodiscard]] auto dstorage_access() const noexcept { return _dstorage_access; }
+    [[nodiscard]] bool dstorage_readable() const noexcept {
+        return dstorage_file_access_readable(_dstorage_access);
+    }
+    [[nodiscard]] bool dstorage_writable() const noexcept {
+        return dstorage_file_access_writable(_dstorage_access);
+    }
+    /// Intended role of a `DStorageHostMemory` / pinned DStorage handle.
+    void set_dstorage_usage(DStorageHostMemoryUsage usage) noexcept { _dstorage_usage = usage; }
+    [[nodiscard]] auto dstorage_usage() const noexcept { return _dstorage_usage; }
     static void set_usage(Stream *stream, RWResource *res, Usage usage, Range range);
     virtual void set(Stream *stream, Usage usage, Range range) {
         set_usage(stream, this, usage, range);

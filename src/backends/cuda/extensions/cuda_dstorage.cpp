@@ -523,6 +523,21 @@ void CUDADStorageExt::compress(const void *data, size_t size_bytes,
 }
 
 ResourceCreationInfo CUDADStorageExt::create_stream_handle(const DStorageStreamOption &option) noexcept {
+    // Forced upload `HostStaged` means "bounded positional-read ring feeding the
+    // upload path", which plan 03 has not implemented yet.  The existing
+    // streaming-file fallback is a positional-read route, but it does not honour
+    // this stream option's ring geometry/credits, so claiming it here would be a
+    // fallback masquerading as the requested mode.  Reject the option until the
+    // real ring lands; the generic capability guard already fails closed and this
+    // is the backend's own repeat.
+    if (option.type == DStorageStreamType::Upload &&
+        option.upload_file_io_mode == DStorageUploadFileIOMode::HostStaged) {
+        LUISA_WARNING_WITH_LOCATION(
+            "CUDA DirectStorage has no upload HostStaged implementation yet (the "
+            "bounded positional-read ring arrives with plan 03); the request is "
+            "rejected instead of being served by the mmap/streaming route.");
+        return ResourceCreationInfo::make_invalid();
+    }
     // The CUDA path maps files into host memory and registers pinned host
     // memory, so a single stream handles both source types transparently: the
     // `source` option is honored by accepting every value (there is no native
@@ -565,6 +580,16 @@ DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(luisa::string_vi
 
 DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(
     luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
+    // The CUDA upload route maps the file read-only (or opens it for positional
+    // reads), so a writable open cannot be honoured here yet: reject it instead of
+    // handing back a read-only mapping that looks writable.
+    if (option.access != DStorageFileAccess::ReadOnly) {
+        LUISA_WARNING_WITH_LOCATION(
+            "CUDA DirectStorage cannot open '{}' with {} access; the open is "
+            "rejected instead of being downgraded.",
+            path, dstorage_file_access_name(option.access));
+        return DStorageExt::FileCreationInfo::make_invalid();
+    }
     auto file = _device->with_handle([=, device = _device->handle().device()] {
         return luisa::new_with_allocator<CUDAMappedFile>(device, path, option);
     });
