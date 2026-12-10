@@ -27,6 +27,17 @@ enum struct CustomCommandUUID : uint32_t {
     /// (0x0201u).  Registered in `opt.supported_custom` next to
     /// `DSTORAGE_READ`, so a stream accepts either form.
     DSTORAGE_READ_BATCH,
+    /// A single device-to-file/host request carried by one
+    /// `DStorageWriteCommand` (0x0202u).
+    DSTORAGE_WRITE,
+    /// A batch of writes carried by one `DStorageWriteBatchCommand` (0x0203u).
+    ///
+    /// No backend of this version registers either write UUID in
+    /// `opt.supported_custom` yet, so submitting a write command fails closed at
+    /// the stream's custom-command check instead of being accepted and silently
+    /// dropped.  A backend registers them in the same change that adds its
+    /// download engine.
+    DSTORAGE_WRITE_BATCH,
 
     DENOISER_EXT_BEGIN = 0x0300u,
     DENOISER_DENOISE = DENOISER_EXT_BEGIN,
@@ -60,6 +71,8 @@ namespace luisa {
         case compute::CustomCommandUUID::RASTER_CLEAR_DEPTH: return "RASTER_CLEAR_DEPTH";
         case compute::CustomCommandUUID::DSTORAGE_READ: return "DSTORAGE_READ";
         case compute::CustomCommandUUID::DSTORAGE_READ_BATCH: return "DSTORAGE_READ_BATCH";
+            case compute::CustomCommandUUID::DSTORAGE_WRITE: return "DSTORAGE_WRITE";
+        case compute::CustomCommandUUID::DSTORAGE_WRITE_BATCH: return "DSTORAGE_WRITE_BATCH";
         case compute::CustomCommandUUID::DENOISER_DENOISE: return "DENOISER_DENOISE";
         case compute::CustomCommandUUID::CUDA_LCUB_COMMAND: return "CUDA_LCUB_COMMAND";
         case compute::CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL: return "VK_CUDA_LAUNCH_KERNEL";

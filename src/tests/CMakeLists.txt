@@ -502,6 +502,11 @@ target_include_directories(test_command_reorder_ranges PRIVATE ../backends/commo
 # `DStorageCapabilities::supports_download` default): no device is created,
 # so it runs in every configuration.
 luisa_compute_add_test(test_dstorage_stream_option unit/ext/test_dstorage_stream_option.cpp LABELS "unit;unit_ext")
+# Host-only contract test for the download-phase public API slice (appended
+# stream/file/host options, the shared file-growth control block, append
+# receipts, write command/descriptor semantics, device views): no device,
+# no driver and no file.
+luisa_compute_add_test(test_dstorage_public_api unit/ext/test_dstorage_public_api.cpp LABELS "unit;unit_ext")
 # A/B benchmark for the vk/dx command-reordering pass (needs a GPU device, so it
 # is not CTest-registered): benchmark_command_reorder <dx|vk> [dispatches] [threads] [iters] [rounds]
 luisa_compute_add_test(benchmark_command_reorder benchmark/benchmark_command_reorder.cpp)

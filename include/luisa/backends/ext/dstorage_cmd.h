@@ -1,11 +1,37 @@
 #pragma once
 
+#include <atomic>
+#include <limits>
+
 #include <luisa/runtime/rhi/command.h>
 #include <luisa/runtime/rhi/pixel.h>
 #include <luisa/backends/ext/registry.h>
 #include <luisa/backends/ext/dstorage_ext_interface.h>
 
 namespace luisa::compute {
+
+/// Shared frontend state of one direct-storage file handle.
+///
+/// Defined in `dstorage_ext.hpp` (it owns the committed/reserved/growth state a
+/// write destination must retain).  Only a forward declaration is needed here:
+/// a write destination stores a `luisa::shared_ptr` to it, so a command keeps the
+/// control block alive after the last `DStorageFile` wrapper is destroyed.
+class DStorageFileControl;
+
+/// Checked `size_t` multiplication for external byte layouts.
+///
+/// Returns false when `a * b` does not fit in `size_t` and leaves `out`
+/// untouched.  The write path derives destination sizes from tile/mip products,
+/// so an overflowing product must be rejected instead of wrapping into a small,
+/// believable byte count.
+[[nodiscard]] constexpr bool dstorage_checked_mul(size_t a, size_t b,
+                                                 size_t &out) noexcept {
+    if (a != 0u && b > std::numeric_limits<size_t>::max() / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 // Direct-storage source layout contract
@@ -617,6 +643,686 @@ DStorageReadDesc::multi_subresource_request() const noexcept {
 inline DStorageReadCommand::SparseTileRequest const *
 DStorageReadDesc::sparse_tile_request() const noexcept {
     return luisa::get_if<DStorageReadCommand::SparseTileRequest>(&request);
+}
+
+// ---------------------------------------------------------------------------
+// Writes: device -> file / host destination
+// ---------------------------------------------------------------------------
+// A `DStorageWriteCommand` is the mirror image of `DStorageReadCommand`: the
+// *source* is a device range (buffer, texture region, mip chain or sparse tile
+// box) and the *destination* is a file, a pinned/owned host range or raw host
+// memory.  Submission is still `stream << command`; the command itself only
+// describes the request, so it owns no GPU resource and never submits.
+//
+// Phase note: the command/descriptor surface below is public API and is what the
+// backend download engines (and their validation) are written against.  No
+// backend in this version accepts `DSTORAGE_WRITE` / `DSTORAGE_WRITE_BATCH` yet,
+// so submitting one fails closed at the stream's custom-command check instead of
+// pretending to write.
+
+/// How a texture download is served.
+enum class DStorageTextureDownloadMode : uint8_t {
+    Auto = 0,        ///< backend picks (readback unless it proves otherwise)
+    GpuReadback = 1, ///< GPU copy into host-visible/readback memory
+    HostImageCopy = 2///< `VK_EXT_host_image_copy`; errors where unavailable
+};
+
+[[nodiscard]] constexpr luisa::string_view dstorage_texture_download_mode_name(
+    DStorageTextureDownloadMode mode) noexcept {
+    switch (mode) {
+        case DStorageTextureDownloadMode::Auto: return "Auto";
+        case DStorageTextureDownloadMode::GpuReadback: return "GpuReadback";
+        case DStorageTextureDownloadMode::HostImageCopy: return "HostImageCopy";
+    }
+    return "Unknown";
+}
+
+/// Per-command write flags.  Independent of every read flag enum: read bit
+/// values never change.
+enum class DStorageWriteFlags : uint32_t {
+    None = 0u,
+    /// Flush the destination file (`fsync` / `FlushFileBuffers`, including the
+    /// logical-size metadata) before the completion event/receipt publishes.
+    /// Explicit durability only; there is never an implicit flush.
+    FlushOnCompletion = 1u << 0u,
+};
+
+/// Per-batch write flags.  Deliberately a separate enum from
+/// `DStorageBatchFlags` (the read batch flags), so neither direction's bit
+/// values are reinterpreted by the other.
+enum class DStorageWriteBatchFlags : uint32_t {
+    None = 0u,
+    /// Every resolved destination range of the batch is pairwise disjoint, so a
+    /// backend may reorder, coalesce or submit them as one native batch.  Source
+    /// (device) ranges may overlap freely: they are reads.  Validation still
+    /// rejects an actual destination overlap.
+    UnorderedDestinations = 1u << 0u,
+    /// Flush every file destination before the batch completion publishes.
+    FlushOnCompletion = 1u << 1u,
+};
+
+/// Explicit layout metadata of a sparse-tile download.
+///
+/// `DStorageDeviceView::tiles()` addresses a box of the resource's *logical tile
+/// grid* (the same grid as `SparseImage::map_tile` / `SparseVolume::map_tile`),
+/// not a texel region.  The raw output has no header, so a caller must keep this
+/// record next to the bytes: it is the only description of the packed order and
+/// stride, and it is not a universal cross-backend file format.
+struct DStorageSparseTileLayout {
+    /// Pixel storage of the source resource.
+    PixelStorage storage{PixelStorage::BYTE1};
+    uint32_t mip_level{0u};
+    /// Actual native texel/block extent of one tile (not the tile-grid extent).
+    uint3 tile_shape{uint3{0u}};
+    /// Output stride of one tile: the resource's own tile size in bytes (64 KiB
+    /// on DX, the driver-reported sparse block size on Vulkan).  Never assume
+    /// 64 KiB across backends.
+    size_t tile_size_bytes{0u};
+    /// First addressed tile of the grid.
+    uint3 tile_offset{uint3{0u}};
+    /// Addressed tile count per axis.
+    uint3 tile_count{uint3{0u}};
+
+    [[nodiscard]] bool empty() const noexcept {
+        return tile_count.x == 0u || tile_count.y == 0u || tile_count.z == 0u;
+    }
+    /// Checked variant: writes the packed output size to `out` and returns false
+    /// when `product(tile_count) * tile_size_bytes` does not fit in `size_t`.
+    [[nodiscard]] bool checked_output_size_bytes(size_t &out) const noexcept {
+        size_t total = 1u;
+        if (!dstorage_checked_mul(total, static_cast<size_t>(tile_count.x), total) ||
+            !dstorage_checked_mul(total, static_cast<size_t>(tile_count.y), total) ||
+            !dstorage_checked_mul(total, static_cast<size_t>(tile_count.z), total) ||
+            !dstorage_checked_mul(total, tile_size_bytes, total)) {
+            return false;
+        }
+        out = total;
+        return true;
+    }
+    /// Total packed output bytes (`product(tile_count) * tile_size_bytes`).
+    ///
+    /// Returns 0 when the product overflows `size_t`; use
+    /// `output_size_overflow()` to tell that apart from an empty layout, and
+    /// reject an overflowing layout instead of using the zero.
+    [[nodiscard]] size_t output_size_bytes() const noexcept {
+        size_t total = 0u;
+        return checked_output_size_bytes(total) ? total : 0u;
+    }
+    /// True when the packed output size does not fit in `size_t`.
+    [[nodiscard]] bool output_size_overflow() const noexcept {
+        size_t total = 0u;
+        return !checked_output_size_bytes(total);
+    }
+};
+
+/// Completion/status handle of one append request.
+///
+/// Append is a command *mode*, not a mutable global file pointer read on the
+/// submitting thread: the backend reserves `[offset, offset + size_bytes)` from
+/// the file's shared reservation frontier in submission/encode order and records
+/// the assigned offset here.  The receipt is shared (`luisa::shared_ptr`), so
+/// destroying the command never invalidates the caller's status.
+class DStorageAppendReceipt {
+
+public:
+    enum class State : uint8_t {
+        /// manufactured, not yet submitted to a stream
+        Pending = 0,
+        /// the backend atomically allocated the range
+        Reserved = 1,
+        /// data (and the growth commit) finished
+        Complete = 2,
+        /// the growing/append operation failed
+        Failed = 3
+    };
+
+private:
+    std::atomic<State> _state{State::Pending};
+    std::atomic<size_t> _offset_bytes{0u};
+    std::atomic<size_t> _committed_size{0u};
+    std::atomic<bool> _offset_assigned{false};
+    size_t _size_bytes{0u};
+    /// Guards every state transition together with the payload it publishes.
+    ///
+    /// Publication order is *payload first, state second*: a thread that
+    /// observes `Reserved` / `Complete` must also observe the offset / committed
+    /// size that belongs to that transition, so the state store is the release
+    /// operation and nothing may be written after it.  The transitions are cold
+    /// (one reservation and one terminal state per request), so a spin flag is
+    /// enough and keeps the receipt small.
+    std::atomic_flag _transition_lock = ATOMIC_FLAG_INIT;
+
+private:
+    struct TransitionGuard {
+        std::atomic_flag &lock;
+        explicit TransitionGuard(std::atomic_flag &l) noexcept : lock{l} {
+            while (lock.test_and_set(std::memory_order_acquire)) {}
+        }
+        TransitionGuard(TransitionGuard const &) = delete;
+        TransitionGuard &operator=(TransitionGuard const &) = delete;
+        ~TransitionGuard() noexcept { lock.clear(std::memory_order_release); }
+    };
+
+public:
+    explicit DStorageAppendReceipt(size_t size_bytes) noexcept
+        : _size_bytes{size_bytes} {}
+    DStorageAppendReceipt(DStorageAppendReceipt const &) = delete;
+    DStorageAppendReceipt &operator=(DStorageAppendReceipt const &) = delete;
+
+    /// Source size of the append, known at construction time.
+    [[nodiscard]] size_t size_bytes() const noexcept { return _size_bytes; }
+    [[nodiscard]] State state() const noexcept {
+        return _state.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool pending() const noexcept { return state() == State::Pending; }
+    [[nodiscard]] bool reserved() const noexcept {
+        auto s = state();
+        return s == State::Reserved || s == State::Complete;
+    }
+    [[nodiscard]] bool complete() const noexcept { return state() == State::Complete; }
+    [[nodiscard]] bool failed() const noexcept { return state() == State::Failed; }
+
+    /// Whether a reservation offset has been published.  Diagnostic only: it
+    /// can never be true for a receipt that failed before its reservation (the
+    /// offset is published under the same guard as the `Reserved` transition).
+    [[nodiscard]] bool offset_assigned() const noexcept {
+        return _offset_assigned.load(std::memory_order_acquire);
+    }
+    /// Offset the backend reserved.  Readable once the reservation happened
+    /// (also after a later failure, so a caller can see what was reserved); the
+    /// *bytes* at that offset are only valid after `Complete`.
+    [[nodiscard]] size_t offset_bytes() const noexcept {
+        LUISA_ASSERT(_offset_assigned.load(std::memory_order_acquire),
+                     "DStorageAppendReceipt::offset_bytes() needs a reservation; "
+                     "the value is only known after submission.");
+        return _offset_bytes.load(std::memory_order_relaxed);
+    }
+    /// Committed logical file size after this append, valid once `complete()`.
+    [[nodiscard]] size_t committed_size() const noexcept {
+        LUISA_ASSERT(complete(),
+                     "DStorageAppendReceipt::committed_size() is only valid after "
+                     "the append completed (observe the ordered event or "
+                     "synchronize() first).");
+        return _committed_size.load(std::memory_order_acquire);
+    }
+
+    // ---- backend-facing transitions ---------------------------------------
+    // A receipt is reserved at most once and reaches exactly one terminal state.
+    // The ordering guarantee a caller relies on is the stream event /
+    // `synchronize()`, not the receipt's own atomics, so a caller must not read
+    // `committed_size()` from another thread while the operation is in flight.
+    // What the atomics do guarantee is that a thread which *does* observe a
+    // terminal state also observes the payload published with it.
+
+    /// `Pending -> Reserved`, publishing the assigned offset.  Returns false when
+    /// the receipt was already reserved (or failed), and in that case the offset
+    /// is not readable: the offset is stored before the state transition under
+    /// the same guard, so a failed transition never publishes a reservation.
+    bool set_reserved(size_t offset_bytes) noexcept {
+        TransitionGuard guard{_transition_lock};
+        if (_state.load(std::memory_order_relaxed) != State::Pending) {
+            return false;
+        }
+        _offset_bytes.store(offset_bytes, std::memory_order_relaxed);
+        _offset_assigned.store(true, std::memory_order_release);
+        _state.store(State::Reserved, std::memory_order_release);
+        return true;
+    }
+    /// `Reserved -> Complete`, publishing the committed logical size.  Returns
+    /// false when the receipt was not reserved or already finished.
+    ///
+    /// The size is stored *before* `Complete` becomes visible, so a thread that
+    /// observes `Complete` can never read a stale committed size.
+    bool set_completed(size_t committed_size) noexcept {
+        TransitionGuard guard{_transition_lock};
+        if (_state.load(std::memory_order_relaxed) != State::Reserved) {
+            return false;
+        }
+        _committed_size.store(committed_size, std::memory_order_relaxed);
+        _state.store(State::Complete, std::memory_order_release);
+        return true;
+    }
+    /// `Pending|Reserved -> Failed`.  Returns false when the receipt already
+    /// reached a terminal state.
+    bool set_failed() noexcept {
+        TransitionGuard guard{_transition_lock};
+        auto s = _state.load(std::memory_order_relaxed);
+        if (s == State::Pending || s == State::Reserved) {
+            _state.store(State::Failed, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+};
+
+/// One device-to-file/host write request.
+///
+/// `required_destination_size_bytes()` is what the device source provides; a
+/// short *fixed* destination is an error (never a truncated transfer), a larger
+/// one leaves its tail unchanged.  Growing/append destinations reserve their
+/// range at submission time (see `DStorageAppendReceipt`), not at construction.
+///
+/// A file destination carries a `luisa::shared_ptr` to the handle's
+/// `DStorageFileControl`, so the command (and every descriptor/batch copy of it)
+/// keeps the frontend access/growth state alive through backend completion even
+/// if every `DStorageFile` wrapper is destroyed right after dispatch.  A
+/// manually built file destination without that control block is fail-closed for
+/// later validation (`has_file_control()`).
+class DStorageWriteCommand : public CustomCommand {
+
+public:
+    using BufferSource = DStorageReadCommand::BufferRequest;
+    using TextureSource = DStorageReadCommand::TextureRequest;
+    using MultiSubresourceTextureSource =
+        DStorageReadCommand::MultiSubresourceTextureRequest;
+
+    /// A sparse tile box as a *source*, plus the shape/stride metadata the read
+    /// request cannot describe.
+    struct SparseTileSource {
+        DStorageReadCommand::SparseTileRequest request;
+        /// Native texel/block extent of one tile of the resource.
+        uint32_t tile_shape[3u]{1u, 1u, 1u};
+        /// Output stride of one tile (DX = 64 KiB, Vulkan = resource value).
+        size_t tile_size_bytes{0u};
+    };
+
+    using Source = luisa::variant<
+        BufferSource,
+        TextureSource,
+        MultiSubresourceTextureSource,
+        SparseTileSource>;
+
+    enum class FileWriteMode : uint8_t {
+        /// write inside an existing committed range; never grows
+        Fixed = 0,
+        /// may extend EOF and zero-fill the reserved gap
+        Grow = 1
+    };
+
+    /// File destination.  `size_bytes` is the *capacity* for `Fixed` and the
+    /// required source size for `Grow`.
+    struct FileDestination {
+        uint64_t handle;
+        size_t offset_bytes;
+        size_t size_bytes;
+        FileWriteMode mode{FileWriteMode::Fixed};
+        /// Shared frontend state of `handle` (access, committed/reserved size,
+        /// growth failure).
+        ///
+        /// The factories in `dstorage_ext.hpp` always populate it, so a command
+        /// keeps the control block - and therefore the growth state a backend
+        /// commit updates - alive even after every `DStorageFile` wrapper of the
+        /// handle has been destroyed.  A manually built destination may leave it
+        /// null; later validation rejects such a destination as fail-closed
+        /// (`DStorageWriteCommand::has_file_control()`), because it cannot verify
+        /// the write's growth/access contract.
+        luisa::shared_ptr<DStorageFileControl> control;
+    };
+
+    /// Append destination: the backend assigns `offset_bytes` at submission.
+    struct AppendFileDestination {
+        uint64_t handle;
+        size_t size_bytes;///< required source bytes
+        luisa::shared_ptr<DStorageAppendReceipt> receipt;
+        /// Same retained frontend control block as `FileDestination::control`.
+        luisa::shared_ptr<DStorageFileControl> control;
+    };
+
+    /// Pinned/backend-owned host range (a `MemoryDestination`).
+    struct MemoryDestination {
+        uint64_t handle;
+        size_t offset_bytes;
+        size_t size_bytes;
+    };
+
+    /// Raw caller memory (no registered handle).
+    struct RawMemoryDestination {
+        void *data;
+        size_t size_bytes;
+    };
+
+    using Destination = luisa::variant<
+        FileDestination,
+        AppendFileDestination,
+        MemoryDestination,
+        RawMemoryDestination>;
+
+    using TextureDownloadMode = DStorageTextureDownloadMode;
+
+private:
+    Source _source;
+    Destination _destination;
+    TextureDownloadMode _texture_download_mode{TextureDownloadMode::Auto};
+    DStorageWriteFlags _flags{DStorageWriteFlags::None};
+    uint64_t _cancellation_tag{0u};
+
+public:
+    DStorageWriteCommand(Source source, Destination destination,
+                         TextureDownloadMode texture_download_mode = TextureDownloadMode::Auto,
+                         DStorageWriteFlags flags = DStorageWriteFlags::None,
+                         uint64_t cancellation_tag = 0u) noexcept
+        : _source{std::move(source)},
+          _destination{std::move(destination)},
+          _texture_download_mode{texture_download_mode},
+          _flags{flags},
+          _cancellation_tag{cancellation_tag} {}
+
+    [[nodiscard]] auto const &source() const noexcept { return _source; }
+    [[nodiscard]] auto const &destination() const noexcept { return _destination; }
+    [[nodiscard]] auto texture_download_mode() const noexcept { return _texture_download_mode; }
+    [[nodiscard]] auto flags() const noexcept { return _flags; }
+    [[nodiscard]] bool flush_on_completion() const noexcept {
+        // Deliberately no free `operator&` on the flags enum: a namespace-scope
+        // bitwise operator in `luisa::compute` would break the DSL's ADL-only
+        // operator lookup for `Expr<T>`.
+        return (to_underlying(_flags) &
+                to_underlying(DStorageWriteFlags::FlushOnCompletion)) != 0u;
+    }
+    [[nodiscard]] auto cancellation_tag() const noexcept { return _cancellation_tag; }
+    void set_cancellation_tag(uint64_t tag) noexcept { _cancellation_tag = tag; }
+
+    /// Bytes the device source provides, i.e. the destination bytes this write
+    /// requires when it is fully satisfied.
+    ///
+    /// A sparse-tile product is computed with checked arithmetic; an overflow
+    /// yields 0 here and is reported by `source_size_overflow()`, which every
+    /// dispatch check must treat as a rejection (`destination_too_small()`
+    /// already does).
+    [[nodiscard]] static size_t required_source_size_bytes(Source const &source) noexcept {
+        return luisa::visit(
+            []<typename T>(T const &s) noexcept -> size_t {
+                if constexpr (std::is_same_v<T, TextureSource>) {
+                    return dstorage_texture_source_size(
+                        s.storage, uint3{s.size[0], s.size[1], s.size[2]},
+                        s.layout, s.row_pitch_bytes, s.slice_pitch_bytes);
+                } else if constexpr (std::is_same_v<T, MultiSubresourceTextureSource>) {
+                    return dstorage_multi_subresource_source_size(
+                        s.storage,
+                        uint3{s.base_size[0], s.base_size[1], s.base_size[2]},
+                        s.first_level, s.level_count, s.layout);
+                } else if constexpr (std::is_same_v<T, SparseTileSource>) {
+                    size_t total = 0u;
+                    return checked_sparse_source_size(s, total) ? total : 0u;
+                } else {
+                    return s.size_bytes;
+                }
+            },
+            source);
+    }
+
+    /// Checked byte size of a sparse-tile source:
+    /// `tile_size_bytes * tile_count.x * tile_count.y * tile_count.z`, using the
+    /// existing 64 KiB contract when the source carries stride 0.  Returns false
+    /// when the product does not fit in `size_t`.
+    [[nodiscard]] static bool checked_sparse_source_size(
+        SparseTileSource const &source, size_t &out) noexcept {
+        // The source carries its own stride (0 = the existing 64 KiB sparse
+        // contract), so a backend whose native sparse block is larger is not
+        // silently mis-sized.
+        auto stride = source.tile_size_bytes != 0u ? source.tile_size_bytes : dstorage_sparse_tile_size;
+        size_t total = 1u;
+        if (!dstorage_checked_mul(total, stride, total) ||
+            !dstorage_checked_mul(total, static_cast<size_t>(source.request.tile_count[0]), total) ||
+            !dstorage_checked_mul(total, static_cast<size_t>(source.request.tile_count[1]), total) ||
+            !dstorage_checked_mul(total, static_cast<size_t>(source.request.tile_count[2]), total)) {
+            return false;
+        }
+        out = total;
+        return true;
+    }
+
+    /// True when `required_source_size_bytes(source)` overflowed `size_t`; such a
+    /// request is invalid and must be rejected before any backend work.
+    [[nodiscard]] static bool source_size_overflow(Source const &source) noexcept {
+        return luisa::visit(
+            []<typename T>(T const &s) noexcept -> bool {
+                if constexpr (std::is_same_v<T, SparseTileSource>) {
+                    size_t total = 0u;
+                    return !checked_sparse_source_size(s, total);
+                } else {
+                    return false;
+                }
+            },
+            source);
+    }
+
+    /// Capacity of the destination, i.e. the largest range it can hold.
+    /// Growing/append destinations are unbounded (`SIZE_MAX`).
+    [[nodiscard]] static size_t destination_capacity_bytes(
+        Destination const &destination) noexcept {
+        return luisa::visit(
+            []<typename T>(T const &d) noexcept -> size_t {
+                if constexpr (std::is_same_v<T, FileDestination>) {
+                    return d.mode == FileWriteMode::Fixed ? d.size_bytes : std::numeric_limits<size_t>::max();
+                } else if constexpr (std::is_same_v<T, AppendFileDestination>) {
+                    return std::numeric_limits<size_t>::max();
+                } else {
+                    return d.size_bytes;
+                }
+            },
+            destination);
+    }
+
+    [[nodiscard]] size_t required_destination_size_bytes() const noexcept {
+        return required_source_size_bytes(_source);
+    }
+    /// True when `required_destination_size_bytes()` overflowed (see
+    /// `source_size_overflow(Source const &)`).
+    [[nodiscard]] bool source_size_overflow() const noexcept {
+        return source_size_overflow(_source);
+    }
+    [[nodiscard]] size_t destination_capacity() const noexcept {
+        return destination_capacity_bytes(_destination);
+    }
+    /// True when this write must be rejected before dispatch: the destination
+    /// cannot hold the whole request (a short *fixed* destination is an error,
+    /// never a truncated transfer) or the source size overflowed.
+    [[nodiscard]] bool destination_too_small() const noexcept {
+        return source_size_overflow() ||
+               required_destination_size_bytes() > destination_capacity();
+    }
+    /// Bytes this write actually moves: the whole source for a fixed destination
+    /// that is large enough, otherwise the (invalid) clamped value that a
+    /// diagnostic reports (0 for an overflowing source size).  A backend must
+    /// reject the command when `destination_too_small()` is true instead of
+    /// performing this clamped transfer.
+    [[nodiscard]] size_t effective_transfer_size() const noexcept {
+        auto required = required_destination_size_bytes();
+        auto capacity = destination_capacity();
+        return required < capacity ? required : capacity;
+    }
+
+    [[nodiscard]] bool is_file_destination() const noexcept {
+        return luisa::holds_alternative<FileDestination>(_destination) ||
+               luisa::holds_alternative<AppendFileDestination>(_destination);
+    }
+    [[nodiscard]] bool is_append() const noexcept {
+        return luisa::holds_alternative<AppendFileDestination>(_destination);
+    }
+    [[nodiscard]] bool is_growing() const noexcept {
+        if (auto f = luisa::get_if<FileDestination>(&_destination)) {
+            return f->mode == FileWriteMode::Grow;
+        }
+        return is_append();
+    }
+    [[nodiscard]] bool is_fixed() const noexcept {
+        if (auto f = luisa::get_if<FileDestination>(&_destination)) {
+            return f->mode == FileWriteMode::Fixed;
+        }
+        return false;
+    }
+    [[nodiscard]] bool is_memory_destination() const noexcept {
+        return luisa::holds_alternative<MemoryDestination>(_destination);
+    }
+    [[nodiscard]] bool is_raw_memory_destination() const noexcept {
+        return luisa::holds_alternative<RawMemoryDestination>(_destination);
+    }
+
+    [[nodiscard]] FileDestination const *file_destination() const noexcept {
+        return luisa::get_if<FileDestination>(&_destination);
+    }
+    [[nodiscard]] AppendFileDestination const *append_destination() const noexcept {
+        return luisa::get_if<AppendFileDestination>(&_destination);
+    }
+    [[nodiscard]] MemoryDestination const *memory_destination() const noexcept {
+        return luisa::get_if<MemoryDestination>(&_destination);
+    }
+    [[nodiscard]] RawMemoryDestination const *raw_memory_destination() const noexcept {
+        return luisa::get_if<RawMemoryDestination>(&_destination);
+    }
+
+    /// True when this command carries the frontend control block of its file
+    /// destination (`FileDestination::control` / `AppendFileDestination::control`)
+    /// and that block belongs to the same handle.
+    ///
+    /// The factories of `dstorage_ext.hpp` always populate it, so a command keeps
+    /// the growth state alive after the last wrapper is destroyed.  A manually
+    /// built file destination may leave the control block null; validation and
+    /// dispatch must reject such a command (fail closed) instead of trusting an
+    /// unverifiable growth/access state.  Defined in `dstorage_ext.hpp`, where the
+    /// complete control block type is available.
+    [[nodiscard]] bool has_file_control() const noexcept;
+
+    [[nodiscard]] uint64_t custom_cmd_uuid() const noexcept override {
+        return to_underlying(CustomCommandUUID::DSTORAGE_WRITE);
+    }
+    LUISA_MAKE_COMMAND_COMMON(StreamTag::CUSTOM)
+};
+
+/// Result of `DStorageFile::append_from()`: the command to submit plus the
+/// receipt that reports the reserved offset and the committed size.
+struct DStorageAppendRequest {
+    luisa::unique_ptr<DStorageWriteCommand> command;
+    luisa::shared_ptr<DStorageAppendReceipt> receipt;
+};
+
+/// One entry of a `DStorageWriteBatchCommand`, i.e. exactly the four values a
+/// `DStorageWriteCommand` carries, as a plain value so a batch of thousands of
+/// fragments costs one contiguous allocation and no virtual dispatch.
+struct DStorageWriteDesc {
+    DStorageWriteCommand::Source source;
+    DStorageWriteCommand::Destination destination;
+    DStorageTextureDownloadMode texture_download_mode{DStorageTextureDownloadMode::Auto};
+    DStorageWriteFlags flags{DStorageWriteFlags::None};
+
+    /// Source bytes this entry moves (same contract as the single command).
+    [[nodiscard]] size_t required_destination_size_bytes() const noexcept;
+    /// True when the source size overflowed `size_t` (see
+    /// `DStorageWriteCommand::source_size_overflow`).
+    [[nodiscard]] bool source_size_overflow() const noexcept;
+    [[nodiscard]] size_t destination_capacity_bytes() const noexcept;
+    [[nodiscard]] size_t effective_transfer_size() const noexcept;
+    /// True when the entry must be rejected before dispatch (short fixed
+    /// destination or overflowing source size).
+    [[nodiscard]] bool destination_too_small() const noexcept;
+    /// True when the file destination carries the shared frontend control block
+    /// of the same handle (see `DStorageWriteCommand::has_file_control`).
+    [[nodiscard]] bool has_file_control() const noexcept;
+    [[nodiscard]] bool flush_on_completion() const noexcept;
+    [[nodiscard]] DStorageWriteCommand::FileDestination const *file_destination() const noexcept;
+    [[nodiscard]] DStorageWriteCommand::AppendFileDestination const *append_destination() const noexcept;
+    [[nodiscard]] DStorageWriteCommand::MemoryDestination const *memory_destination() const noexcept;
+    [[nodiscard]] DStorageWriteCommand::RawMemoryDestination const *raw_memory_destination() const noexcept;
+};
+
+/// A batch of direct-storage writes submitted as a single command.
+///
+/// Ordering: by default overlapping destinations retain descriptor order;
+/// independent ranges may overlap in execution where the backend proves there is
+/// no hazard.  `UnorderedDestinations` promises that every resolved destination
+/// range is disjoint (validation still checks it) which enables native batches,
+/// parallel staged writes and copy coalescing.
+///
+/// Every file destination descriptor retains its handle's shared
+/// `DStorageFileControl`, so the batch keeps the growth state alive exactly like
+/// the single-write command does.
+class DStorageWriteBatchCommand final : public CustomCommand {
+
+private:
+    luisa::vector<DStorageWriteDesc> _requests;
+    DStorageWriteBatchFlags _flags{DStorageWriteBatchFlags::None};
+    uint64_t _cancellation_tag{0u};
+
+public:
+    DStorageWriteBatchCommand(luisa::vector<DStorageWriteDesc> requests,
+                              DStorageWriteBatchFlags flags = DStorageWriteBatchFlags::None,
+                              uint64_t cancellation_tag = 0u) noexcept
+        : _requests{std::move(requests)},
+          _flags{flags},
+          _cancellation_tag{cancellation_tag} {}
+
+    [[nodiscard]] auto requests() const noexcept {
+        return luisa::span<const DStorageWriteDesc>{_requests.data(), _requests.size()};
+    }
+    [[nodiscard]] auto flags() const noexcept { return _flags; }
+    [[nodiscard]] bool unordered_destinations() const noexcept {
+        return (to_underlying(_flags) &
+                to_underlying(DStorageWriteBatchFlags::UnorderedDestinations)) != 0u;
+    }
+    [[nodiscard]] bool flush_on_completion() const noexcept {
+        return (to_underlying(_flags) &
+                to_underlying(DStorageWriteBatchFlags::FlushOnCompletion)) != 0u;
+    }
+    [[nodiscard]] auto cancellation_tag() const noexcept { return _cancellation_tag; }
+    [[nodiscard]] auto size() const noexcept { return _requests.size(); }
+    [[nodiscard]] bool empty() const noexcept { return _requests.empty(); }
+
+    [[nodiscard]] uint64_t custom_cmd_uuid() const noexcept override {
+        return to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH);
+    }
+    LUISA_MAKE_COMMAND_COMMON(StreamTag::CUSTOM)
+};
+
+// ---------------------------------------------------------------------------
+// DStorageWriteDesc accessors (defined after `DStorageWriteCommand`)
+// ---------------------------------------------------------------------------
+
+inline size_t DStorageWriteDesc::required_destination_size_bytes() const noexcept {
+    return DStorageWriteCommand::required_source_size_bytes(source);
+}
+
+inline bool DStorageWriteDesc::source_size_overflow() const noexcept {
+    return DStorageWriteCommand::source_size_overflow(source);
+}
+
+inline size_t DStorageWriteDesc::destination_capacity_bytes() const noexcept {
+    return DStorageWriteCommand::destination_capacity_bytes(destination);
+}
+
+inline size_t DStorageWriteDesc::effective_transfer_size() const noexcept {
+    auto required = required_destination_size_bytes();
+    auto capacity = destination_capacity_bytes();
+    return required < capacity ? required : capacity;
+}
+
+inline bool DStorageWriteDesc::destination_too_small() const noexcept {
+    return source_size_overflow() ||
+           required_destination_size_bytes() > destination_capacity_bytes();
+}
+
+inline bool DStorageWriteDesc::flush_on_completion() const noexcept {
+    return (to_underlying(flags) &
+            to_underlying(DStorageWriteFlags::FlushOnCompletion)) != 0u;
+}
+
+inline DStorageWriteCommand::FileDestination const *
+DStorageWriteDesc::file_destination() const noexcept {
+    return luisa::get_if<DStorageWriteCommand::FileDestination>(&destination);
+}
+
+inline DStorageWriteCommand::AppendFileDestination const *
+DStorageWriteDesc::append_destination() const noexcept {
+    return luisa::get_if<DStorageWriteCommand::AppendFileDestination>(&destination);
+}
+
+inline DStorageWriteCommand::MemoryDestination const *
+DStorageWriteDesc::memory_destination() const noexcept {
+    return luisa::get_if<DStorageWriteCommand::MemoryDestination>(&destination);
+}
+
+inline DStorageWriteCommand::RawMemoryDestination const *
+DStorageWriteDesc::raw_memory_destination() const noexcept {
+    return luisa::get_if<DStorageWriteCommand::RawMemoryDestination>(&destination);
 }
 
 }// namespace luisa::compute
