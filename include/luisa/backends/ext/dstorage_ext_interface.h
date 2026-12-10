@@ -93,6 +93,31 @@ enum class DStorageStreamSource : uint {
     AnySource = MemorySource | FileSource
 };
 
+/// Transfer direction of a direct-storage stream.
+///
+/// A stream carries data in exactly one direction and the enumeration
+/// deliberately has no mixed-direction value: `Upload` moves bytes into the
+/// device (a `DStorageReadCommand`, i.e. the only command set this version
+/// accepts) and `Download` moves bytes out of the device.  An application that
+/// needs both directions creates two streams and orders them with the existing
+/// events, so the two paths keep independent native queues, rings and
+/// submission policies.
+enum class DStorageStreamType : uint8_t {
+    Upload = 0,
+    Download = 1
+};
+
+/// Printable name of `type` (`"Upload"`, `"Download"`, or `"Unknown"` for a
+/// value outside the enumeration, which every direction check rejects).
+[[nodiscard]] constexpr luisa::string_view dstorage_stream_type_name(
+    DStorageStreamType type) noexcept {
+    switch (type) {
+        case DStorageStreamType::Upload: return "Upload";
+        case DStorageStreamType::Download: return "Download";
+    }
+    return "Unknown";
+}
+
 struct DStorageStreamOption {
     /// The process-wide default staging buffer size (64 MiB).  DirectStorage
     /// applies this at first use; see the note on `staging_buffer_size`.
@@ -117,6 +142,18 @@ struct DStorageStreamOption {
     /// [`DSTORAGE_MIN_QUEUE_CAPACITY`, `DSTORAGE_MAX_QUEUE_CAPACITY`]; the
     /// host-staged backends ignore it (they have no native queue).
     uint32_t queue_capacity{0u};
+    /// Transfer direction of the stream.  Appended after every pre-existing
+    /// field and defaulted to `Upload`, so every existing aggregate
+    /// initialisation -- `DStorageStreamOption{}`,
+    /// `DStorageStreamOption{source, staging_buffer_size}` and longer brace
+    /// lists -- keeps compiling with its old upload-only meaning.  The fields
+    /// above keep their upload semantics; a download stream ignores them.
+    ///
+    /// `Download` is only accepted by a backend that reports
+    /// `DStorageCapabilities::supports_download`.  An upload-only backend (and
+    /// every backend of this version) rejects it at stream creation instead of
+    /// silently handing back an upload stream.
+    DStorageStreamType type{DStorageStreamType::Upload};
 };
 
 /// Process-wide configuration of the extension, applied through
@@ -168,6 +205,15 @@ struct DStorageCapabilities {
     /// backend allocation (pinned, DMA-ready memory) instead of being
     /// unavailable.
     bool supports_host_allocation{false};
+    /// True when the backend can create a `DStorageStreamType::Download`
+    /// stream.  Appended after every pre-existing field and defaulted to
+    /// `false`, i.e. an upload-only backend keeps failing closed; upload
+    /// support itself is implied by the extension being present at all.  This
+    /// is the field `DStorageExt::supports_stream_type()` consults, and that
+    /// predicate guards `DStorageExt::create_stream()`, so a backend that
+    /// implements downloads must report `true` here in the same change that
+    /// gives it a download engine.
+    bool supports_download{false};
 };
 
 /// Options of `DStorageExt::allocate_host_memory()`.
@@ -465,6 +511,24 @@ public:
         }
         caps.supported_compressions = mask;
         return caps;
+    }
+
+    /// Whether a stream of `type` can be created on this backend.
+    ///
+    /// Upload is always supported (this extension exists to move bytes into the
+    /// device); Download requires the backend to report
+    /// `DStorageCapabilities::supports_download`.  A value outside
+    /// `DStorageStreamType` is unsupported.  This is the predicate behind the
+    /// fail-closed direction guard of `create_stream()` (and of the validation
+    /// layer's forwarding creation path), so an upload-only backend -- e.g.
+    /// Metal/Metal4 -- needs no extra code to reject Download.
+    [[nodiscard]] bool supports_stream_type(DStorageStreamType type) const noexcept {
+        switch (type) {
+            case DStorageStreamType::Upload: return true;
+            case DStorageStreamType::Download:
+                return this->query_capabilities().supports_download;
+        }
+        return false;
     }
 
     [[nodiscard]] Stream create_stream(const DStorageStreamOption &option = {}) noexcept;

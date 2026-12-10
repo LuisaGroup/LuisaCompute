@@ -84,6 +84,11 @@ end)
 test_proj("test_command_reorder_ranges", "unit/ext/test_command_reorder_ranges.cpp", false, function()
     add_includedirs("../backends/common")
 end)
+-- Host-only contract test for the DStorage stream-direction foundation
+-- (`DStorageStreamType`, `DStorageStreamOption::type`, the conservative
+-- `DStorageCapabilities::supports_download` default): no device is created,
+-- so it runs in every configuration.
+test_proj("test_dstorage_stream_option", "unit/ext/test_dstorage_stream_option.cpp")
 test_proj("test_vk_cuda_launch_command", "unit/ext/test_vk_cuda_launch_command.cpp")
 test_proj("test_vk_cuda_command_owns_blob", "unit/ext/test_vk_cuda_command_owns_blob.cpp")
 if has_config("lc_vk_cuda_interop") and has_config("lc_cuda_backend") then

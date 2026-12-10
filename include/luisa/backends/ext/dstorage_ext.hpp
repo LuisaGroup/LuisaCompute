@@ -843,6 +843,20 @@ inline DStorageFile DStorageExt::pin_memory(const void *ptr, size_t size_bytes) 
 }
 
 inline Stream DStorageExt::create_stream(const DStorageStreamOption &option) noexcept {
+    // Generic, fail-closed direction guard.  It runs before any backend work, so
+    // an upload-only backend rejects `Download` even when its own
+    // `create_stream_handle()` ignores `option.type` (Metal/Metal4 read through
+    // MTLIO and have no download engine), and an unknown `DStorageStreamType`
+    // value is rejected as well.  Callers that want to *probe* the direction
+    // without risking a fatal diagnostic use
+    // `DStorageCapabilities::supports_download` / `supports_stream_type()`.
+    if (!this->supports_stream_type(option.type)) {
+        LUISA_ERROR_WITH_LOCATION(
+            "A DirectStorage stream of type {} cannot be created: "
+            "DStorageCapabilities::supports_download is {}.",
+            dstorage_stream_type_name(option.type),
+            this->query_capabilities().supports_download);
+    }
     return Stream{this->device(), StreamTag::CUSTOM, this->create_stream_handle(option)};
 }
 

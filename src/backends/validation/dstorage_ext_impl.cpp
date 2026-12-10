@@ -37,6 +37,18 @@ void DStorageExtImpl::close_file_handle(uint64_t handle) noexcept {
 Device *DStorageExtImpl::device() const noexcept { return _self; }
 
 ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamOption &option) noexcept {
+    // Repeat the generic direction guard of `DStorageExt::create_stream()`:
+    // this wrapper calls the backend's `create_stream_handle()` directly, so
+    // without the check here a `DStorageStreamType::Download` request would slip
+    // past the public guard and be built as an upload stream whenever the
+    // validation layer is enabled.
+    if (!_impl->supports_stream_type(option.type)) {
+        LUISA_ERROR_WITH_LOCATION(
+            "A DirectStorage stream of type {} cannot be created: the wrapped "
+            "backend reports DStorageCapabilities::supports_download = {}.",
+            dstorage_stream_type_name(option.type),
+            _impl->query_capabilities().supports_download);
+    }
     auto p = _impl->create_stream_handle(option);
     if (!p.valid()) return p;
     new Stream(_self, p.handle, StreamTag::CUSTOM);
