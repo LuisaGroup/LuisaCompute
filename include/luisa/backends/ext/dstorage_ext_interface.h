@@ -912,6 +912,18 @@ protected:
         /// instead of widening it.  The shared `DStorageFileControl` records the
         /// granted value, not the requested one.
         DStorageFileAccess access{DStorageFileAccess::ReadOnly};
+        /// @brief Native handle of the file, and what a caller may do with it.
+        ///
+        /// `native_handle` is backend-specific and purely informational for most
+        /// backends (CUDA a `CUfileHandle_t`, Vulkan the opened object, ...).
+        /// **DirectX**: the handle of a *writable* (created / `ReadWrite`) file is a
+        /// `FILE_FLAG_OVERLAPPED` `HANDLE` that the backend already *associated with
+        /// its own I/O completion port* in order to serve asynchronous download
+        /// writes.  A caller must therefore never issue its own **overlapped** I/O on
+          /// that handle: the completion packet would be delivered to the download
+          /// engine's workers and reinterpreted as one of its own records. Metadata
+          /// queries such as `GetFileSizeEx` remain valid; use the DStorage API for
+          /// all file I/O rather than issuing I/O directly on this native handle.
         [[nodiscard]] static auto make_invalid() noexcept {
             return FileCreationInfo{ResourceCreationInfo::make_invalid(), 0u};
         }

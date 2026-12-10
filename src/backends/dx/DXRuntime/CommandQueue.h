@@ -56,6 +56,8 @@ public:
     }
     void wait_allocator_frame(uint64_t fence) const noexcept;
     ID3D12CommandQueue *queue() const { return _queue; }
+    /// Fence the queue signals on every submission (`signal()` uses it too).
+    ID3D12Fence *cmd_fence() const noexcept { return _cmd_fence.Get(); }
     CommandQueue(
         Device *device,
         GpuAllocator *resourceAllocator,
@@ -63,7 +65,10 @@ public:
     ~CommandQueue();
     AllocatorPtr create_allocator(size_t maxAllocCount);
     void add_event(LCEvent const *evt, uint64_t fenceIdx);
-    void signal();
+    /// Signal the command fence with the next frame value and return it, so a
+    /// caller (sparse-tile mapping) can record the exact token that proves when
+    /// a recorded batch -- and therefore the work before it -- was executed.
+    uint64_t signal();
     uint64_t execute(AllocatorPtr &&alloc, vstd::vector<vstd::function<void()>> &&callbacks, luisa::span<std::pair<IDXGISwapChain *, bool>> swapChains, bool cmdlist_is_empty);
     [[nodiscard]] D3D12_COMMAND_LIST_TYPE Type() const noexcept { return _type; }
     void complete(uint64 fence);

@@ -112,14 +112,11 @@ void CommandQueue::_execute_thread() {
         };
 
         auto ExecuteEvent = [&](LCEvent const *evt) {
+            // The GPU signal that published `fence` is observable on the public
+            // fence only; the event then advances its completion watermark (never
+            // lowering it) and wakes every waiter.
             _device->wait_fence(evt->fence(), fence);
-            {
-                std::lock_guard lck(evt->event_mtx);
-                const auto next_val = std::max<uint64_t>(
-                    fence, evt->finished_event.load(std::memory_order_relaxed));
-                evt->finished_event.store(next_val, std::memory_order_release);
-            }
-            evt->finished_event.notify_all();
+            evt->publish_finished(fence);
             if (wakeupThread) {
                 _executed_frame.fetch_add(1u, std::memory_order_release);
                 _executed_frame.notify_all();
@@ -250,7 +247,7 @@ void CommandQueue::wait_frame(uint64_t lastFrame) {
     if (lastFrame > 0)
         _queue->Wait(_cmd_fence.Get(), lastFrame);
 }
-void CommandQueue::signal() {
+uint64_t CommandQueue::signal() {
     auto curFrame = ++_last_frame;
     ThrowIfFailed(_queue->Signal(_cmd_fence.Get(), curFrame));
     {
@@ -261,6 +258,7 @@ void CommandQueue::signal() {
     if (_retire_thread_sleeping.load(std::memory_order_seq_cst)) {
         _work_epoch.notify_one();
     }
+    return curFrame;
 }
 uint64_t CommandQueue::execute(AllocatorPtr &&alloc, vstd::vector<vstd::function<void()>> &&callbacks, luisa::span<std::pair<IDXGISwapChain *, bool>> swapChains, bool cmdlist_is_empty) {
     auto curFrame = ++_last_frame;

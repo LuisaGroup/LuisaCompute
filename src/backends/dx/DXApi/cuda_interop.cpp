@@ -169,6 +169,9 @@ ResourceCreationInfo DxCudaInteropImpl::create_interop_event() noexcept {
     return info;
 }
 void DxCudaInteropImpl::destroy_cuda_event(void *cuda_event_handle) noexcept {
+    // Forget the timeline *before* the semaphore goes away: a CUDA signal that
+    // arrives afterwards must not publish into an event this table no longer owns.
+    forget_cuda_event(cuda_event_handle);
     with_cuda(_cu_context, [&] {
         auto evt = static_cast<CUexternalSemaphore>(cuda_event_handle);
         LUISA_CHECK_CUDA(cuDestroyExternalSemaphore(evt));
@@ -189,9 +192,70 @@ void *DxCudaInteropImpl::cuda_event(uint64_t dx_event_handle) noexcept {
         externalSemaphoreHandleDesc.flags = 0;
         CUexternalSemaphore externalSemaphore{};
         LUISA_CHECK_CUDA(cuImportExternalSemaphore(&externalSemaphore, &externalSemaphoreHandleDesc));
+        // The semaphore is imported from the *public* fence of the event: a CUDA
+        // signal on it publishes on that fence.  Remember which timeline it belongs
+        // to, so `cuda_signal` can register the value there (see
+        // `note_external_publication`).
+        note_cuda_event(reinterpret_cast<void *>(externalSemaphore), dx_event_handle);
         return externalSemaphore;
     });
 }
+void DxCudaInteropImpl::note_cuda_event(void *semaphore, uint64_t dx_event_handle) noexcept {
+    if (semaphore == nullptr || dx_event_handle == 0u) { return; }
+    auto *evt = reinterpret_cast<LCEvent *>(dx_event_handle);
+    // The mapping owns a reference: a `cuda_signal` that races the destruction of the
+    // frontend event handle must not dereference a freed timeline.
+    evt->retain();
+    std::lock_guard lck{_cuda_event_mtx};
+    for (auto &&entry : _cuda_events) {
+        if (entry.semaphore == semaphore) {
+            // Same semaphore re-imported (should not happen): keep the new timeline.
+            if (entry.event != evt) {
+                entry.event->release();
+                entry.event = evt;
+            } else {
+                evt->release();
+            }
+            return;
+        }
+    }
+    _cuda_events.emplace_back(CudaEventEntry{semaphore, evt});
+}
+
+void DxCudaInteropImpl::forget_cuda_event(void *semaphore) noexcept {
+    if (semaphore == nullptr) { return; }
+    LCEvent *evt = nullptr;
+    {
+        std::lock_guard lck{_cuda_event_mtx};
+        for (auto it = _cuda_events.begin(); it != _cuda_events.end(); ++it) {
+            if (it->semaphore == semaphore) {
+                evt = it->event;
+                _cuda_events.erase(it);
+                break;
+            }
+        }
+    }
+    if (evt != nullptr) { evt->release(); }
+}
+
+void DxCudaInteropImpl::note_external_publication(void *semaphore,
+                                                  uint64_t value) noexcept {
+    if (semaphore == nullptr || value == 0u) { return; }
+    LCEvent *evt = nullptr;
+    {
+        std::lock_guard lck{_cuda_event_mtx};
+        for (auto &&entry : _cuda_events) {
+            if (entry.semaphore == semaphore) {
+                evt = entry.event;
+                break;
+            }
+        }
+    }
+    // Outside the mapping lock: the event's own bookkeeping must never be recorded
+    // while another CUDA signal waits for this table.
+    if (evt != nullptr) { evt->record_external_publication(value); }
+}
+
 void DxCudaInteropImpl::cuda_signal(uint64_t stream_handle, void *event_handle, uint64_t fence) noexcept {
     with_cuda(_cu_context, [&] {
         CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS params{};
@@ -199,6 +263,11 @@ void DxCudaInteropImpl::cuda_signal(uint64_t stream_handle, void *event_handle, 
         auto cuda_evt = static_cast<CUexternalSemaphore>(event_handle);
         auto stream = reinterpret_cast<luisa::compute::cuda::CUDAStream *>(stream_handle);
         auto handle = stream->handle();
+        // Announced *before* the signal is enqueued, so a DX wait recorded by the
+        // application afterwards is already routed to the public fence.  A CUDA
+        // signal lands on the fence the semaphore was imported from -- the event's
+        // public fence -- never on its private completion mirror.
+        note_external_publication(event_handle, fence);
         LUISA_CHECK_CUDA(cuSignalExternalSemaphoresAsync(
             &cuda_evt, &params, 1,
             handle));
@@ -209,6 +278,7 @@ void DxCudaInteropImpl::cuda_signal(/*CUStream*/ void *cu_stream_ptr, void *even
         CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS params{};
         params.params.fence.value = fence;
         auto cuda_evt = static_cast<CUexternalSemaphore>(event_handle);
+        note_external_publication(event_handle, fence);
         LUISA_CHECK_CUDA(cuSignalExternalSemaphoresAsync(
             &cuda_evt, &params, 1,
             static_cast<CUstream>(cu_stream_ptr)));
@@ -341,6 +411,16 @@ DxCudaInteropImpl::DxCudaInteropImpl(LCDevice &device) noexcept : _device{device
 }
 
 DxCudaInteropImpl::~DxCudaInteropImpl() noexcept {
+    // Drop the timeline references of the imported semaphores that outlived their
+    // frontend event (an orderly `destroy_cuda_event` already removed them).
+    luisa::vector<CudaEventEntry> leftovers;
+    {
+        std::lock_guard lck{_cuda_event_mtx};
+        leftovers.swap(_cuda_events);
+    }
+    for (auto &&entry : leftovers) {
+        if (entry.event != nullptr) { entry.event->release(); }
+    }
     if (_cu_device)
         LUISA_CHECK_CUDA(cuDevicePrimaryCtxRelease(_cu_device));
 }

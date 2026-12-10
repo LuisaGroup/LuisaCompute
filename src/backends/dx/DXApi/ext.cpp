@@ -12,6 +12,7 @@
 #include <DXApi/LCEvent.h>
 #include <DXApi/LCSwapChain.h>
 #include <DXRuntime/DStorageCommandQueue.h>
+#include <luisa/backends/ext/dstorage_write_plan.h>
 #include <DXApi/TypeCheck.h>
 #include <luisa/runtime/image.h>
 #include <luisa/core/blob.h>
@@ -21,6 +22,27 @@
 #include <cstring>
 #include <malloc.h>
 namespace lc::dx {
+
+namespace {
+/// UTF-8 -> UTF-16 conversion for the Win32 download/file routes.  Returns an
+/// empty string for invalid UTF-8 or an empty input, so a caller can reject the
+/// path instead of passing a malformed name to the API.
+[[nodiscard]] luisa::wstring dstorage_utf8_to_wide(luisa::string_view path) noexcept {
+    if (path.empty() || path.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return {};
+    }
+    auto length = static_cast<int>(path.size());
+    auto needed = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                       path.data(), length, nullptr, 0);
+    if (needed <= 0) { return {}; }
+    luisa::wstring result(static_cast<size_t>(needed), L'\0');
+    if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), length,
+                              result.data(), needed) != needed) {
+        return {};
+    }
+    return result;
+}
+}// namespace
 // IUtil *LCDevice::get_util() noexcept {
 //     if (!util) {
 //         util = vstd::create_unique(new DxTexCompressExt(&native_device));
@@ -159,7 +181,23 @@ SwapchainCreationInfo DxNativeResourceExt::register_external_swapchain(
     info.native_handle = swapchain_ptr;
     return info;
 }
+void DStorageExtImpl::_load_modules() noexcept {
+    if (!_dstorage_core_module) {
+        _dstorage_core_module = DynamicModule::load(_runtime_dir, "dstoragecore");
+    }
+    if (!_dstorage_module) {
+        _dstorage_module = DynamicModule::load(_runtime_dir, "dstorage");
+    }
+}
+
+void DStorageExtImpl::_ensure_modules() noexcept {
+    if (_dstorage_module && _dstorage_core_module) { return; }
+    std::lock_guard lck{_mtx};
+    _load_modules();
+}
+
 bool DStorageExtImpl::_init_factory_nolock() noexcept {
+    _load_modules();
     if (_factory) [[likely]] {
         return true;
     }
@@ -200,11 +238,37 @@ bool DStorageExtImpl::_init_factory() {
     return _init_factory_nolock();
 }
 DStorageExtImpl::DStorageExtImpl(luisa::filesystem::path const &runtime_dir, LCDevice *device) noexcept
-    : _dstorage_core_module{DynamicModule::load(runtime_dir, "dstoragecore")},
-      _dstorage_module{DynamicModule::load(runtime_dir, "dstorage")},
-      _mdevice{device} {
+    : _runtime_dir{runtime_dir}, _mdevice{device} {
+    // Deliberately no module load here: a download-only stream/file must work
+    // without dstorage.dll/dstoragecore.dll.  `_init_factory_nolock()` and the
+    // codec/compression paths load them on first upload use.
 }
+
+std::shared_ptr<DxFileIoService> DStorageExtImpl::ensure_io_service() noexcept {
+    std::lock_guard lck{_io_service_mtx};
+    if (_io_service != nullptr) {
+        return _io_service->valid() ? _io_service : nullptr;
+    }
+    auto service = std::make_shared<DxFileIoService>(_io_threads);
+    if (!service->valid()) { return nullptr; }
+    _io_service = std::move(service);
+    return _io_service;
+}
+
+uint32_t DStorageExtImpl::effective_io_threads() const noexcept {
+    std::lock_guard lck{_io_service_mtx};
+    return _io_service != nullptr ? _io_service->worker_count() : 0u;
+}
+
 DStorageExtImpl::~DStorageExtImpl() noexcept {
+    // The I/O service is destroyed before the factory/allocations below: every
+    // stream (and therefore every download engine, which drains its own
+    // completion records) is already gone, so no record can still reference a
+    // file of this extension.
+    {
+        std::lock_guard lck{_io_service_mtx};
+        _io_service.reset();
+    }
     // Streams own the native queues and release them through
     // `LCDevice::destroy_stream`, which must have happened before the device
     // (and therefore this extension) is destroyed.  Release the codecs before
@@ -225,11 +289,41 @@ DStorageExtImpl::~DStorageExtImpl() noexcept {
     // destroyed before the extension, so whatever is still registered here was
     // simply never freed by its owner and can be released now.
     for (auto &&iter : _owned_host_allocs) {
-        ::_aligned_free(iter.second.ptr);
+        if (iter.second.kind == OwnedHostAlloc::Kind::Readback) {
+            if (iter.second.readback) {
+                iter.second.readback->Unmap(0u, nullptr);
+                iter.second.readback.Reset();
+            }
+        } else {
+            ::_aligned_free(iter.second.ptr);
+        }
     }
     _owned_host_allocs.clear();
 }
 ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamOption &option) noexcept {
+    // ---- Download: branch *before* any DirectStorage initialisation ---------
+    // A download-only stream is a D3D12 COPY queue plus Win32 output; it must
+    // not require dstorage.dll/dstoragecore.dll, must not create an
+    // IDStorageQueue and must not latch the process-global staging
+    // configuration (`_set_config` / `SetStagingBufferSize`).  The factory is
+    // therefore never touched on this path.
+    if (option.type == DStorageStreamType::Download) {
+        auto config = config_snapshot();
+        if (auto error = dx_download_option_error(option, config); !error.empty()) {
+            LUISA_WARNING_WITH_LOCATION(
+                "DirectStorage download stream rejected: {}.", error);
+            return ResourceCreationInfo::make_invalid();
+        }
+        ResourceCreationInfo r{};
+        auto ptr = new DStorageCommandQueue{this, &_mdevice->native_device, option, config};
+        if (!ptr->is_download()) {
+            delete ptr;
+            return ResourceCreationInfo::make_invalid();
+        }
+        r.handle = reinterpret_cast<uint64_t>(ptr);
+        r.native_handle = nullptr;
+        return r;
+    }
     // DX upload has exactly one documented route: the native DirectStorage
     // reader.  A forced `HostStaged` upload (positional reads feeding a host
     // staging ring) is not implemented, so it is rejected here instead of being
@@ -241,6 +335,11 @@ ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamO
         LUISA_WARNING_WITH_LOCATION(
             "DirectStorage on DX has no upload HostStaged route; the request is "
             "rejected instead of being served by the native reader.");
+        return ResourceCreationInfo::make_invalid();
+    }
+    if (!dstorage_is_known_stream_type(option.type)) {
+        LUISA_WARNING_WITH_LOCATION(
+            "DirectStorage stream rejected: unknown stream direction.");
         return ResourceCreationInfo::make_invalid();
     }
     _set_config(option.supports_hdd);
@@ -277,6 +376,7 @@ ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamO
 }
 bool DStorageExtImpl::configure(const DStorageConfig &config) noexcept {
     std::lock_guard lck{_mtx};
+    _load_modules();
     if (_config_set) {
         // Already latched (by an earlier `configure()`, or by the first stream /
         // open_file()).  Only an identical request is a no-op: changing any of
@@ -379,28 +479,176 @@ DStorageCapabilities DStorageExtImpl::query_capabilities() const noexcept {
     caps.supports_sparse_texture = true;
     caps.supports_multi_subresource = true;
     caps.supports_host_allocation = true;
+    // ---- download direction --------------------------------------------------
+    // A Download stream is a D3D12 COPY queue + Win32 output; it needs no
+    // DirectStorage runtime and makes no native/hardware-direct claim.
+    caps.supports_download = true;
+    caps.supports_sparse_download = true;
+    // Only a backend-owned Download host allocation is written by the copy
+    // itself (a real readback resource); every external/raw range is staged
+    // through the ring plus a host memcpy.
+    caps.supports_zero_copy_host_download = true;
+    caps.supports_external_host_download = true;
+    caps.supports_native_file_upload = false;
+    caps.supports_native_file_download = false;
+    caps.upload_hardware_direct_io = false;
+    caps.download_hardware_direct_io = false;
+    caps.supports_device_registration = false;
+    caps.supports_multi_subresource_download = true;
+    caps.supports_host_image_copy = false;
+    caps.download_staging_buffer_size = dx_download_default_budget;
+    caps.upload_file_offset_alignment = 1u;
+    // D3D12 buffer copies address bytes, but the readback copies are recorded at
+    // 4-byte multiples; textures are addressed in texels.
+    // The Win32 writer is byte-granular; `page_aligned_io` is an opt-in caller
+    // promise (a 4 KiB request-offset/size check), not a file alignment.
+    caps.download_file_offset_alignment = 1u;
+    caps.download_file_size_alignment = 1u;
+    // D3D12 copies address buffers by byte (this backend never needs a
+    // device-side offset granularity; the 256/512-byte rules are per placed
+    // footprint and are validated per request).  Reporting 4 would claim an
+    // alignment this backend neither requires nor enforces.
+    caps.download_device_offset_alignment = 1u;
+    // DX has no staged upload ring: a forced upload HostStaged request must fail
+    // closed instead of being served by the native reader.
+    caps.supports_upload_host_staged_io = false;
     return caps;
 }
 
 DStorageExtImpl::FileCreationInfo DStorageExtImpl::open_file_handle(
     luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
-    // DirectStorage drives the NVMe queue itself and already bypasses the OS
-    // file cache, so `bypass_os_cache` cannot be honoured here; only a
-    // conflicting *global* configuration is worth reporting.
-    if (option.bypass_os_cache && _config_set && _is_hdd) {
+    if (option.access == DStorageFileAccess::ReadOnly) {
+        // The legacy read-only route is unchanged: DirectStorage drives the NVMe
+        // queue itself and the factory is initialised exactly as before.
+        if (option.bypass_os_cache && _config_set && _is_hdd) {
+            LUISA_WARNING(
+                "open_file('{}'): bypass_os_cache was requested, but this process is "
+                "configured with supports_hdd=true (BypassIO disabled, OS file "
+                "buffering forced). The read uses the buffered DirectStorage path.",
+                path);
+        }
+        return open_file_handle_read_only_forward(path, option);
+    }
+    // ---- writable/non-destructive open: no DirectStorage, no factory ---------
+    // A WriteOnly/ReadWrite handle is a Win32 handle with positional access.  It
+    // deliberately does not call `_init_factory()`, so opening a download target
+    // works without dstorage.dll.  A ReadWrite handle opens the DirectStorage
+    // read handle lazily on its first upload read (`DStorageFileImpl::
+    // ensure_dstorage_file`), i.e. only when the upload side is actually used.
+    if (option.access != DStorageFileAccess::WriteOnly &&
+        option.access != DStorageFileAccess::ReadWrite) {
+        LUISA_WARNING("open_file('{}'): unknown access {}.", path,
+                      static_cast<uint32_t>(option.access));
+        return FileCreationInfo::make_invalid();
+    }
+    if (option.bypass_os_cache) {
         LUISA_WARNING(
-            "open_file('{}'): bypass_os_cache was requested, but this process is "
-            "configured with supports_hdd=true (BypassIO disabled, OS file "
-            "buffering forced). The read uses the buffered DirectStorage path.",
+            "open_file('{}'): bypass_os_cache is not supported by the Win32 "
+            "download route; the buffered positional write path is used.",
             path);
     }
-    // `sequential_access` / `allow_full_mmap` have no equivalent in the
-    // DirectStorage API: requests are explicit (offset, size) pairs, so there is
-    // nothing to map and no readahead hint to give.
-    // DirectStorage has no GPU-to-file or writable file request at all, so a
-    // non-read-only access is rejected by the shared gate instead of being
-    // forwarded to the read-only opener and silently downgraded.
-    return open_file_handle_read_only_forward(path, option);
+    auto wide = dstorage_utf8_to_wide(path);
+    if (wide.empty()) {
+        LUISA_WARNING("open_file('{}'): the path is not valid UTF-8.", path);
+        return FileCreationInfo::make_invalid();
+    }
+DWORD desired = option.access == DStorageFileAccess::ReadWrite
+                          ? GENERIC_READ | GENERIC_WRITE
+                          : GENERIC_WRITE;
+      // A writable/download handle is a real *overlapped* handle: every write is
+      // a positional `WriteFile` whose completion is drained through the shared
+      // IOCP, so an append never touches the shared OS file pointer and a slow
+      // write never blocks the publication coordinator.
+      DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
+      if (option.sequential_access) { flags |= FILE_FLAG_SEQUENTIAL_SCAN; }
+      auto os_handle = ::CreateFileW(wide.c_str(), desired,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, flags, nullptr);
+      if (os_handle == INVALID_HANDLE_VALUE) {
+          LUISA_WARNING("open_file('{}') failed to open a writable handle "
+                        "(GetLastError = {}).",
+                        path, static_cast<uint32_t>(::GetLastError()));
+          return FileCreationInfo::make_invalid();
+      }
+      LARGE_INTEGER file_size{};
+      if (!::GetFileSizeEx(os_handle, &file_size) || file_size.QuadPart < 0) {
+          ::CloseHandle(os_handle);
+          return FileCreationInfo::make_invalid();
+      }
+      auto size = static_cast<size_t>(file_size.QuadPart);
+      DStorageExtImpl::FileCreationInfo f{};
+      auto *impl = new DStorageFileImpl{
+          os_handle, size, size, option.access, std::move(wide),
+          option.growth_quantum_bytes, false};
+      impl->owner = this;
+      impl->overlapped_handle = true;
+      impl->configure_io_hooks(next_file_ordinal());
+      f.handle = reinterpret_cast<uint64_t>(impl);
+      f.size_bytes = size;
+      f.access = option.access;
+      f.native_handle = os_handle;
+      return f;
+  }
+
+DStorageExtImpl::FileCreationInfo DStorageExtImpl::create_file_handle(
+    luisa::string_view path, size_t initial_size_bytes,
+    const DStorageFileCreateOption &option) noexcept {
+    // Creation is also a Win32-only route: it never initialises DirectStorage.
+    if (option.bypass_os_cache) {
+        LUISA_WARNING(
+            "create_file('{}'): bypass_os_cache is not supported by the Win32 "
+            "download route; the buffered positional write path is used.",
+            path);
+    }
+    auto wide = dstorage_utf8_to_wide(path);
+    if (wide.empty()) {
+        LUISA_WARNING("create_file('{}'): the path is not valid UTF-8.", path);
+        return FileCreationInfo::make_invalid();
+    }
+    DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
+    if (option.sequential_access) { flags |= FILE_FLAG_SEQUENTIAL_SCAN; }
+    auto os_handle = ::CreateFileW(wide.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, CREATE_ALWAYS, flags, nullptr);
+    if (os_handle == INVALID_HANDLE_VALUE) {
+        LUISA_WARNING("create_file('{}') failed (GetLastError = {}).",
+                      path, static_cast<uint32_t>(::GetLastError()));
+        return FileCreationInfo::make_invalid();
+    }
+    // Set the logical size even for an empty file (truncation).
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(initial_size_bytes);
+    if (!::SetFilePointerEx(os_handle, position, nullptr, FILE_BEGIN) ||
+        !::SetEndOfFile(os_handle)) {
+        LUISA_WARNING("create_file('{}') failed to set the logical size {} "
+                      "(GetLastError = {}).",
+                      path, initial_size_bytes, static_cast<uint32_t>(::GetLastError()));
+        ::CloseHandle(os_handle);
+        return FileCreationInfo::make_invalid();
+    }
+    // Optional physical preallocation.  `SetFileValidData` is privileged and is
+    // never required: allocation information (or a zero fill fallback) is enough.
+    if (option.preallocate && initial_size_bytes != 0u) {
+        FILE_ALLOCATION_INFO info{};
+        info.AllocationSize.QuadPart = static_cast<LONGLONG>(initial_size_bytes);
+        (void)::SetFileInformationByHandle(os_handle, FileAllocationInfo,
+                                           &info, sizeof(info));
+    }
+    DStorageExtImpl::FileCreationInfo f{};
+    auto *impl = new DStorageFileImpl{
+        os_handle, initial_size_bytes, initial_size_bytes,
+        DStorageFileAccess::WriteOnly, std::move(wide),
+        option.growth_quantum_bytes, true};
+    impl->owner = this;
+    impl->overlapped_handle = true;
+    impl->configure_io_hooks(next_file_ordinal());
+    f.handle = reinterpret_cast<uint64_t>(impl);
+    f.size_bytes = initial_size_bytes;
+    // A created output is a write-only destination: nothing may read it back
+    // through the upload route, so the grant is not widened to ReadWrite.
+    f.access = DStorageFileAccess::WriteOnly;
+    f.native_handle = os_handle;
+    return f;
 }
 
 DStorageExtImpl::HostMemoryInfo DStorageExtImpl::allocate_host_memory_handle(
@@ -409,10 +657,56 @@ DStorageExtImpl::HostMemoryInfo DStorageExtImpl::allocate_host_memory_handle(
         LUISA_WARNING("Cannot allocate an empty host memory range.");
         return HostMemoryInfo::make_invalid();
     }
-    // 4 KiB-aligned so the block can also be handed to `pin_host_memory()` /
-    // any other DMA-capable consumer.  `_aligned_malloc` has no write-combined
-    // variant, so `option.write_combined` is accepted and ignored here; the DX
-    // path always copies through the DirectStorage staging buffer anyway.
+    auto usage = option.usage;
+    if (usage == DStorageHostMemoryUsage::Download) {
+        // Backend-owned download memory is a real READBACK-heap resource: the
+        // GPU copies straight into it and the CPU reads the mapped range only
+        // after that copy's fence retired.  It is never a write-combined range
+        // (the CPU reads it), so `write_combined` is rejected instead of being
+        // silently ignored.
+        if (option.write_combined) [[unlikely]] {
+            LUISA_WARNING("A Download host allocation cannot be write-combined: the "
+                          "CPU reads the downloaded bytes. The request is rejected.");
+            return HostMemoryInfo::make_invalid();
+        }
+        auto desc = CD3DX12_RESOURCE_DESC::Buffer(size_bytes);
+        auto prop = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
+        ComPtr<ID3D12Resource> resource;
+        if (FAILED(_mdevice->native_device.device->CreateCommittedResource(
+                &prop, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                IID_PPV_ARGS(resource.GetAddressOf())))) {
+            LUISA_WARNING("Cannot allocate a {} byte readback resource for a "
+                          "Download host range.", size_bytes);
+            return HostMemoryInfo::make_invalid();
+        }
+        void *ptr = nullptr;
+        if (FAILED(resource->Map(0u, nullptr, &ptr)) || ptr == nullptr) {
+            LUISA_WARNING("Cannot map the Download host readback resource.");
+            return HostMemoryInfo::make_invalid();
+        }
+        auto handle = reinterpret_cast<uint64_t>(ptr);
+        {
+            std::lock_guard lck{_pinned_mtx};
+            _pinned_ranges[handle] = PinnedRange{size_bytes, usage, ptr};
+            OwnedHostAlloc alloc{};
+            alloc.ptr = ptr;
+            alloc.size = size_bytes;
+            alloc.usage = usage;
+            alloc.kind = OwnedHostAlloc::Kind::Readback;
+            alloc.readback = std::move(resource);
+            _owned_host_allocs[handle] = std::move(alloc);
+        }
+        HostMemoryInfo info{};
+        info.handle = handle;
+        info.native_handle = ptr;
+        info.host_ptr = ptr;
+        info.size_bytes = size_bytes;
+        return info;
+    }
+    // Upload (and bidirectional) ranges stay plain 4 KiB-aligned host memory: the
+    // upload path reads them and a bidirectional range is also CPU-writable, so
+    // one readback resource could not legally serve both roles.
     auto *ptr = static_cast<std::byte *>(::_aligned_malloc(size_bytes, 4096u));
     if (ptr == nullptr) [[unlikely]] {
         LUISA_WARNING("Cannot allocate {} byte(s) of aligned host memory.",
@@ -422,25 +716,27 @@ DStorageExtImpl::HostMemoryInfo DStorageExtImpl::allocate_host_memory_handle(
     auto handle = reinterpret_cast<uint64_t>(ptr);
     {
         std::lock_guard lck{_pinned_mtx};
-        // Registered exactly like a `pin_host_memory()` range: the handle *is*
-        // the host pointer, which is the `MemorySource` contract of this
-        // backend, and the size is what a request is validated against.
-        _pinned_ranges[handle] = size_bytes;
-        _owned_host_allocs[handle] = OwnedHostAlloc{ptr, size_bytes, 1u};
+        _pinned_ranges[handle] = PinnedRange{size_bytes, usage, ptr};
+        OwnedHostAlloc alloc{};
+        alloc.ptr = ptr;
+        alloc.size = size_bytes;
+        alloc.usage = usage;
+        alloc.kind = OwnedHostAlloc::Kind::AlignedMalloc;
+        _owned_host_allocs[handle] = std::move(alloc);
     }
     HostMemoryInfo info{};
     info.handle = handle;
     info.native_handle = ptr;
     info.host_ptr = ptr;
     info.size_bytes = size_bytes;
-    (void)option;
     return info;
 }
 
 void DStorageExtImpl::free_host_memory_handle(uint64_t handle) noexcept {
-    // The range stops being a *source* immediately (a later dispatch must not
-    // read it), but the bytes may only be freed once every in-flight DMA that
-    // reads them has retired - that is what the reference count tracks.
+    // The range stops being a destination/source immediately (a later dispatch
+    // must not use it), but the bytes may only be freed once every in-flight
+    // copy or host stage that references them has retired - that is what the
+    // reference count tracks.
     {
         std::lock_guard lck{_pinned_mtx};
         _pinned_ranges.erase(handle);
@@ -457,18 +753,27 @@ bool DStorageExtImpl::retain_host_alloc(uint64_t handle) noexcept {
 }
 
 void DStorageExtImpl::release_host_alloc(uint64_t handle) noexcept {
-    void *ptr = nullptr;
+    OwnedHostAlloc released{};
+    bool free_block = false;
     {
         std::lock_guard lck{_pinned_mtx};
         auto iter = _owned_host_allocs.find(handle);
         if (iter == _owned_host_allocs.end()) { return; }
         if (--iter->second.ref_count == 0u) {
-            ptr = iter->second.ptr;
+            released = std::move(iter->second);
             _owned_host_allocs.erase(iter);
+            free_block = true;
         }
     }
-    if (ptr != nullptr) {
-        ::_aligned_free(ptr);
+    if (free_block) {
+        if (released.kind == OwnedHostAlloc::Kind::Readback) {
+            if (released.readback) {
+                released.readback->Unmap(0u, nullptr);
+                released.readback.Reset();
+            }
+        } else if (released.ptr != nullptr) {
+            ::_aligned_free(released.ptr);
+        }
     }
 }
 
@@ -544,8 +849,9 @@ DStorageExtImpl::FileCreationInfo DStorageExtImpl::open_file_handle(luisa::strin
     // CPU is the non-256B-aligned `Tight`/`Custom` texture repack, so copying
     // a few dozen characters is cheaper than reopening the file later.
     luisa::wstring wide_path{wstr};
-    f.handle = reinterpret_cast<uint64_t>(
-        new DStorageFileImpl{std::move(file), length, std::move(wide_path)});
+    auto *impl = new DStorageFileImpl{std::move(file), length, std::move(wide_path)};
+    impl->owner = this;
+    f.handle = reinterpret_cast<uint64_t>(impl);
     f.size_bytes = length;
     return f;
 }
@@ -564,12 +870,20 @@ void DStorageExtImpl::close_file_handle(uint64_t handle) noexcept {
 size_t DStorageExtImpl::pinned_memory_size(uint64_t handle) noexcept {
     std::lock_guard lck{_pinned_mtx};
     auto iter = _pinned_ranges.find(handle);
-    return iter == _pinned_ranges.end() ? 0u : iter->second;
+    return iter == _pinned_ranges.end() ? 0u : iter->second.size;
 }
-DStorageExtImpl::PinnedMemoryInfo DStorageExtImpl::pin_host_memory(void *ptr, size_t size_bytes) noexcept {
-    // There is no device-side pinning in DX yet: the raw host pointer *is* the
-    // handle (see the handle contract in dstorage_ext_interface.h).  The range
-    // is recorded so memory-sourced requests can be validated.
+DStorageExtImpl::PinnedMemoryInfo DStorageExtImpl::pin_host_memory(
+    void *ptr, size_t size_bytes) noexcept {
+    // The legacy entry point is upload-only, exactly as before.
+    return pin_host_memory(ptr, size_bytes, DStorageHostMemoryUsage::Upload);
+}
+DStorageExtImpl::PinnedMemoryInfo DStorageExtImpl::pin_host_memory(
+    void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
+    // There is no device-side pinning in DX: the raw host pointer *is* the handle
+    // (see the handle contract in dstorage_ext_interface.h).  The range is
+    // recorded with its usage so memory-sourced requests can be validated and a
+    // const-originated pin stays upload-only (a download destination requires
+    // Download/Bidirectional usage).
     if (ptr == nullptr || size_bytes == 0u) [[unlikely]] {
         LUISA_WARNING("Cannot pin a null or empty host range "
                       "(pointer = {}, size = {} byte(s)).",
@@ -579,11 +893,16 @@ DStorageExtImpl::PinnedMemoryInfo DStorageExtImpl::pin_host_memory(void *ptr, si
     auto handle = reinterpret_cast<uint64_t>(ptr);
     {
         std::lock_guard lck{_pinned_mtx};
-        auto iter = _pinned_ranges.try_emplace(handle, size_bytes);
+        auto iter = _pinned_ranges.try_emplace(
+            handle, PinnedRange{size_bytes, usage, ptr});
         if (!iter.second) {
-            // Overlapping/re-pinned range: keep the widest window so a range
-            // check never rejects valid requests.
-            iter.first->second = std::max(iter.first->second, size_bytes);
+            // Overlapping/re-pinned range: keep the widest window so a range check
+            // never rejects valid requests.  A widest window must not downgrade a
+            // writable usage to a read-only one.
+            iter.first->second.size = std::max(iter.first->second.size, size_bytes);
+            if (dstorage_host_memory_is_cpu_readable(usage)) {
+                iter.first->second.usage = usage;
+            }
         }
     }
     PinnedMemoryInfo info;
@@ -593,8 +912,109 @@ DStorageExtImpl::PinnedMemoryInfo DStorageExtImpl::pin_host_memory(void *ptr, si
     return info;
 }
 void DStorageExtImpl::unpin_host_memory(uint64_t handle) noexcept {
-    std::lock_guard lck{_pinned_mtx};
-    _pinned_ranges.erase(handle);
+    {
+        std::lock_guard lck{_pinned_mtx};
+        _pinned_ranges.erase(handle);
+    }
+}
+bool DStorageExtImpl::resolve_download_host_range(
+    uint64_t handle, size_t offset_bytes, size_t size_bytes,
+    DxDownloadHostRange &out) noexcept {
+    out = DxDownloadHostRange{};
+    {
+        std::unique_lock lck{_pinned_mtx};
+        auto range = _pinned_ranges.find(handle);
+        if (range == _pinned_ranges.end()) { return false; }
+        auto const &pinned = range->second;
+        if (!dstorage_host_memory_is_cpu_readable(pinned.usage) ||
+            pinned.usage == DStorageHostMemoryUsage::Upload) {
+            return false;
+        }
+        size_t end = 0u;
+        if (!dstorage_checked_add(offset_bytes, size_bytes, end) ||
+            end > pinned.size) {
+            return false;
+        }
+        out.ptr = static_cast<std::byte *>(pinned.ptr) + offset_bytes;
+        out.size_bytes = size_bytes;
+        out.usage = pinned.usage;
+        out.handle = handle;
+        auto owned = _owned_host_allocs.find(handle);
+        if (owned != _owned_host_allocs.end()) {
+            // Retain *here*, still holding `_pinned_mtx`: the range was just
+            // resolved, so a concurrent `free_host_memory_handle()` either erased
+            // the range before this lookup (and resolution fails above) or is
+            // blocked until the reference below is recorded.  There is no
+            // resolve -> unlock -> retain window in which the block could be
+            // freed and its handle value reused by an unrelated allocation.
+            auto readback_size = owned->second.size;
+            auto kind = owned->second.kind;
+            if (kind == OwnedHostAlloc::Kind::Readback &&
+                end > readback_size) {
+                // The GPU writes at `offset_bytes + chunk_offset`, so the whole
+                // routed range has to stay inside the readback resource.
+                out = DxDownloadHostRange{};
+                return false;
+            }
+            owned->second.ref_count++;
+            out.owned = true;
+            out.retained = true;
+            if (kind == OwnedHostAlloc::Kind::Readback) {
+                // Zero-copy route: the GPU copies straight into the readback
+                // resource.  The mapped pointer stays CPU-read-only.
+                out.zero_copy = true;
+                out.readback = owned->second.readback.Get();
+                out.readback_size_bytes = readback_size;
+            }
+        }
+    }
+    return true;
+}
+DStorageConfig DStorageExtImpl::config_snapshot() const noexcept {
+    DStorageConfig config{};
+    config.staging_buffer_size = _staging_buffer_size;
+    config.supports_hdd = _is_hdd;
+    config.io_threads = _io_threads;
+    config.disable_gpu_decompression = _disable_gpu_decompression;
+    return config;
+}
+DStorageStreamInfo DStorageExtImpl::query_stream_info_handle(
+    uint64_t stream_handle) const noexcept {
+    auto *queue = reinterpret_cast<DStorageCommandQueue *>(stream_handle);
+    if (queue != nullptr && queue->is_download()) {
+        return queue->download_engine()->info();
+    }
+    return DStorageStreamInfo{};
+}
+DStorageFileInfo DStorageExtImpl::query_file_info_handle(
+    uint64_t file_handle) const noexcept {
+    auto *file = reinterpret_cast<DStorageFileImpl *>(file_handle);
+    DStorageFileInfo info{};
+    if (file == nullptr) { return info; }
+    info.access = file->access;
+    size_t committed = 0u;
+    size_t reserved = 0u;
+    bool failed = false;
+    if (file->writable()) {
+        file->growth_snapshot(committed, reserved, failed);
+    } else {
+        committed = file->size_bytes;
+        reserved = file->size_bytes;
+    }
+    info.committed_logical_size = committed;
+    info.reserved_size = reserved;
+    info.growth_failed = failed;
+    info.selected_upload_mode = DStorageUploadFileIOMode::Legacy;
+    info.selected_download_mode = DStorageFileIOMode::Auto;
+    info.hardware_direct_upload = false;
+    info.hardware_direct_download = false;
+    info.physical_preallocation_completed =
+        file->physical_preallocation_done.load(std::memory_order_acquire);
+    info.route_limited_by_mapping_coherence = false;
+    info.upload_file_offset_alignment = 1u;
+    info.download_file_offset_alignment = 1u;
+    info.download_file_size_alignment = 1u;
+    return info;
 }
 void DStorageExtImpl::set_stream_error_callback(
     uint64_t stream_handle, DStorageErrorCallback callback) noexcept {
@@ -635,6 +1055,7 @@ void DStorageExtImpl::compress(
             "only provides GDeflate (use DStorageCompression::None for a plain copy).",
             to_string(algorithm));
     }
+    _ensure_modules();
     if (!_dstorage_module) [[unlikely]] {
         LUISA_ERROR_WITH_LOCATION(
             "DirectStorage runtime is unavailable; cannot GDeflate-compress. "
@@ -687,6 +1108,7 @@ void DStorageExtImpl::compress(
     }
 }
 ComPtr<IDStorageCompressionCodec> DStorageExtImpl::create_codec(uint32_t threads) noexcept {
+    _ensure_modules();
     if (!_dstorage_module) { return nullptr; }
     using DStorageCreateCompressionCodecFn =
         std::remove_pointer_t<decltype(&DStorageCreateCompressionCodec)>;

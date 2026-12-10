@@ -1015,7 +1015,21 @@ void LCDevice::set_name(luisa::compute::Resource::Tag resource_tag, uint64_t res
             reinterpret_cast<LCCmdBuffer *>(resource_handle)->queue.queue()->SetName(vec.data());
         } break;
         case Tag::EVENT: {
-            reinterpret_cast<LCEvent *>(resource_handle)->fence()->SetName(vec.data());
+            auto evt = reinterpret_cast<LCEvent *>(resource_handle);
+            evt->fence()->SetName(vec.data());
+            // The internal completion mirror is the second timeline of the event
+            // (host publications and GPU values); naming it keeps both timelines
+            // distinguishable in a GPU capture.
+            if (auto *host_fence = evt->mirror_fence()) {
+                static constexpr wchar_t suffix[] = L" (completion mirror)";
+                vstd::vector<wchar_t> host_vec = vec;
+                host_vec.back() = L' ';
+                for (auto c : suffix) {
+                    host_vec.emplace_back(c);
+                    if (c == L'\0') { break; }
+                }
+                host_fence->SetName(host_vec.data());
+            }
         } break;
         case Tag::SHADER: {
             reinterpret_cast<ComputeShader *>(resource_handle)->pso()->SetName(vec.data());
@@ -1061,8 +1075,11 @@ void LCDevice::set_name(luisa::compute::Resource::Tag resource_tag, uint64_t res
         simultaneous_access);
     info.handle = resource_to_handle(res);
     info.native_handle = res->GetResource();
-    auto v = res->TilingSize();
-    info.tile_size = v;
+    // `D3D12_SUBRESOURCE_TILING::WidthInTiles` is a *grid count*, never a texel
+    // shape: report the native texel/block shape of one 64 KiB tile (read back
+    // from `GetResourceTiling` and validated by `SparseTexture`), so the public
+    // tile-region planner addresses the same grid the driver does.
+    info.tile_size = res->TileShape();
     info.tile_size_bytes = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
     return info;
 }
@@ -1106,6 +1123,38 @@ void LCDevice::update_sparse_resources(
     }
     auto &queue_ptr = static_cast<LCCmdBuffer *>(queue)->queue;
     UpdateTileTracker tile_tracker;
+    // Every sparse texture this update touches records the (fence, value) the
+    // queue signals after executing the recorded UpdateTileMappings batch, so a
+    // download COPY queue can wait the exact mapping transaction instead of
+    // trusting the record-time residency bitmap.
+    luisa::vector<SparseTexture *> touched_textures;
+    auto note_texture = [&touched_textures](SparseTexture *tex) {
+        for (auto *entry : touched_textures) {
+            if (entry == tex) { return; }
+        }
+        touched_textures.emplace_back(tex);
+    };
+    // Collect the touched textures and arm their "mapping in progress" state
+    // *before* any residency bit flips: from then until the token of the
+    // submission below is recorded, a concurrent sparse download of the resource
+    // must not treat the bitmap as readable (`_mapping_in_progress` is what closes
+    // that window; without it a download could see "mapped" without the token of
+    // the transaction that mapped it).
+    for (auto &&i : update_cmds) {
+        luisa::visit(
+            [&]<typename T>(T const &t) {
+                if constexpr (std::is_same_v<T, SparseTextureMapOperation> ||
+                              std::is_same_v<T, SparseTextureUnMapOperation>) {
+                    note_texture(reinterpret_cast<SparseTexture *>(i.handle));
+                } else {
+                    (void)t;
+                }
+            },
+            i.operations);
+    }
+    for (auto *tex : touched_textures) {
+        if (tex != nullptr) { tex->begin_mapping_submission(); }
+    }
     for (auto &&i : update_cmds) {
         luisa::visit(
             [&]<typename T>(T const &t) {
@@ -1126,7 +1175,10 @@ void LCDevice::update_sparse_resources(
             i.operations);
     }
     tile_tracker.update(queue_ptr.queue(), D3D12_TILE_MAPPING_FLAG_NONE);
-    queue_ptr.signal();
+    auto mapping_value = queue_ptr.signal();
+    for (auto *tex : touched_textures) {
+        tex->record_mapping_submission(queue_ptr.cmd_fence(), mapping_value);
+    }
 }
 
 ResourceCreationInfo LCDevice::allocate_sparse_buffer_heap(size_t byte_size) noexcept {

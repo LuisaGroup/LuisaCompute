@@ -1,14 +1,20 @@
 #include "DStorageCommandQueue.h"
 #include <DXApi/LCEvent.h>
 #include <DXApi/ext.h>
+#include <DXRuntime/DxDownloadEngine.h>
 #include <luisa/core/logging.h>
 #include <luisa/backends/ext/dstorage_ext_interface.h>
 #include <luisa/backends/ext/dstorage_cmd.h>
+#include <luisa/backends/ext/dstorage_ext.hpp>
 #include <Resource/SparseTexture.h>
 #include <Resource/Buffer.h>
 #include <Resource/TextureBase.h>
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 namespace lc::dx {
+
 
 namespace {
 
@@ -103,6 +109,773 @@ bool dstorage_publish_max(std::atomic_uint64_t &target, uint64_t value) noexcept
 }
 }  // namespace DStorageCommandQueue_detail
 }// namespace
+
+// ---------------------------------------------------------------------------
+// DStorageFileImpl: shared Win32/growth control block of one file handle
+// ---------------------------------------------------------------------------
+
+namespace {
+[[nodiscard]] OVERLAPPED dstorage_overlapped(size_t offset) noexcept {
+    OVERLAPPED ov{};
+    auto value = static_cast<ULONGLONG>(offset);
+    ov.Offset = static_cast<DWORD>(value & 0xffffffffull);
+    ov.OffsetHigh = static_cast<DWORD>(value >> 32u);
+    return ov;
+}
+
+/// Whether two ordered file jobs of one handle touch a common byte range.  A
+/// job without a range (a metadata/flush/commit barrier) is never compared here:
+/// barriers are handled by the ordering rule itself.
+[[nodiscard]] bool dstorage_job_ranges_overlap(DxFileJob const &a,
+                                               DxFileJob const &b) noexcept {
+    if (!a.range() || !b.range()) { return true; }
+    if (a.bytes == 0u || b.bytes == 0u) { return false; }
+    auto a_end = a.offset + a.bytes;
+    auto b_end = b.offset + b.bytes;
+    return a.offset < b_end && b.offset < a_end;
+}
+
+/// Synchronous completion record of `DStorageFileImpl::overlapped_sync_io`.
+struct SyncIoWait {
+    DxFileIoRecord record{};
+    HANDLE event{nullptr};
+    bool ok{false};
+    size_t bytes{0u};
+    uint32_t error{0u};
+};
+
+void dstorage_sync_io_complete(DxFileIoRecord *record, bool ok, size_t bytes,
+                               uint32_t error) noexcept {
+    auto *wait = static_cast<SyncIoWait *>(record->owner);
+    wait->ok = ok;
+    wait->bytes = bytes;
+    wait->error = error;
+    ::SetEvent(wait->event);
+}
+
+}// namespace
+
+DStorageFileImpl::DStorageFileImpl(ComPtr<IDStorageFile> &&f, size_t size,
+                                   luisa::wstring path) noexcept
+    : file{std::move(f)}, size_bytes{size},
+      wide_path{std::move(path)} {
+    committed_frontier.store(size, std::memory_order_release);
+    reserved_frontier = size;
+}
+
+DStorageFileImpl::DStorageFileImpl(HANDLE os, size_t size, size_t initial_size,
+                                   DStorageFileAccess a, luisa::wstring path,
+                                   size_t quantum, bool created) noexcept
+    : os_handle{os}, size_bytes{size}, access{a},
+      wide_path{std::move(path)}, growth_quantum_bytes{quantum},
+      created_file{created}, initial_size_bytes{initial_size} {
+    committed_frontier.store(size, std::memory_order_release);
+    reserved_frontier = size;
+}
+
+DStorageFileImpl::~DStorageFileImpl() noexcept {
+    // The last reference is dropped only after every submission that
+    // read/wrote this handle published its completion, so closing here never
+    // races an in-flight DMA or a positional write.  Windows also keeps the
+    // name alive until this point, which is what the "synchronize before
+    // deleting a file" note of the handle contract relies on.
+    if (os_handle != INVALID_HANDLE_VALUE) {
+        // The association must always be dropped *before* the handle is closed
+        // (the service keys its bookkeeping by the handle value, which the OS may
+        // reuse immediately).  The local copy keeps the service alive even when
+        // the extension already dropped its own reference.
+        auto service = io_service;
+        if (service != nullptr) { service->dissociate(os_handle); }
+        io_service.reset();
+        ::CloseHandle(os_handle);
+        os_handle = INVALID_HANDLE_VALUE;
+    }
+}
+
+void DStorageFileImpl::configure_io_hooks(uint32_t ordinal) noexcept {
+    io_ordinal = ordinal;
+    // Test-only delayed-I/O hook: `LUISA_DX_DSTORAGE_IO_DELAY_MS` delays every
+    // write completion of a writable file created *while it is set*, so a test
+    // can arm exactly one file without depending on a process-wide ordinal.
+    // `LUISA_DX_DSTORAGE_IO_DELAY_FILE=<ordinal>` restricts the hook to one
+    // deterministic creation ordinal instead.
+    auto *delay = std::getenv("LUISA_DX_DSTORAGE_IO_DELAY_MS");
+    if (delay == nullptr) { return; }
+    auto delay_ms = std::strtoul(delay, nullptr, 10);
+    if (delay_ms == 0ul || delay_ms > 60000ul) { return; }
+    if (auto *file_env = std::getenv("LUISA_DX_DSTORAGE_IO_DELAY_FILE");
+        file_env != nullptr) {
+        auto target = std::strtoul(file_env, nullptr, 10);
+        if (target != 0ul && target != static_cast<unsigned long>(ordinal)) { return; }
+    }
+    io_delay_ms = static_cast<uint32_t>(delay_ms);
+    LUISA_WARNING("DirectX download: file #{} delays every write completion by "
+                  "{} ms (LUISA_DX_DSTORAGE_IO_DELAY_MS, test only).",
+                  ordinal, io_delay_ms);
+}
+
+bool DStorageFileImpl::ensure_io_association() noexcept {
+    if (os_handle == INVALID_HANDLE_VALUE) { return false; }
+    std::lock_guard lck{assoc_mtx};
+    if (io_service != nullptr) { return true; }
+    if (!overlapped_handle || owner == nullptr) { return false; }
+    auto service = owner->ensure_io_service();
+    if (service == nullptr) { return false; }
+    if (!service->associate(os_handle)) {
+        LUISA_WARNING("DirectX download: cannot associate a file handle with the "
+                      "completion port (GetLastError = {}).",
+                      static_cast<uint32_t>(::GetLastError()));
+        return false;
+    }
+    io_service = std::move(service);
+    return true;
+}
+
+bool DStorageFileImpl::overlapped_sync_io(bool write, size_t offset, void *dst,
+                                          const void *src, size_t size) noexcept {
+    if (!ensure_io_association()) { return false; }
+    auto service = io_service;
+    if (service == nullptr) { return false; }
+    SyncIoWait wait{};
+    wait.event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (wait.event == nullptr) {
+        last_error.store(static_cast<uint32_t>(::GetLastError()),
+                         std::memory_order_release);
+        return false;
+    }
+    wait.record.owner = &wait;
+    wait.record.complete = &dstorage_sync_io_complete;
+    auto fail = [this, &wait](uint32_t error) noexcept {
+        ::CloseHandle(wait.event);
+        last_error.store(error, std::memory_order_release);
+        return false;
+    };
+    if (size == 0u) {
+        ::CloseHandle(wait.event);
+        return true;
+    }
+    if (!service->issue_transfer(os_handle, &wait.record, write, dst, src, size, offset)) {
+        // No completion packet will arrive: the record was never counted.
+        return fail(static_cast<uint32_t>(::GetLastError()));
+    }
+    // A synchronous, positional wait on the caller's own record.  The wait is
+    // deliberately unbounded (a local file operation cannot be "slow" into
+    // correctness): a hard failure is the only way out.
+    for (;;) {
+        auto wait_result = ::WaitForSingleObject(wait.event, 1000u);
+        if (wait_result == WAIT_OBJECT_0) { break; }
+        if (wait_result != WAIT_TIMEOUT) {
+            auto error = static_cast<uint32_t>(::GetLastError());
+            ::CloseHandle(wait.event);
+            last_error.store(error, std::memory_order_release);
+            return false;
+        }
+    }
+    auto ok = wait.ok && wait.bytes == size;
+    auto short_bytes = ok ? 0u : wait.bytes;
+    ::CloseHandle(wait.event);
+    if (!ok) {
+        last_error.store(wait.ok ? static_cast<uint32_t>(ERROR_WRITE_FAULT) : wait.error,
+                         std::memory_order_release);
+        short_write_bytes.store(short_bytes, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+IDStorageFile *DStorageFileImpl::ensure_dstorage_file() noexcept {
+    if (file) { return file.Get(); }
+    if (dstorage_file_attempted) { return nullptr; }
+    dstorage_file_attempted = true;
+    if (owner == nullptr || !owner->ensure_dstorage_factory()) { return nullptr; }
+    if (wide_path.empty()) { return nullptr; }
+    ComPtr<IDStorageFile> opened;
+    auto *factory = owner->dstorage_factory();
+    if (factory == nullptr) { return nullptr; }
+    if (FAILED(factory->OpenFile(
+            wide_path.c_str(), IID_PPV_ARGS(opened.GetAddressOf())))) {
+        return nullptr;
+    }
+    file = std::move(opened);
+    return file.Get();
+}
+
+bool DStorageFileImpl::read_at(size_t offset, void *dst, size_t size) noexcept {
+    if (os_handle == INVALID_HANDLE_VALUE) { return false; }
+    std::lock_guard lck{io_mtx};
+    if (overlapped_handle) {
+        // A `FILE_FLAG_OVERLAPPED` handle turns `ReadFile` into an asynchronous
+        // operation even when the caller only wants a blocking positional read,
+        // so the read goes through the completion service and waits on its own
+        // record (never on the OS file pointer, which an append never touches).
+        auto *cursor = static_cast<std::byte *>(dst);
+        size_t consumed = 0u;
+        while (consumed < size) {
+            auto chunk = std::min<size_t>(size - consumed,
+                                          DxFileIoService::max_io_bytes);
+            if (!overlapped_sync_io(false, offset + consumed, cursor + consumed,
+                                    nullptr, chunk)) {
+                return false;
+            }
+            consumed += chunk;
+        }
+        return true;
+    }
+    auto *cursor = static_cast<std::byte *>(dst);
+    size_t consumed = 0u;
+    while (consumed < size) {
+        auto chunk = static_cast<DWORD>(
+            std::min<size_t>(size - consumed, size_t{1u} << 30u));
+        auto ov = dstorage_overlapped(offset + consumed);
+        DWORD read = 0u;
+        if (!::ReadFile(os_handle, cursor + consumed, chunk, &read, &ov) ||
+            read != chunk) {
+            last_error.store(static_cast<uint32_t>(::GetLastError()),
+                             std::memory_order_release);
+            return false;
+        }
+        consumed += chunk;
+    }
+    return true;
+}
+
+bool DStorageFileImpl::write_at(size_t offset, const void *src, size_t size) noexcept {
+    if (os_handle == INVALID_HANDLE_VALUE) { return false; }
+    std::lock_guard lck{io_mtx};
+    if (overlapped_handle) {
+        auto const *cursor = static_cast<std::byte const *>(src);
+        size_t consumed = 0u;
+        while (consumed < size) {
+            auto chunk = std::min<size_t>(size - consumed,
+                                          DxFileIoService::max_io_bytes);
+            if (!overlapped_sync_io(true, offset + consumed, nullptr,
+                                    cursor + consumed, chunk)) {
+                return false;
+            }
+            consumed += chunk;
+        }
+        return true;
+    }
+    auto const *cursor = static_cast<std::byte const *>(src);
+    size_t consumed = 0u;
+    while (consumed < size) {
+        auto chunk = static_cast<DWORD>(
+            std::min<size_t>(size - consumed, size_t{1u} << 30u));
+        auto ov = dstorage_overlapped(offset + consumed);
+        DWORD written = 0u;
+        if (!::WriteFile(os_handle, cursor + consumed, chunk, &written, &ov) ||
+            written != chunk) {
+            // Short writes and errors both land here: record the native code and
+            // report failure, so the operation is failed closed instead of
+            // publishing a hole.
+            last_error.store(static_cast<uint32_t>(::GetLastError()),
+                             std::memory_order_release);
+            short_write_bytes.store(written, std::memory_order_release);
+            return false;
+        }
+        consumed += chunk;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Ordered asynchronous file jobs
+// ---------------------------------------------------------------------------
+
+bool DStorageFileImpl::submit_job(DxFileJob *job) noexcept {
+    if (job == nullptr || os_handle == INVALID_HANDLE_VALUE) { return false; }
+    job->file = this;
+    job->barrier = !job->range();
+    {
+        std::lock_guard lck{job_mtx};
+        job->sequence = ++next_job_sequence;
+        jobs.emplace_back(job);
+    }
+    advance_jobs();
+    return true;
+}
+
+void DStorageFileImpl::collect_startable_locked(luisa::vector<DxFileJob *> &out) noexcept {
+    // `job_mtx` held.  A barrier waits for *every* earlier job; a range job waits
+    // only for an earlier unfinished job that overlaps it.  This keeps a
+    // reservation's prepare/zero-fill/write/commit ordered while letting disjoint
+    // chunks of the same file (and of several streams) run concurrently.
+    bool blocked_by_barrier = false;
+    for (size_t i = 0u; i < jobs.size(); ++i) {
+        auto *job = jobs[i];
+        if (job->finished) { continue; }
+        if (job->barrier) {
+            if (!blocked_by_barrier) {
+                auto earlier_unfinished = false;
+                for (size_t k = 0u; k < i; ++k) {
+                    if (!jobs[k]->finished) {
+                        earlier_unfinished = true;
+                        break;
+                    }
+                }
+                if (!earlier_unfinished && !job->started) { out.emplace_back(job); }
+            }
+            blocked_by_barrier = true;
+            continue;
+        }
+        if (blocked_by_barrier || job->started) { continue; }
+        auto blocked = false;
+        for (size_t k = 0u; k < i; ++k) {
+            auto *earlier = jobs[k];
+            if (earlier->finished) { continue; }
+            if (earlier->barrier || dstorage_job_ranges_overlap(*earlier, *job)) {
+                blocked = true;
+                break;
+            }
+        }
+        if (!blocked) { out.emplace_back(job); }
+    }
+}
+
+void DStorageFileImpl::advance_jobs() noexcept {
+    // Exactly one thread drains the queue at a time; a concurrent submitter (or a
+    // completion of another job of this handle) only asks the drainer to look
+    // again, so no wakeup is lost and no lock is held while an OS call is issued.
+    {
+        std::lock_guard lck{advance_mtx};
+        if (advancing) {
+            advance_again = true;
+            return;
+        }
+        advancing = true;
+        advance_again = false;
+    }
+    for (;;) {
+        luisa::vector<DxFileJob *> ready;
+        {
+            std::lock_guard lck{job_mtx};
+            while (!jobs.empty() && jobs.front()->finished) { jobs.pop_front(); }
+            collect_startable_locked(ready);
+            for (auto *job : ready) { job->started = true; }
+        }
+        if (!ready.empty()) {
+            luisa::vector<JobReport> reports;
+            for (auto *job : ready) {
+                uint32_t error = 0u;
+                size_t short_bytes = 0u;
+                auto outcome = start_job(job, error, short_bytes);
+                if (outcome == JobStart::Started) { continue; }
+                {
+                    std::lock_guard lck{job_mtx};
+                    job->finished = true;
+                }
+                switch (outcome) {
+                    case JobStart::CompletedShort:
+                        // A short completion is a failure: the owner reports it
+                        // exactly like an OS short write, with the actual byte
+                        // count, so the destination never looks published.
+                        reports.emplace_back(JobReport{job,
+                                                       DxFileJob::Status::Failed,
+                                                       short_bytes,
+                                                       static_cast<uint32_t>(
+                                                           ERROR_WRITE_FAULT)});
+                        break;
+                    case JobStart::Skipped:
+                        reports.emplace_back(JobReport{job, DxFileJob::Status::Skipped,
+                                                       0u, 0u});
+                        break;
+                    case JobStart::Failed:
+                    default:
+                        reports.emplace_back(JobReport{job, DxFileJob::Status::Failed,
+                                                       0u, error});
+                        break;
+                }
+            }
+            // Reports run outside every file lock: the owner may submit further
+            // jobs of this handle (and then re-enter `advance_jobs`).
+            for (auto &&report : reports) {
+                finish_job(report.job, report.status, report.bytes, report.error);
+            }
+        }
+        {
+            std::lock_guard lck{advance_mtx};
+            if (!advance_again) {
+                advancing = false;
+                return;
+            }
+            // Still the drainer: re-scan for jobs a concurrent submit appended.
+            advance_again = false;
+        }
+    }
+}
+
+DStorageFileImpl::JobStart DStorageFileImpl::start_job(DxFileJob *job, uint32_t &error,
+                                                       size_t &short_bytes) noexcept {
+    error = 0u;
+    short_bytes = 0u;
+    if (job->abort != nullptr && job->abort->load(std::memory_order_acquire)) {
+        return JobStart::Skipped;
+    }
+    if (job->force_fail) {
+        error = static_cast<uint32_t>(ERROR_WRITE_FAULT);
+        last_error.store(error, std::memory_order_release);
+        return JobStart::Failed;
+    }
+    if (job->delay_ms != 0u) {
+        // Test-only slow-host-stage hook (`LUISA_DX_DSTORAGE_HOST_DELAY_MS`): it
+        // deliberately stalls the stage *before* the OS call so the destination
+        // provably does not contain the bytes yet (`io_delay_ms` above is the
+        // separate, completion-side delayed-I/O hook).  Never set in production.
+        std::this_thread::sleep_for(std::chrono::milliseconds{job->delay_ms});
+        if (job->abort != nullptr && job->abort->load(std::memory_order_acquire)) {
+            return JobStart::Skipped;
+        }
+    }
+    if (job->force_short) {
+        short_bytes = job->bytes / 2u;
+        short_write_bytes.store(short_bytes, std::memory_order_release);
+        return JobStart::CompletedShort;
+    }
+    if (!ensure_io_association()) {
+        error = static_cast<uint32_t>(ERROR_INVALID_HANDLE);
+        last_error.store(error, std::memory_order_release);
+        return JobStart::Failed;
+    }
+    auto service = io_service;
+    if (service == nullptr) {
+        error = static_cast<uint32_t>(ERROR_INVALID_HANDLE);
+        last_error.store(error, std::memory_order_release);
+        return JobStart::Failed;
+    }
+    job->record.owner = job;
+    job->record.complete = &DStorageFileImpl::job_record_complete;
+    job->record.work = nullptr;
+    switch (job->kind) {
+        case DxFileJob::Kind::Write: {
+            if (job->src == nullptr || job->bytes == 0u ||
+                job->bytes > DxFileIoService::max_io_bytes) {
+                error = static_cast<uint32_t>(ERROR_INVALID_PARAMETER);
+                last_error.store(error, std::memory_order_release);
+                return JobStart::Failed;
+            }
+            if (!service->issue_write(os_handle, &job->record, job->src, job->bytes,
+                                      job->offset)) {
+                error = static_cast<uint32_t>(::GetLastError());
+                last_error.store(error, std::memory_order_release);
+                return JobStart::Failed;
+            }
+            return JobStart::Started;
+        }
+        case DxFileJob::Kind::ZeroFill: {
+            job->remaining = job->bytes;
+            if (job->remaining == 0u) { return JobStart::CompletedShort; }
+            if (!issue_zero_chunk(job)) {
+                error = static_cast<uint32_t>(::GetLastError());
+                last_error.store(error, std::memory_order_release);
+                return JobStart::Failed;
+            }
+            return JobStart::Started;
+        }
+        case DxFileJob::Kind::PrepareCapacity:
+        case DxFileJob::Kind::Flush:
+        case DxFileJob::Kind::CommitGrowth: {
+            job->record.work = &DStorageFileImpl::job_record_work;
+            if (!service->post_work(&job->record)) {
+                error = static_cast<uint32_t>(::GetLastError());
+                last_error.store(error, std::memory_order_release);
+                return JobStart::Failed;
+            }
+            return JobStart::Started;
+        }
+    }
+    error = static_cast<uint32_t>(ERROR_INVALID_PARAMETER);
+    return JobStart::Failed;
+}
+
+bool DStorageFileImpl::issue_zero_chunk(DxFileJob *job) noexcept {
+    auto service = io_service;
+    size_t block_bytes = 0u;
+    auto const *zeros = service != nullptr ? service->zero_block(block_bytes)
+                                           : nullptr;
+    if (zeros == nullptr || block_bytes == 0u || job->remaining == 0u) { return false; }
+    auto consumed = job->bytes - job->remaining;
+    auto chunk = std::min(job->remaining, block_bytes);
+    // `remaining` is only decremented by the completion, which is what makes a
+    // short fill chunk detectable.
+    return service->issue_write(os_handle, &job->record, zeros, chunk,
+                                job->offset + consumed);
+}
+
+void DStorageFileImpl::finish_job(DxFileJob *job, DxFileJob::Status status,
+                                  size_t bytes, uint32_t error) noexcept {
+    if (job == nullptr) { return; }
+    {
+        // Marked finished *and removed from the ordered queue* before the owner is
+        // told: `done` is the owner's last chance to keep the job alive (a
+        // publication frees its jobs as soon as its last one retired), so the
+        // scheduler must not dereference the pointer afterwards.
+        std::lock_guard lck{job_mtx};
+        job->finished = true;
+        for (auto iter = jobs.begin(); iter != jobs.end(); ++iter) {
+            if (*iter == job) {
+                jobs.erase(iter);
+                break;
+            }
+        }
+    }
+    if (job->done != nullptr) { job->done(job, status, bytes, error); }
+    // Started *after* the owner was told: a failure sets the operation-wide abort
+    // flag, so later stages of the same request are skipped instead of writing
+    // bytes of a failed operation.
+    advance_jobs();
+}
+
+void DStorageFileImpl::job_record_complete(DxFileIoRecord *record, bool ok,
+                                          size_t bytes, uint32_t error) noexcept {
+    auto *job = static_cast<DxFileJob *>(record->owner);
+    if (job == nullptr) { return; }
+    auto *file = job->file;
+    if (file == nullptr) { return; }
+    // Test-only delayed-I/O hook (`LUISA_DX_DSTORAGE_IO_DELAY_MS`): the
+    // *completion* of every write of this file is held back, so the publication
+    // stays pending while the bytes are already on their way.  One delayed
+    // completion at a time per file keeps the injected latency on one worker.
+    if (file->io_delay_ms != 0u && !file->io_delay_active.exchange(true)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{file->io_delay_ms});
+        file->io_delay_active.store(false);
+    }
+    if (job->kind == DxFileJob::Kind::PrepareCapacity ||
+        job->kind == DxFileJob::Kind::Flush ||
+        job->kind == DxFileJob::Kind::CommitGrowth) {
+        // The worker body already ran; its outcome is in `work_ok`.
+        ok = job->work_ok;
+        error = job->work_error;
+        bytes = 0u;
+    } else if (job->kind == DxFileJob::Kind::ZeroFill) {
+        size_t block_bytes = 0u;
+        (void)(file->io_service != nullptr ? file->io_service->zero_block(block_bytes)
+                                           : nullptr);
+        auto expected = block_bytes == 0u ? job->remaining
+                                          : std::min(job->remaining, block_bytes);
+        if (ok && bytes != expected) {
+            // A short zero-fill chunk would leave a hole in the reserved gap.
+            file->short_write_bytes.store(bytes, std::memory_order_release);
+            ok = false;
+            error = static_cast<uint32_t>(ERROR_WRITE_FAULT);
+        }
+        if (ok) {
+            job->remaining -= expected;
+            if (job->remaining != 0u) {
+                if (file->issue_zero_chunk(job)) { return; }
+                error = static_cast<uint32_t>(::GetLastError());
+                ok = false;
+            }
+        }
+    } else if (ok && bytes != job->bytes) {
+        // A short write is a failure, never a successful publication of a hole.
+        file->short_write_bytes.store(bytes, std::memory_order_release);
+        ok = false;
+        error = static_cast<uint32_t>(ERROR_WRITE_FAULT);
+    }
+    file->finish_job(job, ok ? DxFileJob::Status::Ok : DxFileJob::Status::Failed,
+                     bytes, ok ? 0u : error);
+}
+
+void DStorageFileImpl::job_record_work(DxFileIoRecord *record) noexcept {
+    auto *job = static_cast<DxFileJob *>(record->owner);
+    if (job == nullptr || job->file == nullptr) { return; }
+    auto *file = job->file;
+    switch (job->kind) {
+        case DxFileJob::Kind::PrepareCapacity:
+            job->work_ok = file->prepare_capacity(job->frontier);
+            break;
+        case DxFileJob::Kind::Flush:
+            job->work_ok = file->flush();
+            break;
+        case DxFileJob::Kind::CommitGrowth:
+            file->complete_growth(job->growth_sequence);
+            job->work_ok = true;
+            break;
+        default:
+            job->work_ok = false;
+            break;
+    }
+    job->work_error = job->work_ok
+                          ? 0u
+                          : file->last_error.load(std::memory_order_acquire);
+}
+
+bool DStorageFileImpl::prepare_capacity(size_t frontier_bytes) noexcept {
+    if (os_handle == INVALID_HANDLE_VALUE) { return false; }
+    if (frontier_bytes <= committed_frontier.load(std::memory_order_acquire)) {
+        return true;
+    }
+    // `growth_quantum_bytes` lookahead: round the *physical* preparation up so a
+    // stream of small appends does not pay one metadata operation each.
+    auto quantum = growth_quantum_bytes != 0u ? growth_quantum_bytes : size_t{1u} << 20u;
+    size_t target = frontier_bytes;
+    if (quantum != 0u && frontier_bytes <= std::numeric_limits<size_t>::max() - (quantum - 1u)) {
+        target = ((frontier_bytes + (quantum - 1u)) / quantum) * quantum;
+    }
+    if (target < frontier_bytes) { target = frontier_bytes; }
+    {
+        std::lock_guard lck{io_mtx};
+        // A file handle may be shared by several Download streams (independent
+        // streams writing one file is supported), so preparation is monotone:
+        // the OS size is only ever raised to `max(current, frontier)` and never
+        // lowered to this request's frontier.  Truncating here would destroy
+        // bytes a stream with a larger frontier already prepared and wrote,
+        // while `committed_frontier`/receipts still report them committed.
+        LARGE_INTEGER current_size_info{};
+        if (!::GetFileSizeEx(os_handle, &current_size_info) ||
+            current_size_info.QuadPart < 0) {
+            last_error.store(static_cast<uint32_t>(::GetLastError()),
+                             std::memory_order_release);
+            return false;
+        }
+        auto current_size = static_cast<size_t>(current_size_info.QuadPart);
+        auto desired_logical = std::max(frontier_bytes, current_size);
+        auto desired_physical = std::max(target, desired_logical);
+        if (desired_physical > prepared_physical_size) {
+            FILE_ALLOCATION_INFO info{};
+            info.AllocationSize.QuadPart = static_cast<LONGLONG>(desired_physical);
+            if (::SetFileInformationByHandle(os_handle, FileAllocationInfo,
+                                             &info, sizeof(info))) {
+                prepared_physical_size = desired_physical;
+                physical_preallocation_done.store(true, std::memory_order_release);
+            }
+        }
+        // Logical growth last: `[0, frontier)` must be addressable before the
+        // first write of the reserved range.  A preallocation failure is not a
+        // write failure (the zero-filled growth below still makes it legal), but
+        // it is never reported as completed.
+        if (desired_logical > current_size) {
+            LARGE_INTEGER position{};
+            position.QuadPart = static_cast<LONGLONG>(desired_logical);
+            if (!::SetFilePointerEx(os_handle, position, nullptr, FILE_BEGIN) ||
+                !::SetEndOfFile(os_handle)) {
+                last_error.store(static_cast<uint32_t>(::GetLastError()),
+                                 std::memory_order_release);
+                return false;
+            }
+        }
+    }
+    {
+        std::lock_guard lck{growth_mtx};
+        if (frontier_bytes > committed_frontier.load(std::memory_order_relaxed)) {
+            // The logical size may be ahead of the committed watermark (a later
+            // reservation was prepared early); `size_bytes` is the OS-visible
+            // size, the watermark is what the frontend may expose.
+            size_bytes = frontier_bytes;
+        }
+        if (reserved_frontier < frontier_bytes) { reserved_frontier = frontier_bytes; }
+    }
+    return true;
+}
+
+bool DStorageFileImpl::zero_range(size_t offset, size_t size) noexcept {
+    if (size == 0u) { return true; }
+    if (os_handle == INVALID_HANDLE_VALUE) { return false; }
+    constexpr size_t chunk = 64u * 1024u;
+    luisa::vector<std::byte> zeros(chunk, std::byte{0});
+    size_t consumed = 0u;
+    while (consumed < size) {
+        auto bytes = std::min(size - consumed, chunk);
+        if (!write_at(offset + consumed, zeros.data(), bytes)) { return false; }
+        consumed += bytes;
+    }
+    return true;
+}
+
+bool DStorageFileImpl::flush() noexcept {
+    if (os_handle == INVALID_HANDLE_VALUE) { return false; }
+    std::lock_guard lck{io_mtx};
+    // `FlushFileBuffers` covers the data *and* the size metadata of the handle,
+    // which is what `DStorageWriteFlags::FlushOnCompletion` promises.
+    if (!::FlushFileBuffers(os_handle)) {
+        last_error.store(static_cast<uint32_t>(::GetLastError()),
+                         std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+uint64_t DStorageFileImpl::begin_growth(
+    size_t frontier_bytes, luisa::shared_ptr<DStorageFileControl> control,
+    luisa::shared_ptr<DStorageAppendReceipt> receipt) noexcept {
+    std::lock_guard lck{growth_mtx};
+    if (growth_failed.load(std::memory_order_acquire)) {
+        return invalid_growth_sequence;
+    }
+    auto sequence = next_growth_sequence++;
+    if (frontier_bytes > reserved_frontier) { reserved_frontier = frontier_bytes; }
+    pending_growth.emplace_back(GrowthEntry{
+        .sequence = sequence,
+        .frontier = frontier_bytes,
+        .done = false,
+        .control = std::move(control),
+        .receipt = std::move(receipt)});
+    return sequence;
+}
+
+void DStorageFileImpl::complete_growth(uint64_t sequence) noexcept {
+    luisa::vector<GrowthEntry> published;
+    {
+        std::lock_guard lck{growth_mtx};
+        bool found = false;
+        for (auto &entry : pending_growth) {
+            if (entry.sequence == sequence) {
+                entry.done = true;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            LUISA_WARNING("DirectX DirectStorage growth sequence {} is not pending; "
+                          "the commit is ignored.",
+                          sequence);
+            return;
+        }
+        // Publish the contiguous completed prefix only: a later sequence that
+        // finished early can never expose EOF past an unfinished predecessor.
+        while (!pending_growth.empty()) {
+            auto &front = pending_growth.front();
+            if (front.sequence != next_commit_sequence || !front.done) { break; }
+            if (front.frontier > committed_frontier.load(std::memory_order_relaxed)) {
+                committed_frontier.store(front.frontier, std::memory_order_release);
+                if (front.frontier > size_bytes) { size_bytes = front.frontier; }
+            }
+            published.emplace_back(std::move(front));
+            pending_growth.erase(pending_growth.begin());
+            ++next_commit_sequence;
+        }
+    }
+    for (auto &entry : published) {
+        if (entry.control != nullptr) { entry.control->commit(entry.frontier); }
+        if (entry.receipt != nullptr) { (void)entry.receipt->set_completed(entry.frontier); }
+    }
+}
+
+void DStorageFileImpl::report_growth_failure() noexcept {
+    luisa::vector<GrowthEntry> failed;
+    {
+        std::lock_guard lck{growth_mtx};
+        growth_failed.store(true, std::memory_order_release);
+        failed = std::move(pending_growth);
+        pending_growth.clear();
+    }
+    // Every reservation still waiting for its commit is failed rather than left
+    // `Reserved` forever: a receipt that never publishes would deadlock a caller
+    // that waits for it.
+    for (auto &entry : failed) {
+        if (entry.control != nullptr) { entry.control->report_growth_failure(); }
+        if (entry.receipt != nullptr) { (void)entry.receipt->set_failed(); }
+    }
+}
+
+void DStorageFileImpl::growth_snapshot(size_t &committed_size_bytes,
+                                       size_t &reserved_size_bytes,
+                                       bool &failed) noexcept {
+    std::lock_guard lck{growth_mtx};
+    committed_size_bytes = committed_frontier.load(std::memory_order_acquire);
+    reserved_size_bytes = reserved_frontier;
+    failed = growth_failed.load(std::memory_order_acquire);
+}
 
 void dstorage_split_texture_region(
     luisa::compute::PixelStorage storage,
@@ -261,12 +1034,17 @@ void DStorageCommandQueue::report_error(DStorageErrorCode code, int64_t native_c
 }
 
 void DStorageCommandQueue::set_error_callback(DStorageErrorCallback callback) noexcept {
+    if (_download_engine) {
+        _download_engine->set_error_callback(std::move(callback));
+        return;
+    }
     std::lock_guard error_lock{_error_mtx};
     _has_error_handler.store(static_cast<bool>(callback), std::memory_order_release);
     _error_callback = std::move(callback);
 }
 
 DStorageErrorRecord DStorageCommandQueue::poll_last_error() noexcept {
+    if (_download_engine) { return _download_engine->poll_last_error(); }
     // Poll the native queues first, so an error that only the queue knows about
     // (its event was signaled but nobody called `Complete()`) still lands in the
     // record that is about to be popped.  Snapshot the queue pointers under
@@ -293,12 +1071,17 @@ DStorageErrorRecord DStorageCommandQueue::poll_last_error() noexcept {
 }
 
 void DStorageCommandQueue::cancel_requests(uint64_t mask, uint64_t value) noexcept {
+    if (_download_engine) {
+        _download_engine->cancel_requests(mask, value);
+        return;
+    }
     std::lock_guard lck{exec_mtx};
     if (_file_queue) { _file_queue->CancelRequestsWithTag(mask, value); }
     if (_memory_queue) { _memory_queue->CancelRequestsWithTag(mask, value); }
 }
 
 DStorageQueueStatus DStorageCommandQueue::query_status() const noexcept {
+    if (_download_engine) { return _download_engine->status(); }
     DStorageQueueStatus status{};
     // `available_slots` is the *smallest* free depth of the active native queues
     // and `pending_requests` the number of entries they hold (capacity - 1 - free,
@@ -398,14 +1181,11 @@ void DStorageCommandQueue::ExecuteThread() {
         }
     };
     auto ExecuteEvent = [&](LCEvent const *evt, uint64_t value) {
+        // The GPU signal that published `value` is observable on the public fence
+        // only; the event then advances its completion watermark (never lowering
+        // it) and wakes every waiter.
         device->wait_fence(evt->fence(), value);
-        {
-            std::lock_guard lck(evt->event_mtx);
-            const auto next_val = std::max<uint64_t>(
-                value, evt->finished_event.load(std::memory_order_relaxed));
-            evt->finished_event.store(next_val, std::memory_order_release);
-        }
-        evt->finished_event.notify_all();
+        evt->publish_finished(value);
         // Last touch of `evt`: give back the reference `AddEvent` took. It may
         // destroy the event, which is the retirement the frontend relies on.
         evt->release();
@@ -434,6 +1214,21 @@ void DStorageCommandQueue::ExecuteThread() {
     }
 }
 void DStorageCommandQueue::AddEvent(LCEvent const *evt, uint64_t fenceIdx) {
+    if (_download_engine) {
+        // The publication coordinator owns the deferred signal: an event value
+        // may only publish after the host stage of every preceding download
+        // completed, so the GPU copy fence alone is not a completion proof.  The
+        // value goes to the event's *completion mirror* and is ordered against
+        // the largest value recorded before it (see `LCEvent`).
+        auto plan = evt->record_host_publication(fenceIdx);
+        DxDownloadEventPublication publication{};
+        publication.event = evt;
+        publication.mirror_fence = plan.mirror_fence;
+        publication.value = plan.value;
+        publication.predecessor = plan.predecessor;
+        _download_engine->publish_event(publication);
+        return;
+    }
     auto curFrame = ++lastFrame;
     // Hold the event until this callback has published into it: the frontend may
     // destroy the event right after queuing the signal (see `LCEvent::_ref_count`).
@@ -448,6 +1243,11 @@ void DStorageCommandQueue::AddEvent(LCEvent const *evt, uint64_t fenceIdx) {
 uint64_t DStorageCommandQueue::Execute(
     vstd::span<const luisa::unique_ptr<luisa::compute::Command>> commands,
     luisa::vector<luisa::move_only_function<void()>> &&funcs) {
+    if (_download_engine) {
+        auto frame = _download_engine->execute(commands, std::move(funcs));
+        lastFrame.store(frame, std::memory_order_release);
+        return frame;
+    }
     uint64_t curFrame = 0u;
     uint64_t wait_file_fence = 0u;
     uint64_t wait_memory_fence = 0u;
@@ -847,8 +1647,19 @@ uint64_t DStorageCommandQueue::Execute(
                                      "DStorage file source out of range: offset {} + size {} "
                                      "exceeds file size {}.",
                                      src_offset, src_size, file->size_bytes);
-                        src_file = file->file.Get();
-                        src_file_impl = file;
+                          // A writable handle has no DirectStorage read handle
+                          // until its upload side is actually used; open it now
+                          // (this is the only point where a download-created
+                          // file may initialise DirectStorage).
+                          src_file = file->ensure_dstorage_file();
+                          if (src_file == nullptr) [[unlikely]] {
+                              LUISA_ERROR_WITH_LOCATION(
+                                  "DStorage file is not readable through the "
+                                  "DirectStorage path (a WriteOnly handle or a "
+                                  "missing DirectStorage runtime); open it "
+                                  "ReadOnly/ReadWrite to upload from it.");
+                          }
+                          src_file_impl = file;
                     } else {
                         memory_handle = s.handle;
                         auto base = reinterpret_cast<std::byte const *>(s.handle);
@@ -1353,6 +2164,10 @@ uint64_t DStorageCommandQueue::Execute(
     return curFrame;
 }
 void DStorageCommandQueue::Complete(uint64_t fence) {
+    if (_download_engine) {
+        _download_engine->complete(fence);
+        return;
+    }
     // Wait for the native queues directly on their persistent fences: no Win32
     // event, no worker-thread hop.
     if (_file_fence) {
@@ -1548,6 +2363,27 @@ DStorageCommandQueue::DStorageCommandQueue(DStorageExtImpl *ext,
             break;
     }
 }
+DStorageCommandQueue::DStorageCommandQueue(
+    DStorageExtImpl *ext, Device *device,
+    const DStorageStreamOption &option,
+    const DStorageConfig &config) noexcept
+    : CmdQueueBase(device, CmdQueueTag::DStorage),
+      _ext{ext},
+      _source_hint{option.source},
+      thd([this] { ExecuteThread(); }) {
+    // No factory, no IDStorageQueue, no `_set_config`, no staging-buffer call:
+    // a download stream is a D3D12 COPY queue plus Win32 output.
+    staging_buffer_size = 0u;
+    _download_engine = luisa::make_unique<DxDownloadEngine>(
+        device, this, ext, option, config);
+    if (!_download_engine->valid()) {
+        LUISA_WARNING_WITH_LOCATION(
+            "Failed to create the D3D12 readback engine of a DirectStorage "
+            "download stream.");
+        _download_engine.reset();
+    }
+}
+
 void DStorageCommandQueue::_retire_file_sources(DStorageFileImpl *const *files,
                                                 size_t count,
                                                 uint64_t fence_frame) noexcept {
@@ -1673,19 +2509,11 @@ bool DStorageCommandQueue::_ensure_memory_queue_locked() {
     return true;
 }
 
-void DStorageCommandQueue::Wait(ID3D12Fence *fence, UINT64 value) {
-    if (fence == nullptr) { return; }
-    auto completed = fence->GetCompletedValue();
-    if (completed != std::numeric_limits<UINT64>::max() && completed >= value) {
-        return;
-    }
-    std::lock_guard lck{exec_mtx};
-    _prune_completed_waits_locked();
+void DStorageCommandQueue::_add_pending_wait_locked(ID3D12Fence *fence, UINT64 value) {
+    if (fence == nullptr || value == 0u) { return; }
     for (auto &w : _pending_waits) {
         if (w.fence.Get() == fence) {
-            if (value > w.value) {
-                w.value = value;
-            }
+            if (value > w.value) { w.value = value; }
             _wait_uncovered = true;
             return;
         }
@@ -1693,7 +2521,116 @@ void DStorageCommandQueue::Wait(ID3D12Fence *fence, UINT64 value) {
     _pending_waits.emplace_back(PendingWait{fence, value});
     _wait_uncovered = true;
 }
+void DStorageCommandQueue::_signal_join_locked(ID3D12Fence *fence, UINT64 value) {
+    _ensure_join_queue_locked();
+    ThrowIfFailed(_join_queue->Signal(fence, value));
+    auto join_val = _last_join_submitted.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    ThrowIfFailed(_join_queue->Signal(_join_fence.Get(), join_val));
+}
+void DStorageCommandQueue::SignalAfterWait(ID3D12Fence *fence, UINT64 value,
+                                           ID3D12Fence *wait_fence, UINT64 wait_value,
+                                           ID3D12Fence *mirror_fence,
+                                           UINT64 mirror_value) {
+    if (fence == nullptr) { return; }
+    if (_download_engine) [[unlikely]] {
+        // A download stream has no GPU timeline: a host publication goes through
+        // `DxDownloadEngine::publish_event`, never through a queue signal.
+        _download_engine->signal(fence, value);
+        return;
+    }
+    std::lock_guard lck{exec_mtx};
+    _prune_completed_waits_locked();
+    if (wait_fence != nullptr && wait_value != 0u &&
+        wait_fence->GetCompletedValue() < wait_value) {
+        _add_pending_wait_locked(wait_fence, wait_value);
+    }
+    auto file = _file_pending;
+    auto memory = _memory_pending;
+    auto has_uncovered_wait = _wait_uncovered && !_pending_waits.empty();
+    if (has_uncovered_wait) {
+        // Join everything that has to precede this signal on the GPU: the native
+        // queues that still hold work, every recorded wait (including the one added
+        // above) and the fence of a join that already occurred.  Doing all of this
+        // under one `exec_mtx` acquisition is what makes the wait belong to *this*
+        // signal.
+        _ensure_join_queue_locked();
+        if (file && _file_fence) {
+            auto f = _last_file_submitted.load(std::memory_order_acquire);
+            if (f > 0u) { ThrowIfFailed(_join_queue->Wait(_file_fence.Get(), f)); }
+        }
+        if (memory && _memory_fence) {
+            auto m = _last_memory_submitted.load(std::memory_order_acquire);
+            if (m > 0u) { ThrowIfFailed(_join_queue->Wait(_memory_fence.Get(), m)); }
+        }
+        for (auto const &w : _pending_waits) {
+            if (device->device_settings &&
+                device->device_settings->WaitFence(_join_queue.Get(), w.fence.Get(),
+                                                   w.value)) {
+                continue;
+            }
+            ThrowIfFailed(_join_queue->Wait(w.fence.Get(), w.value));
+        }
+        _signal_join_locked(fence, value);
+        if (mirror_fence != nullptr && mirror_value != 0u) {
+            // The mirror proves the same submission (it is signalled on the join
+            // queue right behind the public fence): a waiter of the mirror must not
+            // be released by a queue that does not hold the work.
+            ThrowIfFailed(_join_queue->Signal(mirror_fence, mirror_value));
+        }
+        _file_pending = false;
+        _memory_pending = false;
+        _wait_uncovered = false;
+        return;
+    }
+    // No wait to honour: exactly the native-queue signal of `Signal()`.
+    auto signal_queue = [&](ComPtr<IDStorageQueue2> &queue) {
+        queue->EnqueueSignal(fence, value);
+        if (mirror_fence != nullptr && mirror_value != 0u) {
+            // The completion mirror has to be signalled by *every* native queue that
+            // holds work of this submission: an AnySource stream owns two independent
+            // queues, so signalling it on only one of them would release a mirror
+            // waiter while the other queue's reads are still in flight.
+            queue->EnqueueSignal(mirror_fence, mirror_value);
+        }
+        queue->Submit();
+    };
+    if (!file && !memory) {
+        // Nothing outstanding: fire from the primary queue so waiters unblock.
+        if (_file_queue) {
+            signal_queue(_file_queue);
+        } else if (_memory_queue) {
+            signal_queue(_memory_queue);
+        }
+        return;
+    }
+    if (file && _file_queue) {
+        signal_queue(_file_queue);
+        _file_pending = false;
+    }
+    if (memory && _memory_queue) {
+        signal_queue(_memory_queue);
+        _memory_pending = false;
+    }
+}
+void DStorageCommandQueue::Wait(ID3D12Fence *fence, UINT64 value) {
+    if (fence == nullptr) { return; }
+    if (_download_engine) {
+        _download_engine->wait(fence, value);
+        return;
+    }
+    auto completed = fence->GetCompletedValue();
+    if (completed != std::numeric_limits<UINT64>::max() && completed >= value) {
+        return;
+    }
+    std::lock_guard lck{exec_mtx};
+    _prune_completed_waits_locked();
+    _add_pending_wait_locked(fence, value);
+}
 void DStorageCommandQueue::Signal(ID3D12Fence *fence, UINT64 value) {
+    if (_download_engine) {
+        _download_engine->signal(fence, value);
+        return;
+    }
     std::lock_guard lck{exec_mtx};
     _prune_completed_waits_locked();
     // Signal only the queues that still hold uncovered work: an *empty* native

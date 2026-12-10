@@ -1,5 +1,7 @@
 #pragma once
 #include <cstring>
+#include <mutex>
+#include <luisa/core/stl/vector.h>
 #include <luisa/vstl/common.h>
 #include <luisa/vstl/spin_mutex.h>
 #include <luisa/backends/ext/tex_compress_ext.h>
@@ -10,6 +12,7 @@
 #include <luisa/backends/ext/dstorage_ext_interface.h>
 #include <luisa/core/dynamic_module.h>
 #include <luisa/core/stl/filesystem.h>
+#include <DXRuntime/DxFileIoService.h>
 #include <dstorage/dstorage.h>
 #include "../d3dx12.h"
 #ifdef LCDX_ENABLE_CUDA
@@ -181,6 +184,30 @@ class DxCudaInteropImpl : public luisa::compute::DxCudaInterop {
     LCDevice &_device;
     int _cuda_device{-1};
 
+    /// One imported D3D12 fence (a `CUexternalSemaphore`) and the timeline event it
+    /// was imported from.
+    struct CudaEventEntry {
+        void *semaphore{nullptr};
+        class LCEvent *event{nullptr};
+    };
+    /// Semaphore -> event mapping of `cuda_event`.
+    /// @details A CUDA `cuda_signal` publishes a value on the **public** fence of the
+    /// event (that is the fence the semaphore was imported from) and never on the
+    /// event's completion mirror, which the DX backend keeps to itself.  Without
+    /// this mapping the DX side could not tell a natively published value from a
+    /// host-deferred one, and its wait would be routed to a mirror nothing will ever
+    /// signal.  The entry holds a reference on the event, so a signal that races the
+    /// destruction of the frontend handle cannot dereference a freed timeline.
+    mutable std::mutex _cuda_event_mtx;
+    luisa::vector<CudaEventEntry> _cuda_events;
+    /// Remember the timeline of one freshly imported semaphore (takes a reference).
+    void note_cuda_event(void *semaphore, uint64_t dx_event_handle) noexcept;
+    /// Forget a semaphore (drops the reference taken by `note_cuda_event`).
+    void forget_cuda_event(void *semaphore) noexcept;
+    /// Record `value` as published on the *public* fence of the event behind
+    /// `semaphore` (called right before the CUDA signal is enqueued).
+    void note_external_publication(void *semaphore, uint64_t value) noexcept;
+
 public:
     DxCudaInteropImpl(LCDevice &device) noexcept;
     ~DxCudaInteropImpl() noexcept override;
@@ -256,10 +283,40 @@ public:
                                   void *dst, size_t dst_capacity) noexcept override;
 };
 
+/// Resolved destination range of a download write into a registered host range.
+///
+/// `ptr` is the CPU address of the first byte; `zero_copy` means the range is
+/// backed by a real READBACK-heap resource the GPU copies into directly
+/// (backend-owned `Download` memory), while every other range is a ring slot
+/// plus a host `memcpy` after the copy fence.
+struct DxDownloadHostRange {
+    void *ptr{nullptr};
+    size_t size_bytes{0u};
+    DStorageHostMemoryUsage usage{DStorageHostMemoryUsage::Upload};
+    bool zero_copy{false};
+    ID3D12Resource *readback{nullptr};
+    size_t readback_size_bytes{0u};
+    /// Opaque handle to retain until the publication consumed the range.
+    uint64_t handle{0u};
+    bool owned{false};
+    /// Set when *this* resolution already took the reference the caller has to
+    /// give back through `release_host_alloc(handle)` exactly once.  The retain
+    /// happens under `_pinned_mtx`, in the same critical section that resolves the
+    /// pointer/resource, so there is no window in which a concurrent
+    /// `free_host_memory_handle()` could free the block between "resolve" and
+    /// "retain".
+    bool retained{false};
+};
+
 class DStorageExtImpl final : public DStorageExt, public vstd::IOperatorNewBase {
+    /// Runtime directory the (lazily loaded) DirectStorage modules live in.
+    luisa::filesystem::path _runtime_dir;
+    /// The DirectStorage modules are loaded on first *upload* use only: a
+    /// download-only stream/file must not require (or even load) them.
     luisa::DynamicModule _dstorage_core_module;
     luisa::DynamicModule _dstorage_module;
-    ComPtr<IDStorageFactory> _factory;    // Free list of GDeflate codecs.  `IDStorageCompressionCodec` is documented
+    ComPtr<IDStorageFactory> _factory;
+    // Free list of GDeflate codecs.  `IDStorageCompressionCodec` is documented
     // as *not* thread-safe (`dstorage.h`, IDStorageCompressionCodec), so a
     // single shared codec would corrupt the output of two concurrent
     // `compress()` calls.  A caller pops one under `_mtx`, uses it with no lock
@@ -284,36 +341,86 @@ class DStorageExtImpl final : public DStorageExt, public vstd::IOperatorNewBase 
     bool _configured{false};
     uint32_t _io_threads{0u};
     bool _disable_gpu_decompression{false};
+    /// A registered host range: a caller pin (`pin_host_memory`) or a
+    /// backend-owned allocation (`allocate_host_memory_handle`).  The recorded
+    /// usage is what keeps a const-originated pin upload-only: a download
+    /// destination must be `Download`/`Bidirectional`, which a const pin never is.
+    struct PinnedRange {
+        size_t size{0u};
+        DStorageHostMemoryUsage usage{DStorageHostMemoryUsage::Upload};
+        void *ptr{nullptr};
+    };
     // Ranges registered through `pin_host_memory`, keyed by the opaque handle
     // (the raw host pointer).  Used to validate memory-sourced requests.
     // Guarded by `_pinned_mtx` (not `_mtx`) so the per-request validation does
     // not contend with factory/codec initialisation.
-    vstd::unordered_map<uint64_t, size_t> _pinned_ranges;
+    vstd::unordered_map<uint64_t, PinnedRange> _pinned_ranges;
     /// A backend-owned host allocation (`allocate_host_memory_handle()`).
     ///
     /// `ref_count` is what makes "destroy the `DStorageHostMemory` right after the
     /// dispatch" safe: the frontend handle owns one reference, every submission
-    /// that DMA-reads the range retains one more, and the block is only handed to
-    /// `_aligned_free` when the last one is released - which is always after the
-    /// memory queue's fence retired the DMA (see
-    /// `DStorageCommandQueue::RetiredHostAlloc`).
+    /// that reads or writes the range retains one more, and the block is only
+    /// released when the last one is gone - which is always after the copy/host
+    /// stage of that submission retired.
     struct OwnedHostAlloc {
+        enum class Kind : uint8_t {
+            /// `_aligned_malloc` block (upload / bidirectional / external route).
+            AlignedMalloc = 0,
+            /// Real READBACK-heap resource: the GPU copies straight into it and
+            /// the CPU reads the mapped range after the copy fence retired.
+            Readback = 1,
+        };
         void *ptr{nullptr};
         size_t size{0u};
         uint32_t ref_count{1u};
+        DStorageHostMemoryUsage usage{DStorageHostMemoryUsage::Upload};
+        Kind kind{Kind::AlignedMalloc};
+        ComPtr<ID3D12Resource> readback;
     };
     // Host allocations handed out by `allocate_host_memory_handle()`, keyed by
-    // the same opaque handle (the raw host pointer).  Guarded by `_pinned_mtx`,
-    // released by `free_host_memory_handle()` and cleaned up by the destructor
-    // so a caller that forgets to free cannot leak the block.
+    // the same opaque handle (the mapped host pointer).  Guarded by
+    // `_pinned_mtx`, released by `free_host_memory_handle()` and cleaned up by
+    // the destructor so a caller that forgets to free cannot leak the block.
     vstd::unordered_map<uint64_t, OwnedHostAlloc> _owned_host_allocs;
     luisa::spin_mutex _pinned_mtx;
+/// Shared asynchronous file-I/O service (one IOCP plus
+      /// `DStorageConfig::io_threads` host workers) of every download engine and
+      /// every writable file of this extension.  Created lazily: an upload-only
+      /// process never spawns I/O workers.  It is *shared-owned*: every engine and
+      /// every associated file holds its own reference, so tearing the extension
+      /// down first can never leave a file (or a late publication) with a
+      /// dangling service pointer.
+      mutable std::mutex _io_service_mtx;
+      std::shared_ptr<DxFileIoService> _io_service;
+    /// Deterministic 1-based creation ordinal of a writable file, used by the
+    /// test-only delay hook (`LUISA_DX_DSTORAGE_IO_DELAY_FILE`).
+    std::atomic_uint32_t _file_ordinal{0u};
+    /// Load `dstorage.dll` / `dstoragecore.dll` if they are not loaded yet.
+    /// Never called by a download stream or a download-created file.
+    void _load_modules() noexcept;
+    void _ensure_modules() noexcept;
     [[nodiscard]] bool _init_factory();
     [[nodiscard]] bool _init_factory_nolock() noexcept;
     void _set_config(bool hdd) noexcept;
 
 public:
     auto factory() const { return _factory.Get(); }
+    /// Lazily initialise the DirectStorage factory (upload-side read handle of a
+    /// `ReadWrite` file).  Never called by a download stream.
+    [[nodiscard]] bool ensure_dstorage_factory() noexcept { return _init_factory(); }
+    [[nodiscard]] IDStorageFactory *dstorage_factory() noexcept { return _factory.Get(); }
+/// Shared completion-record file I/O service of the download engines.  The
+      /// worker count is the resolved `DStorageConfig::io_threads` budget, so the
+      /// value a stream reports as `effective_io_threads` is the real pool.
+      /// The returned `shared_ptr` is a *strong* reference: a file that keeps it
+      /// keeps the service (and its workers) alive past the extension.
+      [[nodiscard]] std::shared_ptr<DxFileIoService> ensure_io_service() noexcept;
+    /// Worker count of the shared service, or 0 when it was never created.
+    [[nodiscard]] uint32_t effective_io_threads() const noexcept;
+    /// Next deterministic creation ordinal of a writable file (test hooks only).
+    [[nodiscard]] uint32_t next_file_ordinal() noexcept {
+        return _file_ordinal.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    }
     DeviceInterface *device() const noexcept override;
     DStorageExtImpl(luisa::filesystem::path const &runtime_dir, LCDevice *device) noexcept;
     ~DStorageExtImpl() noexcept;
@@ -323,8 +430,12 @@ public:
     FileCreationInfo open_file_handle(luisa::string_view path) noexcept override;
     FileCreationInfo open_file_handle(luisa::string_view path,
                                       const DStorageFileOpenOption &option) noexcept override;
+    FileCreationInfo create_file_handle(luisa::string_view path, size_t initial_size_bytes,
+                                        const DStorageFileCreateOption &option) noexcept override;
     void close_file_handle(uint64_t handle) noexcept override;
     PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept override;
+    PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes,
+                                     DStorageHostMemoryUsage usage) noexcept override;
     void unpin_host_memory(uint64_t handle) noexcept override;
     HostMemoryInfo allocate_host_memory_handle(size_t size_bytes,
                                                const DStorageHostMemoryOption &option) noexcept override;
@@ -340,6 +451,18 @@ public:
                                 uint64_t mask, uint64_t value) noexcept override;
     [[nodiscard]] DStorageQueueStatus query_stream_queue_status(
         uint64_t stream_handle) const noexcept override;
+    [[nodiscard]] DStorageStreamInfo query_stream_info_handle(
+        uint64_t stream_handle) const noexcept override;
+    [[nodiscard]] DStorageFileInfo query_file_info_handle(
+        uint64_t file_handle) const noexcept override;
+    /// Resolve the host range a download write names.  Returns false (fail
+    /// closed) when the handle is unknown, the range is out of bounds, or the
+    /// recorded usage is not a CPU-readable download destination.
+    [[nodiscard]] bool resolve_download_host_range(
+        uint64_t handle, size_t offset_bytes, size_t size_bytes,
+        DxDownloadHostRange &out) noexcept;
+    /// Current process-wide configuration snapshot (latched values).
+    [[nodiscard]] DStorageConfig config_snapshot() const noexcept;
     [[nodiscard]] bool supports_compression(Compression algorithm) const noexcept override {
         return algorithm == Compression::None ||
                algorithm == Compression::GDeflate;
