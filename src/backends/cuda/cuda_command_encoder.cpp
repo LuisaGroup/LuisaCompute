@@ -1076,9 +1076,9 @@ void CUDACommandEncoder::_encode_dstorage_read(
     uint64_t cancellation_tag) noexcept {
     auto *dstream = static_cast<CUDADStorageStream *>(_stream);
     // ---- direction guard --------------------------------------------------
-    // A stream is created as exactly one direction.  Validation is optional and
-    // a custom command reaches this visitor directly, so the wrong direction is
-    // rejected here as well, before any byte is encoded.
+    // A stream is created as exactly one direction. Validation is optional and
+    // DeviceInterface can be called directly, so the wrong direction is rejected
+    // here as well, before any byte is encoded.
     if (dstream->is_download()) {
         LUISA_ERROR_WITH_LOCATION(
             "A direct-storage read command was submitted to a Download stream. "
@@ -1086,8 +1086,8 @@ void CUDACommandEncoder::_encode_dstorage_read(
             "streams and events.");
         return;
     }
-    // The DStorage extension only ever hands out `CUDADStorageStream`s (see
-    // `CUDADevice::create_dstorage_stream`).
+    // The device entry point has checked the internal type tag before this cast
+    // (see `CUDADevice::create_dstorage_stream` / `dispatch_dstorage`).
     // ---- Phase 3: flow control -------------------------------------------
     // An active `cancel_requests()` filter drops every matching request before
     // anything is encoded.  Work that already reached the stream is unaffected,
@@ -1660,8 +1660,8 @@ void CUDACommandEncoder::_encode_dstorage_write(
             append->receipt->set_failed();
         }
     };
-    // Validation is optional and a custom command reaches this visitor directly,
-    // so the direction is re-checked here: an upload stream never accepts a
+    // Validation is optional and DeviceInterface can be called directly, so the
+    // direction is re-checked here: an upload stream never accepts a
     // write, and a download stream never accepts an upload-source command.
     if (!dstream->is_download()) {
         LUISA_ERROR_WITH_LOCATION(
@@ -1926,7 +1926,7 @@ void CUDACommandEncoder::_encode_dstorage_write(
             dstorage_write_reject(
                 dstream, DStorageErrorCode::Unsupported, cancellation_tag,
                 luisa::format("DStorage write reservation failed ({}).",
-                              reservation.status == DStorageFileControl::Reservation::ResultCode::GrowthFailed ? "GrowthFailed" : "Overflow"),
+                              reservation.status == DStorageFileControl::Reservation::Status::GrowthFailed ? "GrowthFailed" : "Overflow"),
                 true);
             return;
         }

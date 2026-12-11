@@ -657,8 +657,8 @@ public:
         // library that instantiates this template owns a private copy of it, and a
         // function object that was default-constructed in one module used to
         // compare "not empty" inside another one - the caller then invoked a null
-        // `call` target (this was a real crash at the runtime <-> backend DLL
-        // boundary, see `tests/unit/runtime/test_dstorage_stream_delegate.cpp`).
+        // `call` target (this was a real crash when the download integration test
+        // cleared a DStorage error callback across the runtime/backend DLL boundary).
         //
         // This also means a *moved-from* function object still reports `true` when
         // its storage happened to keep a live call target (the move operations are

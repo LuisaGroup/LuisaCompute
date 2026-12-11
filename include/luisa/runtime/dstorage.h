@@ -2275,7 +2275,7 @@ dstorage_raw_memory_destination(void *data, size_t size_bytes,
 // File-destination retention checks
 // ---------------------------------------------------------------------------
 
-// Defined here (and not in `dstorage_cmd.h`) because they need the complete
+// Defined here (and not in `rhi/dstorage_command.h`) because they need the complete
 // `DStorageFileControl` type: a destination is only valid when its shared control
 // block really belongs to the handle it names, which is what lets a backend commit
 // growth into the same state every wrapper observes.
@@ -2314,7 +2314,7 @@ dstorage_raw_memory_destination(void *data, size_t size_bytes,
         state = dstorage_write_destination_state(append->control.get());
     }
     auto plan = DStorageWritePlan{};
-    dstorage_plan_write(command.source(), command.destination(), state, plan);
+    (void)dstorage_plan_write(command.source(), command.destination(), state, plan);
     return plan;
 }
 
@@ -2329,7 +2329,7 @@ dstorage_raw_memory_destination(void *data, size_t size_bytes,
         state = dstorage_write_destination_state(append->control.get());
     }
     auto plan = DStorageWritePlan{};
-    dstorage_plan_write(desc.source, desc.destination, state, plan);
+    (void)dstorage_plan_write(desc.source, desc.destination, state, plan);
     return plan;
 }
 

@@ -1,4 +1,4 @@
-// Benchmark for the direct-storage extension
+// Benchmark for the runtime direct-storage API
 // (include/luisa/runtime/dstorage.h).
 //
 // What is measured
@@ -235,7 +235,7 @@
 // * `setup_ms` (destination creation, sentinel fill, command recording) and
 // `verify_ms` (the byte-exact verification pass) are *separate* columns.
 //   `setup_ms == -1` marks the legacy upload rows, whose setup is not timed.
-//   * The public extension contract exposes no per-stage GPU-copy / file-I/O
+// * The public runtime contract exposes no per-stage GPU-copy / file-I/O
 //     timing, so this benchmark never reports one.  The reports that do exist are
 //     exported as values, never as fabricated timings:
 //       - `query_stream_info()`: direction, native registration and the effective

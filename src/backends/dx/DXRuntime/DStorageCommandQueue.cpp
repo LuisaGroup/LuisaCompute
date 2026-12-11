@@ -840,7 +840,8 @@ bool DStorageFileImpl::flush() noexcept {
 
 uint64_t DStorageFileImpl::begin_growth(
     size_t frontier_bytes, luisa::shared_ptr<DStorageFileControl> control,
-    luisa::shared_ptr<DStorageAppendReceipt> receipt) noexcept {
+    luisa::shared_ptr<DStorageAppendReceipt> receipt,
+    luisa::shared_ptr<std::atomic_bool> accounting_retired) noexcept {
     std::lock_guard lck{growth_mtx};
     if (growth_failed.load(std::memory_order_acquire)) {
         return invalid_growth_sequence;
@@ -850,9 +851,10 @@ uint64_t DStorageFileImpl::begin_growth(
     pending_growth.emplace_back(GrowthEntry{
         .sequence = sequence,
         .frontier = frontier_bytes,
-        .done = false,
-        .control = std::move(control),
-        .receipt = std::move(receipt)});
+            .done = false,
+            .control = std::move(control),
+            .receipt = std::move(receipt),
+            .accounting_retired = std::move(accounting_retired)});
     return sequence;
 }
 
@@ -893,20 +895,32 @@ void DStorageFileImpl::complete_growth(uint64_t sequence) noexcept {
             ++next_commit_sequence;
         }
     }
+    // A publication whose accounting already retired may have been waiting for a
+    // predecessor on another stream. This commit can be its last readiness edge;
+    // no second finalize call will arrive to publish it.
+    publish_ready_receipts();
 }
 
 void DStorageFileImpl::publish_ready_receipts() noexcept {
     luisa::vector<GrowthEntry> ready;
     {
         std::lock_guard lck{growth_mtx};
-        if (ready_receipts.empty()) { return; }
-        ready = std::move(ready_receipts);
-        ready_receipts.clear();
+        for (auto iter = ready_receipts.begin(); iter != ready_receipts.end();) {
+            auto const &retired = iter->accounting_retired;
+            if (retired == nullptr ||
+                !retired->load(std::memory_order_acquire)) {
+                ++iter;
+                continue;
+            }
+            ready.emplace_back(std::move(*iter));
+            iter = ready_receipts.erase(iter);
+        }
     }
     // Outside the lock: `set_completed` publishes to a caller that may immediately
-    // submit more work on this file.
+    // submit more work on this file. Entries belonging to other publications stay
+    // queued until their own accounting has retired.
     for (auto &entry : ready) {
-        if (entry.receipt != nullptr) { (void)entry.receipt->set_completed(entry.frontier); }
+        (void)entry.receipt->set_completed(entry.frontier);
     }
 }
 

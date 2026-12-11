@@ -233,6 +233,36 @@ int main(int argc, char *argv[]) {
             << "the prepended bookkeeping callback runs before the application's";
     };
 
+    "dstorage_stream_callback_closes_the_preceding_submission"_test = [] {
+        // Moving a committed list must reset the moved-from `_committed` flag: the
+        // delegate reuses that list for the request recorded after the callback.
+        Fixture f;
+        auto ran = false;
+        f.stream << make_read(0x1cu, 0u)
+                 << [&ran] { ran = true; }
+                 << make_read(0x1du, 4096u)
+                 << synchronize();
+        expect(ran) << "the first submission ran its completion callback";
+        expect(eq(f.mock->dispatches.size(), size_t{2u}))
+            << "the callback separates the requests into two submissions";
+        expect(eq(f.mock->dispatches[0].kinds.size(), size_t{1u}));
+        expect(eq(f.mock->dispatches[0].callback_count, size_t{1u}));
+        expect(eq(f.mock->dispatches[1].kinds.size(), size_t{1u}));
+        expect(eq(f.mock->dispatches[1].callback_count, size_t{0u}));
+        expect(saw_dispatches_before_synchronize(*f.mock, 2u))
+            << "both submissions precede the final synchronize";
+    };
+
+    "dstorage_committed_list_may_be_discarded_without_a_false_uncommitted_assert"_test = [] {
+        // A commit token owns the commands; discarding the token unsubmitted is not
+        // the same error as destroying a raw, non-empty, uncommitted list.
+        DStorageCommandList list;
+        list << make_read(0x1eu);
+        auto token = list.commit();
+        expect(token.cmd_list.committed());
+        expect(eq(token.cmd_list.size(), size_t{1u}));
+    };
+
     "dstorage_stream_commit_tag_submits_pending_commands"_test = [] {
         // `Commit` is the third member that closes a submission; it goes through the
         // same flush, so `stream << cmd << commit()` is one dispatch and no extra

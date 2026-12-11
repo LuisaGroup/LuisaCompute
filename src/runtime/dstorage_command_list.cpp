@@ -35,9 +35,27 @@ void DStorageCommandList::_check_not_committed() const noexcept {
                  "consumes the list; create a new one instead of appending to it.");
 }
 
+DStorageCommandList::DStorageCommandList(DStorageCommandList &&another) noexcept
+    : _commands{std::move(another._commands)},
+      _callbacks{std::move(another._callbacks)},
+      _committed{std::exchange(another._committed, false)} {}
+
+DStorageCommandList &DStorageCommandList::operator=(DStorageCommandList &&another) noexcept {
+    if (this != &another) {
+        LUISA_ASSERT(empty(),
+                     "Move-assigning over an uncommitted DStorage command list would drop "
+                     "{} command(s) and {} callback(s).",
+                     size(), callback_count());
+        _commands = std::move(another._commands);
+        _callbacks = std::move(another._callbacks);
+        _committed = std::exchange(another._committed, false);
+    }
+    return *this;
+}
+
 DStorageCommandList::~DStorageCommandList() noexcept {
-    LUISA_ASSERT(_commands.empty() && _callbacks.empty(),
-                 "Destructing non-empty DStorage command list "
+    LUISA_ASSERT(_committed || (_commands.empty() && _callbacks.empty()),
+                 "Destructing non-empty uncommitted DStorage command list "
                  "({} command(s), {} callback(s)). Did you forget to commit?",
                  _commands.size(), _callbacks.size());
 }
@@ -62,10 +80,10 @@ DStorageCommandList &DStorageCommandList::add_callback(
 
 DStorageCommandList &DStorageCommandList::prepend_callback(
     luisa::move_only_function<void()> &&callback) noexcept {
-    // No `_check_not_committed()` here on purpose: the only caller is the
-    // runtime, and it inserts its bookkeeping into the list the frontend has
-    // already committed (the commit token is what carries the list to the
-    // device).  Recording *requests* after a commit stays an error.
+    // No `_check_not_committed()` here on purpose: runtime/validation wrappers
+    // insert internal bookkeeping into the list the frontend has already
+    // committed (the commit token carries it to the device). Recording requests
+    // after a commit stays an error.
     _callbacks.emplace(_callbacks.begin(), std::move(callback));
     return *this;
 }
@@ -86,6 +104,23 @@ DStorageCommandList &DStorageCommandList::add_range(DStorageCommandList &&cmdlis
     cmdlist._callbacks.clear();
     return *this;
 }
+
+DStorageCommandList &DStorageCommandList::operator<<(DStorageCommandList &&cmdlist) noexcept {
+    return add_range(std::move(cmdlist));
+}
+
+luisa::span<const DStorageCommand> DStorageCommandList::commands() const noexcept {
+    return luisa::span{_commands};
+}
+
+luisa::span<const luisa::move_only_function<void()>> DStorageCommandList::callbacks() const noexcept {
+    return luisa::span{_callbacks};
+}
+
+size_t DStorageCommandList::size() const noexcept { return _commands.size(); }
+size_t DStorageCommandList::callback_count() const noexcept { return _callbacks.size(); }
+bool DStorageCommandList::empty() const noexcept { return _commands.empty() && _callbacks.empty(); }
+bool DStorageCommandList::committed() const noexcept { return _committed; }
 
 void DStorageCommandList::clear() noexcept {
     _commands.clear();

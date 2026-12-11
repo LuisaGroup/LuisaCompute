@@ -2295,12 +2295,12 @@ void VkDStorageStream::_run_callbacks_after_drain(
 }
 
 VkDStorageStream::~VkDStorageStream() noexcept {
-    // Unregister from the extension first, before touching any of this stream's
+    // Unregister from the device state first, before touching any of this stream's
     // own state and *without* holding `_mtx`: `drain_all_stream_timelines()`
     // holds `VkDStorageState::_streams_mtx` while locking `_mtx` (through
     // `drain_timeline()`), so the only deadlock-free order is
     // `_streams_mtx` -> `_mtx`.  Blocking here until that lock is released is
-    // also what guarantees the stream stays alive for as long as the extension
+    // also what guarantees the stream stays alive for as long as the device state
     // can see it.
     if (auto *ext = _ext.load(std::memory_order_acquire)) {
         ext->unregister_stream(this);
@@ -6145,7 +6145,7 @@ void VkDStorageStream::_dispatch_download(DStorageCommandList &&list) noexcept {
                         file->path(), static_cast<uint32_t>(reservation.status));
                     if (_has_error_handler.load(std::memory_order_acquire)) {
                         _report_error_locked(
-                            reservation.status == DStorageFileControl::Reservation::ResultCode::Overflow
+                            reservation.status == DStorageFileControl::Reservation::Status::Overflow
                                 ? DStorageErrorCode::OutOfRange
                                 : DStorageErrorCode::Unsupported,
                             0, item.cancellation_tag, std::move(message));
@@ -7526,7 +7526,7 @@ const void *data = tex_src;
         }
     }
     // The stream lock is released before any user code runs: an error handler may
-    // call back into the extension (poll another stream, queue more work, ...)
+    // call back into the device (poll another stream, queue more work, ...)
     // without deadlocking against the stream that reported the failure.
     lck.unlock();
     _deliver_pending_errors();
@@ -7537,10 +7537,10 @@ const void *data = tex_src;
 // ---------------------------------------------------------------------------
 
 VkDStorageState::~VkDStorageState() noexcept {
-    // Custom streams are normally destroyed by the runtime `Stream` destructor
-    // (which calls `Device::destroy_stream`); ~Device has a safety net for any
-    // that survive.  Detach whatever is still registered, so a later
-    // `~VkDStorageStream` never calls back into this dead extension.  Holding
+    // DStorage streams are normally destroyed by `DStorageStream` (which calls
+    // `Device::destroy_dstorage_stream`); ~Device has a safety net for survivors.
+    // Detach whatever is still registered, so a later `~VkDStorageStream` never
+    // calls back into this dead device state. Holding
     // `_streams_mtx` across `detach_ext()` (which takes the stream's `_mtx`)
     // follows the `_streams_mtx` -> `_mtx` lock order; see `_streams_mtx`.
     std::lock_guard lck{_streams_mtx};

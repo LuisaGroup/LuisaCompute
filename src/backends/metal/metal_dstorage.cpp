@@ -634,9 +634,9 @@ DStorageCapabilities MetalDevice::query_dstorage_capabilities() const noexcept {
     DStorageCapabilities caps{};
     caps.supports_upload = true;
     caps.supported_compressions = 1u << static_cast<uint32_t>(DStorageCompression::None);
-    caps.hardware_direct_io = true;
-    caps.upload_hardware_direct_io = true;
-    caps.supports_multi_subresource = true;
+    // Preserve the old conservative capability report: MTLIO upload exists, but
+    // this mechanical migration does not newly advertise hardware-direct or
+    // multi-subresource routes that the former extension did not report.
     caps.file_offset_alignment = 1u;
     caps.upload_file_offset_alignment = 1u;
     caps.host_memory_alignment = 4096u;
@@ -645,10 +645,10 @@ DStorageCapabilities MetalDevice::query_dstorage_capabilities() const noexcept {
 }
 
 bool MetalDevice::configure_dstorage(const DStorageConfig &config) noexcept {
-    // MTLIO has no process-global configuration; record nothing and report that
-    // the request was accepted vacuously only when it asks for nothing new.
+    // MTLIO has no process-global configuration, so every configuration is
+    // vacuously accepted, matching the former extension's default.
     (void)config;
-    return false;
+    return true;
 }
 
 ResourceCreationInfo MetalDevice::create_dstorage_stream(const DStorageStreamOption &option) noexcept {
@@ -742,9 +742,9 @@ void MetalDevice::free_dstorage_host_memory(uint64_t handle) noexcept {
 
 void MetalDevice::set_dstorage_stream_error_callback(
     uint64_t stream_handle, DStorageErrorCallback callback) noexcept {
+    // The former Metal extension deliberately had a neutral no-op default.
     (void)stream_handle;
     (void)callback;
-    LUISA_NOT_IMPLEMENTED("Metal set_dstorage_stream_error_callback");
 }
 
 DStorageErrorRecord MetalDevice::poll_dstorage_stream_last_error(uint64_t stream_handle) noexcept {
@@ -754,10 +754,10 @@ DStorageErrorRecord MetalDevice::poll_dstorage_stream_last_error(uint64_t stream
 
 void MetalDevice::cancel_dstorage_stream_requests(
     uint64_t stream_handle, uint64_t mask, uint64_t value) noexcept {
+    // MTLIO exposes no matching cancellation route; retain the old neutral no-op.
     (void)stream_handle;
     (void)mask;
     (void)value;
-    LUISA_NOT_IMPLEMENTED("Metal cancel_dstorage_stream_requests");
 }
 
 DStorageQueueStatus MetalDevice::query_dstorage_stream_queue_status(uint64_t stream_handle) const noexcept {

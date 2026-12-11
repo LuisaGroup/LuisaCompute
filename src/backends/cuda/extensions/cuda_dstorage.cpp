@@ -969,8 +969,8 @@ void CUDADStorageState::compress(const void *data, size_t size_bytes,
 ResourceCreationInfo CUDADStorageState::create_stream_handle(const DStorageStreamOption &option) noexcept {
     // ---- direction and mode guard ----------------------------------------
     // `Device::create_dstorage_stream()` already runs the generic
-    // capability-aware check; the backend repeats it because validation is
-    // optional and a custom command UUID is rejected only at dispatch.
+    // capability-aware check; the backend repeats it because callers can reach
+    // DeviceInterface directly and validation is optional.
     if (!dstorage_is_known_stream_type(option.type)) {
         LUISA_WARNING_WITH_LOCATION(
             "CUDA DirectStorage rejects an unknown stream direction ({}).",
@@ -3285,7 +3285,16 @@ void CUDADevice::synchronize_dstorage_stream(uint64_t stream_handle) noexcept {
 }
 
 void CUDADevice::dispatch_dstorage(uint64_t stream_handle, DStorageCommandList &&list) noexcept {
-    reinterpret_cast<CUDADStorageStream *>(stream_handle)->dispatch_dstorage(std::move(list));
+    // Direct dispatch still executes CUDA driver calls. Keep the same context guard
+    // as ordinary dispatch, including on a dedicated or foreign-context thread.
+    with_handle([&] {
+        auto *stream = static_cast<CUDAStream *>(
+            reinterpret_cast<void *>(stream_handle));
+        LUISA_ASSERT(stream != nullptr && stream->is_dstorage_stream(),
+                     "dispatch_dstorage(0x{:x}): not a CUDA direct-storage stream.",
+                     stream_handle);
+        static_cast<CUDADStorageStream *>(stream)->dispatch_dstorage(std::move(list));
+    });
 }
 
 void CUDADevice::set_dstorage_stream_log_callback(

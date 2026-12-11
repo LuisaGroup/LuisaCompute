@@ -1,5 +1,5 @@
 // Direct-storage decompression integration test.
-// This test covers extension discovery, GDeflate-to-image decompression, and readback.
+// This test covers runtime capability discovery, GDeflate-to-image decompression, and readback.
 //
 // Two input modes:
 //   * `--input <file.gdeflate>` decompresses an externally produced file (the

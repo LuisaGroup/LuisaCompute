@@ -764,6 +764,8 @@ void Device::dispatch_dstorage(uint64_t stream_handle, DStorageCommandList &&lis
                                                  requires_tic, start_time);
         }
     }
+    // Do not let a synchronous completion observe an uninitialised start time.
+    if (start_time != nullptr) { *start_time = 0.0; }
     // Captures the *handle*, never the `Stream *`: the callback runs on a backend
     // completion thread that may outlive a destroyed stream, and
     // `sync_layer_by_handle` resolves (or skips) it under the stream lock.
@@ -773,15 +775,19 @@ void Device::dispatch_dstorage(uint64_t stream_handle, DStorageCommandList &&lis
             Stream::sync_layer_by_handle(stream_handle, executed_layer);
         });
     _native->dispatch_dstorage(stream_handle, std::move(list));
-    if (device_stats->stats_enabled) {
+    if (start_time != nullptr) {
+        // The completion callback also touches `clk` under this mutex. Serialize
+        // the tail with it, and use the captured pointer rather than re-reading
+        // the atomic enable flag after dispatch may have completed synchronously.
+        std::lock_guard lck{device_stats->mtx};
         // Events of a direct-storage list travel through `signal_event()`/
         // `wait_event()` (they are not list commands), so they are already
         // accounted there and must not be counted twice here.
         if (requires_tic) {
-            *start_time = 0;
+            *start_time = 0.0;
             device_stats->clk.tic();
         } else {
-            device_stats->clk.toc();
+            *start_time = device_stats->clk.toc();
         }
     }
 }

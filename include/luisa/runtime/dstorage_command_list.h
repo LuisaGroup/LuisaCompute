@@ -71,8 +71,8 @@ private:
 public:
     DStorageCommandList() noexcept = default;
     ~DStorageCommandList() noexcept;
-    DStorageCommandList(DStorageCommandList &&another) noexcept = default;
-    DStorageCommandList &operator=(DStorageCommandList &&) noexcept = default;
+    DStorageCommandList(DStorageCommandList &&another) noexcept;
+    DStorageCommandList &operator=(DStorageCommandList &&another) noexcept;
     DStorageCommandList &operator=(const DStorageCommandList &) = delete;
 
     void reserve(size_t command_size, size_t callback_size = 0u) noexcept;
@@ -81,11 +81,7 @@ public:
     /// `luisa/runtime/dstorage.h` return.  A null command is a no-op.
     template<typename T>
         requires detail::is_dstorage_command_v<T>
-    DStorageCommandList &operator<<(luisa::unique_ptr<T> &&cmd) noexcept {
-        _check_not_committed();
-        if (cmd != nullptr) { _commands.emplace_back(std::move(*cmd)); }
-        return *this;
-    }
+    DStorageCommandList &operator<<(luisa::unique_ptr<T> &&cmd) noexcept;
 
     /// Append an already-built variant value.
     DStorageCommandList &operator<<(DStorageCommand &&cmd) noexcept;
@@ -113,18 +109,16 @@ public:
     /// Move every command and callback of `cmdlist` into this list.  The
     /// variants own non-trivial state, so they are moved one by one.
     DStorageCommandList &add_range(DStorageCommandList &&cmdlist) noexcept;
-    DStorageCommandList &operator<<(DStorageCommandList &&cmdlist) noexcept {
-        return add_range(std::move(cmdlist));
-    }
+    DStorageCommandList &operator<<(DStorageCommandList &&cmdlist) noexcept;
 
     void clear() noexcept;
 
-    [[nodiscard]] auto commands() const noexcept { return luisa::span{_commands}; }
-    [[nodiscard]] auto callbacks() const noexcept { return luisa::span{_callbacks}; }
-    [[nodiscard]] auto size() const noexcept { return _commands.size(); }
-    [[nodiscard]] auto callback_count() const noexcept { return _callbacks.size(); }
-    [[nodiscard]] bool empty() const noexcept { return _commands.empty() && _callbacks.empty(); }
-    [[nodiscard]] bool committed() const noexcept { return _committed; }
+    [[nodiscard]] luisa::span<const DStorageCommand> commands() const noexcept;
+    [[nodiscard]] luisa::span<const luisa::move_only_function<void()>> callbacks() const noexcept;
+    [[nodiscard]] size_t size() const noexcept;
+    [[nodiscard]] size_t callback_count() const noexcept;
+    [[nodiscard]] bool empty() const noexcept;
+    [[nodiscard]] bool committed() const noexcept;
 
     /// Ownership transfer for a backend encoder.  The list stays alive through
     /// synchronous command encoding; native engines retain the referenced
@@ -142,5 +136,13 @@ struct LUISA_RUNTIME_API DStorageCommandListCommit {
     DStorageCommandList cmd_list;
     void operator()(DeviceInterface *device, uint64_t stream_handle) noexcept;
 };
+
+template<typename T>
+    requires detail::is_dstorage_command_v<T>
+DStorageCommandList &DStorageCommandList::operator<<(luisa::unique_ptr<T> &&cmd) noexcept {
+    _check_not_committed();
+    if (cmd != nullptr) { _commands.emplace_back(std::move(*cmd)); }
+    return *this;
+}
 
 }// namespace luisa::compute

@@ -336,6 +336,23 @@ void run_download_negative_case(Device &device, Device &ext,
         auto upload_stream = ext.create_dstorage_stream();
         if (!upload_stream) { LUISA_ERROR("negative case: no Upload stream."); }
         upload_stream << source_view.copy_to(file.view()) << synchronize();
+    } else if (case_name == "direct-read-on-download") {
+        // Bypass the frontend direction guard on purpose: the validation layer or
+        // native encoder must independently reject the same typed list.
+        auto file = ext.open_dstorage_file(input_path.string());
+        if (!file) { LUISA_ERROR("negative case: could not open its input file."); }
+        auto download_stream = ext.create_dstorage_stream(
+            DStorageStreamOption{.type = DStorageStreamType::Download});
+        DStorageCommandList list;
+        list << file.copy_to(source);
+        device.impl()->dispatch_dstorage(download_stream.handle(), std::move(list));
+    } else if (case_name == "direct-write-on-upload") {
+        auto file = ext.create_dstorage_file(output_path.string(), kSize);
+        if (!file) { LUISA_ERROR("negative case: could not create its output file."); }
+        auto upload_stream = ext.create_dstorage_stream();
+        DStorageCommandList list;
+        list << source_view.copy_to(file.view());
+        device.impl()->dispatch_dstorage(upload_stream.handle(), std::move(list));
     } else if (case_name == "unknown-direction") {
         // An out-of-range direction is rejected instead of degenerating into Upload.
         auto stream = ext.create_dstorage_stream(DStorageStreamOption{
@@ -434,11 +451,12 @@ void run_download_negative_case(Device &device, Device &ext,
                 case_name);
 }
 
-/// Documented diagnostic of one negative case, or `nullptr` when the case does not
-/// apply to this backend (the diagnostic text itself is layer- and backend-independent:
-/// every case below is rejected by the frontend before a backend or the validation
-/// layer sees the request).
-[[nodiscard]] const char *negative_expected_diagnostic(luisa::string_view case_name,
+/// Documented diagnostic of one negative case, or `nullptr` when it does not apply.
+/// Ordinary direction cases pin the frontend guard; `direct-*` cases deliberately
+/// bypass it so the validation layer and native encoders are tested independently.
+[[nodiscard]] const char *negative_expected_diagnostic(luisa::string_view backend,
+                                                      luisa::string_view case_name,
+                                                      bool validation,
                                                       const DStorageCapabilities &caps) noexcept {
     if (case_name == "read-on-download" || case_name == "write-on-upload") {
         if (!caps.supports_download) { return nullptr; }
@@ -450,6 +468,17 @@ void run_download_negative_case(Device &device, Device &ext,
         return case_name == "read-on-download"
                    ? "accepts write/write-batch requests only"
                    : "accepts read/read-batch requests only";
+    }
+    if (case_name == "direct-read-on-download") {
+        // Both the validation guard and every native encoder diagnose that reads
+        // require an Upload stream; this case deliberately bypasses the frontend.
+        return caps.supports_download ? "Upload stream" : nullptr;
+    }
+    if (case_name == "direct-write-on-upload") {
+        if (!caps.supports_download) { return nullptr; }
+        return backend == "dx" && !validation ?
+                   "DStorage write commands" :
+                   "Download stream";
     }
     if (case_name == "unknown-direction") {
         // `DStorageStreamOption::type` outside the enum is rejected while the stream
@@ -525,6 +554,8 @@ void test_negative_download_cases(Device &ext, luisa::string_view backend, bool 
     constexpr const char *kBothModeCases[] = {
         "read-on-download",
         "write-on-upload",
+        "direct-read-on-download",
+        "direct-write-on-upload",
         "unknown-direction",
     };
     // Cases rejected by the frontend guard / asserts: one run in the parent's mode.
@@ -549,15 +580,19 @@ void test_negative_download_cases(Device &ext, luisa::string_view backend, bool 
         auto const case_name = luisa::string_view{name};
         // `unknown-direction` needs no fixture at all: the frontend rejects the enum
         // before a stream is involved.
-        auto const usable = case_name == "write-on-upload" ? upload_available
-                          : case_name == "read-on-download" ? download_available
-                                                            : true;
+        auto const needs_upload = case_name == "write-on-upload" ||
+                                  case_name == "direct-write-on-upload";
+        auto const needs_download = case_name == "read-on-download" ||
+                                    case_name == "direct-read-on-download";
+        auto const usable = needs_upload ? upload_available :
+                            needs_download ? download_available :
+                                           true;
         if (!usable) {
             skipped += 2u;
             continue;
         }
         for (auto mode : {false, true}) {
-            if (auto expected = negative_expected_diagnostic(name, caps)) {
+            if (auto expected = negative_expected_diagnostic(backend, name, mode, caps)) {
                 expect(negative_case_rejected(backend, name, mode, expected))
                     << "a wrong-direction command must be rejected";
                 checked++;
@@ -583,7 +618,7 @@ void test_negative_download_cases(Device &ext, luisa::string_view backend, bool 
             skipped++;
             continue;
         }
-        if (auto expected = negative_expected_diagnostic(name, caps)) {
+        if (auto expected = negative_expected_diagnostic(backend, name, validation, caps)) {
             expect(negative_case_rejected(backend, name, validation, expected))
                 << "an unsupported or illegal request must be rejected";
             checked++;
@@ -1690,7 +1725,7 @@ void test_dx_async_file_io(Device &device, Device *ext,
         // the completions stay serialised behind the 150 ms gate, so the file
         // (and its publication) is provably incomplete for 12 * 150 ms while
         // the independent work of the other stream finishes.
-        constexpr auto kChunks = size_t{12u};
+        constexpr auto kChunks = size_t{12u};
         constexpr auto kSize = kChunks * kChunk;
         auto small_pattern = make_pattern(kSize, 0x1234abcdu);
         Buffer<float> small_buffer = device.create_buffer<float>(kSize / sizeof(float));
@@ -1725,21 +1760,12 @@ void test_dx_async_file_io(Device &device, Device *ext,
             auto slow_event = device.create_event();
             ScopedEventRetain slow_event_retain{slow_event};
             DStorageDeviceView slow_view{small_buffer};
-            auto t0 = std::chrono::steady_clock::now();
             slow << slow_view.copy_to(file.view()) << slow_event.signal();
-            auto t1 = std::chrono::steady_clock::now();
             auto slow_value = slow_event.last_fence();
             // Immediately after the dispatch (microseconds later) no chunk has
             // completed yet: the submission queued all 12 of them and every
             // completion is held back by 150 ms, one after another.
-            auto t2 = std::chrono::steady_clock::now();
-            auto snap = read_host_file(path);
-            auto t3 = std::chrono::steady_clock::now();
-            LUISA_INFO("DBG delay row: dispatch {} ms, read {} ms, equal={}",
-                       std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
-                       std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2).count(),
-                       bytes_equal(snap, small_pattern));
-            expect(!bytes_equal(snap, small_pattern))
+            expect(!bytes_equal(read_host_file(path), small_pattern))
                 << "the delayed file writes really are still pending";
             // Independent later work on another download stream: a raw host
             // destination (ring + memcpy) and an unrelated file write must not

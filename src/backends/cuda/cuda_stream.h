@@ -101,6 +101,9 @@ public:
     explicit CUDAStream(CUDADevice *device) noexcept;
     virtual ~CUDAStream() noexcept;
     [[nodiscard]] auto device() const noexcept { return _device; }
+    /// Internal type tag used by the direct device entry point before a checked
+    /// downcast; no RTTI or frontend Stream conversion is involved.
+    [[nodiscard]] virtual bool is_dstorage_stream() const noexcept { return false; }
     [[nodiscard]] auto handle() const noexcept { return _stream; }
     [[nodiscard]] auto upload_pool() noexcept { return &_upload_pool; }
     [[nodiscard]] auto download_pool() noexcept { return &_download_pool; }

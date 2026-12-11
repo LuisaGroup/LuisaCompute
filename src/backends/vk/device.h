@@ -887,9 +887,8 @@ public:
     // In-flight throttle switch of this device (`_inqueue_limit`): a replay
     // submission uses the same bound as an ordinary batch.
     [[nodiscard]] bool inqueue_limit() const noexcept { return _inqueue_limit; }
-    // Validated stream lookup by handle (plan P4 keeps the extension away from
-    // `reinterpret_cast<Stream *>`); `nullptr` for an unknown handle or for an
-    // extension-owned `CustomStream`.
+    // Validated stream lookup by handle; `nullptr` for an unknown handle or a
+    // native DStorage stream, which is deliberately not replay-recordable.
     [[nodiscard]] Stream *find_stream(uint64_t handle) noexcept;
     // Device-scoped Vulkan pipeline cache (plan P1.3). Every DSL shader
     // (compute, raster, ray tracing) creates its pipeline into this cache; the

@@ -49,10 +49,10 @@ public:
     /// Committed logical size.  Read-only handles keep it immutable; a writable
     /// handle advances it only through a contiguous growth commit.
     size_t size_bytes;
-    /// Access this handle was granted (authoritative, see `FileCreationInfo`).
+    /// Access this handle was granted (authoritative, see `DStorageFileCreationInfo`).
     DStorageFileAccess access{DStorageFileAccess::ReadOnly};
-    /// Owning extension (used to open the DirectStorage read handle of a
-    /// `ReadWrite` file lazily).  Set by the factory that creates the handle.
+    /// Owning device state (used to open the DirectStorage read handle of a
+    /// `ReadWrite` file lazily). Set by the factory that creates the handle.
     DxDStorageState *owner{nullptr};
     /// Native error code of the last failed positional read/write/metadata call.
     mutable std::atomic_uint32_t last_error{0u};
@@ -81,6 +81,10 @@ public:
         bool done{false};
         luisa::shared_ptr<DStorageFileControl> control;
         luisa::shared_ptr<DStorageAppendReceipt> receipt;
+        /// Set by the owning download publication after it retires queue accounting.
+        /// Shared with the operation so a cross-stream predecessor can publish this
+        /// receipt later without keeping the publication itself alive.
+        luisa::shared_ptr<std::atomic_bool> accounting_retired;
     };
     static constexpr uint64_t invalid_growth_sequence = std::numeric_limits<uint64_t>::max();
     /// Whether the lazy DirectStorage read handle of a writable file was already
@@ -89,14 +93,13 @@ public:
     size_t reserved_frontier{0u};
     std::atomic<size_t> committed_frontier{0u};
     luisa::vector<GrowthEntry> pending_growth;
-    /// Growth commits whose receipt publication is deferred to the *publication
-    /// tail* of the record that owns them (`publish_ready_receipts`, called by the
-    /// download engine from `finalize`).  `complete_growth` runs on an I/O worker,
-    /// i.e. before the stream can retire the request's queue accounting, so
-    /// publishing the completion token there would let a caller observe
-    /// `receipt->complete()` while `query_queue_status().pending_requests` still
-    /// counts the request.  Guarded by `growth_mtx`; the entries are appended in
-    /// commit order, so the publication keeps it.
+    /// Growth commits whose receipt publication is deferred until the publication
+    /// that owns each receipt has retired its queue accounting. `complete_growth`
+    /// runs on an I/O worker, before that retirement, so publishing immediately
+    /// would let a caller observe `receipt->complete()` while `pending_requests`
+    /// still counts the request. The per-entry flag is essential when several
+    /// streams grow one file: one publication must not complete another stream's
+    /// receipt. Guarded by `growth_mtx` and kept in commit order.
     luisa::vector<GrowthEntry> ready_receipts;
     uint64_t next_growth_sequence{0u};
     uint64_t next_commit_sequence{0u};
@@ -108,7 +111,7 @@ public:
     /// Shared completion-record service this handle writes through.  Resolved
     /// lazily on the first queued job (a download stream creates it), so an
     /// upload-only process never spawns I/O workers.  The handle keeps a *strong*
-    /// reference, so a file that outlives the extension (or an engine that is
+    /// reference, so a file that outlives the device state (or an engine that is
     /// still draining) can never call `associate`/`dissociate`/`issue_write` on a
     /// destroyed service.
     std::shared_ptr<DxFileIoService> io_service;
@@ -197,11 +200,12 @@ public:
     [[nodiscard]] uint64_t begin_growth(
         size_t frontier_bytes,
         luisa::shared_ptr<DStorageFileControl> control,
-        luisa::shared_ptr<DStorageAppendReceipt> receipt) noexcept;
+        luisa::shared_ptr<DStorageAppendReceipt> receipt,
+        luisa::shared_ptr<std::atomic_bool> accounting_retired) noexcept;
     void complete_growth(uint64_t sequence) noexcept;
-    /// Publish (in commit order) every growth receipt whose commit finished but
-    /// whose publication was deferred.  Called from the download engine's
-    /// publication tail, after the request's queue accounting was retired.
+    /// Publish every committed growth receipt whose own publication has retired
+    /// its queue accounting. Called from publication tails and from a later
+    /// cross-stream growth commit that makes an already-retired receipt ready.
     void publish_ready_receipts() noexcept;
     void report_growth_failure() noexcept;
     void growth_snapshot(size_t &committed_size_bytes,

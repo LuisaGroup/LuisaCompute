@@ -3842,7 +3842,7 @@ Device::~Device() {
     // pipeline cache, the BinaryIO and the logical device - is both sufficient and
     // the last point at which it is safe.
     shutdown_shader_compile_pool();
-    // Extension-owned streams must go first: their destructors synchronize and
+    // Native DStorage streams must go first: their destructors synchronize and
     // destroy the internal COPY stream they own, which needs both the logical
     // device and `_streams` to still be alive.
     {
@@ -4134,7 +4134,7 @@ void Device::destroy_bindless_array(uint64_t handle) noexcept {
 void Device::add_dstorage_stream(uint64_t handle, VkDStorageStream *stream) noexcept {
     std::lock_guard lck{_dstorage_stream_mtx};
     auto emplaced = _dstorage_streams.try_emplace(handle, stream).second;
-    LUISA_ASSERT(emplaced, "Duplicate Vulkan custom-stream handle registered.");
+            LUISA_ASSERT(emplaced, "Duplicate Vulkan direct-storage stream handle registered.");
 }
 VkDStorageStream *Device::find_dstorage_stream(uint64_t handle) noexcept {
     std::lock_guard lck{_dstorage_stream_mtx};
@@ -4164,9 +4164,9 @@ Stream *Device::find_stream(uint64_t handle) noexcept {
     if (handle == 0u) { return nullptr; }
     std::lock_guard lck{_stream_mtx};
     auto *stream = reinterpret_cast<Stream *>(handle);
-    // Only a handle the device really registered is returned: a public extension
-    // must not reinterpret an unchecked integer, and an extension-owned
-    // `CustomStream` is not a recordable stream.
+    // Only a handle the device really registered is returned: a caller must not
+    // reinterpret an unchecked integer, and a native DStorage stream is not a
+    // replay-recordable stream.
     for (auto *candidate : _streams) {
         if (candidate == stream) { return stream; }
     }

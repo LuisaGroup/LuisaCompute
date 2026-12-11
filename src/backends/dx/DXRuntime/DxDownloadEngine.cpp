@@ -254,6 +254,9 @@ struct DxdlOperation {
     DStorageFileImpl *file{nullptr};
     luisa::shared_ptr<DStorageFileControl> control;
     luisa::shared_ptr<DStorageAppendReceipt> receipt;
+    /// Shared with this append's file-growth entry. The publication sets it after
+    /// retiring queue accounting; only then may the receipt become observable.
+    luisa::shared_ptr<std::atomic_bool> accounting_retired;
     uint64_t cancellation_tag{0u};
     std::shared_ptr<DxdlFileRetain> file_retain;
     std::shared_ptr<DxdlHostRetain> host_retain;
@@ -2712,6 +2715,13 @@ void DxDownloadEngine::Impl::finalize(DxdlPublication &publication) noexcept {
     // an I/O worker, i.e. before the accounting above); publishing them here keeps
     // the token and the retired accounting coherent while the committed frontier
     // itself already advanced at commit time.
+    // Mark every operation before publishing any receipt: one publication may
+    // contain several appends to one file, and its accounting covers all of them.
+    for (auto &op : publication.ops) {
+        if (op != nullptr && op->accounting_retired != nullptr) {
+            op->accounting_retired->store(true, std::memory_order_release);
+        }
+    }
     for (auto &op : publication.ops) {
         if (op != nullptr && op->file != nullptr) { op->file->publish_ready_receipts(); }
     }
@@ -4370,8 +4380,10 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
             return false;
         }
         (void)append->receipt->set_reserved(reservation.offset_bytes);
+        auto accounting_retired = luisa::make_shared<std::atomic_bool>(false);
         auto sequence = file->begin_growth(reservation.frontier_after,
-                                           append->control, append->receipt);
+                                           append->control, append->receipt,
+                                           accounting_retired);
         if (sequence == DStorageFileImpl::invalid_growth_sequence) {
             file->report_growth_failure();
             (void)append->receipt->set_failed();
@@ -4384,6 +4396,7 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
         op->file = file;
         op->control = append->control;
         op->receipt = append->receipt;
+        op->accounting_retired = std::move(accounting_retired);
         op->cancellation_tag = cancellation_tag;
         batch.ops.emplace_back(op);
         op->file_retain = file_token;
@@ -4412,6 +4425,7 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
     size_t zero_offset = 0u;
     size_t zero_size = 0u;
     uint64_t growth_sequence = dxdl_no_sequence;
+    luisa::shared_ptr<std::atomic_bool> growth_accounting_retired;
     if (plan.grows) {
         auto append = luisa::get_if<DStorageWriteCommand::AppendFileDestination>(&destination);
         auto reservation = append != nullptr
@@ -4420,7 +4434,7 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
                                                              plan.data_size_bytes);
         if (!reservation.ok()) {
             if (receipt != nullptr) { (void)receipt->set_failed(); }
-            auto code = reservation.status == DStorageFileControl::Reservation::ResultCode::GrowthFailed
+            auto code = reservation.status == DStorageFileControl::Reservation::Status::GrowthFailed
                             ? DStorageErrorCode::IoError
                             : DStorageErrorCode::OutOfRange;
             impl.fail_request(code, static_cast<int64_t>(reservation.status),
@@ -4444,7 +4458,9 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
                               "request is rejected.");
             return false;
         }
-        growth_sequence = file->begin_growth(frontier, control, receipt);
+        growth_accounting_retired = luisa::make_shared<std::atomic_bool>(false);
+        growth_sequence = file->begin_growth(frontier, control, receipt,
+                                             growth_accounting_retired);
         if (growth_sequence == DStorageFileImpl::invalid_growth_sequence) {
             // The receipt is already `Reserved` at this point: it has to reach a
             // terminal state, or a caller polling it would wait forever.
@@ -4492,6 +4508,7 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
     op->file = file;
     op->control = control;
     op->receipt = receipt;
+    op->accounting_retired = std::move(growth_accounting_retired);
     op->cancellation_tag = cancellation_tag;
     batch.ops.emplace_back(op);
     op->file_retain = file_token;

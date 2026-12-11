@@ -20,9 +20,9 @@
 /// arithmetic, so a request is rejected here exactly like on CUDA/DX.
 #include <luisa/runtime/rhi/dstorage_write_plan.h>
 #include "device.h"
-// `CustomStream` uses the complete `lc::vk::Stream`/`Event` types (the internal
-// COPY stream is signalled/waited through them), not just the forward
-// declarations `device.h` carries.
+// The native DStorage stream uses the complete `lc::vk::Stream`/`Event` types
+// (its internal COPY stream is signalled/waited through them), not just the
+// forward declarations `device.h` carries.
 #include "stream.h"
 // Sparse downloads retain read-only residency leases in GPU-completion callbacks.
 #include "sparse_residency_registry.h"
@@ -91,9 +91,9 @@ public:
 
 /// A host range registered through `Device::pin_dstorage_memory()`.
 ///
-/// The handle the extension hands out is the address of one of these objects, so
-/// resolving a request is a single pointer dereference - no per-request hash-map
-/// lookup and no spin lock anywhere in the extension.
+/// The runtime handle is the address of one of these objects, so resolving a
+/// request is a single pointer dereference - no per-request hash-map lookup and
+/// no spin lock in the device state.
 class VkDStoragePinnedMemory {
     const std::byte *_host_ptr{nullptr};
     size_t _size_bytes{0u};
@@ -836,7 +836,7 @@ private:
     };
 
     Device *_device{nullptr};
-    /// Back-pointer to the owning extension, cleared by
+    /// Back-pointer to the owning device state, cleared by
     /// `VkDStorageState::~VkDStorageState` through `detach_ext()`.  Atomic because
     /// `~VkDStorageStream` reads it before taking any lock (see
     /// `VkDStorageState::_streams_mtx` for the lock ordering).
@@ -954,8 +954,8 @@ private:
     std::atomic<uint32_t> _pending_requests{0u};
     std::atomic<uint64_t> _pending_bytes{0u};
     // ---- direction and the download engine --------------------------------
-    /// A stream is created as exactly one direction; the other direction's command
-    /// UUIDs are rejected at dispatch before any work is recorded.
+    /// A stream is created as exactly one direction; a command of the other
+    /// direction is rejected at dispatch before any work is recorded.
     DStorageStreamType _type{DStorageStreamType::Upload};
     /// Selected download file I/O mode: `Auto` and `HostStaged` are the modes this
     /// backend can honour (`Native` is rejected at creation because Vulkan has no
@@ -1513,7 +1513,7 @@ public:
     /// `VkDStorageState` calls this before releasing an imported host range or
     /// mapped file whose VkBuffer may still source an in-flight direct copy.
     void drain_timeline() noexcept;
-    /// Clears the back-pointer to the extension (`~VkDStorageState`).  After this
+    /// Clears the back-pointer to the device state (`~VkDStorageState`). After this
     /// the destructor no longer calls `unregister_stream`.
     void detach_ext() noexcept;
 
@@ -1564,7 +1564,7 @@ class VkDStorageState final {
     luisa::spin_mutex _pool_mtx;
     /// The device-wide staging copy pool, created with the first DStorage stream
     /// and shared by all of them (`VkDStorageStream` keeps its own `shared_ptr`), so
-    /// destroying the extension before its streams can never dangle.
+    /// destroying the device state before its streams can never dangle.
     std::shared_ptr<vk_dstorage_detail::CopyWorkerPool> _copy_pool;
     /// Live streams, registered by `create_stream_handle` and unregistered at
     /// the very top of `~VkDStorageStream` (before it touches any of its own

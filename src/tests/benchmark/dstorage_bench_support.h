@@ -2,7 +2,7 @@
 //
 // Nothing in this header is part of the public DStorage contract: it only holds
 // the measurement plumbing the benchmark needs and that must stay out of the
-// extension header (which this file must never modify).
+// runtime headers.
 //
 //   * `ScopedEnvVar` arms a *backend diagnostic* environment variable exactly
 //     around one `Device::create_dstorage_stream()` call and restores the previous

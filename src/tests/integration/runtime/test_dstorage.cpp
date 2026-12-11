@@ -4,7 +4,7 @@
 // (real DirectStorage on DX, the host-staged fallback on VK, mapped files on
 // CUDA / MTLIO on Metal):
 //
-//   1. extension discovery + compression capability probe
+// 1. runtime capability discovery + compression capability probe
 //   2. file open/close, size round-trip, invalid path, zero-length subviews,
 //      non-ASCII (UTF-8) paths
 //   3. file -> buffer (exact bytes, sub-view, clamping, > staging-size split)
@@ -1167,34 +1167,23 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             luisa::vector<uint32_t> got_file(kLargeElems);
             luisa::vector<uint32_t> got_mem(kLargeElems);
 
-            LUISA_INFO("9b step 1");
             compute_stream << fill_shader(shared_buf, 0x55555555u, kSpinIters).dispatch(kLargeElems)
                            << evt.signal();
-            LUISA_INFO("9b step 2");
             dstream << evt.wait()
                     << file_a.copy_to(shared_buf)
                     << evt.signal();
-            LUISA_INFO("9b step 3");
             compute_stream << evt.wait()
                            << shared_buf.view().copy_to(out_file_buf.view())
                            << fill_shader(shared_buf, 0xaaaaaaaau, kSpinIters).dispatch(kLargeElems)
                            << evt.signal();
-            LUISA_INFO("9b step 4");
             dstream << evt.wait()
                     << pinned_b.copy_to(shared_buf)
                     << evt.signal();
-            LUISA_INFO("9b step 5a");
-            compute_stream << evt.wait();
-            LUISA_INFO("9b step 5b");
-            compute_stream << shared_buf.view().copy_to(out_mem_buf.view());
-            LUISA_INFO("9b step 5b1");
-            compute_stream << out_file_buf.copy_to(luisa::span{got_file});
-            LUISA_INFO("9b step 5b2");
-            compute_stream << out_mem_buf.copy_to(luisa::span{got_mem});
-            LUISA_INFO("9b step 5b3");
-            compute_stream << synchronize();
-            LUISA_INFO("9b step 5c");
-            LUISA_INFO("9b step 6");
+            compute_stream << evt.wait()
+                           << shared_buf.view().copy_to(out_mem_buf.view())
+                           << out_file_buf.copy_to(luisa::span{got_file})
+                           << out_mem_buf.copy_to(luisa::span{got_mem})
+                           << synchronize();
             expect(u32_equal(got_file, bytes_to_u32(pat_a), "event WAW file->buffer"))
                 << "dstream wait (file) must run after compute_stream fill_shader";
             expect(u32_equal(got_mem, bytes_to_u32(pat_b), "event WAW pinned->buffer"))

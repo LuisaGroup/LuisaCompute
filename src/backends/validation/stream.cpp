@@ -1251,7 +1251,6 @@ void Stream::dispatch(DeviceInterface *dev, CommandList &cmd_list) {
                     case to_underlying(CustomCommandUUID::RASTER_CLEAR_RENDER_TARGET):
                         Device::check_stream(handle(), StreamFunc::Graphics, custom_cmd->custom_cmd_uuid());
                         break;
-                        break;
                     case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL):
                         Device::check_stream(handle(), StreamFunc::Compute, custom_cmd->custom_cmd_uuid());
                         break;

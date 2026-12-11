@@ -708,8 +708,8 @@ private:
     std::atomic_uint32_t _pending_requests{0u};
     std::atomic_uint64_t _pending_bytes{0u};
     /// ---- direction and download engine -----------------------------------
-    /// A stream is created as exactly one direction; the other direction's
-    /// command UUIDs are rejected at dispatch before any work.
+    /// A stream is created as exactly one direction; a command of the other
+    /// direction is rejected at dispatch before any work.
     DStorageStreamType _type{DStorageStreamType::Upload};
     /// The bounded readback/output ring of a `Download` stream *and* the single
     /// worker that drains it; null on an `Upload` stream (whose file requests use
@@ -756,7 +756,8 @@ public:
     /// `HostStaged` stream.
     CUDADStorageStream(CUDADevice *device, const DStorageStreamOption &option,
                        uint32_t io_threads = 0u) noexcept;
-    ~CUDADStorageStream() noexcept;
+    ~CUDADStorageStream() noexcept override;
+    [[nodiscard]] bool is_dstorage_stream() const noexcept override { return true; }
     [[nodiscard]] auto type() const noexcept { return _type; }
     [[nodiscard]] bool is_download() const noexcept {
         return _type == DStorageStreamType::Download;
@@ -798,10 +799,10 @@ public:
         return _pending_requests.load(std::memory_order_relaxed);
     }
     /// Alias kept for the generic `CUDAStream` hook.
-    void drain_host_stages() noexcept { drain_download_stages(); }
+    void drain_host_stages() noexcept override { drain_download_stages(); }
     /// Conservative retirement guard for the ordinary host-download tracker.
     /// A completed CUDA stream does not imply that deferred raw/file stages ran.
-    [[nodiscard]] bool has_host_stages() const noexcept {
+    [[nodiscard]] bool has_host_stages() const noexcept override {
         return _download_engine != nullptr && _download_engine->has_pending();
     }
 
@@ -1251,12 +1252,19 @@ public:
         Compression algorithm,
         CompressionQuality quality = CompressionQuality::Default,
         uint32_t threads = 0u) noexcept {
+        (void)threads;
         if (algorithm == Compression::None) {
             return luisa::make_unique<CUDACopyDStorageCompressor>();
         }
-        if (algorithm == Compression::None) { return nullptr; }
+        auto index = luisa::to_underlying(algorithm);
+        if (index >= 32u ||
+            (query_capabilities().supported_compressions & (1u << index)) == 0u) {
+            return nullptr;
+        }
         // nvCOMP is the only native codec here and `compress()` is its single
-        // implementation, so every other algorithm uses the allocating default.
+        // implementation, so every advertised non-copy algorithm uses the
+        // allocating default. Unsupported codecs must return null, not a wrapper
+        // that fails only when first used.
         return luisa::make_unique<DefaultDStorageCompressor>(_device, algorithm, quality);
     }
 };
