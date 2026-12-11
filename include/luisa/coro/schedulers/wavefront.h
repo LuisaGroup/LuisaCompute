@@ -1057,7 +1057,7 @@ private:
                 std::getenv("LUISA_CORO_DISABLE_PACKED_SOA");
             const auto disable_packed =
                 disable_packed_env != nullptr &&
-                luisa::string_view{disable_packed_env} == "1";
+                disable_packed_env[0] == '1' && disable_packed_env[1] == '\0';
             if (disable_packed) {
                 _frame_layout = CoroFrameStorageLayout::make_runtime_soa(
                     coro.frame(), _config.thread_count);

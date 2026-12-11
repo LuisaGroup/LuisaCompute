@@ -30,6 +30,7 @@ public:
 class Pipeline final : public WavefrontCoroAuxiliaryWork<Buffer<uint>, Buffer<uint>> {
 private:
     uint _capacity;
+    bool _drain_before_consumer;
     Buffer<uint3> _items;
     Buffer<uint> _tokens;
     Buffer<uint> _free_slots;
@@ -51,8 +52,12 @@ public:
     mutable uint forced_dispatches{};
     std::array<uint64_t, 3u> executed{};
 
-    Pipeline(Device &device, uint capacity)
-        : _capacity{capacity},
+    bool drain_before(string_view continuation) const noexcept override {
+        return _drain_before_consumer && continuation == "main_after_publish";
+    }
+
+    Pipeline(Device &device, uint capacity, bool drain_before_consumer)
+        : _capacity{capacity}, _drain_before_consumer{drain_before_consumer},
           _items{device.create_buffer<uint3>(capacity)},
           _tokens{device.create_buffer<uint>(capacity)},
           _free_slots{device.create_buffer<uint>(capacity)},
@@ -193,11 +198,12 @@ int main(int argc, char *argv[]) {
         auto &device = dc.device;
         auto stream = device.create_stream();
         for (auto soa : {false, true}) {
-            for (auto mode = 0u; mode < 6u; ++mode) {
+            for (auto mode = 0u; mode < 8u; ++mode) {
                 auto annotated = mode >= 3u;
                 auto visits = device.create_buffer<uint>(N * 3u);
                 auto diagnostics = device.create_buffer<uint>(N + 2u);
-                auto work = luisa::make_shared<Pipeline>(device, capacity);
+                const bool drain_before_consumer = mode >= 6u;
+                auto work = luisa::make_shared<Pipeline>(device, capacity, drain_before_consumer);
                 auto coro = Coroutine<void(Buffer<uint>, Buffer<uint>)>(
                     [work, capacity, annotated](BufferUInt, BufferUInt diagnostics) {
                         auto id = dispatch_x();
@@ -246,7 +252,11 @@ int main(int argc, char *argv[]) {
                            << diagnostics.copy_to(span{host_diagnostics})
                            << synchronize();
                     expect(host_diagnostics[0] == 0u) << "no overflow or overwritten payload";
-                    expect(host_diagnostics[1] != 0u) << "main can resume with live side work";
+                    if (drain_before_consumer) {
+                        expect(host_diagnostics[1] == 0u) << "consumer observed live auxiliary work";
+                    } else {
+                        expect(host_diagnostics[1] != 0u) << "main can resume with live side work";
+                    }
                     std::array<uint64_t, 3u> expected{};
                     for (auto i = 0u; i < N; ++i) {
                         const std::array<uint, 3u> counts{

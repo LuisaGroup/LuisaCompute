@@ -958,12 +958,12 @@ void CUDADStorageExt::compress(const void *data, size_t size_bytes,
         default:
             LUISA_ERROR_WITH_LOCATION(
                 "Unsupported compression algorithm: {}",
-                to_string(algorithm));
+                luisa::to_string(algorithm));
     }
 
     auto ratio = static_cast<double>(result.size()) / static_cast<double>(size_bytes);
     LUISA_VERBOSE("Compressed {}B to {}B (ratio = {}) with {} in {} ms.",
-                  size_bytes, result.size(), ratio, to_string(algorithm), clk.toc());
+                  size_bytes, result.size(), ratio, luisa::to_string(algorithm), clk.toc());
 }
 
 ResourceCreationInfo CUDADStorageExt::create_stream_handle(const DStorageStreamOption &option) noexcept {
@@ -1026,7 +1026,7 @@ ResourceCreationInfo CUDADStorageExt::create_stream_handle(const DStorageStreamO
     // per-source queue to split, unlike DirectStorage).
     LUISA_INFO("CUDA DStorage {} stream created with source = {}.",
                dstorage_stream_type_name(option.type),
-               to_string(option.source));
+               luisa::to_string(option.source));
     auto p = _device->with_handle([this, &option, io_threads = _io_threads] {
         // `CUDADStorageStream` is a plain `CUDAStream` (nvCOMP-capable when the
         // backend is built with it) with the Phase-3 error/backlog state on top.
