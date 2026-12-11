@@ -1,1 +1,0 @@
-[2026-12-11 05:32:58.276] [console] [warning] --download-file-io native cannot be measured: no backend of this SDK reports DStorageCapabilities::supports_native_file_download, so the forced Native download stream would be rejected by create_stream(). Use auto or host-staged.

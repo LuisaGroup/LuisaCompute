@@ -1,5 +1,0 @@
-[2026-12-11 05:32:13.095] [console] [warning] open_file('output.bin') requested WriteOnly access, but this backend only opens files read-only; the open is rejected instead of being downgraded. [include\luisa/backends/ext/dstorage_ext_interface.h:1134]
-[2026-12-11 05:32:13.095] [console] [warning] open_file('output.bin') requested ReadWrite access, but this backend only opens files read-only; the open is rejected instead of being downgraded. [include\luisa/backends/ext/dstorage_ext_interface.h:1134]
-[2026-12-11 05:32:13.095] [console] [warning] create_file('output.bin', 0) is not implemented by this backend; no file was created. [include\luisa/backends/ext/dstorage_ext_interface.h:1168]
-[2026-12-11 05:32:13.095] [console] [warning] create_file('output.bin', 16) is not implemented by this backend; no file was created. [include\luisa/backends/ext/dstorage_ext_interface.h:1168]
-[32mSuite 'global': all tests passed[0m (2099 asserts in 21 tests)
