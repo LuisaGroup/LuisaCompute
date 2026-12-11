@@ -1930,7 +1930,7 @@ void CUDACommandEncoder::_encode_dstorage_write(
             dstorage_write_reject(
                 dstream, DStorageErrorCode::Unsupported, cancellation_tag,
                 luisa::format("DStorage write reservation failed ({}).",
-                              reservation.status == DStorageFileControl::Reservation::Status::GrowthFailed ? "GrowthFailed" : "Overflow"),
+                              reservation.status == DStorageFileControl::Reservation::ResultCode::GrowthFailed ? "GrowthFailed" : "Overflow"),
                 true);
             return;
         }

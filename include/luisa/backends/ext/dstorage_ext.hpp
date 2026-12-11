@@ -63,7 +63,7 @@ class DStorageFileControl {
 public:
     /// Outcome of one reservation transaction.
     struct Reservation {
-        enum class Status : uint8_t {
+        enum class ResultCode : uint8_t {
             Ok = 0,
             /// A previous growth/append operation of this handle failed; the
             /// handle is poisoned for further growth (fixed overwrites below the
@@ -73,7 +73,7 @@ public:
             Overflow = 2,
         };
 
-        Status status{Status::Ok};
+        ResultCode status{ResultCode::Ok};
         /// Data offset the operation writes to (the assigned offset for an
         /// append).
         size_t offset_bytes{0u};
@@ -84,7 +84,7 @@ public:
         /// End of the actual data range (`offset + required bytes`).
         size_t data_end_bytes{0u};
 
-        [[nodiscard]] bool ok() const noexcept { return status == Status::Ok; }
+        [[nodiscard]] bool ok() const noexcept { return status == ResultCode::Ok; }
         /// Whether this reservation exposed new bytes (and therefore owns a
         /// zero-fill gap).
         [[nodiscard]] bool extends_frontier() const noexcept {
@@ -199,7 +199,7 @@ private:
                                        bool append) noexcept {
         Reservation reservation{};
         if (growth_failed()) {
-            reservation.status = Reservation::Status::GrowthFailed;
+            reservation.status = Reservation::ResultCode::GrowthFailed;
             return reservation;
         }
         auto old = _reserved_size.load(std::memory_order_acquire);
@@ -208,7 +208,7 @@ private:
             // there; a positioned grow keeps the caller's offset.
             auto begin = append ? old : offset_bytes;
             if (begin > std::numeric_limits<size_t>::max() - required_bytes) {
-                reservation.status = Reservation::Status::Overflow;
+                reservation.status = Reservation::ResultCode::Overflow;
                 return reservation;
             }
             auto data_end = begin + required_bytes;
@@ -216,7 +216,7 @@ private:
             if (_reserved_size.compare_exchange_weak(old, frontier,
                                                      std::memory_order_acq_rel,
                                                      std::memory_order_acquire)) {
-                reservation.status = Reservation::Status::Ok;
+                reservation.status = Reservation::ResultCode::Ok;
                 reservation.offset_bytes = begin;
                 reservation.previous_reserved_size = old;
                 reservation.frontier_after = frontier;
