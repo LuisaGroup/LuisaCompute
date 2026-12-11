@@ -68,6 +68,9 @@ jobs:
         with:
           cuda: 12.8.1
           sub-packages: '[ "cudart", "nvrtc", "nvrtc_dev", "nvjitlink", "nvcc", "nvtx" ]'
+      - name: Ensure unzip for Vulkan SDK setup
+        shell: bash
+        run: bash scripts/ci/ensure-windows-unzip.sh
       - name: "Setup Vulkan"
         uses: johnnynunez/setup-vulkan-sdk@v1
         with:

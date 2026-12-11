@@ -178,6 +178,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Ensure unzip for Vulkan SDK setup
+        shell: bash
+        run: bash scripts/ci/ensure-windows-unzip.sh
       - name: "Setup Vulkan SDK"
         uses: johnnynunez/setup-vulkan-sdk@v1
         with:

@@ -137,6 +137,10 @@ jobs:
           key: windows-backend-deps-${{ hashFiles('scripts/ci/prepare-windows-backends.ps1') }}
       - name: Prepare pinned official LLVM/HIP, Embree and TBB packages
         run: ./scripts/ci/prepare-windows-backends.ps1
+      - name: Ensure unzip for Vulkan SDK setup
+        if: inputs.vulkan
+        shell: bash
+        run: bash scripts/ci/ensure-windows-unzip.sh
       - name: Prepare Vulkan SDK
         if: inputs.vulkan
         uses: johnnynunez/setup-vulkan-sdk@v1
