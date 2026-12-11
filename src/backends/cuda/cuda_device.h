@@ -223,6 +223,7 @@ public:
     [[nodiscard]] auto bindless_array_update_function() const noexcept { return _bindless_array_update_function; }
     [[nodiscard]] CUdeviceptr allocate_sampler_table() noexcept;
     void deallocate_sampler_table(CUdeviceptr ptr) noexcept;
+    [[nodiscard]] bool use_relocatable_ptx(luisa::string_view ptx) const noexcept;
     [[nodiscard]] auto cudadevrt_library() const noexcept { return luisa::string_view{_cudadevrt_library}; }
     [[nodiscard]] auto compiler() const noexcept { return _compiler.get(); }
     // Whether this device answers ray tracing with the software fallback (and

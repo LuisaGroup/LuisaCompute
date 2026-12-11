@@ -47,9 +47,14 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
-
+// Vulkan with the Xlib platform header already has an object-like Status
+// macro. Model it here without adding an X11 dependency to this host-only test.
+#pragma push_macro("Status")
+#undef Status
+#define Status int
 #include <luisa/runtime/dstorage.h>
 #include "mock_dstorage_device.h"
+#pragma pop_macro("Status")
 #include <luisa/backends/ext/registry.h>
 
 using namespace boost::ut;
@@ -641,7 +646,7 @@ int main(int argc, char *argv[]) {
         auto overflow = file.reserve_positioned(
             std::numeric_limits<size_t>::max() - 1u, 8u);
         expect(!overflow.ok());
-        expect(overflow.status == DStorageFileControl::Reservation::Status::Overflow);
+        expect(overflow.status == DStorageFileControl::Reservation::ResultCode::Overflow);
         expect(eq(file.reserved_size(), 0u));
         auto append_overflow = file.reserve_append(std::numeric_limits<size_t>::max());
         expect(append_overflow.ok());
@@ -655,7 +660,7 @@ int main(int argc, char *argv[]) {
         // Subsequent growth fails closed ...
         auto poisoned = failing.reserve_positioned(8u, 4u);
         expect(!poisoned.ok());
-        expect(poisoned.status == DStorageFileControl::Reservation::Status::GrowthFailed);
+        expect(poisoned.status == DStorageFileControl::Reservation::ResultCode::GrowthFailed);
         expect(!failing.reserve_append(4u).ok());
         expect(eq(failing.reserved_size(), 4u));
         expect(eq(failing.committed_size(), 4u));

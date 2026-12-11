@@ -1147,7 +1147,7 @@ void CUDACommandEncoder::_encode_dstorage_read(
                         "to the mmap path): either read the file uncompressed through "
                         "DStorageUploadFileIOMode::HostStaged, or keep the file mapped "
                         "(Auto) so its registration can feed the decompressor.",
-                        to_string(compression),
+                        luisa::to_string(compression),
                         dstream->upload_host_staged() ?
                             "this stream forces DStorageUploadFileIOMode::HostStaged, "
                             "whose ring is a plain host-to-device staging route with no "
@@ -1285,12 +1285,12 @@ void CUDACommandEncoder::_encode_dstorage_read(
                     static_cast<int64_t>(luisa::to_underlying(compression)),
                     cancellation_tag,
                     luisa::format("Unsupported DStorage compression method {}.",
-                                  to_string(compression)));
+                                  luisa::to_string(compression)));
                 break;
             }
             LUISA_ERROR_WITH_LOCATION(
                 "Unsupported DStorage compression method {}.",
-                to_string(compression));
+                luisa::to_string(compression));
 #endif
     }
 }
@@ -1926,7 +1926,7 @@ void CUDACommandEncoder::_encode_dstorage_write(
             dstorage_write_reject(
                 dstream, DStorageErrorCode::Unsupported, cancellation_tag,
                 luisa::format("DStorage write reservation failed ({}).",
-                              reservation.status == DStorageFileControl::Reservation::Status::GrowthFailed ? "GrowthFailed" : "Overflow"),
+                              reservation.status == DStorageFileControl::Reservation::ResultCode::GrowthFailed ? "GrowthFailed" : "Overflow"),
                 true);
             return;
         }

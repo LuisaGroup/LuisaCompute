@@ -550,6 +550,11 @@ namespace cuda_device_detail_pdl {
 
 }// namespace cuda_device_detail_pdl
 
+bool CUDADevice::use_relocatable_ptx(luisa::string_view ptx) const noexcept {
+    auto config = static_cast<const CUDADeviceConfigExt *>(_device_config_ext.get());
+    return config != nullptr && config->use_relocatable_ptx(ptx);
+}
+
 CUDADevice::CUDADevice(Context &&ctx, size_t device_id,
                        const BinaryIO *io, bool use_lmdb,
                        luisa::unique_ptr<DeviceConfigExt> device_config_ext,

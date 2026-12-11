@@ -6145,7 +6145,7 @@ void VkDStorageStream::_dispatch_download(DStorageCommandList &&list) noexcept {
                         file->path(), static_cast<uint32_t>(reservation.status));
                     if (_has_error_handler.load(std::memory_order_acquire)) {
                         _report_error_locked(
-                            reservation.status == DStorageFileControl::Reservation::Status::Overflow
+                            reservation.status == DStorageFileControl::Reservation::ResultCode::Overflow
                                 ? DStorageErrorCode::OutOfRange
                                 : DStorageErrorCode::Unsupported,
                             0, item.cancellation_tag, std::move(message));

@@ -16,6 +16,8 @@
 
 namespace luisa::compute::cuda {
 
+void flush_diagnostic_launch_trace(CUstream stream) noexcept;
+
 class StreamCallbackSemaphoreUpdate final {
 
 private:
@@ -253,6 +255,7 @@ CUDAStream::~CUDAStream() noexcept {
     _callback_cv.notify_one();
     // wait for the stream to finish
     LUISA_CHECK_CUDA(cuStreamSynchronize(_stream));
+    flush_diagnostic_launch_trace(_stream);
     _reclaim_staging(true);
     _drain_deferred_downloads_after_sync(std::numeric_limits<uint64_t>::max());
     // wait for the callback thread to stop
@@ -268,6 +271,7 @@ void CUDAStream::synchronize() noexcept {
     auto ticket = _current_ticket.load();
     auto dl_seq = _host_download_seq.load(std::memory_order_acquire);
     LUISA_CHECK_CUDA(cuStreamSynchronize(_stream));
+    flush_diagnostic_launch_trace(_stream);
     // A drained stream holds no predecessor at all: whatever the next launch
     // enters is not the kernel that just retired.
     clear_pdl_predecessor();

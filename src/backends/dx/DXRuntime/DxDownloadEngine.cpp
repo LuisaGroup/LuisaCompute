@@ -4420,7 +4420,7 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
                                                              plan.data_size_bytes);
         if (!reservation.ok()) {
             if (receipt != nullptr) { (void)receipt->set_failed(); }
-            auto code = reservation.status == DStorageFileControl::Reservation::Status::GrowthFailed
+            auto code = reservation.status == DStorageFileControl::Reservation::ResultCode::GrowthFailed
                             ? DStorageErrorCode::IoError
                             : DStorageErrorCode::OutOfRange;
             impl.fail_request(code, static_cast<int64_t>(reservation.status),
