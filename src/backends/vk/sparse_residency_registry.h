@@ -74,6 +74,8 @@ struct SparseResidencyMapping {
 [[nodiscard]] const char *sparse_residency_registry_status_name(
     SparseResidencyRegistryStatus status) noexcept;
 
+class SparseResidencyRegistry;
+
 /// A read-only residency *lease* of one image box.
 ///
 /// A sparse-tile download proves its tiles are mapped at submission time, but the GPU
