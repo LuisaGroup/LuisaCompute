@@ -66,6 +66,7 @@
 #include <luisa/xir/passes/unused_callable_removal.h>
 #include <luisa/xir/translators/xir2ast.h>
 #include <luisa/xir/metadata/no_inline.h>
+#include <luisa/xir/metadata/curve_basis.h>
 #include <luisa/xir/translators/coro_xir2ast.h>
 #include <luisa/xir/verifier.h>
 
@@ -1192,11 +1193,17 @@ private:
             args.emplace_back(
                 _current_builder()->literal(Type::of<uint32_t>(), 1u));
         }
-        auto call = _current_builder()->call(
+        auto builder = _current_builder();
+        auto bases = CurveBasisSet::make_none();
+        if (auto metadata = inst->find_metadata<CurveBasisMD>()) {
+            bases = metadata->curve_basis_set();
+            builder->mark_required_curve_basis_set(bases);
+        }
+        auto call = builder->call(
             inst->type(),
             detail::xir2ast_resource_query_op(
                 inst->op(), inst->bindless_access()),
-            args);
+            args, bases);
         if (_is_ray_query_creation_op(inst->op()) || inst->type() == nullptr ||
             inst->use_list().empty()) {
             return call;

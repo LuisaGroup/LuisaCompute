@@ -31,6 +31,10 @@ public:
     // default behaviour is unchanged.
     [[nodiscard]] virtual bool use_fallback_rtx() const noexcept { return false; }
 
+    // Select separate PTX assembly and driver linking for a self-contained module.
+    // Called only when this optional toolchain is present in the backend.
+    [[nodiscard]] virtual bool use_relocatable_ptx(luisa::string_view ptx) const noexcept { return false; }
+
     // Enable cudadevrt linking for indirect dispatch and device-side graphs.
     // Disable it for plain compute kernels imported through
     // VK_NV_cuda_kernel_launch: those drivers expect self-contained plain PTX,

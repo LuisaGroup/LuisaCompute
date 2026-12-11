@@ -123,6 +123,12 @@ struct WavefrontCoroSchedulerConfig {
     // coherent dispatch, unless refill is needed. Kept last for positional
     // aggregate source compatibility.
     luisa::vector<luisa::string> collect_continuations;
+    // A zero limit inherits the scheduler shader option. Names may match multiple nodes.
+    luisa::vector<std::pair<luisa::string, uint>> continuation_register_limits;
+    bool aggregate_raytracing_resume_counts = true;
+    // Repack a sparse resume range when its live fraction falls below 1/divisor.
+    // Zero uses the standard drain-tail compaction policy.
+    uint resume_compaction_divisor = 0u;
 };
 
 /// Host-observed work executed by one coroutine graph node during the most
@@ -1283,9 +1289,8 @@ private:
             return candidates;
         };
         auto emit_fused_resume_counts =
-            [resume_count_buffer, queue_count = _queue_count,
-             warp_aggregate_counts](UInt next,
-                                    const luisa::vector<uint> &candidates) noexcept {
+            [resume_count_buffer, queue_count = _queue_count](UInt next,
+                const luisa::vector<uint> &candidates, bool warp_aggregate_counts) noexcept {
                 if (candidates.empty()) { return; }
                 auto resume_count = Expr<Buffer<uint>>{*resume_count_buffer};
                 if (warp_aggregate_counts) {
@@ -1358,6 +1363,7 @@ private:
                               execution_block_size = _continuation_block_sizes[0u],
                               token_to_index, fuse_continuation_counts,
                               entry_candidates = std::move(entry_candidates),
+                              aggregate = warp_aggregate_counts && (_config.aggregate_raytracing_resume_counts || !entry_sub.function().requires_raytracing()),
                               emit_fused_resume_counts](
                                  UInt frame_capacity,
                                  BufferUInt resume_index,
@@ -1408,7 +1414,7 @@ private:
                     };
                 }
                 if (fuse_continuation_counts) {
-                    emit_fused_resume_counts(next, entry_candidates);
+                    emit_fused_resume_counts(next, entry_candidates, aggregate);
                 }
             };
             enqueue_compile(
@@ -1435,6 +1441,7 @@ private:
                                has_extensions = !_extension_stages.empty(),
                                total_token_count = _total_token_count,
                                cont_candidates = std::move(cont_candidates),
+                               aggregate = warp_aggregate_counts && (_config.aggregate_raytracing_resume_counts || !cont_sub.function().requires_raytracing()),
                                emit_fused_resume_counts](
                                   UInt frame_capacity,
                                   BufferUInt resume_index,
@@ -1511,12 +1518,19 @@ private:
                     };
                 }
                 if (fuse_continuation_counts) {
-                    emit_fused_resume_counts(next, cont_candidates);
+                    emit_fused_resume_counts(next, cont_candidates, aggregate);
                 }
             };
             auto option = detail::coro_scheduler_shader_option(
                 _config.shader_option,
                 luisa::format("wavefront_resume_{}", i));
+            for (const auto &[name, limit] : _config.continuation_register_limits) {
+                if (name == coro.graph().node(i).name && limit != 0u) {
+                    LUISA_ASSERT(limit <= 255u, "Invalid register limit for '{}'.", name);
+                    option.max_registers = limit;
+                    break;
+                }
+            }
             auto stage = luisa::format("wavefront_resume_{}/{}", i,
                                        coro.graph().node(i).name);
             enqueue_compile(
@@ -3085,12 +3099,24 @@ private:
             return std::find(targets.begin(), targets.end(),
                              static_cast<uint>(dst_cont)) != targets.end();
         };
+        // A consumer must observe all results published by its declared queues.
+        // Speculative multi-queue execution cannot establish this ordering.
+        luisa::vector<luisa::vector<size_t>> drain_dependencies(nc);
+        bool has_drain_dependencies = false;
+        for (size_t c = 1u; c < nc; ++c) {
+            for (size_t a = 0u; a < _auxiliary_work.size(); ++a) {
+                if (_auxiliary_work[a].work->drain_before(_last_dispatch_stats.continuations[c].name)) {
+                    drain_dependencies[c].push_back(a);
+                    has_drain_dependencies = true;
+                }
+            }
+        }
         auto queue_is_batchable_main = [&](size_t q) noexcept -> bool {
             if (q < 1u || q >= nq || _host_count[q] == 0u) { return false; }
             if (q < _queue_deferred.size() && _queue_deferred[q] != 0u) { return false; }
             if (is_queue_async_unavailable(q)) { return false; }
             const auto owner = queue_owner(q);
-            if (owner >= nc || logical_members[owner] != 1u) { return false; }
+            if (owner >= nc || logical_members[owner] != 1u || !drain_dependencies[owner].empty()) { return false; }
             if (_has_hint_sort && owner < _have_hint.size() && _have_hint[owner]) {
                 return false;
             }
@@ -3109,7 +3135,7 @@ private:
             return true;
         };
         bool tail_unroll_graph_eligible =
-            _tail_unroll_supported &&
+            !has_drain_dependencies && _tail_unroll_supported &&
             tail_unroll_threshold != 0u &&
             _config.largest_continuation_first &&
             _config.incremental_continuation_counts &&
@@ -4504,6 +4530,15 @@ private:
             auto forced_auxiliary = _auxiliary_work.size();
             auto forced_auxiliary_stage = 0u;
             auto forced_auxiliary_count = 0u;
+            if (selected_continuation < nc) {
+                for (auto a : drain_dependencies[selected_continuation]) {
+                    auto count = _auxiliary_work[a].work->host_count();
+                    if (count > forced_auxiliary_count) {
+                        forced_auxiliary = a;
+                        forced_auxiliary_count = count;
+                    }
+                }
+            }
             luisa::vector<uint8_t> aux_prepared(_auxiliary_work.size(), 0u);
             auto ensure_aux_prepared = [&](size_t a) noexcept -> uint64_t {
                 auto &registered = _auxiliary_work[a];
@@ -4646,21 +4681,17 @@ private:
             auto should_refill =
                 active_count == 0u ||
                 (active_count < refill_threshold && !deferred_backpressure);
-            // Drain-tail compaction: once all paths have been generated, shrink a
-            // sparse active prefix ([0, scan_count) when <= 25% occupied) down to
-            // [0, active_count) so subsequent incremental gathers scan only live frames.
-            if (_config.frame_buffer_compaction &&
-                _config.incremental_continuation_counts &&
-                dispatch_counter == N &&
-                in_flight_async_count == 0u &&
-                active_count > 0u &&
-                ((scan_count >= 16384u && active_count * 4u <= scan_count) ||
-                 (tail_unroll_graph_eligible &&
-                  N > effective_tail_threshold &&
-                  max_active_count > effective_tail_threshold &&
-                  active_count <= effective_tail_threshold &&
-                  scan_count > 2048u &&
-                  active_count * 2u < scan_count))) {
+            const bool compact_for_resume = _config.resume_compaction_divisor >= 2u &&
+                dispatch_auxiliary == _auxiliary_work.size() &&
+                !(should_refill && refill_aligned && dispatch_counter < N) &&
+                active_count <= scan_count / _config.resume_compaction_divisor;
+            const bool compact_for_tail = dispatch_counter == N &&
+                ((scan_count >= 16384u && active_count <= scan_count / 4u) ||
+                 (tail_unroll_graph_eligible && N > effective_tail_threshold &&
+                  max_active_count > effective_tail_threshold && active_count <= effective_tail_threshold &&
+                  scan_count > 2048u && active_count * 2u < scan_count));
+            if (_config.frame_buffer_compaction && _config.incremental_continuation_counts &&
+                in_flight_async_count == 0u && active_count != 0u && (compact_for_resume || compact_for_tail)) {
                 auto tail_holes_slot = global_count_slot;
                 global_count_slot ^= 1u;
                 auto gather_threads = _gather_selected_4x ?
@@ -5321,7 +5352,7 @@ private:
                         main_counts_dirty = false;
                     } else {
                         const bool can_post_batch_chain =
-                            post_batch_chain_enabled &&
+                            !has_drain_dependencies && post_batch_chain_enabled &&
                             _tail_unroll_supported &&
                             !verify_queues &&
                             in_flight_async_count == 0u &&
@@ -6060,25 +6091,17 @@ public:
                 "Wavefront auxiliary producer '{}' for queue '{}' must "
                 "have a positive emission bound.",
                 producer.continuation, registered.work->name());
-            auto node_index =
-                _last_dispatch_stats.continuations.size();
-            for (size_t i = 1u;
-                 i < _last_dispatch_stats.continuations.size(); ++i) {
-                if (_last_dispatch_stats.continuations[i].name ==
-                    producer.continuation) {
-                    node_index = i;
-                    break;
+            bool matched = false;
+            for (size_t i = 1u; i < _last_dispatch_stats.continuations.size(); ++i) {
+                if (_last_dispatch_stats.continuations[i].name == producer.continuation) {
+                    LUISA_ASSERT(registered.max_emitted_per_continuation[i] == 0u,
+                                 "Wavefront auxiliary queue '{}' repeats producer '{}'.",
+                                 registered.work->name(), producer.continuation);
+                    registered.max_emitted_per_continuation[i] = producer.max_emitted_per_invocation;
+                    matched = true;
                 }
             }
-            LUISA_ASSERT(
-                node_index < _last_dispatch_stats.continuations.size(),
-                "Wavefront auxiliary producer '{}' for queue '{}' does "
-                "not name a non-entry coroutine continuation.",
-                producer.continuation, registered.work->name());
-            LUISA_ASSERT(
-                registered.max_emitted_per_continuation[node_index] == 0u,
-                "Wavefront auxiliary queue '{}' repeats producer '{}'.",
-                registered.work->name(), producer.continuation);
+            LUISA_ASSERT(matched, "Unknown auxiliary producer '{}'.", producer.continuation);
             auto maximum_full_queue_emission =
                 static_cast<uint64_t>(_config.thread_count) *
                 producer.max_emitted_per_invocation;
@@ -6091,8 +6114,6 @@ public:
                 "the proven full-queue emission bound {} from '{}'.",
                 registered.work->name(), registered.work->capacity(),
                 maximum_full_queue_emission, producer.continuation);
-            registered.max_emitted_per_continuation[node_index] =
-                producer.max_emitted_per_invocation;
         }
         LUISA_ASSERT(
             !registered.work->producers().empty(),

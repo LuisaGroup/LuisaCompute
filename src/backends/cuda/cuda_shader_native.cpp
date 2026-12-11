@@ -1,7 +1,14 @@
+#include <unordered_set>
 #include <luisa/runtime/rhi/command.h>
 #include <luisa/core/binary_io.h>
 #include <luisa/core/stl/hash.h>
 #include <luisa/core/stl/string.h>
+
+#if LUISA_CUDA_RELOCATABLE_PTX
+#include <chrono>
+#include <cstdlib>
+#include <nvPTXCompiler.h>
+#endif
 
 #include "cuda_error.h"
 #include "cuda_device.h"
@@ -54,6 +61,68 @@ namespace cuda_shader_native_detail {
         shared_memory_bytes, stream, arguments, nullptr);
 }
 
+#if LUISA_CUDA_RELOCATABLE_PTX
+[[nodiscard]] CUresult load_relocatable_ptx(CUmodule *module, luisa::vector<std::byte> &image,
+                                          uint32_t arch, uint32_t max_register_count, luisa::string_view source) noexcept {
+    auto start = std::chrono::steady_clock::now();
+    if (!source.empty() && source.back() == '\0') { source.remove_suffix(1u); }
+    nvPTXCompilerHandle compiler{};
+    if (nvPTXCompilerCreate(&compiler, source.size(), source.data()) != NVPTXCOMPILE_SUCCESS) {
+        LUISA_WARNING("CUDA relocatable PTX: failed to create compiler.");
+        return CUDA_ERROR_INVALID_PTX;
+    }
+    auto target = luisa::format("--gpu-name=sm_{}", arch);
+    luisa::string maxrreg;
+    const char *options[5]{target.c_str(), "--compile-only", "--opt-level=3",
+                           "--disable-optimizer-constants", nullptr};
+    unsigned option_count = 4u;
+    if (max_register_count != 0u) {
+        maxrreg = luisa::format("--maxrregcount={}", std::clamp(max_register_count, 0u, 255u));
+        options[option_count++] = maxrreg.c_str();
+    }
+    auto status = nvPTXCompilerCompile(compiler, option_count, options);
+    size_t bytes{};
+    luisa::vector<std::byte> object;
+    if (status == NVPTXCOMPILE_SUCCESS) {
+        status = nvPTXCompilerGetCompiledProgramSize(compiler, &bytes);
+    }
+    if (status == NVPTXCOMPILE_SUCCESS) {
+        object.resize(bytes);
+        status = nvPTXCompilerGetCompiledProgram(compiler, object.data());
+    }
+    if (status != NVPTXCOMPILE_SUCCESS) {
+        size_t log_size{};
+        luisa::string log;
+        if (nvPTXCompilerGetErrorLogSize(compiler, &log_size) == NVPTXCOMPILE_SUCCESS && log_size != 0u) {
+            log.resize(log_size);
+            nvPTXCompilerGetErrorLog(compiler, log.data());
+        }
+        LUISA_WARNING("CUDA relocatable PTX assembly failed ({}): {}", static_cast<int>(status), log.c_str());
+    }
+    nvPTXCompilerDestroy(&compiler);
+    if (status != NVPTXCOMPILE_SUCCESS) { return CUDA_ERROR_INVALID_PTX; }
+
+    CUlinkState link{};
+    auto result = cuLinkCreate(0u, nullptr, nullptr, &link);
+    if (result != CUDA_SUCCESS) { return result; }
+    result = cuLinkAddData(link, CU_JIT_INPUT_CUBIN, object.data(), object.size(),
+                           "llvm_shader.cubin", 0u, nullptr, nullptr);
+    void *binary{};
+    size_t binary_size{};
+    if (result == CUDA_SUCCESS) { result = cuLinkComplete(link, &binary, &binary_size); }
+    if (result == CUDA_SUCCESS) { result = cuModuleLoadData(module, binary); }
+    if (result == CUDA_SUCCESS) {
+        auto data = static_cast<const std::byte *>(binary);
+        image.assign(data, data + binary_size);
+    }
+    LUISA_CHECK_CUDA(cuLinkDestroy(link));
+    auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    LUISA_INFO("CUDA relocatable PTX: bytes={} cubin_bytes={} seconds={} result={}",
+               source.size(), binary_size, seconds, static_cast<int>(result));
+    return result;
+}
+#endif
+
 }// namespace cuda_shader_native_detail
 
 CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> ptx,
@@ -88,12 +157,21 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
         }
         return false;
     };
+    auto load_module_ptx = [&](const void *src) noexcept {
+        if (metadata.max_register_count != 0u) {
+            CUjit_option opts[1] = {CU_JIT_MAX_REGISTERS};
+            void *vals[1] = {reinterpret_cast<void *>(static_cast<uintptr_t>(
+                std::clamp(metadata.max_register_count, 0u, 255u)))};
+            return cuModuleLoadDataEx(&_module, src, 1u, opts, vals);
+        }
+        return cuModuleLoadData(&_module, src);
+    };
     auto load_ptx = [&](const void *ptx, size_t ptx_size) noexcept {
         auto devrt = device->cudadevrt_library();
         auto requires_devrt = requires_device_runtime(
             luisa::string_view{static_cast<const char *>(ptx), ptx_size});
         if (!requires_devrt) {
-            if (auto ret = cuModuleLoadData(&_module, ptx); ret != CUDA_SUCCESS) { return ret; }
+            if (auto ret = load_module_ptx(ptx); ret != CUDA_SUCCESS) { return ret; }
             LUISA_CHECK_CUDA(cuModuleGetFunction(&_function, _module, entry));
             return CUDA_SUCCESS;
         }
@@ -102,7 +180,7 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
                 "CUDA Device Runtime library is not linked. "
                 "Indirect dispatch and device-side graph control will not be "
                 "available for this kernel.");
-            if (auto ret = cuModuleLoadData(&_module, ptx); ret != CUDA_SUCCESS) { return ret; }
+            if (auto ret = load_module_ptx(ptx); ret != CUDA_SUCCESS) { return ret; }
             LUISA_CHECK_CUDA(cuModuleGetFunction(&_function, _module, entry));
             return CUDA_SUCCESS;
         }
@@ -117,7 +195,7 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
         };
         auto cubin_cache_name = [&]() -> luisa::string {
             if (!enable_cache || device->io() == nullptr) { return {}; }
-            static constexpr auto cache_tag = luisa::string_view{"luisa-cuda-linked-cubin-v1"};
+            static constexpr auto cache_tag = luisa::string_view{"luisa-cuda-linked-cubin-v2"};
             auto ptx_hash = luisa::hash64(ptx, ptx_size, luisa::hash64_default_seed);
             auto devrt_hash = luisa::hash64(devrt.data(), devrt.size(), luisa::hash64_default_seed);
             auto cc = static_cast<uint64_t>(device->handle().compute_capability());
@@ -126,6 +204,7 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
                 luisa::hash_value(cache_tag),
                 ptx_hash,
                 devrt_hash,
+                static_cast<uint64_t>(metadata.max_register_count),
                 cc,
                 drv,
             });
@@ -149,7 +228,14 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
         CUlinkState link_state{};
         size_t cubin_size;
         void *cubin = nullptr;
-        LUISA_CHECK_CUDA(cuLinkCreate(0u, nullptr, nullptr, &link_state));
+        if (metadata.max_register_count != 0u) {
+            CUjit_option opts[1] = {CU_JIT_MAX_REGISTERS};
+            void *vals[1] = {reinterpret_cast<void *>(static_cast<uintptr_t>(
+                std::clamp(metadata.max_register_count, 0u, 255u)))};
+            LUISA_CHECK_CUDA(cuLinkCreate(1u, opts, vals, &link_state));
+        } else {
+            LUISA_CHECK_CUDA(cuLinkCreate(0u, nullptr, nullptr, &link_state));
+        }
         if (!devrt.empty()) {
             LUISA_CHECK_CUDA(cuLinkAddData(link_state, CU_JIT_INPUT_LIBRARY,
                                            const_cast<char *>(device->cudadevrt_library().data()),
@@ -180,6 +266,15 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
         return CUDA_SUCCESS;
     };
 
+#if LUISA_CUDA_RELOCATABLE_PTX
+    luisa::string_view source{reinterpret_cast<const char *>(ptx.data()), ptx.size()};
+    if (device->use_relocatable_ptx(source) && !requires_device_runtime(source)) {
+        LUISA_CHECK_CUDA(cuda_shader_native_detail::load_relocatable_ptx(
+            &_module, _module_image, device->handle().compute_capability(), metadata.max_register_count, source));
+        LUISA_CHECK_CUDA(cuModuleGetFunction(&_function, _module, entry));
+        return;
+    }
+#endif
     auto ret = load_ptx(ptx.data(), ptx.size());
     if (ret == CUDA_ERROR_UNSUPPORTED_PTX_VERSION) {
         CUDAShader::_patch_ptx_version(ptx);
@@ -198,6 +293,22 @@ CUDAShaderNative::~CUDAShaderNative() noexcept {
 }
 
 void CUDAShaderNative::_launch(CUDACommandEncoder &encoder, ShaderDispatchCommand *command) const noexcept {
+    if (std::getenv("LUISA_CUDA_REPORT_OCCUPANCY") != nullptr) {
+        static thread_local std::unordered_set<CUfunction> reported;
+        if (reported.emplace(_function).second) {
+            int registers = 0;
+            int local_bytes = 0;
+            int shared_bytes = 0;
+            int active_blocks = 0;
+            auto size = static_cast<int>(_block_size[0] * _block_size[1] * _block_size[2]);
+            LUISA_CHECK_CUDA(cuFuncGetAttribute(&registers, CU_FUNC_ATTRIBUTE_NUM_REGS, _function));
+            LUISA_CHECK_CUDA(cuFuncGetAttribute(&local_bytes, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, _function));
+            LUISA_CHECK_CUDA(cuFuncGetAttribute(&shared_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, _function));
+            LUISA_CHECK_CUDA(cuOccupancyMaxActiveBlocksPerMultiprocessor(&active_blocks, _function, size, 0u));
+            LUISA_INFO("CUDA shader occupancy: function={} threads={} registers={} local_bytes={} shared_bytes={} active_blocks={}.",
+                       fmt::ptr(_function), size, registers, local_bytes, shared_bytes, active_blocks);
+        }
+    }
 
     static thread_local std::array<std::byte, 65536u> argument_buffer;// should be enough
 
