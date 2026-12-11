@@ -1004,7 +1004,11 @@ DStorageFileInfo DStorageExtImpl::query_file_info_handle(
     info.committed_logical_size = committed;
     info.reserved_size = reserved;
     info.growth_failed = failed;
-    info.selected_upload_mode = DStorageUploadFileIOMode::Legacy;
+    // Uploads use the backend-selected DirectStorage route, reported as `Auto`.
+    // This does not change the public capability contract:
+    // `supports_native_file_upload` remains false, and DX has no host-staged upload
+    // path.
+    info.selected_upload_mode = DStorageUploadFileIOMode::Auto;
     // DirectStorage has no GPU-to-file write API: every writable handle's
     // download route is the readback + positional host writer.  Read-only handles
     // cannot be destinations and keep the neutral Auto value.

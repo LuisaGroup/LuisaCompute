@@ -7965,9 +7965,13 @@ DStorageFileInfo VkDStorageExt::query_file_info_handle(uint64_t file_handle) con
             info.reserved_size = info.committed_logical_size;
         }
     }
-    // The upload direction keeps the documented host-staged route (`Legacy` is its
-    // default); the download direction reports the mode the stream would select.
-    info.selected_upload_mode = DStorageUploadFileIOMode::Legacy;
+    // The upload direction is served by the backend's transfer/staging path, so the
+    // *effective* mode it reports is `HostStaged` - the same route a forced
+    // `DStorageUploadFileIOMode::HostStaged` request selects.  Vulkan never claims
+    // the backend-selected `Auto` mode here because its upload implementation really
+    // is host staging; the download direction reports the mode the stream would
+    // select.
+    info.selected_upload_mode = DStorageUploadFileIOMode::HostStaged;
     // Vulkan has no native GPU-to-storage file API in this backend.  A writable
     // handle therefore has exactly one real download route: readback + positional
     // host I/O.  Read-only handles keep Auto as the neutral "not a destination"

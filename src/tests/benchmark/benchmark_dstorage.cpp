@@ -264,7 +264,7 @@
 // *byte- and schedule*-compatible historical recording therefore needs the extended
 // layout with `--no-cold-first` (which records `cold_first_enabled = false`); only the
 // column set of a default recording is diffable against the pre-06 archives.  A run
-// that includes download workloads, a non-legacy upload mode, an explicit
+// that includes download workloads, a non-default upload route, an explicit
 // `--machine/--driver/--filesystem/--route-label` label, a phase-07 control,
 // `--batch`, `--no-verify` or a case filter appends the metadata columns described
 // in the header of the CSV itself: the *requested* workload/geometry knobs, the
@@ -431,7 +431,10 @@
 //   --batch-unordered same, flagged UnorderedDestinations
 //   --direction D     upload | download | both                (default: upload)
 //   --download        alias of --direction both
-//   --upload-mode M   legacy | host-staged   upload file route (default: legacy)
+//   --upload-mode M   auto | host-staged | native  upload file route (default: auto);
+//                         `auto` requests `DStorageUploadFileIOMode::Auto`, i.e. the backend's
+//                         own upload policy; `native` is refused when the backend does not
+//                         report `supports_native_file_upload`
 //   --download-file-io M  auto | host-staged  download file route (default: auto);
 //                         `native` is refused with exit code 1 because no backend reports
 //                         `DStorageCapabilities::supports_native_file_download`
@@ -484,7 +487,7 @@
 //   xmake run benchmark_dstorage cuda --large-mb 512 --staging-mb 32
 //   xmake run benchmark_dstorage dx --direction both --csv dst_dl.csv
 //   xmake run benchmark_dstorage vk --direction download --download-file-io host-staged
-//   xmake run benchmark_dstorage dx --upload-mode legacy --machine ryzen9 --driver "536.99"
+//   xmake run benchmark_dstorage dx --upload-mode auto --machine ryzen9 --driver "536.99"
 
 #include "ut/ut.hpp"// boost.ut cfg used by test_device.h
 #include "test_device.h"
@@ -565,9 +568,10 @@ enum class Direction : uint8_t {
     Both
 };
 
-/// Upload file route (`DStorageUploadFileIOMode`).
+/// Upload file route (`DStorageUploadFileIOMode`).  `Auto` is the default: it asks
+/// the backend for its own upload policy instead of forcing a route.
 enum class UploadMode : uint8_t {
-    Legacy,
+    Auto,
     HostStaged,
     Native
 };
@@ -660,7 +664,7 @@ struct Options {
     std::string csv_path{};
     /// ---- phase 06: download / route selection --------------------------
     Direction direction{Direction::Upload};
-    UploadMode upload_mode{UploadMode::Legacy};
+    UploadMode upload_mode{UploadMode::Auto};
     DownloadFileIOModeSelect download_file_io{DownloadFileIOModeSelect::Auto};
     size_t download_guard_mb{kDefaultDownloadGuardMb};
     /// Free-form environment labels recorded in the extended CSV.  They are
@@ -816,7 +820,7 @@ struct CaseResult {
     /// per-file report below so the two are never confused: a backend may select a
     /// different route per file, and the public contract exposes no per-stream
     /// "forced route" getter at all.
-    luisa::string requested_upload_mode{"Legacy"};
+    luisa::string requested_upload_mode{"Auto"};
     luisa::string requested_download_mode{"Auto"};
     /// **Per-file/backend report** from `query_file_info()`, i.e. the route the
     /// backend selected for that `DStorageFile`.  `n/a` when the case has no file
@@ -1118,11 +1122,11 @@ void deterministic_shuffle(luisa::vector<size_t> &values, uint64_t seed) noexcep
 
 [[nodiscard]] const char *upload_mode_name(UploadMode mode) noexcept {
     switch (mode) {
-        case UploadMode::Legacy: return "legacy";
+        case UploadMode::Auto: return "auto";
         case UploadMode::HostStaged: return "host-staged";
         case UploadMode::Native: return "native";
     }
-    return "legacy";
+    return "auto";
 }
 
 [[nodiscard]] const char *download_file_io_select_name(DownloadFileIOModeSelect mode) noexcept {
@@ -1569,7 +1573,7 @@ int main(int argc, char *argv[]) {
         LUISA_INFO("Options: --rounds N --warmup N --large-mb N --staging-mb N --frag-count N "
                    "--small-files N --strict-count N --dir PATH --keep-files --no-verify "
                    "--batch [--batch-unordered] --csv PATH --direction upload|download|both "
-                   "--download --upload-mode legacy|host-staged|native "
+                   "--download --upload-mode auto|host-staged|native "
                    "--download-file-io auto|host-staged --download-guard-mb N "
                    "--machine LABEL --driver LABEL --filesystem LABEL --route-label LABEL");
         LUISA_INFO("Phase 07: --download-staging-mb N --download-queue-capacity N --chunk-kb N "
@@ -1649,26 +1653,29 @@ int main(int argc, char *argv[]) {
             if (opt.direction != Direction::Download) { opt.direction = Direction::Both; }
         } else if (arg == "--upload-mode") {
             if (i + 1 >= argc) {
-                LUISA_WARNING("--upload-mode needs a value (legacy|host-staged|native); "
+                LUISA_WARNING("--upload-mode needs a value (auto|host-staged|native); "
                               "keeping \"{}\".",
                               upload_mode_name(opt.upload_mode));
                 continue;
             }
             auto value = std::string_view{argv[++i]};
-            if (value == "legacy") {
-                opt.upload_mode = UploadMode::Legacy;
+            if (value == "auto") {
+                // `auto` is the default request: it maps to
+                // `DStorageUploadFileIOMode::Auto`, i.e. the backend selects its own
+                // documented upload route.
+                opt.upload_mode = UploadMode::Auto;
             } else if (value == "host-staged") {
                 opt.upload_mode = UploadMode::HostStaged;
             } else if (value == "native") {
                 // A forced Native upload row is only measurable on a backend that
                 // really reports `supports_native_file_upload`.  The capability check
                 // below turns an unsupported request into a visible failure: this
-                // must never silently become a `Legacy` row measured under a
+                // must never silently become an `Auto` row measured under a
                 // "native" label.
                 opt.upload_mode = UploadMode::Native;
             } else {
                 LUISA_WARNING("Unknown --upload-mode \"{}\" "
-                              "(expected legacy|host-staged|native); "
+                              "(expected auto|host-staged|native); "
                               "keeping \"{}\".",
                               value, upload_mode_name(opt.upload_mode));
             }
@@ -1884,17 +1891,17 @@ int main(int argc, char *argv[]) {
                       "download (or both) and gate the download route instead.");
         return 1;
     }
-      // The extended CSV metadata is written whenever the run is no longer the
-      // historical upload-only, legacy-route measurement.  The 15-column layout is a
-      // *schema* compatibility only: the default path also runs the new cold-first
-      // submission, so "diffable" means the columns line up, never that the schedule
-      // (or a timing) is comparable - a historical A/B needs the extended layout with
-      // `--no-cold-first`, i.e. `cold_first_enabled = false`.  An explicitly labelled
-      // run is extended too: the machine/driver/filesystem/route labels are exactly
-      // the evidence a recording is archived with, so they must never be dropped just
-      // because the direction and the route happen to be the defaults.
+    // The extended CSV metadata is written whenever the run is no longer the
+    // historical upload-only, default-route measurement.  The 15-column layout is a
+    // *schema* compatibility only: the default path also runs the new cold-first
+    // submission, so "diffable" means the columns line up, never that the schedule
+    // (or a timing) is comparable - a historical A/B needs the extended layout with
+    // `--no-cold-first`, i.e. `cold_first_enabled = false`.  An explicitly labelled
+    // run is extended too: the machine/driver/filesystem/route labels are exactly
+    // the evidence a recording is archived with, so they must never be dropped just
+    // because the direction and the route happen to be the defaults.
     auto const extended_csv =
-        want_download || opt.upload_mode != UploadMode::Legacy ||
+        want_download || opt.upload_mode != UploadMode::Auto ||
         !opt.machine.empty() || !opt.driver.empty() ||
         !opt.filesystem.empty() || !opt.route_label.empty() ||
         // ---- phase 07: every new control also needs the appended columns ----
@@ -2032,14 +2039,14 @@ int main(int argc, char *argv[]) {
     }
     if (want_upload && opt.upload_mode == UploadMode::Native &&
         !capabilities.supports_native_file_upload) {
-        // Fail visibly instead of measuring the Legacy route under a "native" label.
+        // Fail visibly instead of measuring the `Auto` route under a "native" label.
         // The plan's rule is explicit: a requested native row that the backend cannot
         // serve is a capability error, not a performance result.
         LUISA_WARNING("--upload-mode native needs "
                       "DStorageCapabilities::supports_native_file_upload, which "
                       "backend \"{}\" reports as false. Refusing to measure the "
                       "backend's default upload route under a \"native\" label; use "
-                      "--upload-mode legacy or host-staged.",
+                      "--upload-mode auto or host-staged.",
                       backend);
         return 1;
     }
@@ -2048,7 +2055,7 @@ int main(int argc, char *argv[]) {
             ? DStorageUploadFileIOMode::HostStaged
             : opt.upload_mode == UploadMode::Native
                   ? DStorageUploadFileIOMode::Native
-                  : DStorageUploadFileIOMode::Legacy;
+                  : DStorageUploadFileIOMode::Auto;
     auto const download_file_io_mode =
         opt.download_file_io == DownloadFileIOModeSelect::HostStaged
             ? DStorageFileIOMode::HostStaged
@@ -2461,7 +2468,7 @@ int main(int argc, char *argv[]) {
         // `--upload-mode host-staged` / `native` have to reach the backend through
         // `DStorageStreamOption::upload_file_io_mode` (a stream option), not only
         // through the printed banner.  The memory stream has no file side at all, so
-        // it keeps the `Legacy` default and is never forced.
+        // it keeps the `Auto` default and is never forced.
         auto file_stream_option =
             DStorageStreamOption{DStorageStreamSource::FileSource, staging_bytes};
         file_stream_option.upload_file_io_mode = upload_file_io_mode;
@@ -5449,7 +5456,7 @@ if (!capabilities.supports_external_host_download) {
 // ---- CSV ----------------------------------------------------------
     // A default run keeps the historical 15-column layout so a new recording can be
     // diffed against the archived pre-06 baselines.  A run that includes download
-    // workloads, a non-legacy upload route, an explicit metadata label, a phase-07
+    // workloads, a non-default upload route, an explicit metadata label, a phase-07
     // control, `--batch` or `--no-verify` appends the metadata columns:
     //  * `requested_*` = the mode this run asked the stream for;
     //  * `file_report_selected_*` = the *per-file backend report* of

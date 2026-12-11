@@ -1572,24 +1572,24 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             << "a streamed file must fill a texture destination";
 
     // ---- 13b. CUDA bounded positional-upload ring geometry ----------------
-    // Legacy stays lazy: mapped files never allocate the ring.  The first
+    // The default `Auto` route stays lazy: mapped files never allocate the ring.
     // positional read initializes it on demand, while forced HostStaged creates
     // it eagerly.  A one-page/one-slot stream must sustain the whole multi-MiB
     // payload without the removed pageable+stream-synchronize fallback.
     if (device.backend_name() == "cuda" &&
         ext->query_capabilities().supports_upload_host_staged_io) {
         auto lazy_stream = ext->create_stream(DStorageStreamOption{});
-        expect(static_cast<bool>(lazy_stream)) << "a lazy Legacy upload stream is creatable";
+        expect(static_cast<bool>(lazy_stream)) << "a lazy Auto upload stream is creatable";
         if (lazy_stream) {
             expect(ext->query_stream_info(lazy_stream).effective_staging_buffer_size == 0u)
-                << "Legacy does not allocate a positional ring before its first use";
+                << "Auto does not allocate a positional ring before its first use";
             lazy_stream << file.copy_to(buffer) << synchronize();
             expect(bytes_equal(readback_buffer(compute_stream, buffer), payload,
                                "lazy positional file -> buffer"))
                 << "the first positional use initializes a correct ring";
             auto lazy_info = ext->query_stream_info(lazy_stream);
             expect(lazy_info.effective_staging_buffer_size != 0u)
-                << "the initialized Legacy ring reports its actual geometry";
+                << "the initialized Auto ring reports its actual geometry";
             expect(lazy_info.effective_io_threads != 0u)
                 << "the initialized ring reports its reader count";
         }

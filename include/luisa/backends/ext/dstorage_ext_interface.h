@@ -157,15 +157,21 @@ enum class DStorageFileIOMode : uint8_t {
 
 /// Native/staged selection for the **file** side of an `Upload` stream.
 ///
-/// `Legacy` preserves the backend's existing upload route, which is why it is
-/// the default: the CUDA mmap/pinning/positional-read/nvCOMP pipeline must not
-/// change as a side effect of adding downloads.  `Auto` may pick a measured
-/// native or staged route, `Native` requires native file reads, `HostStaged`
-/// forces positional reads plus the upload ring where the backend has one.
+/// `Auto` is the default **backend-selected** upload policy: the backend serves
+/// the file request through its own documented upload route - CUDA's
+/// mmap/pinning/positional-read/nvCOMP pipeline, DirectStorage's queue or
+/// Vulkan's transfer/staging path - without the caller naming a concrete
+/// implementation.  `Native` requires native file reads and never silently
+/// stages; `HostStaged` forces positional reads plus the upload ring where the
+/// backend has one.  A mode never claims a capability the platform lacks: the
+/// backend rejects a mode it cannot honour (fail closed).
+///
+/// The numeric values of the remaining modes are preserved (`Auto = 1`,
+/// `Native = 2`, `HostStaged = 3`): `0` is deliberately *not* a valid mode, so
+/// a value-initialised or mistyped request is rejected by every option check
+/// instead of silently selecting a route.
 enum class DStorageUploadFileIOMode : uint8_t {
-    /// preserve the backend's existing upload route
-    Legacy = 0,
-    /// allow a measured native/staged choice
+    /// backend-selected upload policy (the default)
     Auto = 1,
     /// require native file reads for file-to-device requests
     Native = 2,
@@ -186,11 +192,11 @@ enum class DStorageUploadFileIOMode : uint8_t {
     return "Unknown";
 }
 
-/// Printable name of `mode` (`"Unknown"` for an out-of-range value).
+/// Printable name of `mode` (`"Unknown"` for an out-of-range value, which every
+/// option check rejects - including `0`, which is not a mode).
 [[nodiscard]] constexpr luisa::string_view dstorage_upload_file_io_mode_name(
     DStorageUploadFileIOMode mode) noexcept {
     switch (mode) {
-        case DStorageUploadFileIOMode::Legacy: return "Legacy";
         case DStorageUploadFileIOMode::Auto: return "Auto";
         case DStorageUploadFileIOMode::Native: return "Native";
         case DStorageUploadFileIOMode::HostStaged: return "HostStaged";
@@ -242,10 +248,12 @@ struct DStorageStreamOption {
     /// File side of a `Download` stream.  Ignored by an upload stream, whose
     /// file route is `upload_file_io_mode`.
     DStorageFileIOMode download_file_io_mode{DStorageFileIOMode::Auto};
-    /// File side of an `Upload` stream.  `Legacy` (the default) preserves the
-    /// backend's existing route, so adding downloads never changes upload
-    /// behaviour (in particular not the CUDA mmap/pinning path).
-    DStorageUploadFileIOMode upload_file_io_mode{DStorageUploadFileIOMode::Legacy};
+    /// File side of an `Upload` stream.  `Auto` (the default) lets the backend
+    /// select its documented upload route, i.e. it asks for the backend's
+    /// default/automatic policy instead of naming a concrete implementation;
+    /// `Native` and `HostStaged` force a route and are rejected when the backend
+    /// cannot honour them.
+    DStorageUploadFileIOMode upload_file_io_mode{DStorageUploadFileIOMode::Auto};
     /// Download staging/readback memory budget; 0 selects the backend default.
     size_t download_staging_buffer_size{0u};
     /// Bound on outstanding download operations; 0 selects the backend default.
@@ -269,8 +277,9 @@ struct DStorageStreamOption {
 
 /// The file I/O mode the *selected* direction of `option` would use, normalised
 /// to `DStorageFileIOMode` so a generic check does not need a direction switch.
-/// Upload `Legacy` and `Auto` both map to `Auto`: `Legacy` is a documented alias
-/// for "the backend's own default route", not a staged/native claim.
+/// An upload `Auto` maps to `Auto`: it is the backend's own default route, not a
+/// staged/native claim.  An out-of-range upload mode never degenerates into
+/// `Auto`.
 [[nodiscard]] constexpr DStorageFileIOMode dstorage_selected_file_io_mode(
     const DStorageStreamOption &option) noexcept {
     if (option.type == DStorageStreamType::Download) {
@@ -283,7 +292,6 @@ struct DStorageStreamOption {
     switch (option.upload_file_io_mode) {
         case DStorageUploadFileIOMode::HostStaged: return DStorageFileIOMode::HostStaged;
         case DStorageUploadFileIOMode::Native: return DStorageFileIOMode::Native;
-        case DStorageUploadFileIOMode::Legacy:
         case DStorageUploadFileIOMode::Auto: return DStorageFileIOMode::Auto;
     }
     return static_cast<DStorageFileIOMode>(0xffu);
@@ -316,8 +324,7 @@ struct DStorageStreamOption {
             return "unknown download file I/O mode";
         }
     } else {
-        if (option.upload_file_io_mode != DStorageUploadFileIOMode::Legacy &&
-            option.upload_file_io_mode != DStorageUploadFileIOMode::Auto &&
+        if (option.upload_file_io_mode != DStorageUploadFileIOMode::Auto &&
             option.upload_file_io_mode != DStorageUploadFileIOMode::Native &&
             option.upload_file_io_mode != DStorageUploadFileIOMode::HostStaged) {
             return "unknown upload file I/O mode";
@@ -476,8 +483,8 @@ struct DStorageCapabilities {
     /// CUDA's bounded positional-reader/H2D ring (`CUDADStorageUploadEngine`) is
     /// the staged upload route of that backend, so both report `true`.  A backend
     /// that implements the ring only lazily still reports `true`: the capability is
-    /// about the route, not about staging memory that a `Legacy` stream never pins
-    /// (CUDA creates the ring eagerly exactly when `HostStaged` is forced, and
+    /// about the route, not about staging memory an `Auto` stream has not pinned
+    /// yet (CUDA creates the ring eagerly exactly when `HostStaged` is forced, and
     /// rejects the stream creation if it cannot).  `dstorage_stream_option_error(
     /// option, capabilities)` rejects a forced upload `HostStaged` on every backend
     /// that leaves this `false`.
@@ -494,10 +501,11 @@ struct DStorageCapabilities {
 /// backend reports the matching capability.  On top of that, a forced upload
 /// `HostStaged` request needs `supports_upload_host_staged_io`: DX has no staged
 /// upload path, so such a request must fail closed instead of being served by the
-/// backend's normal (native/mmap) route.  `Auto`, `Legacy`, download `HostStaged`
-/// and the download geometry fields need no generic capability: they select a
-/// documented staging path that a download-capable backend must provide.  A backend
-/// still repeats its own checks at dispatch, because validation is optional.
+/// backend's normal (native/mmap) route.  Upload `Auto` needs no generic
+/// capability.  Download `HostStaged` and the download geometry fields select a
+/// documented staging path that every download-capable backend must provide.
+/// A backend still repeats its own checks at dispatch, because validation is
+/// optional.
 [[nodiscard]] constexpr luisa::string_view dstorage_stream_option_error(
     const DStorageStreamOption &option, const DStorageCapabilities &caps) noexcept {
     if (auto self = dstorage_stream_option_error(option); !self.empty()) {
@@ -925,7 +933,7 @@ struct DStorageStreamInfo {
     /// whose readback ring is reported through
     /// `effective_download_staging_buffer_size` - or does not report it, and also
     /// while a backend that creates its upload ring lazily has not created it
-    /// yet: CUDA only pins staging for a `Legacy`/`Auto` stream once a positional
+    /// yet: CUDA only pins staging for an `Auto` stream once a positional
     /// (streaming) read needs it, and eagerly for a forced `HostStaged` stream).
     /// This is the geometry a `DStorageConfig::staging_buffer_size` /
     /// `DStorageStreamOption::staging_buffer_size` resolves to, i.e. the value a
@@ -969,14 +977,20 @@ struct DStorageFileInfo {
     /// True when a growth/append operation of this handle failed; further growth
     /// on the handle is rejected until it is closed/recreated.
     bool growth_failed{false};
-    /// File I/O mode actually selected for the upload direction.
-    DStorageUploadFileIOMode selected_upload_mode{DStorageUploadFileIOMode::Legacy};
+    /// Effective public upload I/O mode of this handle.  `Auto` means the backend
+    /// selected its default/automatic route; it does not identify a concrete
+    /// native, mmap, or DirectStorage implementation.  `HostStaged` reports the
+    /// positional/host-staged path, and `Native` reports a proven native file-read
+    /// route.  `hardware_direct_upload`, capability reports, and
+    /// `query_stream_info()` expose separate properties that are not inferred from
+    /// this field.  The default is `Auto` when no more specific route is reported.
+    DStorageUploadFileIOMode selected_upload_mode{DStorageUploadFileIOMode::Auto};
     /// File I/O mode actually selected for the download direction.
     DStorageFileIOMode selected_download_mode{DStorageFileIOMode::Auto};
     bool hardware_direct_upload{false};
     bool hardware_direct_download{false};
     bool physical_preallocation_completed{false};
-    /// True when `Auto` had to avoid a legacy whole-file mapping because an
+    /// True when `Auto` had to avoid a whole-file mapping because an
     /// unbuffered native writer of the same OS file could be alive.
     bool route_limited_by_mapping_coherence{false};
     size_t upload_file_offset_alignment{1u};

@@ -70,17 +70,36 @@ inline constexpr DStorageStreamOption kLegacyTwoField{
     DStorageStreamSource::FileSource, kStaging};
 static_assert(kLegacyTwoField.type == DStorageStreamType::Upload);
 static_assert(kLegacyTwoField.download_file_io_mode == DStorageFileIOMode::Auto);
-static_assert(kLegacyTwoField.upload_file_io_mode == DStorageUploadFileIOMode::Legacy);
+static_assert(kLegacyTwoField.upload_file_io_mode == DStorageUploadFileIOMode::Auto);
 static_assert(kLegacyTwoField.download_staging_buffer_size == 0u);
 static_assert(kLegacyTwoField.download_queue_capacity == 0u);
 static_assert(kLegacyTwoField.download_chunk_size == 0u);
 static_assert(kLegacyTwoField.download_ring_slots == 0u);
 static_assert(kLegacyTwoField.page_aligned_io == false);
 static_assert(kLegacyTwoField.require_hardware_direct_io == false);
-// The default upload route stays `Legacy`: adding downloads must not change the
-// CUDA mmap/pinning/nvCOMP pipeline.
+// The upload route is `Auto` by default: the backend selects its own documented
+// upload policy, so the default request must not change the CUDA
+// mmap/pinning/nvCOMP pipeline.
 static_assert(DStorageStreamOption{}.upload_file_io_mode ==
-              DStorageUploadFileIOMode::Legacy);
+              DStorageUploadFileIOMode::Auto);
+// The remaining upload modes keep their numeric values, and `0` is *not* a mode:
+// `Auto` stays 1 (it is not renumbered to zero), so a value-initialised request
+// is rejected instead of silently selecting a route.
+static_assert(static_cast<uint8_t>(DStorageUploadFileIOMode::Auto) == 1u);
+static_assert(static_cast<uint8_t>(DStorageUploadFileIOMode::Native) == 2u);
+static_assert(static_cast<uint8_t>(DStorageUploadFileIOMode::HostStaged) == 3u);
+// A zero value is *not* a mode: it is rejected by the option check, never
+// normalised into a route and never named like one.
+inline constexpr DStorageStreamOption kZeroUploadModeOption = [] {
+    auto option = kLegacyTwoField;
+    option.upload_file_io_mode = static_cast<DStorageUploadFileIOMode>(0u);
+    return option;
+}();
+static_assert(!dstorage_stream_option_error(kZeroUploadModeOption).empty());
+static_assert(dstorage_selected_file_io_mode(kZeroUploadModeOption) ==
+              static_cast<DStorageFileIOMode>(0xffu));
+static_assert(dstorage_upload_file_io_mode_name(
+                  static_cast<DStorageUploadFileIOMode>(0u)) == "Unknown");
 
 // The full pre-existing five-field shape still means exactly what it did.
 inline constexpr DStorageStreamOption kLegacyFiveField{
@@ -196,7 +215,7 @@ static_assert(kFileInfo.access == DStorageFileAccess::ReadOnly);
 static_assert(kFileInfo.committed_logical_size == 0u);
 static_assert(kFileInfo.reserved_size == 0u);
 static_assert(!kFileInfo.growth_failed);
-static_assert(kFileInfo.selected_upload_mode == DStorageUploadFileIOMode::Legacy);
+static_assert(kFileInfo.selected_upload_mode == DStorageUploadFileIOMode::Auto);
 static_assert(kFileInfo.selected_download_mode == DStorageFileIOMode::Auto);
 static_assert(!kFileInfo.hardware_direct_upload);
 static_assert(!kFileInfo.hardware_direct_download);
@@ -352,10 +371,11 @@ int main(int argc, char *argv[]) {
 
     "dstorage_stream_option_appended_fields_default_conservatively"_test = [] {
         DStorageStreamOption option;
-        // The selection stays upload-only/legacy by default: nothing about adding
-        // downloads changes an existing upload stream.
+        // The selection stays upload-only and the upload route is the
+        // backend-selected `Auto` policy by default: nothing about adding downloads
+        // changes an existing upload stream.
         expect(option.type == DStorageStreamType::Upload);
-        expect(option.upload_file_io_mode == DStorageUploadFileIOMode::Legacy);
+        expect(option.upload_file_io_mode == DStorageUploadFileIOMode::Auto);
         expect(option.download_file_io_mode == DStorageFileIOMode::Auto);
         expect(eq(option.download_staging_buffer_size, 0u));
         expect(eq(option.download_queue_capacity, 0u));
@@ -375,6 +395,8 @@ int main(int argc, char *argv[]) {
     "dstorage_stream_option_selected_file_mode"_test = [] {
         // Upload selects the upload field, Download the download field.
         auto upload = kLegacyTwoField;
+        // `Auto` is the default and the neutral "backend-selected route" value.
+        expect(upload.upload_file_io_mode == DStorageUploadFileIOMode::Auto);
         expect(dstorage_selected_file_io_mode(upload) == DStorageFileIOMode::Auto);
         expect(!dstorage_requests_host_staged_io(upload));
 
@@ -398,6 +420,28 @@ int main(int argc, char *argv[]) {
         unknown.type = static_cast<DStorageStreamType>(0x7fu);
         expect(dstorage_selected_file_io_mode(unknown) ==
                static_cast<DStorageFileIOMode>(0xffu));
+        // Nor does a zero upload mode degenerate into `Auto`.
+        expect(dstorage_selected_file_io_mode(kZeroUploadModeOption) ==
+               static_cast<DStorageFileIOMode>(0xffu));
+    };
+
+    "dstorage_upload_file_io_mode_names"_test = [] {
+        // The three public modes keep their names; a zero value is "Unknown",
+        // exactly like any other out-of-range value (there is no fourth mode).
+        expect(dstorage_upload_file_io_mode_name(DStorageUploadFileIOMode::Auto) ==
+               "Auto");
+        expect(dstorage_upload_file_io_mode_name(DStorageUploadFileIOMode::Native) ==
+               "Native");
+        expect(dstorage_upload_file_io_mode_name(DStorageUploadFileIOMode::HostStaged) ==
+               "HostStaged");
+        expect(dstorage_upload_file_io_mode_name(
+                   static_cast<DStorageUploadFileIOMode>(0u)) == "Unknown");
+        expect(dstorage_upload_file_io_mode_name(
+                   static_cast<DStorageUploadFileIOMode>(0x7fu)) == "Unknown");
+        // The generic normaliser names the default route `Auto` as well, so a
+        // caller that reads the *effective* mode never sees a private alias.
+        expect(dstorage_file_io_mode_name(dstorage_selected_file_io_mode(
+                   DStorageStreamOption{})) == "Auto");
     };
 
     "dstorage_stream_option_self_consistency"_test = [] {
@@ -407,7 +451,6 @@ int main(int argc, char *argv[]) {
         auto download = kLegacyTwoField;
         download.type = DStorageStreamType::Download;
         expect(dstorage_stream_option_error(download).empty());
-
         // Unknown enumerated values are rejected, not treated as a default.
         auto unknown_type = kLegacyTwoField;
         unknown_type.type = static_cast<DStorageStreamType>(0x7fu);
@@ -422,6 +465,10 @@ int main(int argc, char *argv[]) {
         unknown_upload_mode.upload_file_io_mode =
             static_cast<DStorageUploadFileIOMode>(0x7fu);
         expect(!dstorage_stream_option_error(unknown_upload_mode).empty());
+        // Zero is not a mode either: it must be rejected instead of being read as
+        // "the default" (`Auto` is 1, not 0).
+        expect(!dstorage_stream_option_error(kZeroUploadModeOption).empty());
+        expect(!dstorage_stream_option_error(kZeroUploadModeOption, kCaps).empty());
 
         // Strict hardware-direct I/O is incompatible with a host-staged route: a
         // host copy is never hardware-direct, so the combination is an error

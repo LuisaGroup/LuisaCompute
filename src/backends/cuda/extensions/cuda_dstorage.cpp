@@ -621,7 +621,7 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path,
     if (!cuda_dstorage_detail::file_registration_enabled()) {
         return;
     }
-    // A read-only mapping is only ever read by the device (the legacy upload
+    // A read-only mapping is only ever read by the device (the mapped upload
     // route), so the read-only registration stays enabled for it exactly as
     // before.
     if (auto ret = cuMemHostRegister(_mapped_pointer, _size_bytes,
@@ -1019,7 +1019,7 @@ ResourceCreationInfo CUDADStorageExt::create_stream_handle(const DStorageStreamO
     // `CUDADStorageUploadEngine`), which is exactly the documented host-staged
     // route.  Requests the ring cannot serve correctly (nvCOMP input, sparse
     // tiles) are rejected at dispatch instead of being silently served by the
-    // legacy mmap route.
+    // backend-selected mmap route.
     // The CUDA upload path maps files into host memory and registers pinned host
     // memory, so a single stream handles both source types transparently: the
     // `source` option is honored by accepting every value (there is no native
@@ -1043,7 +1043,7 @@ ResourceCreationInfo CUDADStorageExt::create_stream_handle(const DStorageStreamO
     }
     if (auto *engine = p->is_download() ? nullptr : p->upload_engine()) {
         // An upload stream whose ring geometry cannot be honoured is only usable on
-        // the legacy route: a mapped-file read never allocates the ring, so the
+        // the mapped route: a mapped-file read never allocates the ring, so the
         // stream stays as cheap as before, but a positional (streaming) read of that
         // stream has to fail at dispatch instead of pinning more than the caller
         // allowed.  Only a *forced* `HostStaged` stream has to be rejectable here,
@@ -1108,7 +1108,7 @@ DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(luisa::string_vi
 
 DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(
     luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
-    // Read-only keeps the legacy mapping/registration route byte-for-byte; a
+    // Read-only keeps the mapped/registration route byte-for-byte; a
     // writable open is a positional handle that never maps the file (a
     // `ReadWrite` file must not keep a stale whole-file read view).
     auto file = _device->with_handle([=, device = _device->handle().device()] {
@@ -1273,9 +1273,9 @@ DStorageCapabilities CUDADStorageExt::query_capabilities() const noexcept {
     // capability is real.  It never claims native (cuFile) reads or hardware-direct
     // I/O: `supports_native_file_upload` and `upload_hardware_direct_io` stay false.
     //
-    // The ring is created lazily for `Legacy`/`Auto` streams (a mapped legacy read
+    // The ring is created lazily for `Auto` streams (a mapped read
     // never allocates it) and eagerly for the forced `HostStaged` stream that this
-    // capability advertises, so reporting it costs a `Legacy` stream nothing.
+    // capability advertises, so reporting it costs an `Auto` stream nothing.
     caps.supports_upload_host_staged_io = true;
     return caps;
 }
@@ -2390,12 +2390,12 @@ CUDADStorageStream::CUDADStorageStream(CUDADevice *device,
     // stream never allocates it (upload-only options are ignored by documented
     // rule and must not size an unused engine).
     //
-    // The engine only resolves its geometry here.  A `Legacy`/`Auto` stream keeps
+    // The engine only resolves its geometry here.  An `Auto` stream keeps
     // the historical footprint (no pinned arena, no reader thread) until its first
     // positional read needs the ring; only a *forced* `HostStaged` stream creates
-    // it eagerly, because such a stream promises that no request takes the legacy
-    // route, and the creation is then owned by `create_stream_handle()`, which can
-    // still reject the stream.
+    // it eagerly, because such a stream promises that no request takes the
+    // mapped/registration route, and the creation is then owned by
+    // `create_stream_handle()`, which can still reject the stream.
     _upload_file_io_mode = option.upload_file_io_mode;
     _upload_engine = luisa::make_unique<CUDADStorageUploadEngine>(this, option, io_threads);
 }
@@ -2527,7 +2527,7 @@ DStorageStreamInfo CUDADStorageExt::query_stream_info_handle(uint64_t stream_han
         // stream actually allocated, and the worker count is the reader pool.  The
         // download fields above are never repurposed for it.
         //
-        // The ring is created lazily for `Legacy`/`Auto`, so a stream that has not
+        // The ring is created lazily for `Auto`, so a stream that has not
         // served a positional read yet reports `0` bytes and `0` readers (the
         // documented "nothing allocated" value) instead of a geometry it does not
         // occupy; a forced `HostStaged` stream always has it and reports the actual
@@ -2558,14 +2558,16 @@ DStorageFileInfo CUDADStorageExt::query_file_info_handle(uint64_t file_handle) c
     auto *file = reinterpret_cast<CUDAMappedFile *>(file_handle);
     if (file == nullptr) { return info; }
     info.access = file->access();
-    // A mapped read-only file uses the legacy upload route; a positional handle
-    // (streaming read, or any writable open) is served by the bounded
-    // positional-reader/H2D ring, i.e. the host-staged route.  This is the route of
-    // the *file object*: a stream that forces
-    // `DStorageUploadFileIOMode::HostStaged` moves even a mapped file onto the ring,
-    // and that is reported on the stream (`query_stream_info()`), not by relabeling
-    // the shared file handle for every other stream that still uses its mapping.
-    info.selected_upload_mode = file->has_mapping() ? DStorageUploadFileIOMode::Legacy : DStorageUploadFileIOMode::HostStaged;
+    // A mapped read-only file is served by the backend-selected (mmap/registration)
+    // upload route, i.e. `Auto`; a positional handle (streaming read, or any
+    // writable open) is served by the bounded positional-reader/H2D ring, i.e. the
+    // host-staged route.  This is the route of the *file object*: a stream that
+    // forces `DStorageUploadFileIOMode::HostStaged` moves even a mapped file onto
+    // the ring, and that is reported on the stream (`query_stream_info()`), not by
+    // relabeling the shared file handle for every other stream that still uses its
+    // mapping.  `Auto` is the public "the backend selected its own route" mode and
+    // deliberately does not claim a concrete native/mmap implementation.
+    info.selected_upload_mode = file->has_mapping() ? DStorageUploadFileIOMode::Auto : DStorageUploadFileIOMode::HostStaged;
     // Downloads always go through the staged D2H + positional OS writer here.
     // A read-only handle cannot be a write destination at all, but it also never
     // claims a native/direct download route.
@@ -2652,8 +2654,8 @@ CUDADStorageUploadEngine::CUDADStorageUploadEngine(
     uint32_t io_threads) noexcept
     : _stream{stream} {
 
-    // Geometry only: nothing is pinned and no thread starts here, so a `Legacy`
-    // or `Auto` stream that never serves a positional (streaming) read keeps its
+    // Geometry only: nothing is pinned and no thread starts here, so an `Auto`
+    // stream that never serves a positional (streaming) read keeps its
     // historical footprint.  `ensure_ring()` allocates on first use.
     //
     // `staging_buffer_size == 0` means "the backend default".  An explicit value is

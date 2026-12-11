@@ -1818,7 +1818,8 @@ download << DStorageDeviceView{buffer}.copy_to(out.view()) << synchronize();  //
   `DStorageCapabilities::supports_download` / `DStorageExt::supports_stream_type()`
   to *probe* without risking a fatal diagnostic.
 * Upload file route: `DStorageStreamOption::upload_file_io_mode`
-  (`Legacy` default / `Auto` / `Native` / `HostStaged`); download file route:
+  (`Auto` default - the backend's own policy / `Native` / `HostStaged`);
+  download file route:
   `download_file_io_mode` (`Auto` / `Native` / `HostStaged`). Geometry knobs:
   `download_staging_buffer_size`, `download_queue_capacity`, `download_chunk_size`,
   `download_ring_slots`, `page_aligned_io`, `require_hardware_direct_io`.
@@ -1889,7 +1890,7 @@ download << DStorageDeviceView{buffer}.copy_to(out.view()) << synchronize();  //
 |---|---|---|---|---|---|
 | `dx` | native `IDStorageQueue2` (needs `dstorage.dll`/`dstoragecore.dll`) | D3D12 COPY queue + Win32 writer, no DirectStorage runtime needed | staged (no native file write; `supports_native_file_download == false`) | yes (`CopyTiles`), 64 KiB tiles | owned readback + staged raw/pinned |
 | `vk` | host-staged transfer on an internal COPY stream | readback ring + worker, `LUISA_VK_DSTORAGE_*` knobs | staged; optional `VK_EXT_external_memory_host` import | yes, driver tile size | owned host-visible buffer, imported pinned/raw |
-| `cuda` | **legacy** mmap/pinning/positional-read (+nvCOMP) by default; opt-in `HostStaged` positional-reader ring | staged D2H ring + positional writes | staged; **no cuFile in this SDK** | no | `cuMemHostAlloc` owned + pinned/raw |
+| `cuda` | **auto** (backend-selected) mmap/pinning/positional-read (+nvCOMP) by default; opt-in `HostStaged` positional-reader ring | staged D2H ring + positional writes | staged; **no cuFile in this SDK** | no | `cuMemHostAlloc` owned + pinned/raw |
 | `metal` | MTLIO | not supported | - | no | - |
 
 `supports_native_file_upload` / `supports_native_file_download` /
@@ -1904,31 +1905,34 @@ rejects the request.
 Forced CUDA `HostStaged` (`upload_file_io_mode = DStorageUploadFileIOMode::HostStaged`,
 `supports_upload_host_staged_io == true`) is served by the bounded positional-reader /
 pinned-H2D ring for every **uncompressed** file request. Requests that ring cannot serve
-correctly are *rejected at dispatch*, never silently re-routed to the legacy mmap path:
+correctly are *rejected at dispatch*, never silently re-routed to the mapped/registration path:
 a **compressed** (nvCOMP) file read and a sparse-tile request are the documented
 rejections. So `--upload-mode host-staged` on CUDA is a real A/B of the ring only for
-uncompressed reads; keep the compressed cases on the `Legacy`/`Auto` route.
+uncompressed reads; keep the compressed cases on the `Auto` route.
 
 The CUDA upload ring is **lazy**: stream creation only resolves and bounds the geometry,
-so a `Legacy` / `Auto` stream whose files keep their mapping pins nothing and starts no
+so an `Auto` stream whose files keep their mapping pins nothing and starts no
 thread. `query_stream_info()` therefore reports the ring through the *upload* fields -
 `effective_staging_buffer_size` is the pinned staging the stream actually allocated, i.e.
 `0` until the ring exists, and `effective_io_threads` is the configured reader-pool size -
 while the download fields stay `0` on an upload stream. A forced `HostStaged` stream is
-the one case that creates the ring eagerly, because it promises never to take the legacy
+the one case that creates the ring eagerly, because it promises never to take the mapped
 route. Do not read a `0` staging size as "no staging"; it means "not created yet".
-CUDA keeps `Legacy` as its **default and rollback** upload route (mmap/pinning plus
-positional reads, nvCOMP unchanged): only an explicit `upload_file_io_mode = Auto`
-(measured choice) or `HostStaged` (forced positional-reader ring) leaves it, and no native
-cuFile route exists in this SDK. Files that cannot be mapped keep working through the
-positional path, so switching the mode never changes the bytes, only the route.
+CUDA uses `Auto` as its **default** upload route (mmap/pinning plus
+positional reads, nvCOMP unchanged): only a forced `upload_file_io_mode = HostStaged`
+(the positional-reader ring) leaves it, and no native cuFile route exists in this SDK.
+Files that cannot be mapped keep working through the positional path, so switching the
+mode never changes the bytes, only the route.
 
 #### Reporting, errors and flow control
 
 * `query_capabilities()`, `query_stream_info(stream)` (direction, native
   registration, effective download ring/chunk/budget/queue geometry, io threads) and
   `query_file_info(file)` (access, committed/reserved size, `growth_failed`, the
-  *selected* per-direction route, hardware-direct flags, alignments,
+  *selected* per-direction route (`selected_upload_mode` is the **effective public**
+  upload mode, not an implementation proof: `Auto` = the backend selected its own
+  route, `HostStaged` = the file is served by the positional/host-staged path),
+  hardware-direct flags, alignments,
   `route_limited_by_mapping_coherence`) are the public reports - prefer them to
   inferring a route from the option you passed.
   `query_file_info()` is a **per-file backend report**: the backend may select a
@@ -1985,10 +1989,10 @@ codec fails loudly instead of producing garbage.
   `LUISA_VK_DSTORAGE_RING_SLOTS` (2..16), `LUISA_VK_DSTORAGE_COPY_THREADS`,
   `LUISA_VK_DSTORAGE_PARALLEL_KB`, `LUISA_VK_DSTORAGE_SYNC_SPIN_US`,
   `LUISA_VK_DSTORAGE_FAULT_STAGE` (fault injection).
-* `LUISA_CUDA_DSTORAGE_FILE_REGISTER` (`auto`/`1`/`0`) selects the CUDA legacy
-  zero-copy `cuMemHostRegister` upload path; `auto` disables it on WSL2, where the
-  call hangs inside the paravirtualized driver. Never change it to make a failure
-  disappear - it only selects a byte-identical slower route.
+* `LUISA_CUDA_DSTORAGE_FILE_REGISTER` (`auto`/`1`/`0`) selects the CUDA
+  mapped/registration zero-copy `cuMemHostRegister` upload path; `auto` disables it
+  on WSL2, where the call hangs inside the paravirtualized driver. Never change it to
+  make a failure disappear - it only selects a byte-identical slower route.
 * `LUISA_DX_DSTORAGE_DOWNLOAD_ONLY_NO_DLL=1` proves the DX download route needs no
   DirectStorage runtime; `LUISA_DX_DSTORAGE_HOST_DELAY_MS`,
   `LUISA_DX_DSTORAGE_IO_DELAY_MS`/`..._IO_DELAY_FILE` and

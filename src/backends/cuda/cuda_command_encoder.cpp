@@ -1058,7 +1058,7 @@ namespace {
 /// A request variant the stream's selected upload route cannot serve (nvCOMP input
 /// on a forced `HostStaged` stream, a compressed read whose source has no device
 /// address, a missing ring) is *rejected explicitly*: it is never silently handed
-/// to another route, in particular never to the legacy mmap path behind the
+/// to another route, in particular never to the mapped path behind the
 /// caller's back.  Without an error handler the rejection is fatal, which is the
 /// documented direct-storage fail-closed contract.
 void dstorage_read_reject(CUDADStorageStream *stream, DStorageErrorCode code,
@@ -1140,7 +1140,7 @@ void CUDACommandEncoder::_encode_dstorage_read(
             // unsupported in this build - decompression would need the source in
             // device memory, i.e. a staging round trip that this route does not
             // implement.  The request is rejected with that reason; it is never
-            // silently served by the legacy mmap path.
+            // silently served by the mapped path.
             if (dstream->upload_host_staged() || source_file->device_address() == 0u) {
                 dstorage_read_reject(
                     dstream, DStorageErrorCode::Unsupported, cancellation_tag,
@@ -1150,7 +1150,7 @@ void CUDACommandEncoder::_encode_dstorage_read(
                         "combination is unsupported here (and is not silently re-routed "
                         "to the mmap path): either read the file uncompressed through "
                         "DStorageUploadFileIOMode::HostStaged, or keep the file mapped "
-                        "(Legacy/Auto) so its registration can feed the decompressor.",
+                        "(Auto) so its registration can feed the decompressor.",
                         to_string(compression),
                         dstream->upload_host_staged() ?
                             "this stream forces DStorageUploadFileIOMode::HostStaged, "
@@ -2202,12 +2202,12 @@ void CUDACommandEncoder::_encode_streaming_file_read(
     // rejected request never leaves a submission that nothing retires.
     auto const needs_ring =
         !luisa::holds_alternative<DStorageReadCommand::MemoryRequest>(request);
-    // The ring is created lazily (`Legacy`/`Auto`) so that a stream whose files keep
+    // The ring is created lazily (`Auto`) so that a stream whose files keep
     // their mapping never pins staging memory nor starts a reader thread.  This is
     // the first point where the ring is actually needed, and the context is current
     // here, so this is where it is created.  A failure is a *request*-level,
     // recoverable error (reported through the stream's error contract, fatal only
-    // without a handler): it must not take down the stream, whose legacy reads still
+    // without a handler): it must not take down the stream, whose mapped reads still
     // work, and it must not dereference a missing ring.
     if (needs_ring && !engine->ensure_ring()) {
         // A rejected geometry is the caller's option (Unsupported); a failed

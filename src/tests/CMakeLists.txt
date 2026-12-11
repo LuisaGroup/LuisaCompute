@@ -521,7 +521,7 @@ luisa_compute_add_test(benchmark_command_reorder benchmark/benchmark_command_reo
 # including fixed views, positioned growth, appends with receipts, and the
 # backend-owned/raw host destinations.  Usage:
 #   benchmark_dstorage <cuda|dx|vk> [--rounds N] [--warmup N] [--large-mb N] [--staging-mb N]
-#       [--direction upload|download|both] [--upload-mode legacy|host-staged]
+#       [--direction upload|download|both] [--upload-mode auto|host-staged|native]
 #       [--download-file-io auto|host-staged] [--download-guard-mb N] [--no-verify]
 #       [--machine LABEL --driver LABEL --filesystem LABEL --route-label LABEL] [--csv PATH]
 # A default run writes the historical 15-column CSV; download runs (and labelled runs) append

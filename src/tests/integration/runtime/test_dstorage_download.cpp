@@ -383,7 +383,7 @@ void run_download_negative_case(Device &device, DStorageExt &ext,
     } else if (case_name == "upload-native-io") {
         // A forced Native *upload* route needs `supports_native_file_upload`; no
         // backend of this SDK reports it, so the request must fail closed instead of
-        // being served by the legacy mmap route.
+        // being served by the backend-selected mmap route.
         auto stream = ext.create_stream(DStorageStreamOption{
             .upload_file_io_mode = DStorageUploadFileIOMode::Native});
         (void)stream;

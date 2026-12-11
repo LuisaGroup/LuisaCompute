@@ -52,14 +52,14 @@ class CUDAMappedFile;
 /// still correct and still bounded; it never falls back to pageable memory.
 ///
 /// The ring is **lazy**.  Construction only resolves and bounds the geometry, so a
-/// stream that never issues a positional (streaming) read - in particular a `Legacy`
+/// stream that never issues a positional (streaming) read - in particular an `Auto`
 /// upload stream whose files keep their mapping - never pins a byte and never starts
 /// a thread.  `ensure_ring()` creates the arena and the reader pool on first use and
 /// is idempotent; a failure is latched into `ring_error()` so every later request
 /// reports the same reason instead of retrying an allocation that cannot succeed.
 /// The stream that owns the engine creates the ring eagerly only when the caller
 /// *forced* `DStorageUploadFileIOMode::HostStaged`, which is the one case where the
-/// stream promises that no request will ever take the legacy route.
+/// stream promises that no request will ever take the mapped/registration route.
 class CUDADStorageUploadEngine {
 
 public:
@@ -189,8 +189,8 @@ public:
     /// arena directly).
     [[nodiscard]] bool ensure_ring() noexcept;
     /// Bytes of pinned staging this stream actually allocated, i.e.
-    /// `chunk_size() * slot_count()` and never more than the configured budget.
-    /// `0` while the ring has not been created (lazy Legacy/Auto stream).
+    /// `chunk_size() * slot_count()` and never more than the configured budget;
+    /// `0` while the ring has not been created (lazy `Auto` stream).
     [[nodiscard]] size_t arena_bytes() const noexcept {
         return has_ring() ? _arena_size : 0u;
     }

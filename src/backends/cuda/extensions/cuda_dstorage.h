@@ -717,17 +717,17 @@ private:
     /// Selected download file I/O mode (`Auto`/`HostStaged` are the modes this
     /// build can honour; `Native` is rejected at creation).
     DStorageFileIOMode _download_file_io_mode{DStorageFileIOMode::Auto};
-    /// Selected upload file I/O mode.  `Legacy`/`Auto` keep the historical
+    /// Selected upload file I/O mode.  `Auto` (the default) keeps the historical
     /// mmap/registration route for a mapped file; `HostStaged` forces every
     /// uncompressed file request through the bounded positional-read ring.
-    DStorageUploadFileIOMode _upload_file_io_mode{DStorageUploadFileIOMode::Legacy};
+    DStorageUploadFileIOMode _upload_file_io_mode{DStorageUploadFileIOMode::Auto};
     /// The bounded positional-reader / pinned-H2D ring of an `Upload` stream; null
     /// on a `Download` stream (whose readback ring is `_download_engine`).
     ///
     /// It exists on every `Upload` stream, but it is *lazy*: it only holds geometry
     /// until `ensure_ring()` succeeds, which happens on the first positional
     /// (streaming) read - or at creation for a stream that forces
-    /// `DStorageUploadFileIOMode::HostStaged`.  A `Legacy`/`Auto` stream that only
+    /// `DStorageUploadFileIOMode::HostStaged`.  An `Auto` stream that only
     /// ever reads mapped files therefore pins no staging memory and starts no
     /// reader thread.
     luisa::unique_ptr<CUDADStorageUploadEngine> _upload_engine;
@@ -749,7 +749,7 @@ public:
     /// default) and never silently overrides the per-stream geometry.
     ///
     /// Construction itself never allocates pinned memory for an upload stream, so
-    /// the historical `Legacy` route keeps its cost; `create_stream_handle()` is what
+    /// the default `Auto` route keeps its cost; `create_stream_handle()` is what
     /// creates the ring eagerly (and can reject the stream) for a forced
     /// `HostStaged` stream.
     CUDADStorageStream(CUDADevice *device, const DStorageStreamOption &option,
@@ -771,7 +771,7 @@ public:
     [[nodiscard]] auto upload_file_io_mode() const noexcept { return _upload_file_io_mode; }
     /// True when the caller forced positional host reads for every file request of
     /// this upload stream (`DStorageUploadFileIOMode::HostStaged`), i.e. no request
-    /// may take the legacy mmap/registration route behind its back.  Such a stream
+    /// may take the mapped/registration route behind its back.  Such a stream
     /// creates its ring at stream creation; every other upload stream creates it on
     /// the first positional read.
     [[nodiscard]] bool upload_host_staged() const noexcept {
