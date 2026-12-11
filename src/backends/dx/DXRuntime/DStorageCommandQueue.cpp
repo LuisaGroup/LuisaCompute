@@ -3,9 +3,9 @@
 #include <DXApi/ext.h>
 #include <DXRuntime/DxDownloadEngine.h>
 #include <luisa/core/logging.h>
-#include <luisa/backends/ext/dstorage_ext_interface.h>
-#include <luisa/backends/ext/dstorage_cmd.h>
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/runtime/rhi/dstorage.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
+#include <luisa/runtime/dstorage.h>
 #include <Resource/SparseTexture.h>
 #include <Resource/Buffer.h>
 #include <Resource/TextureBase.h>
@@ -60,20 +60,14 @@ namespace {
 namespace DStorageCommandQueue_detail {
 /// Whether `cmd` is a direct-storage read command, in either the single-read or
 /// the batched form.
-[[nodiscard]] bool dstorage_is_read_command(luisa::compute::Command const *cmd) noexcept {
-    if (cmd->tag() != luisa::compute::Command::Tag::ECustomCommand) { return false; }
-    auto uuid = static_cast<luisa::compute::CustomCommand const *>(cmd)->custom_cmd_uuid();
-    return uuid == luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_READ) ||
-           uuid == luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_READ_BATCH);
+[[nodiscard]] bool dstorage_is_read_command(luisa::compute::DStorageCommand const &cmd) noexcept {
+    return luisa::compute::dstorage_command_is_read(cmd);
 }
 /// Whether `cmd` is a direct-storage *write* command, in either form.  This
 /// DirectX backend has no download engine yet, so a write is rejected with a
 /// diagnostic that names it instead of the generic "not a DStorage command".
-[[nodiscard]] bool dstorage_is_write_command(luisa::compute::Command const *cmd) noexcept {
-    if (cmd->tag() != luisa::compute::Command::Tag::ECustomCommand) { return false; }
-    auto uuid = static_cast<luisa::compute::CustomCommand const *>(cmd)->custom_cmd_uuid();
-    return uuid == luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_WRITE) ||
-           uuid == luisa::to_underlying(luisa::compute::CustomCommandUUID::DSTORAGE_WRITE_BATCH);
+[[nodiscard]] bool dstorage_is_write_command(luisa::compute::DStorageCommand const &cmd) noexcept {
+    return !luisa::compute::dstorage_command_is_read(cmd);
 }
 /// Publish `value` into `target` if it is larger (monotonic "last frame"
 /// bookkeeping shared between the submitting thread and the callback thread).
@@ -674,11 +668,13 @@ void DStorageFileImpl::job_record_complete(DxFileIoRecord *record, bool ok,
     }
     // Test-only delayed-I/O hook (`LUISA_DX_DSTORAGE_IO_DELAY_MS`): the
     // *completion* of every write of this file is held back, so the publication
-    // stays pending while the bytes are already on their way.  One delayed
-    // completion at a time per file keeps the injected latency on one worker.
-    if (file->io_delay_ms != 0u && !file->io_delay_active.exchange(true)) {
+    // stays pending while the bytes are already on their way.  The gate is held
+    // across the sleep, i.e. completions are delayed one after another: skipping a
+    // completion whose predecessor already sleeps would publish those bytes early
+    // and make the injected window depend on scheduling.
+    if (file->io_delay_ms != 0u) {
+        std::unique_lock delay_lock{file->io_delay_mtx};
         std::this_thread::sleep_for(std::chrono::milliseconds{file->io_delay_ms});
-        file->io_delay_active.store(false);
     }
     if (job->kind == DxFileJob::Kind::PrepareCapacity ||
         job->kind == DxFileJob::Kind::Flush ||
@@ -861,7 +857,6 @@ uint64_t DStorageFileImpl::begin_growth(
 }
 
 void DStorageFileImpl::complete_growth(uint64_t sequence) noexcept {
-    luisa::vector<GrowthEntry> published;
     {
         std::lock_guard lck{growth_mtx};
         bool found = false;
@@ -887,13 +882,30 @@ void DStorageFileImpl::complete_growth(uint64_t sequence) noexcept {
                 committed_frontier.store(front.frontier, std::memory_order_release);
                 if (front.frontier > size_bytes) { size_bytes = front.frontier; }
             }
-            published.emplace_back(std::move(front));
+            // The committed watermark and the frontend control block advance here
+            // (a reader of `size_bytes()`/`control->committed_size()` must see them
+            // immediately); only the *receipt* publication is deferred, because it
+            // is the request's completion token and has to be observable at the same
+            // time as the retired queue accounting.
+            if (front.control != nullptr) { front.control->commit(front.frontier); }
+            if (front.receipt != nullptr) { ready_receipts.emplace_back(std::move(front)); }
             pending_growth.erase(pending_growth.begin());
             ++next_commit_sequence;
         }
     }
-    for (auto &entry : published) {
-        if (entry.control != nullptr) { entry.control->commit(entry.frontier); }
+}
+
+void DStorageFileImpl::publish_ready_receipts() noexcept {
+    luisa::vector<GrowthEntry> ready;
+    {
+        std::lock_guard lck{growth_mtx};
+        if (ready_receipts.empty()) { return; }
+        ready = std::move(ready_receipts);
+        ready_receipts.clear();
+    }
+    // Outside the lock: `set_completed` publishes to a caller that may immediately
+    // submit more work on this file.
+    for (auto &entry : ready) {
         if (entry.receipt != nullptr) { (void)entry.receipt->set_completed(entry.frontier); }
     }
 }
@@ -1288,7 +1300,7 @@ void DStorageCommandQueue::AddEvent(LCEvent const *evt, uint64_t fenceIdx) {
     _cb_cv.notify_one();
 }
 uint64_t DStorageCommandQueue::Execute(
-    vstd::span<const luisa::unique_ptr<luisa::compute::Command>> commands,
+    const luisa::vector<luisa::compute::DStorageCommand> &commands,
     luisa::vector<luisa::move_only_function<void()>> &&funcs) {
     if (_download_engine) {
         auto frame = _download_engine->execute(commands, std::move(funcs));
@@ -2076,34 +2088,31 @@ uint64_t DStorageCommandQueue::Execute(
                 },
                 *desc.request);
         };
-        for (auto &&i : commands) {
-            if (!DStorageCommandQueue_detail::dstorage_is_read_command(i.get())) [[unlikely]] {
-                if (DStorageCommandQueue_detail::dstorage_is_write_command(i.get())) {
+        for (auto const &i : commands) {
+            if (!DStorageCommandQueue_detail::dstorage_is_read_command(i)) [[unlikely]] {
+                if (DStorageCommandQueue_detail::dstorage_is_write_command(i)) {
                     // Fail loudly: this backend has no download engine, and a write must
                     // never be reinterpreted as (or silently dropped like) a read.
                     LUISA_ERROR_WITH_LOCATION(
-                        "DStorage write commands (DSTORAGE_WRITE / DSTORAGE_WRITE_BATCH) are not supported by this DirectX backend; only DStorageReadCommand / DStorageReadBatchCommand can be submitted to a DirectStorage stream here.");
+                        "DStorage write commands (DStorageWriteCommand / "
+                        "DStorageWriteBatchCommand) are not supported by this DirectX "
+                        "backend; only DStorageReadCommand / DStorageReadBatchCommand can "
+                        "be submitted to a DirectStorage stream here.");
                 }
                 LUISA_ERROR_WITH_LOCATION("Only DStorage commands are allowed in this stream.");
             }
-            auto *custom = static_cast<luisa::compute::CustomCommand const *>(i.get());
-            auto uuid = custom->custom_cmd_uuid();
-            if (uuid == luisa::to_underlying(
-                            luisa::compute::CustomCommandUUID::DSTORAGE_READ)) {
-                auto cmd = static_cast<luisa::compute::DStorageReadCommand const *>(i.get());
+            if (luisa::compute::dstorage_command_kind(i) ==
+                luisa::compute::DStorageCommandKind::Read) {
+                auto cmd = &luisa::get<luisa::compute::DStorageReadCommand>(i);
                 process_desc(DescView{
                     .source = &cmd->source(),
                     .request = &cmd->request(),
                     .compressed = cmd->is_compressed(),
                     .transfer = cmd->effective_transfer_size(),
                     .required = cmd->required_source_size_bytes(),
-                    // Phase 3: the single-read form carries its own tag now (it
-                    // used to be hardcoded to 0), so `cancel_requests()` can match
-                    // it exactly like a batch tag.
                     .cancellation_tag = cmd->cancellation_tag()});
-            } else if (uuid == luisa::to_underlying(
-                                   luisa::compute::CustomCommandUUID::DSTORAGE_READ_BATCH)) {
-                auto cmd = static_cast<luisa::compute::DStorageReadBatchCommand const *>(i.get());
+            } else {
+                auto cmd = &luisa::get<luisa::compute::DStorageReadBatchCommand>(i);
                 auto requests = cmd->requests();
                 auto tag = cmd->cancellation_tag();
                 // `UnorderedDestinations` promises disjoint destinations, so a
@@ -2157,10 +2166,8 @@ uint64_t DStorageCommandQueue::Execute(
                 } else {
                     for (size_t k = 0u; k < requests.size(); k++) { emit(k); }
                 }
-            } else [[unlikely]] {
-                LUISA_ERROR_WITH_LOCATION("Only DStorage commands are allowed in this stream.");
-            }
         }
+          }
         flush_pending();
         if (wait_fence != nullptr) {
             flush_wait_reqs(_file_queue3, file_wait_reqs);
@@ -2330,7 +2337,7 @@ std::pair<ID3D12Fence *, UINT64> DStorageCommandQueue::_resolve_wait_fence_locke
     _pending_waits.emplace_back(PendingWait{_join_fence, join_val});
     return {_join_fence.Get(), join_val};
 }
-DStorageCommandQueue::DStorageCommandQueue(DStorageExtImpl *ext,
+DStorageCommandQueue::DStorageCommandQueue(DxDStorageState *ext,
                                            IDStorageFactory *factory,
                                            Device *device,
                                            luisa::compute::DStorageStreamSource source,
@@ -2411,7 +2418,7 @@ DStorageCommandQueue::DStorageCommandQueue(DStorageExtImpl *ext,
     }
 }
 DStorageCommandQueue::DStorageCommandQueue(
-    DStorageExtImpl *ext, Device *device,
+    DxDStorageState *ext, Device *device,
     const DStorageStreamOption &option,
     const DStorageConfig &config) noexcept
     : CmdQueueBase(device, CmdQueueTag::DStorage),

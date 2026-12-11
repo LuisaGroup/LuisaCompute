@@ -21,25 +21,6 @@ enum struct CustomCommandUUID : uint32_t {
     RASTER_CLEAR_DEPTH,
     RASTER_CLEAR_RENDER_TARGET,
 
-    DSTORAGE_EXT_BEGIN = 0x0200u,
-    DSTORAGE_READ = DSTORAGE_EXT_BEGIN,
-    /// A batch of reads carried by one `DStorageReadBatchCommand`
-    /// (0x0201u).  Registered in `opt.supported_custom` next to
-    /// `DSTORAGE_READ`, so a stream accepts either form.
-    DSTORAGE_READ_BATCH,
-    /// A single device-to-file/host request carried by one
-    /// `DStorageWriteCommand` (0x0202u).
-    DSTORAGE_WRITE,
-    /// A batch of writes carried by one `DStorageWriteBatchCommand` (0x0203u).
-    ///
-    /// A stream carries exactly one direction: the validation layer registers the
-    /// read UUIDs for an `Upload` stream and the write UUIDs for a `Download`
-    /// stream, so the wrong direction fails closed at the stream's custom-command
-    /// check instead of being accepted and silently dropped.  A backend registers
-    /// them in the same change that adds its download engine, and a backend
-    /// without one rejects the UUID loudly (it never reinterprets a write as a
-    /// read).
-    DSTORAGE_WRITE_BATCH,
 
     DENOISER_EXT_BEGIN = 0x0300u,
     DENOISER_DENOISE = DENOISER_EXT_BEGIN,
@@ -71,10 +52,6 @@ namespace luisa {
         case compute::CustomCommandUUID::DX_CUSTOM_DISPATCH: return "DX_CUSTOM_DISPATCH";
         case compute::CustomCommandUUID::RASTER_DRAW_SCENE: return "RASTER_DRAW_SCENE";
         case compute::CustomCommandUUID::RASTER_CLEAR_DEPTH: return "RASTER_CLEAR_DEPTH";
-        case compute::CustomCommandUUID::DSTORAGE_READ: return "DSTORAGE_READ";
-        case compute::CustomCommandUUID::DSTORAGE_READ_BATCH: return "DSTORAGE_READ_BATCH";
-        case compute::CustomCommandUUID::DSTORAGE_WRITE: return "DSTORAGE_WRITE";
-        case compute::CustomCommandUUID::DSTORAGE_WRITE_BATCH: return "DSTORAGE_WRITE_BATCH";
         case compute::CustomCommandUUID::DENOISER_DENOISE: return "DENOISER_DENOISE";
         case compute::CustomCommandUUID::CUDA_LCUB_COMMAND: return "CUDA_LCUB_COMMAND";
         case compute::CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL: return "VK_CUDA_LAUNCH_KERNEL";

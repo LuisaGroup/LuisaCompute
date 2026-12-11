@@ -1,36 +1,27 @@
+// Direct-storage runtime types: options, capability/info/error records, host
+// memory and compression contracts.
+//
+// This header is deliberately independent of `DeviceInterface` and of the
+// high-level runtime wrappers (`luisa/runtime/dstorage.h`) so backends can
+// include the plain RHI records without pulling in the frontend.
+
 #pragma once
 
-#include <cstring>
+#include <cstddef>
+#include <cstdint>
 
-#include <luisa/core/logging.h>
+#include <luisa/core/basic_traits.h>
+#include <luisa/core/dll_export.h>
 #include <luisa/core/stl/functional.h>
 #include <luisa/core/stl/memory.h>
 #include <luisa/core/stl/string.h>
 #include <luisa/core/stl/vector.h>
-#include <luisa/runtime/rhi/device_interface.h>
-
-namespace lc::validation {
-class DStorageExtImpl;
-}// namespace lc::validation
+#include <luisa/runtime/rhi/resource.h>
 
 namespace luisa::compute {
 
-class Stream;
-class DStorageFile;
-class DStorageHostMemory;
-class DStorageExt;
-
-/// Forward declarations for the (header-only) native-registration wrapper; the
-/// definitions live in `dstorage_ext.hpp`, so this interface header stays free
-/// of runtime buffer/template dependencies.
-template<typename T>
-class Buffer;
-template<typename T>
-class DStorageBufferRegistration;
-namespace detail {
-template<typename T>
-class DStorageBufferRegistrationControl;
-}// namespace detail
+class DStorageCommandList;
+class DStorageCompressor;
 
 #ifdef None
 #undef None
@@ -64,7 +55,7 @@ enum class DStorageCompressionQuality : uint {
 /// buffers without any shared lock and, on the GPU backends, without stalling a
 /// default stream.
 ///
-/// Unlike `DStorageExt::compress()`, `compress()` writes into a caller-provided
+/// Unlike `Device::dstorage_compress()`, `compress()` writes into a caller-provided
 /// buffer, so a repeated compression loop performs **zero allocations**.
 class DStorageCompressor {
 
@@ -218,7 +209,7 @@ struct DStorageStreamOption {
     /// single request never exceeds the staging buffer size.
     size_t staging_buffer_size = default_staging_buffer_size;
     /// Hint for spinning/HDD storage.  Also process-global on DX and latched
-    /// by the first stream that requests it (see `DStorageExtImpl::_set_config`).
+    /// by the first stream that requests it (see `Device::configure_dstorage()`).
     bool supports_hdd{false};
     /// Scheduling priority of the stream's native queue.  Defaulted, so every
     /// existing brace-initialisation of this option keeps compiling.
@@ -366,8 +357,8 @@ struct DStorageNativeIOConfig {
     size_t poll_threshold_size_kb{0u};
 };
 
-/// Process-wide configuration of the extension, applied through
-/// `DStorageExt::configure()`.  A backend latches these values the first time a
+/// Process-wide configuration of the runtime feature, applied through
+/// `Device::configure_dstorage()`.  A backend latches these values the first time a
 /// native queue (DX) or a stream (VK/CUDA) is created; a later, *conflicting*
 /// request is reported instead of silently taking effect.
 struct DStorageConfig {
@@ -385,13 +376,14 @@ struct DStorageConfig {
     DStorageNativeIOConfig native_io;
 };
 
-/// What the extension on the current device can actually do.  Every field is a
+/// What direct storage on the current device can actually do.  Every field is a
 /// conservative report; a caller may probe once and size its work from it.
 struct DStorageCapabilities {
     /// Bitmask of `DStorageCompression`: bit `i` means
-    /// `supports_compression(static_cast<DStorageCompression>(i))`.  Bit 0
-    /// (`None`, a plain copy) is always set.
-    uint32_t supported_compressions{1u << 0};
+    /// `supports_dstorage_compression(static_cast<DStorageCompression>(i))`.
+    /// The neutral record has an empty mask; every backend sets the bits it
+    /// really supports, including `None` (a plain copy).
+    uint32_t supported_compressions{0u};
     /// Staging buffer size the backend is actually using (0 = no staging).
     size_t effective_staging_buffer_size{0u};
     /// Largest *compressed* payload one request may carry (0 = unbounded /
@@ -415,18 +407,18 @@ struct DStorageCapabilities {
     bool gpu_decompression{false};
     bool supports_sparse_texture{false};
     bool supports_multi_subresource{false};
-    /// True when `DStorageExt::allocate_host_memory()` is backed by a real
+    /// True when `Device::allocate_dstorage_host_memory()` is backed by a real
     /// backend allocation (pinned, DMA-ready memory) instead of being
     /// unavailable.
     bool supports_host_allocation{false};
     /// True when the backend can create a `DStorageStreamType::Download`
     /// stream.  Appended after every pre-existing field and defaulted to
-    /// `false`, i.e. an upload-only backend keeps failing closed; upload
-    /// support itself is implied by the extension being present at all.  This
-    /// is the field `DStorageExt::supports_stream_type()` consults, and that
-    /// predicate guards `DStorageExt::create_stream()`, so a backend that
-    /// implements downloads must report `true` here in the same change that
-    /// gives it a download engine.
+    /// `false`, i.e. an upload-only backend keeps failing closed.  Upload
+    /// support is reported separately and explicitly through the appended
+    /// `supports_upload` field; this one guards
+    /// `Device::create_dstorage_stream()` for the download direction, so a
+    /// backend that implements downloads must report `true` here in the same
+    /// change that gives it a download engine.
     bool supports_download{false};
     /// ---- appended in the download phase ---------------------------------
     // Every field below is appended after the pre-existing ones and defaults to
@@ -454,7 +446,7 @@ struct DStorageCapabilities {
     bool upload_hardware_direct_io{false};
     /// True when the *download* direction can prove hardware-direct file writes.
     bool download_hardware_direct_io{false};
-    /// True when `DStorageExt::register_buffer()` is backed by a real native
+    /// True when `Device::register_dstorage_buffer()` is backed by a real native
     /// registration (CUDA).
     bool supports_device_registration{false};
     /// True when a download stream can write a whole mip chain in one request.
@@ -489,6 +481,18 @@ struct DStorageCapabilities {
     /// option, capabilities)` rejects a forced upload `HostStaged` on every backend
     /// that leaves this `false`.
     bool supports_upload_host_staged_io{false};
+
+    /// True when the backend can create a `DStorageStreamType::Upload`
+
+    /// stream.  Appended after every pre-existing field and defaulted to
+
+    /// `false`: the neutral record of a backend without a DStorage
+
+    /// implementation reports no direction at all, and the old rule
+
+    /// "extension presence implies upload" no longer holds.
+
+    bool supports_upload{false};
 };
 
 /// Full generic validation of a stream option against a capability report.
@@ -631,7 +635,7 @@ enum class DStorageHostMemoryUsage : uint8_t {
            usage == DStorageHostMemoryUsage::Bidirectional;
 }
 
-/// Options of `DStorageExt::allocate_host_memory()`.
+/// Options of `Device::allocate_dstorage_host_memory()`.
 struct DStorageHostMemoryOption {
     /// Allocate write-combined memory: the CPU writes it without reading back
     /// (fastest for "fill once, DMA once"), but CPU reads are very slow.
@@ -645,7 +649,7 @@ struct DStorageHostMemoryOption {
     DStorageHostMemoryUsage usage{DStorageHostMemoryUsage::Upload};
 };
 
-/// Options of `DStorageExt::open_file(path, option)`.
+/// Options of `Device::open_dstorage_file(path, option)`.
 ///
 /// The legacy one-argument `open_file(path)` stays read-only and keeps rejecting
 /// an empty file; this overload describes *access*, and the separate
@@ -672,7 +676,7 @@ struct DStorageFileOpenOption {
     size_t growth_quantum_bytes{0u};
 };
 
-/// Options of `DStorageExt::create_file()`.
+/// Options of `Device::create_dstorage_file()`.
 struct DStorageFileCreateOption {
     bool sequential_access{true};
     bool bypass_os_cache{false};
@@ -690,7 +694,7 @@ struct DStorageFileCreateOption {
 // ---------------------------------------------------------------------------
 
 /// Classified failure of a direct-storage request, as delivered through
-/// `DStorageExt::set_error_callback()` / `DStorageExt::poll_last_error()`.
+/// `DStorageStream::set_error_callback()` / `DStorageStream::poll_last_error()`.
 ///
 /// A backend maps its own error domain onto this enumeration (DX translates
 /// the `DSTORAGE_ERROR_RECORD` HRESULT, VK/CUDA classify the `errno` /
@@ -717,15 +721,13 @@ enum class DStorageErrorCode : uint32_t {
 /// untagged), so a caller can correlate the failure with the submission it
 /// came from.  `native_error_code` holds the backend-specific code (HRESULT,
 /// `errno`, `CUresult`, nvCOMP status, ...) for diagnostics.
-struct DStorageErrorRecord {
+struct LUISA_RUNTIME_API DStorageErrorRecord {
     DStorageErrorCode code{DStorageErrorCode::Ok};
     uint32_t failure_count{0u};
     int64_t native_error_code{0};
     uint64_t cancellation_tag{0u};
     luisa::string message;
-    [[nodiscard]] explicit operator bool() const noexcept {
-        return code != DStorageErrorCode::Ok;
-    }
+    [[nodiscard]] explicit operator bool() const noexcept;
 };
 
 /// Receives every asynchronous direct-storage error of one stream.
@@ -902,7 +904,7 @@ struct DStorageStreamCounters {
 };
 
 /// Route a single stream actually took, reported by
-/// `DStorageExt::query_stream_info()`.
+/// `DStorageStream::query_info()`.
 ///
 /// `available_slots` of `DStorageQueueStatus` keeps its own contract: it reports
 /// native upload capacity on an upload stream, free readback/I/O credits on a
@@ -959,7 +961,7 @@ struct DStorageStreamInfo {
 }
 
 /// Route and access state of one `DStorageFile`, reported by
-/// `DStorageExt::query_file_info()`.
+/// `Device::query_dstorage_file_info()`.
 ///
 /// `access`, the two sizes and `growth_failed` come from the file's shared
 /// control block, so every wrapper copy of one handle reports the same values
@@ -998,489 +1000,67 @@ struct DStorageFileInfo {
     size_t download_file_size_alignment{1u};
 };
 
-
-/// Portable fallback `DStorageCompressor`: forwards to
-/// `DStorageExt::compress()` (which every backend implements) and copies the
-/// result into the caller's buffer.
+struct LUISA_RUNTIME_API DStorageFileCreationInfo : public ResourceCreationInfo {
+    /// Committed logical size of the opened/created file.  A backend may
+    /// report a zero-length *writable* file (see `create_file()`); an empty
+    /// file is only invalid for the legacy read-only `open_file(path)`
+    /// overload, whose backends keep rejecting it.
+    size_t size_bytes;
+    /// Access the backend actually granted.  Defaulted to `ReadOnly`, so a
+    /// backend that only implements read-only opening needs no further change;
+    /// `valid()` stays handle-based and never depends on the size or the access.
+    ///
+    /// This value is authoritative: `Device::open_dstorage_file(path, option)`
+    /// rejects (and closes) a handle whose grant does not cover the requested
+    /// access, and `create_dstorage_file()` rejects a grant that is not
+    /// writable instead of widening it.  The shared `DStorageFileControl`
+    /// records the granted value, not the requested one.
+    DStorageFileAccess access{DStorageFileAccess::ReadOnly};
+    /// @brief Native handle of the file, and what a caller may do with it.
+    ///
+    /// `native_handle` is backend-specific and purely informational for most
+    /// backends (CUDA a `CUfileHandle_t`, Vulkan the opened object, ...).
+    /// **DirectX**: the handle of a *writable* (created / `ReadWrite`) file is a
+    /// `FILE_FLAG_OVERLAPPED` `HANDLE` that the backend already *associated with
+    /// its own I/O completion port* in order to serve asynchronous download
+    /// writes.  A caller must therefore never issue its own **overlapped** I/O on
+    /// that handle: the completion packet would be delivered to the download
+    /// engine's workers and reinterpreted as one of its own records. Metadata
+    /// queries such as `GetFileSizeEx` remain valid; use the DStorage API for
+    /// all file I/O rather than issuing I/O directly on this native handle.
+    [[nodiscard]] static DStorageFileCreationInfo make_invalid() noexcept;
+};
+struct LUISA_RUNTIME_API DStoragePinnedMemoryInfo : public ResourceCreationInfo {
+    size_t size_bytes;
+    [[nodiscard]] static DStoragePinnedMemoryInfo make_invalid() noexcept;
+};
+/// A backend-allocated host range.  `host_ptr` is the CPU address the
+/// caller writes, `handle`/`native_handle` are what a memory-sourced
+/// `DStorageReadCommand` has to carry (the backend decides).
+struct LUISA_RUNTIME_API DStorageHostMemoryInfo : public ResourceCreationInfo {
+    void *host_ptr{nullptr};
+    size_t size_bytes{0u};
+    [[nodiscard]] static DStorageHostMemoryInfo make_invalid() noexcept;
+};
+/// Backend-neutral allocating compressor.
 ///
-/// It is correct everywhere but allocates a temporary `luisa::vector` per call,
-/// so every backend that has a native zero-allocation codec (DX:
-/// `IDStorageCompressionCodec`; VK: the shared CPU GDeflate codec; CUDA: the
-/// nvCOMP/CUDA compressor) overrides `create_compressor()`.
-class DefaultDStorageCompressor final : public DStorageCompressor {
+/// The base `DeviceInterface::create_dstorage_compressor()` returns an instance of
+/// this class whenever the backend has no native codec for the requested
+/// algorithm, so a caller always receives a usable compressor or `nullptr`.
+class LUISA_RUNTIME_API DefaultDStorageCompressor final : public DStorageCompressor {
 
 private:
-    DStorageExt *_ext;
+    DeviceInterface *_device;
     DStorageCompression _algorithm;
     DStorageCompressionQuality _quality;
 
 public:
-    DefaultDStorageCompressor(DStorageExt *ext,
+    DefaultDStorageCompressor(DeviceInterface *device,
                               DStorageCompression algorithm,
-                              DStorageCompressionQuality quality) noexcept
-        : _ext{ext}, _algorithm{algorithm}, _quality{quality} {}
-
-    [[nodiscard]] size_t compress_bound(size_t input_size_bytes) const noexcept override {
-        return input_size_bytes + (input_size_bytes >> 3u) + 65536u;
-    }
-
+                              DStorageCompressionQuality quality) noexcept;
+    [[nodiscard]] size_t compress_bound(size_t input_size_bytes) const noexcept override;
     [[nodiscard]] size_t compress(const void *src, size_t src_bytes,
                                   void *dst, size_t dst_capacity) noexcept override;
 };
-
-/// Direct storage extension.
-///
-/// Handle contracts
-///   * `DStorageReadCommand::FileSource::handle` is the handle returned by
-///     `open_file()` (i.e. `DStorageFile::handle()`).
-///   * `DStorageReadCommand::MemorySource::handle` is the handle returned by
-///     `pin_memory()` (i.e. a `DStorageFile` created from `pin_host_memory`).
-///     The concrete value is **opaque and backend-private**: DX and the VK
-///     fallback use the raw host pointer as the handle, while CUDA/Metal use a
-///     pointer to an internal object.  Callers must only ever pass the value
-///     back through the DStorage API.
-///
-/// Lifetime
-///   A `DStorageReadCommand` carries only the opaque handle, and the backend
-///   dereferences the underlying object while the transfer is in flight.
-///   Backends therefore *retain* every object a request references and release
-///   it once the GPU (or the host copy engine) has finished reading it:
-///
-///   * `DStorageFile` returned by `open_file()` and `DStorageHostMemory`
-///     returned by `allocate_host_memory()` are safe to destroy immediately
-///     after the dispatch, i.e. **before** `synchronize()` - the transfer still
-///     completes with byte-exact contents.  On Windows the OS file handle stays
-///     open a little longer than the `DStorageFile`, so call `synchronize()`
-///     before deleting the file from disk (a file that is still open cannot be
-///     removed on Windows).
-///   * `pin_memory(external_ptr, size)` is different: the *caller* owns
-///     `external_ptr`.  Unpinning safely defers the driver unregistration, but
-///     the backing memory itself must stay alive and unmodified until the
-///     transfers that read it have completed (or use
-///     `allocate_host_memory()` for a fire-and-forget lifetime).
-///
-///   `DStorageFileView` is non-owning and lightweight: a view may be destroyed
-///   as soon as the command has been constructed.
-class DStorageExt : public DeviceExtension {
-
-public:
-    static constexpr luisa::string_view name = "DStorageExt";
-    using Compression = DStorageCompression;
-    using CompressionQuality = DStorageCompressionQuality;
-    static constexpr size_t default_staging_buffer_size =
-        DStorageStreamOption::default_staging_buffer_size;
-
-protected:
-    friend class DStorageFile;
-    friend class DStorageHostMemory;
-    friend class lc::validation::DStorageExtImpl;
-    /// Releases the native registration from the wrapper's shared control block,
-    /// which is the only owner allowed to deregister.
-    template<typename T>
-    friend class detail::DStorageBufferRegistrationControl;
-    struct FileCreationInfo : public ResourceCreationInfo {
-        /// Committed logical size of the opened/created file.  A backend may
-        /// report a zero-length *writable* file (see `create_file()`); an empty
-        /// file is only invalid for the legacy read-only `open_file(path)`
-        /// overload, whose backends keep rejecting it.
-        size_t size_bytes;
-        /// Access the backend actually granted.  Defaulted to `ReadOnly`, so a
-        /// backend that only implements read-only opening needs no further
-        /// change; `valid()` stays handle-based and never depends on the size or
-        /// on the access.
-        ///
-        /// This value is authoritative: `DStorageExt::open_file(path, option)`
-        /// rejects (and closes) a handle whose grant does not cover the requested
-        /// access, and `create_file()` rejects a grant that is not writable
-        /// instead of widening it.  The shared `DStorageFileControl` records the
-        /// granted value, not the requested one.
-        DStorageFileAccess access{DStorageFileAccess::ReadOnly};
-        /// @brief Native handle of the file, and what a caller may do with it.
-        ///
-        /// `native_handle` is backend-specific and purely informational for most
-        /// backends (CUDA a `CUfileHandle_t`, Vulkan the opened object, ...).
-        /// **DirectX**: the handle of a *writable* (created / `ReadWrite`) file is a
-        /// `FILE_FLAG_OVERLAPPED` `HANDLE` that the backend already *associated with
-        /// its own I/O completion port* in order to serve asynchronous download
-        /// writes.  A caller must therefore never issue its own **overlapped** I/O on
-          /// that handle: the completion packet would be delivered to the download
-          /// engine's workers and reinterpreted as one of its own records. Metadata
-          /// queries such as `GetFileSizeEx` remain valid; use the DStorage API for
-          /// all file I/O rather than issuing I/O directly on this native handle.
-        [[nodiscard]] static auto make_invalid() noexcept {
-            return FileCreationInfo{ResourceCreationInfo::make_invalid(), 0u};
-        }
-    };
-    struct PinnedMemoryInfo : public ResourceCreationInfo {
-        size_t size_bytes;
-        [[nodiscard]] static auto make_invalid() noexcept {
-            return PinnedMemoryInfo{ResourceCreationInfo::make_invalid(), 0u};
-        }
-    };
-    /// A backend-allocated host range.  `host_ptr` is the CPU address the
-    /// caller writes, `handle`/`native_handle` are what a memory-sourced
-    /// `DStorageReadCommand` has to carry (the backend decides).
-    struct HostMemoryInfo : public ResourceCreationInfo {
-        void *host_ptr{nullptr};
-        size_t size_bytes{0u};
-        [[nodiscard]] static auto make_invalid() noexcept {
-            return HostMemoryInfo{ResourceCreationInfo::make_invalid(), nullptr, 0u};
-        }
-    };
-
-protected:
-    ~DStorageExt() noexcept = default;
-    [[nodiscard]] virtual DeviceInterface *device() const noexcept = 0;
-    [[nodiscard]] virtual ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept = 0;
-    [[nodiscard]] virtual FileCreationInfo open_file_handle(luisa::string_view path) noexcept = 0;
-    /// Shared fail-closed gate for an option-aware open.
-    ///
-    /// A backend whose option-aware entry point is a thin forward to the legacy
-    /// read-only opener calls this instead of calling `open_file_handle(path)`
-    /// directly, so a writable request is never silently served as a read-only
-    /// handle: anything but `ReadOnly` is rejected with a diagnostic.
-    [[nodiscard]] FileCreationInfo open_file_handle_read_only_forward(
-        luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
-        if (option.access != DStorageFileAccess::ReadOnly) {
-            LUISA_WARNING_WITH_LOCATION(
-                "open_file('{}') requested {} access, but this backend only opens "
-                "files read-only; the open is rejected instead of being downgraded.",
-                path, dstorage_file_access_name(option.access));
-            return FileCreationInfo::make_invalid();
-        }
-        if (option.access == DStorageFileAccess::ReadOnly &&
-            option.growth_quantum_bytes != 0u) {
-            LUISA_VERBOSE(
-                "open_file('{}'): growth_quantum_bytes is ignored for a "
-                "read-only file (nothing can grow it).",
-                path);
-        }
-        return open_file_handle(path);
-    }
-    /// Option-aware open.  The default only forwards `ReadOnly` requests to the
-    /// legacy entry point; a writable request is rejected with a diagnostic
-    /// because the legacy overload cannot open one (see
-    /// `open_file_handle_read_only_forward()`).
-    [[nodiscard]] virtual FileCreationInfo open_file_handle(
-        luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
-        return open_file_handle_read_only_forward(path, option);
-    }
-    /// Create or truncate `path` to exactly `initial_size_bytes` bytes.
-    ///
-    /// The conservative default reports "unsupported" with a diagnostic: a
-    /// backend must implement real creation semantics before it may answer with
-    /// a handle, so this never pretends that a writable file exists.  A
-    /// zero-length file is a valid creation request; the backend decides whether
-    /// it can represent it.
-    [[nodiscard]] virtual FileCreationInfo create_file_handle(
-        luisa::string_view path, size_t initial_size_bytes,
-        const DStorageFileCreateOption &option) noexcept {
-        (void)option;
-        LUISA_WARNING_WITH_LOCATION(
-            "create_file('{}', {}) is not implemented by this backend; no file was "
-            "created.",
-            path, initial_size_bytes);
-        return FileCreationInfo::make_invalid();
-    }
-    virtual void close_file_handle(uint64_t handle) noexcept = 0;
-    /// Legacy pin entry point.  Still pure virtual, so every existing backend
-    /// keeps implementing exactly what it always did; treat the range as
-    /// upload-only (`DStorageHostMemoryUsage::Upload`).
-    [[nodiscard]] virtual PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept = 0;
-    /// Usage/access-aware pin entry point.
-    ///
-    /// `DStorageExt::pin_memory(void *, size)` passes `Bidirectional` (a mutable
-    /// range may be a download destination) and the `const void *` overload
-    /// passes `Upload` (upload-only).  The default forwards to the legacy entry
-    /// point, so a backend does not have to implement a new pure virtual just to
-    /// keep compiling; it only overrides this when it can pin differently per
-    /// usage.  Validation records the argument, which is what keeps a mutable pin
-    /// a download destination and a const pin upload-only behind the layer.
-    [[nodiscard]] virtual PinnedMemoryInfo pin_host_memory(
-        void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
-        (void)usage;
-        return pin_host_memory(ptr, size_bytes);
-    }
-    virtual void unpin_host_memory(uint64_t handle) noexcept = 0;
-    /// Allocate host memory the backend itself can DMA from without a staging
-    /// copy.  The default is "unsupported" (`supports_host_allocation` stays
-    /// false in `query_capabilities()`): returning an unpinned pointer while
-    /// `free_host_memory_handle()` is not implemented would leak the
-    /// allocation, so a backend that can do better overrides both together.
-    [[nodiscard]] virtual HostMemoryInfo allocate_host_memory_handle(
-        size_t size_bytes, const DStorageHostMemoryOption &option) noexcept {
-        (void)size_bytes;
-        (void)option;
-        return HostMemoryInfo::make_invalid();
-    }
-    /// Releases a handle returned by `allocate_host_memory_handle()`.
-    virtual void free_host_memory_handle(uint64_t handle) noexcept { (void)handle; }
-
-    // ---- per-stream asynchronous error reporting & flow control -----------
-    // `Stream` is only forward-declared here, so these take the stream's opaque
-    // handle; the public `Stream &` overloads below forward to them.  Every one
-    // of them has an inline neutral default, so a backend that does not
-    // implement the feature (Metal) keeps compiling and keeps its current
-    // behaviour.
-    /// Install (or clear, with `nullptr`) the callback that receives every
-    /// asynchronous error of `stream_handle`.
-    virtual void set_stream_error_callback(uint64_t stream_handle,
-                                           DStorageErrorCallback callback) noexcept {
-        (void)stream_handle;
-        (void)callback;
-    }
-    /// Pop and clear the last asynchronous error of `stream_handle`, after
-    /// polling the native queue's error status.
-    [[nodiscard]] virtual DStorageErrorRecord poll_stream_last_error(
-        uint64_t stream_handle) noexcept {
-        (void)stream_handle;
-        return {};
-    }
-    /// Best-effort cancellation of the requests of `stream_handle` whose
-    /// cancellation tag matches `(tag & mask) == value`.  Requests that already
-    /// completed (or were already submitted to the native queue and finished)
-    /// are unaffected, exactly like `IDStorageQueue::CancelRequestsWithTag`.
-    virtual void cancel_stream_requests(uint64_t stream_handle,
-                                        uint64_t mask, uint64_t value) noexcept {
-        (void)stream_handle;
-        (void)mask;
-        (void)value;
-    }
-    /// Backlog of `stream_handle`.  The neutral default reports an empty,
-    /// unbounded queue.
-    [[nodiscard]] virtual DStorageQueueStatus query_stream_queue_status(
-        uint64_t stream_handle) const noexcept {
-        (void)stream_handle;
-        return {};
-    }
-    /// Route this stream actually took.  The conservative default reports an
-    /// empty upload-typed record (`type == Upload`, every effective value 0),
-    /// i.e. "not reported"; a backend that implements a download engine overrides
-    /// it so a caller can see the selected route instead of guessing it from the
-    /// option.
-    [[nodiscard]] virtual DStorageStreamInfo query_stream_info_handle(
-        uint64_t stream_handle) const noexcept {
-        (void)stream_handle;
-        return {};
-    }
-    /// Route and native state of one file handle.  The conservative default is
-    /// "not reported"; `DStorageExt::query_file_info()` overlays the frontend's
-    /// authoritative access/committed/reserved/growth state on top, so a caller
-    /// gets those values on every backend.
-    [[nodiscard]] virtual DStorageFileInfo query_file_info_handle(
-        uint64_t file_handle) const noexcept {
-        (void)file_handle;
-        return {};
-    }
-    /// Register `size_bytes` bytes of `buffer_handle` for native file I/O
-    /// (CUDA: `cuFileBufRegister`) and return the registration handle.
-    ///
-    /// The conservative default returns an invalid `ResourceCreationInfo` and
-    /// reports `supports_device_registration == false`, so
-    /// `DStorageExt::register_buffer()` fails closed on every backend that
-    /// cannot really register.  Registration happens once per wrapper, never per
-    /// request, and must not disturb a legacy upload mapping of the same file or
-    /// buffer: the two directions register independently.
-    [[nodiscard]] virtual ResourceCreationInfo register_buffer_handle(
-        uint64_t buffer_handle, size_t size_bytes, DStorageStreamType type) noexcept {
-        (void)buffer_handle;
-        (void)size_bytes;
-        (void)type;
-        return ResourceCreationInfo::make_invalid();
-    }
-    /// Release a handle returned by `register_buffer_handle()`.  Called exactly
-    /// once per successful registration, from the registration wrapper's control
-    /// block, so it must tolerate being deferred until the last in-flight
-    /// operation retires.
-    virtual void unregister_buffer_handle(uint64_t registration_handle) noexcept {
-        (void)registration_handle;
-    }
-
-
-public:
-    /// Apply a process-wide configuration.  Must be called before the first
-    /// stream/file is created to have any effect; a backend that already
-    /// latched a conflicting value reports it and returns false.  The default
-    /// accepts everything (a backend without global state has nothing to latch).
-    [[nodiscard]] virtual bool configure(const DStorageConfig &config) noexcept {
-        (void)config;
-        return true;
-    }
-    /// Report what this device's extension can do.  The default derives the
-    /// compression bitmask from `supports_compression()` and leaves every
-    /// storage-specific field at its conservative value, so a backend that does
-    /// not override it inherits a correct (if minimal) answer.  Defined inline
-    /// here rather than in `dstorage_ext.hpp` so that *every* backend TU gets
-    /// the definition of this virtual function (a backend that neither overrides
-    /// nor includes the hpp would otherwise reference an undefined symbol from
-    /// its vtable).
-    [[nodiscard]] virtual DStorageCapabilities query_capabilities() const noexcept {
-        constexpr DStorageCompression all_compressions[] = {
-            DStorageCompression::None,
-            DStorageCompression::GDeflate,
-            DStorageCompression::Cascaded,
-            DStorageCompression::LZ4,
-            DStorageCompression::Snappy,
-            DStorageCompression::Bitcomp,
-            DStorageCompression::ANS,
-            DStorageCompression::LZFSE,
-            DStorageCompression::LZMA,
-            DStorageCompression::LZBitmap,
-        };
-        DStorageCapabilities caps{};
-        uint32_t mask = 0u;
-        for (auto i = 0u; i < static_cast<uint32_t>(sizeof(all_compressions) /
-                                                    sizeof(all_compressions[0]));
-             i++) {
-            if (supports_compression(all_compressions[i])) { mask |= 1u << i; }
-        }
-        caps.supported_compressions = mask;
-        return caps;
-    }
-
-    /// Whether a stream of `type` can be created on this backend.
-    ///
-    /// Upload is always supported (this extension exists to move bytes into the
-    /// device); Download requires the backend to report
-    /// `DStorageCapabilities::supports_download`.  A value outside
-    /// `DStorageStreamType` is unsupported.  This is the predicate behind the
-    /// fail-closed direction guard of `create_stream()` (and of the validation
-    /// layer's forwarding creation path), so an upload-only backend -- e.g.
-    /// Metal/Metal4 -- needs no extra code to reject Download.
-    [[nodiscard]] bool supports_stream_type(DStorageStreamType type) const noexcept {
-        switch (type) {
-            case DStorageStreamType::Upload: return true;
-            case DStorageStreamType::Download:
-                return this->query_capabilities().supports_download;
-        }
-        return false;
-    }
-
-    [[nodiscard]] Stream create_stream(const DStorageStreamOption &option = {}) noexcept;
-    /// Open `path` (UTF-8 on every platform, including Windows) as a
-    /// direct-storage file.  A 0-byte file yields an **invalid** `DStorageFile`
-    /// (`!file`), matching the DX / VK / CUDA backends; a missing or unreadable
-    /// path does the same.
-    [[nodiscard]] DStorageFile open_file(luisa::string_view path) noexcept;
-    /// Option-aware variant of the above (`sequential_access`,
-    /// `bypass_os_cache`, `allow_full_mmap`, `access`, `growth_quantum_bytes`).
-    ///
-    /// Deliberately declared **without** a default argument so that
-    /// `open_file(path)` stays the single unambiguous read-only overload.  A
-    /// non-read-only request is either honoured by a backend that implements it
-    /// or rejected with an invalid file; it is never silently downgraded to a
-    /// read-only handle.  The access a backend *grants* (`FileCreationInfo::
-    /// access`) is authoritative: a grant that does not cover the request closes
-    /// the handle and returns an invalid file instead of widening or mislabeling
-    /// it.
-    [[nodiscard]] DStorageFile open_file(luisa::string_view path,
-                                        const DStorageFileOpenOption &option) noexcept;
-    /// Create `path` (or truncate an existing one) to exactly
-    /// `initial_size_bytes` bytes and return a writable handle.
-    ///
-    /// A zero-length writable file is legal, so `create_file(path, 0u)` is the
-    /// way to start an append/growing output.  This does **not** relax the legacy
-    /// read-only rule: `open_file(path)` on an empty file stays invalid.  When
-    /// the backend has no creation path the result is an invalid `DStorageFile`
-    /// (with a diagnostic) rather than a fake handle.
-    [[nodiscard]] DStorageFile create_file(
-        luisa::string_view path, size_t initial_size_bytes,
-        const DStorageFileCreateOption &option = {}) noexcept;
-    /// Pin `[ptr, ptr + size_bytes)` and return a `DStorageFile` whose views read
-    /// it through the `MemorySource` path.  The range must stay alive and
-    /// unmodified until the returned file is destroyed.
-    ///
-    /// A mutable pin carries `DStorageHostMemoryUsage::Bidirectional` and
-    /// `ReadWrite` access, so it may also be a download destination; the
-    /// `const void *` overload is `Upload`/`ReadOnly` and stays upload-only.
-    [[nodiscard]] DStorageFile pin_memory(void *ptr, size_t size_bytes) noexcept;
-    /// Same as above for a read-only range.  The returned file only ever reads,
-    /// so the constness is purely an input contract of the pin call.
-    [[nodiscard]] DStorageFile pin_memory(const void *ptr, size_t size_bytes) noexcept;
-    /// Allocate `size_bytes` of host memory the backend can read without a
-    /// staging copy, e.g. a write-combined buffer that a stream DMAs straight
-    /// into GPU memory.  Returns an invalid `DStorageHostMemory` (`!mem`) when
-    /// the backend reports `supports_host_allocation == false`.
-    [[nodiscard]] DStorageHostMemory allocate_host_memory(
-        size_t size_bytes, const DStorageHostMemoryOption &option = {}) noexcept;
-
-    /// Whether `compress()` accepts the given algorithm.  The default accepts
-    /// only `Compression::None` (a plain copy).  Backends that ship a
-    /// compressor override this so callers can probe capability up front
-    /// instead of hitting a fatal error half-way through a stream.
-    [[nodiscard]] virtual bool supports_compression(Compression algorithm) const noexcept {
-        return algorithm == Compression::None;
-    }
-
-    virtual void compress(const void *data, size_t size_bytes,
-                          Compression algorithm, CompressionQuality quality,
-                          luisa::vector<std::byte> &result) noexcept = 0;
-
-    /// Create a stateful compressor for `algorithm`.
-    ///
-    /// Returns `nullptr` when `supports_compression(algorithm)` is false.  The
-    /// default implementation returns a `DefaultDStorageCompressor` built on top
-    /// of `compress()`; backends with a native codec override this with a
-    /// zero-allocation implementation.
-    [[nodiscard]] virtual luisa::unique_ptr<DStorageCompressor> create_compressor(
-        Compression algorithm,
-        CompressionQuality quality = CompressionQuality::Default,
-        uint32_t threads = 0u) noexcept {
-        (void)threads;
-        if (!supports_compression(algorithm)) { return nullptr; }
-        return luisa::make_unique<DefaultDStorageCompressor>(this, algorithm, quality);
-    }
-
-    // ---- per-stream asynchronous error reporting & flow control -----------
-    /// Install (or clear, with a null callback) the handler that receives every
-    /// asynchronous error of `stream`.
-    ///
-    /// While a handler is installed, recoverable I/O, decompression and
-    /// cancellation failures are reported through it (and kept in the stream's
-    /// last-error slot) instead of aborting the process.  Without one, the
-    /// historical fail-loud `LUISA_ERROR` behaviour is preserved.
-    void set_error_callback(Stream &stream, DStorageErrorCallback callback) noexcept;
-    /// Pop the last asynchronous error of `stream` (and clear it).  A record
-    /// whose `code` is `DStorageErrorCode::Ok` means "no error".
-    [[nodiscard]] DStorageErrorRecord poll_last_error(Stream &stream) noexcept;
-    /// Best-effort cancellation of the requests of `stream` whose cancellation
-    /// tag matches `(tag & mask) == mask`-style filtering, i.e.
-    /// `(cancellation_tag & mask) == value`.
-    void cancel_requests(Stream &stream, uint64_t mask, uint64_t value) noexcept;
-    /// Backlog of `stream` (pending requests / free native queue slots / pending
-    /// bytes).
-    [[nodiscard]] DStorageQueueStatus query_queue_status(const Stream &stream) const noexcept;
-    /// Route this stream actually took (direction plus the effective download
-    /// geometry and native registration state).  Returns the backend's report;
-    /// a backend without a download engine leaves the record at its conservative
-    /// default ("not reported").
-    [[nodiscard]] DStorageStreamInfo query_stream_info(const Stream &stream) const noexcept;
-    /// Route/access state of `file`.  The access, both sizes and the growth
-    /// failure flag are read from the file's shared control block, so every
-    /// wrapper copy of one handle reports the same values; the backend may add
-    /// the selected per-direction route and the alignment/hardware-direct
-    /// proof.
-    [[nodiscard]] DStorageFileInfo query_file_info(const DStorageFile &file) const noexcept;
-    /// Register `buffer` for native file I/O and return an RAII wrapper.
-    ///
-    /// The wrapper shares a control block that owns a `Buffer<T>` copy plus the
-    /// backend's native registration handle, deregisters exactly once, and keeps
-    /// the buffer alive; every in-flight native read/write retains the same
-    /// block, so destroying the wrapper right after a dispatch is safe.  On a
-    /// backend with `DStorageCapabilities::supports_device_registration == false`
-    /// the returned wrapper is invalid and no backend call is made (fail closed).
-    template<typename T>
-    [[nodiscard]] DStorageBufferRegistration<T> register_buffer(Buffer<T> buffer) noexcept;
-};
-
-inline size_t DefaultDStorageCompressor::compress(
-    const void *src, size_t src_bytes, void *dst, size_t dst_capacity) noexcept {
-    if (dst == nullptr || (src == nullptr && src_bytes != 0u)) { return 0u; }
-    luisa::vector<std::byte> compressed;
-    _ext->compress(src, src_bytes, _algorithm, _quality, compressed);
-    if (compressed.empty() || compressed.size() > dst_capacity) { return 0u; }
-    std::memcpy(dst, compressed.data(), compressed.size());
-    return compressed.size();
-}
 
 }// namespace luisa::compute

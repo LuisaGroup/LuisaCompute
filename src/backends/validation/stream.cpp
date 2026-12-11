@@ -18,11 +18,11 @@
 #include <luisa/runtime/raster/raster_scene.h>
 #include <luisa/runtime/rtx/aabb.h>
 #include <luisa/backends/ext/raster_cmd.h>
-#include <luisa/backends/ext/dstorage_cmd.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
 // The complete `DStorageFileControl` (access / committed size / reservation
 // frontier / growth failure) is needed to check a write destination against the
 // state every `DStorageFile` wrapper shares.
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/runtime/dstorage.h>
 #include <luisa/backends/ext/batch_copy_cmd.h>
 
 namespace lc::validation {
@@ -31,6 +31,8 @@ Stream::Stream(Device *device, uint64_t handle, StreamTag stream_tag)
     : RWResource{handle, Tag::STREAM, false},
       _device{device}, _stream_tag{stream_tag},
       waited_stream{}, res_usages{} {}
+
+Stream::~Stream() = default;
 
 void Stream::check_align(uint64_t offset, uint64_t align) const noexcept {
     if (_device->underlying_device()->backend_name() == "vk" && offset % align != 0) [[unlikely]] {
@@ -261,11 +263,192 @@ public:
 };
 
 void Stream::custom(DeviceInterface *dev, Command *cmd) {
+    switch (static_cast<CustomCommand *>(cmd)->custom_cmd_uuid()) {
+        case to_underlying(CustomCommandUUID::RASTER_CLEAR_DEPTH): {
+            auto c = static_cast<ClearDepthCommand *>(cmd);
+            mark_handle(c->handle(), Usage::WRITE, Range{});
+        } break;
+        case to_underlying(CustomCommandUUID::RASTER_CLEAR_RENDER_TARGET): {
+            auto c = static_cast<ClearRenderTargetCommand *>(cmd);
+            mark_handle(c->handle(), Usage::WRITE, Range{c->level(), 1});
+        } break;
+        case to_underlying(CustomCommandUUID::RASTER_DRAW_SCENE): {
+            auto c = static_cast<DrawRasterSceneCommand *>(cmd);
+            // A DSL raster draw carries a `RasterShader` whose root-argument
+            // table names every binding and its usage. A native one has no DSL
+            // shader at all - its handle is a backend instance that `load_raster`
+            // registered as a plain RWResource - and instead packs one `Usage`
+            // per non-uniform resource argument into the command (the launcher
+            // declared them). Only the per-argument marking differs; the
+            // attachment/index-buffer marking below is shared.
+            auto native = c->is_native_shader();
+            auto shader = native ? nullptr :
+                                   RWResource::get<RasterShader>(c->handle(), "raster shader");
+            // Only a DSL raster shader can be compiled under the conservative-AOT
+            // contract, which downgrades a depth-buffer write to a read; a native
+            // draw makes no such declaration, so its depth writes stay an error.
+            auto conservative_aot = shader != nullptr && shader->conservative_aot();
+            auto dynamic_arguments = c->arguments();
+            auto dynamic_index = 0u;
+            auto mark_argument = [&](ShaderDispatchCommandBase::Argument argument,
+                                     Usage usage) noexcept {
+                switch (argument.tag) {
+                    case ShaderDispatchCommandBase::Argument::Tag::BUFFER:
+                        check_align(argument.buffer.offset);
+                        mark_handle(argument.buffer.handle, usage,
+                                    Range{argument.buffer.offset, argument.buffer.size});
+                        break;
+                    case ShaderDispatchCommandBase::Argument::Tag::TEXTURE: {
+                        auto texture = RWResource::get<RWResource>(
+                            argument.texture.handle, "raster texture");
+                        if (texture->tag() == Resource::Tag::DEPTH_BUFFER &&
+                            (luisa::to_underlying(usage) &
+                             luisa::to_underlying(Usage::WRITE)) != 0u) {
+                            if (conservative_aot) {
+                                usage = Usage::READ;
+                            } else {
+                                LUISA_ERROR("{} can not be written by a raster shader.",
+                                            texture->get_name());
+                            }
+                        }
+                        mark_handle(argument.texture.handle, usage,
+                                    Range{argument.texture.level, 1});
+                        break;
+                    }
+                    case ShaderDispatchCommandBase::Argument::Tag::BINDLESS_ARRAY:
+                        mark_handle(argument.bindless_array.handle, usage, Range{});
+                        break;
+                    case ShaderDispatchCommandBase::Argument::Tag::ACCEL:
+                        mark_handle(argument.accel.handle, usage, Range{});
+                        break;
+                    case ShaderDispatchCommandBase::Argument::Tag::UNIFORM:
+                        break;
+                }
+            };
+            if (native) {
+                // One declared usage per non-uniform argument, in
+                // `arguments()` order - exactly what
+                // `NativeShaderLauncher::_plan()` packed into the command.
+                auto usages = c->argument_usages();
+                auto usage_index = size_t{0u};
+                for (auto &&argument : dynamic_arguments) {
+                    if (argument.tag == ShaderDispatchCommandBase::Argument::Tag::UNIFORM) {
+                        continue;
+                    }
+                    if (usage_index >= usages.size()) {
+                        LUISA_ERROR(
+                            "Native raster draw has {} resource argument(s) but "
+                            "only {} per-argument usage declaration(s).",
+                            dynamic_arguments.size(), usages.size());
+                        return;
+                    }
+                    mark_argument(argument, usages[usage_index++]);
+                }
+                LUISA_ASSERT(usage_index == usages.size(),
+                             "Native raster draw has {} usage declaration(s) for "
+                             "{} resource argument(s).",
+                             usages.size(), usage_index);
+                // The declaration above consumed every dynamic argument; the
+                // shared assertion below checks exactly that.
+                dynamic_index = static_cast<uint>(dynamic_arguments.size());
+            }
+            // A native raster draw has no root-argument table (there is no DSL
+            // shader), so this loop only ever runs for a DSL raster shader.
+            auto root_arguments = shader != nullptr ?
+                                      shader->root_arguments() :
+                                      luisa::span<const RasterShader::RootArgument>{};
+            for (auto &&root : root_arguments) {
+                ShaderDispatchCommandBase::Argument argument{};
+                if (root.is_bound) {
+                    argument = luisa::visit(
+                        []<typename T>(const T &binding) noexcept -> ShaderDispatchCommandBase::Argument {
+                            using Binding = std::remove_cvref_t<T>;
+                            ShaderDispatchCommandBase::Argument result{};
+                            if constexpr (std::is_same_v<Binding, Function::BufferBinding>) {
+                                result.tag = ShaderDispatchCommandBase::Argument::Tag::BUFFER;
+                                result.buffer = binding;
+                            } else if constexpr (std::is_same_v<Binding, Function::TextureBinding>) {
+                                result.tag = ShaderDispatchCommandBase::Argument::Tag::TEXTURE;
+                                result.texture = binding;
+                            } else if constexpr (std::is_same_v<Binding, Function::BindlessArrayBinding>) {
+                                result.tag = ShaderDispatchCommandBase::Argument::Tag::BINDLESS_ARRAY;
+                                result.bindless_array = binding;
+                            } else if constexpr (std::is_same_v<Binding, Function::AccelBinding>) {
+                                result.tag = ShaderDispatchCommandBase::Argument::Tag::ACCEL;
+                                result.accel = binding;
+                            } else {
+                                LUISA_ERROR_WITH_LOCATION(
+                                    "Invalid implicit raster argument binding.");
+                            }
+                            return result;
+                        },
+                        root.binding);
+                } else {
+                    LUISA_ASSERT(dynamic_index < dynamic_arguments.size(),
+                                 "Raster dispatch has too few dynamic arguments.");
+                    argument = dynamic_arguments[dynamic_index++];
+                }
+                mark_argument(argument, root.usage);
+            }
+            LUISA_ASSERT(dynamic_index == dynamic_arguments.size(),
+                         "Raster dispatch has {} unexpected dynamic argument(s).",
+                         dynamic_arguments.size() - dynamic_index);
+            if (c->_dsv_tex.handle != invalid_resource_handle) {
+                mark_handle(c->_dsv_tex.handle, Usage::READ_WRITE, Range{0, 1});
+            }
+            for (auto i = 0u; i < c->_rtv_count; i++) {
+                mark_handle(c->_rtv_texs[i].handle, Usage::READ_WRITE,
+                            Range{c->_rtv_texs[i].level, 1});
+            }
+            for (auto &&mesh : c->_scene) {
+                for (auto &&vertex : mesh._vertex_buffers) {
+                    mark_handle(vertex._handle, Usage::READ,
+                                Range{vertex._offset, vertex._size});
+                }
+                luisa::visit(
+                    [&]<typename T>(T &index) {
+                        if constexpr (std::is_same_v<T, BufferView<uint>>) {
+                            mark_handle(index._handle, Usage::READ,
+                                        Range{index.offset_bytes(), index.size_bytes()});
+                        }
+                    },
+                    mesh._index_buffer);
+            }
+            mark_handle(c->handle(), Usage::READ, Range{});
+        } break;
 
-    // ---- shared direct-storage validation ---------------------------------
-    // Hoisted out of the UUID switch so the single-read form
-    // (`DSTORAGE_READ`) and the batched form (`DSTORAGE_READ_BATCH`) run
-    // exactly the same checks.
+        // Direct-storage requests are validated by `dispatch_dstorage()`; they are
+        // not `CustomCommand`s and can never be recorded into this list.
+        case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
+        case to_underlying(CustomCommandUUID::VK_CUSTOM_DISPATCH):
+        case to_underlying(CustomCommandUUID::DX_CUSTOM_DISPATCH):
+        case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL): {
+            auto c = static_cast<CustomDispatchCommand *>(cmd);
+            CustomDispatchArgumentVisitor visitor{this};
+            c->traverse_arguments(visitor);
+        } break;
+        case to_underlying(CustomCommandUUID::NATIVE_SHADER_DISPATCH): {
+            // The declared per-argument usages are the synchronization contract
+            // (see the header of native_shader_ext.h); mark every resource with
+            // them so that misuse is reported like any other dispatch.
+            auto c = static_cast<CustomDispatchCommand *>(cmd);
+            CustomDispatchArgumentVisitor visitor{this};
+            c->traverse_arguments(visitor);
+        } break;
+        case to_underlying(CustomCommandUUID::BATCH_BUFFER_TO_TEXTURE_COPY): {
+            auto c = static_cast<CustomDispatchCommand *>(cmd);
+            CustomDispatchArgumentVisitor visitor{this};
+            c->traverse_arguments(visitor);
+        } break;
+        default: break;
+    }
+}
+
+void Stream::_validate_dstorage_dispatch(DStorageCommandList const &list) noexcept {
+      // ---- shared direct-storage validation ---------------------------------
+      // One helper block for every command of the list, so the single-read form
+      // (`DStorageReadCommand`) and the batched form (`DStorageReadBatchCommand`)
+      // run exactly the same checks.
     //
     // The source and destination handles must be registered resources
     // of the matching kind, and the addressed range must fit inside the
@@ -493,6 +676,17 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
                 command, dstorage_direction_name());
         }
     };
+      // The mirror image of the download guard: a read is only meaningful on an
+      // Upload stream, and the frontend must not be the only place that says so.
+      auto require_upload_direction = [&](luisa::string_view command) {
+          if (!_has_dstorage_type ||
+              _dstorage_type != DStorageStreamType::Upload) [[unlikely]] {
+              LUISA_ERROR_WITH_LOCATION(
+                  "{} may only be submitted to a DirectStorage Upload stream, but "
+                  "this stream is {}.",
+                  command, dstorage_direction_name());
+          }
+      };
     auto validate_dstorage_write =
         [&](DStorageWriteCommand::Source const &source,
             DStorageWriteCommand::Destination const &destination,
@@ -846,226 +1040,68 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
             }
         };
 
-    switch (static_cast<CustomCommand *>(cmd)->custom_cmd_uuid()) {
-        case to_underlying(CustomCommandUUID::RASTER_CLEAR_DEPTH): {
-            auto c = static_cast<ClearDepthCommand *>(cmd);
-            mark_handle(c->handle(), Usage::WRITE, Range{});
-        } break;
-        case to_underlying(CustomCommandUUID::RASTER_CLEAR_RENDER_TARGET): {
-            auto c = static_cast<ClearRenderTargetCommand *>(cmd);
-            mark_handle(c->handle(), Usage::WRITE, Range{c->level(), 1});
-        } break;
-        case to_underlying(CustomCommandUUID::RASTER_DRAW_SCENE): {
-            auto c = static_cast<DrawRasterSceneCommand *>(cmd);
-            // A DSL raster draw carries a `RasterShader` whose root-argument
-            // table names every binding and its usage. A native one has no DSL
-            // shader at all - its handle is a backend instance that `load_raster`
-            // registered as a plain RWResource - and instead packs one `Usage`
-            // per non-uniform resource argument into the command (the launcher
-            // declared them). Only the per-argument marking differs; the
-            // attachment/index-buffer marking below is shared.
-            auto native = c->is_native_shader();
-            auto shader = native ? nullptr :
-                                   RWResource::get<RasterShader>(c->handle(), "raster shader");
-            // Only a DSL raster shader can be compiled under the conservative-AOT
-            // contract, which downgrades a depth-buffer write to a read; a native
-            // draw makes no such declaration, so its depth writes stay an error.
-            auto conservative_aot = shader != nullptr && shader->conservative_aot();
-            auto dynamic_arguments = c->arguments();
-            auto dynamic_index = 0u;
-            auto mark_argument = [&](ShaderDispatchCommandBase::Argument argument,
-                                     Usage usage) noexcept {
-                switch (argument.tag) {
-                    case ShaderDispatchCommandBase::Argument::Tag::BUFFER:
-                        check_align(argument.buffer.offset);
-                        mark_handle(argument.buffer.handle, usage,
-                                    Range{argument.buffer.offset, argument.buffer.size});
-                        break;
-                    case ShaderDispatchCommandBase::Argument::Tag::TEXTURE: {
-                        auto texture = RWResource::get<RWResource>(
-                            argument.texture.handle, "raster texture");
-                        if (texture->tag() == Resource::Tag::DEPTH_BUFFER &&
-                            (luisa::to_underlying(usage) &
-                             luisa::to_underlying(Usage::WRITE)) != 0u) {
-                            if (conservative_aot) {
-                                usage = Usage::READ;
-                            } else {
-                                LUISA_ERROR("{} can not be written by a raster shader.",
-                                            texture->get_name());
-                            }
-                        }
-                        mark_handle(argument.texture.handle, usage,
-                                    Range{argument.texture.level, 1});
-                        break;
-                    }
-                    case ShaderDispatchCommandBase::Argument::Tag::BINDLESS_ARRAY:
-                        mark_handle(argument.bindless_array.handle, usage, Range{});
-                        break;
-                    case ShaderDispatchCommandBase::Argument::Tag::ACCEL:
-                        mark_handle(argument.accel.handle, usage, Range{});
-                        break;
-                    case ShaderDispatchCommandBase::Argument::Tag::UNIFORM:
-                        break;
-                }
-            };
-            if (native) {
-                // One declared usage per non-uniform argument, in
-                // `arguments()` order - exactly what
-                // `NativeShaderLauncher::_plan()` packed into the command.
-                auto usages = c->argument_usages();
-                auto usage_index = size_t{0u};
-                for (auto &&argument : dynamic_arguments) {
-                    if (argument.tag == ShaderDispatchCommandBase::Argument::Tag::UNIFORM) {
-                        continue;
-                    }
-                    if (usage_index >= usages.size()) {
-                        LUISA_ERROR(
-                            "Native raster draw has {} resource argument(s) but "
-                            "only {} per-argument usage declaration(s).",
-                            dynamic_arguments.size(), usages.size());
-                        return;
-                    }
-                    mark_argument(argument, usages[usage_index++]);
-                }
-                LUISA_ASSERT(usage_index == usages.size(),
-                             "Native raster draw has {} usage declaration(s) for "
-                             "{} resource argument(s).",
-                             usages.size(), usage_index);
-                // The declaration above consumed every dynamic argument; the
-                // shared assertion below checks exactly that.
-                dynamic_index = static_cast<uint>(dynamic_arguments.size());
-            }
-            // A native raster draw has no root-argument table (there is no DSL
-            // shader), so this loop only ever runs for a DSL raster shader.
-            auto root_arguments = shader != nullptr ?
-                                      shader->root_arguments() :
-                                      luisa::span<const RasterShader::RootArgument>{};
-            for (auto &&root : root_arguments) {
-                ShaderDispatchCommandBase::Argument argument{};
-                if (root.is_bound) {
-                    argument = luisa::visit(
-                        []<typename T>(const T &binding) noexcept -> ShaderDispatchCommandBase::Argument {
-                            using Binding = std::remove_cvref_t<T>;
-                            ShaderDispatchCommandBase::Argument result{};
-                            if constexpr (std::is_same_v<Binding, Function::BufferBinding>) {
-                                result.tag = ShaderDispatchCommandBase::Argument::Tag::BUFFER;
-                                result.buffer = binding;
-                            } else if constexpr (std::is_same_v<Binding, Function::TextureBinding>) {
-                                result.tag = ShaderDispatchCommandBase::Argument::Tag::TEXTURE;
-                                result.texture = binding;
-                            } else if constexpr (std::is_same_v<Binding, Function::BindlessArrayBinding>) {
-                                result.tag = ShaderDispatchCommandBase::Argument::Tag::BINDLESS_ARRAY;
-                                result.bindless_array = binding;
-                            } else if constexpr (std::is_same_v<Binding, Function::AccelBinding>) {
-                                result.tag = ShaderDispatchCommandBase::Argument::Tag::ACCEL;
-                                result.accel = binding;
-                            } else {
-                                LUISA_ERROR_WITH_LOCATION(
-                                    "Invalid implicit raster argument binding.");
-                            }
-                            return result;
-                        },
-                        root.binding);
-                } else {
-                    LUISA_ASSERT(dynamic_index < dynamic_arguments.size(),
-                                 "Raster dispatch has too few dynamic arguments.");
-                    argument = dynamic_arguments[dynamic_index++];
-                }
-                mark_argument(argument, root.usage);
-            }
-            LUISA_ASSERT(dynamic_index == dynamic_arguments.size(),
-                         "Raster dispatch has {} unexpected dynamic argument(s).",
-                         dynamic_arguments.size() - dynamic_index);
-            if (c->_dsv_tex.handle != invalid_resource_handle) {
-                mark_handle(c->_dsv_tex.handle, Usage::READ_WRITE, Range{0, 1});
-            }
-            for (auto i = 0u; i < c->_rtv_count; i++) {
-                mark_handle(c->_rtv_texs[i].handle, Usage::READ_WRITE,
-                            Range{c->_rtv_texs[i].level, 1});
-            }
-            for (auto &&mesh : c->_scene) {
-                for (auto &&vertex : mesh._vertex_buffers) {
-                    mark_handle(vertex._handle, Usage::READ,
-                                Range{vertex._offset, vertex._size});
-                }
-                luisa::visit(
-                    [&]<typename T>(T &index) {
-                        if constexpr (std::is_same_v<T, BufferView<uint>>) {
-                            mark_handle(index._handle, Usage::READ,
-                                        Range{index.offset_bytes(), index.size_bytes()});
-                        }
-                    },
-                    mesh._index_buffer);
-            }
-            mark_handle(c->handle(), Usage::READ, Range{});
-        } break;
 
-        case to_underlying(CustomCommandUUID::DSTORAGE_READ): {
-            auto c = static_cast<DStorageReadCommand *>(cmd);
-            validate_dstorage_desc(c->source(), c->request(), true);
-            dstorage_flush_cmd_ranges();
-        } break;
-        case to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH): {
-            auto c = static_cast<DStorageReadBatchCommand *>(cmd);
-            // An `UnorderedDestinations` batch gives the backend permission to
-            // reorder (and, on some paths, re-submit) its transfers, so an
-            // overlapping destination range is a usage error there and has to be
-            // reported immediately; an ordered batch keeps record semantics.
-            auto same_command_overlap_is_error = c->unordered_destinations();
-            for (auto &&desc : c->requests()) {
-                validate_dstorage_desc(desc.source, desc.request,
-                                       same_command_overlap_is_error);
-            }
-            dstorage_flush_cmd_ranges();
-        } break;
-        case to_underlying(CustomCommandUUID::DSTORAGE_WRITE): {
-            require_download_direction("DStorageWriteCommand");
-            auto c = static_cast<DStorageWriteCommand *>(cmd);
-            // One destination, so no overlap is possible: the set only exists to keep
-            // the single and the batched form on the same code path.
-            auto ranges = DStorageWriteRangeSet{/* unordered */ false};
-            validate_dstorage_write(c->source(), c->destination(), ranges,
-                                    "DStorageWriteCommand");
-        } break;
-        case to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH): {
-            require_download_direction("DStorageWriteBatchCommand");
-            auto c = static_cast<DStorageWriteBatchCommand *>(cmd);
-            // `UnorderedDestinations` promises pairwise disjoint final destinations
-            // *inside this command*: an overlap of its own entries (data or newly
-            // reserved zero-fill) is a usage error, while an ordered batch keeps record
-            // semantics and may legitimately rewrite earlier bytes.  A separate command
-            // - ordered or unordered, before or after - may write the same ranges, and
-            // stream record order then decides which write lands last.
-            auto ranges = DStorageWriteRangeSet{c->unordered_destinations()};
-            for (auto &&desc : c->requests()) {
-                validate_dstorage_write(desc.source, desc.destination, ranges,
-                                        "DStorageWriteBatchCommand");
-            }
-        } break;
+      // ---- per-command dispatch ---------------------------------------------
+      // The list is a closed variant, so every arm below feeds the same shared
+      // checks: no range, format, reservation or overlap rule is
+      // re-implemented here.
+      for (auto const &command : list.commands()) {
+          switch (luisa::compute::dstorage_command_kind(command)) {
+              case luisa::compute::DStorageCommandKind::Read: {
+                  require_upload_direction("DStorageReadCommand");
+                  auto const &c = luisa::get<DStorageReadCommand>(command);
+                  validate_dstorage_desc(c.source(), c.request(), true);
+                  dstorage_flush_cmd_ranges();
+              } break;
+              case luisa::compute::DStorageCommandKind::ReadBatch: {
+                  require_upload_direction("DStorageReadBatchCommand");
+                  auto const &c = luisa::get<DStorageReadBatchCommand>(command);
+                  // An `UnorderedDestinations` batch gives the backend permission to
+                  // reorder (and, on some paths, re-submit) its transfers, so an
+                  // overlapping destination range is a usage error there and has to be
+                  // reported immediately; an ordered batch keeps record semantics.
+                  auto same_command_overlap_is_error = c.unordered_destinations();
+                  for (auto const &desc : c.requests()) {
+                      validate_dstorage_desc(desc.source, desc.request,
+                                             same_command_overlap_is_error);
+                  }
+                  dstorage_flush_cmd_ranges();
+              } break;
+              case luisa::compute::DStorageCommandKind::Write: {
+                  require_download_direction("DStorageWriteCommand");
+                  auto const &c = luisa::get<DStorageWriteCommand>(command);
+                  // One destination, so no overlap is possible: the set only exists to
+                  // keep the single and the batched form on the same code path.
+                  auto ranges = DStorageWriteRangeSet{/* unordered */ false};
+                  validate_dstorage_write(c.source(), c.destination(), ranges,
+                                          "DStorageWriteCommand");
+              } break;
+              case luisa::compute::DStorageCommandKind::WriteBatch: {
+                  require_download_direction("DStorageWriteBatchCommand");
+                  auto const &c = luisa::get<DStorageWriteBatchCommand>(command);
+                  // `UnorderedDestinations` promises pairwise disjoint final
+                  // destinations *inside this command*: an overlap of its own entries
+                  // (data or newly reserved zero-fill) is a usage error, while an
+                  // ordered batch keeps record semantics.  A separate command may
+                  // write the same ranges; stream record order then decides the winner.
+                  auto ranges = DStorageWriteRangeSet{c.unordered_destinations()};
+                  for (auto const &desc : c.requests()) {
+                      validate_dstorage_write(desc.source, desc.destination, ranges,
+                                              "DStorageWriteBatchCommand");
+                  }
+              } break;
+          }
+      }
+}
 
-        case to_underlying(CustomCommandUUID::CUSTOM_DISPATCH):
-        case to_underlying(CustomCommandUUID::VK_CUSTOM_DISPATCH):
-        case to_underlying(CustomCommandUUID::DX_CUSTOM_DISPATCH):
-        case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL): {
-            auto c = static_cast<CustomDispatchCommand *>(cmd);
-            CustomDispatchArgumentVisitor visitor{this};
-            c->traverse_arguments(visitor);
-        } break;
-        case to_underlying(CustomCommandUUID::NATIVE_SHADER_DISPATCH): {
-            // The declared per-argument usages are the synchronization contract
-            // (see the header of native_shader_ext.h); mark every resource with
-            // them so that misuse is reported like any other dispatch.
-            auto c = static_cast<CustomDispatchCommand *>(cmd);
-            CustomDispatchArgumentVisitor visitor{this};
-            c->traverse_arguments(visitor);
-        } break;
-        case to_underlying(CustomCommandUUID::BATCH_BUFFER_TO_TEXTURE_COPY): {
-            auto c = static_cast<CustomDispatchCommand *>(cmd);
-            CustomDispatchArgumentVisitor visitor{this};
-            c->traverse_arguments(visitor);
-        } break;
-        default: break;
-    }
+uint64_t Stream::validate_dstorage_dispatch(DStorageCommandList const &list) noexcept {
+    std::lock_guard lck{stream_global_lock};
+    _executed_layer++;
+    res_usages.clear();
+    dstorage_range_check.clear();
+    dstorage_write_cursor.clear();
+    _validate_dstorage_dispatch(list);
+    return _executed_layer;
 }
 
 void Stream::dispatch(DeviceInterface *dev, CommandList &cmd_list) {
@@ -1215,11 +1251,6 @@ void Stream::dispatch(DeviceInterface *dev, CommandList &cmd_list) {
                     case to_underlying(CustomCommandUUID::RASTER_CLEAR_RENDER_TARGET):
                         Device::check_stream(handle(), StreamFunc::Graphics, custom_cmd->custom_cmd_uuid());
                         break;
-                    case to_underlying(CustomCommandUUID::DSTORAGE_READ):
-                    case to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH):
-                    case to_underlying(CustomCommandUUID::DSTORAGE_WRITE):
-                    case to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH):
-                        Device::check_stream(handle(), StreamFunc::Custom, custom_cmd->custom_cmd_uuid());
                         break;
                     case to_underlying(CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL):
                         Device::check_stream(handle(), StreamFunc::Compute, custom_cmd->custom_cmd_uuid());
@@ -1264,23 +1295,58 @@ void Stream::sync_layer(uint64_t layer) {
     std::lock_guard lck{stream_global_lock};
     if (_synced_layer >= layer) return;
     _synced_layer = layer;
+    if (waited_stream.empty()) { return; }
+    // Detach the pending waiters *before* recursing.  `wait()` records a self edge
+    // when a stream waits on an event it signalled itself, so the waiter graph can
+    // contain cycles; a nested `sync_layer` on this same stream would then run while
+    // this loop is still iterating (and clear) the very map being walked, which
+    // invalidates the iterators and hands the loop a dead `Stream *`.
+    luisa::vector<std::pair<Stream *, uint64_t>> waiters;
+    waiters.reserve(waited_stream.size());
     for (auto &&i : waited_stream) {
-        i.first->sync_layer(i.second);
+        // A self edge carries no ordering information: a stream cannot run after
+        // itself, and following it only re-enters this function.
+        if (i.first != this) { waiters.emplace_back(i.first, i.second); }
     }
     waited_stream.clear();
+    for (auto &&i : waiters) {
+        i.first->sync_layer(i.second);
+    }
 }
 
 void Stream::sync() {
     sync_layer(_executed_layer);
 }
 
+std::recursive_mutex &Stream::global_lock() noexcept {
+    return stream_global_lock;
+}
+
+void Stream::sync_layer_by_handle(uint64_t stream_handle, uint64_t layer) noexcept {
+    std::lock_guard lck{stream_global_lock};
+    if (auto *stream = RWResource::try_get<Stream>(stream_handle)) {
+        stream->sync_layer(layer);
+    }
+}
+
+void Stream::erase_waiter(Stream *stream) noexcept {
+    waited_stream.erase(stream);
+}
+
 void Stream::retire(uint64_t handle) noexcept {
     std::lock_guard lck{stream_global_lock};
+    // Drop the stale waiter/signaller entries first: another stream (or a live
+    // event) may still remember this one from an earlier wait, and the pointer
+    // is about to be invalid.
+    if (auto *dead = RWResource::try_get<Stream>(handle)) {
+        RWResource::forget_stream(dead);
+    }
     RWResource::retire_stream(handle);
 }
 
 void Event::sync(uint64_t fence) {
     std::lock_guard lck{stream_global_lock};
+
     vstd::vector<Stream *> removed_stream;
     for (auto &&i : signaled) {
         if (fence >= i.second.event_fence) {

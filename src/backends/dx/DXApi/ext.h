@@ -9,7 +9,8 @@
 #include <luisa/backends/ext/pinned_memory_ext.hpp>
 #include <luisa/backends/ext/raster_ext_interface.h>
 #include <luisa/backends/ext/dx_cuda_interop.h>
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/rhi/dstorage.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
 #include <luisa/core/dynamic_module.h>
 #include <luisa/core/stl/filesystem.h>
 #include <DXRuntime/DxFileIoService.h>
@@ -308,7 +309,14 @@ struct DxDownloadHostRange {
     bool retained{false};
 };
 
-class DStorageExtImpl final : public DStorageExt, public vstd::IOperatorNewBase {
+class DxDStorageState final : public vstd::IOperatorNewBase {
+  public:
+      using Compression = DStorageCompression;
+      using CompressionQuality = DStorageCompressionQuality;
+      using FileCreationInfo = DStorageFileCreationInfo;
+      using PinnedMemoryInfo = DStoragePinnedMemoryInfo;
+      using HostMemoryInfo = DStorageHostMemoryInfo;
+
     /// Runtime directory the (lazily loaded) DirectStorage modules live in.
     luisa::filesystem::path _runtime_dir;
     /// The DirectStorage modules are loaded on first *upload* use only: a
@@ -421,40 +429,40 @@ public:
     [[nodiscard]] uint32_t next_file_ordinal() noexcept {
         return _file_ordinal.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     }
-    DeviceInterface *device() const noexcept override;
-    DStorageExtImpl(luisa::filesystem::path const &runtime_dir, LCDevice *device) noexcept;
-    ~DStorageExtImpl() noexcept;
-    ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept override;
-    [[nodiscard]] bool configure(const DStorageConfig &config) noexcept override;
-    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept override;
-    FileCreationInfo open_file_handle(luisa::string_view path) noexcept override;
+    DeviceInterface *device() const noexcept;
+    DxDStorageState(luisa::filesystem::path const &runtime_dir, LCDevice *device) noexcept;
+    ~DxDStorageState() noexcept;
+    ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept;
+    [[nodiscard]] bool configure(const DStorageConfig &config) noexcept;
+    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept;
+    FileCreationInfo open_file_handle(luisa::string_view path) noexcept;
     FileCreationInfo open_file_handle(luisa::string_view path,
-                                      const DStorageFileOpenOption &option) noexcept override;
+                                      const DStorageFileOpenOption &option) noexcept;
     FileCreationInfo create_file_handle(luisa::string_view path, size_t initial_size_bytes,
-                                        const DStorageFileCreateOption &option) noexcept override;
-    void close_file_handle(uint64_t handle) noexcept override;
-    PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept override;
+                                        const DStorageFileCreateOption &option) noexcept;
+    void close_file_handle(uint64_t handle) noexcept;
+    PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept;
     PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes,
-                                     DStorageHostMemoryUsage usage) noexcept override;
-    void unpin_host_memory(uint64_t handle) noexcept override;
+                                     DStorageHostMemoryUsage usage) noexcept;
+    void unpin_host_memory(uint64_t handle) noexcept;
     HostMemoryInfo allocate_host_memory_handle(size_t size_bytes,
-                                               const DStorageHostMemoryOption &option) noexcept override;
-    void free_host_memory_handle(uint64_t handle) noexcept override;
+                                               const DStorageHostMemoryOption &option) noexcept;
+    void free_host_memory_handle(uint64_t handle) noexcept;
     // ---- Phase 3: error reporting & flow control --------------------------
     // The handle of a DStorage stream is its `DStorageCommandQueue` (see
     // `create_stream_handle`), so every one of these is one cast plus a forward.
     void set_stream_error_callback(uint64_t stream_handle,
-                                   DStorageErrorCallback callback) noexcept override;
+                                   DStorageErrorCallback callback) noexcept;
     [[nodiscard]] DStorageErrorRecord poll_stream_last_error(
-        uint64_t stream_handle) noexcept override;
+        uint64_t stream_handle) noexcept;
     void cancel_stream_requests(uint64_t stream_handle,
-                                uint64_t mask, uint64_t value) noexcept override;
+                                uint64_t mask, uint64_t value) noexcept;
     [[nodiscard]] DStorageQueueStatus query_stream_queue_status(
-        uint64_t stream_handle) const noexcept override;
+        uint64_t stream_handle) const noexcept;
     [[nodiscard]] DStorageStreamInfo query_stream_info_handle(
-        uint64_t stream_handle) const noexcept override;
+        uint64_t stream_handle) const noexcept;
     [[nodiscard]] DStorageFileInfo query_file_info_handle(
-        uint64_t file_handle) const noexcept override;
+        uint64_t file_handle) const noexcept;
     /// Resolve the host range a download write names.  Returns false (fail
     /// closed) when the handle is unknown, the range is out of bounds, or the
     /// recorded usage is not a CPU-readable download destination.
@@ -463,7 +471,7 @@ public:
         DxDownloadHostRange &out) noexcept;
     /// Current process-wide configuration snapshot (latched values).
     [[nodiscard]] DStorageConfig config_snapshot() const noexcept;
-    [[nodiscard]] bool supports_compression(Compression algorithm) const noexcept override {
+    [[nodiscard]] bool supports_compression(Compression algorithm) const noexcept {
         return algorithm == Compression::None ||
                algorithm == Compression::GDeflate;
     }
@@ -479,14 +487,14 @@ public:
     void compress(
         const void *data, size_t size_bytes,
         Compression algorithm, CompressionQuality quality,
-        luisa::vector<std::byte> &result) noexcept override;
+        luisa::vector<std::byte> &result) noexcept;
     /// One dedicated `IDStorageCompressionCodec` per compressor (see
     /// `DxDStorageCompressor`), created with `threads` workers (0 = one per
     /// hardware thread).
     [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_compressor(
         Compression algorithm,
         CompressionQuality quality = CompressionQuality::Default,
-        uint32_t threads = 0u) noexcept override;
+        uint32_t threads = 0u) noexcept;
     /// Create a GDeflate codec through `dstorage.dll`, or null when the runtime
     /// is unavailable.
     [[nodiscard]] ComPtr<IDStorageCompressionCodec> create_codec(uint32_t threads) noexcept;

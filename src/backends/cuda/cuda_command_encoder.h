@@ -5,9 +5,9 @@
 #include <nvtx3/nvToolsExt.h>
 #include <nvtx3/nvToolsExtCuda.h>
 
+#include <luisa/runtime/dstorage_command_list.h>
 #include <luisa/runtime/rhi/command.h>
 #include <luisa/core/blob.h>
-#include <luisa/backends/ext/dstorage_cmd.h>
 #include "cuda_stream.h"
 
 namespace luisa::compute::cuda {
@@ -103,13 +103,6 @@ private:
                                      const DStorageReadCommand::Request &request,
                                      uint64_t cancellation_tag = 0u) noexcept;
     void _flush_dstorage_copies() noexcept;
-    // Direct-storage reads that may join the queue instead of forcing a flush.
-    [[nodiscard]] static bool _is_dstorage_read(const Command *command) noexcept {
-        if (command->tag() != Command::Tag::ECustomCommand) { return false; }
-        auto uuid = static_cast<const CustomCommand *>(command)->custom_cmd_uuid();
-        return uuid == to_underlying(CustomCommandUUID::DSTORAGE_READ) ||
-               uuid == to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH);
-    }
 
 public:
     explicit CUDACommandEncoder(CUDAStream *stream) noexcept
@@ -123,11 +116,9 @@ public:
         // A command that launches no grid (a zero-sized dispatch, a copy, a
         // build, ...) is not a kernel predecessor.
         _pdl_predecessor_is_kernel = false;
-        // Anything but another (possibly batched) direct-storage read must
-        // observe the queued copies in exactly the order they were encoded.
-        if (!_pending_dstorage_copies.empty() && !_is_dstorage_read(command)) {
-            _flush_dstorage_copies();
-        }
+        // Any ordinary command must observe the queued direct-storage copies in
+        // exactly the order they were encoded.
+        if (!_pending_dstorage_copies.empty()) { _flush_dstorage_copies(); }
         command->accept(*this);
     }
     void seed_pdl_predecessor(bool is_kernel) noexcept { _pdl_predecessor_is_kernel = is_kernel; }
@@ -153,6 +144,10 @@ public:
     void visit(BindlessArrayUpdateCommand *command) noexcept override;
     void visit(ProceduralPrimitiveBuildCommand *command) noexcept override;
     void visit(CustomCommand *command) noexcept override;
+    /// Encode one direct-storage request.  A direct-storage stream never builds a
+    /// generic `CommandList`, so this is its only entry point into the encoder:
+    /// reads may join the pending-copy queue, everything else flushes it first.
+    void encode_dstorage(const DStorageCommand &command) noexcept;
     void visit(MotionInstanceBuildCommand *command) noexcept override;
     void commit(CommandList::CallbackContainer &&user_callbacks) noexcept;
 

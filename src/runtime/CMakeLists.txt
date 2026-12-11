@@ -15,6 +15,7 @@ set(LUISA_COMPUTE_RUNTIME_RHI_SOURCES
         rhi/command.cpp
         rhi/command_encoder.cpp
         rhi/device_interface.cpp
+        rhi/dstorage.cpp
         rhi/pixel.cpp
         rhi/resource.cpp)
 
@@ -27,6 +28,9 @@ set(LUISA_COMPUTE_RUNTIME_SOURCES
         context.cpp
         device.cpp
         dispatch_buffer.cpp
+        dstorage.cpp
+        dstorage_command_list.cpp
+        dstorage_stream.cpp
         event.cpp
         image.cpp
         mipmap.cpp

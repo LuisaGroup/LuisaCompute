@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <luisa/backends/ext/dstorage_cmd.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
 
 namespace luisa::compute {
 

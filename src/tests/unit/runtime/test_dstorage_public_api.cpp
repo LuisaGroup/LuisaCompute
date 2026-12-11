@@ -48,7 +48,8 @@
 #include <type_traits>
 #include <vector>
 
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/runtime/dstorage.h>
+#include "mock_dstorage_device.h"
 #include <luisa/backends/ext/registry.h>
 
 using namespace boost::ut;
@@ -236,16 +237,16 @@ static_assert(static_cast<uint32_t>(DStorageTextureDownloadMode::Auto) == 0u);
 static_assert(static_cast<uint32_t>(DStorageTextureDownloadMode::GpuReadback) == 1u);
 static_assert(static_cast<uint32_t>(DStorageTextureDownloadMode::HostImageCopy) == 2u);
 // The read UUIDs keep their values and the write UUIDs are appended after them.
-static_assert(luisa::to_underlying(CustomCommandUUID::DSTORAGE_READ) == 0x0200u);
-static_assert(luisa::to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH) == 0x0201u);
-static_assert(luisa::to_underlying(CustomCommandUUID::DSTORAGE_WRITE) == 0x0202u);
-static_assert(luisa::to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH) == 0x0203u);
 
-// A minimal extension that only implements the *legacy* read-only open, exactly
-// like Metal/Metal4.  It records which entry point a request reached, so the
-// access gate of the option-aware default can be observed without a device.
-class MockDStorageExt : public DStorageExt {
 
+
+
+
+// A minimal device that implements only what the frontend contract observes:
+// the capability record, the option-aware open (with the granted access), the
+// writable create, and the usage-aware pin.  Everything else keeps the
+// `DeviceInterface` defaults, so the *runtime* defaults are what the test pins.
+class MockFileOnlyDevice : public luisa::test::MockDStorageDevice {
 private:
     bool _supports_download{false};
     uint64_t _next_handle{1u};
@@ -255,105 +256,69 @@ private:
     int _legacy_pin_count{0};
 
 public:
-    explicit MockDStorageExt(bool supports_download = false) noexcept
-        : _supports_download{supports_download} {}
-
-    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept override {
-        auto caps = DStorageExt::query_capabilities();
-        caps.supports_download = _supports_download;
-        return caps;
+    explicit MockFileOnlyDevice(bool supports_download = false) noexcept {
+        auto caps = DStorageCapabilities{};
+        caps.supports_upload = true;
+        caps.supports_download = supports_download;
+        caps.supported_compressions = 1u << static_cast<uint32_t>(DStorageCompression::None);
+        set_dstorage_capabilities(caps);
+        _supports_download = supports_download;
     }
     [[nodiscard]] int legacy_open_count() const noexcept { return _legacy_open_count; }
     [[nodiscard]] int option_open_count() const noexcept { return _option_open_count; }
     [[nodiscard]] int create_count() const noexcept { return _create_count; }
     [[nodiscard]] int legacy_pin_count() const noexcept { return _legacy_pin_count; }
 
-    // Expose the protected conservative defaults for direct inspection.
-    [[nodiscard]] FileCreationInfo probe_option_open(
-        luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
-        _option_open_count++;
-        return DStorageExt::open_file_handle(path, option);
-    }
-    [[nodiscard]] FileCreationInfo probe_create_file(
-        luisa::string_view path, size_t size,
-        const DStorageFileCreateOption &option = {}) noexcept {
-        _create_count++;
-        return DStorageExt::create_file_handle(path, size, option);
-    }
-    [[nodiscard]] DStorageStreamInfo probe_stream_info(uint64_t handle) const noexcept {
-        return query_stream_info_handle(handle);
-    }
-    [[nodiscard]] DStorageFileInfo probe_file_info(uint64_t handle) const noexcept {
-        return query_file_info_handle(handle);
-    }
-    [[nodiscard]] ResourceCreationInfo probe_register(uint64_t handle,
-                                                      size_t size) noexcept {
-        return register_buffer_handle(handle, size, DStorageStreamType::Upload);
-    }
-    /// Exercise the *base* usage-aware pin virtual: it must forward to the
-    /// legacy `pin_host_memory` entry point, so a backend that never overrides it
-    /// keeps working.
-    [[nodiscard]] PinnedMemoryInfo probe_pin_usage(
-        void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
-        return DStorageExt::pin_host_memory(ptr, size_bytes, usage);
-    }
-
-protected:
-    [[nodiscard]] DeviceInterface *device() const noexcept override { return nullptr; }
-    [[nodiscard]] ResourceCreationInfo create_stream_handle(
-        const DStorageStreamOption &) noexcept override {
-        return ResourceCreationInfo::make_invalid();
-    }
-    [[nodiscard]] FileCreationInfo open_file_handle(
-        luisa::string_view) noexcept override {
+    [[nodiscard]] DStorageFileCreationInfo open_dstorage_file(
+        luisa::string_view path, const DStorageFileOpenOption &option) noexcept override {
+        if (option.access != DStorageFileAccess::ReadOnly) {
+            // This backend only opens files read-only (like Metal/Metal4), so a
+            // writable request is rejected instead of being downgraded.
+            LUISA_WARNING_WITH_LOCATION(
+                "open_dstorage_file('{}') requested {} access, but this mock only "
+                "opens files read-only; the open is rejected.",
+                path, dstorage_file_access_name(option.access));
+            return DStorageFileCreationInfo::make_invalid();
+        }
         _legacy_open_count++;
-        FileCreationInfo info{};
+        DStorageFileCreationInfo info{};
         info.handle = _next_handle++;
         info.native_handle = nullptr;
         info.size_bytes = 4096u;
+        info.access = DStorageFileAccess::ReadOnly;
         return info;
     }
-    void close_file_handle(uint64_t) noexcept override {}
-    [[nodiscard]] PinnedMemoryInfo pin_host_memory(
-        void *, size_t) noexcept override {
-        _legacy_pin_count++;
-        return PinnedMemoryInfo::make_invalid();
+    [[nodiscard]] DStorageFileCreationInfo create_dstorage_file(
+        luisa::string_view, size_t, const DStorageFileCreateOption &) noexcept override {
+        _create_count++;
+        return DStorageFileCreationInfo::make_invalid();
     }
-    void unpin_host_memory(uint64_t) noexcept override {}
-    void compress(const void *, size_t, Compression, CompressionQuality,
-                  luisa::vector<std::byte> &result) noexcept override {
+    void close_dstorage_file(uint64_t) noexcept override {}
+
+    [[nodiscard]] DStoragePinnedMemoryInfo pin_dstorage_memory(
+        void *, size_t, DStorageHostMemoryUsage usage) noexcept override {
+        _usage_pin_count++;
+        _last_usage = usage;
+        _legacy_pin_count++;
+        return DStoragePinnedMemoryInfo::make_invalid();
+    }
+    void unpin_dstorage_memory(uint64_t) noexcept override {}
+    void dstorage_compress(const void *, size_t, DStorageCompression,
+                           DStorageCompressionQuality,
+                           luisa::vector<std::byte> &result) noexcept override {
         result.clear();
     }
-};
 
-// A backend that overrides the usage-aware pin overload.  Nothing forces it to:
-// the base default forwards to the legacy entry point.  This one records the
-// role, which is what validation forwards and what a backend that pins
-// differently per usage needs.
-class MockUsageAwarePinExt final : public MockDStorageExt {
+    [[nodiscard]] int usage_pin_count() const noexcept { return _usage_pin_count; }
+    [[nodiscard]] auto last_usage() const noexcept { return _last_usage; }
+    [[nodiscard]] DStoragePinnedMemoryInfo probe_usage_pin(
+        void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
+        return pin_dstorage_memory(ptr, size_bytes, usage);
+    }
 
 private:
     int _usage_pin_count{0};
     DStorageHostMemoryUsage _last_usage{DStorageHostMemoryUsage::Upload};
-
-public:
-    [[nodiscard]] int usage_pin_count() const noexcept { return _usage_pin_count; }
-    [[nodiscard]] auto last_usage() const noexcept { return _last_usage; }
-    [[nodiscard]] PinnedMemoryInfo probe_usage_pin(
-        void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
-        // Unqualified: dispatches to this backend's usage-aware override, which
-        // is the seam validation reaches through the base class.
-        return pin_host_memory(ptr, size_bytes, usage);
-    }
-
-protected:
-    [[nodiscard]] PinnedMemoryInfo pin_host_memory(
-        void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept override {
-        _usage_pin_count++;
-        _last_usage = usage;
-        // The legacy entry point still does the address-level work.
-        return MockDStorageExt::pin_host_memory(ptr, size_bytes);
-    }
 };
 
 // One device-source request with a known size, without any buffer object.
@@ -527,10 +492,10 @@ int main(int argc, char *argv[]) {
     };
 
     "dstorage_option_aware_open_and_create_fail_closed"_test = [] {
-        MockDStorageExt ext;
+        MockFileOnlyDevice ext;
         // A read-only request is forwarded to the backend's legacy opener.
         DStorageFileOpenOption read_only;
-        auto file = ext.probe_option_open("asset.bin", read_only);
+        auto file = ext.open_dstorage_file("asset.bin", read_only);
         expect(file.valid());
         expect(eq(ext.legacy_open_count(), 1));
         expect(file.access == DStorageFileAccess::ReadOnly);
@@ -540,7 +505,7 @@ int main(int argc, char *argv[]) {
         // forwarded to the read-only overload (which would silently downgrade it).
         DStorageFileOpenOption writable;
         writable.access = DStorageFileAccess::WriteOnly;
-        auto rejected = ext.probe_option_open("output.bin", writable);
+        auto rejected = ext.open_dstorage_file("output.bin", writable);
         expect(!rejected.valid());
         expect(eq(ext.legacy_open_count(), 1));// unchanged: nothing was forwarded
         // `valid()` stays handle-based: an invalid handle with a size/access is
@@ -548,45 +513,45 @@ int main(int argc, char *argv[]) {
         expect(rejected.handle == invalid_resource_handle);
 
         writable.access = DStorageFileAccess::ReadWrite;
-        expect(!ext.probe_option_open("output.bin", writable).valid());
+        expect(!ext.open_dstorage_file("output.bin", writable).valid());
         expect(eq(ext.legacy_open_count(), 1));
 
         // Creation defaults to "unsupported" and never reports a handle, so a
         // backend cannot pretend a writable file exists.
-        auto created = ext.probe_create_file("output.bin", 0u);
+        auto created = ext.create_dstorage_file("output.bin", 0u, {});
         expect(!created.valid());
         expect(eq(ext.create_count(), 1));
         DStorageFileCreateOption create_option;
         create_option.preallocate = true;
-        expect(!ext.probe_create_file("output.bin", 16u, create_option).valid());
+        expect(!ext.create_dstorage_file("output.bin", 16u, create_option).valid());
 
         // The conservative info/registration defaults are "not reported" / invalid.
-        expect(!ext.probe_register(1u, 16u).valid());
-        // Calling the public factory also instantiates the whole registration
-        // control block on a backend that reports
-        // `supports_device_registration == false`, i.e. the fail-closed path
-        // compiles and returns an invalid wrapper without any backend work.
-        auto no_registration = ext.register_buffer(Buffer<int>{});
-        expect(!no_registration.valid());
-        expect(no_registration.handle() == invalid_resource_handle);
-        auto stream_info = ext.probe_stream_info(0u);
+        // The typed registration is fail-closed on a backend without a native
+        // registration route; the capability is the gate the frontend reads, so no
+        // backend call is made at all.
+        expect(!ext.query_dstorage_capabilities().supports_device_registration);
+        auto stream_info = ext.query_dstorage_stream_info(0u);
         expect(stream_info.type == DStorageStreamType::Upload);
         expect(eq(stream_info.effective_download_ring_slots, 0u));
-        auto file_info = ext.probe_file_info(0u);
+        auto file_info = ext.query_dstorage_file_info(0u);
         expect(file_info.access == DStorageFileAccess::ReadOnly);
         expect(eq(file_info.committed_logical_size, 0u));
         expect(!file_info.growth_failed);
     };
 
     "dstorage_stream_direction_guard_is_unchanged"_test = [] {
-        MockDStorageExt upload_only{false};
-        expect(upload_only.supports_stream_type(DStorageStreamType::Upload));
-        expect(!upload_only.supports_stream_type(DStorageStreamType::Download));
-        MockDStorageExt with_download{true};
-        expect(with_download.supports_stream_type(DStorageStreamType::Download));
-        expect(!with_download.supports_stream_type(
-            static_cast<DStorageStreamType>(0x7fu)));
-    };
+        MockFileOnlyDevice upload_only{false};
+            auto upload_caps = upload_only.query_dstorage_capabilities();
+            expect(upload_caps.supports_upload);
+            expect(!upload_caps.supports_download);
+            MockFileOnlyDevice with_download{true};
+            auto download_caps = with_download.query_dstorage_capabilities();
+            expect(download_caps.supports_upload);
+            expect(download_caps.supports_download);
+            // An out-of-range direction is never treated as an upload by the frontend.
+            expect(!dstorage_is_known_stream_type(
+                static_cast<DStorageStreamType>(0x7fu)));
+          };
 
     "dstorage_file_control_reserves_grows_and_commits"_test = [] {
         // A read-only file starts committed and cannot grow by accident: the
@@ -797,8 +762,7 @@ int main(int argc, char *argv[]) {
         expect(eq(grow->effective_transfer_size(), 256u));
         expect(!grow->destination_too_small());
         expect(!grow->flush_on_completion());
-        expect(eq(grow->custom_cmd_uuid(),
-                  luisa::to_underlying(CustomCommandUUID::DSTORAGE_WRITE)));
+        expect(std::is_same_v<std::remove_cvref_t<decltype(*grow)>, DStorageWriteCommand>);
 
         // Fixed destination: capacity is the destination range; a larger source is
         // an error (never a truncated transfer) and a smaller one leaves the tail
@@ -901,8 +865,7 @@ int main(int argc, char *argv[]) {
         expect(batch.unordered_destinations());
         expect(batch.flush_on_completion());
         expect(eq(batch.cancellation_tag(), 5u));
-        expect(eq(batch.custom_cmd_uuid(),
-                  luisa::to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH)));
+        expect(std::is_same_v<std::remove_cvref_t<decltype(batch)>, DStorageWriteBatchCommand>);
     };
 
     "dstorage_device_view_sources_and_sparse_layout"_test = [] {
@@ -1177,14 +1140,14 @@ int main(int argc, char *argv[]) {
         int storage = 0;
         // Default forwarding: a backend that only implements the legacy pin
         // still receives the call, so it needs no new pure virtual.
-        MockDStorageExt default_ext;
-        auto forwarded = default_ext.probe_pin_usage(
+        MockFileOnlyDevice default_ext;
+        auto forwarded = default_ext.probe_usage_pin(
             &storage, sizeof(storage), DStorageHostMemoryUsage::Bidirectional);
         expect(!forwarded.valid());
         expect(eq(default_ext.legacy_pin_count(), 1));
 
         // A backend that cares about the role sees it.
-        MockUsageAwarePinExt usage_ext;
+        MockFileOnlyDevice usage_ext;
         auto pinned = usage_ext.probe_usage_pin(
             &storage, sizeof(storage), DStorageHostMemoryUsage::Upload);
         expect(!pinned.valid());

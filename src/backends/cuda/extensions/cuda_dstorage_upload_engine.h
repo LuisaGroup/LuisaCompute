@@ -10,7 +10,7 @@
 #include <cuda.h>
 
 #include <luisa/core/stl.h>
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/rhi/dstorage.h>
 
 namespace luisa::compute::cuda {
 

@@ -29,8 +29,8 @@ tutorial_proj("tutorial_09_reaction_diffusion", "09_reaction_diffusion/main.cpp"
 tutorial_proj("tutorial_10_voxel_raytracer",    "10_voxel_raytracer/main.cpp",    true)
 tutorial_proj("tutorial_11_black_hole",         "11_black_hole/main.cpp",         true)
 
--- Tutorial 12 is the Direct Storage (DStorageExt) walkthrough: it needs a backend
+-- Tutorial 12 is the Direct Storage walkthrough: it needs a backend
 -- that implements the extension (dx / vk / cuda) and never opens a window, so it is
 -- built unconditionally but deliberately not registered with CTest (the offline
--- tutorial test backend defaults to `fallback`, which has no DStorageExt).
+-- tutorial test backend defaults to `fallback`, which has no direct storage).
 tutorial_proj("tutorial_12_dstorage", "12_dstorage/main.cpp")

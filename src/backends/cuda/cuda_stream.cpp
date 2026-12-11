@@ -534,6 +534,20 @@ void CUDAStream::set_log_callback(LogCallback callback) noexcept {
     _log_callback = std::move(callback);
 }
 
+void CUDAStream::dispatch_dstorage(DStorageCommandList &&command_list) noexcept {
+    _reclaim_staging(false);
+    CUDACommandEncoder encoder{this};
+    auto commands = command_list.steal_commands();
+    auto callbacks = command_list.steal_callbacks();
+    {
+        std::scoped_lock lock{_dispatch_mutex};
+        encoder.seed_pdl_predecessor(pdl_predecessor_is_kernel());
+        for (auto &command : commands) { encoder.encode_dstorage(command); }
+        note_pdl_predecessor(encoder.pdl_predecessor_is_kernel());
+        encoder.commit(std::move(callbacks));
+    }
+}
+
 void CUDAStream::dispatch(CommandList &&command_list) noexcept {
     _reclaim_staging(false);
     CUDACommandEncoder encoder{this};

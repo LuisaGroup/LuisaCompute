@@ -3,7 +3,7 @@
 #include "resource.h"
 #include <luisa/core/logging.h>
 #include <luisa/ast/usage.h>
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/rhi/dstorage.h>
 #include "range.h"
 
 namespace lc::validation {
@@ -97,6 +97,12 @@ public:
     /// diagnose a dead stream or attribute its old frames to a new stream that
     /// happens to receive the same handle.
     static void retire_stream(uint64_t stream_handle) noexcept;
+    /// Erase every recorded reference to `stream` from the synchronization state
+    /// of the surviving resources (waiter lists and event signaller maps).  A
+    /// stream may be destroyed while another stream still remembers it from an
+    /// earlier `wait_event`; dereferencing that stale pointer later would be a
+    /// use-after-free.
+    static void forget_stream(Stream *stream) noexcept;
     template<typename T>
         requires(std::is_same_v<T, RWResource> || std::is_base_of_v<RWResource, T>)
     static T *get(uint64_t handle) {

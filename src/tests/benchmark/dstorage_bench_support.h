@@ -5,7 +5,7 @@
 // extension header (which this file must never modify).
 //
 //   * `ScopedEnvVar` arms a *backend diagnostic* environment variable exactly
-//     around one `DStorageExt::create_stream()` call and restores the previous
+//     around one `Device::create_dstorage_stream()` call and restores the previous
 //     value afterwards.  The plan's `--schedule serial` and `--delay-io-us`
 //     controls are backend latches sampled at stream creation, so the harness may
 //     only set the variable there - never for the whole process lifetime and
@@ -251,8 +251,8 @@ public:
 /// VK reports its publication buffers), so comparing it against a harness-derived
 /// "pinned budget" would compare two different quantities and invent a bound nobody
 /// measured.  What the harness *can* bound is the pinned memory it caused to be
-/// allocated itself (`DStorageExt::pin_memory()` ranges and
-/// `DStorageExt::allocate_host_memory()` blocks) - that is what this account tracks.
+/// allocated itself (`Device::pin_dstorage_memory()` ranges and
+/// `Device::allocate_dstorage_host_memory()` blocks) - that is what this account tracks.
 ///
 /// Two things this is **not**:
 ///   * an upper bound of the pinned memory the process really uses.  A backend may

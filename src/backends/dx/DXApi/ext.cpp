@@ -12,7 +12,8 @@
 #include <DXApi/LCEvent.h>
 #include <DXApi/LCSwapChain.h>
 #include <DXRuntime/DStorageCommandQueue.h>
-#include <luisa/backends/ext/dstorage_write_plan.h>
+#include <luisa/runtime/dstorage_command_list.h>
+#include <luisa/runtime/rhi/dstorage_write_plan.h>
 #include <DXApi/TypeCheck.h>
 #include <luisa/runtime/image.h>
 #include <luisa/core/blob.h>
@@ -181,7 +182,7 @@ SwapchainCreationInfo DxNativeResourceExt::register_external_swapchain(
     info.native_handle = swapchain_ptr;
     return info;
 }
-void DStorageExtImpl::_load_modules() noexcept {
+void DxDStorageState::_load_modules() noexcept {
     if (!_dstorage_core_module) {
         _dstorage_core_module = DynamicModule::load(_runtime_dir, "dstoragecore");
     }
@@ -190,13 +191,13 @@ void DStorageExtImpl::_load_modules() noexcept {
     }
 }
 
-void DStorageExtImpl::_ensure_modules() noexcept {
+void DxDStorageState::_ensure_modules() noexcept {
     if (_dstorage_module && _dstorage_core_module) { return; }
     std::lock_guard lck{_mtx};
     _load_modules();
 }
 
-bool DStorageExtImpl::_init_factory_nolock() noexcept {
+bool DxDStorageState::_init_factory_nolock() noexcept {
     _load_modules();
     if (_factory) [[likely]] {
         return true;
@@ -224,7 +225,7 @@ bool DStorageExtImpl::_init_factory_nolock() noexcept {
     }
     return true;
 }
-bool DStorageExtImpl::_init_factory() {
+bool DxDStorageState::_init_factory() {
     {
         std::lock_guard lck{_spin_mtx};
         if (_factory) [[likely]] {
@@ -237,14 +238,14 @@ bool DStorageExtImpl::_init_factory() {
     }
     return _init_factory_nolock();
 }
-DStorageExtImpl::DStorageExtImpl(luisa::filesystem::path const &runtime_dir, LCDevice *device) noexcept
+DxDStorageState::DxDStorageState(luisa::filesystem::path const &runtime_dir, LCDevice *device) noexcept
     : _runtime_dir{runtime_dir}, _mdevice{device} {
     // Deliberately no module load here: a download-only stream/file must work
     // without dstorage.dll/dstoragecore.dll.  `_init_factory_nolock()` and the
     // codec/compression paths load them on first upload use.
 }
 
-std::shared_ptr<DxFileIoService> DStorageExtImpl::ensure_io_service() noexcept {
+std::shared_ptr<DxFileIoService> DxDStorageState::ensure_io_service() noexcept {
     std::lock_guard lck{_io_service_mtx};
     if (_io_service != nullptr) {
         return _io_service->valid() ? _io_service : nullptr;
@@ -255,12 +256,12 @@ std::shared_ptr<DxFileIoService> DStorageExtImpl::ensure_io_service() noexcept {
     return _io_service;
 }
 
-uint32_t DStorageExtImpl::effective_io_threads() const noexcept {
+uint32_t DxDStorageState::effective_io_threads() const noexcept {
     std::lock_guard lck{_io_service_mtx};
     return _io_service != nullptr ? _io_service->worker_count() : 0u;
 }
 
-DStorageExtImpl::~DStorageExtImpl() noexcept {
+DxDStorageState::~DxDStorageState() noexcept {
     // The I/O service is destroyed before the factory/allocations below: every
     // stream (and therefore every download engine, which drains its own
     // completion records) is already gone, so no record can still reference a
@@ -300,7 +301,7 @@ DStorageExtImpl::~DStorageExtImpl() noexcept {
     }
     _owned_host_allocs.clear();
 }
-ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamOption &option) noexcept {
+ResourceCreationInfo DxDStorageState::create_stream_handle(const DStorageStreamOption &option) noexcept {
     // ---- Download: branch *before* any DirectStorage initialisation ---------
     // A download-only stream is a D3D12 COPY queue plus Win32 output; it must
     // not require dstorage.dll/dstoragecore.dll, must not create an
@@ -374,7 +375,7 @@ ResourceCreationInfo DStorageExtImpl::create_stream_handle(const DStorageStreamO
     r.native_handle = nullptr;
     return r;
 }
-bool DStorageExtImpl::configure(const DStorageConfig &config) noexcept {
+bool DxDStorageState::configure(const DStorageConfig &config) noexcept {
     std::lock_guard lck{_mtx};
     _load_modules();
     if (_config_set) {
@@ -458,7 +459,7 @@ bool DStorageExtImpl::configure(const DStorageConfig &config) noexcept {
     return true;
 }
 
-DStorageCapabilities DStorageExtImpl::query_capabilities() const noexcept {
+DStorageCapabilities DxDStorageState::query_capabilities() const noexcept {
     DStorageCapabilities caps{};
     caps.supported_compressions =
         (1u << luisa::to_underlying(DStorageCompression::None)) |
@@ -482,6 +483,9 @@ DStorageCapabilities DStorageExtImpl::query_capabilities() const noexcept {
     // ---- download direction --------------------------------------------------
     // A Download stream is a D3D12 COPY queue + Win32 output; it needs no
     // DirectStorage runtime and makes no native/hardware-direct claim.
+    // The upload direction is an explicit capability now; the compression mask
+    // above is its only codec source.
+    caps.supports_upload = true;
     caps.supports_download = true;
     caps.supports_sparse_download = true;
     // Only a backend-owned Download host allocation is written by the copy
@@ -515,7 +519,7 @@ DStorageCapabilities DStorageExtImpl::query_capabilities() const noexcept {
     return caps;
 }
 
-DStorageExtImpl::FileCreationInfo DStorageExtImpl::open_file_handle(
+DxDStorageState::FileCreationInfo DxDStorageState::open_file_handle(
     luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
     if (option.access == DStorageFileAccess::ReadOnly) {
         // The legacy read-only route is unchanged: DirectStorage drives the NVMe
@@ -527,7 +531,13 @@ DStorageExtImpl::FileCreationInfo DStorageExtImpl::open_file_handle(
                 "buffering forced). The read uses the buffered DirectStorage path.",
                 path);
         }
-        return open_file_handle_read_only_forward(path, option);
+                  if (option.growth_quantum_bytes != 0u) {
+                      LUISA_VERBOSE(
+                          "open_file('{}'): growth_quantum_bytes is ignored for a "
+                          "read-only file (nothing can grow it).",
+                          path);
+                  }
+                  return open_file_handle(path);
     }
     // ---- writable/non-destructive open: no DirectStorage, no factory ---------
     // A WriteOnly/ReadWrite handle is a Win32 handle with positional access.  It
@@ -576,7 +586,7 @@ DWORD desired = option.access == DStorageFileAccess::ReadWrite
           return FileCreationInfo::make_invalid();
       }
       auto size = static_cast<size_t>(file_size.QuadPart);
-      DStorageExtImpl::FileCreationInfo f{};
+      DxDStorageState::FileCreationInfo f{};
       auto *impl = new DStorageFileImpl{
           os_handle, size, size, option.access, std::move(wide),
           option.growth_quantum_bytes, false};
@@ -590,7 +600,7 @@ DWORD desired = option.access == DStorageFileAccess::ReadWrite
       return f;
   }
 
-DStorageExtImpl::FileCreationInfo DStorageExtImpl::create_file_handle(
+DxDStorageState::FileCreationInfo DxDStorageState::create_file_handle(
     luisa::string_view path, size_t initial_size_bytes,
     const DStorageFileCreateOption &option) noexcept {
     // Creation is also a Win32-only route: it never initialises DirectStorage.
@@ -634,7 +644,7 @@ DStorageExtImpl::FileCreationInfo DStorageExtImpl::create_file_handle(
         (void)::SetFileInformationByHandle(os_handle, FileAllocationInfo,
                                            &info, sizeof(info));
     }
-    DStorageExtImpl::FileCreationInfo f{};
+    DxDStorageState::FileCreationInfo f{};
     auto *impl = new DStorageFileImpl{
         os_handle, initial_size_bytes, initial_size_bytes,
         DStorageFileAccess::WriteOnly, std::move(wide),
@@ -651,7 +661,7 @@ DStorageExtImpl::FileCreationInfo DStorageExtImpl::create_file_handle(
     return f;
 }
 
-DStorageExtImpl::HostMemoryInfo DStorageExtImpl::allocate_host_memory_handle(
+DxDStorageState::HostMemoryInfo DxDStorageState::allocate_host_memory_handle(
     size_t size_bytes, const DStorageHostMemoryOption &option) noexcept {
     if (size_bytes == 0u) [[unlikely]] {
         LUISA_WARNING("Cannot allocate an empty host memory range.");
@@ -732,7 +742,7 @@ DStorageExtImpl::HostMemoryInfo DStorageExtImpl::allocate_host_memory_handle(
     return info;
 }
 
-void DStorageExtImpl::free_host_memory_handle(uint64_t handle) noexcept {
+void DxDStorageState::free_host_memory_handle(uint64_t handle) noexcept {
     // The range stops being a destination/source immediately (a later dispatch
     // must not use it), but the bytes may only be freed once every in-flight
     // copy or host stage that references them has retired - that is what the
@@ -744,7 +754,7 @@ void DStorageExtImpl::free_host_memory_handle(uint64_t handle) noexcept {
     release_host_alloc(handle);
 }
 
-bool DStorageExtImpl::retain_host_alloc(uint64_t handle) noexcept {
+bool DxDStorageState::retain_host_alloc(uint64_t handle) noexcept {
     std::lock_guard lck{_pinned_mtx};
     auto iter = _owned_host_allocs.find(handle);
     if (iter == _owned_host_allocs.end()) { return false; }
@@ -752,7 +762,7 @@ bool DStorageExtImpl::retain_host_alloc(uint64_t handle) noexcept {
     return true;
 }
 
-void DStorageExtImpl::release_host_alloc(uint64_t handle) noexcept {
+void DxDStorageState::release_host_alloc(uint64_t handle) noexcept {
     OwnedHostAlloc released{};
     bool free_block = false;
     {
@@ -777,7 +787,7 @@ void DStorageExtImpl::release_host_alloc(uint64_t handle) noexcept {
     }
 }
 
-DStorageExtImpl::FileCreationInfo DStorageExtImpl::open_file_handle(luisa::string_view path) noexcept {
+DxDStorageState::FileCreationInfo DxDStorageState::open_file_handle(luisa::string_view path) noexcept {
     if (!_init_factory()) {
         return FileCreationInfo::make_invalid();
     }
@@ -855,10 +865,10 @@ DStorageExtImpl::FileCreationInfo DStorageExtImpl::open_file_handle(luisa::strin
     f.size_bytes = length;
     return f;
 }
-DeviceInterface *DStorageExtImpl::device() const noexcept {
+DeviceInterface *DxDStorageState::device() const noexcept {
     return _mdevice;
 }
-void DStorageExtImpl::close_file_handle(uint64_t handle) noexcept {
+void DxDStorageState::close_file_handle(uint64_t handle) noexcept {
     // Give back the *frontend* reference only.  Every submission that reads the
     // file holds one of its own until its native queue fence retires, so closing
     // a file never stalls the queue and never races an in-flight DMA (call
@@ -867,20 +877,20 @@ void DStorageExtImpl::close_file_handle(uint64_t handle) noexcept {
     auto *file = reinterpret_cast<DStorageFileImpl *>(handle);
     if (file != nullptr) { file->release(); }
 }
-size_t DStorageExtImpl::pinned_memory_size(uint64_t handle) noexcept {
+size_t DxDStorageState::pinned_memory_size(uint64_t handle) noexcept {
     std::lock_guard lck{_pinned_mtx};
     auto iter = _pinned_ranges.find(handle);
     return iter == _pinned_ranges.end() ? 0u : iter->second.size;
 }
-DStorageExtImpl::PinnedMemoryInfo DStorageExtImpl::pin_host_memory(
+DxDStorageState::PinnedMemoryInfo DxDStorageState::pin_host_memory(
     void *ptr, size_t size_bytes) noexcept {
     // The legacy entry point is upload-only, exactly as before.
     return pin_host_memory(ptr, size_bytes, DStorageHostMemoryUsage::Upload);
 }
-DStorageExtImpl::PinnedMemoryInfo DStorageExtImpl::pin_host_memory(
+DxDStorageState::PinnedMemoryInfo DxDStorageState::pin_host_memory(
     void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
     // There is no device-side pinning in DX: the raw host pointer *is* the handle
-    // (see the handle contract in dstorage_ext_interface.h).  The range is
+    // (see the handle contract in luisa/runtime/rhi/device_interface.h).  The range is
     // recorded with its usage so memory-sourced requests can be validated and a
     // const-originated pin stays upload-only (a download destination requires
     // Download/Bidirectional usage).
@@ -911,13 +921,13 @@ DStorageExtImpl::PinnedMemoryInfo DStorageExtImpl::pin_host_memory(
     info.size_bytes = size_bytes;
     return info;
 }
-void DStorageExtImpl::unpin_host_memory(uint64_t handle) noexcept {
+void DxDStorageState::unpin_host_memory(uint64_t handle) noexcept {
     {
         std::lock_guard lck{_pinned_mtx};
         _pinned_ranges.erase(handle);
     }
 }
-bool DStorageExtImpl::resolve_download_host_range(
+bool DxDStorageState::resolve_download_host_range(
     uint64_t handle, size_t offset_bytes, size_t size_bytes,
     DxDownloadHostRange &out) noexcept {
     out = DxDownloadHostRange{};
@@ -970,7 +980,7 @@ bool DStorageExtImpl::resolve_download_host_range(
     }
     return true;
 }
-DStorageConfig DStorageExtImpl::config_snapshot() const noexcept {
+DStorageConfig DxDStorageState::config_snapshot() const noexcept {
     DStorageConfig config{};
     config.staging_buffer_size = _staging_buffer_size;
     config.supports_hdd = _is_hdd;
@@ -978,7 +988,7 @@ DStorageConfig DStorageExtImpl::config_snapshot() const noexcept {
     config.disable_gpu_decompression = _disable_gpu_decompression;
     return config;
 }
-DStorageStreamInfo DStorageExtImpl::query_stream_info_handle(
+DStorageStreamInfo DxDStorageState::query_stream_info_handle(
     uint64_t stream_handle) const noexcept {
     auto *queue = reinterpret_cast<DStorageCommandQueue *>(stream_handle);
     if (queue != nullptr && queue->is_download()) {
@@ -986,7 +996,7 @@ DStorageStreamInfo DStorageExtImpl::query_stream_info_handle(
     }
     return DStorageStreamInfo{};
 }
-DStorageFileInfo DStorageExtImpl::query_file_info_handle(
+DStorageFileInfo DxDStorageState::query_file_info_handle(
     uint64_t file_handle) const noexcept {
     auto *file = reinterpret_cast<DStorageFileImpl *>(file_handle);
     DStorageFileInfo info{};
@@ -1025,29 +1035,29 @@ DStorageFileInfo DStorageExtImpl::query_file_info_handle(
     info.download_file_size_alignment = 1u;
     return info;
 }
-void DStorageExtImpl::set_stream_error_callback(
+void DxDStorageState::set_stream_error_callback(
     uint64_t stream_handle, DStorageErrorCallback callback) noexcept {
     auto *queue = reinterpret_cast<DStorageCommandQueue *>(stream_handle);
     if (queue != nullptr) { queue->set_error_callback(std::move(callback)); }
 }
 
-DStorageErrorRecord DStorageExtImpl::poll_stream_last_error(uint64_t stream_handle) noexcept {
+DStorageErrorRecord DxDStorageState::poll_stream_last_error(uint64_t stream_handle) noexcept {
     auto *queue = reinterpret_cast<DStorageCommandQueue *>(stream_handle);
     return queue == nullptr ? DStorageErrorRecord{} : queue->poll_last_error();
 }
 
-void DStorageExtImpl::cancel_stream_requests(uint64_t stream_handle,
+void DxDStorageState::cancel_stream_requests(uint64_t stream_handle,
                                             uint64_t mask, uint64_t value) noexcept {
     auto *queue = reinterpret_cast<DStorageCommandQueue *>(stream_handle);
     if (queue != nullptr) { queue->cancel_requests(mask, value); }
 }
 
-DStorageQueueStatus DStorageExtImpl::query_stream_queue_status(uint64_t stream_handle) const noexcept {
+DStorageQueueStatus DxDStorageState::query_stream_queue_status(uint64_t stream_handle) const noexcept {
     auto *queue = reinterpret_cast<DStorageCommandQueue *>(stream_handle);
     return queue == nullptr ? DStorageQueueStatus{} : queue->query_status();
 }
 
-void DStorageExtImpl::compress(
+void DxDStorageState::compress(
     const void *data, size_t size_bytes,
     Compression algorithm, CompressionQuality quality,
     luisa::vector<std::byte> &result) noexcept {
@@ -1116,7 +1126,7 @@ void DStorageExtImpl::compress(
         _codec_pool.emplace_back(std::move(codec));
     }
 }
-ComPtr<IDStorageCompressionCodec> DStorageExtImpl::create_codec(uint32_t threads) noexcept {
+ComPtr<IDStorageCompressionCodec> DxDStorageState::create_codec(uint32_t threads) noexcept {
     _ensure_modules();
     if (!_dstorage_module) { return nullptr; }
     using DStorageCreateCompressionCodecFn =
@@ -1155,7 +1165,7 @@ size_t DxDStorageCompressor::compress(const void *src, size_t src_bytes,
     return written <= dst_capacity ? written : 0u;
 }
 
-luisa::unique_ptr<DStorageCompressor> DStorageExtImpl::create_compressor(
+luisa::unique_ptr<DStorageCompressor> DxDStorageState::create_compressor(
     Compression algorithm, CompressionQuality quality, uint32_t threads) noexcept {
     switch (algorithm) {
         case Compression::None:
@@ -1175,7 +1185,7 @@ luisa::unique_ptr<DStorageCompressor> DStorageExtImpl::create_compressor(
     }
 }
 
-void DStorageExtImpl::_set_config(bool hdd) noexcept {
+void DxDStorageState::_set_config(bool hdd) noexcept {
     std::lock_guard lck{_mtx};
     if (!_config_set) {
         // First use decides the process-global configuration.  DirectStorage
@@ -1264,6 +1274,143 @@ BufferCreationInfo DxPinnedMemoryExt::_allocate_pinned_memory(
         info.native_handle = res->MappedPtr();
     }
     return info;
+}
+
+DxDStorageState *LCDevice::dstorage_state() noexcept {
+    if (!_dstorage) {
+        _dstorage = luisa::make_unique<DxDStorageState>(
+            context().runtime_directory(), this);
+    }
+    return _dstorage.get();
+}
+
+DStorageCapabilities LCDevice::query_dstorage_capabilities() const noexcept {
+    return const_cast<LCDevice *>(this)->dstorage_state()->query_capabilities();
+}
+
+bool LCDevice::configure_dstorage(const DStorageConfig &config) noexcept {
+    return dstorage_state()->configure(config);
+}
+
+ResourceCreationInfo LCDevice::create_dstorage_stream(const DStorageStreamOption &option) noexcept {
+    return dstorage_state()->create_stream_handle(option);
+}
+
+void LCDevice::destroy_dstorage_stream(uint64_t stream_handle) noexcept {
+    if (stream_handle == 0u) { return; }
+    auto queue = reinterpret_cast<CmdQueueBase *>(stream_handle);
+    LUISA_ASSERT(queue->tag() == CmdQueueTag::DStorage,
+                 "destroy_dstorage_stream(0x{:x}): not a DirectStorage queue.",
+                 stream_handle);
+    delete static_cast<DStorageCommandQueue *>(queue);
+}
+
+void LCDevice::synchronize_dstorage_stream(uint64_t stream_handle) noexcept {
+    static_cast<DStorageCommandQueue *>(reinterpret_cast<CmdQueueBase *>(stream_handle))
+        ->Complete();
+}
+
+void LCDevice::dispatch_dstorage(uint64_t stream_handle, DStorageCommandList &&list) noexcept {
+    auto queue = static_cast<DStorageCommandQueue *>(
+        reinterpret_cast<CmdQueueBase *>(stream_handle));
+    auto commands = list.steal_commands();
+    auto callbacks = list.steal_callbacks();
+    queue->Execute(commands, std::move(callbacks));
+}
+
+void LCDevice::set_dstorage_stream_log_callback(
+    uint64_t stream_handle, const StreamLogCallback &callback) noexcept {
+    reinterpret_cast<CmdQueueBase *>(stream_handle)->log_callback = callback;
+}
+
+DStorageFileCreationInfo LCDevice::open_dstorage_file(
+    luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
+    return dstorage_state()->open_file_handle(path, option);
+}
+
+DStorageFileCreationInfo LCDevice::create_dstorage_file(
+    luisa::string_view path, size_t initial_size_bytes,
+    const DStorageFileCreateOption &option) noexcept {
+    return dstorage_state()->create_file_handle(path, initial_size_bytes, option);
+}
+
+void LCDevice::close_dstorage_file(uint64_t file_handle) noexcept {
+    dstorage_state()->close_file_handle(file_handle);
+}
+
+DStorageFileInfo LCDevice::query_dstorage_file_info(uint64_t file_handle) const noexcept {
+    return const_cast<LCDevice *>(this)->dstorage_state()->query_file_info_handle(file_handle);
+}
+
+DStoragePinnedMemoryInfo LCDevice::pin_dstorage_memory(
+    void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
+    return dstorage_state()->pin_host_memory(ptr, size_bytes, usage);
+}
+
+void LCDevice::unpin_dstorage_memory(uint64_t handle) noexcept {
+    dstorage_state()->unpin_host_memory(handle);
+}
+
+DStorageHostMemoryInfo LCDevice::allocate_dstorage_host_memory(
+    size_t size_bytes, const DStorageHostMemoryOption &option) noexcept {
+    return dstorage_state()->allocate_host_memory_handle(size_bytes, option);
+}
+
+void LCDevice::free_dstorage_host_memory(uint64_t handle) noexcept {
+    dstorage_state()->free_host_memory_handle(handle);
+}
+
+void LCDevice::set_dstorage_stream_error_callback(
+    uint64_t stream_handle, DStorageErrorCallback callback) noexcept {
+    static_cast<DStorageCommandQueue *>(reinterpret_cast<CmdQueueBase *>(stream_handle))
+        ->set_error_callback(std::move(callback));
+}
+
+DStorageErrorRecord LCDevice::poll_dstorage_stream_last_error(uint64_t stream_handle) noexcept {
+    return static_cast<DStorageCommandQueue *>(reinterpret_cast<CmdQueueBase *>(stream_handle))
+        ->poll_last_error();
+}
+
+void LCDevice::cancel_dstorage_stream_requests(
+    uint64_t stream_handle, uint64_t mask, uint64_t value) noexcept {
+    static_cast<DStorageCommandQueue *>(reinterpret_cast<CmdQueueBase *>(stream_handle))
+        ->cancel_requests(mask, value);
+}
+
+DStorageQueueStatus LCDevice::query_dstorage_stream_queue_status(uint64_t stream_handle) const noexcept {
+    return static_cast<DStorageCommandQueue *>(reinterpret_cast<CmdQueueBase *>(stream_handle))
+        ->query_status();
+}
+
+DStorageStreamInfo LCDevice::query_dstorage_stream_info(uint64_t stream_handle) const noexcept {
+    return const_cast<LCDevice *>(this)->dstorage_state()->query_stream_info_handle(stream_handle);
+}
+
+void LCDevice::dstorage_compress(const void *data, size_t size_bytes,
+                                 DStorageCompression algorithm,
+                                 DStorageCompressionQuality quality,
+                                 luisa::vector<std::byte> &result) noexcept {
+    dstorage_state()->compress(data, size_bytes, algorithm, quality, result);
+}
+
+luisa::unique_ptr<DStorageCompressor> LCDevice::create_dstorage_compressor(
+    DStorageCompression algorithm, DStorageCompressionQuality quality,
+    uint32_t threads) noexcept {
+    return dstorage_state()->create_compressor(algorithm, quality, threads);
+}
+
+ResourceCreationInfo LCDevice::register_dstorage_buffer(
+    uint64_t buffer_handle, size_t size_bytes, DStorageStreamType type) noexcept {
+    (void)buffer_handle;
+    (void)size_bytes;
+    (void)type;
+    LUISA_NOT_IMPLEMENTED("DirectX register_dstorage_buffer");
+    return ResourceCreationInfo::make_invalid();
+}
+
+void LCDevice::unregister_dstorage_buffer(uint64_t registration_handle) noexcept {
+    (void)registration_handle;
+    LUISA_NOT_IMPLEMENTED("DirectX unregister_dstorage_buffer");
 }
 
 }// namespace lc::dx
@@ -1356,5 +1503,6 @@ luisa::shared_ptr<DenoiserExt::Denoiser> DXOidnDenoiserExt::create(uint64_t stre
 luisa::shared_ptr<DenoiserExt::Denoiser> DXOidnDenoiserExt::create(Stream &stream) noexcept {
     return create(stream.handle());
 }
+
 }// namespace lc::dx
 #endif

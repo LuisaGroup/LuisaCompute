@@ -1,7 +1,7 @@
 // Host-only regression test for the DStorage stream-direction foundation.
 //
-// The public contract pinned here is the one the direction phase added to
-// `luisa/backends/ext/dstorage_ext_interface.h`:
+// The public contract pinned here is the one the direct-storage runtime API
+// keeps (`luisa/runtime/rhi/dstorage.h`):
 //
 //   * `DStorageStreamType` has exactly two values, `Upload` and `Download`, and
 //     deliberately no mixed-direction value; an application that needs both
@@ -13,7 +13,7 @@
 //   * `DStorageCapabilities::supports_download` is appended, defaults to false,
 //     and is the single field the fail-closed creation guard consults.
 //
-// The guard itself (`DStorageExt::create_stream()` rejecting `Download`, with
+// The guard itself (`Device::create_dstorage_stream()` rejecting `Download`, with
 // and without the validation layer) needs a live device and a child process to
 // observe the fatal diagnostic, so it belongs to the backend integration
 // tests; this file covers the device-independent enum/default/compatibility
@@ -24,7 +24,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/rhi/dstorage.h>
 
 using namespace boost::ut;
 using namespace boost::ut::literals;
@@ -96,51 +96,13 @@ static_assert(kDefaultCapabilities.supports_download == false);
 static_assert(kDefaultCapabilities.hardware_direct_io == false);
 static_assert(kDefaultCapabilities.supports_sparse_texture == false);
 static_assert(kDefaultCapabilities.supports_host_allocation == false);
-static_assert(kDefaultCapabilities.supported_compressions == (1u << 0u));
+static_assert(kDefaultCapabilities.supported_compressions == 0u);
+// The upload direction is reported explicitly now; the old rule "extension
+// presence implies upload" is gone, so a neutral record advertises nothing.
+static_assert(kDefaultCapabilities.supports_upload == false);
 
 // --- the fail-closed predicate ---------------------------------------------
 
-// A minimal extension whose only interesting property is the direction it
-// reports.  `supports_stream_type()` is the predicate that guards stream
-// creation, and it reads nothing but `query_capabilities().supports_download`,
-// so this is a complete check of the direction plumbing without a device.
-class MockDStorageExt final : public DStorageExt {
-
-private:
-    bool _supports_download;
-
-public:
-    explicit MockDStorageExt(bool supports_download) noexcept
-        : _supports_download{supports_download} {}
-
-    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept override {
-        auto caps = DStorageExt::query_capabilities();
-        caps.supports_download = _supports_download;
-        return caps;
-    }
-
-protected:
-    [[nodiscard]] DeviceInterface *device() const noexcept override { return nullptr; }
-    [[nodiscard]] ResourceCreationInfo create_stream_handle(
-        const DStorageStreamOption &) noexcept override {
-        return ResourceCreationInfo::make_invalid();
-    }
-    [[nodiscard]] FileCreationInfo open_file_handle(
-        luisa::string_view) noexcept override {
-        return FileCreationInfo::make_invalid();
-    }
-    void close_file_handle(uint64_t) noexcept override {}
-    [[nodiscard]] PinnedMemoryInfo pin_host_memory(
-        void *, size_t) noexcept override {
-        return PinnedMemoryInfo::make_invalid();
-    }
-    void unpin_host_memory(uint64_t) noexcept override {}
-    void compress(const void *, size_t,
-                  Compression, CompressionQuality,
-                  luisa::vector<std::byte> &result) noexcept override {
-        result.clear();
-    }
-};
 
 }// namespace
 
@@ -193,36 +155,42 @@ int main(int argc, char *argv[]) {
         expect(eq(download.queue_capacity, kLegacyTwoFieldOption.queue_capacity));
     };
 
-    "dstorage_capabilities_default_to_upload_only"_test = [] {
-        // The guard in `DStorageExt::create_stream()` reads this field, so its
-        // conservative default is what makes an upload-only backend fail closed.
+    "dstorage_capabilities_default_to_no_direction"_test = [] {
+        // The neutral record advertises nothing: no direction and no codec.  The
+        // guard in `Device::create_dstorage_stream()` reads the direction fields,
+        // and `Device::supports_dstorage_compression()` reads the codec mask, so an
+        // unsupported backend fails closed on both.
         DStorageCapabilities caps;
+        expect(caps.supports_upload == false);
         expect(caps.supports_download == false);
-        expect(eq(caps.supported_compressions, 1u << 0u));
+        expect(eq(caps.supported_compressions, 0u));
         expect(caps.supports_host_allocation == false);
         expect(caps.hardware_direct_io == false);
         expect(eq(caps.file_offset_alignment, 1u));
         expect(eq(caps.host_memory_alignment, 4096u));
         expect(eq(kDefaultCapabilities.supports_download, false));
+        expect(eq(kDefaultCapabilities.supports_upload, false));
     };
 
     "dstorage_direction_guard_fails_closed"_test = [] {
-        // Default capability report (the value every backend of this version
-        // inherits unless it implements a download engine): Upload only.
-        MockDStorageExt upload_only{false};
-        expect(upload_only.supports_stream_type(DStorageStreamType::Upload));
-        expect(!upload_only.supports_stream_type(DStorageStreamType::Download));
-        // An out-of-range enum value is rejected exactly like an unsupported
-        // direction, never silently treated as Upload.
-        expect(!upload_only.supports_stream_type(static_cast<DStorageStreamType>(0x7fu)));
-        expect(!upload_only.query_capabilities().supports_download);
-
-        // A backend that reports download support is allowed through; the
-        // unknown value still is not.
-        MockDStorageExt with_download{true};
-        expect(with_download.supports_stream_type(DStorageStreamType::Upload));
-        expect(with_download.supports_stream_type(DStorageStreamType::Download));
-        expect(!with_download.supports_stream_type(static_cast<DStorageStreamType>(0x7fu)));
-        expect(with_download.query_capabilities().supports_download);
+        // The direction guard of `Device::create_dstorage_stream()` reads the two
+        // directional capability fields, and an upload-only record must not be
+        // mistaken for a download-capable one.
+        auto upload_only = DStorageCapabilities{};
+        upload_only.supports_upload = true;
+        expect(upload_only.supports_upload);
+        expect(!upload_only.supports_download);
+        auto with_download = upload_only;
+        with_download.supports_download = true;
+        expect(with_download.supports_upload);
+        expect(with_download.supports_download);
+        // A neutral record (an unsupported backend) claims no direction at all.
+        expect(!DStorageCapabilities{}.supports_upload);
+        expect(!DStorageCapabilities{}.supports_download);
+        // An out-of-range direction is rejected by the frontend predicate, never
+        // treated as upload.
+        expect(!dstorage_is_known_stream_type(static_cast<DStorageStreamType>(0x7fu)));
+        expect(dstorage_is_known_stream_type(DStorageStreamType::Upload));
+        expect(dstorage_is_known_stream_type(DStorageStreamType::Download));
     };
 }

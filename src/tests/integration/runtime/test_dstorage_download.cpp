@@ -1,6 +1,6 @@
 // Direct-storage *download* integration test.
 //
-// It exercises the device-to-host direction of `DStorageExt` on every backend
+// It exercises the device-to-host direction of the runtime direct-storage API on every backend
 // that implements it: the CUDA staged engine, the Vulkan engine and the DirectX
 // D3D12-COPY-queue + Win32 engine.  The shared matrix covers:
 //
@@ -64,7 +64,7 @@
 #include <luisa/runtime/sparse_heap.h>
 #include <luisa/runtime/sparse_command_list.h>
 #include <luisa/core/logging.h>
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/runtime/dstorage.h>
 #if defined(_WIN32)
 #include <luisa/backends/ext/dx_cuda_interop.h>
 #endif
@@ -305,7 +305,7 @@ public:
 
 /// Child mode: performs exactly one operation that must be rejected, so this must
 /// never return normally.
-void run_download_negative_case(Device &device, DStorageExt &ext,
+void run_download_negative_case(Device &device, Device &ext,
                                 luisa::string_view case_name) noexcept {
     constexpr auto kSize = size_t{64u} * 1024u;
     auto pattern = make_pattern(kSize, 0x2468aceu);
@@ -323,54 +323,54 @@ void run_download_negative_case(Device &device, DStorageExt &ext,
                case_name);
     if (case_name == "read-on-download") {
         // A read command on a Download stream: the upload direction owns reads.
-        auto file = ext.open_file(input_path.string());
+        auto file = ext.open_dstorage_file(input_path.string());
         if (!file) { LUISA_ERROR("negative case: could not open its input file."); }
-        auto download_stream = ext.create_stream(
+        auto download_stream = ext.create_dstorage_stream(
             DStorageStreamOption{.type = DStorageStreamType::Download});
         if (!download_stream) { LUISA_ERROR("negative case: no Download stream."); }
         download_stream << file.copy_to(source) << synchronize();
     } else if (case_name == "write-on-upload") {
         // A write command on an Upload stream: the download direction owns writes.
-        auto file = ext.create_file(output_path.string(), kSize);
+        auto file = ext.create_dstorage_file(output_path.string(), kSize);
         if (!file) { LUISA_ERROR("negative case: could not create its output file."); }
-        auto upload_stream = ext.create_stream();
+        auto upload_stream = ext.create_dstorage_stream();
         if (!upload_stream) { LUISA_ERROR("negative case: no Upload stream."); }
         upload_stream << source_view.copy_to(file.view()) << synchronize();
     } else if (case_name == "unknown-direction") {
         // An out-of-range direction is rejected instead of degenerating into Upload.
-        auto stream = ext.create_stream(DStorageStreamOption{
+        auto stream = ext.create_dstorage_stream(DStorageStreamOption{
             .type = static_cast<DStorageStreamType>(7)});
         (void)stream;
     } else if (case_name == "download-native-io") {
-        auto stream = ext.create_stream(DStorageStreamOption{
+        auto stream = ext.create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_file_io_mode = DStorageFileIOMode::Native});
         (void)stream;
     } else if (case_name == "download-hardware-direct") {
-        auto stream = ext.create_stream(DStorageStreamOption{
+        auto stream = ext.create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .require_hardware_direct_io = true});
         (void)stream;
     } else if (case_name == "upload-host-staged") {
-        auto stream = ext.create_stream(DStorageStreamOption{
+        auto stream = ext.create_dstorage_stream(DStorageStreamOption{
             .upload_file_io_mode = DStorageUploadFileIOMode::HostStaged});
         (void)stream;
     } else if (case_name == "write-readonly-file") {
         // A read-only handle may not be a growing write destination.
-        auto file = ext.open_file(input_path.string());
+        auto file = ext.open_dstorage_file(input_path.string());
         if (!file) { LUISA_ERROR("negative case: could not open its input file."); }
         auto command = file.copy_from(0u, source_view);
         (void)command;
     } else if (case_name == "write-const-pinned") {
         // A `const void *` pin is upload-only, so it may not be a destination.
-        auto pinned = ext.pin_memory(static_cast<const void *>(pattern.data()),
+        auto pinned = ext.pin_dstorage_memory(static_cast<const void *>(pattern.data()),
                                      pattern.size());
         if (!pinned) { LUISA_ERROR("negative case: could not pin its host range."); }
         auto command = source_view.copy_to(pinned);
         (void)command;
     } else if (case_name == "upload-download-only-memory") {
         // A Download-only host allocation may not be read as a MemorySource.
-        auto memory = ext.allocate_host_memory(
+        auto memory = ext.allocate_dstorage_host_memory(
             kSize, DStorageHostMemoryOption{.usage = DStorageHostMemoryUsage::Download});
         if (!memory) { LUISA_ERROR("negative case: could not allocate host memory."); }
         auto view = memory.view();
@@ -384,20 +384,20 @@ void run_download_negative_case(Device &device, DStorageExt &ext,
         // A forced Native *upload* route needs `supports_native_file_upload`; no
         // backend of this SDK reports it, so the request must fail closed instead of
         // being served by the backend-selected mmap route.
-        auto stream = ext.create_stream(DStorageStreamOption{
+        auto stream = ext.create_dstorage_stream(DStorageStreamOption{
             .upload_file_io_mode = DStorageUploadFileIOMode::Native});
         (void)stream;
     } else if (case_name == "upload-hardware-direct") {
         // A forced hardware-direct *upload* needs `upload_hardware_direct_io`, which
         // no backend of this SDK can prove: a documented contradiction.
-        auto stream = ext.create_stream(DStorageStreamOption{
+        auto stream = ext.create_dstorage_stream(DStorageStreamOption{
             .require_hardware_direct_io = true});
         (void)stream;
     } else if (case_name == "write-fixed-view-too-large") {
         // A file view is an immutable snapshot of a *committed* range: a view that
         // reaches past the committed size is a frontend assert, on every backend and
         // in every build (`LUISA_ASSERT` is not compiled out).
-        auto file = ext.create_file(output_path.string(), kSize);
+        auto file = ext.create_dstorage_file(output_path.string(), kSize);
         if (!file) { LUISA_ERROR("negative case: could not create its output file."); }
         auto view = file.view(0u, kSize + 1u);
         (void)view;
@@ -406,21 +406,21 @@ void run_download_negative_case(Device &device, DStorageExt &ext,
         // memory destination, so asking it to grow is a frontend assert - again
         // backend independent and not a recoverable I/O failure.
         luisa::vector<uint8_t> mutable_host(kSize, 0u);
-        auto pinned = ext.pin_memory(mutable_host.data(), mutable_host.size());
+        auto pinned = ext.pin_dstorage_memory(mutable_host.data(), mutable_host.size());
         if (!pinned) { LUISA_ERROR("negative case: could not pin its host range."); }
         auto command = pinned.copy_from(0u, source_view);
         (void)command;
     } else if (case_name == "append-receipt-offset-early") {
         // The reserved offset is only known after the reservation happened, so reading
         // it from a still pending receipt is a frontend assert.
-        auto file = ext.create_file(output_path.string(), 0u);
+        auto file = ext.create_dstorage_file(output_path.string(), 0u);
         if (!file) { LUISA_ERROR("negative case: could not create its output file."); }
         auto request = file.append_from(source_view);
         auto offset = request.receipt->offset_bytes();
         (void)offset;
     } else if (case_name == "append-receipt-committed-early") {
         // The committed size is only valid once the append completed.
-        auto file = ext.create_file(output_path.string(), 0u);
+        auto file = ext.create_dstorage_file(output_path.string(), 0u);
         if (!file) { LUISA_ERROR("negative case: could not create its output file."); }
         auto request = file.append_from(source_view);
         auto committed = request.receipt->committed_size();
@@ -435,35 +435,27 @@ void run_download_negative_case(Device &device, DStorageExt &ext,
 }
 
 /// Documented diagnostic of one negative case, or `nullptr` when the case does not
-/// apply to `backend`/`validation`.
-[[nodiscard]] const char *negative_expected_diagnostic(luisa::string_view backend,
-                                                      luisa::string_view case_name,
-                                                      bool validation,
+/// apply to this backend (the diagnostic text itself is layer- and backend-independent:
+/// every case below is rejected by the frontend before a backend or the validation
+/// layer sees the request).
+[[nodiscard]] const char *negative_expected_diagnostic(luisa::string_view case_name,
                                                       const DStorageCapabilities &caps) noexcept {
     if (case_name == "read-on-download" || case_name == "write-on-upload") {
         if (!caps.supports_download) { return nullptr; }
-        if (validation) {
-            // The validation layer registers exactly one direction's custom commands
-            // per stream, so a command of the other direction is not a supported
-            // stream function.
-            return "do not support function";
-        }
-        if (case_name == "read-on-download") {
-            // DX / VK: "... cannot be submitted to a Download stream ...";
-            // CUDA: "... was submitted to a Download stream ...".
-            return "a Download stream";
-        }
-        if (backend == "dx") {
-            // The upload queue has no write path at all.
-            return "DStorage write commands";
-        }
-        if (backend == "vk") {
-            // The upload path only accepts the read commands.
-            return "Only DStorageReadCommand";
-        }
-        return "submitted to an Upload stream";
+        // The direction contract is owned by the *frontend* (`DStorageStream`'s
+        // direction guard): a stream accepts one direction only, so the wrong
+        // direction is rejected before any backend or layer sees the list.  The
+        // wording therefore has to match `src/runtime/dstorage_stream.cpp`, and it
+        // is the same with and without `--validation`.
+        return case_name == "read-on-download"
+                   ? "accepts write/write-batch requests only"
+                   : "accepts read/read-batch requests only";
     }
-    if (case_name == "unknown-direction") { return "cannot be created"; }
+    if (case_name == "unknown-direction") {
+        // `DStorageStreamOption::type` outside the enum is rejected while the stream
+        // is created, again in the frontend and in both modes.
+        return "unknown direction";
+    }
     if (case_name == "download-native-io") {
         return caps.supports_download ? "download Native file I/O requires" : nullptr;
     }
@@ -509,7 +501,7 @@ void run_download_negative_case(Device &device, DStorageExt &ext,
 /// layers reject them independently; the forced-route and access cases are decided
 /// by the frontend before any layer is involved, so they run once in the parent's
 /// own mode.
-void test_negative_download_cases(DStorageExt &ext, luisa::string_view backend, bool validation,
+void test_negative_download_cases(Device &ext, luisa::string_view backend, bool validation,
                                  const DStorageCapabilities &caps) noexcept {
     // A case is only run when this process can actually build the fixture it needs:
     // a DX upload stream needs the DirectStorage runtime, so a download-only host
@@ -517,7 +509,7 @@ void test_negative_download_cases(DStorageExt &ext, luisa::string_view backend, 
     // skip that case instead of reporting a wrong-direction failure that comes from
     // the missing runtime.
     auto can_create = [&ext](DStorageStreamType type) noexcept {
-        auto stream = ext.create_stream(DStorageStreamOption{.type = type});
+        auto stream = ext.create_dstorage_stream(DStorageStreamOption{.type = type});
         return static_cast<bool>(stream);
     };
     auto const upload_available = can_create(DStorageStreamType::Upload);
@@ -528,7 +520,8 @@ void test_negative_download_cases(DStorageExt &ext, luisa::string_view backend, 
                    "available = {}; the cases that need a missing side are skipped.",
                    upload_available, download_available);
     }
-    // Cases whose rejection the *validation layer* owns: both modes are mandatory.
+    // Cases the frontend direction guard owns: both modes are mandatory, so the
+    // rejection is proven not to depend on the validation layer being installed.
     constexpr const char *kBothModeCases[] = {
         "read-on-download",
         "write-on-upload",
@@ -564,7 +557,7 @@ void test_negative_download_cases(DStorageExt &ext, luisa::string_view backend, 
             continue;
         }
         for (auto mode : {false, true}) {
-            if (auto expected = negative_expected_diagnostic(backend, name, mode, caps)) {
+            if (auto expected = negative_expected_diagnostic(name, caps)) {
                 expect(negative_case_rejected(backend, name, mode, expected))
                     << "a wrong-direction command must be rejected";
                 checked++;
@@ -590,7 +583,7 @@ void test_negative_download_cases(DStorageExt &ext, luisa::string_view backend, 
             skipped++;
             continue;
         }
-        if (auto expected = negative_expected_diagnostic(backend, name, validation, caps)) {
+        if (auto expected = negative_expected_diagnostic(name, caps)) {
             expect(negative_case_rejected(backend, name, validation, expected))
                 << "an unsupported or illegal request must be rejected";
             checked++;
@@ -659,12 +652,12 @@ void submit_sparse_update(Stream &stream, Update &&update) noexcept {
 /// *created*, so a per-stream delay is just an environment window around the
 /// creation: the publication of the delayed stream provably stays pending while
 /// an unrelated stream runs.  Never used outside the DirectX event rows.
-[[nodiscard]] Stream make_delayed_download_stream(DStorageExt *ext,
+[[nodiscard]] DStorageStream make_delayed_download_stream(Device *ext,
                                                   uint32_t delay_ms) noexcept {
     char text[16];
     std::snprintf(text, sizeof(text), "%u", delay_ms);
     _putenv_s("LUISA_DX_DSTORAGE_HOST_DELAY_MS", text);
-    auto stream = ext->create_stream(DStorageStreamOption{
+    auto stream = ext->create_dstorage_stream(DStorageStreamOption{
         .type = DStorageStreamType::Download});
     _putenv_s("LUISA_DX_DSTORAGE_HOST_DELAY_MS", "");
     return stream;
@@ -685,17 +678,29 @@ void dx_clear_env(char const *name) noexcept {
 /// or `"short:1"`.  `chunk`/`slots`/`capacity` are the requested ring geometry
 /// (0 = backend default).  The DirectX engine samples the hook when the stream is
 /// created, so the environment window is exactly the lifetime of this call.
-[[nodiscard]] Stream make_fault_download_stream(DStorageExt *ext, char const *spec,
+///
+/// `serial` additionally selects the documented serial diagnostic schedule
+/// (`LUISA_DX_DSTORAGE_SCHEDULE=serial`), which dispatches one file stage at a
+/// time.  A row that asserts on the *bytes* a failed publication left in the file
+/// needs it: the pipelined schedule deliberately keeps the next stage of the same
+/// publication in flight (the dispatch window is 2..8), so a later stage may already
+/// have been dispatched when an earlier one fails.  What the pipelined engine
+/// guarantees is that the request fails and never commits; "no later stage is
+/// dispatched" is the serial schedule's contract.
+[[nodiscard]] DStorageStream make_fault_download_stream(Device *ext, char const *spec,
                                                 size_t chunk = 0u, uint32_t slots = 0u,
-                                                uint32_t capacity = 0u) noexcept {
+                                                uint32_t capacity = 0u,
+                                                bool serial = false) noexcept {
     dx_set_env("LUISA_DX_DSTORAGE_FAULT_STAGE", spec);
-    auto stream = ext->create_stream(DStorageStreamOption{
+    if (serial) { dx_set_env("LUISA_DX_DSTORAGE_SCHEDULE", "serial"); }
+    auto stream = ext->create_dstorage_stream(DStorageStreamOption{
         .type = DStorageStreamType::Download,
         .download_staging_buffer_size = chunk == 0u ? 0u : chunk * slots,
         .download_queue_capacity = capacity,
         .download_chunk_size = chunk,
         .download_ring_slots = slots});
     dx_clear_env("LUISA_DX_DSTORAGE_FAULT_STAGE");
+    if (serial) { dx_clear_env("LUISA_DX_DSTORAGE_SCHEDULE"); }
     return stream;
 }
 
@@ -703,14 +708,14 @@ void dx_clear_env(char const *name) noexcept {
 /// (`LUISA_DX_DSTORAGE_IO_DELAY_MS`, sampled when the file is created).  The
 /// delay is injected on the I/O worker, so the public event/`Complete()` of the
 /// file still wait for it while unrelated readback/host work keeps running.
-[[nodiscard]] DStorageFile make_io_delayed_file(DStorageExt *ext,
+[[nodiscard]] DStorageFile make_io_delayed_file(Device *ext,
                                                 luisa::string_view path,
                                                 size_t size,
                                                 uint32_t delay_ms) noexcept {
     char text[16];
     std::snprintf(text, sizeof(text), "%u", delay_ms);
     dx_set_env("LUISA_DX_DSTORAGE_IO_DELAY_MS", text);
-    auto file = ext->create_file(luisa::string{path}, size);
+    auto file = ext->create_dstorage_file(luisa::string{path}, size);
     dx_clear_env("LUISA_DX_DSTORAGE_IO_DELAY_MS");
     return file;
 }
@@ -796,7 +801,7 @@ template<typename Task>
 ///  - a public fence's completed value is never lowered, and destroying an event
 ///    right after queued signals neither loses a publication nor touches freed
 ///    memory.
-void test_dx_event_publication(Device &device, DStorageExt *ext,
+void test_dx_event_publication(Device &device, Device *ext,
                                Stream &staging_stream) {
     constexpr auto kSize = size_t{256u} * 1024u;
     auto pattern = make_pattern(kSize, 0x5eed1234u);
@@ -812,7 +817,7 @@ void test_dx_event_publication(Device &device, DStorageExt *ext,
     // ---- (a) a later GPU value may not overtake a pending host value ------
     {
         auto path = temp_path("lc_dstorage_download_event_gpu_overtake.bin");
-        auto file = ext->create_file(path.string(), kSize);
+        auto file = ext->create_dstorage_file(path.string(), kSize);
         auto slow = make_delayed_download_stream(ext, 250u);
         expect(static_cast<bool>(file) && static_cast<bool>(slow))
             << "an overtake output file and a delayed download stream are creatable";
@@ -852,7 +857,7 @@ void test_dx_event_publication(Device &device, DStorageExt *ext,
     // The public fence is GPU-only: a host publication never lowers it.
     {
         auto path = temp_path("lc_dstorage_download_event_no_lowering.bin");
-        auto file = ext->create_file(path.string(), kSize);
+        auto file = ext->create_dstorage_file(path.string(), kSize);
         auto slow = make_delayed_download_stream(ext, 200u);
         if (file && slow) {
             auto event = device.create_event();
@@ -882,9 +887,9 @@ void test_dx_event_publication(Device &device, DStorageExt *ext,
     // ---- (b) two download workers publish one timeline in value order -----
     {
         auto path = temp_path("lc_dstorage_download_event_two_workers.bin");
-        auto file = ext->create_file(path.string(), kSize);
+        auto file = ext->create_dstorage_file(path.string(), kSize);
         auto slow = make_delayed_download_stream(ext, 250u);
-        auto fast = ext->create_stream(DStorageStreamOption{
+        auto fast = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download});
         if (file && slow && fast) {
             auto event = device.create_event();
@@ -921,10 +926,10 @@ void test_dx_event_publication(Device &device, DStorageExt *ext,
     {
         auto gate_path = temp_path("lc_dstorage_download_event_gate.bin");
         auto path = temp_path("lc_dstorage_download_event_after_gpu.bin");
-        auto gate_file = ext->create_file(gate_path.string(), kSize);
-        auto file = ext->create_file(path.string(), kSize);
+        auto gate_file = ext->create_dstorage_file(gate_path.string(), kSize);
+        auto file = ext->create_dstorage_file(path.string(), kSize);
         auto slow = make_delayed_download_stream(ext, 250u);
-        auto fast = ext->create_stream(DStorageStreamOption{
+        auto fast = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download});
         if (gate_file && file && slow && fast) {
             auto gate = device.create_event();
@@ -960,8 +965,8 @@ void test_dx_event_publication(Device &device, DStorageExt *ext,
             // wait routes to the public fence (the value is not host-sourced), so the
             // copy behind it is ordered after the GPU signal and the request retires.
             auto gpu_wait_path = temp_path("lc_dstorage_download_event_gpu_wait.bin");
-            auto gpu_wait_file = ext->create_file(gpu_wait_path.string(), kSize);
-            auto gpu_consumer = ext->create_stream(DStorageStreamOption{
+            auto gpu_wait_file = ext->create_dstorage_file(gpu_wait_path.string(), kSize);
+            auto gpu_consumer = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download});
             expect(static_cast<bool>(gpu_wait_file) &&
                    static_cast<bool>(gpu_consumer))
@@ -979,9 +984,9 @@ void test_dx_event_publication(Device &device, DStorageExt *ext,
     // ---- (d) a queued wait for a host value is honored without a copy list -
     {
         auto path = temp_path("lc_dstorage_download_event_wait.bin");
-        auto file = ext->create_file(path.string(), kSize);
+        auto file = ext->create_dstorage_file(path.string(), kSize);
         auto slow = make_delayed_download_stream(ext, 250u);
-        auto consumer_stream = ext->create_stream(DStorageStreamOption{
+        auto consumer_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download});
         if (file && slow && consumer_stream) {
             auto producer = device.create_event();
@@ -1011,9 +1016,9 @@ void test_dx_event_publication(Device &device, DStorageExt *ext,
             expect(bytes_equal(read_host_file(path), pattern));
             // (ii) wait_event + Complete() (synchronize) with no copy and no signal.
             auto second_path = temp_path("lc_dstorage_download_event_wait2.bin");
-            auto second_file = ext->create_file(second_path.string(), kSize);
+            auto second_file = ext->create_dstorage_file(second_path.string(), kSize);
             auto slow2 = make_delayed_download_stream(ext, 250u);
-            auto consumer2_stream = ext->create_stream(DStorageStreamOption{
+            auto consumer2_stream = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download});
             if (second_file && slow2 && consumer2_stream) {
                 auto producer2 = device.create_event();
@@ -1038,7 +1043,7 @@ void test_dx_event_publication(Device &device, DStorageExt *ext,
     // ---- (e) an event destroyed right after queued signals ----------------
     {
         auto path = temp_path("lc_dstorage_download_event_destroyed.bin");
-        auto file = ext->create_file(path.string(), kSize);
+        auto file = ext->create_dstorage_file(path.string(), kSize);
         auto slow = make_delayed_download_stream(ext, 60u);
         if (file && slow) {
             {
@@ -1057,7 +1062,7 @@ void test_dx_event_publication(Device &device, DStorageExt *ext,
                    "drop the publication";
         }
         auto gpu_path = temp_path("lc_dstorage_download_event_destroyed_gpu.bin");
-        auto gpu_file = ext->create_file(gpu_path.string(), kSize);
+        auto gpu_file = ext->create_dstorage_file(gpu_path.string(), kSize);
         if (gpu_file) {
             auto graphics_stream = device.create_stream(StreamTag::GRAPHICS);
             {
@@ -1093,8 +1098,8 @@ void test_dx_event_publication(Device &device, DStorageExt *ext,
 ///    match the file route exactly (the READBACK mapping itself is never written
 ///    by the CPU; the tile template is assembled in the bounce and copied by the
 ///    GPU).
-void test_dx_growth_and_sparse(Device &device, DStorageExt *ext,
-                               Stream &staging_stream, Stream &download_stream) {
+void test_dx_growth_and_sparse(Device &device, Device *ext,
+                               Stream &staging_stream, DStorageStream &download_stream) {
     // ---- (f) a delayed append may not truncate a later one ----------------
     {
         constexpr auto kChunk = size_t{64u} * 1024u;
@@ -1112,9 +1117,9 @@ void test_dx_growth_and_sparse(Device &device, DStorageExt *ext,
                               kChunk / sizeof(float)})
                        << synchronize();
         auto path = temp_path("lc_dstorage_download_grow_race.bin");
-        auto file = ext->create_file(path.string(), 0u);
+        auto file = ext->create_dstorage_file(path.string(), 0u);
         auto slow = make_delayed_download_stream(ext, 250u);
-        auto fast = ext->create_stream(DStorageStreamOption{
+        auto fast = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download});
         expect(static_cast<bool>(file) && static_cast<bool>(slow) &&
                static_cast<bool>(fast))
@@ -1177,7 +1182,7 @@ void test_dx_growth_and_sparse(Device &device, DStorageExt *ext,
         }
     }
     // ---- (g)/(h)/(i) sparse residency, mapping token and owned readback ---
-    if (ext->query_capabilities().supports_sparse_download) {
+    if (ext->query_dstorage_capabilities().supports_sparse_download) {
         constexpr auto kSparseExtent = 512u;
         auto image = device.create_sparse_image<float>(
             PixelStorage::FLOAT1, kSparseExtent, kSparseExtent, 1u);
@@ -1227,7 +1232,7 @@ void test_dx_growth_and_sparse(Device &device, DStorageExt *ext,
                     // copying zeros.
                     constexpr auto gate_size = size_t{64u} * 1024u;
                     auto gate_path = temp_path("lc_dstorage_download_map_gate.bin");
-                    auto gate_file = ext->create_file(gate_path.string(), gate_size);
+                    auto gate_file = ext->create_dstorage_file(gate_path.string(), gate_size);
                     auto gate_stream = make_delayed_download_stream(ext, 250u);
                     expect(static_cast<bool>(gate_file) && static_cast<bool>(gate_stream))
                         << "a mapping gate file and stream are creatable";
@@ -1274,7 +1279,7 @@ void test_dx_growth_and_sparse(Device &device, DStorageExt *ext,
                         << "a disjoint sparse region heap is allocatable";
                     if (upper_heap) {
                         auto path = temp_path("lc_dstorage_download_sparse_proof.bin");
-                        auto file = ext->create_file(path.string(), required);
+                        auto file = ext->create_dstorage_file(path.string(), required);
                         auto slow = make_delayed_download_stream(ext, 250u);
                         expect(static_cast<bool>(file) && static_cast<bool>(slow))
                             << "a sparse proof file and a delayed stream are creatable";
@@ -1322,7 +1327,7 @@ void test_dx_growth_and_sparse(Device &device, DStorageExt *ext,
                     auto row_view = DStorageDeviceView::tiles(
                         image, uint2{0u}, resident_rows, 0u);
                     auto row_bytes = size_t{grid.x} * stride;
-                    auto owned = ext->allocate_host_memory(
+                    auto owned = ext->allocate_dstorage_host_memory(
                         row_bytes, DStorageHostMemoryOption{
                                        .usage = DStorageHostMemoryUsage::Download});
                     expect(static_cast<bool>(owned))
@@ -1385,7 +1390,7 @@ void test_dx_growth_and_sparse(Device &device, DStorageExt *ext,
 ///    its publication pending while independent readback/host work completes,
 ///  - several streams growing one file keep submission-order offsets, a zero gap
 ///    and a contiguous committed prefix.
-void test_dx_async_file_io(Device &device, DStorageExt *ext,
+void test_dx_async_file_io(Device &device, Device *ext,
                            Stream &staging_stream) {
     constexpr auto kChunk = size_t{4096u};
     constexpr auto kFixedSize = size_t{64u} * 1024u;
@@ -1411,7 +1416,7 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
     // poisons growth) and the next write on the same stream succeeds.
     {
         auto path = temp_path("lc_dx_async_fixed_fault.bin");
-        auto file = ext->create_file(path.string(), kFixedSize);
+        auto file = ext->create_dstorage_file(path.string(), kFixedSize);
         expect(static_cast<bool>(file)) << "a fault-test file is creatable";
         if (file) {
             auto stream = make_fault_download_stream(ext, "write:1");
@@ -1419,8 +1424,8 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                 << "a host-stage fault injection stream is creatable";
             if (stream) {
                 std::atomic_uint32_t reports{0u};
-                ext->set_error_callback(
-                    stream, [&reports](const DStorageErrorRecord &record) noexcept {
+
+                    stream.set_error_callback([&reports](const DStorageErrorRecord &record) noexcept {
                         if (record.code == DStorageErrorCode::IoError) {
                             reports.fetch_add(1u, std::memory_order_acq_rel);
                         }
@@ -1440,9 +1445,9 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                 expect(event.is_completed(value))
                     << "the stream's retirement marker advances instead of hanging a "
                        "waiter on a failed submission";
-                expect(ext->query_queue_status(stream).pending_requests == 0u)
+                expect(stream.query_queue_status().pending_requests == 0u)
                     << "a failed request still retires its queue accounting";
-                auto info = ext->query_file_info(file);
+                auto info = ext->query_dstorage_file_info(file);
                 expect(!info.growth_failed)
                     << "a failed *fixed* write must not poison growth";
                 expect(info.committed_logical_size == kFixedSize)
@@ -1457,8 +1462,8 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                 stream << std::move(recovery) << synchronize();
                 expect(bytes_equal(read_host_file(path), pattern))
                     << "the stream recovers after a failed write";
-                expect(ext->query_queue_status(stream).pending_requests == 0u);
-                ext->set_error_callback(stream, nullptr);
+                expect(stream.query_queue_status().pending_requests == 0u);
+                stream.set_error_callback(nullptr);
             }
         }
     }
@@ -1478,16 +1483,20 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                               kMultiSize / sizeof(float)})
                        << synchronize();
         auto path = temp_path("lc_dx_async_middle_fault.bin");
-        auto file = ext->create_file(path.string(), 0u);
+        auto file = ext->create_dstorage_file(path.string(), 0u);
         expect(static_cast<bool>(file)) << "a multi-chunk fault file is creatable";
         if (file) {
-            auto stream = make_fault_download_stream(ext, "write:2", kChunk, 1u, 8u);
+            // Serial schedule: this row asserts on the file bytes, so the "no
+            // chunk after the failure is published" claim needs the deterministic
+            // one-stage-at-a-time dispatch (see `make_fault_download_stream`).
+            auto stream = make_fault_download_stream(ext, "write:2", kChunk, 1u, 8u,
+                                                     /* serial */ true);
             expect(static_cast<bool>(stream))
                 << "a multi-chunk fault stream is creatable";
             if (stream) {
                 std::atomic_uint32_t reports{0u};
-                ext->set_error_callback(
-                    stream, [&reports](const DStorageErrorRecord &record) noexcept {
+
+                    stream.set_error_callback([&reports](const DStorageErrorRecord &record) noexcept {
                         if (record.code == DStorageErrorCode::IoError) {
                             reports.fetch_add(1u, std::memory_order_acq_rel);
                         }
@@ -1501,12 +1510,12 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                 expect(!receipt->complete());
                 expect(reports.load(std::memory_order_acquire) == 1u)
                     << "a middle-chunk failure is reported exactly once";
-                auto info = ext->query_file_info(file);
+                auto info = ext->query_dstorage_file_info(file);
                 expect(info.growth_failed)
                     << "a middle chunk of a growing request poisons growth";
                 expect(info.committed_logical_size == 0u)
                     << "the committed watermark never advances over a hole";
-                expect(ext->query_queue_status(stream).pending_requests == 0u)
+                expect(stream.query_queue_status().pending_requests == 0u)
                     << "a failed multi-chunk request still retires its backlog";
                 // A later growth is rejected at the frontend boundary
                 // (`DStorageFile::append_from` asserts on a poisoned handle), so
@@ -1533,7 +1542,7 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                                bytes.data() + kChunk, kMultiSize - kChunk}))
                         << "no chunk after the failed one publishes its bytes";
                 }
-                ext->set_error_callback(stream, nullptr);
+                stream.set_error_callback(nullptr);
             }
         }
     }
@@ -1549,14 +1558,18 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                               kChunk / sizeof(float)})
                        << synchronize();
         auto path = temp_path("lc_dx_async_zero_fault.bin");
-        auto file = ext->create_file(path.string(), 0u);
+        auto file = ext->create_dstorage_file(path.string(), 0u);
         expect(static_cast<bool>(file)) << "a zero-gap fault file is creatable";
         if (file) {
-            auto stream = make_fault_download_stream(ext, "zero:1", kChunk, 2u, 8u);
+            // Serial schedule, same reason as the middle-chunk row above: with the
+            // pipelined window the data chunk may already be in flight when the gap
+            // fill fails, and this row asserts on the raw file bytes.
+            auto stream = make_fault_download_stream(ext, "zero:1", kChunk, 2u, 8u,
+                                                     /* serial */ true);
             if (stream) {
                 std::atomic_uint32_t reports{0u};
-                ext->set_error_callback(
-                    stream, [&reports](const DStorageErrorRecord &record) noexcept {
+
+                    stream.set_error_callback([&reports](const DStorageErrorRecord &record) noexcept {
                         reports.fetch_add(1u, std::memory_order_acq_rel);
                     });
                 DStorageDeviceView gap_view{gap_buffer};
@@ -1567,7 +1580,7 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                 }
                 expect(reports.load(std::memory_order_acquire) == 1u)
                     << "the injected gap-fill failure is reported";
-                auto info = ext->query_file_info(file);
+                auto info = ext->query_dstorage_file_info(file);
                 expect(info.growth_failed)
                     << "a failed gap fill poisons growth of the handle";
                 expect(info.committed_logical_size == 0u)
@@ -1580,8 +1593,8 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                         << "neither the gap nor the data range of a failed fill is "
                            "published";
                 }
-                expect(ext->query_queue_status(stream).pending_requests == 0u);
-                ext->set_error_callback(stream, nullptr);
+                expect(stream.query_queue_status().pending_requests == 0u);
+                stream.set_error_callback(nullptr);
             }
         }
     }
@@ -1592,14 +1605,14 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
     // one failure.  A fixed write keeps growth usable.
     {
         auto path = temp_path("lc_dx_async_flush_fault.bin");
-        auto file = ext->create_file(path.string(), kFixedSize);
+        auto file = ext->create_dstorage_file(path.string(), kFixedSize);
         expect(static_cast<bool>(file)) << "a flush-fault file is creatable";
         if (file) {
             auto stream = make_fault_download_stream(ext, "flush:1");
             if (stream) {
                 std::atomic_uint32_t reports{0u};
-                ext->set_error_callback(
-                    stream, [&reports](const DStorageErrorRecord &record) noexcept {
+
+                    stream.set_error_callback([&reports](const DStorageErrorRecord &record) noexcept {
                         if (record.code == DStorageErrorCode::IoError) {
                             reports.fetch_add(1u, std::memory_order_acq_rel);
                         }
@@ -1616,13 +1629,13 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                 expect(event.is_completed(value))
                     << "the stream's retirement marker advances instead of hanging a "
                        "waiter on a failed flush";
-                expect(!ext->query_file_info(file).growth_failed)
+                expect(!ext->query_dstorage_file_info(file).growth_failed)
                     << "a failed flush of a fixed write does not poison growth";
-                expect(ext->query_queue_status(stream).pending_requests == 0u);
+                expect(stream.query_queue_status().pending_requests == 0u);
                 expect(bytes_equal(read_host_file(path), pattern))
                     << "the data stage wrote its bytes; only the durability proof "
                        "failed, and the record reports that failure";
-                ext->set_error_callback(stream, nullptr);
+                stream.set_error_callback(nullptr);
             }
         }
     }
@@ -1632,14 +1645,14 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
     // partial payload as if it were the transfer.
     {
         auto path = temp_path("lc_dx_async_short_fault.bin");
-        auto file = ext->create_file(path.string(), kFixedSize);
+        auto file = ext->create_dstorage_file(path.string(), kFixedSize);
         expect(static_cast<bool>(file)) << "a short-write fault file is creatable";
         if (file) {
             auto stream = make_fault_download_stream(ext, "short:1");
             if (stream) {
                 std::atomic_uint32_t reports{0u};
-                ext->set_error_callback(
-                    stream, [&reports](const DStorageErrorRecord &record) noexcept {
+
+                    stream.set_error_callback([&reports](const DStorageErrorRecord &record) noexcept {
                         reports.fetch_add(1u, std::memory_order_acq_rel);
                     });
                 auto event = device.create_event();
@@ -1655,8 +1668,8 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                 auto bytes = read_host_file(path);
                 expect(bytes.size() == kFixedSize && expect_all_zero(bytes))
                     << "a short write publishes no partial payload";
-                expect(!ext->query_file_info(file).growth_failed);
-                ext->set_error_callback(stream, nullptr);
+                expect(!ext->query_dstorage_file_info(file).growth_failed);
+                stream.set_error_callback(nullptr);
             }
         }
     }
@@ -1666,13 +1679,19 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
     // ring slots its writes read from) pending; an independent raw download on
     // another stream must complete first, the file event and `synchronize()`
     // must wait for the delayed writes, and the payload must arrive exactly
-    // (no slot was recycled under a pending `WriteFile`).
+    // (no chunk is recycled or dropped under a pending `WriteFile`).
     {
-        // Twelve chunks over a four-slot ring: the writes are issued in rounds,
-        // each round is gated by the slot credit of the previous one, so the
-        // delayed file provably stays pending for several hundred milliseconds
-        // while the independent work of the other stream finishes.
-        constexpr auto kSize = size_t{12u} * kChunk;
+        // The ring holds the whole request on purpose.  With fewer slots than
+        // chunks the dispatch itself blocks on slot credit: it returns only
+        // after the first (chunks - slots) completions, i.e. after most of the
+        // injected delay is already spent, and "still pending right after the
+        // dispatch" would then depend on how long the waiting took.  With
+        // every chunk queued up front the submission returns immediately and
+        // the completions stay serialised behind the 150 ms gate, so the file
+        // (and its publication) is provably incomplete for 12 * 150 ms while
+        // the independent work of the other stream finishes.
+        constexpr auto kChunks = size_t{12u};
+        constexpr auto kSize = kChunks * kChunk;
         auto small_pattern = make_pattern(kSize, 0x1234abcdu);
         Buffer<float> small_buffer = device.create_buffer<float>(kSize / sizeof(float));
         staging_stream << small_buffer.copy_from(luisa::span<const float>{
@@ -1688,30 +1707,39 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
         write_host_file(path, luisa::span<const uint8_t>{pending_poison});
         auto file = make_io_delayed_file(ext, path.string(), kSize, 150u);
         expect(static_cast<bool>(file)) << "a delayed-write file is creatable";
-        auto slow = ext->create_stream(DStorageStreamOption{
+        auto slow = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
-            .download_staging_buffer_size = kChunk * 4u,
+            .download_staging_buffer_size = kChunk * kChunks,
             .download_queue_capacity = 8u,
             .download_chunk_size = kChunk,
-            .download_ring_slots = 4u});
-        auto fast = ext->create_stream(DStorageStreamOption{
+            .download_ring_slots = kChunks});
+        auto fast = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download});
         expect(static_cast<bool>(slow) && static_cast<bool>(fast))
             << "the delayed and the independent stream are creatable";
         if (file && slow && fast) {
             auto other_path = temp_path("lc_dx_async_io_delay_other.bin");
-            auto other_file = ext->create_file(other_path.string(), kSize);
+            auto other_file = ext->create_dstorage_file(other_path.string(), kSize);
             expect(static_cast<bool>(other_file))
                 << "the independent file of the delayed-I/O row is creatable";
             auto slow_event = device.create_event();
             ScopedEventRetain slow_event_retain{slow_event};
             DStorageDeviceView slow_view{small_buffer};
+            auto t0 = std::chrono::steady_clock::now();
             slow << slow_view.copy_to(file.view()) << slow_event.signal();
+            auto t1 = std::chrono::steady_clock::now();
             auto slow_value = slow_event.last_fence();
-            // Immediately after the dispatch (microseconds later) the 64 KiB file
-            // cannot be complete yet: the delayed stream is split into 16 chunks and
-            // every completion is held back by 150 ms.
-            expect(!bytes_equal(read_host_file(path), small_pattern))
+            // Immediately after the dispatch (microseconds later) no chunk has
+            // completed yet: the submission queued all 12 of them and every
+            // completion is held back by 150 ms, one after another.
+            auto t2 = std::chrono::steady_clock::now();
+            auto snap = read_host_file(path);
+            auto t3 = std::chrono::steady_clock::now();
+            LUISA_INFO("DBG delay row: dispatch {} ms, read {} ms, equal={}",
+                       std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
+                       std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2).count(),
+                       bytes_equal(snap, small_pattern));
+            expect(!bytes_equal(snap, small_pattern))
                 << "the delayed file writes really are still pending";
             // Independent later work on another download stream: a raw host
             // destination (ring + memcpy) and an unrelated file write must not
@@ -1743,10 +1771,10 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
             expect(slow_event.is_completed(slow_value))
                 << "the file event completes only once every delayed write landed";
             expect(bytes_equal(read_host_file(path), small_pattern))
-                << "no ring slot was reused while a write of it was still pending";
-            expect(ext->query_queue_status(slow).available_slots == 4u)
+                << "the payload lands exactly once every delayed write completed";
+            expect(slow.query_queue_status().available_slots == kChunks)
                 << "every ring slot is retired after the delayed publication";
-            expect(ext->query_queue_status(slow).pending_requests == 0u);
+            expect(slow.query_queue_status().pending_requests == 0u);
         }
     }
 
@@ -1772,13 +1800,13 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
         auto file = make_io_delayed_file(ext, path.string(), 0u, 80u);
         expect(static_cast<bool>(file))
             << "a delayed multi-stream growth file is creatable";
-        auto slow = ext->create_stream(DStorageStreamOption{
+        auto slow = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = kChunk * 4u,
             .download_queue_capacity = 8u,
             .download_chunk_size = kChunk,
             .download_ring_slots = 4u});
-        auto fast = ext->create_stream(DStorageStreamOption{
+        auto fast = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = kChunk * 4u,
             .download_queue_capacity = 8u,
@@ -1809,7 +1837,7 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
             expect(receipt_b->offset_bytes() == kPart)
                 << "the second append keeps the second reserved offset";
             expect(receipt_b->committed_size() == 2u * kPart);
-            auto info = ext->query_file_info(file);
+            auto info = ext->query_dstorage_file_info(file);
             expect(!info.growth_failed);
             expect(info.committed_logical_size == 4u * kPart)
                 << "the positioned grow commits the contiguous prefix";
@@ -1829,8 +1857,8 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                 expect(std::memcmp(bytes.data() + 3u * kPart, first.data(), kPart) == 0)
                     << "the positioned grow of the multi-stream file is exact";
             }
-            expect(ext->query_queue_status(slow).pending_requests == 0u);
-            expect(ext->query_queue_status(fast).pending_requests == 0u);
+            expect(slow.query_queue_status().pending_requests == 0u);
+            expect(fast.query_queue_status().pending_requests == 0u);
         }
     }
 
@@ -1843,7 +1871,7 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
         auto path = temp_path("lc_dx_async_readwrite.bin");
         write_host_file(path, luisa::span<const uint8_t>{
                                   luisa::vector<uint8_t>(kFixedSize, kPoison)});
-        auto file = ext->open_file(
+        auto file = ext->open_dstorage_file(
             path.string(), DStorageFileOpenOption{
                                .allow_full_mmap = false,
                                .access = DStorageFileAccess::ReadWrite});
@@ -1851,7 +1879,7 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
         if (file) {
             expect(file.size_bytes() == kFixedSize)
                 << "a ReadWrite open reports the existing size";
-            auto stream = ext->create_stream(DStorageStreamOption{
+            auto stream = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download});
             expect(static_cast<bool>(stream));
             if (stream) {
@@ -1861,18 +1889,18 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                     << "a download write through a ReadWrite (overlapped) handle is "
                        "byte exact and keeps the file size";
                 expect(file.size_bytes() == kFixedSize);
-                expect(ext->query_file_info(file).committed_logical_size == kFixedSize);
+                expect(ext->query_dstorage_file_info(file).committed_logical_size == kFixedSize);
             }
         }
     }
 
     // ---- (9) the reported I/O geometry is the real pool --------------------
     {
-        auto probe = ext->create_stream(DStorageStreamOption{
+        auto probe = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download});
         expect(static_cast<bool>(probe)) << "a geometry probe stream is creatable";
         if (probe) {
-            auto info = ext->query_stream_info(probe);
+            auto info = probe.query_info();
             {
                 // This row only runs on DirectX (the caller is DX-gated), and the DX
                 // engine resolves `DStorageConfig::io_threads` into a real pool when its
@@ -1895,10 +1923,10 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
                    info.effective_download_chunk_size *
                        info.effective_download_ring_slots)
                 << "the reported budget is exactly the ring the engine allocated";
-            auto other = ext->create_stream(DStorageStreamOption{
+            auto other = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download});
             if (other) {
-                expect(ext->query_stream_info(other).effective_io_threads ==
+                expect(other.query_info().effective_io_threads ==
                        info.effective_io_threads)
                     << "every download stream of one device shares the same real "
                        "worker pool";
@@ -1928,7 +1956,7 @@ void test_dx_async_file_io(Device &device, DStorageExt *ext,
 ///  - `wait` recorded **before** the matching `signal` (host- and GPU-published),
 ///    which only works when the event has one complete mirror timeline,
 ///  - the documented sparse tile shapes of every standard format class.
-void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
+void test_dx_phase05_corrections(Device &device, Device *ext,
                                  Stream &staging_stream) {
     // ---- (p) one request with more chunks than the dispatch window ----------
     // `io_dispatch_window` is at most 8 and `download_queue_capacity` is 1 here, so
@@ -1950,8 +1978,8 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                                   total / sizeof(float)})
                            << synchronize();
             auto path = temp_path(luisa::format("lc_dx_jobs_left_{}.bin", iteration));
-            auto file = ext->create_file(path.string(), total);
-            auto stream = ext->create_stream(DStorageStreamOption{
+            auto file = ext->create_dstorage_file(path.string(), total);
+            auto stream = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download,
                 .download_staging_buffer_size = 2u * chunk,
                 .download_queue_capacity = 1u,
@@ -1966,9 +1994,9 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                 expect(bytes_equal(read_host_file(path), stress_pattern))
                     << "every chunk of a request larger than the dispatch window must "
                        "land (a lost job-retirement increment recycles its ring slot)";
-                expect(ext->query_queue_status(stream).pending_requests == 0u)
+                expect(stream.query_queue_status().pending_requests == 0u)
                     << "the request retires exactly once";
-                expect(ext->query_queue_status(stream).available_slots == 2u)
+                expect(stream.query_queue_status().available_slots == 2u)
                     << "the ring credits are all back after the request retired";
             }
         }
@@ -1991,7 +2019,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
         staging_stream << image.copy_from(luisa::span<const float>{
                               texels.data(), texels.size()})
                        << synchronize();
-        auto stream = ext->create_stream(DStorageStreamOption{
+        auto stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = 64u * 1024u,
             .download_queue_capacity = 4u,
@@ -1999,7 +2027,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
             .download_ring_slots = 16u});
         expect(static_cast<bool>(stream)) << "a banding download stream is creatable";
         if (stream) {
-            auto band_info = ext->query_stream_info(stream);
+            auto band_info = stream.query_info();
             expect(band_info.effective_download_chunk_size == 4096u);
             for (auto layout : {DStorageTextureLayout::Tight,
                                 DStorageTextureLayout::RowPitchAligned256}) {
@@ -2010,7 +2038,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                 auto suffix = layout == DStorageTextureLayout::Tight ? "tight" : "aligned";
                 auto path = temp_path(
                     luisa::format("lc_dx_multiband_file_{}.bin", suffix));
-                auto file = ext->create_file(path.string(), expected.size());
+                auto file = ext->create_dstorage_file(path.string(), expected.size());
                 expect(static_cast<bool>(file))
                     << "a multi-band output file is creatable";
                 if (file) {
@@ -2036,7 +2064,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                                              suffix, first_bad);
                     }
                 }
-                auto owned = ext->allocate_host_memory(
+                auto owned = ext->allocate_dstorage_host_memory(
                     expected.size(),
                     DStorageHostMemoryOption{
                         .usage = DStorageHostMemoryUsage::Download});
@@ -2093,7 +2121,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                       0u);
             }
             auto bc_path = temp_path("lc_dx_multiband_bc7.bin");
-            auto bc_file = ext->create_file(bc_path.string(), bc_expected.size());
+            auto bc_file = ext->create_dstorage_file(bc_path.string(), bc_expected.size());
             expect(static_cast<bool>(bc_file))
                 << "a block-compressed multi-band file is creatable";
             if (bc_file) {
@@ -2120,7 +2148,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                                          first_bad);
                 }
             }
-            auto bc_owned = ext->allocate_host_memory(
+            auto bc_owned = ext->allocate_dstorage_host_memory(
                 bc_expected.size(),
                 DStorageHostMemoryOption{.usage = DStorageHostMemoryUsage::Download});
             expect(static_cast<bool>(bc_owned))
@@ -2157,7 +2185,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                               reinterpret_cast<const float *>(reused_pattern.data()),
                               size / sizeof(float)})
                        << synchronize();
-        auto stream = ext->create_stream(DStorageStreamOption{
+        auto stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = 64u * 1024u,
             .download_queue_capacity = 4u,
@@ -2165,7 +2193,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
             .download_ring_slots = 4u});
         expect(static_cast<bool>(stream));
         if (stream) {
-            auto doomed = ext->allocate_host_memory(
+            auto doomed = ext->allocate_dstorage_host_memory(
                 size, DStorageHostMemoryOption{
                           .usage = DStorageHostMemoryUsage::Download});
             expect(static_cast<bool>(doomed))
@@ -2179,7 +2207,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                 // The handle (and therefore the caller's reference) is gone while
                 // the engine's own retain is the only thing keeping the resource
                 // alive.
-                auto reused = ext->allocate_host_memory(
+                auto reused = ext->allocate_dstorage_host_memory(
                     size, DStorageHostMemoryOption{
                               .usage = DStorageHostMemoryUsage::Download});
                 expect(static_cast<bool>(reused))
@@ -2209,13 +2237,13 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
     {
         constexpr auto chunk = size_t{64u} * 1024u;
         auto file_path = temp_path("lc_dx_noop_append.bin");
-        auto append_file = ext->create_file(file_path.string(), 0u);
+        auto append_file = ext->create_dstorage_file(file_path.string(), 0u);
         Buffer<float> empty_source_buffer =
             device.create_buffer<float>(chunk / sizeof(float));
         expect(static_cast<bool>(append_file))
             << "a zero-length append file is creatable";
         if (append_file) {
-            auto stream = ext->create_stream(DStorageStreamOption{
+            auto stream = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download,
                 .download_staging_buffer_size = 2u * 4096u,
                 .download_queue_capacity = 1u,
@@ -2223,7 +2251,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                 .download_ring_slots = 2u});
             expect(static_cast<bool>(stream));
             if (stream) {
-                auto ring_slots = ext->query_stream_info(stream)
+                auto ring_slots = stream.query_info()
                                       .effective_download_ring_slots;
                 DStorageDeviceView empty_source{empty_source_buffer.view(0u, 0u)};
                 auto request = append_file.append_from(empty_source);
@@ -2237,16 +2265,16 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                     << "a zero-length append as the sole command of a dispatch must "
                        "commit its growth and complete its receipt";
                 expect(receipt != nullptr && !receipt->failed());
-                expect(ext->query_queue_status(stream).pending_requests == 0u)
+                expect(stream.query_queue_status().pending_requests == 0u)
                     << "a host-only dispatch retires its request accounting";
-                expect(ext->query_queue_status(stream).available_slots == ring_slots)
+                expect(stream.query_queue_status().available_slots == ring_slots)
                     << "a host-only dispatch leaves the ring drained";
                 expect(append_file.size_bytes() == 0u)
                     << "a zero-length append does not grow the file";
                 // The same for a zero-length fixed write with `FlushOnCompletion`:
                 // only the flush stage remains, and it still has to be published.
                 auto flush_path = temp_path("lc_dx_noop_flush.bin");
-                auto flush_file = ext->create_file(flush_path.string(), 0u);
+                auto flush_file = ext->create_dstorage_file(flush_path.string(), 0u);
                 expect(static_cast<bool>(flush_file));
                 if (flush_file) {
                     auto flush_event = device.create_event();
@@ -2261,7 +2289,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                                std::chrono::milliseconds{5000}))
                         << "a zero-length FlushOnCompletion dispatch must publish its "
                            "ordered event";
-                    expect(ext->query_queue_status(stream).pending_requests == 0u)
+                    expect(stream.query_queue_status().pending_requests == 0u)
                         << "a zero-length flush dispatch retires its request";
                 }
             }
@@ -2284,9 +2312,9 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                        << synchronize();
         auto first_path = temp_path("lc_dx_reentrant_first.bin");
         auto second_path = temp_path("lc_dx_reentrant_second.bin");
-        auto first_file = ext->create_file(first_path.string(), payload);
-        auto second_file = ext->create_file(second_path.string(), payload);
-        auto stream = ext->create_stream(DStorageStreamOption{
+        auto first_file = ext->create_dstorage_file(first_path.string(), payload);
+        auto second_file = ext->create_dstorage_file(second_path.string(), payload);
+        auto stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = 2u * 4096u,
             .download_queue_capacity = 4u,
@@ -2300,7 +2328,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
             DStorageDeviceView source_view{source};
             auto first_command = source_view.copy_to(first_file.view());
             auto second_command = source_view.copy_to(second_file.view());
-            CommandList list;
+            DStorageCommandList list;
             list << std::move(first_command);
             auto self = stream;
             list.add_callback(
@@ -2317,7 +2345,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                    bytes_equal(read_host_file(second_path), pattern))
                 << "both the re-entrant and the original request publish their bytes";
             expect(poll_until(
-                   [&] { return ext->query_queue_status(stream).pending_requests == 0u; },
+                   [&] { return stream.query_queue_status().pending_requests == 0u; },
                    std::chrono::milliseconds{5000}))
                 << "the re-entrant request retires";
         }
@@ -2341,8 +2369,8 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
         // (i) wait-before-GPU-signal.
         {
             auto path = temp_path("lc_dx_wait_before_gpu.bin");
-            auto file = ext->create_file(path.string(), payload);
-            auto consumer = ext->create_stream(DStorageStreamOption{
+            auto file = ext->create_dstorage_file(path.string(), payload);
+            auto consumer = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download});
             expect(static_cast<bool>(file) && static_cast<bool>(consumer));
             if (file && consumer) {
@@ -2366,12 +2394,12 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
         // download stream after its file write, and the consumer must not run before.
         {
             auto path = temp_path("lc_dx_wait_before_host.bin");
-            auto file = ext->create_file(path.string(), payload);
-            auto consumer = ext->create_stream(DStorageStreamOption{
+            auto file = ext->create_dstorage_file(path.string(), payload);
+            auto consumer = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download});
             auto slow = make_delayed_download_stream(ext, 250u);
             auto gate_path = temp_path("lc_dx_wait_host_producer.bin");
-            auto gate_file = ext->create_file(gate_path.string(), payload);
+            auto gate_file = ext->create_dstorage_file(gate_path.string(), payload);
             expect(static_cast<bool>(file) && static_cast<bool>(consumer) &&
                    static_cast<bool>(slow) && static_cast<bool>(gate_file));
             if (file && consumer && slow && gate_file) {
@@ -2400,12 +2428,12 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
         // (iii) GPU value -> host value -> GPU value on one timeline.
         {
             auto path = temp_path("lc_dx_wait_mixed.bin");
-            auto file = ext->create_file(path.string(), payload);
+            auto file = ext->create_dstorage_file(path.string(), payload);
             auto slow = make_delayed_download_stream(ext, 120u);
-            auto consumer = ext->create_stream(DStorageStreamOption{
+            auto consumer = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download});
             auto host_path = temp_path("lc_dx_wait_mixed_host.bin");
-            auto host_file = ext->create_file(host_path.string(), payload);
+            auto host_file = ext->create_dstorage_file(host_path.string(), payload);
             expect(static_cast<bool>(file) && static_cast<bool>(consumer) &&
                    static_cast<bool>(slow) && static_cast<bool>(host_file));
             if (file && consumer && slow && host_file) {
@@ -2445,8 +2473,8 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                               payload / sizeof(float)})
                        << synchronize();
         auto path = temp_path("lc_dx_reentrant_sync.bin");
-        auto file = ext->create_file(path.string(), payload);
-        auto stream = ext->create_stream(DStorageStreamOption{
+        auto file = ext->create_dstorage_file(path.string(), payload);
+        auto stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = 4u * 4096u,
             .download_queue_capacity = 2u,
@@ -2457,7 +2485,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
             std::atomic_bool callback_ran{false};
             DStorageDeviceView view{source};
             auto command = view.copy_to(file.view());
-            CommandList list;
+            DStorageCommandList list;
             list << std::move(command);
             auto self = stream;
             list.add_callback([&callback_ran, self]() mutable {
@@ -2467,7 +2495,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
             stream << list.commit() << synchronize();
             expect(callback_ran.load(std::memory_order_acquire))
                 << "a re-entrant synchronize() from a publication callback returns";
-            expect(ext->query_queue_status(stream).pending_requests == 0u)
+            expect(stream.query_queue_status().pending_requests == 0u)
                 << "a re-entrant synchronize() must not corrupt the backlog counters";
             expect(bytes_equal(read_host_file(path), pattern))
                 << "a re-entrant synchronize() must not lose the published bytes";
@@ -2489,15 +2517,15 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                               payload / sizeof(float)})
                        << synchronize();
         auto path = temp_path("lc_dx_failed_payload_event.bin");
-        auto file = ext->create_file(path.string(), payload);
+        auto file = ext->create_dstorage_file(path.string(), payload);
         expect(static_cast<bool>(file));
         auto stream = make_fault_download_stream(ext, "write:1", 4096u, 2u, 2u);
         expect(static_cast<bool>(stream))
             << "a fault-injection stream is creatable for the event rows";
         if (file && stream) {
             std::atomic_uint32_t reports{0u};
-            ext->set_error_callback(
-                stream, [&reports](const DStorageErrorRecord &record) noexcept {
+
+                stream.set_error_callback([&reports](const DStorageErrorRecord &record) noexcept {
                     if (record.code == DStorageErrorCode::IoError) {
                         reports.fetch_add(1u, std::memory_order_acq_rel);
                     }
@@ -2514,8 +2542,8 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                 << "the event value of a failed submission still completes (it is a "
                    "separate record) so no waiter hangs";
             std::atomic_uint32_t late_reports{0u};
-            ext->set_error_callback(
-                stream, [&late_reports](const DStorageErrorRecord &record) noexcept {
+
+                stream.set_error_callback([&late_reports](const DStorageErrorRecord &record) noexcept {
                     if (record.code == DStorageErrorCode::IoError) {
                         late_reports.fetch_add(1u, std::memory_order_acq_rel);
                     }
@@ -2529,7 +2557,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                    "value still publishes";
             expect(late_reports.load(std::memory_order_acquire) == 0u)
                 << "the later publication has no failure of its own";
-            ext->set_error_callback(stream, nullptr);
+            stream.set_error_callback(nullptr);
         }
     }
     // ---- (v) sparse tile shapes of every standard format class -------------
@@ -2602,7 +2630,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
             << "a two-tile sparse image is creatable";
         auto heap_0 = device.allocate_sparse_texture_heap(64u * 1024u);
         auto heap_1 = device.allocate_sparse_texture_heap(64u * 1024u);
-        auto download_stream = ext->create_stream(DStorageStreamOption{
+        auto download_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download});
         expect(static_cast<bool>(heap_0) && static_cast<bool>(heap_1) &&
                static_cast<bool>(download_stream))
@@ -2709,7 +2737,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
         auto timeline = device.create_timeline_event();
         auto gpu_stream = device.create_stream();
         auto fault_path = temp_path("lc_dx_event_duplicate_value.bin");
-        auto fault_file = ext->create_file(fault_path.string(), 4096u);
+        auto fault_file = ext->create_dstorage_file(fault_path.string(), 4096u);
         auto fault_stream = make_fault_download_stream(ext, "write:1");
         auto write_source = device.create_buffer<float>(1024u);
         luisa::vector<float> write_host(1024u, 1.0f);
@@ -2734,7 +2762,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                    "swallow the value it was ordered with";
             // The duplicates: value 2 again from the GPU queue and from a second
             // download stream.  Both must retire promptly (never wait themselves).
-            auto other_stream = ext->create_stream(DStorageStreamOption{
+            auto other_stream = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download});
             expect(static_cast<bool>(other_stream))
                 << "a second download stream is creatable";
@@ -2772,10 +2800,10 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
         // Standard D3D12 sparse tile size; the image below asserts it.
         constexpr auto kTileBytes = size_t{64u} * 1024u;
         auto heap = device.allocate_sparse_texture_heap(kTileBytes);
-        auto download_stream = ext->create_stream(DStorageStreamOption{
+        auto download_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download});
         auto path = temp_path("lc_dx_sparse_proof_lifetime.bin");
-        auto file = ext->create_file(path.string(), kTileBytes);
+        auto file = ext->create_dstorage_file(path.string(), kTileBytes);
         expect(static_cast<bool>(heap) && static_cast<bool>(download_stream) &&
                static_cast<bool>(file))
             << "a one-tile sparse heap, a download stream and a file are creatable";
@@ -2842,7 +2870,7 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
     // nor receive the record twice.
     {
         auto path = temp_path("lc_dx_handler_reentry.bin");
-        auto file = ext->create_file(path.string(), 64u * 1024u);
+        auto file = ext->create_dstorage_file(path.string(), 64u * 1024u);
         auto stream = make_fault_download_stream(ext, "write:1");
         auto source = device.create_buffer<float>(4096u);
         luisa::vector<float> source_host(4096u, 2.0f);
@@ -2854,14 +2882,14 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
             std::atomic_uint32_t reports{0u};
             std::atomic_bool polled{false};
             std::atomic_bool resynced{false};
-            ext->set_error_callback(
-                stream, [&reports, &polled, &resynced, ext,
+
+                stream.set_error_callback([&reports, &polled, &resynced, ext,
                          stream](const DStorageErrorRecord &record) mutable noexcept {
                     if (record.code != DStorageErrorCode::IoError) { return; }
                     reports.fetch_add(1u, std::memory_order_acq_rel);
                     // Both calls are legal from a handler and must not wait the
                     // in-flight count of the very job that is reporting.
-                    if (ext->poll_last_error(stream).code ==
+                    if (stream.poll_last_error().code ==
                         DStorageErrorCode::IoError) {
                         polled.store(true, std::memory_order_release);
                     }
@@ -2885,12 +2913,12 @@ void test_dx_phase05_corrections(Device &device, DStorageExt *ext,
                 << "poll_last_error() from inside the handler reports the failure";
             expect(resynced.load(std::memory_order_acquire))
                 << "synchronize() from inside the handler really ran";
-            expect(ext->poll_last_error(stream).code == DStorageErrorCode::Ok)
+            expect(stream.poll_last_error().code == DStorageErrorCode::Ok)
                 << "the record was delivered once, so nothing is left to poll";
-            expect(ext->query_queue_status(stream).pending_requests == 0u)
+            expect(stream.query_queue_status().pending_requests == 0u)
                 << "a failure reported through the deferred path still retires its "
                    "backlog";
-            ext->set_error_callback(stream, nullptr);
+            stream.set_error_callback(nullptr);
         }
     }
 }
@@ -3087,18 +3115,18 @@ public:
 /// host-retired and OS-write counters, while the reported peaks stay inside the
 /// effective geometry (and cover the backend's documented auxiliary staging) and
 /// repeated identical rounds allocate nothing new.
-void test_download_stream_counters(Device &device, DStorageExt *ext,
+void test_download_stream_counters(Device &device, Device *ext,
                                    luisa::string_view backend,
                                    Stream &staging_stream) {
     constexpr auto kSize = size_t{256u} * 1024u;
     constexpr auto kGuard = size_t{512u};
     constexpr auto kRounds = 2u;
-    auto stream = ext->create_stream(
+    auto stream = ext->create_dstorage_stream(
         DStorageStreamOption{.type = DStorageStreamType::Download});
     expect(static_cast<bool>(stream))
         << "a default download stream is creatable for the counter report";
     if (!stream) { return; }
-    auto info = ext->query_stream_info(stream);
+    auto info = stream.query_info();
     expect(info.counters_reported)
         << "the download engine reports its performance counters";
     expect(info.schedule == DStorageStreamSchedule::Pipelined)
@@ -3128,7 +3156,7 @@ void test_download_stream_counters(Device &device, DStorageExt *ext,
                    << synchronize();
     DStorageDeviceView view{source};
     auto path = temp_path("lc_dstorage_download_counters.bin");
-    auto file = ext->create_file(path.string(), kSize);
+    auto file = ext->create_dstorage_file(path.string(), kSize);
     expect(static_cast<bool>(file))
         << "a counter-report file of the requested size is creatable";
     if (!file) { return; }
@@ -3139,7 +3167,7 @@ void test_download_stream_counters(Device &device, DStorageExt *ext,
         expect(bytes_equal(read_host_file(path), pattern))
             << "every counted round writes the exact file bytes";
     }
-    auto const after_file_rounds = ext->query_stream_info(stream).counters;
+    auto const after_file_rounds = stream.query_info().counters;
     // A raw pageable destination (bounded ring + deferred host copy) with a poisoned
     // guard tail the request must never touch.
     auto raw = luisa::vector<uint8_t>(kSize + kGuard, kPoison);
@@ -3148,7 +3176,7 @@ void test_download_stream_counters(Device &device, DStorageExt *ext,
         << "a counted raw download publishes the exact bytes";
     expect(raw_guard_intact(luisa::span<const uint8_t>{raw.data(), raw.size()}, kSize))
         << "a counted raw download never writes past its requested range";
-    auto const after = ext->query_stream_info(stream).counters;
+    auto const after = stream.query_info().counters;
     auto const requests = static_cast<uint64_t>(kRounds) + 1u;
     auto const traffic_bytes = static_cast<uint64_t>(kSize) * requests;
     expect(after.commands > baseline.commands)
@@ -3200,7 +3228,7 @@ void test_download_stream_counters(Device &device, DStorageExt *ext,
         expect(after.peak_device_staging_bytes == 0u)
             << "the DirectX engine allocates no device-local staging";
     }
-    expect(ext->query_queue_status(stream).pending_requests == 0u)
+    expect(stream.query_queue_status().pending_requests == 0u)
         << "the counted requests all retired at their final completion";
 }
 
@@ -3210,7 +3238,7 @@ void test_download_stream_counters(Device &device, DStorageExt *ext,
 /// back and still produce the exact bytes of a multi-chunk transfer: a schedule
 /// that deadlocks (or silently runs pipelined) is not a baseline.  The variable is
 /// armed only around `create_stream()` and restored immediately afterwards.
-void test_download_serial_schedule(Device &device, DStorageExt *ext,
+void test_download_serial_schedule(Device &device, Device *ext,
                                    luisa::string_view backend,
                                    Stream &staging_stream) {
     constexpr auto kChunk = size_t{64u} * 1024u;
@@ -3228,14 +3256,14 @@ void test_download_serial_schedule(Device &device, DStorageExt *ext,
                    << synchronize();
     DStorageDeviceView view{source};
     auto path = temp_path("lc_dstorage_download_serial_schedule.bin");
-    auto file = ext->create_file(path.string(), kSize);
+    auto file = ext->create_dstorage_file(path.string(), kSize);
     expect(static_cast<bool>(file)) << "a serial-schedule file is creatable";
     if (!file) { return; }
     auto raw = std::make_shared<luisa::vector<uint8_t>>(kSize + kGuard, kPoison);
-    Stream stream;
+    DStorageStream stream;
     {
         ScopedDiagEnv serial{env_name, std::string{"serial"}};
-        stream = ext->create_stream(DStorageStreamOption{
+        stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = kChunk * 4u,
             .download_queue_capacity = 4u,
@@ -3248,7 +3276,7 @@ void test_download_serial_schedule(Device &device, DStorageExt *ext,
         << "the creation-scoped schedule variable is restored immediately";
     expect(static_cast<bool>(stream)) << "a serial-schedule stream is creatable";
     if (!stream) { return; }
-    auto info = ext->query_stream_info(stream);
+    auto info = stream.query_info();
     expect(info.counters_reported) << "the serial stream still reports its counters";
     expect(info.schedule == DStorageStreamSchedule::Serial)
         << "the backend reports the serial diagnostic schedule it was created under";
@@ -3275,7 +3303,7 @@ void test_download_serial_schedule(Device &device, DStorageExt *ext,
             // publication worker's re-entrant synchronize path as well.
             stream_copy << std::move(file_command);
             if (backend_copy == "vk") {
-                CommandList raw_list;
+                DStorageCommandList raw_list;
                 raw_list << std::move(raw_command);
                 raw_list.add_callback([callback_stream = stream_copy]() mutable {
                     callback_stream << synchronize();
@@ -3299,7 +3327,7 @@ void test_download_serial_schedule(Device &device, DStorageExt *ext,
         expect(raw_guard_intact(luisa::span<const uint8_t>{raw->data(), raw->size()},
                                 kSize))
             << "the serial schedule never writes past the requested raw range";
-        expect(ext->query_queue_status(stream).pending_requests == 0u)
+        expect(stream.query_queue_status().pending_requests == 0u)
             << "the serial transfer retired its backlog";
     }
 }
@@ -3310,7 +3338,7 @@ void test_download_serial_schedule(Device &device, DStorageExt *ext,
 /// real OS-write wait point and *count* it.  The value syntax is backend specific
 /// (Vulkan/DirectX append a stage selector after a colon, CUDA uses a second
 /// variable), so the row arms exactly the documented spelling of `backend`.
-void test_download_delay_injection(Device &device, DStorageExt *ext,
+void test_download_delay_injection(Device &device, Device *ext,
                                    luisa::string_view backend,
                                    Stream &staging_stream) {
     constexpr auto kChunk = size_t{64u} * 1024u;
@@ -3345,7 +3373,7 @@ void test_download_delay_injection(Device &device, DStorageExt *ext,
                    << synchronize();
     DStorageDeviceView view{source};
     auto path = temp_path("lc_dstorage_download_delay_injection.bin");
-    auto file = ext->create_file(path.string(), kSize);
+    auto file = ext->create_dstorage_file(path.string(), kSize);
     expect(static_cast<bool>(file)) << "a delayed-write file is creatable";
     if (!file) { return; }
     DStorageStreamOption const option{
@@ -3354,14 +3382,14 @@ void test_download_delay_injection(Device &device, DStorageExt *ext,
         .download_queue_capacity = 4u,
         .download_chunk_size = kChunk,
         .download_ring_slots = 4u};
-    Stream stream;
+    DStorageStream stream;
     {
         ScopedDiagEnv delay{delay_env, delay_value};
         if (uses_stage_env) {
             ScopedDiagEnv stage{stage_env, std::string{"write"}};
-            stream = ext->create_stream(option);
+            stream = ext->create_dstorage_stream(option);
         } else {
-            stream = ext->create_stream(option);
+            stream = ext->create_dstorage_stream(option);
         }
     }
     auto const *restored_delay = std::getenv(delay_env.c_str());
@@ -3376,7 +3404,7 @@ void test_download_delay_injection(Device &device, DStorageExt *ext,
     }
     expect(static_cast<bool>(stream)) << "a delayed-write stream is creatable";
     if (!stream) { return; }
-    auto info = ext->query_stream_info(stream);
+    auto info = stream.query_info();
     expect(info.counters_reported) << "the delayed stream reports its counters";
     auto const baseline = info.counters;
     expect(info.effective_download_chunk_size != 0u &&
@@ -3387,7 +3415,7 @@ void test_download_delay_injection(Device &device, DStorageExt *ext,
     stream << view.copy_to(file.view()) << synchronize();
     expect(bytes_equal(read_host_file(path), pattern))
         << "the injected delay still publishes the exact file bytes";
-    auto const after = ext->query_stream_info(stream).counters;
+    auto const after = stream.query_info().counters;
     expect(after.delay_injections > baseline.delay_injections)
         << "the injected delay really blocked the backend worker at its documented "
            "metadata/write-completion wait point";
@@ -3400,7 +3428,7 @@ void test_download_delay_injection(Device &device, DStorageExt *ext,
         << "the delayed request still performs its positional OS writes";
     expect(after.bytes_written >= static_cast<uint64_t>(kSize))
         << "the delayed request still publishes every byte";
-    expect(ext->query_queue_status(stream).pending_requests == 0u);
+    expect(stream.query_queue_status().pending_requests == 0u);
 }
 
 #if defined(_WIN32)
@@ -3415,7 +3443,7 @@ void test_download_delay_injection(Device &device, DStorageExt *ext,
 /// arrive while the earlier file request is still unpublished (pending queue,
 /// unfinished event, no ordered host retirement).  Only the final `synchronize()`
 /// publishes both and reads the raw bytes, avoiding a host-side polling race.
-void test_dx_download_delay_independence(Device &device, DStorageExt *ext,
+void test_dx_download_delay_independence(Device &device, Device *ext,
                                          Stream &staging_stream) {
     constexpr auto kChunk = size_t{4096u};
     constexpr auto kChunks = 3u;
@@ -3435,19 +3463,19 @@ void test_dx_download_delay_independence(Device &device, DStorageExt *ext,
     // A growing destination: `create_file(path, 0)` makes the append reserve and
     // commit a real growth, whose barrier stages are the ordered (delayed) tail that
     // keeps the publication pending after the last data write.
-    auto file = ext->create_file(path.string(), 0u);
+    auto file = ext->create_dstorage_file(path.string(), 0u);
     expect(static_cast<bool>(file)) << "the delayed growth file is creatable";
     if (!file) { return; }
     auto const *previous_delay = std::getenv(delay_env.c_str());
     auto const had_delay = previous_delay != nullptr;
     auto const saved_delay = had_delay ? std::string{previous_delay} : std::string{};
-    Stream stream;
+    DStorageStream stream;
     {
         // No stage selector: every file stage of this stream is delayed, so the
         // ordered prepare/write/commit chain really blocks the pipeline.
         ScopedDiagEnv delay{delay_env, std::to_string(kDelayUs)};
         ScopedDiagEnv stage{dstorage_diag_env_name("dx", "DELAY_STAGE"), "any"};
-        stream = ext->create_stream(DStorageStreamOption{
+        stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = kChunk * 4u,
             .download_queue_capacity = 4u,
@@ -3460,7 +3488,7 @@ void test_dx_download_delay_independence(Device &device, DStorageExt *ext,
         << "the creation-scoped delay variable is restored immediately";
     expect(static_cast<bool>(stream)) << "the independence stream is creatable";
     if (!stream) { return; }
-    auto info = ext->query_stream_info(stream);
+    auto info = stream.query_info();
     expect(info.counters_reported && info.effective_download_ring_slots == 4u)
         << "the row runs on a reported four-slot stream";
     expect(info.counters.delay_injections == 0u);
@@ -3474,13 +3502,13 @@ void test_dx_download_delay_independence(Device &device, DStorageExt *ext,
     // unpublished: the delay counter can only advance once a worker was really held.
     expect(poll_until(
                [&] {
-                   return ext->query_stream_info(stream).counters.delay_injections > 0u;
+                   return stream.query_info().counters.delay_injections > 0u;
                },
                std::chrono::milliseconds{10000}))
         << "the injected file-stage delay really fired";
     expect(!file_event.is_completed(file_value))
         << "the delayed file publication is still pending after the injection fired";
-    expect(ext->query_queue_status(stream).pending_requests != 0u)
+    expect(stream.query_queue_status().pending_requests != 0u)
         << "the queue still counts the earlier file request";
     expect(receipt != nullptr && !receipt->complete())
         << "the append receipt stays reserved while its growth commit is pending";
@@ -3497,14 +3525,14 @@ void test_dx_download_delay_independence(Device &device, DStorageExt *ext,
     // proves that the later independent D2H was observed during the file delay.
     expect(poll_until(
                [&] {
-                   return ext->query_stream_info(stream).counters.gpu_ready_requests == 2u &&
-                          ext->query_queue_status(stream).available_slots >= 1u;
+                   return stream.query_info().counters.gpu_ready_requests == 2u &&
+                          stream.query_queue_status().available_slots >= 1u;
                },
                std::chrono::milliseconds{10000}))
         << "the later raw request completed D2H and returned its final-consumer "
            "credit while the delayed file stage was still in flight";
-    auto const pending_info = ext->query_stream_info(stream);
-    auto const pending_status = ext->query_queue_status(stream);
+    auto const pending_info = stream.query_info();
+    auto const pending_status = stream.query_queue_status();
     expect(!file_event.is_completed(file_value))
         << "the earlier file publication is still pending";
     expect(pending_status.pending_requests != 0u)
@@ -3529,7 +3557,7 @@ void test_dx_download_delay_independence(Device &device, DStorageExt *ext,
     expect(raw_guard_intact(luisa::span<const uint8_t>{raw->data(), raw->size()},
                             kRawSize))
         << "the independent raw destination never wrote past its request";
-    auto const final_info = ext->query_stream_info(stream);
+    auto const final_info = stream.query_info();
     expect(final_info.counters.delay_injections >= 3u)
         << "the growth stages (capacity preparation, data writes, commit) each "
            "really blocked a worker";
@@ -3541,7 +3569,7 @@ void test_dx_download_delay_independence(Device &device, DStorageExt *ext,
     expect(final_info.counters.host_retired_bytes >=
            static_cast<uint64_t>(kSize + kRawSize))
         << "the retired bytes cover both requests";
-    auto const final_status = ext->query_queue_status(stream);
+    auto const final_status = stream.query_queue_status();
     expect(final_status.pending_requests == 0u)
         << "the delayed stream retires its whole backlog";
     expect(final_status.available_slots == 4u)
@@ -3553,7 +3581,7 @@ void test_dx_download_delay_independence(Device &device, DStorageExt *ext,
 /// for the whole texture, while its copies are split into ring-sized windows.
 /// Four windows catch accidental use of a window-relative destination without
 /// the window base (which leaves the tail stale and overwrites earlier windows).
-void test_cuda_multwindow_pinned_texture(Device &device, DStorageExt *ext,
+void test_cuda_multwindow_pinned_texture(Device &device, Device *ext,
                                          Stream &staging_stream) {
     constexpr auto kWidth = 2048u;
     constexpr auto kHeight = 2048u;
@@ -3563,15 +3591,15 @@ void test_cuda_multwindow_pinned_texture(Device &device, DStorageExt *ext,
     auto image = device.create_image<float>(PixelStorage::BYTE4, kWidth, kHeight);
     staging_stream << image.copy_from(luisa::span<const uint8_t>{pattern})
                    << synchronize();
-    auto output = ext->allocate_host_memory(
+    auto output = ext->allocate_dstorage_host_memory(
         kBytes + kGuard,
         DStorageHostMemoryOption{.usage = DStorageHostMemoryUsage::Download});
     expect(static_cast<bool>(output)) << "the multi-window pinned output is allocatable";
     if (!output) { return; }
     std::memset(output.data(), kPoison, kBytes + kGuard);
-    Stream stream = ext->create_stream(DStorageStreamOption{
+    DStorageStream stream = ext->create_dstorage_stream(DStorageStreamOption{
         .type = DStorageStreamType::Download});
-    auto const info = ext->query_stream_info(stream);
+    auto const info = stream.query_info();
     expect(info.effective_download_chunk_size != 0u &&
            kBytes > info.effective_download_chunk_size)
         << "the texture spans several registered-pinned copy windows";
@@ -3584,7 +3612,7 @@ void test_cuda_multwindow_pinned_texture(Device &device, DStorageExt *ext,
         luisa::span<const uint8_t>{static_cast<const uint8_t *>(output.data()),
                                    kBytes + kGuard}, kBytes))
         << "the multi-window texture leaves the guard tail untouched";
-    auto const after = ext->query_stream_info(stream);
+    auto const after = stream.query_info();
     expect(after.counters.gpu_ready_bytes == kBytes &&
            after.counters.d2h_bytes == kBytes)
         << "all four windows contribute their real D2H bytes exactly once";
@@ -3596,14 +3624,14 @@ void test_cuda_multwindow_pinned_texture(Device &device, DStorageExt *ext,
 void test_download(Device &device, luisa::string_view requested_backend,
                    bool enable_validation) {
 
-    auto *ext = device.extension<DStorageExt>();
+    auto *ext = &device;
     if (ext == nullptr) {
         LUISA_INFO("Skipping direct-storage download test: backend '{}' has no "
-                   "DStorageExt.",
+                   "direct storage.",
                    device.backend_name());
         return;
     }
-    auto caps = ext->query_capabilities();
+    auto caps = ext->query_dstorage_capabilities();
 
     // ---- 1. capabilities ---------------------------------------------------
     // The test is backend-generic: every row below runs on a backend that really
@@ -3689,11 +3717,11 @@ void test_download(Device &device, luisa::string_view requested_backend,
     auto const texture_download_supported = caps.supports_multi_subresource_download;
 
     // ---- 2. stream direction and route ------------------------------------
-    auto stream = ext->create_stream(DStorageStreamOption{
+    auto stream = ext->create_dstorage_stream(DStorageStreamOption{
         .type = DStorageStreamType::Download});
     expect(static_cast<bool>(stream)) << "a download stream must be creatable";
     if (!stream) { return; }
-    auto info = ext->query_stream_info(stream);
+    auto info = stream.query_info();
     expect(info.type == DStorageStreamType::Download) << "the stream reports its direction";
     expect(info.effective_download_ring_slots != 0u) << "ring slots are reported";
     expect(info.effective_download_chunk_size != 0u) << "chunk size is reported";
@@ -3703,7 +3731,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
         << "a download stream has no upload staging ring";
     expect(!info.native_upload_stream_registered) << "directions register independently";
 
-    auto status0 = ext->query_queue_status(stream);
+    auto status0 = stream.query_queue_status();
     expect(status0.pending_requests == 0u) << "a fresh stream has no backlog";
     expect(status0.available_slots == info.effective_download_ring_slots)
         << "available slots report the free ring credits";
@@ -3713,14 +3741,14 @@ void test_download(Device &device, luisa::string_view requested_backend,
     // cross-check is conditional.  `test_dstorage` covers the upload route
     // when the runtime is present.
   DStorageStreamInfo upload_info{};
-    auto upload_stream = ext->create_stream(DStorageStreamOption{});
+    auto upload_stream = ext->create_dstorage_stream(DStorageStreamOption{});
     // The runtime is present in the normal run: upload creation is asserted
     // (the DLL-absent proof runs in the dedicated download-only mode below
     // instead of weakening this row).
     expect(static_cast<bool>(upload_stream))
         << "an upload stream is created when the DirectStorage runtime is present";
     if (upload_stream) {
-        upload_info = ext->query_stream_info(upload_stream);
+        upload_info = upload_stream.query_info();
         expect(upload_info.type == DStorageStreamType::Upload);
         expect(upload_info.effective_download_ring_slots == 0u)
             << "an upload stream has no download ring";
@@ -3746,11 +3774,11 @@ void test_download(Device &device, luisa::string_view requested_backend,
     }
     expect(bytes_equal(raw_destination, pattern))
         << "a raw pageable destination must receive the exact bytes";
-    expect(ext->query_queue_status(stream).pending_requests == 0u)
+    expect(stream.query_queue_status().pending_requests == 0u)
         << "the request retires at its final completion";
 
     // ---- 4. buffer -> pinned host memory ----------------------------------
-    auto pinned = ext->allocate_host_memory(
+    auto pinned = ext->allocate_dstorage_host_memory(
         kRawSize, DStorageHostMemoryOption{.usage = DStorageHostMemoryUsage::Download});
     expect(static_cast<bool>(pinned)) << "a Download-usage host allocation is available";
     if (pinned) {
@@ -3770,12 +3798,12 @@ void test_download(Device &device, luisa::string_view requested_backend,
     // The fixed write copies `buffer`, whose contents are `pattern`.
     constexpr auto kFixedSize = kRawSize;
     {
-        auto file = ext->create_file(fixed_path.string(), kFixedSize);
+        auto file = ext->create_dstorage_file(fixed_path.string(), kFixedSize);
         expect(static_cast<bool>(file)) << "create_file must return a writable handle";
         if (file) {
             expect(file.size_bytes() == kFixedSize) << "creation sets the exact size";
             expect(file.is_writable()) << "the created handle is writable";
-            auto file_info = ext->query_file_info(file);
+            auto file_info = ext->query_dstorage_file_info(file);
             expect(file_info.access == DStorageFileAccess::WriteOnly);
             expect(!file_info.hardware_direct_download);
             expect(file_info.selected_download_mode == DStorageFileIOMode::HostStaged)
@@ -3810,7 +3838,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
                    << synchronize();
     DStorageDeviceView append_source{append_buffer};
     {
-        auto file = ext->create_file(grow_path.string(), 0u);
+        auto file = ext->create_dstorage_file(grow_path.string(), 0u);
         expect(static_cast<bool>(file)) << "a zero-length writable file is valid";
         if (file) {
             expect(file.size_bytes() == 0u);
@@ -3870,7 +3898,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
     }
 
     // ---- 6b. configured ring geometry, batching and capacity backpressure ---
-    auto small_stream = ext->create_stream(DStorageStreamOption{
+    auto small_stream = ext->create_dstorage_stream(DStorageStreamOption{
         .type = DStorageStreamType::Download,
         .download_staging_buffer_size = 256u * 1024u,
         .download_queue_capacity = 8u,
@@ -3878,7 +3906,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
         .download_ring_slots = 4u});
     expect(static_cast<bool>(small_stream)) << "a sized download stream is creatable";
     if (small_stream) {
-        auto small_info = ext->query_stream_info(small_stream);
+        auto small_info = small_stream.query_info();
         expect(small_info.effective_download_ring_slots == 4u)
             << "download_ring_slots is honoured";
         expect(small_info.effective_download_chunk_size == 64u * 1024u)
@@ -3887,7 +3915,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
             << "download_queue_capacity is honoured";
         expect(small_info.effective_download_staging_buffer_size == 256u * 1024u)
             << "download_staging_buffer_size is honoured";
-        expect(ext->query_queue_status(small_stream).available_slots == 4u)
+        expect(small_stream.query_queue_status().available_slots == 4u)
             << "free credits equal the ring slots";
         // A 2 MiB source on a 64 KiB ring is split into many chunks and has to
         // pipeline: the host stage of chunk N runs while chunk N+1 is copied.
@@ -3906,7 +3934,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
         }
         expect(bytes_equal(big_destination, big_pattern))
             << "a multi-chunk download keeps the byte order";
-        expect(ext->query_queue_status(small_stream).pending_requests == 0u)
+        expect(small_stream.query_queue_status().pending_requests == 0u)
             << "all chunks retire";
 
         // Many queued writes: more than `download_queue_capacity` operations must
@@ -3914,7 +3942,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
         auto batch_path = temp_path("lc_dstorage_download_batch.bin");
         constexpr auto kEntrySize = size_t{64u} * 1024u;
         constexpr auto kEntries = 12u;
-        auto batch_file = ext->create_file(batch_path.string(), kEntrySize * kEntries);
+        auto batch_file = ext->create_dstorage_file(batch_path.string(), kEntrySize * kEntries);
         expect(static_cast<bool>(batch_file));
         if (batch_file) {
             DStorageWriteBatchBuilder builder;
@@ -3930,7 +3958,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
             auto batch = builder.build();
             expect(batch->size() == kEntries) << "the batch carries every descriptor";
             small_stream << std::move(batch) << synchronize();
-            expect(ext->query_queue_status(small_stream).pending_requests == 0u)
+            expect(small_stream.query_queue_status().pending_requests == 0u)
                 << "every batch entry retired";
         }
         auto batch_bytes = read_host_file(batch_path);
@@ -3971,7 +3999,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
             }
             expect(bytes_equal(destination, expected))
                 << "a texture larger than one ring chunk must keep its rows";
-            expect(ext->query_queue_status(small_stream).pending_requests == 0u)
+            expect(small_stream.query_queue_status().pending_requests == 0u)
                 << "every texture chunk retired";
         }
 
@@ -3991,7 +4019,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
                               kAppendChunk / sizeof(float)})
                        << synchronize();
         {
-            auto file = ext->create_file(grow_multi_path.string(), 0u);
+            auto file = ext->create_dstorage_file(grow_multi_path.string(), 0u);
             expect(static_cast<bool>(file)) << "a multi-chunk growth file is creatable";
             if (file) {
                 DStorageDeviceView first_source{append_first_buffer};
@@ -4026,7 +4054,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
                 expect(receipt_empty->committed_size() == 2u * kAppendChunk);
                 expect(file.size_bytes() == 2u * kAppendChunk)
                     << "both reservations are committed";
-                auto grown_info = ext->query_file_info(file);
+                auto grown_info = ext->query_dstorage_file_info(file);
                 expect(grown_info.committed_logical_size == 2u * kAppendChunk)
                     << "the file report exposes the committed watermark";
                 expect(grown_info.reserved_size == 2u * kAppendChunk)
@@ -4072,7 +4100,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
     auto check_texture_layout = [&](DStorageTextureLayout layout, const char *suffix) noexcept {
         auto path = temp_path(luisa::format("lc_dstorage_download_tex_{}.bin", suffix));
         auto expected = expected_float_texture_bytes(texels, kWidth, kHeight, layout);
-        auto file = ext->create_file(path.string(), expected.size());
+        auto file = ext->create_dstorage_file(path.string(), expected.size());
         expect(static_cast<bool>(file)) << "a texture output file is creatable";
         if (!file) { return; }
         {
@@ -4113,7 +4141,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
         auto write_download = [&](DStorageDeviceView const &source,
                                   luisa::string_view name) noexcept {
             auto path = temp_path(luisa::format("lc_dstorage_download_{}.bin", name));
-            auto file = ext->create_file(path.string(), source.required_destination_size_bytes());
+            auto file = ext->create_dstorage_file(path.string(), source.required_destination_size_bytes());
             expect(static_cast<bool>(file)) << "a mip-chain output file is creatable";
             if (!file) { return luisa::vector<uint8_t>{}; }
             auto command = source.copy_to(file.view());
@@ -4173,7 +4201,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
         auto poisoned = luisa::vector<uint8_t>(expected.size(), kPoison);
         // (a) file destination
         auto path = temp_path(luisa::format("lc_dstorage_download_pad_{}.bin", suffix));
-        auto file = ext->create_file(path.string(), expected.size());
+        auto file = ext->create_dstorage_file(path.string(), expected.size());
         expect(static_cast<bool>(file)) << "a padded texture output file is creatable";
         if (file) {
             // Poison the whole range through a second handle: the file is created
@@ -4202,7 +4230,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
         }
         // (c) pinned destination (the zeroing must be stream ordered there, not a
         // host memset of caller memory)
-        auto pinned_out = ext->allocate_host_memory(
+        auto pinned_out = ext->allocate_dstorage_host_memory(
             expected.size(), DStorageHostMemoryOption{
                                  .usage = DStorageHostMemoryUsage::Download});
         expect(static_cast<bool>(pinned_out))
@@ -4260,7 +4288,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
             luisa::span<const uint8_t>{bc_blocks.data(), bc_blocks.size()},
             PixelStorage::BC7, kBcWidth, kBcHeight, layout);
         auto path = temp_path(luisa::format("lc_dstorage_download_bc7_{}.bin", suffix));
-        auto file = ext->create_file(path.string(), expected.size());
+        auto file = ext->create_dstorage_file(path.string(), expected.size());
         expect(static_cast<bool>(file)) << "a block-compressed output file is creatable";
         if (!file) { return; }
         luisa::vector<uint8_t> poisoned(expected.size(), kPoison);
@@ -4298,7 +4326,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
                         kRegionBlocks * kBlockBytes);
         }
         auto path = temp_path("lc_dstorage_download_bc7_region.bin");
-        auto file = ext->create_file(path.string(), region_expected.size());
+        auto file = ext->create_dstorage_file(path.string(), region_expected.size());
         expect(static_cast<bool>(file)) << "a block-region output file is creatable";
         if (file) {
             luisa::vector<uint8_t> poisoned(region_expected.size(), kPoison);
@@ -4337,7 +4365,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
         staging_stream << wide_image.copy_from(luisa::span<const uint8_t>{
                               wide_blocks.data(), wide_blocks.size()})
                        << synchronize();
-        auto split_stream = ext->create_stream(DStorageStreamOption{
+        auto split_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = 8192u,
             .download_chunk_size = 4096u,
@@ -4420,7 +4448,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
                 PixelStorage::BYTE1, kOddWidth, kOddHeight,
                 DStorageTextureLayout::Custom, 0u, kOddWidth, 0u);
             auto path = temp_path("lc_dstorage_download_odd_row.bin");
-            auto file = ext->create_file(path.string(), expected.size());
+            auto file = ext->create_dstorage_file(path.string(), expected.size());
             expect(static_cast<bool>(file))
                 << "an unaligned custom output file is creatable";
             if (file) {
@@ -4514,11 +4542,11 @@ void test_download(Device &device, luisa::string_view requested_backend,
                             gap_tight_row * gap_rows);
             }
             auto gap_path = temp_path("lc_dstorage_download_slice_gap.bin");
-            auto gap_file = ext->create_file(gap_path.string(), gap_expected.size());
+            auto gap_file = ext->create_dstorage_file(gap_path.string(), gap_expected.size());
             expect(static_cast<bool>(gap_file))
                 << "a custom-slice-gap output file is creatable";
             // A 4 KiB chunk turns every hole into a window of its own.
-            auto gap_stream = ext->create_stream(DStorageStreamOption{
+            auto gap_stream = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download,
                 .download_staging_buffer_size = 8u * 1024u,
                 .download_chunk_size = 4096u,
@@ -4560,8 +4588,8 @@ void test_download(Device &device, luisa::string_view requested_backend,
         if (requested_backend == "vk" || requested_backend == "dx") {
             std::atomic_bool reported{false};
             std::atomic<uint32_t> code{0xffffffffu};
-            ext->set_error_callback(
-                stream, [&](const DStorageErrorRecord &record) noexcept {
+
+                stream.set_error_callback([&](const DStorageErrorRecord &record) noexcept {
                     reported.store(true, std::memory_order_release);
                     code.store(static_cast<uint32_t>(record.code),
                                std::memory_order_release);
@@ -4592,7 +4620,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
             }
             expect(all_poison)
                 << "a rejected block-compressed region must not write anything";
-            ext->set_error_callback(stream, nullptr);
+            stream.set_error_callback(nullptr);
         }
     }
     }
@@ -4698,8 +4726,7 @@ void test_download(Device &device, luisa::string_view requested_backend,
             // An unmapped tile in the box is rejected, never read.
             std::atomic_bool unmapped_reported{false};
             std::atomic<uint32_t> unmapped_code{0xffffffffu};
-            ext->set_error_callback(stream,
-                                    [&](const DStorageErrorRecord &record) noexcept {
+            stream.set_error_callback([&](const DStorageErrorRecord &record) noexcept {
                                         unmapped_reported.store(true, std::memory_order_release);
                                         unmapped_code.store(static_cast<uint32_t>(record.code),
                                                             std::memory_order_release);
@@ -4728,12 +4755,12 @@ void test_download(Device &device, luisa::string_view requested_backend,
                 }
                 expect(untouched)
                     << "a rejected sparse request must not publish any bytes";
-                ext->set_error_callback(stream, nullptr);
+                stream.set_error_callback(nullptr);
             }
             // The handler must be cleared on *every* path: a callback left installed keeps
             // capturing this row's (dead) locals, and the next report of the shared stream --
             // a cancelled request, for example -- would invoke a dangling callable.
-            ext->set_error_callback(stream, nullptr);
+            stream.set_error_callback(nullptr);
             // Release exactly the tiles that are still resident: a heap can only back
             // one live range, so the row above is not remapped just to unmap it again.
             submit_sparse_update(
@@ -4898,7 +4925,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // ---- 8. payload-before-event ordering ---------------------------------
     auto event_path = temp_path("lc_dstorage_download_event.bin");
     {
-        auto file = ext->create_file(event_path.string(), kRawSize);
+        auto file = ext->create_dstorage_file(event_path.string(), kRawSize);
         expect(static_cast<bool>(file));
         if (file) {
             auto event = device.create_event();
@@ -4917,13 +4944,13 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // ---- 8b. a user callback observes the published bytes -----------------
     auto callback_path = temp_path("lc_dstorage_download_callback.bin");
     {
-        auto file = ext->create_file(callback_path.string(), kRawSize);
+        auto file = ext->create_dstorage_file(callback_path.string(), kRawSize);
         expect(static_cast<bool>(file)) << "a callback ordering output file is creatable";
         if (file) {
             std::atomic_bool bytes_complete{false};
             DStorageDeviceView source{buffer};
             auto command = source.copy_to(file.view());
-            CommandList list;
+            DStorageCommandList list;
             list << std::move(command);
             // A user callback is a completion observation: the deferred file stage
             // is not part of the CUDA work, so it has to be drained before the
@@ -4969,11 +4996,11 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
             DStorageDeviceView source{overlap_source};
             auto command = source.copy_to(overlap_destination.data(),
                                           overlap_destination.size());
-            stream << std::move(command)
-                   << overlap_consumer.copy_from(luisa::span<const float>{
-                          reinterpret_cast<const float *>(overlap_destination.data()),
-                          kOverlapSize / sizeof(float)})
-                   << synchronize();
+            stream << std::move(command) << synchronize();
+              staging_stream << overlap_consumer.copy_from(luisa::span<const float>{
+                                    reinterpret_cast<const float *>(overlap_destination.data()),
+                                    kOverlapSize / sizeof(float)})
+                             << synchronize();
         }
         luisa::vector<uint8_t> overlap_result(kOverlapSize, 0u);
         staging_stream << overlap_consumer.copy_to(luisa::span<float>{
@@ -4987,7 +5014,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     }
 
     // ---- 8d. hostile ring geometry is clamped, never allocated ------------
-    auto clamped_stream = ext->create_stream(DStorageStreamOption{
+    auto clamped_stream = ext->create_dstorage_stream(DStorageStreamOption{
         .type = DStorageStreamType::Download,
         .download_staging_buffer_size = 64u * 1024u,
         .download_queue_capacity = 100000u,
@@ -4996,7 +5023,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     expect(static_cast<bool>(clamped_stream))
         << "a hostile ring geometry must still create a bounded stream";
     if (clamped_stream) {
-        auto clamped = ext->query_stream_info(clamped_stream);
+        auto clamped = clamped_stream.query_info();
         expect(clamped.effective_download_ring_slots <= 64u)
             << "the slot table is bounded";
         expect(clamped.effective_download_chunk_size <= clamped.effective_download_staging_buffer_size)
@@ -5069,7 +5096,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
         if (scratch.ptr != nullptr) {
             auto *raw = static_cast<uint8_t *>(scratch.ptr);
             auto download_into = [&](void *ptr, size_t pin_size, size_t bytes) noexcept {
-                auto pinned_file = ext->pin_memory(ptr, pin_size);
+                auto pinned_file = ext->pin_dstorage_memory(ptr, pin_size);
                 expect(static_cast<bool>(pinned_file)) << "a mutable pin is accepted";
                 expect(!pinned_file || pinned_file.is_writable())
                     << "a mutable pin is a legal write destination";
@@ -5121,23 +5148,34 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // A write-combined backend-owned range is not HOST_COHERENT, so the bytes a D2H
     // copy wrote are only visible after the engine invalidates the exact range it
     // published.  Reading it immediately after the copy is what proves that.
-    if (ext->query_capabilities().supports_host_allocation) {
+    //
+    // D3D12 has no non-coherent host memory at all: a backend-owned Download range
+    // there is a coherent READBACK allocation the CPU reads, so a `write_combined`
+    // request is *rejected* by contract (see the DX
+    // `allocate_dstorage_host_memory`), and there is no invalidation to prove.
+    if (ext->query_dstorage_capabilities().supports_host_allocation) {
         constexpr auto kNonCoherentSize = size_t{256u} * 1024u;
         auto nc_pattern = make_pattern(kNonCoherentSize, 0x24681357u);
-        Buffer<float> nc_source = device.create_buffer<float>(
-            kNonCoherentSize / sizeof(float));
-        staging_stream << nc_source.copy_from(luisa::span<const float>{
-                              reinterpret_cast<const float *>(nc_pattern.data()),
-                              kNonCoherentSize / sizeof(float)})
-                       << synchronize();
-        auto nc_host = ext->allocate_host_memory(
+        auto nc_host = ext->allocate_dstorage_host_memory(
             kNonCoherentSize,
             DStorageHostMemoryOption{.write_combined = true,
                                      .gpu_read_only = false,
                                      .usage = DStorageHostMemoryUsage::Download});
-        expect(static_cast<bool>(nc_host))
-            << "a write-combined download allocation is available";
+        if (requested_backend == "dx") {
+            expect(!nc_host)
+                << "DX rejects a write-combined Download allocation instead of "
+                   "silently downgrading it to coherent readback memory";
+        } else {
+            expect(static_cast<bool>(nc_host))
+                << "a write-combined download allocation is available";
+        }
         if (nc_host) {
+            Buffer<float> nc_source = device.create_buffer<float>(
+                kNonCoherentSize / sizeof(float));
+            staging_stream << nc_source.copy_from(luisa::span<const float>{
+                                  reinterpret_cast<const float *>(nc_pattern.data()),
+                                  kNonCoherentSize / sizeof(float)})
+                           << synchronize();
             {
                 DStorageDeviceView source{nc_source};
                 auto command = source.copy_to(nc_host);
@@ -5160,15 +5198,15 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
         constexpr auto kConfiguredBudget = size_t{8u} * 1024u * 1024u;
         DStorageConfig config{};
         config.staging_buffer_size = kConfiguredBudget;
-        if (ext->configure(config)) {
-            expect(ext->query_capabilities().effective_staging_buffer_size ==
+        if (ext->configure_dstorage(config)) {
+            expect(ext->query_dstorage_capabilities().effective_staging_buffer_size ==
                    kConfiguredBudget)
                 << "configure() is reported by the capabilities";
-            auto configured_upload = ext->create_stream(DStorageStreamOption{});
+            auto configured_upload = ext->create_dstorage_stream(DStorageStreamOption{});
             expect(static_cast<bool>(configured_upload))
                 << "an upload stream after configure() is creatable";
             if (configured_upload) {
-                auto geometry = ext->query_stream_info(configured_upload);
+                auto geometry = configured_upload.query_info();
                 expect(geometry.type == DStorageStreamType::Upload);
                 // Only a backend that reports its allocated upload ring can be held to
                 // the budget; the Vulkan engine is the one this row is a regression for.
@@ -5180,12 +5218,12 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                 }
             }
             // A per-stream option still wins over the configured default.
-            auto explicit_upload = ext->create_stream(DStorageStreamOption{
+            auto explicit_upload = ext->create_dstorage_stream(DStorageStreamOption{
                 .staging_buffer_size = 2u * 1024u * 1024u});
             expect(static_cast<bool>(explicit_upload))
                 << "an explicit staging_buffer_size stream is creatable";
             if (explicit_upload && requested_backend == "vk") {
-                expect(ext->query_stream_info(explicit_upload).effective_staging_buffer_size <=
+                expect(explicit_upload.query_info().effective_staging_buffer_size <=
                        2u * 1024u * 1024u)
                     << "an explicit per-stream budget bounds the actual ring";
             }
@@ -5197,7 +5235,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // block until a credit/slot returns (never allocate, never truncate) and every
     // byte must still arrive.
     {
-        auto tiny_stream = ext->create_stream(DStorageStreamOption{
+        auto tiny_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = 4096u,
             .download_queue_capacity = 1u,
@@ -5205,7 +5243,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
             .download_ring_slots = 1u});
         expect(static_cast<bool>(tiny_stream)) << "a single-slot download stream is creatable";
         if (tiny_stream) {
-            auto info_tiny = ext->query_stream_info(tiny_stream);
+            auto info_tiny = tiny_stream.query_info();
             expect(info_tiny.effective_download_ring_slots == 1u);
             expect(info_tiny.effective_download_queue_capacity == 1u);
             constexpr auto kTinySize = size_t{4u} * 4096u;
@@ -5229,9 +5267,9 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
             tiny_stream << synchronize();
             expect(bytes_equal(tiny_dst, tiny_pattern))
                 << "a single-slot, single-credit stream must not truncate or reorder";
-            expect(ext->query_queue_status(tiny_stream).pending_requests == 0u)
+            expect(tiny_stream.query_queue_status().pending_requests == 0u)
                 << "every backpressured request retires";
-            expect(ext->query_queue_status(tiny_stream).available_slots == 1u)
+            expect(tiny_stream.query_queue_status().available_slots == 1u)
                 << "the slot credit returns";
         }
     }
@@ -5240,7 +5278,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     if (true) {
         auto gap_path = temp_path("lc_dstorage_download_gap.bin");
         constexpr auto kGapChunk = size_t{64u} * 1024u;
-        auto gap_stream = ext->create_stream(DStorageStreamOption{
+        auto gap_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = 256u * 1024u,
             .download_chunk_size = kGapChunk,
@@ -5258,7 +5296,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
             // and the gap fill have to happen before the *first* data chunk, and a hole
             // that spans several chunks must be zero anyway.
             constexpr auto kGapOffset = size_t{3u} * kGapChunk;
-            auto gap_file = ext->create_file(gap_path.string(), 0u);
+            auto gap_file = ext->create_dstorage_file(gap_path.string(), 0u);
             expect(static_cast<bool>(gap_file)) << "a gap-test file is creatable";
             if (gap_file) {
                 DStorageDeviceView gap_view{gap_source};
@@ -5295,7 +5333,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // `Pending` receipt forever.
     {
         auto cancel_path = temp_path("lc_dstorage_download_cancel.bin");
-        auto cancel_file = ext->create_file(cancel_path.string(), 0u);
+        auto cancel_file = ext->create_dstorage_file(cancel_path.string(), 0u);
         expect(static_cast<bool>(cancel_file)) << "a cancel-test file is creatable";
         if (cancel_file) {
             DStorageDeviceView empty_source{append_buffer.view(0u, 0u)};
@@ -5303,7 +5341,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
             auto receipt = request.receipt;
             auto command = std::move(request.command);
             command->set_cancellation_tag(0xc0deu);
-            ext->cancel_requests(stream, 0xffffu, 0xc0deu);
+            stream.cancel_requests(0xffffu, 0xc0deu);
             stream << std::move(command) << synchronize();
             expect(!receipt->pending())
                 << "a cancelled zero-byte append must reach a terminal state";
@@ -5336,10 +5374,10 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // disk), so a caller never has to call synchronize() just to tear down.
     {
         auto teardown_path = temp_path("lc_dstorage_download_teardown.bin");
-        auto teardown_file = ext->create_file(teardown_path.string(), kRawSize);
+        auto teardown_file = ext->create_dstorage_file(teardown_path.string(), kRawSize);
         expect(static_cast<bool>(teardown_file)) << "a teardown file is creatable";
         if (teardown_file) {
-            auto teardown_stream = ext->create_stream(DStorageStreamOption{
+            auto teardown_stream = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download});
             expect(static_cast<bool>(teardown_stream))
                 << "a teardown download stream is creatable";
@@ -5349,7 +5387,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                 teardown_stream << std::move(command);
                 // No synchronize: the stream goes away with work pending.
             }
-            auto teardown_stream_info = ext->query_file_info(teardown_file);
+            auto teardown_stream_info = ext->query_dstorage_file_info(teardown_file);
             expect(!teardown_stream_info.growth_failed);
         }
         auto teardown_out = read_host_file(teardown_path);
@@ -5365,7 +5403,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
   {
       auto early_path = temp_path("lc_dstorage_download_early_destroy.bin");
       {
-          auto early_file = ext->create_file(early_path.string(), kRawSize);
+          auto early_file = ext->create_dstorage_file(early_path.string(), kRawSize);
           expect(static_cast<bool>(early_file))
               << "an early-destroy output file is creatable";
           if (early_file) {
@@ -5384,7 +5422,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
       // freed under the deferred copy either (no read after it is released: the
       // engine owns the last reference until the host stage published).
       {
-          auto early_host = ext->allocate_host_memory(
+          auto early_host = ext->allocate_dstorage_host_memory(
               kRawSize,
               DStorageHostMemoryOption{.usage = DStorageHostMemoryUsage::Download});
           if (early_host) {
@@ -5399,7 +5437,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
 
     // ---- 8l. page_aligned_io is enforced, never silently rounded ---------
     {
-        auto aligned_stream = ext->create_stream(DStorageStreamOption{
+        auto aligned_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .page_aligned_io = true});
         expect(static_cast<bool>(aligned_stream))
@@ -5407,8 +5445,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
         if (aligned_stream) {
             std::atomic_bool reported{false};
             std::atomic<uint32_t> code{0xffffffffu};
-            ext->set_error_callback(aligned_stream,
-                                    [&](const DStorageErrorRecord &record) noexcept {
+            aligned_stream.set_error_callback([&](const DStorageErrorRecord &record) noexcept {
                                         reported.store(true);
                                         code.store(static_cast<uint32_t>(record.code));
                                     });
@@ -5419,7 +5456,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
             // test cannot observe without aborting, so the row covers the staged
             // backends whose encoder reports it.
             auto aligned_path = temp_path("lc_dstorage_download_aligned.bin");
-            auto aligned_file = ext->create_file(aligned_path.string(), 4096u);
+            auto aligned_file = ext->create_dstorage_file(aligned_path.string(), 4096u);
             expect(static_cast<bool>(aligned_file))
                 << "a page_aligned_io output file is creatable";
               if (aligned_file &&
@@ -5439,7 +5476,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                 // rejection must fail the receipt and poison the growth sequence,
                 // not leave a Reserved entry blocking the commit prefix forever.
                 auto growth_path = temp_path("lc_dstorage_download_aligned_growth.bin");
-                auto growth_file = ext->create_file(growth_path.string(), 4092u);
+                auto growth_file = ext->create_dstorage_file(growth_path.string(), 4092u);
                 expect(static_cast<bool>(growth_file))
                     << "an unaligned growing output file is creatable";
                 if (growth_file) {
@@ -5449,20 +5486,20 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                     aligned_stream << std::move(first.command) << synchronize();
                     expect(first_receipt->failed())
                         << "a rejected unaligned append receipt is terminal";
-                    auto first_info = ext->query_file_info(growth_file);
+                    auto first_info = ext->query_dstorage_file_info(growth_file);
                     expect(first_info.growth_failed)
                         << "a rejected growing append poisons later growth";
                     expect(first_info.committed_logical_size == 4092u)
                         << "a rejected growing append commits no hole";
 
-                    expect(ext->query_queue_status(aligned_stream).pending_requests == 0u)
+                    expect(aligned_stream.query_queue_status().pending_requests == 0u)
                         << "a rejected growing append leaks no queue accounting";
                 }
             }
             // The aligned case still works.
             reported.store(false);
             {
-                auto aligned_file = ext->create_file(aligned_path.string(), 4096u);
+                auto aligned_file = ext->create_dstorage_file(aligned_path.string(), 4096u);
                 if (aligned_file) {
                     DStorageDeviceView source{buffer.view(0u, 1024u)};
                     auto command = source.copy_to(aligned_file.view());
@@ -5471,9 +5508,9 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
             }
             expect(!reported.load(std::memory_order_acquire))
                 << "an aligned request on a page_aligned_io stream is accepted";
-            expect(ext->query_queue_status(aligned_stream).pending_requests == 0u)
+            expect(aligned_stream.query_queue_status().pending_requests == 0u)
                 << "a rejected aligned request leaks no backlog counter";
-            ext->set_error_callback(aligned_stream, nullptr);
+            aligned_stream.set_error_callback(nullptr);
         }
     }
 
@@ -5499,10 +5536,10 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
 #endif
         };
         auto fault_path = temp_path("lc_dstorage_download_fault.bin");
-        auto fault_file = ext->create_file(fault_path.string(), 4096u);
+        auto fault_file = ext->create_dstorage_file(fault_path.string(), 4096u);
         expect(static_cast<bool>(fault_file)) << "a fault-test file is creatable";
         set_env("LUISA_VK_DSTORAGE_FAULT_STAGE", "1");
-        auto fault_stream = ext->create_stream(DStorageStreamOption{
+        auto fault_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download});
         clear_env("LUISA_VK_DSTORAGE_FAULT_STAGE");
         expect(static_cast<bool>(fault_stream))
@@ -5510,8 +5547,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
         if (fault_stream && fault_file) {
             std::atomic_bool fault_reported{false};
             std::atomic<uint32_t> fault_code{0xffffffffu};
-            ext->set_error_callback(fault_stream,
-                                    [&](const DStorageErrorRecord &record) noexcept {
+            fault_stream.set_error_callback([&](const DStorageErrorRecord &record) noexcept {
                                         fault_reported.store(true, std::memory_order_release);
                                         fault_code.store(static_cast<uint32_t>(record.code),
                                                          std::memory_order_release);
@@ -5527,12 +5563,12 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
             expect(fault_code.load(std::memory_order_acquire) ==
                    static_cast<uint32_t>(DStorageErrorCode::IoError))
                 << "a failed host stage is an IoError";
-            auto last_error = ext->poll_last_error(fault_stream);
+            auto last_error = fault_stream.poll_last_error();
             expect(last_error.code == DStorageErrorCode::IoError)
                 << "poll_last_error reports the publication failure";
-            expect(!ext->query_file_info(fault_file).growth_failed)
+            expect(!ext->query_dstorage_file_info(fault_file).growth_failed)
                 << "a failed fixed write must not poison the handle's growth";
-            expect(ext->query_queue_status(fault_stream).pending_requests == 0u)
+            expect(fault_stream.query_queue_status().pending_requests == 0u)
                 << "a failed stage still retires its backlog";
             // 2. a later append on the same handle still succeeds
             auto request = fault_file.append_from(append_source);
@@ -5542,9 +5578,9 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                 << "an append after a failed fixed write must still complete";
             expect(receipt->offset_bytes() == 4096u)
                 << "the append lands at the committed frontier";
-            expect(!ext->query_file_info(fault_file).growth_failed)
+            expect(!ext->query_dstorage_file_info(fault_file).growth_failed)
                 << "the handle is still growable";
-            ext->set_error_callback(fault_stream, nullptr);
+            fault_stream.set_error_callback(nullptr);
         }
         auto fault_bytes = read_host_file(fault_path);
         expect(fault_bytes.size() == 4096u + kAppendSize)
@@ -5576,11 +5612,11 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // them to ~4e9).
     {
         auto reentrant_path = temp_path("lc_dstorage_download_reentrant.bin");
-        auto reentrant_file = ext->create_file(reentrant_path.string(), kRawSize);
+        auto reentrant_file = ext->create_dstorage_file(reentrant_path.string(), kRawSize);
         expect(static_cast<bool>(reentrant_file))
             << "a re-entrancy output file is creatable";
         if (reentrant_file) {
-            auto reentrant_stream = ext->create_stream(DStorageStreamOption{
+            auto reentrant_stream = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download});
             expect(static_cast<bool>(reentrant_stream))
                 << "a re-entrancy download stream is creatable";
@@ -5588,7 +5624,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                 std::atomic_bool callback_ran{false};
                 DStorageDeviceView source{buffer};
                 auto command = source.copy_to(reentrant_file.view());
-                CommandList list;
+                DStorageCommandList list;
                 list << std::move(command);
                 auto self = reentrant_stream;
                 list.add_callback([&callback_ran, self]() mutable {
@@ -5598,7 +5634,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                 reentrant_stream << list.commit() << synchronize();
                 expect(callback_ran.load(std::memory_order_acquire))
                     << "a re-entrant synchronize() must return";
-                expect(ext->query_queue_status(reentrant_stream).pending_requests == 0u)
+                expect(reentrant_stream.query_queue_status().pending_requests == 0u)
                     << "a re-entrant synchronize() must not corrupt the backlog counters";
                 auto reentrant_bytes = read_host_file(reentrant_path);
                 expect(bytes_equal(reentrant_bytes, pattern))
@@ -5613,7 +5649,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // backend resolves the event through its wait token under the token's lock).
     {
         auto event_path_destroyed = temp_path("lc_dstorage_download_event_uaf.bin");
-        auto event_file = ext->create_file(event_path_destroyed.string(), kRawSize);
+        auto event_file = ext->create_dstorage_file(event_path_destroyed.string(), kRawSize);
         expect(static_cast<bool>(event_file))
             << "an event-lifetime output file is creatable";
         if (event_file) {
@@ -5640,7 +5676,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // poisoned the handle for growth).
     {
         auto cross_path = temp_path("lc_dstorage_download_cross_stream.bin");
-        auto cross_file = ext->create_file(cross_path.string(), 0u);
+        auto cross_file = ext->create_dstorage_file(cross_path.string(), 0u);
         expect(static_cast<bool>(cross_file))
             << "a cross-stream growth file is creatable";
         constexpr auto kCrossChunk = size_t{64u} * 1024u;
@@ -5660,18 +5696,18 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
         if (cross_file) {
             // A large ring keeps the ring from serialising the filler, so the only
             // thing that delays A's append is the GPU/host work already queued.
-            auto stream_a = ext->create_stream(DStorageStreamOption{
+            auto stream_a = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download,
                 .download_staging_buffer_size = 64u * 1024u * 1024u,
                 .download_chunk_size = 4u * 1024u * 1024u,
                 .download_ring_slots = 16u});
-            auto stream_b = ext->create_stream(DStorageStreamOption{
+            auto stream_b = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download});
             expect(static_cast<bool>(stream_a) && static_cast<bool>(stream_b))
                 << "two download streams on one file are creatable";
             constexpr auto kSlowChunks = 64u;
             auto slow_path = temp_path("lc_dstorage_download_cross_slow.bin");
-            auto slow_file = ext->create_file(slow_path.string(),
+            auto slow_file = ext->create_dstorage_file(slow_path.string(),
                                               kRawSize * kSlowChunks);
             expect(static_cast<bool>(slow_file))
                 << "a slow filler file is creatable";
@@ -5700,13 +5736,13 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                 // The *reservation* frontier is already 128 KiB, but the committed
                 // watermark (and therefore the append receipt) may only advance over
                 // the contiguous completed prefix, and A's reservation is older.
-                expect(ext->query_file_info(cross_file).reserved_size ==
+                expect(ext->query_dstorage_file_info(cross_file).reserved_size ==
                        2u * kCrossChunk)
                     << "the physical/metadata frontier is already past A's frontier";
                 expect(!receipt_a->complete() && !receipt_a->failed())
                     << "the earlier reservation is still in flight, i.e. publication "
                        "order is really inverted";
-                expect(ext->query_queue_status(stream_a).pending_requests != 0u)
+                expect(stream_a.query_queue_status().pending_requests != 0u)
                     << "the earlier stream is still draining while the later one "
                        "published";
                 stream_a << synchronize();
@@ -5718,7 +5754,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                     << "the receipt publishes its own reservation";
                 expect(cross_file.size_bytes() == 2u * kCrossChunk)
                     << "committed EOF never shrinks";
-                expect(!ext->query_file_info(cross_file).growth_failed)
+                expect(!ext->query_dstorage_file_info(cross_file).growth_failed)
                     << "the cross-stream growth is not poisoned";
             }
         }
@@ -5739,8 +5775,8 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // overflow, a `clamp(lo > hi)` or a division by zero.
     {
         auto page_path = temp_path("lc_dstorage_download_1k_ring.bin");
-        auto page_file = ext->create_file(page_path.string(), 4096u);
-        auto page_stream = ext->create_stream(DStorageStreamOption{
+        auto page_file = ext->create_dstorage_file(page_path.string(), 4096u);
+        auto page_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = 1024u,
             .download_chunk_size = 1024u,
@@ -5748,7 +5784,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
         expect(static_cast<bool>(page_stream))
             << "a 1 KiB download ring must still create a bounded stream";
         if (page_stream) {
-            auto page_info = ext->query_stream_info(page_stream);
+            auto page_info = page_stream.query_info();
             expect(page_info.effective_download_chunk_size == 4096u)
                 << "a sub-page chunk is clamped up to one page";
             expect(page_info.effective_download_ring_slots == 1u);
@@ -5764,7 +5800,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                     << "a 1 KiB ring still downloads correctly";
             }
         }
-        auto huge_stream = ext->create_stream(DStorageStreamOption{
+        auto huge_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = std::numeric_limits<size_t>::max(),
             .download_chunk_size = std::numeric_limits<size_t>::max(),
@@ -5772,7 +5808,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
         expect(static_cast<bool>(huge_stream))
             << "a SIZE_MAX ring geometry must resolve to a bounded stream";
         if (huge_stream) {
-            auto huge_info = ext->query_stream_info(huge_stream);
+            auto huge_info = huge_stream.query_info();
             expect(huge_info.effective_download_chunk_size >= 4096u);
             expect(huge_info.effective_download_chunk_size == 64u * 1024u * 1024u)
                 << "a SIZE_MAX chunk is clamped to the documented maximum";
@@ -5785,12 +5821,12 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                 << "the ring stays inside the documented budget clamp";
         }
         // The same hostile values on the *upload* side must not break either.
-        auto huge_upload = ext->create_stream(DStorageStreamOption{
+        auto huge_upload = ext->create_dstorage_stream(DStorageStreamOption{
             .staging_buffer_size = std::numeric_limits<size_t>::max()});
         expect(static_cast<bool>(huge_upload))
             << "a SIZE_MAX staging budget must resolve to a bounded upload ring";
         if (huge_upload && requested_backend == "vk") {
-            auto upload_geometry = ext->query_stream_info(huge_upload);
+            auto upload_geometry = huge_upload.query_info();
             expect(upload_geometry.effective_staging_buffer_size != 0u);
         }
     }
@@ -5853,7 +5889,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
         staging_stream << one_slot_image.copy_from(luisa::span<const float>{one_slot_texels})
                        << synchronize();
         // 4 KiB windows of a 16 KiB plane: four windows, one slot.
-        auto one_slot_stream = ext->create_stream(DStorageStreamOption{
+        auto one_slot_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .type = DStorageStreamType::Download,
             .download_staging_buffer_size = 4096u,
             .download_chunk_size = 4096u,
@@ -5861,7 +5897,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
         expect(static_cast<bool>(one_slot_stream))
             << "a one-slot download ring is creatable";
         if (one_slot_stream) {
-            expect(ext->query_stream_info(one_slot_stream)
+            expect(one_slot_stream.query_info()
                        .effective_download_ring_slots == 1u)
                 << "the ring really has a single slot";
             auto expected = expected_float_texture_bytes(
@@ -5876,7 +5912,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
             }
             expect(bytes_equal(one_slot_output, expected))
                 << "a multi-window texture download with one ring slot is exact";
-            expect(ext->query_queue_status(one_slot_stream).pending_requests == 0u)
+            expect(one_slot_stream.query_queue_status().pending_requests == 0u)
                 << "a multi-window one-slot texture download retires its backlog";
         }
         // The sparse equivalent: one tile per window (chunk == native tile stride), so
@@ -5917,7 +5953,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                     auto packed_size = view.required_destination_size_bytes();
                     luisa::vector<uint8_t> packed(packed_size, kPoison);
                     auto const chunk = std::max<size_t>(stride, 4096u);
-                    auto sparse_one_slot = ext->create_stream(DStorageStreamOption{
+                    auto sparse_one_slot = ext->create_dstorage_stream(DStorageStreamOption{
                         .type = DStorageStreamType::Download,
                         .download_staging_buffer_size = chunk,
                         .download_chunk_size = chunk,
@@ -5926,12 +5962,12 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                         << "a one-slot sparse download stream is creatable";
                     if (sparse_one_slot) {
                         if (chunk == stride) {
-                            expect(ext->query_stream_info(sparse_one_slot)
+                            expect(sparse_one_slot.query_info()
                                        .effective_download_ring_slots == 1u);
                         }
                         auto command = view.copy_to(packed.data(), packed.size());
                         sparse_one_slot << std::move(command) << synchronize();
-                        expect(ext->query_queue_status(sparse_one_slot).pending_requests == 0u)
+                        expect(sparse_one_slot.query_queue_status().pending_requests == 0u)
                             << "a multi-window one-slot sparse download retires its "
                                "backlog";
                     }
@@ -6013,7 +6049,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
 #endif
         };
         auto multi_path = temp_path("lc_dstorage_download_multi_fault.bin");
-        auto multi_file = ext->create_file(multi_path.string(), 0u);
+        auto multi_file = ext->create_dstorage_file(multi_path.string(), 0u);
         expect(static_cast<bool>(multi_file)) << "a multi-chunk fault file is creatable";
         constexpr auto kMultiChunk = size_t{4096u};
         constexpr auto kMultiSize = size_t{16u} * 1024u;// four chunks
@@ -6027,7 +6063,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
             // The fault hits the *second* host stage of this fresh stream, i.e. chunk 2
             // of 4 - neither the first nor the last chunk.
             set_env("LUISA_VK_DSTORAGE_FAULT_STAGE", "2");
-            auto multi_stream = ext->create_stream(DStorageStreamOption{
+            auto multi_stream = ext->create_dstorage_stream(DStorageStreamOption{
                 .type = DStorageStreamType::Download,
                 .download_staging_buffer_size = kMultiChunk,
                 .download_chunk_size = kMultiChunk,
@@ -6037,8 +6073,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                 << "a multi-chunk fault stream is creatable";
             if (multi_stream) {
                 std::atomic_bool multi_reported{false};
-                ext->set_error_callback(multi_stream,
-                                        [&](const DStorageErrorRecord &) noexcept {
+                multi_stream.set_error_callback([&](const DStorageErrorRecord &) noexcept {
                                             multi_reported.store(true,
                                                                  std::memory_order_release);
                                         });
@@ -6051,14 +6086,14 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                 expect(!receipt->complete());
                 expect(multi_reported.load(std::memory_order_acquire))
                     << "a middle-chunk failure reaches the installed handler";
-                auto multi_info = ext->query_file_info(multi_file);
+                auto multi_info = ext->query_dstorage_file_info(multi_file);
                 expect(multi_info.growth_failed)
                     << "a middle chunk of a growing request poisons growth";
                 expect(multi_info.committed_logical_size == 0u)
                     << "the committed watermark never advances over a hole";
-                expect(ext->query_queue_status(multi_stream).pending_requests == 0u)
+                expect(multi_stream.query_queue_status().pending_requests == 0u)
                     << "a failed multi-chunk request still retires its backlog";
-                ext->set_error_callback(multi_stream, nullptr);
+                multi_stream.set_error_callback(nullptr);
             }
             // The reservation made the whole range *addressable* (`prepare_capacity`), so
             // the file may already be `kMultiSize` bytes; what matters is that no later
@@ -6092,7 +6127,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // snapshot used to destroy a semaphore a submitted batch still signalled.
     if (requested_backend == "vk") {
         auto stress_path = temp_path("lc_dstorage_download_event_stress.bin");
-        auto stress_file = ext->create_file(stress_path.string(), 4096u);
+        auto stress_file = ext->create_dstorage_file(stress_path.string(), 4096u);
         expect(static_cast<bool>(stress_file)) << "an event-stress file is creatable";
         if (stress_file) {
             constexpr auto kStressIterations = 128u;
@@ -6147,7 +6182,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                 luisa::vector<uint8_t> race_packed(
                     view.required_destination_size_bytes(), kPoison);
                 auto const chunk = std::max<size_t>(stride, 4096u);
-                auto race_stream = ext->create_stream(DStorageStreamOption{
+                auto race_stream = ext->create_dstorage_stream(DStorageStreamOption{
                     .type = DStorageStreamType::Download,
                     .download_staging_buffer_size = chunk,
                     .download_chunk_size = chunk,
@@ -6200,7 +6235,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
 
     // ---- 9. negative capability checks ------------------------------------
     // Creating a stream with an unsupported option is a fatal contract error in
-    // `DStorageExt::create_stream()`, so the documented rejection is observed
+    // `Device::create_dstorage_stream()`, so the documented rejection is observed
     // through the same generic guard the frontend runs (and through the reported
     // capabilities), not by aborting this process.
     expect(!dstorage_stream_option_error(DStorageStreamOption{
@@ -6229,7 +6264,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                                         caps)
                .empty())
         << "the staged Auto/HostStaged download options stay legal";
-    expect(ext->supports_stream_type(DStorageStreamType::Download))
+    expect(caps.supports_download)
         << "the backend reports Download as supported";
     // Sparse download is claimed exactly where a real route exists (the rows above
     // prove the route on Vulkan); a backend that does not claim it must reject a
@@ -6241,19 +6276,19 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
     // Legacy read-only opening is untouched: an empty file is still invalid.
     auto empty_path = temp_path("lc_dstorage_download_empty.bin");
     write_host_file(empty_path, luisa::span<const uint8_t>{});
-    auto empty_file = ext->open_file(empty_path.string());
+    auto empty_file = ext->open_dstorage_file(empty_path.string());
     expect(!empty_file) << "open_file(path) still rejects an empty file";
 
     // A writable open of an existing file keeps its bytes readable through the
     // positional route and is never mapped as a whole file.
-    auto readwrite = ext->open_file(
+    auto readwrite = ext->open_dstorage_file(
         fixed_path.string(),
         DStorageFileOpenOption{.allow_full_mmap = true,
                                .access = DStorageFileAccess::ReadWrite});
     expect(static_cast<bool>(readwrite)) << "a ReadWrite open is granted";
     if (readwrite) {
         expect(readwrite.access() == DStorageFileAccess::ReadWrite);
-        auto file_info = ext->query_file_info(readwrite);
+        auto file_info = ext->query_dstorage_file_info(readwrite);
         expect(!file_info.hardware_direct_upload);
         expect(!file_info.route_limited_by_mapping_coherence);
     }
@@ -6286,7 +6321,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                       texels.size() * sizeof(float)},
                   PixelStorage::FLOAT4, width, height,
                   DStorageTextureLayout::RowPitchAligned256);
-              auto owned = ext->allocate_host_memory(
+              auto owned = ext->allocate_dstorage_host_memory(
                   expected.size(),
                   DStorageHostMemoryOption{
                       .usage = DStorageHostMemoryUsage::Download});
@@ -6325,7 +6360,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                       texels.size() * sizeof(float)},
                   PixelStorage::FLOAT1, width, height,
                   DStorageTextureLayout::Tight);
-              auto owned = ext->allocate_host_memory(
+              auto owned = ext->allocate_dstorage_host_memory(
                   expected.size(),
                   DStorageHostMemoryOption{
                       .usage = DStorageHostMemoryUsage::Download});
@@ -6374,7 +6409,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
               std::fill(expected.begin() + static_cast<std::ptrdiff_t>(
                                                 (rows - 1u) * block_row_bytes),
                         expected.end(), 0u);
-              auto owned = ext->allocate_host_memory(
+              auto owned = ext->allocate_dstorage_host_memory(
                   expected.size(),
                   DStorageHostMemoryOption{
                       .usage = DStorageHostMemoryUsage::Download});
@@ -6406,7 +6441,7 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                                         early_pattern.data()),
                                     size / sizeof(float)})
                              << synchronize();
-              auto doomed = ext->allocate_host_memory(
+              auto doomed = ext->allocate_dstorage_host_memory(
                   size, DStorageHostMemoryOption{
                             .usage = DStorageHostMemoryUsage::Bidirectional});
               expect(static_cast<bool>(doomed))
@@ -6420,10 +6455,10 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                   // Drop the caller's reference to the destination block: the
                   // engine's own retain is now the only thing that keeps it alive
                   // until the host stage retired.
-                  doomed = ext->allocate_host_memory(
+                  doomed = ext->allocate_dstorage_host_memory(
                       size, DStorageHostMemoryOption{
                                 .usage = DStorageHostMemoryUsage::Bidirectional});
-                  auto reused = ext->allocate_host_memory(
+                  auto reused = ext->allocate_dstorage_host_memory(
                       size, DStorageHostMemoryOption{
                                 .usage = DStorageHostMemoryUsage::Bidirectional});
                   expect(static_cast<bool>(reused))
@@ -6525,10 +6560,10 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
   /// being loaded at all.  It is an explicit mode instead of a weakened upload
   /// assertion in the normal run.
   void run_download_only_no_dll(Device &device) noexcept {
-      auto *ext = device.extension<DStorageExt>();
-      expect(ext != nullptr) << "the DX backend exposes DStorageExt";
+      auto *ext = &device;
+      expect(ext != nullptr) << "the device exposes direct storage";
       if (ext == nullptr) { return; }
-      auto caps = ext->query_capabilities();
+      auto caps = ext->query_dstorage_capabilities();
       expect(caps.supports_download) << "download stays supported without the runtime";
       if (auto *module = ::GetModuleHandleW(L"dstorage.dll")) {
           (void)module;
@@ -6547,12 +6582,12 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
                     reinterpret_cast<const float *>(pattern.data()),
                     size / sizeof(float)})
               << synchronize();
-      auto stream = ext->create_stream(
+      auto stream = ext->create_dstorage_stream(
           DStorageStreamOption{.type = DStorageStreamType::Download});
       expect(static_cast<bool>(stream))
           << "a download stream is creatable without the runtime";
       if (!stream) { return; }
-      auto file = ext->create_file(path.string(), size);
+      auto file = ext->create_dstorage_file(path.string(), size);
       expect(static_cast<bool>(file))
           << "a download-created file needs no DirectStorage runtime";
       if (!file) { return; }
@@ -6592,9 +6627,9 @@ int main(int argc, char *argv[]) {
     auto &device = dc->device;
     if (!negative_case.empty()) {
         // Child mode: perform only the operation that must be rejected.
-        auto *ext = device.extension<DStorageExt>();
+        auto *ext = &device;
         if (ext == nullptr) {
-            LUISA_ERROR("negative case '{}': backend '{}' does not provide DStorageExt.",
+            LUISA_ERROR("negative case '{}': backend '{}' has no direct storage.",
                         negative_case, argc > 1 && argv[1] != nullptr ? argv[1] : "");
         }
         run_download_negative_case(device, *ext, negative_case);
@@ -6617,11 +6652,11 @@ int main(int argc, char *argv[]) {
         LUISA_INFO("Direct-storage download test running with the validation layer enabled.");
     }
     test_download(device, requested_backend, enable_validation);
-    if (auto *ext = device.extension<DStorageExt>(); ext != nullptr) {
+    if (auto *ext = &device; ext != nullptr) {
         // Every rejection below is fatal by contract, so it is observed from a child
         // process instead of aborting this (already large) suite.
         test_negative_download_cases(*ext, requested_backend, enable_validation,
-                                     ext->query_capabilities());
+                                     ext->query_dstorage_capabilities());
     }
 #if defined(_WIN32)
     // The DirectX <-> CUDA timeline-event round trip needs a CUDA device next to the

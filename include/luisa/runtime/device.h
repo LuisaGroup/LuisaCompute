@@ -102,6 +102,21 @@ template<typename T>
 concept device_extension = std::is_base_of_v<DeviceExtension, T> &&
                            std::is_same_v<const luisa::string_view, decltype(T::name)>;
 
+class DStorageStream;
+class DStorageFile;
+class DStorageHostMemory;
+class DStorageCommandList;
+class DStorageCompressor;
+struct DStorageStreamOption;
+struct DStorageConfig;
+struct DStorageCapabilities;
+struct DStorageFileOpenOption;
+struct DStorageFileCreateOption;
+struct DStorageHostMemoryOption;
+struct DStorageFileInfo;
+template<typename T>
+class DStorageBufferRegistration;
+
 class LUISA_RUNTIME_API Device {
 
 public:
@@ -151,6 +166,40 @@ public:
     [[nodiscard]] TimelineEvent create_timeline_event() noexcept;
     // see definition in runtime/swap_chain.cpp
     [[nodiscard]] Swapchain create_swapchain(const Stream &stream, const SwapchainOption &option) noexcept;
+    // ---- direct storage ---------------------------------------------------
+    // Direct storage is a runtime feature: these entry points are the whole
+    // public surface, and `query_dstorage_capabilities()` is the only way to know
+    // whether a direction, a codec or a native registration exists on this device.
+    // See luisa/runtime/dstorage.h for the returned wrapper definitions.
+    [[nodiscard]] bool configure_dstorage(const DStorageConfig &config) noexcept;
+    [[nodiscard]] DStorageCapabilities query_dstorage_capabilities() const noexcept;
+    // see definition in runtime/dstorage.cpp
+    [[nodiscard]] DStorageStream create_dstorage_stream(
+        const DStorageStreamOption &option = {}) noexcept;
+    // see definition in runtime/dstorage.cpp
+    [[nodiscard]] DStorageFile open_dstorage_file(luisa::string_view path) noexcept;
+    [[nodiscard]] DStorageFile open_dstorage_file(
+        luisa::string_view path, const DStorageFileOpenOption &option) noexcept;
+    [[nodiscard]] DStorageFile create_dstorage_file(
+        luisa::string_view path, size_t initial_size_bytes,
+        const DStorageFileCreateOption &option = {}) noexcept;
+    [[nodiscard]] DStorageFile pin_dstorage_memory(void *ptr, size_t size_bytes) noexcept;
+    [[nodiscard]] DStorageFile pin_dstorage_memory(const void *ptr, size_t size_bytes) noexcept;
+    [[nodiscard]] DStorageHostMemory allocate_dstorage_host_memory(
+        size_t size_bytes, const DStorageHostMemoryOption &option = {}) noexcept;
+    [[nodiscard]] bool supports_dstorage_compression(DStorageCompression algorithm) const noexcept;
+    void dstorage_compress(const void *data, size_t size_bytes,
+                           DStorageCompression algorithm,
+                           DStorageCompressionQuality quality,
+                           luisa::vector<std::byte> &result) noexcept;
+    [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_dstorage_compressor(
+        DStorageCompression algorithm, DStorageCompressionQuality quality = DStorageCompressionQuality::Default,
+        uint32_t threads = 0u) noexcept;
+    [[nodiscard]] DStorageFileInfo query_dstorage_file_info(const DStorageFile &file) const noexcept;
+    // Definition at the end of luisa/runtime/dstorage.h: it needs the complete
+    // registration wrapper while keep this header free of it.
+    template<typename T>
+    [[nodiscard]] DStorageBufferRegistration<T> register_dstorage_buffer(Buffer<T> buffer) noexcept;
     // see definition in runtime/dispatch_buffer.cpp
     [[nodiscard]] IndirectDispatchBuffer create_indirect_dispatch_buffer(size_t capacity) noexcept;
     // see definition in rtx/mesh.h

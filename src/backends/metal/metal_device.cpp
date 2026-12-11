@@ -800,11 +800,6 @@ luisa::string MetalDevice::query(luisa::string_view property) noexcept {
 
 DeviceExtension *MetalDevice::extension(luisa::string_view name) noexcept {
     return with_autorelease_pool([=, this]() noexcept -> DeviceExtension * {
-        if (name == DStorageExt::name) {
-            std::scoped_lock lock{_ext_mutex};
-            if (!_dstorage_ext) { _dstorage_ext = luisa::make_unique<MetalDStorageExt>(this); }
-            return _dstorage_ext.get();
-        }
         if (name == PinnedMemoryExt::name) {
             std::scoped_lock lock{_ext_mutex};
             if (!_pinned_memory_ext) { _pinned_memory_ext = luisa::make_unique<MetalPinnedMemoryExt>(this); }

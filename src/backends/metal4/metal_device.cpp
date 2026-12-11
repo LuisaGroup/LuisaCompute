@@ -1126,11 +1126,6 @@ DeviceExtension *MetalDevice::extension(luisa::string_view name) noexcept {
             if (!_timing_ext) { _timing_ext = luisa::make_unique<MetalTimingExt>(_handle); }
             return _timing_ext.get();
         }
-        if (name == DStorageExt::name) {
-            std::scoped_lock lock{_ext_mutex};
-            if (!_dstorage_ext) { _dstorage_ext = luisa::make_unique<MetalDStorageExt>(this); }
-            return _dstorage_ext.get();
-        }
         if (name == PinnedMemoryExt::name) {
             std::scoped_lock lock{_ext_mutex};
             if (!_pinned_memory_ext) { _pinned_memory_ext = luisa::make_unique<MetalPinnedMemoryExt>(this); }

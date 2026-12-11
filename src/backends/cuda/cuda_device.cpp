@@ -1815,7 +1815,6 @@ DeviceExtension *CUDADevice::extension(luisa::string_view name) noexcept {
 #if LUISA_BACKEND_ENABLE_OIDN
     LUISA_COMPUTE_CREATE_CUDA_EXTENSION(Denoiser, _denoiser_ext)
 #endif
-    LUISA_COMPUTE_CREATE_CUDA_EXTENSION(DStorage, _dstorage_ext)
     LUISA_COMPUTE_CREATE_CUDA_EXTENSION(PinnedMemory, _pinned_memory_ext)
     LUISA_COMPUTE_CREATE_CUDA_EXTENSION(AccelArchive, _accel_archive_ext)
     if (name == CudaGraphExt::name) {

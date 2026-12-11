@@ -54,7 +54,7 @@
 #include <luisa/runtime/rtx/motion_instance.h>
 #include <luisa/runtime/rtx/opacity_micromap.h>
 #include <luisa/runtime/rhi/resource.h>
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/runtime/dstorage.h>
 #include <luisa/dsl/sugar.h>
 
 using namespace luisa;

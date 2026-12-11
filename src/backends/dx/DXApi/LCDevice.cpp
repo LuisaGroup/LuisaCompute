@@ -141,18 +141,6 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
             });
         exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
-            luisa::string{DStorageExt::name},
-#else
-            DStorageExt::name,
-#endif
-            [](LCDevice *device) -> DeviceExtension * {
-                return new DStorageExtImpl(device->context().runtime_directory(), device);
-            },
-            [](DeviceExtension *ext) {
-                delete static_cast<DStorageExtImpl *>(ext);
-            });
-        exts.try_emplace(
-#ifdef LUISA_USE_SYSTEM_STL
             luisa::string{DirectMLExt::name},
 #else
             DirectMLExt::name,
@@ -392,8 +380,6 @@ void LCDevice::destroy_stream(uint64 handle) noexcept {
         case CmdQueueTag::MainCmd:
             delete static_cast<LCCmdBuffer *>(queue);
             break;
-        case CmdQueueTag::DStorage:
-            delete static_cast<DStorageCommandQueue *>(queue);
             break;
     }
 }
@@ -403,8 +389,6 @@ void LCDevice::synchronize_stream(uint64 stream_handle) noexcept {
         case CmdQueueTag::MainCmd:
             static_cast<LCCmdBuffer *>(queue)->Sync();
             break;
-        case CmdQueueTag::DStorage:
-            static_cast<DStorageCommandQueue *>(queue)->Complete();
             break;
     }
 }
@@ -417,8 +401,6 @@ void LCDevice::dispatch(uint64 stream_handle, CommandList &&list) noexcept {
                     list.commands(), list.steal_callbacks(), list.presents(),
                     native_device.max_allocator_count);
             break;
-        case CmdQueueTag::DStorage:
-            static_cast<DStorageCommandQueue *>(queue)->Execute(list.commands(), list.steal_callbacks());
             break;
     }
 }

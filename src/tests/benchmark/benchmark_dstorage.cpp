@@ -1,5 +1,5 @@
 // Benchmark for the direct-storage extension
-// (include/luisa/backends/ext/dstorage_ext.hpp).
+// (include/luisa/runtime/dstorage.h).
 //
 // What is measured
 // ----------------
@@ -493,7 +493,7 @@
 #include "test_device.h"
 #include "dstorage_bench_support.h"
 
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/runtime/dstorage.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/fiber.h>
 #include <luisa/core/logging.h>
@@ -808,7 +808,7 @@ struct CaseResult {
     bool verified{true};
     // ---- extended (phase 06) CSV metadata -------------------------------
     // Every value below is a *report*, never an estimate: the route fields come
-    // from `DStorageExt::query_file_info()` / `query_stream_info()`, the geometry
+    // from `Device::query_dstorage_file_info()` / `DStorageStream::query_info()`, the geometry
     // fields from the capability/stream report, and the two timings are measured
     // around the phases they name.
     luisa::string direction{"upload"};   // upload | download
@@ -845,7 +845,7 @@ struct CaseResult {
     size_t upload_offset_alignment{1u};
     size_t download_offset_alignment{1u};
     size_t download_size_alignment{1u};
-    /// Snapshot of `DStorageExt::query_queue_status()` taken right after the last
+    /// Snapshot of `DStorageStream::query_queue_status()` taken right after the last
     /// timed round of the case, i.e. the backlog a caller observes when it stops
     /// submitting.  `available_slots == 0xffffffffu` is the public "unbounded"
     /// sentinel of a backend without a native queue.  These are values, not
@@ -1977,10 +1977,10 @@ int main(int argc, char *argv[]) {
 
     auto [context, device] = test::create_device(argc, argv);
 
-    auto *ext = device.extension<DStorageExt>();
+    auto *ext = &device;
     if (ext == nullptr) {
         LUISA_ERROR_WITH_LOCATION(
-            "Backend \"{}\" does not implement DStorageExt: this benchmark needs "
+            "Backend \"{}\" has no direct storage: this benchmark needs "
             "the cuda, dx or vk backend.",
             device.backend_name());
         return 1;
@@ -1988,7 +1988,7 @@ int main(int argc, char *argv[]) {
 
     std::string backend{device.backend_name()};
     if (backend.empty()) { backend = argv[1]; }
-    auto supports_gdeflate = ext->supports_compression(DStorageCompression::GDeflate);
+    auto supports_gdeflate = ext->supports_dstorage_compression(DStorageCompression::GDeflate);
     // Both streams must request the same staging size: on DX it is process-global
     // and latched by the first `create_stream()` call.
     auto staging_bytes = opt.staging_mb * kMiB;
@@ -2017,7 +2017,7 @@ int main(int argc, char *argv[]) {
     }
 
     // ---- route selection (no fatal guard is entered on a bad request) ------
-    auto const capabilities = ext->query_capabilities();
+    auto const capabilities = ext->query_dstorage_capabilities();
     if (want_download && !capabilities.supports_download) {
         LUISA_WARNING("Backend \"{}\" reports DStorageCapabilities::supports_download = "
                       "false, so it has no download engine; run the upload direction "
@@ -2071,8 +2071,8 @@ int main(int argc, char *argv[]) {
         DStorageConfig config{};
         config.staging_buffer_size = staging_bytes;
         config.io_threads = static_cast<uint32_t>(opt.io_threads);
-        if (!ext->configure(config)) {
-            LUISA_WARNING("DStorageExt::configure(io_threads = {}) was rejected by backend "
+        if (!ext->configure_dstorage(config)) {
+            LUISA_WARNING("configure_dstorage(io_threads = {}) was rejected by backend "
                           "\"{}\"; refusing to report an --io-threads value that did not "
                           "take effect.",
                           opt.io_threads, backend);
@@ -2085,7 +2085,7 @@ int main(int argc, char *argv[]) {
     // pass runs with them set.
     std::string const schedule_env = backend_env_name(backend, "SCHEDULE");
     std::string const delay_env = backend_env_name(backend, "DELAY_US");
-    auto create_stream = [&](DStorageStreamOption const &option) {
+    auto create_stream = [&](DStorageStreamOption const &option) -> DStorageStream {
         luisa::vector<luisa::unique_ptr<dstorage_bench::ScopedEnvVar>> armed;
         if (opt.schedule != ScheduleMode::Default) {
             armed.emplace_back(luisa::make_unique<dstorage_bench::ScopedEnvVar>(
@@ -2095,7 +2095,7 @@ int main(int argc, char *argv[]) {
             armed.emplace_back(luisa::make_unique<dstorage_bench::ScopedEnvVar>(
                 delay_env, std::to_string(opt.delay_io_us)));
         }
-        return ext->create_stream(option);
+        return ext->create_dstorage_stream(option);
     };
     // A requested diagnostic schedule is verified **per measured route**, not once
     // per run: a route that really produced rows has to report what was requested,
@@ -2109,10 +2109,10 @@ int main(int argc, char *argv[]) {
         bool created{false};
         bool measured{false};
     };
-    auto record_schedule = [&](ScheduleRoute &route, Stream const &stream, const char *who) noexcept {
+    auto record_schedule = [&](ScheduleRoute &route, DStorageStream const &stream, const char *who) noexcept {
         route.who = luisa::string{who};
         route.created = true;
-        route.reported = ext->query_stream_info(stream).schedule;
+        route.reported = stream.query_info().schedule;
     };
     ScheduleRoute upload_schedule_route;
     ScheduleRoute download_schedule_route;
@@ -2206,7 +2206,7 @@ int main(int argc, char *argv[]) {
     auto budget_unverified_rows = size_t{0u};
 
     LUISA_INFO("===========================================================================================");
-    LUISA_INFO("DStorageExt benchmark");
+    LUISA_INFO("Direct-storage benchmark");
     LUISA_INFO("  {:<18}{}", "backend", backend);
     LUISA_INFO("  {:<18}{} MiB ({} byte(s))", "large_mb", opt.large_mb, large_bytes);
     LUISA_INFO("  {:<18}{} MiB ({} byte(s))", "staging_mb", opt.staging_mb, staging_bytes);
@@ -2472,8 +2472,8 @@ int main(int argc, char *argv[]) {
         auto file_stream_option =
             DStorageStreamOption{DStorageStreamSource::FileSource, staging_bytes};
         file_stream_option.upload_file_io_mode = upload_file_io_mode;
-        Stream file_stream = create_stream(file_stream_option);
-        Stream mem_stream = create_stream(
+        DStorageStream file_stream = create_stream(file_stream_option);
+        DStorageStream mem_stream = create_stream(
             DStorageStreamOption{DStorageStreamSource::MemorySource, staging_bytes});
         if (!file_stream || !mem_stream) {
             LUISA_ERROR_WITH_LOCATION("Failed to create the DirectStorage streams.");
@@ -2501,8 +2501,8 @@ int main(int argc, char *argv[]) {
         // reports right here - before the first workload runs.  An explicit
         // `--budget-device-staging-mb` is asserted strictly instead.
         auto const upload_geometry_staging =
-            std::max(ext->query_stream_info(file_stream).effective_staging_buffer_size,
-                     ext->query_stream_info(mem_stream).effective_staging_buffer_size);
+            std::max(file_stream.query_info().effective_staging_buffer_size,
+                     mem_stream.query_info().effective_staging_buffer_size);
         if (opt.budget_device_staging_mb != 0u) {
             upload_budget.device_staging_bytes = opt.budget_device_staging_mb * kMiB;
         } else {
@@ -2534,17 +2534,17 @@ int main(int argc, char *argv[]) {
         // default `warm` run keeps the legacy read-only open, which is exactly what
         // the archived rows measured.
         auto open_upload_file = [&](std::filesystem::path const &path) noexcept {
-            if (!bypass_cache) { return ext->open_file(path.string()); }
-            return ext->open_file(path.string(),
+            if (!bypass_cache) { return ext->open_dstorage_file(path.string()); }
+            return ext->open_dstorage_file(path.string(),
                                   DStorageFileOpenOption{.bypass_os_cache = true,
                                                          .access = DStorageFileAccess::ReadOnly});
         };
         auto disk_large_file = open_upload_file(large_path);
         if (!disk_large_file) {
-            LUISA_ERROR_WITH_LOCATION("Cannot open \"{}\" through DStorageExt.", large_path.string());
+            LUISA_ERROR_WITH_LOCATION("Cannot open \"{}\" through the direct-storage API.", large_path.string());
             return 1;
         }
-        auto host_large_pinned = ext->pin_memory(host_large.data(), host_large.size());
+        auto host_large_pinned = ext->pin_dstorage_memory(host_large.data(), host_large.size());
         if (!host_large_pinned) {
             LUISA_ERROR_WITH_LOCATION("Cannot pin the {} byte large host buffer.", host_large.size());
             return 1;
@@ -2560,7 +2560,7 @@ int main(int argc, char *argv[]) {
             auto path = small_file_path(opt.dir, k);
             auto file = open_upload_file(path);
             if (!file) {
-                LUISA_ERROR_WITH_LOCATION("Cannot open \"{}\" through DStorageExt.", path.string());
+                LUISA_ERROR_WITH_LOCATION("Cannot open \"{}\" through the direct-storage API.", path.string());
                 return 1;
             }
             disk_small_files.emplace_back(std::move(file));
@@ -2569,7 +2569,7 @@ int main(int argc, char *argv[]) {
         luisa::vector<DStorageFile> host_small_pinned;
         host_small_pinned.reserve(multi_count);
         for (auto k = size_t{0u}; k < multi_count; k++) {
-            auto pinned = ext->pin_memory(host_small_bufs[k].data(), host_small_bufs[k].size());
+            auto pinned = ext->pin_dstorage_memory(host_small_bufs[k].data(), host_small_bufs[k].size());
             if (!pinned) {
                 LUISA_ERROR_WITH_LOCATION("Cannot pin the {} byte small host buffer {}.", kFragment64K, k);
                 return 1;
@@ -2757,10 +2757,10 @@ int main(int argc, char *argv[]) {
             }
             return c.multi ? host_small_pinned[op.file_index] : host_large_pinned;
         };
-        auto stream_of = [&](const Case &c) -> Stream & {
+        auto stream_of = [&](const Case &c) -> DStorageStream & {
             return c.source == CaseSource::Disk ? file_stream : mem_stream;
         };
-        auto append_command = [&](CommandList &list, const Case &c, const ReadOp &op) noexcept {
+        auto append_command = [&](DStorageCommandList &list, const Case &c, const ReadOp &op) noexcept {
             list << source_of(c, op)
                         .view(op.src_offset, op.size)
                         .copy_to(dst_buf.view(op.dst_offset, op.size));
@@ -2771,7 +2771,7 @@ int main(int argc, char *argv[]) {
                     dst_buf.view(op.dst_offset, op.size));
     };
     auto build_batched = [&](const Case &c) {
-        CommandList list;
+        DStorageCommandList list;
         if (opt.batch) {
             // The phase-1 batched path: one command for the whole case, so the
             // per-request command allocation and the per-request virtual dispatch
@@ -2789,10 +2789,10 @@ int main(int argc, char *argv[]) {
         return list;
     };
         auto build_strict = [&](const Case &c) {
-            luisa::vector<CommandList> lists;
+            luisa::vector<DStorageCommandList> lists;
             lists.reserve(c.ops.size());
             for (auto const &op : c.ops) {
-                CommandList list;
+                DStorageCommandList list;
                 list.reserve(1u, 0u);
                 append_command(list, c, op);
                 lists.emplace_back(std::move(list));
@@ -2834,7 +2834,7 @@ int main(int argc, char *argv[]) {
                         stream << synchronize();
                         sample.wait_ms += wait_clock.toc();
                         sample.request_ms.push_back(request_clock.toc());
-                        peak.sample(ext->query_queue_status(stream));
+                        peak.sample(stream.query_queue_status());
                     }
                 }
                 sample.total_ms = clock.toc();
@@ -2854,7 +2854,7 @@ int main(int argc, char *argv[]) {
             submit_clock.tic();
             stream << list.commit();
             sample.submit_ms = submit_clock.toc();
-            peak.sample(ext->query_queue_status(stream));
+            peak.sample(stream.query_queue_status());
             Clock wait_clock;
             wait_clock.tic();
             stream << synchronize();
@@ -2987,7 +2987,7 @@ int main(int argc, char *argv[]) {
         // growth/append row shows what it committed.
         auto committed_size_of = [&](Case const &c) noexcept -> size_t {
             if (c.source != CaseSource::Disk) { return 0u; }
-            return ext->query_file_info(source_of(c, c.ops.front())).committed_logical_size;
+            return ext->query_dstorage_file_info(source_of(c, c.ops.front())).committed_logical_size;
         };
         for (auto const &c : cases) {
             if (!case_selected(opt.case_filters, c.name.c_str())) { continue; }
@@ -3015,7 +3015,7 @@ int main(int argc, char *argv[]) {
             // that the previous 19 cases already advanced.  The matching "after"
             // snapshot is taken after the last *timed* round and before the off-clock
             // verification replay (see below).
-            auto const counter_info_before = ext->query_stream_info(stream_of(c));
+            auto const counter_info_before = stream_of(c).query_info();
             auto run_round = [&](bool timed, const char *phase) {
                 auto sample = run_timed(c, peak);
                 // Stage trace: the three host intervals of this submission.  The
@@ -3061,12 +3061,12 @@ int main(int argc, char *argv[]) {
             // The counter delta ends here, i.e. *before* the verification replay:
             // that replay is explicitly off the clock and must not appear in a
             // counter that a gate or a derived throughput is compared against.
-            auto const counter_info_after = ext->query_stream_info(stream_of(c));
+            auto const counter_info_after = stream_of(c).query_info();
             auto stats = summarize(std::move(samples));
             auto const percentiles = dstorage_bench::latency_percentiles(latency_samples);
             // Final backlog of the case's own stream, sampled once the last timed
             // round retired.  A value, never a duration.
-            auto const final_status = ext->query_queue_status(stream_of(c));
+            auto const final_status = stream_of(c).query_queue_status();
             auto const verify_start_us = trace_now_us();
             Clock verify_clock;
             verify_clock.tic();
@@ -3177,7 +3177,7 @@ int main(int argc, char *argv[]) {
                   result.counter_scope = "per-case-delta(cold-first+warmup+timed)";
                   result.counter_peak_scope = "stream-lifetime";
                   if (c.source == CaseSource::Disk) {
-                    auto file_info = ext->query_file_info(source_of(c, c.ops.front()));
+                    auto file_info = ext->query_dstorage_file_info(source_of(c, c.ops.front()));
                     result.selected_upload_mode = luisa::string{
                         dstorage_upload_file_io_mode_name(file_info.selected_upload_mode)};
                     result.selected_download_mode = luisa::string{
@@ -3340,7 +3340,7 @@ int main(int argc, char *argv[]) {
                                  luisa::span<const uint8_t>{dl_pattern.data(),
                                                             dl_pattern.size()})
                           << synchronize();
-        Stream dl_stream = create_stream(DStorageStreamOption{
+        DStorageStream dl_stream = create_stream(DStorageStreamOption{
             .source = DStorageStreamSource::FileSource,
             .staging_buffer_size = staging_bytes,
             .type = DStorageStreamType::Download,
@@ -3357,7 +3357,7 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         record_schedule(download_schedule_route, dl_stream, "download stream");
-        auto const dl_stream_info = ext->query_stream_info(dl_stream);
+        auto const dl_stream_info = dl_stream.query_info();
         LUISA_INFO("Download stream route: type = {}, ring = {} slot(s), chunk = {} byte(s), "
                    "budget = {} byte(s), queue capacity = {}, io threads = {}{}.",
                    dstorage_stream_type_name(dl_stream_info.type),
@@ -3682,7 +3682,7 @@ if (!capabilities.supports_external_host_download) {
         // (sentinel / empty file / fresh prefix) so the replay's own receipts and
         // bytes are what verification sees.
         auto dl_prepare_round = [&](DlWorkload const &workload, DlState &state,
-                                    luisa::vector<CommandList> &lists, bool reset,
+                                    luisa::vector<DStorageCommandList> &lists, bool reset,
                                     double *encode_ms) -> bool {
             state.receipts.clear();
             auto const ensure_empty_file = [&](DlWorkload const &w) -> bool {
@@ -3694,7 +3694,7 @@ if (!capabilities.supports_external_host_download) {
                 DStorageFileCreateOption create_option{};
                 create_option.bypass_os_cache = opt.cache_mode == CacheMode::Bypass;
                 create_option.growth_quantum_bytes = opt.growth_quantum_mb * kMiB;
-                auto file = ext->create_file(state.path.string(), 0u, create_option);
+                auto file = ext->create_dstorage_file(state.path.string(), 0u, create_option);
                 if (!file) {
                     LUISA_WARNING("Cannot create the download destination \"{}\".",
                                   state.path.string());
@@ -3725,7 +3725,7 @@ if (!capabilities.supports_external_host_download) {
                         DStorageFileOpenOption open_option{};
                         open_option.access = DStorageFileAccess::ReadWrite;
                         open_option.bypass_os_cache = opt.cache_mode == CacheMode::Bypass;
-                        auto file = ext->open_file(state.path.string(), open_option);
+                        auto file = ext->open_dstorage_file(state.path.string(), open_option);
                         if (!file) {
                             LUISA_WARNING("Cannot open \"{}\" as a ReadWrite DStorage file.",
                                           state.path.string());
@@ -3755,7 +3755,7 @@ if (!capabilities.supports_external_host_download) {
                     open_option.access = DStorageFileAccess::ReadWrite;
                     open_option.bypass_os_cache = opt.cache_mode == CacheMode::Bypass;
                     open_option.growth_quantum_bytes = opt.growth_quantum_mb * kMiB;
-                    auto file = ext->open_file(state.path.string(), open_option);
+                    auto file = ext->open_dstorage_file(state.path.string(), open_option);
                     if (!file) {
                         LUISA_WARNING("Cannot open \"{}\" as a ReadWrite DStorage file.",
                                       state.path.string());
@@ -3772,7 +3772,7 @@ if (!capabilities.supports_external_host_download) {
                 }
                 case DlKind::OwnedHost: {
                     if (!state.owned) {
-                        auto owned = ext->allocate_host_memory(
+                        auto owned = ext->allocate_dstorage_host_memory(
                             workload.total_bytes + dl_guard_bytes,
                             DStorageHostMemoryOption{.usage = DStorageHostMemoryUsage::Download});
                         if (!owned) {
@@ -3813,7 +3813,7 @@ if (!capabilities.supports_external_host_download) {
                                           workload.total_bytes + dl_guard_bytes);
                             return false;
                         }
-                        auto pinned = ext->pin_memory(state.pinned->data(),
+                        auto pinned = ext->pin_dstorage_memory(state.pinned->data(),
                                                       state.pinned->size());
                         if (!pinned) {
                             LUISA_WARNING("Cannot pin the {} byte(s) download destination.",
@@ -3882,7 +3882,7 @@ if (!capabilities.supports_external_host_download) {
                 // measure one request per submission.
                 lists.reserve(workload.ops.size());
                 for (auto const &op : workload.ops) {
-                    CommandList list;
+                    DStorageCommandList list;
                     list.reserve(1u, 0u);
                     list << make_command(op);
                     lists.emplace_back(std::move(list));
@@ -3929,11 +3929,11 @@ if (!capabilities.supports_external_host_download) {
                             break;
                     }
                 }
-                CommandList list;
+                DStorageCommandList list;
                 list << builder.build();
                 lists.emplace_back(std::move(list));
             } else {
-                CommandList list;
+                DStorageCommandList list;
                 list.reserve(workload.ops.size(), 0u);
                 for (auto const &op : workload.ops) { list << make_command(op); }
                 lists.emplace_back(std::move(list));
@@ -4226,8 +4226,8 @@ if (!capabilities.supports_external_host_download) {
             // Counter baseline of this workload: sampled before its cold-first round,
             // so the row exports this case's activity only (not the shared download
             // stream's process-lifetime total).
-            auto const counter_info_before = ext->query_stream_info(dl_stream);
-            luisa::vector<CommandList> lists;
+            auto const counter_info_before = dl_stream.query_info();
+            luisa::vector<DStorageCommandList> lists;
             luisa::vector<double> samples;
             samples.reserve(opt.rounds);
             std::vector<double> latency_samples;
@@ -4244,7 +4244,7 @@ if (!capabilities.supports_external_host_download) {
             // timed rounds (0 for a host destination, which has no file).
             auto committed_size = [&]() noexcept -> size_t {
                 if (!state.file) { return 0u; }
-                return ext->query_file_info(*state.file).committed_logical_size;
+                return ext->query_dstorage_file_info(*state.file).committed_logical_size;
             };
             auto committed_before = size_t{0u};
             auto committed_after = size_t{0u};
@@ -4290,7 +4290,7 @@ if (!capabilities.supports_external_host_download) {
                         wait_ms += wait_clock.toc();
                         // Close the per-request sample before the queue query.
                         if (timed) { latency_samples.push_back(request_clock.toc()); }
-                        peak.sample(ext->query_queue_status(dl_stream));
+                        peak.sample(dl_stream.query_queue_status());
                     }
                 } else {
                     for (auto &list : lists) {
@@ -4298,7 +4298,7 @@ if (!capabilities.supports_external_host_download) {
                         submit_clock.tic();
                         dl_stream << list.commit();
                         submit_ms += submit_clock.toc();
-                        peak.sample(ext->query_queue_status(dl_stream));
+                        peak.sample(dl_stream.query_queue_status());
                         Clock wait_clock;
                         wait_clock.tic();
                         dl_stream << synchronize();
@@ -4379,13 +4379,13 @@ if (!capabilities.supports_external_host_download) {
             // leak into `counter_d2h_bytes` / `counter_bytes_written` /
             // `counter_commands` (it used to add one whole payload at the default
             // round count).
-            auto const counter_info_after = ext->query_stream_info(dl_stream);
+            auto const counter_info_after = dl_stream.query_info();
             auto stats = summarize(std::move(samples));
             auto const percentiles = dstorage_bench::latency_percentiles(
                 std::vector<double>{latency_samples.begin(), latency_samples.end()});
             // Final backlog of the download stream, sampled once the last timed round
             // retired.  A value, never a duration.
-            auto const final_status = ext->query_queue_status(dl_stream);
+            auto const final_status = dl_stream.query_queue_status();
             // ---- fresh sentinel replay after the timing -------------------
             // The destination is reset to its documented initial state and the
             // workload is submitted once more *off the clock*; verification then uses
@@ -4406,7 +4406,7 @@ if (!capabilities.supports_external_host_download) {
             // refuses a second open of such a file), and every `DStorageFile` is safe
             // to destroy once the stream synchronized.
             auto has_file_info = state.file != nullptr;
-            auto file_info = has_file_info ? ext->query_file_info(*state.file)
+            auto file_info = has_file_info ? ext->query_dstorage_file_info(*state.file)
                                            : DStorageFileInfo{};
             // True when the per-file route report contradicts the requested route
             // without a direct-I/O proof: such a row cannot claim its route.
@@ -4903,7 +4903,7 @@ if (!capabilities.supports_external_host_download) {
                 RefRing ring;
                 ring.slots.reserve(ref_slots);
                 for (auto i = size_t{0u}; i < ref_slots; i++) {
-                    auto slot = ext->allocate_host_memory(
+                    auto slot = ext->allocate_dstorage_host_memory(
                         slot_bytes, DStorageHostMemoryOption{.usage = DStorageHostMemoryUsage::Download});
                     if (!slot) {
                         LUISA_WARNING("Cannot allocate reference slot {} ({} byte(s)).",

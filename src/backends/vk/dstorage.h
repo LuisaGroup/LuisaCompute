@@ -10,13 +10,15 @@
 #include <luisa/core/spin_mutex.h>
 #include <luisa/core/stl/functional.h>
 #include <luisa/core/stl/vector.h>
-#include <luisa/backends/ext/dstorage_ext_interface.h>
-#include <luisa/backends/ext/dstorage_cmd.h>
+#include <luisa/runtime/rhi/dstorage.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
+#include <luisa/runtime/dstorage_command_list.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
 /// The shared, backend-independent write planner/validator (`DStorageWritePlan`,
 /// `dstorage_plan_write`, `DStorageWriteReservationCursor`).  The Vulkan download
 /// engine plans every request through it instead of re-deriving the destination
 /// arithmetic, so a request is rejected here exactly like on CUDA/DX.
-#include <luisa/backends/ext/dstorage_write_plan.h>
+#include <luisa/runtime/rhi/dstorage_write_plan.h>
 #include "device.h"
 // `CustomStream` uses the complete `lc::vk::Stream`/`Event` types (the internal
 // COPY stream is signalled/waited through them), not just the forward
@@ -28,11 +30,11 @@
 
 namespace lc::vk {
 
-class VkDStorageExt;
+class VkDStorageState;
 
 /// File-local copy-engine types.  The engine itself (worker threads, job
 /// publication, wake-up protocol) is entirely inside
-/// `src/backends/vk/dstorage_ext.cpp`; only the plain task record has to be
+/// `src/backends/vk/dstorage.cpp`; only the plain task record has to be
 /// visible here, because `VkDStorageStream` batches its host copies in a
 /// `luisa::vector<StagingCopyTask>`.
 namespace vk_dstorage_detail {
@@ -87,7 +89,7 @@ public:
 };
 }// namespace vk_dstorage_detail
 
-/// A host range registered through `DStorageExt::pin_host_memory()`.
+/// A host range registered through `Device::pin_dstorage_memory()`.
 ///
 /// The handle the extension hands out is the address of one of these objects, so
 /// resolving a request is a single pointer dereference - no per-request hash-map
@@ -385,7 +387,7 @@ public:
 ///   dispatched on a lazily created `StreamTag::COPY` stream.  The same stream
 ///   serves texture uploads, `signal()` and `set_log_callback()` in both modes,
 ///   because those need the backend's full command/binding machinery.
-class VkDStorageStream final : public CustomStream {
+class VkDStorageStream final {
 public:
     /// Upper bound of slots in the pipelined staging ring.  The *actual* count is
     /// `_ring_slot_count`, derived from the staging budget and the slot size (see
@@ -835,10 +837,10 @@ private:
 
     Device *_device{nullptr};
     /// Back-pointer to the owning extension, cleared by
-    /// `VkDStorageExt::~VkDStorageExt` through `detach_ext()`.  Atomic because
+    /// `VkDStorageState::~VkDStorageState` through `detach_ext()`.  Atomic because
     /// `~VkDStorageStream` reads it before taking any lock (see
-    /// `VkDStorageExt::_streams_mtx` for the lock ordering).
-    std::atomic<VkDStorageExt *> _ext{nullptr};
+    /// `VkDStorageState::_streams_mtx` for the lock ordering).
+    std::atomic<VkDStorageState *> _ext{nullptr};
     /// Guards every piece of per-stream state.  `mutable` so the const
     /// `query_stream_queue_status()` can reap retired work before answering.
     mutable luisa::spin_mutex _mtx;
@@ -1146,7 +1148,7 @@ private:
     /// serial/parallel decision is a single compare.
     size_t _slot_copy_bytes{0u};
     /// Shared with every other DStorage stream of this device (see
-    /// `VkDStorageExt::_copy_pool`), so a device with several streams still owns
+    /// `VkDStorageState::_copy_pool`), so a device with several streams still owns
     /// at most one worker set and the pool always outlives the streams.
     std::shared_ptr<vk_dstorage_detail::CopyWorkerPool> _copy_pool;
     /// Total threads used for one slot's copies, including this stream's thread
@@ -1243,7 +1245,7 @@ luisa::DefaultBlob<> _reusable_file_scratch;
     /// code, so no callback ever runs under the stream lock.
     void _run_download_publish_ops_locked(std::unique_lock<std::mutex> &lk) noexcept;
     /// The whole download `dispatch()` path (direction-checked commands only).
-    void _dispatch_download(CommandList &&list) noexcept;
+    void _dispatch_download(DStorageCommandList &&list) noexcept;
     /// Blocks until every queued stage published and the engine drained; used by
     /// `synchronize()`, `drain_timeline()` and the destructor.
     ///
@@ -1423,15 +1425,15 @@ luisa::DefaultBlob<> _reusable_file_scratch;
 public:
     /// Upload stream (legacy behaviour).
     VkDStorageStream(
-        Device *device, VkDStorageExt *ext, size_t staging_buffer_size,
+        Device *device, VkDStorageState *ext, size_t staging_buffer_size,
         std::shared_ptr<vk_dstorage_detail::CopyWorkerPool> copy_pool) noexcept;
     /// Direction-aware constructor: a `Download` stream allocates the bounded
     /// readback ring described by `option` and keeps the upload staging ring
     /// untouched (it is never filled by a download).
     VkDStorageStream(
-        Device *device, VkDStorageExt *ext, const DStorageStreamOption &option,
+        Device *device, VkDStorageState *ext, const DStorageStreamOption &option,
         std::shared_ptr<vk_dstorage_detail::CopyWorkerPool> copy_pool) noexcept;
-    ~VkDStorageStream() noexcept override;
+    ~VkDStorageStream() noexcept;
     VkDStorageStream(VkDStorageStream const &) noexcept = delete;
     VkDStorageStream(VkDStorageStream &&) noexcept = delete;
 
@@ -1508,18 +1510,18 @@ public:
     /// The effective staging memory mode name ("wc" / "upload" / "cached").
     [[nodiscard]] const char *staging_memory_mode_name() const noexcept { return _staging_mem_name; }
     /// Blocks until the direct timeline drained everything submitted so far.
-    /// `VkDStorageExt` calls this before releasing an imported host range or
+    /// `VkDStorageState` calls this before releasing an imported host range or
     /// mapped file whose VkBuffer may still source an in-flight direct copy.
     void drain_timeline() noexcept;
-    /// Clears the back-pointer to the extension (`~VkDStorageExt`).  After this
+    /// Clears the back-pointer to the extension (`~VkDStorageState`).  After this
     /// the destructor no longer calls `unregister_stream`.
     void detach_ext() noexcept;
 
-    void dispatch(CommandList &&list) noexcept override;
-    void synchronize() noexcept override;
-    void signal(Event *event, uint64_t fence) noexcept override;
-    void wait(Event *event, uint64_t fence) noexcept override;
-    void set_log_callback(const DeviceInterface::StreamLogCallback &callback) noexcept override;
+    void dispatch(DStorageCommandList &&list) noexcept;
+    void synchronize() noexcept;
+    void signal(Event *event, uint64_t fence) noexcept;
+    void wait(Event *event, uint64_t fence) noexcept;
+    void set_log_callback(const DeviceInterface::StreamLogCallback &callback) noexcept;
 
     // ---- Phase 3: error reporting & flow control --------------------------
     /// Install (or clear, with a null callback) the asynchronous error handler.
@@ -1540,7 +1542,7 @@ public:
     [[nodiscard]] DStorageQueueStatus query_status() const noexcept;
 };
 
-/// Vulkan `DStorageExt`: a host-staged fallback (no native DirectStorage).
+/// Vulkan direct storage: a host-staged fallback (no native DirectStorage).
 ///
 /// Supported:
 ///   * file- and pinned-memory-sourced reads into buffers, textures and raw
@@ -1548,7 +1550,14 @@ public:
 ///   * `Compression::None` only (`supports_compression` reports exactly that).
 /// Not supported (reported, never silently ignored): compressed reads, sparse
 /// destinations and custom decompression queues.
-class VkDStorageExt final : public DStorageExt {
+class VkDStorageState final {
+  public:
+      using Compression = DStorageCompression;
+      using CompressionQuality = DStorageCompressionQuality;
+      using FileCreationInfo = DStorageFileCreationInfo;
+      using PinnedMemoryInfo = DStoragePinnedMemoryInfo;
+      using HostMemoryInfo = DStorageHostMemoryInfo;
+
     Device *_device{nullptr};
     /// Guards the lazy creation of `_copy_pool`: `create_stream_handle` may be called
     /// from several threads at once, and the pool is device-wide.
@@ -1576,53 +1585,53 @@ class VkDStorageExt final : public DStorageExt {
     uint32_t _configured_io_threads{0u};
 
 public:
-    explicit VkDStorageExt(Device *device) noexcept : _device{device} {}
-    ~VkDStorageExt() noexcept;
+    explicit VkDStorageState(Device *device) noexcept : _device{device} {}
+    ~VkDStorageState() noexcept;
 
-protected:
-    [[nodiscard]] DeviceInterface *device() const noexcept override { return _device; }
-    [[nodiscard]] ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept override;
-    [[nodiscard]] bool configure(const DStorageConfig &config) noexcept override;
-    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept override;
-    [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path) noexcept override;
+public:
+    [[nodiscard]] DeviceInterface *device() const noexcept { return _device; }
+    [[nodiscard]] ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept;
+    [[nodiscard]] bool configure(const DStorageConfig &config) noexcept;
+    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept;
+    [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path) noexcept;
     [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path,
-                                                   const DStorageFileOpenOption &option) noexcept override;
+                                                   const DStorageFileOpenOption &option) noexcept;
     [[nodiscard]] FileCreationInfo create_file_handle(
         luisa::string_view path, size_t initial_size_bytes,
-        const DStorageFileCreateOption &option) noexcept override;
-    void close_file_handle(uint64_t handle) noexcept override;
-    [[nodiscard]] PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept override;
+        const DStorageFileCreateOption &option) noexcept;
+    void close_file_handle(uint64_t handle) noexcept;
+    [[nodiscard]] PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept;
     /// Usage-aware pin: a mutable (`Bidirectional`) range is a legal download
     /// destination and is imported with both transfer usages, a `Upload`-only range
     /// keeps the read-only import of the legacy entry point.
     [[nodiscard]] PinnedMemoryInfo pin_host_memory(
         void *ptr, size_t size_bytes,
-        DStorageHostMemoryUsage usage) noexcept override;
-    void unpin_host_memory(uint64_t handle) noexcept override;
+        DStorageHostMemoryUsage usage) noexcept;
+    void unpin_host_memory(uint64_t handle) noexcept;
     [[nodiscard]] HostMemoryInfo allocate_host_memory_handle(size_t size_bytes,
-                                                             const DStorageHostMemoryOption &option) noexcept override;
-    void free_host_memory_handle(uint64_t handle) noexcept override;
+                                                             const DStorageHostMemoryOption &option) noexcept;
+    void free_host_memory_handle(uint64_t handle) noexcept;
     // ---- Phase 3: asynchronous errors & flow control ----------------------
     // The handle of a DStorage stream is the `VkDStorageStream` itself (see
     // `create_stream_handle`), so every one of these is one cast plus a forward.
     void set_stream_error_callback(uint64_t stream_handle,
-                                   DStorageErrorCallback callback) noexcept override;
+                                   DStorageErrorCallback callback) noexcept;
     [[nodiscard]] DStorageErrorRecord poll_stream_last_error(
-        uint64_t stream_handle) noexcept override;
+        uint64_t stream_handle) noexcept;
     void cancel_stream_requests(uint64_t stream_handle,
-                                uint64_t mask, uint64_t value) noexcept override;
+                                uint64_t mask, uint64_t value) noexcept;
     [[nodiscard]] DStorageQueueStatus query_stream_queue_status(
-        uint64_t stream_handle) const noexcept override;
+        uint64_t stream_handle) const noexcept;
     /// Route of one direct-storage stream: direction plus the effective download ring
     /// geometry.  Native registration is reported honestly (`false`) because Vulkan
     /// has no native file engine.
     [[nodiscard]] DStorageStreamInfo query_stream_info_handle(
-        uint64_t stream_handle) const noexcept override;
+        uint64_t stream_handle) const noexcept;
     /// Route of one file handle: granted access, selected per-direction modes,
     /// hardware-direct proof (never claimed) and the alignments this backend
     /// actually requires.
     [[nodiscard]] DStorageFileInfo query_file_info_handle(
-        uint64_t file_handle) const noexcept override;
+        uint64_t file_handle) const noexcept;
 
 public:
     /// Size of the host range the opaque `handle` refers to (0 for a null
@@ -1636,7 +1645,7 @@ public:
     /// before an imported host range or mapped file is released, because its
     /// VkBuffer may still be the source of an in-flight direct copy.
     void drain_all_stream_timelines() noexcept;
-[[nodiscard]] bool supports_compression(Compression algorithm) const noexcept override {
+[[nodiscard]] bool supports_compression(Compression algorithm) const noexcept {
             // `GDeflate` is decoded (and encoded) by the shared Microsoft-compatible
             // CPU codec, so the fallback is binary compatible with `dstorage.dll` in
             // both directions.
@@ -1645,14 +1654,14 @@ public:
         }
 void compress(const void *data, size_t size_bytes,
             Compression algorithm, CompressionQuality quality,
-            luisa::vector<std::byte> &result) noexcept override;
+            luisa::vector<std::byte> &result) noexcept;
         /// `None` and `GDeflate` both get a zero-allocation compressor: the
         /// caller's buffer is written directly by the shared CPU codec, so a
         /// repeated compression loop neither allocates nor takes a lock.
         [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_compressor(
             Compression algorithm,
             CompressionQuality quality = CompressionQuality::Default,
-            uint32_t threads = 0u) noexcept override;
+            uint32_t threads = 0u) noexcept;
         };
 
 }// namespace lc::vk

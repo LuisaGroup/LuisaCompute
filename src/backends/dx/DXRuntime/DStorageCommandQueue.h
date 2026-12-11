@@ -8,7 +8,8 @@
 #include <DXRuntime/DxPtr.h>
 #include <DXApi/CmdQueueBase.h>
 #include <luisa/runtime/command_list.h>
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/dstorage_command_list.h>
+#include <luisa/runtime/rhi/dstorage.h>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -23,12 +24,12 @@ namespace lc::dx {
 using namespace luisa::compute;
 
 class LCEvent;
-class DStorageExtImpl;
+class DxDStorageState;
 
 class DStorageFileImpl : public vstd::IOperatorNewBase {
 private:
     /// Intrusive reference count.  The frontend `DStorageFile` owns one
-    /// reference (given up by `DStorageExtImpl::close_file_handle`), and every
+    /// reference (given up by `DxDStorageState::close_file_handle`), and every
     /// submission that reads the file retains one more until its native queue
     /// fence retires it (see `DStorageCommandQueue::RetiredFile`).  The
     /// `IDStorageFile` - and therefore the Windows file handle - is released
@@ -52,7 +53,7 @@ public:
     DStorageFileAccess access{DStorageFileAccess::ReadOnly};
     /// Owning extension (used to open the DirectStorage read handle of a
     /// `ReadWrite` file lazily).  Set by the factory that creates the handle.
-    DStorageExtImpl *owner{nullptr};
+    DxDStorageState *owner{nullptr};
     /// Native error code of the last failed positional read/write/metadata call.
     mutable std::atomic_uint32_t last_error{0u};
     /// Bytes a failing positional write still accepted (short write diagnostics).
@@ -88,6 +89,15 @@ public:
     size_t reserved_frontier{0u};
     std::atomic<size_t> committed_frontier{0u};
     luisa::vector<GrowthEntry> pending_growth;
+    /// Growth commits whose receipt publication is deferred to the *publication
+    /// tail* of the record that owns them (`publish_ready_receipts`, called by the
+    /// download engine from `finalize`).  `complete_growth` runs on an I/O worker,
+    /// i.e. before the stream can retire the request's queue accounting, so
+    /// publishing the completion token there would let a caller observe
+    /// `receipt->complete()` while `query_queue_status().pending_requests` still
+    /// counts the request.  Guarded by `growth_mtx`; the entries are appended in
+    /// commit order, so the publication keeps it.
+    luisa::vector<GrowthEntry> ready_receipts;
     uint64_t next_growth_sequence{0u};
     uint64_t next_commit_sequence{0u};
     std::atomic_bool growth_failed{false};
@@ -114,9 +124,13 @@ public:
     /// Test-only per-file completion delay: every write completion of this file
     /// is held back by this many milliseconds (see `configure_io_hooks`).
     uint32_t io_delay_ms{0u};
-    /// One delayed completion at a time per file, so an injected delay cannot
-    /// occupy the whole worker pool with one file's completions.
-    std::atomic_bool io_delay_active{false};
+    /// Serialises the injected delay: every write completion of this file is
+    /// held back (in turn), so a chunked request really stays pending instead of
+    /// letting a concurrent completion skip the delay.  The gate is a mutex, not
+    /// an atomic flag, because a *skipped* delay made the "still pending" rows
+    /// timing-dependent: with N chunks in flight only one paid the sleep and the
+    /// others published immediately.
+    std::mutex io_delay_mtx;
     /// Guards `io_service`/`io_delay_ms` initialisation.
     std::mutex assoc_mtx;
     /// Ordered job queue of this handle: `PrepareCapacity`/`ZeroFill`/`Flush`/
@@ -185,6 +199,10 @@ public:
         luisa::shared_ptr<DStorageFileControl> control,
         luisa::shared_ptr<DStorageAppendReceipt> receipt) noexcept;
     void complete_growth(uint64_t sequence) noexcept;
+    /// Publish (in commit order) every growth receipt whose commit finished but
+    /// whose publication was deferred.  Called from the download engine's
+    /// publication tail, after the request's queue accounting was retired.
+    void publish_ready_receipts() noexcept;
     void report_growth_failure() noexcept;
     void growth_snapshot(size_t &committed_size_bytes,
                          size_t &reserved_size_bytes,
@@ -281,7 +299,7 @@ class DStorageCommandQueue : public CmdQueueBase {
     mutable luisa::spin_mutex exec_mtx;
     // `option.source == AnySource` creates both queues; otherwise exactly one
     // of them is created and requests of the wrong source type are rejected.
-    DStorageExtImpl *_ext{nullptr};
+    DxDStorageState *_ext{nullptr};
     ComPtr<IDStorageQueue2> _file_queue;
     ComPtr<IDStorageQueue2> _memory_queue;
     ComPtr<IDStorageQueue3> _file_queue3;
@@ -455,7 +473,7 @@ public:
     /// `queue_capacity` its depth (0 = `DSTORAGE_MAX_QUEUE_CAPACITY`; an explicit
     /// value is clamped to
     /// [`DSTORAGE_MIN_QUEUE_CAPACITY`, `DSTORAGE_MAX_QUEUE_CAPACITY`]).
-    DStorageCommandQueue(DStorageExtImpl *ext,
+    DStorageCommandQueue(DxDStorageState *ext,
                          IDStorageFactory *factory,
                          Device *device,
                          luisa::compute::DStorageStreamSource source,
@@ -465,7 +483,7 @@ public:
     /// Download-stream constructor: no `IDStorageFactory` (and therefore no
     /// `dstorage.dll`, no `IDStorageQueue` and no process-global staging
     /// configuration) is touched.  `option.type` must be `Download`.
-    DStorageCommandQueue(DStorageExtImpl *ext, Device *device,
+    DStorageCommandQueue(DxDStorageState *ext, Device *device,
                          const luisa::compute::DStorageStreamOption &option,
                          const luisa::compute::DStorageConfig &config) noexcept;
     [[nodiscard]] bool is_download() const noexcept {
@@ -488,7 +506,7 @@ public:
     /// this stream still has in flight.
     [[nodiscard]] luisa::compute::DStorageQueueStatus query_status() const noexcept;
     uint64_t Execute(
-        vstd::span<const luisa::unique_ptr<luisa::compute::Command>> commands,
+        const luisa::vector<luisa::compute::DStorageCommand> &commands,
         luisa::vector<luisa::move_only_function<void()>> &&funcs);
     void Complete(uint64_t fence);
     void Complete();

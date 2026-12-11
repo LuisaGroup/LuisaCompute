@@ -1,6 +1,6 @@
 // Direct-storage integration test.
 //
-// Covers the public DStorageExt surface on the backends that implement it
+// Covers the public direct-storage surface on the backends that implement it
 // (real DirectStorage on DX, the host-staged fallback on VK, mapped files on
 // CUDA / MTLIO on Metal):
 //
@@ -48,7 +48,7 @@
 #include <luisa/dsl/syntax.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/filesystem.h>
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/runtime/dstorage.h>
 
 using namespace luisa;
 using namespace luisa::compute;
@@ -290,12 +290,12 @@ struct LayoutTextureSource {
 
 /// Child mode: a read with a codec the backend does not implement (LZMA) must be
     /// rejected (fail-closed), so this must never return normally.
-void run_negative_case(Device &device, DStorageExt &ext) noexcept {
+void run_negative_case(Device &device) noexcept {
     auto path = write_file("negative_compressed.bin", make_pattern(4096u));
-    auto file = ext.open_file(path.string());
+    auto file = device.open_dstorage_file(path.string());
     if (!file) { LUISA_ERROR("negative case: could not open its input file."); }
     auto image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(8u, 8u));
-    auto stream = ext.create_stream();
+    auto stream = device.create_dstorage_stream();
     LUISA_INFO("negative case: dispatching a compressed read that must be rejected.");
 stream << file.copy_to(image, DStorageCompression::LZMA) << synchronize();
     LUISA_ERROR("negative case: the unsupported-codec read was accepted, but it must be rejected.");
@@ -419,16 +419,16 @@ bool g_skip_event_sync = false;
 void test_dstorage(Device &device, luisa::string_view requested_backend,
                    bool validation_enabled) {
 
-    auto *ext = device.extension<DStorageExt>();
+    auto *ext = &device;
     if (ext == nullptr) {
-        LUISA_INFO("Skipping direct-storage test: backend '{}' does not provide DStorageExt.",
+        LUISA_INFO("Skipping direct-storage test: backend '{}' has no direct storage.",
                    device.backend_name());
         return;
     }
 
     // ---- 1. discovery ------------------------------------------------------
-    auto supports_none = ext->supports_compression(DStorageCompression::None);
-    auto supports_gdeflate = ext->supports_compression(DStorageCompression::GDeflate);
+    auto supports_none = ext->supports_dstorage_compression(DStorageCompression::None);
+    auto supports_gdeflate = ext->supports_dstorage_compression(DStorageCompression::GDeflate);
     LUISA_INFO("DStorage on '{}': supports_compression(None) = {}, supports_compression(GDeflate) = {}.",
                device.backend_name(), supports_none, supports_gdeflate);
     expect(supports_none) << "DStorageCompression::None must always be supported";
@@ -442,7 +442,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         LUISA_INFO("CUDA was built without nvCOMP; GDeflate cases will be skipped.");
     }
     // No backend implements LZMA, so it must be reported as unsupported...
-    expect(!ext->supports_compression(DStorageCompression::LZMA))
+    expect(!ext->supports_dstorage_compression(DStorageCompression::LZMA))
         << "no backend implements DStorageCompression::LZMA";
     if (requested_backend == "vk") {
         // ...and dispatching it must fail closed instead of producing garbage.
@@ -461,9 +461,9 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         config.supports_hdd = false;
         config.io_threads = 0u;
         config.disable_gpu_decompression = false;
-        expect(ext->configure(config))
+        expect(ext->configure_dstorage(config))
             << "configure() before the first stream must be accepted";
-        caps = ext->query_capabilities();
+        caps = ext->query_dstorage_capabilities();
         LUISA_INFO("DStorage capabilities on '{}': compressions = 0x{:x}, "
                    "staging = {}, max_compressed = {}, max_queue = {}, "
                    "file_align = {}, host_align = {}, row_pitch = {}, "
@@ -506,7 +506,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             // silently applying.
             DStorageConfig conflicting;
             conflicting.staging_buffer_size = kStagingBufferSize / 2u;
-            expect(!ext->configure(conflicting))
+            expect(!ext->configure_dstorage(conflicting))
                 << "a conflicting DX re-configuration must be rejected";
         } else {
             expect(!caps.hardware_direct_io)
@@ -532,7 +532,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     DStorageStreamOption option;
     option.source = DStorageStreamSource::AnySource;
     option.staging_buffer_size = kStagingBufferSize;
-    auto dstream = ext->create_stream(option);
+    auto dstream = ext->create_dstorage_stream(option);
     if (!dstream) {
         LUISA_INFO("Skipping direct-storage test: backend '{}' could not create a "
                    "DStorage stream (the DirectStorage runtime may be missing).",
@@ -541,17 +541,17 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     }
 
     {
-        auto missing = ext->open_file((temp_root() / "does_not_exist.bin").string());
+        auto missing = ext->open_dstorage_file((temp_root() / "does_not_exist.bin").string());
         expect(!missing) << "opening a missing path must produce an invalid DStorageFile";
     }
 
     {
         auto probe_size = kStagingBufferSize * 3u + 12345u;
         auto probe_path = write_file("big_probe.bin", make_pattern(probe_size));
-        auto probe_file = ext->open_file(probe_path.string());
+        auto probe_file = ext->open_dstorage_file(probe_path.string());
     }
     auto basic_path = write_file("basic.bin", make_pattern(4096u));
-    auto basic_file = ext->open_file(basic_path.string());
+    auto basic_file = ext->open_dstorage_file(basic_path.string());
     expect(static_cast<bool>(basic_file)) << "opening an existing file must succeed";
     expect(basic_file.size_bytes() == 4096u) << "size_bytes() must round-trip";
     // Zero-length views at (and fractions of) the end of the file are legal.
@@ -559,7 +559,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     expect(basic_file.view().subview(0u, 0u).size_bytes() == 0u);
     expect(basic_file.view(1024u, 2048u).size_bytes() == 2048u);
     {
-        auto reopened = ext->open_file(basic_path.string());
+        auto reopened = ext->open_dstorage_file(basic_path.string());
         expect(static_cast<bool>(reopened)) << "opening the same file twice must succeed";
     }
 
@@ -588,7 +588,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             expect(std::filesystem::is_regular_file(utf8_path))
                 << "the non-ASCII test file must have been created";
             {
-                auto file = ext->open_file(utf8_name);
+                auto file = ext->open_dstorage_file(utf8_name);
                 expect(static_cast<bool>(file))
                     << "a non-ASCII UTF-8 path must open (UTF-8 -> UTF-16 conversion)";
                 if (file) {
@@ -644,7 +644,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         // Above the staging buffer size: the copy must be split transparently.
         auto big_size = kStagingBufferSize * 3u + 12345u;
         auto big_path = write_file("big.bin", make_pattern(big_size));
-        auto big_file = ext->open_file(big_path.string());
+        auto big_file = ext->open_dstorage_file(big_path.string());
         expect(static_cast<bool>(big_file));
         expect(big_file.size_bytes() == big_size);
         auto buffer = device.create_buffer<uint8_t>(big_size);
@@ -659,7 +659,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         constexpr uint32_t w = 1024u, h = 1024u;
         auto source = make_texture_source(PixelStorage::BYTE4, uint3{w, h, 1u});
         auto path = write_file("image2d.bin", source.padded);
-        auto file = ext->open_file(path.string());
+        auto file = ext->open_dstorage_file(path.string());
         expect(static_cast<bool>(file));
         auto image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(w, h));
         dstream << file.copy_to(image) << synchronize();
@@ -675,7 +675,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         auto source = make_texture_source(PixelStorage::BYTE4, uint3{w, h, 1u});
         expect(source.padded.size() == 512u * h) << "the padded layout must pad every row to 256 bytes";
         auto path = write_file("image2d_padded.bin", source.padded);
-        auto file = ext->open_file(path.string());
+        auto file = ext->open_dstorage_file(path.string());
         auto image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(w, h));
         dstream << file.copy_to(image) << synchronize();
         auto got = readback_image(compute_stream, image);
@@ -692,7 +692,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         compute_stream << image.copy_from(luisa::span{zeros}) << synchronize();
         auto region = make_texture_source(PixelStorage::BYTE4, uint3{64u, 48u, 1u});
         auto path = write_file("image2d_sub.bin", region.padded);
-        auto file = ext->open_file(path.string());
+        auto file = ext->open_dstorage_file(path.string());
         dstream << file.view().copy_to(image, make_uint2(32u, 16u), make_uint2(64u, 48u), 0u) << synchronize();
         auto got = readback_image(compute_stream, image);
         auto expected = luisa::vector<uint8_t>(w * h * 4u, 0u);
@@ -706,7 +706,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         // level only.
         auto mip_source = make_texture_source(PixelStorage::BYTE4, uint3{128u, 128u, 1u});
         auto mip_path = write_file("image2d_mip1.bin", mip_source.padded);
-        auto mip_file = ext->open_file(mip_path.string());
+        auto mip_file = ext->open_dstorage_file(mip_path.string());
         auto mip_image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(w, h), 2u);
         dstream << mip_file.copy_to(mip_image.view(1u)) << synchronize();
         auto mip_got = readback_image_level(compute_stream, mip_image, 1u);
@@ -722,7 +722,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         compute_stream << sub_image.view(1u).copy_from(luisa::span{mip_zeros}) << synchronize();
         auto sub_region = make_texture_source(PixelStorage::BYTE4, uint3{64u, 48u, 1u});
         auto sub_path = write_file("image2d_mip1_sub.bin", sub_region.padded);
-        auto sub_file = ext->open_file(sub_path.string());
+        auto sub_file = ext->open_dstorage_file(sub_path.string());
         dstream << sub_file.copy_to(sub_image, make_uint2(32u, 16u), make_uint2(64u, 48u), 1u) << synchronize();
         auto sub_got = readback_image_level(compute_stream, sub_image, 1u);
         auto sub_expected = mip_zeros;
@@ -775,7 +775,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             auto name = luisa::format("bc_{}x{}_{}.bin", c.width, c.height,
                                       luisa::to_underlying(c.storage));
             auto path = write_file(name, source.padded);
-            auto file = ext->open_file(path.string());
+            auto file = ext->open_dstorage_file(path.string());
             expect(static_cast<bool>(file));
             auto image = device.create_image<float>(c.storage, make_uint2(c.width, c.height));
             dstream << file.copy_to(image) << synchronize();
@@ -800,7 +800,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             compute_stream << image.copy_from(luisa::span{zeros}) << synchronize();
             auto region = make_block_texture_source(PixelStorage::BC7, make_uint2(32u, 32u));
             auto path = write_file("bc7_sub_region.bin", region.padded);
-            auto file = ext->open_file(path.string());
+            auto file = ext->open_dstorage_file(path.string());
             dstream << file.copy_to(image, make_uint2(16u, 16u),
                                     make_uint2(32u, 32u), 0u)
                     << synchronize();
@@ -825,7 +825,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         // 512 * 64 * 40 = 1.25 MiB -> split across a 1 MiB staging buffer.
         expect(source.padded.size() > kStagingBufferSize) << "the volume case must exercise splitting";
         auto path = write_file("volume3d.bin", source.padded);
-        auto file = ext->open_file(path.string());
+        auto file = ext->open_dstorage_file(path.string());
         expect(static_cast<bool>(file));
         auto volume = device.create_volume<float>(PixelStorage::BYTE4, make_uint3(w, h, d));
         dstream << file.copy_to(volume) << synchronize();
@@ -837,8 +837,8 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     {
         // A `DStorageFileView` is non-owning, so it may die before the transfer
         // completes; the file itself must outlive its pending reads (see the
-        // lifetime contract in dstorage_ext_interface.h).
-        auto file = ext->open_file(basic_path.string());
+        // lifetime contract in luisa/runtime/rhi/device_interface.h).
+        auto file = ext->open_dstorage_file(basic_path.string());
         expect(static_cast<bool>(file));
         auto buffer = device.create_buffer<uint8_t>(1024u);
         {
@@ -860,7 +860,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     // ---- 6. pinned host memory --------------------------------------------
     {
         auto host = make_pattern(kStagingBufferSize + 4096u);
-        auto pinned = ext->pin_memory(host.data(), host.size());
+        auto pinned = ext->pin_dstorage_memory(host.data(), host.size());
         expect(static_cast<bool>(pinned)) << "pin_memory must succeed for a valid range";
         {
             auto buffer = device.create_buffer<uint8_t>(host.size());
@@ -889,7 +889,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         // const_cast-ing at the call site.
         auto host = make_pattern(8192u, 0x0f0f0f0fu);
         auto const_bytes = luisa::span<const uint8_t>{host.data(), host.size()};
-        auto pinned = ext->pin_memory(const_bytes.data(), const_bytes.size());
+        auto pinned = ext->pin_dstorage_memory(const_bytes.data(), const_bytes.size());
         expect(static_cast<bool>(pinned))
             << "pin_memory(const void *, size_t) must accept a read-only range";
         auto buffer = device.create_buffer<uint8_t>(host.size());
@@ -899,11 +899,11 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     }
     {
         // Source-specific streams still accept their own source type.
-        auto memory_stream = ext->create_stream(
+        auto memory_stream = ext->create_dstorage_stream(
             DStorageStreamOption{DStorageStreamSource::MemorySource, kStagingBufferSize});
         expect(static_cast<bool>(memory_stream));
         auto host = make_pattern(4096u);
-        auto pinned = ext->pin_memory(host.data(), host.size());
+        auto pinned = ext->pin_dstorage_memory(host.data(), host.size());
         auto buffer = device.create_buffer<uint8_t>(4096u);
         memory_stream << pinned.copy_to(buffer) << synchronize();
         auto got = readback_buffer(compute_stream, buffer);
@@ -913,7 +913,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     // ---- 7. AnySource stream: both source kinds in one queue ---------------
     {
         auto host = make_pattern(2048u);
-        auto pinned = ext->pin_memory(host.data(), host.size());
+        auto pinned = ext->pin_dstorage_memory(host.data(), host.size());
         auto from_file = device.create_buffer<uint8_t>(4096u);
         auto from_memory = device.create_buffer<uint8_t>(2048u);
         dstream << basic_file.copy_to(from_file)
@@ -938,8 +938,8 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         auto file_pattern = make_pattern(kBytes, 0x1234abcdu);
         auto memory_pattern = make_pattern(kBytes, 0x5678ef01u);
         auto waw_path = write_file("waw_file.bin", file_pattern);
-        auto file = ext->open_file(waw_path.string());
-        auto pinned = ext->pin_memory(memory_pattern.data(), memory_pattern.size());
+        auto file = ext->open_dstorage_file(waw_path.string());
+        auto pinned = ext->pin_dstorage_memory(memory_pattern.data(), memory_pattern.size());
         expect(static_cast<bool>(file) && static_cast<bool>(pinned));
         auto sentinel = luisa::vector<uint8_t>(kBytes, 0x77u);
         // Reported without aborting so one failure still shows every round count.
@@ -979,14 +979,14 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                 }
                 dstream << synchronize();
             } else {
-                CommandList alternation;
+                DStorageCommandList alternation;
                 alternation.reserve(rounds, 0u);
                 for (uint32_t round = 0u; round < rounds; ++round) {
                     // Even rounds read the file, odd rounds the pinned range.
                     if (round % 2u == 0u) {
-                        alternation.append(file.copy_to(shared));
+                        alternation << file.copy_to(shared);
                     } else {
-                        alternation.append(pinned.copy_to(shared));
+                        alternation << pinned.copy_to(shared);
                     }
                 }
                 dstream << alternation.commit() << synchronize();
@@ -1011,7 +1011,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             << "the compression case must use a non-pitch-aligned width";
         auto source = make_texture_source(PixelStorage::BYTE4, uint3{w, h, 1u});
         luisa::vector<std::byte> compressed;
-        ext->compress(source.padded.data(), source.padded.size(),
+        ext->dstorage_compress(source.padded.data(), source.padded.size(),
                       DStorageCompression::GDeflate,
                       DStorageCompressionQuality::Default, compressed);
         expect(!compressed.empty()) << "compress() must produce output";
@@ -1019,7 +1019,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         auto path = write_file("compressed.gdeflate",
                                luisa::span{reinterpret_cast<const uint8_t *>(compressed.data()),
                                            compressed.size()});
-        auto file = ext->open_file(path.string());
+        auto file = ext->open_dstorage_file(path.string());
         expect(static_cast<bool>(file));
         auto image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(w, h));
         dstream << file.copy_to(image, DStorageCompression::GDeflate) << synchronize();
@@ -1043,7 +1043,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         luisa::vector<std::thread> workers(kWorkers);
         for (size_t i = 0u; i < kWorkers; ++i) {
             workers[i] = std::thread{[&ext, &payload, &outputs, i] {
-                ext->compress(payload.data(), payload.size(),
+                ext->dstorage_compress(payload.data(), payload.size(),
                               DStorageCompression::GDeflate,
                               DStorageCompressionQuality::Default, outputs[i]);
             }};
@@ -1061,7 +1061,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                 luisa::format("concurrent_compress_{}.gdeflate", i),
                 luisa::span{reinterpret_cast<const uint8_t *>(outputs[i].data()),
                             outputs[i].size()});
-            auto file = ext->open_file(path.string());
+            auto file = ext->open_dstorage_file(path.string());
             expect(static_cast<bool>(file));
             auto buffer = device.create_buffer<uint8_t>(kCompressBytes);
             dstream << file.copy_to(buffer, DStorageCompression::GDeflate) << synchronize();
@@ -1114,11 +1114,11 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         auto file_a_path = write_file("event_sync_a.bin", pat_a);
         auto file_b_path = write_file("event_sync_b.bin", pat_b);
         auto file_c_path = write_file("event_sync_c.bin", pat_c);
-        auto file_a = ext->open_file(file_a_path.string());
-        auto file_b = ext->open_file(file_b_path.string());
-        auto file_c = ext->open_file(file_c_path.string());
-        auto pinned_b = ext->pin_memory(pat_b.data(), pat_b.size());
-        auto pinned_d = ext->pin_memory(pat_d.data(), pat_d.size());
+        auto file_a = ext->open_dstorage_file(file_a_path.string());
+        auto file_b = ext->open_dstorage_file(file_b_path.string());
+        auto file_c = ext->open_dstorage_file(file_c_path.string());
+        auto pinned_b = ext->pin_dstorage_memory(pat_b.data(), pat_b.size());
+        auto pinned_d = ext->pin_dstorage_memory(pat_d.data(), pat_d.size());
         expect(static_cast<bool>(file_a) && static_cast<bool>(file_b) && static_cast<bool>(file_c));
         expect(static_cast<bool>(pinned_b) && static_cast<bool>(pinned_d));
 
@@ -1167,24 +1167,34 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             luisa::vector<uint32_t> got_file(kLargeElems);
             luisa::vector<uint32_t> got_mem(kLargeElems);
 
+            LUISA_INFO("9b step 1");
             compute_stream << fill_shader(shared_buf, 0x55555555u, kSpinIters).dispatch(kLargeElems)
                            << evt.signal();
+            LUISA_INFO("9b step 2");
             dstream << evt.wait()
                     << file_a.copy_to(shared_buf)
                     << evt.signal();
+            LUISA_INFO("9b step 3");
             compute_stream << evt.wait()
                            << shared_buf.view().copy_to(out_file_buf.view())
                            << fill_shader(shared_buf, 0xaaaaaaaau, kSpinIters).dispatch(kLargeElems)
                            << evt.signal();
+            LUISA_INFO("9b step 4");
             dstream << evt.wait()
                     << pinned_b.copy_to(shared_buf)
                     << evt.signal();
-            compute_stream << evt.wait()
-                           << shared_buf.view().copy_to(out_mem_buf.view())
-                           << out_file_buf.copy_to(luisa::span{got_file})
-                           << out_mem_buf.copy_to(luisa::span{got_mem})
-                           << synchronize();
-
+            LUISA_INFO("9b step 5a");
+            compute_stream << evt.wait();
+            LUISA_INFO("9b step 5b");
+            compute_stream << shared_buf.view().copy_to(out_mem_buf.view());
+            LUISA_INFO("9b step 5b1");
+            compute_stream << out_file_buf.copy_to(luisa::span{got_file});
+            LUISA_INFO("9b step 5b2");
+            compute_stream << out_mem_buf.copy_to(luisa::span{got_mem});
+            LUISA_INFO("9b step 5b3");
+            compute_stream << synchronize();
+            LUISA_INFO("9b step 5c");
+            LUISA_INFO("9b step 6");
             expect(u32_equal(got_file, bytes_to_u32(pat_a), "event WAW file->buffer"))
                 << "dstream wait (file) must run after compute_stream fill_shader";
             expect(u32_equal(got_mem, bytes_to_u32(pat_b), "event WAW pinned->buffer"))
@@ -1293,7 +1303,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             constexpr uint32_t w = 256u, h = 256u;
             auto tex_src = make_texture_source(PixelStorage::BYTE4, uint3{w, h, 1u});
             auto tex_path = write_file("event_sync_tex.bin", tex_src.padded);
-            auto tex_file = ext->open_file(tex_path.string());
+            auto tex_file = ext->open_dstorage_file(tex_path.string());
             expect(static_cast<bool>(tex_file));
             auto image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(w, h));
             auto sentinel = luisa::vector<uint8_t>(w * h * 4u, 0xeeu);
@@ -1321,12 +1331,12 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             DStorageStreamOption file_opt;
             file_opt.source = DStorageStreamSource::FileSource;
             file_opt.staging_buffer_size = kStagingBufferSize;
-            auto file_stream = ext->create_stream(file_opt);
+            auto file_stream = ext->create_dstorage_stream(file_opt);
 
             DStorageStreamOption mem_opt;
             mem_opt.source = DStorageStreamSource::MemorySource;
             mem_opt.staging_buffer_size = kStagingBufferSize;
-            auto mem_stream = ext->create_stream(mem_opt);
+            auto mem_stream = ext->create_dstorage_stream(mem_opt);
 
             expect(static_cast<bool>(file_stream) && static_cast<bool>(mem_stream));
             auto evt = device.create_event();
@@ -1367,7 +1377,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         static_cast<void>(iteration);
         auto source = make_texture_source(PixelStorage::BYTE4, uint3{256u, 128u, 1u});
         auto path = write_file("repeat.bin", source.padded);
-        auto file = ext->open_file(path.string());
+        auto file = ext->open_dstorage_file(path.string());
         auto buffer = device.create_buffer<uint8_t>(source.padded.size());
         auto image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(256u, 128u));
         dstream << file.copy_to(buffer) << synchronize();
@@ -1388,7 +1398,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             DStorageHostMemoryOption mem_option;
             mem_option.write_combined = write_combined;
             auto payload = make_pattern(kStagingBufferSize, 0x5a5a0001u);
-            auto mem = ext->allocate_host_memory(payload.size(), mem_option);
+            auto mem = ext->allocate_dstorage_host_memory(payload.size(), mem_option);
             if (!mem) {
                 expect(!caps.supports_host_allocation)
                     << "allocate_host_memory() must succeed when the backend reports support";
@@ -1424,7 +1434,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             // file -> raw host memory (the destination side of a read)
             {
                 auto path = write_file("host_memory_dst.bin", make_pattern(4096u, 0x1234u));
-                auto file = ext->open_file(path.string());
+                auto file = ext->open_dstorage_file(path.string());
                 expect(static_cast<bool>(file));
                 std::memset(mem.data(), 0, 4096u);
                 dstream << file.copy_to(mem.data(), 4096u) << synchronize();
@@ -1448,8 +1458,8 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         auto payload_b = make_pattern(kFragmentBytes * 4u, 0xbb000002u);
         auto path_a = write_file("batch_a.bin", payload_a);
         auto path_b = write_file("batch_b.bin", payload_b);
-        auto batch_a = ext->open_file(path_a.string());
-        auto batch_b = ext->open_file(path_b.string());
+        auto batch_a = ext->open_dstorage_file(path_a.string());
+        auto batch_b = ext->open_dstorage_file(path_b.string());
         expect(static_cast<bool>(batch_a) && static_cast<bool>(batch_b));
 
         auto buffer = device.create_buffer<uint8_t>(kFragmentBytes * 8u);
@@ -1458,9 +1468,9 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         auto raw = luisa::vector<uint8_t>(kFragmentBytes, 0u);
         auto source = make_texture_source(PixelStorage::BYTE4, uint3{16u, 16u, 1u});
         auto texture_path = write_file("batch_tex.bin", source.padded);
-        auto texture_file = ext->open_file(texture_path.string());
+        auto texture_file = ext->open_dstorage_file(texture_path.string());
         auto image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(16u, 16u));
-        auto host_memory = ext->allocate_host_memory(kFragmentBytes, {});
+        auto host_memory = ext->allocate_dstorage_host_memory(kFragmentBytes, {});
 
         DStorageReadBatchBuilder builder;
         builder.reserve(5u);
@@ -1516,7 +1526,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         constexpr size_t kFragmentBytes = 4096u;
         auto payload = make_pattern(kFragments * kFragmentBytes, 0xdd000004u);
         auto path = write_file("batch_unordered.bin", payload);
-        auto file = ext->open_file(path.string());
+        auto file = ext->open_dstorage_file(path.string());
         expect(static_cast<bool>(file));
         auto buffer = device.create_buffer<uint8_t>(kFragments * kFragmentBytes);
         auto fill = luisa::vector<uint8_t>(kFragments * kFragmentBytes, 0x77u);
@@ -1552,7 +1562,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         open_option.allow_full_mmap = false;
         auto payload = make_pattern(kStagingBufferSize * 3u + 4321u, 0xee000005u);
         auto path = write_file("streaming.bin", payload);
-        auto file = ext->open_file(path.string(), open_option);
+        auto file = ext->open_dstorage_file(path.string(), open_option);
         expect(static_cast<bool>(file)) << "a streaming open must succeed";
         expect(file.size_bytes() == payload.size());
         auto buffer = device.create_buffer<uint8_t>(payload.size());
@@ -1563,7 +1573,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
 
         auto source = make_texture_source(PixelStorage::BYTE4, uint3{256u, 128u, 1u});
         auto texture_path = write_file("streaming_tex.bin", source.padded);
-        auto texture_file = ext->open_file(texture_path.string(), open_option);
+        auto texture_file = ext->open_dstorage_file(texture_path.string(), open_option);
         expect(static_cast<bool>(texture_file));
         auto image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(256u, 128u));
         dstream << texture_file.copy_to(image) << synchronize();
@@ -1577,17 +1587,17 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     // it eagerly.  A one-page/one-slot stream must sustain the whole multi-MiB
     // payload without the removed pageable+stream-synchronize fallback.
     if (device.backend_name() == "cuda" &&
-        ext->query_capabilities().supports_upload_host_staged_io) {
-        auto lazy_stream = ext->create_stream(DStorageStreamOption{});
+        ext->query_dstorage_capabilities().supports_upload_host_staged_io) {
+        auto lazy_stream = ext->create_dstorage_stream(DStorageStreamOption{});
         expect(static_cast<bool>(lazy_stream)) << "a lazy Auto upload stream is creatable";
         if (lazy_stream) {
-            expect(ext->query_stream_info(lazy_stream).effective_staging_buffer_size == 0u)
+            expect(lazy_stream.query_info().effective_staging_buffer_size == 0u)
                 << "Auto does not allocate a positional ring before its first use";
             lazy_stream << file.copy_to(buffer) << synchronize();
             expect(bytes_equal(readback_buffer(compute_stream, buffer), payload,
                                "lazy positional file -> buffer"))
                 << "the first positional use initializes a correct ring";
-            auto lazy_info = ext->query_stream_info(lazy_stream);
+            auto lazy_info = lazy_stream.query_info();
             expect(lazy_info.effective_staging_buffer_size != 0u)
                 << "the initialized Auto ring reports its actual geometry";
             expect(lazy_info.effective_io_threads != 0u)
@@ -1597,10 +1607,10 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         DStorageStreamOption single_slot_option;
         single_slot_option.staging_buffer_size = 4096u;
         single_slot_option.upload_file_io_mode = DStorageUploadFileIOMode::HostStaged;
-        auto single_slot = ext->create_stream(single_slot_option);
+        auto single_slot = ext->create_dstorage_stream(single_slot_option);
         expect(static_cast<bool>(single_slot)) << "a one-page HostStaged ring is creatable";
         if (single_slot) {
-            expect(ext->query_stream_info(single_slot).effective_staging_buffer_size == 4096u)
+            expect(single_slot.query_info().effective_staging_buffer_size == 4096u)
                 << "forced HostStaged eagerly allocates exactly the one-page budget";
             single_slot << file.copy_to(buffer) << synchronize();
             expect(bytes_equal(readback_buffer(compute_stream, buffer), payload,
@@ -1610,7 +1620,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
 
         auto sub_page_option = single_slot_option;
         sub_page_option.staging_buffer_size = 100u;
-        auto sub_page = ext->create_stream(sub_page_option);
+        auto sub_page = ext->create_dstorage_stream(sub_page_option);
         expect(!sub_page)
             << "a sub-page explicit HostStaged budget is rejected, never rounded up";
     }
@@ -1623,7 +1633,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         priority_option.staging_buffer_size = kStagingBufferSize;
         priority_option.priority = DStoragePriority::High;
         priority_option.queue_capacity = 256u;
-        auto priority_stream = ext->create_stream(priority_option);
+        auto priority_stream = ext->create_dstorage_stream(priority_option);
         expect(static_cast<bool>(priority_stream))
             << "a stream with an explicit priority/queue capacity must be created";
         if (priority_stream) {
@@ -1677,7 +1687,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             // file -> texture
             {
                 auto path = write_file(luisa::format("layout_{}.bin", index), source.data);
-                auto file = ext->open_file(path.string());
+                auto file = ext->open_dstorage_file(path.string());
                 expect(static_cast<bool>(file));
                 auto image = device.create_image<float>(c.storage, make_uint2(c.width, c.height));
                 dstream << file.copy_to(image, c.layout, DStorageCompression::None,
@@ -1689,7 +1699,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             }
             // host memory -> texture
             {
-                auto mem = ext->allocate_host_memory(source.data.size());
+                auto mem = ext->allocate_dstorage_host_memory(source.data.size());
                 expect(static_cast<bool>(mem));
                 std::memcpy(mem.data(), source.data.data(), source.data.size());
                 auto image = device.create_image<float>(c.storage, make_uint2(c.width, c.height));
@@ -1728,7 +1738,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                 << "the packed chain size must match dstorage_multi_subresource_source_size()";
             auto label = tight ? "tight" : "pitch-aligned";
             auto path = write_file(luisa::format("mip_chain_{}.bin", label), chain);
-            auto file = ext->open_file(path.string());
+            auto file = ext->open_dstorage_file(path.string());
             expect(static_cast<bool>(file));
             auto image = device.create_image<float>(PixelStorage::BYTE4,
                                                    make_uint2(kBase, kBase), kLevels);
@@ -1748,13 +1758,13 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     if (supports_gdeflate) {
         constexpr size_t kCompressBytes = 200u * 1024u;
         auto payload = make_pattern(kCompressBytes, 0x51ed270bu);
-        auto compressor = ext->create_compressor(DStorageCompression::GDeflate);
+        auto compressor = ext->create_dstorage_compressor(DStorageCompression::GDeflate);
         expect(compressor != nullptr)
             << "create_compressor(GDeflate) must return a compressor";
-        auto copy_compressor = ext->create_compressor(DStorageCompression::None);
+        auto copy_compressor = ext->create_dstorage_compressor(DStorageCompression::None);
         expect(copy_compressor != nullptr)
             << "create_compressor(None) must return a compressor";
-        expect(!ext->create_compressor(DStorageCompression::LZMA))
+        expect(!ext->create_dstorage_compressor(DStorageCompression::LZMA))
             << "create_compressor() must return null for an unsupported codec";
         // `None` is an exact copy.
         {
@@ -1800,7 +1810,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         auto path = write_file("compressor.gdeflate",
                                luisa::span{reinterpret_cast<const uint8_t *>(reference.data()),
                                            reference.size()});
-        auto file = ext->open_file(path.string());
+        auto file = ext->open_dstorage_file(path.string());
         expect(static_cast<bool>(file));
         auto decoded = device.create_buffer<uint8_t>(payload.size());
         dstream << file.copy_to(decoded, DStorageCompression::GDeflate) << synchronize();
@@ -1812,7 +1822,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         luisa::vector<luisa::unique_ptr<DStorageCompressor>> compressors(kWorkers);
         luisa::vector<luisa::vector<std::byte>> outputs(kWorkers);
         for (auto i = 0u; i < kWorkers; ++i) {
-            compressors[i] = ext->create_compressor(
+            compressors[i] = ext->create_dstorage_compressor(
                 DStorageCompression::GDeflate,
                 DStorageCompressionQuality::Default, 2u);
             expect(compressors[i] != nullptr)
@@ -1853,7 +1863,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         {
             auto buffer = device.create_buffer<uint8_t>(kDeferredBytes);
             {
-                auto file = ext->open_file(path.string());
+                auto file = ext->open_dstorage_file(path.string());
                 expect(static_cast<bool>(file));
                 dstream << file.copy_to(buffer);
                 // No `synchronize()`: `file` dies while the transfer is in flight.
@@ -1868,7 +1878,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         {
             auto buffer = device.create_buffer<uint8_t>(kDeferredBytes);
             {
-                auto mem = ext->allocate_host_memory(kDeferredBytes);
+                auto mem = ext->allocate_dstorage_host_memory(kDeferredBytes);
                 expect(static_cast<bool>(mem))
                     << "every DStorage backend of this test provides allocate_host_memory()";
                 if (mem) {
@@ -1892,12 +1902,12 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             auto big_payload = make_pattern(kBigBytes, 0x2b19u);
             auto big_path = write_file("deferred_big.bin", big_payload);
             auto big_buffer = device.create_buffer<uint8_t>(kBigBytes);
-            auto stream_a = ext->create_stream(option);
-            auto stream_b = ext->create_stream(option);
+            auto stream_a = ext->create_dstorage_stream(option);
+            auto stream_b = ext->create_dstorage_stream(option);
             expect(static_cast<bool>(stream_a) && static_cast<bool>(stream_b))
                 << "two more DStorage streams must be creatable";
             if (stream_a && stream_b) {
-                auto big_file = ext->open_file(big_path.string());
+                auto big_file = ext->open_dstorage_file(big_path.string());
                 expect(static_cast<bool>(big_file));
                 stream_a << big_file.copy_to(big_buffer);
                 luisa::vector<luisa::vector<uint8_t>> small_payloads;
@@ -1910,7 +1920,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                         luisa::format("deferred_multi_{}.bin", i), small);
                     auto small_buffer = device.create_buffer<uint8_t>(kSmallBytes);
                     {
-                        auto small_file = ext->open_file(small_path.string());
+                        auto small_file = ext->open_dstorage_file(small_path.string());
                         expect(static_cast<bool>(small_file));
                         stream_b << small_file.copy_to(small_buffer);
                         // The handle dies here, while Stream A is still moving the
@@ -1943,7 +1953,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     // of aborting the process.  Without one, the fail-loud default is kept - that
     // is exactly what the `--negative` child-process case above verifies.
     {
-        auto err_stream = ext->create_stream(option);
+        auto err_stream = ext->create_dstorage_stream(option);
         expect(static_cast<bool>(err_stream));
         if (err_stream) {
             luisa::vector<DStorageErrorRecord> records;
@@ -1954,12 +1964,12 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                 records.clear();
                 return taken;
             };
-            ext->set_error_callback(err_stream, [&](const DStorageErrorRecord &record) noexcept {
+            err_stream.set_error_callback([&](const DStorageErrorRecord &record) noexcept {
                 std::lock_guard lck{record_mtx};
                 records.emplace_back(record);
             });
             // A healthy stream has nothing to report.
-            expect(!ext->poll_last_error(err_stream))
+            expect(!err_stream.poll_last_error())
                 << "poll_last_error() must be empty on a healthy stream";
             // 19.1: a corrupt GDeflate payload is decoded on the CPU by the Vulkan
             // fallback, so the failure is a pure `DecompressionError` that leaves
@@ -1980,7 +1990,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                 }
                 auto path = write_file("corrupt_gdeflate.bin", garbage);
                 auto dest = device.create_buffer<uint8_t>(kGarbageBytes);
-                auto file = ext->open_file(path.string());
+                auto file = ext->open_dstorage_file(path.string());
                 expect(static_cast<bool>(file));
                 err_stream << file.copy_to(dest, DStorageCompression::GDeflate);
                 err_stream << synchronize();// must not abort the process
@@ -2000,15 +2010,15 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                                delivered.front().failure_count,
                                delivered.front().message);
                 }
-                auto polled = ext->poll_last_error(err_stream);
+                auto polled = err_stream.poll_last_error();
                 expect(static_cast<bool>(polled))
                     << "poll_last_error() must report the asynchronous failure";
-                expect(!ext->poll_last_error(err_stream))
+                expect(!err_stream.poll_last_error())
                     << "poll_last_error() must clear the record it returned";
                 // The stream survives: a following read is byte exact.
                 auto payload = make_pattern(64u * 1024u, 0x5151u);
                 auto path2 = write_file("after_error.bin", payload);
-                auto file2 = ext->open_file(path2.string());
+                auto file2 = ext->open_dstorage_file(path2.string());
                 auto dest2 = device.create_buffer<uint8_t>(payload.size());
                 err_stream << file2.copy_to(dest2) << synchronize();
                 expect(bytes_equal(readback_buffer(compute_stream, dest2), payload,
@@ -2022,16 +2032,16 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                 constexpr size_t kBytes = 64u * 1024u;
                 auto payload = make_pattern(kBytes, 0x2badu);
                 auto path = write_file("cancel_error.bin", payload);
-                auto file = ext->open_file(path.string());
+                auto file = ext->open_dstorage_file(path.string());
                 expect(static_cast<bool>(file));
                 auto dst = device.create_buffer<uint8_t>(kBytes);
                 auto cmd = file.copy_to(dst);
                 cmd->set_cancellation_tag(kTag);
                 err_stream << std::move(cmd);
-                ext->cancel_requests(err_stream, 0xff0u, kTag);
+                err_stream.cancel_requests(0xff0u, kTag);
                 err_stream << synchronize();// must return, cancelled or not
                 auto delivered = collect();
-                auto polled = ext->poll_last_error(err_stream);
+                auto polled = err_stream.poll_last_error();
                 if (!delivered.empty()) {
                     expect(delivered.front().code == DStorageErrorCode::Cancelled)
                         << "a cancelled request must be classified as Cancelled";
@@ -2049,8 +2059,8 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                            device.backend_name(), delivered.size());
             }
             // Clearing the handler restores the fail-loud default.
-            ext->set_error_callback(err_stream, {});
-            expect(!ext->poll_last_error(err_stream))
+            err_stream.set_error_callback({});
+            expect(!err_stream.poll_last_error())
                 << "poll_last_error() must stay empty after clearing the handler";
             LUISA_INFO("DStorage non-fatal error reporting verified on '{}'.",
                        device.backend_name());
@@ -2061,7 +2071,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     // ---- 20. Phase 3: queue backpressure query & request cancellation -----
     {
         dstream << synchronize();
-        auto status = ext->query_queue_status(dstream);
+        auto status = dstream.query_queue_status();
         LUISA_INFO("DStorage queue status on '{}': pending_requests = {}, "
                    "available_slots = 0x{:x}, pending_bytes = {}.",
                    device.backend_name(), status.pending_requests,
@@ -2080,7 +2090,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         constexpr size_t kCancelBytes = 64u * 1024u;
         auto payload = make_pattern(kCancelBytes, 0xca11ce5u);
         auto path = write_file("cancel_tagged.bin", payload);
-        auto file = ext->open_file(path.string());
+        auto file = ext->open_dstorage_file(path.string());
         expect(static_cast<bool>(file));
         auto dst_batch = device.create_buffer<uint8_t>(kCancelBytes);
         auto dst_single = device.create_buffer<uint8_t>(kCancelBytes);
@@ -2093,9 +2103,9 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         single->set_cancellation_tag(kCancelTag);
         dstream << builder.build() << std::move(single);
         // `(tag & 0xff0) == 0x100` matches both requests above.
-        ext->cancel_requests(dstream, 0xff0u, kCancelTag);
+        dstream.cancel_requests(0xff0u, kCancelTag);
         dstream << synchronize();// must return: a cancelled request never hangs
-        auto after = ext->query_queue_status(dstream);
+        auto after = dstream.query_queue_status();
         expect(after.pending_requests == 0u)
             << "a cancelled submission must retire cleanly";
         expect(after.pending_bytes == 0u)
@@ -2108,9 +2118,9 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                            "post-cancel read"))
             << "the stream must keep working after cancel_requests()";
         // Cancelling an idle stream is a no-op, not an error.
-        ext->cancel_requests(dstream, 0xff0u, 0x200u);
+        dstream.cancel_requests(0xff0u, 0x200u);
         dstream << synchronize();
-        expect(ext->query_queue_status(dstream).pending_requests == 0u);
+        expect(dstream.query_queue_status().pending_requests == 0u);
         LUISA_INFO("DStorage cancel/backpressure section verified on '{}'.",
                    device.backend_name());
     }
@@ -2148,13 +2158,13 @@ int main(int argc, char *argv[]) {
         return 0;
     }
     auto &device = dc->device;
-    auto *ext = device.extension<DStorageExt>();
+    auto *ext = &device;
     if (negative) {
         // Child mode: perform only the read that must be rejected.
         if (ext == nullptr) {
-            LUISA_ERROR("negative case: backend '{}' does not provide DStorageExt.", argv[1]);
+            LUISA_ERROR("negative case: backend '{}' has no direct storage.", argv[1]);
         }
-        run_negative_case(device, *ext);
+        run_negative_case(device);
         return 0;
     }
     boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));

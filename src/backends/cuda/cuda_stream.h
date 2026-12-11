@@ -121,6 +121,9 @@ public:
                                std::memory_order_release);
     }
     void dispatch(CommandList &&command_list) noexcept;
+    /// Submit a direct-storage list.  Its closed variant never becomes a generic
+    /// `CommandList`, so this is the only DStorage entry point into the encoder.
+    void dispatch_dstorage(DStorageCommandList &&command_list) noexcept;
     void synchronize() noexcept;
     /// Extension hook for work that completes on the *host* after the GPU copies
     /// of this stream (direct-storage downloads).

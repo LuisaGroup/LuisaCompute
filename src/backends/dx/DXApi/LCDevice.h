@@ -8,6 +8,8 @@
 namespace lc::dx {
 using namespace luisa;
 using namespace luisa::compute;
+class DxDStorageState;
+
 class LCDevice : public DeviceInterface, public vstd::IOperatorNewBase {
     struct Ext {
         using Ctor = vstd::func_ptr_t<DeviceExtension *(LCDevice *)>;
@@ -90,6 +92,11 @@ public:
     mutable luisa::unique_ptr<lc::fallback_rtx::FallbackRtxDevice> _fallback_rtx;
     std::mutex ext_mtx;
     vstd::unordered_map<vstd::string, Ext> exts;
+    /// Device-owned direct-storage state (DirectStorage modules, factory, codec
+    /// pools, pinned ranges, IO service).  Declared after `native_device` so it is
+    /// destroyed before it: its teardown drains every native queue against a live
+    /// D3D12 device.
+    luisa::unique_ptr<DxDStorageState> _dstorage;
     //std::numeric_limits<size_t>::max();
     LCDevice(Context &&ctx, DeviceConfig const *settings);
     ~LCDevice() override;
@@ -115,6 +122,44 @@ public:
 
     void destroy_stream(uint64_t handle) noexcept override;
     void synchronize_stream(uint64_t stream_handle) noexcept override;
+    // ---- direct storage ---------------------------------------------------
+    [[nodiscard]] DStorageCapabilities query_dstorage_capabilities() const noexcept override;
+    [[nodiscard]] bool configure_dstorage(const DStorageConfig &config) noexcept override;
+    [[nodiscard]] ResourceCreationInfo create_dstorage_stream(const DStorageStreamOption &option) noexcept override;
+    void destroy_dstorage_stream(uint64_t stream_handle) noexcept override;
+    void synchronize_dstorage_stream(uint64_t stream_handle) noexcept override;
+    void dispatch_dstorage(uint64_t stream_handle, DStorageCommandList &&list) noexcept override;
+    void set_dstorage_stream_log_callback(uint64_t stream_handle, const StreamLogCallback &callback) noexcept override;
+    [[nodiscard]] DStorageFileCreationInfo open_dstorage_file(
+        luisa::string_view path, const DStorageFileOpenOption &option) noexcept override;
+    [[nodiscard]] DStorageFileCreationInfo create_dstorage_file(
+        luisa::string_view path, size_t initial_size_bytes,
+        const DStorageFileCreateOption &option) noexcept override;
+    void close_dstorage_file(uint64_t file_handle) noexcept override;
+    [[nodiscard]] DStorageFileInfo query_dstorage_file_info(uint64_t file_handle) const noexcept override;
+    [[nodiscard]] DStoragePinnedMemoryInfo pin_dstorage_memory(
+        void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept override;
+    void unpin_dstorage_memory(uint64_t handle) noexcept override;
+    [[nodiscard]] DStorageHostMemoryInfo allocate_dstorage_host_memory(
+        size_t size_bytes, const DStorageHostMemoryOption &option) noexcept override;
+    void free_dstorage_host_memory(uint64_t handle) noexcept override;
+    void set_dstorage_stream_error_callback(uint64_t stream_handle, DStorageErrorCallback callback) noexcept override;
+    [[nodiscard]] DStorageErrorRecord poll_dstorage_stream_last_error(uint64_t stream_handle) noexcept override;
+    void cancel_dstorage_stream_requests(uint64_t stream_handle, uint64_t mask, uint64_t value) noexcept override;
+    [[nodiscard]] DStorageQueueStatus query_dstorage_stream_queue_status(uint64_t stream_handle) const noexcept override;
+    [[nodiscard]] DStorageStreamInfo query_dstorage_stream_info(uint64_t stream_handle) const noexcept override;
+    void dstorage_compress(const void *data, size_t size_bytes,
+                           DStorageCompression algorithm,
+                           DStorageCompressionQuality quality,
+                           luisa::vector<std::byte> &result) noexcept override;
+    [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_dstorage_compressor(
+        DStorageCompression algorithm, DStorageCompressionQuality quality,
+        uint32_t threads) noexcept override;
+    [[nodiscard]] ResourceCreationInfo register_dstorage_buffer(
+        uint64_t buffer_handle, size_t size_bytes, DStorageStreamType type) noexcept override;
+    void unregister_dstorage_buffer(uint64_t registration_handle) noexcept override;
+    /// Device-owned direct-storage state (lazily created).
+    [[nodiscard]] DxDStorageState *dstorage_state() noexcept;
     void dispatch(uint64_t stream_handle, CommandList &&list) noexcept override;
     void set_stream_log_callback(uint64_t stream_handle,
                                  const StreamLogCallback &callback) noexcept override;

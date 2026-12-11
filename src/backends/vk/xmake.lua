@@ -177,7 +177,7 @@ on_load(function(target)
     target:add("files", rela("../common/default_binary_io.cpp"))
     -- Standard Microsoft DirectStorage GDeflate 1.0 CPU codec used by the
     -- Vulkan direct-storage fallback: decodes GDeflate payloads and backs
-    -- `DStorageExt::create_compressor()`/`compress()` on this backend.
+    -- `Device::create_dstorage_compressor()`/`dstorage_compress()` on this backend.
     target:add("headerfiles", rela("../common/dstorage_gdeflate_cpu.h"))
     target:add("files", rela("../common/dstorage_gdeflate_cpu.cpp"))
     target:add("deps", "lc-volk")

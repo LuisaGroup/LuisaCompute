@@ -501,21 +501,25 @@ target_include_directories(test_command_reorder_ranges PRIVATE ../backends/commo
 # (`DStorageStreamType`, `DStorageStreamOption::type`, the conservative
 # `DStorageCapabilities::supports_download` default): no device is created,
 # so it runs in every configuration.
-luisa_compute_add_test(test_dstorage_stream_option unit/ext/test_dstorage_stream_option.cpp LABELS "unit;unit_ext")
+luisa_compute_add_test(test_dstorage_stream_option unit/runtime/test_dstorage_stream_option.cpp LABELS "unit;unit_runtime")
 # Host-only contract test for the download-phase public API slice (appended
 # stream/file/host options, the shared file-growth control block, append
 # receipts, write command/descriptor semantics, device views): no device,
 # no driver and no file.
-luisa_compute_add_test(test_dstorage_public_api unit/ext/test_dstorage_public_api.cpp LABELS "unit;unit_ext")
+luisa_compute_add_test(test_dstorage_public_api unit/runtime/test_dstorage_public_api.cpp LABELS "unit;unit_runtime")
 # Host-only contract test for the write command/validation phase (appended write
 # UUIDs, checked size/layout planning, fixed/grow/append destinations, the
 # ordered-versus-unordered overlap policy, the write batch representation): no
 # device, driver or file.
-luisa_compute_add_test(test_dstorage_write_plan unit/ext/test_dstorage_write_plan.cpp LABELS "unit;unit_ext")
+luisa_compute_add_test(test_dstorage_write_plan unit/runtime/test_dstorage_write_plan.cpp LABELS "unit;unit_runtime")
+# Host-only regression test for the `DStorageStream::Delegate` contract: a pending
+# request/callback must be *committed* before a `synchronize()` or an explicit
+# `DStorageCommandListCommit`, in record order.  Mock device, no GPU/driver/file.
+luisa_compute_add_test(test_dstorage_stream_delegate unit/runtime/test_dstorage_stream_delegate.cpp LABELS "unit;unit_runtime")
 # A/B benchmark for the vk/dx command-reordering pass (needs a GPU device, so it
 # is not CTest-registered): benchmark_command_reorder <dx|vk> [dispatches] [threads] [iters] [rounds]
 luisa_compute_add_test(benchmark_command_reorder benchmark/benchmark_command_reorder.cpp)
-# Transfer benchmark for the DStorageExt extension.  Upload: the historical ten patterns
+# Transfer benchmark for direct storage.  Upload: the historical ten patterns
 # (large/small fragments, ordered/unordered, disk/host -> GPU) whose archived pre-06 CSVs
 # stay comparable; download: opt-in device -> file/host workloads (--direction download|both),
 # including fixed views, positioned growth, appends with receipts, and the

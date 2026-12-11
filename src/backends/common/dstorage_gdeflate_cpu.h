@@ -46,7 +46,7 @@
 #include <cstdint>
 #include <functional>
 
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/rhi/dstorage.h>
 
 namespace lc::dstorage_gdeflate {
 

@@ -94,7 +94,7 @@ namespace detail {
 
 }// namespace detail
 
-void MetalDStorageExt::compress(const void *data, size_t size_bytes,
+void MetalDStorageState::compress(const void *data, size_t size_bytes,
                                 Compression algorithm, CompressionQuality quality,
                                 luisa::vector<std::byte> &result) noexcept {
 
@@ -412,7 +412,7 @@ private:
 public:
     using MetalCommandEncoder::MetalCommandEncoder;
     MetalStream::SubmissionHandle submit(
-        CommandList::CallbackContainer &&user_callbacks) noexcept override {
+        CommandList::CallbackContainer &&user_callbacks) noexcept {
         if (_io_command_buffer) {
             _io_command_buffer->commit();
             _io_command_buffer = nullptr;
@@ -507,22 +507,26 @@ public:
     }
 };
 
-void MetalIOStream::dispatch(CommandList &&list) noexcept {
+void MetalIOStream::dispatch(DStorageCommandList &&list) noexcept {
     MetalIOCommandEncoder encoder{this};
-    _do_dispatch(encoder, std::move(list));
+    _do_dispatch_dstorage(encoder, std::move(list));
 }
 
-void MetalIOStream::_encode(MetalCommandEncoder &encoder,
-                            Command *command) noexcept {
-    LUISA_ASSERT(command->tag() == Command::Tag::ECustomCommand &&
-                     static_cast<CustomCommand *>(command)->custom_cmd_uuid() ==
-                         to_underlying(CustomCommandUUID::DSTORAGE_READ),
-                 "Invalid command type for MetalIOStream.");
+void MetalIOStream::_encode_dstorage(MetalCommandEncoder &encoder,
+                                     const DStorageCommand &command) noexcept {
     auto io_encoder = static_cast<MetalIOCommandEncoder *>(&encoder);
-    // auto io_encoder = dynamic_cast<MetalIOCommandEncoder *>(&encoder);
-    // LUISA_ASSERT(io_encoder != nullptr, "Invalid encoder type for MetalIOStream.");
-    io_encoder->visit(static_cast<DStorageReadCommand *>(command));
-}
+    luisa::visit(
+        [&]<typename T>(T &cmd) noexcept {
+            if constexpr (std::is_same_v<T, DStorageReadCommand>) {
+                io_encoder->visit(&cmd);
+            } else {
+                LUISA_ERROR_WITH_LOCATION(
+                    "A Metal upload stream accepts read requests only; a download "
+                    "stream is not supported by this backend.");
+            }
+        },
+        const_cast<DStorageCommand &>(command));
+    }
 
 void MetalIOStream::barrier() noexcept {
     LUISA_ASSERT(_io_queue != nullptr && _io_event != nullptr,
@@ -556,14 +560,14 @@ void MetalIOStream::synchronize() noexcept {
     MetalStream::synchronize();
 }
 
-MetalDStorageExt::MetalDStorageExt(MetalDevice *device) noexcept
+MetalDStorageState::MetalDStorageState(MetalDevice *device) noexcept
     : _device{device} {}
 
-DeviceInterface *MetalDStorageExt::device() const noexcept { return _device; }
+DeviceInterface *MetalDStorageState::device() const noexcept { return _device; }
 
-[[nodiscard]] ResourceCreationInfo MetalDStorageExt::create_stream_handle(const DStorageStreamOption &option) noexcept {
+[[nodiscard]] ResourceCreationInfo MetalDStorageState::create_stream_handle(const DStorageStreamOption &option) noexcept {
     // This backend is upload-only: MTLIO reads files into the device and there
-    // is no device-to-host/file download engine.  `DStorageExt::create_stream()`
+    // is no device-to-host/file download engine.  `Device::create_dstorage_stream()`
     // rejects `Download` through its generic guard already; the explicit check
     // keeps a direct `create_stream_handle()` call (validation off) fail-closed
     // instead of silently building an upload stream for a download request.
@@ -586,7 +590,7 @@ DeviceInterface *MetalDStorageExt::device() const noexcept { return _device; }
     });
 }
 
-[[nodiscard]] DStorageExt::FileCreationInfo MetalDStorageExt::open_file_handle(luisa::string_view path) noexcept {
+[[nodiscard]] DStorageFileCreationInfo MetalDStorageState::open_file_handle(luisa::string_view path) noexcept {
     return with_autorelease_pool([=, this] {
         std::error_code ec;
         auto size = luisa::filesystem::file_size(path, ec);
@@ -605,7 +609,7 @@ DeviceInterface *MetalDStorageExt::device() const noexcept { return _device; }
     });
 }
 
-[[nodiscard]] DStorageExt::PinnedMemoryInfo MetalDStorageExt::pin_host_memory(void *ptr, size_t size_bytes) noexcept {
+[[nodiscard]] DStoragePinnedMemoryInfo MetalDStorageState::pin_host_memory(void *ptr, size_t size_bytes) noexcept {
     return with_autorelease_pool([=, this] {
         auto pinned = luisa::new_with_allocator<MetalPinnedMemory>(_device->handle(), ptr, size_bytes, true);
         if (!pinned->valid()) {
@@ -620,18 +624,203 @@ DeviceInterface *MetalDStorageExt::device() const noexcept { return _device; }
     });
 }
 
-void MetalDStorageExt::close_file_handle(uint64_t handle) noexcept {
+void MetalDStorageState::close_file_handle(uint64_t handle) noexcept {
     with_autorelease_pool([=] {
         auto file = reinterpret_cast<MetalFileHandle *>(handle);
         luisa::delete_with_allocator(file);
     });
 }
 
-void MetalDStorageExt::unpin_host_memory(uint64_t handle) noexcept {
+void MetalDStorageState::unpin_host_memory(uint64_t handle) noexcept {
     with_autorelease_pool([=] {
         auto pinned = reinterpret_cast<MetalPinnedMemory *>(handle);
         luisa::delete_with_allocator(pinned);
     });
+}
+
+MetalDStorageState *MetalDevice::dstorage_state() noexcept {
+    std::scoped_lock lock{_ext_mutex};
+    if (!_dstorage) { _dstorage = luisa::make_unique<MetalDStorageState>(this); }
+    return _dstorage.get();
+}
+
+DStorageCapabilities MetalDevice::query_dstorage_capabilities() const noexcept {
+    // MTLIO serves uploads only: no download direction, no writable file, no
+    // backend host allocation and no native buffer registration.  `None` (a plain
+    // copy) is the only advertised codec.
+    DStorageCapabilities caps{};
+    caps.supports_upload = true;
+    caps.supported_compressions = 1u << static_cast<uint32_t>(DStorageCompression::None);
+    caps.hardware_direct_io = true;
+    caps.upload_hardware_direct_io = true;
+    caps.supports_multi_subresource = true;
+    caps.file_offset_alignment = 1u;
+    caps.upload_file_offset_alignment = 1u;
+    caps.host_memory_alignment = 4096u;
+    caps.preferred_texture_row_pitch = 256u;
+    return caps;
+}
+
+bool MetalDevice::configure_dstorage(const DStorageConfig &config) noexcept {
+    // MTLIO has no process-global configuration; record nothing and report that
+    // the request was accepted vacuously only when it asks for nothing new.
+    (void)config;
+    return false;
+}
+
+ResourceCreationInfo MetalDevice::create_dstorage_stream(const DStorageStreamOption &option) noexcept {
+    return dstorage_state()->create_stream_handle(option);
+}
+
+void MetalDevice::destroy_dstorage_stream(uint64_t stream_handle) noexcept {
+    destroy_stream(stream_handle);
+}
+
+void MetalDevice::synchronize_dstorage_stream(uint64_t stream_handle) noexcept {
+    with_autorelease_pool([=] {
+        reinterpret_cast<MetalStream *>(stream_handle)->synchronize();
+    });
+}
+
+void MetalDevice::dispatch_dstorage(uint64_t stream_handle, DStorageCommandList &&list) noexcept {
+    with_autorelease_pool([&] {
+        reinterpret_cast<MetalStream *>(stream_handle)->dispatch(std::move(list));
+    });
+}
+
+void MetalDevice::set_dstorage_stream_log_callback(
+    uint64_t stream_handle, const StreamLogCallback &callback) noexcept {
+    set_stream_log_callback(stream_handle, callback);
+}
+
+DStorageFileCreationInfo MetalDevice::open_dstorage_file(
+    luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
+    if (option.access != DStorageFileAccess::ReadOnly) {
+        LUISA_WARNING_WITH_LOCATION(
+            "open_dstorage_file('{}') requested {} access, but this backend only "
+            "opens files read-only; the open is rejected instead of being "
+            "downgraded.",
+            path, dstorage_file_access_name(option.access));
+        return DStorageFileCreationInfo::make_invalid();
+    }
+    return dstorage_state()->open_file_handle(path);
+}
+
+DStorageFileCreationInfo MetalDevice::create_dstorage_file(
+    luisa::string_view path, size_t initial_size_bytes,
+    const DStorageFileCreateOption &option) noexcept {
+    (void)option;
+    LUISA_WARNING_WITH_LOCATION(
+        "create_dstorage_file('{}', {}) is not implemented by this backend; no file "
+        "was created.",
+        path, initial_size_bytes);
+    return DStorageFileCreationInfo::make_invalid();
+}
+
+void MetalDevice::close_dstorage_file(uint64_t file_handle) noexcept {
+    dstorage_state()->close_file_handle(file_handle);
+}
+
+DStorageFileInfo MetalDevice::query_dstorage_file_info(uint64_t file_handle) const noexcept {
+    // Conservative empty report; the frontend overlays its authoritative control
+    // block values.
+    (void)file_handle;
+    return {};
+}
+
+DStoragePinnedMemoryInfo MetalDevice::pin_dstorage_memory(
+    void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
+    // MTLIO reads from a caller-pinned range; the usage does not change the pin.
+    (void)usage;
+    return dstorage_state()->pin_host_memory(ptr, size_bytes);
+}
+
+void MetalDevice::unpin_dstorage_memory(uint64_t handle) noexcept {
+    dstorage_state()->unpin_host_memory(handle);
+}
+
+DStorageHostMemoryInfo MetalDevice::allocate_dstorage_host_memory(
+    size_t size_bytes, const DStorageHostMemoryOption &option) noexcept {
+    (void)size_bytes;
+    (void)option;
+    LUISA_WARNING_WITH_LOCATION(
+        "allocate_dstorage_host_memory is not implemented by this backend; no "
+        "allocation was made.");
+    return DStorageHostMemoryInfo::make_invalid();
+}
+
+void MetalDevice::free_dstorage_host_memory(uint64_t handle) noexcept {
+    (void)handle;
+    LUISA_WARNING_WITH_LOCATION(
+        "free_dstorage_host_memory(0x{:x}): this backend never allocates host "
+        "memory for direct storage.",
+        handle);
+}
+
+void MetalDevice::set_dstorage_stream_error_callback(
+    uint64_t stream_handle, DStorageErrorCallback callback) noexcept {
+    (void)stream_handle;
+    (void)callback;
+    LUISA_NOT_IMPLEMENTED("Metal set_dstorage_stream_error_callback");
+}
+
+DStorageErrorRecord MetalDevice::poll_dstorage_stream_last_error(uint64_t stream_handle) noexcept {
+    (void)stream_handle;
+    return {};
+}
+
+void MetalDevice::cancel_dstorage_stream_requests(
+    uint64_t stream_handle, uint64_t mask, uint64_t value) noexcept {
+    (void)stream_handle;
+    (void)mask;
+    (void)value;
+    LUISA_NOT_IMPLEMENTED("Metal cancel_dstorage_stream_requests");
+}
+
+DStorageQueueStatus MetalDevice::query_dstorage_stream_queue_status(uint64_t stream_handle) const noexcept {
+    (void)stream_handle;
+    return {};
+}
+
+DStorageStreamInfo MetalDevice::query_dstorage_stream_info(uint64_t stream_handle) const noexcept {
+    (void)stream_handle;
+    DStorageStreamInfo info{};
+    info.type = DStorageStreamType::Upload;
+    info.counters_reported = false;
+    return info;
+}
+
+void MetalDevice::dstorage_compress(const void *data, size_t size_bytes,
+                                    DStorageCompression algorithm,
+                                    DStorageCompressionQuality quality,
+                                    luisa::vector<std::byte> &result) noexcept {
+    dstorage_state()->compress(data, size_bytes, algorithm, quality, result);
+}
+
+luisa::unique_ptr<DStorageCompressor> MetalDevice::create_dstorage_compressor(
+    DStorageCompression algorithm, DStorageCompressionQuality quality,
+    uint32_t threads) noexcept {
+    (void)threads;
+    if (algorithm != DStorageCompression::None) {
+        // Only `None` is advertised; a request for a codec this backend does not
+        // have fails closed instead of silently pretending a compression happened.
+        return nullptr;
+    }
+    return luisa::make_unique<DefaultDStorageCompressor>(this, algorithm, quality);
+}
+
+ResourceCreationInfo MetalDevice::register_dstorage_buffer(
+    uint64_t buffer_handle, size_t size_bytes, DStorageStreamType type) noexcept {
+    (void)buffer_handle;
+    (void)size_bytes;
+    (void)type;
+    LUISA_NOT_IMPLEMENTED("Metal register_dstorage_buffer");
+    return ResourceCreationInfo::make_invalid();
+}
+
+void MetalDevice::unregister_dstorage_buffer(uint64_t registration_handle) noexcept {
+    (void)registration_handle;
+    LUISA_NOT_IMPLEMENTED("Metal unregister_dstorage_buffer");
 }
 
 }// namespace luisa::compute::metal

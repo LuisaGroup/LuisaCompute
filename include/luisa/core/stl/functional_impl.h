@@ -652,7 +652,20 @@ public:
     ~move_only_function() { vtbl_.get().destroy(obj_.val); }
 
     explicit operator bool() const noexcept {
-        return &vtbl_.get() != &trait::abstract_base;
+        // Emptiness is the *absence of a call target*, not the identity of the
+        // sentinel vtable: `abstract_base` is an inline variable, so every shared
+        // library that instantiates this template owns a private copy of it, and a
+        // function object that was default-constructed in one module used to
+        // compare "not empty" inside another one - the caller then invoked a null
+        // `call` target (this was a real crash at the runtime <-> backend DLL
+        // boundary, see `tests/unit/runtime/test_dstorage_stream_delegate.cpp`).
+        //
+        // This also means a *moved-from* function object still reports `true` when
+        // its storage happened to keep a live call target (the move operations are
+        // defaulted and only null the payload), exactly like `std::function`'s
+        // unspecified moved-from state: do not treat a moved-from callback as
+        // empty, and never call one.
+        return vtbl_.get().call != nullptr;
     }
 
     friend bool operator==(move_only_function const &f, nullptr_t) noexcept {

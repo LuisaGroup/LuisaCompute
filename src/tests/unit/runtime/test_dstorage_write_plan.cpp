@@ -2,7 +2,10 @@
 //
 // This test covers the phase-02 *frontend* contract that the validation layer and
 // the later backend download engines are both written against:
-// - the appended write UUIDs (values are stable, names printable);
+// - the closed command variant `DStorageCommand` (the list container type) holds
+//   exactly the four request values, each a movable value; the runtime
+//   command-list/stream layer consumes that variant instead of a generic
+//   `CommandList`;
 // - the checked size/layout planning shared by validation and backend dispatch
 //   (buffer, `RowPitchAligned256`/`Tight`/`Custom` texture, mip chain, sparse
 //   tiles, offset/pitch/tile overflow);
@@ -27,9 +30,10 @@
 #include <cstdint>
 #include <limits>
 
-#include <luisa/backends/ext/dstorage_write_plan.h>
-#include <luisa/backends/ext/dstorage_ext.hpp>
-#include <luisa/backends/ext/registry.h>
+#include <luisa/runtime/dstorage.h>
+#include <luisa/runtime/dstorage_command_list.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
+#include <luisa/runtime/rhi/dstorage_write_plan.h>
 
 using namespace boost::ut;
 using namespace boost::ut::literals;
@@ -38,14 +42,22 @@ using namespace luisa::compute;
 
 namespace {
 
-// --- write UUIDs ---------------------------------------------------------
-
-static_assert(luisa::to_underlying(CustomCommandUUID::DSTORAGE_READ) == 0x0200u);
-static_assert(luisa::to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH) == 0x0201u);
-static_assert(luisa::to_underlying(CustomCommandUUID::DSTORAGE_WRITE) == 0x0202u);
-static_assert(luisa::to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH) == 0x0203u);
-static_assert(luisa::to_underlying(CustomCommandUUID::DSTORAGE_WRITE) >
-              luisa::to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH));
+// --- the closed command variant -------------------------------------------
+// The four request values are the only members of the list variant, they are
+// plain movable values, and they carry no stream tag and no UUID.
+static_assert(std::is_same_v<DStorageCommand,
+                             luisa::variant<DStorageReadCommand,
+                                            DStorageReadBatchCommand,
+                                            DStorageWriteCommand,
+                                            DStorageWriteBatchCommand>>);
+static_assert(std::is_move_constructible_v<DStorageReadCommand>);
+static_assert(std::is_move_constructible_v<DStorageReadBatchCommand>);
+static_assert(std::is_move_constructible_v<DStorageWriteCommand>);
+static_assert(std::is_move_constructible_v<DStorageWriteBatchCommand>);
+// They are plain values: no `Command`, no `CustomCommand`, no stream tag and no
+// UUID.
+static_assert(!std::is_base_of_v<Command, DStorageReadCommand>);
+static_assert(!std::is_base_of_v<Command, DStorageWriteBatchCommand>);
 
 // --- helpers -------------------------------------------------------------
 
@@ -171,22 +183,22 @@ int main(int argc, char *argv[]) {
 }
 
 // ---------------------------------------------------------------------------
-// UUIDs
+// A command value carries a type, not a UUID
 // ---------------------------------------------------------------------------
-
-static auto test_dstorage_write_uuid_registration = [] {
-    "dstorage_write_uuid_names"_test = [] {
-        expect(luisa::to_string(CustomCommandUUID::DSTORAGE_WRITE) ==
-               "DSTORAGE_WRITE");
-        expect(luisa::to_string(CustomCommandUUID::DSTORAGE_WRITE_BATCH) ==
-               "DSTORAGE_WRITE_BATCH");
-        // The read names are untouched by the append.
-        expect(luisa::to_string(CustomCommandUUID::DSTORAGE_READ) ==
-               "DSTORAGE_READ");
-        expect(luisa::to_string(CustomCommandUUID::DSTORAGE_READ_BATCH) ==
-               "DSTORAGE_READ_BATCH");
-        expect(luisa::to_string(static_cast<CustomCommandUUID>(0x02ffu)) ==
-               "UNKNOWN");
+static auto test_dstorage_write_command_type = [] {
+    "dstorage_write_command_is_variant_member"_test = [] {
+        DStorageWriteCommand::Source source =
+            DStorageWriteCommand::BufferSource{1u, 0u, 16u};
+        DStorageWriteCommand::Destination destination =
+            DStorageWriteCommand::RawMemoryDestination{nullptr, 0u};
+        auto command = luisa::make_unique<DStorageWriteCommand>(
+            std::move(source), std::move(destination),
+            DStorageWriteCommand::TextureDownloadMode::Auto,
+            DStorageWriteFlags::None);
+        expect(command != nullptr);
+        DStorageCommand as_variant = std::move(*command);
+        expect(luisa::holds_alternative<DStorageWriteCommand>(as_variant));
+        expect(!luisa::holds_alternative<DStorageReadCommand>(as_variant));
     };
     return 0;
 }();
@@ -1293,7 +1305,7 @@ static auto test_dstorage_write_batch = [] {
         expect(command->flush_on_completion());
         expect(eq(command->cancellation_tag(), 0xfeedu));
         expect(eq(command->size(), 1u));
-        expect(eq(command->custom_cmd_uuid(), uint64_t{0x0203u}));
+        expect(std::is_same_v<std::remove_cvref_t<decltype(*command)>, DStorageWriteBatchCommand>);
         auto requests = command->requests();
         expect(eq(requests.size(), size_t{1u}));
         if (!requests.empty()) {

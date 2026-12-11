@@ -14,7 +14,6 @@
 #include "swap_chain.h"
 #include <luisa/ast/function_builder.h>
 #include "raster_ext_impl.h"
-#include "dstorage_ext_impl.h"
 #include "pinned_mem_impl.h"
 #include "dx_hdr_ext_impl.h"
 #include "dx_cuda_interop_impl.h"
@@ -104,7 +103,6 @@ Device::Device(Context &&ctx, luisa::shared_ptr<DeviceInterface> &&native) noexc
       exts{} {
     device_stats = DeviceStats::add_ref();
     auto raster_ext = static_cast<RasterExt *>(_native->extension(RasterExt::name));
-    auto dstorage_ext = static_cast<DStorageExt *>(_native->extension(DStorageExt::name));
     auto pinned_ext = static_cast<PinnedMemoryExt *>(_native->extension(PinnedMemoryExt::name));
     auto native_res_ext = static_cast<NativeResourceExt *>(_native->extension(NativeResourceExt::name));
     auto native_shader_ext = static_cast<NativeShaderExt *>(_native->extension(NativeShaderExt::name));
@@ -156,16 +154,6 @@ Device::Device(Context &&ctx, luisa::shared_ptr<DeviceInterface> &&native) noexc
                 raster_impl,
                 detail::ext_deleter<DeviceExtension>{[](DeviceExtension *ptr) {
                     delete static_cast<RasterExtImpl *>(ptr);
-                }}});
-    }
-    if (dstorage_ext) {
-        auto dstorage_impl = new DStorageExtImpl(dstorage_ext, this);
-        exts.try_emplace(
-            unordered_map_key(DStorageExt::name),
-            ExtPtr{
-                dstorage_impl,
-                detail::ext_deleter<DeviceExtension>{[](DeviceExtension *ptr) {
-                    delete static_cast<DStorageExtImpl *>(ptr);
                 }}});
     }
     if (pinned_ext) {
@@ -310,12 +298,19 @@ ResourceCreationInfo Device::create_stream(StreamTag stream_tag) noexcept {
     return str;
 }
 void Device::destroy_stream(uint64_t handle) noexcept {
-    RWResource::get<Stream>(handle)->sync();
-    // Resource histories key usage by the backend handle.  Retire those entries
-    // before disposal so a later stream cannot inherit this stream's unfinished
-    // frames when the backend recycles the handle value.
-    Stream::retire(handle);
-    RWResource::dispose(handle);
+    {
+        // A completion callback may be running `sync_layer` for this stream on a
+        // backend thread; holding the stream lock across sync + retire + dispose
+        // keeps the object alive until that call is done (and makes a later
+        // callback find the handle gone instead of a dangling pointer).
+        std::lock_guard lck{Stream::global_lock()};
+        RWResource::get<Stream>(handle)->sync();
+        // Resource histories key usage by the backend handle.  Retire those entries
+        // before disposal so a later stream cannot inherit this stream's unfinished
+        // frames when the backend recycles the handle value.
+        Stream::retire(handle);
+        RWResource::dispose(handle);
+    }
     {
         std::lock_guard lck{stream_mtx};
         stream_options.erase(handle);
@@ -325,12 +320,12 @@ void Device::destroy_stream(uint64_t handle) noexcept {
 }
 void Device::synchronize_stream(uint64_t stream_handle) noexcept {
     check_stream(stream_handle, StreamFunc::Sync);
-    RWResource::get<Stream>(stream_handle)->sync();
+    RWResource::get<::lc::validation::Stream>(stream_handle)->sync();
     _native->synchronize_stream(stream_handle);
 }
 void Device::dispatch(
     uint64_t stream_handle, CommandList &&list) noexcept {
-    auto str = RWResource::get<Stream>(stream_handle);
+    auto str = RWResource::get<::lc::validation::Stream>(stream_handle);
     str->dispatch(_native.get(), list);
     str->check_compete();
     luisa::fixed_vector<std::pair<uint64_t, uint64_t>, 4> extra_signals;
@@ -354,12 +349,15 @@ void Device::dispatch(
         }
         func = device_stats->dispatch_stream(stream_handle, std::move(device_stats->next_stats_stream_name), requires_tic, start_time);
     }
+    // The callback runs on a backend completion thread, possibly after the
+    // caller destroyed the stream, so it must not capture a `Stream *`: the
+    // handle is resolved under the stream lock (a retired stream is skipped).
     list._callbacks.emplace(
         list._callbacks.begin(),
-        [str, func = std::move(func), executed_layer = str->executed_layer()]() {
+        [stream_handle, func = std::move(func), executed_layer = str->executed_layer()]() {
             if (func)
                 func();
-            str->sync_layer(executed_layer);
+            Stream::sync_layer_by_handle(stream_handle, executed_layer);
         });
 
     _native->dispatch(stream_handle, std::move(list));
@@ -396,11 +394,11 @@ void Device::destroy_swapchain(uint64_t handle) noexcept {
 }
 void Device::present_display_in_stream(uint64_t stream_handle, uint64_t swapchain_handle, uint64_t image_handle) noexcept {
     check_stream(stream_handle, StreamFunc::Swapchain);
-    auto stream = RWResource::get<Stream>(stream_handle);
+    auto stream = RWResource::get<::lc::validation::Stream>(stream_handle);
     stream->dispatch();
     RWResource::get<Texture>(image_handle)->set(stream, Usage::READ, Range{});
     RWResource::get<SwapChain>(swapchain_handle)->set(stream, Usage::WRITE, Range{});
-    RWResource::get<Stream>(stream_handle)->check_compete();
+    RWResource::get<::lc::validation::Stream>(stream_handle)->check_compete();
     _native->present_display_in_stream(stream_handle, swapchain_handle, image_handle);
 }
 
@@ -441,7 +439,7 @@ void Device::destroy_event(uint64_t handle) noexcept {
 void Device::signal_event(uint64_t handle, uint64_t stream_handle, uint64_t fence) noexcept {
     check_stream(stream_handle, StreamFunc::Signal);
     auto evt = RWResource::get<Event>(handle);
-    auto stream = RWResource::get<Stream>(stream_handle);
+    auto stream = RWResource::get<::lc::validation::Stream>(stream_handle);
     stream->signal(evt, fence);
     _native->signal_event(handle, stream_handle, fence);
     if (device_stats->stats_enabled) {
@@ -451,7 +449,7 @@ void Device::signal_event(uint64_t handle, uint64_t stream_handle, uint64_t fenc
 void Device::wait_event(uint64_t handle, uint64_t stream_handle, uint64_t fence) noexcept {
     check_stream(stream_handle, StreamFunc::Wait);
     auto evt = RWResource::get<Event>(handle);
-    auto stream = RWResource::get<Stream>(stream_handle);
+    auto stream = RWResource::get<::lc::validation::Stream>(stream_handle);
     stream->wait(evt, fence);
     _native->wait_event(handle, stream_handle, fence);
     if (device_stats->stats_enabled) {
@@ -652,6 +650,265 @@ ResourceCreationInfo Device::allocate_sparse_texture_heap(size_t byte_size) noex
 void Device::deallocate_sparse_texture_heap(uint64_t handle) noexcept {
     RWResource::dispose(handle);
     _native->deallocate_sparse_texture_heap(handle);
+}
+
+// ---------------------------------------------------------------------------
+// Direct storage
+//
+// The validation layer owns one `Stream` record per direct-storage stream (its
+// direction plus the shared resource/usage bookkeeping) while every native
+// operation goes to the backend through the DeviceInterface DStorage contract.
+// The records keep the same deferred-retirement model as the rest of the layer:
+// a file or host allocation may be dropped right after a dispatch.
+// ---------------------------------------------------------------------------
+
+DStorageCapabilities Device::query_dstorage_capabilities() const noexcept {
+    return _native->query_dstorage_capabilities();
+}
+
+bool Device::configure_dstorage(const DStorageConfig &config) noexcept {
+    return _native->configure_dstorage(config);
+}
+
+ResourceCreationInfo Device::create_dstorage_stream(const DStorageStreamOption &option) noexcept {
+    // Repeat the frontend capability/option guards: validation forwards straight
+    // to the backend, so without them a request that the public API rejects would
+    // slip through whenever the layer is enabled.
+    auto capabilities = _native->query_dstorage_capabilities();
+    if (!dstorage_is_known_stream_type(option.type)) {
+        LUISA_ERROR_WITH_LOCATION(
+            "Cannot create a DirectStorage stream of unknown direction ({}).",
+            static_cast<uint32_t>(option.type));
+    }
+    auto supported = option.type == DStorageStreamType::Upload ?
+                         capabilities.supports_upload :
+                         capabilities.supports_download;
+    if (!supported) {
+        LUISA_ERROR_WITH_LOCATION(
+            "A DirectStorage {} stream cannot be created: the wrapped backend "
+            "reports supports_upload = {} and supports_download = {}.",
+            dstorage_stream_type_name(option.type),
+            capabilities.supports_upload, capabilities.supports_download);
+    }
+    if (auto error = dstorage_stream_option_error(option, capabilities); !error.empty()) {
+        LUISA_ERROR_WITH_LOCATION(
+            "Cannot create a DirectStorage {} stream: {}.",
+            dstorage_stream_type_name(option.type), error);
+    }
+    auto info = _native->create_dstorage_stream(option);
+    if (!info.valid()) { return info; }
+    auto *stream = new Stream(this, info.handle, StreamTag::CUSTOM);
+    stream->set_dstorage_type(option.type);
+    StreamOption opt;
+    opt.func = static_cast<StreamFunc>(
+        luisa::to_underlying(StreamFunc::Custom) |
+        luisa::to_underlying(StreamFunc::Signal) |
+        luisa::to_underlying(StreamFunc::Wait) |
+        luisa::to_underlying(StreamFunc::Sync));
+    add_custom_stream(info.handle, std::move(opt));
+    // Same bookkeeping as `create_stream()`: a DirectStorage stream is a stream, so
+    // the statistics layer must know it (a dispatch of it is timed and reported by
+    // the very same `DeviceStats::dispatch_stream`/`create_stream` records).
+    device_stats->create_stream(info.handle, StreamTag::CUSTOM);
+    return info;
+}
+
+void Device::destroy_dstorage_stream(uint64_t stream_handle) noexcept {
+    {
+        std::lock_guard lck{Stream::global_lock()};
+        if (auto *stream = RWResource::try_get<::lc::validation::Stream>(stream_handle)) {
+            stream->sync();
+        }
+        Stream::retire(stream_handle);
+        RWResource::dispose(stream_handle);
+    }
+    {
+        std::lock_guard lck{stream_mtx};
+        stream_options.erase(stream_handle);
+    }
+    _native->destroy_dstorage_stream(stream_handle);
+    device_stats->destroy_stream(stream_handle);
+}
+
+void Device::synchronize_dstorage_stream(uint64_t stream_handle) noexcept {
+    check_stream(stream_handle, StreamFunc::Sync);
+    RWResource::get<::lc::validation::Stream>(stream_handle)->sync();
+    _native->synchronize_dstorage_stream(stream_handle);
+}
+
+void Device::dispatch_dstorage(uint64_t stream_handle, DStorageCommandList &&list) noexcept {
+    auto *stream = RWResource::get<::lc::validation::Stream>(stream_handle);
+    // Validation only: the list is still the DStorage list that goes to the
+    // backend below (it is never converted to a generic `CommandList`).
+    auto executed_layer = stream->validate_dstorage_dispatch(list);
+    stream->check_compete();
+    // ---- generic completion/statistics bookkeeping, ported to the list --------
+    // `Device::dispatch()` prepends one internal callback that (a) runs the stats
+    // finaliser and (b) advances the layer of this stream from its *handle*.  The
+    // DStorage path needs exactly the same two effects; the only difference is the
+    // container it prepends to.
+    luisa::move_only_function<void()> func;
+    bool requires_tic = false;
+    double *start_time = nullptr;
+    // The statistics mutex is held for the bookkeeping call only.  Unlike the
+    // generic path, a DStorage dispatch may complete *synchronously* and run the
+    // prepended callback on this very thread; that callback's finaliser locks the
+    // same mutex, so holding it across the native call would self-deadlock.
+    {
+        std::lock_guard lck{device_stats->mtx};
+        if (device_stats->stats_enabled) {
+            if (device_stats->next_stats_stream_name.empty()) {
+                device_stats->next_stats_stream_name = "Unknown";
+            }
+            func = device_stats->dispatch_stream(stream_handle, std::move(device_stats->next_stats_stream_name),
+                                                 requires_tic, start_time);
+        }
+    }
+    // Captures the *handle*, never the `Stream *`: the callback runs on a backend
+    // completion thread that may outlive a destroyed stream, and
+    // `sync_layer_by_handle` resolves (or skips) it under the stream lock.
+    list.prepend_callback(
+        [stream_handle, func = std::move(func), executed_layer]() {
+            if (func) { func(); }
+            Stream::sync_layer_by_handle(stream_handle, executed_layer);
+        });
+    _native->dispatch_dstorage(stream_handle, std::move(list));
+    if (device_stats->stats_enabled) {
+        // Events of a direct-storage list travel through `signal_event()`/
+        // `wait_event()` (they are not list commands), so they are already
+        // accounted there and must not be counted twice here.
+        if (requires_tic) {
+            *start_time = 0;
+            device_stats->clk.tic();
+        } else {
+            device_stats->clk.toc();
+        }
+    }
+}
+
+void Device::set_dstorage_stream_log_callback(
+    uint64_t stream_handle, const StreamLogCallback &callback) noexcept {
+    _native->set_dstorage_stream_log_callback(stream_handle, callback);
+}
+
+DStorageFileCreationInfo Device::open_dstorage_file(
+    luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
+    auto file = _native->open_dstorage_file(path, option);
+    if (file.valid()) {
+        // The backend retains the file for every in-flight request, so destroying
+        // the wrapper right after a dispatch is legal and non-blocking.
+        auto *res = new RWResource(file.handle, RWResource::Tag::DSTORAGE_FILE, false);
+        res->set_deferred_retire(true);
+        // The *granted* access is authoritative and is never widened here.
+        res->set_dstorage_access(file.access);
+    }
+    return file;
+}
+
+DStorageFileCreationInfo Device::create_dstorage_file(
+    luisa::string_view path, size_t initial_size_bytes,
+    const DStorageFileCreateOption &option) noexcept {
+    auto file = _native->create_dstorage_file(path, initial_size_bytes, option);
+    if (file.valid()) {
+        auto *res = new RWResource(file.handle, RWResource::Tag::DSTORAGE_FILE, false);
+        res->set_deferred_retire(true);
+        res->set_dstorage_access(file.access);
+    }
+    return file;
+}
+
+void Device::close_dstorage_file(uint64_t file_handle) noexcept {
+    _native->close_dstorage_file(file_handle);
+    RWResource::dispose(file_handle);
+}
+
+DStorageFileInfo Device::query_dstorage_file_info(uint64_t file_handle) const noexcept {
+    return _native->query_dstorage_file_info(file_handle);
+}
+
+DStoragePinnedMemoryInfo Device::pin_dstorage_memory(
+    void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
+    auto info = _native->pin_dstorage_memory(ptr, size_bytes, usage);
+    if (info.valid()) {
+        auto *res = new RWResource(info.handle, RWResource::Tag::DSTORAGE_PINNED_MEMORY, false);
+        // The recorded usage is what keeps a const-originated pin upload-only: a
+        // mutable pin may be a download destination, a const one may not.
+        res->set_dstorage_usage(usage);
+        res->set_dstorage_access(dstorage_host_memory_access(usage));
+        res->set_dstorage_host_size(size_bytes);
+        res->set_dstorage_host_ptr(ptr);
+    }
+    return info;
+}
+
+void Device::unpin_dstorage_memory(uint64_t handle) noexcept {
+    _native->unpin_dstorage_memory(handle);
+    RWResource::dispose(handle);
+}
+
+DStorageHostMemoryInfo Device::allocate_dstorage_host_memory(
+    size_t size_bytes, const DStorageHostMemoryOption &option) noexcept {
+    auto info = _native->allocate_dstorage_host_memory(size_bytes, option);
+    if (info.valid()) {
+        auto *res = new RWResource(info.handle, RWResource::Tag::DSTORAGE_PINNED_MEMORY, false);
+        res->set_deferred_retire(true);
+        res->set_dstorage_usage(option.usage);
+        res->set_dstorage_access(dstorage_host_memory_access(option.usage));
+        res->set_dstorage_host_size(size_bytes);
+        res->set_dstorage_host_ptr(info.host_ptr);
+    }
+    return info;
+}
+
+void Device::free_dstorage_host_memory(uint64_t handle) noexcept {
+    _native->free_dstorage_host_memory(handle);
+    RWResource::dispose(handle);
+}
+
+void Device::set_dstorage_stream_error_callback(
+    uint64_t stream_handle, DStorageErrorCallback callback) noexcept {
+    _native->set_dstorage_stream_error_callback(stream_handle, std::move(callback));
+}
+
+DStorageErrorRecord Device::poll_dstorage_stream_last_error(uint64_t stream_handle) noexcept {
+    return _native->poll_dstorage_stream_last_error(stream_handle);
+}
+
+void Device::cancel_dstorage_stream_requests(
+    uint64_t stream_handle, uint64_t mask, uint64_t value) noexcept {
+    _native->cancel_dstorage_stream_requests(stream_handle, mask, value);
+}
+
+DStorageQueueStatus Device::query_dstorage_stream_queue_status(uint64_t stream_handle) const noexcept {
+    return _native->query_dstorage_stream_queue_status(stream_handle);
+}
+
+DStorageStreamInfo Device::query_dstorage_stream_info(uint64_t stream_handle) const noexcept {
+    return _native->query_dstorage_stream_info(stream_handle);
+}
+
+void Device::dstorage_compress(const void *data, size_t size_bytes,
+                               DStorageCompression algorithm,
+                               DStorageCompressionQuality quality,
+                               luisa::vector<std::byte> &result) noexcept {
+    _native->dstorage_compress(data, size_bytes, algorithm, quality, result);
+}
+
+luisa::unique_ptr<DStorageCompressor> Device::create_dstorage_compressor(
+    DStorageCompression algorithm, DStorageCompressionQuality quality,
+    uint32_t threads) noexcept {
+    // Forward the native compressor rather than replacing it with the allocating
+    // default: DX codec pools, Vulkan's CPU codec and nvCOMP must survive the layer.
+    return _native->create_dstorage_compressor(algorithm, quality, threads);
+}
+
+ResourceCreationInfo Device::register_dstorage_buffer(
+    uint64_t buffer_handle, size_t size_bytes, DStorageStreamType type) noexcept {
+    return _native->register_dstorage_buffer(buffer_handle, size_bytes, type);
+}
+
+void Device::unregister_dstorage_buffer(uint64_t registration_handle) noexcept {
+    _native->unregister_dstorage_buffer(registration_handle);
 }
 
 }// namespace lc::validation

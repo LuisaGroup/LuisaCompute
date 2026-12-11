@@ -6,7 +6,7 @@
 //     original contract of this test; combine with `--compare` for a reference
 //     image check).
 //   * Without `--input`, a backend that advertises `DStorageCompression::GDeflate`
-//     synthesizes its own input through `DStorageExt::compress()` and verifies
+//     synthesizes its own input through `Device::dstorage_compress()` and verifies
 //     the decompressed image against the source, so the decompression path stays
 //     covered by a plain `xmake run test_dstorage_decompression <backend>`.
 
@@ -24,7 +24,7 @@
 #include <luisa/runtime/image.h>
 #include <luisa/core/logging.h>
 #include <luisa/runtime/event.h>
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/runtime/dstorage.h>
 #include "reference_image.h"
 #include <luisa/core/clock.h>
 #include <luisa/core/stl/filesystem.h>
@@ -47,7 +47,7 @@ constexpr uint32_t kHeight = 4096u;
 }
 
 /// The pitch-aligned source layout the direct-storage contract requires for a
-/// texture destination (`dstorage_ext.hpp`), plus the tightly packed pixel data
+/// texture destination (`luisa/runtime/dstorage.h`), plus the tightly packed pixel data
 /// the destination image is expected to hold.
 [[nodiscard]] luisa::vector<uint8_t> make_padded_source(
     PixelStorage storage, uint32_t width, uint32_t height,
@@ -125,12 +125,12 @@ struct InteropPayload {
 /// Compress `payload` with `compressor` (the *other* backend's codec) and decode
 /// it with `reader` on `reader_device`; the decompressed bytes must match.
 [[nodiscard]] bool cross_backend_direction(Device &reader_device,
-                                           DStorageExt &reader,
-                                           DStorageExt &compressor,
+                                           Device &reader,
+                                           Device &compressor,
                                            InteropPayload const &payload,
                                            luisa::string_view what) noexcept {
     luisa::vector<std::byte> compressed;
-    compressor.compress(payload.source.data(), payload.source.size(),
+    compressor.dstorage_compress(payload.source.data(), payload.source.size(),
                         DStorageCompression::GDeflate,
                         DStorageCompressionQuality::Default, compressed);
     if (compressed.empty()) {
@@ -145,8 +145,8 @@ struct InteropPayload {
         out.write(reinterpret_cast<const char *>(compressed.data()),
                   static_cast<std::streamsize>(compressed.size()));
     }
-    auto stream = reader.create_stream();
-    auto file = reader.open_file(path.string());
+    auto stream = reader.create_dstorage_stream();
+    auto file = reader.open_dstorage_file(path.string());
     if (!static_cast<bool>(file)) {
         boost::ut::expect(false)
             << luisa::format("cross-backend {}: could not open the compressed file", what);
@@ -182,7 +182,7 @@ struct InteropPayload {
 /// format must be readable across backends, i.e. a stream produced by one
 /// backend's codec must decode byte-exactly with the other backend's decoder.
 /// Both directions run, over a multi-tile buffer and two textures.
-void check_cross_backend_interop(Device &device, DStorageExt &ext,
+void check_cross_backend_interop(Device &device, Device &ext,
                                  luisa::string_view program_path) noexcept {
     auto backend = luisa::string{device.backend_name()};
     luisa::string sibling;
@@ -193,7 +193,7 @@ void check_cross_backend_interop(Device &device, DStorageExt &ext,
     } else {
         return;// the cross-backend check only pairs DX with VK
     }
-    if (!ext.supports_compression(DStorageCompression::GDeflate)) {
+    if (!ext.supports_dstorage_compression(DStorageCompression::GDeflate)) {
         LUISA_INFO("cross-backend interop: '{}' has no GDeflate codec; skipping.", backend);
         return;
     }
@@ -214,9 +214,9 @@ void check_cross_backend_interop(Device &device, DStorageExt &ext,
         LUISA_INFO("cross-backend interop: '{}' device unavailable; skipping.", sibling);
         return;
     }
-    auto *sibling_ext = sibling_device.extension<DStorageExt>();
+    auto *sibling_ext = &sibling_device;
     if (sibling_ext == nullptr ||
-        !sibling_ext->supports_compression(DStorageCompression::GDeflate)) {
+        !sibling_ext->supports_dstorage_compression(DStorageCompression::GDeflate)) {
         LUISA_INFO("cross-backend interop: '{}' has no DStorage GDeflate support; skipping.",
                    sibling);
         return;
@@ -237,14 +237,14 @@ void check_cross_backend_interop(Device &device, DStorageExt &ext,
 /// Full GDeflate round trip for one extent: synthesize the pitch-aligned source,
 /// compress it with the backend's own codec, decompress it into a `width`x`height`
 /// image and require the tightly packed pixels back byte for byte.
-void check_gdeflate_round_trip(Device &device, DStorageExt &ext,
-                               Stream &dstream, Stream &compute_stream,
+void check_gdeflate_round_trip(Device &device, Device &ext,
+                               DStorageStream &dstream, Stream &compute_stream,
                                PixelStorage storage,
                                uint32_t width, uint32_t height) noexcept {
     luisa::vector<uint8_t> expected;
     auto source = make_padded_source(storage, width, height, expected);
     luisa::vector<std::byte> compressed;
-    ext.compress(source.data(), source.size(), DStorageCompression::GDeflate,
+    ext.dstorage_compress(source.data(), source.size(), DStorageCompression::GDeflate,
                  DStorageCompressionQuality::Default, compressed);
     auto path = std::filesystem::temp_directory_path() /
                 luisa::format("test_dstorage_decompression_{}x{}.gdeflate",
@@ -256,7 +256,7 @@ void check_gdeflate_round_trip(Device &device, DStorageExt &ext,
     }
     LUISA_INFO("GDeflate round trip {}x{}: {} byte(s) -> {} byte(s).",
                width, height, source.size(), compressed.size());
-    auto file = ext.open_file(path.string());
+    auto file = ext.open_dstorage_file(path.string());
     auto image = device.create_image<float>(storage, make_uint2(width, height));
     dstream << file.copy_to(image, DStorageCompression::GDeflate) << synchronize();
     luisa::vector<uint8_t> pixels(image.view().size_bytes());
@@ -290,9 +290,9 @@ void test_dstorage_decompression(Device &device, luisa::string_view program_path
     auto opts = luisa::test::ImageTestOptions::parse(
         boost::ut::detail::cfg::largc,
         boost::ut::detail::cfg::largv);
-    auto dstorage_ext = device.extension<DStorageExt>();
-    if (dstorage_ext == nullptr) {
-        LUISA_INFO("Skipping direct-storage decompression test: backend '{}' does not provide DStorageExt.", device.backend_name());
+    auto *ext = &device;
+    if (ext == nullptr) {
+        LUISA_INFO("Skipping direct-storage decompression test: backend '{}' has no direct storage.", device.backend_name());
         return;
     }
 
@@ -304,14 +304,14 @@ void test_dstorage_decompression(Device &device, luisa::string_view program_path
             boost::ut::expect(false) << "Missing direct-storage test input: " << compressed_path;
             return;
         }
-    } else if (dstorage_ext->supports_compression(DStorageCompression::GDeflate)) {
+    } else if (ext->supports_dstorage_compression(DStorageCompression::GDeflate)) {
         LUISA_INFO("test_dstorage_decompression: no --input given; generating a {}x{} "
                    "GDeflate file with the backend's own codec.",
                    kWidth, kHeight);
         auto source = make_padded_source(PixelStorage::BYTE4, kWidth, kHeight,
                                          expected_pixels);
         luisa::vector<std::byte> compressed;
-        dstorage_ext->compress(source.data(), source.size(),
+        ext->dstorage_compress(source.data(), source.size(),
                                DStorageCompression::GDeflate,
                                DStorageCompressionQuality::Default, compressed);
         LUISA_INFO("GDeflate: {} byte(s) -> {} byte(s).", source.size(), compressed.size());
@@ -328,9 +328,9 @@ void test_dstorage_decompression(Device &device, luisa::string_view program_path
         return;
     }
 
-    auto dstorage_stream = dstorage_ext->create_stream();
+    auto dstorage_stream = ext->create_dstorage_stream();
     auto compressed_path_string = compressed_path.string();
-    auto dstorage_file = dstorage_ext->open_file(compressed_path_string);
+    auto dstorage_file = ext->open_dstorage_file(compressed_path_string);
     auto image = device.create_image<float>(PixelStorage::BYTE4, make_uint2(kWidth, kHeight));
     dstorage_stream << dstorage_file.copy_to(image, DStorageCompression::GDeflate) << synchronize();
 
@@ -370,11 +370,11 @@ void test_dstorage_decompression(Device &device, luisa::string_view program_path
     // row, padded to 512.  The decompressed payload is therefore the *padded*
     // footprint (not `pixel_storage_size`), which is the shape that used to
     // overflow the CUDA decompression staging buffer.
-    if (dstorage_ext->supports_compression(DStorageCompression::GDeflate)) {
+    if (ext->supports_dstorage_compression(DStorageCompression::GDeflate)) {
         auto const_100 = 100u;
         expect(dstorage_texture_row_pitch(PixelStorage::BYTE4, const_100) == 512u)
             << "the narrow case must use a non-pitch-aligned row width";
-        check_gdeflate_round_trip(device, *dstorage_ext, dstorage_stream,
+        check_gdeflate_round_trip(device, *ext, dstorage_stream,
                 compute_stream, PixelStorage::BYTE4,
                 const_100, 64u);
     }
@@ -382,7 +382,7 @@ void test_dstorage_decompression(Device &device, luisa::string_view program_path
     // ---- cross-backend DX <-> VK GDeflate binary interoperability ----------
     // The wire format is what makes a `.gdeflate` asset portable: a stream written
     // by one backend's compressor has to decode byte-exactly on the other backend.
-    check_cross_backend_interop(device, *dstorage_ext, program_path);
+    check_cross_backend_interop(device, *ext, program_path);
 }
 
 int main(int argc, char *argv[]) {

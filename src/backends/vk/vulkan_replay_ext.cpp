@@ -263,7 +263,7 @@ VkReplayExtImpl::record(uint64_t stream_handle, CommandList &&list) noexcept {
     }
     auto *stream = _device->find_stream(stream_handle);
     if (stream == nullptr) {
-        if (_device->find_custom_stream(stream_handle) != nullptr) {
+        if (_device->find_dstorage_stream(stream_handle) != nullptr) {
             auto result = VulkanReplayRecordResult{};
             result.status = VulkanReplayStatus::CUSTOM_STREAM;
             result.message = "VulkanReplayExt::record(): an extension-owned stream "

@@ -6,6 +6,7 @@
 #include <luisa/runtime/rhi/resource.h>
 #include <luisa/runtime/rhi/stream_tag.h>
 #include <luisa/runtime/rhi/command.h>
+#include <luisa/runtime/rhi/dstorage.h>
 #include <luisa/runtime/rhi/tile_modification.h>
 #include <luisa/runtime/command_list.h>
 #include <luisa/runtime/depth_format.h>
@@ -172,6 +173,9 @@ public:
     // event
     [[nodiscard]] virtual ResourceCreationInfo create_event() noexcept = 0;
     virtual void destroy_event(uint64_t handle) noexcept = 0;
+    // `stream_handle` may name an ordinary stream or a direct-storage stream; both
+    // are timeline participants of the same device, so no DStorage-specific event
+    // entry point exists.
     virtual void signal_event(uint64_t handle, uint64_t stream_handle, uint64_t fence_value) noexcept = 0;
     virtual void wait_event(uint64_t handle, uint64_t stream_handle, uint64_t fence_value) noexcept = 0;
     virtual bool is_event_completed(uint64_t handle, uint64_t fence_value) const noexcept = 0;
@@ -217,6 +221,52 @@ public:
     [[nodiscard]] virtual ResourceCreationInfo create_accel(const AccelOption &option) noexcept = 0;
     virtual void destroy_accel(uint64_t handle) noexcept = 0;
 
+    // ---- direct storage ---------------------------------------------------
+    // Direct storage is a runtime feature, not a device extension: every backend
+    // inherits a neutral capability report and fail-closed operational defaults
+    // (see src/runtime/rhi/device_interface.cpp), so an unsupported backend needs
+    // no stub override.  DX, Vulkan, CUDA, Metal and Metal4 implement the subset
+    // they can actually serve and report it through `query_dstorage_capabilities`.
+    [[nodiscard]] virtual DStorageCapabilities query_dstorage_capabilities() const noexcept;
+    [[nodiscard]] virtual bool configure_dstorage(const DStorageConfig &config) noexcept;
+    // stream lifecycle and execution
+    [[nodiscard]] virtual ResourceCreationInfo create_dstorage_stream(const DStorageStreamOption &option) noexcept;
+    virtual void destroy_dstorage_stream(uint64_t stream_handle) noexcept;
+    virtual void synchronize_dstorage_stream(uint64_t stream_handle) noexcept;
+    virtual void dispatch_dstorage(uint64_t stream_handle, DStorageCommandList &&list) noexcept;
+    virtual void set_dstorage_stream_log_callback(uint64_t stream_handle, const StreamLogCallback &callback) noexcept;
+    // files
+    [[nodiscard]] virtual DStorageFileCreationInfo open_dstorage_file(
+        luisa::string_view path, const DStorageFileOpenOption &option) noexcept;
+    [[nodiscard]] virtual DStorageFileCreationInfo create_dstorage_file(
+        luisa::string_view path, size_t initial_size_bytes,
+        const DStorageFileCreateOption &option) noexcept;
+    virtual void close_dstorage_file(uint64_t file_handle) noexcept;
+    [[nodiscard]] virtual DStorageFileInfo query_dstorage_file_info(uint64_t file_handle) const noexcept;
+    // pinned and backend-owned host memory
+    [[nodiscard]] virtual DStoragePinnedMemoryInfo pin_dstorage_memory(
+        void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept;
+    virtual void unpin_dstorage_memory(uint64_t handle) noexcept;
+    [[nodiscard]] virtual DStorageHostMemoryInfo allocate_dstorage_host_memory(
+        size_t size_bytes, const DStorageHostMemoryOption &option) noexcept;
+    virtual void free_dstorage_host_memory(uint64_t handle) noexcept;
+    // stream error handling, cancellation and reports
+    virtual void set_dstorage_stream_error_callback(uint64_t stream_handle, DStorageErrorCallback callback) noexcept;
+    [[nodiscard]] virtual DStorageErrorRecord poll_dstorage_stream_last_error(uint64_t stream_handle) noexcept;
+    virtual void cancel_dstorage_stream_requests(uint64_t stream_handle, uint64_t mask, uint64_t value) noexcept;
+    [[nodiscard]] virtual DStorageQueueStatus query_dstorage_stream_queue_status(uint64_t stream_handle) const noexcept;
+    [[nodiscard]] virtual DStorageStreamInfo query_dstorage_stream_info(uint64_t stream_handle) const noexcept;
+    // configuration, compression and native buffer registration
+    virtual void dstorage_compress(const void *data, size_t size_bytes,
+                                   DStorageCompression algorithm,
+                                   DStorageCompressionQuality quality,
+                                   luisa::vector<std::byte> &result) noexcept;
+    [[nodiscard]] virtual luisa::unique_ptr<DStorageCompressor> create_dstorage_compressor(
+        DStorageCompression algorithm, DStorageCompressionQuality quality,
+        uint32_t threads) noexcept;
+    [[nodiscard]] virtual ResourceCreationInfo register_dstorage_buffer(
+        uint64_t buffer_handle, size_t size_bytes, DStorageStreamType type) noexcept;
+    virtual void unregister_dstorage_buffer(uint64_t registration_handle) noexcept;
     // query
     [[nodiscard]] virtual luisa::string query(luisa::string_view property) noexcept { return {}; }
     [[nodiscard]] virtual DeviceExtension *extension(luisa::string_view name) noexcept { return nullptr; }

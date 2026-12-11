@@ -18,7 +18,7 @@
 #include "cuda_command_encoder.h"
 #include "native_shader_ext.h"
 
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/runtime/dstorage.h>
 #include "extensions/cuda_dstorage.h"
 
 #undef None
@@ -456,31 +456,27 @@ void CUDACommandEncoder::visit(BindlessArrayUpdateCommand *command) noexcept {
     bindless_array->update(*this, command);
 }
 
+void CUDACommandEncoder::encode_dstorage(const DStorageCommand &command) noexcept {
+    // A direct-storage request launches no grid.
+    _pdl_predecessor_is_kernel = false;
+    auto is_read = luisa::compute::dstorage_command_is_read(command);
+    // A read may join the pending-copy queue; anything else has to observe the
+    // queued copies in exactly the order they were encoded.
+    if (!_pending_dstorage_copies.empty() && !is_read) { _flush_dstorage_copies(); }
+    auto &mutable_command = const_cast<DStorageCommand &>(command);
+    luisa::visit(
+        [this]<typename T>(T &cmd) noexcept {
+            if constexpr (luisa::compute::detail::is_dstorage_command_v<T>) { visit(&cmd); }
+        },
+        mutable_command);
+}
+
 void CUDACommandEncoder::visit(CustomCommand *command) noexcept {
-    // Custom commands other than a queued direct-storage read are encoded right
-    // away, so they must not overtake the queue.
-    if (!_is_dstorage_read(command)) {
-        _flush_dstorage_copies();
-    }
+    // Direct-storage requests never reach this visitor (`encode_dstorage` is
+    // their only entry point), so every remaining custom command observes the
+    // queued copies first.
+    if (!_pending_dstorage_copies.empty()) { _flush_dstorage_copies(); }
     switch (command->custom_cmd_uuid()) {
-        case to_underlying(CustomCommandUUID::DSTORAGE_READ): {
-            auto ds_command = static_cast<DStorageReadCommand *>(command);
-            visit(ds_command);
-            break;
-        }
-        case to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH): {
-            auto ds_command = static_cast<DStorageReadBatchCommand *>(command);
-            visit(ds_command);
-            break;
-        }
-        case to_underlying(CustomCommandUUID::DSTORAGE_WRITE): {
-            visit(static_cast<DStorageWriteCommand *>(command));
-            break;
-        }
-        case to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH): {
-            visit(static_cast<DStorageWriteBatchCommand *>(command));
-            break;
-        }
         case to_underlying(CustomCommandUUID::CUDA_LCUB_COMMAND): {
             auto lcub_command = static_cast<CudaLCubCommand *>(command);
             LUISA_ASSERT(lcub_command != nullptr, "Invalid CudaLCuBCommand.");
@@ -1091,7 +1087,7 @@ void CUDACommandEncoder::_encode_dstorage_read(
         return;
     }
     // The DStorage extension only ever hands out `CUDADStorageStream`s (see
-    // `CUDADStorageExt::create_stream_handle`).
+    // `CUDADevice::create_dstorage_stream`).
     // ---- Phase 3: flow control -------------------------------------------
     // An active `cancel_requests()` filter drops every matching request before
     // anything is encoded.  Work that already reached the stream is unaffected,

@@ -88,19 +88,23 @@ end)
 -- (`DStorageStreamType`, `DStorageStreamOption::type`, the conservative
 -- `DStorageCapabilities::supports_download` default): no device is created,
 -- so it runs in every configuration.
-test_proj("test_dstorage_stream_option", "unit/ext/test_dstorage_stream_option.cpp")
+test_proj("test_dstorage_stream_option", "unit/runtime/test_dstorage_stream_option.cpp")
 -- Host-only contract test for the download-phase *public API slice*
 -- (appended stream/file/host options, the shared file-growth control
 -- block, append receipts, write command/descriptor semantics and device
 -- views): again no device, no driver and no file, so it runs in every
 -- configuration.
-test_proj("test_dstorage_public_api", "unit/ext/test_dstorage_public_api.cpp")
+test_proj("test_dstorage_public_api", "unit/runtime/test_dstorage_public_api.cpp")
 -- Host-only contract test for the write command/validation phase: the appended
 -- write UUIDs, the checked size/layout planning shared by validation and backend
 -- dispatch (buffer/texture/mip/sparse, fixed/grow/append destinations), the
 -- ordered-versus-unordered destination overlap policy and the write batch
 -- representation.  No device, driver or file.
-test_proj("test_dstorage_write_plan", "unit/ext/test_dstorage_write_plan.cpp")
+test_proj("test_dstorage_write_plan", "unit/runtime/test_dstorage_write_plan.cpp")
+-- Host-only regression test for the `DStorageStream::Delegate` contract: a pending
+-- request/callback must be committed before a `synchronize()` or an explicit
+-- `DStorageCommandListCommit`, in record order (mock device, no GPU/driver/file).
+test_proj("test_dstorage_stream_delegate", "unit/runtime/test_dstorage_stream_delegate.cpp")
 
 test_proj("test_vk_cuda_launch_command", "unit/ext/test_vk_cuda_launch_command.cpp")
 test_proj("test_vk_cuda_command_owns_blob", "unit/ext/test_vk_cuda_command_owns_blob.cpp")
@@ -565,7 +569,7 @@ end)
 -- A/B benchmark for the vk/dx command-reordering pass; run with
 -- `xmake run benchmark_command_reorder vk` (or dx).
 test_proj("benchmark_command_reorder", "benchmark/benchmark_command_reorder.cpp")
--- Transfer benchmark for DStorageExt: the ten upload patterns (large/small fragments,
+-- Transfer benchmark for direct storage: the ten upload patterns (large/small fragments,
 -- ordered/unordered, disk/host -> GPU) that the archived pre-06 baselines cover, plus the
 -- opt-in download workloads (`--direction download|both`) and the route/geometry metadata
 -- CSV.  Run with `xmake run benchmark_dstorage <cuda|dx|vk>`; a default run writes the

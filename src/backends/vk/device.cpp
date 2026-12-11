@@ -67,7 +67,7 @@
 #include "vk_raster_ext.h"
 #endif
 #include "vk_native_res_ext.h"
-#include "dstorage_ext.h"
+#include "dstorage.h"
 #include <luisa/backends/ext/raster_ext_interface.h>
 #include <luisa/runtime/dispatch_buffer.h>
 #ifdef LUISA_VULKAN_ENABLE_CUDA_INTEROP
@@ -1271,20 +1271,6 @@ if (_config_ext) {
         },
         [](DeviceExtension *ext) {
             delete static_cast<VkAccelArchiveExt *>(ext);
-        });
-    // Direct storage: the Vulkan backend provides a host-staged fallback
-    // (see src/backends/vk/dstorage_ext.{h,cpp}).
-    _exts.try_emplace(
-#ifdef LUISA_USE_SYSTEM_STL
-        luisa::string{DStorageExt::name},
-#else
-        DStorageExt::name,
-#endif
-        [](Device *device) -> DeviceExtension * {
-            return new VkDStorageExt(device);
-        },
-        [](DeviceExtension *ext) {
-            delete static_cast<VkDStorageExt *>(ext);
         });
 
 #ifdef LUISA_VULKAN_ENABLE_CUDA_INTEROP
@@ -3860,18 +3846,22 @@ Device::~Device() {
     // destroy the internal COPY stream they own, which needs both the logical
     // device and `_streams` to still be alive.
     {
-        vstd::vector<CustomStream *> leftovers;
+        vstd::vector<VkDStorageStream *> leftovers;
         {
-            std::lock_guard lck{_custom_stream_mtx};
-            leftovers.reserve(_custom_streams.size());
-            for (auto &i : _custom_streams) {
+            std::lock_guard lck{_dstorage_stream_mtx};
+            leftovers.reserve(_dstorage_streams.size());
+            for (auto &i : _dstorage_streams) {
                 leftovers.emplace_back(i.second);
             }
-            _custom_streams.clear();
+            _dstorage_streams.clear();
         }
         for (auto *stream : leftovers) {
             delete stream;
         }
+        // Only after every native direct-storage stream is gone: the state owns the
+        // device-wide copy pool and the stream registry, and its destructor drains
+        // them against a live logical device.
+        _dstorage.reset();
     }
     _gpu_timeline.reset();
     if (_vk_device) {
@@ -4141,22 +4131,22 @@ void Device::destroy_bindless_array(uint64_t handle) noexcept {
 }
 
 // stream
-void Device::add_custom_stream(uint64_t handle, CustomStream *stream) noexcept {
-    std::lock_guard lck{_custom_stream_mtx};
-    auto emplaced = _custom_streams.try_emplace(handle, stream).second;
+void Device::add_dstorage_stream(uint64_t handle, VkDStorageStream *stream) noexcept {
+    std::lock_guard lck{_dstorage_stream_mtx};
+    auto emplaced = _dstorage_streams.try_emplace(handle, stream).second;
     LUISA_ASSERT(emplaced, "Duplicate Vulkan custom-stream handle registered.");
 }
-CustomStream *Device::find_custom_stream(uint64_t handle) noexcept {
-    std::lock_guard lck{_custom_stream_mtx};
-    auto iter = _custom_streams.find(handle);
-    return iter == _custom_streams.end() ? nullptr : iter->second;
+VkDStorageStream *Device::find_dstorage_stream(uint64_t handle) noexcept {
+    std::lock_guard lck{_dstorage_stream_mtx};
+    auto iter = _dstorage_streams.find(handle);
+    return iter == _dstorage_streams.end() ? nullptr : iter->second;
 }
-CustomStream *Device::remove_custom_stream(uint64_t handle) noexcept {
-    std::lock_guard lck{_custom_stream_mtx};
-    auto iter = _custom_streams.find(handle);
-    if (iter == _custom_streams.end()) { return nullptr; }
+VkDStorageStream *Device::remove_dstorage_stream(uint64_t handle) noexcept {
+    std::lock_guard lck{_dstorage_stream_mtx};
+    auto iter = _dstorage_streams.find(handle);
+    if (iter == _dstorage_streams.end()) { return nullptr; }
     auto *stream = iter->second;
-    _custom_streams.erase(iter);
+    _dstorage_streams.erase(iter);
     return stream;
 }
 ResourceCreationInfo Device::create_stream(StreamTag stream_tag) noexcept {
@@ -4184,12 +4174,6 @@ Stream *Device::find_stream(uint64_t handle) noexcept {
 }
 
 void Device::destroy_stream(uint64_t handle) noexcept {
-    if (auto *custom = remove_custom_stream(handle)) {
-        // Unregister before deleting: the destructor must not be able to
-        // re-enter this path for its own handle.
-        delete custom;
-        return;
-    }
     auto *stream = reinterpret_cast<Stream *>(handle);
     {
         std::lock_guard lck{_stream_mtx};
@@ -4208,18 +4192,10 @@ void Device::destroy_stream(uint64_t handle) noexcept {
     delete stream;
 }
 void Device::synchronize_stream(uint64_t stream_handle) noexcept {
-    if (auto *custom = find_custom_stream(stream_handle)) {
-        custom->synchronize();
-        return;
-    }
     reinterpret_cast<Stream *>(stream_handle)->sync();
 }
 void Device::dispatch(
     uint64_t stream_handle, CommandList &&list) noexcept {
-    if (auto *custom = find_custom_stream(stream_handle)) {
-        custom->dispatch(std::move(list));
-        return;
-    }
     reinterpret_cast<Stream *>(stream_handle)->dispatch(list.commands(), list.steal_callbacks(), list.presents(), _inqueue_limit);
 }
 
@@ -5715,14 +5691,14 @@ void Device::destroy_event(uint64_t handle) noexcept {
     delete reinterpret_cast<Event *>(handle);
 }
 void Device::signal_event(uint64_t handle, uint64_t stream_handle, uint64_t fence_value) noexcept {
-    if (auto *custom = find_custom_stream(stream_handle)) {
+    if (auto *custom = find_dstorage_stream(stream_handle)) {
         custom->signal(reinterpret_cast<Event *>(handle), fence_value);
         return;
     }
     reinterpret_cast<Stream *>(stream_handle)->signal(reinterpret_cast<Event *>(handle), fence_value);
 }
 void Device::wait_event(uint64_t handle, uint64_t stream_handle, uint64_t fence_value) noexcept {
-    if (auto *custom = find_custom_stream(stream_handle)) {
+    if (auto *custom = find_dstorage_stream(stream_handle)) {
         custom->wait(reinterpret_cast<Event *>(handle), fence_value);
         return;
     }
@@ -6036,7 +6012,7 @@ void Device::destroy_sparse_buffer(uint64_t handle) noexcept {
 }
 void Device::set_stream_log_callback(uint64_t stream_handle,
                                      const StreamLogCallback &callback) noexcept {
-    if (auto *custom = find_custom_stream(stream_handle)) {
+    if (auto *custom = find_dstorage_stream(stream_handle)) {
         custom->set_log_callback(callback);
         return;
     }
