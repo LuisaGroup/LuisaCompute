@@ -14,6 +14,9 @@ public:
     explicit HIPAccelArchiveExt(HIPDevice *device) noexcept;
     ~HIPAccelArchiveExt() noexcept;
 
+    // Called with the device context current, before hipStreamDestroy.
+    void on_stream_destroy(void *dying_stream) noexcept;
+
     [[nodiscard]] AccelArchiveCapabilities capabilities() const noexcept override;
 
     [[nodiscard]] AccelArchiveResult validate_mesh_archive(
@@ -47,6 +50,10 @@ public:
         const AccelArchiveGeometryBinding &geometry_binding,
         luisa::span<const std::byte> archive_bytes,
         const AccelArchiveImportOptions &options) noexcept override;
+
+    void release_mesh_blas_batch(
+        uint64_t stream_handle,
+        luisa::span<const uint64_t> mesh_handles) noexcept override;
 
 private:
     struct Impl;

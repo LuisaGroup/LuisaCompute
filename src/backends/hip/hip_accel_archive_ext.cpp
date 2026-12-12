@@ -186,6 +186,9 @@ struct HIPAccelArchiveExt::Impl {
         size_t capacity{0u};
         hipEvent_t event{nullptr};
         hipStream_t last_stream{nullptr};
+        // A host reservation lasts until submission or cancellation. An event
+        // can still refer to a previous DMA while the next one is being prepared.
+        bool reserved{false};
         bool in_flight{false};
         bool caller_owned{false};
         uint64_t lru_tick{0u};
@@ -366,12 +369,13 @@ struct HIPAccelArchiveExt::Impl {
         std::lock_guard lck{mtx};
         if (device == nullptr || device->_hip_context == nullptr) return false;
         ScopedHipContext ctx_guard{device->_hip_context};
+        // Poll only here, with the owning HIP context current, before reuse or eviction.
         poll_events_locked(vec);
 
         size_t best_idx = vec.size();
         for (size_t i = 0u; i < vec.size(); ++i) {
             auto const &s = vec[i];
-            if (!s.caller_owned && !s.in_flight && s.capacity >= min_bytes) {
+            if (!s.caller_owned && !s.reserved && !s.in_flight && s.capacity >= min_bytes) {
                 if (best_idx == vec.size() || s.capacity < vec[best_idx].capacity) {
                     best_idx = i;
                 }
@@ -381,7 +385,7 @@ struct HIPAccelArchiveExt::Impl {
             auto &s = vec[best_idx];
             s.lru_tick = ++tick;
             if (for_caller) s.caller_owned = true;
-            else s.in_flight = true;
+            else s.reserved = true;
             out_idx = best_idx;
             out_ptr = s.ptr;
             out_cap = s.capacity;
@@ -393,7 +397,7 @@ struct HIPAccelArchiveExt::Impl {
         auto evict_oldest_idle = [&]() noexcept -> bool {
             size_t victim = vec.size();
             for (size_t i = 0u; i < vec.size(); ++i) {
-                if (!vec[i].caller_owned && !vec[i].in_flight) {
+                if (!vec[i].caller_owned && !vec[i].reserved && !vec[i].in_flight) {
                     if (victim == vec.size() || vec[i].lru_tick < vec[victim].lru_tick) {
                         victim = i;
                     }
@@ -439,7 +443,7 @@ struct HIPAccelArchiveExt::Impl {
         slot.lru_tick = ++tick;
         slot.token = (++next_token) | (is_data_pool ? (1ull << 56u) : (2ull << 56u));
         slot.caller_owned = for_caller;
-        slot.in_flight = !for_caller;
+        slot.reserved = !for_caller;
         if (is_data_pool) total_data_bytes += alloc_bytes;
         out_idx = vec.size();
         out_ptr = slot.ptr;
@@ -456,19 +460,18 @@ struct HIPAccelArchiveExt::Impl {
         uint64_t &out_tok) noexcept {
         if (ptr == nullptr) return false;
         std::lock_guard lck{mtx};
-        poll_events_locked(data_slots);
         for (auto &s : data_slots) {
-            if (!s.caller_owned || s.ptr == nullptr) continue;
+            // Concurrent imports of the same caller allocation can use the copy path.
+            if (!s.caller_owned || s.reserved || s.ptr == nullptr) continue;
             if (ptr >= s.ptr && ptr <= s.ptr + s.capacity) {
                 const size_t off = static_cast<size_t>(ptr - s.ptr);
                 if (off <= s.capacity && bytes <= s.capacity - off) {
                     if (s.in_flight && s.event != nullptr && s.last_stream != current_stream) {
                         ScopedHipContext ctx_guard{device->_hip_context};
-                        (void)hipEventSynchronize(s.event);
+                        LUISA_CHECK_HIP(hipEventSynchronize(s.event));
                         s.in_flight = false;
                     }
-                    s.in_flight = true;
-                    s.last_stream = current_stream;
+                    s.reserved = true;
                     s.lru_tick = ++tick;
                     out_tok = s.token;
                     return true;
@@ -482,11 +485,15 @@ struct HIPAccelArchiveExt::Impl {
         std::lock_guard lck{mtx};
         for (auto &s : vec) {
             if (s.token == tok) {
-                s.last_stream = stream;
-                s.in_flight = true;
-                if (s.event != nullptr) {
-                    (void)hipEventRecord(s.event, stream);
+                if (hipEventRecord(s.event, stream) == hipSuccess) {
+                    s.last_stream = stream;
+                    s.in_flight = true;
+                } else {
+                    // A stale event cannot protect the newly queued transfer.
+                    LUISA_CHECK_HIP(hipStreamSynchronize(stream));
+                    s.in_flight = false;
                 }
+                s.reserved = false;
                 return;
             }
         }
@@ -496,7 +503,8 @@ struct HIPAccelArchiveExt::Impl {
         std::lock_guard lck{mtx};
         for (auto &s : vec) {
             if (s.token == tok) {
-                s.in_flight = false;
+                // Preserve any previous DMA pending on this same caller buffer.
+                s.reserved = false;
                 s.lru_tick = ++tick;
                 return;
             }
@@ -505,7 +513,6 @@ struct HIPAccelArchiveExt::Impl {
 
     void release_caller(uint64_t tok, const std::byte *mapped) noexcept {
         std::lock_guard lck{mtx};
-        poll_events_locked(data_slots);
         for (auto &s : data_slots) {
             if ((tok != 0u && s.token == tok) || (mapped != nullptr && s.ptr == mapped)) {
                 s.caller_owned = false;
@@ -569,6 +576,28 @@ HIPAccelArchiveExt::HIPAccelArchiveExt(HIPDevice *device) noexcept
 
 HIPAccelArchiveExt::~HIPAccelArchiveExt() noexcept {
     _impl.reset();
+}
+
+void HIPAccelArchiveExt::on_stream_destroy(void *dying_stream) noexcept {
+    if (_impl == nullptr || dying_stream == nullptr) { return; }
+    // HIP events can retain a reference to their last queue even after completion.
+    // Keep the pinned allocation, but retire its event while the queue is alive.
+    std::lock_guard lock{_impl->mtx};
+    auto detach = [stream = static_cast<hipStream_t>(dying_stream)](auto &slots) noexcept {
+        for (auto &s : slots) {
+            if (s.last_stream != stream) { continue; }
+            if (s.in_flight) {
+                LUISA_CHECK_HIP(hipEventSynchronize(s.event));
+                s.in_flight = false;
+            }
+            LUISA_CHECK_HIP(hipEventDestroy(s.event));
+            s.event = nullptr;
+            LUISA_CHECK_HIP(hipEventCreateWithFlags(&s.event, hipEventDisableTiming));
+            s.last_stream = nullptr;
+        }
+    };
+    detach(_impl->data_slots);
+    detach(_impl->hdr_slots);
 }
 
 AccelArchiveCapabilities HIPAccelArchiveExt::capabilities() const noexcept {
@@ -1247,6 +1276,39 @@ AccelArchiveResult HIPAccelArchiveExt::import_mesh_archive_with_options(
     res.is_compacted = view.meta.is_compacted;
     res.message = is_pinned_zero_copy ? "imported_pinned_on_stream" : "imported_on_stream";
     return res;
+}
+
+void HIPAccelArchiveExt::release_mesh_blas_batch(
+    uint64_t stream_handle,
+    luisa::span<const uint64_t> mesh_handles) noexcept {
+    if (!_supported || _device == nullptr || mesh_handles.empty() ||
+        stream_handle == 0u || stream_handle == invalid_resource_handle) {
+        return;
+    }
+    auto stream = reinterpret_cast<HIPStream *>(stream_handle);
+    if (stream->device() != _device) { return; }
+
+    auto context = _device->hiprt_context();
+    ScopedHipContext guard{_device->_hip_context};
+    bool synchronized = false;
+    for (auto handle : mesh_handles) {
+        if (handle == 0u || handle == invalid_resource_handle) { continue; }
+        auto primitive = reinterpret_cast<HIPPrimitive *>(handle);
+        if (!primitive->is_static_triangle_mesh()) { continue; }
+        auto mesh = static_cast<HIPMesh *>(primitive);
+        if (mesh->hiprt_context() != context || mesh->option().allow_update ||
+            !mesh->is_built()) { continue; }
+
+        // Preserve HIPMesh's destructor fence across all streams, once per
+        // nonempty batch. Geometry destruction itself has no stream argument.
+        if (!synchronized) {
+            LUISA_CHECK_HIP(hipDeviceSynchronize());
+            synchronized = true;
+        }
+        // Clear both the allocation and build state under the mesh lock.
+        // Duplicate handles now fail is_built(), and later destruction is idle.
+        mesh->replace_geometry_from_archive(context, nullptr, nullptr, 0u, false);
+    }
 }
 
 }// namespace luisa::compute::hip

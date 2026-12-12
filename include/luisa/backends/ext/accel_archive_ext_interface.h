@@ -102,6 +102,26 @@ struct AccelArchiveGeometryBinding {
     size_t triangle_buffer_size{0u};
 };
 
+/// A single mesh and exactly one borrowed archive source. With a file path,
+/// zero offset and size select the whole file, otherwise the slice contains
+/// one complete archive envelope. A batch uses distinct mesh handles.
+struct AccelArchiveBatchImportItem {
+    uint64_t mesh_handle{invalid_resource_handle};
+    AccelArchiveMeshDesc expected_desc{};
+    AccelArchiveGeometryBinding geometry_binding{};
+    luisa::string_view file_path{};
+    uint64_t file_offset{0u};
+    uint64_t file_size{0u};
+    luisa::span<const std::byte> archive_bytes{};
+    // Optional trusted metadata from a previously validated immutable file.
+    // Backends may ignore these hints. They never override checksum requests.
+    uint64_t known_payload_offset{0u};
+    uint64_t known_payload_size{0u};
+    uint64_t known_unpacked_size{0u};
+    bool known_is_compacted{false};
+    bool has_prevalidated_meta{false};
+};
+
 struct AccelArchiveMetadata {
     uint32_t envelope_version{0u};
     AccelArchiveBackendKind backend_kind{AccelArchiveBackendKind::UNKNOWN};
@@ -185,6 +205,24 @@ public:
         const AccelArchiveGeometryBinding &geometry_binding,
         luisa::string_view file_path,
         const AccelArchiveImportOptions &options = {}) noexcept;
+
+    /// Import up to min(items.size(), out_results.size()) independent meshes.
+    /// Results retain input order. The portable implementation groups file
+    /// slices and dispatches through the existing single-mesh virtual methods.
+    virtual void import_mesh_archive_batch(
+        uint64_t stream_handle,
+        luisa::span<const AccelArchiveBatchImportItem> items,
+        const AccelArchiveImportOptions &options,
+        luisa::span<AccelArchiveResult> out_results) noexcept;
+
+    /// Called before replacing or appending to a previously imported pack.
+    virtual void invalidate_cached_file(luisa::string_view file_path) noexcept;
+
+    /// Optional pre-destruction hook. Mesh handles remain owned by the caller
+    /// and must be destroyed normally. No further traversal may reference them.
+    virtual void release_mesh_blas_batch(
+        uint64_t stream_handle,
+        luisa::span<const uint64_t> mesh_handles) noexcept;
 };
 
 namespace accel_archive {

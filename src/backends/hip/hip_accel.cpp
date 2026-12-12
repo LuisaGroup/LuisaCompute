@@ -293,10 +293,20 @@ void HIPAccel::build(HIPCommandEncoder &encoder, AccelBuildCommand *command) noe
     }
 
     auto mods = command->modifications();
+    using Mod = AccelBuildCommand::Modification;
+    constexpr auto full_fields = Mod::flag_primitive | Mod::flag_transform |
+                                 Mod::flag_visibility | Mod::flag_user_id;
+    auto full_replacement = mods.size() == instance_count;
+    auto dense_order = true;
+    size_t next_index = 0u;
     auto opacity_may_be_present = false;
     for (auto &m : mods) {
         auto idx = m.index;
         LUISA_ASSERT(idx < instance_count, "Modification index out of range.");
+        full_replacement &= m.flags == (full_fields | Mod::flag_opaque_on) ||
+                            m.flags == (full_fields | Mod::flag_opaque_off);
+        dense_order &= idx == next_index;
+        ++next_index;
         auto &inst = _host_instances[idx];
         auto &hiprt_inst = _hiprt_instances[idx];
 
@@ -385,9 +395,28 @@ void HIPAccel::build(HIPCommandEncoder &encoder, AccelBuildCommand *command) noe
         }
     }
 
-    // Primitive kind/data are not shader-mutable, so refreshing just these two
-    // fields cannot overwrite device-authoritative transform or mask state.
-    if (!primitive_metadata_updates.empty()) {
+    // Dense commands already enumerate [0, instance_count). For unordered
+    // commands reuse the sparse upload's sort to prove exact coverage: a
+    // duplicate index must never authorize overwriting an untouched row.
+    if (!mods.empty() && !(full_replacement && dense_order)) {
+        _sorted_modifications.clear();
+        _sorted_modifications.reserve(mods.size());
+        for (auto &m : mods) { _sorted_modifications.emplace_back(&m); }
+        luisa::sort(_sorted_modifications.begin(), _sorted_modifications.end(),
+                    [](auto lhs, auto rhs) noexcept { return lhs->index < rhs->index; });
+        if (full_replacement) {
+            for (auto i = 0u; i < instance_count; ++i) {
+                if (_sorted_modifications[i]->index != i) {
+                    full_replacement = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Primitive metadata is not shader-mutable. Full uploads already include
+    // any refreshed child handles; partial updates must touch only these fields.
+    if (!full_replacement && !primitive_metadata_updates.empty()) {
         auto kind_bytes = primitive_metadata_updates.size() * sizeof(uint32_t);
         auto data_offset = (kind_bytes + alignof(uint64_t) - 1u) &
                            ~(alignof(uint64_t) - 1u);
@@ -426,15 +455,17 @@ void HIPAccel::build(HIPCommandEncoder &encoder, AccelBuildCommand *command) noe
         });
     }
 
-    // Upload only fields explicitly changed by the host. Copying whole stale
-    // host descriptors would overwrite transform/mask/opacity/user-id values
-    // written by an earlier GPU dispatch.
-    if (!mods.empty()) {
-        _sorted_modifications.clear();
-        _sorted_modifications.reserve(mods.size());
-        for (auto &m : mods) { _sorted_modifications.emplace_back(&m); }
-        luisa::sort(_sorted_modifications.begin(), _sorted_modifications.end(),
-                  [](auto lhs, auto rhs) noexcept { return lhs->index < rhs->index; });
+    // Only an explicit replacement of every field of every instance makes
+    // the CPU array authoritative. Leave the monotone metadata prefix intact.
+    if (full_replacement) {
+        encoder.with_upload_buffer(required_size, [&](auto upload_buffer) noexcept {
+            std::memcpy(upload_buffer->address(), _host_instances.data(), required_size);
+            LUISA_CHECK_HIP(hipMemcpyHtoDAsync(
+                _instance_buffer, upload_buffer->address(), required_size, hip_stream));
+        });
+    } else if (!mods.empty()) {
+        // Preserve every field written by an earlier GPU dispatch unless the
+        // host explicitly changed it, even when all indices were touched.
         encoder.with_upload_buffer(
             mods.size() * sizeof(CodegenInstance),
             [&](auto upload_buffer) noexcept {
@@ -476,7 +507,6 @@ void HIPAccel::build(HIPCommandEncoder &encoder, AccelBuildCommand *command) noe
                         begin = end;
                     }
                 };
-                using Mod = AccelBuildCommand::Modification;
                 upload_field(Mod::flag_primitive,
                              offsetof(CodegenInstance, sbt_offset),
                              sizeof(CodegenInstance::sbt_offset));

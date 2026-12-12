@@ -2,9 +2,11 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -1029,5 +1031,86 @@ AccelArchiveResult AccelArchiveExt::import_mesh_archive_file(
     return res;
 #endif
 }
+
+void AccelArchiveExt::import_mesh_archive_batch(
+    uint64_t stream_handle,
+    luisa::span<const AccelArchiveBatchImportItem> items,
+    const AccelArchiveImportOptions &options,
+    luisa::span<AccelArchiveResult> out_results) noexcept {
+    const auto count = std::min(items.size(), out_results.size());
+    luisa::vector<size_t> slices;
+    slices.reserve(count);
+    std::unordered_set<uint64_t> targets;
+    targets.reserve(count);
+    for (size_t i = 0u; i < count; ++i) {
+        auto &&item = items[i];
+        if (item.archive_bytes.empty() == item.file_path.empty() ||
+            (item.file_size == 0u && item.file_offset != 0u) ||
+            (item.file_path.empty() && item.file_size != 0u) ||
+            item.file_path.find('\0') != luisa::string_view::npos ||
+            !targets.emplace(item.mesh_handle).second) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::INVALID_ARGUMENT, "Expected one archive source and a distinct target mesh.");
+        } else if (item.file_path.empty()) {
+            out_results[i] = import_mesh_archive_with_options(
+                stream_handle, item.mesh_handle, item.expected_desc,
+                item.geometry_binding, item.archive_bytes, options);
+        } else if (item.file_size != 0u) {
+            slices.emplace_back(i);
+        } else {
+            out_results[i] = import_mesh_archive_file(
+                stream_handle, item.mesh_handle, item.expected_desc,
+                item.geometry_binding, item.file_path, options);
+        }
+    }
+    // One descriptor and one reusable scratch buffer, even for large packs.
+    std::sort(slices.begin(), slices.end(), [&](size_t a, size_t b) noexcept {
+        auto &&x = items[a];
+        auto &&y = items[b];
+        return x.file_path == y.file_path ? x.file_offset < y.file_offset :
+                                            x.file_path < y.file_path;
+    });
+    luisa::vector<std::byte> scratch;
+    luisa::string_view current;
+    std::ifstream file;
+    uint64_t length = 0u;
+    for (auto i : slices) {
+        auto &&item = items[i];
+        if (current != item.file_path) {
+            current = item.file_path;
+            const auto path = std::u8string_view{reinterpret_cast<const char8_t *>(current.data()), current.size()};
+            file = std::ifstream{std::filesystem::path{path}, std::ios::binary | std::ios::ate};
+            auto end = file.tellg();
+            length = end < 0 ? 0u : static_cast<uint64_t>(end);
+        }
+        if (!file.is_open()) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::BACKEND_ERROR, "Failed to open acceleration structure pack.");
+            continue;
+        }
+        if (item.file_offset > length || item.file_size > length - item.file_offset ||
+            item.file_size > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
+            item.file_size > scratch.max_size()) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::TRUNCATED, "Archive slice exceeds pack length.");
+            continue;
+        }
+        scratch.resize(static_cast<size_t>(item.file_size));
+        file.clear();
+        file.seekg(static_cast<std::streamoff>(item.file_offset), std::ios::beg);
+        if (!file.read(reinterpret_cast<char *>(scratch.data()), static_cast<std::streamsize>(scratch.size()))) {
+            out_results[i] = accel_archive::make_archive_error(
+                AccelArchiveStatus::BACKEND_ERROR, "Failed to read archive slice.");
+            continue;
+        }
+        out_results[i] = import_mesh_archive_with_options(
+            stream_handle, item.mesh_handle, item.expected_desc, item.geometry_binding,
+            luisa::span<const std::byte>{scratch.data(), scratch.size()}, options);
+    }
+}
+
+void AccelArchiveExt::invalidate_cached_file(luisa::string_view) noexcept {}
+
+void AccelArchiveExt::release_mesh_blas_batch(uint64_t, luisa::span<const uint64_t>) noexcept {}
 
 }// namespace luisa::compute

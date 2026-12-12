@@ -974,6 +974,64 @@ void reg_restructure_cfg() {
                    .succeeded());
     };
 
+    "restructure_recovers_dispatch_before_shared_latch_proxy_collapses"_test = [] {
+        // The two arms reach the same latch, but only one goes through a
+        // forwarding block. Delaying header recovery past loop-boundary
+        // normalization used to emit a fresh exit ladder on every other round.
+        Module m;
+        auto *k = m.create_kernel();
+        auto *entry = k->create_body_block();
+        auto *d = k->definition();
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        auto *loop = b.loop();
+        auto *prep = loop->create_prepare_block();
+        auto *body = loop->create_body_block();
+        auto *update = loop->create_update_block();
+        auto *end = loop->create_merge_block();
+        auto *left = d->create_basic_block();
+        auto *split = d->create_basic_block();
+        auto *right = d->create_basic_block();
+        auto *proxy = d->create_basic_block();
+        auto *latch = d->create_basic_block();
+        auto cond = [&] { return k->create_value_argument(Type::of<bool>()); };
+        b.set_insertion_point(prep);
+        b.cond_br(cond(), body, end);
+        b.set_insertion_point(body);
+        b.cond_br(cond(), left, right);
+        auto guard = [&](BasicBlock *block, BasicBlock *next) {
+            b.set_insertion_point(block);
+            auto *branch = b.if_(cond());
+            branch->set_true_target(update);
+            branch->set_false_target(next);
+            b.set_insertion_point(branch->create_merge_block());
+            b.unreachable_();
+        };
+        guard(left, split);
+        b.set_insertion_point(split);
+        b.cond_br(cond(), right, latch);
+        // One incoming edge reaches the shared latch through an empty proxy.
+        guard(right, proxy);
+        b.set_insertion_point(proxy);
+        b.br(latch);
+        b.set_insertion_point(latch);
+        b.br(prep);
+        b.set_insertion_point(update);
+        b.br(prep);
+        b.set_insertion_point(end);
+        b.return_void();
+        expect(xir_verify_module(&m).succeeded());
+        auto info = restructure_cfg_pass_run_on_function(k);
+        expect(info.succeeded());
+        expect(info.iteration_limit_count == 0u);
+        expect(info.selection_exit_cfg_invalidation_count > 0u);
+        expect(xir_verify_module(
+                   &m,
+                   {.require_unique_merge_blocks = true,
+                    .require_canonical_break_continue_targets = true})
+                   .succeeded());
+    };
+
     "restructure_generated_dispatch_uses_physical_loop_boundary_arms"_test = [] {
         Module module;
         BasicBlock *entry;

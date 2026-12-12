@@ -137,6 +137,24 @@ struct AccelArchiveInstanceDesc {
         stream.handle(), mesh.handle(), desc, binding, file_path, options);
 }
 
+inline void import_mesh_archive_batch(
+    AccelArchiveExt *ext,
+    Stream &stream,
+    luisa::span<const AccelArchiveBatchImportItem> items,
+    const AccelArchiveImportOptions &options,
+    luisa::span<AccelArchiveResult> out_results) noexcept {
+    if (ext == nullptr) {
+        const auto err = accel_archive::make_archive_error(
+            AccelArchiveStatus::UNSUPPORTED_BACKEND,
+            "AccelArchiveExt is not available on this device.");
+        for (size_t i = 0u; i < items.size() && i < out_results.size(); ++i) {
+            out_results[i] = err;
+        }
+        return;
+    }
+    ext->import_mesh_archive_batch(stream.handle(), items, options, out_results);
+}
+
 inline void populate_tlas_from_descriptors(
     Accel &accel,
     luisa::span<const Mesh *const> blases,

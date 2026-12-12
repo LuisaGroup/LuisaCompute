@@ -17,6 +17,12 @@
 
 namespace lc::vk::detail {
 
+// Without rayTracingMaintenance1, AS copies (including serialization and
+// deserialization) execute in the build stage. The dedicated copy stage is
+// illegal even on a sync2 device unless that feature was enabled.
+inline constexpr VkPipelineStageFlags2 accel_copy_stage =
+    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+
 [[nodiscard]] constexpr VkAccessFlags legacy_access_mask(
     VkAccessFlags2 access) noexcept {
     VkAccessFlags result = 0u;
@@ -38,7 +44,7 @@ namespace lc::vk::detail {
     if (access & VK_ACCESS_2_MEMORY_READ_BIT) { result |= VK_ACCESS_MEMORY_READ_BIT; }
     if (access & VK_ACCESS_2_MEMORY_WRITE_BIT) { result |= VK_ACCESS_MEMORY_WRITE_BIT; }
     if (access & VK_ACCESS_2_SHADER_SAMPLED_READ_BIT) { result |= VK_ACCESS_SHADER_READ_BIT; }
-#ifdef VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
+#ifdef VK_KHR_acceleration_structure
     if (access & VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR) { result |= VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR; }
     if (access & VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR) { result |= VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR; }
 #endif
@@ -95,7 +101,7 @@ namespace lc::vk::detail {
     if (stages & VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) { result |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT; }
     if (stages & VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) { result |= VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT; }
     if (stages & VK_PIPELINE_STAGE_2_HOST_BIT) { result |= VK_PIPELINE_STAGE_HOST_BIT; }
-#ifdef VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+#ifdef VK_KHR_acceleration_structure
     if (stages & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR) { result |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR; }
     if (stages & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR) { result |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR; }
     if (stages & VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR) { result |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR; }
@@ -122,6 +128,11 @@ namespace lc::vk::detail {
 #endif
     return result;
 }
+
+static_assert(legacy_stage_mask(accel_copy_stage) == VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+static_assert(legacy_access_mask(VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                 VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR) ==
+              (VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR));
 
 // vkCmdCopyBuffer with a capability-adaptive dispatch.
 inline void cmd_copy_buffer(

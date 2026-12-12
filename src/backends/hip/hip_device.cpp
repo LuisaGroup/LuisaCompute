@@ -1134,6 +1134,12 @@ ResourceCreationInfo HIPDevice::create_stream(StreamTag stream_tag) noexcept {
 void HIPDevice::destroy_stream(uint64_t handle) noexcept {
     with_device([&] {
         auto stream = reinterpret_cast<HIPStream *>(handle);
+        HIPAccelArchiveExt *archive = nullptr;
+        {
+            std::scoped_lock lock{_extension_mutex};
+            archive = _accel_archive_ext.get();
+        }
+        if (archive != nullptr) { archive->on_stream_destroy(stream->handle()); }
         delete_with_allocator(stream);
     });
 }
