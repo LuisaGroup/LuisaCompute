@@ -137,11 +137,7 @@ ComputeShader *Device::LazyLoadShader::get(Device *self) {
 bool Device::LazyLoadShader::check(Device *self) {
     if (_shader) return true;
     _shader = vstd::create_unique(_load_func(self));
-    if (_shader) {
-        auto afterExit = vstd::scope_exit([&] { _shader = nullptr; });
-        return true;
-    }
-    return false;
+    return static_cast<bool>(_shader);
 }
 
 #ifndef LUISA_ENABLE_XIR

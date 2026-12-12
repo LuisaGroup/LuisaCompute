@@ -478,8 +478,10 @@ bool run_dxil_low_level_pipeline(llvm::Module &module, const BuildOptions &optio
                                                  /*OnlyWarnOnFail=*/false,
                                                  options.structurize_loop_exits,
                                                  /*UnrollCountIsHint=*/false));
-            if (opt_level > 2u) {
-                // Early aggressive unrolling for O3, identical to upstream.
+            if (opt_level > 2u && options.enable_generic_loop_unroll) {
+                // Early aggressive unrolling for O3, identical to upstream. The
+                // generic pass is policy-gated (megakernels disable it) while the
+                // DXIL-aware `DxilLoopUnroll` above always runs.
                 pm.add(llvm::createLoopUnrollPass(-1, -1, -1, -1,
                                                  options.structurize_loop_exits));
             }
@@ -557,7 +559,9 @@ bool run_dxil_low_level_pipeline(llvm::Module &module, const BuildOptions &optio
             pm.add(llvm::createInstructionCombiningPass(options.no_sink));
             pm.add(llvm::createIndVarSimplifyPass());
             pm.add(llvm::createLoopDeletionPass());
-            pm.add(llvm::createSimpleLoopUnrollPass());
+            // The generic unroller is policy-gated; `DxilLoopUnroll` in Phase A
+            // already ran unconditionally and owns explicit unroll hints.
+            if (options.enable_generic_loop_unroll) { pm.add(llvm::createSimpleLoopUnrollPass()); }
             // Stage 5: O2+ redundancy elimination and resource passes (L494-L523).
             if (opt_level > 1u) {
                 pm.add(llvm::createMergedLoadStoreMotionPass());
@@ -602,8 +606,11 @@ bool run_dxil_low_level_pipeline(llvm::Module &module, const BuildOptions &optio
             pm.add(llvm::createInstructionCombiningPass(options.no_sink));
             pm.add(llvm::createCFGSimplificationPass());
             pm.add(llvm::createDxilLoopDeletionPass(options.no_sink));
-            pm.add(llvm::createLoopUnrollPass(-1, -1, -1, -1,
-                                             options.structurize_loop_exits));
+            // Stage 9's generic unroller is policy-gated like Stage 4's.
+            if (options.enable_generic_loop_unroll) {
+                pm.add(llvm::createLoopUnrollPass(-1, -1, -1, -1,
+                                                 options.structurize_loop_exits));
+            }
             pm.add(llvm::createInstructionCombiningPass(options.no_sink));
             pm.add(llvm::createAlignmentFromAssumptionsPass());
             pm.add(llvm::createStripDeadPrototypesPass());

@@ -1,4 +1,7 @@
 #include "ext.h"
+#ifdef LUISA_ENABLE_XIR
+#include "dx_tex_compress_native.h"
+#endif
 #include <DXApi/LCDevice.h>
 #include <DXRuntime/Device.h>
 #include <Resource/RenderTexture.h>
@@ -50,6 +53,32 @@ namespace {
 //     }
 //     return util.get();
 // }
+#ifdef LUISA_ENABLE_XIR
+
+// Native XIR -> DXIL profile: the extension owns the encoder kernels.
+DxTexCompressExt::DxTexCompressExt(LCDevice *device)
+    : _device{device},
+      _native{luisa::make_unique<DxNativeTexCompressor>(device)} {
+}
+
+DxTexCompressExt::~DxTexCompressExt() noexcept = default;
+
+TexCompressExt::Result DxTexCompressExt::compress_bc6h(Stream &stream, ImageView<float> const &src, luisa::compute::BufferView<uint> const &result) noexcept {
+    return _native->compress_bc6h(stream, src, result);
+}
+
+TexCompressExt::Result DxTexCompressExt::compress_bc7(Stream &stream, ImageView<float> const &src, luisa::compute::BufferView<uint> const &result, float alphaImportance) noexcept {
+    return _native->compress_bc7(stream, src, result, alphaImportance);
+}
+
+TexCompressExt::Result DxTexCompressExt::check_builtin_shader() noexcept {
+    // Both encoders are native kernels, so "builtin shader available" means both
+    // of them compiled (or were loaded from the native `XIR_DXIL` cache).
+    return _native->check_builtin_shader();
+}
+
+#else// LUISA_ENABLE_XIR
+
 DxTexCompressExt::DxTexCompressExt(Device *device)
     : device(device) {
 }
@@ -81,6 +110,7 @@ TexCompressExt::Result DxTexCompressExt::compress_bc7(Stream &stream, ImageView<
         2);
     return Result::Success;
 }
+
 TexCompressExt::Result DxTexCompressExt::check_builtin_shader() noexcept {
     LUISA_VERBOSE("start try compile set_accel_kernel");
     if (!device->set_accel_kernel.check(device)) return Result::Failed;
@@ -100,6 +130,9 @@ TexCompressExt::Result DxTexCompressExt::check_builtin_shader() noexcept {
     if (!device->bc7_encode_block.check(device)) return Result::Failed;
     return Result::Success;
 }
+
+#endif// LUISA_ENABLE_XIR
+
 DxNativeResourceExt::DxNativeResourceExt(DeviceInterface *lc_device, Device *dx_device)
     : NativeResourceExt{lc_device}, dx_device{dx_device} {
 }

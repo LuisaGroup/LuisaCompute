@@ -11,7 +11,11 @@ _config_project({
 -- shader comes from `lc-dxil-codegen` (native XIR -> DXIL), and the HLSL codegen
 -- module is not a dependency at all, so no `lc::hlsl`/DXC symbol can be linked.
 if has_config("lc_enable_xir") then
-    add_deps("lc-runtime", "lc-vstl", "lc-shader-abi", "lc-dxil-codegen", "lc-tile")
+    -- `lc-dsl` is an explicit dependency: the native texture compressor
+    -- (`DXApi/dx_tex_compress_native.cpp`) is written in the DSL, exactly like
+    -- `lc::fallback_rtx`, and `<luisa/dsl/syntax.h>` must come from this
+    -- dependency rather than from an incidental transitive include.
+    add_deps("lc-runtime", "lc-vstl", "lc-shader-abi", "lc-dxil-codegen", "lc-tile", "lc-dsl")
     add_defines("LUISA_XIR_TO_DXIL=1", "LC_NO_HLSL_BUILTIN=1")
     -- Export the native artifact entry points so a host test can link the
     -- module and exercise the on-disk format without a device.

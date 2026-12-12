@@ -31,7 +31,16 @@ struct BuildOptions {
     bool strip_reflection{false};
     bool strip_root_signature{false};
     bool run_mem2reg_before_canon{true};
-    uint32_t aggressive_opt_max_iterations{10u};
+    // Fixed-point budget of the O3 aggressive optimizer. 5 is the upstream DXC
+    // default (`DxilAggressiveOptimizeOpts::MaxIterations`), so a megakernel is
+    // not asked to iterate a budget twice as large as the reference compiler.
+    uint32_t aggressive_opt_max_iterations{5u};
+    // When false, the three generic LLVM loop-unroll passes of the pipeline
+    // (Phase A O3 `LoopUnroll`, Phase B-Opt Stage 4 `SimpleLoopUnroll` and
+    // Stage 9 `LoopUnroll`) are skipped. `DxilLoopUnroll` stays unconditional:
+    // it honors explicit `[unroll]` hints and performs DXIL-aware unrolling, so
+    // disabling generic unrolling never drops a hint the shader asked for.
+    bool enable_generic_loop_unroll{true};
     bool disable_gvn_load_pre{false};
     bool no_sink{false};
     bool structurize_loop_exits{true};

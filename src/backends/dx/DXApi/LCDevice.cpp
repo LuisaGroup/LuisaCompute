@@ -113,7 +113,24 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
                 delete static_cast<DXOidnDenoiserExt *>(ext);
             });
 #endif
-#ifndef LUISA_ENABLE_XIR
+        // Texture compression is available in *both* profiles, but the two
+        // constructors take different owners: the legacy HLSL path drives
+        // `LCCmdBuffer::CompressBC` through the native device, while the native
+        // XIR -> DXIL path owns its own encoder kernels over the interface.
+#ifdef LUISA_ENABLE_XIR
+        exts.try_emplace(
+#ifdef LUISA_USE_SYSTEM_STL
+            luisa::string{TexCompressExt::name},
+#else
+            TexCompressExt::name,
+#endif
+            [](LCDevice *device) -> DeviceExtension * {
+                return new DxTexCompressExt(device);
+            },
+            [](DeviceExtension *ext) {
+                delete static_cast<DxTexCompressExt *>(ext);
+            });
+#else
         exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
             luisa::string{TexCompressExt::name},

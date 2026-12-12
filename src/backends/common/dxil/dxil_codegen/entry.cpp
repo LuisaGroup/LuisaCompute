@@ -102,6 +102,24 @@ find_xir_kernel(const luisa::compute::xir::Module *module) noexcept {
     return nullptr;
 }
 
+// Whole-module instruction count used by the megakernel policy: every function
+// definition (the kernel, its callables and any helper the normalization emitted)
+// contributes all instructions of all of its basic blocks. Counting the module,
+// not just the kernel entry, is what makes the threshold a proxy for the work the
+// builder's optimization pipeline has to perform.
+[[nodiscard]] size_t count_module_instructions(const luisa::compute::xir::Module *module) noexcept {
+    if (module == nullptr) { return 0u; }
+    size_t count = 0u;
+    for (auto *function : module->function_list()) {
+        auto *definition = function->definition();
+        if (definition == nullptr) { continue; }
+        for (auto *block : definition->basic_blocks()) {
+            count += block->instructions().count_size();
+        }
+    }
+    return count;
+}
+
 // Validate + emit an already normalized module. Both public entries funnel
 // through this function, so the *only* difference between them is whether AST
 // normalization ran first.
@@ -247,6 +265,23 @@ void compile_dxil_xir_impl(DxilResult &result,
         build_options.debug_name = kernel.name().empty() ?
                                        luisa::string{"luisa_dxil"} :
                                        luisa::string{kernel.name()};
+        // Megakernel policy (plan 01 §6): a module whose instruction count
+        // reaches the threshold is compiled with a bounded pipeline. Generic
+        // LLVM unrolling is quadratic in the module size and the aggressive
+        // fixed point multiplies the whole pipeline, so on a large kernel they
+        // dominate the compile without improving the emitted code; the
+        // DXIL-aware `DxilLoopUnroll` still honors every explicit unroll hint.
+        // The threshold and its opt-out come from the resolved native policy, so
+        // the decision is part of the cache identity (`compute_cache_policy_hash`).
+        if (build_options.opt_level >= luisa::dxil::OptLevel::O2) {
+            auto large_threshold = resolve_dxil_large_shader_threshold();
+            auto inst_count = count_module_instructions(module);
+            if (inst_count >= large_threshold) {
+                build_options.enable_generic_loop_unroll = false;
+                build_options.aggressive_opt_max_iterations =
+                    std::min(build_options.aggressive_opt_max_iterations, 2u);
+            }
+        }
         if (profiling) { clock.tic(); }
         build_result = context.builder().build(build_options);
         if (profiling) { result.timings.builder_build_ms = clock.toc(); }

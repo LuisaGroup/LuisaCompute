@@ -2353,6 +2353,72 @@ constexpr uint32_t kFmadFoldedBits = 0xA8800000u;
     return builder.build(options);
 }
 
+// `[unroll]` accumulator loop: the shader the generic-unroll policy is measured
+// on. `DxilLoopUnroll` (which always runs) owns the explicit hint, so the module
+// must build and validate even when the generic LLVM unrollers are disabled.
+[[nodiscard]] BuildResult build_loop_policy_shader(const BuildOptions &options,
+                                                   bool all_resources_bound) noexcept {
+    Builder builder{ShaderModel::cs(6u, 0u), "loop_policy"};
+    if (all_resources_bound) { builder.set_all_resources_bound(true); }
+    BlockId entry{};
+    auto function = add_entry_function(builder, "main", entry);
+    auto i32 = builder.make_int_type(32u);
+    auto uav = add_raw_uav(builder, "output", 0u);
+    auto handle = builder.create_resource_handle(uav);
+    auto tid = builder.create_thread_id(0u);
+    auto zero = builder.make_int_constant(32u, 0u);
+    auto one = builder.make_int_constant(32u, 1u);
+    auto trip = builder.make_int_constant(32u, 8u);
+    ValueId sum{};
+    auto loop_preheader = builder.build_point();
+    {
+        Builder::Loop loop{builder, "accumulate"};
+        auto index = builder.create_phi(i32, 2u, "i");
+        auto accumulator = builder.create_phi(i32, 2u, "acc");
+        builder.add_phi_incoming(index, zero, loop_preheader);
+        builder.add_phi_incoming(accumulator, zero, loop_preheader);
+        auto cond = builder.create_cmp(CmpPred::ICmpULT, index, trip);
+        loop.make_begin_body(cond);
+        auto next_accumulator = builder.create_bin_op(BinaryOp::Add, accumulator, index);
+        builder.add_phi_incoming(accumulator, next_accumulator, loop.body_block());
+        loop.make_continue();
+        auto next_index = builder.create_bin_op(BinaryOp::Add, index, one);
+        builder.add_phi_incoming(index, next_index, loop.latch_block());
+        loop.make_back_edge(LoopUnrollHint::Full);
+        sum = accumulator;
+    }
+    builder.create_raw_buffer_store(
+        handle, tid, ValueId{},
+        std::array<ValueId, 4u>{sum, ValueId{}, ValueId{}, ValueId{}},
+        0x1u, 4u, i32);
+    builder.create_return();
+    builder.set_entry_function(function, "main");
+    builder.set_compute_props(64u, 1u, 1u);
+    return builder.build(options);
+}
+
+// `DxilMDHelper::kDxilShaderFlagsTag` is 0 and its payload is a 64-bit constant, so
+// the raw `DxilShaderFlags` value of the entry properties can be read straight out
+// of the disassembly text (`!N = !{..., i32 0, i64 <raw>, ...}`).
+[[nodiscard]] luisa::optional<uint64_t> shader_flags_of(luisa::string_view text) noexcept {
+    constexpr luisa::string_view tag = "i32 0, i64 ";
+    auto position = text.find(tag);
+    if (position == luisa::string_view::npos) { return luisa::nullopt; }
+    position += tag.size();
+    auto value = uint64_t{0u};
+    auto digits = 0u;
+    while (position < text.size() && text[position] >= '0' && text[position] <= '9') {
+        value = value * 10u + static_cast<uint64_t>(text[position] - '0');
+        position++;
+        digits++;
+    }
+    if (digits == 0u) { return luisa::nullopt; }
+    return value;
+}
+
+// `DxilConstants::kAllResourcesBound` (D3D12_SB_GLOBAL_FLAG_ALL_RESOURCES_BOUND).
+constexpr uint64_t kAllResourcesBoundFlag = 0x100u;
+
 // The `OtherDest == BB` shape of `SimplifyCondBranchToCondBranch`: `entry` branches
 // to `spin`/`common` and the block `spin` holds only `br cond, common, spin`, i.e.
 // a conditional self-loop. Folding that to one branch used to synthesize an
@@ -2692,6 +2758,64 @@ void register_builder_regressions() {
                    "operands must all stay (3 origin + 2 direction), got "
                 << literal_zeros << ": " << luisa::string{plain_call}.c_str();
         }
+    };
+
+    "build_options_policy_and_all_resources_bound"_test = [] {
+        // Defaults must match upstream DXC: a 5-iteration aggressive fixed point
+        // and generic LLVM loop unrolling enabled.
+        BuildOptions defaults;
+        expect(defaults.aggressive_opt_max_iterations == 5u)
+            << "the aggressive fixed-point budget must match DXC's default of 5";
+        expect(defaults.enable_generic_loop_unroll)
+            << "generic LLVM loop unrolling is enabled by default";
+        // Disabling the generic unrollers must still produce a valid container for
+        // a shader with an explicit `[unroll]` loop: `DxilLoopUnroll` always runs
+        // and owns the hint, so no requested unrolling is silently dropped.
+        for (auto level : {OptLevel::O0, OptLevel::O2, OptLevel::O3}) {
+            BuildOptions options;
+            options.opt_level = level;
+            options.enable_generic_loop_unroll = false;
+            auto result = build_loop_policy_shader(options, false);
+            expect(result.ok()) << result.diagnostics.format_all().c_str();
+            if (!result.ok()) { continue; }
+            auto validation = Builder::validate(result.container_bytes);
+            expect(validation.ok()) << validation.diagnostics.format_all().c_str();
+        }
+        // `set_all_resources_bound(true)` must reach the emitted shader flags
+        // (`D3D12_SB_GLOBAL_FLAG_ALL_RESOURCES_BOUND`), which is what legacy DXC
+        // emits for every compile.
+        BuildOptions options;
+        auto plain = build_loop_policy_shader(options, false);
+        expect(plain.ok()) << plain.diagnostics.format_all().c_str();
+        auto bound = build_loop_policy_shader(options, true);
+        expect(bound.ok()) << bound.diagnostics.format_all().c_str();
+        if (!plain.ok() || !bound.ok()) { return; }
+        for (auto *container : {&plain.container_bytes, &bound.container_bytes}) {
+            auto validation = Builder::validate(*container);
+            expect(validation.ok()) << validation.diagnostics.format_all().c_str();
+        }
+        auto plain_disassembly = Builder::disassemble(plain.container_bytes);
+        expect(plain_disassembly.ok()) << plain_disassembly.diagnostics.format_all().c_str();
+        auto bound_disassembly = Builder::disassemble(bound.container_bytes);
+        expect(bound_disassembly.ok()) << bound_disassembly.diagnostics.format_all().c_str();
+        if (!plain_disassembly.ok() || !bound_disassembly.ok()) { return; }
+        auto plain_text = text_of(plain_disassembly);
+        auto bound_text = text_of(bound_disassembly);
+        auto plain_flags = shader_flags_of(plain_text);
+        auto bound_flags = shader_flags_of(bound_text);
+        expect(plain_flags.has_value())
+            << "the shader-flags metadata must be visible in the disassembly:\n"
+            << luisa::string{plain_text}.c_str();
+        expect(bound_flags.has_value())
+            << "the shader-flags metadata must be visible in the disassembly:\n"
+            << luisa::string{bound_text}.c_str();
+        if (!plain_flags.has_value() || !bound_flags.has_value()) { return; }
+        expect((*bound_flags & kAllResourcesBoundFlag) != 0u)
+            << "set_all_resources_bound(true) must set the AllResourcesBound flag, "
+            << "got 0x" << hex_bits(*bound_flags, 8u).c_str();
+        expect((*plain_flags & kAllResourcesBoundFlag) == 0u)
+            << "the flag must stay clear when it is not requested, got 0x"
+            << hex_bits(*plain_flags, 8u).c_str();
     };
 
     "emits_llvm_ident_metadata_for_driver_compatibility"_test = [] {

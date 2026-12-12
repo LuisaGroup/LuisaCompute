@@ -22,7 +22,7 @@ end
 -- builds its acceleration structures with, so it is built whenever at least one
 -- of those backends is.
 if has_config("lc_cuda_backend") or has_config("lc_dx_backend") or
-   has_config("lc_vk_backend") then
+   has_config("lc_vk_backend") or has_config("lc_fallback_backend") then
     includes("rtx")
 end
 
@@ -40,7 +40,7 @@ if has_config("lc_vk_backend") then
         includes("spirv_llvm")
     end
 end
-if has_config("lc_cuda_backend") then
+if has_config("lc_cuda_backend") or has_config("lc_fallback_backend") then
     target("lc-vulkan-swapchain")
     _config_project({
         project_kind = "object"

@@ -23,18 +23,52 @@
 using Microsoft::WRL::ComPtr;
 
 namespace lc::dx {
+
 class LCDevice;
+class DxNativeTexCompressor;
+
 using namespace luisa::compute;
+
 class Device;
+
+// Texture compression (`TexCompressExt`).
+//
+// The two profiles compile their kernels differently but expose the same surface:
+// * `LUISA_ENABLE_XIR`: the BC6H/BC7 encoders are native XIR -> DXIL compute
+//   kernels owned by `DxNativeTexCompressor`, compiled on demand through
+//   `Device::compile`. Nothing here reads HLSL source, a precompiled `.dxil` blob
+//   or `dxcompiler`.
+// * legacy profile: the seven-pass HLSL builtins of `BuiltinKernel` drive the
+//   `LCCmdBuffer::CompressBC` hardware path.
 class DxTexCompressExt final : public TexCompressExt, public vstd::IOperatorNewBase {
+
 public:
     static constexpr size_t BLOCK_SIZE = 16;
-    Device *device;
-    DxTexCompressExt(Device *device);
-    ~DxTexCompressExt() = default;
+
+#ifdef LUISA_ENABLE_XIR
+    explicit DxTexCompressExt(LCDevice *device);
+    // Defined in the translation unit: the owned compressor is an incomplete type
+    // here, so the destructor has to be out of line.
+    ~DxTexCompressExt() noexcept;
+    DxTexCompressExt(DxTexCompressExt const &) = delete;
+    DxTexCompressExt &operator=(DxTexCompressExt const &) = delete;
+
     Result compress_bc6h(Stream &stream, ImageView<float> const &src, luisa::compute::BufferView<uint> const &result) noexcept override;
     Result compress_bc7(Stream &stream, ImageView<float> const &src, luisa::compute::BufferView<uint> const &result, float alphaImportance) noexcept override;
     Result check_builtin_shader() noexcept override;
+
+private:
+    LCDevice *_device;
+    luisa::unique_ptr<DxNativeTexCompressor> _native;
+#else
+    Device *device;
+    DxTexCompressExt(Device *device);
+    ~DxTexCompressExt() = default;
+
+    Result compress_bc6h(Stream &stream, ImageView<float> const &src, luisa::compute::BufferView<uint> const &result) noexcept override;
+    Result compress_bc7(Stream &stream, ImageView<float> const &src, luisa::compute::BufferView<uint> const &result, float alphaImportance) noexcept override;
+    Result check_builtin_shader() noexcept override;
+#endif
 };
 struct NativeTextureDesc {
     D3D12_RESOURCE_STATES initState;

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include <luisa/core/logging.h>
 #include <luisa/core/platform.h>
@@ -247,6 +248,13 @@ uint64_t DxilTarget::compute_cache_policy_hash(
     // a Debug and a Release build of the same host may otherwise share a cached
     // `.dxil` artifact that contains - or lacks - the guards.
     hash_bool(state, is_debug_oob_check_enabled(option));
+    // Native optimization policy selected from the environment. Hashing the
+    // *resolved* values (not the variable text) keeps a cached container from
+    // outliving the policy it was produced under: flipping either switch changes
+    // the identity, so the next compile misses the cache instead of reusing an
+    // artifact that was built with a different pipeline.
+    hash_u64(state, static_cast<uint64_t>(resolve_dxil_large_shader_threshold()));
+    hash_bool(state, is_dxil_res_may_alias_forced());
     return state;
 }
 
@@ -285,6 +293,23 @@ bool is_native_xir_dxil_required() noexcept {
 
 bool is_compilation_profiling_enabled() noexcept {
     return env_flag("LUISA_DX_PROFILE_COMPILATION");
+}
+
+size_t resolve_dxil_large_shader_threshold() noexcept {
+    // An explicit opt-out removes the megakernel fast path entirely: the
+    // threshold becomes unreachable, so every shader keeps the full pipeline.
+    if (env_flag("LUISA_DX_DISABLE_FAST_OPT")) { return std::numeric_limits<size_t>::max(); }
+    if (auto threshold = env_u32("LUISA_DX_FAST_OPT_THRESHOLD")) {
+        return static_cast<size_t>(*threshold);
+    }
+    // Default XIR instruction count of a megakernel (whole module). Below it the
+    // builder's generic unrollers and the 5-iteration fixed point are affordable;
+    // above it they are the dominant cost of the compile.
+    return size_t{4096u};
+}
+
+bool is_dxil_res_may_alias_forced() noexcept {
+    return env_flag("LUISA_DXIL_RES_MAY_ALIAS");
 }
 
 }// namespace lc::dxil

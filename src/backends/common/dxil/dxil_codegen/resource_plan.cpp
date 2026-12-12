@@ -14,6 +14,7 @@
 #include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/resource.h>
 
+#include "target.h"// `is_dxil_res_may_alias_forced`
 #include "type.h"
 
 namespace lc::dxil {
@@ -701,19 +702,24 @@ DxilResourcePlan plan_resources(Function kernel,
         }
         plan.resources.emplace_back(std::move(entry));
     }
-    // Distinct arguments may bind overlapping views of one resource, and a
-    // volatile access must never be reordered against another access to the same
-    // memory: allow aliasing conservatively (plan 04 §5.1).
-    auto buffer_uav_count = 0u;
-    for (auto &&entry : plan.resources) {
-        if (entry.kind == DxilResourceKind::BufferUAV ||
-            entry.kind == DxilResourceKind::AccelInstanceUAV) {
-            // M4c: a writable acceleration structure is an ordinary structured UAV
-            // over the instance stream, so it aliases like any other buffer UAV.
-            ++buffer_uav_count;
-        }
-    }
-    plan.resources_may_alias = buffer_uav_count >= 2u;
+    // Aliasing model of the emitted module (plan 04 §5.1).
+    //
+    // Distinct, non-volatile UAV *arguments* are treated as non-aliasing, which is
+    // DXC's default (`ResMayAlias = false`, only `-res-may-alias` turns it on):
+    // keeping `DxilModule::GetResMayAlias()` false is what lets the O2+ pipeline
+    // schedule `DxilSimpleGVNHoist`/`GVNHoist` and hoist redundant UAV loads out of
+    // loops. A kernel that really can alias keeps the conservative model:
+    //
+    // * any volatile access anywhere in the kernel (`volatile_read`/`volatile_write`,
+    //   which is also what a `globally_coherent` argument implies), because a
+    //   volatile access must never be reordered against another access to the same
+    //   memory;
+    // * the printer UAVs (below), because `printf` writes an implicit side buffer
+    //   that no argument describes;
+    // * `LUISA_DXIL_RES_MAY_ALIAS=1`, which forces the conservative model on every
+    //   kernel so a user (or a debugging session) can rule the hoisting passes out
+    //   instead of blaming them.
+    plan.resources_may_alias = is_dxil_res_may_alias_forced();
     for (auto &&entry : plan.resources) {
         if (entry.volatile_access) { plan.resources_may_alias = true; }
     }

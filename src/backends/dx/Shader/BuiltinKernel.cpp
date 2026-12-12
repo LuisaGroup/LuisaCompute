@@ -21,18 +21,18 @@ namespace lc::dx {
 // (`lc::dxil::build_native_builtin_*`), stored as a v8 `XIR_DXIL` internal
 // artifact and instantiated through the native container path: no HLSL source, no
 // HLSL-derived `.bytes` file and no external DXC compiler or validator is read,
-// linked or invoked (plan 08 §1/§6). A builtin whose native port has not landed yet
-// fails loudly instead of returning a half-initialized shader; `Device::
-// LazyLoadShader::check()` treats a `nullptr` as "not available", so the owning
-// feature is rejected before it can dispatch anything.
+// linked or invoked (plan 08 §1/§6).
+//
+// BC6H/BC7 texture compression is *not* one of those builtins: it is implemented
+// directly by the native XIR -> DXIL compute kernels of `DxTexCompressExt`
+// (`DXApi/dx_tex_compress_native.cpp`), which compile through `Device::compile`
+// with the ordinary native path. The legacy seven-pass HLSL BC builtin slots
+// (`bc6_encode_block`, `bc6_trymode_g10cs`, ... `bc7_encode_block`) therefore have
+// no native producer and return `nullptr`: `Device::LazyLoadShader::check()` reads
+// a `nullptr` as "not available", so nothing can dispatch them, and no feature
+// depends on them any more.
 // ---------------------------------------------------------------------------
 namespace {
-
-[[noreturn]] void native_builtin_unavailable(luisa::string_view name) noexcept {
-    LUISA_ERROR("DirectX internal builtin '{}' has no native DXIL producer yet "
-                "(scheduled for M3/M4/M5).",
-                name);
-}
 
 // Deterministic native cache identity of one internal builtin: the semantic
 // builtin ID, the codegen ABI version and the exact target policy. No source text,
@@ -148,25 +148,33 @@ ComputeShader *BuiltinKernel::load_cluster_build_info_kernel(Device *device) {
 }
 
 ComputeShader *BuiltinKernel::load_bc6_try_mode_g10cs_kernel(Device *) {
-    native_builtin_unavailable("bc6_trymode_g10cs");
+    // No native producer: BC6H compression is a `DxTexCompressExt` kernel, not a
+    // builtin (see the module comment above).
+    return nullptr;
 }
+
 ComputeShader *BuiltinKernel::load_bc6_try_mode_le10cs_kernel(Device *) {
-    native_builtin_unavailable("bc6_trymode_le10cs");
+    return nullptr;
 }
+
 ComputeShader *BuiltinKernel::load_bc6_encode_block_cs_kernel(Device *) {
-    native_builtin_unavailable("bc6_encode_block");
+    return nullptr;
 }
+
 ComputeShader *BuiltinKernel::load_bc7_try_mode_456cs_kernel(Device *) {
-    native_builtin_unavailable("bc7_trymode_456cs");
+    return nullptr;
 }
+
 ComputeShader *BuiltinKernel::load_bc7_try_mode_137cs_kernel(Device *) {
-    native_builtin_unavailable("bc7_trymode_137cs");
+    return nullptr;
 }
+
 ComputeShader *BuiltinKernel::load_bc7_try_mode_02cs_kernel(Device *) {
-    native_builtin_unavailable("bc7_trymode_02cs");
+    return nullptr;
 }
+
 ComputeShader *BuiltinKernel::load_bc7_encode_block_cs_kernel(Device *) {
-    native_builtin_unavailable("bc7_encode_block");
+    return nullptr;
 }
 
 #else// LUISA_ENABLE_XIR
@@ -202,6 +210,8 @@ ComputeShader *BuiltinKernel::load_accel_set_kernel(Device *device) {
         device,
         {},
         func,
+        vstd::optional<vstd::MD5>{},
+        vstd::vector<luisa::compute::Argument>{},
         uint3(256, 1, 1),
         62,
         "set_accel4.dxil"sv,
@@ -239,6 +249,8 @@ ComputeShader *BuiltinKernel::load_cluster_build_info_kernel(Device *device) {
         device,
         {},
         func,
+        vstd::optional<vstd::MD5>{},
+        vstd::vector<luisa::compute::Argument>{},
         uint3(256, 1, 1),
         62,
         "cluster_build_info.dxil"sv,
@@ -277,6 +289,8 @@ ComputeShader *BuiltinKernel::load_bindless_set_kernel(Device *device) {
         device,
         {},
         func,
+        vstd::optional<vstd::MD5>{},
+        vstd::vector<luisa::compute::Argument>{},
         uint3(256, 1, 1),
         62,
         "load_bdls.dxil"sv,
@@ -337,8 +351,10 @@ static ComputeShader *_load_bc_kernel(
         device,
         {},
         func,
-        hlsl_md5,
+        vstd::optional<vstd::MD5>{hlsl_md5},
+        vstd::vector<luisa::compute::Argument>{},
         uint3(64, 1, 1),
+        62u,
         file_name,
         CacheType::Internal, true, false,
         0);
