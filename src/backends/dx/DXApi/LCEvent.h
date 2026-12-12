@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <DXRuntime/Device.h>
 #include <Resource/Resource.h>
 #include <luisa/core/stl/vector.h>
@@ -9,7 +9,7 @@ class DStorageCommandQueue;
 /// @details A DirectX timeline has two kinds of *producers* that must never be
 /// mixed on one `ID3D12Fence` without ordering:
 ///
-///  - GPU queues (`CommandQueue`, the legacy DirectStorage upload queue) signal
+///  - GPU queues (`CommandQueue`, and the software upload COPY queue) signal
 ///    `_fence` (the *public* fence).  It is never signalled by the host: a host
 ///    `Signal` after a GPU `Signal(2)` would lower the completed value back to
 ///    `1` and make the queue wait `(fence, 2)` hang.

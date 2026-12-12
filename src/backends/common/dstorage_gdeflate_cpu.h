@@ -1,9 +1,9 @@
-#pragma once
+﻿#pragma once
 
 // ---------------------------------------------------------------------------
 // Standard Microsoft DirectStorage GDeflate 1.0 CPU codec
 // ---------------------------------------------------------------------------
-// Bit-exact, two-way interoperable with `dstorage.dll`
+// Bit-exact, two-way interoperable with the Microsoft DirectStorage codec
 // (`DSTORAGE_COMPRESSION_FORMAT_GDEFLATE`, i.e. `IDStorageCompressionCodec`):
 //
 //   * gdeflate_decompress() accepts anything `IDStorageCompressionCodec::
@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 #include <luisa/runtime/rhi/dstorage.h>
 
@@ -103,5 +104,50 @@ using GDeflateParallelFor =
                                        void *dst, size_t dst_capacity,
                                        size_t &out_size,
                                        const GDeflateParallelFor *parallel_for = nullptr) noexcept;
+
+/// Reusable LZ77/page-encoder scratch of one compressor.
+///
+/// `gdeflate_compress()` allocates its token, hash-chain, page-word and page-size
+/// scratch on every call.  A backend compressor that claims "repeated
+/// `compress()` calls do not allocate" therefore cannot be a thin wrapper around
+/// it: this type owns that scratch instead, so once `prepare()` (or a first
+/// `compress()`) sized it for the largest input, every later call only clears and
+/// re-fills the vectors it already has.
+///
+/// The instance is exclusively owned and holds no lock: one thread at a time, the
+/// caller's destination buffer receives the stream directly (no result vector).
+class GDeflateEncoder {
+public:
+    GDeflateEncoder() noexcept;
+    ~GDeflateEncoder() noexcept;
+    GDeflateEncoder(GDeflateEncoder const &) = delete;
+    GDeflateEncoder &operator=(GDeflateEncoder const &) = delete;
+    GDeflateEncoder(GDeflateEncoder &&) = delete;
+    GDeflateEncoder &operator=(GDeflateEncoder &&) = delete;
+
+    /// Size the scratch for an input of `input_size` bytes (idempotent, and the
+    /// same sizing a `compress_bound(input_size)` caller expects).
+    /// Returns false only when `input_size` cannot be represented by the
+    /// container (more than `0xFFFF` tiles); nothing is allocated in that case.
+    [[nodiscard]] bool prepare(size_t input_size) noexcept;
+
+    /// Compress `[src, src + src_bytes)` into `[dst, dst + dst_capacity)`.
+    /// Same contract as `gdeflate_compress()`, but the scratch is the encoder's
+    /// own: after a `prepare(src_bytes)` (or a first successful call) no
+    /// allocation happens.  `quality` selects the LZ77 search effort.
+    [[nodiscard]] bool compress(const void *src, size_t src_bytes,
+                                void *dst, size_t dst_capacity,
+                                size_t &out_size,
+                                luisa::compute::DStorageCompressionQuality quality) noexcept;
+
+    /// Total capacity (in bytes) of the temporary vectors this encoder holds.
+    /// Repeated `compress()` calls must not increase it; the host-side codec test
+    /// asserts exactly that.
+    [[nodiscard]] size_t scratch_capacity_bytes() const noexcept;
+
+    /// Scratch owner (defined in the translation unit).
+    struct Impl;
+    std::unique_ptr<Impl> _impl;
+};
 
 }// namespace lc::dstorage_gdeflate

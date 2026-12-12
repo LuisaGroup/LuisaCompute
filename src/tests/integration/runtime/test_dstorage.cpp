@@ -1,4 +1,4 @@
-// Direct-storage integration test.
+﻿// Direct-storage integration test.
 //
 // Covers the public direct-storage surface on the backends that implement it
 // (real DirectStorage on DX, the host-staged fallback on VK, mapped files on
@@ -416,6 +416,22 @@ bool g_skip_event_sync = false;
     return data;
 }
 
+#if defined(_WIN32)
+// A support-DLL load would be invisible in the payload bytes but fatal for a
+// deployment that has no DirectStorage runtime, so every direct-storage section
+// asserts the modules stayed unloaded.
+void expect_no_dstorage_modules(char const *where) noexcept {
+    if (::GetModuleHandleW(L"dstorage.dll") != nullptr) {
+        expect(false) << "dstorage.dll must never be loaded (" << where << ")";
+    }
+    if (::GetModuleHandleW(L"dstoragecore.dll") != nullptr) {
+        expect(false) << "dstoragecore.dll must never be loaded (" << where << ")";
+    }
+}
+#else
+void expect_no_dstorage_modules(char const *) noexcept {}
+#endif
+
 void test_dstorage(Device &device, luisa::string_view requested_backend,
                    bool validation_enabled) {
 
@@ -426,6 +442,7 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         return;
     }
 
+    expect_no_dstorage_modules("test entry");
     // ---- 1. discovery ------------------------------------------------------
     auto supports_none = ext->supports_dstorage_compression(DStorageCompression::None);
     auto supports_gdeflate = ext->supports_dstorage_compression(DStorageCompression::GDeflate);
@@ -444,10 +461,10 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     // No backend implements LZMA, so it must be reported as unsupported...
     expect(!ext->supports_dstorage_compression(DStorageCompression::LZMA))
         << "no backend implements DStorageCompression::LZMA";
-    if (requested_backend == "vk") {
+    if (requested_backend == "vk" || requested_backend == "dx") {
         // ...and dispatching it must fail closed instead of producing garbage.
         expect(negative_case_rejected(requested_backend, kNegativeDiagnostic))
-            << "an unsupported codec on the Vulkan fallback must be rejected";
+            << "an unsupported codec must be rejected";
     }
 
     // ---- 1b. Phase 1: explicit configuration + capability probing --------
@@ -494,20 +511,28 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         expect(caps.supports_host_allocation)
             << "DX / VK / CUDA all provide allocate_host_memory()";
         if (requested_backend == "dx") {
-            expect(caps.max_queue_capacity == 8192u)
-                << "DX must report DSTORAGE_MAX_QUEUE_CAPACITY";
-            expect(caps.hardware_direct_io)
-                << "DX uses BypassIO unless the HDD profile is configured";
-            expect(caps.supports_sparse_texture && caps.supports_multi_subresource)
-                << "DirectStorage supports sparse and multi-subresource destinations";
-            expect(caps.gpu_decompression == supports_gdeflate)
-                << "DX reports GPU decompression exactly when GDeflate is available";
-            // A *conflicting* re-configuration has to be reported instead of
-            // silently applying.
-            DStorageConfig conflicting;
-            conflicting.staging_buffer_size = kStagingBufferSize / 2u;
-            expect(!ext->configure_dstorage(conflicting))
-                << "a conflicting DX re-configuration must be rejected";
+        // DX uploads are host staged software now: there is no native request
+        // queue, no BypassIO and no hardware decoder, and the sparse-tile route is
+        // not implemented (the uploader rejects it instead of claiming it).
+        expect(caps.max_queue_capacity == 0u)
+            << "DX has no native request queue, so max_queue_capacity must be 0";
+        expect(!caps.hardware_direct_io)
+            << "the DX uploader is host staged (positional reads + COPY queue)";
+        expect(!caps.gpu_decompression)
+            << "every DX GDeflate decode runs on the CPU";
+        expect(!caps.supports_sparse_texture && caps.supports_multi_subresource)
+            << "DX implements multi-subresource uploads but not sparse tiles";
+        expect(caps.supports_upload_host_staged_io)
+            << "DX must advertise its real host-staged upload route";
+        // Configuration is recorded per device and applies to subsequently created
+        // engines, so a re-configuration is accepted instead of rejected while the
+        // existing stream keeps the geometry it resolved.
+        DStorageConfig reconfigured;
+        reconfigured.staging_buffer_size = kStagingBufferSize / 2u;
+        expect(ext->configure_dstorage(reconfigured))
+            << "a DX re-configuration must be recorded for future streams";
+        expect(ext->configure_dstorage(config))
+            << "restoring the original DX configuration must be accepted";
         } else {
             expect(!caps.hardware_direct_io)
                 << "the host-staged fallbacks report no direct I/O";
@@ -533,12 +558,12 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
     option.source = DStorageStreamSource::AnySource;
     option.staging_buffer_size = kStagingBufferSize;
     auto dstream = ext->create_dstorage_stream(option);
-    if (!dstream) {
-        LUISA_INFO("Skipping direct-storage test: backend '{}' could not create a "
-                   "DStorage stream (the DirectStorage runtime may be missing).",
-                   device.backend_name());
-        return;
-    }
+    // An upload stream is mandatory now: every backend either creates one or the
+    // whole direct-storage feature is unusable (there is no support runtime that
+    // could be "missing" any more).
+    expect(static_cast<bool>(dstream))
+        << "creating a DStorage upload stream must succeed on '" << device.backend_name() << "'";
+    if (!dstream) { return; }
 
     {
         auto missing = ext->open_dstorage_file((temp_root() / "does_not_exist.bin").string());
@@ -1960,15 +1985,10 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
             // A healthy stream has nothing to report.
             expect(!err_stream.poll_last_error())
                 << "poll_last_error() must be empty on a healthy stream";
-            // 19.1: a corrupt GDeflate payload is decoded on the CPU by the Vulkan
-            // fallback, so the failure is a pure `DecompressionError` that leaves
-            // the stream fully usable.  (The DX GPU decoder is *not* driven with a
-            // corrupt payload here: a failing hardware decode wedges the D3D12
-            // device on the reference machine, which is a driver-level effect this
-            // API cannot contain.  DX's translation of `DSTORAGE_ERROR_RECORD` is
-            // exercised by the cancelled-request case below and by the fail-closed
-            // `--negative` child process.)
-            if (supports_gdeflate && requested_backend != "dx") {
+            // 19.1: a corrupt GDeflate payload is decoded on the CPU by both the
+            // Vulkan fallback and the DX software uploader, so the failure is a
+            // pure `DecompressionError` that leaves the stream fully usable.
+            if (supports_gdeflate && (requested_backend == "vk" || requested_backend == "dx")) {
                 constexpr size_t kGarbageBytes = 64u * 1024u;// one GDeflate tile
                 luisa::vector<uint8_t> garbage(kGarbageBytes);
                 for (size_t i = 0; i + 3u < garbage.size(); i += 4u) {
@@ -2065,13 +2085,10 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
                    "available_slots = 0x{:x}, pending_bytes = {}.",
                    device.backend_name(), status.pending_requests,
                    status.available_slots, status.pending_bytes);
-        if (requested_backend == "dx") {
-            expect(status.available_slots > 0u && status.available_slots <= 8192u)
-                << "the native DirectStorage queue must report a sane free depth";
-        } else {
-            expect(status.available_slots == 0xffffffffu)
-                << "the host-staged backends must report an unbounded queue";
-        }
+        // Every backend is host staged now: there is no native queue whose free
+        // depth could be reported, so the unbounded convention applies everywhere.
+        expect(status.available_slots == 0xffffffffu)
+            << "a host-staged stream must report an unbounded queue";
         expect(status.pending_requests == 0u)
             << "an idle stream must report no pending request";
 
@@ -2111,6 +2128,130 @@ void test_dstorage(Device &device, luisa::string_view requested_backend,
         dstream << synchronize();
         expect(dstream.query_queue_status().pending_requests == 0u);
         LUISA_INFO("DStorage cancel/backpressure section verified on '{}'.",
+                   device.backend_name());
+    }
+
+    // ---- 21. Software uploader regression tests ---------------------------
+    // Covers byte-granular unaligned buffer views (preserving head/tail bytes),
+    // multi-slot texture uploads, BC mip chains down to 1x1, compressed
+    // non-zero-offset textures, compressed mip chains, and host-only callback
+    // ordering.
+    {
+        // 21a. Byte-granular unaligned buffer upload preserving surrounding bytes.
+        {
+            constexpr size_t kTotal = 8256u;
+            constexpr size_t kOffset = 1u;
+            constexpr size_t kPatchLen = 8197u;
+            auto base = make_pattern(kTotal, 0x1357u);
+            auto patch = make_pattern(kPatchLen, 0x2468u);
+            auto buf = device.create_buffer<uint8_t>(kTotal);
+            compute_stream << buf.copy_from(base.data()) << synchronize();
+
+            auto patch_path = write_file("unaligned_patch.bin", patch);
+            auto patch_file = ext->open_dstorage_file(patch_path.string());
+            expect(static_cast<bool>(patch_file));
+            dstream << patch_file.copy_to(buf.view(kOffset, kPatchLen)) << synchronize();
+
+            auto expected = base;
+            std::memcpy(expected.data() + kOffset, patch.data(), kPatchLen);
+            expect(bytes_equal(readback_buffer(compute_stream, buf), expected,
+                               "unaligned buffer view head/tail preservation"))
+                << "unaligned buffer upload must preserve surrounding head and tail bytes";
+        }
+
+        // 21b. Multi-slot texture upload (staging budget smaller than one texture).
+        {
+            DStorageStreamOption small_opt{};
+            small_opt.source = DStorageStreamSource::AnySource;
+            small_opt.staging_buffer_size = 64u * 1024u;// 8 KiB slots on DX
+            auto small_stream = ext->create_dstorage_stream(small_opt);
+            expect(static_cast<bool>(small_stream));
+            if (small_stream) {
+                auto tex_src = make_texture_source(PixelStorage::BYTE4, uint3{128u, 128u, 1u});
+                auto tex_path = write_file("multislot_tex.bin", tex_src.padded);
+                auto tex_file = ext->open_dstorage_file(tex_path.string());
+                expect(static_cast<bool>(tex_file));
+                auto img = device.create_image<float>(PixelStorage::BYTE4, make_uint2(128u, 128u));
+                small_stream << tex_file.copy_to(img) << synchronize();
+                expect(bytes_equal(readback_image(compute_stream, img), tex_src.tight,
+                                   "multi-slot texture"))
+                    << "a texture spanning multiple staging slots must remain byte exact";
+            }
+        }
+
+        // 21c. BC7 mip chain down to 1x1 (exercises 1x1 / 2x2 BC footprint heights).
+        if (requested_backend == "dx" || requested_backend == "vk") {
+            auto bc_img = device.create_image<float>(PixelStorage::BC7, make_uint2(8u, 8u), 4u);
+            luisa::vector<uint8_t> chain_bytes;
+            luisa::vector<luisa::vector<uint8_t>> expected_tight;
+            for (uint32_t lvl = 0u; lvl < 4u; lvl++) {
+                auto s = std::max<uint32_t>(8u >> lvl, 1u);
+                auto lvl_src = make_block_texture_source(PixelStorage::BC7, make_uint2(s, s));
+                chain_bytes.insert(chain_bytes.end(), lvl_src.padded.begin(), lvl_src.padded.end());
+                expected_tight.emplace_back(std::move(lvl_src.tight));
+            }
+            auto bc_path = write_file("bc7_mipchain_1x1.bin", chain_bytes);
+            auto bc_file = ext->open_dstorage_file(bc_path.string());
+            expect(static_cast<bool>(bc_file));
+            dstream << bc_file.copy_to_mips(bc_img, 0u, 4u) << synchronize();
+            for (uint32_t lvl = 0u; lvl < 4u; lvl++) {
+                expect(bytes_equal(readback_image_level(compute_stream, bc_img, lvl),
+                                   expected_tight[lvl], "bc7 mip chain"))
+                    << "BC7 mip level " << lvl << " (down to 1x1) must match";
+            }
+        }
+
+        // 21d. Compressed mip chain.
+        if (supports_gdeflate && caps.supports_multi_subresource) {
+            auto mip_img = device.create_image<float>(PixelStorage::BYTE4, make_uint2(16u, 16u), 3u);
+            luisa::vector<uint8_t> chain_bytes;
+            luisa::vector<luisa::vector<uint8_t>> expected_tight;
+            for (uint32_t lvl = 0u; lvl < 3u; lvl++) {
+                auto s = std::max<uint32_t>(16u >> lvl, 1u);
+                auto lvl_src = make_texture_source(PixelStorage::BYTE4, uint3{s, s, 1u});
+                chain_bytes.insert(chain_bytes.end(), lvl_src.padded.begin(), lvl_src.padded.end());
+                expected_tight.emplace_back(std::move(lvl_src.tight));
+            }
+            luisa::vector<std::byte> compressed;
+            ext->dstorage_compress(chain_bytes.data(), chain_bytes.size(),
+                                   DStorageCompression::GDeflate,
+                                   DStorageCompressionQuality::Default, compressed);
+            auto comp_path = write_file(
+                "compressed_mipchain.bin",
+                luisa::span{reinterpret_cast<const uint8_t *>(compressed.data()), compressed.size()});
+            auto comp_file = ext->open_dstorage_file(comp_path.string());
+            expect(static_cast<bool>(comp_file));
+            dstream << comp_file.copy_to_mips(mip_img, 0u, 3u,
+                                              DStorageTextureLayout::RowPitchAligned256,
+                                              DStorageCompression::GDeflate)
+                    << synchronize();
+            for (uint32_t lvl = 0u; lvl < 3u; lvl++) {
+                expect(bytes_equal(readback_image_level(compute_stream, mip_img, lvl),
+                                   expected_tight[lvl], "compressed mip chain"))
+                    << "compressed mip level " << lvl << " must match";
+            }
+        }
+
+        // 21e. Host-only MemoryRequest completion callback must run and stay ordered.
+        {
+            auto payload = make_pattern(4096u, 0x4321u);
+            auto path = write_file("host_cb_test.bin", payload);
+            auto file = ext->open_dstorage_file(path.string());
+            expect(static_cast<bool>(file));
+            luisa::vector<uint8_t> host_dst(payload.size(), 0u);
+            std::atomic<uint32_t> callback_count{0u};
+            dstream << file.copy_to(luisa::span<uint8_t>{host_dst})
+                    << [&callback_count]() noexcept {
+                           callback_count.fetch_add(1u, std::memory_order_acq_rel);
+                       }
+                    << synchronize();
+            expect(bytes_equal(host_dst, payload, "host-only copy with callback"))
+                << "host-only destination bytes must match";
+            expect(callback_count.load(std::memory_order_acquire) == 1u)
+                << "host-only frame completion callback must execute";
+        }
+        expect_no_dstorage_modules("regression section");
+        LUISA_INFO("DStorage regression section 21 verified on '{}'.",
                    device.backend_name());
     }
 

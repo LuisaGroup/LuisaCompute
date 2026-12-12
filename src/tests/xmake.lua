@@ -105,6 +105,12 @@ test_proj("test_dstorage_write_plan", "unit/runtime/test_dstorage_write_plan.cpp
 -- request/callback must be committed before a `synchronize()` or an explicit
 -- `DStorageCommandListCommit`, in record order (mock device, no GPU/driver/file).
 test_proj("test_dstorage_stream_delegate", "unit/runtime/test_dstorage_stream_delegate.cpp")
+-- Host-only unit test for the shared CPU GDeflate 1.0 codec (checked bounds,
+-- round trips, reusable GDeflateEncoder scratch stability, malformed inputs).
+test_proj("test_dstorage_gdeflate_cpu", "unit/runtime/test_dstorage_gdeflate_cpu.cpp", false, function()
+    add_includedirs("../backends/common")
+    add_files("../backends/common/dstorage_gdeflate_cpu.cpp")
+end)
 
 test_proj("test_vk_cuda_launch_command", "unit/ext/test_vk_cuda_launch_command.cpp")
 test_proj("test_vk_cuda_command_owns_blob", "unit/ext/test_vk_cuda_command_owns_blob.cpp")

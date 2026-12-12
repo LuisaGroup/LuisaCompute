@@ -1,4 +1,4 @@
-# TODO
+﻿# TODO
 if (WIN32)
     message(STATUS "Build with DirectX backend")
 
@@ -17,57 +17,9 @@ if (WIN32)
     list(FILTER LC_BACKEND_DX_SOURCES EXCLUDE REGEX ".*/Shader/RasterShader\\.cpp$")
     list(FILTER LC_BACKEND_DX_SOURCES EXCLUDE REGEX ".*/DXApi/native_shader_ext\\.cpp$")
 
-    # Locate DirectStorage runtime DLLs (dstorage.dll, dstoragecore.dll) without
-    # configuring or shipping any external DXC SDK options or compiler binaries.
-    set(LUISA_COMPUTE_DOWNLOADED_SDK_FILE "${CMAKE_CURRENT_LIST_DIR}/../../../scripts/downloaded_sdks.cmake")
-    if (EXISTS "${LUISA_COMPUTE_DOWNLOADED_SDK_FILE}")
-        include("${LUISA_COMPUTE_DOWNLOADED_SDK_FILE}")
-    endif ()
-    include(${CMAKE_CURRENT_LIST_DIR}/../../../scripts/sdks.cmake)
-    set(LUISA_COMPUTE_DSTORAGE_DIR "" CACHE PATH "Directory containing DirectStorage runtime DLLs (dstorage.dll, dstoragecore.dll)")
-    if (LUISA_COMPUTE_DSTORAGE_DIR)
-        cmake_path(IS_RELATIVE LUISA_COMPUTE_DSTORAGE_DIR _dstorage_dir_is_relative)
-        if (_dstorage_dir_is_relative)
-            set(LUISA_COMPUTE_DSTORAGE_DIR "${CMAKE_SOURCE_DIR}/${LUISA_COMPUTE_DSTORAGE_DIR}")
-        endif ()
-        cmake_path(NORMAL_PATH LUISA_COMPUTE_DSTORAGE_DIR OUTPUT_VARIABLE LUISA_COMPUTE_DSTORAGE_DIR)
-    elseif (EXISTS "${CMAKE_SOURCE_DIR}/SDKs/dx_sdk_20261119/dstorage.dll"
-            AND EXISTS "${CMAKE_SOURCE_DIR}/SDKs/dx_sdk_20261119/dstoragecore.dll")
-        set(_dstorage_runtime_dir "${CMAKE_SOURCE_DIR}/SDKs/dx_sdk_20261119")
-    endif ()
-    if (LUISA_COMPUTE_DSTORAGE_DIR AND EXISTS "${LUISA_COMPUTE_DSTORAGE_DIR}")
-        set(_dstorage_runtime_dir "${LUISA_COMPUTE_DSTORAGE_DIR}")
-    endif ()
-    if (NOT _dstorage_runtime_dir OR NOT EXISTS "${_dstorage_runtime_dir}")
-        list(GET LUISA_COMPUTE_DX_SDK 0 _dstorage_download_url)
-        list(GET LUISA_COMPUTE_DX_SDK 1 _dstorage_download_sha256)
-        message(STATUS "Downloading DirectStorage runtime archive from ${_dstorage_download_url}")
-        include(FetchContent)
-        FetchContent_Declare(luisa_compute_dstorage_runtime
-                URL ${_dstorage_download_url}
-                URL_HASH SHA256=${_dstorage_download_sha256})
-        FetchContent_MakeAvailable(luisa_compute_dstorage_runtime)
-        FetchContent_GetProperties(luisa_compute_dstorage_runtime)
-        set(_dstorage_runtime_dir ${luisa_compute_dstorage_runtime_SOURCE_DIR})
-    endif ()
-
-    # Only the DirectStorage redistributables are required. `dxcompiler.dll` and
-    # `dxil.dll` are deliberately NOT part of this list: the native profile never
-    # loads them, and a build that required them would be a silent dependency on
-    # the HLSL/DXC route.
-    set(_dstorage_runtime_files
-            dstorage.dll
-            dstoragecore.dll)
-    foreach (file ${_dstorage_runtime_files})
-        if (NOT EXISTS "${_dstorage_runtime_dir}/${file}")
-            message(FATAL_ERROR "The required DirectStorage file ${file} is missing in ${_dstorage_runtime_dir}. \
-            Set LUISA_COMPUTE_DSTORAGE_DIR to a directory containing dstorage.dll and dstoragecore.dll.")
-        endif ()
-    endforeach ()
-
-    # No SUPPORT_DIR: that option copies the *whole* SDK directory beside the
-    # module, which would ship dxcompiler.dll/dxil.dll. Only the two DirectStorage
-    # DLLs the module actually loads at runtime are copied and installed.
+    # The shared CPU GDeflate codec (bit-exact Microsoft-wire compatible) is the
+    # DX upload *and* compression implementation, exactly as it is on Vulkan.
+    list(APPEND LC_BACKEND_DX_SOURCES "${CMAKE_CURRENT_LIST_DIR}/../common/dstorage_gdeflate_cpu.cpp")
     luisa_compute_add_backend(dx
             SOURCES ${LC_BACKEND_DX_SOURCES})
       target_include_directories(luisa-compute-backend-dx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -84,20 +36,6 @@ if (WIN32)
     target_compile_definitions(luisa-compute-backend-dx PRIVATE UNICODE)
     target_compile_definitions(luisa-compute-backend-dx PRIVATE
             LUISA_XIR_TO_DXIL=1 LC_NO_HLSL_BUILTIN=1 LC_DX_ARTIFACT_EXPORTS=1)
-
-    # Copy / install only the DirectStorage redistributables beside the module.
-    add_custom_target(luisa-compute-backend-dx-copy-support ALL
-            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:luisa-compute-backend-dx>"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${_dstorage_runtime_dir}/dstorage.dll"
-            "${_dstorage_runtime_dir}/dstoragecore.dll"
-            "$<TARGET_FILE_DIR:luisa-compute-backend-dx>"
-            DEPENDS luisa-compute-backend-dx
-            COMMENT "Copying DirectStorage redistributables for the DirectX backend")
-    install(FILES
-            "${_dstorage_runtime_dir}/dstorage.dll"
-            "${_dstorage_runtime_dir}/dstoragecore.dll"
-            DESTINATION ${CMAKE_INSTALL_BINDIR})
 
     if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_definitions(luisa-compute-backend-dx PRIVATE

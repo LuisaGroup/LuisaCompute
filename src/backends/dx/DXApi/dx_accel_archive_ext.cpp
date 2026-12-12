@@ -1,4 +1,4 @@
-#include <DXApi/dx_accel_archive_ext.h>
+﻿#include <DXApi/dx_accel_archive_ext.h>
 
 #ifdef LUISA_ENABLE_XIR
 // Strict native profile: the archive checksum kernel is produced by the native
@@ -18,7 +18,6 @@
 #include <DXRuntime/Device.h>
 #include <Resource/BottomAccel.h>
 #include <Resource/DefaultBuffer.h>
-#include <dstorage/dstorage.h>
 
 #include <luisa/core/dynamic_module.h>
 #include <luisa/core/logging.h>
@@ -47,7 +46,6 @@ constexpr uint32_t kDxCompatVersion = 1u;
 constexpr luisa::string_view kDxLayoutTag = "dxr_serialized_raytracing_as_v1";
 constexpr size_t kDxMaxPoolSlotsPerKind = 16u;
 constexpr size_t kDxMaxPoolBytesPerKind = 2ull << 30u;// 2 GiB cap per pool
-constexpr size_t kDxDStorageChunkBytes = 16ull << 20u;// 16 MiB chunks (<= default 32 MiB staging)
 
 static_assert(sizeof(D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER) == 56u,
               "Unexpected D3D12 serialized AS header size");
@@ -476,16 +474,6 @@ void emit_resource_barrier(
 }// namespace
 
 struct DxAccelArchiveExt::Impl {
-    // Declare DynamicModules BEFORE COM objects so COM refs drop first in ~Impl().
-    luisa::DynamicModule dstorage_core_module;
-    luisa::DynamicModule dstorage_module;
-    std::mutex ds_mtx;
-    bool ds_attempted{false};
-    bool ds_available{false};
-    Microsoft::WRL::ComPtr<IDStorageFactory> ds_factory;
-    Microsoft::WRL::ComPtr<IDStorageQueue2> ds_queue;
-    Microsoft::WRL::ComPtr<ID3D12Fence> ds_fence;
-    uint64_t ds_fence_value{0u};
 
     std::mutex export_info_mtx;
     Microsoft::WRL::ComPtr<ID3D12Resource> export_info_uav;
@@ -527,9 +515,6 @@ struct DxAccelArchiveExt::Impl {
         vram_staging_pool.reset();
         export_ser_uav_pool.reset();
         export_rb_pool.reset();
-        ds_queue.Reset();
-        ds_fence.Reset();
-        ds_factory.Reset();
     }
 
     [[nodiscard]] bool ensure_checksum_kernel(Device *dev) noexcept {
@@ -852,41 +837,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
         return true;
     }
 
-    [[nodiscard]] bool ensure_dstorage(LCDevice *lc_dev) noexcept {
-        std::lock_guard lck{ds_mtx};
-        if (ds_attempted) return ds_available;
-        ds_attempted = true;
-        auto const &rt_dir = lc_dev->context().runtime_directory();
-        dstorage_core_module = DynamicModule::load(rt_dir, "dstoragecore");
-        dstorage_module = DynamicModule::load(rt_dir, "dstorage");
-        if (!dstorage_module) return false;
-        using DStorageGetFactoryFn = std::remove_pointer_t<decltype(&DStorageGetFactory)>;
-        auto get_factory = dstorage_module.function<DStorageGetFactoryFn>("DStorageGetFactory");
-        if (get_factory == nullptr) return false;
-        if (FAILED(get_factory(IID_PPV_ARGS(ds_factory.GetAddressOf()))) || !ds_factory) {
-            return false;
-        }
-        DSTORAGE_QUEUE_DESC qdesc{
-            .SourceType = DSTORAGE_REQUEST_SOURCE_FILE,
-            .Capacity = DSTORAGE_MAX_QUEUE_CAPACITY,
-            .Priority = DSTORAGE_PRIORITY_NORMAL,
-            .Name = "lc_accel_archive_ds",
-            .Device = lc_dev->native_device.device.Get()};
-        if (FAILED(ds_factory->CreateQueue(&qdesc, IID_PPV_ARGS(ds_queue.GetAddressOf()))) || !ds_queue) {
-            ds_factory.Reset();
-            return false;
-        }
-        if (FAILED(lc_dev->native_device.device->CreateFence(
-                0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(ds_fence.GetAddressOf()))) ||
-            !ds_fence) {
-            ds_queue.Reset();
-            ds_factory.Reset();
-            return false;
-        }
-        ds_available = true;
-        return true;
-    }
-};
+    };
 
 DxAccelArchiveExt::DxAccelArchiveExt(LCDevice *device) noexcept
     : _device{device} {
@@ -1787,279 +1738,10 @@ AccelArchiveResult DxAccelArchiveExt::import_mesh_archive_file(
             AccelArchiveStatus::UNSUPPORTED_BACKEND,
             "DX12 DXR AS archive extension is not supported on this device.");
     }
-
-    // Combine DirectStorage NVMe -> DEFAULT VRAM directly with our GPU verification kernel
-    // when verify_payload_checksum is requested so verified file import never touches host payload RAM!
-    bool const can_verify_with_gpu =
-        !options.verify_payload_checksum ||
-        _impl->ensure_checksum_kernel(&_device->native_device);
-    if (can_verify_with_gpu && _impl->ensure_dstorage(_device)) {
-        LCCmdBuffer *cmd_buf = nullptr;
-        BottomAccel *blas = nullptr;
-        auto handle_res = check_stream_and_blas(_device, stream_handle, mesh_handle, cmd_buf, blas);
-        if (!handle_res) {
-            return handle_res;
-        }
-        if (!options_match(blas->Option(), expected_desc.option)) {
-            return accel_archive::make_archive_error(
-                AccelArchiveStatus::OPTIONS_MISMATCH,
-                "Target DX12 Mesh AccelOption does not match archive AccelOption.");
-        }
-
-        luisa::vector<wchar_t> wpath;
-        if (!utf8_to_wide(file_path, wpath)) {
-            return accel_archive::make_archive_error(
-                AccelArchiveStatus::INVALID_ARGUMENT,
-                "Invalid UTF-8 file path passed to DxAccelArchiveExt::import_mesh_archive_file.");
-        }
-
-        HANDLE hfile = CreateFileW(
-            wpath.data(),
-            GENERIC_READ,
-            FILE_SHARE_READ,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-            nullptr);
-        if (hfile == INVALID_HANDLE_VALUE) {
-            return accel_archive::make_archive_error(
-                AccelArchiveStatus::BACKEND_ERROR,
-                luisa::format("Failed to open archive file: {}", file_path));
-        }
-
-        LARGE_INTEGER li_size{};
-        if (!GetFileSizeEx(hfile, &li_size) || li_size.QuadPart <= 0) {
-            CloseHandle(hfile);
-            return accel_archive::make_archive_error(
-                AccelArchiveStatus::CORRUPT_HEADER,
-                "Archive file is empty or size query failed.");
-        }
-        uint64_t const total_file_size = static_cast<uint64_t>(li_size.QuadPart);
-        size_t prefix_cap = static_cast<size_t>(std::min<uint64_t>(total_file_size, 4096ull));
-        luisa::vector<std::byte> prefix(prefix_cap);
-        DWORD bytes_read = 0u;
-        if (!ReadFile(hfile, prefix.data(), static_cast<DWORD>(prefix_cap), &bytes_read, nullptr) ||
-            bytes_read < sizeof(accel_archive::AccelArchiveEnvelopeHeader)) {
-            CloseHandle(hfile);
-            return accel_archive::make_archive_error(
-                AccelArchiveStatus::CORRUPT_HEADER,
-                "Failed to read archive envelope header.");
-        }
-        prefix.resize(bytes_read);
-
-        accel_archive::AccelArchiveEnvelopeHeader hdr_preview{};
-        std::memcpy(&hdr_preview, prefix.data(), sizeof(hdr_preview));
-        size_t const min_prefix_needed =
-            static_cast<size_t>(hdr_preview.header_size) +
-            static_cast<size_t>(hdr_preview.compat_blob_size) +
-            sizeof(D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER);
-        if (min_prefix_needed > prefix.size() && min_prefix_needed <= total_file_size && min_prefix_needed <= (1ull << 20u)) {
-            LARGE_INTEGER zero{};
-            SetFilePointerEx(hfile, zero, nullptr, FILE_BEGIN);
-            prefix.resize(min_prefix_needed);
-            DWORD extra_read = 0u;
-            if (!ReadFile(hfile, prefix.data(), static_cast<DWORD>(min_prefix_needed), &extra_read, nullptr)) {
-                CloseHandle(hfile);
-                return accel_archive::make_archive_error(
-                    AccelArchiveStatus::CORRUPT_HEADER,
-                    "Failed to read extended archive envelope prefix.");
-            }
-            prefix.resize(extra_read);
-        }
-        CloseHandle(hfile);
-
-        AccelArchiveMetadata meta{};
-        uint64_t payload_offset = 0u;
-        luisa::span<const std::byte> compat_blob;
-        uint8_t expected_payload_checksum[16]{};
-        auto pre_res = accel_archive::decode_envelope_prefix(
-            prefix,
-            total_file_size,
-            AccelArchiveBackendKind::DX,
-            expected_desc,
-            meta,
-            payload_offset,
-            compat_blob,
-            expected_payload_checksum);
-        if (!pre_res) {
-            return pre_res;
-        }
-        if (prefix.size() < payload_offset + sizeof(D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER)) {
-            return accel_archive::make_archive_error(
-                AccelArchiveStatus::CORRUPT_PAYLOAD,
-                "Archive file prefix does not cover DXR serialized header.");
-        }
-        luisa::span<const std::byte> payload_hdr_span{
-            prefix.data() + payload_offset,
-            prefix.size() - static_cast<size_t>(payload_offset)};
-
-        uint64_t deserialized_size = 0u;
-        auto check_res = _check_compat_and_header(
-            compat_blob,
-            payload_hdr_span,
-            meta.payload_size,
-            meta.unpacked_as_size,
-            deserialized_size);
-        if (!check_res) {
-            return check_res;
-        }
-
-        bool const ds_can_verify =
-            !options.verify_payload_checksum ||
-            (meta.payload_size <= 0xffff0000ull &&
-             _impl->ensure_checksum_kernel(&_device->native_device));
-        if (ds_can_verify) {
-            Microsoft::WRL::ComPtr<IDStorageFile> ds_file;
-            if (SUCCEEDED(_impl->ds_factory->OpenFile(wpath.data(), IID_PPV_ARGS(ds_file.GetAddressOf()))) &&
-                ds_file) {
-                DxBufferPool::Acquisition vram_acq{};
-                if (_impl->vram_staging_pool->acquire(meta.payload_size, false, vram_acq)) {
-                    uint64_t sig_val = 0u;
-                    {
-                        std::lock_guard lck{_impl->ds_mtx};
-                        size_t consumed = 0u;
-                        while (consumed < meta.payload_size) {
-                            size_t const chunk = std::min<size_t>(meta.payload_size - consumed, kDxDStorageChunkBytes);
-                            DSTORAGE_REQUEST req{};
-                            req.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
-                            req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
-                            req.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_BUFFER;
-                            req.Source.File.Source = ds_file.Get();
-                            req.Source.File.Offset = payload_offset + consumed;
-                            req.Source.File.Size = static_cast<UINT32>(chunk);
-                            req.Destination.Buffer.Resource = vram_acq.resource;
-                            req.Destination.Buffer.Offset = consumed;
-                            req.Destination.Buffer.Size = static_cast<UINT32>(chunk);
-                            req.UncompressedSize = static_cast<UINT32>(chunk);
-                            _impl->ds_queue->EnqueueRequest(&req);
-                            consumed += chunk;
-                        }
-                        sig_val = ++_impl->ds_fence_value;
-                        _impl->ds_queue->EnqueueSignal(_impl->ds_fence.Get(), sig_val);
-                        _impl->ds_queue->Submit();
-                    }
-
-                    // Queue GPU fence wait BEFORE checksum / DESERIALIZE command list on cmd_buf's queue.
-                    auto &native_dev = _device->native_device;
-                    cmd_buf->queue.queue()->Wait(_impl->ds_fence.Get(), sig_val);
-
-                    if (options.verify_payload_checksum) {
-                        bool csum_ok = false;
-                        {
-                            std::lock_guard csum_lck{_impl->csum_mtx};
-                            auto verify_alloc = cmd_buf->queue.create_allocator(native_dev.max_allocator_count);
-                            {
-                                auto *cmd_buffer = verify_alloc->get_buffer();
-                                auto builder = cmd_buffer->build();
-                                auto *cmdlist = builder.get_cb()->cmd_list();
-                                emit_resource_barrier(
-                                    &native_dev, builder, vram_acq.resource,
-                                    D3D12_BARRIER_SYNC_ALL,
-                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                                    D3D12_BARRIER_ACCESS_COMMON,
-                                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                                    D3D12_RESOURCE_STATE_COMMON,
-                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                                _impl->record_checksum_dispatch(
-                                    &native_dev, builder, cmdlist,
-                                    vram_acq.gpu_va, 0u, meta.payload_size, 0u);
-                                emit_resource_barrier(
-                                    &native_dev, builder, vram_acq.resource,
-                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                                    D3D12_BARRIER_SYNC_ALL,
-                                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                                    D3D12_BARRIER_ACCESS_COMMON,
-                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                    D3D12_RESOURCE_STATE_COMMON);
-                            }
-                            cmd_buf->queue.execute(std::move(verify_alloc), {}, {}, false);
-                            cmd_buf->queue.complete();
-                            uint32_t lanes[4]{};
-                            if (_impl->read_checksum_lanes(lanes)) {
-                                uint8_t computed[16]{};
-                                accel_archive::finalize_payload_checksum(lanes, meta.payload_size, computed);
-                                csum_ok = std::memcmp(computed, expected_payload_checksum, 16u) == 0;
-                            }
-                        }
-                        if (!csum_ok) {
-                            ds_file.Reset();
-                            _impl->vram_staging_pool->release_gpu_by_token(vram_acq.token);
-                            return accel_archive::make_archive_error(
-                                AccelArchiveStatus::CORRUPT_PAYLOAD,
-                                "DirectStorage GPU verification kernel detected corrupt AS payload.");
-                        }
-                    }
-
-                    auto allocator = cmd_buf->queue.create_allocator(native_dev.max_allocator_count);
-                    auto new_accel_buf = vstd::create_unique(new DefaultBuffer(
-                        &native_dev,
-                        CalcAlign(deserialized_size, 65536u),
-                        native_dev.default_allocator.get(),
-                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                        false,
-                        "blas-accel-buffer"));
-
-                    {
-                        auto *cmd_buffer = allocator->get_buffer();
-                        auto builder = cmd_buffer->build();
-                        auto *cmdlist = builder.get_cb()->cmd_list();
-                        emit_resource_barrier(
-                            &native_dev, builder, vram_acq.resource,
-                            D3D12_BARRIER_SYNC_ALL,
-                            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                            D3D12_BARRIER_ACCESS_COMMON,
-                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                            D3D12_RESOURCE_STATE_COMMON,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                        cmdlist->CopyRaytracingAccelerationStructure(
-                            new_accel_buf->GetAddress(),
-                            vram_acq.gpu_va,
-                            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE);
-                        BottomAccel::EmitPostCopyBarrier(builder, new_accel_buf.get());
-                        emit_resource_barrier(
-                            &native_dev, builder, vram_acq.resource,
-                            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                            D3D12_BARRIER_SYNC_ALL,
-                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                            D3D12_BARRIER_ACCESS_COMMON,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            D3D12_RESOURCE_STATE_COMMON);
-                    }
-
-                    blas->ReplaceFromArchive(
-                        allocator.get(),
-                        std::move(new_accel_buf),
-                        deserialized_size,
-                        meta.is_compacted,
-                        expected_desc.triangle_count);
-
-                    auto file_holder = std::make_shared<Microsoft::WRL::ComPtr<IDStorageFile>>(std::move(ds_file));
-                    allocator->execute_after_complete([
-                                                          vram_pool = _impl->vram_staging_pool,
-                                                          vram_tok = vram_acq.token,
-                                                          file_holder]() noexcept {
-                        file_holder->Reset();
-                        vram_pool->release_gpu_by_token(vram_tok);
-                    });
-                    cmd_buf->queue.execute(std::move(allocator), {}, {}, false);
-
-                    AccelArchiveResult res{};
-                    res.status = AccelArchiveStatus::OK;
-                    res.readiness = AccelArchiveReadiness::READY_ON_STREAM;
-                    res.unpacked_as_size = deserialized_size;
-                    res.serialized_payload_size = meta.payload_size;
-                    res.is_compacted = meta.is_compacted;
-                    res.message = options.verify_payload_checksum ?
-                                      "imported_dstorage_verified_on_stream" :
-                                      "imported_dstorage_on_stream";
-                    return res;
-                }
-            }
-        }
-    }
-
-    // Verified path (or DirectStorage unavailable fallback): base class reads unbuffered
-    // directly into our WRITE_BACK L0 pinned pool and calls import_mesh_archive_with_options().
+    // Both the verified and the unverified import use the shared software file
+    // reader of `AccelArchiveExt`: buffered/unbuffered positional reads into the
+    // pinned staging pool, complete-read validation, checksum verification and the
+    // on-stream DX import.  There is no second, DirectStorage-owned uploader.
     return AccelArchiveExt::import_mesh_archive_file(
         stream_handle,
         mesh_handle,

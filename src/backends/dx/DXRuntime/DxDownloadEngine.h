@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <DXRuntime/Device.h>
 #include <luisa/core/stl/memory.h>
 #include <luisa/core/stl/string.h>
@@ -22,8 +22,7 @@ class LCEvent;
 /// `budget` is the readback-ring memory budget, `chunk` the size of one ring
 /// slot, `slots` the ring depth and `queue_capacity` the bound on outstanding
 /// submissions.  The geometry is deliberately separate from the upload
-/// `staging_buffer_size`: a download stream never sends it to
-/// `IDStorageFactory::SetStagingBufferSize`.
+/// `staging_buffer_size`: a download stream never resolves the upload arena.
 struct DxDownloadGeometry {
     size_t budget_bytes{0u};
     size_t chunk_size{0u};

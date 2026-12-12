@@ -4,6 +4,7 @@
 
 #include "ut/ut.hpp"
 
+#include <cassert>
 #include <cstring>
 #include <cstdlib>
 #include <luisa/core/platform.h>
@@ -17,6 +18,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#ifdef LUISA_DISABLE_WIN_MESSAGE_BOX
+#include <crtdbg.h>
+#endif
 #endif
 
 using namespace boost::ut;
@@ -209,7 +213,111 @@ void reg_backtrace() {
     };
 }
 
+#if defined(_WIN32) && defined(LUISA_DISABLE_WIN_MESSAGE_BOX)
+namespace {
+
+bool run_fatal_child(const char *flag) noexcept {
+    char exe_path[MAX_PATH]{};
+    auto n = ::GetModuleFileNameA(nullptr, exe_path, static_cast<DWORD>(sizeof(exe_path)));
+    if (n == 0u || n >= sizeof(exe_path)) { return false; }
+
+    auto cmd = luisa::format("\"{}\" {}", exe_path, flag);
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    HANDLE nul = ::CreateFileA(
+        "NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (nul != INVALID_HANDLE_VALUE) {
+        ::SetHandleInformation(nul, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        si.hStdOutput = nul;
+        si.hStdError = nul;
+        si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+    }
+
+    PROCESS_INFORMATION pi{};
+    BOOL created = ::CreateProcessA(
+        nullptr, cmd.data(), nullptr, nullptr,
+        nul != INVALID_HANDLE_VALUE ? TRUE : FALSE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (nul != INVALID_HANDLE_VALUE) { ::CloseHandle(nul); }
+    if (!created) { return false; }
+
+    DWORD wait = ::WaitForSingleObject(pi.hProcess, 15000u);
+    DWORD exit_code = 0u;
+    bool ok = false;
+    if (wait == WAIT_OBJECT_0 && ::GetExitCodeProcess(pi.hProcess, &exit_code)) {
+        ok = (exit_code != 0u);
+    } else {
+        ::TerminateProcess(pi.hProcess, 1u);
+    }
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    return ok;
+}
+
+}// namespace
+#endif
+
+void reg_disable_message_box() {
+#if defined(_WIN32) && defined(LUISA_DISABLE_WIN_MESSAGE_BOX)
+    "win_disable_message_box_startup_and_hooks"_test = [] {
+        // Verify early CRT startup hook (.CRT$XCB) already ran before main().
+        auto err_mode = ::GetErrorMode();
+        constexpr UINT kExpectedErrMode =
+            SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
+        expect((err_mode & kExpectedErrMode) == kExpectedErrMode);
+        expect(_set_error_mode(_REPORT_ERRMODE) == _OUT_TO_STDERR);
+        auto abort_flags = _set_abort_behavior(0u, 0u);
+        expect((abort_flags & (_WRITE_ABORT_MSG | _CALL_REPORTFAULT)) == 0u);
+#ifdef _DEBUG
+        expect(_CrtSetReportMode(_CRT_WARN, _CRTDBG_REPORT_MODE) == _CRTDBG_MODE_FILE);
+        expect(_CrtSetReportMode(_CRT_ERROR, _CRTDBG_REPORT_MODE) == _CRTDBG_MODE_FILE);
+        expect(_CrtSetReportMode(_CRT_ASSERT, _CRTDBG_REPORT_MODE) == _CRTDBG_MODE_FILE);
+
+        // Even if a third-party module resets report mode to WNDW, both narrow
+        // and wide report hooks must swallow the dialog without blocking.
+        _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_WNDW);
+        expect(_CrtDbgReport(_CRT_ASSERT, __FILE__, __LINE__, nullptr,
+                             "test_platform narrow crt report") == 0);
+        expect(_CrtDbgReportW(_CRT_ASSERT, L"test_platform.cpp", __LINE__, nullptr,
+                              L"test_platform wide crt report") == 0);
+
+        // Calling disable_message_box() again must re-assert file report mode
+        // without double-installing hooks.
+        luisa::platform::disable_message_box();
+        expect(_CrtSetReportMode(_CRT_ASSERT, _CRTDBG_REPORT_MODE) == _CRTDBG_MODE_FILE);
+#endif
+        expect(run_fatal_child("--child-abort"))
+            << "std::abort() in child process must exit non-zero without a message box";
+        expect(run_fatal_child("--child-invalid-param"))
+            << "invalid CRT parameter in child process must exit non-zero without a message box";
+#ifndef NDEBUG
+        expect(run_fatal_child("--child-assert"))
+            << "assert(false) in child process must exit non-zero without a message box";
+#endif
+    };
+#endif
+}
+
 int main(int argc, char *argv[]) {
+#if defined(_WIN32) && defined(LUISA_DISABLE_WIN_MESSAGE_BOX)
+    if (argc >= 2) {
+        if (std::strcmp(argv[1], "--child-abort") == 0) {
+            std::abort();
+        }
+        if (std::strcmp(argv[1], "--child-invalid-param") == 0) {
+            static_cast<void>(strcpy_s(nullptr, 0u, nullptr));
+            return 0;
+        }
+#ifndef NDEBUG
+        if (std::strcmp(argv[1], "--child-assert") == 0) {
+            assert(false && "expected child assert without message box");
+            return 0;
+        }
+#endif
+    }
+#endif
 
     boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));
     reg_exe_path();
@@ -222,5 +330,6 @@ int main(int argc, char *argv[]) {
     reg_pagesize();
     reg_cpu_name();
     reg_backtrace();
+    reg_disable_message_box();
     return 0;
 }

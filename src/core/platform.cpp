@@ -63,8 +63,22 @@ namespace {
 #ifdef LUISA_DISABLE_WIN_MESSAGE_BOX
 volatile LONG g_message_box_hook_installed = 0;
 
+void suppress_wer_ui() noexcept {
+    // WER_FAULT_REPORTING_NO_UI (0x00000008): suppress Windows Error Reporting
+    // crash/fail-fast UI dialogs. Resolved dynamically from kernel32.dll so we
+    // do not depend on <werapi.h> or an extra import library across toolchains.
+    constexpr DWORD kWerFaultReportingNoUi = 0x00000008u;
+    using WerSetFlagsFn = HRESULT(WINAPI *)(DWORD);
+    if (auto kernel32 = ::GetModuleHandleW(L"kernel32.dll")) {
+        if (auto wer_set_flags = reinterpret_cast<WerSetFlagsFn>(
+                ::GetProcAddress(kernel32, "WerSetFlags"))) {
+            static_cast<void>(wer_set_flags(kWerFaultReportingNoUi));
+        }
+    }
+}
+
 #ifdef _DEBUG
-// Safety net for the debug CRT: even if a module resets the report mode to
+// Safety nets for the debug CRT: even if a module resets the report mode to
 // _CRTDBG_MODE_WNDW after startup, write the diagnostic to stderr and swallow
 // the dialog. Returning 0 through `return_value` avoids DebugBreak()/WER.
 int __cdecl crt_report_no_message_box(int /*report_type*/, char *message, int *return_value) noexcept {
@@ -77,6 +91,19 @@ int __cdecl crt_report_no_message_box(int /*report_type*/, char *message, int *r
         if (length == 0u || message[length - 1u] != '\n') {
             std::fputc('\n', stderr);
         }
+        std::fflush(stderr);
+    }
+    return TRUE;
+}
+
+int __cdecl crt_report_w_no_message_box(int /*report_type*/, wchar_t *message, int *return_value) noexcept {
+    if (return_value != nullptr) {
+        *return_value = 0;
+    }
+    if (message != nullptr) {
+        auto length = std::wcslen(message);
+        std::fwprintf(stderr, L"%ls%ls", message,
+                      (length == 0u || message[length - 1u] != L'\n') ? L"\n" : L"");
         std::fflush(stderr);
     }
     return TRUE;
@@ -104,17 +131,18 @@ void __cdecl purecall_no_message_box() noexcept {
     std::fflush(stderr);
     std::abort();
 }
+
+void __cdecl disable_message_box_on_startup() noexcept {
+    disable_message_box();
+}
 #endif
 
 }// namespace
 
 void disable_message_box() noexcept {
 #ifdef LUISA_DISABLE_WIN_MESSAGE_BOX
-    // Lock-free, CRT-independent guard so the hooks are only installed once even
-    // when invoked from early CRT startup and again later (e.g. StackTracerInit).
-    if (InterlockedCompareExchange(&g_message_box_hook_installed, 1, 0) != 0) { return; }
-
-    ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    ::SetErrorMode(::GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    suppress_wer_ui();
     _set_error_mode(_OUT_TO_STDERR);
     // Suppress both the debug CRT "abort() has been called" dialog and the
     // fault report raised before SIGABRT; OnSigAbort prints the stack trace.
@@ -128,30 +156,47 @@ void disable_message_box() noexcept {
     _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
     _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
     _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
-    _CrtSetReportHook2(_CRT_RPTHOOK_INSTALL, &crt_report_no_message_box);
+    // Lock-free, CRT-independent guard so report hooks are only installed once
+    // even when disable_message_box() is called again to re-assert modes.
+    if (InterlockedCompareExchange(&g_message_box_hook_installed, 1, 0) == 0) {
+        _CrtSetReportHook2(_CRT_RPTHOOK_INSTALL, &crt_report_no_message_box);
+        _CrtSetReportHookW2(_CRT_RPTHOOK_INSTALL, &crt_report_w_no_message_box);
+    }
 #endif
 #endif
 }
-
-#ifdef LUISA_DISABLE_WIN_MESSAGE_BOX
-namespace {
-
-void __cdecl disable_message_box_on_startup() noexcept {
-    disable_message_box();
-}
-
-// Emit into .CRT$XCC (MSVC's init_seg(compiler) slot) so the suppression is
-// active before ordinary C++ static initializers (.CRT$XCU), including in
-// static builds. Using __declspec(allocate) directly avoids changing the
-// translation unit's init_seg state (EASTL also uses init_seg). The pointer
-// is constant-initialized.
-#pragma section(".CRT$XCC", long, read)
-__declspec(allocate(".CRT$XCC")) extern void (__cdecl *const g_disable_message_box_startup)(void) = &disable_message_box_on_startup;
-
-}// namespace
-#endif
 
 }// namespace platform
+
+#ifdef LUISA_DISABLE_WIN_MESSAGE_BOX
+#if defined(_MSC_VER)
+// Emit into .CRT$XCB (between .CRT$XCA and .CRT$XCC/init_seg(compiler)) so
+// suppression is active before every C++ static initializer, including
+// init_seg(compiler) and .CRT$XCU. External C linkage + __attribute__((used))
+// + /INCLUDE prevent Clang and /OPT:REF from dropping the unreferenced pointer.
+#pragma section(".CRT$XCB", long, read)
+extern "C" {
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((used))
+#endif
+__declspec(allocate(".CRT$XCB")) extern void (__cdecl *const luisa_platform_disable_message_box_startup)(void) =
+    &luisa::platform::disable_message_box_on_startup;
+}
+#pragma comment(linker, "/INCLUDE:luisa_platform_disable_message_box_startup")
+#elif defined(__clang__) || defined(__GNUC__)
+__attribute__((constructor)) static void luisa_platform_disable_message_box_ctor() noexcept {
+    luisa::platform::disable_message_box();
+}
+#endif
+#endif
+
+// Exported C-linkage anchor referenced via /INCLUDE from luisa-core's public
+// link options so Windows binaries that link luisa-core without directly
+// calling a luisa-core symbol still load luisa-core and run its early startup
+// hook.
+extern "C" LUISA_CORE_API void luisa_platform_disable_message_box_anchor() noexcept {
+    luisa::platform::disable_message_box();
+}
 
 namespace detail {
 

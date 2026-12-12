@@ -18,9 +18,29 @@ on_load(function(target)
     if target:is_plat("windows") then
         if is_mode("debug") then
             target:add("syslinks", "Dbghelp")
-            if has_config('lc_disable_win_message_box') then
-                target:add('defines', 'LUISA_DISABLE_WIN_MESSAGE_BOX', {public = true})
-            end
+        end
+        if has_config('lc_disable_win_message_box') then
+            target:add('defines', 'LUISA_DISABLE_WIN_MESSAGE_BOX', {public = true})
+            target:add("ldflags", "/INCLUDE:luisa_platform_disable_message_box_anchor", {
+                tools = {"link", "lld_link"},
+                public = true,
+                force = true
+            })
+            target:add("ldflags", "-Wl,/INCLUDE:luisa_platform_disable_message_box_anchor", {
+                tools = {"clang", "clangxx"},
+                public = true,
+                force = true
+            })
+            target:add("shflags", "/INCLUDE:luisa_platform_disable_message_box_anchor", {
+                tools = {"link", "lld_link"},
+                public = true,
+                force = true
+            })
+            target:add("shflags", "-Wl,/INCLUDE:luisa_platform_disable_message_box_anchor", {
+                tools = {"clang", "clangxx"},
+                public = true,
+                force = true
+            })
         end
         target:add("defines", "NOMINMAX", "_CRT_SECURE_NO_WARNINGS", "LUISA_PLATFORM_WINDOWS", "_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", {
             public = true

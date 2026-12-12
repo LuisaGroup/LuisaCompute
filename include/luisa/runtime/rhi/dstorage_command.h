@@ -1,4 +1,4 @@
-// Direct-storage command values.
+﻿// Direct-storage command values.
 //
 // These are plain movable runtime values: they do not derive from `Command` or
 // `CustomCommand`, carry no stream tag and no UUID, and are never placed in a
@@ -397,10 +397,10 @@ private:
     Source _source;
     Request _request;
     Compression _compression;
-    /// Opaque caller tag attached to the native request (DX:
-    /// `DSTORAGE_REQUEST::CancellationTag`), so a caller can correlate a
-    /// cancellation (`DStorageStream::cancel_requests`) with the submission it
-    /// came from.  Defaulted, so every existing construction site is unaffected.
+    /// Opaque caller tag carried by the request (a backend-specific native tag in
+    /// the past), so a caller can correlate a cancellation
+    /// (`DStorageStream::cancel_requests`) with the submission it came from.
+    /// Defaulted, so every existing construction site is unaffected.
     uint64_t _cancellation_tag{0u};
 
 public:
@@ -510,9 +510,8 @@ public:
     [[nodiscard]] luisa::span<const DStorageReadDesc> requests() const noexcept;
     [[nodiscard]] DStorageBatchFlags flags() const noexcept;
     [[nodiscard]] bool unordered_destinations() const noexcept;
-    /// Opaque caller tag attached to every native request of the batch (DX:
-    /// `DSTORAGE_REQUEST::CancellationTag`), so a caller can correlate a
-    /// cancellation with the submission it came from.
+    /// Opaque caller tag carried by every request of the batch, so a caller can
+    /// correlate a cancellation with the submission it came from.
     [[nodiscard]] uint64_t cancellation_tag() const noexcept;
     [[nodiscard]] size_t size() const noexcept;
     [[nodiscard]] bool empty() const noexcept;

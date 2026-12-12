@@ -1,4 +1,4 @@
-// Direct-storage *download* integration test.
+﻿// Direct-storage *download* integration test.
 //
 // It exercises the device-to-host direction of the runtime direct-storage API on every backend
 // that implements it: the CUDA staged engine, the Vulkan engine and the DirectX
@@ -476,9 +476,9 @@ void run_download_negative_case(Device &device, Device &ext,
     }
     if (case_name == "direct-write-on-upload") {
         if (!caps.supports_download) { return nullptr; }
-        return backend == "dx" && !validation ?
-                   "DStorage write commands" :
-                   "Download stream";
+        // Every backend (including the DX software uploader) diagnoses a write on an
+        // upload stream with the same direction wording.
+        return "Download stream";
     }
     if (case_name == "unknown-direction") {
         // `DStorageStreamOption::type` outside the enum is rejected while the stream
@@ -532,11 +532,10 @@ void run_download_negative_case(Device &device, Device &ext,
 /// own mode.
 void test_negative_download_cases(Device &ext, luisa::string_view backend, bool validation,
                                  const DStorageCapabilities &caps) noexcept {
-    // A case is only run when this process can actually build the fixture it needs:
-    // a DX upload stream needs the DirectStorage runtime, so a download-only host
-    // (the documented `LUISA_DX_DSTORAGE_DOWNLOAD_ONLY_NO_DLL` configuration) must
-    // skip that case instead of reporting a wrong-direction failure that comes from
-    // the missing runtime.
+    // A case is only run when this process can actually build the fixture it needs
+    // (a backend without an upload route cannot prove a wrong-direction rejection
+    // that needs an upload stream first).  Both routes are software now, so a missing
+    // runtime never makes a case skip.
     auto can_create = [&ext](DStorageStreamType type) noexcept {
         auto stream = ext.create_dstorage_stream(DStorageStreamOption{.type = type});
         return static_cast<bool>(stream);
@@ -3708,8 +3707,8 @@ void test_download(Device &device, luisa::string_view requested_backend,
             << "backend-owned host ranges are page aligned";
         expect(caps.supports_multi_subresource_download)
             << "the DX engine reads back textures and mip chains";
-        expect(!caps.supports_upload_host_staged_io)
-            << "DX has no staged upload ring";
+        expect(caps.supports_upload_host_staged_io)
+            << "the DX uploader is host staged";
     } else if (requested_backend == "vk") {
         // Vulkan: a backend-owned host allocation (and a successful
         // `VK_EXT_external_memory_host` import) is written by the copy itself.  The
@@ -6580,12 +6579,12 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
 }// namespace
 
 #if defined(_WIN32)
-  /// Download-only run of the DirectStorage-absent proof
-  /// (`LUISA_DX_DSTORAGE_DOWNLOAD_ONLY_NO_DLL=1`): a `Download` stream and a
-  /// download-created file must work without `dstorage.dll`/`dstoragecore.dll`
-  /// being loaded at all.  It is an explicit mode instead of a weakened upload
-  /// assertion in the normal run.
-  void run_download_only_no_dll(Device &device) noexcept {
+  /// Proof that *both* direct-storage directions are free of the Microsoft
+  /// DirectStorage runtime: a `Download` stream, a download-created file and the
+  /// upload direction all run while `dstorage.dll`/`dstoragecore.dll` are not loaded.
+  /// It is a separate process so the assertion also covers the import table of the
+  /// module itself.
+  void run_no_dll_proof(Device &device) noexcept {
       auto *ext = &device;
       expect(ext != nullptr) << "the device exposes direct storage";
       if (ext == nullptr) { return; }
@@ -6593,11 +6592,11 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
       expect(caps.supports_download) << "download stays supported without the runtime";
       if (auto *module = ::GetModuleHandleW(L"dstorage.dll")) {
           (void)module;
-          expect(false) << "dstorage.dll must not be loaded by a download-only run";
+          expect(false) << "dstorage.dll must not be loaded by a direct-storage run";
       }
       if (auto *module = ::GetModuleHandleW(L"dstoragecore.dll")) {
           (void)module;
-          expect(false) << "dstoragecore.dll must not be loaded by a download-only run";
+          expect(false) << "dstoragecore.dll must not be loaded by a direct-storage run";
       }
       auto path = temp_path("lc_dstorage_download_no_dll.bin");
       constexpr auto size = size_t{256u} * 1024u;
@@ -6623,10 +6622,41 @@ auto w = std::min<uint32_t>(tile.x, 128u - static_cast<uint32_t>(ox));
       }
       expect(bytes_equal(read_host_file(path), pattern))
           << "the download-only route produces the exact bytes";
+      // The upload direction is equally DLL-free: create an upload stream, dispatch a
+
+      // real read and synchronize it before re-checking the modules.
+
+      auto upload = ext->create_dstorage_stream(
+
+          DStorageStreamOption{.type = DStorageStreamType::Upload});
+
+      expect(static_cast<bool>(upload))
+
+          << "an upload stream is creatable without the runtime";
+
+      if (upload) {
+
+          auto source = ext->open_dstorage_file(path.string());
+
+          expect(static_cast<bool>(source)) << "the downloaded file is readable again";
+
+          if (source) {
+
+              auto readback = device.create_buffer<float>(size / sizeof(float));
+
+              upload << source.copy_to(readback) << synchronize();
+
+          }
+
+      }
+
       expect(::GetModuleHandleW(L"dstorage.dll") == nullptr)
-          << "the download route never loaded dstorage.dll";
+
+          << "no direct-storage route loaded dstorage.dll";
+
       expect(::GetModuleHandleW(L"dstoragecore.dll") == nullptr)
-          << "the download route never loaded dstoragecore.dll";
+
+          << "no direct-storage route loaded dstoragecore.dll";
   }
 #endif
 
@@ -6663,11 +6693,11 @@ int main(int argc, char *argv[]) {
     }
     boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));
 #if defined(_WIN32)
-    if (auto *mode = std::getenv("LUISA_DX_DSTORAGE_DOWNLOAD_ONLY_NO_DLL");
+    if (auto *mode = std::getenv("LUISA_DX_DSTORAGE_NO_DLL");
         mode != nullptr && mode[0] == '1' && mode[1] == '\0' &&
         argc > 1 && argv[1] != nullptr &&
         luisa::string_view{argv[1]} == "dx") {
-        run_download_only_no_dll(device);
+        run_no_dll_proof(device);
         return 0;
     }
 #endif

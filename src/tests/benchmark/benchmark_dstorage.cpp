@@ -1,4 +1,4 @@
-// Benchmark for the runtime direct-storage API
+﻿// Benchmark for the runtime direct-storage API
 // (include/luisa/runtime/dstorage.h).
 //
 // What is measured
@@ -7,8 +7,8 @@
 // (`DStorageStreamOption{DStorageStreamSource::FileSource, ...}`) and once from
 // *pinned host memory* (`MemorySource`), both ending in the very same GPU
 // destination buffer. Every case moves byte-identical payloads, so the two
-// columns differ only in the source path the backend takes (native
-// DirectStorage file queue vs. memory queue / host staging).
+// columns differ only in the source path the backend takes (positional file
+// read vs. pinned host range, both staged into the same upload ring).
 //
 // Patterns
 //   large single ordered     one whole-file request (large_bytes, default 256 MiB)
@@ -43,11 +43,11 @@
 //
 // Backend notes
 // -------------
-// * DirectStorage applies `DStorageStreamOption::staging_buffer_size`
-//   process-globally, latched by the *first* `create_stream()` call, so both
-//   streams are created with the very same `staging_bytes`.
-// * `DSTORAGE_MAX_QUEUE_CAPACITY` is 8192, so `--frag-count` is clamped to
-//   4096 to stay safely below the native queue capacity.
+// * `DStorageStreamOption::staging_buffer_size` resolves the per-stream staging
+// ring of the software uploader, so both streams are created with the very same
+// `staging_bytes` to keep the two columns comparable.
+// * The uploader has no native request queue: the fragment count is clamped only
+// to keep one submitted batch of descriptors bounded.
 // * A `DStorageFile` (opened file or pinned memory range) must outlive every
 //   read submitted from it: the whole benchmark lives in one explicit inner
 //   scope whose exit destroys the files and streams *before* the temporary
@@ -536,9 +536,9 @@ constexpr size_t kMiB = 1024ull * 1024ull;
 constexpr size_t kFragment4K = 4ull * 1024ull;
 constexpr size_t kFragment64K = 64ull * 1024ull;
 constexpr size_t kLargeChunk = 16ull * kMiB;
-/// Hard clamps applied to the request counts below: `DSTORAGE_MAX_QUEUE_CAPACITY`
-/// is 0x2000 (8192), the native DirectStorage queue capacity, so a single
-/// submitted batch of requests must stay well below it.
+/// Hard clamps applied to the request counts below: one submitted batch stays a
+/// bounded run of descriptors (`kMaxFragmentCount`), which keeps the staging ring
+/// and the per-dispatch record table bounded.
 constexpr size_t kMaxFragmentCount = 4096ull;
 constexpr size_t kMaxSmallFiles = 2048ull;
 constexpr size_t kMaxStrictCount = 1024ull;
@@ -1945,7 +1945,7 @@ int main(int argc, char *argv[]) {
     clamp_u32(opt.download_queue_capacity, "--download-queue-capacity");
 
     // Clamp the request counts. The DirectStorage reference queue holds at most
-    // `DSTORAGE_MAX_QUEUE_CAPACITY` (8192) enqueued requests, so a batch of
+    // bounded descriptor batch, so a fragment run of
     // fragments stays at 4096 or below.
     if (opt.frag_count > kMaxFragmentCount) {
         LUISA_WARNING("--frag-count {} exceeds the supported maximum; clamping to {} "

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Audit an XIR-enabled LuisaCompute build for HLSL codegen and external DXC.
 
 This implements the configure / selected-source / link-import / artifact closure
@@ -61,6 +61,9 @@ MAX_DETAILS = 25
 FORBIDDEN_CACHE_VARIABLES = (
     "LUISA_COMPUTE_DX_SDK_DIR",
     "LUISA_COMPUTE_VULKAN_DXC_SDK_DIR",
+    # The DirectStorage runtime directory is deleted together with the native
+    # upload path.
+    "LUISA_COMPUTE_DSTORAGE_DIR",
 )
 
 # FetchContent names / stamps / target names of the historical DXC archive.
@@ -68,6 +71,8 @@ FORBIDDEN_CACHE_TOKENS = (
     "luisa_compute_dx_sdk",
     "luisa_compute_vk_sdk",
     "linux_dxc",
+    # FetchContent target of the removed DirectStorage runtime archive.
+    "luisa_compute_dstorage_runtime",
 )
 
 # ON-like values that turn a compatibility switch into an active dependency.
@@ -109,6 +114,13 @@ FORBIDDEN_BUILD_TOKENS = (
     re.compile(r"(?i)dxil\.dll"),
     re.compile(r"(?i)dxcompiler"),
     re.compile(r"(?i)\.hlsl\b"),
+    # DirectStorage runtime deployment/copy forms: the native profile never
+    # fetches, extracts, copies or installs either support DLL.
+    re.compile(r"(?i)dstorage\.dll"),
+    re.compile(r"(?i)dstoragecore\.dll"),
+    re.compile(r"(?i)dstorage\\dstorage\.h"),
+    re.compile(r"(?i)DSTORAGE_(?:REQUEST|COMPRESSION|PRIORITY|MAX_QUEUE|MIN_QUEUE)"),
+    re.compile(r"(?i)(?:IDStorageQueue|IDStorageFactory|IDStorageFile|IDStorageCompressionCodec)"),
 )
 
 # Artifact names that must not exist in a runtime/install/output tree.
@@ -129,6 +141,8 @@ FORBIDDEN_ARTIFACT_PATTERNS = (
     "luisa_compile_builtin.*",
     "compile_builtin.*",
     "hlsl_builtin.*",
+    "dstorage.dll",
+    "dstoragecore.dll",
     "*.hlsl",
 )
 
@@ -144,6 +158,12 @@ FORBIDDEN_IMPORTS = (
     "dxil.dll",
     "libdxil",
     "dxccreateinstance",
+    # A DirectStorage runtime import proves the support DLL is still loaded.
+    "dstorage.dll",
+    "dstoragecore.dll",
+    "dstoragegetfactory",
+    "dstoragecreatecompressioncodec",
+    "dstoragesetconfiguration",
 )
 
 BINARY_MAGIC = {

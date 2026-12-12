@@ -1,4 +1,4 @@
-// Direct-storage runtime types: options, capability/info/error records, host
+﻿// Direct-storage runtime types: options, capability/info/error records, host
 // memory and compression contracts.
 //
 // This header is deliberately independent of `DeviceInterface` and of the
@@ -201,23 +201,22 @@ struct DStorageStreamOption {
     static constexpr size_t default_staging_buffer_size = 64ull * 1024ull * 1024ull;
 
     DStorageStreamSource source{DStorageStreamSource::FileSource};
-    /// Desired staging buffer size.  On DX this is a *process-global* hint
-    /// (`IDStorageFactory::SetStagingBufferSize`): it is applied once, before
-    /// the first queue is created, and every stream created afterwards must
-    /// request a consistent value.  A later, different request is ignored with
-    /// a warning rather than failing.  DirectStorage further requires that a
-    /// single request never exceeds the staging buffer size.
+    /// Desired staging buffer size.  On DX this is the total
+    /// budget of the stream's own staging ring: it resolves the geometry of the engine
+    /// created for this stream (a defaulted field follows
+    /// `Device::configure_dstorage()`), and a later, different request only affects
+    /// streams created afterwards.  A single request never has to fit the whole budget -
+    /// it is split into slot-sized chunks.
     size_t staging_buffer_size = default_staging_buffer_size;
-    /// Hint for spinning/HDD storage.  Also process-global on DX and latched
-    /// by the first stream that requests it (see `Device::configure_dstorage()`).
+    /// Hint for spinning/HDD storage: a sequential/buffered-I/O hint for the software
+    /// file routes, recorded per device (`Device::configure_dstorage()`).
     bool supports_hdd{false};
     /// Scheduling priority of the stream's native queue.  Defaulted, so every
     /// existing brace-initialisation of this option keeps compiling.
     DStoragePriority priority{DStoragePriority::Normal};
-    /// Depth of the native request queue: 0 means "backend default".  DX clamps
-    /// an explicit value to
-    /// [`DSTORAGE_MIN_QUEUE_CAPACITY`, `DSTORAGE_MAX_QUEUE_CAPACITY`]; the
-    /// host-staged backends ignore it (they have no native queue).
+    /// Depth of the native request queue: 0 means "backend default".  A host-staged
+    /// backend (including DX, whose uploader is software) ignores it: it has no native
+    /// queue, and its ring backpressure is an internal bound, never native capacity.
     uint32_t queue_capacity{0u};
     /// Transfer direction of the stream.  Appended after every pre-existing
     /// field and defaulted to `Upload`, so every existing aggregate

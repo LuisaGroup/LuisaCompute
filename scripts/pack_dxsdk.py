@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Build DirectXShaderCompiler, pack the LuisaCompute DX/VK SDKs, update the
 cmake/xmake SDK configs, and publish the packages to GitHub.
 
@@ -11,15 +11,12 @@ Steps:
          - Windows: dxcompiler.dll + dxil.dll  (via build.py)
          - Linux:   libdxcompiler.so          (via build.py --wsl, from Windows)
     2. Stage packages under SDKs/:
-         - dx_sdk_<date>/        (dxcompiler.dll, dxil.dll, plus dstorage.dll
-                                  and dstoragecore.dll copied from the previous
-                                  SDK package)
+           - dx_sdk_<date>/ (dxcompiler.dll, dxil.dll)
          - linux_dxc_<date>_x86_64/ (libdxcompiler.so)
     3. Compress with 7-Zip (maximum compression) into:
          - SDKs/dx_sdk_<date>.zip
          - SDKs/linux_dxc_<date>_x86_64.zip
-    4. Update scripts/sdks.cmake (URL + SHA256 of LUISA_COMPUTE_DX_SDK) and
-       scripts/find_sdk.lua (dx_sdk / vk_sdk zip names).
+    4. Update scripts/find_sdk.lua (the only supported DXC package metadata).
     5. Upload the zips to https://github.com/LuisaGroup/SDKs/releases/tag/sdk
        with `gh`.
 """
@@ -40,9 +37,6 @@ REPO_ROOT = SCRIPT_DIR.parent
 SDKS_DIR = REPO_ROOT / "SDKs"
 GITHUB_REPO = "LuisaGroup/SDKs"
 RELEASE_TAG = "sdk"
-
-# Files that are not produced by the DXC build; copied from the previous SDK.
-CARRIED_OVER_DLLS = ["dstorage.dll", "dstoragecore.dll"]
 
 
 def log(msg: str) -> None:
@@ -126,26 +120,6 @@ def build_linux(dxc_root: Path, jobs: int) -> None:
 # 2. Stage + 3. Zip
 # ---------------------------------------------------------------------------
 
-def previous_sdk_dir(new_dir: Path) -> Path | None:
-    """Latest existing dx_sdk_* staging dir, excluding the one being created."""
-    candidates = sorted(p for p in SDKS_DIR.glob("dx_sdk_2*")
-                        if p.is_dir() and p != new_dir)
-    return candidates[-1] if candidates else None
-
-
-def copy_carried_over_dlls(staging: Path) -> None:
-    prev = previous_sdk_dir(staging)
-    copied = []
-    if prev is not None:
-        for name in CARRIED_OVER_DLLS:
-            src = prev / name
-            if src.exists():
-                shutil.copy2(src, staging / name)
-                copied.append(name)
-    missing = [n for n in CARRIED_OVER_DLLS if n not in copied]
-    if missing:
-        fail(f"Could not carry over {missing} from previous SDK "
-             f"(checked {prev}). Build them once or place them manually.")
 
 
 def make_zip(staging: Path, zip_path: Path, seven_zip: Path) -> None:
@@ -167,21 +141,6 @@ def make_zip(staging: Path, zip_path: Path, seven_zip: Path) -> None:
 # ---------------------------------------------------------------------------
 # 4. Update configs
 # ---------------------------------------------------------------------------
-
-def update_sdks_cmake(zip_name: str, sha256: str) -> None:
-    sdks_file = SCRIPT_DIR / "sdks.cmake"
-    if not sdks_file.exists():
-        fail(f"{sdks_file} not found.")
-    content = sdks_file.read_text(encoding="utf-8")
-    url = f"https://github.com/{GITHUB_REPO}/releases/download/{RELEASE_TAG}/{zip_name}"
-    new_content, count = re.subn(
-        r'(set\s*\(\s*LUISA_COMPUTE_DX_SDK\s+")[^"]+("\s+")[^"]+("\s*\))',
-        rf"\g<1>{url}\g<2>{sha256}\g<3>",
-        content, count=1)
-    if count == 0:
-        fail("Could not find LUISA_COMPUTE_DX_SDK in scripts/sdks.cmake.")
-    sdks_file.write_text(new_content, encoding="utf-8")
-    log(f"Updated scripts/sdks.cmake: {zip_name} {sha256}")
 
 
 def update_find_sdk_lua(dx_zip: str, linux_zip: str) -> None:
@@ -215,7 +174,7 @@ def publish(zips: list[Path]) -> None:
         run(["gh", "release", "create", RELEASE_TAG,
              "--repo", GITHUB_REPO,
              "--title", RELEASE_TAG,
-             "--notes", "LuisaCompute SDK packages (DXC/dxil/dstorage)."])
+             "--notes", "LuisaCompute SDK packages (DXC/DXIL only)."])
     # --clobber makes same-day re-runs (same date-stamped asset names)
     # replace the previously uploaded packages instead of failing.
     run(["gh", "release", "upload", RELEASE_TAG,
@@ -278,7 +237,6 @@ def main() -> int:
             if not src.exists():
                 fail(f"{src} not found (build DXC first or drop --skip-build).")
             shutil.copy2(src, dx_staging / name)
-        copy_carried_over_dlls(dx_staging)
 
     so = dxc_root / LINUX_SO_REL
     if not so.exists():
@@ -296,8 +254,6 @@ def main() -> int:
     zips.append(linux_zip)
 
     # 4. Update configs
-    if is_windows:
-        update_sdks_cmake(dx_zip.name, sha256_of(dx_zip))
     update_find_sdk_lua(dx_zip.name, linux_zip.name)
 
     # 5. Publish

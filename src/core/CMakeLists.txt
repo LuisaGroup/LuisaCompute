@@ -19,7 +19,14 @@ find_package(Threads REQUIRED)
 add_library(luisa-compute-core ${LUISA_COMPUTE_CORE_STL_SOURCES} ${LUISA_COMPUTE_CORE_SOURCES})
 target_compile_definitions(luisa-compute-core PRIVATE LUISA_CORE_EXPORT_DLL=1)
 if (WIN32 AND LUISA_COMPUTE_DISABLE_WIN_MESSAGE_BOX)
-    target_compile_definitions(luisa-compute-core PRIVATE $<$<CONFIG:Debug>:LUISA_DISABLE_WIN_MESSAGE_BOX>)
+    target_compile_definitions(luisa-compute-core PUBLIC LUISA_DISABLE_WIN_MESSAGE_BOX)
+    if (MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+        # Force every Windows target linking luisa-core (even unit tests that
+        # reference no luisa-core symbol directly) to keep the dependency so the
+        # early CRT startup hook always runs before main().
+        target_link_options(luisa-compute-core INTERFACE
+                "LINKER:/INCLUDE:luisa_platform_disable_message_box_anchor")
+    endif ()
 endif ()
 
 target_link_libraries(luisa-compute-core PUBLIC

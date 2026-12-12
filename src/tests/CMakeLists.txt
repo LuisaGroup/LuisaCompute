@@ -516,6 +516,11 @@ luisa_compute_add_test(test_dstorage_write_plan unit/runtime/test_dstorage_write
 # request/callback must be *committed* before a `synchronize()` or an explicit
 # `DStorageCommandListCommit`, in record order.  Mock device, no GPU/driver/file.
 luisa_compute_add_test(test_dstorage_stream_delegate unit/runtime/test_dstorage_stream_delegate.cpp LABELS "unit;unit_runtime")
+# Host-only unit test for the shared CPU GDeflate 1.0 codec (checked bounds,
+# round trips, reusable GDeflateEncoder scratch stability, malformed inputs).
+luisa_compute_add_test(test_dstorage_gdeflate_cpu unit/runtime/test_dstorage_gdeflate_cpu.cpp LABELS "unit;unit_runtime")
+target_sources(test_dstorage_gdeflate_cpu PRIVATE ../backends/common/dstorage_gdeflate_cpu.cpp)
+target_include_directories(test_dstorage_gdeflate_cpu PRIVATE ../backends/common)
 # A/B benchmark for the vk/dx command-reordering pass (needs a GPU device, so it
 # is not CTest-registered): benchmark_command_reorder <dx|vk> [dispatches] [threads] [iters] [rounds]
 luisa_compute_add_test(benchmark_command_reorder benchmark/benchmark_command_reorder.cpp)

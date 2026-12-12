@@ -1,6 +1,6 @@
-#pragma once
-#include <dstorage/dstorage.h>
+﻿#pragma once
 #include <DXRuntime/Device.h>
+#include <DXRuntime/DxUploadEngine.h>
 #include <DXRuntime/DxDownloadEngine.h>
 #include <DXRuntime/DxFileIoService.h>
 #include <luisa/core/blob.h>
@@ -10,7 +10,6 @@
 #include <luisa/runtime/command_list.h>
 #include <luisa/runtime/dstorage_command_list.h>
 #include <luisa/runtime/rhi/dstorage.h>
-#include <condition_variable>
 #include <deque>
 #include <mutex>
 
@@ -30,39 +29,30 @@ class DStorageFileImpl : public vstd::IOperatorNewBase {
 private:
     /// Intrusive reference count.  The frontend `DStorageFile` owns one
     /// reference (given up by `DxDStorageState::close_file_handle`), and every
-    /// submission that reads the file retains one more until its native queue
-    /// fence retires it (see `DStorageCommandQueue::RetiredFile`).  The
-    /// `IDStorageFile` - and therefore the Windows file handle - is released
-    /// together with the last reference, so closing a file is non-blocking *and*
-    /// never races an in-flight DMA.
+    /// submission that reads the file retains one more until the exact upload
+    /// submission using it retired (see `DxUploadEngine::Impl::FrameRecord`).  The
+    /// Windows file handle is released together with the last reference, so
+    /// closing a file is non-blocking *and* never races an in-flight read.
     mutable std::atomic<uint32_t> _ref_count{1u};
 
 public:
-    /// DirectStorage read handle.  Null for a purely Win32 handle (a created or
-    /// WriteOnly file): a download stream never needs `dstorage.dll` and a
-    /// created file has no upload side.  A `ReadWrite` handle opens it lazily on
-    /// the first upload read.
-    ComPtr<IDStorageFile> file;
-    /// Win32 handle used for positional writes (and reads of a writable file).
-    /// `INVALID_HANDLE_VALUE` for a legacy read-only DirectStorage file.
+    /// Owned Win32 handle.  Every file of this backend (read-only, read-write and
+    /// created) is opened with `CreateFileW`; there is no native DirectStorage
+    /// file object any more.
     HANDLE os_handle{INVALID_HANDLE_VALUE};
     /// Committed logical size.  Read-only handles keep it immutable; a writable
     /// handle advances it only through a contiguous growth commit.
     size_t size_bytes;
     /// Access this handle was granted (authoritative, see `DStorageFileCreationInfo`).
     DStorageFileAccess access{DStorageFileAccess::ReadOnly};
-    /// Owning device state (used to open the DirectStorage read handle of a
-    /// `ReadWrite` file lazily). Set by the factory that creates the handle.
+    /// Owning device state (I/O-service resolution). Set by the factory that
+    /// creates the handle.
     DxDStorageState *owner{nullptr};
     /// Native error code of the last failed positional read/write/metadata call.
     mutable std::atomic_uint32_t last_error{0u};
     /// Bytes a failing positional write still accepted (short write diagnostics).
     mutable std::atomic_size_t short_write_bytes{0u};
-    /// UTF-16 name of the file.  Only touched by the *slow* path: a `Tight` or
-    /// `Custom` texture source whose row pitch is not the 256-byte D3D12
-    /// alignment has to be read on the CPU and repacked before
-    /// `DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION` can consume it, and a
-    /// positional `ReadFile` is cheaper than a second `IDStorageFile`.
+    /// UTF-16 name of the file (diagnostics and re-open on the slow path).
     luisa::wstring wide_path;
     /// ---- download/growth state (shared by every wrapper of this handle) ----
     /// Physical growth granularity requested by the caller (0 = backend default).
@@ -87,9 +77,6 @@ public:
         luisa::shared_ptr<std::atomic_bool> accounting_retired;
     };
     static constexpr uint64_t invalid_growth_sequence = std::numeric_limits<uint64_t>::max();
-    /// Whether the lazy DirectStorage read handle of a writable file was already
-    /// requested (a failed attempt is not retried on every read).
-    bool dstorage_file_attempted{false};
     size_t reserved_frontier{0u};
     std::atomic<size_t> committed_frontier{0u};
     luisa::vector<GrowthEntry> pending_growth;
@@ -149,9 +136,7 @@ public:
     bool advancing{false};
     bool advance_again{false};
 
-    DStorageFileImpl(ComPtr<IDStorageFile> &&file, size_t size_bytes,
-                     luisa::wstring wide_path = {}) noexcept;
-    /// Win32-only handle (created / write-only / read-write file).
+    /// Opening a file always produces a Win32 handle (`CreateFileW`).
     DStorageFileImpl(HANDLE os_handle, size_t size_bytes, size_t initial_size_bytes,
                      DStorageFileAccess access, luisa::wstring wide_path,
                      size_t growth_quantum_bytes, bool created) noexcept;
@@ -169,10 +154,11 @@ public:
     [[nodiscard]] bool writable() const noexcept {
         return dstorage_file_access_writable(access);
     }
-    /// Lazily open the DirectStorage read handle of a writable file (the upload
-    /// side of a `ReadWrite` handle).  Returns null when DirectStorage is
-    /// unavailable, i.e. the upload direction cannot read this file.
-    [[nodiscard]] IDStorageFile *ensure_dstorage_file() noexcept;
+    /// Whether this handle may be an upload source (`ReadOnly` / `ReadWrite`).
+    [[nodiscard]] bool readable() const noexcept {
+        return access == DStorageFileAccess::ReadOnly ||
+               access == DStorageFileAccess::ReadWrite;
+    }
     /// Positional read/write through the Win32 handle.  A write reports a short
     /// write as a failure (the caller records `GetLastError`).  Both work on an
     /// overlapped handle: the operation is issued with an explicit offset and the
@@ -270,161 +256,37 @@ void dstorage_split_texture_region(
     size_t staging_buffer_size,
     luisa::DefaultBlob<alignof(DStorageTextureSubRegion)> &result) noexcept;
 
-class DStorageCommandQueue : public CmdQueueBase {
-    /// Callback work item: wait for the native queues of this submission and
-    /// then run the user callbacks.  `file_fence` / `memory_fence` are the
-    /// persistent-fence values signalled by `Execute` (0 means "not used").
-    struct CallbackWork {
-        uint64_t file_fence{0u};
-        uint64_t memory_fence{0u};
-        vstd::vector<vstd::function<void()>> funcs;
-    };
-    struct CallbackEvent {
-        using Variant = vstd::variant<
-            CallbackWork,
-            LCEvent const *>;
-        Variant evt;
-        /// Submission frame (`++lastFrame`) this item belongs to; published to
-        /// `_executed_callback_frame` when the item has been processed so
-        /// `Complete()` can wait for callbacks/events.
-        uint64_t frame;
-        /// Timeline value to wait for when `evt` is an `LCEvent` (unused for
-        /// `CallbackWork`).
-        uint64_t value;
-        template<typename Arg>
-            requires(luisa::is_constructible_v<Variant, Arg &&>)
-        CallbackEvent(Arg &&arg,
-                      uint64_t frame,
-                      uint64_t value)
-            : evt{std::forward<Arg>(arg)}, frame{frame}, value{value} {}
-    };
-    std::atomic_bool enabled = true;
-    std::atomic_uint64_t lastFrame = 0;
-    mutable luisa::spin_mutex exec_mtx;
-    // `option.source == AnySource` creates both queues; otherwise exactly one
-    // of them is created and requests of the wrong source type are rejected.
-    DxDStorageState *_ext{nullptr};
-    ComPtr<IDStorageQueue2> _file_queue;
-    ComPtr<IDStorageQueue2> _memory_queue;
-    ComPtr<IDStorageQueue3> _file_queue3;
-    ComPtr<IDStorageQueue3> _memory_queue3;
-    luisa::compute::DStorageStreamSource _source_hint;
-    // Persistent fences: one per native queue, signalled with the submission
-    // frame of every `Execute` that used that queue.  Replaces the per-submit
-    // Win32 event + worker-thread hop.
-    ComPtr<ID3D12Fence> _file_fence;
-    ComPtr<ID3D12Fence> _memory_fence;
-    std::atomic_uint64_t _last_file_submitted{0u};
-    std::atomic_uint64_t _last_memory_submitted{0u};
-    std::atomic_uint64_t _last_callback_frame{0u};
-    /// Bytes of native request data this stream has submitted but not yet seen
-    /// retire (`query_queue_status().pending_bytes`).  An approximation on this
-    /// backend: it is reset whenever every submitted batch has completed.
-    std::atomic_uint64_t _pending_bytes{0u};
-    std::atomic_uint64_t _executed_callback_frame{0u};
-    // Device-side fence waits queued through `Wait()` and attached to subsequent
-    // DirectStorage submissions via `IDStorageQueue3::EnqueueRequests`.  When
-    // multiple distinct fences must be joined, or a `Wait()` is followed by
-    // `Signal()` with no intervening requests, or an AnySource `Signal()` must
-    // join both native queues, `_join_queue` performs the join purely on the GPU.
-    struct PendingWait {
-        ComPtr<ID3D12Fence> fence;
-        uint64_t value{0u};
-    };
-    vstd::vector<PendingWait> _pending_waits;
-    bool _wait_uncovered{false};
-    ComPtr<ID3D12CommandQueue> _join_queue;
-    ComPtr<ID3D12Fence> _join_fence;
-    std::atomic_uint64_t _last_join_submitted{0u};
-    bool _queue3_wait_warned{false};
-    // Whether a native queue holds work that no fence signal has covered yet.
-    // `Signal` only signals queues that are actually in flight so an idle queue
-    // (e.g. the memory queue of an AnySource stream serving a file read) cannot
-    // advance the shared fence ahead of the real work.
-    bool _file_pending{false};
-    bool _memory_pending{false};
-    /// Native queue the most recent request was enqueued to.  An `AnySource`
-    /// stream owns two *independent* native queues, so a source switch is a
-    /// potential WAW/RAW hazard (the memory queue can overtake the file queue).
-    /// Cleared whenever `Complete()` drains every submission.
-    enum class ActiveSource : uint8_t { None, File, Memory };
-    ActiveSource _last_active_source{ActiveSource::None};
-    /// Error events reported by `IDStorageQueue2::GetErrorEvent`.  The caller
-    /// owns the returned handle (the GDK documents "Call CloseHandle after the
-    /// title no longer needs the event"), so they are cached here and closed in
-    /// the destructor.  Polled asynchronously by `Complete()` and by the callback
-    /// thread, which turns a failed request into a diagnostic instead of silently
-    /// leaving the destination untouched.
-    HANDLE _file_error_event{nullptr};
-    HANDLE _memory_error_event{nullptr};
-    vstd::SingleThreadArrayQueue<CallbackEvent> executedAllocators;
-    // Guards the producer/consumer hand-off of `executedAllocators`, the
-    // `_last/_executed_callback_frame` bookkeeping and the idle wait below.
-    std::mutex _cb_mtx;
-    std::condition_variable _cb_cv;
-    std::condition_variable _cb_done_cv;
-    /// ---- download direction ------------------------------------------------
-    /// The whole readback engine of a `Download` stream (D3D12 COPY queue, ring,
-    /// host stages, publication coordinator).  Null on an `Upload` stream, which
-    /// keeps the legacy DirectStorage reader unchanged.  Every direction-specific
-    /// entry point below branches on this pointer, so readback state is isolated
-    /// in one pimpl-owned object instead of being interleaved with native upload
-    /// queue members.
-    luisa::unique_ptr<DxDownloadEngine> _download_engine;
-    // Sub-regions of the texture request currently being expanded into native
-    // requests.  A blob instead of a fresh `vstd::vector` per request, so
-    // growing it never zero-initializes entries that are overwritten right
-    // away.  Guarded by `exec_mtx`.
-    luisa::DefaultBlob<alignof(DStorageTextureSubRegion)> _texture_sub_regions;
-    /// Host-side repacked texture sources that have been enqueued but not yet
-    /// consumed by the GPU.  A `Tight` / `Custom` source whose pitch differs from
-    /// the 256-byte D3D12 alignment cannot be described by
-    /// `DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION`, so it is expanded into a
-    /// staging buffer that has to stay alive until the memory queue has finished
-    /// the submission tagged with `fence_frame`.
-    struct RetiredRepack {
-        uint64_t fence_frame{0u};
-        luisa::vector<std::byte> data;
-    };
-    vstd::vector<RetiredRepack> _retired_repacks;
-    /// Guards `_retired_repacks` only (always taken after `exec_mtx`).
-    std::mutex _repack_mtx;
-    /// One retained file source, tagged with the fence value of the submission
-    /// that reads it.  Released once the file queue has passed that value.
-    struct RetiredFile {
-        uint64_t fence_frame{0u};
-        DStorageFileImpl *file{nullptr};
-    };
-    /// One retained backend-owned host allocation (`allocate_host_memory()`,
-    /// whose handle is the host pointer), retired with the memory queue's fence.
-    struct RetiredHostAlloc {
-        uint64_t fence_frame{0u};
-        uint64_t handle{0u};
-    };
-    vstd::vector<RetiredFile> _retired_files;
-    vstd::vector<RetiredHostAlloc> _retired_host_allocs;
-    /// Guards `_retired_files` / `_retired_host_allocs` (always taken after
-    /// `exec_mtx`).
-    std::mutex _retire_mtx;
-    /// Polls both native fences and releases everything that has retired.
-    void _reap_retired_sources() noexcept;
-    /// Moves the sources retained while walking one submission into the
-    /// graveyard, tagged with the fence value of the queue they were submitted
-    /// to.  No-ops when nothing was retained.
-    void _retire_file_sources(DStorageFileImpl *const *files, size_t count,
-                              uint64_t fence_frame) noexcept;
-    void _retire_host_allocs(const uint64_t *handles, size_t count,
-                             uint64_t fence_frame) noexcept;
-    /// Releases every remaining retired source (destructor path, after the GPU
-    /// has been drained).
-    void _release_all_retired_sources() noexcept;
+/// Stream handle of one direct-storage direction.
+///
+/// The class is the opaque public handle and the home of `DStorageFileImpl` and
+/// the shared file/growth code.  Everything direction-specific is forwarded to
+/// exactly one engine:
+///
+///  - an `Upload`/`AnySource` stream owns a `DxUploadEngine` (software
+///    host-staged uploader: one D3D12 COPY queue, a bounded staging ring, CPU
+///    GDeflate decode, event/callback/error publication);
+///  - a `Download` stream owns a `DxDownloadEngine` (D3D12 readback ring plus
+///    Win32/IOCP host writer).
+///
+/// `is_download()` stays authoritative for the `LCEvent` host-publication vs GPU
+/// publication split.  Each direction repeats its own wrong-direction validation,
+/// independently of the frontend/validation layer.
+/// Classify a Win32 (`GetLastError`) or D3D12 `HRESULT` failure of the software
+/// direct-storage routes.
+[[nodiscard]] luisa::compute::DStorageErrorCode
+dstorage_classify_native_error(int64_t native_code) noexcept;
 
-    // ---- asynchronous error reporting (Phase 3) ---------------------------
+class DStorageCommandQueue : public CmdQueueBase {
+    std::atomic_uint64_t lastFrame = 0;
+    DxDStorageState *_ext{nullptr};
+    luisa::compute::DStorageStreamSource _source_hint;
+
+    // ---- asynchronous error reporting -------------------------------------
     /// Guards `_error_callback` / `_last_record`.  `_has_error_handler` is atomic
     /// so the hot path can ask "may this failure be reported instead of aborting?"
     /// without taking the lock.
     mutable std::mutex _error_mtx;
-    luisa::compute::DStorageErrorCallback _error_callback;
+    luisa::shared_ptr<luisa::compute::DStorageErrorCallback> _error_callback;
     std::atomic_bool _has_error_handler{false};
     luisa::compute::DStorageErrorRecord _last_record;
     /// Store one error record and hand it to the installed callback (if any).
@@ -432,82 +294,74 @@ class DStorageCommandQueue : public CmdQueueBase {
     void report_error(luisa::compute::DStorageErrorCode code, int64_t native_code,
                       uint64_t tag, luisa::string message,
                       uint32_t failure_count = 1u) noexcept;
-    /// Native queue parameters, kept so the memory queue can be created lazily
-    /// for a file-only stream that receives a repacked texture request.
-    IDStorageFactory *_factory{nullptr};
-    DSTORAGE_PRIORITY _native_priority{DSTORAGE_PRIORITY_NORMAL};
-    UINT16 _native_capacity{DSTORAGE_MAX_QUEUE_CAPACITY};
-    void _reap_retired_repacks() noexcept;
-    [[nodiscard]] bool _ensure_memory_queue_locked();
-    void _ensure_join_queue_locked();
-    /// Record a pending GPU wait (`exec_mtx` held, de-duplicated per fence).
-    void _add_pending_wait_locked(ID3D12Fence *fence, UINT64 value);
-    /// Enqueue `fence = value` on the join queue (which already waits everything
-    /// that has to precede it).  `exec_mtx` held.
-    void _signal_join_locked(ID3D12Fence *fence, UINT64 value);
-    void _prune_completed_waits_locked();
-    std::pair<ID3D12Fence *, UINT64> _resolve_wait_fence_locked();
-    /// Report a failed request on `queue` (whose error event is `error_event`).
-    /// Never blocks: the event is polled with a zero timeout.
-    void _check_queue_errors(IDStorageQueue2 *queue,
-                             HANDLE error_event,
-                             char const *name) noexcept;
-    void ExecuteThread();
+
+    /// ---- upload direction ---------------------------------------------
+    /// The whole software uploader of an `Upload`/`AnySource` stream.  Null on a
+    /// `Download` stream.
+    luisa::unique_ptr<DxUploadEngine> _upload_engine;
+    /// ---- download direction --------------------------------------------
+    /// The whole readback engine of a `Download` stream.  Null on an upload
+    /// stream.  Every direction-specific entry point below branches on these two
+    /// pointers, so readback state is isolated in one pimpl-owned object instead
+    /// of being interleaved with upload state.
+    luisa::unique_ptr<DxDownloadEngine> _download_engine;
 
 public:
-    size_t staging_buffer_size = DSTORAGE_STAGING_BUFFER_SIZE_32MB;
+    /// Staging budget of this stream (resolved at creation).
+    size_t staging_buffer_size = luisa::compute::DStorageStreamOption::default_staging_buffer_size;
+
     void Signal(ID3D12Fence *fence, UINT64 value);
-    /// @brief GPU signal of `fence` that may not overtake `wait_fence`.
-    /// @details The wait and the signal are recorded with one submission lock, so
-    /// no other thread's `Signal` can consume the wait before *this* signal owns
-    /// it (that would let the signal reach the GPU without waiting).  Used for the
-    /// host-publication ordering edge of an `LCEvent` (`LCEvent::signal`).
     /// @brief Signal `fence` after `wait_fence` reached `wait_value`.
     /// @details When `mirror_fence` is given the same value is signalled on the
-    /// *same* native submission (every queue that holds work of it), which is what
-    /// makes an event's completion mirror prove exactly the same work as the public
-    /// fence it mirrors.
+    /// *same* native submission, which is what makes an event's completion mirror
+    /// prove exactly the same work as the public fence it mirrors.
     void SignalAfterWait(ID3D12Fence *fence, UINT64 value,
                          ID3D12Fence *wait_fence, UINT64 wait_value,
                          ID3D12Fence *mirror_fence = nullptr,
                          UINT64 mirror_value = 0u);
     void Wait(ID3D12Fence *fence, UINT64 value);
     uint64_t LastFrame() const { return lastFrame; }
-    /// `priority` selects the native queue priority (`DSTORAGE_PRIORITY_*`) and
-    /// `queue_capacity` its depth (0 = `DSTORAGE_MAX_QUEUE_CAPACITY`; an explicit
-    /// value is clamped to
-    /// [`DSTORAGE_MIN_QUEUE_CAPACITY`, `DSTORAGE_MAX_QUEUE_CAPACITY`]).
-    DStorageCommandQueue(DxDStorageState *ext,
-                         IDStorageFactory *factory,
-                         Device *device,
-                         luisa::compute::DStorageStreamSource source,
-                         size_t staging_buffer_size,
-                         luisa::compute::DStoragePriority priority,
-                         uint32_t queue_capacity);
-    /// Download-stream constructor: no `IDStorageFactory` (and therefore no
-    /// `dstorage.dll`, no `IDStorageQueue` and no process-global staging
-    /// configuration) is touched.  `option.type` must be `Download`.
+    /// Direction-aware constructor: validates the option, resolves the
+    /// direction's configured defaults and constructs exactly one engine.  A
+    /// failed engine leaves both pointers null, so `create_stream_handle()` can
+    /// report an invalid handle.
     DStorageCommandQueue(DxDStorageState *ext, Device *device,
                          const luisa::compute::DStorageStreamOption &option,
                          const luisa::compute::DStorageConfig &config) noexcept;
     [[nodiscard]] bool is_download() const noexcept {
         return _download_engine != nullptr;
     }
+    [[nodiscard]] bool is_upload() const noexcept {
+        return _upload_engine != nullptr;
+    }
     [[nodiscard]] DxDownloadEngine *download_engine() noexcept {
         return _download_engine.get();
     }
+    [[nodiscard]] DxUploadEngine *upload_engine() noexcept {
+        return _upload_engine.get();
+    }
     void AddEvent(LCEvent const *evt, uint64_t fenceIdx);
-    // ---- Phase 3: error reporting & flow control --------------------------
+    // ---- error reporting & flow control -----------------------------------
     /// Install (or clear, with a null callback) the asynchronous error handler of
     /// this stream.
     void set_error_callback(luisa::compute::DStorageErrorCallback callback) noexcept;
-    /// Poll the native queues' error records and pop the accumulated error.
+    /// Whether an error handler is installed (recoverable failures are reported
+    /// instead of aborting).
+    [[nodiscard]] bool has_error_handler() const noexcept {
+        return _has_error_handler.load(std::memory_order_acquire);
+    }
+    /// Report one failure from an engine (never called while holding a stream
+    /// lock, so a user handler may re-enter this queue).
+    void report_engine_error(luisa::compute::DStorageErrorCode code, int64_t native_code,
+                            uint64_t tag, luisa::string message) noexcept {
+        report_error(code, native_code, tag, std::move(message));
+    }
+    /// Pop the accumulated error.
     [[nodiscard]] luisa::compute::DStorageErrorRecord poll_last_error() noexcept;
     /// Best-effort cancellation of the requests whose cancellation tag matches
-    /// `(tag & mask) == value` (`IDStorageQueue::CancelRequestsWithTag`).
+    /// `(tag & mask) == value`.
     void cancel_requests(uint64_t mask, uint64_t value) noexcept;
-    /// Backlog of the native queues: pending requests, free slots and the bytes
-    /// this stream still has in flight.
+    /// Backlog: pending requests/bytes this stream still has in flight.
     [[nodiscard]] luisa::compute::DStorageQueueStatus query_status() const noexcept;
     uint64_t Execute(
         const luisa::vector<luisa::compute::DStorageCommand> &commands,
@@ -516,9 +370,7 @@ public:
     void Complete();
     KILL_MOVE_CONSTRUCT(DStorageCommandQueue)
     KILL_COPY_CONSTRUCT(DStorageCommandQueue)
-    ~DStorageCommandQueue();
-private:
-    // make sure thread always construct after all members
-    std::thread thd;
+    ~DStorageCommandQueue() noexcept;
 };
+
 }// namespace lc::dx

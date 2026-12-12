@@ -1,4 +1,4 @@
-target("lc-backend-dx")
+﻿target("lc-backend-dx")
 set_basename("luisa-backend-dx")
 _config_project({
     project_kind = "shared",
@@ -46,6 +46,12 @@ end
 	    target:add("headerfiles", path.normalize(path.join(os.scriptdir(), "../common/default_binary_io.h")))
 	    target:add("syslinks", "D3D12", "dcomp")
 	    target:add("defines", "LUISA_DX_SDK")
+	    -- Standard Microsoft DirectStorage GDeflate 1.0 CPU codec: the DX upload
+	    -- decoder and the backing implementation of
+	    -- `Device::create_dstorage_compressor()`/`dstorage_compress()`, exactly as
+	    -- on Vulkan.  No DirectStorage DLL is involved.
+	    target:add("headerfiles", path.normalize(path.join(os.scriptdir(), "../common/dstorage_gdeflate_cpu.h")))
+	    target:add("files", path.normalize(path.join(os.scriptdir(), "../common/dstorage_gdeflate_cpu.cpp")))
 	    -- The software ray-tracing fallback (src/backends/common/rtx): the library
 	    -- that answers create_mesh / create_accel when the user asked for it or when
 	    -- the device reports no DXR support (see
