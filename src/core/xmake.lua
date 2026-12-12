@@ -18,8 +18,8 @@ on_load(function(target)
     if target:is_plat("windows") then
         if is_mode("debug") then
             target:add("syslinks", "Dbghelp")
-            if has_config('lc_disable_win_message_box') and target:is_plat('windows') then
-                target:add('defines', 'LUISA_DISABLE_WIN_MESSAGE_BOX')
+            if has_config('lc_disable_win_message_box') then
+                target:add('defines', 'LUISA_DISABLE_WIN_MESSAGE_BOX', {public = true})
             end
         end
         target:add("defines", "NOMINMAX", "_CRT_SECURE_NO_WARNINGS", "LUISA_PLATFORM_WINDOWS", "_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", {

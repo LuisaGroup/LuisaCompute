@@ -74,7 +74,7 @@ Every option is declared as `option("lc_*")` in root `xmake.lua` — including t
 | `lc_py_include`, `lc_py_linkdir`, `lc_py_libs` | false | manual Python binding locations (needed for `lc_enable_py` to take effect) |
 | `lc_use_system_stl` | false | defines `LUISA_USE_SYSTEM_STL` (system STL instead of bundled EASTL) |
 | `lc_spdlog_use_xrepo`, `lc_reproc_use_xrepo`, `lc_lmdb_use_xrepo`, `lc_imgui_use_xrepo`, `lc_glfw_use_xrepo`, `lc_yyjson_use_xrepo` | false | use xmake-repo packages instead of the bundled `src/ext/*` submodules |
-| `lc_disable_win_message_box` | true | defines `LUISA_DISABLE_WIN_MESSAGE_BOX` (Windows, debug mode) |
+| `lc_disable_win_message_box` | true | defines `LUISA_DISABLE_WIN_MESSAGE_BOX` publicly on `lc-core` (Windows, debug mode); installs early CRT/abort/invalid-parameter/WER dialog suppression in `luisa::platform::disable_message_box()` (`src/core/platform.cpp`), routing diagnostics to stderr |
 | `lc_tile_tirx_bridge`, `lc_tvm_stack`, `lc_tvm_llvm` | false | TileIR→TVM TIRx bridge, bundled TVM stack, TVM LLVM codegen |
 
 `scripts/options.lua` holds the per-machine defaults: it assigns `lc_options = { toolchain = "...", lc_<name> = <value>, ... }` and root `xmake.lua` applies each entry with `set_config(k, v)` before the targets are loaded, so command-line `--lc_*=` values win over the file. Generate a starter file with `xmake lua scripts/write_options.lua`.

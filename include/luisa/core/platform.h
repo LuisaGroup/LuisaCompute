@@ -43,6 +43,14 @@ struct TraceItem {
 
 namespace platform {
 
+// Suppresses Windows CRT debug assertion/abort dialogs, invalid-parameter and
+// pure-call popups, and Windows Error Reporting message boxes, routing
+// diagnostics to stderr instead. Idempotent and safe to call during early
+// static initialization. Automatically invoked before ordinary C++ static
+// initializers when LUISA_DISABLE_WIN_MESSAGE_BOX is defined; no-op on
+// non-Windows platforms.
+LUISA_CORE_API void disable_message_box() noexcept;
+
 // ---------------------------------------------------------------------------
 // Narrow <-> wide string conversion primitives over the ANSI code page
 // (CP_ACP). Windows-only; POSIX builds keep paths as plain byte strings and

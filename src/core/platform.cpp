@@ -41,7 +41,9 @@ static_assert(sizeof(void *) == 8 && sizeof(int) == 4 && sizeof(char) == 1,
 
 #ifdef LUISA_DISABLE_WIN_MESSAGE_BOX
 #include <crtdbg.h>
-#include <stdlib.h>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
 #endif
 
 namespace luisa {
@@ -54,22 +56,102 @@ void aligned_free(void *p) noexcept {
     _aligned_free(p);
 }
 
+namespace platform {
+
+namespace {
+
 #ifdef LUISA_DISABLE_WIN_MESSAGE_BOX
-struct DisableMessageBoxInit {
-    DisableMessageBoxInit() noexcept {
-#ifndef NDEBUG
-        _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
-        _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
-        _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
-        _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
-        _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
-        _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
-#endif
-        _set_error_mode(_OUT_TO_STDERR);
-        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+volatile LONG g_message_box_hook_installed = 0;
+
+#ifdef _DEBUG
+// Safety net for the debug CRT: even if a module resets the report mode to
+// _CRTDBG_MODE_WNDW after startup, write the diagnostic to stderr and swallow
+// the dialog. Returning 0 through `return_value` avoids DebugBreak()/WER.
+int __cdecl crt_report_no_message_box(int /*report_type*/, char *message, int *return_value) noexcept {
+    if (return_value != nullptr) {
+        *return_value = 0;
     }
-} disable_message_box;
+    if (message != nullptr) {
+        std::fputs(message, stderr);
+        auto length = std::strlen(message);
+        if (length == 0u || message[length - 1u] != '\n') {
+            std::fputc('\n', stderr);
+        }
+        std::fflush(stderr);
+    }
+    return TRUE;
+}
 #endif
+
+void __cdecl invalid_parameter_no_message_box(
+    wchar_t const *expression, wchar_t const *function,
+    wchar_t const *file, uint32_t line, uintptr_t /*reserved*/) noexcept {
+    if (file != nullptr) {
+        std::fwprintf(
+            stderr, L"Invalid parameter: %ls in %ls (%ls:%u)\n",
+            expression != nullptr ? expression : L"<unknown>",
+            function != nullptr ? function : L"<unknown>",
+            file, line);
+    } else {
+        std::fputs("Invalid parameter passed to C runtime function.\n", stderr);
+    }
+    std::fflush(stderr);
+    std::abort();
+}
+
+void __cdecl purecall_no_message_box() noexcept {
+    std::fputs("Pure virtual function call.\n", stderr);
+    std::fflush(stderr);
+    std::abort();
+}
+#endif
+
+}// namespace
+
+void disable_message_box() noexcept {
+#ifdef LUISA_DISABLE_WIN_MESSAGE_BOX
+    // Lock-free, CRT-independent guard so the hooks are only installed once even
+    // when invoked from early CRT startup and again later (e.g. StackTracerInit).
+    if (InterlockedCompareExchange(&g_message_box_hook_installed, 1, 0) != 0) { return; }
+
+    ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    _set_error_mode(_OUT_TO_STDERR);
+    // Suppress both the debug CRT "abort() has been called" dialog and the
+    // fault report raised before SIGABRT; OnSigAbort prints the stack trace.
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    _set_invalid_parameter_handler(&invalid_parameter_no_message_box);
+    _set_purecall_handler(&purecall_no_message_box);
+#ifdef _DEBUG
+    _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    _CrtSetReportHook2(_CRT_RPTHOOK_INSTALL, &crt_report_no_message_box);
+#endif
+#endif
+}
+
+#ifdef LUISA_DISABLE_WIN_MESSAGE_BOX
+namespace {
+
+void __cdecl disable_message_box_on_startup() noexcept {
+    disable_message_box();
+}
+
+// Emit into .CRT$XCC (MSVC's init_seg(compiler) slot) so the suppression is
+// active before ordinary C++ static initializers (.CRT$XCU), including in
+// static builds. Using __declspec(allocate) directly avoids changing the
+// translation unit's init_seg state (EASTL also uses init_seg). The pointer
+// is constant-initialized.
+#pragma section(".CRT$XCC", long, read)
+__declspec(allocate(".CRT$XCC")) extern void (__cdecl *const g_disable_message_box_startup)(void) = &disable_message_box_on_startup;
+
+}// namespace
+#endif
+
+}// namespace platform
 
 namespace detail {
 
@@ -248,6 +330,7 @@ void OnSigAbort(int) {
 
 struct StackTracerInit {
     StackTracerInit() noexcept {
+        luisa::platform::disable_message_box();
         SetUnhandledExceptionFilter(UnhandledExceptionFilter);
         std::set_terminate(OnTerminate);
         std::signal(SIGABRT, OnSigAbort);
@@ -564,6 +647,10 @@ luisa::string to_string(const TraceItem &item) noexcept {
     return luisa::format("{}", item);
 }
 namespace platform {
+
+#if !defined(LUISA_PLATFORM_WINDOWS)
+void disable_message_box() noexcept {}
+#endif
 
 // ANSI code page (CP_ACP) conversion primitives. See the contract documented
 // in include/luisa/core/platform.h. These never allocate: the caller owns the
