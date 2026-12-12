@@ -200,7 +200,7 @@ void run_with_compiler_stack(Fn &&fn) noexcept {
 
 // Increment whenever the persisted object or its external symbol contract
 // changes in a way that makes an older cache artifact unsafe to load.
-static constexpr auto fallback_shader_cache_abi = 28u;
+static constexpr auto fallback_shader_cache_abi = 29u;
 
 // LLVM's ArgumentPromotion pass can turn indirect pointer arguments (e.g. from
 // [4 x float] or { float, float, float } allocas) into by-value <3 x T>
