@@ -54,6 +54,17 @@ public:
     mutable std::atomic_size_t short_write_bytes{0u};
     /// UTF-16 name of the file (diagnostics and re-open on the slow path).
     luisa::wstring wide_path;
+    /// ---- read-only memory mapping (software upload fast path) ----------------
+    /// `CreateFileMappingW` section of a *read-only* handle, or null when the handle
+    /// is writable, opened with `bypass_os_cache`, larger than the mapping cap, or
+    /// the section could not be created (a positional `ReadFile` is then used).
+    HANDLE file_mapping{nullptr};
+    /// `MapViewOfFile` view of `file_mapping` (`mapped_data()`), null when unmapped.
+    std::byte const *mapped_view{nullptr};
+    /// Read-only view of the whole file, or null.  A non-null view turns every
+    /// upload read into a plain `memcpy` with no syscall and no `io_mtx` (the same
+    /// route the Vulkan and CUDA backends use).
+    [[nodiscard]] std::byte const *mapped_data() const noexcept { return mapped_view; }
     /// ---- download/growth state (shared by every wrapper of this handle) ----
     /// Physical growth granularity requested by the caller (0 = backend default).
     size_t growth_quantum_bytes{0u};

@@ -19,10 +19,19 @@ class LCEvent;
 
 /// Resolved geometry of one `Upload` stream.
 ///
-/// A software upload stream owns a bounded ring of CPU-writable UPLOAD-heap
-/// staging slots, so `slot_size`/`slot_count`/`arena_bytes` describe a real
-/// allocation (never a native queue depth).  `budget_bytes` is the configuration
-/// this geometry was resolved from (after clamping).
+/// A software upload stream owns a bounded ring of CPU-writable staging slots, so
+/// `slot_size`/`slot_count`/`arena_bytes` describe a real allocation (never a native
+/// queue depth).  `budget_bytes` is the configuration this geometry was resolved
+/// from (after clamping).
+///
+/// The ring is CPU-cached (`D3D12_HEAP_TYPE_CUSTOM` + `WRITE_BACK` + `MEMORY_POOL_L0`)
+/// when the device allows it and at least two host copy threads exist, which keeps
+/// the active ring inside the CPU L3 (hence `slot_count <= 4`, `arena_bytes <= 16
+/// MiB`); otherwise it is a write-combined `UPLOAD` heap of up to 16 slots.  The
+/// staged layout of one dispatch is independent of the ring depth: a submission
+/// covers at most `slot_size` (`LUISA_DX_DSTORAGE_SLOT_KB`) bytes and, for a batch
+/// that fits the ring, an adaptive fraction of it, so the DMA of one unit overlaps
+/// the host fill of the next.
 struct DxUploadGeometry {
     size_t budget_bytes{0u};
     size_t slot_size{0u};
@@ -77,15 +86,24 @@ inline constexpr size_t dx_upload_max_compressed_request_bytes = 64ull * 1024ull
 ///  - one D3D12 **COPY** queue, used for every source type (so a file/memory
 ///    source switch can never overtake itself and no cross-queue bridge is
 ///    needed);
-///  - a bounded ring of persistent UPLOAD-heap staging slots, each with its own
-///    command allocator/list, filled on the CPU while earlier slots are still
-///    being consumed by the GPU;
+///  - a bounded ring of persistent staging slots (CPU-cached write-back when the
+///    device allows it, write-combined `UPLOAD` otherwise) filled from positional
+///    reads, read-only memory mappings or the caller's pinned memory, plus an
+///    independent ring of COPY command allocators/lists, so a staging slot is
+///    reusable as soon as the DMA that read it retired while an allocator reset
+///    still waits for the strict fence;
+///  - contiguous destination ranges coalesced into one `CopyBufferRegion` per
+///    submission and an adaptive (partial-slot) submission cadence, so the DMA of
+///    one unit overlaps the host fill of the next;
+///  - a GPU host-completion marker (`WriteBufferImmediate`) with a bounded PAUSE
+///    spin, so a staging slot or an `synchronize()` never sleeps on a timer;
 ///  - the per-submission destination state restore of every resource it copies
 ///    into (each destination is left in the same canonical
 ///    `Resource::GetInitState()` state an ordinary stream expects);
 ///  - the engine-frame -> native-frame history, source/retention bookkeeping and
 ///    the retire thread that publishes events, runs user callbacks and releases
-///    sources once the exact submission fence retired.
+///    sources once the exact submission fence retired.  A frame without callbacks
+///    or events is retired by the waiting thread itself.
 ///
 /// All implementation details live in `DxUploadEngine.cpp` (pimpl), so this header
 /// stays free of D3D12 types except the fence handles the event protocol needs.

@@ -98,6 +98,17 @@ DStorageFileImpl::~DStorageFileImpl() noexcept {
     // races an in-flight DMA or a positional write.  Windows also keeps the
     // name alive until this point, which is what the "synchronize before
     // deleting a file" note of the handle contract relies on.
+    // The section has to be unmapped *before* the OS handle is closed: a mapped view
+    // keeps the file object (and its name) alive, and the frontend deletes the file
+    // right after the last reference is dropped.
+    if (mapped_view != nullptr) {
+        ::UnmapViewOfFile(const_cast<std::byte *>(mapped_view));
+        mapped_view = nullptr;
+    }
+    if (file_mapping != nullptr) {
+        ::CloseHandle(file_mapping);
+        file_mapping = nullptr;
+    }
     if (os_handle != INVALID_HANDLE_VALUE) {
         // The association must always be dropped *before* the handle is closed
         // (the service keys its bookkeeping by the handle value, which the OS may
@@ -226,6 +237,12 @@ bool DStorageFileImpl::read_at(size_t offset, void *dst, size_t size) noexcept {
         last_error.store(static_cast<uint32_t>(ERROR_HANDLE_EOF),
                          std::memory_order_release);
         return false;
+    }
+    if (mapped_view != nullptr) {
+        // Read-only memory mapping: no syscall, no `io_mtx` and no page-fault storm
+        // on the caller's thread, exactly like the Vulkan and CUDA read paths.
+        std::memcpy(dst, mapped_view + offset, size);
+        return true;
     }
     std::lock_guard lck{io_mtx};
     if (overlapped_handle) {

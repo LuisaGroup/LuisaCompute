@@ -396,12 +396,91 @@ DStorageCapabilities DxDStorageState::query_capabilities() const noexcept {
     return caps;
 }
 
+namespace {
+
+/// Largest file the read-only route maps in full.  A mapping turns every upload
+/// read into a plain `memcpy` (no syscall, no lock), which is why the Vulkan and
+/// CUDA backends use the same bound; a larger file keeps the positional `ReadFile`
+/// route so a 4 GiB asset never reserves address space for the whole run.
+constexpr size_t dx_dstorage_max_full_mmap_bytes = 256ull * 1024ull * 1024ull;
+
+/// Open one *read-only* DirectStorage file: a Win32 handle, plus a read-only
+/// memory mapping when the size and the open options allow it.
+[[nodiscard]] DStorageFileCreationInfo dx_open_readonly_dstorage_file(
+    DxDStorageState *owner, luisa::string_view path, bool sequential_access,
+    bool allow_full_mmap, bool bypass_os_cache) noexcept {
+    DStorageFileCreationInfo f{};
+    // The strict UTF-8 -> UTF-16 conversion (non-ASCII names must survive) and the
+    // rejection of an empty file are preserved; nothing is loaded and no factory
+    // exists.
+    auto wide_path = dstorage_utf8_to_wide(path);
+    if (wide_path.empty()) [[unlikely]] {
+        f.invalidate();
+        return f;
+    }
+    // `FILE_FLAG_SEQUENTIAL_SCAN` tells the cache manager that the read stream is
+    // forward-only, which is exactly the upload pattern and lets the prefetcher read
+    // ahead per fragment.
+    auto flags = FILE_ATTRIBUTE_NORMAL;
+    if (sequential_access && !bypass_os_cache) { flags |= FILE_FLAG_SEQUENTIAL_SCAN; }
+    auto os_handle = ::CreateFileW(wide_path.c_str(), GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, flags, nullptr);
+    if (os_handle == INVALID_HANDLE_VALUE) [[unlikely]] {
+        LUISA_VERBOSE("open_file('{}') failed (GetLastError = {}).",
+                      path, static_cast<uint32_t>(::GetLastError()));
+        f.invalidate();
+        return f;
+    }
+    LARGE_INTEGER file_size{};
+    if (!::GetFileSizeEx(os_handle, &file_size) || file_size.QuadPart < 0 ||
+        file_size.QuadPart == 0) {
+        // An empty legacy read-only file stays rejected: a zero-byte view could not
+        // address anything and the historical contract refuses it.
+        ::CloseHandle(os_handle);
+        f.invalidate();
+        return f;
+    }
+    auto length = static_cast<size_t>(file_size.QuadPart);
+    auto *impl = new DStorageFileImpl{os_handle, length, length,
+                                      DStorageFileAccess::ReadOnly,
+                                      std::move(wide_path), 0u, false};
+    impl->owner = owner;
+    impl->overlapped_handle = false;
+    // Mapping policy: read-only handles only (a writable handle must observe its own
+    // writes through the OS), never for a bypass-cache request, and bounded so the
+    // address space stays predictable.
+    if (!bypass_os_cache && (allow_full_mmap || length <= dx_dstorage_max_full_mmap_bytes)) {
+        auto mapping = ::CreateFileMappingW(os_handle, nullptr, PAGE_READONLY, 0u, 0u, nullptr);
+        if (mapping != nullptr) {
+            auto *view = ::MapViewOfFile(mapping, FILE_MAP_READ, 0u, 0u, 0u);
+            if (view != nullptr) {
+                impl->file_mapping = mapping;
+                impl->mapped_view = static_cast<std::byte const *>(view);
+            } else {
+                // Fail open to the positional read route instead of refusing the file.
+                ::CloseHandle(mapping);
+            }
+        }
+    }
+    f.handle = reinterpret_cast<uint64_t>(impl);
+    f.size_bytes = length;
+    f.access = DStorageFileAccess::ReadOnly;
+    // The backend owns the Win32 handle; it stays valid until the last reference
+    // is released (see `DStorageFileCreationInfo::native_handle`).
+    f.native_handle = os_handle;
+    return f;
+}
+
+}// namespace
+
 DxDStorageState::FileCreationInfo DxDStorageState::open_file_handle(
     luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
     if (option.access == DStorageFileAccess::ReadOnly) {
-        // A read-only handle is a plain Win32 handle now: the software uploader
-        // reads it positionally (`DStorageFileImpl::read_at`), so no support DLL and
-        // no process-global configuration is involved.
+        // A read-only handle is a Win32 handle (plus a read-only mapping when the
+        // file fits): the software uploader reads it through `mapped_data()` or
+        // positionally (`DStorageFileImpl::read_at`), so no support DLL and no
+        // process-global configuration is involved.
         if (option.growth_quantum_bytes != 0u) {
             LUISA_VERBOSE(
                 "open_file('{}'): growth_quantum_bytes is ignored for a "
@@ -415,7 +494,9 @@ DxDStorageState::FileCreationInfo DxDStorageState::open_file_handle(
                 "open_file('{}'): bypass_os_cache is not honoured by the buffered "
                 "positional read route.", path);
         }
-        return open_file_handle(path);
+        return dx_open_readonly_dstorage_file(this, path, option.sequential_access,
+                                             option.allow_full_mmap,
+                                             option.bypass_os_cache);
     }
     if (option.access != DStorageFileAccess::WriteOnly &&
         option.access != DStorageFileAccess::ReadWrite) {
@@ -661,45 +742,12 @@ void DxDStorageState::release_host_alloc(uint64_t handle) noexcept {
 }
 
 DxDStorageState::FileCreationInfo DxDStorageState::open_file_handle(luisa::string_view path) noexcept {
-    // The legacy read-only open is a Win32 read-only handle now.  The strict
-    // UTF-8 -> UTF-16 conversion (non-ASCII names must survive) and the rejection
-    // of an empty file are preserved; nothing is loaded and no factory exists.
-    auto wide_path = dstorage_utf8_to_wide(path);
-    FileCreationInfo f{};
-    if (wide_path.empty()) [[unlikely]] {
-        f.invalidate();
-        return f;
-    }
-    auto os_handle = ::CreateFileW(wide_path.c_str(), GENERIC_READ,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (os_handle == INVALID_HANDLE_VALUE) [[unlikely]] {
-        LUISA_VERBOSE("open_file('{}') failed (GetLastError = {}).",
-                      path, static_cast<uint32_t>(::GetLastError()));
-        f.invalidate();
-        return f;
-    }
-    LARGE_INTEGER file_size{};
-    if (!::GetFileSizeEx(os_handle, &file_size) || file_size.QuadPart < 0 ||
-        file_size.QuadPart == 0) {
-        // An empty legacy read-only file stays rejected: a zero-byte view could not
-        // address anything and the historical contract refuses it.
-        ::CloseHandle(os_handle);
-        f.invalidate();
-        return f;
-    }
-    auto length = static_cast<size_t>(file_size.QuadPart);
-    auto *impl = new DStorageFileImpl{os_handle, length, length,
-                                      DStorageFileAccess::ReadOnly,
-                                      std::move(wide_path), 0u, false};
-    impl->owner = this;
-    f.handle = reinterpret_cast<uint64_t>(impl);
-    f.size_bytes = length;
-    f.access = DStorageFileAccess::ReadOnly;
-    // The backend owns the Win32 handle; it stays valid until the last reference
-    // is released (see `DStorageFileCreationInfo::native_handle`).
-    f.native_handle = os_handle;
-    return f;
+    // The legacy read-only open: one Win32 handle plus a read-only memory mapping
+    // when the file fits the 256 MiB mapping cap.  `sequential_access` is the upload
+    // default (`FILE_FLAG_SEQUENTIAL_SCAN`).
+    return dx_open_readonly_dstorage_file(this, path, /*sequential_access=*/true,
+                                         /*allow_full_mmap=*/false,
+                                         /*bypass_os_cache=*/false);
 }
 
 DeviceInterface *DxDStorageState::device() const noexcept {
