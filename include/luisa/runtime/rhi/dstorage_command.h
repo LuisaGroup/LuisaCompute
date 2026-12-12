@@ -19,6 +19,11 @@
 #include <luisa/core/stl/vector.h>
 #include <luisa/runtime/rhi/dstorage.h>
 
+// X11 may define None after dstorage.h has already been included.
+#ifdef None
+#undef None
+#endif
+
 namespace luisa::compute {
 
 /// Which request value a `DStorageCommand` holds.
