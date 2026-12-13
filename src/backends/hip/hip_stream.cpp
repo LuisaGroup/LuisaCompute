@@ -469,6 +469,19 @@ HIPStream::rt_global_stack_buffer(
         _rt_global_stack_buffer};
 }
 
+// A timed command can be followed by an asynchronous copy on a different
+// engine. On HIP we have observed a profiled DtoH returning the previous
+// dispatch's data, even after the host synchronized the entire stream.
+// Complete the producer before starting the transfer timer. Keep this
+// ordering point out of ordinary (untimed) command encoding.
+static void begin_profile_event(hipStream_t stream, hipEvent_t start, Command::Tag tag) noexcept {
+    if (tag == Command::Tag::EBufferDownloadCommand ||
+        tag == Command::Tag::ETextureDownloadCommand) {
+        LUISA_CHECK_HIP(hipStreamSynchronize(stream));
+    }
+    LUISA_CHECK_HIP(hipEventRecord(start, stream));
+}
+
 void HIPStream::dispatch(CommandList &&command_list) noexcept {
     HIPCommandEncoder encoder{this};
     {
@@ -499,7 +512,7 @@ void HIPStream::dispatch(CommandList &&command_list) noexcept {
                 }
                 LUISA_CHECK_HIP(hipEventCreate(&ep.start));
                 LUISA_CHECK_HIP(hipEventCreate(&ep.stop));
-                LUISA_CHECK_HIP(hipEventRecord(ep.start, _stream));
+                begin_profile_event(_stream, ep.start, ep.tag);
                 cmd->accept(encoder);
                 LUISA_CHECK_HIP(hipEventRecord(ep.stop, _stream));
             }
@@ -542,7 +555,7 @@ void HIPStream::dispatch(CommandList &&command_list) noexcept {
                 }
                 LUISA_CHECK_HIP(hipEventCreate(&ep.start));
                 LUISA_CHECK_HIP(hipEventCreate(&ep.stop));
-                LUISA_CHECK_HIP(hipEventRecord(ep.start, _stream));
+                begin_profile_event(_stream, ep.start, ep.tag);
                 cmd->accept(encoder);
                 LUISA_CHECK_HIP(hipEventRecord(ep.stop, _stream));
                 _pending_profile_events.emplace_back(std::move(ep));
