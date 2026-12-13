@@ -14,7 +14,7 @@ private:
     HIPDevice *_device;
     [[nodiscard]] StaticAccelSizes _sizes(hiprtContext ctx, uint32_t count) const noexcept;
     [[nodiscard]] StaticAccelBuild _build(hiprtContext ctx, HIPStream &stream, HIPAccel &accel,
-                                          std::span<const Accel::Modification> instances) const noexcept;
+                                          std::span<const Accel::Modification> instances, uint64_t local_cap) const noexcept;
 
 public:
     explicit HIPAccelBuilder(HIPDevice *device) noexcept : _device{device} {}

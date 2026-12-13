@@ -4,6 +4,7 @@
 #include <span>
 #include <luisa/runtime/rhi/device_interface.h>
 #include <luisa/runtime/rtx/accel.h>
+#include <luisa/runtime/rtx/procedural_primitive.h>
 
 namespace luisa::compute {
 
@@ -30,9 +31,11 @@ protected:
     ~AccelBuildInterface() noexcept = default;
 
 public:
-    static constexpr luisa::string_view name = "luisa.accel.build.v1";
+    static constexpr luisa::string_view name = "luisa.accel.build.v2";
     // Return {} when the device or count cannot support nonlocal storage.
     [[nodiscard]] virtual StaticAccelSizes query_sizes(uint32_t count) noexcept = 0;
+
+    [[nodiscard]] virtual PrimitiveStorageInfo query_primitive_storage(uint64_t) noexcept { return {}; }
 
     // Optional sizes for comparison against an existing dynamic allocation.
     // AABBs describe a compactable procedural BLAS, otherwise query a TLAS.

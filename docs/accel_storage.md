@@ -28,8 +28,8 @@ if (sizes.host_bytes != 0u) {
   local binding and local temporary storage during construction.
 * `PREFER_DEVICE` allows the same immutable build with a device-local result
   when supported. The result may still be in host memory. Budget for both
-  possibilities. DX and Vulkan can promote the result. HIP currently uses
-  host storage for either explicit policy.
+  possibilities. DX, HIP and Vulkan support device-local results. Check
+  the reported byte counts after the build to confirm placement.
 * Use `DEFAULT` for ordinary scenes, mixed geometry, motion, updates,
   compaction and instance data access from shaders.
 

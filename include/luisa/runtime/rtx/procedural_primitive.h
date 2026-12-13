@@ -6,6 +6,12 @@
 
 namespace luisa::compute {
 
+struct PrimitiveStorageInfo {
+    uint32_t primitive_count{};
+    uint64_t storage_bytes{};
+    bool compacted{};
+};
+
 // ProceduralPrimitive is bottom-level acceleration structure(BLAS) for ray-tracing, it present AABB for custom intersection.
 // Remember, the AABB intersection is conservative and may-be inaccurate, so never use it as "box intersection"
 class LUISA_RUNTIME_API ProceduralPrimitive final : public Resource {
@@ -25,6 +31,8 @@ private:
                         const AccelOption &option) noexcept;
 
 public:
+    // Query after synchronizing the build. Zero storage means unavailable.
+    [[nodiscard]] PrimitiveStorageInfo storage_info() const noexcept;
     [[nodiscard]] BufferView<AABB> aabb_buffer() const noexcept {
         return {_aabb_buffer_native_handle, _aabb_buffer, sizeof(AABB),
                 _aabb_buffer_offset_bytes, _aabb_buffer_size_bytes / sizeof(AABB),

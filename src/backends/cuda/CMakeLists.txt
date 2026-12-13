@@ -74,7 +74,7 @@ if (CUDAToolkit_FOUND)
             optix_api.cpp optix_api.h
             default_binary_io.cpp)
 
-    luisa_compute_add_backend(cuda SOURCES ${LUISA_COMPUTE_CUDA_SOURCES})
+    luisa_compute_add_backend(cuda MODEL GPU SOURCES ${LUISA_COMPUTE_CUDA_SOURCES})
 
     # Host headers only. The matching driver ABI is loaded at runtime; no
     # OptiX runtime library is linked. A parent project can select its own SDK.

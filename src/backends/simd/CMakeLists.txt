@@ -158,7 +158,7 @@ set_target_properties(luisa-compute-simd-compiler PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         UNITY_BUILD OFF)
 
-luisa_compute_add_backend(simd SOURCES
+luisa_compute_add_backend(simd MODEL VECTOR_CPU SOURCES
         ../fallback/fallback_texture.cpp
         ../fallback/fallback_texture_bc.cpp
         runtime/simd_accel.cpp

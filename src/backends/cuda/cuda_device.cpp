@@ -1,3 +1,4 @@
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -1760,6 +1761,10 @@ void CUDADevice::destroy_accel(uint64_t handle) noexcept {
 }
 
 string CUDADevice::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::GPU}.encode();
+    }
     if (property == "device_name") {
         return "cuda";
     }

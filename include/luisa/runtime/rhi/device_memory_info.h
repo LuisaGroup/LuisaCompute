@@ -1,7 +1,7 @@
 #pragma once
 
 #include <bit>
-#include <charconv>
+#include <luisa/runtime/rhi/device_query_fields.h>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -56,12 +56,7 @@ public:
         luisa::string text;
         for (auto field : fields) {
             if (auto value = this->*field.member) {
-                char digits[20];
-                auto end = std::to_chars(digits, digits + sizeof(digits), *value).ptr;
-                if (!text.empty()) { text.push_back(' '); }
-                text.append(field.key.data(), field.key.size());
-                text.push_back('=');
-                text.append(digits, static_cast<size_t>(end - digits));
+                detail::append_query_field(text, field.key, *value);
             }
         }
         return text;
@@ -70,30 +65,19 @@ public:
     [[nodiscard]] static std::optional<DeviceMemoryInfo> decode(std::string_view text) noexcept {
         DeviceMemoryInfo result;
         bool known = false;
-        while (!text.empty()) {
-            auto space = text.find(' ');
-            auto pair = text.substr(0, space);
-            auto separator = pair.find('=');
-            if (separator == 0u || separator == std::string_view::npos) { return {}; }
-            auto key = pair.substr(0, separator);
-            auto digits = pair.substr(separator + 1u);
-            uint64_t value{};
-            auto end = digits.data() + digits.size();
-            auto parsed = std::from_chars(digits.data(), end, value);
-            if (parsed.ec != std::errc{} || parsed.ptr != end) { return {}; }
+        auto valid = detail::parse_query_fields(text, [&](std::string_view key, uint64_t value) noexcept {
             for (auto field : fields) {
                 if (field.key == key) {
                     auto &dst = result.*field.member;
-                    if (dst.has_value()) { return {}; }
+                    if (dst.has_value()) { return false; }
                     dst = value;
                     known = true;
                     break;
                 }
             }
-            if (space == std::string_view::npos) { break; }
-            text.remove_prefix(space + 1u);
-        }
-        if (!known || result.discrete_host_mapping.value_or(0u) > 1u ||
+            return true;
+        });
+        if (!valid || !known || result.discrete_host_mapping.value_or(0u) > 1u ||
             (result.blas_allocation_alignment_bytes &&
              !std::has_single_bit(*result.blas_allocation_alignment_bytes)) ||
             (result.total_bytes && result.free_bytes && *result.free_bytes > *result.total_bytes)) { return {}; }

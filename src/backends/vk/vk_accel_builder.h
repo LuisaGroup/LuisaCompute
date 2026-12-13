@@ -233,6 +233,12 @@ public:
     VkAccelBuilder(Device *device, bool memory_budget) noexcept
         : _device{device}, _memory_budget{memory_budget} {}
 
+    [[nodiscard]] PrimitiveStorageInfo query_primitive_storage(uint64_t handle) noexcept override {
+        if (_device->use_fallback_rtx() || !handle || handle == invalid_resource_handle) { return {}; }
+        auto *blas = reinterpret_cast<const Blas *>(handle);
+        if (blas->device() != _device || !blas->accel_buffer()) { return {}; }
+        return {blas->last_primitive_count(), blas->accel_buffer()->byte_size(), blas->is_compacted()};
+    }
     [[nodiscard]] DynamicAccelSizes query_dynamic_sizes(
         uint32_t count, bool aabbs, bool fast_trace, bool allow_update) noexcept override {
         Geometry g{aabbs, fast_trace, allow_update};

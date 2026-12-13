@@ -157,7 +157,7 @@ if (APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     endif ()
 
     if (LUISA_COMPUTE_METAL4_BUILD_RUNTIME)
-        luisa_compute_add_backend(metal4 SOURCES ${METAL4_SOURCES})
+        luisa_compute_add_backend(metal4 MODEL GPU SOURCES ${METAL4_SOURCES})
         if (LUISA_METAL4_ENABLE_TEX_COMPRESS)
             add_dependencies(luisa-compute-backend-metal4
                     luisa-compute-backend-metal4-embed)

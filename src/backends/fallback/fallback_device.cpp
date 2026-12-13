@@ -2,6 +2,7 @@
 // Created by Mike Smith on 2022/5/23.
 //
 
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include <luisa/core/intrin.h>
 
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
@@ -327,6 +328,10 @@ ResourceCreationInfo FallbackDevice::create_accel(const AccelOption &option) noe
 }
 
 string FallbackDevice::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::SCALAR_CPU}.encode();
+    }
     return DeviceInterface::query(property);
 }
 

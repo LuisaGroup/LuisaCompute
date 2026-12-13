@@ -95,7 +95,7 @@ Accel &Accel::operator=(Accel const &rhs) noexcept {
 }
 
 StaticAccelSizes Accel::query_static_sizes(const Device &device, uint32_t count) noexcept {
-    if (count) {
+    if (count && count < (1u << 24u)) {
         if (auto *builder = device.extension<AccelBuildInterface>()) {
             return builder->query_sizes(count);
         }

@@ -91,7 +91,7 @@ if (APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             metal_pinned_memory.cpp metal_pinned_memory.h
             metal_tex_compress.cpp metal_tex_compress.h)
 
-    luisa_compute_add_backend(metal SOURCES ${METAL_SOURCES})
+    luisa_compute_add_backend(metal MODEL GPU SOURCES ${METAL_SOURCES})
     add_dependencies(luisa-compute-backend-metal
             luisa-compute-backend-metal-embed)
 

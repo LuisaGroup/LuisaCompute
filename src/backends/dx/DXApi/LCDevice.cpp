@@ -1,3 +1,4 @@
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include <DXApi/LCDevice.h>
 #include <DXRuntime/Device.h>
 #include <Resource/DefaultBuffer.h>
@@ -1241,6 +1242,11 @@ LUISA_EXPORT_API void destroy(DeviceInterface *device) {
 }
 
 luisa::string LCDevice::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::GPU,
+                         .independent_procedural_bounds = hardware_raytracing_available() && !use_fallback_rtx()}.encode();
+    }
     if (property == "device_name") {
         return "dx";
     }

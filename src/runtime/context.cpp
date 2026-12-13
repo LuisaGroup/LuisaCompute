@@ -10,6 +10,8 @@
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/stl/optional.h>
 
+#include <array>
+#include <cctype>
 #include <optional>
 
 // Hack to make LLVM happy. The following code is not used but *must* be included in the shared library!!!!
@@ -160,57 +162,6 @@ public:
 
         return validation_layer;
     }
-    void init_backends() noexcept {
-        using namespace std::string_view_literals;
-
-        {
-            auto &registry = static_backend_registry();
-            std::scoped_lock lock{registry.mutex};
-            installed_backends.reserve(registry.backends.size());
-            for (auto &&[name, registration] : registry.backends) {
-                static_cast<void>(registration);
-                installed_backends.emplace_back(name);
-            }
-        }
-
-        const auto extension_so = luisa::filesystem::path(".so");
-        const auto extension_dll = luisa::filesystem::path(".dll");
-        const auto extension_dylib = luisa::filesystem::path(".dylib");
-        constexpr std::array possible_prefixes{
-            "luisa-backend-"sv,
-            "libluisa-backend-"sv// Make Mingw happy
-        };
-        for (auto &&p : luisa::filesystem::directory_iterator{runtime_directory}) {
-            auto &&path = p.path();
-            auto p_is_regular_file = p.is_regular_file();
-            const auto path_extension = path.extension();
-            if (p_is_regular_file &&
-                (path_extension == extension_so ||
-                 path_extension == extension_dll ||
-                 path_extension == extension_dylib)) {
-                auto filename = luisa::to_string(path.stem());
-                for (auto prefix : possible_prefixes) {
-                    if (filename.starts_with(prefix)) {
-                        auto backend_name = filename.substr(prefix.size());
-                        for (auto &c : backend_name) {
-                            c = static_cast<char>(std::tolower(c));
-                        }
-                        LUISA_VERBOSE_WITH_LOCATION("Found backend: {}.", backend_name);
-                        installed_backends.emplace_back(std::move(backend_name));
-                        break;
-                    }
-                }
-            }
-        }
-        luisa::sort(
-            installed_backends.begin(),
-            installed_backends.end());
-        installed_backends.erase(
-            std::unique(
-                installed_backends.begin(),
-                installed_backends.end()),
-            installed_backends.end());
-    }
 
     explicit ContextImpl(luisa::string_view program_path, luisa::string_view data_dir) noexcept {
         using namespace std::string_view_literals;
@@ -265,7 +216,7 @@ public:
                 luisa::to_string(runtime_directory));
             DynamicModule::add_search_path(runtime_directory);
         }
-        init_backends();
+        installed_backends = Context::discover_backends(runtime_directory);
     }
 
     explicit ContextImpl(luisa::string_view program_path) noexcept {
@@ -310,7 +261,7 @@ public:
                 luisa::to_string(runtime_directory));
             DynamicModule::add_search_path(runtime_directory);
         }
-        init_backends();
+        installed_backends = Context::discover_backends(runtime_directory);
     }
 
     ~ContextImpl() noexcept {
@@ -424,6 +375,61 @@ Context::Context(luisa::shared_ptr<detail::ContextImpl> impl) noexcept
     : _impl{std::move(impl)} {}
 
 Context::~Context() noexcept = default;
+
+luisa::vector<luisa::string> Context::discover_backends(
+    const luisa::filesystem::path &runtime_dir) noexcept {
+    using namespace std::string_view_literals;
+    std::error_code ec;
+    if (runtime_dir.empty() || !luisa::filesystem::is_directory(runtime_dir, ec)) {
+        return {};
+    }
+    luisa::vector<luisa::string> names;
+    {
+        auto &registry = detail::static_backend_registry();
+        std::scoped_lock lock{registry.mutex};
+        names.reserve(registry.backends.size());
+        for (auto &&entry : registry.backends) { names.emplace_back(entry.first); }
+    }
+    constexpr std::array prefixes{"luisa-backend-"sv, "libluisa-backend-"sv};
+    luisa::filesystem::directory_iterator it{runtime_dir, ec}, end;
+    for (; !ec && it != end; it.increment(ec)) {
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec)) { continue; }
+        const auto &path = it->path();
+        const auto ext = path.extension();
+        if (ext != ".so" && ext != ".dll" && ext != ".dylib") { continue; }
+        const auto filename = luisa::to_string(path.stem());
+        for (auto prefix : prefixes) {
+            if (filename.size() > prefix.size() && filename.starts_with(prefix)) {
+                auto name = filename.substr(prefix.size());
+                for (auto &c : name) {
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                }
+                names.emplace_back(std::move(name));
+                break;
+            }
+        }
+    }
+    luisa::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    return names;
+}
+
+DeviceExecutionInfo::Model Context::backend_execution_model(luisa::string_view backend_name) noexcept {
+    using Model = DeviceExecutionInfo::Model;
+    static constexpr struct {
+        luisa::string_view name;
+        Model model;
+    } models[] = {
+#if __has_include("backend_models.inl")
+#include "backend_models.inl"
+#endif
+        {"", Model::UNKNOWN}};
+    for (auto &&entry : models) {
+        if (entry.name == backend_name) { return entry.model; }
+    }
+    return Model::UNKNOWN;
+}
 
 luisa::span<const luisa::string> Context::installed_backends() const noexcept {
     return _impl->installed_backends;

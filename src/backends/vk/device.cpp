@@ -1,3 +1,4 @@
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include "device.h"
 #include "device_feature_plan.h"
 #include "float_atomic_policy.h"
@@ -4261,6 +4262,15 @@ bool Device::print_code() {
 }
 
 luisa::string Device::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::GPU,
+                         .independent_procedural_bounds = !use_fallback_rtx(),
+                         .instance_update_stride = use_fallback_rtx() ? 0u : 64u,
+                         .driver_pipeline_optimization = true,
+                         .timeline_active = _gpu_timeline != nullptr,
+                         .batch_copy_cmd = true}.encode();
+    }
     if (property == luisa::compute::DeviceMemoryInfo::query_name) {
         luisa::compute::DeviceMemoryInfo info;
         const auto physical = physical_device();
@@ -4566,23 +4576,27 @@ if (property == "vk_descriptor_update_template_path") {
         // UINT64_MAX by max_timeline_semaphore_value_difference().
         return luisa::format("{}", max_timeline_semaphore_value_difference());
     }
-    if (property == "vk_timeline_active") {
+    // Older applications queried these capabilities using backend-specific keys.
+    if (property.starts_with("vk_timeline_") || property == "vk_batch_copy_cmd") {
+        property = property.substr(3u);
+    }
+    if (property == "timeline_active") {
         return _gpu_timeline ? "1" : "0";
     }
-    if (property == "vk_batch_copy_cmd") {
+    if (property == "batch_copy_cmd") {
         return "1";
     }
-    if (property == "vk_timeline_submit_seq") {
+    if (property == "timeline_submit_seq") {
         return _gpu_timeline ? luisa::format("{}", _gpu_timeline->last_submit_seq()) : "";
     }
-    if (property == "vk_timeline_flush") {
+    if (property == "timeline_flush") {
         if (_gpu_timeline) {
             _gpu_timeline->flush();
             return "1";
         }
         return "0";
     }
-    constexpr luisa::string_view mark_prefix{"vk_timeline_mark:"};
+    constexpr luisa::string_view mark_prefix{"timeline_mark:"};
     if (property.starts_with(mark_prefix)) {
         if (_gpu_timeline) {
             _gpu_timeline->add_marker(property.substr(mark_prefix.size()));
@@ -4590,7 +4604,7 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "";
     }
-    constexpr luisa::string_view label_prefix{"vk_timeline_label:"};
+    constexpr luisa::string_view label_prefix{"timeline_label:"};
     if (property.starts_with(label_prefix)) {
         if (_gpu_timeline) {
             auto rest = property.substr(label_prefix.size());
@@ -4614,7 +4628,9 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "0";
     }
-    constexpr luisa::string_view stream_enable_prefix{"vk_stream_timing_enable:"};
+    // Accept the original plugin-specific spelling as an alias.
+    if (property.starts_with("vk_stream_timing_")) { property = property.substr(3u); }
+    constexpr luisa::string_view stream_enable_prefix{"stream_timing_enable:"};
     if (property.starts_with(stream_enable_prefix)) {
         auto rest = property.substr(stream_enable_prefix.size());
         std::string handle_str{rest.data(), rest.size()};
@@ -4630,7 +4646,7 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "0";
     }
-    constexpr luisa::string_view stream_disable_prefix{"vk_stream_timing_disable:"};
+    constexpr luisa::string_view stream_disable_prefix{"stream_timing_disable:"};
     if (property.starts_with(stream_disable_prefix)) {
         auto rest = property.substr(stream_disable_prefix.size());
         std::string handle_str{rest.data(), rest.size()};
@@ -4646,7 +4662,7 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "0";
     }
-    constexpr luisa::string_view stream_read_prefix{"vk_stream_timing_read:"};
+    constexpr luisa::string_view stream_read_prefix{"stream_timing_read:"};
     if (property.starts_with(stream_read_prefix)) {
         auto rest = property.substr(stream_read_prefix.size());
         std::string handle_str{rest.data(), rest.size()};

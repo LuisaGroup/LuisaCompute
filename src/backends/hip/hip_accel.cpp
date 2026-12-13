@@ -109,6 +109,8 @@ HIPAccel::~HIPAccel() noexcept {
     }
     if (_static_host_storage) {
         LUISA_CHECK_HIP(hipHostFree(_static_host_storage));
+    } else if (_static_device_storage) {
+        LUISA_CHECK_HIP(hipFree(_static_device_storage));
     } else if (_scene) {
         LUISA_CHECK_HIPRT(hiprtDestroyScene(_hiprt_ctx, _scene));
     }
@@ -270,7 +272,7 @@ void HIPAccel::_update(HIPCommandEncoder &encoder) noexcept {
 void HIPAccel::build(HIPCommandEncoder &encoder, AccelBuildCommand *command) noexcept {
 
     std::scoped_lock lock{_mutex};
-    LUISA_ASSERT(!_static_host_storage, "A mapped static TLAS cannot be rebuilt.");
+    LUISA_ASSERT(!_static_host_storage && !_static_device_storage, "A static TLAS cannot be rebuilt.");
 
     auto hip_stream = encoder.stream()->handle();
     auto instance_count = command->instance_count();
@@ -699,6 +701,7 @@ struct StaticBuildResources {
     StaticMapping inputs{}, result{};
     hiprtScene scene{};
     void *workspace{};
+    void *local{};
     bool pending{};
 
     [[nodiscard]] bool finish() noexcept {
@@ -709,6 +712,7 @@ struct StaticBuildResources {
     ~StaticBuildResources() noexcept {
         if (pending) { static_cast<void>(hipStreamSynchronize(stream)); }
         if (scene) { static_cast<void>(hiprtDestroyScene(context, scene)); }
+        if (local) { static_cast<void>(hipFree(local)); }
         if (workspace) { static_cast<void>(hipFree(workspace)); }
     }
 };
@@ -734,10 +738,10 @@ StaticAccelSizes HIPAccelBuilder::_sizes(hiprtContext ctx, uint32_t count) const
 
 StaticAccelBuild HIPAccelBuilder::_build(
     hiprtContext ctx, HIPStream &stream, HIPAccel &accel,
-    std::span<const Accel::Modification> instances) const noexcept {
+    std::span<const Accel::Modification> instances, uint64_t local_cap) const noexcept {
     std::scoped_lock lock{accel._mutex};
     if (accel._hiprt_ctx != ctx || accel._scene || accel._instance_allocation ||
-        accel._instance_count || accel._static_host_storage) { return {}; }
+        accel._instance_count || accel._static_host_storage || accel._static_device_storage) { return {}; }
     const auto count = static_cast<uint32_t>(instances.size());
     const auto plan = StaticScenePlan::query(ctx, count);
     if (!plan.host_bytes || !_sizes(ctx, count).host_bytes) { return {}; }
@@ -815,29 +819,43 @@ StaticAccelBuild HIPAccelBuilder::_build(
 
     const StaticSceneLayout compact{count, header.m_boxNodeCount, wide};
     const auto bytes = compact.mapped_bytes(count);
-    if (bytes > plan.host_bytes || !resources.result.allocate(bytes)) { return {}; }
+    if (bytes > plan.host_bytes) { return {}; }
+    if (bytes <= local_cap) {
+        auto status = hipMalloc(&resources.local, bytes);
+        if (status == hipErrorOutOfMemory) {
+            static_cast<void>(hipGetLastError());
+            resources.local = nullptr;
+        } else if (status != hipSuccess) { return {}; }
+    }
+    const bool local = resources.local != nullptr;
+    // Reuse the mapped destination as CPU staging for host-authored
+    // instance metadata. A local TLAS never sends its nodes over PCIe.
+    const auto metadata_bytes = bytes - compact.bytes;
+    if (!resources.result.allocate(local ? metadata_bytes : bytes)) { return {}; }
     auto mapped = static_cast<std::byte *>(resources.result.host);
-    auto gpu = static_cast<std::byte *>(resources.result.device);
-    // The box array shrinks. All other arrays retain their sizes, order
-    // and relative offsets, so the tail can be transferred in one copy.
+    auto gpu = static_cast<std::byte *>(local ? resources.local : resources.result.device);
+    auto target = local ? gpu : mapped;
+    auto copy_kind = local ? hipMemcpyDeviceToDevice : hipMemcpyDeviceToHost;
+    // The box array shrinks. Other arrays retain their order and relative
+    // offsets, so the tail can be transferred in one copy.
     resources.pending = true;
-    if (hipMemcpyAsync(mapped + compact.boxes, header.m_boxNodes, compact.primitives - compact.boxes,
-                       hipMemcpyDeviceToHost, resources.stream) != hipSuccess ||
-        hipMemcpyAsync(mapped + compact.primitives, header.m_primNodes, compact.bytes - compact.primitives,
-                       hipMemcpyDeviceToHost, resources.stream) != hipSuccess ||
+    if (hipMemcpyAsync(target + compact.boxes, header.m_boxNodes, compact.primitives - compact.boxes,
+                       copy_kind, resources.stream) != hipSuccess ||
+        hipMemcpyAsync(target + compact.primitives, header.m_primNodes, compact.bytes - compact.primitives,
+                       copy_kind, resources.stream) != hipSuccess ||
         !resources.finish()) { return {}; }
     header.m_boxNodes = gpu + compact.boxes;
     header.m_primNodes = gpu + compact.primitives;
     header.m_instances = reinterpret_cast<hiprt::Instance *>(gpu + compact.instances);
     header.m_frames = gpu + compact.frames;
     header.m_size = compact.bytes;
-    std::memcpy(mapped, &header, sizeof(header));
 
     // Native HIP ray queries inspect the opacity certificate and can also
     // read per-instance flags. Keep the complete existing shader ABI valid.
     auto offset = compact.bytes + sizeof(HIPAccel::CodegenMetadata);
-    std::memcpy(mapped + compact.bytes, &metadata, sizeof(metadata));
-    auto entries = reinterpret_cast<Instance *>(mapped + offset);
+    auto metadata_dst = local ? mapped : mapped + compact.bytes;
+    std::memcpy(metadata_dst, &metadata, sizeof(metadata));
+    auto entries = reinterpret_cast<Instance *>(metadata_dst + sizeof(metadata));
     for (size_t i = 0u; i < count; ++i) {
         auto &entry = entries[i];
         std::memcpy(entry.affine, instances[i].affine, sizeof(entry.affine));
@@ -848,12 +866,22 @@ StaticAccelBuild HIPAccelBuilder::_build(
         entry.mesh_handle = reinterpret_cast<uint64_t>(meshes[i].geometry);
         entry.motion_data = 0u;
     }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    accel._static_host_storage = std::exchange(resources.result.host, nullptr);
+    if (local) {
+        // Both copies complete before the host header and staging are released.
+        if (hipMemcpy(gpu, &header, sizeof(header), hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(gpu + compact.bytes, metadata_dst, metadata_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            return {};
+        }
+        accel._static_device_storage = std::exchange(resources.local, nullptr);
+    } else {
+        std::memcpy(mapped, &header, sizeof(header));
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        accel._static_host_storage = std::exchange(resources.result.host, nullptr);
+    }
     accel._scene = reinterpret_cast<hiprtScene>(gpu);
     accel._instance_buffer = reinterpret_cast<hipDeviceptr_t>(gpu + offset);
     accel._instance_count = accel._scene_instance_count = count;
-    return {.host_bytes = bytes, .local_bytes = 0u};
+    return {.host_bytes = local ? 0u : bytes, .local_bytes = local ? bytes : 0u};
 }
 
 }// namespace luisa::compute::hip

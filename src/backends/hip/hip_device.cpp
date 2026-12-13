@@ -2,6 +2,7 @@
 // Created by mike on 12/25/25.
 //
 
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include <luisa/core/dll_export.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/stl/hash.h>
@@ -957,6 +958,11 @@ void HIPDevice::destroy_motion_instance(uint64_t handle) noexcept {
 }
 
 luisa::string HIPDevice::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::GPU,
+                         .independent_procedural_bounds = true}.encode();
+    }
     if (property == "amdgpu_arch") {
         return _amdgpu_arch;
     }
@@ -1028,13 +1034,13 @@ StaticAccelSizes HIPAccelBuilder::query_sizes(uint32_t count) noexcept {
 
 StaticAccelBuild HIPAccelBuilder::build(
     uint64_t stream, uint64_t accel, std::span<const Accel::Modification> instances,
-    uint64_t /* local_cap */) noexcept {
+    uint64_t local_cap) noexcept {
     if (!stream || !accel || stream == invalid_resource_handle || accel == invalid_resource_handle ||
         instances.empty() || instances.size() >= (1ull << hiprt::InstanceIDBits)) { return {}; }
     auto &queue = *reinterpret_cast<HIPStream *>(stream);
     if (queue.device() != _device) { return {}; }
     HIPDeviceGuard guard{static_cast<hipCtx_t>(_device->native_handle())};
-    return _build(_device->hiprt_context(), queue, *reinterpret_cast<HIPAccel *>(accel), instances);
+    return _build(_device->hiprt_context(), queue, *reinterpret_cast<HIPAccel *>(accel), instances, local_cap);
 }
 
 DeviceExtension *HIPDevice::extension(luisa::string_view name) noexcept {

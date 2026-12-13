@@ -20,7 +20,7 @@ if (WIN32)
     # The shared CPU GDeflate codec (bit-exact Microsoft-wire compatible) is the
     # DX upload *and* compression implementation, exactly as it is on Vulkan.
     list(APPEND LC_BACKEND_DX_SOURCES "${CMAKE_CURRENT_LIST_DIR}/../common/dstorage_gdeflate_cpu.cpp")
-    luisa_compute_add_backend(dx
+    luisa_compute_add_backend(dx MODEL GPU
             SOURCES ${LC_BACKEND_DX_SOURCES})
       target_include_directories(luisa-compute-backend-dx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
       # `luisa-compute-shader-abi` owns the target-neutral binding metadata
