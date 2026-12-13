@@ -26,6 +26,7 @@ class TopAccel : public Resource {
 
     friend class BottomAccel;
     friend class BboxAccel;
+    friend class DxAccelBuilder;
     vstd::unique_ptr<DefaultBuffer> instBuffer;
     vstd::unique_ptr<DefaultBuffer> accelBuffer;
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO topLevelPrebuildInfo;
@@ -59,6 +60,7 @@ class TopAccel : public Resource {
     uint compactSize = 0;
     bool requireBuild = false;
     bool update = false;
+    bool traversalOnly = false;
     void UpdateMesh(
         MeshHandle *handle);
     bool GenerateNewBuffer(

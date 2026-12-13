@@ -24,6 +24,7 @@
 #endif
 #include "native_shader_ext.h"
 #include "vk_accel_archive_ext.h"
+#include "vk_accel_builder.h"
 #ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/hlsl_codegen.h"
 #endif
@@ -1176,9 +1177,11 @@ Device::Device(Context &&ctx_arg, DeviceConfig const *configs)
     _pipeline_cache.create(this);
 
     {
-        constexpr auto dummy_word_count =
-            IndirectDispatchLayout::header_word_count +
-            IndirectDispatchLayout::record_word_count;
+        // The legacy HLSL traversal ABI also reserves an unused, read-only
+        // instance descriptor. Share one immutable zero record per device.
+        constexpr auto dummy_word_count = std::max<size_t>(
+            IndirectDispatchLayout::header_word_count + IndirectDispatchLayout::record_word_count,
+            sizeof(VkAccelerationStructureInstanceKHR) / sizeof(uint32_t));
         std::array<uint32_t, dummy_word_count> zero_words{};
         _indirect_dispatch_dummy = luisa::make_unique<UploadBuffer>(
             this, sizeof(zero_words));
@@ -1276,6 +1279,18 @@ if (_config_ext) {
         },
         [](DeviceExtension *ext) {
             delete static_cast<VkAccelArchiveExt *>(ext);
+        });
+    _exts.try_emplace(
+#ifdef LUISA_USE_SYSTEM_STL
+        luisa::string{AccelBuildInterface::name},
+#else
+        AccelBuildInterface::name,
+#endif
+        [](Device *device) -> DeviceExtension * {
+            return new VkAccelBuilder(device, device->_supports_memory_budget);
+        },
+        [](DeviceExtension *ext) {
+            delete static_cast<VkAccelBuilder *>(ext);
         });
 
 #ifdef LUISA_VULKAN_ENABLE_CUDA_INTEROP

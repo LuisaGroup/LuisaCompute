@@ -792,6 +792,30 @@ void test_accel_tlas_instances(Device &device) {
         run_trace(accel1, "v15 replaced accel1");
         run_trace(accel2, "v15 replaced accel2");
     }
+
+    // ---- variant 16: host placement with fresh BLASes in the same list ----
+    // The masked middle instance must leave the final instance at index 2,
+    // even though both reference the same BLAS and have unrelated user IDs.
+    if (auto sizes = Accel::query_static_sizes(device, 3u); sizes.host_bytes) {
+        auto [mesh_a, mesh_b] = make_meshes(false);
+        auto accel = device.create_accel(AccelOption{.storage = AccelOption::Storage::HOST});
+        accel.emplace_back(mesh_a, make_float4x4(1.0f), 0x80u, true, 71u);
+        accel.emplace_back(mesh_b, translation(make_float3(10.0f, 0.0f, 0.0f)),
+                           0x00u, true, 72u);
+        accel.emplace_back(mesh_b, translation(make_float3(10.0f, 3.0f, 0.0f)),
+                           0x01u, true, 73u);
+        stream << mesh_a.build(build_req)
+               << mesh_b.build(build_req)
+               << accel.build() << synchronize();
+        auto info = accel.storage_info();
+        auto placed = info.host_bytes > 0u && info.host_bytes <= sizes.host_bytes &&
+                      info.local_bytes <= sizes.local_bytes;
+        expect(placed) << "v16 HOST placement failed or exceeded its preflight sizes";
+        if (placed) {
+            auto masked = make_miss_expectation(setup3, rays_per_region, 2u * rays_per_region);
+            run_trace_setup(accel, masked, "v16 host placement (regions 0,2 hit, 1 miss)");
+        }
+    }
 }
 
 int main(int argc, char *argv[]) {

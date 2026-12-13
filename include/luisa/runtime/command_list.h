@@ -13,6 +13,7 @@ namespace luisa::compute {
 struct SwapchainPresent;
 class LUISA_RUNTIME_API CommandList : concepts::Noncopyable {
     friend class lc::validation::Device;
+    friend class Stream;
 
 public:
     class Commit;
@@ -27,6 +28,7 @@ private:
     PresentContainer _presents;
     DtorCallbacks _dtor_callbacks;
     bool _committed{false};
+    bool _has_placed_accel{false};
 
 public:
     CommandList() noexcept;

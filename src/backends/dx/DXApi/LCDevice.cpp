@@ -21,6 +21,7 @@
 // strict XIR profile), so its declaration is always needed here - a unity build
 // must not be what makes the name visible.
 #include <DXApi/dx_accel_archive_ext.h>
+#include <DXApi/dx_accel_builder.h>
 #ifndef LUISA_ENABLE_XIR
 #include <DXApi/native_shader_ext.h>
 #endif
@@ -252,6 +253,18 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
         },
         [](DeviceExtension *ext) {
             delete static_cast<DxAccelArchiveExt *>(ext);
+        });
+    exts.try_emplace(
+#ifdef LUISA_USE_SYSTEM_STL
+        luisa::string{AccelBuildInterface::name},
+#else
+        AccelBuildInterface::name,
+#endif
+        [](LCDevice *device) -> DeviceExtension * {
+            return new DxAccelBuilder(device);
+        },
+        [](DeviceExtension *ext) {
+            delete static_cast<DxAccelBuilder *>(ext);
         });
 }
 LCDevice::~LCDevice() = default;

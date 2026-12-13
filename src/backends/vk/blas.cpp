@@ -126,6 +126,7 @@ void Blas::_pre_build(
     }
     _acceleration_build_geometry_info->geometryCount = 1;
     _acceleration_build_geometry_info->pGeometries = acceleration_structure_geometry;
+    _triangle_geometry = acceleration_structure_geometry->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
     // Vulkan updates operate in-place on an existing acceleration-structure
     // handle and require the build geometry/primitive counts to match the
     // original build. A preference for update on the first build, or after a
@@ -610,6 +611,7 @@ void Blas::replace_from_archive(
     _accel_buffer = std::move(new_buffer);
     _accel_size = logical_size;
     _is_compacted = is_compacted;
+    _triangle_geometry = true;
     _last_primitive_count = primitive_count;
     _motion_geometry_attached = false;
     if (had_old || has_tlas_refs()) {

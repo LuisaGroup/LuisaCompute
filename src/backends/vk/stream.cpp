@@ -777,6 +777,17 @@ struct FallbackAccelRoles {
     return roles;
 }
 
+// Legacy traversal shaders can declare an unused instance SRV alongside
+// their TLAS. Only that read-only ABI slot can use the device's zero buffer.
+// Native role masks explicitly identify real instance access.
+[[nodiscard]] static const Buffer *accel_instance_binding(
+    const Tlas *tlas, bool legacy_read_only_traversal) noexcept {
+    if (auto *instances = tlas->instance_buffer()) { return instances; }
+    LUISA_ASSERT(legacy_read_only_traversal && tlas->accel() && tlas->accel_buffer(),
+                 "Cannot access an unbuilt or traversal-only Vulkan accel instance buffer.");
+    return tlas->device()->indirect_dispatch_dummy();
+}
+
 struct ResourceBarrierVisitor {
     ResourceBarrier *barrier;
     SavedArgumentCursor arguments;
@@ -1145,11 +1156,9 @@ struct ResourceBarrierVisitor {
             !instance || instance_write == writes,
             "Vulkan accel instance descriptor writability disagrees with saved usage.");
         if (instance) {
-            LUISA_ASSERT(
-                tlas->instance_buffer() != nullptr,
-                "Cannot access an uninitialized Vulkan accel instance buffer.");
+            auto *instances = accel_instance_binding(tlas, !native && traversal && !instance_write);
             barrier->record(
-                BufferView(tlas->instance_buffer()),
+                BufferView(instances),
                 instance_write ? uav_usage : read_usage);
         }
         if (traversal) {
@@ -1506,14 +1515,13 @@ struct BindPropVisitor {
                 binding == nullptr ?
                     std::numeric_limits<uint32_t>::max() :
                     static_cast<uint32_t>(binding->type));
-            LUISA_ASSERT(tlas->instance_buffer() != nullptr,
-                         "Cannot bind an uninitialized Vulkan accel instance buffer.");
+            auto *instances = accel_instance_binding(tlas, !native && reads && !writable);
             auto idx = desc_index++;
             auto buffer_descs = cmdbuffer->temp_desc->allocate_memory<VkDescriptorBufferInfo>();
             *buffer_descs = VkDescriptorBufferInfo{
-                tlas->instance_buffer()->vk_buffer(),
+                instances->vk_buffer(),
                 0,
-                tlas->instance_buffer()->byte_size()};
+                instances->byte_size()};
             cmdbuffer->write_desc_sets->emplace_back(VkWriteDescriptorSet{
                 VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 nullptr,
@@ -5083,11 +5091,11 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
             }
             for (auto const &info : shader->captured_dynamic_accels()) {
                 if (info.has_instance) {
-                    LUISA_ASSERT(
-                        info.tlas->instance_buffer() != nullptr,
-                        "Cannot access an uninitialized Vulkan accel instance buffer.");
+                    auto *instances = accel_instance_binding(
+                        info.tlas, shader->codegen_dialect() != detail::ShaderCodegenDialect::XIR_SPIRV &&
+                                       info.has_traversal && !info.instance_write);
                     resource_barrier->record(
-                        BufferView(info.tlas->instance_buffer()),
+                        BufferView(instances),
                         info.instance_write ? visitor.uav_usage : visitor.read_usage);
                 }
                 if (info.has_traversal) {

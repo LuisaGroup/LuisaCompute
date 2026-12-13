@@ -13,6 +13,7 @@ class PrimitiveBase;
 class ResourceBarrier;
 class Tlas : public Resource {
     friend class Blas;
+    friend class VkAccelBuilder;
     // A cluster (mega-geometry) BLAS republishes its rebuilt device address to
     // every TLAS that instances it, exactly like Blas does (_sync_tlas), so it
     // needs the same access to _update_mesh / _drop_refresh.

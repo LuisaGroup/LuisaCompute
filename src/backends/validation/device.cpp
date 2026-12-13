@@ -530,6 +530,8 @@ luisa::string Device::query(luisa::string_view property) noexcept {
     return _native->query(property);
 }
 DeviceExtension *Device::extension(luisa::string_view name) noexcept {
+    // Do not bypass validation's BLAS lifetime tracking with a native build.
+    if (name == "luisa.accel.build.v1") { return nullptr; }
     auto iter = exts.find(name);
     if (iter != exts.end()) return iter->second.get();
     return _native->extension(name);

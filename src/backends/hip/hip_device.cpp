@@ -30,6 +30,7 @@
 #include "hip_accel.h"
 #include "hip_pinned_memory.h"
 #include "hip_accel_archive_ext.h"
+#include "hip_accel_builder.h"
 #include "hip_device.h"
 
 #ifdef LUISA_COMPUTE_ENABLE_LLVM
@@ -812,6 +813,7 @@ HIPDevice::~HIPDevice() noexcept {
     {
         std::scoped_lock lock{_extension_mutex};
         _accel_archive_ext.reset();
+        _accel_builder.reset();
     }
     LUISA_CHECK_HIP(hipDevicePrimaryCtxRelease(_hip_device));
     _hip_context = nullptr;
@@ -1019,7 +1021,30 @@ size_t HIPDevice::compute_max_shared_memory_size() const noexcept {
     });
 }
 
+StaticAccelSizes HIPAccelBuilder::query_sizes(uint32_t count) noexcept {
+    HIPDeviceGuard guard{static_cast<hipCtx_t>(_device->native_handle())};
+    return _sizes(_device->hiprt_context(), count);
+}
+
+StaticAccelBuild HIPAccelBuilder::build(
+    uint64_t stream, uint64_t accel, std::span<const Accel::Modification> instances,
+    uint64_t /* local_cap */) noexcept {
+    if (!stream || !accel || stream == invalid_resource_handle || accel == invalid_resource_handle ||
+        instances.empty() || instances.size() >= (1ull << hiprt::InstanceIDBits)) { return {}; }
+    auto &queue = *reinterpret_cast<HIPStream *>(stream);
+    if (queue.device() != _device) { return {}; }
+    HIPDeviceGuard guard{static_cast<hipCtx_t>(_device->native_handle())};
+    return _build(_device->hiprt_context(), queue, *reinterpret_cast<HIPAccel *>(accel), instances);
+}
+
 DeviceExtension *HIPDevice::extension(luisa::string_view name) noexcept {
+    if (name == AccelBuildInterface::name) {
+        std::scoped_lock lock{_extension_mutex};
+        if (!_accel_builder) {
+            _accel_builder = luisa::make_unique<HIPAccelBuilder>(this);
+        }
+        return _accel_builder.get();
+    }
     if (name == PinnedMemoryExt::name) {
         std::scoped_lock lock{_extension_mutex};
         if (_pinned_memory_ext == nullptr) {

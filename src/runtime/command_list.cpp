@@ -1,3 +1,4 @@
+#include <utility>
 #include <luisa/runtime/rhi/command.h>
 #include <luisa/runtime/command_list.h>
 #include <luisa/runtime/swapchain.h>
@@ -26,10 +27,16 @@ void CommandList::clear() noexcept {
     _presents.clear();
     _dtor_callbacks.clear();
     _committed = false;
+    _has_placed_accel = false;
 }
 
 CommandList &CommandList::append(luisa::unique_ptr<Command> &&cmd) noexcept {
-    if (cmd) { _commands.emplace_back(std::move(cmd)); }
+    if (cmd) {
+        if (cmd->tag() == Command::Tag::EAccelBuildCommand) {
+            _has_placed_accel |= static_cast<AccelBuildCommand *>(cmd.get())->placement() != nullptr;
+        }
+        _commands.emplace_back(std::move(cmd));
+    }
     return *this;
 }
 
@@ -43,6 +50,7 @@ CommandList &CommandList::add_callback(luisa::move_only_function<void()> &&callb
 
 CommandList &CommandList::add_range(CommandList &&cmdlist) noexcept {
     if (cmdlist.empty()) [[unlikely]] { return *this; }
+    _has_placed_accel |= cmdlist._has_placed_accel;
     // move commands into this command list
     _commands.reserve(_commands.size() + cmdlist._commands.size());
     for (auto &&cmd : cmdlist._commands) { _commands.emplace_back(std::move(cmd)); }
@@ -104,7 +112,8 @@ CommandList::CommandList(CommandList &&another) noexcept
       _callbacks{std::move(another._callbacks)},
       _presents{std::move(another._presents)},
       _dtor_callbacks(std::move(another._dtor_callbacks)),
-      _committed{another._committed} { another._committed = false; }
+      _committed{another._committed},
+      _has_placed_accel{std::exchange(another._has_placed_accel, false)} { another._committed = false; }
 
 CommandList::CommandList(
     CommandContainer &&commands,
@@ -114,5 +123,13 @@ CommandList::CommandList(
     : _commands{std::move(commands)},
       _callbacks{std::move(callbacks)},
       _presents{std::move(presents)},
-      _dtor_callbacks{std::move(dtor_callbacks)} {}
+      _dtor_callbacks{std::move(dtor_callbacks)} {
+    for (const auto &cmd : _commands) {
+        if (cmd->tag() == Command::Tag::EAccelBuildCommand &&
+            static_cast<const AccelBuildCommand *>(cmd.get())->placement()) {
+            _has_placed_accel = true;
+            break;
+        }
+    }
+}
 }// namespace luisa::compute

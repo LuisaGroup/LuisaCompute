@@ -15,6 +15,7 @@ class HIPCommandEncoder;
 class HIPPrimitive;
 
 class HIPAccel {
+    friend class HIPAccelBuilder;
 
 public:
     struct Binding {
@@ -75,6 +76,9 @@ private:
     AccelOption _option;
     hiprtContext _hiprt_ctx{nullptr};
     hiprtScene _scene{nullptr};
+    // A traversal-only scene and its instance binding share one mapped
+    // allocation. Its GPU alias is never a HIPRT-owned scene pool entry.
+    void *_static_host_storage{nullptr};
     bool _requires_rebuild{true};
     bool _hiprt_instances_dirty{true};
     mutable spin_mutex _mutex;
