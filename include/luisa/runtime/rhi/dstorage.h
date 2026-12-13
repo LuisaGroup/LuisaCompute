@@ -1,4 +1,4 @@
-﻿// Direct-storage runtime types: options, capability/info/error records, host
+// Direct-storage runtime types: options, capability/info/error records, host
 // memory and compression contracts.
 //
 // This header is deliberately independent of `DeviceInterface` and of the

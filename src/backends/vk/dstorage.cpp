@@ -1,3 +1,14 @@
+// Load Xlib before masking its macros: Volk can defer Xlib.h until VMA
+// includes vulkan.h. Keep the frontend enums usable in unity builds too.
+#if defined(VK_USE_PLATFORM_XLIB_KHR)
+#include <X11/Xlib.h>
+#endif
+
+#pragma push_macro("Status")
+#pragma push_macro("None")
+#undef Status
+#undef None
+
 #include "dstorage.h"
 #include "device.h"
 // The frontend control block (`DStorageFileControl`) and the append receipt are only
@@ -8392,3 +8403,6 @@ void Device::unregister_dstorage_buffer(uint64_t registration_handle) noexcept {
 }
 
 }// namespace lc::vk
+
+#pragma pop_macro("None")
+#pragma pop_macro("Status")

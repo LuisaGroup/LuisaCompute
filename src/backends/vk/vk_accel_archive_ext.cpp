@@ -19,6 +19,10 @@
 #include "command_buffer_sync.h"
 #include "default_buffer.h"
 #include "device.h"
+
+// X11 defines None as a macro, but the storage planner and compression enums use it.
+#pragma push_macro("None")
+#undef None
 #include "dstorage.h"
 #include "log.h"
 #include "primitive_base.h"
@@ -2379,3 +2383,5 @@ void VkAccelArchiveExt::_import_mesh_archive_batch_impl(
 }
 
 }// namespace lc::vk
+
+#pragma pop_macro("None")
