@@ -2782,6 +2782,14 @@ luisa_pipeline_amdgcn_ds_bvh_stack_push8_pop1_rtn(
     uint32_t address, uint32_t previous_node,
     hiprt::__luisa_uint8_v children);
 
+// RDNA 4 ISA, section 12.5.3 (DS_BVH_STACK_PUSH8_POP1_RTN_B32).
+// Bits [9:5] track the BLAS-to-TLAS transition and [14:10] are the
+// circular write position. Only VALID_ENTRIES [4:0] measures occupancy.
+[[nodiscard]] static __device__ constexpr uint32_t luisa_hw_stack_valid_entries(uint32_t address) {
+    return address & 0x1fu;
+}
+static_assert(luisa_hw_stack_valid_entries((31u << 10u) | (23u << 5u) | 7u) == 7u);
+
 // HIPRT's hardware stack wrapper maps both the normal terminal sentinel and
 // the overflow sentinel to InvalidValue. They are observably different: a
 // terminal result completes the current BVH, whereas overflow requires
@@ -2830,13 +2838,12 @@ public:
     }
 
     [[nodiscard]] __device__ bool would_overflow() const {
-        // GFX12 encodes the current entry count in addr[14:0]. The intrinsic
-        // can push at most eight children before returning the closest one.
+        // The intrinsic can push eight children before returning the closest one.
         // Reserve that complete fanout instead of counting valid children on
         // every hot-path box. Equality is not admissible: filling the circular
         // stack to its encoded capacity produces the overflow sentinel before
         // pop1 can make the slot available again.
-        const auto entry_count = m_addr & 0x7fffu;
+        const auto entry_count = luisa_hw_stack_valid_entries(m_addr);
         return entry_count >=
                hiprt::luisa_hiprt_hw_stack_max_entries - 8u;
     }
@@ -2905,7 +2912,7 @@ public:
         uint32_t current, uint32_t completed, const uint32_t children[8]) {
         using namespace hiprt;
         if (_walk_root == InvalidValue) {
-            const auto count = _address & 0x7fffu;
+            const auto count = luisa_hw_stack_valid_entries(_address);
             if (count + 8u < LUISA_HIPRT_PIPELINE_STACK_SIZE) {
                 return advance(completed, children);
             }
