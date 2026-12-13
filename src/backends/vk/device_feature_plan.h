@@ -229,12 +229,15 @@ struct RobustBufferAccessSupport {
 
 // Formatless storage-image access is optional in Vulkan. Preserve the exact
 // physical-device support bits for backend-owned devices; never fabricate
-// support, and do not advertise physical support as enabled for an imported
-// logical device whose enabled VkPhysicalDeviceFeatures are unknowable.
+// support, and for an imported logical device only enable a bit when the
+// physical device supports it AND the caller explicitly attested that it was
+// enabled on the imported VkDevice.
 struct StorageImageFormatFeatureSupport {
     bool read_without_format{false};
     bool write_without_format{false};
     bool imported_device{false};
+    bool imported_read_without_format{false};
+    bool imported_write_without_format{false};
 };
 
 struct StorageImageFormatFeaturePlan {
@@ -245,7 +248,13 @@ struct StorageImageFormatFeaturePlan {
 [[nodiscard]] constexpr auto plan_storage_image_format_features(
     StorageImageFormatFeatureSupport support) noexcept {
     if (support.imported_device) {
-        return StorageImageFormatFeaturePlan{};
+        return StorageImageFormatFeaturePlan{
+            .read_without_format =
+                support.read_without_format &&
+                support.imported_read_without_format,
+            .write_without_format =
+                support.write_without_format &&
+                support.imported_write_without_format};
     }
     return StorageImageFormatFeaturePlan{
         .read_without_format = support.read_without_format,

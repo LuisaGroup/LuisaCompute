@@ -484,6 +484,8 @@ public:
     LazyLoadShader prepare_indirect_kernel;
     bool external_instance : 1 {false};
     bool external_device : 1 {false};
+    bool external_storage_image_read_without_format : 1 {false};
+    bool external_storage_image_write_without_format : 1 {false};
     // Capability-adaptive Vulkan API floor. The backend prefers core
     // synchronization2/copy_commands2 (Vulkan 1.3) but falls back to the
     // classic vkCmdPipelineBarrier/vkCmdCopyBuffer entry points on Vulkan 1.2

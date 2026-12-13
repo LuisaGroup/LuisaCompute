@@ -27,9 +27,14 @@ public:
             // Vulkan exposes physical-device support but cannot report which
             // feature bits were enabled when an existing VkDevice was
             // created. These fields are caller attestations for features the
-            // backend unconditionally uses.
+            // backend unconditionally uses or optionally relies on for shaders.
             bool timeline_semaphore{false};
             bool synchronization2{false};
+            // Optional caller attestations for VkPhysicalDeviceFeatures enabled
+            // on the imported logical device. Strict-XIR storage-image shaders
+            // emit StorageImageReadWithoutFormat / StorageImageWriteWithoutFormat.
+            bool shader_storage_image_read_without_format{false};
+            bool shader_storage_image_write_without_format{false};
         };
         VkInstance instance{};
         // Required when instance is non-null. This is the effective API

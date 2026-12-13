@@ -1080,6 +1080,10 @@ Device::Device(Context &&ctx_arg, DeviceConfig const *configs)
         _copy_queue = external_device.copy_queue;
         external_instance = external_device.instance;
         this->external_device = external_device.device;
+        external_storage_image_read_without_format =
+            external_device.required_features.shader_storage_image_read_without_format;
+        external_storage_image_write_without_format =
+            external_device.required_features.shader_storage_image_write_without_format;
         external_graphics_queue_family_index =
             external_device.graphics_queue_family_index;
         external_compute_queue_family_index =
@@ -1420,13 +1424,18 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
     VkPhysicalDeviceFeatures device_features{};
     vkGetPhysicalDeviceFeatures(physical_device, &device_features);
     auto storage_image_format_features =
-        detail::plan_storage_image_format_features({.read_without_format =
-                                                        device_features.shaderStorageImageReadWithoutFormat ==
-                                                        VK_TRUE,
-                                                    .write_without_format =
-                                                        device_features.shaderStorageImageWriteWithoutFormat ==
-                                                        VK_TRUE,
-                                                    .imported_device = external_device != VK_NULL_HANDLE});
+        detail::plan_storage_image_format_features(
+            {.read_without_format =
+                 device_features.shaderStorageImageReadWithoutFormat ==
+                 VK_TRUE,
+             .write_without_format =
+                 device_features.shaderStorageImageWriteWithoutFormat ==
+                 VK_TRUE,
+             .imported_device = external_device != VK_NULL_HANDLE,
+             .imported_read_without_format =
+                 external_storage_image_read_without_format,
+             .imported_write_without_format =
+                 external_storage_image_write_without_format});
     device_features.shaderStorageImageReadWithoutFormat =
         storage_image_format_features.read_without_format ?
             VK_TRUE :
@@ -2687,7 +2696,13 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
         // were enabled when an imported VkDevice was created. Reset every
         // optional feature discovered above; physical support alone must
         // neither enter a feature chain nor become a runtime capability.
+        // Preserve only caller-attested, physically-verified storage-image
+        // formatless features.
         device_features = {};
+        device_features.shaderStorageImageReadWithoutFormat =
+            storage_image_format_features.read_without_format ? VK_TRUE : VK_FALSE;
+        device_features.shaderStorageImageWriteWithoutFormat =
+            storage_image_format_features.write_without_format ? VK_TRUE : VK_FALSE;
         narrow_numeric_features = {};
         enable_float8 = false;
         enable_bfloat16 = false;
@@ -4728,13 +4743,11 @@ uint64_t Device::enabled_spirv_artifact_features() const noexcept {
     enable(subgroup_extended_types_enabled,
            target_feature::subgroup_extended_types);
 
-    enable(owned_logical_device &&
-               _vk_device->enabled_features
-                       .shaderStorageImageReadWithoutFormat == VK_TRUE,
+    enable(_vk_device->enabled_features
+                   .shaderStorageImageReadWithoutFormat == VK_TRUE,
            target_feature::storage_image_read_without_format);
-    enable(owned_logical_device &&
-               _vk_device->enabled_features
-                       .shaderStorageImageWriteWithoutFormat == VK_TRUE,
+    enable(_vk_device->enabled_features
+                   .shaderStorageImageWriteWithoutFormat == VK_TRUE,
            target_feature::storage_image_write_without_format);
     enable(_numeric_features.shader_float8,
            target_feature::shader_float8);
