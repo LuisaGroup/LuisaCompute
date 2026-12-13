@@ -213,6 +213,9 @@ uint64_t DxilTarget::compute_cache_policy_hash(
     uint64_t state = kHashOffsetBasis;
     hash_u32(state, kDxilCodegenAbiVersion);
     hash_u32(state, policy_version);
+    // Invalidate pre-RPO bytecode without changing the shader binding ABI.
+    constexpr uint32_t block_layout_revision = 1u;
+    hash_u32(state, block_layout_revision);
     hash_shader_model(state, max_shader_model);
     hash_shader_model(state, min_shader_model);
     hash_u32(state, validator_major);
