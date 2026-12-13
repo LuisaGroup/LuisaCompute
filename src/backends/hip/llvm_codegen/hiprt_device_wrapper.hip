@@ -13,6 +13,8 @@ static constexpr unsigned int
 // a 256-thread intersection group at 24 KiB LDS.
 static constexpr unsigned int
     LUISA_HIPRT_GLOBAL_SHARED_STACK_SIZE = 24u;
+// Shared by the device overflow guard and LLVM's LDS layout and instruction.
+static constexpr unsigned int LUISA_HIPRT_PIPELINE_STACK_SIZE = 24u;
 
 #if defined(__HIPCC_RTC__) || defined(__HIPCC__)
 
@@ -1944,6 +1946,41 @@ LUISA_GENERIC_RAY_QUERY_WRAPPER(ray_tmax)(void *state_ptr) {
     return reinterpret_cast<LuisaRayQueryState *>(state_ptr)->ray.maxT;
 }
 
+// The scalarized candidate ABI also applies to generic traversal. HIPRT
+// returns the transformed ray for this candidate without normalizing its direction.
+extern "C" __device__ __attribute__((used, noinline)) float
+LUISA_GENERIC_RAY_QUERY_WRAPPER(object_ray_origin_x)(void *state_ptr) {
+    return reinterpret_cast<LuisaRayQueryState *>(state_ptr)->object_ray.origin.x;
+}
+extern "C" __device__ __attribute__((used, noinline)) float
+LUISA_GENERIC_RAY_QUERY_WRAPPER(object_ray_origin_y)(void *state_ptr) {
+    return reinterpret_cast<LuisaRayQueryState *>(state_ptr)->object_ray.origin.y;
+}
+extern "C" __device__ __attribute__((used, noinline)) float
+LUISA_GENERIC_RAY_QUERY_WRAPPER(object_ray_origin_z)(void *state_ptr) {
+    return reinterpret_cast<LuisaRayQueryState *>(state_ptr)->object_ray.origin.z;
+}
+extern "C" __device__ __attribute__((used, noinline)) float
+LUISA_GENERIC_RAY_QUERY_WRAPPER(object_ray_tmin)(void *state_ptr) {
+    return reinterpret_cast<LuisaRayQueryState *>(state_ptr)->object_ray.minT;
+}
+extern "C" __device__ __attribute__((used, noinline)) float
+LUISA_GENERIC_RAY_QUERY_WRAPPER(object_ray_direction_x)(void *state_ptr) {
+    return reinterpret_cast<LuisaRayQueryState *>(state_ptr)->object_ray.direction.x;
+}
+extern "C" __device__ __attribute__((used, noinline)) float
+LUISA_GENERIC_RAY_QUERY_WRAPPER(object_ray_direction_y)(void *state_ptr) {
+    return reinterpret_cast<LuisaRayQueryState *>(state_ptr)->object_ray.direction.y;
+}
+extern "C" __device__ __attribute__((used, noinline)) float
+LUISA_GENERIC_RAY_QUERY_WRAPPER(object_ray_direction_z)(void *state_ptr) {
+    return reinterpret_cast<LuisaRayQueryState *>(state_ptr)->object_ray.direction.z;
+}
+extern "C" __device__ __attribute__((used, noinline)) float
+LUISA_GENERIC_RAY_QUERY_WRAPPER(object_ray_tmax)(void *state_ptr) {
+    return reinterpret_cast<LuisaRayQueryState *>(state_ptr)->object_ray.maxT;
+}
+
 extern "C" __device__ __attribute__((used, noinline)) void
 LUISA_GENERIC_RAY_QUERY_WRAPPER(commit_surface_hit)(void *state_ptr) {
     auto *s = reinterpret_cast<LuisaRayQueryState *>(state_ptr);
@@ -2859,16 +2896,60 @@ public:
         return advance(hiprt::InvalidValue, children);
     }
 
+    // Do not let a push overwrite the oldest deferred siblings. Once a
+    // full BVH8 expansion could fill the circular stack, leave its frontier
+    // untouched and walk just that subtree using the BVH's parent links.
+    // InvalidValue requests a climb in the caller. The subtree root is
+    // the only place where a normal hardware pop may resume.
+    [[nodiscard]] __device__ uint32_t advance_box(
+        uint32_t current, uint32_t completed, const uint32_t children[8]) {
+        using namespace hiprt;
+        if (_walk_root == InvalidValue) {
+            const auto count = _address & 0x7fffu;
+            if (count + 8u < LUISA_HIPRT_PIPELINE_STACK_SIZE) {
+                return advance(completed, children);
+            }
+            _walk_root = current;
+        }
+        bool after = completed == InvalidValue;
+        for (auto i = 0u; i < 8u; ++i) {
+            const auto child = children[i];
+            if (after && child != InvalidValue) { return child; }
+            after |= child == completed;
+        }
+        if (current != _walk_root) { return InvalidValue; }
+        _walk_root = InvalidValue;
+        if (_tlas_walk_root != InvalidValue) { return InvalidValue; }
+        return pop();
+    }
+
+    [[nodiscard]] __device__ uint32_t advance_instance(const uint32_t children[8]) {
+        if (_walk_root == hiprt::InvalidValue) {
+            return advance(hiprt::InvalidValue, children);
+        }
+        if (children[7] == skip_children_0_to_7) { return hiprt::InvalidValue; }
+        _tlas_walk_root = _walk_root;
+        _walk_root = children[7];
+        return _walk_root;
+    }
+
     [[nodiscard]] __device__ bool tlas_pop_pending() const {
-        return (_address & flag_tlas_pop) != 0u;
+        return _tlas_walk_root == hiprt::InvalidValue && (_address & flag_tlas_pop) != 0u;
     }
 
     __device__ void request_tlas_pop() {
-        _address |= flag_tlas_pop;
+        if (_tlas_walk_root != hiprt::InvalidValue) {
+            _walk_root = _tlas_walk_root;
+            _tlas_walk_root = hiprt::InvalidValue;
+        } else {
+            _address |= flag_tlas_pop;
+        }
     }
 
 private:
     uint32_t _address;
+    uint32_t _walk_root{hiprt::InvalidValue};
+    uint32_t _tlas_walk_root{hiprt::InvalidValue};
 };
 
 // HIPRT's public private stack has 64 entries. The overflow path is cold and
@@ -3347,8 +3428,12 @@ luisa_hw_advance_box_node(
     VisitLeaf &&visit_leaf) {
     using namespace hiprt;
     hip_float3 ignored_origin, ignored_direction;
+    // A closer hit may have shortened the ray since the first visit.
+    // Recover the completed child in the original order even if it is now
+    // beyond maxT. Forward visits and all leaf tests keep the live bound.
+    const auto box_limit = completed_child == InvalidValue ? ray.maxT : __int_as_float(0x7f800000);
     auto intersections = __builtin_amdgcn_image_bvh8_intersect_ray(
-        encodeBaseAddr(box_nodes), ray.maxT, 0xff,
+        encodeBaseAddr(box_nodes), box_limit, 0xff,
         {ray.origin.x, ray.origin.y, ray.origin.z},
         {ray.direction.x, ray.direction.y, ray.direction.z},
         current_box,
@@ -3401,7 +3486,7 @@ luisa_hw_advance_box_node(
         primitive_parent_node = current_box;
     }
     uint32_t children[8] = {c0, c1, c2, c3, c4, c5, c6, c7};
-    out_next_node = stack.advance(completed_child, children);
+    out_next_node = stack.advance_box(current_box, completed_child, children);
     return false;
 }
 
@@ -3759,8 +3844,7 @@ luisa_pipeline_ray_query_trace_hw(
                     }
                 }
             }
-            node_index = stack.advance(
-                InvalidValue, instance_children);
+            node_index = stack.advance_instance(instance_children);
             continue;
         }
         node_index = stack.pop();
@@ -4070,7 +4154,7 @@ luisa_pipeline_hw_trace_native(
                     }
                 }
             }
-            node_index = stack.advance(InvalidValue, instance_children);
+            node_index = stack.advance_instance(instance_children);
             continue;
         }
 
@@ -4309,7 +4393,7 @@ static __device__ bool luisa_hiprt_hw_trace(
                 }
             }
 
-            node_index = stack.advance(InvalidValue, instance_children);
+            node_index = stack.advance_instance(instance_children);
             continue;
         }
 
@@ -4774,17 +4858,17 @@ luisa_ray_query_proceed(LuisaRayQueryPrivatePtr state_ptr) {
 
         if (nodeType == BoxType) {
             const auto currentBox = nodeIndex;
-            hip_float3 dummy0, dummy1;
-            auto childResults = __builtin_amdgcn_image_bvh8_intersect_ray(
-                encodeBaseAddr(boxNodes),
-                ray.maxT,
-                0xff,
-                {ray.origin.x, ray.origin.y, ray.origin.z},
-                {ray.direction.x, ray.direction.y, ray.direction.z},
-                nodeIndex,
-                {descriptor.x, descriptor.y, descriptor.z, descriptor.w},
-                &dummy0,
-                &dummy1);
+            auto intersectBox = [&](float limit) {
+                hip_float3 dummy0, dummy1;
+                return __builtin_amdgcn_image_bvh8_intersect_ray(
+                    encodeBaseAddr(boxNodes), limit, 0xff,
+                    {ray.origin.x, ray.origin.y, ray.origin.z},
+                    {ray.direction.x, ray.direction.y, ray.direction.z},
+                    currentBox,
+                    {descriptor.x, descriptor.y, descriptor.z, descriptor.w},
+                    &dummy0, &dummy1);
+            };
+            const auto childResults = intersectBox(ray.maxT);
 
             uint32_t children[8] = {
                 childResults[0], childResults[1], childResults[2], childResults[3],
@@ -4806,6 +4890,24 @@ luisa_ray_query_proceed(LuisaRayQueryPrivatePtr state_ptr) {
                             break;
                         }
                         foundCompletedChild |= child == skipNode;
+                    }
+                    if (!foundCompletedChild && children[0] != InvalidValue) {
+                        // A closer commit can remove the completed node.
+                        // Recover its position, but only yield siblings in
+                        // the live interval, including procedural candidates.
+                        const auto order = intersectBox(__int_as_float(0x7f800000));
+                        for (auto i = 0u; i < 8u; ++i) {
+                            const auto child = order[i];
+                            if (foundCompletedChild && child != InvalidValue) {
+                                bool live = false;
+                                for (auto sibling : children) { live |= sibling == child; }
+                                if (live) {
+                                    nextChild = child;
+                                    break;
+                                }
+                            }
+                            foundCompletedChild |= child == skipNode;
+                        }
                     }
                 }
                 if (nextChild != InvalidValue) {
