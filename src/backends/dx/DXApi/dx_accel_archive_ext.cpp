@@ -983,6 +983,7 @@ AccelArchiveResult DxAccelArchiveExt::_check_compat_and_header(
     std::memcpy(&hdr, payload_prefix.data(), sizeof(hdr));
     if (hdr.SerializedSizeInBytesIncludingHeader != expected_payload_size ||
         hdr.DeserializedSizeInBytes == 0u ||
+        hdr.DeserializedSizeInBytes > UINT64_MAX - (D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT - 1u) ||
         hdr.DeserializedSizeInBytes != meta_unpacked_size ||
         hdr.DeserializedSizeInBytes != info.deserialized_size ||
         hdr.NumBottomLevelAccelerationStructurePointersAfterHeader != 0u) {
@@ -1503,7 +1504,7 @@ AccelArchiveResult DxAccelArchiveExt::import_mesh_archive_with_options(
             auto allocator = cmd_buf->queue.create_allocator(native_dev.max_allocator_count);
             auto new_accel_buf = vstd::create_unique(new DefaultBuffer(
                 &native_dev,
-                CalcAlign(deserialized_size, 65536u),
+                CalcAlign(deserialized_size, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
                 native_dev.default_allocator.get(),
                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                 false,
@@ -1550,7 +1551,7 @@ AccelArchiveResult DxAccelArchiveExt::import_mesh_archive_with_options(
             auto allocator = cmd_buf->queue.create_allocator(native_dev.max_allocator_count);
             auto new_accel_buf = vstd::create_unique(new DefaultBuffer(
                 &native_dev,
-                CalcAlign(deserialized_size, 65536u),
+                CalcAlign(deserialized_size, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
                 native_dev.default_allocator.get(),
                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                 false,
@@ -1636,7 +1637,7 @@ AccelArchiveResult DxAccelArchiveExt::import_mesh_archive_with_options(
         auto allocator = cmd_buf->queue.create_allocator(native_dev.max_allocator_count);
         auto new_accel_buf = vstd::create_unique(new DefaultBuffer(
             &native_dev,
-            CalcAlign(deserialized_size, 65536u),
+            CalcAlign(deserialized_size, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
             native_dev.default_allocator.get(),
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
             false,

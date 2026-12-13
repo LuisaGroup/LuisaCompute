@@ -33,6 +33,7 @@
 #include "../common/shader_abi/binding_to_arg.h"
 #include "../common/shader_abi/type_md5.h"
 #include <luisa/runtime/context.h>
+#include <luisa/runtime/rhi/device_memory_info.h>
 #ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/shader_compiler.h"
 #endif
@@ -94,7 +95,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#if defined(_WIN32)
+#include "../common/device_memory_info_win32.h"
+#endif
 
 namespace lc::vk {
 using namespace std::string_literals;
@@ -1400,6 +1405,18 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
 
     // Store properties (including limits), features and memory properties of the physical device (so that examples can check against them)
     auto supported_ext = detail::supported_exts(physical_device);
+    _supports_memory_budget = supported_ext.find(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) != supported_ext.end();
+#if defined(_WIN32)
+    {
+        VkPhysicalDeviceIDProperties id{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 props{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+        vkGetPhysicalDeviceProperties2(physical_device, &props);
+        if (id.deviceLUIDValid && id.deviceNodeMask == 1u) {
+            static_assert(sizeof(_memory_adapter_luid) == sizeof(id.deviceLUID));
+            std::memcpy(&_memory_adapter_luid, id.deviceLUID, sizeof(_memory_adapter_luid));
+        }
+    }
+#endif
     VkPhysicalDeviceFeatures device_features{};
     vkGetPhysicalDeviceFeatures(physical_device, &device_features);
     auto storage_image_format_features =
@@ -4229,6 +4246,54 @@ bool Device::print_code() {
 }
 
 luisa::string Device::query(luisa::string_view property) noexcept {
+    if (property == luisa::compute::DeviceMemoryInfo::query_name) {
+        luisa::compute::DeviceMemoryInfo info;
+        const auto physical = physical_device();
+        if (!physical) { return info.encode(); }
+#if defined(_WIN32)
+        // DXGI reports process charges separately from Vulkan heap headroom.
+        if (_memory_adapter_luid) {
+            luisa::compute::detail::query_dxgi_memory(info, _memory_adapter_luid);
+        }
+#endif
+        if (!_supports_memory_budget) { return info.encode(); }
+
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mem{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                                              .pNext = &budget};
+        vkGetPhysicalDeviceMemoryProperties2(physical, &mem);
+        const auto &memory = mem.memoryProperties;
+        VkDeviceSize local_size = 0u, nonlocal_size = 0u;
+        for (uint32_t i = 0u; i < memory.memoryTypeCount; ++i) {
+            const auto &type = memory.memoryTypes[i];
+            const auto flags = type.propertyFlags;
+            if (flags & (VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) { continue; }
+            const auto h = type.heapIndex;
+            const auto &heap = memory.memoryHeaps[h];
+            const bool local = (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u;
+            if (local != ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u) ||
+                (!local && !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) { continue; }
+
+            // Select by immutable capacity and memory type order. Aliases of
+            // a heap count once, and changes in usage cannot switch the heap
+            // between two snapshots used for allocation accounting.
+            auto &size = local ? local_size : nonlocal_size;
+            if (heap.size <= size) { continue; }
+            size = heap.size;
+            const auto limit = std::min(heap.size, budget.heapBudget[h]);
+            (local ? info.free_bytes : info.nonlocal_free_bytes) =
+                limit - std::min(limit, budget.heapUsage[h]);
+            if (local) { info.total_bytes = heap.size; }
+#if !defined(_WIN32)
+            (local ? info.local_budget_bytes : info.nonlocal_budget_bytes) = budget.heapBudget[h];
+            (local ? info.local_usage_bytes : info.nonlocal_usage_bytes) = budget.heapUsage[h];
+#endif
+        }
+        info.discrete_host_mapping = properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                                     info.nonlocal_free_bytes.has_value() ? 1u : 0u;
+        return info.encode();
+    }
     // Plan P6.1: the 14 core Vulkan limits. Answered from the one capability
     // record captured at creation, which is also what
     // VulkanExtensionStatusExt::capability_status() reports, so a query answer and

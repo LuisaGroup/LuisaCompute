@@ -193,6 +193,10 @@ class Device : public DeviceInterface, public vstd::IOperatorNewBase {
     // holds plain values and function pointers, so destruction order relative
     // to the logical device does not matter.
     detail::OptionalExtensionRegistry _optional_extensions;
+    bool _supports_memory_budget{};
+#ifdef _WIN32
+    uint64_t _memory_adapter_luid{};
+#endif
     // Bitmask of optional extensions the backend actually routes work through
     // (see `mark_optional_extension_active`). Atomic: streams record command
     // lists concurrently and each may mark a fast path on first use.

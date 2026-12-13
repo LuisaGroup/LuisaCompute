@@ -50,12 +50,7 @@
 #include "hiprt_device_wrapper.hip"
 #include "hip_codegen_llvm_device_bitcode.h"
 
-// Per-arch HIPRT wrapper bitcode (compiled per-arch so arch-specific features
-// like the hardware BVH stack on gfx1200/1201 are correctly compiled).
-#include "hiprt_wrapper_gfx1030_embedded.h"
-#include "hiprt_wrapper_gfx1100_embedded.h"
-#include "hiprt_wrapper_gfx1200_embedded.h"
-#include "hiprt_wrapper_gfx1201_embedded.h"
+#include "hiprt_wrapper_table.h"
 
 #undef None
 
@@ -66,26 +61,15 @@ namespace {
 [[nodiscard]] luisa::span<const std::byte>
 hip_codegen_llvm_embedded_rt_wrapper(
     luisa::string_view amdgpu_arch) noexcept {
-    const unsigned char *data = nullptr;
-    size_t size = 0u;
-    if (amdgpu_arch == "gfx1030") {
-        data = luisa_compute_hip_hiprt_wrapper_gfx1030;
-        size = luisa_compute_hip_hiprt_wrapper_gfx1030_size;
-    } else if (amdgpu_arch == "gfx1100") {
-        data = luisa_compute_hip_hiprt_wrapper_gfx1100;
-        size = luisa_compute_hip_hiprt_wrapper_gfx1100_size;
-    } else if (amdgpu_arch == "gfx1200") {
-        data = luisa_compute_hip_hiprt_wrapper_gfx1200;
-        size = luisa_compute_hip_hiprt_wrapper_gfx1200_size;
-    } else if (amdgpu_arch == "gfx1201") {
-        data = luisa_compute_hip_hiprt_wrapper_gfx1201;
-        size = luisa_compute_hip_hiprt_wrapper_gfx1201_size;
-    } else {
+    auto wrapper = find_hiprt_wrapper({amdgpu_arch.data(), amdgpu_arch.size()});
+    if (wrapper == nullptr) {
         LUISA_ERROR_WITH_LOCATION(
             "HIP ray tracing does not have an embedded wrapper for "
-            "AMDGPU architecture '{}'.",
+            "AMDGPU architecture '{}'. Include it in HIPRT_GPU_ARCHS and rebuild.",
             amdgpu_arch);
     }
+    auto data = wrapper->data;
+    auto size = static_cast<size_t>(*wrapper->size);
     LUISA_ASSERT(
         data != nullptr && size != 0u,
         "HIPRT wrapper bitcode is empty for architecture '{}'.",
@@ -398,8 +382,8 @@ void HIPCodegenLLVMImpl::_initialize() noexcept {
     auto gpu_kind = llvm::AMDGPU::parseArchAMDGCN(cpu_name);
     LUISA_ASSERT(gpu_kind != llvm::AMDGPU::GK_NONE,
                  "Unsupported AMDGPU architecture '{}'.", _config.amdgpu_arch);
-    auto isa = llvm::AMDGPU::getIsaVersion(cpu_name);
-    _supports_hardware_rt_stack = isa.Major >= 12u;
+    // Match the ABI compiled into hiprt_device_wrapper.hip and HIPDevice.
+    _supports_hardware_rt_stack = cpu_name == "gfx1200" || cpu_name == "gfx1201";
     // Direct motion closest/any traversal has its own private stack. A motion
     // ray query needs the generic dynamic stack. Candidate handlers that trace
     // are also non-reentrant with the lane-local LDS stack and therefore keep

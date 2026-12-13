@@ -433,6 +433,14 @@ public:
         return _impl->query(meta_expr);
     }
 
+    // Typed queries use the existing plugin ABI. A schema owns its versioned
+    // key and decodes a borrowed reply into an owning result (empty if unknown).
+    template<typename Query>
+    [[nodiscard]] auto query() const noexcept {
+        auto reply = _impl->query(Query::query_name);
+        return Query::decode(luisa::string_view{reply.data(), reply.size()});
+    }
+
     template<typename T, typename... Args>
     [[nodiscard]] auto create(Args &&...args) noexcept {
         return _create<T>(std::forward<Args>(args)...);
