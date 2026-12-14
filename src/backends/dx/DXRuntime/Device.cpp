@@ -12,6 +12,7 @@
 #include <luisa/core/logging.h>
 #include <luisa/runtime/context.h>
 #include <luisa/core/stl/algorithm.h>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -52,7 +53,40 @@ static int32 g_dxc_ref_count = 0;
 #endif
 
 Device::LazyLoadShader::~LazyLoadShader() {}
-LUISA_EXPORT_API void backend_device_names(luisa::vector<luisa::string> &r);
+namespace {
+struct AdapterCandidate {
+    ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc;
+    size_t index;
+    [[nodiscard]] luisa::string name() const {
+        auto n = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nullptr, 0, nullptr, nullptr);
+        if (n <= 0) { return {}; }
+        luisa::string result(static_cast<size_t>(n), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, result.data(), n, nullptr, nullptr);
+        result.pop_back();
+        return result;
+    }
+};
+
+// Keep the public indices in DXGI order. Ranking is only applied to the
+// private copy used for automatic selection.
+[[nodiscard]] auto enumerate_adapters(IDXGIFactory2 *factory) {
+    luisa::vector<AdapterCandidate> candidates;
+    for (auto i = 0u;; ++i) {
+        ComPtr<IDXGIAdapter1> adapter;
+        auto hr = factory->EnumAdapters1(i, adapter.GetAddressOf());
+        if (hr == DXGI_ERROR_NOT_FOUND) { break; }
+        ThrowIfFailed(hr);
+        DXGI_ADAPTER_DESC1 desc{};
+        ThrowIfFailed(adapter->GetDesc1(&desc));
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+            candidates.emplace_back(AdapterCandidate{std::move(adapter), desc, candidates.size()});
+        }
+    }
+    return candidates;
+}
+}// namespace
+
 Device::LazyLoadShader::LazyLoadShader(LoadFunc load_func) : _load_func(load_func) {}
 Device::~Device() {
     //lcmdSig.destroy();
@@ -345,45 +379,24 @@ Device::Device(Context &&ctx, DeviceConfig const *settings)
 #endif
             }
             ThrowIfFailed(CreateDXGIFactory2(dxgi_factory_flags, IID_PPV_ARGS(dxgi_factory.GetAddressOf())));
-            luisa::vector<luisa::string> device_names;
-            backend_device_names(device_names);
-            for (auto &name : device_names) {
-                for (auto &i : name) {
-                    if (i >= 'A' && i <= 'Z') {
-                        i += 'a' - 'A';
-                    }
-                }
+            auto candidates = enumerate_adapters(dxgi_factory.Get());
+            auto automatic = index == std::numeric_limits<size_t>::max();
+            LUISA_ASSERT(!candidates.empty(), "No hardware DXGI adapters are visible.");
+            LUISA_ASSERT(automatic || index < candidates.size(),
+                         "DX adapter index out of range (required = {}, count = {}).",
+                         index, candidates.size());
+            if (automatic) {
+                std::stable_sort(candidates.begin(), candidates.end(), [](auto &&a, auto &&b) {
+                    return a.desc.DedicatedVideoMemory > b.desc.DedicatedVideoMemory;
+                });
             }
-            if (index == std::numeric_limits<size_t>::max()) {
-                index = 0;
-                size_t max_score = 0;
-                for (size_t i = 0; i < device_names.size(); ++i) {
-                    luisa::string &device_name = device_names[i];
-                    size_t score = 0;
-                    if (device_name.find("geforce") != luisa::string::npos ||
-                        device_name.find("radeon") != luisa::string::npos) {
-                        score += 1;
-                    }
-                    if (device_name.find("gtx") != luisa::string::npos ||
-                        device_name.find("rtx") != luisa::string::npos ||
-                        device_name.find("arc") != luisa::string::npos ||
-                        device_name.find("rx") != luisa::string::npos) {
-                        score += 10;
-                    }
-                    if (score > max_score) {
-                        index = i;
-                        max_score = score;
-                    }
-                }
-                LUISA_INFO("Select device: {}", device_names[index]);
-            }
-            auto &device_name = device_names[index];
-
-            auto create_d3d12_device = [this, raytracing_preview_enabled,
+            DxPtr<ID3D12Device5> fallback;
+            size_t selected = candidates.size();
+            auto create_d3d12_device = [this, &fallback, raytracing_preview_enabled,
                                         experimental_features_enabled](IDXGIAdapter1 *selected_adapter) {
                 auto hr = D3D12CreateDevice(
                     selected_adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(device.GetAddressOf()));
-                if (SUCCEEDED(hr) || !raytracing_preview_enabled) { return hr; }
+                if (SUCCEEDED(hr) || !raytracing_preview_enabled || fallback.Get()) { return hr; }
 
                 // RaytracingPreview is process-global. The failed attempt did not
                 // create this device, so replace the feature set and retry once on
@@ -410,28 +423,44 @@ Device::Device(Context &&ctx, DeviceConfig const *settings)
                     selected_adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(device.GetAddressOf()));
             };
 
-            if (device_name.find("nvidia") != luisa::string::npos) {
-                gpu_type = GpuType::NVIDIA;
-            } else if (device_name.find("amd") != luisa::string::npos) {
-                gpu_type = GpuType::AMD;
-            } else if (device_name.find("intel") != luisa::string::npos) {
-                gpu_type = GpuType::INTEL;
-            }
-            auto capable_adapter_index = 0u;
-            for (auto adapter_index = 0u; dxgi_factory->EnumAdapters1(adapter_index, adapter.GetAddressOf()) != DXGI_ERROR_NOT_FOUND; adapter_index++) {
-                DXGI_ADAPTER_DESC1 desc;
-                adapter->GetDesc1(&desc);
-                if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
-                    if (capable_adapter_index++ == index) {
-                        ThrowIfFailed(create_d3d12_device(adapter.Get()));
-                        adapter_id = gen_adapter_guid(desc);
-                        break;
-                    }
+            // An explicit index is authoritative. Otherwise prefer inline
+            // ray queries, retaining the first usable compute-only device
+            // if none of the adapters support DXR 1.1.
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                auto &candidate = candidates[i];
+                if (!automatic && candidate.index != index) { continue; }
+                auto hr = create_d3d12_device(candidate.adapter.Get());
+                if (FAILED(hr)) {
+                    if (!automatic) { ThrowIfFailed(hr); }
+                    LUISA_WARNING("Cannot create DX device {}: 0x{:08x}.", candidate.name(), static_cast<uint32_t>(hr));
+                    continue;
                 }
-                device.Clear();
-                adapter.Clear();
+                D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
+                if (!automatic ||
+                    (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options))) &&
+                     options.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1)) {
+                    selected = i;
+                    break;
+                }
+                if (!fallback.Get()) {
+                    fallback = std::move(device);
+                    selected = i;
+                } else {
+                    device.Clear();
+                }
             }
-            if (adapter == nullptr) { LUISA_ERROR_WITH_LOCATION("Failed to create DirectX device at index {}.", index); }
+            if (!device.Get()) { device = std::move(fallback); }
+            LUISA_ASSERT(device.Get() && selected < candidates.size(), "No usable D3D12 device was found.");
+            auto &choice = candidates[selected];
+            adapter = {choice.adapter.Detach(), true};
+            adapter_id = gen_adapter_guid(choice.desc);
+            LUISA_INFO("Select device: {} (DXGI index {})", choice.name(), choice.index);
+            switch (choice.desc.VendorId) {
+                case 0x10de: gpu_type = GpuType::NVIDIA; break;
+                case 0x1002: gpu_type = GpuType::AMD; break;
+                case 0x8086: gpu_type = GpuType::INTEL; break;
+                default: break;
+            }
         }
         {
             auto adapter_id_stream = file_io->read_shader_cache("dx_adapterid");
@@ -569,16 +598,9 @@ bool Device::support_mesh_shader() const {
 LUISA_EXPORT_API void backend_device_names(luisa::vector<luisa::string> &r) {
     r.clear();
     ComPtr<IDXGIFactory2> dxgi_factory;
-    ComPtr<IDXGIAdapter1> adapter;
     ThrowIfFailed(CreateDXGIFactory2(0, IID_PPV_ARGS(dxgi_factory.GetAddressOf())));
-    for (auto adapter_index = 0u; dxgi_factory->EnumAdapters1(adapter_index, adapter.GetAddressOf()) != DXGI_ERROR_NOT_FOUND; adapter_index++) {
-        DXGI_ADAPTER_DESC1 desc;
-        adapter->GetDesc1(&desc);
-        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
-            vstd::wstring s{desc.Description};
-            auto &ss = r.emplace_back(s.size(), '\0');
-            luisa::transform(s.cbegin(), s.cend(), ss.begin(), [](auto c) noexcept { return static_cast<char>(c); });
-        }
+    for (auto &&candidate : enumerate_adapters(dxgi_factory.Get())) {
+        r.emplace_back(candidate.name());
     }
 }
 uint Device::wave_size() const {

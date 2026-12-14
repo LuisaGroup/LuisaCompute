@@ -9,7 +9,7 @@ endif ()
 
 set(FETCHCONTENT_QUIET OFF)
 function(luisa_compute_add_backend name)
-    cmake_parse_arguments(BACKEND "" "SUPPORT_DIR;BUILTIN_DIR" "SOURCES" ${ARGN})
+    cmake_parse_arguments(BACKEND "" "SUPPORT_DIR;BUILTIN_DIR;MODEL" "SOURCES" ${ARGN})
     # iOS backends are linked into the signed application image. Other
     # platforms retain the discoverable runtime-module model.
     if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
@@ -33,6 +33,13 @@ function(luisa_compute_add_backend name)
             EXPORT_NAME backend_${name}
             OUTPUT_NAME luisa-backend-${name})
     set_property(GLOBAL APPEND PROPERTY LUISA_COMPUTE_BUILT_BACKENDS "${name}")
+    if (DEFINED BACKEND_MODEL)
+        if (NOT BACKEND_MODEL MATCHES "^(GPU|VECTOR_CPU|SCALAR_CPU|UNKNOWN)$")
+            message(FATAL_ERROR "Invalid execution model for ${name}: ${BACKEND_MODEL}")
+        endif ()
+        set_property(GLOBAL APPEND_STRING PROPERTY LUISA_COMPUTE_BACKEND_MODEL_TABLE
+                "        {\"${name}\", Model::${BACKEND_MODEL}},\n")
+    endif ()
     install(TARGETS luisa-compute-backend-${name}
             EXPORT LuisaComputeTargets
             LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR}
@@ -88,6 +95,14 @@ endif ()
 if (LUISA_COMPUTE_ENABLE_REMOTE)
     add_subdirectory(remote)
 endif ()
+
+# Device-free discovery uses only the execution models declared at build time.
+get_property(_backend_models GLOBAL PROPERTY LUISA_COMPUTE_BACKEND_MODEL_TABLE)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime-metadata")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/runtime-metadata/backend_models.inl"
+        CONTENT "@_backend_models@" @ONLY)
+target_include_directories(luisa-compute-runtime PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/runtime-metadata")
 
 install(TARGETS luisa-compute-backends
         EXPORT LuisaComputeTargets)

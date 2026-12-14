@@ -1,3 +1,4 @@
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include <DXApi/LCDevice.h>
 #include <DXRuntime/Device.h>
 #include <Resource/DefaultBuffer.h>
@@ -21,6 +22,7 @@
 // strict XIR profile), so its declaration is always needed here - a unity build
 // must not be what makes the name visible.
 #include <DXApi/dx_accel_archive_ext.h>
+#include <DXApi/dx_accel_builder.h>
 #ifndef LUISA_ENABLE_XIR
 #include <DXApi/native_shader_ext.h>
 #endif
@@ -32,6 +34,7 @@
 #include <Resource/DepthBuffer.h>
 #include <luisa/core/clock.h>
 #include "../../common/backend_print_code.h"
+#include "../../common/device_memory_info_win32.h"
 #include "../../common/env_flag.h"
 #include <luisa/core/stl/filesystem.h>
 #include <luisa/core/stl/hash.h>
@@ -251,6 +254,18 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
         },
         [](DeviceExtension *ext) {
             delete static_cast<DxAccelArchiveExt *>(ext);
+        });
+    exts.try_emplace(
+#ifdef LUISA_USE_SYSTEM_STL
+        luisa::string{AccelBuildInterface::name},
+#else
+        AccelBuildInterface::name,
+#endif
+        [](LCDevice *device) -> DeviceExtension * {
+            return new DxAccelBuilder(device);
+        },
+        [](DeviceExtension *ext) {
+            delete static_cast<DxAccelBuilder *>(ext);
         });
 }
 LCDevice::~LCDevice() = default;
@@ -1227,8 +1242,32 @@ LUISA_EXPORT_API void destroy(DeviceInterface *device) {
 }
 
 luisa::string LCDevice::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::GPU,
+                         .independent_procedural_bounds = hardware_raytracing_available() && !use_fallback_rtx()}.encode();
+    }
     if (property == "device_name") {
         return "dx";
+    }
+    if (property == luisa::compute::DeviceMemoryInfo::query_name) {
+        luisa::compute::DeviceMemoryInfo info;
+        info.blas_allocation_alignment_bytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        auto device = native_device.device.Get();
+        // A linked adapter has separate node budgets. Do not attribute the
+        // first node's usage to the entire rendering device.
+        if (device && device->GetNodeCount() == 1u) {
+            auto luid = std::bit_cast<uint64_t>(device->GetAdapterLuid());
+            DXGI_ADAPTER_DESC1 desc{};
+            if (luisa::compute::detail::query_dxgi_memory(info, luid, native_device.adapter.Get(), desc)) {
+                if (desc.DedicatedVideoMemory) { info.total_bytes = desc.DedicatedVideoMemory; }
+                D3D12_FEATURE_DATA_ARCHITECTURE arch{};
+                if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch)))) {
+                    info.discrete_host_mapping = !arch.UMA && desc.DedicatedVideoMemory && desc.SharedSystemMemory;
+                }
+            }
+        }
+        return info.encode();
     }
     if (property == "dx_cluster_acceleration_structure") {
         return native_device.feature_check.cluster_acceleration_structure_supported() &&

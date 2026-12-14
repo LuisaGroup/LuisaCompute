@@ -3,15 +3,48 @@
 //
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 #include "hip_check.h"
 #include "hip_geometry.h"
 #include "hip_command_encoder.h"
 #include "hip_stream.h"
 #include "hip_accel.h"
+#include "hip_device.h"
+#include "hip_mesh.h"
+#include "hip_accel_builder.h"
 #include <luisa/core/stl/algorithm.h>
+
+// Use the layout and sizing rules of the HIPRT we build alongside this
+// backend. hiprt_math.h defines its vector operators in global scope, so
+// isolate its host vector names from those already supplied by the HIP SDK.
+#define int2 hiprtInt2
+#define int3 hiprtInt3
+#define int4 hiprtInt4
+#define uint2 hiprtUint2
+#define uint3 hiprtUint3
+#define uint4 hiprtUint4
+#define float2 hiprtFloat2
+#define float3 hiprtFloat3
+#define float4 hiprtFloat4
+#ifndef HIPRT_MATRIX_FRAME
+#define HIPRT_MATRIX_FRAME 1
+#endif
+#include <hiprt/impl/BvhCommon.h>
+#undef int2
+#undef int3
+#undef int4
+#undef uint2
+#undef uint3
+#undef uint4
+#undef float2
+#undef float3
+#undef float4
+#include <contrib/Orochi/ParallelPrimitives/RadixSortConfigs.h>
 
 namespace luisa::compute::hip {
 
@@ -74,7 +107,11 @@ HIPAccel::~HIPAccel() noexcept {
         // hipFree below have no stream on which to order their deallocation.
         LUISA_CHECK_HIP(hipDeviceSynchronize());
     }
-    if (_scene) {
+    if (_static_host_storage) {
+        LUISA_CHECK_HIP(hipHostFree(_static_host_storage));
+    } else if (_static_device_storage) {
+        LUISA_CHECK_HIP(hipFree(_static_device_storage));
+    } else if (_scene) {
         LUISA_CHECK_HIPRT(hiprtDestroyScene(_hiprt_ctx, _scene));
     }
     if (_instance_allocation) {
@@ -235,6 +272,7 @@ void HIPAccel::_update(HIPCommandEncoder &encoder) noexcept {
 void HIPAccel::build(HIPCommandEncoder &encoder, AccelBuildCommand *command) noexcept {
 
     std::scoped_lock lock{_mutex};
+    LUISA_ASSERT(!_static_host_storage && !_static_device_storage, "A static TLAS cannot be rebuilt.");
 
     auto hip_stream = encoder.stream()->handle();
     auto instance_count = command->instance_count();
@@ -576,6 +614,274 @@ HIPAccel::Binding HIPAccel::binding() const noexcept {
     return Binding{
         reinterpret_cast<uint64_t>(_scene),
         reinterpret_cast<uint64_t>(_instance_buffer)};
+}
+
+namespace {
+
+// The input is a dense array of static triangles with one matrix per
+// instance. FAST_BUILD selects HIPRT's LBVH builder without spatial splits.
+[[nodiscard]] hiprtBuildOptions static_build_options() noexcept {
+    hiprtBuildOptions options{};
+    options.buildFlags = hiprtBuildFlagBitPreferFastBuild;
+    return options;
+}
+
+[[nodiscard]] hiprtSceneBuildInput static_build_input(uint32_t count) noexcept {
+    hiprtSceneBuildInput input{};
+    input.instanceCount = input.frameCount = count;
+    input.frameType = hiprtFrameTypeMatrix;
+    return input;
+}
+
+[[nodiscard]] size_t static_align(size_t bytes) noexcept {
+    return hiprt::RoundUp(bytes, hiprt::DefaultAlignment);
+}
+
+// LbvhBuilder::build reserves the maximum number of boxes. HIPRT's
+// Context::compactScenes keeps just the emitted boxes and patches these
+// four pointers. The child BLAS addresses themselves are never relocated.
+struct StaticSceneLayout {
+    size_t boxes, primitives, instances, frames, bytes;
+    StaticSceneLayout(uint32_t count, size_t box_count, bool wide) noexcept {
+        const auto box_size = wide ? sizeof(hiprt::Box8Node) : sizeof(hiprt::Box4Node);
+        const auto leaf_size = wide ? sizeof(hiprt::HwInstanceNode) : sizeof(hiprt::UserInstanceNode);
+        boxes = static_align(sizeof(hiprt::SceneHeader));
+        primitives = boxes + static_align(box_count * box_size);
+        instances = primitives + static_align(count * leaf_size);
+        frames = instances + static_align(count * sizeof(hiprt::Instance));
+        bytes = hiprt::getSceneStorageBufferSize(
+            count, count, box_count, leaf_size, box_size, count, sizeof(hiprt::MatrixFrame));
+    }
+    [[nodiscard]] size_t mapped_bytes(uint32_t count) const noexcept {
+        return bytes + sizeof(HIPAccel::CodegenMetadata) + sizeof(HIPAccel::CodegenInstance) * count;
+    }
+};
+
+struct StaticScenePlan {
+    size_t scene_bytes, workspace, input_bytes, host_bytes;
+    [[nodiscard]] static auto query(hiprtContext ctx, uint32_t count) noexcept {
+        StaticScenePlan plan{};
+        auto input = static_build_input(count);
+        if (count == 0u || count >= (1u << hiprt::InstanceIDBits) ||
+            hiprtGetSceneBuildTemporaryBufferSize(ctx, input, static_build_options(), plan.workspace) != hiprtSuccess ||
+            plan.workspace == 0u) { return StaticScenePlan{}; }
+        // RTIP depends on both compiler and driver. Bound both supported
+        // layouts here and use the built scene's actual RTIP below.
+        for (auto rtip : {20u, 31u}) {
+            auto max_boxes = hiprt::getMaxBoxNodeCount(input, rtip, count);
+            StaticSceneLayout layout{count, max_boxes, rtip >= 31u};
+            plan.scene_bytes = std::max(plan.scene_bytes, layout.bytes);
+            plan.host_bytes = std::max(plan.host_bytes, layout.mapped_bytes(count));
+        }
+        plan.input_bytes = static_align(count * sizeof(hiprtInstance)) +
+                           static_align(count * sizeof(hiprtFrameMatrix)) +
+                           static_align(count * sizeof(uint32_t));
+        return plan;
+    }
+};
+
+struct StaticMapping {
+    void *host{};
+    void *device{};
+    [[nodiscard]] bool allocate(size_t bytes) noexcept {
+        if (hipHostMalloc(&host, bytes, hipHostMallocMapped) != hipSuccess || !host ||
+            hipHostGetDevicePointer(&device, host, 0u) != hipSuccess || !device) { return false; }
+        constexpr auto alignment = alignof(hiprt::HwInstanceNode);
+        return reinterpret_cast<uintptr_t>(device) % alignment == 0u &&
+               reinterpret_cast<uintptr_t>(host) % alignment == 0u;
+    }
+    ~StaticMapping() noexcept {
+        if (host) { static_cast<void>(hipHostFree(host)); }
+    }
+};
+
+struct StaticBuildResources {
+    hiprtContext context;
+    hipStream_t stream;
+    StaticMapping inputs{}, result{};
+    hiprtScene scene{};
+    void *workspace{};
+    void *local{};
+    bool pending{};
+
+    [[nodiscard]] bool finish() noexcept {
+        if (hipStreamSynchronize(stream) != hipSuccess) { return false; }
+        pending = false;
+        return true;
+    }
+    ~StaticBuildResources() noexcept {
+        if (pending) { static_cast<void>(hipStreamSynchronize(stream)); }
+        if (scene) { static_cast<void>(hiprtDestroyScene(context, scene)); }
+        if (local) { static_cast<void>(hipFree(local)); }
+        if (workspace) { static_cast<void>(hipFree(workspace)); }
+    }
+};
+
+}// namespace
+
+StaticAccelSizes HIPAccelBuilder::_sizes(hiprtContext ctx, uint32_t count) const noexcept {
+    hipDeviceProp_t props{};
+    if (hipGetDeviceProperties(&props, _device->device_id()) != hipSuccess ||
+        props.integrated || !props.canMapHostMemory) { return {}; }
+    auto plan = StaticScenePlan::query(ctx, count);
+    if (!plan.host_bytes) { return {}; }
+    // Oro::RadixSort::configure creates a byte histogram, a lookback table
+    // and two counters outside hiprtGetSceneBuildTemporaryBufferSize.
+    constexpr auto sort_bytes = sizeof(uint32_t) * Oro::BIN_SIZE * sizeof(uint32_t) +
+                                sizeof(uint64_t) * Oro::BIN_SIZE * Oro::LOOKBACK_TABLE_SIZE +
+                                2u * sizeof(uint32_t);
+    auto scratch = plan.scene_bytes + plan.workspace + sort_bytes;
+    return {.host_bytes = plan.host_bytes, .local_bytes = 0u,
+            .scratch_bytes = scratch, .input_bytes = plan.input_bytes,
+            .temporary_local_bytes = scratch};
+}
+
+StaticAccelBuild HIPAccelBuilder::_build(
+    hiprtContext ctx, HIPStream &stream, HIPAccel &accel,
+    std::span<const Accel::Modification> instances, uint64_t local_cap) const noexcept {
+    std::scoped_lock lock{accel._mutex};
+    if (accel._hiprt_ctx != ctx || accel._scene || accel._instance_allocation ||
+        accel._instance_count || accel._static_host_storage || accel._static_device_storage) { return {}; }
+    const auto count = static_cast<uint32_t>(instances.size());
+    const auto plan = StaticScenePlan::query(ctx, count);
+    if (!plan.host_bytes || !_sizes(ctx, count).host_bytes) { return {}; }
+
+    StaticBuildResources resources{ctx, stream.handle()};
+    if (!resources.inputs.allocate(plan.input_bytes)) { return {}; }
+    auto input = static_build_input(count);
+    const auto matrix_offset = static_align(count * sizeof(hiprtInstance));
+    const auto mask_offset = matrix_offset + static_align(count * sizeof(hiprtFrameMatrix));
+    input.instances = resources.inputs.device;
+    input.instanceFrames = static_cast<std::byte *>(input.instances) + matrix_offset;
+    input.instanceMasks = static_cast<std::byte *>(input.instances) + mask_offset;
+    auto host = static_cast<std::byte *>(resources.inputs.host);
+    auto meshes = reinterpret_cast<hiprtInstance *>(host);
+    auto frames = reinterpret_cast<hiprtFrameMatrix *>(host + matrix_offset);
+    auto masks = reinterpret_cast<uint32_t *>(host + mask_offset);
+    std::memset(host, 0, plan.input_bytes);
+    using Instance = HIPAccel::CodegenInstance;
+    HIPAccel::CodegenMetadata metadata{};
+    const HIPPrimitive *last = nullptr;
+    hiprtGeometry geometry = nullptr;
+    for (size_t i = 0u; i < count; ++i) {
+        const auto &src = instances[i];
+        if (src.primitive == 0u || src.primitive == invalid_resource_handle ||
+            src.vis_mask > Instance::visibility_mask_bits || src.user_id >= (1u << 24u)) { return {}; }
+        auto primitive = reinterpret_cast<const HIPPrimitive *>(src.primitive);
+        if (primitive != last) {
+            if (!primitive->is_static_triangle_mesh()) { return {}; }
+            auto mesh = static_cast<const HIPMesh *>(primitive);
+            if (mesh->hiprt_context() != ctx || !mesh->is_built()) { return {}; }
+            geometry = mesh->handle();
+            last = primitive;
+        }
+        meshes[i].type = hiprtInstanceTypeGeometry;
+        meshes[i].geometry = geometry;
+        for (auto v : src.affine) {
+            if (!std::isfinite(v)) { return {}; }
+        }
+        std::memcpy(frames[i].matrix, src.affine, sizeof(src.affine));
+        masks[i] = src.vis_mask;
+        if (src.flags & Accel::Modification::flag_opaque_on) {
+            metadata.opacity_may_be_present = 1u;
+            masks[i] |= Instance::packed_visibility_opaque_bit;
+        }
+    }
+
+    // HIPRT uses part of the output allocation for atomics during sorting
+    // and refit. Build one bank in its native pool, never in PCIe memory.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const auto options = static_build_options();
+    if (hipMalloc(&resources.workspace, plan.workspace) != hipSuccess ||
+        hiprtCreateScene(ctx, input, options, resources.scene) != hiprtSuccess) { return {}; }
+    resources.pending = true;
+    if (hiprtBuildScene(ctx, hiprtBuildOperationBuild, input, options, resources.workspace,
+                        resources.stream, resources.scene) != hiprtSuccess ||
+        !resources.finish()) { return {}; }
+    _device->notify_hiprt_build_completed();
+
+    hiprt::SceneHeader header{};
+    if (hipMemcpy(&header, resources.scene, sizeof(header), hipMemcpyDeviceToHost) != hipSuccess ||
+        header.m_primCount != count || header.m_referenceCount != count ||
+        header.m_primNodeCount != count || header.m_frameCount != count ||
+        header.m_frameStorageType != hiprt::FrameStorageTypeInternal ||
+        (header.m_rtip != 0u && header.m_rtip != 11u && header.m_rtip != 20u && header.m_rtip != 31u)) { return {}; }
+    const bool wide = header.m_rtip >= 31u;
+    const auto max_boxes = hiprt::getMaxBoxNodeCount(input, header.m_rtip, count);
+    const StaticSceneLayout source{count, max_boxes, wide};
+    const auto base = reinterpret_cast<uintptr_t>(resources.scene);
+    if (!header.m_boxNodeCount || header.m_boxNodeCount > max_boxes ||
+        header.m_size != source.bytes || header.m_size > plan.scene_bytes ||
+        reinterpret_cast<uintptr_t>(header.m_boxNodes) != base + source.boxes ||
+        reinterpret_cast<uintptr_t>(header.m_primNodes) != base + source.primitives ||
+        reinterpret_cast<uintptr_t>(header.m_instances) != base + source.instances ||
+        reinterpret_cast<uintptr_t>(header.m_frames) != base + source.frames) { return {}; }
+
+    const StaticSceneLayout compact{count, header.m_boxNodeCount, wide};
+    const auto bytes = compact.mapped_bytes(count);
+    if (bytes > plan.host_bytes) { return {}; }
+    if (bytes <= local_cap) {
+        auto status = hipMalloc(&resources.local, bytes);
+        if (status == hipErrorOutOfMemory) {
+            static_cast<void>(hipGetLastError());
+            resources.local = nullptr;
+        } else if (status != hipSuccess) { return {}; }
+    }
+    const bool local = resources.local != nullptr;
+    // Reuse the mapped destination as CPU staging for host-authored
+    // instance metadata. A local TLAS never sends its nodes over PCIe.
+    const auto metadata_bytes = bytes - compact.bytes;
+    if (!resources.result.allocate(local ? metadata_bytes : bytes)) { return {}; }
+    auto mapped = static_cast<std::byte *>(resources.result.host);
+    auto gpu = static_cast<std::byte *>(local ? resources.local : resources.result.device);
+    auto target = local ? gpu : mapped;
+    auto copy_kind = local ? hipMemcpyDeviceToDevice : hipMemcpyDeviceToHost;
+    // The box array shrinks. Other arrays retain their order and relative
+    // offsets, so the tail can be transferred in one copy.
+    resources.pending = true;
+    if (hipMemcpyAsync(target + compact.boxes, header.m_boxNodes, compact.primitives - compact.boxes,
+                       copy_kind, resources.stream) != hipSuccess ||
+        hipMemcpyAsync(target + compact.primitives, header.m_primNodes, compact.bytes - compact.primitives,
+                       copy_kind, resources.stream) != hipSuccess ||
+        !resources.finish()) { return {}; }
+    header.m_boxNodes = gpu + compact.boxes;
+    header.m_primNodes = gpu + compact.primitives;
+    header.m_instances = reinterpret_cast<hiprt::Instance *>(gpu + compact.instances);
+    header.m_frames = gpu + compact.frames;
+    header.m_size = compact.bytes;
+
+    // Native HIP ray queries inspect the opacity certificate and can also
+    // read per-instance flags. Keep the complete existing shader ABI valid.
+    auto offset = compact.bytes + sizeof(HIPAccel::CodegenMetadata);
+    auto metadata_dst = local ? mapped : mapped + compact.bytes;
+    std::memcpy(metadata_dst, &metadata, sizeof(metadata));
+    auto entries = reinterpret_cast<Instance *>(metadata_dst + sizeof(metadata));
+    for (size_t i = 0u; i < count; ++i) {
+        auto &entry = entries[i];
+        std::memcpy(entry.affine, instances[i].affine, sizeof(entry.affine));
+        entry.user_id = instances[i].user_id;
+        entry.sbt_offset = static_cast<uint32_t>(HIPPrimitive::Kind::TRIANGLE);
+        entry.visibility_mask = masks[i];
+        entry.flags = (masks[i] & Instance::packed_visibility_opaque_bit) ? Instance::flag_opaque : 0u;
+        entry.mesh_handle = reinterpret_cast<uint64_t>(meshes[i].geometry);
+        entry.motion_data = 0u;
+    }
+    if (local) {
+        // Both copies complete before the host header and staging are released.
+        if (hipMemcpy(gpu, &header, sizeof(header), hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(gpu + compact.bytes, metadata_dst, metadata_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            return {};
+        }
+        accel._static_device_storage = std::exchange(resources.local, nullptr);
+    } else {
+        std::memcpy(mapped, &header, sizeof(header));
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        accel._static_host_storage = std::exchange(resources.result.host, nullptr);
+    }
+    accel._scene = reinterpret_cast<hiprtScene>(gpu);
+    accel._instance_buffer = reinterpret_cast<hipDeviceptr_t>(gpu + offset);
+    accel._instance_count = accel._scene_instance_count = count;
+    return {.host_bytes = local ? 0u : bytes, .local_bytes = local ? bytes : 0u};
 }
 
 }// namespace luisa::compute::hip

@@ -105,15 +105,30 @@ if (LUISA_COMPUTE_HIP_LINKED_LLVM)
     file(GLOB_RECURSE _hiprt_wrapper_dependencies CONFIGURE_DEPENDS
             "${HIPRT_SOURCE_DIR}/hiprt/*.h"
             "${HIPRT_SOURCE_DIR}/hiprt/*.inl")
-    # hip_codegen_llvm_impl.cpp dispatches among these wrappers at runtime and
-    # directly references every embedded symbol. They must therefore all be
-    # linked into the backend even when HIPRT_GPU_ARCHS restricts the HIPRT
-    # bitcode/fat-binary build to the GPU installed on the build machine. Keep
-    # this list in sync with the includes and switch in hip_codegen_llvm_impl.cpp.
-    set(_hip_wrapper_archs gfx1030 gfx1100 gfx1200 gfx1201)
+    # Build traversal for the same processors as the HIPRT builder. Compile
+    # one wrapper per base architecture, just as HIPDevice strips the feature
+    # suffix from gcnArchName before asking LLVM for the target processor.
+    set(_hip_wrapper_archs "")
+    foreach (_target IN LISTS _hiprt_gpu_archs)
+        string(STRIP "${_target}" _target)
+        if (_target STREQUAL "")
+            continue()
+        endif ()
+        string(REGEX REPLACE ":.*$" "" _arch "${_target}")
+        if (NOT _arch MATCHES "^gfx[0-9a-zA-Z_-]+$")
+            message(FATAL_ERROR "Invalid HIPRT processor: ${_target}")
+        endif ()
+        list(APPEND _hip_wrapper_archs "${_arch}")
+    endforeach ()
+    list(REMOVE_DUPLICATES _hip_wrapper_archs)
+    if (NOT _hip_wrapper_archs)
+        message(FATAL_ERROR "HIPRT_GPU_ARCHS contains no AMDGPU processors")
+    endif ()
+    set(_wrapper_includes "")
+    set(_wrapper_entries "")
 
     # Per-arch wrapper compilation and embedding
-    set(_wrapper_bc_dir "${CMAKE_CURRENT_LIST_DIR}")
+    set(_wrapper_bc_dir "${CMAKE_CURRENT_BINARY_DIR}")
     set(_wrapper_all_bcs "")
     set(_wrapper_all_embedded_sources "")
 
@@ -121,6 +136,10 @@ if (LUISA_COMPUTE_HIP_LINKED_LLVM)
         set(_wrapper_bc "${_wrapper_bc_dir}/hiprt_wrapper_${_arch}.bc")
         set(_wrapper_cpp "${_wrapper_bc_dir}/hiprt_wrapper_${_arch}_embedded.cpp")
         set(_wrapper_h "${_wrapper_bc_dir}/hiprt_wrapper_${_arch}_embedded.h")
+        string(REPLACE "-" "_" _symbol_arch "${_arch}")
+        set(_symbol "luisa_compute_hip_hiprt_wrapper_${_symbol_arch}")
+        string(APPEND _wrapper_includes "#include \"hiprt_wrapper_${_arch}_embedded.h\"\n")
+        string(APPEND _wrapper_entries "    {\"${_arch}\", ${_symbol}, &${_symbol}_size},\n")
 
         # Compile wrapper for this arch
         add_custom_command(
@@ -154,6 +173,26 @@ if (LUISA_COMPUTE_HIP_LINKED_LLVM)
         list(APPEND _wrapper_all_embedded_sources "${_wrapper_cpp}" "${_wrapper_h}")
     endforeach ()
 
+    file(GENERATE OUTPUT "${_wrapper_bc_dir}/hiprt_wrapper_table.h"
+            CONTENT "#pragma once
+#include <string_view>
+${_wrapper_includes}
+namespace luisa::compute::hip {
+struct HIPRTWrapper {
+    std::string_view arch;
+    const unsigned char *data;
+    const unsigned long long *size;
+};
+inline constexpr HIPRTWrapper hiprt_wrappers[] = {
+${_wrapper_entries}};
+inline const HIPRTWrapper *find_hiprt_wrapper(std::string_view arch) noexcept {
+    for (auto &&entry : hiprt_wrappers) {
+        if (entry.arch == arch) { return &entry; }
+    }
+    return nullptr;
+}
+}
+")
     add_custom_target(luisa-compute-backend-hip-embed-wrapper
             DEPENDS ${_wrapper_all_bcs} ${_wrapper_all_embedded_sources})
     add_dependencies(luisa-compute-backend-hip luisa-compute-backend-hip-embed-wrapper)

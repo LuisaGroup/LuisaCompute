@@ -2129,6 +2129,158 @@ void test_hip_ray_query_mixed_box_leaf_short_stack(Device &device) {
     }
 }
 
+void test_hip_ray_query_nested_short_stack(Device &device) {
+    if (device.backend_name() != "hip") { return; }
+
+    // Each ray crosses all the TLAS boxes. Entering a BLAS adds another
+    // overlapping frontier while the deferred TLAS siblings are still live.
+    // Every triangle box straddles the axis but only three triangles per
+    // instance contain it. All tests stay well away from triangle edges.
+    constexpr auto instance_count = 2048u;
+    constexpr auto layer_count = 512u;
+    constexpr auto ray_count = 65u;
+    constexpr std::array layers{32u, 256u, 480u};
+    auto local_z = [](uint mesh, uint layer) {
+        return static_cast<float>(layer + 2u * mesh) / 512.0f;
+    };
+    auto offset = [](uint i) {
+        return static_cast<float>((149u * i) % instance_count) / 4096.0f;
+    };
+    std::vector<float3> vertices;
+    std::vector<Triangle> triangles;
+    for (auto m = 0u; m < 2u; ++m) {
+        for (auto j = 0u; j < layer_count; ++j) {
+            auto z = local_z(m, j);
+            auto crosses = j == layers[0] || j == layers[1] || j == layers[2];
+            vertices.emplace_back(make_float3(-2.0f, -2.0f, z));
+            vertices.emplace_back(make_float3(1.0f, -2.0f, z));
+            vertices.emplace_back(make_float3(crosses ? 0.0f : -2.0f, 1.0f, z));
+            if (m == 0u) { triangles.emplace_back(j * 3u, j * 3u + 1u, j * 3u + 2u); }
+        }
+    }
+    auto stream = device.create_stream();
+    auto vb = device.create_buffer<float3>(vertices.size());
+    auto ib = device.create_buffer<Triangle>(triangles.size());
+    constexpr auto vertex_count = layer_count * 3u;
+    AccelOption option{};
+    option.hint = AccelOption::UsageHint::FAST_BUILD;
+    auto mesh_a = device.create_mesh(vb.view(0u, vertex_count), ib, option);
+    auto mesh_b = device.create_mesh(vb.view(vertex_count, vertex_count), ib, option);
+    auto accel = device.create_accel(option);
+    for (auto i = 0u; i < instance_count; ++i) {
+        auto x = static_cast<float>(i % 17u) / 256.0f;
+        auto y = static_cast<float>(i % 13u) / 256.0f;
+        auto transform = translation(x, y, offset(i)) *
+                         scaling(1.0f, 1.0f + y, 1.0f);
+        accel.emplace_back(i % 2u == 0u ? mesh_a : mesh_b,
+                           transform, 0xffu, false);
+    }
+
+    // Each query accepts two instances, skipping their middle layer. Reverse
+    // direction on alternate lanes and reject everything on the last lane.
+    Kernel1D trace = [](AccelVar scene, BufferUInt4 result, BufferFloat distance) noexcept {
+        auto lane = dispatch_id().x;
+        auto start = ite(lane == ray_count - 1u, ~0u, (lane * 53u) % (instance_count / 2u));
+        auto forward = (lane & 1u) == 0u;
+        auto ray = make_ray(make_float3(0.0f, 0.0f, ite(forward, -1.0f, 2.0f)),
+                            make_float3(0.0f, 0.0f, ite(forward, 1.0f, -1.0f)), 0.0f, 4.0f);
+        auto filter = [&](SurfaceCandidate &candidate) noexcept {
+            auto h = candidate.hit();
+            $if (((h->inst >> 1u) == start) & (h->prim != 256u)) {
+                candidate.commit();
+            };
+        };
+        auto nearest = scene.traverse(ray, {}).on_surface_candidate(filter).trace();
+        auto any = scene.traverse_any(ray, {}).on_surface_candidate(filter).trace();
+        result.write(lane, make_uint4(nearest->hit_type, nearest->inst,
+                                      nearest->prim, any->hit_type));
+        distance.write(lane, nearest->distance());
+    };
+
+    // Count each (instance, primitive) separately, so one dropped callback
+    // cannot be hidden by replay of a different callback. The runtime target
+    // keeps this a commit-capable query while allowing a full traversal.
+    Kernel1D enumerate = [=](AccelVar scene, BufferUInt visits,
+                             BufferUInt total, UInt target) noexcept {
+        auto ray = make_ray(make_float3(0.0f, 0.0f, -1.0f),
+                            make_float3(0.0f, 0.0f, 1.0f), 0.0f, 4.0f);
+        UInt count = 0u;
+        auto hit = scene.traverse(ray, {})
+                       .on_surface_candidate([&](SurfaceCandidate &candidate) noexcept {
+                           auto h = candidate.hit();
+                           auto key = h->inst * layer_count + h->prim;
+                           visits.write(key, visits.read(key) + 1u);
+                           count += 1u;
+                           $if (h->inst == target) { candidate.commit(); };
+                       })
+                       .trace();
+        total.write(0u, count);
+        total.write(1u, hit->hit_type);
+    };
+    auto query_shader = device.compile(trace);
+    auto visit_shader = device.compile(enumerate);
+    auto results = device.create_buffer<uint4>(ray_count);
+    auto distances = device.create_buffer<float>(ray_count);
+    auto visits = device.create_buffer<uint>(instance_count * layer_count);
+    auto totals = device.create_buffer<uint>(2u);
+    std::array<uint4, ray_count> host_results{};
+    std::array<float, ray_count> host_distances{};
+    std::array<uint, 2u> host_totals{};
+    std::vector<uint> host_visits(instance_count * layer_count, 0u);
+    stream << vb.copy_from(luisa::span{vertices})
+           << ib.copy_from(luisa::span{triangles})
+           << mesh_a.build() << mesh_b.build() << accel.build()
+           << visits.copy_from(luisa::span{host_visits})
+           << query_shader(accel, results, distances).dispatch(ray_count)
+           << visit_shader(accel, visits, totals, ~0u).dispatch(1u)
+           << results.copy_to(luisa::span{host_results})
+           << distances.copy_to(luisa::span{host_distances})
+           << totals.copy_to(luisa::span{host_totals})
+           << visits.copy_to(luisa::span{host_visits})
+           << synchronize();
+
+    constexpr auto surface = static_cast<uint>(HitType::Surface);
+    constexpr auto miss = static_cast<uint>(HitType::Miss);
+    for (auto lane = 0u; lane < ray_count; ++lane) {
+        auto best = 4.0f;
+        auto best_i = ~0u;
+        auto best_j = ~0u;
+        for (auto i = 0u; i < instance_count; ++i) {
+            if (lane == ray_count - 1u || i / 2u != (lane * 53u) % (instance_count / 2u)) { continue; }
+            for (auto j : layers) {
+                if (j == 256u) { continue; }
+                auto z = offset(i) + local_z(i % 2u, j);
+                auto t = lane % 2u == 0u ? z + 1.0f : 2.0f - z;
+                if (t < best) {
+                    best = t;
+                    best_i = i;
+                    best_j = j;
+                }
+            }
+        }
+        auto r = host_results[lane];
+        auto kind = best_i == ~0u ? miss : surface;
+        expect(r.x == kind && r.w == kind &&
+               (kind == miss || (r.y == best_i && r.z == best_j &&
+                                 std::abs(host_distances[lane] - best) < 1e-5f)))
+            << luisa::format("ray {} got ({}, {}, {}, {}, t={}), expected ({}, {}, {}, {}, t={})",
+                             lane, r.x, r.y, r.z, r.w, host_distances[lane],
+                             kind, best_i, best_j, kind, best);
+    }
+    auto incorrect = 0u;
+    for (auto i = 0u; i < instance_count; ++i) {
+        for (auto j : layers) {
+            incorrect += host_visits[i * layer_count + j] != 1u;
+        }
+    }
+    expect(host_totals[0] == instance_count * layers.size() &&
+           host_totals[1] == miss && incorrect == 0u)
+        << luisa::format("expected {} callbacks, got {}, {} missing or repeated keys",
+                         instance_count * layers.size(), host_totals[0], incorrect);
+    LUISA_INFO("HIP nested short-stack checked {} rays and {} candidate keys.",
+               ray_count, instance_count * layers.size());
+}
+
 void test_hip_ray_query_large_mixed_dispatch(Device &device) {
     if (device.backend_name() != "hip") {
         LUISA_INFO(
@@ -2290,6 +2442,9 @@ int main(int argc, char *argv[]) {
     };
     "HIP ray-query mixed box-leaf short-stack is exact"_test = [&] {
         test_hip_ray_query_mixed_box_leaf_short_stack(dc->device);
+    };
+    "HIP ray-query nested short-stack is exact"_test = [&] {
+        test_hip_ray_query_nested_short_stack(dc->device);
     };
     "HIP ray-query large mixed dispatch is exact"_test = [&] {
         test_hip_ray_query_large_mixed_dispatch(dc->device);

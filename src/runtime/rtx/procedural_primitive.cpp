@@ -1,7 +1,16 @@
 #include <luisa/core/logging.h>
 #include <luisa/runtime/rtx/procedural_primitive.h>
+#include "accel_build_interface.h"
 
 namespace luisa::compute {
+
+PrimitiveStorageInfo ProceduralPrimitive::storage_info() const noexcept {
+    _check_is_valid();
+    if (auto *builder = static_cast<AccelBuildInterface *>(device()->extension(AccelBuildInterface::name))) {
+        return builder->query_primitive_storage(handle());
+    }
+    return {};
+}
 
 ProceduralPrimitive::ProceduralPrimitive(DeviceInterface *device,
                                          BufferView<AABB> aabb,

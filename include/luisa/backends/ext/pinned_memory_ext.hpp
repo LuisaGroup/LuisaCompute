@@ -57,7 +57,8 @@ public:
         return std::pair{std::move(buffer), std::move(view)};
     }
 
-    // Allocate a pinned memory buffer on host
+    // Allocate a pinned memory buffer on host. Check the returned buffer
+    // before use when a backend reports a recoverable allocation failure.
     // Note: the host accessible pointer can be obtained by
     //  calling Buffer::native_handle().
     template<typename T>
@@ -65,6 +66,7 @@ public:
                                               PinnedMemoryOption option = {}) noexcept {
         auto elem_type = Type::of<T>();
         auto info = _allocate_pinned_memory(elem_type, elem_count, option);
+        if (!info.valid()) { return Buffer<T>{}; }
         return Buffer<T>{device(), info};
     }
     virtual ~PinnedMemoryExt() = default;

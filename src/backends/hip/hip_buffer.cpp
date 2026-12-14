@@ -50,12 +50,24 @@ HIPBuffer *HIPBuffer::create_host_buffer(size_t size_bytes, bool write_combined)
     auto buffer = luisa::new_with_allocator<HIPBuffer>();
     auto flags = static_cast<unsigned int>(hipHostMallocMapped);
     if (write_combined) { flags |= hipHostMallocWriteCombined; }
-    LUISA_CHECK_HIP(hipHostMalloc(&buffer->_host_ptr, size_bytes, flags));
-    LUISA_CHECK_HIP(hipHostGetDevicePointer(
-        reinterpret_cast<void **>(&buffer->_device_ptr),
-        buffer->_host_ptr, 0u));
+    auto status = hipHostMalloc(&buffer->_host_ptr, size_bytes, flags);
+    if (status == hipSuccess) {
+        buffer->_ownership = Ownership::HOST_ALLOCATION;
+        status = hipHostGetDevicePointer(
+            reinterpret_cast<void **>(&buffer->_device_ptr), buffer->_host_ptr, 0u);
+    }
+    if (status != hipSuccess) {
+        // Only a resource limit can be retried with unpinned storage. Preserve
+        // normal error reporting for invalid arguments and device failures.
+        HIPBuffer::destroy(buffer);
+        if (status == hipErrorOutOfMemory) {
+            static_cast<void>(hipGetLastError());
+            LUISA_WARNING_WITH_LOCATION("Unable to pin {} bytes of host memory.", size_bytes);
+            return nullptr;
+        }
+        LUISA_CHECK_HIP(status);
+    }
     buffer->_size_bytes = size_bytes;
-    buffer->_ownership = Ownership::HOST_ALLOCATION;
     return buffer;
 }
 

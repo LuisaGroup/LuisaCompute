@@ -33,7 +33,7 @@ if (hip_FOUND)
             hip_swapchain.cpp hip_swapchain.h
             hip_texture.cpp hip_texture.h
     )
-    luisa_compute_add_backend(hip SOURCES ${LUISA_HIP_SOURCES})
+    luisa_compute_add_backend(hip MODEL GPU SOURCES ${LUISA_HIP_SOURCES})
 
     target_link_libraries(luisa-compute-backend-hip PRIVATE
             luisa-compute-ast

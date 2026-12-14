@@ -5,6 +5,7 @@
 #include <luisa/core/stl/hash.h>
 #include <luisa/core/stl/vector.h>
 #include <luisa/core/stl/filesystem.h>
+#include <luisa/runtime/rhi/device_execution_info.h>
 
 namespace luisa {
 class DynamicModule;
@@ -71,8 +72,14 @@ public:
     // Create a beackend device with validation mode determined by environment variable `LUISA_ENABLE_VALIDATION`
     [[nodiscard]] Device create_device(luisa::string_view backend_name,
                                        const DeviceConfig *settings = nullptr) noexcept;
-    // installed backends automatically detacted
-    // The compiled backends' name is returned
+    /// Enumerate linked and on-disk plugins without loading them or changing
+    /// module search paths. Returns an empty list for invalid directories.
+    [[nodiscard]] static luisa::vector<luisa::string> discover_backends(
+        const luisa::filesystem::path &runtime_dir) noexcept;
+    /// Build metadata only. External plugins without a declaration are UNKNOWN.
+    [[nodiscard]] static DeviceExecutionInfo::Model backend_execution_model(
+        luisa::string_view backend_name) noexcept;
+    /// Discovered backend names in alphabetical order.
     [[nodiscard]] luisa::span<const luisa::string> installed_backends() const noexcept;
     // choose one backend randomly when multiple installed backends compiled
     // program panic when no installed backends compiled

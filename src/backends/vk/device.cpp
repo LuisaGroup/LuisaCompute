@@ -1,3 +1,4 @@
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include "device.h"
 #include "device_feature_plan.h"
 #include "float_atomic_policy.h"
@@ -25,6 +26,7 @@
 #endif
 #include "native_shader_ext.h"
 #include "vk_accel_archive_ext.h"
+#include "vk_accel_builder.h"
 #ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/hlsl_codegen.h"
 #endif
@@ -34,6 +36,7 @@
 #include "../common/shader_abi/binding_to_arg.h"
 #include "../common/shader_abi/type_md5.h"
 #include <luisa/runtime/context.h>
+#include <luisa/runtime/rhi/device_memory_info.h>
 #ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/shader_compiler.h"
 #endif
@@ -93,7 +96,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#if defined(_WIN32)
+#include "../common/device_memory_info_win32.h"
+#endif
 
 namespace lc::vk {
 using namespace std::string_literals;
@@ -1170,9 +1177,11 @@ Device::Device(Context &&ctx_arg, DeviceConfig const *configs)
     _pipeline_cache.create(this);
 
     {
-        constexpr auto dummy_word_count =
-            IndirectDispatchLayout::header_word_count +
-            IndirectDispatchLayout::record_word_count;
+        // The legacy HLSL traversal ABI also reserves an unused, read-only
+        // instance descriptor. Share one immutable zero record per device.
+        constexpr auto dummy_word_count = std::max<size_t>(
+            IndirectDispatchLayout::header_word_count + IndirectDispatchLayout::record_word_count,
+            sizeof(VkAccelerationStructureInstanceKHR) / sizeof(uint32_t));
         std::array<uint32_t, dummy_word_count> zero_words{};
         _indirect_dispatch_dummy = luisa::make_unique<UploadBuffer>(
             this, sizeof(zero_words));
@@ -1268,6 +1277,18 @@ if (_config_ext) {
         },
         [](DeviceExtension *ext) {
             delete static_cast<VkAccelArchiveExt *>(ext);
+        });
+    _exts.try_emplace(
+#ifdef LUISA_USE_SYSTEM_STL
+        luisa::string{AccelBuildInterface::name},
+#else
+        AccelBuildInterface::name,
+#endif
+        [](Device *device) -> DeviceExtension * {
+            return new VkAccelBuilder(device, device->_supports_memory_budget);
+        },
+        [](DeviceExtension *ext) {
+            delete static_cast<VkAccelBuilder *>(ext);
         });
 
 #ifdef LUISA_VULKAN_ENABLE_CUDA_INTEROP
@@ -1397,6 +1418,18 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
 
     // Store properties (including limits), features and memory properties of the physical device (so that examples can check against them)
     auto supported_ext = detail::supported_exts(physical_device);
+    _supports_memory_budget = supported_ext.find(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) != supported_ext.end();
+#if defined(_WIN32)
+    {
+        VkPhysicalDeviceIDProperties id{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 props{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+        vkGetPhysicalDeviceProperties2(physical_device, &props);
+        if (id.deviceLUIDValid && id.deviceNodeMask == 1u) {
+            static_assert(sizeof(_memory_adapter_luid) == sizeof(id.deviceLUID));
+            std::memcpy(&_memory_adapter_luid, id.deviceLUID, sizeof(_memory_adapter_luid));
+        }
+    }
+#endif
     VkPhysicalDeviceFeatures device_features{};
     vkGetPhysicalDeviceFeatures(physical_device, &device_features);
     auto storage_image_format_features =
@@ -4226,6 +4259,63 @@ bool Device::print_code() {
 }
 
 luisa::string Device::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::GPU,
+                         .independent_procedural_bounds = !use_fallback_rtx(),
+                         .instance_update_stride = use_fallback_rtx() ? 0u : 64u,
+                         .driver_pipeline_optimization = true,
+                         .timeline_active = _gpu_timeline != nullptr,
+                         .batch_copy_cmd = true}.encode();
+    }
+    if (property == luisa::compute::DeviceMemoryInfo::query_name) {
+        luisa::compute::DeviceMemoryInfo info;
+        const auto physical = physical_device();
+        if (!physical) { return info.encode(); }
+#if defined(_WIN32)
+        // DXGI reports process charges separately from Vulkan heap headroom.
+        if (_memory_adapter_luid) {
+            luisa::compute::detail::query_dxgi_memory(info, _memory_adapter_luid);
+        }
+#endif
+        if (!_supports_memory_budget) { return info.encode(); }
+
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mem{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                                              .pNext = &budget};
+        vkGetPhysicalDeviceMemoryProperties2(physical, &mem);
+        const auto &memory = mem.memoryProperties;
+        VkDeviceSize local_size = 0u, nonlocal_size = 0u;
+        for (uint32_t i = 0u; i < memory.memoryTypeCount; ++i) {
+            const auto &type = memory.memoryTypes[i];
+            const auto flags = type.propertyFlags;
+            if (flags & (VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) { continue; }
+            const auto h = type.heapIndex;
+            const auto &heap = memory.memoryHeaps[h];
+            const bool local = (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u;
+            if (local != ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u) ||
+                (!local && !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) { continue; }
+
+            // Select by immutable capacity and memory type order. Aliases of
+            // a heap count once, and changes in usage cannot switch the heap
+            // between two snapshots used for allocation accounting.
+            auto &size = local ? local_size : nonlocal_size;
+            if (heap.size <= size) { continue; }
+            size = heap.size;
+            const auto limit = std::min(heap.size, budget.heapBudget[h]);
+            (local ? info.free_bytes : info.nonlocal_free_bytes) =
+                limit - std::min(limit, budget.heapUsage[h]);
+            if (local) { info.total_bytes = heap.size; }
+#if !defined(_WIN32)
+            (local ? info.local_budget_bytes : info.nonlocal_budget_bytes) = budget.heapBudget[h];
+            (local ? info.local_usage_bytes : info.nonlocal_usage_bytes) = budget.heapUsage[h];
+#endif
+        }
+        info.discrete_host_mapping = properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                                     info.nonlocal_free_bytes.has_value() ? 1u : 0u;
+        return info.encode();
+    }
     // Plan P6.1: the 14 core Vulkan limits. Answered from the one capability
     // record captured at creation, which is also what
     // VulkanExtensionStatusExt::capability_status() reports, so a query answer and
@@ -4483,23 +4573,27 @@ if (property == "vk_descriptor_update_template_path") {
         // UINT64_MAX by max_timeline_semaphore_value_difference().
         return luisa::format("{}", max_timeline_semaphore_value_difference());
     }
-    if (property == "vk_timeline_active") {
+    // Older applications queried these capabilities using backend-specific keys.
+    if (property.starts_with("vk_timeline_") || property == "vk_batch_copy_cmd") {
+        property = property.substr(3u);
+    }
+    if (property == "timeline_active") {
         return _gpu_timeline ? "1" : "0";
     }
-    if (property == "vk_batch_copy_cmd") {
+    if (property == "batch_copy_cmd") {
         return "1";
     }
-    if (property == "vk_timeline_submit_seq") {
+    if (property == "timeline_submit_seq") {
         return _gpu_timeline ? luisa::format("{}", _gpu_timeline->last_submit_seq()) : "";
     }
-    if (property == "vk_timeline_flush") {
+    if (property == "timeline_flush") {
         if (_gpu_timeline) {
             _gpu_timeline->flush();
             return "1";
         }
         return "0";
     }
-    constexpr luisa::string_view mark_prefix{"vk_timeline_mark:"};
+    constexpr luisa::string_view mark_prefix{"timeline_mark:"};
     if (property.starts_with(mark_prefix)) {
         if (_gpu_timeline) {
             _gpu_timeline->add_marker(property.substr(mark_prefix.size()));
@@ -4507,7 +4601,7 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "";
     }
-    constexpr luisa::string_view label_prefix{"vk_timeline_label:"};
+    constexpr luisa::string_view label_prefix{"timeline_label:"};
     if (property.starts_with(label_prefix)) {
         if (_gpu_timeline) {
             auto rest = property.substr(label_prefix.size());
@@ -4531,7 +4625,9 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "0";
     }
-    constexpr luisa::string_view stream_enable_prefix{"vk_stream_timing_enable:"};
+    // Accept the original plugin-specific spelling as an alias.
+    if (property.starts_with("vk_stream_timing_")) { property = property.substr(3u); }
+    constexpr luisa::string_view stream_enable_prefix{"stream_timing_enable:"};
     if (property.starts_with(stream_enable_prefix)) {
         auto rest = property.substr(stream_enable_prefix.size());
         luisa::string handle_str{rest.data(), rest.size()};
@@ -4547,7 +4643,7 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "0";
     }
-    constexpr luisa::string_view stream_disable_prefix{"vk_stream_timing_disable:"};
+    constexpr luisa::string_view stream_disable_prefix{"stream_timing_disable:"};
     if (property.starts_with(stream_disable_prefix)) {
         auto rest = property.substr(stream_disable_prefix.size());
         luisa::string handle_str{rest.data(), rest.size()};
@@ -4563,7 +4659,7 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "0";
     }
-    constexpr luisa::string_view stream_read_prefix{"vk_stream_timing_read:"};
+    constexpr luisa::string_view stream_read_prefix{"stream_timing_read:"};
     if (property.starts_with(stream_read_prefix)) {
         auto rest = property.substr(stream_read_prefix.size());
         luisa::string handle_str{rest.data(), rest.size()};

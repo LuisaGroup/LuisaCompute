@@ -1,3 +1,4 @@
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include "device.h"
 #include <utility>
 #include "event.h"
@@ -491,9 +492,20 @@ Usage Device::shader_argument_usage(uint64_t handle, size_t index) noexcept {
 }
 // query
 luisa::string Device::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        if (auto info = Execution::decode(_native->query(property))) {
+            // The validation layer tracks the lifetime of build inputs.
+            info->independent_procedural_bounds = false;
+            return info->encode();
+        }
+        return {};
+    }
     return _native->query(property);
 }
 DeviceExtension *Device::extension(luisa::string_view name) noexcept {
+    // Do not bypass validation's BLAS lifetime tracking with a native build.
+    if (name.starts_with("luisa.accel.build.")) { return nullptr; }
     auto iter = exts.find(name);
     if (iter != exts.end()) return iter->second.get();
     return _native->extension(name);

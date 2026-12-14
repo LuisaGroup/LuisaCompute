@@ -9,6 +9,7 @@
 
 namespace luisa::compute {
 
+class Device;
 class Mesh;
 class Curve;
 class ProceduralPrimitive;
@@ -18,6 +19,27 @@ namespace detail {
 // for DSL
 class AccelExprProxy;
 }// namespace detail
+
+struct StaticAccelSizes {
+    // Upper bounds in bytes for host placement. Temporary storage is reused
+    // between synchronous builds. Include all device-visible driver inputs.
+    uint64_t host_bytes{};          // persistent, nonlocal
+    uint64_t local_bytes{};         // persistent, mandatory local
+    uint64_t scratch_bytes{};       // temporary, all heaps
+    uint64_t input_bytes{};         // temporary, all heaps, excluding command storage
+    uint64_t temporary_local_bytes{}; // local subset of scratch + input
+};
+
+struct AccelStorageInfo {
+    uint64_t host_bytes{}; // actual persistent storage charged to host
+    uint64_t local_bytes{}; // includes optional local promotion
+};
+
+struct DynamicAccelSizes {
+    uint64_t storage_bytes{};
+    uint64_t build_scratch_bytes{};
+    uint64_t update_scratch_bytes{};
+};
 
 // Accel is top-level acceleration structure(TLAS) for ray-tracing
 class LUISA_RUNTIME_API Accel final : public Resource {
@@ -31,6 +53,7 @@ private:
     luisa::unordered_map<size_t, Modification> _modifications;
     mutable luisa::spin_mutex _mtx;
     size_t _instance_count{};
+    luisa::shared_ptr<detail::AccelPlacement> _placement;
 
 private:
     friend class Device;
@@ -48,6 +71,18 @@ public:
     Accel &operator=(Accel const &rhs) noexcept;
     using Resource::operator bool;
     using Resource::release;
+
+    // Preflight an immutable TLAS before selecting AccelOption::storage.
+    // Zero indicates unavailable or unsupported. Keep the meshes alive at
+    // fixed BLAS addresses. Instance IDs are input offsets, user IDs 24 bits.
+    [[nodiscard]] static StaticAccelSizes query_static_sizes(
+        const Device &device, uint32_t count) noexcept;
+    [[nodiscard]] static DynamicAccelSizes query_dynamic_sizes(
+        const Device &device, uint32_t count, bool aabbs,
+        bool fast_trace, bool allow_update) noexcept;
+    // Check after submitting build() and synchronizing, before using an
+    // explicitly placed TLAS. An empty result means discard this target.
+    [[nodiscard]] AccelStorageInfo storage_info() const noexcept;
 
     // number of instances
     [[nodiscard]] size_t size() const noexcept;

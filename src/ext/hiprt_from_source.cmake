@@ -59,6 +59,21 @@ message(STATUS "[HIPRT from source] HIP SDK version: ${HIP_VERSION_STR} (num=${H
 set(_hiprt_generated_dir "${CMAKE_CURRENT_BINARY_DIR}/hiprt_generated")
 file(MAKE_DIRECTORY "${_hiprt_generated_dir}/hiprt")
 
+# Compare text with the same newline normalization as file(READ) of the
+# source templates. On Windows file(WRITE) emits CRLF, so hashing the raw
+# destination and the LF string would invalidate the HIPRT fatbin each time.
+function(_hiprt_write_overlay_if_changed _dst _content)
+    if(EXISTS "${_dst}")
+        file(READ "${_dst}" _previous)
+        if(_previous STREQUAL _content)
+            return()
+        endif()
+    endif()
+    get_filename_component(_dst_dir "${_dst}" DIRECTORY)
+    file(MAKE_DIRECTORY "${_dst_dir}")
+    file(WRITE "${_dst}" "${_content}")
+endfunction()
+
 # We need to generate into a separate dir so we don't pollute the source tree.
 # The generated headers will be in ${_hiprt_generated_dir}/hiprt/hiprt.h etc.
 foreach(_template hiprt.h hiprtew.h)
@@ -70,28 +85,13 @@ foreach(_template hiprt.h hiprtew.h)
     string(REPLACE "@HIPRT_VERSION_STR@" "\"${HIPRT_VERSION_STR}\"" _template_content "${_template_content}")
     string(REPLACE "@HIPRT_API_VERSION@" "${HIPRT_API_VERSION}" _template_content "${_template_content}")
     string(REPLACE "@HIP_VERSION_STR@" "\"${HIP_VERSION_STR}\"" _template_content "${_template_content}")
-    file(WRITE "${_hiprt_generated_dir}/hiprt/${_template}" "${_template_content}")
+    _hiprt_write_overlay_if_changed("${_hiprt_generated_dir}/hiprt/${_template}" "${_template_content}")
     message(STATUS "[HIPRT from source] Generated ${_template}")
 endforeach()
 
 # ---------------------------------------------------------------------------
 # Generate a compatibility overlay rather than mutating the HIPRT submodule.
 # New hipcc supplies device placement new even when emitting LLVM bitcode.
-function(_hiprt_write_overlay_if_changed _dst _content)
-    set(_needs_write TRUE)
-    if(EXISTS "${_dst}")
-        file(SHA256 "${_dst}" _old_hash)
-        string(SHA256 _new_hash "${_content}")
-        if(_old_hash STREQUAL _new_hash)
-            set(_needs_write FALSE)
-        endif()
-    endif()
-    if(_needs_write)
-        get_filename_component(_dst_dir "${_dst}" DIRECTORY)
-        file(MAKE_DIRECTORY "${_dst_dir}")
-        file(WRITE "${_dst}" "${_content}")
-    endif()
-endfunction()
 
 file(READ "${HIPRT_SOURCE_DIR}/hiprt/impl/hiprt_device_impl.h" _hiprt_device_impl)
 string(REPLACE

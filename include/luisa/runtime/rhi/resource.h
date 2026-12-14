@@ -127,6 +127,14 @@ struct AccelOption {
         FAST_TRACE,// build with best quality
         FAST_BUILD // optimize for frequent rebuild
     };
+    // Explicit placement is for a build-once triangle TLAS with fixed BLAS
+    // addresses. Use only for traversal; no instance-buffer reads or updates.
+    // PREFER_DEVICE allows nonlocal placement if a local allocation is unsafe.
+    enum struct Storage : uint8_t {
+        DEFAULT,
+        HOST,
+        PREFER_DEVICE
+    };
     enum struct MotionMode : uint8_t {
         MATRIX,
         SRT,
@@ -152,6 +160,7 @@ struct AccelOption {
 
     // motion blur
     Motion motion;
+    Storage storage{Storage::DEFAULT};
 };
 
 using AccelUsageHint = AccelOption::UsageHint;
@@ -476,9 +485,11 @@ struct hash<compute::AccelOption> {
         constexpr auto hint_shift = 0u;
         constexpr auto allow_compaction_shift = 8u;
         constexpr auto allow_update_shift = 9u;
+        constexpr auto storage_shift = 10u;
         return hash_value((static_cast<uint>(option.hint) << hint_shift) |
                               (static_cast<uint>(option.allow_compaction) << allow_compaction_shift) |
-                              (static_cast<uint>(option.allow_update) << allow_update_shift),
+                              (static_cast<uint>(option.allow_update) << allow_update_shift) |
+                              (static_cast<uint>(option.storage) << storage_shift),
                           seed);
     }
 };

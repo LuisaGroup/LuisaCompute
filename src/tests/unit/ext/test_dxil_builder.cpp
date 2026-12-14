@@ -26,7 +26,7 @@
 //  15  builder_regressions - precise-on-constant is a no-op, fused FMad
 // constant folding, zero-filled hoisted constant
 // arrays, a conditional self-loop, and inline-ray-query
-// constant origin/direction operands
+// constant origin/direction operands and block order
 //
 // The translation unit only includes public headers: no LLVM, DXC or Win32
 // header is visible, and the whole file stays inside the project's no-throw
@@ -2468,7 +2468,8 @@ constexpr uint64_t kAllResourcesBoundFlag = 0x100u;
 // `CandidateObjectRayDirection`.
 [[nodiscard]] BuildResult build_inline_ray_query_shader(OptLevel opt_level,
                                                        bool read_object_origin,
-                                                       bool read_object_direction) noexcept {
+                                                       bool read_object_direction,
+                                                       bool forward_reference = false) noexcept {
     Builder builder{ShaderModel::cs(6u, 5u), "inline_ray_query"};
     BlockId entry{};
     auto function = add_entry_function(builder, "main", entry);
@@ -2490,6 +2491,16 @@ constexpr uint64_t kAllResourcesBoundFlag = 0x100u;
     auto mask = builder.make_int_constant(32u, 0xffu);
     auto zero = builder.make_float_constant(0.0f);
     auto one = builder.make_float_constant(1.0f);
+    BlockId candidate{}, done{};
+    if (forward_reference) {
+        // Deliberately append the defining block after the block using the
+        // handle. Two data-dependent branches keep the blocks distinct.
+        candidate = builder.make_block(function, "candidate");
+        auto allocate = builder.make_block(function, "allocate");
+        done = builder.make_block(function, "done");
+        builder.create_cond_branch(builder.create_cmp(CmpPred::ICmpNE, tid, flags), allocate, done);
+        builder.set_build_point(allocate);
+    }
     auto query = builder.create_dxil_op(
         DxilOpCode::AllocateRayQuery, TypeId{},
         span_of(std::array<ValueId, 1u>{flags}));
@@ -2500,6 +2511,12 @@ constexpr uint64_t kAllResourcesBoundFlag = 0x100u;
                                    one};            // t_max
     builder.create_dxil_op(DxilOpCode::RayQuery_TraceRayInline, TypeId{},
                            span_of(trace));
+    if (forward_reference) {
+        auto proceed = builder.create_dxil_op(DxilOpCode::RayQuery_Proceed, builder.make_bool_type(),
+                                              span_of(std::array<ValueId, 1u>{query}));
+        builder.create_cond_branch(proceed, candidate, done);
+        builder.set_build_point(candidate);
+    }
     auto sum = zero;
     auto accumulate = [&](DxilOpCode op) noexcept {
         for (auto lane = 0u; lane < 3u; ++lane) {
@@ -2521,6 +2538,10 @@ constexpr uint64_t kAllResourcesBoundFlag = 0x100u;
         output_handle, tid, ValueId{},
         std::array<ValueId, 4u>{bits, ValueId{}, ValueId{}, ValueId{}},
         0x1u, 4u, i32);
+    if (forward_reference) {
+        builder.create_branch(done);
+        builder.set_build_point(done);
+    }
     builder.create_return();
     builder.set_entry_function(function, "main");
     builder.set_compute_props(64u, 1u, 1u);
@@ -2688,6 +2709,24 @@ void register_builder_regressions() {
             auto text = text_of(disassembly);
             expect(!contains(text, "infloop"))
                 << "the fold must be declined instead of synthesizing an exitless loop";
+        }
+    };
+
+    "inline_ray_query_allocation_precedes_cross_block_use"_test = [] {
+        for (auto level : {OptLevel::O0, OptLevel::O3}) {
+            auto result = build_inline_ray_query_shader(level, true, false, true);
+            expect(result.ok()) << result.diagnostics.format_all().c_str();
+            if (!result.ok()) { continue; }
+            auto disassembly = Builder::disassemble(result.container_bytes);
+            expect(disassembly.ok()) << disassembly.diagnostics.format_all().c_str();
+            if (!disassembly.ok()) { continue; }
+            auto text = text_of(disassembly);
+            auto alloc = text.find("call i32 @dx.op.allocateRayQuery(");
+            auto proceed = text.find("call i1 @dx.op.rayQuery_Proceed.");
+            auto branch = text.find("br i1 ", proceed);
+            auto use = text.find("call float @dx.op.rayQuery_StateVector.");
+            expect(alloc < proceed && proceed < branch && branch < use && use != text.npos)
+                << "the emitted ray-query handle must precede its candidate-block use";
         }
     };
 

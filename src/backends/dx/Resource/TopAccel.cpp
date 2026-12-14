@@ -144,6 +144,7 @@ void TopAccel::PreProcessInst(
     CommandBufferBuilder &builder,
     uint64 size,
     vstd::span<AccelBuildCommand::Modification const> const &modifications) {
+    LUISA_ASSERT(!traversalOnly, "Static TLAS does not support instance updates.");
     auto &&input = topLevelBuildDesc.Inputs;
     if (input.NumDescs != size) update = false;
     input.NumDescs = size;
@@ -260,6 +261,7 @@ size_t TopAccel::PreProcess(
     uint64 size,
     vstd::span<AccelBuildCommand::Modification const> const &modifications,
     bool update) {
+    LUISA_ASSERT(!traversalOnly, "Static TLAS does not support rebuilds.");
     update &= this->update;
     auto refreshUpdate = vstd::scope_exit([&] { this->update &= update; });
     auto &&input = topLevelBuildDesc.Inputs;

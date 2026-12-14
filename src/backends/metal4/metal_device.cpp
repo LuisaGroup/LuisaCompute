@@ -1,3 +1,4 @@
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/hash.h>
@@ -1037,6 +1038,10 @@ void MetalDevice::destroy_accel(uint64_t handle) noexcept {
 }
 
 luisa::string MetalDevice::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::GPU}.encode();
+    }
     auto bool_string = [](bool value) noexcept -> luisa::string {
         return value ? "true" : "false";
     };

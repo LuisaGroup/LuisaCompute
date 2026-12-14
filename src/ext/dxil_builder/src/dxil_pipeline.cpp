@@ -33,11 +33,13 @@
 #include "dxc/HLSL/DxilAggressiveOptimize.h"
 #include "dxc/HLSL/DxilGenerationPass.h"
 
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/Passes.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
@@ -776,6 +778,23 @@ bool run_dxil_low_level_pipeline(llvm::Module &module, const BuildOptions &optio
             }
             pm.add(llvm::createDxilEmitMetadataPass());
             pm.run(module);
+        }
+        // Lowering and the final CFG passes may append blocks after their
+        // dominated uses. This is valid LLVM IR, but some DXR drivers fail
+        // PSO creation for forward references to ray-query handles. Restore
+        // reverse postorder before serialization without touching edges,
+        // PHI incoming values, instructions or query lifetimes.
+        if (module.getFunction("dx.op.allocateRayQuery")) {
+            for (auto &fn : module) {
+                if (fn.empty()) { continue; }
+                llvm::ReversePostOrderTraversal<llvm::Function *> order{&fn};
+                auto *previous = &fn.getEntryBlock();
+                for (auto *block : order) {
+                    if (block == previous) { continue; }
+                    if (previous->getNextNode() != block) { block->moveAfter(previous); }
+                    previous = block;
+                }
+            }
         }
         return !diags.has_errors();
     } catch (const hlsl::Exception &e) {

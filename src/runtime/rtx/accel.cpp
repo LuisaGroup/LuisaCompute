@@ -7,6 +7,8 @@
 #include <luisa/runtime/rtx/procedural_primitive.h>
 #include <luisa/runtime/rtx/motion_instance.h>
 #include <luisa/runtime/rtx/accel.h>
+#include <luisa/runtime/device.h>
+#include "accel_build_interface.h"
 
 namespace luisa::compute {
 
@@ -20,6 +22,16 @@ void ShaderInvokeBase::encode(ShaderDispatchCmdEncoder &encoder, const Accel &ac
     }
 #endif
     encoder.encode_accel(accel.handle());
+}
+
+static Accel::Modification &edit_instance(
+    const luisa::shared_ptr<AccelPlacement> &placement,
+    luisa::unordered_map<size_t, Accel::Modification> &edits, size_t index) noexcept {
+    if (placement) {
+        LUISA_ASSERT(index < placement->instances.size(), "Cannot update a built immutable TLAS.");
+        return placement->instances[index];
+    }
+    return edits.try_emplace(index, Accel::Modification{static_cast<uint>(index)}).first->second;
 }
 
 }// namespace detail
@@ -37,25 +49,36 @@ Accel::Accel(DeviceInterface *device, const AccelOption &option) noexcept
                    }
 #endif
                    return info;
-               }()} {}
+               }()} {
+    if (option.storage != AccelOption::Storage::DEFAULT) {
+        LUISA_ASSERT(!option.allow_update && !option.motion && !option.allow_compaction,
+                     "Explicit TLAS placement requires fixed, non-compacted geometry.");
+        _placement = luisa::make_shared<detail::AccelPlacement>();
+        _placement->storage = option.storage;
+        _placement->owner = device;
+    }
+}
 
 Accel::Accel(Accel &&rhs) noexcept
     : Resource{std::move(rhs)},
       _modifications{std::move(rhs._modifications)},
-      _instance_count{rhs._instance_count} {
+      _instance_count{rhs._instance_count},
+      _placement{std::move(rhs._placement)} {
     rhs._instance_count = 0;
 }
 
 Accel::Accel(Accel const &rhs) noexcept
     : Resource{rhs},
       _modifications{rhs._modifications},
-      _instance_count{rhs._instance_count} {}
+      _instance_count{rhs._instance_count},
+      _placement{rhs._placement ? luisa::make_shared<detail::AccelPlacement>(*rhs._placement) : nullptr} {}
 
 Accel &Accel::operator=(Accel &&rhs) noexcept {
     if (this != &rhs) [[likely]] {
         Resource::operator=(std::move(rhs));
         _modifications = std::move(rhs._modifications);
         _instance_count = rhs._instance_count;
+        _placement = std::move(rhs._placement);
         rhs._instance_count = 0;
     }
     return *this;
@@ -66,8 +89,34 @@ Accel &Accel::operator=(Accel const &rhs) noexcept {
         Resource::operator=(rhs);
         _modifications = rhs._modifications;
         _instance_count = rhs._instance_count;
+        _placement = rhs._placement ? luisa::make_shared<detail::AccelPlacement>(*rhs._placement) : nullptr;
     }
     return *this;
+}
+
+StaticAccelSizes Accel::query_static_sizes(const Device &device, uint32_t count) noexcept {
+    if (count && count < (1u << 24u)) {
+        if (auto *builder = device.extension<AccelBuildInterface>()) {
+            return builder->query_sizes(count);
+        }
+    }
+    return {};
+}
+
+DynamicAccelSizes Accel::query_dynamic_sizes(
+    const Device &device, uint32_t count, bool aabbs,
+    bool fast_trace, bool allow_update) noexcept {
+    if (count) {
+        if (auto *builder = device.extension<AccelBuildInterface>()) {
+            return builder->query_dynamic_sizes(count, aabbs, fast_trace, allow_update);
+        }
+    }
+    return {};
+}
+
+AccelStorageInfo Accel::storage_info() const noexcept {
+    _check_is_valid();
+    return _placement ? _placement->result->info : AccelStorageInfo{};
 }
 
 size_t Accel::size() const noexcept {
@@ -79,16 +128,17 @@ size_t Accel::size() const noexcept {
 bool Accel::dirty() const noexcept {
     _check_is_valid();
     std::lock_guard lck{_mtx};
-    return !_modifications.empty();
+    return _placement ? !_placement->instances.empty() : !_modifications.empty();
 }
 
 void Accel::destroy() noexcept {
     if (*this) {
-        if (!_modifications.empty()) {
+        auto pending = _placement ? _placement->instances.size() : _modifications.size();
+        if (pending) {
             LUISA_WARNING_WITH_LOCATION(
                 "Accel #{} destroyed with {} uncommitted modifications. "
                 "Did you forget to call build()?",
-                this->handle(), _modifications.size());
+                this->handle(), pending);
         }
         device()->destroy_accel(handle());
     }
@@ -102,16 +152,23 @@ luisa::unique_ptr<Command> Accel::_build(Accel::BuildRequest request,
         "Building acceleration structure without instances."); }
     // collect modifications
     luisa::vector<Accel::Modification> modifications;
-    luisa::enlarge_by(modifications, _modifications.size());
-    luisa::transform(_modifications.cbegin(), _modifications.cend(), modifications.begin(),
-                     [](auto &&pair) noexcept -> auto && { return pair.second; });
-    _modifications.clear();
-    // Is sort necessary?
-    // luisa::sort(modifications.begin(), modifications.end(),
-    //         [](auto &&lhs, auto &&rhs) noexcept { return lhs.index < rhs.index; });
+    if (_placement) {
+        // A complete build has dense, ordered indices. Move its command data
+        // directly instead of staging millions of entries in a sparse map.
+        auto submitted = _placement->result->submitted.exchange(true);
+        LUISA_ASSERT(!update_instance_buffer_only && _instance_count == _placement->instances.size() &&
+                         !submitted,
+                     "An explicitly placed TLAS requires one complete build.");
+        modifications.swap(_placement->instances);
+    } else {
+        luisa::enlarge_by(modifications, _modifications.size());
+        luisa::transform(_modifications.cbegin(), _modifications.cend(), modifications.begin(),
+                         [](auto &&pair) noexcept -> auto && { return pair.second; });
+        _modifications.clear();
+    }
     return luisa::make_unique<AccelBuildCommand>(handle(), static_cast<uint>(_instance_count),
                                                  request, std::move(modifications),
-                                                 update_instance_buffer_only);
+                                                 update_instance_buffer_only, _placement);
 }
 
 void Accel::emplace_back_handle(uint64_t mesh, float4x4 const &transform, uint8_t visibility_mask, bool opaque, uint user_id) noexcept {
@@ -124,7 +181,12 @@ void Accel::emplace_back_handle(uint64_t mesh, float4x4 const &transform, uint8_
     modification.set_visibility(visibility_mask);
     modification.set_opaque(opaque);
     modification.set_user_id(user_id);
-    _modifications[index] = modification;
+    if (_placement) {
+        LUISA_ASSERT(_instance_count == _placement->instances.size(), "Cannot append to a built immutable TLAS.");
+        _placement->instances.emplace_back(modification);
+    } else {
+        _modifications[index] = modification;
+    }
     _instance_count += 1;
 }
 
@@ -133,7 +195,12 @@ void Accel::pop_back() noexcept {
     std::lock_guard lock{_mtx};
     if (_instance_count > 0) {
         _instance_count -= 1;
-        _modifications.erase(_instance_count);
+        if (_placement) {
+            LUISA_ASSERT(!_placement->instances.empty(), "Cannot shrink a built immutable TLAS.");
+            _placement->instances.pop_back();
+        } else {
+            _modifications.erase(_instance_count);
+        }
     } else {
         LUISA_WARNING_WITH_LOCATION(
             "Ignoring pop-back operation on empty accel.");
@@ -154,7 +221,7 @@ void Accel::set_handle(size_t index, uint64_t mesh, float4x4 const &transform, u
         modification.set_opaque(opaque);
         modification.set_primitive(mesh);
         modification.set_user_id(user_id);
-        _modifications[index] = modification;
+        detail::edit_instance(_placement, _modifications, index) = modification;
     }
 }
 
@@ -166,9 +233,7 @@ void Accel::set_prim_handle(size_t index, uint64_t prim_handle) noexcept {
             "Invalid index {} in accel #{}.",
             index, handle());
     } else {
-        auto [iter, _] = _modifications.try_emplace(
-            index, Modification{static_cast<uint>(index)});
-        iter->second.set_primitive(prim_handle);
+        detail::edit_instance(_placement, _modifications, index).set_primitive(prim_handle);
     }
 }
 
@@ -235,9 +300,7 @@ void Accel::set_transform_on_update(size_t index, float4x4 transform) noexcept {
             "Invalid index {} in accel #{}.",
             index, handle());
     } else {
-        auto [iter, _] = _modifications.try_emplace(
-            index, Modification{static_cast<uint>(index)});
-        iter->second.set_transform(transform);
+        detail::edit_instance(_placement, _modifications, index).set_transform(transform);
     }
 }
 
@@ -249,9 +312,7 @@ void Accel::set_opaque_on_update(size_t index, bool opaque) noexcept {
             "Invalid index {} in accel #{}.",
             index, handle());
     } else {
-        auto [iter, _] = _modifications.try_emplace(
-            index, Modification{static_cast<uint>(index)});
-        iter->second.set_opaque(opaque);
+        detail::edit_instance(_placement, _modifications, index).set_opaque(opaque);
     }
 }
 
@@ -263,9 +324,7 @@ void Accel::set_visibility_on_update(size_t index, uint8_t visibility_mask) noex
             "Invalid index {} in accel #{}.",
             index, handle());
     } else {
-        auto [iter, _] = _modifications.try_emplace(
-            index, Modification{static_cast<uint>(index)});
-        iter->second.set_visibility(visibility_mask);
+        detail::edit_instance(_placement, _modifications, index).set_visibility(visibility_mask);
     }
 }
 
@@ -277,9 +336,7 @@ void Accel::set_instance_user_id_on_update(size_t index, uint user_id) noexcept 
             "Invalid index {} in accel #{}.",
             index, handle());
     } else {
-        auto [iter, _] = _modifications.try_emplace(
-            index, Modification{static_cast<uint>(index)});
-        iter->second.set_user_id(user_id);
+        detail::edit_instance(_placement, _modifications, index).set_user_id(user_id);
     }
 }
 
