@@ -21,9 +21,9 @@
 // - the driver-optimization policy changes the pipeline creation but not the
 //   cache, and no per-shader artifact is written for either policy
 //
-// The strict native XIR-to-SPIR-V guard is deliberately not enabled here: the
-// legacy-seed half of the contract only exists on the compatibility
-// HLSL-to-SPIR-V route, which a `native_include` block selects. The route
+// The legacy-seed half of the contract is exercised through the ordinary
+// native XIR-to-SPIR-V route: loading and merging a legacy per-shader PSO seed
+// is independent of the compiler that produced the SPIR-V artifact. The route
 // contract itself is covered by test_vk_spirv_codegen_path and
 // test_vk_native_route_guard.
 
@@ -251,15 +251,16 @@ Kernel1D plain_kernel = [](BufferVar<int> output, Int input) noexcept {
     output.write(0u, input * 3 + 1);
 };
 
-// Same body; the `native_include` block forces the compatibility
-// HLSL-to-SPIR-V route, which is the only route that has a legacy per-shader
-// PSO seed.
+// A distinct but numerically identical AST gives the legacy-seed sequence its
+// own native artifact instead of reusing plain_kernel's cache entry.
+Kernel1D legacy_plain_kernel = [](BufferVar<int> output, Int input) noexcept {
+    output.write(0u, input * 3 + 1 + 0);
+};
+
+// Same body and cache policy. The native artifact also participates in the
+// legacy per-shader PSO-seed lookup and merge sequence.
 [[nodiscard]] ShaderOption legacy_route_option() {
-    ShaderOption option{.enable_cache = true};
-    option.native_include = R"(
-uint lc_pso_cache_test_marker(uint value) { return value; }
-)";
-    return option;
+    return ShaderOption{.enable_cache = true};
 }
 
 template<typename Shader>
@@ -399,30 +400,30 @@ int main(int argc, char *argv[]) {
             auto writes_before_legacy = binary_io.cache_write_count;
             {
                 auto legacy_option = legacy_route_option();
-                auto legacy_cold = device.compile(plain_kernel, legacy_option);
+                auto legacy_cold = device.compile(legacy_plain_kernel, legacy_option);
                 expect(execute(device, legacy_cold, 23) == 70);
             }
             expect(binary_io.entry_count_with_suffix(".spv") ==
                    spv_before_legacy + 1u)
-                << "the HLSL route persists its own SPIR-V artifact";
+                << "the cached route persists its own SPIR-V artifact";
             expect(binary_io.entry_count_with_suffix(".vk") == 0u)
-                << "the HLSL route must not write a per-shader PSO artifact "
+                << "the cached route must not write a per-shader PSO artifact "
                    "either";
             expect(binary_io.cache_write_count == writes_before_legacy + 1u)
-                << "only the SPIR-V artifact of the HLSL route is written";
+                << "only the SPIR-V artifact of the cached route is written";
 
-            // The second (hot) HLSL compile is the one that consults the legacy
+            // The second (hot) native compile is the one that consults the legacy
             // seed name: the cold one returned before that lookup because the
             // SPIR-V artifact it needs did not exist yet.
             binary_io.clear_counters();
             {
                 auto legacy_option = legacy_route_option();
-                auto legacy_hot = device.compile(plain_kernel, legacy_option);
+                auto legacy_hot = device.compile(legacy_plain_kernel, legacy_option);
                 expect(execute(device, legacy_hot, 29) == 88);
             }
             legacy_seed_name = find_legacy_seed_name(binary_io.read_names);
             expect(!legacy_seed_name.empty())
-                << "a hot HLSL-route compile must look up its legacy per-shader "
+                << "a hot cached-route compile must look up its legacy per-shader "
                    "PSO seed name";
             expect(binary_io.find(legacy_seed_name) == nullptr)
                 << "the legacy seed must not exist when nothing ever wrote one";
@@ -488,7 +489,7 @@ int main(int argc, char *argv[]) {
                               frame_pso_artifact(legacy_seed_payload));
                 {
                     auto legacy_option = legacy_route_option();
-                    auto seeded = device.compile(plain_kernel, legacy_option);
+                    auto seeded = device.compile(legacy_plain_kernel, legacy_option);
                     expect(execute(device, seeded, 37) == 112);
                 }
                 expect(query(device, "vk_pipeline_cache_merged_seeds") == "1")
@@ -509,7 +510,7 @@ int main(int argc, char *argv[]) {
                 binary_io.put(legacy_seed_name, std::move(corrupt));
                 {
                     auto legacy_option = legacy_route_option();
-                    auto rejected = device.compile(plain_kernel, legacy_option);
+                    auto rejected = device.compile(legacy_plain_kernel, legacy_option);
                     expect(execute(device, rejected, 41) == 124);
                 }
                 expect(query(device, "vk_pipeline_cache_merged_seeds") == "1")
@@ -578,9 +579,9 @@ int main(int argc, char *argv[]) {
                 << "the rejection reason must name the identity check";
             auto legacy_option = legacy_route_option();
             binary_io.clear_counters();
-            auto shader = device.compile(plain_kernel, legacy_option);
+            auto shader = device.compile(legacy_plain_kernel, legacy_option);
             expect(execute(device, shader, 47) == 142)
-                << "the HLSL route must still work with a rejected PSO artifact";
+                << "the cached route must still work with a rejected PSO artifact";
             // The legacy per-shader seed is still valid (it was taken from this
             // device's own cache) and must still be merged.
             expect(query(device, "vk_pipeline_cache_merged_seeds") == "1")

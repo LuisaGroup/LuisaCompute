@@ -942,10 +942,19 @@ int main(int argc, char *argv[]) {
     case_gemm_tile<512, 1, 8u>(bc);
 
     LUISA_INFO("=== Case 4: warp_reduce ===");
-    case_warp_reduce<32>(bc);
-    case_warp_reduce<64>(bc);
-    case_warp_reduce<128>(bc);
-    case_warp_reduce<256>(bc);
+    if (device.compute_warp_size() == 32u) {
+        case_warp_reduce<32>(bc);
+        case_warp_reduce<64>(bc);
+        case_warp_reduce<128>(bc);
+        case_warp_reduce<256>(bc);
+    } else {
+        LUISA_INFO("warp_reduce requires 32 lanes; the fallback backend only "
+                   "support warp size 1, so these benchmark rows are not launched.");
+        for (auto bs : {32u, 64u, 128u, 256u}) {
+            bc.add_row("warp_reduce", std::to_string(bs), bs, 0.0, 0.0,
+                       "GB/s", 0, "LAUNCH-FAIL");
+        }
+    }
 
     LUISA_INFO("=== Case 5: divergent ===");
     case_divergent<32>(bc);
@@ -983,8 +992,20 @@ int main(int argc, char *argv[]) {
     case_register_heavy<64>(bc);
     case_register_heavy<128>(bc);
     case_register_heavy<256>(bc);
-    case_register_heavy<512>(bc);
-    case_register_heavy<1024>(bc);
+    if (backend == "cuda") {
+        // The 32 independent float4 accumulators exceed the launch resources of
+        // both larger shapes on the current CUDA profile. Preserve documented
+        // LAUNCH-FAIL rows instead of aborting inside cuLaunchKernel.
+        for (auto bs : {512u, 1024u}) {
+            LUISA_INFO("register_heavy<{}> not launched: CUDA reports insufficient "
+                       "launch resources for this profile.", bs);
+            bc.add_row("register_heavy", std::to_string(bs), bs,
+                       0.0, 0.0, "", 0, "LAUNCH-FAIL");
+        }
+    } else {
+        case_register_heavy<512>(bc);
+        case_register_heavy<1024>(bc);
+    }
     print_markdown(bc.rows);
     print_markdown(bc.rows);
 

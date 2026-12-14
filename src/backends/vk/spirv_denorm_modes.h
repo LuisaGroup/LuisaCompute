@@ -2,7 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <luisa/core/stl/vector.h>
 
 // Denormal-mode sanitizing of a SPIR-V module.
 //
@@ -20,7 +20,7 @@ namespace lc::vk {
 // driver default then applies, exactly as if the compiler had emitted nothing.
 // Returns the number of removed instructions (a no-op on non-SPIR-V input).
 [[nodiscard]] size_t strip_unsupported_denorm_modes(
-    std::vector<uint32_t> &words,
+    luisa::vector<uint32_t> &words,
     bool keep_preserve, bool keep_flush) noexcept;
 
 }// namespace lc::vk

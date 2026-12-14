@@ -20,6 +20,7 @@ class LLJIT;
 
 namespace luisa::compute {
 class EmbreeAccelArchiveExt;
+class PinnedMemoryExt;
 }
 
 namespace luisa::compute::fallback {
@@ -37,6 +38,7 @@ private:
     luisa::spin_mutex _ext_mutex;
     luisa::unique_ptr<FallbackTexCompressInterface> _tex_compress_ext{};
     luisa::unique_ptr<EmbreeAccelArchiveExt> _accel_archive_ext{};
+    luisa::unique_ptr<PinnedMemoryExt> _pinned_memory_ext{};
 
 public:
     explicit FallbackDevice(Context &&ctx, const DeviceConfig *config) noexcept;

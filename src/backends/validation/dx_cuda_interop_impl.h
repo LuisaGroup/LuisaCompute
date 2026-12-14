@@ -6,8 +6,11 @@ using namespace luisa::compute;
 using namespace luisa;
 class DxCudaInteropImpl : public DxCudaInterop {
 public:
-    DeviceStats *device_stats;
-    DxCudaInterop *impl;
+    DeviceStats *device_stats{nullptr};
+    DxCudaInterop *impl{nullptr};
+
+    DxCudaInteropImpl(DeviceStats *stats, DxCudaInterop *native) noexcept
+        : device_stats{stats}, impl{native} {}
 
     BufferCreationInfo create_interop_buffer(const Type *element, size_t elem_count) noexcept override;
     ResourceCreationInfo create_interop_texture(

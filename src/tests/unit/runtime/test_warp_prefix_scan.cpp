@@ -39,8 +39,9 @@ void test_warp_prefix_scan(Device &device) {
         set_block_size(block_threads, 1u, 1u);
         set_warp_size(warp_size);
         auto index = dispatch_x();
-        // Only threads with even indices execute the scan
-        $if (thread_x() % 2u == 0u) {
+        // Only even lanes participate on multi-lane targets. A one-lane
+        // fallback warp has no odd lane, so every thread participates.
+        $if (warp_size == 1u | thread_x() % 2u == 0u) {
             output.write(index, warp_prefix_sum(0.5f));
         };
     };
@@ -53,7 +54,8 @@ void test_warp_prefix_scan(Device &device) {
 
     for (auto index = 0u; index < element_count; index++) {
         auto lane = index % warp_size;
-        auto expected = lane % 2u == 0u ? static_cast<float>(lane / 2u) * 0.5f : -1.0f;
+        auto expected = warp_size == 1u ? 0.0f :
+                        (lane % 2u == 0u ? static_cast<float>(lane / 2u) * 0.5f : -1.0f);
         expect(std::abs(output[index] - expected) < 1e-6f)
             << "warp prefix scan mismatch at index " << index;
     }

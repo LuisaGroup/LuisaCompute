@@ -664,6 +664,8 @@ DxilDialectClassification classify_resource_query_op(xir::ResourceQueryOp op) no
         case xir::ResourceQueryOp::BUFFER_DEVICE_ADDRESS:
         case xir::ResourceQueryOp::BINDLESS_BUFFER_DEVICE_ADDRESS:
             return unsupported(k_reason_m3_texture);
+        case xir::ResourceQueryOp::LOCAL_DEVICE_ADDRESS:
+            return unsupported("host-JIT local addresses are not available in DXIL");
         // M4c: the hardware acceleration-structure surface. The three instance
         // accessors and `ACCEL_SIZE` read the 64-byte `_MeshInst` stream;
         // `TRACE_CLOSEST`/`TRACE_ANY` lower to a self-contained DXR 1.1 inline

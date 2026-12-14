@@ -162,8 +162,10 @@ void compile_dxil_xir_impl(DxilResult &result,
     // exists (the latter reads the dispatch-buffer capacity from its own word); a
     // debug shader always needs it (plan 00 §3.3).
     auto validation_word_count = size_t{0u};
-    if (option.enable_debug_info || module_has_direct_size_query(module) ||
-        module_has_indirect_dispatch_write(module)) {
+if (option.enable_debug_info || module_has_direct_size_query(module) ||
+    module_has_direct_texture_gradient(module) ||
+    module_has_indirect_dispatch_write(module)) {
+
         validation_word_count = count_resource_trailer_words(kernel);
     }
     auto uniforms = plan_argument_block(kernel, validation_word_count);

@@ -265,9 +265,12 @@ int main(int argc, char *argv[]) {
         expect_complete_matrix(AtomicOp::FETCH_MAX, 0u);
         expect_complete_matrix(
             luisa::compute::xir::CastOp::BITWISE_CAST, 0u);
-        expect_complete_matrix(
-            ResourceQueryOp::ACCEL_SIZE, 7u);
-        expect_unsupported(ResourceQueryOp::ACCEL_SIZE, "instance-count query");
+        expect_complete_matrix(ResourceQueryOp::LOCAL_DEVICE_ADDRESS, 7u);
+        expect(lc::spirv::spirv_xir_dialect_support(ResourceQueryOp::ACCEL_SIZE).support ==
+               lc::spirv::SpirvXIRDialectSupport::SUPPORTED);
+        expect_unsupported(ResourceQueryOp::LOCAL_DEVICE_ADDRESS,
+                           "host-JIT local addresses");
+
         expect_complete_matrix(
             ResourceReadOp::COOPERATIVE_VECTOR_NOT_EQUAL, 44u);
         expect_complete_matrix(
@@ -286,8 +289,8 @@ int main(int argc, char *argv[]) {
         expect_complete_matrix(
             RayQueryObjectWriteOp::RAY_QUERY_OBJECT_PROCEED, 0u);
         expect_complete_matrix(DerivedSpecialRegisterTag::RASTER_BASE_INSTANCE, 4u);
-        expect_complete_matrix(
-            DerivedInstructionTag::INDEXED_BRANCH, 14u, 1u);
+        expect_complete_matrix(DerivedInstructionTag::INDEXED_BRANCH, 13u, 1u);
+
     };
 
     "spirv_xir_kernel_abi_requires_exact_ast_xir_pairing"_test = [] {

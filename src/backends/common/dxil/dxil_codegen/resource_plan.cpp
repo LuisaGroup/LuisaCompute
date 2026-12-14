@@ -448,19 +448,9 @@ DxilResourcePlan plan_resources(Function kernel,
             // -----------------------------------------------------------------
             auto dimension = static_cast<uint32_t>(type->dimension());
             auto writable = usage_has_write(usage);
-            if (writable && scanned.sampled) {
-                // Sampling reads through an SRV, writing needs a UAV, and this ABI
-                // has exactly one property per texture argument: a simultaneous
-                // sample + write cannot be represented (`03 §2`).
-                plan.valid = false;
-                plan.diagnostic = luisa::format(
-                    "kernel texture argument {} ('{}') is both sampled and written; "
-                    "the native XIR-to-DXIL profile binds one property per texture "
-                    "argument (an SRV for sampling, a UAV for writing), so split the "
-                    "kernel into a sampling pass and a writing pass",
-                    i, type->description());
-                return plan;
-            }
+            auto readable = (luisa::to_underlying(usage) &
+                             luisa::to_underlying(Usage::READ)) != 0u;
+            if (!readable && !writable) { readable = true; }
             auto element = type->element();
             if (element == nullptr) {
                 plan.valid = false;
@@ -468,38 +458,71 @@ DxilResourcePlan plan_resources(Function kernel,
                     "kernel texture argument {} has no element type", i);
                 return plan;
             }
-                // M4d-2: DXGI has no BF16 texture format, so a `bfloat16` texture element
-                // fails closed instead of being bound as a binary32 (or binary16) view.
-                if (dxil_has_bfloat16_element(element)) {
-                    plan.valid = false;
-                    plan.diagnostic = luisa::format(
-                        "kernel texture argument {} ('{}') has a bfloat16 element type, "
-                        "which has no DXGI texture format",
-                        i, type->description());
-                    return plan;
-                }
-            auto register_index = writable ? plan.uav_count++ : plan.srv_count++;
-            plan.properties.emplace_back(lc::shader_abi::Property{
-                writable ? lc::shader_abi::ShaderVariableType::UAVTextureHeap :
-                           lc::shader_abi::ShaderVariableType::SRVTextureHeap,
-                0u, register_index, 1u});
-            DxilResourceEntry entry{
-                .kind = writable ? DxilResourceKind::TextureUAV :
-                                   DxilResourceKind::TextureSRV,
-                .ast_arg_index = i,
-                .register_index = register_index,
-                .register_space = 0u,
-                .raw = false,
-                .struct_stride = 0u,
-                .element_type = element,
-                .texture_dimension = dimension,
-                .channel = texture_channel(element),
-                .name = luisa::format("{}_{}d{}", writable ? "tex_uav" : "tex_srv",
-                                      dimension, register_index)};
-            if (auto *word = uniforms.trailer_word(i)) {
-                entry.trailer_byte_offset = word->byte_offset;
+            // DXGI has no BF16 texture format, so a `bfloat16` texture element
+            // fails closed instead of being bound as a binary32 (or binary16) view.
+            if (dxil_has_bfloat16_element(element)) {
+                plan.valid = false;
+                plan.diagnostic = luisa::format(
+                    "kernel texture argument {} ('{}') has a bfloat16 element type, "
+                    "which has no DXGI texture format",
+                    i, type->description());
+                return plan;
             }
-            plan.resources.emplace_back(std::move(entry));
+            luisa::optional<uint32_t> fixed_base_level;
+            if (i < kernel.bound_arguments().size()) {
+                if (auto binding = luisa::get_if<Function::TextureBinding>(
+                        &kernel.bound_arguments()[i])) {
+                    fixed_base_level = binding->level;
+                }
+            }
+            // Sampling requires an SRV and storage writes require a UAV. The DX
+            // runtime already binds two descriptors for a READ_WRITE texture, so
+            // declare both roles in that exact order instead of rejecting a legal
+            // read/sample-plus-write kernel.
+            if (readable) {
+                auto register_index = plan.srv_count++;
+                plan.properties.emplace_back(lc::shader_abi::Property{
+                    lc::shader_abi::ShaderVariableType::SRVTextureHeap,
+                    0u, register_index, 1u});
+                DxilResourceEntry entry{
+                    .kind = DxilResourceKind::TextureSRV,
+                    .ast_arg_index = i,
+                    .register_index = register_index,
+                    .register_space = 0u,
+                    .raw = false,
+                    .struct_stride = 0u,
+                    .element_type = element,
+                    .texture_dimension = dimension,
+                    .channel = texture_channel(element),
+                    .name = luisa::format("tex_srv_{}d{}", dimension, register_index)};
+                entry.texture_fixed_base_level = fixed_base_level;
+                if (auto *word = uniforms.trailer_word(i)) {
+                    entry.trailer_byte_offset = word->byte_offset;
+                }
+                plan.resources.emplace_back(std::move(entry));
+            }
+            if (writable) {
+                auto register_index = plan.uav_count++;
+                plan.properties.emplace_back(lc::shader_abi::Property{
+                    lc::shader_abi::ShaderVariableType::UAVTextureHeap,
+                    0u, register_index, 1u});
+                DxilResourceEntry entry{
+                    .kind = DxilResourceKind::TextureUAV,
+                    .ast_arg_index = i,
+                    .register_index = register_index,
+                    .register_space = 0u,
+                    .raw = false,
+                    .struct_stride = 0u,
+                    .element_type = element,
+                    .texture_dimension = dimension,
+                    .channel = texture_channel(element),
+                    .name = luisa::format("tex_uav_{}d{}", dimension, register_index)};
+                entry.texture_fixed_base_level = fixed_base_level;
+                if (auto *word = uniforms.trailer_word(i)) {
+                    entry.trailer_byte_offset = word->byte_offset;
+                }
+                plan.resources.emplace_back(std::move(entry));
+            }
             continue;
         }
         if (type->is_bindless_array()) {

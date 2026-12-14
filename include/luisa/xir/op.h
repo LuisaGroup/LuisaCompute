@@ -323,6 +323,9 @@ enum class ResourceQueryOp {
       RAY_TRACING_QUERY_ANY_MOTION_BLUR, // (Accel, ray, time: float, mask: uint): RayQuery
       // Appended to preserve every existing public op value.
       ACCEL_SIZE,// (accel) -> instance_count: uint32
+      // Host-JIT-only address of an ordinary local lvalue. Appended to preserve
+      // every existing public op value and rejected by GPU code generators.
+      LOCAL_DEVICE_ADDRESS,// (local lvalue) -> address: uint64
   };
 
 enum class ResourceReadOp {

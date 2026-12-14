@@ -19,6 +19,9 @@ struct SavedArgument {
     Type::Tag tag{};
     Usage var_usage{Usage::NONE};
     bool is_raw_byte_buffer{false};
+    // Native direct textures with an argument-block trailer store their view
+    // base mip in that word. Legacy HLSL textures leave this false.
+    bool has_texture_base_level{false};
     uint struct_size{0u};
 
     SavedArgument() = default;

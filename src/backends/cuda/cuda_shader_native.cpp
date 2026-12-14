@@ -1,8 +1,8 @@
-#include <unordered_set>
 #include <luisa/runtime/rhi/command.h>
 #include <luisa/core/binary_io.h>
 #include <luisa/core/stl/hash.h>
 #include <luisa/core/stl/string.h>
+#include <luisa/core/stl/unordered_map.h>
 
 #if LUISA_CUDA_RELOCATABLE_PTX
 #include <chrono>
@@ -294,7 +294,7 @@ CUDAShaderNative::~CUDAShaderNative() noexcept {
 
 void CUDAShaderNative::_launch(CUDACommandEncoder &encoder, ShaderDispatchCommand *command) const noexcept {
     if (std::getenv("LUISA_CUDA_REPORT_OCCUPANCY") != nullptr) {
-        static thread_local std::unordered_set<CUfunction> reported;
+        static thread_local luisa::unordered_set<CUfunction> reported;
         if (reported.emplace(_function).second) {
             int registers = 0;
             int local_bytes = 0;

@@ -5,7 +5,7 @@ namespace lc::validation {
 class Device;
 using namespace luisa::compute;
 class RasterExtImpl final : public RasterExt, public vstd::IOperatorNewBase {
-    RasterExt *_impl;
+    RasterExt *_impl{nullptr};
 
 public:
     RasterExtImpl(RasterExt *impl) : _impl{impl} {}

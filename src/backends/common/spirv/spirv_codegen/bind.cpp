@@ -122,6 +122,8 @@ void SpirvCodegenEntry::generate_binding(
     _has_argument_buffer = false;
     _argument_buffer_id = spv::NoResult;
     _indirect_dispatch_buffer_id = spv::NoResult;
+    _print_counter_id = spv::NoResult;
+    _print_buffer_id = spv::NoResult;
     _constant_ubo_var = spv::NoResult;
     _ubo_constant_member_indices.clear();
     _constant_ubo_data.clear();
@@ -237,10 +239,12 @@ void SpirvCodegenEntry::generate_binding(
     // descriptor-relative byte bias and exact logical size metadata.
     bool cbuffer_non_empty = false;
     bool has_direct_buffer = false;
+    bool has_direct_texture = false;
     for (auto &&arg : kernel.arguments()) {
         if (is_indirect_dispatch_variable(arg)) { continue; }
         auto tag = arg.tag();
         has_direct_buffer |= tag == Variable::Tag::BUFFER;
+        has_direct_texture |= tag == Variable::Tag::TEXTURE;
         switch (tag) {
             case Variable::Tag::BUFFER:
             case Variable::Tag::TEXTURE:
@@ -263,7 +267,8 @@ void SpirvCodegenEntry::generate_binding(
                 break;
         }
     }
-    _has_argument_buffer = cbuffer_non_empty || has_direct_buffer;
+    _has_argument_buffer = cbuffer_non_empty || has_direct_buffer ||
+                           has_direct_texture;
 
     // Consume the exact frozen decision produced before any descriptor or
     // type is emitted. Do not rediscover AST/XIR usage in this layer.
@@ -297,6 +302,8 @@ void SpirvCodegenEntry::generate_binding(
         BINDLESS_ARRAY,
         BINDLESS_TEXTURE_2D_HEAP,
         BINDLESS_TEXTURE_3D_HEAP,
+        PRINT_COUNTER,
+        PRINT_BUFFER,
     };
     struct PropertyEmission {
         const Type *element_type;
@@ -823,22 +830,23 @@ void SpirvCodegenEntry::generate_binding(
         "exact per-argument descriptor roles ({}).",
         _use_buffer_bindless_metadata, emitted_bindless_metadata);
 
-    // Print buffers
-    if (kernel.requires_printing()) {
+    // Print buffers are backend-owned scratch. Their two descriptors must
+    // remain the final properties, matching the Vulkan dispatch binder.
+    if (_requires_printing) {
         add_property(
             Property{
                 ShaderVariableType::RWStructuredBuffer,
                 0,
                 next_reg(RegType::UAV),
                 1},
-            nullptr, "_printCounter");
+            nullptr, "_printCounter", PropertyRole::PRINT_COUNTER);
         add_property(
             Property{
                 ShaderVariableType::RWStructuredBuffer,
                 0,
                 next_reg(RegType::UAV),
                 1},
-            nullptr, "_printBuffer");
+            nullptr, "_printBuffer", PropertyRole::PRINT_BUFFER);
     }
     // NonWritable is a statement about the memory backing a declaration, not
     // merely about the access path through that declaration. User resources
@@ -1095,6 +1103,11 @@ void SpirvCodegenEntry::generate_binding(
                 } else if (prop.type ==
                            ShaderVariableType::SPIRVIndirectDispatch) {
                     _indirect_dispatch_buffer_id = var;
+                } else if (emission.role == PropertyRole::PRINT_COUNTER) {
+                    _print_counter_id = var;
+                    _builder.addDecoration(var, spv::Decoration::Coherent);
+                } else if (emission.role == PropertyRole::PRINT_BUFFER) {
+                    _print_buffer_id = var;
                 }
                 add_u32_decoration(_builder, var,
                                    spv::Decoration::DescriptorSet,
@@ -1299,6 +1312,11 @@ void SpirvCodegenEntry::generate_binding(
             _indirect_dispatch_buffer_id != spv::NoResult,
         "SPIR-V native compute shader is missing its indirect-dispatch "
         "metadata buffer.");
+    LUISA_ASSERT(
+        !_requires_printing ||
+            (_print_counter_id != spv::NoResult &&
+             _print_buffer_id != spv::NoResult),
+        "SPIR-V native compute shader is missing its printer buffers.");
 }
 
 }// namespace lc::spirv

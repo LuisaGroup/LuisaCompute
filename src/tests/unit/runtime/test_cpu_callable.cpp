@@ -75,6 +75,18 @@ void test_cpu_callable(Device &device) {
             sorted_arr_vars->write(cast<uint64_t>(tid) * batch + i, arr2[i]);
         };
     };
+    expect(sort_kernel.function()->function().requires_cpu_custom_op())
+        << "direct CpuCallable did not mark the kernel as process-local";
+    Callable<void()> marker_callable = []() noexcept {
+        Var<SortArgs> args;
+        auto callback = CpuCallable<SortArgs>([](SortArgs &) noexcept {});
+        static_cast<void>(callback(args));
+    };
+    Kernel1D marker_kernel = [&]() noexcept { marker_callable(); };
+    expect(marker_callable.function().requires_cpu_custom_op())
+        << "CpuCallable did not mark its defining callable";
+    expect(marker_kernel.function()->function().requires_cpu_custom_op())
+        << "process-local marker did not propagate through a callable reference";
     auto sort = device.compile(sort_kernel);
     stream << sort().dispatch(count) << synchronize();
     std::vector<uint> host_buffer(batch * count);

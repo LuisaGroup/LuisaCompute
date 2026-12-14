@@ -13,8 +13,8 @@ public:
     vstd::string name;
     vstd::string get_tag_name(Tag tag) const;
     vstd::string get_name() const;
-    Resource(Tag tag) : _tag{tag} {}
-    Tag tag() const { return _tag; }
+    Resource(Tag tag) noexcept : _tag{tag} {}
+    Tag tag() const noexcept { return _tag; }
     virtual ~Resource() = default;
 };
 }// namespace lc::validation

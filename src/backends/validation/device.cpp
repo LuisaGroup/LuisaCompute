@@ -1,4 +1,5 @@
 #include "device.h"
+#include <utility>
 #include "event.h"
 #include "stream.h"
 #include "accel.h"
@@ -56,11 +57,25 @@ namespace {
         default: return "Unknown";
     }
 }
+/// The deleter of `Device::exts` entries.  Every registered wrapper is created
+/// by `make_extension`, so allocation and deletion stay paired in one place.
+using ExtensionPtr = vstd::unique_ptr<DeviceExtension, detail::ext_deleter<DeviceExtension>>;
+/// Create a validation forwarder of an extension.  Plain `new`/`delete` is
+/// deliberate: several wrappers derive from `vstd::IOperatorNewBase`, whose
+/// class-level `operator new`/`operator delete` must see both sides.
+template<typename Impl, typename... Args>
+[[nodiscard]] ExtensionPtr make_extension(Args &&...args) noexcept {
+    return ExtensionPtr{
+        new Impl{std::forward<Args>(args)...},
+        detail::ext_deleter<DeviceExtension>{[](DeviceExtension *ptr) noexcept {
+            delete static_cast<Impl *>(ptr);
+        }}};
+}
 }// namespace
 
 struct StatsExtImpl : public StatsExt, public vstd::IOperatorNewBase {
     Device *device;
-    StatsExtImpl(Device *device) : device(device) {}
+    explicit StatsExtImpl(Device *device) noexcept : device(device) {}
     void begin_stats() noexcept override {
         device->device_stats->stats_enabled = true;
         device->device_stats->reset_frame();
@@ -111,101 +126,48 @@ Device::Device(Context &&ctx, luisa::shared_ptr<DeviceInterface> &&native) noexc
     auto dx_cuda_interop = static_cast<DxCudaInterop *>(_native->extension(DxCudaInterop::name));
     auto vk_cuda_interop = static_cast<VkCudaInterop *>(_native->extension(VkCudaInterop::name));
     if (dx_cuda_interop) {
-        auto impl = new DxCudaInteropImpl();
-        impl->device_stats = device_stats;
-        impl->impl = dx_cuda_interop;
         exts.try_emplace(
             unordered_map_key(DxCudaInterop::name),
-            ExtPtr{
-                impl,
-                detail::ext_deleter<DeviceExtension>{
-                    [](DeviceExtension *ptr) {
-                        delete static_cast<DxCudaInteropImpl *>(ptr);
-                    }}});
+            make_extension<DxCudaInteropImpl>(device_stats, dx_cuda_interop));
     }
     if (vk_cuda_interop) {
-        auto impl = new VkCudaInteropImpl();
-        impl->impl = vk_cuda_interop;
         exts.try_emplace(
             unordered_map_key(VkCudaInterop::name),
-            ExtPtr{
-                impl,
-                detail::ext_deleter<DeviceExtension>{
-                    [](DeviceExtension *ptr) {
-                        delete static_cast<VkCudaInteropImpl *>(ptr);
-                    }}});
+            make_extension<VkCudaInteropImpl>(vk_cuda_interop));
     }
     if (dx_hdr_ext) {
-        auto impl = new DXHDRExtImpl(dx_hdr_ext);
         exts.try_emplace(
             unordered_map_key(DXHDRExt::name),
-            ExtPtr{
-                impl,
-                detail::ext_deleter<DeviceExtension>{
-                    [](DeviceExtension *ptr) {
-                        delete static_cast<DXHDRExtImpl *>(ptr);
-                    }}});
+            make_extension<DXHDRExtImpl>(dx_hdr_ext));
     }
     if (raster_ext) {
-        auto raster_impl = new RasterExtImpl(raster_ext);
         exts.try_emplace(
             unordered_map_key(RasterExt::name),
-            ExtPtr{
-                raster_impl,
-                detail::ext_deleter<DeviceExtension>{[](DeviceExtension *ptr) {
-                    delete static_cast<RasterExtImpl *>(ptr);
-                }}});
+            make_extension<RasterExtImpl>(raster_ext));
     }
     if (pinned_ext) {
-        auto pinned_ext_impl = new PinnedMemoryExtImpl(pinned_ext);
         exts.try_emplace(
             unordered_map_key(PinnedMemoryExt::name),
-            ExtPtr{
-                pinned_ext_impl,
-                detail::ext_deleter<DeviceExtension>{[](DeviceExtension *ptr) {
-                    delete static_cast<PinnedMemoryExtImpl *>(ptr);
-                }}});
+            make_extension<PinnedMemoryExtImpl>(pinned_ext));
     }
     if (native_res_ext) {
-        auto native_res_ext_impl = new NativeResourceExtImpl(this, native_res_ext);
         exts.try_emplace(
             unordered_map_key(NativeResourceExt::name),
-            ExtPtr{
-                native_res_ext_impl,
-                detail::ext_deleter<DeviceExtension>{[](DeviceExtension *ptr) {
-                    delete static_cast<NativeResourceExtImpl *>(ptr);
-                }}});
+            make_extension<NativeResourceExtImpl>(this, native_res_ext));
     }
     if (native_shader_ext) {
-        auto native_shader_ext_impl = new NativeShaderExtImpl(this, native_shader_ext);
         exts.try_emplace(
             unordered_map_key(NativeShaderExt::name),
-            ExtPtr{
-                native_shader_ext_impl,
-                detail::ext_deleter<DeviceExtension>{[](DeviceExtension *ptr) {
-                    delete static_cast<NativeShaderExtImpl *>(ptr);
-                }}});
+            make_extension<NativeShaderExtImpl>(this, native_shader_ext));
     }
     if (accel_archive_ext) {
-        auto accel_archive_ext_impl = new AccelArchiveExtImpl(this, accel_archive_ext);
         exts.try_emplace(
             unordered_map_key(AccelArchiveExt::name),
-            ExtPtr{
-                accel_archive_ext_impl,
-                detail::ext_deleter<DeviceExtension>{[](DeviceExtension *ptr) {
-                    delete static_cast<AccelArchiveExtImpl *>(ptr);
-                }}});
+            make_extension<AccelArchiveExtImpl>(this, accel_archive_ext));
     }
-    {
-        auto stats_impl = new StatsExtImpl(this);
-        exts.try_emplace(
-            unordered_map_key(StatsExt::name),
-            ExtPtr{
-                stats_impl,
-                detail::ext_deleter<DeviceExtension>{[](DeviceExtension *ptr) {
-                    delete static_cast<StatsExtImpl *>(ptr);
-                }}});
-    }
+    exts.try_emplace(
+        unordered_map_key(StatsExt::name),
+        make_extension<StatsExtImpl>(this));
 }
 BufferCreationInfo Device::create_buffer(const Type *element,
                                          size_t elem_count,
@@ -213,9 +175,11 @@ BufferCreationInfo Device::create_buffer(const Type *element,
     auto buffer = _native->create_buffer(element, elem_count, external_memory);
     auto is_indirect_dispatch =
         element == Type::of<IndirectKernelDispatch>();
-      new Buffer{buffer.handle, 0u, is_indirect_dispatch,
-                 is_indirect_dispatch ? elem_count : 0u,
-                 buffer.total_size_bytes};
+    // The wrapper registers itself in the global resource map, which owns it
+    // from here on (see `RWResource::dispose`), so the pointer is not kept.
+    static_cast<void>(new Buffer{buffer.handle, 0u, is_indirect_dispatch,
+                                 is_indirect_dispatch ? elem_count : 0u,
+                                 buffer.total_size_bytes});
     return buffer;
 }
 void Device::destroy_buffer(uint64_t handle) noexcept {

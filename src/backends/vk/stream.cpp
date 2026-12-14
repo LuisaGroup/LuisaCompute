@@ -950,6 +950,16 @@ struct ResourceBarrierVisitor {
         LUISA_ASSERT(bf.level < rt->mip(),
                      "Texture argument base mip {} is outside {} mip levels.",
                      bf.level, rt->mip());
+        if (argument.has_texture_metadata()) {
+            LUISA_ASSERT(buffer_metadata != nullptr &&
+                             argument.buffer_metadata_index() < buffer_metadata->size(),
+                         "Missing Vulkan XIR/SPIR-V texture metadata slot {}.",
+                         argument.buffer_metadata_index());
+            // Texture records share the 32-byte metadata trailer with buffers;
+            // their first u64 is the view base mip used by gradient sampling.
+            (*buffer_metadata)[argument.buffer_metadata_index()] =
+                StorageBufferMetadata{.descriptor_bias_bytes = bf.level};
+        }
         auto descriptor_roles =
             detail::texture_descriptor_roles(argument.var_usage);
         if (descriptor_roles.storage) {
@@ -1508,12 +1518,19 @@ struct BindPropVisitor {
                     static_cast<uint32_t>(binding->type));
             LUISA_ASSERT(tlas->instance_buffer() != nullptr,
                          "Cannot bind an uninitialized Vulkan accel instance buffer.");
-            auto idx = desc_index++;
-            auto buffer_descs = cmdbuffer->temp_desc->allocate_memory<VkDescriptorBufferInfo>();
-            *buffer_descs = VkDescriptorBufferInfo{
-                tlas->instance_buffer()->vk_buffer(),
-                0,
-                tlas->instance_buffer()->byte_size()};
+                auto idx = desc_index++;
+                auto instance_bytes = static_cast<size_t>(tlas->last_instance_count()) * 64u;
+                LUISA_ASSERT(instance_bytes != 0u &&
+                                 instance_bytes <= tlas->instance_buffer()->byte_size(),
+                             "Native Vulkan accel instance queries require a built, nonempty instance buffer.");
+                auto buffer_descs = cmdbuffer->temp_desc->allocate_memory<VkDescriptorBufferInfo>();
+                // OpArrayLength must report the logical instance count, not
+                // the backing allocation's growth capacity.
+                *buffer_descs = VkDescriptorBufferInfo{
+                    tlas->instance_buffer()->vk_buffer(),
+                    0,
+                    instance_bytes};
+
             cmdbuffer->write_desc_sets->emplace_back(VkWriteDescriptorSet{
                 VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 nullptr,
@@ -5131,11 +5148,17 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
             validation_values.size(), shader->validation_count());
 
         if (!buffer_metadata.empty()) {
-            for (auto i = 0u; i < buffer_metadata.size(); ++i) {
-                LUISA_ASSERT(buffer_metadata[i].logical_size_bytes != 0u,
+            for (auto const &argument : shader->saved_arguments()) {
+                if (!argument.has_buffer_metadata()) { continue; }
+                auto slot = argument.buffer_metadata_index();
+                LUISA_ASSERT(slot < buffer_metadata.size() &&
+                                 buffer_metadata[slot].logical_size_bytes != 0u,
                              "Vulkan XIR/SPIR-V buffer metadata slot {} was not populated.",
-                             i);
+                             slot);
             }
+            // A texture's base mip zero is a valid all-zero payload, so its
+            // population is checked by the typed visitor rather than by the
+            // nonzero buffer-size invariant above.
         }
 
         ArgumentBlockTrailerPlacement emitted_trailer{};

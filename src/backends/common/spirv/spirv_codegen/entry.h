@@ -151,6 +151,8 @@ private:
     bool _has_argument_buffer{false};
     spv::Id _argument_buffer_id{spv::NoResult};
     spv::Id _indirect_dispatch_buffer_id{spv::NoResult};
+    spv::Id _print_counter_id{spv::NoResult};
+    spv::Id _print_buffer_id{spv::NoResult};
     struct DispatchMetadataState {
         spv::Id packed{spv::NoResult};
         spv::Id dispatch_size{spv::NoResult};
@@ -345,6 +347,7 @@ private:
     Usage _resource_argument_binding_usage(const xir::Argument *argument) const noexcept;
     bool _emit_block(const xir::BasicBlock *bb) noexcept;
     void _emit_instruction(const xir::Instruction *inst) noexcept;
+    void _emit_print_inst(const xir::PrintInst *inst) noexcept;
     [[nodiscard]] spv::Block *_resolve_branch_target(const xir::BasicBlock *bb) const noexcept;
 
     void _emit_if_inst(const xir::IfInst *inst) noexcept;

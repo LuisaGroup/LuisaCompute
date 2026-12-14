@@ -4,6 +4,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <utility>
@@ -56,6 +57,7 @@
 #include <luisa/core/logging.h>
 #include <luisa/core/clock.h>
 
+#include <luisa/runtime/dispatch_buffer.h>
 #include <luisa/xir/translators/ast2xir.h>
 #include <luisa/xir/translators/xir2text.h>
 #include <luisa/xir/instructions/print.h>
@@ -200,7 +202,7 @@ void run_with_compiler_stack(Fn &&fn) noexcept {
 
 // Increment whenever the persisted object or its external symbol contract
 // changes in a way that makes an older cache artifact unsafe to load.
-static constexpr auto fallback_shader_cache_abi = 29u;
+static constexpr auto fallback_shader_cache_abi = 31u;
 
 // LLVM's ArgumentPromotion pass can turn indirect pointer arguments (e.g. from
 // [4 x float] or { float, float, float } allocas) into by-value <3 x T>
@@ -446,11 +448,34 @@ void verify_xir_or_error(const xir::Module *module,
     return function_contains_debug_break(function, visited);
 }
 
+static constexpr uint64_t fallback_aot_magic = 0x4c55414f544d4441ull;
+
+struct FallbackAotHeader {
+    uint64_t magic;
+    uint32_t abi;
+    uint32_t argument_count;
+    uint32_t block_size[3];
+    uint32_t enable_fast_math;
+    uint32_t reserved;
+    uint64_t checksum;
+};
+
+struct FallbackAotArgument {
+    uint64_t type_hash;
+    uint32_t tag;
+    uint32_t usage;
+    uint64_t type_size;
+};
+
+static_assert(sizeof(FallbackAotHeader) == 48u);
+static_assert(sizeof(FallbackAotArgument) == 24u);
+
 struct FallbackShaderCacheMetadata {
     uint64_t checksum;
     luisa::string object_name;
     luisa::string metadata_name;
     luisa::string serialized;
+    luisa::vector<std::byte> aot;
 };
 
 [[nodiscard]] FallbackShaderCacheMetadata make_shader_cache_metadata(
@@ -535,12 +560,39 @@ struct FallbackShaderCacheMetadata {
         body.data(), body.size(), luisa::hash64_default_seed);
     auto object_name = luisa::format(
         "kernel_{:016x}.fallback.obj", checksum);
+    luisa::vector<std::byte> aot(
+        sizeof(FallbackAotHeader) +
+        kernel.arguments().size() * sizeof(FallbackAotArgument));
+    FallbackAotHeader aot_header{
+        .magic = fallback_aot_magic,
+        .abi = fallback_shader_cache_abi,
+        .argument_count = static_cast<uint32_t>(kernel.arguments().size()),
+        .block_size = {kernel.block_size().x, kernel.block_size().y, kernel.block_size().z},
+        .enable_fast_math = option.enable_fast_math ? 1u : 0u,
+        .reserved = 0u,
+        .checksum = checksum,
+    };
+    std::memcpy(aot.data(), &aot_header, sizeof(aot_header));
+    auto argument_index = 0u;
+    for (auto argument : kernel.arguments()) {
+        FallbackAotArgument aot_argument{
+            .type_hash = argument.type()->hash(),
+            .tag = luisa::to_underlying(argument.tag()),
+            .usage = luisa::to_underlying(kernel.variable_usage(argument.uid())),
+            .type_size = argument.tag() == Variable::Tag::LOCAL ? argument.type()->size() : 0u,
+        };
+        std::memcpy(aot.data() + sizeof(FallbackAotHeader) +
+                        argument_index * sizeof(FallbackAotArgument),
+                    &aot_argument, sizeof(aot_argument));
+        argument_index++;
+    }
     return {
         .checksum = checksum,
         .object_name = object_name,
         .metadata_name = luisa::format("{}.metadata", object_name),
         .serialized = luisa::format(
-            "CHECKSUM {:016x}\n{}", checksum, body)};
+            "CHECKSUM {:016x}\n{}", checksum, body),
+        .aot = std::move(aot)};
 }
 
 }// namespace
@@ -616,6 +668,14 @@ public:
     FallbackShaderEnvironment &operator=(const FallbackShaderEnvironment &) = delete;
 };
 
+static void luisa_fallback_cpu_custom(
+    uint64_t callback, uint64_t user_data, void *arg) noexcept {
+    cpu::ScopedCPUFloatingPointEnvironment host_environment{current_host_fp_state};
+    using Callback = void (*)(void *, void *);
+    reinterpret_cast<Callback>(static_cast<uintptr_t>(callback))(
+        reinterpret_cast<void *>(static_cast<uintptr_t>(user_data)), arg);
+}
+
 static void luisa_fallback_debug_break(
     xir::DebugBreakInst::Callback callback, void *data,
     xir::DebugBreakInst::Evaluate evaluate) noexcept {
@@ -642,7 +702,59 @@ struct FallbackShaderLaunchConfig {
     uint3 block_id;
     uint3 dispatch_size;
     uint3 block_size;
+    uint kernel_id;
 };
+
+static void fallback_define_common_symbols(::llvm::orc::LLJIT &jit) noexcept {
+    llvm::orc::SymbolMap symbol_map{};
+    auto map_symbol = [&symbol_map, &jit]<typename T>(const char *name, T *function) noexcept {
+        auto address = llvm::orc::ExecutorAddr::fromPtr(function);
+        auto symbol = llvm::orc::ExecutorSymbolDef{address, llvm::JITSymbolFlags::Callable};
+        symbol_map.try_emplace(jit.mangleAndIntern(name), symbol);
+    };
+
+#include "fallback_device_api_map_symbols.generated.inl.h"
+
+    map_symbol("exp10f", +[](float x) noexcept {
+        return static_cast<float>(std::pow(10.0, static_cast<double>(x)));
+    });
+    map_symbol("exp10", +[](double x) noexcept { return std::pow(10.0, x); });
+    map_symbol("luisa.asin.f16", &luisa_fallback_asin_f16);
+    map_symbol("luisa.asin.f32", &luisa_fallback_asin_f32);
+    map_symbol("luisa.asin.f64", &luisa_fallback_asin_f64);
+    map_symbol("luisa.acos.f16", &luisa_fallback_acos_f16);
+    map_symbol("luisa.acos.f32", &luisa_fallback_acos_f32);
+    map_symbol("luisa.acos.f64", &luisa_fallback_acos_f64);
+    map_symbol("luisa.atan.f16", &luisa_fallback_atan_f16);
+    map_symbol("luisa.atan.f32", &luisa_fallback_atan_f32);
+    map_symbol("luisa.atan.f64", &luisa_fallback_atan_f64);
+    map_symbol("luisa.atan2.f16", &luisa_fallback_atan2_f16);
+    map_symbol("luisa.atan2.f32", &luisa_fallback_atan2_f32);
+    map_symbol("luisa.atan2.f64", &luisa_fallback_atan2_f64);
+    map_symbol("luisa.coro.alloc", &luisa_coro_alloc);
+    map_symbol("luisa.coro.free", &luisa_coro_free);
+    map_symbol("luisa.shared.memory", &luisa_shared_memory);
+    map_symbol("luisa.assert", &luisa_fallback_assert);
+    map_symbol("luisa_cpu_custom", &luisa_fallback_cpu_custom);
+    map_symbol("luisa.debug.break.invoke", &luisa_fallback_debug_break);
+    if (auto error = jit.getMainJITDylib().define(
+            llvm::orc::absoluteSymbols(std::move(symbol_map)))) {
+        auto message = llvm::toString(std::move(error));
+        LUISA_ERROR_WITH_LOCATION(
+            "Failed to define fallback JIT symbols: {}.", message);
+    }
+}
+
+[[nodiscard]] static FallbackShader::kernel_entry_t *fallback_lookup_kernel_entry(::llvm::orc::LLJIT &jit) noexcept {
+    auto address = jit.lookup("kernel.main");
+    if (!address) {
+        auto message = llvm::toString(address.takeError());
+        LUISA_WARNING_WITH_LOCATION(
+            "Fallback JIT kernel lookup failed: {}.", message);
+        return nullptr;
+    }
+    return address->toPtr<FallbackShader::kernel_entry_t>();
+}
 
 FallbackShader::FallbackShader(FallbackDevice *device, const ShaderOption &option, Function kernel) noexcept
     : _enable_fast_math{option.enable_fast_math} {
@@ -652,8 +764,10 @@ FallbackShader::FallbackShader(FallbackDevice *device, const ShaderOption &optio
     _block_size = kernel.block_size();
     _build_bound_arguments(kernel.bound_arguments());
     _argument_usages.reserve(kernel.arguments().size());
+    _argument_types.reserve(kernel.arguments().size());
     for (auto arg : kernel.arguments()) {
         _argument_usages.emplace_back(kernel.variable_usage(arg.uid()));
+        _argument_types.emplace_back(arg.type());
     }
 
     // Compute the dispatch argument layout before trying the cache. Bound
@@ -697,55 +811,7 @@ FallbackShader::FallbackShader(FallbackDevice *device, const ShaderOption &optio
         }
     }
 
-    auto define_common_symbols = [&]() noexcept {
-        llvm::orc::SymbolMap symbol_map{};
-        auto map_symbol = [
-                              jit = _jit.get(),
-                              &symbol_map]<typename T>(
-                              const char *name, T *function) noexcept {
-            auto address = llvm::orc::ExecutorAddr::fromPtr(function);
-            auto symbol = llvm::orc::ExecutorSymbolDef{
-                address, llvm::JITSymbolFlags::Callable};
-            symbol_map.try_emplace(
-                jit->mangleAndIntern(name), symbol);
-        };
-
-#include "fallback_device_api_map_symbols.generated.inl.h"
-
-        // LLVM can lower scalar exp10 intrinsics to these nonstandard libm
-        // names, which are absent from the Windows CRT.
-        map_symbol("exp10f", +[](float x) noexcept {
-            return static_cast<float>(std::pow(10.0, static_cast<double>(x)));
-        });
-        map_symbol("exp10", +[](double x) noexcept { return std::pow(10.0, x); });
-
-        map_symbol("luisa.asin.f16", &luisa_fallback_asin_f16);
-        map_symbol("luisa.asin.f32", &luisa_fallback_asin_f32);
-        map_symbol("luisa.asin.f64", &luisa_fallback_asin_f64);
-        map_symbol("luisa.acos.f16", &luisa_fallback_acos_f16);
-        map_symbol("luisa.acos.f32", &luisa_fallback_acos_f32);
-        map_symbol("luisa.acos.f64", &luisa_fallback_acos_f64);
-        map_symbol("luisa.atan.f16", &luisa_fallback_atan_f16);
-        map_symbol("luisa.atan.f32", &luisa_fallback_atan_f32);
-        map_symbol("luisa.atan.f64", &luisa_fallback_atan_f64);
-        map_symbol("luisa.atan2.f16", &luisa_fallback_atan2_f16);
-        map_symbol("luisa.atan2.f32", &luisa_fallback_atan2_f32);
-        map_symbol("luisa.atan2.f64", &luisa_fallback_atan2_f64);
-        map_symbol("luisa.coro.alloc", &luisa_coro_alloc);
-        map_symbol("luisa.coro.free", &luisa_coro_free);
-        map_symbol("luisa.shared.memory", &luisa_shared_memory);
-        map_symbol("luisa.assert", &luisa_fallback_assert);
-        map_symbol("luisa.debug.break.invoke", &luisa_fallback_debug_break);
-
-        if (auto error = _jit->getMainJITDylib().define(
-                llvm::orc::absoluteSymbols(std::move(symbol_map)))) {
-            auto message = llvm::toString(std::move(error));
-            LUISA_ERROR_WITH_LOCATION(
-                "Failed to define fallback JIT symbols: {}.",
-                message);
-        }
-    };
-    define_common_symbols();
+    fallback_define_common_symbols(*_jit);
 
     auto define_codegen_symbols =
         [&](const FallbackCodeGenFeedback &feedback) noexcept {
@@ -811,29 +877,27 @@ FallbackShader::FallbackShader(FallbackDevice *device, const ShaderOption &optio
         };
 
     auto has_debug_break = function_contains_debug_break(kernel);
+    auto has_cpu_custom = kernel.requires_cpu_custom_op();
+    if (option.compile_only) {
+        LUISA_ASSERT(!option.name.empty(),
+                     "Fallback compile-only shader requires a non-empty output name.");
+        LUISA_ASSERT(kernel.bound_arguments().empty() &&
+                         !kernel.requires_printing() && !has_debug_break && !has_cpu_custom,
+                     "Fallback AOT currently requires an unbound kernel without printing, debug callbacks, or process-local host closures.");
+    }
     auto cache_enabled =
         option.enable_cache &&
         option.name.empty() &&
         !kernel.requires_printing() &&
         !has_debug_break &&
+        !has_cpu_custom &&
         !LUISA_SHOULD_DUMP_XIR &&
         !LUISA_SHOULD_DUMP_LLVM_IR &&
         !LUISA_SHOULD_DUMP_ASM &&
         device->binary_io() != nullptr;
     auto cache_metadata = make_shader_cache_metadata(
         kernel, option, *_target_machine);
-
-    auto lookup_kernel_entry = [&]() noexcept {
-        auto address = _jit->lookup("kernel.main");
-        if (!address) {
-            auto message = llvm::toString(address.takeError());
-            LUISA_WARNING_WITH_LOCATION(
-                "Fallback JIT kernel lookup failed: {}.", message);
-            return false;
-        }
-        _kernel_entry = address->toPtr<kernel_entry_t>();
-        return true;
-    };
+    auto object_enabled = cache_enabled || option.compile_only;
 
     if (cache_enabled) {
         Clock cache_clock;
@@ -871,7 +935,7 @@ FallbackShader::FallbackShader(FallbackDevice *device, const ShaderOption &optio
                     "Fallback shader cache object '{}' is invalid: {}. "
                     "The shader will be recompiled.",
                     cache_metadata.object_name, message);
-            } else if (lookup_kernel_entry()) {
+            } else if ((_kernel_entry = fallback_lookup_kernel_entry(*_jit)) != nullptr) {
                 LUISA_VERBOSE(
                     "Fallback shader cache hit '{}' in {} ms.",
                     cache_metadata.object_name,
@@ -879,18 +943,20 @@ FallbackShader::FallbackShader(FallbackDevice *device, const ShaderOption &optio
                 return;
             }
             _initialize_target_machine_jit(option);
-            define_common_symbols();
+            fallback_define_common_symbols(*_jit);
         } else {
             LUISA_VERBOSE(
                 "Fallback shader cache miss '{}'.",
                 cache_metadata.object_name);
         }
     } else if (option.enable_cache) {
-        LUISA_VERBOSE(
+            LUISA_VERBOSE(
             "Fallback shader cache disabled for kernel {:016x} "
-            "(named={}, printing={}, debug_break={}, dumping={}).",
-            kernel.hash(), !option.name.empty(),
-            kernel.requires_printing(), has_debug_break,
+            "(named={}, printing={}, debug_break={}, cpu_custom={}, dumping={}).",
+
+                kernel.hash(), !option.name.empty(),
+                kernel.requires_printing(), has_debug_break, has_cpu_custom,
+
             LUISA_SHOULD_DUMP_XIR ||
                 LUISA_SHOULD_DUMP_LLVM_IR ||
                 LUISA_SHOULD_DUMP_ASM);
@@ -900,7 +966,9 @@ FallbackShader::FallbackShader(FallbackDevice *device, const ShaderOption &optio
         "======= Fallback Backend JIT Shader Compilation =======");
 
     Clock translate_clk;
-    auto xir_module = xir::ast_to_xir_translate(kernel, {});
+    xir::AST2XIRConfig xir_config{};
+    xir_config.lower_cpu_custom_ops = true;
+    auto xir_module = xir::ast_to_xir_translate(kernel, xir_config);
     xir_module->set_name(luisa::format("kernel_{:016x}", kernel.hash()));
     if (!option.name.empty()) { xir_module->set_location(option.name); }
     verify_xir_or_error(xir_module.get(), "AST translation");
@@ -1246,7 +1314,7 @@ FallbackShader::FallbackShader(FallbackDevice *device, const ShaderOption &optio
     // Persist the fully optimized, host-specific relocatable object. This is
     // the first representation that skips all expensive work on a cache hit:
     // AST-to-XIR, XIR passes, LLVM IR generation, O3, and machine codegen.
-    if (cache_enabled) {
+    if (object_enabled) {
         Clock object_clock;
         llvm::SmallVector<char, 0u> object_code;
         llvm::raw_svector_ostream object_stream{object_code};
@@ -1266,18 +1334,29 @@ FallbackShader::FallbackShader(FallbackDevice *device, const ShaderOption &optio
         luisa::span<const std::byte> object_bytes{
             reinterpret_cast<const std::byte *>(object_code.data()),
             object_code.size()};
-        static_cast<void>(
-            device->binary_io()->write_shader_cache(
-                cache_metadata.object_name, object_bytes));
-        luisa::span<const std::byte> metadata_bytes{
-            reinterpret_cast<const std::byte *>(
-                cache_metadata.serialized.data()),
-            cache_metadata.serialized.size()};
-        // Metadata is written last. A partial object write therefore cannot
-        // become a valid cache hit.
-        static_cast<void>(
-            device->binary_io()->write_shader_cache(
-                cache_metadata.metadata_name, metadata_bytes));
+        if (cache_enabled) {
+            static_cast<void>(
+                device->binary_io()->write_shader_cache(
+                    cache_metadata.object_name, object_bytes));
+            luisa::span<const std::byte> metadata_bytes{
+                reinterpret_cast<const std::byte *>(
+                    cache_metadata.serialized.data()),
+                cache_metadata.serialized.size()};
+            // Metadata is written last. A partial object write therefore cannot
+            // become a valid cache hit.
+            static_cast<void>(
+                device->binary_io()->write_shader_cache(
+                    cache_metadata.metadata_name, metadata_bytes));
+        } else {
+            static_cast<void>(
+                device->binary_io()->write_shader_bytecode(
+                    option.name, object_bytes));
+            // Publish the type/usage metadata after the complete object.
+            static_cast<void>(
+                device->binary_io()->write_shader_bytecode(
+                    luisa::format("{}.metadata", option.name),
+                    luisa::span<const std::byte>{cache_metadata.aot}));
+        }
         auto object_buffer =
             llvm::MemoryBuffer::getMemBufferCopy(
                 llvm::StringRef{
@@ -1302,10 +1381,99 @@ FallbackShader::FallbackShader(FallbackDevice *device, const ShaderOption &optio
     }
     bool entry_found = false;
     run_with_compiler_stack([&]() noexcept {
-        entry_found = lookup_kernel_entry();
+        _kernel_entry = fallback_lookup_kernel_entry(*_jit);
+        entry_found = _kernel_entry != nullptr;
     });
     LUISA_ASSERT(
         entry_found, "Fallback JIT compilation failed.");
+}
+
+FallbackShader::FallbackShader(FallbackDevice *device, luisa::string_view name,
+                               luisa::span<const Type *const> arg_types) noexcept
+    : _name{name} {
+    auto *io = device->binary_io();
+    if (io == nullptr) {
+        LUISA_WARNING_WITH_LOCATION("Fallback AOT loading requires a binary IO interface.");
+        return;
+    }
+    auto metadata_name = luisa::format("{}.metadata", name);
+    auto metadata_stream = io->read_shader_bytecode(metadata_name);
+    if (metadata_stream == nullptr) {
+        LUISA_WARNING_WITH_LOCATION("Fallback AOT metadata '{}' is unavailable.", metadata_name);
+        return;
+    }
+    auto metadata = metadata_stream->read(metadata_stream->length());
+    if (metadata.size() < sizeof(FallbackAotHeader)) {
+        LUISA_WARNING_WITH_LOCATION("Fallback AOT metadata '{}' is truncated.", metadata_name);
+        return;
+    }
+    FallbackAotHeader header{};
+    std::memcpy(&header, metadata.data(), sizeof(header));
+    auto expected_size = sizeof(FallbackAotHeader) +
+                         static_cast<size_t>(header.argument_count) * sizeof(FallbackAotArgument);
+    if (header.magic != fallback_aot_magic ||
+        header.abi != fallback_shader_cache_abi ||
+        header.argument_count != arg_types.size() ||
+        metadata.size() != expected_size) {
+        LUISA_WARNING_WITH_LOCATION(
+            "Fallback AOT metadata '{}' has an incompatible ABI or argument signature.",
+            metadata_name);
+        return;
+    }
+    _enable_fast_math = header.enable_fast_math != 0u;
+    ShaderOption target_option{.enable_fast_math = _enable_fast_math};
+    _initialize_target_machine_jit(target_option);
+    fallback_define_common_symbols(*_jit);
+    _block_size = make_uint3(header.block_size[0], header.block_size[1], header.block_size[2]);
+    static constexpr auto argument_alignment = 16u;
+    _argument_usages.reserve(header.argument_count);
+    _argument_types.reserve(header.argument_count);
+    for (auto i = 0u; i < header.argument_count; i++) {
+        FallbackAotArgument argument{};
+        std::memcpy(&argument,
+                    metadata.data() + sizeof(FallbackAotHeader) +
+                        static_cast<size_t>(i) * sizeof(FallbackAotArgument),
+                    sizeof(argument));
+        if (arg_types[i] == nullptr || arg_types[i]->hash() != argument.type_hash) {
+            LUISA_WARNING_WITH_LOCATION(
+                "Fallback AOT argument {} in '{}' does not match the load signature.",
+                i, metadata_name);
+            _kernel_entry = nullptr;
+            return;
+        }
+        _argument_usages.emplace_back(static_cast<Usage>(argument.usage));
+        _argument_types.emplace_back(arg_types[i]);
+        switch (static_cast<Variable::Tag>(argument.tag)) {
+            case Variable::Tag::LOCAL: _argument_buffer_size += argument.type_size; break;
+            case Variable::Tag::BUFFER: _argument_buffer_size += sizeof(FallbackBufferView); break;
+            case Variable::Tag::TEXTURE: _argument_buffer_size += sizeof(FallbackTextureView); break;
+            case Variable::Tag::BINDLESS_ARRAY: _argument_buffer_size += sizeof(FallbackBindlessArray *); break;
+            case Variable::Tag::ACCEL: _argument_buffer_size += sizeof(FallbackAccel *); break;
+            default:
+                LUISA_WARNING_WITH_LOCATION(
+                    "Fallback AOT argument {} in '{}' has an invalid tag.", i, metadata_name);
+                return;
+        }
+        _argument_buffer_size = luisa::align(_argument_buffer_size, argument_alignment);
+    }
+    auto object_name = luisa::string{name};
+    auto object_stream = io->read_shader_bytecode(object_name);
+    if (object_stream == nullptr || object_stream->length() == 0u) {
+        LUISA_WARNING_WITH_LOCATION("Fallback AOT object '{}' is unavailable or empty.", object_name);
+        _kernel_entry = nullptr;
+        return;
+    }
+    auto object = object_stream->read(object_stream->length());
+    auto object_buffer = llvm::MemoryBuffer::getMemBufferCopy(
+        llvm::StringRef{reinterpret_cast<const char *>(object.data()), object.size()},
+        object_name.c_str());
+    if (auto error = _jit->addObjectFile(std::move(object_buffer))) {
+        auto message = llvm::toString(std::move(error));
+        LUISA_WARNING_WITH_LOCATION(
+            "Fallback AOT object '{}' could not be loaded: {}.", object_name, message);
+        return;
+    }
+    _kernel_entry = fallback_lookup_kernel_entry(*_jit);
 }
 
 class FallbackShaderDispatchBuffer {
@@ -1341,9 +1509,53 @@ public:
 };
 
 void FallbackShader::dispatch(FallbackCommandQueue *queue, luisa::unique_ptr<ShaderDispatchCommand> command) noexcept {
+    if (command->is_indirect()) {
+        // The command stream is encoded on the host while earlier shader tasks
+        // may still be running. Indirect records are host-memory too, so reading
+        // them without a fence observes stale count/size fields. Drain the prior
+        // queue before decoding; subsequently encoded commands then follow the
+        // child dispatch tasks in FIFO order.
+        queue->synchronize();
+        auto indirect = command->indirect_dispatch();
+        auto buffer = reinterpret_cast<FallbackBuffer *>(indirect.handle);
+        auto capacity = (buffer->size_bytes() - sizeof(FallbackIndirectDispatchHeader)) /
+                        sizeof(FallbackIndirectDispatch);
+        LUISA_ASSERT(indirect.offset <= capacity, "Indirect dispatch offset exceeds capacity.");
+        auto header = reinterpret_cast<const FallbackIndirectDispatchHeader *>(buffer->data());
+        auto count = std::min<size_t>(
+            std::min<size_t>(header->count, indirect.max_dispatch_size),
+            capacity - indirect.offset);
+        auto records = reinterpret_cast<const FallbackIndirectDispatch *>(
+            buffer->data() + sizeof(FallbackIndirectDispatchHeader));
 
-    auto dispatch_size = command->dispatch_size();
-    auto block_size = _block_size;
+        for (auto i = 0u; i < count; i++) {
+            auto &record = records[indirect.offset + i];
+            uint3 size{record.dispatch_size_and_kernel_id[0],
+                       record.dispatch_size_and_kernel_id[1],
+                       record.dispatch_size_and_kernel_id[2]};
+            if (any(size == 0u)) { continue; }
+            uint3 block_size{record.block_size[0], record.block_size[1], record.block_size[2]};
+            _dispatch_one(queue, command.get(), size,
+                          record.dispatch_size_and_kernel_id[3], block_size);
+        }
+        return;
+    }
+    if (command->is_multiple_dispatch()) {
+        auto sizes = command->dispatch_sizes();
+        for (auto i = 0u; i < sizes.size(); i++) {
+            auto size = sizes[i];
+            if (any(size == 0u)) { continue; }
+            _dispatch_one(queue, command.get(), size, i);
+        }
+        return;
+    }
+    _dispatch_one(queue, command.get(), command->dispatch_size(), 0u);
+}
+
+void FallbackShader::_dispatch_one(FallbackCommandQueue *queue, const ShaderDispatchCommand *command,
+                                   uint3 dispatch_size, uint kernel_id,
+                                   uint3 indirect_block_size) noexcept {
+    auto block_size = any(indirect_block_size != 0u) ? indirect_block_size : _block_size;
 
     FallbackShaderDispatchBuffer dispatch_buffer{_argument_buffer_size};
     auto dispatch_config = dispatch_buffer.config();
@@ -1362,14 +1574,31 @@ void FallbackShader::dispatch(FallbackCommandQueue *queue, luisa::unique_ptr<Sha
         return argument_buffer + offset;
     };
 
-    auto encode_argument = [&allocate_argument, &command](const auto &arg) noexcept {
+    size_t arg_index = 0u;
+    auto encode_argument = [this, &arg_index, &allocate_argument, &command](const auto &arg) noexcept {
         using Tag = ShaderDispatchCommand::Argument::Tag;
+        auto current_arg_index = arg_index++;
         switch (arg.tag) {
             case Tag::BUFFER: {
                 auto buffer = reinterpret_cast<FallbackBuffer *>(arg.buffer.handle);
-                auto buffer_view = buffer->view(arg.buffer.offset, arg.buffer.size);
-                auto ptr = allocate_argument(sizeof(buffer_view));
-                std::memcpy(ptr, &buffer_view, sizeof(buffer_view));
+                if (current_arg_index < _argument_types.size() &&
+                    _argument_types[current_arg_index] == Type::of<IndirectDispatchBuffer>()) {
+                    auto capacity = (buffer->size_bytes() - sizeof(FallbackIndirectDispatchHeader)) /
+                                    sizeof(FallbackIndirectDispatch);
+                    LUISA_ASSERT(arg.buffer.offset <= capacity &&
+                                     arg.buffer.size <= capacity - arg.buffer.offset,
+                                 "Indirect dispatch argument range exceeds capacity.");
+                    FallbackIndirectDispatchView view{
+                        buffer->data(), arg.buffer.offset,
+                        static_cast<uint32_t>(capacity)};
+
+                    auto ptr = allocate_argument(sizeof(view));
+                    std::memcpy(ptr, &view, sizeof(view));
+                } else {
+                    auto buffer_view = buffer->view(arg.buffer.offset, arg.buffer.size);
+                    auto ptr = allocate_argument(sizeof(buffer_view));
+                    std::memcpy(ptr, &buffer_view, sizeof(buffer_view));
+                }
                 break;
             }
             case Tag::TEXTURE: {
@@ -1484,7 +1713,7 @@ void FallbackShader::dispatch(FallbackCommandQueue *queue, luisa::unique_ptr<Sha
     };
 
     if (orig_per_block_env) {
-        queue->enqueue_parallel(grid_count, [this, queue, decode_block_coords, enable_fast_math = _enable_fast_math, dispatch_buffer = std::move(dispatch_buffer)](auto block) noexcept {
+        queue->enqueue_parallel(grid_count, [this, queue, decode_block_coords, kernel_id, enable_fast_math = _enable_fast_math, dispatch_buffer = std::move(dispatch_buffer)](auto block) noexcept {
             auto config = dispatch_buffer.config();
             auto dispatch_size = config->dispatch_size;
             auto block_size = config->block_size;
@@ -1494,6 +1723,7 @@ void FallbackShader::dispatch(FallbackCommandQueue *queue, luisa::unique_ptr<Sha
                 .block_id = decode_block_coords(block, grid_size_x, grid_size_y),
                 .dispatch_size = {dispatch_size[0], dispatch_size[1], dispatch_size[2]},
                 .block_size = {block_size[0], block_size[1], block_size[2]},
+                .kernel_id = kernel_id,
             };
             auto launch_params = dispatch_buffer.argument_buffer();
             luisa_coro_reset_counter();
@@ -1504,7 +1734,7 @@ void FallbackShader::dispatch(FallbackCommandQueue *queue, luisa::unique_ptr<Sha
             config->kernel(launch_params, &launch_config);
         });
     } else {
-        queue->enqueue_parallel_workers(grid_count, [this, queue, decode_block_coords, enable_fast_math = _enable_fast_math, dispatch_buffer = std::move(dispatch_buffer)](FallbackCommandQueue::ParallelClaimFn next_range) noexcept {
+        queue->enqueue_parallel_workers(grid_count, [this, queue, decode_block_coords, kernel_id, enable_fast_math = _enable_fast_math, dispatch_buffer = std::move(dispatch_buffer)](FallbackCommandQueue::ParallelClaimFn next_range) noexcept {
             auto config = dispatch_buffer.config();
             auto dispatch_size = config->dispatch_size;
             auto block_size = config->block_size;
@@ -1519,6 +1749,7 @@ void FallbackShader::dispatch(FallbackCommandQueue *queue, luisa::unique_ptr<Sha
                 .block_id = make_uint3(0u, 0u, 0u),
                 .dispatch_size = {dispatch_size[0], dispatch_size[1], dispatch_size[2]},
                 .block_size = {block_size[0], block_size[1], block_size[2]},
+                .kernel_id = kernel_id,
             };
             uint begin_block = 0u;
             uint end_block = 0u;

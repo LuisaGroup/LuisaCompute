@@ -344,7 +344,8 @@ template<typename IndexAt>
         case ResourceQueryOp::ACCEL_SIZE:
         case ResourceQueryOp::TEXTURE2D_SIZE:
         case ResourceQueryOp::TEXTURE3D_SIZE:
-        case ResourceQueryOp::BUFFER_DEVICE_ADDRESS: return count == 1u;
+        case ResourceQueryOp::BUFFER_DEVICE_ADDRESS:
+case ResourceQueryOp::LOCAL_DEVICE_ADDRESS: return count == 1u;
         case ResourceQueryOp::BINDLESS_BYTE_BUFFER_SIZE:
         case ResourceQueryOp::BINDLESS_TEXTURE2D_SIZE:
         case ResourceQueryOp::BINDLESS_TEXTURE3D_SIZE:
@@ -597,8 +598,9 @@ template<typename Enum>
         case DerivedInstructionTag::RESOURCE_QUERY:
             return enum_value_between(
                 static_cast<const ResourceQueryInst *>(instruction)->op(),
-                ResourceQueryOp::BUFFER_SIZE,
-                ResourceQueryOp::ACCEL_SIZE);
+            ResourceQueryOp::BUFFER_SIZE,
+            ResourceQueryOp::LOCAL_DEVICE_ADDRESS);
+
  case DerivedInstructionTag::RESOURCE_READ:
  return enum_value_between(
  static_cast<const ResourceReadInst *>(instruction)->op(),

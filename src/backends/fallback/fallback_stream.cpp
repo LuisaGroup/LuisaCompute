@@ -125,7 +125,7 @@ void FallbackStream::_enqueue(luisa::unique_ptr<TextureDownloadCommand> cmd) noe
 void FallbackStream::_enqueue(luisa::unique_ptr<TextureCopyCommand> cmd) noexcept {
     auto src_tex = reinterpret_cast<FallbackTexture *>(cmd->src_handle())->view(cmd->src_level());
     auto dst_tex = reinterpret_cast<FallbackTexture *>(cmd->dst_handle())->view(cmd->dst_level());
-    queue()->enqueue([=] { dst_tex.copy_from(src_tex); });
+    queue()->enqueue([=] { src_tex.copy_to(dst_tex); });
 }
 
 void FallbackStream::_enqueue(luisa::unique_ptr<TextureToBufferCopyCommand> cmd) noexcept {

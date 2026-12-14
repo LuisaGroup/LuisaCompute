@@ -64,8 +64,15 @@ int main(int argc, char *argv[]) {
         expect(plan_saved_argument_contract(gap, 0u).status ==
                SavedArgumentContractStatus::NON_DENSE_METADATA);
 
-        std::array wrong_kind{
+        std::array texture{
             saved(Type::Tag::TEXTURE, 0u, 0u)};
+        auto native_texture = plan_saved_argument_contract(texture, 0u);
+        expect(static_cast<bool>(native_texture));
+        expect(eq(native_texture.metadata_count, 1u));
+        expect(texture[0].has_texture_metadata());
+
+        std::array wrong_kind{
+            saved(Type::Tag::CUSTOM, 0u, 0u)};
         expect(plan_saved_argument_contract(wrong_kind, 0u).status ==
                SavedArgumentContractStatus::INVALID_METADATA);
     };

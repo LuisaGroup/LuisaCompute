@@ -9,6 +9,7 @@
 #endif
 #include "../common/env_flag.h"
 #include <luisa/core/stl/filesystem.h>
+#include <luisa/core/stl/vector.h>
 #include "shader_serializer.h"
 // Denormal-mode sanitizing is pure SPIR-V manipulation and is required on
 // every route, including the native XIR one.
@@ -58,7 +59,7 @@ bool enable_driver_optimization,
     // `DenormFlushToZero` for the fast-math profile and `DenormPreserve` for the
     // strict one regardless, and builtin/AOT modules are frozen blobs. Stripping
     // is a no-op when nothing unsupported is declared.
-    auto denorm_stripped_code = std::vector<uint32_t>{};
+    auto denorm_stripped_code = luisa::vector<uint32_t>{};
     auto code_words = luisa::span<const uint>{spv_code.data(), spv_code.size()};
     if (!device->denorm_preserve_float32() || !device->denorm_flush_float32()) {
         denorm_stripped_code.assign(spv_code.begin(), spv_code.end());
@@ -66,7 +67,7 @@ bool enable_driver_optimization,
             denorm_stripped_code, device->denorm_preserve_float32(),
             device->denorm_flush_float32()));
         code_words = luisa::span<const uint>{denorm_stripped_code.data(),
-                                            denorm_stripped_code.size()};
+                                             denorm_stripped_code.size()};
     }
     VkShaderModuleCreateInfo module_create_info{
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -261,7 +262,7 @@ ComputeShader *ComputeShader::compile(
                 // support is VUID-VkShaderModuleCreateInfo-pCode-08740. Drop exactly the
                 // unsupported ones, so the module asks for what the device can execute and
                 // the driver default applies otherwise.
-                auto spirv_words = std::vector<uint32_t>{
+                auto spirv_words = luisa::vector<uint32_t>{
                     reinterpret_cast<const uint32_t *>(buffer->GetBufferPointer()),
                     reinterpret_cast<const uint32_t *>(buffer->GetBufferPointer()) +
                         buffer->GetBufferSize() / sizeof(uint32_t)};

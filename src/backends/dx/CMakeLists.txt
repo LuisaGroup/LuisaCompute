@@ -22,17 +22,17 @@ if (WIN32)
     list(APPEND LC_BACKEND_DX_SOURCES "${CMAKE_CURRENT_LIST_DIR}/../common/dstorage_gdeflate_cpu.cpp")
     luisa_compute_add_backend(dx
             SOURCES ${LC_BACKEND_DX_SOURCES})
-      target_include_directories(luisa-compute-backend-dx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-      # `luisa-compute-shader-abi` owns the target-neutral binding metadata
-      # (ShaderVariableType/Property, binding_to_arg, artifact type identity).
-      # `luisa-compute-dxil-codegen` is the native XIR -> DXIL compiler; the HLSL
-      # codegen module and `d3dcompiler` are intentionally not linked.
-      target_link_libraries(luisa-compute-backend-dx PRIVATE D3D12 dxgi DirectML dcomp luisa-compute-shader-abi luisa-compute-dxil-codegen luisa-compute-xir luisa::tile-xir)
-      # The software ray-tracing fallback (src/backends/common/rtx).  Guarded so
-      # that a configuration that does not build it still links.
-      if (TARGET luisa-fallback-rtx)
-          target_link_libraries(luisa-compute-backend-dx PRIVATE luisa-fallback-rtx)
-      endif ()
+    target_include_directories(luisa-compute-backend-dx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    # `luisa-compute-shader-abi` owns the target-neutral binding metadata
+    # (ShaderVariableType/Property, binding_to_arg, artifact type identity).
+    # `luisa-compute-dxil-codegen` is the native XIR -> DXIL compiler; the HLSL
+    # codegen module and `d3dcompiler` are intentionally not linked.
+    target_link_libraries(luisa-compute-backend-dx PRIVATE D3D12 dxgi DirectML dcomp luisa-compute-shader-abi luisa-compute-dxil-codegen luisa-compute-xir luisa::tile-xir)
+    # The software ray-tracing fallback (src/backends/common/rtx).  Guarded so
+    # that a configuration that does not build it still links.
+    if (TARGET luisa-fallback-rtx)
+        target_link_libraries(luisa-compute-backend-dx PRIVATE luisa-fallback-rtx)
+    endif ()
     target_compile_definitions(luisa-compute-backend-dx PRIVATE UNICODE)
     target_compile_definitions(luisa-compute-backend-dx PRIVATE
             LUISA_XIR_TO_DXIL=1 LC_NO_HLSL_BUILTIN=1 LC_DX_ARTIFACT_EXPORTS=1)

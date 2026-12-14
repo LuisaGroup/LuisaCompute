@@ -2231,6 +2231,32 @@ void CUDACodegenAST::_emit_access_chain(luisa::span<const Expression *const> cha
 }
 
 void CUDACodegenAST::visit(const CastExpr *expr) {
+    // A cast between vector types of the same lane count (and a scalar
+    // broadcast into a vector) must go through the device-side
+    // `lc_make_<T>(...)` conversion helpers: CUDA's builtin vector types
+    // (float2, uint3, ...) have no converting constructors, so the generic
+    // `static_cast<lc_float2>(lc_uint2)` form does not compile under NVRTC.
+    // `lc_make_float2(lc_uint2)` performs the element-wise conversion.
+    auto lane_count = [](const Type *type) noexcept -> uint32_t {
+        if (type == nullptr) { return 0u; }
+        if (type->is_vector()) { return type->dimension(); }
+        return type->is_scalar() ? 1u : 0u;
+    };
+    if (expr->op() == CastOp::STATIC) {
+        auto dst = expr->type();
+        auto src = expr->expression()->type();
+        auto dst_lanes = lane_count(dst);
+        auto src_lanes = lane_count(src);
+        if (dst_lanes != 0u && dst_lanes == src_lanes &&
+            (dst->is_vector() || src->is_vector())) {
+            _scratch << "lc_make_";
+            _emit_type_name(dst, false, false);
+            _scratch << "(";
+            expr->expression()->accept(*this);
+            _scratch << ")";
+            return;
+        }
+    }
     switch (expr->op()) {
         case CastOp::STATIC:
             _scratch << "static_cast<";
@@ -2881,36 +2907,44 @@ void CUDACodegenAST::visit(const Type *type) noexcept {
     }
 }
 
-void CUDACodegenAST::_emit_type_name(const Type *type, bool hack_float_to_int) noexcept {
+void CUDACodegenAST::_emit_type_name(const Type *type, bool hack_float_to_int,
+                                     bool with_prefix) noexcept {
+    // CUDA's builtin vector types have no converting constructors, so the
+    // derived-name form (`with_prefix == false`) lets a caller emit
+    // "lc_make_" + "float2" instead of the unusable `static_cast<lc_float2>`.
+    auto scalar_name = [this, with_prefix](const char *name) noexcept {
+        if (with_prefix) { _scratch << "lc_"; }
+        _scratch << name;
+    };
     if (type == nullptr) {
         _scratch << "void";
         return;
     }
     switch (type->tag()) {
-        case Type::Tag::BOOL: _scratch << "lc_bool"; break;
-        case Type::Tag::FLOAT16: _scratch << (hack_float_to_int ? "lc_ushort" : "lc_half"); break;
-        case Type::Tag::BFLOAT16: _scratch << (hack_float_to_int ? "lc_ushort" : "lc_bfloat16"); break;
-        case Type::Tag::FLOAT32: _scratch << (hack_float_to_int ? "lc_uint" : "lc_float"); break;
-        case Type::Tag::FLOAT64: _scratch << (hack_float_to_int ? "lc_ulong" : "lc_double"); break;
-        case Type::Tag::INT8: _scratch << "lc_byte"; break;
-        case Type::Tag::UINT8: _scratch << "lc_ubyte"; break;
+        case Type::Tag::BOOL: scalar_name("bool"); break;
+        case Type::Tag::FLOAT16: scalar_name(hack_float_to_int ? "ushort" : "half"); break;
+        case Type::Tag::BFLOAT16: scalar_name(hack_float_to_int ? "ushort" : "bfloat16"); break;
+        case Type::Tag::FLOAT32: scalar_name(hack_float_to_int ? "uint" : "float"); break;
+        case Type::Tag::FLOAT64: scalar_name(hack_float_to_int ? "ulong" : "double"); break;
+        case Type::Tag::INT8: scalar_name("byte"); break;
+        case Type::Tag::UINT8: scalar_name("ubyte"); break;
         // FP8 / I4 / FP4 have no CUDA scalar type.  Placeholder: map to
         // byte storage so the type switch is exhaustive.  Standalone
         // sub-byte typed buffers are not yet exercised on CUDA.
         case Type::Tag::FLOAT8_E4M3:
         case Type::Tag::FLOAT8_E5M2:
-        case Type::Tag::FP4_E2M1: _scratch << "lc_ubyte"; break;
-        case Type::Tag::INT4: _scratch << "lc_byte"; break;
-        case Type::Tag::INT16: _scratch << "lc_short"; break;
-        case Type::Tag::UINT16: _scratch << "lc_ushort"; break;
-        case Type::Tag::INT32: _scratch << "lc_int"; break;
+        case Type::Tag::FP4_E2M1: scalar_name("ubyte"); break;
+        case Type::Tag::INT4: scalar_name("byte"); break;
+        case Type::Tag::INT16: scalar_name("short"); break;
+        case Type::Tag::UINT16: scalar_name("ushort"); break;
+        case Type::Tag::INT32: scalar_name("int"); break;
         case Type::Tag::COOPERATIVE_MATRIX_REF:
         case Type::Tag::COOPERATIVE_VECTOR_REF:
-        case Type::Tag::UINT32: _scratch << "lc_uint"; break;
-        case Type::Tag::INT64: _scratch << "lc_long"; break;
-        case Type::Tag::UINT64: _scratch << "lc_ulong"; break;
+        case Type::Tag::UINT32: scalar_name("uint"); break;
+        case Type::Tag::INT64: scalar_name("long"); break;
+        case Type::Tag::UINT64: scalar_name("ulong"); break;
         case Type::Tag::VECTOR:
-            _emit_type_name(type->element(), hack_float_to_int);
+            _emit_type_name(type->element(), hack_float_to_int, with_prefix);
             _scratch << type->dimension();
             break;
         case Type::Tag::MATRIX:
@@ -2929,13 +2963,13 @@ void CUDACodegenAST::_emit_type_name(const Type *type, bool hack_float_to_int) n
             break;
         case Type::Tag::ARRAY:
             _scratch << "lc_array<";
-            _emit_type_name(type->element(), hack_float_to_int);
+            _emit_type_name(type->element(), hack_float_to_int, with_prefix);
             _scratch << ", ";
             _scratch << type->dimension() << ">";
             break;
         case Type::Tag::COOPERATIVE_VECTOR:
             _scratch << "OptixCoopVec<";
-            _emit_type_name(type->element(), hack_float_to_int);
+            _emit_type_name(type->element(), hack_float_to_int, with_prefix);
             _scratch << ", ";
             _scratch << type->dimension() << ">";
             break;

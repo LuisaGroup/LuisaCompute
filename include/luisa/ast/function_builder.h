@@ -157,6 +157,7 @@ private:
     bool _hash_computed{false};
     bool _requires_atomic_float{false};
     bool _requires_printing{false};
+    bool _requires_cpu_custom_op{false};
     bool _use_cooperative_operations{false};
     bool _requires_noinline{false};
     uint32_t _inline_outline_region_depth{0u};
@@ -327,6 +328,8 @@ public:
     [[nodiscard]] bool requires_autodiff() const noexcept;
     /// Return if uses printing.
     [[nodiscard]] bool requires_printing() const noexcept;
+    /// Return if this function contains a process-local CpuCallable closure.
+    [[nodiscard]] bool requires_cpu_custom_op() const noexcept { return _requires_cpu_custom_op; }
     /// Return whether this function requires a retained call boundary.
     [[nodiscard]] bool requires_noinline() const noexcept;
 

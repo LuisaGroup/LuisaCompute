@@ -238,20 +238,21 @@ public:
         }
         void operator()(Argument::Texture const &bf) {
             auto rt = reinterpret_cast<TextureBase *>(bf.handle);
-            //UAV
-            if (((uint)arg->var_usage & (uint)Usage::WRITE) != 0) {
+            auto usage = static_cast<uint>(arg->var_usage);
+            if ((usage & static_cast<uint>(Usage::WRITE)) != 0u) {
                 if (!rt->AllowUAV()) [[unlikely]] {
                     LUISA_ERROR("Texture not allowed for Unordered-Access.");
                 }
                 self->state_tracker->Record(
-                    EnhancedBarrierTracker::TexView{rt, bf.level},
-                    uav_usage);
+                    EnhancedBarrierTracker::TexView{rt, bf.level}, uav_usage);
             }
-            // SRV
-            else {
+            if ((usage & static_cast<uint>(Usage::READ)) != 0u) {
                 self->state_tracker->Record(
-                    EnhancedBarrierTracker::TexView{rt, bf.level},
-                    read_usage);
+                    EnhancedBarrierTracker::TexView{rt, bf.level}, read_usage);
+            }
+            if (collect_validation && bf.handle != 0 &&
+                validation_count > 0 && arg->has_texture_base_level) {
+                self->pending_validations.emplace_back(bf.level);
             }
             ++arg;
         }
@@ -1010,19 +1011,20 @@ public:
         }
         void operator()(Argument::Texture const &bf) {
             auto rt = reinterpret_cast<TextureBase *>(bf.handle);
-            //UAV
-            if (((uint)arg->var_usage & (uint)Usage::WRITE) != 0) {
-                self->bind_props->emplace_back(
-                    DescriptorHeapView(
-                        self->device->global_heap.get(),
-                        rt->GetGlobalUAVIndex(bf.level)));
-            }
-            // SRV
-            else {
+            auto usage = static_cast<uint>(arg->var_usage);
+            // Native DXIL declares SRV then UAV for a READ_WRITE texture,
+            // matching the legacy two-descriptor binding contract.
+            if ((usage & static_cast<uint>(Usage::READ)) != 0u) {
                 self->bind_props->emplace_back(
                     DescriptorHeapView(
                         self->device->global_heap.get(),
                         rt->GetGlobalSRVIndex(bf.level)));
+            }
+            if ((usage & static_cast<uint>(Usage::WRITE)) != 0u) {
+                self->bind_props->emplace_back(
+                    DescriptorHeapView(
+                        self->device->global_heap.get(),
+                        rt->GetGlobalUAVIndex(bf.level)));
             }
             ++arg;
         }

@@ -57,7 +57,7 @@ protected:
     static RWResource *_get(uint64_t handle);
 
 public:
-    auto handle() const { return _handle; }
+    auto handle() const noexcept { return _handle; }
     /// Mark this resource as safely deferrable (see `_deferred_retire`).
     void set_deferred_retire(bool v) noexcept { _deferred_retire = v; }
     [[nodiscard]] auto deferred_retire() const noexcept { return _deferred_retire; }
@@ -86,8 +86,8 @@ public:
     virtual void set(Stream *stream, Usage usage, Range range) {
         set_usage(stream, this, usage, range);
     }
-    auto non_simultaneous() const { return _non_simultaneous; }
-    auto const &info() const { return _info; }
+    auto non_simultaneous() const noexcept { return _non_simultaneous; }
+    auto const &info() const noexcept { return _info; }
     RWResource(RWResource &&) = delete;
     RWResource(RWResource const &) = delete;
     RWResource(uint64_t handle, Tag tag, bool non_simultaneous);

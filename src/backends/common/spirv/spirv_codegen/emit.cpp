@@ -212,10 +212,11 @@ void SpirvCodegenEntry::_analyze_instruction_usage(
                         auto print = static_cast<const xir::PrintInst *>(inst);
                         auto [iter, success] = _print_info.emplace(print, PrintInfo{nullptr, _print_formats.size()});
                         LUISA_ASSERT(success, "Print info already exists.");
+                        // The host formatter expects exactly the operand pack.
+                        // The format id lives in the record prefix, not in this
+                        // structure (unlike the legacy in-flight prototype).
                         luisa::vector<const Type *> arg_types;
-                        arg_types.reserve(print->operand_count() + 2u);
-                        arg_types.emplace_back(Type::of<uint32_t>());// arg size
-                        arg_types.emplace_back(Type::of<uint32_t>());// fmt id
+                        arg_types.reserve(print->operand_count());
                         for (auto op_use : print->operand_uses()) {
                             LUISA_ASSERT(op_use->value() != nullptr, "Print operand use is null.");
                             arg_types.emplace_back(op_use->value()->type());

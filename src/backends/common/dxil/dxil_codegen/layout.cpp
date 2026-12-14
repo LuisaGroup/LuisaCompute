@@ -34,14 +34,14 @@ using luisa::compute::Type;
 }
 
 // The resource kinds that own a trailer word: buffer, bindless array, acceleration
-// structure and the indirect dispatch buffer (whose word carries its *slot
-// capacity*, not a byte size). Textures are excluded: the host visit for a texture
-// appends nothing.
+// structure, direct texture (whose word carries its view base mip), and the
+// indirect dispatch buffer (whose word carries its *slot capacity*).
 [[nodiscard]] bool owns_trailer_word(const Type *type) noexcept {
     if (type == nullptr) { return false; }
     if (is_indirect_dispatch_buffer_type(type)) { return true; }
     switch (type->tag()) {
         case Type::Tag::BUFFER:
+        case Type::Tag::TEXTURE:
         case Type::Tag::BINDLESS_ARRAY:
         case Type::Tag::ACCEL: return true;
         default: return false;
@@ -89,6 +89,31 @@ bool module_has_direct_size_query(const xir::Module *module) noexcept {
     return false;
 }
 
+bool module_has_direct_texture_gradient(const xir::Module *module) noexcept {
+    if (module == nullptr) { return false; }
+    for (auto *function : module->function_list()) {
+        auto *definition = function->definition();
+        if (definition == nullptr) { continue; }
+        for (auto *block : definition->basic_blocks()) {
+            for (auto *instruction : block->instructions()) {
+                if (instruction->derived_instruction_tag() !=
+                    xir::DerivedInstructionTag::RESOURCE_QUERY) {
+                    continue;
+                }
+                switch (static_cast<const xir::ResourceQueryInst *>(instruction)->op()) {
+                    case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_GRAD:
+                    case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_GRAD_LEVEL:
+                    case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_GRAD:
+                    case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_GRAD_LEVEL:
+                        return true;
+                    default: break;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 bool module_has_indirect_dispatch_write(const xir::Module *module) noexcept {
     if (module == nullptr) { return false; }
     for (auto *function : module->function_list()) {
@@ -125,8 +150,8 @@ DxilUniformPlan plan_argument_block(Function kernel, size_t validation_word_coun
     if (validation_word_count != 0u && validation_word_count != required_words) {
         plan.valid = false;
         plan.diagnostic = luisa::format(
-            "the resource trailer needs exactly one word per buffer, bindless "
-            "array and acceleration structure argument ({}), but {} word(s) were "
+            "the resource trailer needs exactly one word per buffer, texture, "
+            "bindless array and acceleration structure argument ({}), but {} word(s) were "
             "requested",
             required_words, validation_word_count);
         return plan;

@@ -32,6 +32,7 @@
 #include <luisa/core/intrin.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/format.h>
+#include <luisa/core/stl/vector.h>
 #include <luisa/runtime/rhi/dstorage_command.h>
 #include <luisa/runtime/rhi/dstorage_write_plan.h>
 #include <luisa/vstl/common.h>
@@ -293,7 +294,7 @@ private:
     /// Threads of one job, including the caller.
     uint32_t _thread_count{1u};
     /// The background workers (`_thread_count - 1` of them, started on demand).
-    std::vector<std::thread> _threads;
+    luisa::vector<std::thread> _threads;
     std::atomic<uint32_t> _started{0u};
     /// Serialises whole jobs.
     std::mutex _run_mtx;
@@ -456,7 +457,7 @@ void parallel_for_tiles(uint32_t count, uint32_t threads,
             body(i);
         }
     };
-    std::vector<std::thread> pool;
+    luisa::vector<std::thread> pool;
     pool.reserve(workers);
     for (auto i = uint32_t{0u}; i < workers; i++) { pool.emplace_back(run); }
     run();

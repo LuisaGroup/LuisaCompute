@@ -1586,6 +1586,8 @@ luisa_compute_add_test(test_ast_json_serde      unit/ast/test_ast_json_serde.cpp
         LABELS "unit;unit_ast")
 luisa_compute_add_test(test_switch_case_group unit/dsl/test_switch_case_group.cpp
         LABELS "unit;unit_ast;unit_xir;unit_dsl")
+luisa_compute_add_test(test_minimal_coro unit/dsl/test_minimal_coro.cpp
+        LABELS "unit;unit_dsl")
 luisa_compute_add_test(test_xir_restructure_shared_switch unit/xir/test_xir_restructure_shared_switch.cpp
         LABELS "unit;unit_xir")
 if (LUISA_COMPUTE_ENABLE_REMOTE)

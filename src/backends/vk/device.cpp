@@ -14,6 +14,7 @@
 #include <luisa/ast/op.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/stl/string.h>
 #include <luisa/core/stl/memory.h>
 #include "log.h"
 #include <luisa/vstl/config.h>
@@ -60,12 +61,10 @@
 #include "sparse_buffer.h"
 #include "sparse_heap.h"
 #include "pinned_memory_ext.h"
-// `vk_raster_ext.cpp` is a compatibility-only translation unit (it lowers raster
-// shaders through the HLSL codegen), so a strict XIR build excludes it and must
-// not register its extension either.
-#ifndef LC_NO_HLSL_BUILTIN
+// RasterExt owns depth-buffer resources as well as the legacy DSL shader
+// entry points. Strict builds provide those resources through the same small
+// interface while their shader entry points fail closed.
 #include "vk_raster_ext.h"
-#endif
 #include "vk_native_res_ext.h"
 #include "dstorage.h"
 #include <luisa/backends/ext/raster_ext_interface.h>
@@ -1222,20 +1221,18 @@ if (_config_ext) {
         [](DeviceExtension *ext) {
             delete static_cast<VkPinnedMemoryExt *>(ext);
         });
-#ifndef LC_NO_HLSL_BUILTIN
-      _exts.try_emplace(
+    _exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
-          luisa::string{RasterExt::name},
+        luisa::string{RasterExt::name},
 #else
-          RasterExt::name,
+        RasterExt::name,
 #endif
-          [](Device *device) -> DeviceExtension * {
-              return new VkRasterExt(device);
-          },
-          [](DeviceExtension *ext) {
-              delete static_cast<VkRasterExt *>(ext);
-          });
-#endif
+        [](Device *device) -> DeviceExtension * {
+            return new VkRasterExt(device);
+        },
+        [](DeviceExtension *ext) {
+            delete static_cast<VkRasterExt *>(ext);
+        });
     _exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
         luisa::string{NativeResourceExt::name},
@@ -4301,7 +4298,7 @@ if (property == "vk_descriptor_update_template_path") {
      // what gives a compute kernel the indirect-dispatch metadata ABI), "hlsl" when
      // it was not and every kernel therefore takes the compatibility HLSL route.
      // It is the device default, not a per-kernel promise: a kernel that needs the
-     // HLSL fallback (printing, native_include, async copy, motion blur,
+     // HLSL fallback (native_include, async copy, motion blur,
      // accel.size(), BF16 without the feature, ray-query cluster id) takes it even
      // on a "native" device. Reported, never read back to change behaviour.
 #ifdef LUISA_XIR_TO_SPIRV
@@ -4522,7 +4519,7 @@ if (property == "vk_descriptor_update_template_path") {
                 if (c2 != luisa::string_view::npos) {
                     auto handle_sv = rem.substr(0u, c2);
                     auto name = rem.substr(c2 + 1u);
-                    std::string handle_str{handle_sv.data(), handle_sv.size()};
+                    luisa::string handle_str{handle_sv.data(), handle_sv.size()};
                     char *end_ptr = nullptr;
                     auto handle_val = std::strtoull(handle_str.c_str(), &end_ptr, 10);
                     if (end_ptr != handle_str.c_str()) {
@@ -4537,7 +4534,7 @@ if (property == "vk_descriptor_update_template_path") {
     constexpr luisa::string_view stream_enable_prefix{"vk_stream_timing_enable:"};
     if (property.starts_with(stream_enable_prefix)) {
         auto rest = property.substr(stream_enable_prefix.size());
-        std::string handle_str{rest.data(), rest.size()};
+        luisa::string handle_str{rest.data(), rest.size()};
         char *end_ptr = nullptr;
         auto handle_val = std::strtoull(handle_str.c_str(), &end_ptr, 10);
         if (end_ptr != handle_str.c_str() && *end_ptr == '\0') {
@@ -4553,7 +4550,7 @@ if (property == "vk_descriptor_update_template_path") {
     constexpr luisa::string_view stream_disable_prefix{"vk_stream_timing_disable:"};
     if (property.starts_with(stream_disable_prefix)) {
         auto rest = property.substr(stream_disable_prefix.size());
-        std::string handle_str{rest.data(), rest.size()};
+        luisa::string handle_str{rest.data(), rest.size()};
         char *end_ptr = nullptr;
         auto handle_val = std::strtoull(handle_str.c_str(), &end_ptr, 10);
         if (end_ptr != handle_str.c_str() && *end_ptr == '\0') {
@@ -4569,7 +4566,7 @@ if (property == "vk_descriptor_update_template_path") {
     constexpr luisa::string_view stream_read_prefix{"vk_stream_timing_read:"};
     if (property.starts_with(stream_read_prefix)) {
         auto rest = property.substr(stream_read_prefix.size());
-        std::string handle_str{rest.data(), rest.size()};
+        luisa::string handle_str{rest.data(), rest.size()};
         char *end_ptr = nullptr;
         auto handle_val = std::strtoull(handle_str.c_str(), &end_ptr, 10);
         if (end_ptr != handle_str.c_str() && *end_ptr == '\0') {
@@ -4840,8 +4837,10 @@ uint64_t data[] = {
           // cannot express (codegen peepholes, preset composition). v22: no LICM
           // in `compute`, `OpBitFieldSExtract` / redundant-mask folds. v23:
           // genuine fixed-point iteration and conservative memory effects for
-          // cooperative accesses and split barriers.
-          luisa::hash_value("luisa-vk-xir-spv-cache-v23"sv),
+          // cooperative accesses and split barriers. v24: native printer
+          // records and direct-texture base-mip metadata/gradient scaling.
+          // v25: pointer-callable early-return repair and native ACCEL_SIZE.
+          luisa::hash_value("luisa-vk-xir-spv-cache-v25"sv),
         kernel.hash(),
         kernel.body()->hash(),
         luisa::hash_value(block_size),
@@ -5138,9 +5137,8 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     auto builtin_calls = kernel.propagated_builtin_callables();
     auto requires_motion_blur =
         builtin_calls.uses_raytracing_motion_blur();
-    // The native XIR-to-SPIR-V route cannot answer the `accel.size()` query
-    // (CallOp::ACCEL_SIZE); the compatibility HLSL route reads its result from
-    // the host-injected validation slot of the argument-block trailer.
+    // Native ACCEL_SIZE reads the instance buffer's runtime-array length;
+    // only the compatibility route needs a host-injected validation word.
     auto requires_accel_size = builtin_calls.test(CallOp::ACCEL_SIZE);
     // The device traces in software *and* this kernel uses the ray-tracing call
     // ops: a software traversal is HLSL text
@@ -5432,7 +5430,8 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         prepared.enable_driver_optimization = option.enable_driver_optimization;
         prepared.reported_block_size = kernel.block_size();
         if (option.compile_only) {
-            assert(!option.name.empty());
+            LUISA_DEBUG_ASSERT(!option.name.empty(),
+                               "A compile-only shader needs an explicit name.");
             // Nothing to construct: the artifact above is the whole answer, and the
             // publishing phase writes it.
             prepared.kind = detail::PreparedComputeShader::Kind::READY;
@@ -5509,7 +5508,8 @@ ShaderCreationInfo Device::_create_shader_serial(
         LUISA_VERBOSE("SPIRV-LLVM printed to {}.", filename);
     }
     if (option.compile_only) {
-        assert(!option.name.empty());
+        LUISA_DEBUG_ASSERT(!option.name.empty(),
+                           "A compile-only shader needs an explicit name.");
         info.invalidate();
         auto saved_args = ShaderSerializer::serialize_saved_args(kernel);
         std::lock_guard cache_lock{_shader_cache_mtx};

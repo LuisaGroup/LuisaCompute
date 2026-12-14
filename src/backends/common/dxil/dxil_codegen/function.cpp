@@ -403,7 +403,10 @@ void DxilCodegenContext::declare_resources() noexcept {
                                          "argument {}",
                                          entry.ast_arg_index));
             } else {
-                _argument_resources.emplace(entry.ast_arg_index, resource);
+                _texture_resources.emplace(
+                    (entry.ast_arg_index << 8u) |
+                        static_cast<size_t>(entry.kind),
+                    resource);
             }
         } else {
             luisa::dxil::UAVDesc uav;
@@ -420,7 +423,10 @@ void DxilCodegenContext::declare_resources() noexcept {
                                          "argument {}",
                                          entry.ast_arg_index));
             } else {
-                _argument_resources.emplace(entry.ast_arg_index, resource);
+                _texture_resources.emplace(
+                    (entry.ast_arg_index << 8u) |
+                        static_cast<size_t>(entry.kind),
+                    resource);
             }
         }
     }
@@ -568,8 +574,17 @@ void DxilCodegenContext::emit_dispatch_metadata() noexcept {
             entry.kind != DxilResourceKind::BindlessSlotTable) {
             continue;
         }
-        auto res_it = _argument_resources.find(entry.ast_arg_index);
-        if (res_it == _argument_resources.end()) { continue; }
+        auto resource_key = (entry.ast_arg_index << 8u) |
+                            static_cast<size_t>(entry.kind);
+        auto res_it = entry.kind == DxilResourceKind::BindlessSlotTable ?
+                          _argument_resources.find(entry.ast_arg_index) :
+                          _texture_resources.find(resource_key);
+        if ((entry.kind == DxilResourceKind::BindlessSlotTable &&
+             res_it == _argument_resources.end()) ||
+            (entry.kind != DxilResourceKind::BindlessSlotTable &&
+             res_it == _texture_resources.end())) {
+            continue;
+        }
         auto raw_handle = _builder.create_resource_handle(res_it->second);
         if (!raw_handle) {
             add_error("codegen", luisa::format(
@@ -599,7 +614,9 @@ void DxilCodegenContext::emit_dispatch_metadata() noexcept {
         auto handle = annotate_if_needed(raw_handle, props, entry.name);
         if (!handle) { continue; }
         _argument_handles.emplace(entry.ast_arg_index, handle);
-        if (entry.kind != DxilResourceKind::BindlessSlotTable) {
+        if (entry.kind == DxilResourceKind::TextureUAV) {
+            _texture_uav_handles.emplace(entry.ast_arg_index, handle);
+        } else if (entry.kind == DxilResourceKind::TextureSRV) {
             _texture_handles.emplace(entry.ast_arg_index, handle);
         }
     }

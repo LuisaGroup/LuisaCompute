@@ -16,6 +16,7 @@
 #include "emit.h"
 
 #include <array>
+#include <cmath>
 #include <luisa/core/stl/format.h>
 #include <luisa/xir/instructions/resource.h>
 
@@ -265,8 +266,10 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_sample(
     const xir::Instruction *instruction,
     const TextureSampleShape &shape,
     luisa::dxil::ValueId texture_handle,
-    luisa::dxil::ValueId sampler_handle,
-    uint32_t base) noexcept {
+ luisa::dxil::ValueId sampler_handle,
+ uint32_t base,
+ const DxilResourceEntry *resource) noexcept {
+
     if (!texture_handle || !sampler_handle) {
         add_error_at(instruction, "the texture or sampler handle is not available");
         return {};
@@ -300,6 +303,47 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_sample(
     auto clamp = undef_f32;
     auto cursor = base + 1u;
     if (shape.gradients) {
+        luisa::dxil::ValueId gradient_scale;
+        if (resource != nullptr) {
+            luisa::dxil::ValueId base_float;
+            if (resource->texture_fixed_base_level.has_value()) {
+                gradient_scale = _builder.make_float_constant(
+                    std::exp2(static_cast<float>(
+                        resource->texture_fixed_base_level.value())));
+            } else {
+                if (!_has_global_resource || !_global_handle ||
+                    resource->trailer_byte_offset == ~size_t{0u}) {
+                    add_error_at(
+                        instruction,
+                        "direct gradient sampling needs the texture base-mip word in _Global");
+                    return {};
+                }
+                auto zero = _builder.make_int_constant(32u, 0u);
+                DxilAddress global_address{
+                    .kind = DxilAddress::Kind::StructuredBuffer,
+                    .handle = _global_handle,
+                    .base = zero,
+                    .stride = static_cast<uint32_t>(_uniforms.total_size_bytes),
+                    .alignment = 4u,
+                    .layout = DxilLayoutKind::Physical};
+                auto base_word = emit_load_word(
+                    global_address,
+                    static_cast<uint32_t>(resource->trailer_byte_offset));
+                base_float = _builder.create_cast(
+                    luisa::dxil::CastOp::UIToFP, base_word, f32);
+                std::array<luisa::dxil::ValueId, 1u> exp_operands{base_float};
+                gradient_scale = _builder.create_dxil_op(
+                    luisa::dxil::DxilOpCode::Exp, f32,
+                    luisa::span<const luisa::dxil::ValueId>{
+                        exp_operands.data(), exp_operands.size()},
+                    "dx.op.exp");
+            }
+            if (!gradient_scale) {
+                add_error_at(instruction,
+                             "failed to compute 2^base for texture gradients");
+                return {};
+            }
+        }
         for (auto i = 0u; i < 2u; ++i) {
             auto *operand = instruction->operand(cursor + i);
             auto value = emit_value(operand);
@@ -313,6 +357,11 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_sample(
                 if (!component) {
                     add_error_at(instruction, "failed to select a gradient lane");
                     return {};
+                }
+                if (gradient_scale) {
+                    component = _builder.create_bin_op(
+                        luisa::dxil::BinaryOp::FMul,
+                        component, gradient_scale);
                 }
                 (i == 0u ? ddx : ddy)[lane] = component;
             }
@@ -488,12 +537,12 @@ void DxilCodegenContext::emit_texture_write(const xir::Instruction *instruction)
         add_error_at(instruction, "the texture write operand is not a bound kernel argument");
         return;
     }
-    auto handle_it = _texture_handles.find(it->second);
-    if (handle_it == _texture_handles.end()) {
+    auto handle_it = _texture_uav_handles.find(it->second);
+    if (handle_it == _texture_uav_handles.end()) {
         add_error_at(instruction, "the texture write operand has no DXIL handle");
         return;
     }
-    auto *entry = _resources.find(it->second);
+    auto *entry = _resources.find(it->second, DxilResourceKind::TextureUAV);
     if (entry == nullptr || entry->kind != DxilResourceKind::TextureUAV) {
         add_error_at(instruction, "the texture write operand is not bound as a UAV");
         return;
@@ -568,16 +617,15 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_query(const xir::Instructi
         auto *entry = _resources.find(it->second);
         if (entry == nullptr || entry->kind != DxilResourceKind::TextureSRV) {
             add_error_at(instruction,
-                         "a sampled texture must be bound as an SRV; the native "
-                         "XIR-to-DXIL profile rejects sampling a texture that the "
-                         "kernel also writes");
+                         "a sampled texture operand is not bound as an SRV");
             return {};
         }
         auto count = query->operand_count();
         auto sampler = emit_configured_sampler_handle(
             instruction, query->operand(count - 2u), query->operand(count - 1u));
         if (!sampler) { return {}; }
-        return emit_texture_sample(instruction, shape, handle_it->second, sampler, 1u);
+        return emit_texture_sample(instruction, shape, handle_it->second,
+                                   sampler, 1u, entry);
     }
     if (query->operand_count() < 1u) {
         add_error_at(instruction, "a texture size query needs a texture operand");

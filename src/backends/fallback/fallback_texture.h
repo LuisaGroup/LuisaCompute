@@ -516,11 +516,15 @@ private:
     PixelStorage _storage : 8u;// 15B
     uint _dimension : 4u;
     uint _pixel_stride_shift : 4u;// 16B
+    const FallbackTexture *_texture;// 24B: owner for mip sampling
+    uint64_t _level;                // 32B: base level for direct views
 
 public:
     static constexpr auto block_size = FallbackTexture::block_size;
     [[nodiscard]] std::byte *data() noexcept { return _data; }
     [[nodiscard]] const std::byte *data() const noexcept { return _data; }
+    [[nodiscard]] const FallbackTexture *texture() const noexcept { return _texture; }
+    [[nodiscard]] uint level() const noexcept { return static_cast<uint>(_level); }
     [[nodiscard]] PixelStorage storage() const noexcept { return _storage; }
     [[nodiscard]] size_t size_bytes() const noexcept { return pixel_storage_size(storage(), size3d()); }
 
@@ -547,9 +551,11 @@ private:
     friend class FallbackTexture;
 
     FallbackTextureView(std::byte *data, uint dim, uint w, uint h, uint d,
-                        PixelStorage storage, uint pixel_stride_shift) noexcept
+                        PixelStorage storage, uint pixel_stride_shift,
+                        const FallbackTexture *texture, uint64_t level) noexcept
         : _data(data), _width{w}, _height{h}, _depth{d}, _storage(storage),
-          _dimension{dim}, _pixel_stride_shift(pixel_stride_shift) {
+          _dimension{dim}, _pixel_stride_shift(pixel_stride_shift),
+          _texture{texture}, _level{level} {
     }
 
 public:
@@ -592,9 +598,10 @@ public:
 
     void copy_to(void *data) const noexcept;
 
-    void copy_from(FallbackTextureView dst) const noexcept;
+    // Copies this view into `dst` (level views are resolved by the caller).
+    void copy_to(FallbackTextureView dst) const noexcept;
 };
 
-static_assert(sizeof(FallbackTextureView) == 16u);
+static_assert(sizeof(FallbackTextureView) == 32u);
 
 }// namespace luisa::compute::fallback

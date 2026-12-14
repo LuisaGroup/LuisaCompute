@@ -426,6 +426,7 @@ luisa::string_view to_string(ResourceQueryOp op) noexcept {
         case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER: return "bindless_texture3d_sample_grad_level_sampler"sv;
         case ResourceQueryOp::BUFFER_DEVICE_ADDRESS: return "buffer_device_address"sv;
         case ResourceQueryOp::BINDLESS_BUFFER_DEVICE_ADDRESS: return "bindless_buffer_device_address"sv;
+        case ResourceQueryOp::LOCAL_DEVICE_ADDRESS: return "local_device_address"sv;
         case ResourceQueryOp::RAY_TRACING_INSTANCE_TRANSFORM: return "ray_tracing_instance_transform"sv;
         case ResourceQueryOp::RAY_TRACING_INSTANCE_USER_ID: return "ray_tracing_instance_user_id"sv;
         case ResourceQueryOp::RAY_TRACING_INSTANCE_VISIBILITY_MASK: return "ray_tracing_instance_visibility_mask"sv;
@@ -483,6 +484,7 @@ ResourceQueryOp resource_query_op_from_string(luisa::string_view name) noexcept 
         {"bindless_texture3d_sample_grad_level_sampler"sv, ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER},
         {"buffer_device_address"sv, ResourceQueryOp::BUFFER_DEVICE_ADDRESS},
         {"bindless_buffer_device_address"sv, ResourceQueryOp::BINDLESS_BUFFER_DEVICE_ADDRESS},
+        {"local_device_address"sv, ResourceQueryOp::LOCAL_DEVICE_ADDRESS},
         {"ray_tracing_instance_transform"sv, ResourceQueryOp::RAY_TRACING_INSTANCE_TRANSFORM},
         {"ray_tracing_instance_user_id"sv, ResourceQueryOp::RAY_TRACING_INSTANCE_USER_ID},
         {"ray_tracing_instance_visibility_mask"sv, ResourceQueryOp::RAY_TRACING_INSTANCE_VISIBILITY_MASK},

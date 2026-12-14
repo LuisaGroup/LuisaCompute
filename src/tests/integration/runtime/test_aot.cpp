@@ -33,10 +33,19 @@ void test_aot(Device &device) {
     static constexpr auto n = 1024u;
     auto file_path = luisa::filesystem::absolute("test_aot_save.bytes");
     auto filename = luisa::string{file_path.string()};
+    // CUDA appends the route extension to the user-supplied base name; DX and
+    // Vulkan write the requested path verbatim.
+    auto artifact_path = device.backend_name() == "cuda" ?
+                             luisa::filesystem::path{luisa::format("{}.ptx", filename)} :
+                             file_path;
+    auto metadata_path = luisa::filesystem::path{
+        luisa::format("{}.metadata", artifact_path.string())};
 
     // Clean up any leftover from a previous run
     std::error_code ec;
     luisa::filesystem::remove(file_path, ec);
+    luisa::filesystem::remove(artifact_path, ec);
+    luisa::filesystem::remove(metadata_path, ec);
 
     // Step 1: Define a kernel
     Kernel1D kernel = [](BufferVar<float> buffer) noexcept {
@@ -52,8 +61,8 @@ void test_aot(Device &device) {
         [[maybe_unused]] auto saved_shader = device.compile<1>(kernel, option);
         // Compile-only shader: handle is invalid, but bytecode was written to disk.
     }
-    expect(luisa::filesystem::is_regular_file(file_path))
-        << "AOT package was not written to the requested path";
+    expect(luisa::filesystem::is_regular_file(artifact_path))
+        << "AOT package was not written to the backend artifact path";
     // saved_shader out of scope → discarded
 
     // Step 3: Load the shader back from the saved file
@@ -85,7 +94,11 @@ void test_aot(Device &device) {
 
     // Clean up the saved file
     luisa::filesystem::remove(file_path, ec);
-    expect(!luisa::filesystem::exists(file_path))
+    luisa::filesystem::remove(artifact_path, ec);
+    luisa::filesystem::remove(metadata_path, ec);
+    expect(!luisa::filesystem::exists(file_path) &&
+           !luisa::filesystem::exists(artifact_path) &&
+           !luisa::filesystem::exists(metadata_path))
         << "AOT package cleanup failed";
 }
 

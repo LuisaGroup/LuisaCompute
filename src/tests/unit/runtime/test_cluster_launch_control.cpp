@@ -8,6 +8,8 @@
 #include "ut/ut.hpp"
 #include "test_device.h"
 
+#include <charconv>
+
 #include <luisa/runtime/device.h>
 #include <luisa/runtime/stream.h>
 #include <luisa/runtime/buffer.h>
@@ -18,6 +20,20 @@ using namespace luisa;
 using namespace luisa::compute;
 using namespace boost::ut;
 using namespace boost::ut::literals;
+
+namespace {
+
+[[nodiscard]] bool supports_sm90(Device &device) noexcept {
+    auto text = device.query("compute_capability");
+    auto capability = 0u;
+    std::from_chars(text.data(), text.data() + text.size(), capability);
+    if (capability >= 90u) { return true; }
+    LUISA_INFO("Cluster launch control requires SM 90+; skipping on compute capability {}.",
+               text.empty() ? luisa::string_view{"unknown"} : luisa::string_view{text});
+    return false;
+}
+
+}// namespace
 
 void test_clc_vector_scalar_multiply(Device &device) {
     constexpr auto N = 1024 * 1024u;
@@ -155,12 +171,12 @@ void test_clc_work_stealing_helper(Device &device) {
 static inline const auto reg = [] {
     "clc_vector_scalar_multiply"_test = [] {
         auto dc = luisa::test::create_device_from_ut();
-        if (!dc) return;
+        if (!dc || !supports_sm90(dc->device)) return;
         test_clc_vector_scalar_multiply(dc->device);
     };
     "clc_work_stealing_helper"_test = [] {
         auto dc = luisa::test::create_device_from_ut();
-        if (!dc) return;
+        if (!dc || !supports_sm90(dc->device)) return;
         test_clc_work_stealing_helper(dc->device);
     };
     return 0;
@@ -188,6 +204,7 @@ int main(int argc, char *argv[]) {
                    backend);
         return 0;
     }
+    if (!supports_sm90(device)) { return 0; }
     test_clc_vector_scalar_multiply(device);
     test_clc_work_stealing_helper(device);
     return 0;

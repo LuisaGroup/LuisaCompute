@@ -49,7 +49,8 @@ plan_spirv_kernel_argument_layout(
         if (is_resource_argument(argument)) {
             plan.buffer_metadata_count +=
                 argument != nullptr && argument->type() != nullptr &&
-                argument->type()->is_buffer();
+                (argument->type()->is_buffer() ||
+                 argument->type()->is_texture());
             argument_index++;
             continue;
         }

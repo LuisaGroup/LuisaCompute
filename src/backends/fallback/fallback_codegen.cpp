@@ -22,6 +22,7 @@
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/logging.h>
 #include <luisa/runtime/rtx/hit.h>
+#include <luisa/runtime/dispatch_buffer.h>
 #include <luisa/dsl/rtx/ray_query.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/builder.h>
@@ -131,10 +132,13 @@ namespace fallback_codegen_detail {
         }
         return exponent_bits == 32u ? n : b.CreateTrunc(n, i32_type);
     };
-    auto callee = module.getOrInsertFunction(
-        call_scalar_type->isFloatTy() ? "ldexpf" : "ldexp",
-        llvm::FunctionType::get(call_scalar_type, {call_scalar_type, i32_type}, false));
-    if (auto *function = llvm::dyn_cast<llvm::Function>(callee.getCallee())) {
+    // Call the LLVM intrinsic instead of the C library entry point: the JIT
+    // only resolves the symbols this process imports, and `ldexpf` is not
+    // one of them, so a plain libm call fails with "JIT session error:
+    // Symbols not found: [ ldexpf ]".
+    auto *callee = llvm::Intrinsic::getOrInsertDeclaration(
+        &module, llvm::Intrinsic::ldexp, {call_scalar_type, i32_type});
+    if (auto *function = callee) {
         function->setDoesNotAccessMemory();
         function->setDoesNotThrow();
         function->setWillReturn();
@@ -200,6 +204,8 @@ private:
 #undef LUISA_FALLBACK_BACKEND_DECL_BUILTIN_VARIABLE
         static constexpr size_t builtin_variable_count = 5;
         llvm::Value *builtin_variables[builtin_variable_count] = {};
+        // Carried in the unused fourth lane of the dispatch-size ABI vector.
+        llvm::Value *kernel_id = nullptr;
     };
 
 private:
@@ -338,6 +344,9 @@ private:
                 if (t == Type::of<RayQueryAll>() || t == Type::of<RayQueryAny>()) {
                     return api::luisa_fallback_ray_query_object_size();
                 }
+                if (t == Type::of<IndirectDispatchBuffer>()) {
+                    return sizeof(FallbackIndirectDispatchView);
+                }
                 break;
             }
             default: break;
@@ -358,6 +367,9 @@ private:
             case Type::Tag::CUSTOM: {
                 if (t == Type::of<RayQueryAll>() || t == Type::of<RayQueryAny>()) {
                     return api::luisa_fallback_ray_query_object_alignment();
+                }
+                if (t == Type::of<IndirectDispatchBuffer>()) {
+                    return alignof(FallbackIndirectDispatchView);
                 }
                 break;
             }
@@ -505,7 +517,7 @@ private:
             case Type::Tag::TEXTURE: {
                 auto llvm_ptr_type = llvm::PointerType::get(_llvm_context, 0);
                 auto llvm_i64_type = llvm::Type::getInt64Ty(_llvm_context);
-                return llvm::StructType::get(_llvm_context, {llvm_ptr_type, llvm_i64_type});
+                return llvm::StructType::get(_llvm_context, {llvm_ptr_type, llvm_i64_type, llvm_ptr_type, llvm_i64_type});
             }
             case Type::Tag::BINDLESS_ARRAY: {
                 auto llvm_ptr_type = llvm::PointerType::get(_llvm_context, 0);
@@ -517,6 +529,12 @@ private:
                 return llvm::StructType::get(_llvm_context, {llvm_ptr_type, llvm_ptr_type});
             }
             case Type::Tag::CUSTOM: {
+                if (t == Type::of<IndirectDispatchBuffer>()) {
+                    auto llvm_ptr_type = llvm::PointerType::get(_llvm_context, 0);
+                    auto llvm_i32_type = llvm::Type::getInt32Ty(_llvm_context);
+                    return llvm::StructType::get(
+                        _llvm_context, {llvm_ptr_type, llvm_i32_type, llvm_i32_type});
+                }
                 if (t == Type::of<RayQueryAll>() || t == Type::of<RayQueryAny>()) {
                     auto size = api::luisa_fallback_ray_query_object_size();
                     LUISA_ASSERT(size % 16 == 0, "Ray query object size should be 16-byte aligned.");
@@ -663,6 +681,8 @@ private:
             case xir::DerivedSpecialRegisterTag::WARP_LANE_ID: return llvm::ConstantInt::get(b.getInt32Ty(), 0);// CPU only has one lane
             case xir::DerivedSpecialRegisterTag::DISPATCH_ID: return current.builtin_variables[CurrentFunction::builtin_variable_index_dispatch_id];
             case xir::DerivedSpecialRegisterTag::KERNEL_ID:
+                LUISA_ASSERT(current.kernel_id != nullptr, "Fallback kernel ID is unavailable.");
+                return current.kernel_id;
             case xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS:
             case xir::DerivedSpecialRegisterTag::RASTER_OBJECT_ID:
                 LUISA_NOT_IMPLEMENTED();
@@ -671,6 +691,16 @@ private:
             case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE: return current.builtin_variables[CurrentFunction::builtin_variable_index_dispatch_size];
         }
         LUISA_ERROR_WITH_LOCATION("Invalid special register.");
+    }
+
+    [[nodiscard]] llvm::Value *_widen_builtin_to_abi(CurrentFunction &current, IRBuilder &b,
+                                                      size_t index) noexcept {
+        auto value = _widen_vec3_to_abi(b, current.builtin_variables[index]);
+        if (index == CurrentFunction::builtin_variable_index_dispatch_size &&
+            current.kernel_id != nullptr) {
+            value = b.CreateInsertElement(value, current.kernel_id, b.getInt32(3u));
+        }
+        return value;
     }
 
     [[nodiscard]] llvm::Value *_lookup_value(CurrentFunction &current, IRBuilder &b, const xir::Value *v, bool load_global = true) noexcept {
@@ -1918,38 +1948,21 @@ private:
         );
     }
 
-    void _validate_static_byte_buffer_alignment(
-        CurrentFunction &current, IRBuilder &b, const xir::Value *offset,
-        const Type *access_type) noexcept {
-        auto llvm_offset = _lookup_value(current, b, offset);
-        if (auto constant = llvm::dyn_cast<llvm::ConstantInt>(llvm_offset)) {
-            auto alignment = _get_type_alignment(access_type);
-            auto byte_offset = constant->getZExtValue();
-            if (byte_offset % alignment != 0u) {
-                LUISA_ERROR_WITH_LOCATION(
-                    "Misaligned fallback byte-buffer access: type {} at byte "
-                    "offset {} requires {}-byte alignment. Use an aligned "
-                    "offset or a packed scalar array type (for example "
-                    "std::array<float, 3> instead of float3).",
-                    access_type->description(), byte_offset, alignment);
-            }
-        }
-    }
-
+    // The byte-buffer contract allows a value of any type at any byte offset:
+    // DX, CUDA and Vulkan scalarize such an access, so `float3` at byte offset 1
+    // is a legal kernel (see unit/dsl/test_dsl.cpp). A statically misaligned
+    // offset therefore cannot be an error: the accesses below are emitted with
+    // alignment 1 so LLVM lowers them to safe (scalarized) loads/stores.
     [[nodiscard]] llvm::Value *_translate_buffer_write(CurrentFunction &current, IRBuilder &b,
                                                        const xir::ResourceWriteInst *inst,
                                                        bool is_volatile, bool byte_address = false) noexcept {
         auto buffer = inst->operand(0u);
         auto slot = inst->operand(1u);
         auto value = inst->operand(2u);
-        if (byte_address) {
-            _validate_static_byte_buffer_alignment(
-                current, b, slot, value->type());
-        }
         auto llvm_elem_ptr = _get_buffer_element_ptr(current, b, buffer, slot, byte_address);
         auto llvm_value = _lookup_value(current, b, value);// Get the value to write
-        auto alignment = _get_type_alignment(value->type());
-        return b.CreateAlignedStore(llvm_value, llvm_elem_ptr, llvm::MaybeAlign{alignment}, is_volatile);
+        auto alignment = byte_address ? llvm::MaybeAlign{1u} : llvm::MaybeAlign{_get_type_alignment(value->type())};
+        return b.CreateAlignedStore(llvm_value, llvm_elem_ptr, alignment, is_volatile);
     }
 
     [[nodiscard]] llvm::Value *_translate_buffer_read(CurrentFunction &current, IRBuilder &b,
@@ -1957,14 +1970,10 @@ private:
                                                       bool is_volatile, bool byte_address = false) noexcept {
         auto buffer = inst->operand(0u);
         auto slot = inst->operand(1u);
-        if (byte_address) {
-            _validate_static_byte_buffer_alignment(
-                current, b, slot, inst->type());
-        }
         auto llvm_elem_ptr = _get_buffer_element_ptr(current, b, buffer, slot, byte_address);
-        auto alignment = _get_type_alignment(inst->type());
+        auto alignment = byte_address ? llvm::MaybeAlign{1u} : llvm::MaybeAlign{_get_type_alignment(inst->type())};
         auto llvm_element_type = _translate_type(inst->type(), true);// Type of the value being read
-        return b.CreateAlignedLoad(llvm_element_type, llvm_elem_ptr, llvm::MaybeAlign{alignment}, is_volatile);
+        return b.CreateAlignedLoad(llvm_element_type, llvm_elem_ptr, alignment, is_volatile);
     }
 
     [[nodiscard]] llvm::Value *_translate_buffer_size(CurrentFunction &current, IRBuilder &b,
@@ -1986,12 +1995,20 @@ private:
 
     [[nodiscard]] llvm::Value *_translate_buffer_device_address(CurrentFunction &current, IRBuilder &b,
                                                                 const xir::ResourceQueryInst *inst) noexcept {
-        auto buffer = inst->operand(0u);
-        LUISA_ASSERT(buffer->type()->is_buffer(), "Invalid buffer type.");
-        auto llvm_buffer = _lookup_value(current, b, buffer);
-        auto llvm_buffer_ptr = b.CreateExtractValue(llvm_buffer, {0});
-        auto llvm_int_type = _translate_type(inst->type(), false);
-        return b.CreatePtrToInt(llvm_buffer_ptr, llvm_int_type);
+    auto buffer = inst->operand(0u);
+    auto llvm_buffer = _lookup_value(current, b, buffer);
+    auto llvm_int_type = _translate_type(inst->type(), false);
+    if (!buffer->type()->is_buffer()) {
+        // Host-only ADDRESS_OF lowering already produced the actual local
+        // pointer. Preserve that pointer as an integer for CpuCallable and raw
+        // device-address accesses instead of attempting a buffer-struct extract.
+        LUISA_ASSERT(llvm_buffer->getType()->isPointerTy(),
+                     "A raw local address must be represented by an LLVM pointer.");
+        return b.CreatePtrToInt(llvm_buffer, llvm_int_type);
+    }
+    auto llvm_buffer_ptr = b.CreateExtractValue(llvm_buffer, {0});
+    return b.CreatePtrToInt(llvm_buffer_ptr, llvm_int_type);
+
     }
 
     [[nodiscard]] llvm::Value *_translate_device_address_read(CurrentFunction &current, IRBuilder &b,
@@ -2208,19 +2225,15 @@ private:
         auto bindless = inst->operand(0);
         auto slot_index = inst->operand(1);
         auto index_or_offset = inst->operand(2);
-        if (byte_address) {
-            _validate_static_byte_buffer_alignment(
-                current, b, index_or_offset, result_type);
-        }
         auto llvm_slot = _load_bindless_array_slot(current, b, llvm_slot_type, bindless, slot_index);
         auto llvm_buffer_ptr = b.CreateExtractValue(llvm_slot, {0});
         auto llvm_offset = _lookup_value(current, b, index_or_offset);
         llvm_offset = b.CreateZExtOrTrunc(llvm_offset, b.getInt64Ty());
         auto llvm_addressing_type = byte_address ? b.getInt8Ty() : _translate_type(result_type, false);
         auto llvm_target_address = b.CreateInBoundsGEP(llvm_addressing_type, llvm_buffer_ptr, {llvm_offset});
-        auto alignment = _get_type_alignment(result_type);
+        auto alignment = byte_address ? llvm::MaybeAlign{1u} : llvm::MaybeAlign{_get_type_alignment(result_type)};
         auto llvm_result_type = _translate_type(result_type, true);
-        return b.CreateAlignedLoad(llvm_result_type, llvm_target_address, llvm::MaybeAlign{alignment});
+        return b.CreateAlignedLoad(llvm_result_type, llvm_target_address, alignment);
     }
 
     [[nodiscard]] llvm::Value *_translate_bindless_buffer_write(CurrentFunction &current, IRBuilder &b,
@@ -2231,10 +2244,6 @@ private:
         auto slot_index = inst->operand(1);
         auto index_or_offset = inst->operand(2);
         auto value = inst->operand(3);
-        if (byte_address) {
-            _validate_static_byte_buffer_alignment(
-                current, b, index_or_offset, value->type());
-        }
         auto llvm_slot = _load_bindless_array_slot(current, b, llvm_slot_type, bindless, slot_index);
         auto llvm_buffer_ptr = b.CreateExtractValue(llvm_slot, {0});
         auto llvm_offset = _lookup_value(current, b, index_or_offset);
@@ -2242,8 +2251,8 @@ private:
         auto llvm_value = _lookup_value(current, b, value);
         auto llvm_addressing_type = byte_address ? b.getInt8Ty() : _translate_type(value->type(), false);
         auto llvm_target_address = b.CreateInBoundsGEP(llvm_addressing_type, llvm_buffer_ptr, {llvm_offset});
-        auto alignment = _get_type_alignment(value->type());
-        return b.CreateAlignedStore(llvm_value, llvm_target_address, llvm::MaybeAlign{alignment});
+        auto alignment = byte_address ? llvm::MaybeAlign{1u} : llvm::MaybeAlign{_get_type_alignment(value->type())};
+        return b.CreateAlignedStore(llvm_value, llvm_target_address, alignment);
     }
 
     [[nodiscard]] llvm::Value *_translate_bindless_buffer_size(CurrentFunction &current, IRBuilder &b,
@@ -2449,6 +2458,35 @@ private:
         auto llvm_value_alloca = _create_abi_temporary(b, llvm_value_type, inst->type());
         b.CreateCall(llvm_func, {llvm_view_alloca, llvm_coord_alloca, llvm_value_alloca});
         return b.CreateLoad(llvm_value_type, llvm_value_alloca);
+    }
+
+    [[nodiscard]] llvm::Value *_translate_texture_sample(CurrentFunction &current, IRBuilder &b,
+                                                         llvm::StringRef llvm_func_name,
+                                                         const xir::ResourceQueryInst *inst) noexcept {
+        auto view = inst->operand(0u);
+        LUISA_ASSERT(view->type()->is_texture(), "Invalid texture view type.");
+        auto llvm_func = _llvm_module->getFunction(llvm_func_name);
+        LUISA_ASSERT(llvm_func != nullptr, "Function not found.");
+        auto llvm_view = _lookup_value(current, b, view);
+        auto llvm_view_alloca = _create_abi_temporary(b, llvm_view->getType(), view->type());
+        b.CreateStore(llvm_view, llvm_view_alloca);
+        llvm::SmallVector<llvm::Value *, 8u> llvm_args{llvm_view_alloca};
+        for (auto arg_use : inst->operand_uses().subspan(1)) {
+            auto arg = arg_use->value();
+            auto llvm_arg = _lookup_value(current, b, arg);
+            if (arg->type()->is_scalar()) {
+                llvm_args.emplace_back(llvm_arg);
+            } else {
+                auto llvm_arg_alloca = _create_abi_temporary(b, llvm_arg->getType(), arg->type());
+                b.CreateStore(llvm_arg, llvm_arg_alloca);
+                llvm_args.emplace_back(llvm_arg_alloca);
+            }
+        }
+        auto llvm_result_type = _translate_type(inst->type(), true);
+        auto llvm_result_alloca = _create_abi_temporary(b, llvm_result_type, inst->type());
+        llvm_args.emplace_back(llvm_result_alloca);
+        b.CreateCall(llvm_func, llvm_args);
+        return b.CreateLoad(llvm_result_type, llvm_result_alloca);
     }
 
     [[nodiscard]] llvm::Value *_translate_texture_write(CurrentFunction &current, IRBuilder &b,
@@ -3223,7 +3261,7 @@ private:
                     auto arg_index = proc_member_to_arg[member_index];
                     auto llvm_arg = arg_index < captured_arg_uses.size() ?
                                         _lookup_value(current, b, captured_arg_uses[arg_index]->value()) :
-                                        _widen_vec3_to_abi(b, current.builtin_variables[arg_index - captured_arg_uses.size()]);
+                                        _widen_builtin_to_abi(current, b, arg_index - captured_arg_uses.size());
                     auto llvm_member = b.CreateStructGEP(llvm_struct_type, llvm_struct_alloca, member_index);
                     b.CreateStore(llvm_arg, llvm_member);
                 }
@@ -3295,7 +3333,7 @@ private:
                 auto arg_index = member_to_captured_arg[member_index];
                 auto llvm_arg = arg_index < captured_arg_uses.size() ?
                                     _lookup_value(current, b, captured_arg_uses[arg_index]->value()) :
-                                    _widen_vec3_to_abi(b, current.builtin_variables[arg_index - captured_arg_uses.size()]);
+                                    _widen_builtin_to_abi(current, b, arg_index - captured_arg_uses.size());
                 auto llvm_member = b.CreateStructGEP(llvm_struct_type, llvm_struct_alloca, member_index);
                 b.CreateStore(llvm_arg, llvm_member);
             }
@@ -4066,14 +4104,14 @@ private:
             case xir::ResourceQueryOp::BYTE_BUFFER_SIZE: return _translate_buffer_size(current, b, inst, true);
             case xir::ResourceQueryOp::TEXTURE2D_SIZE: return _translate_texture_size(current, b, inst);
             case xir::ResourceQueryOp::TEXTURE3D_SIZE: return _translate_texture_size(current, b, inst);
-            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE: break;
-            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_LEVEL: break;
-            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_GRAD: break;
-            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_GRAD_LEVEL: break;
-            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE: break;
-            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_LEVEL: break;
-            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_GRAD: break;
-            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_GRAD_LEVEL: break;
+            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE: return _translate_texture_sample(current, b, "luisa.texture2d.sample", inst);
+            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_LEVEL: return _translate_texture_sample(current, b, "luisa.texture2d.sample.level", inst);
+            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_GRAD: return _translate_texture_sample(current, b, "luisa.texture2d.sample.grad", inst);
+            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_GRAD_LEVEL: return _translate_texture_sample(current, b, "luisa.texture2d.sample.grad.level", inst);
+            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE: return _translate_texture_sample(current, b, "luisa.texture3d.sample", inst);
+            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_LEVEL: return _translate_texture_sample(current, b, "luisa.texture3d.sample.level", inst);
+            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_GRAD: return _translate_texture_sample(current, b, "luisa.texture3d.sample.grad", inst);
+            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_GRAD_LEVEL: return _translate_texture_sample(current, b, "luisa.texture3d.sample.grad.level", inst);
             case xir::ResourceQueryOp::BINDLESS_TEXTURE2D_SAMPLE: return _translate_bindless_texture_access(current, b, "luisa.bindless.texture2d.sample", inst);
             case xir::ResourceQueryOp::BINDLESS_TEXTURE2D_SAMPLE_LEVEL: return _translate_bindless_texture_access(current, b, "luisa.bindless.texture2d.sample.level", inst);
             case xir::ResourceQueryOp::BINDLESS_TEXTURE2D_SAMPLE_GRAD: return _translate_bindless_texture_access(current, b, "luisa.bindless.texture2d.sample.grad", inst);
@@ -4096,7 +4134,8 @@ private:
             case xir::ResourceQueryOp::BINDLESS_TEXTURE3D_SIZE_LEVEL: return _translate_bindless_texture_access(current, b, "luisa.bindless.texture3d.size.level", inst);
             case xir::ResourceQueryOp::BINDLESS_BUFFER_SIZE: return _translate_bindless_buffer_size(current, b, inst);
             case xir::ResourceQueryOp::BINDLESS_BYTE_BUFFER_SIZE: return _translate_bindless_buffer_size(current, b, inst, true);
-            case xir::ResourceQueryOp::BUFFER_DEVICE_ADDRESS: return _translate_buffer_device_address(current, b, inst);
+            case xir::ResourceQueryOp::BUFFER_DEVICE_ADDRESS:
+            case xir::ResourceQueryOp::LOCAL_DEVICE_ADDRESS: return _translate_buffer_device_address(current, b, inst);
             case xir::ResourceQueryOp::BINDLESS_BUFFER_DEVICE_ADDRESS: return _translate_bindless_buffer_device_address(current, b, inst);
             case xir::ResourceQueryOp::RAY_TRACING_INSTANCE_TRANSFORM: return _translate_accel_access(current, b, "luisa.accel.instance.transform", inst);
             case xir::ResourceQueryOp::RAY_TRACING_INSTANCE_USER_ID: return _translate_accel_access(current, b, "luisa.accel.instance.user.id", inst);
@@ -4208,8 +4247,52 @@ private:
             case xir::ResourceWriteOp::RAY_TRACING_SET_INSTANCE_USER_ID: return _translate_accel_access(current, b, "luisa.accel.set.instance.user.id", inst);
             case xir::ResourceWriteOp::RAY_TRACING_SET_INSTANCE_MOTION_MATRIX: return _translate_accel_access(current, b, "luisa.accel.set.instance.motion.matrix", inst);
             case xir::ResourceWriteOp::RAY_TRACING_SET_INSTANCE_MOTION_SRT: return _translate_accel_access(current, b, "luisa.accel.set.instance.motion.srt", inst);
-            case xir::ResourceWriteOp::INDIRECT_DISPATCH_SET_KERNEL: break;
-            case xir::ResourceWriteOp::INDIRECT_DISPATCH_SET_COUNT: break;
+            case xir::ResourceWriteOp::INDIRECT_DISPATCH_SET_COUNT: {
+                auto indirect = _lookup_value(current, b, inst->operand(0));
+                if (indirect->getType()->isPointerTy()) {
+                    indirect = b.CreateAlignedLoad(
+                        _translate_type(inst->operand(0)->type(), true), indirect,
+                        llvm::MaybeAlign{alignof(FallbackIndirectDispatchView)});
+                }
+                auto data = b.CreateExtractValue(indirect, 0u, "indirect.data");
+                auto count = b.CreateZExtOrTrunc(
+                    _lookup_value(current, b, inst->operand(1)), b.getInt32Ty());
+                return b.CreateStore(count, data);
+            }
+            case xir::ResourceWriteOp::INDIRECT_DISPATCH_SET_KERNEL: {
+                auto indirect = _lookup_value(current, b, inst->operand(0));
+                if (indirect->getType()->isPointerTy()) {
+                    indirect = b.CreateAlignedLoad(
+                        _translate_type(inst->operand(0)->type(), true), indirect,
+                        llvm::MaybeAlign{alignof(FallbackIndirectDispatchView)});
+                }
+                auto data = b.CreateExtractValue(indirect, 0u, "indirect.data");
+                auto view_offset = b.CreateExtractValue(indirect, 1u, "indirect.offset");
+                auto index = b.CreateZExtOrTrunc(
+                    _lookup_value(current, b, inst->operand(1)), b.getInt32Ty());
+                auto record_index = b.CreateAdd(index, view_offset, "indirect.index");
+                auto byte_offset = b.CreateAdd(
+                    b.CreateMul(b.CreateZExt(record_index, b.getInt64Ty()),
+                                b.getInt64(sizeof(FallbackIndirectDispatch))),
+                    b.getInt64(sizeof(FallbackIndirectDispatchHeader)),
+                    "indirect.record.offset");
+                auto record = b.CreateInBoundsPtrAdd(data, byte_offset);
+                auto store_word = [&](size_t offset, llvm::Value *value) noexcept {
+                    auto address = b.CreateInBoundsPtrAdd(record, b.getInt64(offset));
+                    return b.CreateStore(
+                        b.CreateZExtOrTrunc(value, b.getInt32Ty()), address);
+                };
+                auto block_size = _lookup_value(current, b, inst->operand(2));
+                auto dispatch_size = _lookup_value(current, b, inst->operand(3));
+                for (auto i = 0u; i < 3u; i++) {
+                    store_word(sizeof(uint32_t) * i,
+                               b.CreateExtractElement(block_size, i));
+                    store_word(sizeof(uint32_t) * (4u + i),
+                               b.CreateExtractElement(dispatch_size, i));
+                }
+                return store_word(sizeof(uint32_t) * 7u,
+                                  _lookup_value(current, b, inst->operand(4)));
+            }
             case xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE:
             case xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE:
             case xir::ResourceWriteOp::COOPERATIVE_VECTOR_STORE:
@@ -4491,7 +4574,60 @@ private:
                 "Split workgroup barriers (SPLIT_BARRIER_ARRIVE/WAIT) are not "
                 "supported by the fallback backend.");
         }
-        LUISA_NOT_IMPLEMENTED();
+
+        // Fallback exposes a one-lane warp. Every collective therefore has an
+        // exact, deterministic identity form; no cross-thread approximation is
+        // involved. Keeping these operations in the JIT is important for
+        // portable kernels whose block size is larger than the warp size.
+        auto operand = [&](size_t index) noexcept {
+            return _lookup_value(current, b, inst->operand(index));
+        };
+        auto result_type = _translate_type(inst->type(), true);
+        auto zero = llvm::Constant::getNullValue(result_type);
+        auto one = [&]() noexcept -> llvm::Value * {
+            if (result_type->isVectorTy()) {
+                auto scalar_type = result_type->getScalarType();
+                auto scalar_one = scalar_type->isFloatingPointTy() ?
+                                      llvm::ConstantFP::get(scalar_type, 1.0) :
+                                      llvm::ConstantInt::get(scalar_type, 1u);
+                return b.CreateVectorSplat(llvm::cast<llvm::VectorType>(result_type)->getElementCount(), scalar_one);
+            }
+            return result_type->isFloatingPointTy() ?
+                       llvm::ConstantFP::get(result_type, 1.0) :
+                       llvm::ConstantInt::get(result_type, 1u);
+        };
+        auto predicate = [&]() noexcept {
+            auto value = operand(0u);
+            return b.CreateICmpNE(value, llvm::Constant::getNullValue(value->getType()));
+        };
+        switch (inst->op()) {
+            case xir::ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE: return one();
+            case xir::ThreadGroupOp::WARP_FIRST_ACTIVE_LANE: return zero;
+            case xir::ThreadGroupOp::WARP_ACTIVE_ALL_EQUAL: return one();
+            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_AND:
+            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_OR:
+            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_XOR:
+            case xir::ThreadGroupOp::WARP_ACTIVE_MAX:
+            case xir::ThreadGroupOp::WARP_ACTIVE_MIN:
+            case xir::ThreadGroupOp::WARP_ACTIVE_PRODUCT:
+            case xir::ThreadGroupOp::WARP_ACTIVE_SUM:
+            case xir::ThreadGroupOp::WARP_ACTIVE_ALL:
+            case xir::ThreadGroupOp::WARP_ACTIVE_ANY:
+            case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
+            case xir::ThreadGroupOp::WARP_READ_LANE: return operand(0u);
+            case xir::ThreadGroupOp::WARP_ACTIVE_COUNT_BITS:
+                return b.CreateSelect(predicate(), one(), zero);
+            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_MASK: {
+                auto bit = b.CreateSelect(predicate(), b.getInt32(1u), b.getInt32(0u));
+                return b.CreateInsertElement(zero, bit, static_cast<uint64_t>(0u));
+            }
+            case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS: return zero;
+            case xir::ThreadGroupOp::WARP_PREFIX_SUM: return zero;
+            case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT: return one();
+            default: break;
+        }
+        LUISA_ERROR_WITH_LOCATION("Unexpected fallback thread-group operation: {}.",
+                                  xir::to_string(inst->op()));
     }
 
     [[nodiscard]] llvm::Value *_translate_instruction(CurrentFunction &current, IRBuilder &b,
@@ -4730,11 +4866,13 @@ private:
                 const uint callee_sreg_usage = _analyze_special_register_usage(callee_xir);
                 for (auto i = 0u; i < CurrentFunction::builtin_variable_count; i++) {
                     if ((callee_sreg_usage & (1u << i)) != 0u) {
-                        llvm_args.emplace_back(_widen_vec3_to_abi(b, current.builtin_variables[i]));
+                        llvm_args.emplace_back(_widen_builtin_to_abi(current, b, i));
                     }
                 }
                 auto llvm_call = b.CreateCall(llvm_func, llvm_args);
-                llvm_call->setCallingConv(llvm::CallingConv::Fast);
+                llvm_call->setCallingConv(
+                    callee_xir->derived_function_tag() == xir::DerivedFunctionTag::EXTERNAL ?
+                        llvm::CallingConv::C : llvm::CallingConv::Fast);
                 for (auto [slot, slot_type] : temp_slots) {
                     _emit_lifetime_end(b, slot, slot_type);
                 }
@@ -4896,6 +5034,7 @@ private:
         uint3 static_block_size{};
         llvm::Value *thread_count{};
         llvm::Value *dispatch_size{};
+        llvm::Value *kernel_id{};
         llvm::SmallVector<llvm::Value *, 32u> args{};
     };
 
@@ -5019,6 +5158,7 @@ private:
                 llvm_builtin_storage_type,// block_id
                 llvm_builtin_storage_type,// dispatch_size
                 llvm_builtin_storage_type,// block_size (optionally read)
+                llvm::Type::getInt32Ty(_llvm_context),// kernel_id
             },
             "LaunchConfig");
         auto llvm_i32_type = llvm::Type::getInt32Ty(_llvm_context);
@@ -5030,6 +5170,11 @@ private:
         };
         auto llvm_block_id = load_builtin("block_id", 0);
         auto llvm_dispatch_size = load_builtin("dispatch_size", 1);
+        auto llvm_kernel_id_ptr = b.CreateStructGEP(
+            llvm_launch_config_struct_type, llvm_config_ptr, 3u, "kernel_id.ptr");
+        auto llvm_kernel_id = b.CreateAlignedLoad(
+            llvm_i32_type, llvm_kernel_id_ptr,
+            llvm::MaybeAlign{alignof(uint)}, "kernel_id");
         auto static_block_size = f->block_size();
         auto llvm_block_size = !all(static_block_size == 0u) ?
                                    llvm::cast<llvm::Value>(_translate_literal(Type::of<uint3>(), &static_block_size, true)) :
@@ -5065,6 +5210,7 @@ private:
             .static_block_size = static_block_size,
             .thread_count = llvm_thread_count,
             .dispatch_size = llvm_dispatch_size,
+            .kernel_id = llvm_kernel_id,
             .args = std::move(llvm_args),
         };
     }
@@ -5113,7 +5259,11 @@ private:
                 case CurrentFunction::builtin_variable_index_dispatch_size: builtin_v3 = llvm_wrapper.dispatch_size; break;
                 default: LUISA_ERROR_WITH_LOCATION("Invalid builtin variable index.");
             }
-            call_args.emplace_back(_widen_vec3_to_abi(b, builtin_v3));
+            auto abi = _widen_vec3_to_abi(b, builtin_v3);
+            if (i == CurrentFunction::builtin_variable_index_dispatch_size) {
+                abi = b.CreateInsertElement(abi, llvm_wrapper.kernel_id, b.getInt32(3u));
+            }
+            call_args.emplace_back(abi);
         }
         auto llvm_call = b.CreateCall(llvm_kernel, call_args);
         llvm_call->setCallingConv(llvm::CallingConv::Fast);
@@ -5521,6 +5671,9 @@ private:
                     default: LUISA_ERROR_WITH_LOCATION("Invalid builtin variable index.");
                 }
                 llvm_arg->setName(llvm::Twine{bname}.concat(".abi"));
+                if (builtin == CurrentFunction::builtin_variable_index_dispatch_size) {
+                    current.kernel_id = unpack_b.CreateExtractElement(llvm_arg, unpack_b.getInt32(3u), "kernel_id");
+                }
                 auto narrowed = _narrow_vec3_from_abi(unpack_b, llvm_arg);
                 narrowed->setName(bname);
                 current.builtin_variables[builtin] = narrowed;
@@ -5738,7 +5891,22 @@ private:
                 case xir::DerivedFunctionTag::RASTER_STAGE:
                     LUISA_ERROR_WITH_LOCATION(
                         "Fallback code generation does not support raster-stage functions.");
-                case xir::DerivedFunctionTag::EXTERNAL: LUISA_NOT_IMPLEMENTED();
+                case xir::DerivedFunctionTag::EXTERNAL: {
+                    auto name = f->name().value_or(std::string_view{});
+                    LUISA_ASSERT(name == "luisa_cpu_custom",
+                                 "Unsupported fallback external function '{}'.", name);
+                    auto void_type = llvm::Type::getVoidTy(_llvm_context);
+                    auto i64_type = llvm::Type::getInt64Ty(_llvm_context);
+                    auto ptr_type = llvm::PointerType::get(_llvm_context, 0);
+                    auto function_type = llvm::FunctionType::get(
+                        void_type, {i64_type, i64_type, ptr_type}, false);
+                    auto external = _llvm_module->getOrInsertFunction(
+                        llvm::StringRef{name.data(), name.size()}, function_type);
+                    auto function = llvm::cast<llvm::Function>(external.getCallee());
+                    function->setCallingConv(llvm::CallingConv::C);
+                    function->setDoesNotThrow();
+                    return function;
+                }
             }
             LUISA_ERROR_WITH_LOCATION("Invalid function type.");
         }();

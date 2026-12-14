@@ -177,6 +177,8 @@ public:
     [[nodiscard]] bool requires_autodiff() const noexcept;
     /// Return whether the function requires printing
     [[nodiscard]] bool requires_printing() const noexcept;
+    /// Return whether the function contains a process-local CpuCallable closure
+    [[nodiscard]] bool requires_cpu_custom_op() const noexcept;
     /// Return whether calls to the function must not be inlined.
     [[nodiscard]] bool requires_noinline() const noexcept;
     /// Return required curve bases

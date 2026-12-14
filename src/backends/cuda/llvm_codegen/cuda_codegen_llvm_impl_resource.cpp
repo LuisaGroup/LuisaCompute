@@ -124,6 +124,8 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_resource_query_inst(IB &b, Function
         case xir::ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_SAMPLER: [[fallthrough]];
         case xir::ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER:
             return _translate_bindless_texture_sample(b, func_ctx, inst, 3, true);
+        case xir::ResourceQueryOp::LOCAL_DEVICE_ADDRESS:
+            LUISA_ERROR_WITH_LOCATION("Host-JIT local addresses are not available in CUDA LLVM code generation.");
         case xir::ResourceQueryOp::BUFFER_DEVICE_ADDRESS: {
             auto llvm_buffer = _get_llvm_value(b, func_ctx, inst->operand(0));
             auto llvm_result_type = _get_llvm_type(inst->type())->reg_type;

@@ -391,7 +391,7 @@ static bool initialize_cuda() noexcept {
     }
     for (auto i = 0; i < cudaDeviceCount; i++) {
         char cudaLuid[sizeof(d3d12Luid.LowPart) + sizeof(d3d12Luid.HighPart)] = {};
-        unsigned int cudaNodeMask = 0;
+        uint32_t cudaNodeMask = 0;
         if (cuDeviceGetLuid(cudaLuid, &cudaNodeMask, i) != CUDA_SUCCESS) continue;
         if (!std::memcmp(&d3d12Luid.LowPart, cudaLuid, sizeof(d3d12Luid.LowPart)) &&
             !std::memcmp(&d3d12Luid.HighPart, cudaLuid + sizeof(d3d12Luid.LowPart), sizeof(d3d12Luid.HighPart))) {

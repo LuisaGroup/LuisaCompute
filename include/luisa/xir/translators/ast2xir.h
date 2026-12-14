@@ -26,6 +26,9 @@ struct AST2XIRConfig {
     luisa::optional<RasterStage> raster_stage;
     // Diagnostic oracle and opt-out for clients requiring literal AST lowering.
     bool use_transformed_function_cache{true};
+    // CpuCallable is meaningful only for a host-JIT backend. GPU consumers keep
+    // the default fail-closed lowering instead of receiving opaque host calls.
+    bool lower_cpu_custom_ops{false};
     AST2XIRTranslationStatistics *statistics{nullptr};
 };
 

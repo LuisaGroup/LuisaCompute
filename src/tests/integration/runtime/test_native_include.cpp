@@ -74,7 +74,7 @@ void offset_uv(inout float2 uv, float2 delta) {
     return (coord + .5f) / size;
 }
 __device__ inline void offset_uv(lc_float2 &uv, lc_float2 delta) noexcept {
-    uv += delta;
+    uv = uv + delta;
 }
     )";
     } else if (device_name == "metal") {

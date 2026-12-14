@@ -331,6 +331,13 @@ static void eliminate_early_return_in_function(Function *function, EarlyReturnEl
                 eliminate_early_return(r, not_returned_flag, return_value_slot, merge_target,
                                        function->parent_module());
             }
+            // Conditionalizing merge chains moves their original computations
+            // into the flag-true arm and adds a bypass edge for early exits.
+            // Any rvalue consumed below that split no longer has a dominating
+            // definition. Repair those uses immediately, while the CFG is still
+            // structured, instead of handing invalid SSA to destructure_cfg.
+            static_cast<void>(
+                reg2mem_pass_repair_cross_block_rvalue_uses_on_function(function));
         }
         info.removed_return_count += early_returns.size();
     }

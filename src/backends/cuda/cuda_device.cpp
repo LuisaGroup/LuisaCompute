@@ -529,8 +529,14 @@ namespace cuda_device_detail_2 {
 }
 
 [[nodiscard]] static auto cuda_array_channels(PixelFormat format) noexcept {
-    // CUDA arrays only allow 1, 2, or 4 channels; BC1 (CU_AD_FORMAT_BC1_UNORM)
-    // and BC6H report 3 logical channels in LuisaCompute and require 4 here.
+    // CUDA arrays take the channel count of the *CUDA* format, which is not
+    // always the logical LuisaCompute one: BC1 (CU_AD_FORMAT_BC1_UNORM) is a
+    // 4-channel format in CUDA even though LuisaCompute describes it as RGB, so
+    // its 3 logical channels widen to 4. BC6H is the opposite case: it is a
+    // genuine 3-channel format ("3 channel unsigned half-float" in cuda.h) and
+    // cuArray3DCreate/cuMipmappedArrayCreate reject a 4-channel descriptor
+    // with CUDA_ERROR_INVALID_VALUE.
+    if (format == PixelFormat::BC6HUF16) { return 3u; }
     auto channels = pixel_format_channel_count(format);
     return channels == 3u ? 4u : channels;
 }
@@ -1784,6 +1790,9 @@ string CUDADevice::query(luisa::string_view property) noexcept {
             }
             return luisa::string{};
         });
+    }
+    if (property == "compute_capability") {
+        return luisa::format("{}", _handle.compute_capability());
     }
     if (property == "multi_processor_count") {
         // Execution-unit count of the device this DeviceInterface is bound to

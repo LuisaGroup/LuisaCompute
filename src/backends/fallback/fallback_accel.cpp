@@ -59,8 +59,10 @@ FallbackAccel::~FallbackAccel() noexcept {
 }
 
 void FallbackAccel::build(luisa::unique_ptr<AccelBuildCommand> cmd) noexcept {
-    LUISA_ASSERT(!cmd->update_instance_buffer_only(),
-                 "FallbackAccel does not support update_instance_buffer_only.");
+    // Instance-only updates may take the ordinary TLAS rebuild path. Embree has
+    // no separate host-side instance-buffer publication step, so committing the
+    // updated scene is the correctness-preserving implementation (albeit not an
+    // incremental-build optimization).
     const auto n = cmd->instance_count();
     auto device = rtcGetSceneDevice(_handle);
     if (n < _instances.size()) {

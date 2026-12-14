@@ -136,7 +136,7 @@ void DStorageFileImpl::configure_io_hooks(uint32_t ordinal) noexcept {
     if (auto *file_env = std::getenv("LUISA_DX_DSTORAGE_IO_DELAY_FILE");
         file_env != nullptr) {
         auto target = std::strtoul(file_env, nullptr, 10);
-        if (target != 0ul && target != static_cast<unsigned long>(ordinal)) { return; }
+        if (target != 0ul && target != static_cast<uint64_t>(ordinal)) { return; }
     }
     io_delay_ms = static_cast<uint32_t>(delay_ms);
     LUISA_WARNING("DirectX download: file #{} delays every write completion by "

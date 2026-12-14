@@ -35,8 +35,8 @@ private:
     uint64_t _executed_layer{0};
     uint64_t _synced_layer{0};
     // other streams waiting for this stream
-    vstd::unordered_map<Stream *, uint64_t> waited_stream;
-    vstd::unordered_map<uint64_t, vstd::vector<Range>> dstorage_range_check;
+    vstd::unordered_map<Stream *, uint64_t> _waited_stream;
+    vstd::unordered_map<uint64_t, vstd::vector<Range>> _dstorage_range_check;
     /// Direction of a direct-storage stream, recorded when the stream is
     /// created.  A `DStorageReadCommand` is only legal on `Upload` and a
     /// `DStorageWriteCommand` only on `Download`; the frontend direction guards
@@ -48,8 +48,8 @@ private:
     /// record order.  Same-stream reservation order spans commands, so one cursor
     /// serves the whole dispatch and is cleared per dispatch; it never mutates a
     /// real `DStorageFileControl` (see `DStorageWriteReservationCursor`).
-    DStorageWriteReservationCursor dstorage_write_cursor;
-    uint64_t stream_synced_frame(Stream *stream) const;
+    DStorageWriteReservationCursor _dstorage_write_cursor;
+    uint64_t stream_synced_frame(Stream *stream) const noexcept;
     void check_align(uint64_t offset, uint64_t align = 16) const noexcept;
     void mark_handle(uint64_t v, Usage usage, Range range);
     void mark_deferred_handle(uint64_t v, Usage usage, Range range);
@@ -60,8 +60,8 @@ private:
 
 public:
     vstd::unordered_map<RWResource *, CompeteResource> res_usages;
-    auto executed_layer() const { return _executed_layer; }
-    auto synced_layer() const { return _synced_layer; }
+    auto executed_layer() const noexcept { return _executed_layer; }
+    auto synced_layer() const noexcept { return _synced_layer; }
     auto tag_value() const noexcept { return _stream_tag; }
     vstd::string stream_tag() const;
     /// Record the direct-storage direction this stream was created with.

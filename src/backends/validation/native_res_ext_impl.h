@@ -10,7 +10,7 @@ using namespace luisa::compute;
 
 class NativeResourceExtImpl : public NativeResourceExt {
 public:
-    NativeResourceExt *_native;
+    NativeResourceExt *_native{nullptr};
     NativeResourceExtImpl(DeviceInterface *device, NativeResourceExt *native)
         : NativeResourceExt(device),
           _native(native) {}

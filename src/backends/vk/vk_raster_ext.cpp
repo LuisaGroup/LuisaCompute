@@ -5,7 +5,6 @@
 #include "shader_serializer.h"
 #include "raster_shader.h"
 #include "sampler_anisotropy.h"
-#include "texture.h"
 #include "../common/backend_print_code.h"
 
 namespace lc::vk {
@@ -235,23 +234,8 @@ ResourceCreationInfo VkRasterExt::load_raster_shader(
     return info;
 }
 
-VkRasterExt::VkRasterExt(Device *device) {
-    _device = device;
-}
-
 void VkRasterExt::destroy_raster_shader(uint64_t handle) noexcept {
     delete reinterpret_cast<RasterShader *>(handle);
 }
 
-// depth buffer
-ResourceCreationInfo VkRasterExt::create_depth_buffer(DepthFormat format, uint width, uint height) noexcept {
-    ResourceCreationInfo r{};
-    auto tex = new Texture(_device, format, uint2(width, height));
-    r.handle = reinterpret_cast<uint64_t>(tex);
-    r.native_handle = tex->vk_image();
-    return r;
-}
-void VkRasterExt::destroy_depth_buffer(uint64_t handle) noexcept {
-    delete reinterpret_cast<Texture *>(handle);
-}
 }// namespace lc::vk

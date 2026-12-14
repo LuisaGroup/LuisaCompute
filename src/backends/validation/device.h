@@ -34,7 +34,7 @@ private:
     vstd::unordered_map<vstd::string, ExtPtr> exts;
 
 public:
-    DeviceStats* device_stats;
+    DeviceStats *device_stats{nullptr};
     [[nodiscard]] auto underlying_device() const noexcept { return _native.get(); }
     uint compute_warp_size() const noexcept override { return _native->compute_warp_size(); }
     size_t compute_max_shared_memory_size() const noexcept override {

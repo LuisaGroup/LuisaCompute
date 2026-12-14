@@ -1751,13 +1751,13 @@ void DxDownloadEngine::Impl::configure_diagnostics() noexcept {
             kind = parsed;
         }
     }
-    auto value = std::strtoul(scan, nullptr, 10);
-    if (value == 0ul) {
+    auto value = static_cast<uint64_t>(std::strtoul(scan, nullptr, 10));
+    if (value == 0u) {
         // Zero means "no delay": a requested but empty delay is not an armed hook
         // and is therefore never counted as one.
         return;
     }
-    constexpr unsigned long max_delay_us = 60ul * 1000ul * 1000ul;
+    constexpr uint64_t max_delay_us = 60u * 1000u * 1000u;
     if (value > max_delay_us) {
         LUISA_WARNING("DirectX download: LUISA_DX_DSTORAGE_DELAY_US is clamped from "
                       "{} to {} microseconds.",

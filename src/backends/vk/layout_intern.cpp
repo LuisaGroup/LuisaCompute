@@ -1,6 +1,7 @@
 // Vulkan side of the layout interning facility (plan P1.1). See
 // layout_intern.h for the design, the key contents and the ownership contract.
 #include "layout_intern.h"
+#include "pipeline_ref.h"
 #include "submit_profile.h"
 #include "log.h"
 #include "device.h"
@@ -93,6 +94,7 @@ InternedLayout LayoutInterner::acquire_pipeline_layout(
             return handle_to_uint64(layout);
         });
     if (result.orphaned_handle != 0u) {
+        std::lock_guard lifetime_lock{pipeline_destruction_mutex()};
         vkDestroyPipelineLayout(
             device, uint64_to_handle<VkPipelineLayout>(result.orphaned_handle),
             Device::alloc_callbacks());
@@ -114,6 +116,7 @@ uint64_t LayoutInterner::release_pipeline_layout(
     uint64_t id, VkDevice device) noexcept {
     auto handle = _pipeline_layouts.release(id);
     if (handle == 0u) { return 0u; }
+    std::lock_guard lifetime_lock{pipeline_destruction_mutex()};
     vkDestroyPipelineLayout(
         device, uint64_to_handle<VkPipelineLayout>(handle),
         Device::alloc_callbacks());
@@ -127,10 +130,13 @@ void LayoutInterner::destroy_all(VkDevice device) noexcept {
     _pipeline_layouts.drain(pipeline_layouts);
     vstd::vector<uint64_t> descriptor_set_layouts;
     _descriptor_set_layouts.drain(descriptor_set_layouts);
-    for (auto handle : pipeline_layouts) {
-        vkDestroyPipelineLayout(
-            device, uint64_to_handle<VkPipelineLayout>(handle),
-            Device::alloc_callbacks());
+    {
+        std::lock_guard lifetime_lock{pipeline_destruction_mutex()};
+        for (auto handle : pipeline_layouts) {
+            vkDestroyPipelineLayout(
+                device, uint64_to_handle<VkPipelineLayout>(handle),
+                Device::alloc_callbacks());
+        }
     }
     for (auto handle : descriptor_set_layouts) {
         vkDestroyDescriptorSetLayout(

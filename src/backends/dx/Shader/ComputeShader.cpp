@@ -73,18 +73,24 @@ namespace {
 /// module) the AST fallback keeps the runtime table well-formed.
 [[nodiscard]] vstd::vector<SavedArgument> native_saved_arguments(
     Function kernel, lc::dxil::DxilResult const &result) {
+    vstd::vector<SavedArgument> args;
     if (!result.argument_usages.empty()) {
-        vstd::vector<SavedArgument> args;
         args.reserve(result.argument_usages.size());
         for (auto &&usage_and_var : result.argument_usages) {
             args.emplace_back(usage_and_var.second, usage_and_var.first);
         }
-        return args;
+    } else if (kernel.builder() != nullptr) {
+        args = ShaderSerializer::SerializeKernel(kernel);
     }
-    if (kernel.builder() == nullptr) {
-        return {};
+    if (result.validation_count != 0u) {
+        auto first_unbound = kernel.bound_arguments().size();
+        for (auto i = first_unbound; i < args.size(); ++i) {
+            if (args[i].tag == Type::Tag::TEXTURE) {
+                args[i].has_texture_base_level = true;
+            }
+        }
     }
-    return ShaderSerializer::SerializeKernel(kernel);
+    return args;
 }
 
 /// The target requirements recorded in the artifact for one compile result.

@@ -5,6 +5,8 @@
 #pragma once
 
 #include <vector>
+#include <cstddef>
+#include <cstdint>
 
 namespace luisa::compute::fallback {
 
@@ -12,6 +14,29 @@ struct alignas(16) FallbackBufferView {
     void *ptr;
     size_t size;
 };
+
+// Host-side indirect dispatch ABI.  Keep this layout identical to the CUDA
+// source ABI: a 16-byte count header followed by 32-byte dispatch records.
+struct alignas(16) FallbackIndirectDispatchHeader {
+    uint32_t count;
+    uint32_t reserved[3];
+};
+
+struct alignas(16) FallbackIndirectDispatch {
+    uint32_t block_size[3];
+    uint32_t reserved;
+    uint32_t dispatch_size_and_kernel_id[4];
+};
+
+struct alignas(16) FallbackIndirectDispatchView {
+    std::byte *data;
+    uint32_t offset;
+    uint32_t capacity;
+};
+
+static_assert(sizeof(FallbackIndirectDispatchHeader) == 16u);
+static_assert(sizeof(FallbackIndirectDispatch) == 32u);
+static_assert(sizeof(FallbackIndirectDispatchView) == 16u);
 
 class FallbackBuffer {
 

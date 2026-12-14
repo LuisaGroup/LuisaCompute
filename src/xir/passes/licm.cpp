@@ -43,6 +43,7 @@ namespace {
             case ResourceQueryOp::TEXTURE2D_SIZE:
             case ResourceQueryOp::TEXTURE3D_SIZE:
             case ResourceQueryOp::BUFFER_DEVICE_ADDRESS:
+            case ResourceQueryOp::LOCAL_DEVICE_ADDRESS:
                 return true;
             default: return false;
         }

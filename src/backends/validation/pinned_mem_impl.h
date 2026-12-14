@@ -5,7 +5,7 @@ namespace lc::validation {
 using namespace luisa::compute;
 
 class PinnedMemoryExtImpl : public PinnedMemoryExt, public vstd::IOperatorNewBase {
-    PinnedMemoryExt *_impl;
+    PinnedMemoryExt *_impl{nullptr};
 protected:
     [[nodiscard]] BufferCreationInfo _pin_host_memory(
         const Type *elem_type, size_t elem_count,

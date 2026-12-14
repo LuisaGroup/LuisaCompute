@@ -767,6 +767,17 @@ void test_deferred_destroy(Device &device) {
 
     std::atomic<uint32_t> fired{0u};
     std::atomic<bool> alive_in_callback{false};
+    auto wait_for_callback = [](std::atomic<uint32_t> &counter) noexcept {
+        // Event fences cover native stream work, not the independent CPU
+        // callback worker. Wait for the callback's own publication without
+        // turning this asynchronous-lifetime test into stream.synchronize().
+        for (auto spin = 0u;
+             spin < 1000000u &&
+             counter.load(std::memory_order_acquire) == 0u;
+             ++spin) {
+            if ((spin & 1023u) == 0u) { std::this_thread::yield(); }
+        }
+    };
 
     CommandList list = CommandList::create(1u, 1u);
     {
@@ -781,7 +792,8 @@ void test_deferred_destroy(Device &device) {
         expect(!buffer) << "the callback must own the only handle";
     }
     stream << list.commit() << event.signal();
-    event.synchronize();// the stream drained, so the callback has run
+    event.synchronize();
+    wait_for_callback(fired);
 
     expect(fired.load(std::memory_order_acquire) == 1u)
         << "the completion callback must run exactly once";
@@ -802,6 +814,7 @@ void test_deferred_destroy(Device &device) {
     }
     stream << event.signal();
     event.synchronize();
+    wait_for_callback(chained);
     expect(chained.load(std::memory_order_acquire) == 1u)
         << "a chained `stream << lambda` must run as a completion callback";
 }

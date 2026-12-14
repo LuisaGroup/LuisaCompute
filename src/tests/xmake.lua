@@ -345,6 +345,9 @@ if has_config("lc_vk_backend") then
         add_includedirs("../backends/vk")
         add_deps("lc-volk")
     end)
+    test_proj("test_vk_user_compute_codegen_route", "unit/ext/test_vk_user_compute_codegen_route.cpp", false, function()
+        add_includedirs("../backends/vk")
+    end)
     test_proj("test_vk_native_route_guard", "unit/runtime/test_vk_native_route_guard.cpp", false, function()
         if has_config('lc_vk_backend_use_xir_spirv') then
             add_defines("LUISA_TEST_VK_HAS_NATIVE_XIR_SPIRV=1")
@@ -756,6 +759,7 @@ test_proj("test_accel_archive", "integration/runtime/test_accel_archive.cpp")
   test_proj("test_accel_tlas_instances", "unit/runtime/test_accel_tlas_instances.cpp")
   test_proj("test_accel_visibility", "unit/runtime/test_accel_visibility.cpp")
 test_proj("test_atomic", "unit/runtime/test_atomic.cpp")
+test_proj("test_counted_local_array", "unit/runtime/test_counted_local_array.cpp")
 test_proj("test_atomic_float64", "unit/runtime/test_atomic_float64.cpp")
 test_proj("test_atomic_queue", "unit/runtime/test_atomic_queue.cpp")
 test_proj("test_byte_buffer", "unit/runtime/test_byte_buffer.cpp")
@@ -788,6 +792,18 @@ test_proj("test_hip_wave_size", "unit/runtime/test_hip_wave_size.cpp")
 test_proj("test_mha_warp_reduction", "unit/runtime/test_mha_warp_reduction.cpp")
 test_proj("test_ray_query_world_ray", "unit/runtime/test_ray_query_world_ray.cpp")
 test_proj("test_opacity_micromap_header", "unit/runtime/test_opacity_micromap_header.cpp")
+-- Host-only accel-archive codec/envelope test: needs the CUDA accel-archive
+-- codec header and, when the pinned OptiX headers are checked out, the same
+-- size/alignment asserts as the CMake target (src/tests/CMakeLists.txt).
+test_proj("test_accel_archive_envelope", "unit/runtime/test_accel_archive_envelope.cpp", false, function()
+    add_includedirs("../backends/cuda/extensions")
+    if os.isfile(path.join(os.projectdir(), "src/ext/optix/include/optix_types.h")) then
+        add_sysincludedirs("../ext/optix/include")
+        add_defines("LUISA_TEST_HAS_PINNED_OPTIX_HEADERS=1")
+    else
+        add_defines("LUISA_TEST_HAS_PINNED_OPTIX_HEADERS=0")
+    end
+end)
 test_proj("test_buffer_io", "unit/runtime/test_buffer_io.cpp")
 test_proj("test_host_transfer_ordering", "unit/runtime/test_host_transfer_ordering.cpp")
 test_proj("test_buffer", "unit/runtime/test_buffer.cpp")
@@ -795,6 +811,7 @@ test_proj("test_batch_readback", "unit/runtime/test_batch_readback.cpp")
 test_proj("test_resource_ref_count", "unit/runtime/test_resource_ref_count.cpp")
 if has_config("lc_fallback_backend") then
     test_proj("test_fallback_shader_cache", "unit/runtime/test_fallback_shader_cache.cpp")
+    test_proj("test_fallback_coro_allocation", "unit/runtime/test_fallback_coro_allocation.cpp")
 end
 test_proj("test_out_of_range", "unit/runtime/test_out_of_range.cpp")
 test_proj("test_buffer_view", "unit/runtime/test_buffer_view.cpp")
@@ -806,6 +823,13 @@ test_proj("benchmark_simd_gemm", "unit/simd/benchmark_simd_gemm.cpp")
 test_proj("test_hip_codegen_arithmetic", "unit/runtime/test_hip_codegen_arithmetic.cpp")
 test_proj("test_hip_fmod", "unit/runtime/test_hip_fmod.cpp")
 test_proj("test_switch_case_group", "unit/dsl/test_switch_case_group.cpp")
+-- Host-only coroutine DSL coverage (no backend argument): the two kernels only
+-- build the coroutine AST, so this runs once instead of once per backend.
+test_proj("test_minimal_coro", "unit/dsl/test_minimal_coro.cpp", false, function()
+ add_deps("lc-coro")
+ end)
+-- Host GUI coverage of the native window event pump (no swapchain involved).
+test_proj("test_native_window_events", "unit/runtime/test_native_window_events.cpp", true)
 if has_config("lc_enable_xir") then
     test_proj("test_switch_case_group_runtime", "unit/runtime/test_switch_case_group_runtime.cpp", false, function()
         add_deps("lc-coro")
@@ -1204,8 +1228,24 @@ end
       test_proj("test_cuda_llvm_ray_query_images", "unit/runtime/test_cuda_llvm_ray_query_images.cpp")
       test_proj("test_cuda_llvm_bool_reductions", "unit/runtime/test_cuda_llvm_bool_reductions.cpp")
       -- Host-only PTX `.version` patcher test; no CUDA device/backend link.
-      test_proj("test_cuda_ptx_version", "unit/runtime/test_cuda_ptx_version.cpp", false, function()
-          add_includedirs("../backends/cuda")
+test_proj("test_cuda_ptx_version", "unit/runtime/test_cuda_ptx_version.cpp", false, function()
+ add_includedirs("../backends/cuda")
+ end)
+      -- CUDA whitebox texture test: it inspects cuda::CUDATexture (zero CUtexObject
+      -- and sampler-table guarantees), so it needs the backend headers and the CUDA
+      -- toolkit includes, exactly like the CMake target (LUISA_TEST_CUDA_WHITEBOX).
+      test_proj("test_texture_direct_sample", "unit/runtime/test_texture_direct_sample.cpp", false, function()
+add_includedirs("../backends/cuda")
+    -- cuda_texture.h includes <cuda.h>; the configured toolkit root is recorded by
+    -- xmake as the `cuda` configuration value (falling back to CUDA_PATH).
+    local cuda_root = get_config("cuda")
+    if type(cuda_root) ~= "string" or cuda_root == "" then
+        cuda_root = os.getenv("CUDA_PATH")
+    end
+    if type(cuda_root) == "string" and cuda_root ~= "" then
+        add_sysincludedirs(path.join(cuda_root, "include"))
+    end
+    add_defines("LUISA_TEST_CUDA_WHITEBOX=1")
       end)
       test_proj("test_cuda_graph", "integration/runtime/test_cuda_graph.cpp")
       test_proj("test_cuda_graph_dag", "integration/runtime/test_cuda_graph_dag.cpp")

@@ -115,6 +115,7 @@ bool spirv_resource_query_requires_accel_instance_buffer(
         case xir::ResourceQueryOp::RAY_TRACING_INSTANCE_VISIBILITY_MASK:
         case xir::ResourceQueryOp::RAY_TRACING_INSTANCE_MOTION_MATRIX:
         case xir::ResourceQueryOp::RAY_TRACING_INSTANCE_MOTION_SRT:
+        case xir::ResourceQueryOp::ACCEL_SIZE:
             return true;
         default: return false;
     }

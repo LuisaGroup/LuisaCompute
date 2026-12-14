@@ -1,6 +1,7 @@
 #include <Resource/ExternalDepth.h>
 #include <Resource/DepthBuffer.h>
 #include <Resource/DescriptorHeap.h>
+#include <luisa/core/logging.h>
 namespace lc::dx {
 ExternalDepth::ExternalDepth(
     ID3D12Resource *res,
@@ -49,7 +50,7 @@ D3D12_SHADER_RESOURCE_VIEW_DESC ExternalDepth::GetColorSrvDesc(uint mipOffset) c
         case GFXFormat_D32_Float_S8X24_UInt:
             srvDesc.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
             break;
-        default: assert(false); break;
+        default: LUISA_DEBUG_ASSERT(false, "Unknown depth format."); break;
     }
     srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     srvDesc.Texture2D.MostDetailedMip = 0;

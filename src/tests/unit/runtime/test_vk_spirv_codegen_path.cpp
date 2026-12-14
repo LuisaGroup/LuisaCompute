@@ -7976,6 +7976,7 @@ uint lc_typed_bindless_dxc_compatibility_marker(uint value) { return value; }
             << "the first GPU authoring use must zero the count header before a record-only write";
     };
 
+#if LUISA_TEST_VK_HAS_DXC_COMPATIBILITY
     "vk_hlsl_writer_to_native_consumer_preserves_indirect_abi"_test = [&] {
         ScopedEnvironmentVariable disable_xir_optimization{
             "LUISA_XIR_DISABLE_OPTIMIZATION", "1"};
@@ -8070,6 +8071,7 @@ uint lc_indirect_writer_fallback_marker(uint value) { return value; }
                 << "the indirect source loads must remain control-dependent";
         }
     };
+#endif
     "vk_indirect_writer_rejects_out_of_capacity_and_invalid_records"_test = [&] {
         ScopedEnvironmentVariable disable_spirv_optimization{
             "LUISA_SPIRV_OPT_LEVEL", "0"};
@@ -8196,34 +8198,37 @@ uint lc_indirect_writer_fallback_marker(uint value) { return value; }
         };
         auto shader = device.compile(
             write, ShaderOption{.enable_cache = false});
+#if LUISA_TEST_VK_HAS_DXC_COMPATIBILITY
         ShaderOption fallback_option{.enable_cache = false};
         fallback_option.native_include = R"(
 uint lc_empty_indirect_fallback_marker(uint value) { return value; }
 )";
         auto fallback_shader = device.compile(write, fallback_option);
+#endif
         auto commands =
             device.create_indirect_dispatch_buffer(capacity);
         auto output = device.create_buffer<uint32_t>(4u);
         std::array<uint32_t, 4u> zero{};
         std::array<uint32_t, 4u> result{};
 
-        stream << output.copy_from(luisa::span{zero})
-               // A host-proven empty plan must not inspect the target's
-               // codegen ABI. This shader deliberately uses the HLSL fallback,
-               // which is incompatible with nonempty Vulkan indirect dispatch.
-               << fallback_shader(output, 0u, 5u)
-                      .dispatch(commands, 0u, 0u)
-               // A zero maximum count is empty regardless of its valid
-               // source offset.
-               << shader(output, 1u, 7u).dispatch(commands, 0u, 0u)
-               // offset == capacity proves the host plan is empty. It must
-               // neither require a GPU-authored header nor consume an
-               // argument-offset entry for this uniform-bearing invocation.
-               << shader(output, 2u, 11u)
-                      .dispatch(commands, capacity, 1u)
-               << shader(output, 3u, 29u).dispatch(1u)
-               << output.copy_to(luisa::span{result})
-               << synchronize();
+        stream << output.copy_from(luisa::span{zero});
+#if LUISA_TEST_VK_HAS_DXC_COMPATIBILITY
+        // A host-proven empty plan must not inspect the target's codegen ABI.
+        // This shader deliberately uses the HLSL fallback, which is
+        // incompatible with nonempty Vulkan indirect dispatch.
+        stream << fallback_shader(output, 0u, 5u)
+                      .dispatch(commands, 0u, 0u);
+#endif
+        stream // A zero maximum count is empty regardless of its valid offset.
+            << shader(output, 1u, 7u).dispatch(commands, 0u, 0u)
+            // offset == capacity proves the host plan is empty. It must
+            // neither require a GPU-authored header nor consume an
+            // argument-offset entry for this uniform-bearing invocation.
+            << shader(output, 2u, 11u)
+                   .dispatch(commands, capacity, 1u)
+            << shader(output, 3u, 29u).dispatch(1u)
+            << output.copy_to(luisa::span{result})
+            << synchronize();
 
         expect(result == std::array<uint32_t, 4u>{0u, 0u, 0u, 29u})
             << "an empty indirect host range must execute no shader and must "

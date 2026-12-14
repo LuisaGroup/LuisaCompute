@@ -20,7 +20,7 @@ using namespace luisa::compute;
 // buffers carry their nonzero logical element stride.
 struct SavedArgument {
     static constexpr uint32_t invalid_buffer_metadata_index = ~0u;
-    static constexpr uint32_t buffer_metadata_index_mask = 0x7fffffffu;
+    static constexpr uint32_t buffer_metadata_index_mask = 0x3fffffffu;
     static constexpr uint32_t native_buffer_role_flag = 0x80000000u;
     static constexpr uint32_t unspecified_native_resource_roles = ~0u;
     // MSVC 2022 (14.44) workaround: static constexpr initialized from
@@ -95,6 +95,16 @@ struct SavedArgument {
     [[nodiscard]] bool has_buffer_metadata() const noexcept {
         return tag == Type::Tag::BUFFER &&
                resource_aux != invalid_buffer_metadata_index;
+    }
+    // Native direct textures use one same-sized metadata record whose first
+    // word carries the view base mip. The argument tag distinguishes this slot
+    // from a buffer record; no extra persisted flag is necessary.
+    [[nodiscard]] bool has_texture_metadata() const noexcept {
+        return tag == Type::Tag::TEXTURE &&
+               resource_aux != invalid_buffer_metadata_index;
+    }
+    [[nodiscard]] bool has_resource_metadata() const noexcept {
+        return has_buffer_metadata() || has_texture_metadata();
     }
     [[nodiscard]] bool has_explicit_native_accel_roles() const noexcept {
         return tag == Type::Tag::ACCEL &&
@@ -213,6 +223,7 @@ struct SavedArgumentContract {
                 return contract;
             }
         } else if (argument.tag != Type::Tag::BUFFER &&
+                   argument.tag != Type::Tag::TEXTURE &&
                    argument.resource_aux !=
                        SavedArgument::unspecified_native_resource_roles) {
             contract.status = SavedArgumentContractStatus::INVALID_METADATA;
@@ -223,7 +234,7 @@ struct SavedArgumentContract {
             argument.tag == Type::Tag::ACCEL) {
             contract.validation_resource_count++;
         }
-        if (argument.has_buffer_metadata()) {
+        if (argument.has_resource_metadata()) {
             if (argument.buffer_metadata_index() >= arguments.size()) {
                 contract.status =
                     SavedArgumentContractStatus::INVALID_METADATA;
@@ -231,7 +242,7 @@ struct SavedArgumentContract {
             }
             for (size_t previous = 0u;
                  previous < argument_index; ++previous) {
-                if (arguments[previous].has_buffer_metadata() &&
+                if (arguments[previous].has_resource_metadata() &&
                     arguments[previous].buffer_metadata_index() ==
                         argument.buffer_metadata_index()) {
                     contract.status =
@@ -248,7 +259,7 @@ struct SavedArgumentContract {
     for (size_t slot = 0u; slot < contract.metadata_count; ++slot) {
         auto found = false;
         for (auto argument : arguments) {
-            found |= argument.has_buffer_metadata() &&
+            found |= argument.has_resource_metadata() &&
                      argument.buffer_metadata_index() == slot;
         }
         if (!found) {

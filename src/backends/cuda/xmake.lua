@@ -192,15 +192,15 @@ on_load(function(target)
         -- wiring the gallery uses for luisa_nvrtc).
         target:add("deps", "lc-cuda-tile-compiler", {inherit = false, links = false})
     end
-      if has_config("lc_tile_tirx_bridge") then
-          -- The TIRx bridge sources are compiled into lc-tile for xmake. This
-          -- define mirrors the CMake `if (TARGET ...tirx)` wiring in
-          -- src/backends/cuda/CMakeLists.txt.
-          target:add("defines", "LUISA_CUDA_TILE_TIRX")
-          -- cuda_tile.cpp includes the TIRx compiler header, which pulls in
-          -- tvm-ffi headers that use throw.
-          target:set("exceptions", "cxx")
-      end
+    if has_config("lc_tile_tirx_bridge") then
+        -- The TIRx bridge sources are compiled into lc-tile for xmake. This
+        -- define mirrors the CMake `if (TARGET ...tirx)` wiring in
+        -- src/backends/cuda/CMakeLists.txt.
+        target:add("defines", "LUISA_CUDA_TILE_TIRX")
+        -- cuda_tile.cpp includes the TIRx compiler header, which pulls in
+        -- tvm-ffi headers that use throw.
+        target:set("exceptions", "cxx")
+    end
 end)
 add_files("extensions/cuda_denoiser.cpp", "extensions/cuda_dstorage.cpp", "extensions/cuda_pinned_memory.cpp")
 add_links("cuda")
@@ -280,9 +280,9 @@ _config_project({
     runtime = "MT"
 })
 if is_plat("windows") then
-      add_syslinks("Ws2_32", "User32", "ntdll")
-  end
-  set_basename("luisa_nvrtc")
+    add_syslinks("Ws2_32", "User32", "ntdll")
+end
+set_basename("luisa_nvrtc")
 add_deps("lc-cuda-backend-base")
 add_links("nvrtc_static", "nvrtc-builtins_static", "nvptxcompiler_static")
 add_files("cuda_nvrtc_compiler.cpp")

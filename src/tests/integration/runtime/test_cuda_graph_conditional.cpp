@@ -563,6 +563,15 @@ void test_body_restrictions(Device &device, CudaGraphExt *ext) {
 /// up-front with UNSUPPORTED: CUDA freezes conditional topology at
 /// instantiation.
 void test_update_unsupported(Device &device, CudaGraphExt *ext) {
+    // Compile the body shader before assembling the graph, matching the other
+    // conditional fixtures and avoiding compiler activity during body capture.
+    Kernel1D bump = [](BufferVar<uint32_t> value) noexcept {
+        set_block_size(32u);
+        $if (thread_id().x == 0u) {
+            value.write(0u, value.read(0u) + 1u);
+        };
+    };
+    auto shader = device.compile(bump);
     auto counter = device.create_buffer<uint32_t>(1u);
     luisa::vector<uint32_t> initial{1u};
     CudaGraphExt::ConditionalHandle handle = 0u;
@@ -574,13 +583,6 @@ void test_update_unsupported(Device &device, CudaGraphExt *ext) {
     }
     // Populate the body so the graph is a valid, instantiable conditional graph.
     {
-        Kernel1D bump = [](BufferVar<uint32_t> value) noexcept {
-            set_block_size(32u);
-            $if (thread_id().x == 0u) {
-                value.write(0u, value.read(0u) + 1u);
-            };
-        };
-        auto shader = device.compile(bump);
         auto body_cmdlist = CommandList::create();
         body_cmdlist << shader(counter.view()).dispatch(1u);
         expect(ext->build_body_graph(body, body_cmdlist.commit().command_list()));

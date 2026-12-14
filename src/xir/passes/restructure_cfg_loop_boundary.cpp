@@ -124,6 +124,8 @@ private:
     luisa::unordered_set<BasicBlock *> _function_blocks;
     luisa::unordered_set<BasicBlock *>
         _structured_forwarding_barriers;
+    luisa::vector<std::pair<BasicBlock *, BasicBlock *>>
+        _break_scopes;
     luisa::vector<LoopContinueRewrite> _rewrites;
     LoopContinueBatchStats _stats;
 
@@ -179,6 +181,22 @@ public:
                     static_cast<SimpleLoopInst *>(terminator)
                         ->body_block());
             }
+            if (terminator->isa<LoopInst>() ||
+                terminator->isa<SimpleLoopInst>() ||
+                terminator->isa<SwitchInst>()) {
+                auto *nested_merge =
+                    restructure_cfg_loop_boundary_structured_statement_merge(
+                        terminator);
+                // Mirror lower_noncanonical_structured_boundaries: a merge
+                // that dominates its own header suspends the scope everywhere
+                // and therefore cannot authorize a nearer Break target.
+                auto can_be_active = nested_merge != nullptr &&
+                                     !(_dominance.contains(nested_merge) &&
+                                       _dominance.dominates(nested_merge, block));
+                if (can_be_active) {
+                    _break_scopes.emplace_back(block, nested_merge);
+                }
+            }
         }
     }
 
@@ -195,7 +213,7 @@ public:
             loop_entry == body && body == continue_target;
         luisa::unordered_set<BasicBlock *> loop_region;
         luisa::vector<std::pair<BasicBlock *, BasicBlock *>>
-            nested_switch_scopes;
+            nested_break_scopes;
         luisa::vector<BasicBlock *> work;
         auto enqueue = [&](BasicBlock *block) noexcept {
             if (!_is_live(block) || block == merge) { return; }
@@ -232,6 +250,9 @@ public:
                         restructure_cfg_loop_boundary_structured_statement_merge(terminator);
                     nested_merge != nullptr &&
                     nested_merge != merge) {
+                    // The merge is also an outer-loop continuation, so region
+                    // discovery must retain it even though the nested body is
+                    // opaque to this traversal.
                     enqueue(nested_merge);
                 }
                 continue;
@@ -255,8 +276,6 @@ public:
                     restructure_cfg_loop_boundary_structured_statement_merge(
                         terminator);
                 if (switch_merge != nullptr && switch_merge != merge) {
-                    nested_switch_scopes.emplace_back(
-                        block, switch_merge);
                 }
             }
             restructure_cfg_loop_boundary_traverse_structured_successors(
@@ -274,31 +293,44 @@ public:
                 });
         }
 
+        // Use the same function-wide scope universe as the lexical validator,
+        // not just headers encountered during region discovery. Noncanonical
+        // edges can re-enter a scope through its retained merge after the
+        // traversal skipped its header.
+        for (auto [header, nested_merge] : _break_scopes) {
+            if (nested_merge != merge) {
+                nested_break_scopes.emplace_back(header, nested_merge);
+            }
+        }
+
         // Break denotes the nearest lexical Loop-or-Switch scope, whereas
         // Continue denotes the nearest Loop scope. Compute, in one sparse
-        // dominator-tree event walk, the blocks for which a nested Switch is
-        // active. Outer-loop break edges at those blocks must remain ordinary
-        // Branch edges; converting them to Break would name the nearer Switch
-        // and the context canonicalizer would immediately undo the rewrite.
+        // dominator-tree event walk, the blocks for which any nested break
+        // scope is active. Outer-loop break edges at those blocks must remain
+        // ordinary Branch edges; converting them to Break would name the
+        // nearer scope and the context canonicalizer would immediately undo
+        // the rewrite. Nested loops are normally opaque to region discovery,
+        // but their retained merge can lead back into a body on noncanonical
+        // input, so reachability alone is not a substitute for this guard.
         //
-        // A Switch activates at its header and is suspended for the complete
+        // A scope activates at its header and is suspended for the complete
         // dominator subtree rooted at its merge. This is exactly the predicate
         //
-        //   switch.header dom B && !(switch.merge dom B),
+        // scope.header dom B && !(scope.merge dom B),
         //
         // evaluated for all B in O(V + S) rather than O(V*S).
         luisa::unordered_set<BasicBlock *>
-            nested_switch_break_forbidden;
-        if (!nested_switch_scopes.empty() &&
+            nested_break_forbidden;
+        if (!nested_break_scopes.empty() &&
             _dominance.root() != nullptr) {
             luisa::unordered_map<BasicBlock *, size_t>
-                switch_starts;
+                break_starts;
             luisa::unordered_map<BasicBlock *, size_t>
-                switch_ends;
-            for (auto [header, switch_merge] :
-                 nested_switch_scopes) {
-                ++switch_starts[header];
-                ++switch_ends[switch_merge];
+                break_ends;
+            for (auto [header, nested_merge] :
+                 nested_break_scopes) {
+                ++break_starts[header];
+                ++break_ends[nested_merge];
             }
             struct DomFrame {
                 const DomTreeNode *node{nullptr};
@@ -309,27 +341,27 @@ public:
             luisa::vector<DomFrame> dom_work;
             dom_work.emplace_back(
                 DomFrame{.node = _dominance.root()});
-            auto active_switch_count = size_t{0u};
+            auto active_break_scope_count = size_t{0u};
             while (!dom_work.empty()) {
                 auto &frame = dom_work.back();
                 if (frame.next_child == 0u) {
                     auto *block = frame.node->block();
-                    if (auto iter = switch_ends.find(block);
-                        iter != switch_ends.end()) {
+                    if (auto iter = break_ends.find(block);
+                        iter != break_ends.end()) {
                         frame.suspended =
-                            iter->second < active_switch_count ?
+                            iter->second < active_break_scope_count ?
                                 iter->second :
-                                active_switch_count;
-                        active_switch_count -= frame.suspended;
+                                active_break_scope_count;
+                        active_break_scope_count -= frame.suspended;
                     }
-                    if (auto iter = switch_starts.find(block);
-                        iter != switch_starts.end()) {
+                    if (auto iter = break_starts.find(block);
+                        iter != break_starts.end()) {
                         frame.activated = iter->second;
-                        active_switch_count += frame.activated;
+                        active_break_scope_count += frame.activated;
                     }
-                    if (active_switch_count != 0u &&
+                    if (active_break_scope_count != 0u &&
                         loop_region.contains(block)) {
-                        nested_switch_break_forbidden.emplace(
+                        nested_break_forbidden.emplace(
                             block);
                     }
                 }
@@ -339,8 +371,8 @@ public:
                         .node = children[frame.next_child++]});
                     continue;
                 }
-                active_switch_count -= frame.activated;
-                active_switch_count += frame.suspended;
+                active_break_scope_count -= frame.activated;
+                active_break_scope_count += frame.suspended;
                 dom_work.pop_back();
             }
         }
@@ -381,8 +413,8 @@ public:
                             }
                             if (kind ==
                                     LoopContinueRewriteKind::BREAK &&
-                                nested_switch_break_forbidden.contains(
-                                    predecessor)) {
+                    nested_break_forbidden.contains(
+                        predecessor)) {
                                 return;
                             }
                             _append(site_index, predecessor, alias,

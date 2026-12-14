@@ -30,7 +30,7 @@ namespace lc::validation {
 Stream::Stream(Device *device, uint64_t handle, StreamTag stream_tag)
     : RWResource{handle, Tag::STREAM, false},
       _device{device}, _stream_tag{stream_tag},
-      waited_stream{}, res_usages{} {}
+      _waited_stream{}, res_usages{} {}
 
 Stream::~Stream() = default;
 
@@ -52,9 +52,9 @@ void Stream::signal(Event *evt, uint64_t fence) {
     evt->signaled[this] = Event::Signaled{fence, _executed_layer};
 }
 
-uint64_t Stream::stream_synced_frame(Stream *stream) const {
-    auto iter = waited_stream.find(stream);
-    if (iter == waited_stream.end()) {
+uint64_t Stream::stream_synced_frame(Stream *stream) const noexcept {
+    auto iter = _waited_stream.find(stream);
+    if (iter == _waited_stream.end()) {
         return stream->synced_layer();
     } else {
         return iter->second;
@@ -65,7 +65,7 @@ void Stream::wait(Event *evt, uint64_t fence) {
     std::lock_guard lck{stream_global_lock};
     for (auto &&i : evt->signaled) {
         if (fence >= i.second.event_fence) {
-            waited_stream[i.first] = i.second.stream_fence;
+            _waited_stream[i.first] = i.second.stream_fence;
         }
     }
 }
@@ -546,14 +546,14 @@ void Stream::_validate_dstorage_dispatch(DStorageCommandList const &list) noexce
         }
     };
     // Destination ranges recorded by the command currently being validated.
-    // They are merged into `dstorage_range_check` (the dispatch-wide set) once
+    // They are merged into `_dstorage_range_check` (the dispatch-wide set) once
     // that command is done, so a *batch* may write the same bytes several
     // times while an `UnorderedDestinations` batch may not (see
     // `validate_dstorage_desc`).
     luisa::vector<std::pair<uint64_t, Range>> dstorage_cmd_ranges;
     auto dstorage_flush_cmd_ranges = [&] {
         for (auto &&r : dstorage_cmd_ranges) {
-            dstorage_range_check.try_emplace(r.first).first->second.emplace_back(r.second);
+            _dstorage_range_check.try_emplace(r.first).first->second.emplace_back(r.second);
         }
         dstorage_cmd_ranges.clear();
     };
@@ -584,8 +584,8 @@ void Stream::_validate_dstorage_dispatch(DStorageCommandList const &list) noexce
         auto check_dst_range = [&](uint64_t handle, Range range) {
             // A conflict with an earlier command of this dispatch is always an
             // error: the two would race for the same bytes.
-            if (auto iter = dstorage_range_check.find(handle);
-                iter != dstorage_range_check.end()) {
+            if (auto iter = _dstorage_range_check.find(handle);
+                iter != _dstorage_range_check.end()) {
                 for (auto &&i : iter->second) {
                     if (Range::collide(i, range)) {
                         log_read_conflict(handle, i, range);
@@ -913,7 +913,7 @@ void Stream::_validate_dstorage_dispatch(DStorageCommandList const &list) noexce
             // planned so far (a second append of one file must start where the first
             // one would end) and, when it grows, only the cursor advances - no
             // `DStorageFileControl` is reserved, zeroed or committed here.
-            if (auto reject = dstorage_write_cursor.plan_write(source, destination, state, plan);
+            if (auto reject = _dstorage_write_cursor.plan_write(source, destination, state, plan);
                 reject != DStorageWriteReject::None) [[unlikely]] {
                 // `plan.data_size_bytes` is only assigned once the source checks
                 // passed, so the diagnostic reports the source's own checked size
@@ -1098,8 +1098,8 @@ uint64_t Stream::validate_dstorage_dispatch(DStorageCommandList const &list) noe
     std::lock_guard lck{stream_global_lock};
     _executed_layer++;
     res_usages.clear();
-    dstorage_range_check.clear();
-    dstorage_write_cursor.clear();
+    _dstorage_range_check.clear();
+    _dstorage_write_cursor.clear();
     _validate_dstorage_dispatch(list);
     return _executed_layer;
 }
@@ -1108,10 +1108,10 @@ void Stream::dispatch(DeviceInterface *dev, CommandList &cmd_list) {
     std::lock_guard lck{stream_global_lock};
     _executed_layer++;
     res_usages.clear();
-    dstorage_range_check.clear();
+    _dstorage_range_check.clear();
     // Same-stream reservation order spans commands, so the tentative per-file
     // frontiers live for exactly one dispatch.
-    dstorage_write_cursor.clear();
+    _dstorage_write_cursor.clear();
     using CmdTag = luisa::compute::Command::Tag;
     for (auto &&cmd_ptr : cmd_list.commands()) {
         Command *cmd = cmd_ptr.get();
@@ -1294,20 +1294,20 @@ void Stream::sync_layer(uint64_t layer) {
     std::lock_guard lck{stream_global_lock};
     if (_synced_layer >= layer) return;
     _synced_layer = layer;
-    if (waited_stream.empty()) { return; }
+    if (_waited_stream.empty()) { return; }
     // Detach the pending waiters *before* recursing.  `wait()` records a self edge
     // when a stream waits on an event it signalled itself, so the waiter graph can
     // contain cycles; a nested `sync_layer` on this same stream would then run while
     // this loop is still iterating (and clear) the very map being walked, which
     // invalidates the iterators and hands the loop a dead `Stream *`.
     luisa::vector<std::pair<Stream *, uint64_t>> waiters;
-    waiters.reserve(waited_stream.size());
-    for (auto &&i : waited_stream) {
+    waiters.reserve(_waited_stream.size());
+    for (auto &&i : _waited_stream) {
         // A self edge carries no ordering information: a stream cannot run after
         // itself, and following it only re-enters this function.
         if (i.first != this) { waiters.emplace_back(i.first, i.second); }
     }
-    waited_stream.clear();
+    _waited_stream.clear();
     for (auto &&i : waiters) {
         i.first->sync_layer(i.second);
     }
@@ -1329,7 +1329,7 @@ void Stream::sync_layer_by_handle(uint64_t stream_handle, uint64_t layer) noexce
 }
 
 void Stream::erase_waiter(Stream *stream) noexcept {
-    waited_stream.erase(stream);
+    _waited_stream.erase(stream);
 }
 
 void Stream::retire(uint64_t handle) noexcept {

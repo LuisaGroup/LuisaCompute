@@ -101,7 +101,7 @@ add_deps("lc-glslang")
 -- descriptor interface plan and the shader serializer.
 add_deps("lc-runtime", "lc-vstl", "lc-shader-abi",
          "lc-glslang-standalone", "lc-vk-validate-spirv",
-           "lc-vk-embed-device-lib", "lc-tile")
+         "lc-vk-embed-device-lib", "lc-tile")
 -- Strict XIR closure (plans 06/08): the legacy HLSL/DXC codegen module is only
 -- part of the compatibility configuration. An XIR build must not create, build
 -- or link it, so the dependency, the HLSL-only translation units and their
@@ -118,10 +118,14 @@ add_headerfiles("*.h")
 add_files("*.cpp")
 if vk_no_hlsl_builtin then
     -- `hlsl_spirv_opt.cpp` is the DXC compile/legalize entry point and
-    -- `vk_raster_ext.cpp` lowers raster shaders through the HLSL codegen; both
-    -- are compatibility-only. Their shared pure-SPIR-V helper (denormal-mode
+    -- `vk_raster_ext.cpp` lowers DSL raster shaders through the HLSL codegen;
+    -- both are compatibility-only. The strict RasterExt implementation keeps
+    -- depth-buffer resources available to NativeShaderExt while failing closed
+    -- on DSL shader creation. Their shared pure-SPIR-V helper (denormal-mode
     -- stripping) lives in `spirv_denorm_modes.cpp`, which stays compiled.
     remove_files("hlsl_spirv_opt.cpp", "vk_raster_ext.cpp")
+else
+    remove_files("vk_raster_ext_strict.cpp")
 end
 lc_set_pcxxheader("lc_vk_pch.h")
 
