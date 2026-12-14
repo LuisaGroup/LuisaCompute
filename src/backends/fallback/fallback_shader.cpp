@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -1588,8 +1589,10 @@ void FallbackShader::_dispatch_one(FallbackCommandQueue *queue, const ShaderDisp
                     LUISA_ASSERT(arg.buffer.offset <= capacity &&
                                      arg.buffer.size <= capacity - arg.buffer.offset,
                                  "Indirect dispatch argument range exceeds capacity.");
+                    LUISA_ASSERT(capacity <= std::numeric_limits<uint32_t>::max(),
+                                 "Indirect dispatch capacity exceeds the fallback ABI limit.");
                     FallbackIndirectDispatchView view{
-                        buffer->data(), arg.buffer.offset,
+                        buffer->data(), static_cast<uint32_t>(arg.buffer.offset),
                         static_cast<uint32_t>(capacity)};
 
                     auto ptr = allocate_argument(sizeof(view));

@@ -4376,7 +4376,7 @@ void SpirvCodegenEntry::_emit_resource_query_inst(const xir::ResourceQueryInst *
                         base_level);
                     gradient_scale = _builder.createBuiltinCall(
                         _builder.makeFloatType(32u), _glsl450,
-                        GLSLstd450Exp2, {base_float});
+                        GLSLstd450Exp2, std::vector<spv::Id>{base_float});
                 }
                 image = _load_texture(texture);
                 sampler = load_configured_sampler(
