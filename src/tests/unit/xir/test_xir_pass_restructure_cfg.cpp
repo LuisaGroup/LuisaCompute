@@ -5976,6 +5976,425 @@ void reg_restructure_cfg() {
         expect(rerun.succeeded());
         expect(!rerun.changed());
     };
+
+    "restructure_loop_continue_scope_walk_is_linear_in_loop_count"_test = [] {
+        // The nearest-active-break/continue-scope tables are a function-wide
+        // precomputation: one dominator-tree walk per immutable CFG version.
+        // They must never be rebuilt per loop site, which used to cost
+        // O(loops * blocks) on every kernel with two or more loops.
+        Module module;
+        BasicBlock *body;
+        auto *kernel = make_kernel_with_body(module, body);
+        auto *definition = kernel->definition();
+        auto *condition =
+            kernel->create_value_argument(Type::of<bool>());
+        XIRBuilder builder;
+        constexpr auto loop_count = size_t{64u};
+        auto *insertion = body;
+        for (auto i = size_t{0u}; i < loop_count; ++i) {
+            builder.set_insertion_point(insertion);
+            auto *loop = builder.loop();
+            auto *prepare = loop->create_prepare_block();
+            auto *loop_body = loop->create_body_block();
+            auto *update = loop->create_update_block();
+            auto *merge = loop->create_merge_block();
+            builder.set_insertion_point(prepare);
+            builder.cond_br(condition, loop_body, merge);
+            builder.set_insertion_point(loop_body);
+            builder.cond_br(condition, merge, update);
+            builder.set_insertion_point(update);
+            builder.br(prepare);
+            insertion = merge;
+        }
+        builder.set_insertion_point(insertion);
+        builder.return_void();
+
+        auto reachable_blocks = size_t{0u};
+        definition->traverse_basic_blocks(
+            [&](BasicBlock *) noexcept { ++reachable_blocks; });
+        expect(reachable_blocks >= loop_count * 4u);
+
+        auto info = restructure_cfg_pass_run_on_function(kernel);
+        expect(info.succeeded());
+        expect(info.loop_continue_analysis_count > 0u);
+        expect(info.loop_continue_scope_dom_visit_count > 0u);
+        // Each analysis walks the dominator tree of exactly one CFG version, so
+        // the total is bounded by (blocks of that version) x (analysis count).
+        // The pass only subdivides edges, so the final block count bounds every
+        // intermediate version from above.
+        auto final_blocks = size_t{0u};
+        definition->traverse_basic_blocks(
+            [&](BasicBlock *) noexcept { ++final_blocks; });
+        expect(
+            info.loop_continue_scope_dom_visit_count <=
+            final_blocks * info.loop_continue_analysis_count)
+            << "the lexical scope walk must visit each dominator-tree node "
+               "once per analysis, never once per loop site; saw "
+            << info.loop_continue_scope_dom_visit_count << " visits for "
+            << final_blocks << " blocks, " << loop_count << " loops and "
+            << info.loop_continue_analysis_count << " analyses";
+    };
+
+    "restructure_nested_loop_normalizes_inner_break_without_exit_dispatch"_test = [] {
+        // An enclosing loop installs an outer break scope, not a nearer one.
+        // The inner loop must therefore still normalize its own exit into
+        // Break(M_inner). Filtering the scope universe by "merge differs from
+        // the queried merge" used to forbid every block inside the inner loop
+        // and force fixup_construct_exits to build a routing ladder instead.
+        Module module;
+        BasicBlock *body;
+        auto *kernel = make_kernel_with_body(module, body);
+        auto *definition = kernel->definition();
+        auto *condition =
+            kernel->create_value_argument(Type::of<bool>());
+
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *outer = builder.loop();
+        auto *outer_prepare = outer->create_prepare_block();
+        auto *outer_body = outer->create_body_block();
+        auto *outer_update = outer->create_update_block();
+        auto *outer_merge = outer->create_merge_block();
+
+        builder.set_insertion_point(outer_prepare);
+        builder.cond_br(condition, outer_body, outer_merge);
+
+        // The inner LoopInst is the terminator of the outer body block.
+        builder.set_insertion_point(outer_body);
+        auto *inner = builder.loop();
+        auto *inner_prepare = inner->create_prepare_block();
+        auto *inner_body = inner->create_body_block();
+        auto *inner_update = inner->create_update_block();
+        auto *inner_merge = inner->create_merge_block();
+
+        auto *break_proxy = definition->create_basic_block();
+        builder.set_insertion_point(inner_prepare);
+        builder.cond_br(condition, inner_body, inner_merge);
+        builder.set_insertion_point(inner_body);
+        builder.cond_br(condition, break_proxy, inner_update);
+        builder.set_insertion_point(break_proxy);
+        builder.br(inner_merge);
+        builder.set_insertion_point(inner_update);
+        builder.br(inner_prepare);
+        builder.set_insertion_point(inner_merge);
+        builder.br(outer_update);
+        builder.set_insertion_point(outer_update);
+        builder.br(outer_prepare);
+        builder.set_insertion_point(outer_merge);
+        builder.return_void();
+
+        expect(inner_merge != outer_merge);
+        expect(xir_verify_module(&module).succeeded());
+        auto info = restructure_cfg_pass_run_on_function(kernel);
+        expect(info.succeeded());
+        expect(info.iteration_limit_count == 0u);
+        expect(info.loop_continue_scope_dom_visit_count > 0u);
+        expect(
+            xir_verify_module(
+                &module,
+                {.require_unique_merge_blocks = true,
+                 .require_canonical_break_continue_targets = true})
+                .succeeded());
+        // The inner exit must be a canonical Break(inner_merge), not a raw
+        // Branch that the exit fixup has to route through a dispatch ladder.
+        auto inner_break_count = size_t{0u};
+        definition->traverse_basic_blocks([&](BasicBlock *bb) noexcept {
+            if (!bb->is_terminated()) { return; }
+            auto *term = bb->terminator();
+            if (!term->isa<BreakInst>()) { return; }
+            if (static_cast<BreakInst *>(term)->target_block() ==
+                inner_merge) {
+                ++inner_break_count;
+            }
+        });
+        expect(inner_break_count >= 1u)
+            << "the inner loop must own a Break(inner_merge)";
+    };
+
+    "restructure_loop_inside_switch_normalizes_inner_loop_break"_test = [] {
+        // A Switch is an outer break scope for a loop nested inside one of its
+        // cases, so it must not suppress the inner loop's own Break(M_loop).
+        Module module;
+        BasicBlock *body;
+        auto *kernel = make_kernel_with_body(module, body);
+        auto *definition = kernel->definition();
+        auto *selector = kernel->create_value_argument(Type::of<int>());
+        auto *condition =
+            kernel->create_value_argument(Type::of<bool>());
+
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *switch_inst = builder.switch_(selector);
+        auto *case_block = switch_inst->create_case_block(1u);
+        auto *switch_merge = switch_inst->create_merge_block();
+        switch_inst->set_default_block(switch_merge);
+
+        builder.set_insertion_point(case_block);
+        auto *loop = builder.loop();
+        auto *prepare = loop->create_prepare_block();
+        auto *loop_body = loop->create_body_block();
+        auto *update = loop->create_update_block();
+        auto *loop_merge = loop->create_merge_block();
+
+        auto *break_proxy = definition->create_basic_block();
+        builder.set_insertion_point(prepare);
+        builder.cond_br(condition, loop_body, loop_merge);
+        builder.set_insertion_point(loop_body);
+        builder.cond_br(condition, break_proxy, update);
+        builder.set_insertion_point(break_proxy);
+        builder.br(loop_merge);
+        builder.set_insertion_point(update);
+        builder.br(prepare);
+        builder.set_insertion_point(loop_merge);
+        builder.br(switch_merge);
+        builder.set_insertion_point(switch_merge);
+        builder.return_void();
+
+        expect(xir_verify_module(&module).succeeded());
+        auto info = restructure_cfg_pass_run_on_function(kernel);
+        expect(info.succeeded());
+        expect(info.iteration_limit_count == 0u);
+        expect(
+            xir_verify_module(
+                &module,
+                {.require_unique_merge_blocks = true,
+                 .require_canonical_break_continue_targets = true})
+                .succeeded());
+        auto loop_break_count = size_t{0u};
+        definition->traverse_basic_blocks([&](BasicBlock *bb) noexcept {
+            if (!bb->is_terminated()) { return; }
+            auto *term = bb->terminator();
+            if (!term->isa<BreakInst>()) { return; }
+            if (static_cast<BreakInst *>(term)->target_block() ==
+                loop_merge) {
+                ++loop_break_count;
+            }
+        });
+        expect(loop_break_count >= 1u)
+            << "the loop nested in a switch case must own its Break";
+    };
+
+    "restructure_outer_continue_from_inner_loop_body_stays_branch"_test = [] {
+        // A raw edge from inside a nested loop to the ENCLOSING loop's continue
+        // target is not a canonical Continue: at that block the nearest active
+        // loop is the inner one, so the lexical validator would immediately turn
+        // Continue(U_outer) back into a plain Branch. Planning it anyway makes
+        // the two canonicalizers undo each other every round, which is exactly
+        // what the batch analysis must fail closed on.
+        Module module;
+        BasicBlock *body;
+        auto *kernel = make_kernel_with_body(module, body);
+        auto *definition = kernel->definition();
+        auto *condition =
+            kernel->create_value_argument(Type::of<bool>());
+
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *outer = builder.loop();
+        auto *outer_prepare = outer->create_prepare_block();
+        auto *outer_body = outer->create_body_block();
+        auto *outer_update = outer->create_update_block();
+        auto *outer_merge = outer->create_merge_block();
+
+        builder.set_insertion_point(outer_prepare);
+        builder.cond_br(condition, outer_body, outer_merge);
+
+        builder.set_insertion_point(outer_body);
+        auto *inner = builder.loop();
+        auto *inner_prepare = inner->create_prepare_block();
+        auto *inner_body = inner->create_body_block();
+        auto *inner_update = inner->create_update_block();
+        auto *inner_merge = inner->create_merge_block();
+
+        auto *inner_exit = definition->create_basic_block();
+        auto *outer_continue = definition->create_basic_block();
+        builder.set_insertion_point(inner_prepare);
+        builder.cond_br(condition, inner_body, inner_merge);
+        builder.set_insertion_point(inner_body);
+        builder.cond_br(condition, inner_exit, outer_continue);
+        builder.set_insertion_point(inner_exit);
+        builder.br(inner_merge);
+        // Raw jump out of the inner loop straight to the outer continue target.
+        builder.set_insertion_point(outer_continue);
+        builder.br(outer_update);
+        builder.set_insertion_point(inner_update);
+        builder.br(inner_prepare);
+        builder.set_insertion_point(inner_merge);
+        builder.br(outer_update);
+        builder.set_insertion_point(outer_update);
+        builder.br(outer_prepare);
+        builder.set_insertion_point(outer_merge);
+        builder.return_void();
+
+        expect(xir_verify_module(&module).succeeded());
+        auto info = restructure_cfg_pass_run_on_function(kernel);
+        expect(info.succeeded());
+        expect(info.iteration_limit_count == 0u)
+            << "the two loop-boundary canonicalizers must not oscillate";
+        expect(
+            xir_verify_module(
+                &module,
+                {.require_unique_merge_blocks = true,
+                 .require_canonical_break_continue_targets = true})
+                .succeeded());
+        // The continue edge that leaves the inner loop THROUGH its merge is
+        // canonical and may become Continue(U_outer); the raw edge that stays
+        // inside the inner body region must not.
+        if (outer_continue->is_terminated() &&
+            outer_continue->terminator()->isa<ContinueInst>()) {
+            expect(static_cast<ContinueInst *>(outer_continue->terminator())
+                           ->target_block() != outer_update);
+        }
+    };
+
+
+    "restructure_switch_inside_loop_direct_edges_respect_break_and_continue_scopes"_test = [] {
+        // A SwitchInst nested inside a LoopInst installs a nearer break scope
+        // (switch_merge) but NOT a nearer continue scope. Therefore:
+        // - a direct case edge SwitchInst -> loop_merge must NOT be rewritten
+        //   into a Break(loop_merge) proxy (which would live strictly below
+        //   SwitchInst and immediately be lowered back as noncanonical), and
+        // - a direct case edge SwitchInst -> loop_update IS canonical and
+        //   should normalize to Continue(loop_update).
+        Module module;
+        BasicBlock *body;
+        auto *kernel = make_kernel_with_body(module, body);
+        auto *definition = kernel->definition();
+        auto *condition = kernel->create_value_argument(Type::of<bool>());
+        auto *selector = kernel->create_value_argument(Type::of<int>());
+
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *loop = builder.loop();
+        auto *prepare = loop->create_prepare_block();
+        auto *loop_body = loop->create_body_block();
+        auto *update = loop->create_update_block();
+        auto *loop_merge = loop->create_merge_block();
+
+        builder.set_insertion_point(prepare);
+        builder.cond_br(condition, loop_body, loop_merge);
+
+        builder.set_insertion_point(loop_body);
+        auto *switch_inst = builder.switch_(selector);
+        auto *switch_merge = switch_inst->create_merge_block();
+        switch_inst->add_case(0, loop_merge);
+        switch_inst->add_case(1, update);
+        switch_inst->set_default_block(switch_merge);
+
+        builder.set_insertion_point(switch_merge);
+        builder.br(update);
+        builder.set_insertion_point(update);
+        builder.br(prepare);
+        builder.set_insertion_point(loop_merge);
+        builder.return_void();
+
+        expect(xir_verify_module(&module).succeeded());
+        auto info = restructure_cfg_pass_run_on_function(kernel);
+        expect(info.succeeded());
+        expect(info.iteration_limit_count == 0u);
+        expect(
+            xir_verify_module(
+                &module,
+                {.require_unique_merge_blocks = true,
+                 .require_canonical_break_continue_targets = true})
+                .succeeded());
+        // The direct case edge to `update` must have normalized to Continue(update).
+        auto loop_continue_count = size_t{0u};
+        definition->traverse_basic_blocks([&](BasicBlock *bb) noexcept {
+            if (!bb->is_terminated()) { return; }
+            auto *term = bb->terminator();
+            if (term->isa<ContinueInst>() &&
+                static_cast<ContinueInst *>(term)->target_block() == update) {
+                ++loop_continue_count;
+            }
+        });
+        expect(loop_continue_count >= 1u)
+            << "direct switch case edge to loop update must normalize to Continue(update)";
+        // No BreakInst targeting loop_merge may be created inside the SwitchInst
+        // scope: the direct case 0 -> loop_merge edge must stay a plain Branch.
+        auto loop_break_count = size_t{0u};
+        definition->traverse_basic_blocks([&](BasicBlock *bb) noexcept {
+            if (!bb->is_terminated()) { return; }
+            auto *term = bb->terminator();
+            if (term->isa<BreakInst>() &&
+                static_cast<BreakInst *>(term)->target_block() == loop_merge) {
+                ++loop_break_count;
+            }
+        });
+        expect(loop_break_count == 0u)
+            << "SwitchInst case targeting outer loop merge must not emit a noncanonical Break proxy";
+        auto rerun = restructure_cfg_pass_run_on_function(kernel);
+        expect(rerun.succeeded());
+        expect(!rerun.changed());
+    };
+
+    "restructure_collapsed_exit_dispatch_does_not_trigger_extra_clear_round"_test = [] {
+        // Generated exit dispatches that fold into plain Branch/Break/Continue
+        // retire their deferred-role provenance in collapse_redundant_exit_dispatches;
+        // surviving live IfInst dispatches may take at most one final audit clear
+        // round, never repeated clear rounds.
+        Module m;
+        auto *k = m.create_kernel();
+        auto *entry = k->create_body_block();
+        auto *d = k->definition();
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        auto *loop = b.loop();
+        auto *prep = loop->create_prepare_block();
+        auto *body = loop->create_body_block();
+        auto *update = loop->create_update_block();
+        auto *end = loop->create_merge_block();
+        auto *left = d->create_basic_block();
+        auto *split = d->create_basic_block();
+        auto *right = d->create_basic_block();
+        auto *proxy = d->create_basic_block();
+        auto *latch = d->create_basic_block();
+        auto cond = [&] { return k->create_value_argument(Type::of<bool>()); };
+        b.set_insertion_point(prep);
+        b.cond_br(cond(), body, end);
+        b.set_insertion_point(body);
+        b.cond_br(cond(), left, right);
+        auto guard = [&](BasicBlock *block, BasicBlock *next) {
+            b.set_insertion_point(block);
+            auto *branch = b.if_(cond());
+            branch->set_true_target(update);
+            branch->set_false_target(next);
+            b.set_insertion_point(branch->create_merge_block());
+            b.unreachable_();
+        };
+        guard(left, split);
+        b.set_insertion_point(split);
+        b.cond_br(cond(), right, latch);
+        guard(right, proxy);
+        b.set_insertion_point(proxy);
+        b.br(latch);
+        b.set_insertion_point(latch);
+        b.br(prep);
+        b.set_insertion_point(update);
+        b.br(prep);
+        b.set_insertion_point(end);
+        b.return_void();
+
+        auto info = restructure_cfg_pass_run_on_function(k);
+        expect(info.succeeded());
+        expect(info.iteration_limit_count == 0u);
+        expect(info.selection_exit_cfg_invalidation_count > 0u)
+            << "fixture must actually synthesize and collapse exit dispatches";
+        expect(info.post_restructure_dispatch_clear_round_count <= 1u)
+            << "collapsed dispatches must not trigger repeated clear rounds; got "
+            << info.post_restructure_dispatch_clear_round_count;
+        expect(
+            xir_verify_module(
+                &m,
+                {.require_unique_merge_blocks = true,
+                 .require_canonical_break_continue_targets = true})
+                .succeeded());
+        // Rerunning on the already-restructured CFG must spend 0 clear rounds.
+        auto rerun = restructure_cfg_pass_run_on_function(k);
+        expect(rerun.succeeded());
+        expect(!rerun.changed());
+        expect(rerun.post_restructure_dispatch_clear_round_count == 0u);
+    };
 }
 
 int main(int argc, char *argv[]) {

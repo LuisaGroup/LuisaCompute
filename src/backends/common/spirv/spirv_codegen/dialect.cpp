@@ -12,6 +12,7 @@
 #include "structural_closure.h"
 #include "texture_sampling.h"
 
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -153,6 +154,55 @@ template<typename Enum>
 
 [[nodiscard]] bool is_spirv_value_type(const Type *type) noexcept {
     return is_spirv_plain_data_type(type) || is_ray_query_type(type);
+}
+
+// Exact re-derivation of the packed layout of
+// Type::structure(argument_types), without interned Type construction.
+// Type::structure formats a "struct<...>" description and permanently interns
+// it under the global TypeRegistry lock; doing that per validated print site
+// takes that lock and grows the registry with throwaway types. This mirrors
+// src/ast/type.cpp bit for bit: alignment = max(4, max member alignment), each
+// member is appended at its own alignment, and the total is padded to the
+// struct alignment. Returns false on layout overflow.
+[[nodiscard]] bool compute_spirv_print_record_bytes(
+    const luisa::vector<const Type *> &argument_types,
+    size_t &record_bytes) noexcept {
+    constexpr auto max_type_size =
+        static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+    auto alignment = size_t{4u};
+    for (auto *member : argument_types) {
+        if (member == nullptr) { return false; }
+        auto member_alignment = static_cast<size_t>(member->alignment());
+        if (member_alignment > alignment) { alignment = member_alignment; }
+    }
+    if (alignment == 0u || alignment > max_type_size) { return false; }
+    auto layout_size = size_t{0u};
+    for (auto *member : argument_types) {
+        auto member_alignment = static_cast<size_t>(member->alignment());
+        auto member_size = static_cast<size_t>(member->size());
+        if (member_alignment == 0u || member_alignment > max_type_size) {
+            return false;
+        }
+        auto remainder = layout_size % member_alignment;
+        auto padding = remainder == 0u ? size_t{0u} :
+                                         member_alignment - remainder;
+        if (padding > max_type_size - layout_size) { return false; }
+        layout_size += padding;
+        if (member_size > max_type_size - layout_size) { return false; }
+        layout_size += member_size;
+    }
+    auto remainder = layout_size % alignment;
+    auto tail_padding = remainder == 0u ? size_t{0u} : alignment - remainder;
+    if (tail_padding > max_type_size - layout_size) { return false; }
+    layout_size += tail_padding;
+    if (layout_size > max_type_size - alignment) { return false; }
+    auto unpadded_record_bytes = alignment + layout_size;
+    if (unpadded_record_bytes >
+        std::numeric_limits<size_t>::max() - size_t{15u}) {
+        return false;
+    }
+    record_bytes = (unpadded_record_bytes + 15u) & ~size_t{15u};
+    return true;
 }
 
 [[nodiscard]] bool is_spirv_storage_layout_type(
@@ -1843,10 +1893,16 @@ private:
                         argument_types.emplace_back(type);
                     }
                 }
-                auto pack = Type::structure(argument_types);
-                auto alignment = std::max<size_t>(4u, pack->alignment());
-                auto record_bytes =
-                    (alignment + pack->size() + 15ull) & ~15ull;
+                auto record_bytes = size_t{0u};
+                if (!compute_spirv_print_record_bytes(
+                        argument_types, record_bytes)) {
+                    _error(function, block, inst,
+                           luisa::format(
+                               "print record layout for {} operand(s) overflows "
+                               "the 32-bit type layout domain",
+                               argument_types.size()));
+                    break;
+                }
                 constexpr auto printer_capacity = size_t{1024u * 1024u};
                 if (record_bytes > printer_capacity) {
                     _error(function, block, inst,

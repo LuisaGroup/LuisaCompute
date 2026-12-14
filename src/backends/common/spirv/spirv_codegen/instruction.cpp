@@ -6818,22 +6818,85 @@ void SpirvCodegenEntry::_emit_print_inst(const xir::PrintInst *inst) noexcept {
 
     // Clear the complete aligned record so padding is deterministic, then
     // overwrite word zero with the operand-only format-table index.
+    //
+    // The scanner only ever advances the counter by 16-byte-aligned record
+    // sizes, so `offset` is always a multiple of four and a logical shift is
+    // exactly the integer division by four (and strictly cheaper).
     auto word_offset = _builder.createBinOp(
-        spv::Op::OpUDiv, uint_type, offset, _builder.makeUintConstant(4u));
-    auto record_word_pointer = [&](uint32_t word) noexcept {
-        auto index = word == 0u ? word_offset :
-                                  _builder.createBinOp(
-                                      spv::Op::OpIAdd, uint_type, word_offset,
-                                      _builder.makeUintConstant(word));
+        spv::Op::OpShiftRightLogical, uint_type, offset,
+        _builder.makeUintConstant(2u));
+    auto word_pointer = [&](spv::Id index) noexcept {
         return _create_access_chain(
             spv::StorageClass::StorageBuffer, _print_buffer_id, {zero, index});
     };
-    for (auto word = 0u; word < record_bytes / 4u; ++word) {
-        _builder.createStore(zero, record_word_pointer(word));
-    }
+    // Word zero holds the format index, so it is written exactly once instead
+    // of being zeroed and immediately overwritten.
     _builder.createStore(
         _builder.makeUintConstant(static_cast<uint32_t>(info_iter->second.index)),
-        record_word_pointer(0u));
+        word_pointer(word_offset));
+    auto record_words = static_cast<uint32_t>(record_bytes / 4u);
+    // Small records stay unrolled: no loop or branch overhead on the common
+    // scalar/vector device_log site. Larger records are cleared by one compact
+    // structured loop. Unrolled clearing used to emit up to 262,144 inline
+    // OpIAdd + OpAccessChain + OpStore triples per print site, which bloats the
+    // module, the optimizer input, and the driver compile time while producing
+    // no faster code for a record larger than a cache line.
+    constexpr auto unrolled_clear_limit_words = uint32_t{16u};
+    if (record_words > 1u) {
+        if (record_words <= unrolled_clear_limit_words) {
+            for (auto word = uint32_t{1u}; word < record_words; ++word) {
+                auto index = _builder.createBinOp(
+                    spv::Op::OpIAdd, uint_type, word_offset,
+                    _builder.makeUintConstant(word));
+                _builder.createStore(zero, word_pointer(index));
+            }
+        } else {
+            auto *preheader = _builder.getBuildPoint();
+            LUISA_ASSERT(preheader != nullptr && !preheader->isTerminated(),
+                         "SPIR-V print clear loop requires an unterminated preheader.");
+            auto *clear_header = _create_physical_block();
+            auto *clear_body = _create_physical_block();
+            auto *clear_continue = _create_physical_block();
+            auto *clear_merge = _create_physical_block();
+
+            _builder.createBranch(false, clear_header);
+
+            _set_current_tail(clear_header);
+            auto word_phi_inst_uptr = luisa::make_unique<spv::Instruction>(
+                _builder.getUniqueId(), uint_type, spv::Op::OpPhi);
+            auto *word_phi_inst = word_phi_inst_uptr.get();
+            auto word_phi = word_phi_inst->getResultId();
+            word_phi_inst->reserveOperands(4u);
+            word_phi_inst->addIdOperand(_builder.makeUintConstant(1u));
+            word_phi_inst->addIdOperand(preheader->getId());
+            clear_header->addInstruction(
+                to_std_unique_ptr(std::move(word_phi_inst_uptr)));
+            auto in_record = _builder.createBinOp(
+                spv::Op::OpULessThan, _builder.makeBoolType(), word_phi,
+                _builder.makeUintConstant(record_words));
+            _builder.createLoopMerge(
+                clear_merge, clear_continue,
+                spv::LoopControlMask::MaskNone, {});
+            _builder.createConditionalBranch(
+                in_record, clear_body, clear_merge);
+
+            _set_current_tail(clear_body);
+            auto clear_index = _builder.createBinOp(
+                spv::Op::OpIAdd, uint_type, word_offset, word_phi);
+            _builder.createStore(zero, word_pointer(clear_index));
+            _builder.createBranch(false, clear_continue);
+
+            _set_current_tail(clear_continue);
+            auto next_word = _builder.createBinOp(
+                spv::Op::OpIAdd, uint_type, word_phi,
+                _builder.makeUintConstant(1u));
+            _builder.createBranch(false, clear_header);
+            word_phi_inst->addIdOperand(next_word);
+            word_phi_inst->addIdOperand(clear_continue->getId());
+
+            _set_current_tail(clear_merge);
+        }
+    }
 
     if (!operand_values.empty()) {
         auto payload = _builder.createCompositeConstruct(

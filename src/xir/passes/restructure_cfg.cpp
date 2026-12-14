@@ -1754,120 +1754,144 @@ void remove_write_only_dispatch_selectors(
 // proxy blocks in equivalent SPIR-V selections.
 [[nodiscard]] bool collapse_redundant_exit_dispatches(
     FunctionDefinition *def,
-    const luisa::unordered_set<BasicBlock *> &
-        generated_exit_dispatch_headers) noexcept {
+    luisa::unordered_set<BasicBlock *> &
+        generated_exit_dispatch_headers,
+    luisa::unordered_set<BasicBlock *> &
+        exit_dispatch_headers) noexcept {
     ScopedTimer _timer_collapse_redundant_exit_dispatches(
         "collapse_redundant_exit_dispatches");
     auto modified = false;
-    luisa::vector<Value *> dead_roots;
-    luisa::vector<ManagedPtr<Instruction>> removed;
-    luisa::unordered_set<BasicBlock *> live_blocks;
-    def->traverse_basic_blocks(
-        [&](BasicBlock *block) noexcept {
-            live_blocks.emplace(block);
-        });
-    enum class ExitEffect : uint8_t {
-        BLOCK,
-        BREAK,
-        CONTINUE,
-    };
-    struct CanonicalExitEffect {
-        ExitEffect effect{ExitEffect::BLOCK};
-        BasicBlock *target{nullptr};
-    };
-    // The exit-state selector is semantically dead when both of its arms have
-    // the same effect in the quotient CFG formed by removing empty forwarding
-    // blocks. Break and Continue are effects rather than ordinary successors:
-    // two distinct proxy blocks ending in Break(M), for example, are the same
-    // exit even though their block identities differ. Keeping the effect kind
-    // in the key prevents the unsound identification of Branch(M), Break(M),
-    // and Continue(M), which have different structural roles.
-    auto canonical_exit_effect = [](BasicBlock *target) noexcept {
-        auto *terminal = trivial_branch_chain_target(target);
-        auto result = CanonicalExitEffect{
-            .effect = ExitEffect::BLOCK,
-            .target = terminal};
-        if (!has_only_terminator(terminal)) { return result; }
-        auto *terminator = terminal->terminator();
-        if (terminator->isa<BreakInst>()) {
-            result.effect = ExitEffect::BREAK;
-            result.target = static_cast<BreakInst *>(terminator)
-                                ->target_block();
-        } else if (terminator->isa<ContinueInst>()) {
-            result.effect = ExitEffect::CONTINUE;
-            result.target =
-                static_cast<ContinueInst *>(terminator)
-                    ->target_block();
+    // Nothing to fold before the first exit repair. Skipping the whole
+    // provenance scan here removes one full-function block walk from every
+    // post-restructure round on functions without generated dispatches.
+    if (!generated_exit_dispatch_headers.empty()) {
+        luisa::vector<Value *> dead_roots;
+        luisa::vector<ManagedPtr<Instruction>> removed;
+        luisa::unordered_set<BasicBlock *> live_blocks;
+        def->traverse_basic_blocks(
+            [&](BasicBlock *block) noexcept {
+                live_blocks.emplace(block);
+            });
+        enum class ExitEffect : uint8_t {
+            BLOCK,
+            BREAK,
+            CONTINUE,
+        };
+        struct CanonicalExitEffect {
+            ExitEffect effect{ExitEffect::BLOCK};
+            BasicBlock *target{nullptr};
+        };
+        // The exit-state selector is semantically dead when both of its arms
+        // have the same effect in the quotient CFG formed by removing empty
+        // forwarding blocks. Break and Continue are effects rather than
+        // ordinary successors: two distinct proxy blocks ending in Break(M),
+        // for example, are the same exit even though their block identities
+        // differ. Keeping the effect kind in the key prevents the unsound
+        // identification of Branch(M), Break(M), and Continue(M), which have
+        // different structural roles.
+        auto canonical_exit_effect = [](BasicBlock *target) noexcept {
+            auto *terminal = trivial_branch_chain_target(target);
+            auto result = CanonicalExitEffect{
+                .effect = ExitEffect::BLOCK,
+                .target = terminal};
+            if (!has_only_terminator(terminal)) { return result; }
+            auto *terminator = terminal->terminator();
+            if (terminator->isa<BreakInst>()) {
+                result.effect = ExitEffect::BREAK;
+                result.target = static_cast<BreakInst *>(terminator)
+                                    ->target_block();
+            } else if (terminator->isa<ContinueInst>()) {
+                result.effect = ExitEffect::CONTINUE;
+                result.target =
+                    static_cast<ContinueInst *>(terminator)
+                        ->target_block();
+            }
+            return result;
+        };
+        // Provenance is a role marker for the exit-state protocol, so it must
+        // also be retired when the role is gone. An entry whose terminator is
+        // dead, unreachable, or no longer an If/ConditionalBranch can never be
+        // folded again: retiring it releases the deferred-dispatch recheck
+        // round that would otherwise rerun the complete pipeline on an already
+        // converged CFG.
+        luisa::vector<BasicBlock *> stale_headers;
+        for (auto *header : generated_exit_dispatch_headers) {
+            if (!live_blocks.contains(header) ||
+                !header->is_terminated()) {
+                stale_headers.emplace_back(header);
+                continue;
+            }
+            auto *term = header->terminator();
+            if (!term->isa<ConditionalBranchInst>() &&
+                !term->isa<IfInst>()) {
+                stale_headers.emplace_back(header);
+                continue;
+            }
+            auto *branch = static_cast<
+                ConditionalBranchTerminatorInstruction *>(term);
+            auto true_exit =
+                canonical_exit_effect(branch->true_block());
+            auto false_exit =
+                canonical_exit_effect(branch->false_block());
+            if (true_exit.target == nullptr ||
+                true_exit.effect != false_exit.effect ||
+                true_exit.target != false_exit.target) {
+                continue;
+            }
+            auto *condition = branch->condition();
+            auto old_term = term->remove_self();
+            XIRBuilder builder;
+            builder.set_insertion_point(header);
+            TerminatorInstruction *replacement = nullptr;
+            switch (true_exit.effect) {
+                case ExitEffect::BLOCK:
+                    replacement = builder.br(true_exit.target);
+                    break;
+                case ExitEffect::BREAK:
+                    replacement = builder.break_(true_exit.target);
+                    if (restructure_trace_enabled()) {
+                        LUISA_VERBOSE_WITH_LOCATION(
+                            "[restructure_cfg] created break: origin=dispatch_collapse, "
+                            "block={}, target={}.",
+                            static_cast<void *>(header),
+                            static_cast<void *>(true_exit.target));
+                    }
+                    break;
+                case ExitEffect::CONTINUE:
+                    replacement = builder.continue_(true_exit.target);
+                    break;
+            }
+            for (auto *metadata : old_term->metadata_list()) {
+                replacement->metadata_list().push_front(
+                    metadata->clone());
+            }
+            dead_roots.emplace_back(condition);
+            stale_headers.emplace_back(header);
+            if (restructure_trace_enabled()) {
+                LUISA_VERBOSE_WITH_LOCATION(
+                    "[restructure_cfg] dispatch-collapse rewrite: "
+                    "header={}, effect={}, target={}.",
+                    static_cast<void *>(header),
+                    static_cast<uint32_t>(true_exit.effect),
+                    static_cast<void *>(true_exit.target));
+            }
+            modified = true;
         }
-        return result;
-    };
-    for (auto *header : generated_exit_dispatch_headers) {
-        if (!live_blocks.contains(header) ||
-            !header->is_terminated()) {
-            continue;
+        for (auto *header : stale_headers) {
+            generated_exit_dispatch_headers.erase(header);
+            exit_dispatch_headers.erase(header);
         }
-        auto *term = header->terminator();
-        if (!term->isa<ConditionalBranchInst>() &&
-            !term->isa<IfInst>()) {
-            continue;
+        if (!dead_roots.empty()) {
+            luisa::unordered_set<AllocaInst *>
+                selector_allocas;
+            for (auto *root : dead_roots) {
+                remove_dead_dispatch_expression(
+                    root, selector_allocas, removed);
+            }
+            remove_write_only_dispatch_selectors(
+                selector_allocas, removed);
         }
-        auto *branch = static_cast<
-            ConditionalBranchTerminatorInstruction *>(term);
-        auto true_exit =
-            canonical_exit_effect(branch->true_block());
-        auto false_exit =
-            canonical_exit_effect(branch->false_block());
-        if (true_exit.target == nullptr ||
-            true_exit.effect != false_exit.effect ||
-            true_exit.target != false_exit.target) {
-            continue;
-        }
-        auto *condition = branch->condition();
-        auto old_term = term->remove_self();
-        XIRBuilder builder;
-        builder.set_insertion_point(header);
-        TerminatorInstruction *replacement = nullptr;
-        switch (true_exit.effect) {
-            case ExitEffect::BLOCK:
-                replacement = builder.br(true_exit.target);
-                break;
-            case ExitEffect::BREAK:
-                replacement = builder.break_(true_exit.target);
-                if (restructure_trace_enabled()) {
-                    LUISA_VERBOSE_WITH_LOCATION(
-                        "[restructure_cfg] created break: origin=dispatch_collapse, "
-                        "block={}, target={}.",
-                        static_cast<void *>(header),
-                        static_cast<void *>(true_exit.target));
-                }
-                break;
-            case ExitEffect::CONTINUE:
-                replacement = builder.continue_(true_exit.target);
-                break;
-        }
-        for (auto *metadata : old_term->metadata_list()) {
-            replacement->metadata_list().push_front(
-                metadata->clone());
-        }
-        dead_roots.emplace_back(condition);
-        if (restructure_trace_enabled()) {
-            LUISA_VERBOSE_WITH_LOCATION(
-                "[restructure_cfg] dispatch-collapse rewrite: "
-                "header={}, effect={}, target={}.",
-                static_cast<void *>(header),
-                static_cast<uint32_t>(true_exit.effect),
-                static_cast<void *>(true_exit.target));
-        }
-        modified = true;
     }
-    luisa::unordered_set<AllocaInst *>
-        selector_allocas;
-    for (auto *root : dead_roots) {
-        remove_dead_dispatch_expression(
-            root, selector_allocas, removed);
-    }
-    remove_write_only_dispatch_selectors(
-        selector_allocas, removed);
     modified |= bypass_trivial_loop_prepare_exit_proxies(
         def);
     return modified;
@@ -1900,6 +1924,17 @@ void remove_write_only_dispatch_selectors(
         }
     });
     auto site_collection_ms = site_collection_clock.toc();
+    if (loops.empty()) {
+        // A loop-free function has no loop-continue query. Skip the
+        // whole-function block scan and hash-set construction of the batch
+        // analysis entirely: this phase runs in every post-restructure round.
+        if (restructure_trace_enabled()) {
+            LUISA_VERBOSE_WITH_LOCATION(
+                "[restructure_cfg] loop_continue_site_collection: {:.3f} ms",
+                site_collection_ms);
+        }
+        return false;
+    }
     Clock ownership_clock;
     LoopContinueBatchAnalysis batch_analysis{def, dom};
     auto ownership_ms = ownership_clock.toc();
@@ -1920,6 +1955,8 @@ void remove_write_only_dispatch_selectors(
         batch_stats.region_block_visit_count;
     info.loop_continue_region_edge_visit_count +=
         batch_stats.region_edge_visit_count;
+    info.loop_continue_scope_dom_visit_count +=
+        batch_stats.scope_dom_visit_count;
     info.loop_continue_planned_rewrite_count +=
         batch_analysis.rewrite_count();
 
@@ -10542,6 +10579,11 @@ restructure_cfg_on_definition_in_place(
             }
             return modified;
         };
+        // Deferred-dispatch recheck rounds are not rewrites, so they are
+        // bounded independently of the rewrite budget. The cap guarantees
+        // termination even if a future phase inserts a deferred role without
+        // also mutating the CFG.
+        auto dispatch_clear_rounds = size_t{0u};
         for (size_t iteration = 0u;
              iteration < options.post_iteration_limit;) {
             ScopedTimer _timer_post_iter("post_restructure_iteration");
@@ -10761,10 +10803,6 @@ restructure_cfg_on_definition_in_place(
                 construct_exits_dirty = true;
                 pdom_dirty = true;
             }
-            for (auto *header : exit_dispatch_headers) {
-                generated_exit_dispatch_headers.emplace(
-                    header);
-            }
             // Converting a loop-boundary branch or retargeting a continue
             // changes which arms still need a selection header. Reconsider
             // raw dispatches on the next round before further rewrites
@@ -10775,7 +10813,8 @@ restructure_cfg_on_definition_in_place(
             if (boundary_branch_changed || loop_continue_changed) {
                 luisa::vector<BasicBlock *> raw;
                 for (auto *header : exit_dispatch_headers) {
-                    if (header != nullptr && header->is_terminated() &&
+                    if (header != nullptr && dom.contains(header) &&
+                        header->is_terminated() &&
                         header->terminator()->isa<ConditionalBranchInst>()) {
                         raw.emplace_back(header);
                     }
@@ -10787,7 +10826,8 @@ restructure_cfg_on_definition_in_place(
             auto dispatch_collapse_changed =
                 collapse_redundant_exit_dispatches(
                     def,
-                    generated_exit_dispatch_headers);
+                    generated_exit_dispatch_headers,
+                    exit_dispatch_headers);
             if (dispatch_collapse_changed) {
                 ++info.canonicalized_cfg_count;
                 local = true;
@@ -10837,11 +10877,47 @@ restructure_cfg_on_definition_in_place(
             // provenance only at a fixed point and close the same analyses
             // used by the final audit before declaring success.
             if (!local && !exit_dispatch_headers.empty()) {
-                // Rechecking the same CFG with fewer deferred roles is not
-                // a rewrite round. The set can only grow again when exit
-                // repair changes the graph, which consumes the budget below.
-                exit_dispatch_headers.clear();
-                continue;
+                // The CFG did not change this round, so `dom` was rebuilt at
+                // the last mutation and is exact here. Retire every deferred
+                // role that no consumer can still observe: a dead, unterminated,
+                // unreachable, or non-branch header cannot become a selection
+                // guard again. Doing this BEFORE the recheck round keeps an
+                // already-converged function from paying one more complete
+                // post-restructure round just to clear a stale marker.
+                luisa::vector<BasicBlock *> unobservable;
+                for (auto *header : exit_dispatch_headers) {
+                    if (header == nullptr || !dom.contains(header) ||
+                        !header->is_terminated()) {
+                        unobservable.emplace_back(header);
+                        continue;
+                    }
+                    auto *term = header->terminator();
+                    if (!term->isa<ConditionalBranchInst>() &&
+                        !term->isa<IfInst>() &&
+                        !term->isa<SwitchInst>() &&
+                        !term->isa<LoopInst>() &&
+                        !term->isa<SimpleLoopInst>()) {
+                        unobservable.emplace_back(header);
+                    }
+                }
+                for (auto *header : unobservable) {
+                    exit_dispatch_headers.erase(header);
+                }
+                if (!exit_dispatch_headers.empty()) {
+                    // Rechecking the same CFG with fewer deferred roles is not
+                    // a rewrite round. The set can only grow again when exit
+                    // repair changes the graph, which consumes the budget
+                    // below. The explicit cap keeps termination independent of
+                    // that invariant and reports budget exhaustion honestly.
+                    if (++dispatch_clear_rounds > options.post_iteration_limit) {
+                        exit_dispatch_headers.clear();
+                        post_last_modified = true;
+                        break;
+                    }
+                    exit_dispatch_headers.clear();
+                    ++info.post_restructure_dispatch_clear_round_count;
+                    continue;
+                }
             }
             post_last_modified = local;
             if (!local) { break; }
@@ -11203,6 +11279,9 @@ RestructureCFGInfo restructure_cfg_pass_run_on_module(
             "loop_continue_region_edge_visit",
             info.loop_continue_region_edge_visit_count);
         report->set(
+            "loop_continue_scope_dom_visit",
+            info.loop_continue_scope_dom_visit_count);
+        report->set(
             "loop_continue_planned_rewrite",
             info.loop_continue_planned_rewrite_count);
         report->set(
@@ -11425,6 +11504,9 @@ RestructureCFGInfo restructure_cfg_pass_run_on_module(
         report->set(
             "invalid_construct", info.invalid_construct_count);
         report->set("iteration_limit", info.iteration_limit_count);
+        report->set(
+            "post_restructure_dispatch_clear_round",
+            info.post_restructure_dispatch_clear_round_count);
     };
     if (module == nullptr) {
         LUISA_ASSERT(
@@ -11502,6 +11584,8 @@ RestructureCFGInfo restructure_cfg_pass_run_on_module(
             src.loop_continue_region_block_visit_count;
         dst.loop_continue_region_edge_visit_count +=
             src.loop_continue_region_edge_visit_count;
+        dst.loop_continue_scope_dom_visit_count +=
+            src.loop_continue_scope_dom_visit_count;
         dst.loop_continue_planned_rewrite_count +=
             src.loop_continue_planned_rewrite_count;
         dst.loop_continue_applied_rewrite_count +=
@@ -11654,6 +11738,8 @@ RestructureCFGInfo restructure_cfg_pass_run_on_module(
             src.invalid_construct_count;
         dst.iteration_limit_count +=
             src.iteration_limit_count;
+        dst.post_restructure_dispatch_clear_round_count +=
+            src.post_restructure_dispatch_clear_round_count;
     };
 
     // The complete input domain consists of every definition with a CFG.

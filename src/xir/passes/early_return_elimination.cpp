@@ -51,41 +51,72 @@ namespace detail {
     return chain;
 }
 
-[[nodiscard]] static bool is_reachable_avoiding(BasicBlock *start, BasicBlock *target, BasicBlock *stop) noexcept {
-    if (start == target) { return true; }
-    luisa::vector<BasicBlock *> stack;
-    luisa::unordered_set<BasicBlock *> visited;
-    stack.emplace_back(start);
-    visited.emplace(start);
-    while (!stack.empty()) {
-        auto curr = stack.back();
-        stack.pop_back();
-        bool found = false;
-        curr->traverse_successors(false, [&](BasicBlock *succ) noexcept {
-            if (found || succ == stop || visited.contains(succ)) { return; }
-            if (succ == target) {
-                found = true;
-                return;
-            }
-            visited.emplace(succ);
-            stack.emplace_back(succ);
-        });
-        if (found) { return true; }
-    }
-    return false;
-}
-
-[[nodiscard]] static BasicBlock *find_merge_target(BasicBlock *early_return_block,
-                                                   const luisa::vector<BasicBlock *> &chain) noexcept {
+// Resolve the nearest enclosing merge-chain block for EVERY early return in one
+// reverse sweep over the chain.
+//
+// The per-return predicate is: scanning i from |chain|-1 down to 1, take the
+// first chain[i] such that chain[i-1] reaches the early-return block without
+// crossing chain[i] (chain[i-1] itself counts), else the last chain element.
+// The sweep below visits the same i in the same order and, for each i, explores
+// the identical "reachable from chain[i-1] while avoiding chain[i]" region
+// exactly once. Every still-unresolved early return inside that region gets
+// chain[i], which is precisely what the per-return predicate would have decided.
+// Work therefore drops from O(returns * |chain| * (V + E)) to O(|chain| * (V + E))
+// over pairwise-disjoint segments, i.e. O(V + E) on structured input.
+[[nodiscard]] static luisa::vector<BasicBlock *> find_merge_targets(
+    const luisa::vector<BasicBlock *> &early_return_blocks,
+    const luisa::vector<BasicBlock *> &chain) noexcept {
+    luisa::vector<BasicBlock *> targets(early_return_blocks.size(), nullptr);
     auto n = chain.size();
-    for (size_t i = n - 1; i > 0; --i) {
-        auto candidate_container = chain[i - 1];
-        auto candidate_merge = chain[i];
-        if (is_reachable_avoiding(candidate_container, early_return_block, candidate_merge)) {
-            return candidate_merge;
+    if (n == 0u) { return targets; }
+    // Unresolved early-return blocks grouped by their block, so one region walk
+    // resolves all of them at once.
+    luisa::unordered_map<BasicBlock *, luisa::vector<size_t>> unresolved;
+    auto unresolved_count = size_t{0u};
+    for (auto i = size_t{0u}; i < early_return_blocks.size(); ++i) {
+        if (auto *block = early_return_blocks[i]; block != nullptr) {
+            unresolved[block].emplace_back(i);
+            ++unresolved_count;
         }
     }
-    return chain.empty() ? nullptr : chain.back();
+    luisa::unordered_set<BasicBlock *> visited;
+    luisa::vector<BasicBlock *> work;
+    for (auto i = n - 1u; i > 0u && unresolved_count != 0u; --i) {
+        auto *container = chain[i - 1u];
+        auto *candidate = chain[i];
+        if (container == nullptr || candidate == nullptr) { continue; }
+        visited.clear();
+        work.clear();
+        visited.emplace(container);
+        work.emplace_back(container);
+        while (!work.empty() && unresolved_count != 0u) {
+            auto *block = work.back();
+            work.pop_back();
+            if (auto iter = unresolved.find(block);
+                iter != unresolved.end()) {
+                for (auto index : iter->second) {
+                    targets[index] = candidate;
+                }
+                unresolved_count -= iter->second.size();
+                unresolved.erase(iter);
+            }
+            block->traverse_successors(false, [&](BasicBlock *successor) noexcept {
+                if (successor == nullptr || successor == candidate) { return; }
+                if (visited.emplace(successor).second) {
+                    work.emplace_back(successor);
+                }
+            });
+        }
+    }
+    if (unresolved_count != 0u) {
+        auto *fallback = chain.back();
+        for (auto &entry : unresolved) {
+            for (auto index : entry.second) {
+                targets[index] = fallback;
+            }
+        }
+    }
+    return targets;
 }
 
 [[nodiscard]] static bool is_already_conditionalized(BasicBlock *block, AllocaInst *not_returned_flag) noexcept {
@@ -290,23 +321,43 @@ static void eliminate_early_return_in_function(Function *function, EarlyReturnEl
 
             luisa::vector<std::pair<ReturnInst *, BasicBlock *>> return_targets;
             return_targets.reserve(early_returns.size());
+            luisa::vector<BasicBlock *> early_return_blocks;
+            early_return_blocks.reserve(early_returns.size());
             for (auto r : early_returns) {
-                auto merge_target = find_merge_target(r->parent_block(), chain);
-                return_targets.emplace_back(r, merge_target);
+                early_return_blocks.emplace_back(r->parent_block());
+            }
+            auto merge_targets = find_merge_targets(early_return_blocks, chain);
+            for (auto i = size_t{0u}; i < early_returns.size(); ++i) {
+                return_targets.emplace_back(
+                    early_returns[i], merge_targets[i]);
             }
 
-            luisa::unordered_set<BasicBlock *> conditionalized;
+            // Conditionalizing a chain block also conditionalizes every later
+            // chain block: each early return marks the suffix from its own merge
+            // target to the end. The union of suffixes is therefore the single
+            // suffix starting at the smallest index, so one O(|chain| + R) pass
+            // replaces the O(R * |chain|) per-return marking.
+            luisa::unordered_map<BasicBlock *, size_t> chain_index;
+            chain_index.reserve(chain.size());
+            for (auto i = size_t{0u}; i < chain.size(); ++i) {
+                chain_index.emplace(chain[i], i);
+            }
+            auto first_conditionalized = chain.size();
             for (auto &[r, merge_target] : return_targets) {
-                size_t idx = 0;
-                for (size_t i = 0; i < chain.size(); ++i) {
-                    if (chain[i] == merge_target) {
-                        idx = i;
-                        break;
-                    }
+                static_cast<void>(r);
+                auto iter = chain_index.find(merge_target);
+                // A miss keeps the historical index 0: the whole chain is
+                // conditionalized, which is the safe over-approximation.
+                auto index = iter == chain_index.end() ?
+                                 size_t{0u} :
+                                 iter->second;
+                if (index < first_conditionalized) {
+                    first_conditionalized = index;
                 }
-                for (auto i = idx; i < chain.size(); ++i) {
-                    conditionalized.emplace(chain[i]);
-                }
+            }
+            luisa::unordered_set<BasicBlock *> conditionalized;
+            for (auto i = first_conditionalized; i < chain.size(); ++i) {
+                conditionalized.emplace(chain[i]);
             }
 
             auto ret_type = function->type();
