@@ -357,128 +357,241 @@ void record_op(FunctionCostContext &ctx, const BasicBlock *block, uint32_t cls, 
     ctx.block_static[block] += baseline_weight(cls) * lanes;
 }
 
+bool compute_counted_loop_trip(CmpInst::Predicate cmp,
+                               int64_t start,
+                               int64_t step,
+                               int64_t bound,
+                               bool post_test,
+                               bool compared_is_next,
+                               uint64_t &trip_out) noexcept {
+    if (step == 0) { return false; }
+    auto ceil_div = [](int64_t a, int64_t b) noexcept -> int64_t {
+        return a <= 0 ? 0 : (a + b - 1) / b;
+    };
+    auto count_pre = [&](int64_t s, int64_t &out) noexcept -> bool {
+        switch (cmp) {
+            case CmpInst::ICMP_SLT:
+            case CmpInst::ICMP_ULT:
+                if (step > 0) {
+                    out = s < bound ? ceil_div(bound - s, step) : 0;
+                    return true;
+                }
+                return false;
+            case CmpInst::ICMP_SLE:
+            case CmpInst::ICMP_ULE:
+                if (step > 0) {
+                    out = s <= bound ? (bound - s) / step + 1 : 0;
+                    return true;
+                }
+                return false;
+            case CmpInst::ICMP_SGT:
+            case CmpInst::ICMP_UGT:
+                if (step < 0) {
+                    out = s > bound ? ceil_div(s - bound, -step) : 0;
+                    return true;
+                }
+                return false;
+            case CmpInst::ICMP_SGE:
+            case CmpInst::ICMP_UGE:
+                if (step < 0) {
+                    out = s >= bound ? (s - bound) / (-step) + 1 : 0;
+                    return true;
+                }
+                return false;
+            case CmpInst::ICMP_NE:
+                if (step > 0 && bound >= s && ((bound - s) % step) == 0) {
+                    out = (bound - s) / step;
+                    return true;
+                }
+                if (step < 0 && s >= bound && ((s - bound) % (-step)) == 0) {
+                    out = (s - bound) / (-step);
+                    return true;
+                }
+                return false;
+            case CmpInst::ICMP_EQ:
+                out = (s == bound) ? 1 : 0;
+                return true;
+            default:
+                return false;
+        }
+    };
+    int64_t count = 0;
+    if (compared_is_next) {
+        int64_t rem = 0;
+        if (!count_pre(start + step, rem)) { return false; }
+        count = 1 + rem;
+    } else if (post_test) {
+        int64_t rem = 0;
+        if (!count_pre(start, rem)) { return false; }
+        count = 1 + rem;
+    } else {
+        if (!count_pre(start, count)) { return false; }
+    }
+    trip_out = static_cast<uint64_t>(std::max<int64_t>(0, count));
+    return true;
+}
+
 bool detect_llvm_loop_trip(const Loop *L, uint64_t &trip_out) noexcept {
     trip_out = 0u;
     if (L == nullptr) { return false; }
     auto *header = L->getHeader();
     if (header == nullptr) { return false; }
-    auto *term = header->getTerminator();
-    if (term == nullptr || !term->getNumSuccessors()) { return false; }
-    // Find a conditional branch on an integer comparison.
-    BranchInst *BI = dyn_cast<BranchInst>(term);
-    if (BI == nullptr || !BI->isConditional()) { return false; }
-    auto *cond = dyn_cast<ICmpInst>(BI->getCondition());
-    if (cond == nullptr) { return false; }
-    auto *lhs = cond->getOperand(0);
-    auto *rhs = cond->getOperand(1);
+
     auto get_const = [](const Value *v, int64_t &out) noexcept -> bool {
         if (auto *ci = dyn_cast<ConstantInt>(v)) {
-            out = ci->getSExtValue();
-            return true;
+            if (ci->getBitWidth() <= 64u) {
+                out = ci->getSExtValue();
+                return true;
+            }
         }
         return false;
     };
-    // Find induction phi in the header.
-    PHINode *iv = nullptr;
+
+    // Collect candidate exiting blocks: header first, then latch, then any other
+    // loop block with a conditional branch exiting the loop.
+    std::vector<const BasicBlock *> exiting_blocks;
+    auto push_unique = [&](const BasicBlock *bb) {
+        if (bb == nullptr) { return; }
+        for (auto *existing : exiting_blocks) {
+            if (existing == bb) { return; }
+        }
+        exiting_blocks.push_back(bb);
+    };
+    push_unique(header);
+    push_unique(L->getLoopLatch());
+    push_unique(L->getExitingBlock());
+    for (auto *bb : L->getBlocks()) {
+        auto *bi = dyn_cast_or_null<BranchInst>(bb->getTerminator());
+        if (bi != nullptr && bi->isConditional()) {
+            bool s0 = L->contains(bi->getSuccessor(0));
+            bool s1 = L->contains(bi->getSuccessor(1));
+            if (s0 != s1) { push_unique(bb); }
+        }
+    }
+
+    // Extract candidate integer induction PHIs in the header: (phi, start, step, iv_next).
+    struct IvCandidate {
+        const PHINode *phi{nullptr};
+        const Value *iv_next{nullptr};
+        int64_t start{0};
+        int64_t step{0};
+    };
+    std::vector<IvCandidate> ivs;
     for (auto &I : *header) {
         auto *phi = dyn_cast<PHINode>(&I);
-        if (phi == nullptr) { continue; }
-        if (!isa<IntegerType>(phi->getType())) { continue; }
-        if (lhs == phi || rhs == phi) {
-            iv = phi;
-            break;
+        if (phi == nullptr || !isa<IntegerType>(phi->getType())) { continue; }
+        bool have_start = false;
+        int64_t start = 0;
+        bool multiple_outside = false;
+        bool have_step = false;
+        int64_t step = 0;
+        const Value *iv_next = nullptr;
+        for (auto i = 0u; i < phi->getNumIncomingValues(); ++i) {
+            auto *in_block = phi->getIncomingBlock(i);
+            auto *in_val = phi->getIncomingValue(i);
+            if (!L->contains(in_block)) {
+                int64_t s = 0;
+                if (get_const(in_val, s)) {
+                    if (!have_start) {
+                        start = s;
+                        have_start = true;
+                    } else if (start != s) {
+                        multiple_outside = true;
+                    }
+                } else {
+                    multiple_outside = true;
+                }
+            } else if (!have_step) {
+                if (auto *bin = dyn_cast<BinaryOperator>(in_val)) {
+                    auto opc = bin->getOpcode();
+                    auto *a = bin->getOperand(0);
+                    auto *b = bin->getOperand(1);
+                    if (opc == Instruction::Add) {
+                        if (a == phi && get_const(b, step)) {
+                            have_step = true;
+                            iv_next = bin;
+                        } else if (b == phi && get_const(a, step)) {
+                            have_step = true;
+                            iv_next = bin;
+                        }
+                    } else if (opc == Instruction::Sub) {
+                        int64_t sub_c = 0;
+                        if (a == phi && get_const(b, sub_c)) {
+                            step = -sub_c;
+                            have_step = true;
+                            iv_next = bin;
+                        }
+                    }
+                }
+            }
+        }
+        if (have_start && !multiple_outside && have_step && step != 0) {
+            ivs.push_back(IvCandidate{phi, iv_next, start, step});
         }
     }
-    if (iv == nullptr) { return false; }
-    bool lhs_is_iv = lhs == iv;
-    int64_t bound = 0;
-    if (!get_const(lhs_is_iv ? rhs : lhs, bound)) { return false; }
+    if (ivs.empty()) { return false; }
 
-    auto *preheader = L->getLoopPreheader();
-    if (preheader == nullptr) { return false; }
-    int64_t start = 0;
-    if (!get_const(iv->getIncomingValueForBlock(preheader), start)) { return false; }
-    // Latch update.
-    int64_t step = 0;
-    bool have_step = false;
-    for (auto i = 0u; i < iv->getNumIncomingValues(); ++i) {
-        auto *in_block = iv->getIncomingBlock(i);
-        if (in_block == preheader) { continue; }
-        auto *in_val = iv->getIncomingValue(i);
-        auto *bin = dyn_cast<BinaryOperator>(in_val);
-        if (bin == nullptr || bin->getOpcode() != Instruction::Add) { continue; }
-        auto *a = bin->getOperand(0);
-        auto *b = bin->getOperand(1);
-        if (a == iv) {
-            if (get_const(b, step)) { have_step = true; break; }
-        } else if (b == iv) {
-            if (get_const(a, step)) { have_step = true; break; }
+    for (auto *exiting : exiting_blocks) {
+        auto *BI = dyn_cast_or_null<BranchInst>(exiting->getTerminator());
+        if (BI == nullptr || !BI->isConditional()) { continue; }
+        bool succ0_in_loop = L->contains(BI->getSuccessor(0));
+        bool succ1_in_loop = L->contains(BI->getSuccessor(1));
+        if (succ0_in_loop == succ1_in_loop) { continue; }
+        bool invert = !succ0_in_loop;
+
+        const Value *cond_val = BI->getCondition();
+        while (auto *bo = dyn_cast<BinaryOperator>(cond_val)) {
+            if (bo->getOpcode() == Instruction::Xor) {
+                auto *c0 = dyn_cast<ConstantInt>(bo->getOperand(0));
+                auto *c1 = dyn_cast<ConstantInt>(bo->getOperand(1));
+                if (c1 != nullptr && c1->isOne()) {
+                    cond_val = bo->getOperand(0);
+                    invert = !invert;
+                    continue;
+                }
+                if (c0 != nullptr && c0->isOne()) {
+                    cond_val = bo->getOperand(1);
+                    invert = !invert;
+                    continue;
+                }
+            }
+            break;
+        }
+        auto *cond = dyn_cast<ICmpInst>(cond_val);
+        if (cond == nullptr) { continue; }
+        auto *lhs = cond->getOperand(0);
+        auto *rhs = cond->getOperand(1);
+
+        for (const auto &iv : ivs) {
+            bool lhs_is_tested = false;
+            bool compared_is_next = false;
+            int64_t bound = 0;
+            if (lhs == iv.phi && get_const(rhs, bound)) {
+                lhs_is_tested = true;
+                compared_is_next = false;
+            } else if (rhs == iv.phi && get_const(lhs, bound)) {
+                lhs_is_tested = false;
+                compared_is_next = false;
+            } else if (lhs == iv.iv_next && get_const(rhs, bound)) {
+                lhs_is_tested = true;
+                compared_is_next = true;
+            } else if (rhs == iv.iv_next && get_const(lhs, bound)) {
+                lhs_is_tested = false;
+                compared_is_next = true;
+            } else {
+                continue;
+            }
+            auto cmp = cond->getPredicate();
+            if (!lhs_is_tested) { cmp = CmpInst::getSwappedPredicate(cmp); }
+            if (invert) { cmp = CmpInst::getInversePredicate(cmp); }
+            bool post_test = (exiting != header);
+            if (compute_counted_loop_trip(cmp, iv.start, iv.step, bound,
+                                          post_test, compared_is_next, trip_out)) {
+                return true;
+            }
         }
     }
-    if (!have_step || step == 0) { return false; }
-        auto cmp = cond->getPredicate();
-    // The loop-continuing edge is whichever header successor lies inside the
-    // loop. Using the latch block here was wrong for multi-block loop bodies
-    // whose header directly branches to the body entry (not the latch), which
-    // inverted the bound comparison and disabled trip-count recognition.
-    bool succ0_in_loop = L->contains(BI->getSuccessor(0));
-    bool succ1_in_loop = L->contains(BI->getSuccessor(1));
-    if (succ0_in_loop == succ1_in_loop) { return false; }
-    bool invert = !succ0_in_loop;
-    if (!lhs_is_iv) {
-        switch (cmp) {
-            case CmpInst::ICMP_SLT: cmp = CmpInst::ICMP_SGT; break;
-            case CmpInst::ICMP_SGT: cmp = CmpInst::ICMP_SLT; break;
-            case CmpInst::ICMP_ULT: cmp = CmpInst::ICMP_UGT; break;
-            case CmpInst::ICMP_UGT: cmp = CmpInst::ICMP_ULT; break;
-            case CmpInst::ICMP_SLE: cmp = CmpInst::ICMP_SGE; break;
-            case CmpInst::ICMP_SGE: cmp = CmpInst::ICMP_SLE; break;
-            case CmpInst::ICMP_ULE: cmp = CmpInst::ICMP_UGE; break;
-            case CmpInst::ICMP_UGE: cmp = CmpInst::ICMP_ULE; break;
-            default: break;
-        }
-    }
-    if (invert) {
-        switch (cmp) {
-            case CmpInst::ICMP_SLT: cmp = CmpInst::ICMP_SGE; break;
-            case CmpInst::ICMP_SGT: cmp = CmpInst::ICMP_SLE; break;
-            case CmpInst::ICMP_SLE: cmp = CmpInst::ICMP_SGT; break;
-            case CmpInst::ICMP_SGE: cmp = CmpInst::ICMP_SLT; break;
-            case CmpInst::ICMP_ULT: cmp = CmpInst::ICMP_UGE; break;
-            case CmpInst::ICMP_UGT: cmp = CmpInst::ICMP_ULE; break;
-            case CmpInst::ICMP_ULE: cmp = CmpInst::ICMP_UGT; break;
-            case CmpInst::ICMP_UGE: cmp = CmpInst::ICMP_ULT; break;
-            default: break;
-        }
-    }
-    auto ceil_div = [](int64_t a, int64_t b) noexcept -> int64_t { return a <= 0 ? 0 : (a + b - 1) / b; };
-    int64_t count = 0;
-    bool known = false;
-    bool signed_cmp = CmpInst::isSigned(cmp);
-    (void)signed_cmp;
-    switch (cmp) {
-        case CmpInst::ICMP_SLT:
-        case CmpInst::ICMP_ULT:
-            if (step > 0 && start < bound) { count = ceil_div(bound - start, step); known = true; }
-            break;
-        case CmpInst::ICMP_SLE:
-        case CmpInst::ICMP_ULE:
-            if (step > 0 && start <= bound) { count = (bound - start) / step + 1; known = true; }
-            break;
-        case CmpInst::ICMP_SGT:
-        case CmpInst::ICMP_UGT:
-            if (step < 0 && start > bound) { count = ceil_div(start - bound, -step); known = true; }
-            break;
-        case CmpInst::ICMP_SGE:
-        case CmpInst::ICMP_UGE:
-            if (step < 0 && start >= bound) { count = (start - bound) / (-step) + 1; known = true; }
-            break;
-        default:
-            break;
-    }
-    if (!known) { return false; }
-    trip_out = static_cast<uint64_t>(std::max<int64_t>(0, count));
-    return true;
+    return false;
 }
 
 void collect_loops_rec(const Loop *L, std::vector<const Loop *> &out) {
@@ -592,9 +705,17 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
         }
         loop_records.emplace_back(rec);
     }
-    std::unordered_set<const BasicBlock *> loop_headers;
+    std::unordered_set<const BasicBlock *> loop_control_blocks;
     for (auto &rec : loop_records) {
-        if (auto *header = rec.loop->getHeader()) { loop_headers.insert(header); }
+        if (auto *header = rec.loop->getHeader()) { loop_control_blocks.insert(header); }
+        for (auto *bb : rec.loop->getBlocks()) {
+            auto *bi = dyn_cast_or_null<BranchInst>(bb->getTerminator());
+            if (bi != nullptr && bi->isConditional()) {
+                bool s0 = rec.loop->contains(bi->getSuccessor(0));
+                bool s1 = rec.loop->contains(bi->getSuccessor(1));
+                if (s0 != s1) { loop_control_blocks.insert(bb); }
+            }
+        }
     }
     auto block_loop_depth_of = [&](const BasicBlock *BB) noexcept -> uint32_t {
         auto it = block_loop_depth.find(BB);
@@ -655,7 +776,7 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
         if (term == nullptr) { continue; }
         double factor = 1.0;
         if (auto *BI = dyn_cast<BranchInst>(term)) {
-            if (BI->isConditional() && !loop_headers.count(blocks[bi])) {
+            if (BI->isConditional() && !loop_control_blocks.count(blocks[bi])) {
                 bool uniform = value_is_uniform(ctx, BI->getCondition());
                 factor = uniform ? options.uniform_branch_arm_factor : options.divergent_branch_arm_factor;
             }

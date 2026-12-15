@@ -481,116 +481,267 @@ static spv::StorageClass pointer_storage_class(IRContext *context, uint32_t poin
     return spv::StorageClass::Max;
 }
 
+static spv::Op swap_spv_cmp(spv::Op op) noexcept {
+    switch (op) {
+        case spv::Op::OpSLessThan: return spv::Op::OpSGreaterThan;
+        case spv::Op::OpSGreaterThan: return spv::Op::OpSLessThan;
+        case spv::Op::OpSLessThanEqual: return spv::Op::OpSGreaterThanEqual;
+        case spv::Op::OpSGreaterThanEqual: return spv::Op::OpSLessThanEqual;
+        case spv::Op::OpULessThan: return spv::Op::OpUGreaterThan;
+        case spv::Op::OpUGreaterThan: return spv::Op::OpULessThan;
+        case spv::Op::OpULessThanEqual: return spv::Op::OpUGreaterThanEqual;
+        case spv::Op::OpUGreaterThanEqual: return spv::Op::OpULessThanEqual;
+        default: return op;
+    }
+}
+
+static spv::Op invert_spv_cmp(spv::Op op) noexcept {
+    switch (op) {
+        case spv::Op::OpSLessThan: return spv::Op::OpSGreaterThanEqual;
+        case spv::Op::OpSGreaterThan: return spv::Op::OpSLessThanEqual;
+        case spv::Op::OpSLessThanEqual: return spv::Op::OpSGreaterThan;
+        case spv::Op::OpSGreaterThanEqual: return spv::Op::OpSLessThan;
+        case spv::Op::OpULessThan: return spv::Op::OpUGreaterThanEqual;
+        case spv::Op::OpUGreaterThan: return spv::Op::OpULessThanEqual;
+        case spv::Op::OpULessThanEqual: return spv::Op::OpUGreaterThan;
+        case spv::Op::OpUGreaterThanEqual: return spv::Op::OpULessThan;
+        case spv::Op::OpIEqual: return spv::Op::OpINotEqual;
+        case spv::Op::OpINotEqual: return spv::Op::OpIEqual;
+        default: return op;
+    }
+}
+
+static bool compute_spv_counted_trip(spv::Op cmp_op,
+                                     int64_t start,
+                                     int64_t step,
+                                     int64_t bound,
+                                     bool post_test,
+                                     bool compared_is_next,
+                                     uint64_t &trip_out) noexcept {
+    if (step == 0) { return false; }
+    auto ceil_div = [](int64_t a, int64_t b) noexcept -> int64_t {
+        return a <= 0 ? 0 : (a + b - 1) / b;
+    };
+    auto count_pre = [&](int64_t s, int64_t &out) noexcept -> bool {
+        switch (cmp_op) {
+            case spv::Op::OpSLessThan:
+            case spv::Op::OpULessThan:
+                if (step > 0) {
+                    out = s < bound ? ceil_div(bound - s, step) : 0;
+                    return true;
+                }
+                return false;
+            case spv::Op::OpSLessThanEqual:
+            case spv::Op::OpULessThanEqual:
+                if (step > 0) {
+                    out = s <= bound ? (bound - s) / step + 1 : 0;
+                    return true;
+                }
+                return false;
+            case spv::Op::OpSGreaterThan:
+            case spv::Op::OpUGreaterThan:
+                if (step < 0) {
+                    out = s > bound ? ceil_div(s - bound, -step) : 0;
+                    return true;
+                }
+                return false;
+            case spv::Op::OpSGreaterThanEqual:
+            case spv::Op::OpUGreaterThanEqual:
+                if (step < 0) {
+                    out = s >= bound ? (s - bound) / (-step) + 1 : 0;
+                    return true;
+                }
+                return false;
+            case spv::Op::OpINotEqual:
+                if (step > 0 && bound >= s && ((bound - s) % step) == 0) {
+                    out = (bound - s) / step;
+                    return true;
+                }
+                if (step < 0 && s >= bound && ((s - bound) % (-step)) == 0) {
+                    out = (s - bound) / (-step);
+                    return true;
+                }
+                return false;
+            case spv::Op::OpIEqual:
+                out = (s == bound) ? 1 : 0;
+                return true;
+            default:
+                return false;
+        }
+    };
+    int64_t count = 0;
+    if (compared_is_next) {
+        int64_t rem = 0;
+        if (!count_pre(start + step, rem)) { return false; }
+        count = 1 + rem;
+    } else if (post_test) {
+        int64_t rem = 0;
+        if (!count_pre(start, rem)) { return false; }
+        count = 1 + rem;
+    } else {
+        if (!count_pre(start, count)) { return false; }
+    }
+    trip_out = static_cast<uint64_t>(std::max<int64_t>(0, count));
+    return true;
+}
+
 static bool detect_loop_trip(IRContext *context, const Loop &loop, uint64_t &trip_out) noexcept {
     trip_out = 0u;
     auto *header = loop.GetHeaderBlock();
     if (header == nullptr) { return false; }
-    auto *term = header->terminator();
-    if (term == nullptr || term->opcode() != spv::Op::OpBranchConditional) { return false; }
-    auto cond_id = term->GetSingleWordInOperand(0);
-    auto *cond = context->get_def_use_mgr()->GetDef(cond_id);
-    if (cond == nullptr) { return false; }
-    auto cmp_op = cond->opcode();
-    if (cmp_op != spv::Op::OpSLessThan && cmp_op != spv::Op::OpSLessThanEqual &&
-        cmp_op != spv::Op::OpSGreaterThan && cmp_op != spv::Op::OpSGreaterThanEqual &&
-        cmp_op != spv::Op::OpULessThan && cmp_op != spv::Op::OpULessThanEqual &&
-        cmp_op != spv::Op::OpUGreaterThan && cmp_op != spv::Op::OpUGreaterThanEqual) {
-        return false;
+    auto *def_use = context->get_def_use_mgr();
+
+    // Collect candidate exiting blocks: header first, then continue block, then
+    // any loop block with a conditional branch exiting the loop.
+    std::vector<const BasicBlock *> exiting_blocks;
+    auto push_unique = [&](const BasicBlock *bb) {
+        if (bb == nullptr) { return; }
+        for (auto *existing : exiting_blocks) {
+            if (existing == bb) { return; }
+        }
+        exiting_blocks.push_back(bb);
+    };
+    push_unique(header);
+    if (auto *merge = header->GetLoopMergeInst(); merge != nullptr && merge->NumInOperands() >= 2u) {
+        auto continue_id = merge->GetSingleWordInOperand(1);
+        push_unique(context->get_instr_block(continue_id));
     }
-    if (cond->NumInOperands() < 2u) { return false; }
-    auto a = cond->GetSingleWordInOperand(0);
-    auto b = cond->GetSingleWordInOperand(1);
-    // Find a PHI in the header whose result is one side of the comparison.
-    uint32_t phi_id = 0u;
-    uint32_t bound_id = 0u;
-    bool lhs_is_phi = true;
-    if (id_type(context, a) != nullptr && context->get_def_use_mgr()->GetDef(a)->opcode() == spv::Op::OpPhi) {
-        phi_id = a;
-        bound_id = b;
-    } else if (id_type(context, b) != nullptr && context->get_def_use_mgr()->GetDef(b)->opcode() == spv::Op::OpPhi) {
-        phi_id = b;
-        bound_id = a;
-        lhs_is_phi = false;
-    } else {
-        return false;
-    }
-    int64_t bound = 0;
-    if (!get_int_const(context, bound_id, bound)) { return false; }
-    auto *phi = context->get_def_use_mgr()->GetDef(phi_id);
-    if (phi == nullptr) { return false; }
-    int64_t start = 0;
-    bool have_start = false;
-    for (auto i = 0u; i + 1u < phi->NumInOperands(); i += 2u) {
-        auto val_id = phi->GetSingleWordInOperand(i);
-        int64_t v = 0;
-        if (get_int_const(context, val_id, v)) {
-            start = v;
-            have_start = true;
-            break;
+    for (auto bb_id : loop.GetBlocks()) {
+        auto *bb = context->get_instr_block(bb_id);
+        if (bb == nullptr) { continue; }
+        auto *term = bb->terminator();
+        if (term != nullptr && term->opcode() == spv::Op::OpBranchConditional && term->NumInOperands() >= 3u) {
+            auto t_id = term->GetSingleWordInOperand(1);
+            auto f_id = term->GetSingleWordInOperand(2);
+            if (loop.IsInsideLoop(t_id) != loop.IsInsideLoop(f_id)) {
+                push_unique(bb);
+            }
         }
     }
-    if (!have_start) { return false; }
-    int64_t step = 0;
-    bool have_step = false;
-    // Search the loop body for an OpIAdd/PAdd with the phi and a constant.
+
+    // Collect induction PHI candidates in the header: (phi_id, iv_next_id, start, step).
+    struct IvCandidate {
+        uint32_t phi_id{0u};
+        uint32_t iv_next_id{0u};
+        int64_t start{0};
+        int64_t step{0};
+    };
+    std::vector<IvCandidate> ivs;
     for (auto &inst : *header) {
-        if (inst.opcode() == spv::Op::OpIAdd && inst.NumInOperands() >= 2u) {
-            auto x = inst.GetSingleWordInOperand(0);
-            auto y = inst.GetSingleWordInOperand(1);
-            if (x == phi_id && get_int_const(context, y, step)) { have_step = true; break; }
-            if (y == phi_id && get_int_const(context, x, step)) { have_step = true; break; }
-        }
-    }
-    if (!have_step) {
-        // Look at the back-edge block.
-        auto *merge = header->GetLoopMergeInst();
-        if (merge != nullptr && merge->NumInOperands() >= 2u) {
-            auto continue_id = merge->GetSingleWordInOperand(1);
-            if (auto *cbb = context->get_instr_block(continue_id)) {
-                for (auto &inst : *cbb) {
-                    if (inst.opcode() == spv::Op::OpIAdd && inst.NumInOperands() >= 2u) {
-                        auto x = inst.GetSingleWordInOperand(0);
-                        auto y = inst.GetSingleWordInOperand(1);
-                        if (x == phi_id && get_int_const(context, y, step)) { have_step = true; break; }
-                        if (y == phi_id && get_int_const(context, x, step)) { have_step = true; break; }
+        if (inst.opcode() != spv::Op::OpPhi) { continue; }
+        auto phi_id = inst.result_id();
+        auto *ty = id_type(context, phi_id);
+        if (ty == nullptr || ty->AsInteger() == nullptr) { continue; }
+        bool have_start = false;
+        int64_t start = 0;
+        bool bad_outside = false;
+        bool have_step = false;
+        int64_t step = 0;
+        uint32_t iv_next_id = 0u;
+        for (auto i = 0u; i + 1u < inst.NumInOperands(); i += 2u) {
+            auto val_id = inst.GetSingleWordInOperand(i);
+            auto pred_id = inst.GetSingleWordInOperand(i + 1u);
+            if (!loop.IsInsideLoop(pred_id)) {
+                int64_t v = 0;
+                if (get_int_const(context, val_id, v)) {
+                    if (!have_start) {
+                        start = v;
+                        have_start = true;
+                    } else if (start != v) {
+                        bad_outside = true;
+                    }
+                } else {
+                    bad_outside = true;
+                }
+            } else if (!have_step) {
+                auto *upd = def_use->GetDef(val_id);
+                if (upd != nullptr && upd->NumInOperands() >= 2u) {
+                    auto x = upd->GetSingleWordInOperand(0);
+                    auto y = upd->GetSingleWordInOperand(1);
+                    if (upd->opcode() == spv::Op::OpIAdd) {
+                        if (x == phi_id && get_int_const(context, y, step)) {
+                            have_step = true;
+                            iv_next_id = val_id;
+                        } else if (y == phi_id && get_int_const(context, x, step)) {
+                            have_step = true;
+                            iv_next_id = val_id;
+                        }
+                    } else if (upd->opcode() == spv::Op::OpISub) {
+                        int64_t sub_c = 0;
+                        if (x == phi_id && get_int_const(context, y, sub_c)) {
+                            step = -sub_c;
+                            have_step = true;
+                            iv_next_id = val_id;
+                        }
                     }
                 }
             }
         }
-    }
-    if (!have_step || step == 0) { return false; }
-    if (!lhs_is_phi) {
-        switch (cmp_op) {
-            case spv::Op::OpSLessThan: cmp_op = spv::Op::OpSGreaterThan; break;
-            case spv::Op::OpSGreaterThan: cmp_op = spv::Op::OpSLessThan; break;
-            case spv::Op::OpSLessThanEqual: cmp_op = spv::Op::OpSGreaterThanEqual; break;
-            case spv::Op::OpSGreaterThanEqual: cmp_op = spv::Op::OpSLessThanEqual; break;
-            case spv::Op::OpULessThan: cmp_op = spv::Op::OpUGreaterThan; break;
-            case spv::Op::OpUGreaterThan: cmp_op = spv::Op::OpULessThan; break;
-            case spv::Op::OpULessThanEqual: cmp_op = spv::Op::OpUGreaterThanEqual; break;
-            case spv::Op::OpUGreaterThanEqual: cmp_op = spv::Op::OpULessThanEqual; break;
-            default: break;
+        if (have_start && !bad_outside && have_step && step != 0) {
+            ivs.push_back(IvCandidate{phi_id, iv_next_id, start, step});
         }
     }
-    auto ceil_div = [](int64_t a, int64_t b) noexcept -> int64_t { return a <= 0 ? 0 : (a + b - 1) / b; };
-    int64_t count = 0;
-    bool known = false;
-    if ((cmp_op == spv::Op::OpSLessThan || cmp_op == spv::Op::OpULessThan) && step > 0 && start < bound) {
-        count = ceil_div(bound - start, step);
-        known = true;
-    } else if ((cmp_op == spv::Op::OpSLessThanEqual || cmp_op == spv::Op::OpULessThanEqual) && step > 0 && start <= bound) {
-        count = (bound - start) / step + 1;
-        known = true;
-    } else if ((cmp_op == spv::Op::OpSGreaterThan || cmp_op == spv::Op::OpUGreaterThan) && step < 0 && start > bound) {
-        count = ceil_div(start - bound, -step);
-        known = true;
-    } else if ((cmp_op == spv::Op::OpSGreaterThanEqual || cmp_op == spv::Op::OpUGreaterThanEqual) && step < 0 && start >= bound) {
-        count = (start - bound) / (-step) + 1;
-        known = true;
+    if (ivs.empty()) { return false; }
+
+    for (auto *exiting : exiting_blocks) {
+        auto *term = exiting->terminator();
+        if (term == nullptr || term->opcode() != spv::Op::OpBranchConditional || term->NumInOperands() < 3u) {
+            continue;
+        }
+        auto t_id = term->GetSingleWordInOperand(1);
+        auto f_id = term->GetSingleWordInOperand(2);
+        bool t_in = loop.IsInsideLoop(t_id);
+        bool f_in = loop.IsInsideLoop(f_id);
+        if (t_in == f_in) { continue; }
+        bool invert = !t_in;
+
+        auto cond_id = term->GetSingleWordInOperand(0);
+        auto *cond = def_use->GetDef(cond_id);
+        while (cond != nullptr && cond->opcode() == spv::Op::OpLogicalNot && cond->NumInOperands() >= 1u) {
+            invert = !invert;
+            cond = def_use->GetDef(cond->GetSingleWordInOperand(0));
+        }
+        if (cond == nullptr || cond->NumInOperands() < 2u) { continue; }
+        auto cmp_op = cond->opcode();
+        if (cmp_op != spv::Op::OpSLessThan && cmp_op != spv::Op::OpSLessThanEqual &&
+            cmp_op != spv::Op::OpSGreaterThan && cmp_op != spv::Op::OpSGreaterThanEqual &&
+            cmp_op != spv::Op::OpULessThan && cmp_op != spv::Op::OpULessThanEqual &&
+            cmp_op != spv::Op::OpUGreaterThan && cmp_op != spv::Op::OpUGreaterThanEqual &&
+            cmp_op != spv::Op::OpIEqual && cmp_op != spv::Op::OpINotEqual) {
+            continue;
+        }
+        auto a = cond->GetSingleWordInOperand(0);
+        auto b = cond->GetSingleWordInOperand(1);
+        for (const auto &iv : ivs) {
+            bool lhs_is_tested = false;
+            bool compared_is_next = false;
+            int64_t bound = 0;
+            if (a == iv.phi_id && get_int_const(context, b, bound)) {
+                lhs_is_tested = true;
+                compared_is_next = false;
+            } else if (b == iv.phi_id && get_int_const(context, a, bound)) {
+                lhs_is_tested = false;
+                compared_is_next = false;
+            } else if (a == iv.iv_next_id && get_int_const(context, b, bound)) {
+                lhs_is_tested = true;
+                compared_is_next = true;
+            } else if (b == iv.iv_next_id && get_int_const(context, a, bound)) {
+                lhs_is_tested = false;
+                compared_is_next = true;
+            } else {
+                continue;
+            }
+            auto norm_cmp = cmp_op;
+            if (!lhs_is_tested) { norm_cmp = swap_spv_cmp(norm_cmp); }
+            if (invert) { norm_cmp = invert_spv_cmp(norm_cmp); }
+            bool post_test = (exiting != header);
+            if (compute_spv_counted_trip(norm_cmp, iv.start, iv.step, bound,
+                                         post_test, compared_is_next, trip_out)) {
+                return true;
+            }
+        }
     }
-    if (!known) { return false; }
-    trip_out = static_cast<uint64_t>(std::max<int64_t>(0, count));
-    return true;
+    return false;
 }
 
 static void analyze_function(IRContext *context, spvtools::opt::Function &fn, FunctionCtx &ctx) noexcept {
@@ -706,9 +857,21 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
             loops.push_back(rec);
         }
     }
-    std::unordered_set<uint32_t> loop_headers;
+    std::unordered_set<uint32_t> loop_control_blocks;
     for (auto &rec : loops) {
-        if (auto *header = rec.loop->GetHeaderBlock()) { loop_headers.insert(header->id()); }
+        if (auto *header = rec.loop->GetHeaderBlock()) { loop_control_blocks.insert(header->id()); }
+        for (auto bb_id : rec.loop->GetBlocks()) {
+            auto *bb = context->get_instr_block(bb_id);
+            if (bb == nullptr) { continue; }
+            auto *term = bb->terminator();
+            if (term != nullptr && term->opcode() == spv::Op::OpBranchConditional && term->NumInOperands() >= 3u) {
+                auto t_id = term->GetSingleWordInOperand(1);
+                auto f_id = term->GetSingleWordInOperand(2);
+                if (rec.loop->IsInsideLoop(t_id) != rec.loop->IsInsideLoop(f_id)) {
+                    loop_control_blocks.insert(bb_id);
+                }
+            }
+        }
     }
     // Loop depth and weight product per block.
     std::unordered_map<uint32_t, uint32_t> block_depth;
@@ -810,7 +973,7 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
         auto &s = succs[b];
         double factor = 1.0;
         auto ce = cond_edges.find(b);
-        if (ce != cond_edges.end() && !loop_headers.count(b)) { factor = ce->second.second; }
+        if (ce != cond_edges.end() && !loop_control_blocks.count(b)) { factor = ce->second.second; }
         for (auto to : s) {
             auto it_pos = rpo_pos.find(to);
             if (it_pos == rpo_pos.end() || it_pos->second <= rpo_pos[b]) { continue; }
