@@ -26,7 +26,8 @@ static void accumulate_xir_ops(AluCostBreakdown &alu,
 }
 
 static void fill_common_stage_fields(StageCostReport &stage,
-                                     const XirModuleCostMetrics &m) noexcept {
+                                     const XirModuleCostMetrics &m,
+                                     const CostTableWeights &weights) noexcept {
     stage.total_instructions = m.total_instructions;
     stage.total_basic_blocks = m.total_basic_blocks;
     stage.mem_ctrl.global_loads = m.global_loads;
@@ -90,7 +91,11 @@ static void fill_common_stage_fields(StageCostReport &stage,
         s.depth = l.depth;
         s.static_trip_count = l.static_trip_count;
         s.assumed_weight = l.assumed_weight;
-        s.body_alu_cycles = l.body_alu_cycles;
+        double weighted_body = 0.0;
+        for (uint32_t c = 0u; c < kXirOpClassCount; ++c) {
+            weighted_body += op_class_weight(weights, static_cast<AluOpClass>(c)) * l.body_op_static[c];
+        }
+        s.body_alu_cycles = weighted_body > 0.0 ? weighted_body : l.body_alu_cycles;
         s.peak_live_regs_32b = l.peak_live_regs_32b;
         s.invariant_op_count = l.invariant_op_count;
         stage.hot_loops.emplace_back(s);
@@ -133,7 +138,7 @@ StageCostReport make_xir_stage_report(luisa::string_view stage_name,
     stage.stage = luisa::string{stage_name};
     accumulate_xir_ops(stage.alu, metrics, weights);
     stage.alu.critical_path_cycles = metrics.critical_path_static_ops * weights.fp32_simple;
-    fill_common_stage_fields(stage, metrics);
+    fill_common_stage_fields(stage, metrics, weights);
     finalize_stage_cost_model(stage, weights);
     return stage;
 }

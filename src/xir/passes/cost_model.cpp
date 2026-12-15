@@ -251,10 +251,7 @@ static void classify_arithmetic(const ArithmeticInst *inst, bool fast_math, Emit
             emit(kClassInt32Simple, lanes);
             break;
         case ArithmeticOp::SELECT:
-        case ArithmeticOp::CLAMP:
         case ArithmeticOp::SATURATE:
-        case ArithmeticOp::LERP:
-        case ArithmeticOp::SMOOTHSTEP:
         case ArithmeticOp::STEP:
         case ArithmeticOp::ABS:
         case ArithmeticOp::MIN:
@@ -269,6 +266,19 @@ static void classify_arithmetic(const ArithmeticInst *inst, bool fast_math, Emit
         case ArithmeticOp::ISINF:
         case ArithmeticOp::ISNAN:
             simple(lanes);
+            break;
+        case ArithmeticOp::CLAMP:
+            simple(lanes * 2.0);
+            break;
+        case ArithmeticOp::LERP:
+            simple(lanes);
+            fma(lanes);
+            break;
+        case ArithmeticOp::SMOOTHSTEP:
+            // t = clamp((x - e0) / (e1 - e0), 0, 1); t * t * (3 - 2 * t)
+            simple(lanes * 4.0);
+            fma(lanes);
+            div(lanes);
             break;
         case ArithmeticOp::CLZ:
         case ArithmeticOp::CTZ:
@@ -327,17 +337,50 @@ static void classify_arithmetic(const ArithmeticInst *inst, bool fast_math, Emit
         case ArithmeticOp::CROSS:
             simple(type_lanes(operand_type) * 3.0);
             break;
-        case ArithmeticOp::LENGTH:
-        case ArithmeticOp::LENGTH_SQUARED:
-        case ArithmeticOp::NORMALIZE:
-        case ArithmeticOp::FACEFORWARD:
-        case ArithmeticOp::REFLECT:
+        case ArithmeticOp::LENGTH_SQUARED: {
+            double w = std::max(1.0, type_lanes(operand_type));
+            simple(1.0);
+            if (w > 1.0) { fma(w - 1.0); }
+            break;
+        }
+        case ArithmeticOp::LENGTH: {
+            double w = std::max(1.0, type_lanes(operand_type));
+            simple(1.0);
+            if (w > 1.0) { fma(w - 1.0); }
+            sfu(1.0);
+            break;
+        }
+        case ArithmeticOp::NORMALIZE: {
+            double w = std::max(1.0, type_lanes(operand_type));
+            simple(1.0);
+            if (w > 1.0) { fma(w - 1.0); }
+            sfu(1.0);
+            simple(w);
+            break;
+        }
+        case ArithmeticOp::FACEFORWARD: {
+            double w = std::max(1.0, type_lanes(operand_type));
+            simple(1.0);
+            if (w > 1.0) { fma(w - 1.0); }
+            simple(w);
+            break;
+        }
+        case ArithmeticOp::REFLECT: {
+            double w = std::max(1.0, type_lanes(operand_type));
+            simple(1.0);
+            if (w > 1.0) { fma(w - 1.0); }
+            simple(1.0);
+            fma(w);
+            break;
+        }
         case ArithmeticOp::REDUCE_SUM:
         case ArithmeticOp::REDUCE_PRODUCT:
         case ArithmeticOp::REDUCE_MIN:
-        case ArithmeticOp::REDUCE_MAX:
-            simple(std::max(1.0, lanes));
+        case ArithmeticOp::REDUCE_MAX: {
+            double w = type_lanes(operand_type);
+            simple(std::max(1.0, w - 1.0));
             break;
+        }
         case ArithmeticOp::OUTER_PRODUCT:
             simple(lanes > 1.0 ? lanes : result_lanes);
             break;
@@ -363,9 +406,22 @@ static void classify_arithmetic(const ArithmeticInst *inst, bool fast_math, Emit
             fma(l);
             break;
         }
-        case ArithmeticOp::MATRIX_DETERMINANT:
-            simple(std::max(1.0, lanes));
+        case ArithmeticOp::MATRIX_DETERMINANT: {
+            auto dim = operand_type != nullptr && operand_type->is_matrix() ?
+                           operand_type->dimension() :
+                           2u;
+            if (dim <= 2u) {
+                simple(1.0);
+                fma(1.0);
+            } else if (dim == 3u) {
+                simple(5.0);
+                fma(9.0);
+            } else {
+                simple(12.0);
+                fma(28.0);
+            }
             break;
+        }
         case ArithmeticOp::MATRIX_INVERSE:
             compound(std::max(1.0, lanes));
             break;
@@ -1331,6 +1387,8 @@ static void analyze_function(FunctionDefinition *def,
     }
     luisa::vector<uint32_t> block_peak(rpo.size(), 0u);
     luisa::vector<double> block_alu_cycles(rpo.size(), 0.0);
+    luisa::vector<std::array<double, kXirOpClassCount>> block_op_static(rpo.size());
+    for (auto &hist : block_op_static) { hist.fill(0.0); }
     luisa::vector<uint32_t> block_invariant_count(rpo.size(), 0u);
     luisa::vector<uint32_t> loop_phi_max(loops.size(), 0u);
     for (auto li = 0u; li < loops.size(); ++li) {
@@ -1405,6 +1463,7 @@ static void analyze_function(FunctionDefinition *def,
                     else { metrics.op_divergent[cls] += lanes * weight; }
                     double c = baseline_weight(cls) * lanes;
                     block_alu_cycles[bi] += c;
+                    block_op_static[bi][cls] += lanes;
                     inst_weighted_cost += c;
                 });
             } else if (inst->isa<CastInst>()) {
@@ -1422,6 +1481,7 @@ static void analyze_function(FunctionDefinition *def,
                     else { metrics.op_divergent[cls] += lanes * weight; }
                     double c = baseline_weight(cls) * lanes;
                     block_alu_cycles[bi] += c;
+                    block_op_static[bi][cls] += lanes;
                     inst_weighted_cost += c;
                 });
             }
@@ -1805,6 +1865,9 @@ static void analyze_function(FunctionDefinition *def,
         for (auto bi : loop.block_indices) {
             if (bi >= block_alu_cycles.size()) { continue; }
             body += block_alu_cycles[bi];
+            for (uint32_t c = 0u; c < kXirOpClassCount; ++c) {
+                summary.body_op_static[c] += block_op_static[bi][c];
+            }
             peak = std::max(peak, block_peak[bi]);
             inv += block_invariant_count[bi];
         }

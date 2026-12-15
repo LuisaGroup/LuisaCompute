@@ -60,6 +60,7 @@ struct XirLoopCostSummary {
     uint64_t static_trip_count{0};
     double assumed_weight{1.0};
     double body_alu_cycles{0.0};
+    double body_op_static[kXirOpClassCount]{};
     uint32_t peak_live_regs_32b{0};
     uint32_t invariant_op_count{0};
 };
