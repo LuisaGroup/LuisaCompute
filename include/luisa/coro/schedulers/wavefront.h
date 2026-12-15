@@ -129,6 +129,16 @@ struct WavefrontCoroSchedulerConfig {
     // Repack a sparse resume range when its live fraction falls below 1/divisor.
     // Zero uses the standard drain-tail compaction policy.
     uint resume_compaction_divisor = 0u;
+    // Continuations that perform fused tile-local 64-bucket shared-memory
+    // micro-reordering inside gather_selected using exported 'coro_hit_inst'
+    // (zero global radix sort, zero extra kernel launch, L2-window coalesced).
+    luisa::vector<luisa::string> block_local_sort_continuations;
+    // Optional GPU LUT mapping raw exported uint key -> 6-bit bucket [0..63].
+    // When null, hashes the raw uint key directly into 64 buckets.
+    const Buffer<uint> *block_local_sort_key_lut{nullptr};
+    // Number of frame slots per CUDA thread block in gather_selected_sorted
+    // (multiple of 1024 in [1024, 32768]; 0 defaults to 4096).
+    uint block_local_sort_tile_slots{0u};
 };
 
 /// Host-observed work executed by one coroutine graph node during the most
@@ -338,6 +348,8 @@ private:
     Shader1D<uint, Buffer<uint>, Buffer<uint>, uint> _gather_shader;
     Shader1D<uint, Buffer<uint>, Buffer<uint>, uint, uint, uint>
         _gather_selected_shader;
+    Shader1D<uint, Buffer<uint>, Buffer<uint>, uint, uint, uint>
+        _gather_selected_sorted_shader;
     Shader1D<uint, Buffer<uint>, Buffer<uint>, uint, uint, uint, uint> _compact_shader;
     Shader1D<uint> _init_identity_shader;
     Buffer<uint> _resume_index;
@@ -357,6 +369,7 @@ private:
     luisa::vector<uint> _host_count;
     luisa::vector<uint> _host_offset;
     luisa::vector<bool> _have_hint;
+    luisa::vector<bool> _block_local_sort_at;
     luisa::vector<bool> _refill_at;
     luisa::vector<bool> _collect_at;
     luisa::vector<bool> _is_terminal_continuation;
@@ -400,6 +413,7 @@ private:
     uint _identity_initialized_count{0u};
     uint _deterministic_entry_target{0u};
     bool _has_hint_sort{false};
+    bool _has_block_local_sort{false};
     bool _gather_selected_4x{false};
     bool _tail_unroll_supported{false};
     bool _has_dispatched{false};
@@ -918,6 +932,7 @@ private:
         _host_count.resize(_total_token_count);
         _host_offset.resize(_total_token_count);
         _have_hint.resize(_queue_count, false);
+        _block_local_sort_at.resize(_queue_count, false);
         _refill_at.resize(_queue_count, false);
         _collect_at.resize(_queue_count, false);
         _is_terminal_continuation.assign(nc, false);
@@ -972,14 +987,39 @@ private:
             }
         }
         _config.hint_fields = std::move(valid_hint_fields);
+        size_t block_sort_shade_field = static_cast<size_t>(-1);
+        for (auto &name : _config.block_local_sort_continuations) {
+            if (auto node = coro.graph().node_by_name(name)) {
+                if (node->index != 0u && node->index < nc) {
+                    auto f = _find_frame_field_index(coro.frame(), "coro_hit_inst");
+                    if (f != static_cast<size_t>(-1) &&
+                        coro.frame().frame_field_type(f) == Type::of<uint>()) {
+                        block_sort_shade_field = f;
+                        _block_local_sort_at[node->index] = true;
+                        _has_block_local_sort = true;
+                    }
+                }
+            }
+        }
+        if (device.compute_warp_size() != 32u || !_config.incremental_continuation_counts) {
+            std::fill(_block_local_sort_at.begin(), _block_local_sort_at.end(), false);
+            _has_block_local_sort = false;
+            block_sort_shade_field = static_cast<size_t>(-1);
+        }
+        if (_config.block_local_sort_tile_slots == 0u) {
+            _config.block_local_sort_tile_slots = 4096u;
+        } else {
+            const uint clamped = std::clamp(_config.block_local_sort_tile_slots, 1024u, 32768u);
+            _config.block_local_sort_tile_slots = (clamped + 1023u) & ~1023u;
+        }
         if (auto hint_count = _valid_hint_field_count(); hint_count != 0u) {
             _hint_field_index = _find_frame_field_index(coro.frame(), "coro_hint");
             if (_hint_field_index == static_cast<size_t>(-1)) {
-                LUISA_WARNING("WavefrontCoroSchedulerConfig::hint_fields requires a uint frame value explicitly exported as 'coro_hint'; hint sorting is disabled.");
+                LUISA_WARNING("WavefrontCoroSchedulerConfig hint requires a uint frame value explicitly exported as 'coro_hint'; disabled.");
                 std::fill(_have_hint.begin(), _have_hint.end(), false);
                 _config.hint_fields.clear();
             } else if (coro.frame().frame_field_type(_hint_field_index) != Type::of<uint>()) {
-                LUISA_WARNING("Coroutine frame export 'coro_hint' must be uint; hint sorting is disabled.");
+                LUISA_WARNING("Coroutine frame export 'coro_hint' must be uint; disabled.");
                 std::fill(_have_hint.begin(), _have_hint.end(), false);
                 _config.hint_fields.clear();
             }
@@ -1167,7 +1207,7 @@ private:
         const auto backend_name = device.backend_name();
         const auto tail_unroll_supported =
             fuse_continuation_counts &&
-            (backend_name == "dx" || backend_name == "vk" || backend_name == "metal");
+            (backend_name == "cuda" || backend_name == "dx" || backend_name == "vk" || backend_name == "metal");
         _tail_unroll_supported = tail_unroll_supported;
         // Incremental queue counts are scheduler-owned state. For
         // every nonterminal continuation t, C[t] is the cardinality of the
@@ -1883,6 +1923,216 @@ private:
                     detail::coro_scheduler_shader_option(
                         _config.shader_option, "wavefront_gather_selected"),
                     "wavefront_gather_selected");
+                if (_has_block_local_sort &&
+                    block_sort_shade_field != static_cast<size_t>(-1)) {
+                    const uint tile_sort_slots = _config.block_local_sort_tile_slots;
+                    const uint tile_sort_iters = tile_sort_slots / 256u;
+                    const bool force_two_pass = [] {
+                        const auto *text = std::getenv("SMARAY_CORO_TILE_SORT_2PASS");
+                        return text != nullptr && *text != '\0' && std::string_view{text} != "0";
+                    }();
+                    const bool use_one_pass = !force_two_pass && tile_sort_iters <= 32u;
+                    const Buffer<uint> *key_lut = _config.block_local_sort_key_lut;
+                    const bool has_lut = key_lut != nullptr && static_cast<bool>(*key_lut);
+                    const uint lut_size = has_lut ? static_cast<uint>(key_lut->size()) : 0u;
+                    LUISA_INFO("Wavefront tile-per-block SMEM micro-scheduler compiled: slots={} pass={} field={} lut={}.",
+                               tile_sort_slots, use_one_pass ? 1u : 2u,
+                               static_cast<int>(block_sort_shade_field), lut_size);
+                    Kernel1D gather_selected_sorted_kernel =
+                        [frame_buffer, layout = _frame_layout,
+                         soa = _config.global_memory_soa,
+                         read_scheduler_token,
+                         tile_sort_slots, tile_sort_iters, use_one_pass,
+                         shade_field = block_sort_shade_field,
+                         key_lut, has_lut, lut_size](
+                            UInt frame_capacity, BufferUInt index,
+                            BufferUInt write_count, UInt count_slot, UInt selected, UInt n) noexcept {
+                            set_block_size(256u);
+                            set_warp_size(32u);
+                            Shared<uint> hist{64u};
+                            Shared<uint> block_base{1u};
+                            Shared<uint> block_meta{5u}; // [0]=s0, [1]=m0, [2]=s1, [3]=m1, [4]=hom_cursor
+                            auto frame_buf = Expr<ByteBuffer>{*frame_buffer};
+                            $if(dispatch_x() == 0u) { write_count.write(count_slot ^ 1u, 0u); };
+                            auto tid = thread_x();
+                            auto lane_id = tid & 31u;
+                            $if(tid < 64u) { hist[tid] = 0u; };
+                            $if(tid == 0u) { block_meta[4u] = 0u; };
+                            sync_block();
+                            auto read_bucket_key = [&](const UInt &slot_idx) noexcept -> UInt {
+                                auto inst = coro_frame_read_field<uint>(
+                                    frame_buf, slot_idx, frame_capacity, layout, soa, shade_field);
+                                if (has_lut) {
+                                    auto lut_buf = Expr<Buffer<uint>>{*key_lut};
+                                    auto mapped = def(0u);
+                                    $if(inst < lut_size) {
+                                        mapped = min(lut_buf.read(inst), 63u);
+                                    } $else {
+                                        mapped = (inst * 2654435761u) >> 26u;
+                                    };
+                                    return mapped;
+                                }
+                                return def((inst * 2654435761u) >> 26u);
+                            };
+                            auto block_start = block_x() * tile_sort_slots;
+                            if (use_one_pass) {
+                                // 1-pass packed-register Tile-per-Block 64-bucket counting sort:
+                                // Reads token, hit.inst, and LUT ONCE; packs (key << 16 | rank)
+                                // into 1 uint register per slot (4/8/16/32 regs) with 0xFFFFFFFF = inactive.
+                                luisa::vector<UInt> packed;
+                                packed.reserve(tile_sort_iters);
+                                for (uint s = 0u; s < tile_sort_iters; ++s) {
+                                    packed.emplace_back(0xFFFFFFFFu);
+                                    auto idx = block_start + s * 256u + tid;
+                                    $if(idx < n) {
+                                        $if(read_scheduler_token(idx, frame_buf, frame_capacity) == selected) {
+                                            auto k = read_bucket_key(idx);
+                                            auto r = hist.atomic(k).fetch_add(1u);
+                                            packed[s] = (k << 16u) | r;
+                                        };
+                                    };
+                                }
+                                sync_block();
+                                $if(tid < 32u) {
+                                    auto hc = hist[tid];
+                                    auto hp = warp_prefix_sum(hc);
+                                    auto hs0 = warp_active_sum(hc);
+                                    auto hm0 = warp_active_max(hc);
+                                    hist[tid] = hp;
+                                    $if(tid == 0u) {
+                                        block_meta[0u] = hs0;
+                                        block_meta[1u] = hm0;
+                                    };
+                                } $elif(tid < 64u) {
+                                    auto hc = hist[tid];
+                                    auto hp = warp_prefix_sum(hc);
+                                    auto hs1 = warp_active_sum(hc);
+                                    auto hm1 = warp_active_max(hc);
+                                    hist[tid] = hp;
+                                    $if(tid == 32u) {
+                                        block_meta[2u] = hs1;
+                                        block_meta[3u] = hm1;
+                                    };
+                                };
+                                sync_block();
+                                auto total = block_meta[0u] + block_meta[2u];
+                                $if(total == 0u) { $return(); };
+                                $if((tid >= 32u) & (tid < 64u)) {
+                                    hist[tid] = hist[tid] + block_meta[0u];
+                                } $elif(tid == 0u) {
+                                    block_base[0u] = write_count.atomic(count_slot).fetch_add(total);
+                                };
+                                sync_block();
+                                auto base_out = block_base[0u];
+                                auto max_bucket = max(block_meta[1u], block_meta[3u]);
+                                auto homogeneous = (max_bucket * 8u >= total * 7u);
+                                $if(homogeneous) {
+                                    for (uint s = 0u; s < tile_sort_iters; ++s) {
+                                        auto act = packed[s] != 0xFFFFFFFFu;
+                                        auto p = warp_prefix_count_bits(act);
+                                        auto wc = warp_active_count_bits(act);
+                                        auto wbase = def(0u);
+                                        $if((lane_id == 0u) & (wc != 0u)) {
+                                            wbase = block_meta.atomic(4u).fetch_add(wc);
+                                        };
+                                        wbase = warp_read_lane(wbase, 0u);
+                                        $if(act) {
+                                            index.write(base_out + wbase + p, block_start + s * 256u + tid);
+                                        };
+                                    }
+                                } $else {
+                                    for (uint s = 0u; s < tile_sort_iters; ++s) {
+                                        auto pk = packed[s];
+                                        $if(pk != 0xFFFFFFFFu) {
+                                            auto k = pk >> 16u;
+                                            auto r = pk & 0xFFFFu;
+                                            index.write(base_out + hist[k] + r, block_start + s * 256u + tid);
+                                        };
+                                    }
+                                };
+                            } else {
+                                // 2-pass L2-resident Tile-per-Block 64-bucket counting sort.
+                                $for(step, tile_sort_iters) {
+                                    auto idx = block_start + step * 256u + tid;
+                                    $if(idx < n) {
+                                        $if(read_scheduler_token(idx, frame_buf, frame_capacity) == selected) {
+                                            auto k = read_bucket_key(idx);
+                                            hist.atomic(k).fetch_add(1u);
+                                        };
+                                    };
+                                };
+                                sync_block();
+                                $if(tid < 32u) {
+                                    auto hc = hist[tid];
+                                    auto hp = warp_prefix_sum(hc);
+                                    auto hs0 = warp_active_sum(hc);
+                                    auto hm0 = warp_active_max(hc);
+                                    hist[tid] = hp;
+                                    $if(tid == 0u) {
+                                        block_meta[0u] = hs0;
+                                        block_meta[1u] = hm0;
+                                    };
+                                } $elif(tid < 64u) {
+                                    auto hc = hist[tid];
+                                    auto hp = warp_prefix_sum(hc);
+                                    auto hs1 = warp_active_sum(hc);
+                                    auto hm1 = warp_active_max(hc);
+                                    hist[tid] = hp;
+                                    $if(tid == 32u) {
+                                        block_meta[2u] = hs1;
+                                        block_meta[3u] = hm1;
+                                    };
+                                };
+                                sync_block();
+                                auto total = block_meta[0u] + block_meta[2u];
+                                $if(total == 0u) { $return(); };
+                                $if((tid >= 32u) & (tid < 64u)) {
+                                    hist[tid] = hist[tid] + block_meta[0u];
+                                } $elif(tid == 0u) {
+                                    block_base[0u] = write_count.atomic(count_slot).fetch_add(total);
+                                };
+                                sync_block();
+                                auto base_out = block_base[0u];
+                                auto max_bucket = max(block_meta[1u], block_meta[3u]);
+                                auto homogeneous = (max_bucket * 8u >= total * 7u);
+                                $if(homogeneous) {
+                                    $for(step, tile_sort_iters) {
+                                        auto idx = block_start + step * 256u + tid;
+                                        auto active = def(false);
+                                        $if(idx < n) {
+                                            active = read_scheduler_token(idx, frame_buf, frame_capacity) == selected;
+                                        };
+                                        auto p = warp_prefix_count_bits(active);
+                                        auto wc = warp_active_count_bits(active);
+                                        auto wbase = def(0u);
+                                        $if((lane_id == 0u) & (wc != 0u)) {
+                                            wbase = block_meta.atomic(4u).fetch_add(wc);
+                                        };
+                                        wbase = warp_read_lane(wbase, 0u);
+                                        $if(active) {
+                                            index.write(base_out + wbase + p, idx);
+                                        };
+                                    };
+                                } $else {
+                                    $for(step, tile_sort_iters) {
+                                        auto idx = block_start + step * 256u + tid;
+                                        $if(idx < n) {
+                                            $if(read_scheduler_token(idx, frame_buf, frame_capacity) == selected) {
+                                                auto k = read_bucket_key(idx);
+                                                auto dst = hist.atomic(k).fetch_add(1u);
+                                                index.write(base_out + dst, idx);
+                                            };
+                                        };
+                                    };
+                                };
+                            }
+                        };
+                    enqueue_compile(
+                        _gather_selected_sorted_shader, std::move(gather_selected_sorted_kernel),
+                        detail::coro_scheduler_shader_option(
+                            _config.shader_option, "wavefront_gather_selected_sorted"),
+                        "wavefront_gather_selected_sorted");
+                }
             } else {
                 Kernel1D gather_selected_kernel =
                     [frame_buffer, layout = _frame_layout,
@@ -2889,6 +3139,11 @@ private:
             if (end == v || *end != '\0') { return default_val; }
             return static_cast<uint>(parsed);
         };
+        const uint pingpong_chain_steps = parse_uint_env(
+            "LUISA_CORO_WAVEFRONT_PINGPONG_CHAIN",
+            (_device != nullptr && _device->backend_name() == "cuda" && nc <= 3u) ? 3u : 0u);
+        const bool pingpong_chain_allow_split = parse_bool_env(
+            "LUISA_CORO_WAVEFRONT_PINGPONG_CHAIN_ALL", false);
         const uint batch_min_count_override = parse_uint_env(
             "LUISA_CORO_WAVEFRONT_BATCH_MIN_COUNT", 0u);
         bool tail_unroll_threshold_set = false;
@@ -2902,8 +3157,10 @@ private:
                 tail_unroll_threshold_env = static_cast<uint>(parsed);
             }
         }
+        const uint default_tail_threshold =
+            (_device != nullptr && _device->backend_name() == "cuda") ? 0u : 2048u;
         const uint tail_unroll_threshold =
-            tail_unroll_threshold_set ? tail_unroll_threshold_env : 2048u;
+            tail_unroll_threshold_set ? tail_unroll_threshold_env : default_tail_threshold;
         uint effective_tail_threshold = tail_unroll_threshold;
         const uint tail_unroll_rounds_override = parse_uint_env(
             "LUISA_CORO_WAVEFRONT_TAIL_UNROLL_ROUNDS", 0u);
@@ -3271,7 +3528,9 @@ private:
                     }
                 }
             } else if (count == cur_scan_count &&
-                       !(_has_hint_sort && q < _have_hint.size() && _have_hint[q])) {
+                       !(_has_hint_sort && q < _have_hint.size() && _have_hint[q]) &&
+                       (!(_has_block_local_sort && q < _block_local_sort_at.size() && _block_local_sort_at[q]) ||
+                        (iteration_count == 0u && q == _deterministic_entry_target))) {
                 if (_identity_initialized_count < _config.thread_count) {
                     pending_commands << _init_identity_shader(_config.thread_count)
                                             .dispatch(_config.thread_count);
@@ -3285,11 +3544,27 @@ private:
                 auto gather_threads = _gather_selected_4x ?
                                           ((cur_scan_count + 1023u) / 1024u) * 256u :
                                           cur_scan_count;
-                pending_commands << _gather_selected_shader(
-                                        _config.thread_count, _resume_index,
-                                        _global_buffer, count_slot,
-                                        static_cast<uint>(q), cur_scan_count)
-                                        .dispatch(gather_threads);
+                const bool use_block_local_sorted =
+                    _has_block_local_sort && _gather_selected_sorted_shader &&
+                    q < _block_local_sort_at.size() &&
+                    _block_local_sort_at[q] &&
+                    count >= 256u;
+                if (use_block_local_sorted) {
+                    const uint sorted_slots = _config.block_local_sort_tile_slots;
+                    const auto sorted_threads =
+                        ((cur_scan_count + sorted_slots - 1u) / sorted_slots) * 256u;
+                    pending_commands << _gather_selected_sorted_shader(
+                                            _config.thread_count, _resume_index,
+                                            _global_buffer, count_slot,
+                                            static_cast<uint>(q), cur_scan_count)
+                                            .dispatch(sorted_threads);
+                } else {
+                    pending_commands << _gather_selected_shader(
+                                            _config.thread_count, _resume_index,
+                                            _global_buffer, count_slot,
+                                            static_cast<uint>(q), cur_scan_count)
+                                            .dispatch(gather_threads);
+                }
                 if (verify_queues) {
                     uint gathered_count = 0u;
                     pending_commands << _global_buffer.view()
@@ -3696,11 +3971,27 @@ private:
                     auto gather_threads = _gather_selected_4x ?
                                               ((cur_scan_count + 1023u) / 1024u) * 256u :
                                               cur_scan_count;
-                    pending_commands << _gather_selected_shader(
-                                            _config.thread_count, _resume_index,
-                                            _global_buffer, count_slot,
-                                            static_cast<uint>(q), cur_scan_count)
-                                            .dispatch(gather_threads);
+                    const bool use_block_local_sorted =
+                        _has_block_local_sort && _gather_selected_sorted_shader &&
+                        q < _block_local_sort_at.size() &&
+                        _block_local_sort_at[q] &&
+                        count >= 256u;
+                    if (use_block_local_sorted) {
+                        const uint sorted_slots = _config.block_local_sort_tile_slots;
+                        const auto sorted_threads =
+                            ((cur_scan_count + sorted_slots - 1u) / sorted_slots) * 256u;
+                        pending_commands << _gather_selected_sorted_shader(
+                                                _config.thread_count, _resume_index,
+                                                _global_buffer, count_slot,
+                                                static_cast<uint>(q), cur_scan_count)
+                                                .dispatch(sorted_threads);
+                    } else {
+                        pending_commands << _gather_selected_shader(
+                                                _config.thread_count, _resume_index,
+                                                _global_buffer, count_slot,
+                                                static_cast<uint>(q), cur_scan_count)
+                                                .dispatch(gather_threads);
+                    }
                     gather_scan_count += cur_scan_count;
                     return _resume_index.view().subview(0u, count);
                 }
@@ -5490,6 +5781,154 @@ private:
                                         _last_dispatch_stats.continuations[f.queue_index].dispatch_count++;
                                     }
                                 }
+                            } else if (pingpong_chain_steps > 0u) {
+                                // General zero-sync GPU-counted multi-bounce chaining:
+                                // after `batch` executes, chain up to `pingpong_chain_steps`
+                                // dominant successor continuations without returning to the host.
+                                const uint max_active_bound = std::min(scan_count, active_count);
+                                luisa::vector<uint> q_bound(nc, 0u);
+                                for (size_t q = 1u; q < nc; ++q) {
+                                    q_bound[q] = _host_count[q];
+                                }
+                                for (const size_t bq : batch) {
+                                    if (bq < nc) { q_bound[bq] = 0u; }
+                                }
+                                luisa::vector<uint> fed_by_prev(nc, 0u);
+                                for (const size_t bq : batch) {
+                                    const size_t bcont = _queue_continuation[bq];
+                                    if (bcont < cont_dst_queues.size()) {
+                                        const bool single_target =
+                                            pingpong_chain_allow_split || cont_dst_queues[bcont].size() == 1u;
+                                        for (const size_t dst : cont_dst_queues[bcont]) {
+                                            if (dst >= 1u && dst < nc) {
+                                                const uint add = _host_count[bq];
+                                                q_bound[dst] = static_cast<uint>(std::min<uint64_t>(
+                                                    max_active_bound,
+                                                    static_cast<uint64_t>(q_bound[dst]) + add));
+                                                if (single_target) {
+                                                    fed_by_prev[dst] = static_cast<uint>(std::min<uint64_t>(
+                                                        max_active_bound,
+                                                        static_cast<uint64_t>(fed_by_prev[dst]) + add));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                const auto gather_threads =
+                                    _gather_selected_4x ?
+                                        ((scan_count + 1023u) / 1024u) * 256u :
+                                        scan_count;
+                                for (uint chain_step = 0u; chain_step < pingpong_chain_steps; ++chain_step) {
+                                    size_t best_fq = nc;
+                                    uint best_bound = 0u;
+                                    uint best_fed = 0u;
+                                    for (size_t fq = 1u; fq < nc; ++fq) {
+                                        if (fed_by_prev[fq] == 0u) { continue; }
+                                        if (!_resume_kernels[fq]) { continue; }
+                                        if (fq < _queue_deferred.size() && _queue_deferred[fq] != 0u) { continue; }
+                                        if (_has_hint_sort && fq < _have_hint.size() && _have_hint[fq]) { continue; }
+                                        if (logical_members[fq] > 1u ||
+                                            (logical_members[fq] == 1u && _host_count[fq] == 0u)) {
+                                            continue;
+                                        }
+                                        const uint cand_bound = q_bound[fq];
+                                        if (cand_bound < 2048u) { continue; }
+                                        bool aux_ok = true;
+                                        for (size_t a = 0u; a < num_aux; ++a) {
+                                            auto &reg = _auxiliary_work[a];
+                                            const uint64_t b =
+                                                fq < reg.max_emitted_per_continuation.size() ?
+                                                    reg.max_emitted_per_continuation[fq] : 0ull;
+                                            if (b == 0u) { continue; }
+                                            const uint64_t req = static_cast<uint64_t>(cand_bound) * b;
+                                            if (req > rem_cap[a]) {
+                                                aux_ok = false;
+                                                break;
+                                            }
+                                            if (aux_prepared[a] == 0u) {
+                                                const auto avail = ensure_aux_prepared(a);
+                                                rem_avail[a] = avail >= batch_req[a] ? avail - batch_req[a] : 0ull;
+                                            }
+                                            if (req > rem_avail[a]) {
+                                                aux_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if (!aux_ok) { continue; }
+                                        if (fed_by_prev[fq] > best_fed ||
+                                            (fed_by_prev[fq] == best_fed && cand_bound > best_bound)) {
+                                            best_fq = fq;
+                                            best_bound = cand_bound;
+                                            best_fed = fed_by_prev[fq];
+                                        }
+                                    }
+                                    if (best_fq >= nc) { break; }
+                                    for (size_t a = 0u; a < num_aux; ++a) {
+                                        const auto &reg = _auxiliary_work[a];
+                                        const uint64_t b =
+                                            best_fq < reg.max_emitted_per_continuation.size() ?
+                                                reg.max_emitted_per_continuation[best_fq] : 0ull;
+                                        if (b == 0u) { continue; }
+                                        const uint64_t req = static_cast<uint64_t>(best_bound) * b;
+                                        reg.work->encode_prepare_for_producer(
+                                            stream, pending_commands, static_cast<uint>(req));
+                                        aux_counts_dirty[a] = 1u;
+                                        rem_cap[a] -= req;
+                                        rem_avail[a] -= req;
+                                        batch_req[a] += req;
+                                    }
+                                    const auto count_slot = global_count_slot;
+                                    global_count_slot ^= 1u;
+                                    const bool use_block_local_sorted =
+                                        _has_block_local_sort && _gather_selected_sorted_shader &&
+                                        best_fq < _block_local_sort_at.size() &&
+                                        _block_local_sort_at[best_fq];
+                                    if (use_block_local_sorted) {
+                                        const uint sorted_slots = _config.block_local_sort_tile_slots;
+                                        const auto sorted_threads =
+                                            ((scan_count + sorted_slots - 1u) / sorted_slots) * 256u;
+                                        pending_commands << _gather_selected_sorted_shader(
+                                                                _config.thread_count, _resume_index,
+                                                                _global_buffer, count_slot,
+                                                                static_cast<uint>(best_fq), scan_count)
+                                                                .dispatch(sorted_threads);
+                                    } else {
+                                        pending_commands << _gather_selected_shader(
+                                                                _config.thread_count, _resume_index,
+                                                                _global_buffer, count_slot,
+                                                                static_cast<uint>(best_fq), scan_count)
+                                                                .dispatch(gather_threads);
+                                    }
+                                    gather_scan_count += scan_count;
+                                    pending_commands << _resume_kernels[best_fq](
+                                                            _config.thread_count,
+                                                            _resume_index.view(),
+                                                            0u, 0x80000000u | count_slot,
+                                                            static_cast<uint>(best_fq), args...)
+                                                            .dispatch(best_bound);
+                                    ++continuation_dispatch_seq;
+                                    if (report_stats) {
+                                        _last_dispatch_stats.continuations[best_fq].dispatch_count++;
+                                    }
+                                    std::fill(fed_by_prev.begin(), fed_by_prev.end(), 0u);
+                                    q_bound[best_fq] = 0u;
+                                    if (best_fq < cont_dst_queues.size()) {
+                                        const bool single_target =
+                                            pingpong_chain_allow_split || cont_dst_queues[best_fq].size() == 1u;
+                                        for (const size_t dst : cont_dst_queues[best_fq]) {
+                                            if (dst >= 1u && dst < nc) {
+                                                q_bound[dst] = static_cast<uint>(std::min<uint64_t>(
+                                                    max_active_bound,
+                                                    static_cast<uint64_t>(q_bound[dst]) + best_bound));
+                                                if (single_target) {
+                                                    fed_by_prev[dst] = static_cast<uint>(std::min<uint64_t>(
+                                                        max_active_bound,
+                                                        static_cast<uint64_t>(fed_by_prev[dst]) + best_bound));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         if (selected_auxiliary < num_aux &&
@@ -5566,7 +6005,9 @@ private:
                                 }
                             }
                         } else if (selected_count == scan_count &&
-                                   !(_has_hint_sort && selected < _have_hint.size() && _have_hint[selected])) {
+                                   !(_has_hint_sort && selected < _have_hint.size() && _have_hint[selected]) &&
+                                   (!(_has_block_local_sort && selected < _block_local_sort_at.size() && _block_local_sort_at[selected]) ||
+                                    (iteration_count == 0u && selected == _deterministic_entry_target))) {
                             if (_identity_initialized_count < _config.thread_count) {
                                 pending_commands << _init_identity_shader(_config.thread_count)
                                                         .dispatch(_config.thread_count);
@@ -5580,11 +6021,27 @@ private:
                             auto gather_threads = _gather_selected_4x ?
                                                       ((scan_count + 1023u) / 1024u) * 256u :
                                                       scan_count;
-                            pending_commands << _gather_selected_shader(
-                                                    _config.thread_count, _resume_index,
-                                                    _global_buffer, count_slot,
-                                                    static_cast<uint>(selected), scan_count)
-                                                    .dispatch(gather_threads);
+                            const bool use_block_local_sorted =
+                                _has_block_local_sort && _gather_selected_sorted_shader &&
+                                selected < _block_local_sort_at.size() &&
+                                _block_local_sort_at[selected] &&
+                                selected_count >= 256u;
+                            if (use_block_local_sorted) {
+                                const uint sorted_slots = _config.block_local_sort_tile_slots;
+                                const auto sorted_threads =
+                                    ((scan_count + sorted_slots - 1u) / sorted_slots) * 256u;
+                                pending_commands << _gather_selected_sorted_shader(
+                                                        _config.thread_count, _resume_index,
+                                                        _global_buffer, count_slot,
+                                                        static_cast<uint>(selected), scan_count)
+                                                        .dispatch(sorted_threads);
+                            } else {
+                                pending_commands << _gather_selected_shader(
+                                                        _config.thread_count, _resume_index,
+                                                        _global_buffer, count_slot,
+                                                        static_cast<uint>(selected), scan_count)
+                                                        .dispatch(gather_threads);
+                            }
                             if (verify_queues) {
                                 uint gathered_count = 0u;
                                 pending_commands << _global_buffer.view()
