@@ -1391,7 +1391,9 @@ static void analyze_function(FunctionDefinition *def,
         for (auto *inst : block->instructions()) {
             metrics.total_instructions += 1u;
 
-            // ALU classification.
+            // ALU classification & latency-weighted DAG critical path.
+            double inst_weighted_cost = 0.0;
+            bool is_bitcast = false;
             if (inst->isa<ArithmeticInst>()) {
                 auto *arith = static_cast<ArithmeticInst *>(inst);
                 classify_arithmetic(arith, options.enable_fast_math, [&](uint8_t cls, double lanes) noexcept {
@@ -1401,29 +1403,40 @@ static void analyze_function(FunctionDefinition *def,
                     metrics.op_dynamic[cls] += lanes * weight;
                     if (uniform) { metrics.op_uniform[cls] += lanes * weight; }
                     else { metrics.op_divergent[cls] += lanes * weight; }
-                    block_alu_cycles[bi] += baseline_weight(cls) * lanes;
-                    // Critical path chain.
-                    double dep = 0.0;
-                    for (auto i = 0u; i < arith->operand_count(); ++i) {
-                        auto *op = arith->operand(i);
-                        auto it = chain_costs.find(op);
-                        if (it != chain_costs.end()) { dep = std::max(dep, it->second); }
-                    }
-                    double at = dep + lanes;
-                    chain_costs[inst] = at;
-                    metrics.critical_path_static_ops = std::max(metrics.critical_path_static_ops, at);
+                    double c = baseline_weight(cls) * lanes;
+                    block_alu_cycles[bi] += c;
+                    inst_weighted_cost += c;
                 });
             } else if (inst->isa<CastInst>()) {
                 auto *cast = static_cast<CastInst *>(inst);
                 classify_cast(cast, [&](uint8_t cls, double lanes) noexcept {
-                    if (!(lanes > 0.0) || cls == kClassBitcast) { return; }
+                    if (cls == kClassBitcast) {
+                        is_bitcast = true;
+                        return;
+                    }
+                    if (!(lanes > 0.0)) { return; }
                     bool uniform = is_uniform_value(inst);
                     metrics.op_static[cls] += lanes;
                     metrics.op_dynamic[cls] += lanes * weight;
                     if (uniform) { metrics.op_uniform[cls] += lanes * weight; }
                     else { metrics.op_divergent[cls] += lanes * weight; }
-                    block_alu_cycles[bi] += baseline_weight(cls) * lanes;
+                    double c = baseline_weight(cls) * lanes;
+                    block_alu_cycles[bi] += c;
+                    inst_weighted_cost += c;
                 });
+            }
+            if (inst_weighted_cost > 0.0 || is_bitcast) {
+                double dep = 0.0;
+                for (auto i = 0u; i < inst->operand_count(); ++i) {
+                    auto *op = inst->operand(i);
+                    auto it = chain_costs.find(op);
+                    if (it != chain_costs.end()) { dep = std::max(dep, it->second); }
+                }
+                double at = dep + inst_weighted_cost;
+                if (at > 0.0) {
+                    chain_costs[inst] = at;
+                    metrics.critical_path_static_ops = std::max(metrics.critical_path_static_ops, at);
+                }
             }
 
             // Memory & control classification (static counts + loop/branch-weighted dynamic counts/bytes).

@@ -956,7 +956,9 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
                     auto it = chain_costs.find(I.getOperand(oi));
                     if (it != chain_costs.end()) { dep = std::max(dep, it->second); }
                 }
-                auto at = dep + l;
+                double self_cost = baseline_weight(cls) * l;
+                auto prev_it = chain_costs.find(&I);
+                double at = prev_it != chain_costs.end() ? (prev_it->second + self_cost) : (dep + self_cost);
                 chain_costs[&I] = at;
                 metrics.critical_path_static_ops = std::max(metrics.critical_path_static_ops, at);
             };

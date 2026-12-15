@@ -985,22 +985,28 @@ void analyze_function(
         }
     }
 
-    // Critical path (iterative SSA dependency relaxation, read-only).
+    // Critical path (acyclic SSA dependency relaxation, read-only).
+    // PHINodes break loop-carried back-edges so cyclic dependencies cannot
+    // amplify critical_path_cycles by the relaxation iteration count.
     llvm::DenseMap<const llvm::Instruction *, double> chain;
     chain.reserve(fn.getInstructionCount() * 2u + 1u);
     for (auto &block : fn) {
         for (auto &inst : block) {
-            chain[&inst] = inst_static_cost.lookup(&inst);
+            chain[&inst] = llvm::isa<llvm::PHINode>(&inst) ?
+                              0.0 :
+                              inst_static_cost.lookup(&inst);
         }
     }
     for (auto pass = 0u; pass < 32u; ++pass) {
         bool progress = false;
         for (auto &block : fn) {
             for (auto &inst : block) {
+                if (llvm::isa<llvm::PHINode>(&inst)) { continue; }
                 double best_operand = 0.0;
                 for (auto &op : inst.operands()) {
                     if (auto *op_inst =
                             llvm::dyn_cast<llvm::Instruction>(op.get())) {
+                        if (llvm::isa<llvm::PHINode>(op_inst)) { continue; }
                         best_operand = std::max(
                             best_operand, chain.lookup(op_inst));
                     }
