@@ -784,6 +784,42 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
         auto *BB = blocks[bi];
         metrics.total_basic_blocks += 1u;
         double weight = block_weight[bi];
+        auto mem_load = [&](uint64_t bytes) noexcept {
+            metrics.global_loads += 1u;
+            metrics.dynamic_global_loads += weight;
+            metrics.global_load_bytes += bytes;
+            metrics.dynamic_global_load_bytes += weight * static_cast<double>(bytes);
+        };
+        auto mem_store = [&](uint64_t bytes) noexcept {
+            metrics.global_stores += 1u;
+            metrics.dynamic_global_stores += weight;
+            metrics.global_store_bytes += bytes;
+            metrics.dynamic_global_store_bytes += weight * static_cast<double>(bytes);
+        };
+        auto shared_load = [&](uint64_t bytes) noexcept {
+            metrics.shared_loads += 1u;
+            metrics.dynamic_shared_loads += weight;
+            metrics.shared_load_bytes += bytes;
+            metrics.dynamic_shared_load_bytes += weight * static_cast<double>(bytes);
+        };
+        auto shared_store = [&](uint64_t bytes) noexcept {
+            metrics.shared_stores += 1u;
+            metrics.dynamic_shared_stores += weight;
+            metrics.shared_store_bytes += bytes;
+            metrics.dynamic_shared_store_bytes += weight * static_cast<double>(bytes);
+        };
+        auto local_load = [&](uint64_t bytes) noexcept {
+            metrics.local_alloca_loads += 1u;
+            metrics.dynamic_local_alloca_loads += weight;
+            metrics.local_alloca_load_bytes += bytes;
+            metrics.dynamic_local_alloca_load_bytes += weight * static_cast<double>(bytes);
+        };
+        auto local_store = [&](uint64_t bytes) noexcept {
+            metrics.local_alloca_stores += 1u;
+            metrics.dynamic_local_alloca_stores += weight;
+            metrics.local_alloca_store_bytes += bytes;
+            metrics.dynamic_local_alloca_store_bytes += weight * static_cast<double>(bytes);
+        };
         std::unordered_map<uint64_t, std::vector<const Instruction *>> seen_pure;
         for (auto &I : *BB) {
             metrics.total_instructions += 1u;
@@ -923,14 +959,23 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
                     case hlsl::OP::OpCode::BufferLoad:
                     case hlsl::OP::OpCode::RawBufferLoad:
                     case hlsl::OP::OpCode::CBufferLoad:
-                    case hlsl::OP::OpCode::CBufferLoadLegacy:
-                        metrics.global_loads += 1u;
-                        if (type_bytes(M, ret_type) >= 16u) { metrics.aligned_16_mem_ops += 1u; }
+                    case hlsl::OP::OpCode::CBufferLoadLegacy: {
+                        auto bytes = type_bytes(M, ret_type);
+                        mem_load(bytes);
+                        if (bytes >= 16u) { metrics.aligned_16_mem_ops += 1u; }
                         break;
+                    }
                     case hlsl::OP::OpCode::BufferStore:
-                    case hlsl::OP::OpCode::RawBufferStore:
-                        metrics.global_stores += 1u;
+                    case hlsl::OP::OpCode::RawBufferStore: {
+                        uint64_t bytes = 0u;
+                        if (CI != nullptr) {
+                            for (auto ai = 1u; ai < CI->getNumArgOperands(); ++ai) {
+                                bytes = std::max<uint64_t>(bytes, type_bytes(M, CI->getArgOperand(ai)->getType()));
+                            }
+                        }
+                        mem_store(bytes);
                         break;
+                    }
                     case hlsl::OP::OpCode::TextureLoad:
                     case hlsl::OP::OpCode::TextureStore:
                     case hlsl::OP::OpCode::Sample:
@@ -949,10 +994,12 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
                     case hlsl::OP::OpCode::RenderTargetGetSamplePosition:
                     case hlsl::OP::OpCode::Texture2DMSGetSamplePosition:
                         metrics.texture_ops += 1u;
+                        metrics.dynamic_texture_ops += weight;
                         break;
                     case hlsl::OP::OpCode::AtomicBinOp:
                     case hlsl::OP::OpCode::AtomicCompareExchange:
                         metrics.atomic_ops += 1u;
+                        metrics.dynamic_atomic_ops += weight;
                         break;
                     case hlsl::OP::OpCode::TraceRay:
                     case hlsl::OP::OpCode::AllocateRayQuery:
@@ -960,15 +1007,18 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
                     case hlsl::OP::OpCode::ReportHit:
                     case hlsl::OP::OpCode::CallShader:
                         metrics.ray_query_ops += 1u;
+                        metrics.dynamic_ray_query_ops += weight;
                         break;
                     case hlsl::OP::OpCode::BufferUpdateCounter:
                         metrics.atomic_ops += 1u;
+                        metrics.dynamic_atomic_ops += weight;
                         break;
                     case hlsl::OP::OpCode::Barrier:
                     case hlsl::OP::OpCode::BarrierByMemoryHandle:
                     case hlsl::OP::OpCode::BarrierByMemoryType:
                     case hlsl::OP::OpCode::BarrierByNodeRecordHandle:
                         metrics.barriers += 1u;
+                        metrics.dynamic_barriers += weight;
                         break;
                     case hlsl::OP::OpCode::QuadOp:
                     case hlsl::OP::OpCode::QuadReadLaneAt:
@@ -993,6 +1043,7 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
                     case hlsl::OP::OpCode::GetGroupWaveIndex:
                     case hlsl::OP::OpCode::GetGroupWaveCount:
                         metrics.wave_ops += 1u;
+                        metrics.dynamic_wave_ops += weight;
                         break;
                     default: {
                         auto *op_name = hlsl::OP::GetOpCodeName(dxil_op);
@@ -1001,6 +1052,7 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
                             if (name.find("RayQuery_") != std::string::npos ||
                                 name.find("TraceRay") != std::string::npos) {
                                 metrics.ray_query_ops += 1u;
+                                metrics.dynamic_ray_query_ops += weight;
                             }
                         }
                         break;
@@ -1093,20 +1145,22 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
                         auto *LI = dyn_cast<LoadInst>(&I);
                         auto addr_space = LI->getPointerAddressSpace();
                         auto *root = pointer_root(LI->getPointerOperand());
-                        if (addr_space == 3u) { metrics.shared_loads += 1u; }
-                        else if (isa<AllocaInst>(root)) { metrics.local_alloca_loads += 1u; }
-                        else { metrics.global_loads += 1u; }
-                        if (type_bytes(M, type) >= 16u) { metrics.aligned_16_mem_ops += 1u; }
+                        auto bytes = type_bytes(M, type);
+                        if (addr_space == 3u) { shared_load(bytes); }
+                        else if (isa<AllocaInst>(root)) { local_load(bytes); }
+                        else { mem_load(bytes); }
+                        if (bytes >= 16u) { metrics.aligned_16_mem_ops += 1u; }
                         break;
                     }
                     case Instruction::Store: {
                         auto *SI = dyn_cast<StoreInst>(&I);
                         auto addr_space = SI->getPointerAddressSpace();
                         auto *root = pointer_root(SI->getPointerOperand());
-                        if (addr_space == 3u) { metrics.shared_stores += 1u; }
-                        else if (isa<AllocaInst>(root)) { metrics.local_alloca_stores += 1u; }
-                        else { metrics.global_stores += 1u; }
-                        if (type_bytes(M, SI->getValueOperand()->getType()) >= 16u) { metrics.aligned_16_mem_ops += 1u; }
+                        auto bytes = type_bytes(M, SI->getValueOperand()->getType());
+                        if (addr_space == 3u) { shared_store(bytes); }
+                        else if (isa<AllocaInst>(root)) { local_store(bytes); }
+                        else { mem_store(bytes); }
+                        if (bytes >= 16u) { metrics.aligned_16_mem_ops += 1u; }
                         break;
                     }
                     case Instruction::Alloca: {
@@ -1135,11 +1189,15 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
                     case Instruction::AtomicRMW:
                     case Instruction::AtomicCmpXchg:
                         metrics.atomic_ops += 1u;
+                        metrics.dynamic_atomic_ops += weight;
                         break;
                     case Instruction::Br:
                     case Instruction::Switch: {
                         auto *BI = dyn_cast<BranchInst>(&I);
-                        if (BI == nullptr || BI->isConditional()) { metrics.conditional_branches += 1u; }
+                        if (BI == nullptr || BI->isConditional()) {
+                            metrics.conditional_branches += 1u;
+                            metrics.dynamic_conditional_branches += weight;
+                        }
                         break;
                     }
                     case Instruction::Ret:

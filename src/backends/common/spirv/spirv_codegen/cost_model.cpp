@@ -1199,10 +1199,24 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
                         if (inst.NumInOperands() > 0u) {
                             auto ptr_id = inst.GetSingleWordInOperand(0);
                             auto sc = pointer_storage_class(context, ptr_id);
-                            if (sc == spv::StorageClass::Workgroup) { report.mem_ctrl.shared_loads += 1u; }
-                            else if (sc == spv::StorageClass::Function || sc == spv::StorageClass::Private) { report.mem_ctrl.local_alloca_loads += 1u; }
-                            else { report.mem_ctrl.global_loads += 1u; }
                             auto bytes = type_size_bytes(res_type);
+                            auto bd = static_cast<double>(bytes);
+                            if (sc == spv::StorageClass::Workgroup) {
+                                report.mem_ctrl.shared_loads += 1u;
+                                report.mem_ctrl.dynamic_shared_loads += weight;
+                                report.mem_ctrl.shared_load_bytes += bytes;
+                                report.mem_ctrl.dynamic_shared_load_bytes += weight * bd;
+                            } else if (sc == spv::StorageClass::Function || sc == spv::StorageClass::Private) {
+                                report.mem_ctrl.local_alloca_loads += 1u;
+                                report.mem_ctrl.dynamic_local_alloca_loads += weight;
+                                report.mem_ctrl.local_alloca_load_bytes += bytes;
+                                report.mem_ctrl.dynamic_local_alloca_load_bytes += weight * bd;
+                            } else {
+                                report.mem_ctrl.global_loads += 1u;
+                                report.mem_ctrl.dynamic_global_loads += weight;
+                                report.mem_ctrl.global_load_bytes += bytes;
+                                report.mem_ctrl.dynamic_global_load_bytes += weight * bd;
+                            }
                             if (bytes >= 16u) { report.mem_ctrl.aligned_16_mem_ops += 1u; }
                         }
                         break;
@@ -1212,10 +1226,24 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
                             auto ptr_id = inst.GetSingleWordInOperand(0);
                             auto obj_id = inst.GetSingleWordInOperand(1);
                             auto sc = pointer_storage_class(context, ptr_id);
-                            if (sc == spv::StorageClass::Workgroup) { report.mem_ctrl.shared_stores += 1u; }
-                            else if (sc == spv::StorageClass::Function || sc == spv::StorageClass::Private) { report.mem_ctrl.local_alloca_stores += 1u; }
-                            else { report.mem_ctrl.global_stores += 1u; }
                             auto bytes = type_size_bytes(id_type(context, obj_id));
+                            auto bd = static_cast<double>(bytes);
+                            if (sc == spv::StorageClass::Workgroup) {
+                                report.mem_ctrl.shared_stores += 1u;
+                                report.mem_ctrl.dynamic_shared_stores += weight;
+                                report.mem_ctrl.shared_store_bytes += bytes;
+                                report.mem_ctrl.dynamic_shared_store_bytes += weight * bd;
+                            } else if (sc == spv::StorageClass::Function || sc == spv::StorageClass::Private) {
+                                report.mem_ctrl.local_alloca_stores += 1u;
+                                report.mem_ctrl.dynamic_local_alloca_stores += weight;
+                                report.mem_ctrl.local_alloca_store_bytes += bytes;
+                                report.mem_ctrl.dynamic_local_alloca_store_bytes += weight * bd;
+                            } else {
+                                report.mem_ctrl.global_stores += 1u;
+                                report.mem_ctrl.dynamic_global_stores += weight;
+                                report.mem_ctrl.global_store_bytes += bytes;
+                                report.mem_ctrl.dynamic_global_store_bytes += weight * bd;
+                            }
                             if (bytes >= 16u) { report.mem_ctrl.aligned_16_mem_ops += 1u; }
                         }
                         break;
@@ -1278,10 +1306,12 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
                     case spv::Op::OpControlBarrier:
                     case spv::Op::OpMemoryBarrier:
                         report.mem_ctrl.barriers += 1u;
+                        report.mem_ctrl.dynamic_barriers += weight;
                         break;
                     case spv::Op::OpBranchConditional:
                     case spv::Op::OpSwitch:
                         report.mem_ctrl.conditional_branches += 1u;
+                        report.mem_ctrl.dynamic_conditional_branches += weight;
                         break;
                     default: {
                         auto *name = spvOpcodeString(op);
@@ -1289,13 +1319,17 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
                             std::string n{name};
                             if (n.find("Atomic") != std::string::npos) {
                                 report.mem_ctrl.atomic_ops += 1u;
+                                report.mem_ctrl.dynamic_atomic_ops += weight;
                             } else if (n.find("RayQuery") != std::string::npos) {
                                 report.mem_ctrl.ray_query_ops += 1u;
+                                report.mem_ctrl.dynamic_ray_query_ops += weight;
                             } else if (n.find("Image") != std::string::npos || n.find("SampledImage") != std::string::npos) {
                                 report.mem_ctrl.texture_ops += 1u;
+                                report.mem_ctrl.dynamic_texture_ops += weight;
                             } else if (n.find("GroupNonUniform") != std::string::npos ||
                                        n.find("Subgroup") != std::string::npos) {
                                 report.mem_ctrl.wave_ops += 1u;
+                                report.mem_ctrl.dynamic_wave_ops += weight;
                             }
                         }
                         break;
@@ -1526,6 +1560,7 @@ lc::cost::StageCostReport analyze_spirv_cost(luisa::span<const uint32_t> spv_wor
         analyze_function(context.get(), fn, ctx);
     }
     report.binary_bytes = spv_words.size() * sizeof(uint32_t);
+    lc::cost::finalize_stage_cost_model(report, ctx.weights);
     return report;
 }
 

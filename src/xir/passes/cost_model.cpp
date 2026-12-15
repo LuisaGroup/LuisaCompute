@@ -1426,34 +1426,60 @@ static void analyze_function(FunctionDefinition *def,
                 });
             }
 
-            // Memory & control classification.
+            // Memory & control classification (static counts + loop/branch-weighted dynamic counts/bytes).
             switch (inst->derived_instruction_tag()) {
                 case DerivedInstructionTag::LOAD: {
                     auto *load = static_cast<LoadInst *>(inst);
                     auto info = get_memory_info(inst);
-                                          auto size = safe_type_size(load->type());
-                    if (info.scope == MemoryScope::SHARED) { metrics.shared_loads += 1u; }
-                    else if (info.scope == MemoryScope::GLOBAL) { metrics.global_loads += 1u; }
-                    else { metrics.local_alloca_loads += 1u; }
+                    auto size = safe_type_size(load->type());
+                    if (info.scope == MemoryScope::SHARED) {
+                        metrics.shared_loads += 1u;
+                        metrics.dynamic_shared_loads += weight;
+                        metrics.shared_load_bytes += size;
+                        metrics.dynamic_shared_load_bytes += weight * static_cast<double>(size);
+                    } else if (info.scope == MemoryScope::GLOBAL) {
+                        metrics.global_loads += 1u;
+                        metrics.dynamic_global_loads += weight;
+                        metrics.global_load_bytes += size;
+                        metrics.dynamic_global_load_bytes += weight * static_cast<double>(size);
+                    } else {
+                        metrics.local_alloca_loads += 1u;
+                        metrics.dynamic_local_alloca_loads += weight;
+                        metrics.local_alloca_load_bytes += size;
+                        metrics.dynamic_local_alloca_load_bytes += weight * static_cast<double>(size);
+                    }
                     if (size >= 16u) { metrics.aligned_16_mem_ops += 1u; }
                     break;
                 }
                 case DerivedInstructionTag::STORE: {
                     auto *store = static_cast<StoreInst *>(inst);
                     auto info = get_memory_info(inst);
-                      auto size = store->value() != nullptr ?
-                                      safe_type_size(store->value()->type()) :
-                                      0u;
-                    if (info.scope == MemoryScope::SHARED) { metrics.shared_stores += 1u; }
-                    else if (info.scope == MemoryScope::GLOBAL) { metrics.global_stores += 1u; }
-                    else { metrics.local_alloca_stores += 1u; }
+                    auto size = store->value() != nullptr ?
+                                    safe_type_size(store->value()->type()) :
+                                    0u;
+                    if (info.scope == MemoryScope::SHARED) {
+                        metrics.shared_stores += 1u;
+                        metrics.dynamic_shared_stores += weight;
+                        metrics.shared_store_bytes += size;
+                        metrics.dynamic_shared_store_bytes += weight * static_cast<double>(size);
+                    } else if (info.scope == MemoryScope::GLOBAL) {
+                        metrics.global_stores += 1u;
+                        metrics.dynamic_global_stores += weight;
+                        metrics.global_store_bytes += size;
+                        metrics.dynamic_global_store_bytes += weight * static_cast<double>(size);
+                    } else {
+                        metrics.local_alloca_stores += 1u;
+                        metrics.dynamic_local_alloca_stores += weight;
+                        metrics.local_alloca_store_bytes += size;
+                        metrics.dynamic_local_alloca_store_bytes += weight * static_cast<double>(size);
+                    }
                     if (size >= 16u) { metrics.aligned_16_mem_ops += 1u; }
                     break;
                 }
                 case DerivedInstructionTag::ALLOCA: {
                     auto *alloca = static_cast<AllocaInst *>(inst);
                     if (alloca->is_local() && alloca->type() != nullptr) {
-                                                  auto size = safe_type_size(alloca->type());
+                        auto size = safe_type_size(alloca->type());
                         metrics.local_alloca_bytes += size;
                         if (size <= 16u) { small_local_allocas.emplace_back(alloca); }
                     }
@@ -1492,11 +1518,17 @@ static void analyze_function(FunctionDefinition *def,
                             break;
                         default: break;
                     }
-                    if (texture) { metrics.texture_ops += 1u; }
-                    else { metrics.global_loads += 1u; }
-                                          if (safe_type_size(read->type()) >= 16u) {
-                        metrics.aligned_16_mem_ops += 1u;
+                    auto bytes = safe_type_size(read->type());
+                    if (texture) {
+                        metrics.texture_ops += 1u;
+                        metrics.dynamic_texture_ops += weight;
+                    } else {
+                        metrics.global_loads += 1u;
+                        metrics.dynamic_global_loads += weight;
+                        metrics.global_load_bytes += bytes;
+                        metrics.dynamic_global_load_bytes += weight * static_cast<double>(bytes);
                     }
+                    if (bytes >= 16u) { metrics.aligned_16_mem_ops += 1u; }
                     break;
                 }
                 case DerivedInstructionTag::RESOURCE_WRITE: {
@@ -1518,15 +1550,24 @@ static void analyze_function(FunctionDefinition *def,
                             break;
                         default: break;
                     }
-                    if (texture) { metrics.texture_ops += 1u; }
-                    else if (ray) { metrics.ray_query_ops += 1u; }
-                    else { metrics.global_stores += 1u; }
+                    size_t last_bytes = 0u;
                     if (write->operand_count() > 0u) {
                         auto *last = write->operand(write->operand_count() - 1u);
-                                                  if (last != nullptr && safe_type_size(last->type()) >= 16u) {
-                            metrics.aligned_16_mem_ops += 1u;
-                        }
+                        if (last != nullptr) { last_bytes = safe_type_size(last->type()); }
                     }
+                    if (texture) {
+                        metrics.texture_ops += 1u;
+                        metrics.dynamic_texture_ops += weight;
+                    } else if (ray) {
+                        metrics.ray_query_ops += 1u;
+                        metrics.dynamic_ray_query_ops += weight;
+                    } else {
+                        metrics.global_stores += 1u;
+                        metrics.dynamic_global_stores += weight;
+                        metrics.global_store_bytes += last_bytes;
+                        metrics.dynamic_global_store_bytes += weight * static_cast<double>(last_bytes);
+                    }
+                    if (last_bytes >= 16u) { metrics.aligned_16_mem_ops += 1u; }
                     break;
                 }
                 case DerivedInstructionTag::RESOURCE_QUERY: {
@@ -1547,6 +1588,7 @@ static void analyze_function(FunctionDefinition *def,
                         case ResourceQueryOp::RAY_TRACING_QUERY_ANY_MOTION_BLUR:
                         case ResourceQueryOp::ACCEL_SIZE:
                             metrics.ray_query_ops += 1u;
+                            metrics.dynamic_ray_query_ops += weight;
                             break;
                         case ResourceQueryOp::TEXTURE2D_SIZE:
                         case ResourceQueryOp::TEXTURE3D_SIZE:
@@ -1579,15 +1621,18 @@ static void analyze_function(FunctionDefinition *def,
                         case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_SAMPLER:
                         case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER:
                             metrics.texture_ops += 1u;
+                            metrics.dynamic_texture_ops += weight;
                             break;
                         default:
                             metrics.global_loads += 1u;
+                            metrics.dynamic_global_loads += weight;
                             break;
                     }
                     break;
                 }
                 case DerivedInstructionTag::ATOMIC:
                     metrics.atomic_ops += 1u;
+                    metrics.dynamic_atomic_ops += weight;
                     break;
                 case DerivedInstructionTag::THREAD_GROUP: {
                     auto *tg = static_cast<ThreadGroupInst *>(inst);
@@ -1596,9 +1641,11 @@ static void analyze_function(FunctionDefinition *def,
                         op == ThreadGroupOp::SPLIT_BARRIER_ARRIVE ||
                         op == ThreadGroupOp::SPLIT_BARRIER_WAIT) {
                         metrics.barriers += 1u;
+                        metrics.dynamic_barriers += weight;
                     } else if (static_cast<int>(op) >= static_cast<int>(ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE) &&
                                static_cast<int>(op) <= static_cast<int>(ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE)) {
                         metrics.wave_ops += 1u;
+                        metrics.dynamic_wave_ops += weight;
                     }
                     break;
                 }
@@ -1610,6 +1657,7 @@ static void analyze_function(FunctionDefinition *def,
                 case DerivedInstructionTag::SWITCH:
                 case DerivedInstructionTag::INDEXED_BRANCH:
                     metrics.conditional_branches += 1u;
+                    metrics.dynamic_conditional_branches += weight;
                     break;
                 default:
                     break;

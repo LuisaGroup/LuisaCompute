@@ -1090,6 +1090,7 @@ lc::cost::StageCostReport analyze_cuda_llvm_module_cost(
                   });
         stage.hot_loops.resize(32u);
     }
+    lc::cost::finalize_stage_cost_model(stage, weights);
     return stage;
 }
 

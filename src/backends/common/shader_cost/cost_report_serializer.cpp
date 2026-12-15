@@ -46,6 +46,9 @@ void write_alu(CostReportJsonWriter &w, const AluCostBreakdown &a) noexcept {
     w.key("uniform_alu_cycles"); w.value(a.uniform_alu_cycles);
     w.key("divergent_alu_cycles"); w.value(a.divergent_alu_cycles);
     w.key("critical_path_cycles"); w.value(a.critical_path_cycles);
+    w.key("dynamic_mem_cycles"); w.value(a.dynamic_mem_cycles);
+    w.key("dynamic_sync_cycles"); w.value(a.dynamic_sync_cycles);
+    w.key("estimated_total_cycles"); w.value(a.estimated_total_cycles);
     w.end_object();
 }
 
@@ -65,6 +68,30 @@ void write_mem_ctrl(CostReportJsonWriter &w, const MemoryAndControlBreakdown &m)
     w.key("conditional_branches"); w.value(m.conditional_branches);
     w.key("non_inlined_calls"); w.value(m.non_inlined_calls);
     w.key("aligned_16_mem_ops"); w.value(m.aligned_16_mem_ops);
+    w.key("dynamic_global_loads"); w.value(m.dynamic_global_loads);
+    w.key("dynamic_global_stores"); w.value(m.dynamic_global_stores);
+    w.key("dynamic_shared_loads"); w.value(m.dynamic_shared_loads);
+    w.key("dynamic_shared_stores"); w.value(m.dynamic_shared_stores);
+    w.key("dynamic_local_alloca_loads"); w.value(m.dynamic_local_alloca_loads);
+    w.key("dynamic_local_alloca_stores"); w.value(m.dynamic_local_alloca_stores);
+    w.key("dynamic_texture_ops"); w.value(m.dynamic_texture_ops);
+    w.key("dynamic_atomic_ops"); w.value(m.dynamic_atomic_ops);
+    w.key("dynamic_ray_query_ops"); w.value(m.dynamic_ray_query_ops);
+    w.key("dynamic_barriers"); w.value(m.dynamic_barriers);
+    w.key("dynamic_wave_ops"); w.value(m.dynamic_wave_ops);
+    w.key("dynamic_conditional_branches"); w.value(m.dynamic_conditional_branches);
+    w.key("global_load_bytes"); w.value(m.global_load_bytes);
+    w.key("global_store_bytes"); w.value(m.global_store_bytes);
+    w.key("shared_load_bytes"); w.value(m.shared_load_bytes);
+    w.key("shared_store_bytes"); w.value(m.shared_store_bytes);
+    w.key("local_alloca_load_bytes"); w.value(m.local_alloca_load_bytes);
+    w.key("local_alloca_store_bytes"); w.value(m.local_alloca_store_bytes);
+    w.key("dynamic_global_load_bytes"); w.value(m.dynamic_global_load_bytes);
+    w.key("dynamic_global_store_bytes"); w.value(m.dynamic_global_store_bytes);
+    w.key("dynamic_shared_load_bytes"); w.value(m.dynamic_shared_load_bytes);
+    w.key("dynamic_shared_store_bytes"); w.value(m.dynamic_shared_store_bytes);
+    w.key("dynamic_local_alloca_load_bytes"); w.value(m.dynamic_local_alloca_load_bytes);
+    w.key("dynamic_local_alloca_store_bytes"); w.value(m.dynamic_local_alloca_store_bytes);
     w.end_object();
 }
 
@@ -104,6 +131,7 @@ void write_stage(CostReportJsonWriter &w, const StageCostReport &s) noexcept {
     w.key("mem_ctrl"); write_mem_ctrl(w, s.mem_ctrl);
     w.key("pressure"); write_pressure(w, s.pressure);
     w.key("defects"); write_defects(w, s.defects);
+    w.key("bound_regime"); w.value(s.bound_regime);
     w.key("hot_loops");
     w.begin_array();
     for (const auto &l : s.hot_loops) {

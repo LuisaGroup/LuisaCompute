@@ -81,6 +81,32 @@ struct DxilCostMetrics {
     uint64_t non_inlined_calls{0u};
     uint64_t aligned_16_mem_ops{0u};
 
+    double dynamic_global_loads{0.0};
+    double dynamic_global_stores{0.0};
+    double dynamic_shared_loads{0.0};
+    double dynamic_shared_stores{0.0};
+    double dynamic_local_alloca_loads{0.0};
+    double dynamic_local_alloca_stores{0.0};
+    double dynamic_texture_ops{0.0};
+    double dynamic_atomic_ops{0.0};
+    double dynamic_ray_query_ops{0.0};
+    double dynamic_barriers{0.0};
+    double dynamic_wave_ops{0.0};
+    double dynamic_conditional_branches{0.0};
+
+    uint64_t global_load_bytes{0u};
+    uint64_t global_store_bytes{0u};
+    uint64_t shared_load_bytes{0u};
+    uint64_t shared_store_bytes{0u};
+    uint64_t local_alloca_load_bytes{0u};
+    uint64_t local_alloca_store_bytes{0u};
+    double dynamic_global_load_bytes{0.0};
+    double dynamic_global_store_bytes{0.0};
+    double dynamic_shared_load_bytes{0.0};
+    double dynamic_shared_store_bytes{0.0};
+    double dynamic_local_alloca_load_bytes{0.0};
+    double dynamic_local_alloca_store_bytes{0.0};
+
     uint32_t peak_live_regs_32b{0u};
     uint32_t peak_loop_live_regs_32b{0u};
     uint32_t max_loop_carried_phis_32b{0u};

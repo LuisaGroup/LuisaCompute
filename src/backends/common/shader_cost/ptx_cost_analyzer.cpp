@@ -97,6 +97,7 @@ struct ParsedInst {
     bool is_store{false};
     int mem_scope{0};// 0 none, 1 global/param, 2 shared, 3 local
     bool aligned16{false};
+    uint32_t mem_bytes{0};
     bool is_texture{false};
     bool is_atomic{false};
     bool is_barrier{false};
@@ -285,6 +286,14 @@ static void classify_instruction(ParsedInst &inst) noexcept {
         else if (has_mod("local")) { inst.mem_scope = 3; }
         else { inst.mem_scope = 1; }
         inst.aligned16 = has_mod("v4") || has_mod("b128") || (has_mod("v2") && scalar() == "f64");
+        if (has_mod("b128")) {
+            inst.mem_bytes = 16u;
+        } else {
+            auto element_bytes = type_bits_from_name(scalar()) / 8u;
+            if (element_bytes == 0u) { element_bytes = 1u; }
+            auto bytes = static_cast<double>(element_bytes) * vec_width() * pair_lanes;
+            inst.mem_bytes = bytes > 0.0 ? static_cast<uint32_t>(bytes) : 0u;
+        }
         return;
     }
     if (b == "st") {
@@ -294,6 +303,14 @@ static void classify_instruction(ParsedInst &inst) noexcept {
         else if (has_mod("local")) { inst.mem_scope = 3; }
         else { inst.mem_scope = 1; }
         inst.aligned16 = has_mod("v4") || has_mod("b128") || (has_mod("v2") && scalar() == "f64");
+        if (has_mod("b128")) {
+            inst.mem_bytes = 16u;
+        } else {
+            auto element_bytes = type_bits_from_name(scalar()) / 8u;
+            if (element_bytes == 0u) { element_bytes = 1u; }
+            auto bytes = static_cast<double>(element_bytes) * vec_width() * pair_lanes;
+            inst.mem_bytes = bytes > 0.0 ? static_cast<uint32_t>(bytes) : 0u;
+        }
         return;
     }
     if (b == "tex" || b == "tld4" || b == "txq" || b == "suld" || b == "sust") {
@@ -1137,28 +1154,60 @@ static void analyze_function(FunctionInfo &fn, const PtxCostAnalyzeOptions &opti
         for (const auto &inst : block.insts) {
             if (inst.op == ".local") { continue; }
             report.total_instructions += 1u;
+            auto bytes = static_cast<double>(inst.mem_bytes);
             if (inst.is_load) {
-                if (inst.mem_scope == 3) { report.mem_ctrl.local_alloca_loads += 1u; }
-                else if (inst.mem_scope == 2) { report.mem_ctrl.shared_loads += 1u; }
-                else { report.mem_ctrl.global_loads += 1u; }
+                if (inst.mem_scope == 3) {
+                    report.mem_ctrl.local_alloca_loads += 1u;
+                    report.mem_ctrl.dynamic_local_alloca_loads += weight;
+                    report.mem_ctrl.local_alloca_load_bytes += inst.mem_bytes;
+                    report.mem_ctrl.dynamic_local_alloca_load_bytes += weight * bytes;
+                } else if (inst.mem_scope == 2) {
+                    report.mem_ctrl.shared_loads += 1u;
+                    report.mem_ctrl.dynamic_shared_loads += weight;
+                    report.mem_ctrl.shared_load_bytes += inst.mem_bytes;
+                    report.mem_ctrl.dynamic_shared_load_bytes += weight * bytes;
+                } else {
+                    report.mem_ctrl.global_loads += 1u;
+                    report.mem_ctrl.dynamic_global_loads += weight;
+                    report.mem_ctrl.global_load_bytes += inst.mem_bytes;
+                    report.mem_ctrl.dynamic_global_load_bytes += weight * bytes;
+                }
                 if (inst.aligned16) { report.mem_ctrl.aligned_16_mem_ops += 1u; }
             } else if (inst.is_store) {
-                if (inst.mem_scope == 3) { report.mem_ctrl.local_alloca_stores += 1u; }
-                else if (inst.mem_scope == 2) { report.mem_ctrl.shared_stores += 1u; }
-                else { report.mem_ctrl.global_stores += 1u; }
+                if (inst.mem_scope == 3) {
+                    report.mem_ctrl.local_alloca_stores += 1u;
+                    report.mem_ctrl.dynamic_local_alloca_stores += weight;
+                    report.mem_ctrl.local_alloca_store_bytes += inst.mem_bytes;
+                    report.mem_ctrl.dynamic_local_alloca_store_bytes += weight * bytes;
+                } else if (inst.mem_scope == 2) {
+                    report.mem_ctrl.shared_stores += 1u;
+                    report.mem_ctrl.dynamic_shared_stores += weight;
+                    report.mem_ctrl.shared_store_bytes += inst.mem_bytes;
+                    report.mem_ctrl.dynamic_shared_store_bytes += weight * bytes;
+                } else {
+                    report.mem_ctrl.global_stores += 1u;
+                    report.mem_ctrl.dynamic_global_stores += weight;
+                    report.mem_ctrl.global_store_bytes += inst.mem_bytes;
+                    report.mem_ctrl.dynamic_global_store_bytes += weight * bytes;
+                }
                 if (inst.aligned16) { report.mem_ctrl.aligned_16_mem_ops += 1u; }
             } else if (inst.is_texture) {
                 report.mem_ctrl.texture_ops += 1u;
+                report.mem_ctrl.dynamic_texture_ops += weight;
             } else if (inst.is_atomic) {
                 report.mem_ctrl.atomic_ops += 1u;
+                report.mem_ctrl.dynamic_atomic_ops += weight;
             } else if (inst.is_barrier) {
                 report.mem_ctrl.barriers += 1u;
+                report.mem_ctrl.dynamic_barriers += weight;
             } else if (inst.is_wave) {
                 report.mem_ctrl.wave_ops += 1u;
+                report.mem_ctrl.dynamic_wave_ops += weight;
             } else if (inst.is_call) {
                 report.mem_ctrl.non_inlined_calls += 1u;
             } else if (inst.is_bra && inst.predicated) {
                 report.mem_ctrl.conditional_branches += 1u;
+                report.mem_ctrl.dynamic_conditional_branches += weight;
             }
             if (inst.alu) {
                 bool is_div = false;
@@ -1358,6 +1407,7 @@ StageCostReport analyze_ptx_cost(luisa::string_view ptx_text,
         if (!filtered.empty()) { body_lines.emplace_back(std::move(filtered)); }
     }
     if (in_function) { finish_function(); }
+    lc::cost::finalize_stage_cost_model(report, cost_table_for_profile(options.profile));
     return report;
 }
 

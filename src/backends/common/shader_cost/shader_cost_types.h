@@ -42,6 +42,11 @@ struct AluCostBreakdown {
     double uniform_alu_cycles{0.0};
     double divergent_alu_cycles{0.0};
     double critical_path_cycles{0.0};
+
+    // Additive dynamic memory / synchronization / blended roofline estimates.
+    double dynamic_mem_cycles{0.0};
+    double dynamic_sync_cycles{0.0};
+    double estimated_total_cycles{0.0};
 };
 
 struct MemoryAndControlBreakdown {
@@ -59,6 +64,34 @@ struct MemoryAndControlBreakdown {
     uint64_t conditional_branches{0};
     uint64_t non_inlined_calls{0};
     uint64_t aligned_16_mem_ops{0};
+
+    // Loop/branch weighted dynamic memory and synchronization counts.
+    double dynamic_global_loads{0.0};
+    double dynamic_global_stores{0.0};
+    double dynamic_shared_loads{0.0};
+    double dynamic_shared_stores{0.0};
+    double dynamic_local_alloca_loads{0.0};
+    double dynamic_local_alloca_stores{0.0};
+    double dynamic_texture_ops{0.0};
+    double dynamic_atomic_ops{0.0};
+    double dynamic_ray_query_ops{0.0};
+    double dynamic_barriers{0.0};
+    double dynamic_wave_ops{0.0};
+    double dynamic_conditional_branches{0.0};
+
+    // Static byte counts and loop/branch weighted dynamic bytes moved.
+    uint64_t global_load_bytes{0};
+    uint64_t global_store_bytes{0};
+    uint64_t shared_load_bytes{0};
+    uint64_t shared_store_bytes{0};
+    uint64_t local_alloca_load_bytes{0};
+    uint64_t local_alloca_store_bytes{0};
+    double dynamic_global_load_bytes{0.0};
+    double dynamic_global_store_bytes{0.0};
+    double dynamic_shared_load_bytes{0.0};
+    double dynamic_shared_store_bytes{0.0};
+    double dynamic_local_alloca_load_bytes{0.0};
+    double dynamic_local_alloca_store_bytes{0.0};
 };
 
 struct RegisterPressureStats {
@@ -133,6 +166,7 @@ struct StageCostReport {
     RegisterPressureStats pressure;
     DefectSignals defects;
     luisa::vector<LoopCostSummary> hot_loops;
+    luisa::string bound_regime;
 };
 
 struct KernelStatsReport {

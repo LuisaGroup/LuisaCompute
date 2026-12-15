@@ -78,6 +78,21 @@ struct CostTableWeights {
     double conv_int64{1.0};
     double shuffle_extract_const{0.125};
     double uniform_discount{1.0};
+
+    // Memory / synchronization cycle weights used by finalize_stage_cost_model().
+    double mem_global_load{4.0};
+    double mem_global_store{4.0};
+    double mem_shared_load{1.5};
+    double mem_shared_store{1.5};
+    double mem_local_load{2.0};
+    double mem_local_store{2.0};
+    double mem_texture{16.0};
+    double mem_atomic{16.0};
+    double mem_ray_query{32.0};
+    double mem_barrier{32.0};
+    double mem_wave{1.0};
+    double mem_branch{1.0};
+    double mem_byte{0.125};
 };
 
 [[nodiscard]] CostTableWeights cost_table_for_profile(TargetArchProfile profile) noexcept;
@@ -102,6 +117,12 @@ void record_alu_op_counts(AluCostBreakdown &alu,
                           double dynamic_lanes,
                           double uniform_weighted_lanes,
                           double divergent_weighted_lanes) noexcept;
+
+// Computes additive dynamic memory/sync cycle estimates and the blended
+// `estimated_total_cycles` roofline metric from the dynamic mem_ctrl fields
+// already populated by a backend analyzer. Idempotent.
+void finalize_stage_cost_model(StageCostReport &stage,
+                               const CostTableWeights &weights) noexcept;
 
 struct DynamicWeightConfig {
     double unknown_loop_trip_count{8.0};

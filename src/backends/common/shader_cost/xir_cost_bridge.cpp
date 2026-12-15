@@ -43,6 +43,30 @@ static void fill_common_stage_fields(StageCostReport &stage,
     stage.mem_ctrl.conditional_branches = m.conditional_branches;
     stage.mem_ctrl.non_inlined_calls = m.non_inlined_calls;
     stage.mem_ctrl.aligned_16_mem_ops = m.aligned_16_mem_ops;
+    stage.mem_ctrl.dynamic_global_loads = m.dynamic_global_loads;
+    stage.mem_ctrl.dynamic_global_stores = m.dynamic_global_stores;
+    stage.mem_ctrl.dynamic_shared_loads = m.dynamic_shared_loads;
+    stage.mem_ctrl.dynamic_shared_stores = m.dynamic_shared_stores;
+    stage.mem_ctrl.dynamic_local_alloca_loads = m.dynamic_local_alloca_loads;
+    stage.mem_ctrl.dynamic_local_alloca_stores = m.dynamic_local_alloca_stores;
+    stage.mem_ctrl.dynamic_texture_ops = m.dynamic_texture_ops;
+    stage.mem_ctrl.dynamic_atomic_ops = m.dynamic_atomic_ops;
+    stage.mem_ctrl.dynamic_ray_query_ops = m.dynamic_ray_query_ops;
+    stage.mem_ctrl.dynamic_barriers = m.dynamic_barriers;
+    stage.mem_ctrl.dynamic_wave_ops = m.dynamic_wave_ops;
+    stage.mem_ctrl.dynamic_conditional_branches = m.dynamic_conditional_branches;
+    stage.mem_ctrl.global_load_bytes = m.global_load_bytes;
+    stage.mem_ctrl.global_store_bytes = m.global_store_bytes;
+    stage.mem_ctrl.shared_load_bytes = m.shared_load_bytes;
+    stage.mem_ctrl.shared_store_bytes = m.shared_store_bytes;
+    stage.mem_ctrl.local_alloca_load_bytes = m.local_alloca_load_bytes;
+    stage.mem_ctrl.local_alloca_store_bytes = m.local_alloca_store_bytes;
+    stage.mem_ctrl.dynamic_global_load_bytes = m.dynamic_global_load_bytes;
+    stage.mem_ctrl.dynamic_global_store_bytes = m.dynamic_global_store_bytes;
+    stage.mem_ctrl.dynamic_shared_load_bytes = m.dynamic_shared_load_bytes;
+    stage.mem_ctrl.dynamic_shared_store_bytes = m.dynamic_shared_store_bytes;
+    stage.mem_ctrl.dynamic_local_alloca_load_bytes = m.dynamic_local_alloca_load_bytes;
+    stage.mem_ctrl.dynamic_local_alloca_store_bytes = m.dynamic_local_alloca_store_bytes;
     stage.pressure.peak_live_regs_32b = m.peak_live_regs_32b;
     stage.pressure.peak_loop_live_regs_32b = m.peak_loop_live_regs_32b;
     stage.pressure.max_loop_carried_phis_32b = m.max_loop_carried_phis_32b;
@@ -110,6 +134,7 @@ StageCostReport make_xir_stage_report(luisa::string_view stage_name,
     accumulate_xir_ops(stage.alu, metrics, weights);
     stage.alu.critical_path_cycles = metrics.critical_path_static_ops * weights.fp32_simple;
     fill_common_stage_fields(stage, metrics);
+    finalize_stage_cost_model(stage, weights);
     return stage;
 }
 

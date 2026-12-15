@@ -173,4 +173,42 @@ void record_alu_op_counts(AluCostBreakdown &alu,
     alu.divergent_alu_cycles += w * divergent_weighted_lanes;
 }
 
+void finalize_stage_cost_model(StageCostReport &stage,
+                              const CostTableWeights &weights) noexcept {
+    const auto &m = stage.mem_ctrl;
+    auto mem = m.dynamic_global_loads * weights.mem_global_load +
+               m.dynamic_global_stores * weights.mem_global_store +
+               m.dynamic_shared_loads * weights.mem_shared_load +
+               m.dynamic_shared_stores * weights.mem_shared_store +
+               m.dynamic_local_alloca_loads * weights.mem_local_load +
+               m.dynamic_local_alloca_stores * weights.mem_local_store +
+               m.dynamic_texture_ops * weights.mem_texture +
+               m.dynamic_atomic_ops * weights.mem_atomic +
+               m.dynamic_ray_query_ops * weights.mem_ray_query;
+    auto bytes = m.dynamic_global_load_bytes + m.dynamic_global_store_bytes +
+                 m.dynamic_shared_load_bytes + m.dynamic_shared_store_bytes +
+                 m.dynamic_local_alloca_load_bytes + m.dynamic_local_alloca_store_bytes;
+    mem += bytes * weights.mem_byte;
+    auto sync = m.dynamic_barriers * weights.mem_barrier +
+                m.dynamic_wave_ops * weights.mem_wave +
+                m.dynamic_conditional_branches * weights.mem_branch;
+    stage.alu.dynamic_mem_cycles = mem;
+    stage.alu.dynamic_sync_cycles = sync;
+    auto alu = stage.alu.dynamic_alu_cycles;
+    auto total = alu + mem + sync;
+    stage.alu.estimated_total_cycles = total;
+    if (!(total > 0.0)) {
+        stage.bound_regime = "unknown";
+    } else {
+        auto mem_sync = mem + sync;
+        if (alu >= 0.75 * total) {
+            stage.bound_regime = "alu";
+        } else if (mem_sync >= 0.75 * total) {
+            stage.bound_regime = (sync > mem) ? "sync" : "memory";
+        } else {
+            stage.bound_regime = "mixed";
+        }
+    }
+}
+
 }// namespace lc::cost
