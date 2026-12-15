@@ -107,7 +107,7 @@ _config_project({
     project_kind = "shared",
     batch_size = 4
 })
-add_deps("lc-runtime", "lc-cuda-backend-base", 'lc-cuda-backend-builtin', "lc-tile")
+add_deps("lc-runtime", "lc-cuda-backend-base", 'lc-cuda-backend-builtin', "lc-tile", "lc-shader-cost")
 
 add_rules('lc_llvm')
 lc_set_pcxxheader("lc_cuda_pch.h")

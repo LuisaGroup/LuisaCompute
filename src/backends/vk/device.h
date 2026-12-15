@@ -570,7 +570,10 @@ public:
     // logical device, so the native codegen may lower exact splat composites to
     // replicated instructions. Imported logical devices cannot attest their
     // enabled feature chain and therefore keep this false.
-    bool shader_replicated_composites_enabled : 1 {false};
+          bool shader_replicated_composites_enabled : 1 {false};
+      // VK_KHR_pipeline_executable_properties (optional, Tier-2 cost stats).
+      // Enabled on owned devices when exposed; never required for compilation.
+      bool pipeline_executable_properties_enabled : 1 {false};
     // Number of VkCooperativeVectorPropertiesNV entries the driver enumerated,
     // including the packed/quantized ones the Info log's sanity guard hides.
     uint32_t cooperative_vector_config_count{0u};

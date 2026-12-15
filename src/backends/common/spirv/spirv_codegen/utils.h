@@ -5,6 +5,10 @@
 #include <luisa/xir/module.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 
+namespace lc::cost {
+struct KernelStatsReport;
+}
+
 namespace luisa::compute::spirv {
 
 struct SpirvInactivePayloadCleanupInfo {
@@ -54,6 +58,8 @@ create_spirv_codegen_post_restructure_pipeline() noexcept;
 
 [[nodiscard]] auto luisa_spirv_backend_translate_ast_to_xir(
     Function kernel, const ShaderOption &option,
-    bool validate_handoff = true) noexcept -> luisa::unique_ptr<xir::Module>;
+    bool validate_handoff = true,
+    lc::cost::KernelStatsReport *stats_out = nullptr) noexcept
+    -> luisa::unique_ptr<xir::Module>;
 
 }// namespace luisa::compute::spirv

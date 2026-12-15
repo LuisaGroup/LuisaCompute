@@ -17,6 +17,12 @@
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/string.h>
 #include <luisa/core/stl/memory.h>
+#include "../common/shader_cost/cost_report_serializer.h"
+#include "../common/shader_cost/shader_cost_types.h"
+#if defined(LUISA_XIR_TO_SPIRV) || defined(LUISA_AST_LLVM_TO_SPIRV)
+#include <spirv_codegen/cost_model.h>
+#define LUISA_VK_COST_MODEL_ENABLED 1
+#endif
 #include "log.h"
 #include <luisa/vstl/config.h>
 #include <luisa/core/binary_file_stream.h>
@@ -104,6 +110,224 @@
 
 namespace lc::vk {
 using namespace std::string_literals;
+
+namespace cost_detail {
+
+void query_vk_pipeline_executable_stats(
+    Device *device, VkPipeline pipeline,
+    lc::cost::HardwareIsaStats &out) noexcept {
+#ifdef LUISA_VK_COST_MODEL_ENABLED
+    if (device == nullptr || pipeline == VK_NULL_HANDLE ||
+        !device->pipeline_executable_properties_enabled) {
+        return;
+    }
+    auto vk_device = device->logic_device();
+    auto get_properties = vkGetPipelineExecutablePropertiesKHR;
+    auto get_statistics = vkGetPipelineExecutableStatisticsKHR;
+    if (get_properties == nullptr || get_statistics == nullptr) {
+        return;
+    }
+    VkPipelineInfoKHR pipeline_info{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR,
+        .pNext = nullptr,
+        .pipeline = pipeline};
+    uint32_t executable_count = 0u;
+    if (get_properties(vk_device, &pipeline_info, &executable_count, nullptr) !=
+            VK_SUCCESS ||
+        executable_count == 0u) {
+        return;
+    }
+    std::vector<VkPipelineExecutablePropertiesKHR> executables(executable_count);
+    for (auto &executable : executables) {
+        executable = VkPipelineExecutablePropertiesKHR{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR,
+            .pNext = nullptr};
+    }
+    auto query_count = executable_count;
+    auto query_result = get_properties(
+        vk_device, &pipeline_info, &query_count, executables.data());
+    if (query_result != VK_SUCCESS && query_result != VK_INCOMPLETE) {
+        return;
+    }
+    executable_count = std::min(query_count,
+                                static_cast<uint32_t>(executables.size()));
+    bool any_statistic = false;
+    for (uint32_t i = 0u; i < executable_count; ++i) {
+        VkPipelineExecutableInfoKHR executable_info{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR,
+            .pNext = nullptr,
+            .pipeline = pipeline,
+            .executableIndex = i};
+        uint32_t statistic_count = 0u;
+        if (get_statistics(vk_device, &executable_info, &statistic_count,
+                           nullptr) != VK_SUCCESS ||
+            statistic_count == 0u) {
+            continue;
+        }
+        std::vector<VkPipelineExecutableStatisticKHR> statistics(statistic_count);
+        for (auto &statistic : statistics) {
+            statistic = VkPipelineExecutableStatisticKHR{
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR,
+                .pNext = nullptr};
+        }
+        query_count = statistic_count;
+        query_result = get_statistics(
+            vk_device, &executable_info, &query_count, statistics.data());
+        if (query_result != VK_SUCCESS && query_result != VK_INCOMPLETE) {
+            continue;
+        }
+        statistic_count = std::min(query_count,
+                                   static_cast<uint32_t>(statistics.size()));
+        for (uint32_t j = 0u; j < statistic_count; ++j) {
+            auto const &statistic = statistics[j];
+            double value = 0.0;
+            bool is_sentinel = false;
+            switch (statistic.format) {
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+                    value = statistic.value.b32 == VK_TRUE ? 1.0 : 0.0;
+                    break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+                    if (statistic.value.i64 < 0 ||
+                        statistic.value.i64 == std::numeric_limits<int64_t>::max() ||
+                        statistic.value.i64 == static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                        is_sentinel = true;
+                    } else {
+                        value = static_cast<double>(statistic.value.i64);
+                    }
+                    break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+                    if (statistic.value.u64 == std::numeric_limits<uint64_t>::max() ||
+                        statistic.value.u64 == std::numeric_limits<uint32_t>::max()) {
+                        is_sentinel = true;
+                    } else {
+                        value = static_cast<double>(statistic.value.u64);
+                    }
+                    break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
+                    if (!std::isfinite(statistic.value.f64) ||
+                        statistic.value.f64 < 0.0) {
+                        is_sentinel = true;
+                    } else {
+                        value = statistic.value.f64;
+                    }
+                    break;
+                default:
+                    continue;
+            }
+            if (is_sentinel) { continue; }
+            luisa::string lower_name;
+            if (statistic.name != nullptr) {
+                for (auto p = statistic.name; *p != '\0'; ++p) {
+                    auto c = *p;
+                    if (c >= 'A' && c <= 'Z') {
+                        c = static_cast<char>(c - 'A' + 'a');
+                    }
+                    lower_name.push_back(c);
+                }
+            }
+            auto contains = [&](const char *needle) noexcept {
+                return lower_name.find(needle) != luisa::string::npos;
+            };
+            auto as_u32 = [&]() noexcept -> uint32_t {
+                // Treat negative, non-finite, or >= UINT32_MAX values as
+                // driver-reported "unknown / N/A" sentinels (e.g. NVIDIA
+                // Vulkan reports ~0u / large sentinels for stack size).
+                if (!std::isfinite(value) || value <= 0.0 ||
+                    value >= static_cast<double>(
+                                 std::numeric_limits<uint32_t>::max())) {
+                    return 0u;
+                }
+                return static_cast<uint32_t>(value);
+            };
+            auto as_u64 = [&]() noexcept -> uint64_t {
+                if (!std::isfinite(value) || value <= 0.0 ||
+                    value >= static_cast<double>(
+                                 std::numeric_limits<uint64_t>::max())) {
+                    return 0ull;
+                }
+                return static_cast<uint64_t>(value);
+            };
+            any_statistic = true;
+            if (contains("sgpr")) {
+                out.physical_sgprs = as_u32();
+            } else if (contains("spill")) {
+                if (contains("store")) {
+                    out.spill_store_bytes = as_u32();
+                } else if (contains("load")) {
+                    out.spill_load_bytes = as_u32();
+                } else {
+                    out.spill_store_bytes =
+                        std::max(out.spill_store_bytes, as_u32());
+                }
+            } else if (contains("vgpr") || contains("register")) {
+                out.physical_vgprs = as_u32();
+            } else if (contains("scratch") || contains("local memory") ||
+                       contains("stack")) {
+                out.stack_frame_bytes =
+                    std::max(out.stack_frame_bytes, as_u32());
+            } else if (contains("shared") || contains("lds")) {
+                out.static_shared_bytes =
+                    std::max(out.static_shared_bytes, as_u32());
+            } else if (contains("occupancy")) {
+                out.theoretical_occupancy =
+                    value > 1.0 ? value / 100.0 : value;
+            } else if (contains("instruction")) {
+                out.isa_total_insts =
+                    std::max(out.isa_total_insts, as_u64());
+            }
+        }
+    }
+    if (any_statistic) {
+        out.available = true;
+        out.source = "vk_exec_props";
+    }
+#endif
+}
+
+bool write_serial_spirv_cost_report(
+    luisa::compute::Function kernel,
+    const luisa::compute::ShaderOption &option,
+    luisa::span<const uint32_t> spv_words,
+    luisa::string_view backend,
+    Device *device = nullptr,
+    VkPipeline pipeline = VK_NULL_HANDLE) noexcept {
+#ifdef LUISA_VK_COST_MODEL_ENABLED
+    if (option.stats_file_path.empty()) {
+        return false;
+    }
+    lc::cost::KernelStatsReport report;
+    report.kernel_name = kernel.name();
+    report.kernel_hash = kernel.hash();
+    report.block_size = kernel.block_size();
+    report.backend = luisa::string{backend};
+    report.target_desc = "vulkan_1_2";
+    report.enable_fast_math = option.enable_fast_math;
+    report.enable_debug_info = option.enable_debug_info;
+    report.profile = lc::cost::TargetArchProfile::GenericGPU;
+    lc::spirv::SpirvCostAnalyzeOptions analyze_options{};
+    analyze_options.profile = report.profile;
+    analyze_options.enable_fast_math = option.enable_fast_math;
+    analyze_options.stage_name = "spirv_final";
+    report.stages.emplace_back(
+        lc::spirv::analyze_spirv_cost(spv_words, analyze_options));
+    if (device != nullptr && pipeline != VK_NULL_HANDLE) {
+        query_vk_pipeline_executable_stats(device, pipeline, report.hw_isa);
+    }
+    return lc::cost::write_kernel_stats_report_to_file(
+        report, option.stats_file_path);
+#else
+    static_cast<void>(kernel);
+    static_cast<void>(option);
+    static_cast<void>(spv_words);
+    static_cast<void>(backend);
+    static_cast<void>(device);
+    static_cast<void>(pipeline);
+    return false;
+#endif
+}
+
+}// namespace cost_detail
+
 namespace {
 namespace vk_device_detail {
 
@@ -1508,6 +1732,28 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
             _enable_device_exts.emplace_back(name);
         }
     };
+    // VK_KHR_pipeline_executable_properties is an optional, observational
+    // extension used only when ShaderOption::stats_file_path asks for it.
+    // Probe both the extension name and its feature bit; an imported logical
+    // device cannot attest its enabled feature chain and stays off.
+    bool enable_pipeline_executable_properties = false;
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR
+        pipeline_executable_properties_features{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
+            .pNext = nullptr,
+            .pipelineExecutableInfo = VK_FALSE};
+    if (external_device == VK_NULL_HANDLE &&
+        supports_device_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 properties_features2{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &pipeline_executable_properties_features};
+        vkGetPhysicalDeviceFeatures2(physical_device, &properties_features2);
+        if (pipeline_executable_properties_features.pipelineExecutableInfo == VK_TRUE) {
+            enable_device_extension(
+                VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+            enable_pipeline_executable_properties = true;
+        }
+    }
     // ---- optional extension negotiation ------------------------------
     // Everything negotiated here is optional: the backend keeps a fallback
     // path, so an unsupported or switched-off extension only costs the
@@ -3242,9 +3488,14 @@ if (_optional_extensions.requested(
         feature_next = &workgroup_memory_explicit_layout_features;
     }
 #endif
-    VkPhysicalDeviceSynchronization2Features barrier_feature{
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
-        .pNext = feature_next,
+      if (enable_pipeline_executable_properties) {
+          pipeline_executable_properties_features.pNext = feature_next;
+          pipeline_executable_properties_features.pipelineExecutableInfo = VK_TRUE;
+          feature_next = &pipeline_executable_properties_features;
+      }
+      VkPhysicalDeviceSynchronization2Features barrier_feature{
+          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+          .pNext = feature_next,
         .synchronization2 =
             required_device_features.supported ? VK_TRUE : VK_FALSE};
     // Variable pointers to storage buffers are required by cooperative
@@ -3346,8 +3597,11 @@ if (_optional_extensions.requested(
         !external_device && bfloat16_coopmat_enabled;
     this->float8_coopmat_enabled =
         !external_device && float8_coopmat_enabled;
-    VK_CHECK_RESULT(_vk_device->create_logical_device(device_features, _enable_device_exts, &vk12_feature, surface_enabled));
-    if (external_device != VK_NULL_HANDLE) {
+      VK_CHECK_RESULT(_vk_device->create_logical_device(device_features, _enable_device_exts, &vk12_feature, surface_enabled));
+      this->pipeline_executable_properties_enabled =
+          external_device == VK_NULL_HANDLE &&
+          enable_pipeline_executable_properties;
+      if (external_device != VK_NULL_HANDLE) {
         _vk_device->queue_family_indices.graphics =
             external_graphics_queue_family_index;
         _vk_device->queue_family_indices.compute =
@@ -5031,6 +5285,7 @@ ShaderCreationInfo Device::_create_shader_hlsl(
     // directly.  Off (the default) keeps the legacy 32-bit emulation.
     spirv_capabilities.maintenance9_bitwise =
         optional_extension_enabled(detail::OptionalExtension::MAINTENANCE9);
+    const bool collect_stats = !option.stats_file_path.empty();
     auto code = [&]() -> hlsl::CodegenResult {
         hlsl::CodegenUtility util;
         // The traversal and the argument layout of a fallback acceleration
@@ -5113,9 +5368,11 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             option.enable_driver_optimization);
         if (cache_result.shader) {
             delete static_cast<ComputeShader *>(cache_result.shader);
-            LUISA_VERBOSE("ComputeShader (HLSL compile-only) loaded from cache.");
-            info.block_size = kernel.block_size();
-            return info;
+            if (!collect_stats) {
+                LUISA_VERBOSE("ComputeShader (HLSL compile-only) loaded from cache.");
+                info.block_size = kernel.block_size();
+                return info;
+            }
         }
         auto comp_result = compile_hlsl_compute_to_spirv(
             Device::compiler(),
@@ -5160,6 +5417,14 @@ ShaderCreationInfo Device::_create_shader_hlsl(
                 vk_device_detail::conservative_spirv_artifact_requirements(
                     this, requires_sampler_anisotropy));
         }
+        if (collect_stats) {
+            static_cast<void>(cost_detail::write_serial_spirv_cost_report(
+                kernel, option,
+                luisa::span<const uint32_t>{
+                    reinterpret_cast<const uint32_t *>(buffer->GetBufferPointer()),
+                    buffer->GetBufferSize() / sizeof(uint32_t)},
+                "dxc_spirv"));
+        }
     } else {
         vstd::string_view file_name;
         vstd::string cache_name;
@@ -5176,6 +5441,17 @@ ShaderCreationInfo Device::_create_shader_hlsl(
         }
         auto validation_count = code.validation_count;
         auto dump_name_view = !option.name.empty() ? vstd::string_view{option.name} : vstd::string_view{kernel.name()};
+        lc::cost::KernelStatsReport stats_report;
+        if (collect_stats) {
+            stats_report.kernel_name = kernel.name();
+            stats_report.kernel_hash = kernel.hash();
+            stats_report.block_size = kernel.block_size();
+            stats_report.backend = "dxc_spirv";
+            stats_report.target_desc = "vulkan_1_2";
+            stats_report.enable_fast_math = option.enable_fast_math;
+            stats_report.enable_debug_info = option.enable_debug_info;
+            stats_report.profile = lc::cost::TargetArchProfile::GenericGPU;
+        }
         auto shader = ComputeShader::compile(
             _binary_io,
             this,
@@ -5196,7 +5472,16 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             push_constant_size,
             detail::ShaderCodegenDialect::HLSL_SPIRV,
             option.enable_driver_optimization,
-            dump_name_view);
+            dump_name_view,
+            /*bypass_cache_read=*/collect_stats,
+            collect_stats ? &stats_report : nullptr);
+        if (collect_stats && shader != nullptr &&
+            !stats_report.stages.empty()) {
+            cost_detail::query_vk_pipeline_executable_stats(
+                this, shader->pipeline(), stats_report.hw_isa);
+            static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+                stats_report, option.stats_file_path));
+        }
         LUISA_VERBOSE(
             "ComputeShader (HLSL) created, pipeline: {}",
             reinterpret_cast<void *>(shader->pipeline()));
@@ -5384,8 +5669,9 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         effective_required_subgroup_size(kernel, option.compile_only);
     auto shader_md5 = vk_device_detail_2::compute_shader_cache_md5(
         kernel, option, target_features, required_subgroup_size);
-    auto require_print_code = print_code();
-    auto type_md5 = shader_abi::get_type_md5(kernel);
+      auto require_print_code = print_code();
+      const bool collect_stats = !option.stats_file_path.empty();
+      auto type_md5 = shader_abi::get_type_md5(kernel);
     auto uses_user_path = !option.name.empty();
     auto serde_type = (option.compile_only || uses_user_path) ? SerdeType::kByteCode : SerdeType::kCache;
     auto use_binary_io = option.compile_only || uses_user_path || option.enable_cache;
@@ -5395,9 +5681,10 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     luisa::string shader_name = uses_user_path ? option.name : luisa::format("{}.spv", shader_md5.to_string(false));
     auto compile_native_spirv = [&] {
         Clock codegen_clock;
-        auto result =
-            lc::spirv::SpirvCodegenEntry::compile_spirv(
-                kernel, option, target_features);
+          auto result =
+              lc::spirv::SpirvCodegenEntry::compile_spirv(
+                  kernel, option, target_features,
+                  /*write_stats_file=*/!collect_stats);
         if (profile) {
             LUISA_INFO(
                 "Vulkan native AST-to-SPIR-V total: {:.3f} ms",
@@ -5422,13 +5709,13 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         return ShaderSerializer::read_shader_artifact(
             serde_type, _binary_io, shader_name);
     };
-    if (require_print_code || !use_binary_io ||
+    if (require_print_code || collect_stats || !use_binary_io ||
         ShaderSerializer::require_recompile_from_bytes(
             read_cached_artifact(), artifact_requirements())) {
         spv_result = compile_native_spirv();
     }
 
-    if (!spv_result && !option.compile_only && use_binary_io) {
+    if (!spv_result && !collect_stats && !option.compile_only && use_binary_io) {
         ShaderSerializer::ComputeShaderArtifactLoad load;
         if (ShaderSerializer::load_compute_artifact_from_bytes(
                 this, artifact_requirements(), read_cached_artifact(),
@@ -5525,6 +5812,9 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         prepared.codegen_dialect = detail::ShaderCodegenDialect::XIR_SPIRV;
         prepared.enable_driver_optimization = option.enable_driver_optimization;
         prepared.reported_block_size = kernel.block_size();
+        if (collect_stats && spv_result->cost_report.has_value()) {
+            prepared.cost_report = std::move(*spv_result->cost_report);
+        }
         if (option.compile_only) {
             LUISA_DEBUG_ASSERT(!option.name.empty(),
                                "A compile-only shader needs an explicit name.");
@@ -5630,31 +5920,50 @@ ShaderCreationInfo Device::_create_shader_serial(
             kernel.allowed_warp_size(),
             vk_device_detail::conservative_spirv_artifact_requirements(
                 this, requires_sampler_anisotropy),
-            detail::ShaderCodegenDialect::LLVM_SPIRV);
-    } else {
-        auto shader = new ComputeShader(
-            this,
-            kernel.block_size(),
-            llvm_result.properties,
-            ShaderSerializer::serialize_saved_args(kernel),
-            {reinterpret_cast<const uint *>(llvm_result.spv_bin.data()),
-             llvm_result.spv_bin.size()},
-            shader_abi::binding_to_arg(kernel.bound_arguments()),
-            llvm_result.useTex2DBindless,
-            llvm_result.useTex3DBindless,
-            llvm_result.useBufferBindless,
-            std::move(llvm_result.printers),
-            {},// LLVM constants are embedded in the module; no constant UBO.
-            0,
-            kernel.allowed_warp_size(),
-            32u,
-            detail::ShaderCodegenDialect::LLVM_SPIRV,
-            option.enable_driver_optimization);
-        LUISA_VERBOSE("ComputeShader (LLVM) created, pipeline: {}",
-                      reinterpret_cast<void *>(shader->pipeline()));
-        info.handle = reinterpret_cast<uint64_t>(shader);
-        info.native_handle = shader->pipeline();
-    }
+              detail::ShaderCodegenDialect::LLVM_SPIRV);
+          if (!option.stats_file_path.empty()) {
+              static_cast<void>(cost_detail::write_serial_spirv_cost_report(
+                  kernel, option,
+                  luisa::span<const uint32_t>{
+                      reinterpret_cast<const uint32_t *>(llvm_result.spv_bin.data()),
+                      llvm_result.spv_bin.size()},
+                  "llvm_spirv"));
+          }
+      } else {
+          const bool collect_stats = !option.stats_file_path.empty();
+          auto shader = new ComputeShader(
+              this,
+              kernel.block_size(),
+              llvm_result.properties,
+              ShaderSerializer::serialize_saved_args(kernel),
+              {reinterpret_cast<const uint *>(llvm_result.spv_bin.data()),
+               llvm_result.spv_bin.size()},
+              shader_abi::binding_to_arg(kernel.bound_arguments()),
+              llvm_result.useTex2DBindless,
+              llvm_result.useTex3DBindless,
+              llvm_result.useBufferBindless,
+              std::move(llvm_result.printers),
+              {},// LLVM constants are embedded in the module; no constant UBO.
+              0,
+              kernel.allowed_warp_size(),
+              32u,
+              detail::ShaderCodegenDialect::LLVM_SPIRV,
+              option.enable_driver_optimization,
+              /*allow_push_descriptors=*/true,
+              /*capture_pipeline_stats=*/collect_stats);
+          if (collect_stats) {
+              static_cast<void>(cost_detail::write_serial_spirv_cost_report(
+                  kernel, option,
+                  luisa::span<const uint32_t>{
+                      reinterpret_cast<const uint32_t *>(llvm_result.spv_bin.data()),
+                      llvm_result.spv_bin.size()},
+                  "llvm_spirv", this, shader->pipeline()));
+          }
+          LUISA_VERBOSE("ComputeShader (LLVM) created, pipeline: {}",
+                        reinterpret_cast<void *>(shader->pipeline()));
+          info.handle = reinterpret_cast<uint64_t>(shader);
+          info.native_handle = shader->pipeline();
+      }
     info.block_size = kernel.block_size();
     return info;
 #else
@@ -5698,6 +6007,10 @@ ShaderCreationInfo Device::_publish_compute_shader(
             prepared.artifact_name, prepared.artifact_bytes);
     }
     if (!prepared.construct_shader) {
+        if (prepared.cost_report.has_value()) {
+            static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+                *prepared.cost_report, option.stats_file_path));
+        }
         info.invalidate();
         info.block_size = prepared.reported_block_size;
         return info;
@@ -5705,6 +6018,8 @@ ShaderCreationInfo Device::_publish_compute_shader(
     auto profile =
         luisa::compute::detail::env_flag("LUISA_VULKAN_PROFILE_COMPILATION");
     Clock pipeline_clock;
+    const bool collect_stats =
+        !option.stats_file_path.empty() && prepared.cost_report.has_value();
     auto shader = new ComputeShader(
         this,
         prepared.block_size,
@@ -5721,11 +6036,19 @@ ShaderCreationInfo Device::_publish_compute_shader(
         prepared.required_subgroup_size,
         prepared.push_constant_size,
         prepared.codegen_dialect,
-        prepared.enable_driver_optimization);
+        prepared.enable_driver_optimization,
+        /*allow_push_descriptors=*/true,
+        /*capture_pipeline_stats=*/collect_stats);
     if (profile) {
         LUISA_INFO(
             "Vulkan native ComputeShader construction: {:.3f} ms",
             pipeline_clock.toc());
+    }
+    if (collect_stats) {
+        cost_detail::query_vk_pipeline_executable_stats(
+            this, shader->pipeline(), prepared.cost_report->hw_isa);
+        static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+            *prepared.cost_report, option.stats_file_path));
     }
     LUISA_VERBOSE("ComputeShader created successfully, pipeline: {}",
                   reinterpret_cast<void *>(shader->pipeline()));

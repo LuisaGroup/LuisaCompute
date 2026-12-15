@@ -9,6 +9,7 @@
 #include <luisa/core/stl/vector.h>
 
 #include <dxil_builder/dxil_config.h>
+#include <dxil_builder/dxil_cost.h>
 
 namespace luisa::dxil {
 
@@ -45,28 +46,10 @@ struct BuildOptions {
     bool no_sink{false};
     bool structurize_loop_exits{true};
     bool enable_aggressive_reassociation{true};
+    bool collect_cost_metrics{false};
+    DxilCostOptions cost_options{};
     luisa::string debug_name{};
     luisa::vector<std::byte> private_data{};
-};
-
-// Severity of a recorded diagnostic message.
-enum class DiagnosticSeverity : uint8_t {
-    Info = 0u,
-    Warning = 1u,
-    Error = 2u,
-};
-
-struct DiagnosticMessage {
-    DiagnosticSeverity severity{DiagnosticSeverity::Error};
-    luisa::string message;
-};
-
-// Diagnostics collected while building, validating or disassembling a shader.
-struct LUISA_DXIL_BUILDER_API Diagnostics {
-    luisa::vector<DiagnosticMessage> messages;
-
-    [[nodiscard]] bool has_errors() const noexcept;
-    [[nodiscard]] luisa::string format_all() const noexcept;
 };
 
 // Result of Builder::build().
@@ -77,6 +60,8 @@ struct LUISA_DXIL_BUILDER_API BuildResult {
     luisa::Hash128 shader_hash{};             // 16-byte HASH part digest (supports .data(), .to_string())
     Diagnostics diagnostics;
     double elapsed_ms{0.0};// measured with luisa::Clock
+    DxilCostMetrics pre_opt_cost{};
+    DxilCostMetrics post_opt_cost{};
     bool succeeded{false};
 
     [[nodiscard]] bool ok() const noexcept { return succeeded && !container_bytes.empty(); }

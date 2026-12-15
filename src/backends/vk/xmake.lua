@@ -99,9 +99,9 @@ _config_project({
 add_deps("lc-glslang")
 -- `lc-shader-abi` owns the target-neutral binding metadata used by the
 -- descriptor interface plan and the shader serializer.
-add_deps("lc-runtime", "lc-vstl", "lc-shader-abi",
-         "lc-glslang-standalone", "lc-vk-validate-spirv",
-         "lc-vk-embed-device-lib", "lc-tile")
+  add_deps("lc-runtime", "lc-vstl", "lc-shader-abi",
+           "lc-glslang-standalone", "lc-vk-validate-spirv",
+           "lc-vk-embed-device-lib", "lc-tile", "lc-shader-cost")
 -- Strict XIR closure (plans 06/08): the legacy HLSL/DXC codegen module is only
 -- part of the compatibility configuration. An XIR build must not create, build
 -- or link it, so the dependency, the HLSL-only translation units and their

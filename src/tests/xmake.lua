@@ -301,7 +301,7 @@ end)
     -- section): only the static inspection is compiled out.
     -- Run with `xmake run benchmark_spirv_opt_passes vk --samples 30 --batch 20`.
     test_proj("benchmark_spirv_opt_passes", "benchmark/benchmark_spirv_opt_passes.cpp", false, function()
-        add_deps("lc-spirv")
+        add_deps("lc-spirv", "lc-yyjson")
         add_defines("LUISA_BENCHMARK_HAS_SPIRV_CODEGEN=1")
     end)
     if has_config('lc_vk_backend_use_xir_spirv') then
@@ -619,7 +619,9 @@ test_proj("benchmark_vk_shader_compile", "benchmark/benchmark_vk_shader_compile.
 if not (has_config("lc_vk_backend") and
         (has_config("lc_vk_backend_use_xir_spirv") or
          has_config("lc_vk_backend_use_ast_llvm_spirv"))) then
-    test_proj("benchmark_spirv_opt_passes", "benchmark/benchmark_spirv_opt_passes.cpp")
+    test_proj("benchmark_spirv_opt_passes", "benchmark/benchmark_spirv_opt_passes.cpp", false, function()
+        add_deps("lc-yyjson")
+    end)
 end
 -- `benchmark_procedural_ray_query <dx|cuda|vk> [--rounds N] [--width W] [--height H]
   --  [--workload zoo|many|shadow|bounce]` reports ms and Mray/s per workload.
@@ -1536,3 +1538,35 @@ if is_plat("windows") then
     -- backend (takes a backend argument like any other device test).
     test_proj("test_repro_nv_rayquery_dsl", "repro/test_repro_nv_rayquery_dsl.cpp")
 end
+
+-- Multi-tier shader ALU cost model: host-only analyzer/serializer tests and
+-- cross-backend runtime contract tests (run with `xmake run test_shader_cost_model <backend>`).
+test_proj("test_codegen_cost_model", "unit/ext/test_codegen_cost_model.cpp", false, function()
+    add_deps("lc-shader-cost", "lc-dsl", "lc-runtime", "lc-shader-abi", "lc-yyjson")
+    if has_config("lc_enable_dxil_builder") and has_config("lc_enable_xir") then
+        add_deps("lc-dxil-codegen", "lc-dxil-builder")
+        add_defines("LUISA_COST_TEST_HAS_DXIL=1")
+        add_cxxflags("/bigobj", {tools = "cl"})
+    end
+    if has_config("lc_vk_backend") and has_config("lc_vk_backend_use_xir_spirv") then
+        add_deps("lc-spirv")
+        add_defines("LUISA_COST_TEST_HAS_SPIRV=1")
+    end
+end)
+test_proj("test_shader_cost_model", "unit/runtime/test_shader_cost_model.cpp", false, function()
+    add_deps("lc-shader-cost", "lc-yyjson")
+end)
+-- Agent-facing multi-backend cost harness + 5 automated oracles.
+-- Run with `xmake run codegen_cost_harness --backends dx,vk,cuda --out-dir ...`.
+test_proj("codegen_cost_harness", "benchmark/codegen_cost_harness.cpp", false, function()
+    add_deps("lc-shader-cost", "lc-yyjson")
+    if has_config("lc_enable_dxil_builder") and has_config("lc_enable_xir") then
+        add_deps("lc-dxil-codegen", "lc-dxil-builder")
+        add_defines("LUISA_COST_HARNESS_HAS_DXIL=1")
+        add_cxxflags("/bigobj", {tools = "cl"})
+    end
+    if has_config("lc_vk_backend") and has_config("lc_vk_backend_use_xir_spirv") then
+        add_deps("lc-spirv")
+        add_defines("LUISA_COST_HARNESS_HAS_SPIRV=1")
+    end
+end)

@@ -234,8 +234,9 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
         cache_md5,
         lc::shader_abi::binding_to_arg(kernel.bound_arguments()),
         kernel.block_size(),
-        file_name,
-        cache_type);
+          file_name,
+          cache_type,
+          !option.stats_file_path.empty());
     info.block_size = kernel.block_size();
     info.handle = reinterpret_cast<uint64>(res);
     info.native_handle = res->pso();

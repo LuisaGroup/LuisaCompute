@@ -251,6 +251,14 @@ struct ShaderOption {
     ///   LLVM HIP backend). This field is useful for interoperation with external callables.
     /// \sa ExternalCallable
     luisa::string native_include;
+    /// \brief Optional output file path for shader cost-model & optimization statistics.
+    /// \details Empty by default, which completely disables cost-model analysis
+    ///   (zero compile-time overhead and zero file I/O). When non-empty, the backend
+    ///   runs read-only static/ISA analysis across compilation stages and writes the
+    ///   serialized comprehensive statistics report (JSON) to this path. This option is
+    ///   strictly observational: it never alters optimization passes, codegen choices,
+    ///   or emitted shader binaries, and is excluded from ShaderOption hashing/cache keys.
+    luisa::string stats_file_path;
 };
 
 class Resource;
@@ -468,6 +476,8 @@ struct hash<compute::ShaderOption> {
                                        (static_cast<uint>(option.force_ray_query_pipeline) << force_ray_query_pipeline_shift) |
                                        (static_cast<uint>(option.assume_no_packed_textures) << assume_no_packed_textures_shift),
                                    seed);
+        // `stats_file_path` (like `time_trace`) is intentionally excluded from the
+        // hash so shader cache identity and AOT binary keys are unaffected.
         auto name_hash = hash_value(option.name, seed);
         auto native_include_hash = hash_value(option.native_include, seed);
         auto max_registers_hash = hash_value(option.max_registers, seed);

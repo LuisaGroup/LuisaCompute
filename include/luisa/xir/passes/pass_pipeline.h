@@ -63,6 +63,13 @@ public:
         }
     };
 
+public:
+    struct Observer {
+        luisa::function<void(luisa::string_view pass_name, const Module *module)> before_pass;
+        luisa::function<void(luisa::string_view pass_name, const Module *module,
+                             double elapsed_ms, bool changed)> after_pass;
+    };
+
 private:
     struct Entry {
         luisa::string name;
@@ -78,9 +85,11 @@ private:
     static void _merge_record(Stats::Record &record,
                               const Stats::Record &other) noexcept;
     [[nodiscard]] static Stats::Record _run_entry(const Entry &entry,
-                                                  Module *module) noexcept;
+                                                  Module *module,
+                                                  const Observer *observer) noexcept;
     static void _run_entries(luisa::span<const Entry> entries,
-                             Module *module, Stats &stats) noexcept;
+                             Module *module, Stats &stats,
+                             const Observer *observer) noexcept;
 
 public:
     PassPipeline() noexcept = default;
@@ -101,7 +110,7 @@ public:
     PassPipeline &add_sequence(luisa::string name,
                                PassPipeline sub) noexcept;
 
-    [[nodiscard]] Stats run(Module *module) const noexcept;
+    [[nodiscard]] Stats run(Module *module, const Observer *observer = nullptr) const noexcept;
     [[nodiscard]] bool empty() const noexcept { return _entries.empty(); }
     [[nodiscard]] size_t size() const noexcept { return _entries.size(); }
 };

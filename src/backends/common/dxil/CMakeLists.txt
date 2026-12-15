@@ -13,9 +13,10 @@ set_target_properties(luisa-compute-dxil-codegen PROPERTIES
         OUTPUT_NAME luisa-dxil-codegen)
 target_include_directories(luisa-compute-dxil-codegen PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
-target_link_libraries(luisa-compute-dxil-codegen PUBLIC
-        luisa-compute-ext-dxil-builder
-        luisa-compute-runtime
-        luisa-compute-xir
-        luisa-compute-shader-abi)
+  target_link_libraries(luisa-compute-dxil-codegen PUBLIC
+          luisa-compute-ext-dxil-builder
+          luisa-compute-runtime
+          luisa-compute-xir
+          luisa-compute-shader-abi
+          luisa-compute-shader-cost)
 target_precompile_headers(luisa-compute-dxil-codegen PRIVATE dxil_codegen/lc_dxil_codegen_pch.h)

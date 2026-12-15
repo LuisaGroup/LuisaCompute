@@ -30,6 +30,7 @@
 
 #include "cuda_codegen_llvm_device_bitcode.h"
 #include "cuda_codegen_llvm_impl.h"
+#include "cuda_cost_model.h"
 
 #ifdef LUISA_COMPUTE_ENABLE_CUDA_OPTIX_IR
 #include <llvm/IR/Metadata.h>
@@ -343,6 +344,7 @@ void CUDACodegenLLVMImpl::_run_optimization_passes(LLVMModulePassManagerCallback
         }
 
         const bool is_huge_ir = measure_huge_ir();
+        _huge_ir_throttled = is_huge_ir;
         llvm::PipelineTuningOptions PTO;
         PTO.LoopInterleaving = !is_huge_ir;
 #if LLVM_VERSION_MAJOR >= 21
@@ -626,13 +628,21 @@ luisa::string CUDACodegenLLVMImpl::generate(const xir::Module &xir_module) noexc
             }
         }
     }
-    verify();
-    checkpoint("translation and verification");
-    _run_optimization_passes();
-    _unwrap_spill_barriers();
-    verify();
-    checkpoint("optimization and verification");
-    static auto dump_llvm_ir = [] {
+      verify();
+      checkpoint("translation and verification");
+      if (_config.collect_cost_metrics) {
+          _llvm_pre_opt_cost = analyze_cuda_llvm_module_cost(
+              *_llvm_module, _config, "cuda_llvm_pre_opt");
+      }
+      _run_optimization_passes();
+      _unwrap_spill_barriers();
+      verify();
+      checkpoint("optimization and verification");
+      if (_config.collect_cost_metrics) {
+          _llvm_post_opt_cost = analyze_cuda_llvm_module_cost(
+              *_llvm_module, _config, "cuda_llvm_post_opt");
+      }
+      static auto dump_llvm_ir = [] {
         using namespace std::string_view_literals;
         auto env = getenv("LUISA_DUMP_LLVM_IR");
         return env != nullptr && env == "1"sv;

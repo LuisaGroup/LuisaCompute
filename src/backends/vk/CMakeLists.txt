@@ -16,7 +16,7 @@ list(REMOVE_ITEM LUISA_COMPUTE_VK_SOURCES
       # (ShaderVariableType/Property, binding_to_arg, artifact type identity).
 # `luisa-compute-hlsl-codegen` is deliberately absent: a strict XIR build
 # generates every module natively and never links the HLSL/DXC module.
-target_link_libraries(luisa-compute-backend-vk PRIVATE luisa-compute-ext-volk luisa-compute-shader-abi luisa::tile-xir)
+  target_link_libraries(luisa-compute-backend-vk PRIVATE luisa-compute-ext-volk luisa-compute-shader-abi luisa-compute-shader-cost luisa::tile-xir)
     # The native shader extension (native_shader_ext.cpp / glslang_compiler.cpp)
     # compiles GLSL at runtime through the bundled glslang and needs its
     # default resource limits, exactly like the standalone glslang tool.

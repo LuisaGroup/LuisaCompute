@@ -6,6 +6,8 @@
 #include <luisa/runtime/rhi/resource.h>
 #include <luisa/xir/module.h>
 
+#include "../../shader_cost/shader_cost_types.h"
+
 #include "entry.h"
 #include "target.h"
 
@@ -38,6 +40,9 @@ namespace lc::dxil {
 struct DxilNormalizeResult {
     luisa::unique_ptr<luisa::compute::xir::Module> module;
     luisa::vector<DxilDiagnostic> diagnostics;
+    // Populated only when ShaderOption::stats_file_path is non-empty.
+    luisa::vector<lc::cost::StageCostReport> xir_stages;
+    luisa::vector<lc::cost::PassDeltaEntry> pass_trace;
 
     [[nodiscard]] bool has_errors() const noexcept {
         for (auto &&diagnostic : diagnostics) {

@@ -22,6 +22,7 @@
 // HLSL-owned copy of this header must never be included here: it is the exact
 // dependency the neutral module replaces (plans 05 §2.1 and 08 §3.1).
 #include "../../shader_abi/shader_property.h"
+#include "../../shader_cost/shader_cost_types.h"
 
 #include "target.h"
 
@@ -102,6 +103,8 @@ struct DxilResult {
     // Optional annotated disassembly, filled only when dumping/disassembly is
     // requested for this compile.
     luisa::string disassembly;
+    // Optional cost-model report, filled only when stats_file_path is set.
+    luisa::optional<lc::cost::KernelStatsReport> cost_report;
 
     [[nodiscard]] bool has_errors() const noexcept;
     // A result is successful only when it has no error diagnostic *and* carries

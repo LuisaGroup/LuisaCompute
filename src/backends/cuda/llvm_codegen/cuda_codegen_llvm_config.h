@@ -37,6 +37,7 @@ struct CUDACodegenLLVMConfig {
     bool requires_ray_tracing{false};
     bool requires_ray_query{false};
     OutputFormat output_format{OutputFormat::PTX};
+    bool collect_cost_metrics{false};
 };
 
 }// namespace luisa::compute::cuda

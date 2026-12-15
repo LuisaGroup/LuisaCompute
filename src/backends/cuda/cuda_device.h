@@ -15,6 +15,10 @@
 #include "cuda_shader_metadata.h"
 #include "extensions/cuda_external_ext.h"
 
+namespace lc::cost {
+struct KernelStatsReport;
+}
+
 namespace luisa::compute::cuda {
 
 class CUDAOldDenoiserExt;
@@ -189,9 +193,10 @@ private:
         luisa::string name,
         const string &source, const ShaderOption &option,
         luisa::span<const char *const> nvrtc_options,
-        CUDAShaderMetadata expected_metadata,
-        luisa::vector<ShaderDispatchCommand::Argument> bound_arguments,
-        luisa::function<luisa::string(CUDAShaderMetadata &)> generate_ptx = {}) noexcept;
+                                 CUDAShaderMetadata expected_metadata,
+                                 luisa::vector<ShaderDispatchCommand::Argument> bound_arguments,
+                                 luisa::function<luisa::string(CUDAShaderMetadata &)> generate_ptx = {},
+                                 lc::cost::KernelStatsReport *cost_report = nullptr) noexcept;
 
 public:
     CUDADevice(Context &&ctx, size_t device_id, const BinaryIO *io, bool use_lmdb,

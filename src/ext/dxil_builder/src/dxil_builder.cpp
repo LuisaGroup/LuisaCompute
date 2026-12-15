@@ -5134,10 +5134,22 @@ BuildResult Builder::build(const BuildOptions &options) noexcept {
         // `llvm.used` must exist before the passes run: it pins the resource and
         // groupshared symbols that would otherwise be removed as dead globals.
         dm->EmitLLVMUsed();
+        if (options.collect_cost_metrics) {
+            result.pre_opt_cost = detail::analyze_dxil_llvm_module_cost(*_impl->module, options.cost_options);
+        }
         if (!detail::run_dxil_low_level_pipeline(*_impl->module, options, result.diagnostics)) {
             return false;
         }
-        return detail::serialize_and_validate_container(*_impl->module, *dm, options, result);
+        if (options.collect_cost_metrics) {
+            result.post_opt_cost = detail::analyze_dxil_llvm_module_cost(*_impl->module, options.cost_options);
+        }
+        if (!detail::serialize_and_validate_container(*_impl->module, *dm, options, result)) {
+            return false;
+        }
+        if (options.collect_cost_metrics) {
+            result.post_opt_cost.binary_bytes = result.container_bytes.size();
+        }
+        return true;
     });
     return finish(ok);
 }
@@ -5172,6 +5184,13 @@ DisassembleResult Builder::disassemble(luisa::span<const std::byte> container_or
     detail::ScopedThreadMalloc thread_malloc;
     ensure_thread_file_system();
     return detail::disassemble_dxil_bytes(container_or_bitcode_bytes);
+}
+
+DxilCostResult Builder::analyze_cost(luisa::span<const std::byte> container_or_bitcode_bytes,
+                                     const DxilCostOptions &options) noexcept {
+    detail::ScopedThreadMalloc thread_malloc;
+    ensure_thread_file_system();
+    return detail::analyze_dxil_bytes_cost(container_or_bitcode_bytes, options);
 }
 
 // ===========================================================================

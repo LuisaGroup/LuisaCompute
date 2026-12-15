@@ -2645,3 +2645,55 @@ if (WIN32)
         luisa_compute_add_test(test_repro_nv_rayquery_dsl repro/test_repro_nv_rayquery_dsl.cpp)
     endif ()
 endif ()
+
+# --- Multi-tier shader ALU cost model ---------------------------------------
+if (TARGET luisa-compute-shader-cost)
+    luisa_compute_add_test(test_codegen_cost_model unit/ext/test_codegen_cost_model.cpp
+            LABELS "unit;unit_ext")
+    target_link_libraries(test_codegen_cost_model PRIVATE
+            luisa-compute-shader-cost
+            luisa-compute-dsl
+            luisa-compute-runtime
+            luisa-compute-shader-abi
+            luisa-compute-xir)
+    if (TARGET luisa-compute-dxil-codegen AND TARGET luisa-compute-ext-dxil-builder)
+        target_link_libraries(test_codegen_cost_model PRIVATE
+                luisa-compute-dxil-codegen
+                luisa-compute-ext-dxil-builder)
+        target_compile_definitions(test_codegen_cost_model PRIVATE LUISA_COST_TEST_HAS_DXIL=1)
+        if (MSVC)
+            target_compile_options(test_codegen_cost_model PRIVATE /bigobj)
+        endif ()
+    endif ()
+    if (TARGET luisa-compute-spirv)
+        target_link_libraries(test_codegen_cost_model PRIVATE luisa-compute-spirv)
+        target_compile_definitions(test_codegen_cost_model PRIVATE LUISA_COST_TEST_HAS_SPIRV=1)
+    endif ()
+endif ()
+luisa_compute_add_test(test_shader_cost_model unit/runtime/test_shader_cost_model.cpp
+        LABELS "unit;unit_runtime")
+target_link_libraries(test_shader_cost_model PRIVATE
+        luisa-compute-dsl
+        luisa-compute-runtime)
+
+# Agent-facing multi-backend cost harness + 5 automated oracles.
+if (TARGET luisa-compute-shader-cost)
+    luisa_compute_add_test(codegen_cost_harness benchmark/codegen_cost_harness.cpp)
+    target_link_libraries(codegen_cost_harness PRIVATE
+            luisa-compute-shader-cost
+            luisa-compute-dsl
+            luisa-compute-runtime)
+    if (TARGET luisa-compute-dxil-codegen AND TARGET luisa-compute-ext-dxil-builder)
+        target_link_libraries(codegen_cost_harness PRIVATE
+                luisa-compute-dxil-codegen
+                luisa-compute-ext-dxil-builder)
+        target_compile_definitions(codegen_cost_harness PRIVATE LUISA_COST_HARNESS_HAS_DXIL=1)
+        if (MSVC)
+            target_compile_options(codegen_cost_harness PRIVATE /bigobj)
+        endif ()
+    endif ()
+    if (TARGET luisa-compute-spirv)
+        target_link_libraries(codegen_cost_harness PRIVATE luisa-compute-spirv)
+        target_compile_definitions(codegen_cost_harness PRIVATE LUISA_COST_HARNESS_HAS_SPIRV=1)
+    endif ()
+endif ()

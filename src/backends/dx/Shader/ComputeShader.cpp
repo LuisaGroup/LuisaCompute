@@ -154,17 +154,18 @@ ComputeShader *ComputeShader::compile_native_dxil(
     vstd::function<lc::dxil::DxilResult()> const &codegen,
     vstd::optional<vstd::MD5> const &checkMD5,
     vstd::vector<luisa::compute::Argument> &&bindings,
-    uint3 blockSize,
-    vstd::string_view fileName,
-    CacheType cacheType) {
-    const bool profile_compile = lc::dxil::is_compilation_profiling_enabled();
+      uint3 blockSize,
+      vstd::string_view fileName,
+      CacheType cacheType,
+      bool bypass_cache_read) {
+      const bool profile_compile = lc::dxil::is_compilation_profiling_enabled();
     auto label = [&]() -> luisa::string {
         if (!fileName.empty()) { return luisa::string{fileName}; }
         if (!kernel.name().empty()) { return luisa::string{kernel.name()}; }
         return luisa::format("{:x}", kernel.hash());
     };
-    if (!fileName.empty()) {
-        // Cached path: the artifact is validated against the device's shader model
+      if (!fileName.empty() && !bypass_cache_read) {
+          // Cached path: the artifact is validated against the device's shader model
         // and feature mask, so an artifact built for a newer target is rejected
         // here (and rebuilt) instead of being handed to `CreateComputePipelineState`.
         vstd::string pso_name = Shader::pso_name(device, fileName);

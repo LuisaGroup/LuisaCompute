@@ -4,6 +4,7 @@
 -- layout, so it is included first and unconditionally: it depends only on the
 -- runtime and vstl.
 includes("shader_abi")
+includes("shader_cost")
 
 -- The legacy HLSL/DXC code generator is only needed by the backends that still
 -- have an HLSL route, and only in a non-XIR build: a strict XIR build generates

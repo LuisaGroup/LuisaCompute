@@ -42,7 +42,7 @@ namespace {
 
 // One `i32`/`f32` lane of a *vector* value (`insertelement`-built values are
 // taken apart with `extractelement`).
-[[nodiscard]] luisa::dxil::ValueId vector_lane_of(luisa::dxil::Builder &builder,
+[[nodiscard]] luisa::dxil::ValueId texture_vector_lane_of(luisa::dxil::Builder &builder,
                                                  luisa::dxil::ValueId value,
                                                  const Type *type, uint32_t lane) noexcept {
     if (!value) { return {}; }
@@ -53,7 +53,7 @@ namespace {
 
 // One lane of a DXIL aggregate result (`%dx.types.ResRet.*`,
 // `%dx.types.Dimensions`): `extractvalue` by constant index.
-[[nodiscard]] luisa::dxil::ValueId struct_lane_of(luisa::dxil::Builder &builder,
+[[nodiscard]] luisa::dxil::ValueId texture_struct_lane_of(luisa::dxil::Builder &builder,
                                                  luisa::dxil::ValueId value,
                                                  uint32_t lane) noexcept {
     if (!value) { return {}; }
@@ -290,7 +290,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_sample(
     }
     auto dimensions = shape.is_2d ? 2u : 3u;
     for (auto i = 0u; i < dimensions; ++i) {
-        coord[i] = vector_lane_of(_builder, uv_value, uv_type, i);
+        coord[i] = texture_vector_lane_of(_builder, uv_value, uv_type, i);
         if (!coord[i]) {
             add_error_at(instruction, "failed to select a sampling coordinate lane");
             return {};
@@ -353,7 +353,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_sample(
                 return {};
             }
             for (auto lane = 0u; lane < dimensions; ++lane) {
-                auto component = vector_lane_of(_builder, value, type, lane);
+                auto component = texture_vector_lane_of(_builder, value, type, lane);
                 if (!component) {
                     add_error_at(instruction, "failed to select a gradient lane");
                     return {};
@@ -425,7 +425,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_sample(
     luisa::vector<luisa::dxil::ValueId> lanes;
     lanes.reserve(4u);
     for (auto i = 0u; i < 4u; ++i) {
-        auto lane = struct_lane_of(_builder, sampled, i);
+        auto lane = texture_struct_lane_of(_builder, sampled, i);
         if (!lane) {
             add_error_at(instruction, "failed to extract a sampled lane");
             return {};
@@ -473,7 +473,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_read(const xir::Instructio
     std::array<luisa::dxil::ValueId, 3u> coordinates{};
     auto dimensions = is_2d ? 2u : 3u;
     for (auto i = 0u; i < dimensions; ++i) {
-        auto lane = vector_lane_of(_builder, coord, coord_type, i);
+        auto lane = texture_vector_lane_of(_builder, coord, coord_type, i);
         if (!lane) {
             add_error_at(instruction, "failed to select a texture coordinate lane");
             return {};
@@ -512,7 +512,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_read(const xir::Instructio
     luisa::vector<luisa::dxil::ValueId> lanes;
     lanes.reserve(4u);
     for (auto i = 0u; i < 4u; ++i) {
-        auto lane = struct_lane_of(_builder, loaded, i);
+        auto lane = texture_struct_lane_of(_builder, loaded, i);
         if (!lane) {
             add_error_at(instruction, "failed to extract a texture read lane");
             return {};
@@ -557,7 +557,7 @@ void DxilCodegenContext::emit_texture_write(const xir::Instruction *instruction)
     std::array<luisa::dxil::ValueId, 3u> coordinates{};
     auto dimensions = is_2d ? 2u : 3u;
     for (auto i = 0u; i < dimensions; ++i) {
-        auto lane = vector_lane_of(_builder, coord, coord_type, i);
+        auto lane = texture_vector_lane_of(_builder, coord, coord_type, i);
         if (!lane) {
             add_error_at(instruction, "failed to select a texture write coordinate lane");
             return;
@@ -577,7 +577,7 @@ void DxilCodegenContext::emit_texture_write(const xir::Instruction *instruction)
     }
     std::array<luisa::dxil::ValueId, 4u> values{};
     for (auto i = 0u; i < 4u; ++i) {
-        values[i] = vector_lane_of(_builder, value, value_type, i);
+        values[i] = texture_vector_lane_of(_builder, value, value_type, i);
         if (!values[i]) {
             add_error_at(instruction, "failed to select a texture write value lane");
             return;
@@ -675,7 +675,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_query(const xir::Instructi
     luisa::vector<luisa::dxil::ValueId> lanes;
     lanes.reserve(lanes_count);
     for (auto i = 0u; i < lanes_count; ++i) {
-        auto lane = struct_lane_of(_builder, dimensions, i);
+        auto lane = texture_struct_lane_of(_builder, dimensions, i);
         if (!lane) {
             add_error_at(instruction, "failed to extract a texture dimension lane");
             return {};

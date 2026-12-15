@@ -11,6 +11,11 @@
 #include <luisa/core/stl/filesystem.h>
 #include <luisa/core/stl/vector.h>
 #include "shader_serializer.h"
+#include "../common/shader_cost/shader_cost_types.h"
+#if defined(LUISA_XIR_TO_SPIRV) || defined(LUISA_AST_LLVM_TO_SPIRV)
+#include <spirv_codegen/cost_model.h>
+#define LUISA_VK_SHADER_COST_ENABLED 1
+#endif
 // Denormal-mode sanitizing is pure SPIR-V manipulation and is required on
 // every route, including the native XIR one.
 #include "spirv_denorm_modes.h"
@@ -42,8 +47,9 @@ ComputeShader::ComputeShader(
     luisa::optional<uint8_t> required_subgroup_size,
     uint32_t push_constant_size,
     detail::ShaderCodegenDialect codegen_dialect,
-bool enable_driver_optimization,
-      bool allow_push_descriptors)
+  bool enable_driver_optimization,
+        bool allow_push_descriptors,
+        bool capture_pipeline_stats)
       : Shader{device, ShaderTag::kComputeShader, std::move(captured), std::move(saved_args), binds, use_tex2d_bindless, use_tex3d_bindless, use_buffer_bindless, std::move(printers), constant_ubo_data, validation_count, push_constant_size, codegen_dialect, allow_push_descriptors},
       _block_size(block_size),
       _pipeline_create_flags{
@@ -102,9 +108,15 @@ bool enable_driver_optimization,
         required_subgroup_size_info.requiredSubgroupSize = size;
         stage_next = &required_subgroup_size_info;
     }
-    VkComputePipelineCreateInfo pipe_ci{
-        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .flags = _pipeline_create_flags,
+      auto pipe_create_flags = _pipeline_create_flags;
+      if (capture_pipeline_stats &&
+          device->pipeline_executable_properties_enabled) {
+          pipe_create_flags |=
+              VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+      }
+      VkComputePipelineCreateInfo pipe_ci{
+          .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+          .flags = pipe_create_flags,
         .stage = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .pNext = stage_next,
@@ -154,9 +166,11 @@ ComputeShader *ComputeShader::compile(
     luisa::optional<uint8_t> required_subgroup_size,
     bool requires_sampler_anisotropy,
     uint32_t push_constant_size,
-    detail::ShaderCodegenDialect codegen_dialect,
-    bool enable_driver_optimization,
-    vstd::string_view dump_name_override) {
+      detail::ShaderCodegenDialect codegen_dialect,
+      bool enable_driver_optimization,
+      vstd::string_view dump_name_override,
+      bool bypass_cache_read,
+      lc::cost::KernelStatsReport *stats_out) {
 
     auto required_spirv_features =
         device->enabled_spirv_artifact_features();
@@ -178,15 +192,18 @@ ComputeShader *ComputeShader::compile(
     luisa::optional<vstd::MD5> expected_shader_md5;
     if (code_md5) { expected_shader_md5.emplace(*code_md5); }
 
-    auto result = ShaderSerializer::try_deser_compute(
-        device,
-        {.shader_md5 = expected_shader_md5,
-         .type_md5 = expected_type_md5,
-         .codegen_dialect = codegen_dialect,
-         .required_subgroup_size = required_subgroup_size},
-        std::move(bindings), file_name, serde_type, bin_io,
-        push_constant_size,
-        enable_driver_optimization);
+      ShaderSerializer::DeserResult result{};
+      if (!bypass_cache_read) {
+          result = ShaderSerializer::try_deser_compute(
+              device,
+              {.shader_md5 = expected_shader_md5,
+               .type_md5 = expected_type_md5,
+               .codegen_dialect = codegen_dialect,
+               .required_subgroup_size = required_subgroup_size},
+              std::move(bindings), file_name, serde_type, bin_io,
+              push_constant_size,
+              enable_driver_optimization);
+      }
     // cache invalid, need compile
     bool write_cache = !file_name.empty();
     if (!result.shader) {
@@ -281,23 +298,48 @@ ComputeShader *ComputeShader::compile(
                         fclose(f);
                     }
                 }
-                auto shader = new ComputeShader(
-                    device,
-                    block_size,
-                    str.properties,
-                    std::move(saved_args),
-                    spirv_span,
-                    std::move(bindings),
-                    str.useTex2DBindless,
-                    str.useTex3DBindless,
-                    str.useBufferBindless,
-                    std::move(str.printers),
-                    {},
-                    validation_count,
-                    required_subgroup_size,
-                    push_constant_size,
-                    codegen_dialect,
-                    enable_driver_optimization);
+#ifdef LUISA_VK_SHADER_COST_ENABLED
+                  if (stats_out != nullptr) {
+                      if (stats_out->backend.empty()) {
+                          stats_out->backend = "dxc_spirv";
+                          stats_out->target_desc = "vulkan_1_2";
+                      }
+                      if (stats_out->profile ==
+                          lc::cost::TargetArchProfile::GenericGPU) {
+                          // Already the default; explicit only for clarity.
+                      }
+                      lc::spirv::SpirvCostAnalyzeOptions analyze_options{};
+                      analyze_options.profile = stats_out->profile;
+                      analyze_options.enable_fast_math = unsafe_math;
+                      analyze_options.stage_name = "spirv_final";
+                      stats_out->stages.emplace_back(
+                          lc::spirv::analyze_spirv_cost(
+                              luisa::span<const uint32_t>{
+                                  spirv_words.data(), spirv_words.size()},
+                              analyze_options));
+                  }
+#else
+                  static_cast<void>(stats_out);
+#endif
+                  auto shader = new ComputeShader(
+                      device,
+                      block_size,
+                      str.properties,
+                      std::move(saved_args),
+                      spirv_span,
+                      std::move(bindings),
+                      str.useTex2DBindless,
+                      str.useTex3DBindless,
+                      str.useBufferBindless,
+                      std::move(str.printers),
+                      {},
+                      validation_count,
+                      required_subgroup_size,
+                      push_constant_size,
+                      codegen_dialect,
+                      enable_driver_optimization,
+                      /*allow_push_descriptors=*/true,
+                      /*capture_pipeline_stats=*/stats_out != nullptr);
                 if (write_cache) {
                     std::lock_guard cache_lock{device->shader_cache_mutex()};
                     ShaderSerializer::serialize_bytecode(

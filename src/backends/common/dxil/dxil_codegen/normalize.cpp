@@ -31,6 +31,9 @@
 #include <luisa/xir/translators/xir2text.h>
 #include <luisa/xir/verifier.h>
 
+#include "../../shader_cost/cost_report_serializer.h"
+#include "../../shader_cost/xir_cost_bridge.h"
+
 #include "dialect.h"
 #include "type.h"
 
@@ -45,7 +48,7 @@ namespace {
 // pointer or opaque type at the next one, and every round must make progress.
 constexpr size_t k_max_legalization_rounds = 64u;
 
-void add_diagnostic(DxilNormalizeResult &result,
+void normalize_add_diagnostic(DxilNormalizeResult &result,
                     DxilDiagnosticSeverity severity,
                     luisa::string_view stage,
                     luisa::string message) noexcept {
@@ -65,7 +68,7 @@ void add_diagnostic(DxilNormalizeResult &result,
     if (verification.succeeded()) { return true; }
     for (auto &&error : verification.errors) {
         auto message = luisa::format("{} verification failed: {}", phase, error.message);
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize", std::move(message));
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize", std::move(message));
     }
     return false;
 }
@@ -80,7 +83,7 @@ void add_diagnostic(DxilNormalizeResult &result,
     if (verification.succeeded()) { return true; }
     for (auto &&error : verification.errors) {
         auto message = luisa::format("{} verification failed: {}", phase, error.message);
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize", std::move(message));
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize", std::move(message));
     }
     return false;
 }
@@ -126,7 +129,7 @@ void add_diagnostic(DxilNormalizeResult &result,
                     // contract at all, so only the pipeline stays a hard fail-closed
                     // rejection here.
                     case xir::DerivedInstructionTag::RAY_QUERY_PIPELINE:
-                        add_diagnostic(
+                        normalize_add_diagnostic(
                             result, DxilDiagnosticSeverity::Error, "normalize",
                             luisa::format(
                                 "the kernel contains '{}', a ray-query pipeline; the native "
@@ -184,7 +187,7 @@ void add_diagnostic(DxilNormalizeResult &result,
                                                xir::Module *module) noexcept {
     auto reconstruct = xir::reconstruct_ray_query_loop_pass_run_on_module(module);
     if (!reconstruct.succeeded()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                        luisa::format("ray-query loop reconstruction reported {} "
                                      "error(s): an explicit traversal loop has no "
                                      "canonical ray-query form (a nested query, an "
@@ -194,14 +197,14 @@ void add_diagnostic(DxilNormalizeResult &result,
         return false;
     }
     if (reconstruct.reconstructed_ray_query_loop_count != 0u) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                        luisa::format("reconstructed {} structured ray-query loop(s) "
                                      "from explicit traversal loops",
                                      reconstruct.reconstructed_ray_query_loop_count));
     }
     auto lower = xir::lower_ray_query_to_loop_pass_run_on_module(module);
     if (!lower.succeeded()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                        luisa::format("ray-query loop lowering reported {} error(s): "
                                      "the dispatch/handler region has no ordinary "
                                      "control-flow form that keeps the structured "
@@ -210,13 +213,13 @@ void add_diagnostic(DxilNormalizeResult &result,
         return false;
     }
     if (lower.lowered_ray_query_loop_count != 0u) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                        luisa::format("lowered {} structured ray-query loop(s) to "
                                      "ordinary control flow",
                                      lower.lowered_ray_query_loop_count));
     }
     if (module_has_ray_query_loop(module)) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                        "ray-query loop lowering left a RAY_QUERY_LOOP or a "
                        "RAY_QUERY_DISPATCH instruction in the module; the native "
                        "DXIL handoff emits the DXR 1.1 inline state machine only");
@@ -287,12 +290,12 @@ void collect_reachable_functions(const xir::FunctionDefinition *definition,
 // that hides the const overload, so a const-safe wrapper is used everywhere a
 // callable body must be inspected from a `const Function *`.
 [[nodiscard]] const xir::FunctionDefinition *
-function_definition(const xir::Function *function) noexcept {
+normalize_function_definition(const xir::Function *function) noexcept {
     return function == nullptr ? nullptr :
                                  const_cast<xir::Function *>(function)->definition();
 }
 
-[[nodiscard]] const xir::Value *root_lvalue(const xir::Value *value) noexcept {
+[[nodiscard]] const xir::Value *normalize_root_lvalue(const xir::Value *value) noexcept {
     while (value != nullptr && value->isa<xir::GEPInst>()) {
         value = static_cast<const xir::GEPInst *>(value)->base();
     }
@@ -396,7 +399,7 @@ function_definition(const xir::Function *function) noexcept {
         reason = "a call has no callee";
         return false;
     }
-    auto *definition = function_definition(callee);
+    auto *definition = normalize_function_definition(callee);
     if (callee->derived_function_tag() == xir::DerivedFunctionTag::EXTERNAL ||
         definition == nullptr) {
         reason = "a call targets a bodyless external callable declaration; the native "
@@ -451,7 +454,7 @@ function_definition(const xir::Function *function) noexcept {
                         type->description());
                     break;
                 }
-                auto *root = root_lvalue(actual);
+                auto *root = normalize_root_lvalue(actual);
                 auto is_local_alloca =
                     root != nullptr && root->isa<xir::AllocaInst>() &&
                     static_cast<const xir::AllocaInst *>(root)->is_local();
@@ -576,7 +579,7 @@ function_definition(const xir::Function *function) noexcept {
                     auto must_inline = false;
                     auto reason = luisa::string{};
                     if (!call_must_be_inlined(call, force_inline_for_debug, must_inline, reason)) {
-                        add_diagnostic(result, DxilDiagnosticSeverity::Error,
+                        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error,
                                        "normalize",
                                        luisa::format("callable legalization failed: {}",
                                                      reason));
@@ -623,7 +626,7 @@ function_definition(const xir::Function *function) noexcept {
                     if (callee == nullptr ||
                         callee->derived_function_tag() !=
                             xir::DerivedFunctionTag::CALLABLE ||
-                        function_definition(callee) == nullptr) {
+                        normalize_function_definition(callee) == nullptr) {
                         continue;
                     }
                     result.emplace_back(
@@ -643,7 +646,7 @@ function_definition(const xir::Function *function) noexcept {
         if (frame.next < frame.callees.size()) {
             auto *callee = frame.callees[frame.next++];
             if (on_stack.count(callee) != 0u) {
-                add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+                normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                                "the reachable call graph is recursive: a callable is "
                                "reachable from itself, and DXIL has no recursive "
                                "function call ABI");
@@ -682,7 +685,7 @@ function_definition(const xir::Function *function) noexcept {
                 if (!block->is_terminated()) { unterminated = true; }
             });
         if (unterminated) {
-            add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+            normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                            "a reachable basic block is not terminated in the "
                            "normalized module");
             return false;
@@ -713,7 +716,7 @@ function_definition(const xir::Function *function) noexcept {
     //    region ownership the transform relies on is unknown.
     auto destructure = xir::destructure_cfg_pass_run_on_module(module);
     if (!destructure.succeeded()) {
-        add_diagnostic(
+        normalize_add_diagnostic(
             result, DxilDiagnosticSeverity::Error, "normalize",
             luisa::format("autodiff pre-legalization failed: {} error(s) and {} "
                           "leaked block(s) while lowering structured control flow "
@@ -739,7 +742,7 @@ function_definition(const xir::Function *function) noexcept {
         inline_info.skipped_metadata_call_count +
         inline_info.skipped_noinline_call_count;
     if (skipped_call_count != 0u) {
-        add_diagnostic(
+        normalize_add_diagnostic(
             result, DxilDiagnosticSeverity::Error, "normalize",
             luisa::format(
                 "autodiff lowering needs a single whole-program body, but {} call "
@@ -765,11 +768,18 @@ function_definition(const xir::Function *function) noexcept {
     //    which makes `restructure_cfg` emit `SimpleLoopInst` instead of `LoopInst`
     //    and causes XIR autodiff to reject fixed-trip `$for` loops. `simplify_cfg`
     //    runs in step 8 after autodiff finishes.
-    if (optimize) {
-        auto cleanup = xir::create_post_inline_cleanup_pipeline(pipeline_options);
-        auto cleanup_stats = cleanup.run(module);
-        if (!cleanup_stats.succeeded()) {
-            add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+      if (optimize) {
+          auto cleanup = xir::create_post_inline_cleanup_pipeline(pipeline_options);
+          xir::PassPipeline::Observer cleanup_observer;
+          bool collect_cleanup_stats = !result.xir_stages.empty();
+          if (collect_cleanup_stats) {
+              cleanup_observer = lc::cost::make_xir_pass_observer(
+                  result.pass_trace, lc::cost::TargetArchProfile::GenericGPU,
+                  pipeline_options.enable_fast_math);
+          }
+          auto cleanup_stats = cleanup.run(module, collect_cleanup_stats ? &cleanup_observer : nullptr);
+          if (!cleanup_stats.succeeded()) {
+            normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                            "the autodiff post-inline XIR cleanup pipeline did not "
                            "converge");
             return false;
@@ -790,7 +800,7 @@ function_definition(const xir::Function *function) noexcept {
         xir::RestructureCFGOptions{
             .mutation_mode = xir::RestructureCFGMutationMode::IN_PLACE_DISCARDABLE});
     if (!restructure.succeeded()) {
-        add_diagnostic(
+        normalize_add_diagnostic(
             result, DxilDiagnosticSeverity::Error, "normalize",
             luisa::format("autodiff pre-legalization could not rebuild structured "
                           "control flow (irreducible={}, unstructured={}, "
@@ -809,7 +819,7 @@ function_definition(const xir::Function *function) noexcept {
     // 8. Autodiff requires every value to have one physical owner.
     auto self_referential = xir::fix_self_referential_pass_run_on_module(module);
     if (!self_referential.succeeded()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                        luisa::format("{} self-referential value(s) could not be "
                                      "repaired before the autodiff transform",
                                      self_referential.unresolved_count));
@@ -834,14 +844,14 @@ function_definition(const xir::Function *function) noexcept {
         return false;
     }
     if (is_source_dump_enabled()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                        luisa::string{"pre-autodiff XIR module:\n"} +
                            xir::xir_to_text_translate(module, true));
     }
 
     // 10. The transform itself.
     auto autodiff = xir::autodiff_pass_run_on_module(module);
-    add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+    normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                    luisa::format("autodiff lowered {} scope(s) and removed {} "
                                  "instruction(s) in XIR",
                                  autodiff.transformed_scope_count,
@@ -856,7 +866,7 @@ function_definition(const xir::Function *function) noexcept {
 
     // 12. The handoff contract: no autodiff construct may survive.
     if (module_has_autodiff_construct(module)) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                        "autodiff lowering left an AUTODIFF_SCOPE or an "
                        "AUTODIFF_INTRINSIC instruction in the module; the native "
                        "DXIL handoff rejects unlowered autodiff constructs");
@@ -864,7 +874,7 @@ function_definition(const xir::Function *function) noexcept {
     }
     if (!verify_and_report(result, module, "post-autodiff XIR")) { return false; }
     if (is_source_dump_enabled()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                        luisa::string{"post-autodiff XIR module:\n"} +
                            xir::xir_to_text_translate(module, true));
     }
@@ -878,13 +888,13 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
                                              const DxilTarget &target) noexcept {
     DxilNormalizeResult result;
     if (!kernel) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                        "AST -> XIR normalization requires a non-empty AST kernel");
         return result;
     }
     auto target_reason = target.validate_reason();
     if (!target_reason.empty()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                        luisa::format("AST -> XIR normalization received an invalid "
                                      "DxilTarget: {}",
                                      target_reason));
@@ -899,20 +909,25 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
                     !is_xir_optimization_disabled();
     xir::OptimizationPipelineOptions pipeline_options{
         .enable_fast_math = option.enable_fast_math};
+    const bool collect_stats = !option.stats_file_path.empty();
+    constexpr auto cost_profile = lc::cost::TargetArchProfile::GenericGPU;
 
     // -----------------------------------------------------------------------
     // 1. AST -> XIR
-    // -----------------------------------------------------------------------
     xir::AST2XIRConfig config;
     auto module = xir::ast_to_xir_translate(kernel, config);
     if (!module) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                        "the AST -> XIR translator produced no module");
         return result;
     }
     if (!verify_and_report(result, module.get(), "initial XIR")) { return result; }
+    if (collect_stats) {
+        result.xir_stages.emplace_back(lc::cost::make_xir_stage_report(
+            "xir_initial", module.get(), cost_profile, option.enable_fast_math));
+    }
     if (is_source_dump_enabled()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                        luisa::string{"initial XIR module:\n"} +
                            xir::xir_to_text_translate(module.get(), option.enable_debug_info));
     }
@@ -939,14 +954,19 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     // -----------------------------------------------------------------------
     if (optimize) {
         auto pipeline = xir::create_basic_optimization_pipeline(pipeline_options);
-        auto stats = pipeline.run(module.get());
+        xir::PassPipeline::Observer observer;
+        if (collect_stats) {
+            observer = lc::cost::make_xir_pass_observer(
+                result.pass_trace, cost_profile, option.enable_fast_math);
+        }
+        auto stats = pipeline.run(module.get(), collect_stats ? &observer : nullptr);
         if (!stats.succeeded()) {
-            add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+            normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                            "the structured XIR optimization pipeline did not converge");
             return result;
         }
     } else {
-        add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                        "optional XIR optimization is disabled (O0 or "
                        "LUISA_XIR_DISABLE_OPTIMIZATION=1): only the mandatory "
                        "legalization passes run");
@@ -974,7 +994,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     // -----------------------------------------------------------------------
     auto promote_info = xir::promote_ref_arg_pass_run_on_module(module.get());
     if (promote_info.promoted_ref_arg_count != 0u) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                        luisa::format("promoted {} read-only reference argument(s) to "
                                      "value arguments",
                                      promote_info.promoted_ref_arg_count));
@@ -985,7 +1005,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     // -----------------------------------------------------------------------
     auto destructure = xir::destructure_cfg_pass_run_on_module(module.get());
     if (!destructure.succeeded()) {
-        add_diagnostic(
+        normalize_add_diagnostic(
             result, DxilDiagnosticSeverity::Error, "normalize",
             luisa::format("structuring failed: {} error(s) and {} leaked block(s) while "
                           "lowering structured control flow to raw CFG",
@@ -1022,7 +1042,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
                                               required_sites.size()},
             inline_options);
         if (info.rejected_malformed_call_count > 0u) {
-            add_diagnostic(
+            normalize_add_diagnostic(
                 result, DxilDiagnosticSeverity::Error, "normalize",
                 luisa::format("DXIL callable legalization rejected {} malformed call "
                               "site(s); the shader is not legal XIR",
@@ -1031,7 +1051,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
         }
         total_inlined_sites += required_sites.size();
         if (info.inlined_call_count == 0u) {
-            add_diagnostic(
+            normalize_add_diagnostic(
                 result, DxilDiagnosticSeverity::Error, "normalize",
                 luisa::format("DXIL callable legalization could not inline {} required "
                               "call site(s); a resource, shared-memory or opaque "
@@ -1044,14 +1064,14 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
         }
     }
     if (!converged) {
-        add_diagnostic(
+        normalize_add_diagnostic(
             result, DxilDiagnosticSeverity::Error, "normalize",
             luisa::format("DXIL callable legalization did not converge after {} rounds",
                           k_max_legalization_rounds));
         return result;
     }
     if (total_inlined_sites != 0u) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                        luisa::format("DXIL callable legalization specialized {} call "
                                      "site(s) whose callee ABI has no DXIL "
                                      "function-parameter form",
@@ -1063,7 +1083,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     // -----------------------------------------------------------------------
     auto mem2reg_info = xir::mem2reg_pass_run_on_module(module.get());
     if (mem2reg_info.promoted_alloca_count != 0u) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                        luisa::format("mem2reg promoted {} alloca(s), removed {} store(s) "
                                      "and {} load(s), inserted {} PHI node(s)",
                                      mem2reg_info.promoted_alloca_count,
@@ -1073,7 +1093,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     }
     auto removal_info = xir::unused_callable_removal_pass_run_on_module(module.get());
     if (removal_info.removed_callable_count != 0u) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                        luisa::format("removed {} callable definition(s) that became "
                                      "unreachable during legalization",
                                      removal_info.removed_callable_count));
@@ -1085,7 +1105,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     // the spill contract itself and fails closed (plan 02 §2.2).
     auto spill_audit = xir::audit_reg2mem_spills_on_module(module.get());
     if (spill_audit.remaining_invalid_spill_count != 0u) {
-        add_diagnostic(
+        normalize_add_diagnostic(
             result, DxilDiagnosticSeverity::Error, "normalize",
             luisa::format("{} reg2mem spill marker(s) are attached to an invalid "
                           "owner or carry an unknown kind after the final SSA recovery",
@@ -1093,7 +1113,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
         return result;
     }
     if (spill_audit.remaining_spill_count() != 0u) {
-        add_diagnostic(
+        normalize_add_diagnostic(
             result, DxilDiagnosticSeverity::Info, "normalize",
             luisa::format("{} typed reg2mem spill(s) survived the final mem2reg as "
                           "private objects ({} PHI spill(s), {} cross-block spill(s)); "
@@ -1108,9 +1128,14 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     // -----------------------------------------------------------------------
     if (optimize) {
         auto pipeline = xir::create_post_inline_cleanup_pipeline(pipeline_options);
-        auto stats = pipeline.run(module.get());
+        xir::PassPipeline::Observer observer;
+        if (collect_stats) {
+            observer = lc::cost::make_xir_pass_observer(
+                result.pass_trace, cost_profile, option.enable_fast_math);
+        }
+        auto stats = pipeline.run(module.get(), collect_stats ? &observer : nullptr);
         if (!stats.succeeded()) {
-            add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+            normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                            "the post-inline XIR cleanup pipeline did not converge");
             return result;
         }
@@ -1118,7 +1143,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
         // constant branches/switch selectors and drops unreachable blocks.
         auto simplify = xir::simplify_cfg_pass_run_on_module(module.get());
         if (simplify.changed()) {
-            add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+            normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                            luisa::format("simplify_cfg folded {} branch(es), {} "
                                          "switch(es), threaded {} empty block(s), "
                                          "merged {} straight-line block(s) and removed "
@@ -1137,7 +1162,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     // -----------------------------------------------------------------------
     auto self_referential = xir::fix_self_referential_pass_run_on_module(module.get());
     if (!self_referential.succeeded()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
                        luisa::format("{} self-referential value(s) could not be repaired "
                                      "before the native DXIL handoff",
                                      self_referential.unresolved_count));
@@ -1151,9 +1176,13 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     if (!verify_all_blocks_terminated(result, module.get())) { return result; }
 
     if (is_source_dump_enabled()) {
-        add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
                        luisa::string{"normalized XIR module:\n"} +
                            xir::xir_to_text_translate(module.get(), option.enable_debug_info));
+    }
+    if (collect_stats) {
+        result.xir_stages.emplace_back(lc::cost::make_xir_stage_report(
+            "xir_post_opt", module.get(), cost_profile, option.enable_fast_math));
     }
     result.module = std::move(module);
     return result;

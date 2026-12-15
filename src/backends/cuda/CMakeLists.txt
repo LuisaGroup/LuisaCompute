@@ -64,6 +64,7 @@ if (CUDAToolkit_FOUND)
               tile/cuda_tile_ir.cpp tile/cuda_tile_ir.h
               cuda_shader_optix.cpp cuda_shader_optix.h
             cuda_shader_printer.cpp cuda_shader_printer.h
+            cuda_isa_cost.cpp cuda_isa_cost.h
             cuda_sparse_heap.cpp cuda_sparse_heap.h
             cuda_swapchain.cpp cuda_swapchain.h
             native_shader.cpp native_shader.h
@@ -124,6 +125,7 @@ if (CUDAToolkit_FOUND)
             luisa-compute-vulkan-swapchain
             luisa-compute-xir
             luisa-compute-tile
+            luisa-compute-shader-cost
             reproc reproc++)
 
     if (TARGET luisa-compute-tile-bridge-tirx)

@@ -62,4 +62,11 @@ void append_diag(Diagnostics &diags, DiagnosticSeverity severity, luisa::string_
 [[nodiscard]] DisassembleResult disassemble_dxil_bytes(
     luisa::span<const std::byte> container_or_bitcode_bytes) noexcept;
 
+// Read-only DXIL cost analysis over an LLVM 3.7 module / standalone bytes.
+[[nodiscard]] DxilCostMetrics analyze_dxil_llvm_module_cost(
+    llvm::Module &module, const DxilCostOptions &options) noexcept;
+[[nodiscard]] DxilCostResult analyze_dxil_bytes_cost(
+    luisa::span<const std::byte> container_or_bitcode_bytes,
+    const DxilCostOptions &options) noexcept;
+
 }// namespace luisa::dxil::detail

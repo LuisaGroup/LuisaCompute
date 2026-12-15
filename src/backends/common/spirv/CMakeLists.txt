@@ -7,13 +7,20 @@ add_library(luisa-compute-spirv STATIC ${LUISA_COMPUTE_SPIRV_SOURCES})
 set_target_properties(luisa-compute-spirv PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         OUTPUT_NAME luisa-spirv)
-target_include_directories(luisa-compute-spirv PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-        $<BUILD_INTERFACE:${_LUISA_GLSLANG_DIR}>)
+  target_include_directories(luisa-compute-spirv PUBLIC
+          $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+          $<BUILD_INTERFACE:${_LUISA_GLSLANG_DIR}>)
+  target_include_directories(luisa-compute-spirv PRIVATE
+          ${CMAKE_CURRENT_LIST_DIR}/../../../ext/SPIRV-Tools
+          ${CMAKE_CURRENT_LIST_DIR}/../../../ext/SPIRV-Tools/source
+          ${CMAKE_CURRENT_LIST_DIR}/../../../ext/SPIRV-Tools/build_generated
+          ${CMAKE_CURRENT_LIST_DIR}/../../../ext/spirv-headers/include
+          ${CMAKE_CURRENT_LIST_DIR}/../../../ext/spirv-headers/include/spirv/unified1)
 target_link_libraries(luisa-compute-spirv PUBLIC
         luisa-compute-runtime
         luisa-compute-xir
         luisa-compute-shader-abi
+        luisa-compute-shader-cost
         glslang
         SPIRV-Tools-opt)
 if (NOT WIN32)

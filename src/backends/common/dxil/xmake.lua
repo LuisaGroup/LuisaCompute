@@ -11,7 +11,7 @@ _config_project({
     project_kind = "static",
     batch_size = 2
 })
-add_deps("lc-dxil-builder", "lc-vstl", "lc-runtime", "lc-shader-abi")
+add_deps("lc-dxil-builder", "lc-vstl", "lc-runtime", "lc-shader-abi", "lc-shader-cost")
 add_files("dxil_codegen/*.cpp")
 lc_set_pcxxheader("dxil_codegen/lc_dxil_codegen_pch.h")
 add_headerfiles("dxil_codegen/*.h")
