@@ -13,7 +13,7 @@
 #include <luisa/tile/runtime.h>
 #include <luisa/tile/bridge/xir/planner.h>
 #include <luisa/tile/algorithms.h>
-#include <luisa/backends/ext/simd_config_ext.h>
+#include <luisa/backends/ext/fallback_config_ext.h>
 #include <luisa/core/stl/memory.h>
 #include <algorithm>
 #include <cmath>
@@ -43,11 +43,11 @@ public:
     static void set(const char *value) noexcept {
 #ifdef _WIN32
         LUISA_ASSERT(_putenv_s("LUISA_SIMD_ROOT_AXIS_TILES", value == nullptr ? "" : value) == 0,
-                     "Cannot set SIMD root-axis test constraint");
+                     "Cannot set Fallback root-axis test constraint");
 #else
         auto result = value == nullptr ? unsetenv("LUISA_SIMD_ROOT_AXIS_TILES") :
                                          setenv("LUISA_SIMD_ROOT_AXIS_TILES", value, 1);
-        LUISA_ASSERT(result == 0, "Cannot set SIMD root-axis test constraint");
+        LUISA_ASSERT(result == 0, "Cannot set Fallback root-axis test constraint");
 #endif
     }
 };

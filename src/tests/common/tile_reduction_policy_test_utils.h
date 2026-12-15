@@ -14,7 +14,7 @@ struct Subtract {
     [[nodiscard]] auto operator()(const A &a, const B &b) const noexcept { return a - b; }
 };
 
-// One source kernel is exercised by TIRx/CPU, TIRx/Metal, and XIR/SIMD.
+// One source kernel is exercised by TIRx/CPU, TIRx/Metal, and XIR/Fallback.
 // Coordinates belong to the logical 2-D contribution domain; the buffer's
 // flattened physical storage does not define reduction order.
 [[nodiscard]] inline compute::tile::Kernel folds(int64_t rows, int64_t outer, int64_t inner, float seed) {

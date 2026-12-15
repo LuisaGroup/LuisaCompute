@@ -470,16 +470,16 @@ def parse_arguments(argv=None):
 
 
 def configure_probe_environment(args):
-    for key in ("TVM_NUM_THREADS", "OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "LUISA_SIMD_WORKER_COUNT"):
+    for key in ("TVM_NUM_THREADS", "OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "LUISA_FALLBACK_WORKER_COUNT"):
         os.environ[key] = str(args.threads)
     removed = {}
     for key in list(os.environ):
-        if key.startswith("LUISA_SIMD_") and key != "LUISA_SIMD_WORKER_COUNT" or key in ("LUISA_ENABLE_VALIDATION", "DYLD_PRINT_LIBRARIES") or key.startswith("LUISA_TILE_BENCH_"):
+        if key.startswith(("LUISA_SIMD_", "LUISA_FALLBACK_")) and key != "LUISA_FALLBACK_WORKER_COUNT" or key in ("LUISA_ENABLE_VALIDATION", "DYLD_PRINT_LIBRARIES") or key.startswith("LUISA_TILE_BENCH_"):
             removed[key] = os.environ.pop(key)
-    os.environ["LUISA_SIMD_WARP_WIDTH"] = "8"
+    os.environ["LUISA_FALLBACK_WARP_WIDTH"] = "8"
     os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "0"
     if args.backend in ("cpu", "metal4"):
-        os.environ["LUISA_TILE_BENCH_XIR_BACKEND"] = "simd" if args.backend == "cpu" else "metal4"
+        os.environ["LUISA_TILE_BENCH_XIR_BACKEND"] = "fallback" if args.backend == "cpu" else "metal4"
     if args.subgroup_reductions:
         os.environ["LUISA_TILE_BENCH_REDUCTION_TREE"] = "1"
     if args.forward_input_views:

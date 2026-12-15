@@ -663,8 +663,24 @@ AccelArchiveResult decode_envelope_prefix(
         return make_archive_error(AccelArchiveStatus::CORRUPT_HEADER, "Invalid AccelOption::UsageHint in envelope.");
     }
 
-    if (expected_backend != AccelArchiveBackendKind::UNKNOWN &&
-        hdr.backend_kind != luisa::to_underlying(expected_backend)) {
+    // The CPU packet backend replaced the standalone SIMD backend, so archives
+    // written by either generation of the CPU backend must stay importable on
+    // the unified fallback device. Both kinds describe the same Embree scene,
+    // and the compatibility blob below still enforces the Embree version,
+    // build quality, scene flags, ISA and out-of-tree ABI.
+    auto backend_kinds_compatible = [](AccelArchiveBackendKind expected,
+                                       uint32_t archived) noexcept {
+        if (expected == AccelArchiveBackendKind::UNKNOWN) { return true; }
+        if (archived == luisa::to_underlying(expected)) { return true; }
+        auto is_cpu = [](AccelArchiveBackendKind kind) noexcept {
+            return kind == AccelArchiveBackendKind::FALLBACK ||
+                   kind == AccelArchiveBackendKind::SIMD;
+        };
+        return is_cpu(expected) &&
+               (archived == luisa::to_underlying(AccelArchiveBackendKind::FALLBACK) ||
+                archived == luisa::to_underlying(AccelArchiveBackendKind::SIMD));
+    };
+    if (!backend_kinds_compatible(expected_backend, hdr.backend_kind)) {
         return make_archive_error(AccelArchiveStatus::UNSUPPORTED_BACKEND, "Archive backend kind does not match target device backend.");
     }
 

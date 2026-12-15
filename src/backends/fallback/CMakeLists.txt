@@ -17,235 +17,229 @@ else ()
 endif ()
 find_package(embree CONFIG)
 
-if (NOT embree_FOUND)
-    message(WARNING "Embree not found. Fallback backend will not be built.")
-endif ()
-
-if (NOT LLVM_FOUND)
-    message(WARNING "LLVM not found. Fallback backend will not be built.")
-endif ()
-
-if (LLVM_FOUND AND embree_FOUND)
-
-    message(STATUS "Build with fallback backend (LLVM ${LLVM_VERSION}, Embree ${embree_VERSION})")
-
-    set(LUISA_FALLBACK_BACKEND_SOURCES
-            fallback_device.cpp
-            fallback_device_api.cpp
-            fallback_device_api_ir_module.cpp
-            fallback_event.cpp
-            fallback_command_queue.cpp
-            fallback_bindless_array.cpp
-            fallback_stream.cpp
-            fallback_texture.cpp
-            fallback_prim.cpp
-            fallback_mesh.cpp
-            fallback_curve.cpp
-            fallback_proc_prim.cpp
-            fallback_motion_instance.cpp
-            fallback_accel.cpp
-            fallback_texture_bc.cpp
-            fallback_codegen.cpp
-            fallback_shader.cpp
-            fallback_buffer.cpp
-            fallback_swapchain.cpp
-            fallback_tex_compress.cpp
-            ../common/embree_accel_archive.cpp
-            ../common/llvm_native_math.cpp
-            ../common/llvm_native_math_atan2.cpp
-            ../common/llvm_native_math_fast_exp_log.cpp
-            ../common/llvm_native_math_fast_inverse_trig.cpp
-            ../common/llvm_native_math_fast_trig.cpp
-            ../common/llvm_native_math_hyperbolic.cpp
-            ../common/llvm_native_math_pow.cpp
-            ../common/llvm_native_math_precise_exp_log.cpp
-            ../common/llvm_native_math_precise_inverse_trig.cpp
-            ../common/llvm_native_math_precise_trig.cpp
-            ../common/llvm_native_math_range_reduction.cpp
-            ../common/default_binary_io.cpp
-    )
-
-    luisa_compute_add_backend(fallback MODEL SCALAR_CPU SOURCES ${LUISA_FALLBACK_BACKEND_SOURCES})
-
-    # The fallback JIT consumes this module through LLVM's C++ API. LLVM
-    # bitcode is not stable across downstream distributions, even when their
-    # major versions match, so generate it with the clang/llvm-as pair from the
-    # exact LLVM package linked below instead of embedding a checked-in blob.
-    find_package(Python3 COMPONENTS Interpreter REQUIRED)
-    find_program(_luisa_fallback_clang
-            NAMES clang++
-            HINTS "${LLVM_TOOLS_BINARY_DIR}"
-            NO_DEFAULT_PATH REQUIRED NO_CACHE)
-    find_program(_luisa_fallback_llvm_as
-            NAMES llvm-as
-            HINTS "${LLVM_TOOLS_BINARY_DIR}"
-            NO_DEFAULT_PATH REQUIRED NO_CACHE)
-
-    if (CMAKE_CXX_COMPILER_TARGET)
-        set(_luisa_fallback_target_triple
-                "${CMAKE_CXX_COMPILER_TARGET}")
-    else ()
-        string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}"
-                _luisa_fallback_system_processor)
-        if (_luisa_fallback_system_processor MATCHES
-                "^(x86_64|amd64|x64)$")
-            set(_luisa_fallback_target_arch x86_64)
-        elseif (_luisa_fallback_system_processor MATCHES
-                "^(aarch64|arm64)$")
-            set(_luisa_fallback_target_arch aarch64)
-        else ()
-            message(FATAL_ERROR
-                    "Unsupported fallback target architecture: "
-                    "${CMAKE_SYSTEM_PROCESSOR}")
+if (NOT LLVM_FOUND OR NOT embree_FOUND)
+    if (LUISA_COMPUTE_CHECK_BACKEND_DEPENDENCIES)
+        if (NOT LLVM_FOUND)
+            message(WARNING "LLVM not found. Fallback backend will not be built.")
         endif ()
-        if (WIN32)
-            set(_luisa_fallback_target_triple
-                    "${_luisa_fallback_target_arch}-pc-windows-msvc")
-        elseif (APPLE)
-            set(_luisa_fallback_target_triple
-                    "${_luisa_fallback_target_arch}-apple-darwin")
-        elseif (UNIX)
-            set(_luisa_fallback_target_triple
-                    "${_luisa_fallback_target_arch}-unknown-linux-gnu")
-        else ()
-            message(FATAL_ERROR
-                    "Unsupported fallback target system: "
-                    "${CMAKE_SYSTEM_NAME}")
+        if (NOT embree_FOUND)
+            message(WARNING "Embree not found. Fallback backend will not be built.")
         endif ()
+        return()
     endif ()
-    if (APPLE)
-        # CMake's deployment target is part of the host ABI contract. Without
-        # it, clang chooses an implementation-defined minimum OS in the
-        # embedded module that can disagree with the enclosing binary.
-        if (CMAKE_OSX_DEPLOYMENT_TARGET)
-            set(_luisa_fallback_deployment_target
-                    "${CMAKE_OSX_DEPLOYMENT_TARGET}")
-        else ()
-            set(_luisa_fallback_deployment_target 11.0)
-        endif ()
-    else ()
-        set(_luisa_fallback_deployment_target "")
-    endif ()
-
-    set(_luisa_fallback_builtin_source
-            "${CMAKE_CURRENT_LIST_DIR}/fallback_builtin/fallback_device_api_wrappers.cpp")
-    set(_luisa_fallback_builtin_generator
-            "${CMAKE_CURRENT_LIST_DIR}/fallback_builtin/generate_and_embed_fallback_device_lib.py")
-    set(_luisa_fallback_builtin_dir
-            "${CMAKE_CURRENT_BINARY_DIR}/fallback_builtin")
-    set(_luisa_fallback_builtin_ll
-            "${_luisa_fallback_builtin_dir}/fallback_device_api_wrappers.ll")
-    set(_luisa_fallback_builtin_bc
-            "${_luisa_fallback_builtin_dir}/fallback_device_api_wrappers.bc")
-    set(_luisa_fallback_symbol_map
-            "${_luisa_fallback_builtin_dir}/fallback_device_api_map_symbols.generated.inl.h")
-    set(_luisa_fallback_builtin_embedded_cpp
-            "${_luisa_fallback_builtin_dir}/fallback_device_api_wrappers_embedded.cpp")
-    set(_luisa_fallback_builtin_embedded_h
-            "${_luisa_fallback_builtin_dir}/fallback_device_api_wrappers_embedded.h")
-
-    add_custom_command(
-            OUTPUT
-            "${_luisa_fallback_builtin_ll}"
-            "${_luisa_fallback_builtin_bc}"
-            "${_luisa_fallback_symbol_map}"
-            COMMAND "${Python3_EXECUTABLE}"
-            "${_luisa_fallback_builtin_generator}"
-            --clang "${_luisa_fallback_clang}"
-            --llvm-as "${_luisa_fallback_llvm_as}"
-            --source "${_luisa_fallback_builtin_source}"
-            --target "${_luisa_fallback_target_triple}"
-            --deployment-target "${_luisa_fallback_deployment_target}"
-            --output-ll "${_luisa_fallback_builtin_ll}"
-            --output-bc "${_luisa_fallback_builtin_bc}"
-            --output-symbol-map "${_luisa_fallback_symbol_map}"
-            DEPENDS
-            "${_luisa_fallback_builtin_generator}"
-            "${_luisa_fallback_builtin_source}"
-            "${CMAKE_CURRENT_LIST_DIR}/fallback_device_api.h"
-            COMMENT
-            "[Fallback] Compiling device API with ${_luisa_fallback_clang}"
-            VERBATIM)
-    add_custom_command(
-            OUTPUT
-            "${_luisa_fallback_builtin_embedded_cpp}"
-            "${_luisa_fallback_builtin_embedded_h}"
-            COMMAND $<TARGET_FILE:luisa_embed_device_lib>
-            "${_luisa_fallback_builtin_bc}"
-            --unsigned --prefix luisa_compute_
-            -o "${_luisa_fallback_builtin_embedded_cpp}"
-            -h "${_luisa_fallback_builtin_embedded_h}"
-            DEPENDS
-            luisa_embed_device_lib
-            "${_luisa_fallback_builtin_bc}"
-            COMMENT "[Fallback] Embedding device API bitcode"
-            VERBATIM)
-    add_custom_target(luisa-compute-backend-fallback-embed-builtins
-            DEPENDS
-            "${_luisa_fallback_builtin_ll}"
-            "${_luisa_fallback_builtin_bc}"
-            "${_luisa_fallback_symbol_map}"
-            "${_luisa_fallback_builtin_embedded_cpp}"
-            "${_luisa_fallback_builtin_embedded_h}")
-    add_dependencies(luisa-compute-backend-fallback
-            luisa-compute-backend-fallback-embed-builtins)
-    set_source_files_properties(
-            "${_luisa_fallback_builtin_embedded_cpp}"
-            "${_luisa_fallback_builtin_embedded_h}"
-            "${_luisa_fallback_symbol_map}"
-            PROPERTIES GENERATED TRUE SKIP_UNITY_BUILD_INCLUSION TRUE)
-    target_sources(luisa-compute-backend-fallback PRIVATE
-            "${_luisa_fallback_builtin_embedded_cpp}"
-            "${_luisa_fallback_builtin_embedded_h}"
-            "${_luisa_fallback_symbol_map}")
-    target_include_directories(luisa-compute-backend-fallback BEFORE PRIVATE
-            "${_luisa_fallback_builtin_dir}")
-
-    # exclude codegen from unity build since it's too big
-    set_source_files_properties(fallback_codegen.cpp PROPERTIES UNITY_BUILD OFF)
-    target_link_libraries(luisa-compute-backend-fallback PRIVATE
-            luisa-compute-xir
-            luisa-compute-vulkan-swapchain
-            embree)
-
-    target_compile_definitions(luisa-compute-backend-fallback PRIVATE
-            LUISA_COMPUTE_FALLBACK_EMBREE_VERSION=${embree_VERSION_MAJOR})
-
-    option(LUISA_COMPUTE_USE_SYSTEM_PARALLEL_FOR "Enable system parallel_for" OFF)
-    find_package(TBB CONFIG QUIET)
-    if (TARGET TBB::tbb)
-        target_compile_definitions(luisa-compute-backend-fallback PRIVATE LUISA_FALLBACK_HAS_TBB=1)
-        target_link_libraries(luisa-compute-backend-fallback PRIVATE TBB::tbb)
-    endif ()
-    if (LUISA_COMPUTE_USE_SYSTEM_PARALLEL_FOR)
-        target_compile_definitions(luisa-compute-backend-fallback PRIVATE LUISA_COMPUTE_USE_SYSTEM_PARALLEL_FOR=1)
-        # use libdispatch or TBB for parallel_for on non-Apple Unix systems if available
-        if (UNIX AND NOT APPLE)
-            # libdispatch
-            find_library(DISPATCH_LIB dispatch)
-            find_path(DISPATCH_INCLUDE_DIR dispatch/dispatch.h)
-            if (DISPATCH_LIB AND DISPATCH_INCLUDE_DIR)
-                target_compile_definitions(luisa-compute-backend-fallback PRIVATE LUISA_COMPUTE_ENABLE_LIBDISPATCH=1)
-                target_link_libraries(luisa-compute-backend-fallback PRIVATE ${DISPATCH_LIB})
-                target_include_directories(luisa-compute-backend-fallback PRIVATE ${DISPATCH_INCLUDE_DIR})
-            else ()
-                 find_package(TBB CONFIG)
-                if (TBB_FOUND)
-                    target_compile_definitions(luisa-compute-backend-fallback PRIVATE LUISA_COMPUTE_ENABLE_TBB=1)
-                    target_link_libraries(luisa-compute-backend-fallback PRIVATE TBB::tbb)
-                else ()
-                    message(WARNING "TBB and libdispatch not found. Performance of the fallback backend may be affected.")
-                endif ()
-            endif ()
-        endif ()
-    endif ()
-
-    # LLVM
-    luisa_compute_link_llvm_into_backend(fallback REQUIRED
-            COMPONENTS core executionengine support orcjit nativecodegen irreader passes analysis coroutines)
-
-elseif (NOT LUISA_COMPUTE_CHECK_BACKEND_DEPENDENCIES)
     message(FATAL_ERROR "LLVM or Embree not found for the fallback backend.")
-else ()
-    message(WARNING "LLVM or Embree not found. Fallback backend will not be built.")
 endif ()
+
+message(STATUS "Build with fallback CPU backend (LLVM ${LLVM_PACKAGE_VERSION}, Embree ${embree_VERSION})")
+
+separate_arguments(_luisa_fallback_llvm_definitions NATIVE_COMMAND
+        "${LLVM_DEFINITIONS}")
+
+# ---------------------------------------------------------------------------
+# Code generation libraries
+# ---------------------------------------------------------------------------
+add_library(luisa-compute-fallback-schedule STATIC
+        schedule/block_barrier.cpp
+        schedule/buffer_read_latency_hiding.cpp
+        schedule/predicated_if_conversion.cpp
+        schedule/loop_unswitch.cpp
+        schedule/schedule_ir.cpp
+        schedule/warp_uniformity.cpp
+        schedule/xir_to_schedule.cpp)
+target_compile_features(luisa-compute-fallback-schedule PUBLIC cxx_std_20)
+target_include_directories(luisa-compute-fallback-schedule PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/schedule)
+target_link_libraries(luisa-compute-fallback-schedule PUBLIC
+        luisa-compute-xir)
+set_target_properties(luisa-compute-fallback-schedule PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        UNITY_BUILD OFF)
+
+set(LUISA_FALLBACK_LLVM_CODEGEN_SOURCES
+        llvm/llvm_schedule_codegen.cpp
+        llvm/llvm_schedule_codegen_cooperative.cpp
+        llvm/llvm_schedule_emitter_bindless.cpp
+        llvm/llvm_schedule_emitter_bindless_texture.cpp
+        llvm/llvm_schedule_emitter_bindless_texture_helpers.cpp
+        llvm/llvm_schedule_emitter.cpp
+        llvm/llvm_schedule_emitter_arithmetic.cpp
+        llvm/llvm_schedule_emitter_arithmetic_ops.cpp
+        llvm/llvm_schedule_emitter_accel.cpp
+        llvm/llvm_schedule_emitter_build.cpp
+        llvm/llvm_schedule_emitter_callable.cpp
+        llvm/llvm_schedule_emitter_collectives.cpp
+        llvm/llvm_schedule_emitter_cooperative.cpp
+        llvm/llvm_schedule_emitter_control.cpp
+        llvm/llvm_schedule_emitter_debug.cpp
+        llvm/llvm_schedule_emitter_direct.cpp
+        llvm/llvm_schedule_emitter_memory.cpp
+        llvm/llvm_schedule_emitter_resource.cpp
+        llvm/llvm_schedule_emitter_mma.cpp
+        llvm/llvm_schedule_emitter_texture.cpp
+        llvm/llvm_schedule_emitter_terminators.cpp
+        llvm/llvm_schedule_emitter_local_regions.cpp
+        llvm/llvm_schedule_emitter_predication.cpp
+        llvm/llvm_schedule_emitter_state.cpp
+        llvm/llvm_schedule_emitter_structured_loop.cpp
+        llvm/llvm_schedule_emitter_ray_query_analysis.cpp
+        llvm/llvm_schedule_emitter_ray_query.cpp
+        llvm/llvm_schedule_emitter_ray_query_filter.cpp
+        llvm/llvm_schedule_emitter_ray_query_pipeline.cpp
+        llvm/llvm_schedule_emitter_ray_query_packet.cpp)
+# Keep the hand-written code generator reviewable. Generated sources are not
+# part of this list; a focused lowering unit that grows past this budget must
+# be split by responsibility before more functionality is added to it.
+foreach (_luisa_fallback_codegen_source IN LISTS LUISA_FALLBACK_LLVM_CODEGEN_SOURCES)
+    file(STRINGS
+            "${CMAKE_CURRENT_SOURCE_DIR}/${_luisa_fallback_codegen_source}"
+            _luisa_fallback_codegen_lines)
+    list(LENGTH _luisa_fallback_codegen_lines _luisa_fallback_codegen_line_count)
+    if (_luisa_fallback_codegen_line_count GREATER 2000)
+        message(FATAL_ERROR
+                "Fallback LLVM source ${_luisa_fallback_codegen_source} has "
+                "${_luisa_fallback_codegen_line_count} non-empty lines; split it "
+                "before exceeding the 2000-line review budget.")
+    endif ()
+endforeach ()
+unset(_luisa_fallback_codegen_source)
+unset(_luisa_fallback_codegen_lines)
+unset(_luisa_fallback_codegen_line_count)
+
+if (LLVM_LINK_LLVM_DYLIB AND TARGET LLVM)
+    set(_luisa_fallback_llvm_libraries LLVM)
+else ()
+    llvm_map_components_to_libnames(_luisa_fallback_llvm_libraries
+            core
+            irreader # REQUIRED for llvm::parseIR in fallback_tex_compress.cpp
+            support
+            analysis
+            passes
+            executionengine
+            orcjit
+            nativecodegen)
+endif ()
+
+add_library(luisa-compute-fallback-llvm STATIC
+        ../common/llvm_native_math.cpp
+        ../common/llvm_native_math_atan2.cpp
+        ../common/llvm_native_math_fast_exp_log.cpp
+        ../common/llvm_native_math_fast_inverse_trig.cpp
+        ../common/llvm_native_math_fast_trig.cpp
+        ../common/llvm_native_math_hyperbolic.cpp
+        ../common/llvm_native_math_pow.cpp
+        ../common/llvm_native_math_precise_exp_log.cpp
+        ../common/llvm_native_math_precise_inverse_trig.cpp
+        ../common/llvm_native_math_precise_trig.cpp
+        ../common/llvm_native_math_range_reduction.cpp
+        llvm/llvm_jit.cpp
+        ${LUISA_FALLBACK_LLVM_CODEGEN_SOURCES}
+        llvm/llvm_value_layout.cpp
+        llvm/llvm_warp_collectives.cpp)
+target_compile_features(luisa-compute-fallback-llvm PUBLIC cxx_std_20)
+target_include_directories(luisa-compute-fallback-llvm
+        PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common
+        ${CMAKE_CURRENT_SOURCE_DIR}/llvm
+        ${CMAKE_CURRENT_SOURCE_DIR}/schedule)
+target_include_directories(luisa-compute-fallback-llvm SYSTEM PUBLIC
+        ${LLVM_INCLUDE_DIRS})
+luisa_compute_get_llvm_static_crt_libraries(
+        luisa-compute-fallback-llvm _luisa_fallback_llvm_static_crt_libraries)
+target_link_libraries(luisa-compute-fallback-llvm
+        PUBLIC luisa-compute-fallback-schedule
+        PRIVATE ${_luisa_fallback_llvm_static_crt_libraries}
+        ${_luisa_fallback_llvm_libraries}
+        embree)
+# Public LLVM headers require the same ABI definitions in their consumers.
+# In particular, LLVM 21 enables EXPERIMENTAL_KEY_INSTRUCTIONS in its SDK.
+target_compile_definitions(luisa-compute-fallback-llvm
+        PUBLIC ${_luisa_fallback_llvm_definitions}
+        PRIVATE LUISA_COMPUTE_FALLBACK_EMBREE_VERSION=${embree_VERSION_MAJOR})
+# LLVM's C++ ABI includes its RTTI mode; match the selected LLVM package the
+# same way luisa_compute_link_llvm_into_backend() does.
+if (DEFINED LLVM_ENABLE_RTTI AND NOT LLVM_ENABLE_RTTI)
+    if (MSVC)
+        target_compile_options(luisa-compute-fallback-llvm PRIVATE /GR-)
+    else ()
+        target_compile_options(luisa-compute-fallback-llvm PRIVATE
+                "$<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang,GNU>:-fno-rtti>")
+    endif ()
+endif ()
+set_target_properties(luisa-compute-fallback-llvm PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        UNITY_BUILD OFF)
+
+add_library(luisa-compute-fallback-compiler STATIC
+        fallback_compiler.cpp)
+target_compile_features(luisa-compute-fallback-compiler PUBLIC cxx_std_20)
+target_include_directories(luisa-compute-fallback-compiler PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(luisa-compute-fallback-compiler PUBLIC
+        luisa-compute-fallback-llvm)
+set_target_properties(luisa-compute-fallback-compiler PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        UNITY_BUILD OFF)
+
+# ---------------------------------------------------------------------------
+# Backend module
+# ---------------------------------------------------------------------------
+luisa_compute_add_backend(fallback MODEL VECTOR_CPU SOURCES
+        fallback_accel.cpp
+        fallback_accel_motion.cpp
+        fallback_bindless_array.cpp
+        fallback_buffer.cpp
+        fallback_curve.cpp
+        fallback_device.cpp
+        fallback_event.cpp
+        fallback_host_texture.cpp
+        fallback_mesh.cpp
+        fallback_motion_instance.cpp
+        fallback_procedural_primitive.cpp
+        fallback_shader.cpp
+        fallback_tex_compress.cpp
+        fallback_texture.cpp
+        fallback_texture_bc.cpp
+        fallback_tile.cpp
+        fallback_stream.cpp
+        fallback_thread_pool.cpp
+        # Keep these append-only specializations last so existing narrow
+        # runtime object order and hot-code layout remain stable.
+        fallback_accel_ray_query.cpp
+        fallback_accel_ray_query_triangle.cpp
+        fallback_accel_ray_query_status.cpp
+        fallback_accel_ray_query_filter_pipeline.cpp
+        fallback_swapchain.cpp
+        ../common/embree_accel_archive.cpp
+        ../common/default_binary_io.cpp)
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Keep the optional W8/W16 ray-query filter from contributing a small
+    # .text.unlikely partition ahead of the established narrow hot text. On
+    # GCC that 65-byte split shifts every narrow callback by 128 bytes and is
+    # measurably harmful even though their machine code is otherwise equal.
+    set_source_files_properties(
+            fallback_accel_ray_query.cpp
+            fallback_accel_ray_query_triangle.cpp
+            fallback_accel_ray_query_status.cpp
+            fallback_accel_ray_query_filter_pipeline.cpp
+            PROPERTIES COMPILE_OPTIONS "-fno-reorder-blocks-and-partition")
+endif ()
+target_compile_definitions(luisa-compute-backend-fallback PRIVATE
+        LUISA_COMPUTE_FALLBACK_EMBREE_VERSION=${embree_VERSION_MAJOR})
+target_link_libraries(luisa-compute-backend-fallback PRIVATE
+        luisa-compute-fallback-compiler
+        luisa::tile-xir
+        embree)
+if (LUISA_COMPUTE_ENABLE_GUI AND NOT APPLE)
+    target_link_libraries(luisa-compute-backend-fallback PRIVATE
+            luisa-compute-vulkan-swapchain)
+endif ()
+if (EMBREE_TASKING_SYSTEM STREQUAL "TBB" AND TARGET TBB::tbb)
+    target_link_libraries(luisa-compute-backend-fallback PRIVATE TBB::tbb)
+    target_compile_definitions(luisa-compute-backend-fallback PRIVATE
+            LUISA_COMPUTE_FALLBACK_HAS_TBB_SCHEDULER_HANDLE=1)
+else ()
+    target_compile_definitions(luisa-compute-backend-fallback PRIVATE
+            LUISA_COMPUTE_FALLBACK_HAS_TBB_SCHEDULER_HANDLE=0)
+endif ()
+set_target_properties(luisa-compute-backend-fallback PROPERTIES
+        UNITY_BUILD OFF)

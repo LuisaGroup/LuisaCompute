@@ -405,7 +405,7 @@ void test_cuda_fail_closed_options() {
     result = compile_device(native.value, kernel.function().name(), subgroup);
     expect(!static_cast<bool>(result));
     expect(luisa::string_view{result.error.data(), result.error.size()}.find("subgroup") != luisa::string_view::npos ||
-           luisa::string_view{result.error.data(), result.error.size()}.find("SIMD") != luisa::string_view::npos)
+           luisa::string_view{result.error.data(), result.error.size()}.find("Fallback") != luisa::string_view::npos)
         << result.error;
 
     CompileOptions unknown_target;

@@ -1,1886 +1,1551 @@
-//
-// Created by swfly on 2024/11/21.
-//
+#include "fallback_shader.h"
 
+#include <llvm/Config/llvm-config.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <charconv>
-#include <cmath>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
-#include <utility>
+#include <string_view>
 
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+#include <process.h>
 #else
-#include <pthread.h>
+#include <unistd.h>
 #endif
 
-#include <llvm/ADT/FloatingPointMode.h>
-#include <llvm/ADT/SmallVector.h>
-#include <llvm/Config/llvm-config.h>
-#include <llvm/ExecutionEngine/Orc/LLJIT.h>
-#include <llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h>
-#include <llvm/ExecutionEngine/SectionMemoryManager.h>
-#include <llvm/MC/TargetRegistry.h>
-#include <llvm/Support/MemoryBuffer.h>
-#include <llvm/Support/raw_ostream.h>
-#include <llvm/Support/TargetSelect.h>
-#include <llvm/Target/TargetMachine.h>
-#include <llvm/IR/Attributes.h>
-#include <llvm/IR/Constants.h>
-#include <llvm/IR/DerivedTypes.h>
-#include <llvm/IR/IRBuilder.h>
-#include <llvm/IR/Instructions.h>
-#include <llvm/IR/Verifier.h>
-#include <llvm/Support/MathExtras.h>
-#include <llvm/IRReader/IRReader.h>
-#include <llvm/Analysis/AliasAnalysis.h>
-#include <llvm/ExecutionEngine/ExecutionEngine.h>
-#include <llvm/Analysis/CGSCCPassManager.h>
-#include <llvm/Analysis/LoopAnalysisManager.h>
-#include "../common/llvm_pass_builder.h"
-#include <llvm/IR/LegacyPassManager.h>
-#include <llvm/IR/Operator.h>
-#include <llvm/Transforms/IPO/AlwaysInliner.h>
-#include <llvm/Transforms/Scalar/EarlyCSE.h>
-#include <llvm/Transforms/Scalar/SROA.h>
-#include <llvm/Transforms/Scalar/SimplifyCFG.h>
-#include <llvm/Transforms/Utils/Mem2Reg.h>
-
-#include <luisa/core/stl.h>
-#include <luisa/core/logging.h>
+#include <luisa/core/binary_io.h>
 #include <luisa/core/clock.h>
+#include <luisa/core/logging.h>
+#include <luisa/ast/type_registry.h>
+#include <luisa/core/stl/filesystem.h>
+#include <luisa/core/stl/memory.h>
+#include <luisa/core/stl/string.h>
 
-#include <luisa/runtime/dispatch_buffer.h>
-#include <luisa/xir/translators/ast2xir.h>
-#include <luisa/xir/translators/xir2text.h>
-#include <luisa/xir/instructions/print.h>
-
-#include <luisa/xir/passes/dce.h>
-#include <luisa/xir/passes/local_store_forward.h>
-#include <luisa/xir/passes/local_load_elimination.h>
-#include <luisa/xir/passes/mem2reg.h>
-#include <luisa/xir/passes/promote_ref_arg.h>
-#include <luisa/xir/passes/lower_ray_query_to_pipeline.h>
-#include <luisa/xir/passes/reconstruct_ray_query_loop.h>
-#include <luisa/xir/passes/destructure_cfg.h>
-#include <luisa/xir/passes/simplify_cfg.h>
-#include <luisa/xir/passes/restructure_cfg.h>
-#include <luisa/xir/passes/early_return_elimination.h>
-#include <luisa/xir/passes/fast_math_simplify.h>
-#include <luisa/xir/passes/autodiff.h>
-#include <luisa/xir/passes/inline.h>
-#include <luisa/xir/passes/sroa.h>
-#include <luisa/xir/passes/pass_pipeline.h>
-#include <luisa/xir/verifier.h>
-
-#include "../common/cpu_fp_control.h"
+#include "../common/env_flag.h"
+#include "../common/indirect_dispatch_layout.h"
 #include "../common/shader_print_formatter.h"
-
-#include "fallback_device.h"
-#include "fallback_coro_arena.h"
-#include "fallback_codegen.h"
-#include "fallback_texture.h"
-#include "fallback_accel.h"
 #include "fallback_bindless_array.h"
-#include "fallback_shader.h"
+#include "fallback_accel.h"
 #include "fallback_buffer.h"
-#include "fallback_command_queue.h"
-#include "fallback_device_api.h"
-#include "fallback_device_api_ir_module.h"
-#include "fallback_llvm_options.h"
-
-static const bool LUISA_SHOULD_DUMP_XIR = [] {
-    if (auto env = getenv("LUISA_DUMP_XIR")) {
-        return luisa::string_view{env} == "1";
-    }
-    return false;
-}();
-
-static const bool LUISA_SHOULD_DUMP_LLVM_IR = [] {
-    if (auto env = getenv("LUISA_DUMP_LLVM_IR")) {
-        return luisa::string_view{env} == "1";
-    }
-    return false;
-}();
-
-static const bool LUISA_SHOULD_DUMP_ASM = [] {
-    if (auto env = getenv("LUISA_DUMP_ASM")) {
-        return luisa::string_view{env} == "1";
-    }
-    return false;
-}();
-
-static const bool LUISA_XIR_NORMALIZE_CFG = [] {
-    if (auto env = getenv("LUISA_XIR_NORMALIZE_CFG")) {
-        return luisa::string_view{env} == "1";
-    }
-    return false;
-}();
-
-static const bool LUISA_XIR_RESTRUCTURE_CFG = [] {
-    if (auto env = getenv("LUISA_XIR_RESTRUCTURE_CFG")) {
-        return luisa::string_view{env} == "1";
-    }
-    return false;
-}();
-
-static const std::size_t LUISA_FALLBACK_OPTIMIZATION_INSTRUCTION_LIMIT = [] {
-    constexpr std::size_t default_limit = 800'000u;
-    if (auto env = getenv("LUISA_FALLBACK_OPTIMIZATION_INSTRUCTION_LIMIT")) {
-        auto text = luisa::string_view{env};
-        std::size_t value{};
-        auto [end, error] = std::from_chars(
-            text.data(), text.data() + text.size(), value);
-        if (error == std::errc{} && end == text.data() + text.size() &&
-            value != 0u) {
-            return value;
-        }
-        LUISA_WARNING_WITH_LOCATION(
-            "Ignoring invalid LUISA_FALLBACK_OPTIMIZATION_INSTRUCTION_LIMIT='{}'.",
-            text);
-    }
-    return default_limit;
-}();
-
-static const bool LUISA_XIR_ELIMINATE_EARLY_RETURN = [] {
-    if (auto env = getenv("LUISA_XIR_ELIMINATE_EARLY_RETURN")) {
-        return luisa::string_view{env} == "1";
-    }
-    return false;
-}();
+#include "../common/cpu_fp_control.h"
+#include "llvm/llvm_schedule_codegen.h"
+#include "fallback_thread_pool.h"
+#include "fallback_texture.h"
 
 namespace luisa::compute::fallback {
 
 namespace {
 
-template<typename Fn>
-void run_with_compiler_stack(Fn &&fn) noexcept {
-    constexpr size_t compiler_stack_bytes = 16u * 1024u * 1024u;
-    struct Context {
-        std::remove_reference_t<Fn> *fn;
-    } ctx{&fn};
-#ifdef _WIN32
-    auto proc = [](LPVOID param) noexcept -> DWORD {
-        (*static_cast<Context *>(param)->fn)();
-        return 0u;
-    };
-    HANDLE thread = ::CreateThread(
-        nullptr, compiler_stack_bytes, proc, &ctx,
-        STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-    if (thread != nullptr) {
-        ::WaitForSingleObject(thread, INFINITE);
-        ::CloseHandle(thread);
-        return;
-    }
-    fn();
-#else
-    auto proc = [](void *param) noexcept -> void * {
-        (*static_cast<Context *>(param)->fn)();
-        return nullptr;
-    };
-    pthread_attr_t attr{};
-    if (::pthread_attr_init(&attr) == 0) {
-        ::pthread_attr_setstacksize(&attr, compiler_stack_bytes);
-        pthread_t thread{};
-        if (::pthread_create(&thread, &attr, proc, &ctx) == 0) {
-            ::pthread_join(thread, nullptr);
-            ::pthread_attr_destroy(&attr);
-            return;
-        }
-        ::pthread_attr_destroy(&attr);
-    }
-    fn();
-#endif
+[[nodiscard]] constexpr size_t align_up(
+    size_t value, size_t alignment) noexcept {
+    return (value + alignment - 1u) & ~(alignment - 1u);
 }
 
-// Increment whenever the persisted object or its external symbol contract
-// changes in a way that makes an older cache artifact unsafe to load.
-static constexpr auto fallback_shader_cache_abi = 31u;
-
-// LLVM's ArgumentPromotion pass can turn indirect pointer arguments (e.g. from
-// [4 x float] or { float, float, float } allocas) into by-value <3 x T>
-// arguments on internal helpers after fallback codegen's ABI normalization.
-// Passing >8 SIMD args where a <3 x T> spills to stack crashes LLVM 23 AArch64
-// SelectionDAG (WidenVectorResult). Re-widen non-power-of-two vectors on internal
-// function boundaries back to power-of-two (<3 x T> -> <4 x T>) after O2/O3.
-void normalize_internal_non_pow2_vector_abi(::llvm::Module &module) noexcept {
-    auto widen_type = [](::llvm::Type *ty) noexcept -> ::llvm::Type * {
-        auto *vt = ::llvm::dyn_cast<::llvm::FixedVectorType>(ty);
-        if (vt == nullptr || vt->getNumElements() < 3u ||
-            ::llvm::isPowerOf2_32(vt->getNumElements())) {
-            return ty;
-        }
-        auto widened_lanes = static_cast<unsigned>(
-            ::llvm::NextPowerOf2(vt->getNumElements() - 1u));
-        return ::llvm::FixedVectorType::get(vt->getElementType(), widened_lanes);
-    };
-    auto widen_vec_value = [](::llvm::IRBuilder<> &builder,
-                              ::llvm::Value *val,
-                              ::llvm::FixedVectorType *dst_ty) noexcept -> ::llvm::Value * {
-        auto *src_ty = ::llvm::cast<::llvm::FixedVectorType>(val->getType());
-        auto src_n = src_ty->getNumElements();
-        auto dst_n = dst_ty->getNumElements();
-        ::llvm::SmallVector<int, 8u> mask;
-        mask.reserve(dst_n);
-        for (unsigned i = 0u; i < src_n; ++i) {
-            mask.push_back(static_cast<int>(i));
-        }
-        for (unsigned i = src_n; i < dst_n; ++i) {
-            mask.push_back(::llvm::PoisonMaskElem);
-        }
-        return builder.CreateShuffleVector(
-            val, ::llvm::PoisonValue::get(src_ty), mask);
-    };
-    auto narrow_vec_value = [](::llvm::IRBuilder<> &builder,
-                               ::llvm::Value *val,
-                               ::llvm::FixedVectorType *dst_ty) noexcept -> ::llvm::Value * {
-        auto *src_ty = ::llvm::cast<::llvm::FixedVectorType>(val->getType());
-        auto dst_n = dst_ty->getNumElements();
-        ::llvm::SmallVector<int, 8u> mask;
-        mask.reserve(dst_n);
-        for (unsigned i = 0u; i < dst_n; ++i) {
-            mask.push_back(static_cast<int>(i));
-        }
-        return builder.CreateShuffleVector(
-            val, ::llvm::PoisonValue::get(src_ty), mask);
-    };
-
-    ::llvm::SmallVector<::llvm::Function *, 8u> candidates;
-    for (auto &fn : module) {
-        if (fn.isDeclaration() || fn.empty() || !fn.hasLocalLinkage() ||
-            fn.hasAddressTaken() || fn.isPresplitCoroutine() || fn.isVarArg()) {
-            continue;
-        }
-        auto changed = widen_type(fn.getReturnType()) != fn.getReturnType();
-        for (auto *param_ty : fn.getFunctionType()->params()) {
-            changed = changed || (widen_type(param_ty) != param_ty);
-        }
-        if (!changed) { continue; }
-        auto all_direct_calls = true;
-        for (auto &use : fn.uses()) {
-            auto *call = ::llvm::dyn_cast<::llvm::CallInst>(use.getUser());
-            if (call == nullptr || !call->isCallee(&use)) {
-                all_direct_calls = false;
-                break;
-            }
-        }
-        if (all_direct_calls) {
-            candidates.push_back(&fn);
-        }
-    }
-
-    for (auto *fn : candidates) {
-        auto *old_ret_ty = fn->getReturnType();
-        auto *new_ret_ty = widen_type(old_ret_ty);
-        auto ret_widened = new_ret_ty != old_ret_ty;
-        ::llvm::SmallVector<::llvm::Type *, 16u> new_param_types;
-        ::llvm::SmallVector<bool, 16u> param_widened;
-        new_param_types.reserve(fn->arg_size());
-        param_widened.reserve(fn->arg_size());
-        for (auto *param_ty : fn->getFunctionType()->params()) {
-            auto *widened = widen_type(param_ty);
-            param_widened.push_back(widened != param_ty);
-            new_param_types.push_back(widened);
-        }
-        auto *new_fn_ty = ::llvm::FunctionType::get(
-            new_ret_ty, new_param_types, false);
-        auto *new_fn = ::llvm::Function::Create(
-            new_fn_ty, fn->getLinkage(), fn->getAddressSpace(),
-            "", &module);
-        new_fn->setCallingConv(fn->getCallingConv());
-        new_fn->setVisibility(fn->getVisibility());
-        new_fn->setUnnamedAddr(fn->getUnnamedAddr());
-        new_fn->setAlignment(fn->getAlign());
-        if (fn->hasSection()) { new_fn->setSection(fn->getSection()); }
-        if (fn->hasPersonalityFn()) { new_fn->setPersonalityFn(fn->getPersonalityFn()); }
-
-        auto old_attrs = fn->getAttributes();
-        for (auto attr : old_attrs.getFnAttrs()) {
-            new_fn->addFnAttr(attr);
-        }
-        if (!ret_widened) {
-            for (auto attr : old_attrs.getRetAttrs()) {
-                new_fn->addRetAttr(attr);
-            }
-        }
-        for (unsigned i = 0u; i < new_param_types.size(); ++i) {
-            if (!param_widened[i]) {
-                for (auto attr : old_attrs.getParamAttrs(i)) {
-                    new_fn->addParamAttr(i, attr);
-                }
-            }
-        }
-
-        new_fn->splice(new_fn->begin(), fn);
-        auto &entry = new_fn->getEntryBlock();
-        auto insert_it = entry.getFirstInsertionPt();
-        while (insert_it != entry.end() &&
-               ::llvm::isa<::llvm::AllocaInst>(*insert_it)) {
-            ++insert_it;
-        }
-        ::llvm::IRBuilder<> entry_builder{&entry, insert_it};
-        for (unsigned i = 0u; i < new_param_types.size(); ++i) {
-            auto *old_arg = fn->getArg(i);
-            auto *new_arg = new_fn->getArg(i);
-            new_arg->setName(old_arg->getName());
-            if (param_widened[i]) {
-                auto *narrowed = narrow_vec_value(
-                    entry_builder, new_arg,
-                    ::llvm::cast<::llvm::FixedVectorType>(old_arg->getType()));
-                old_arg->replaceAllUsesWith(narrowed);
-            } else {
-                old_arg->replaceAllUsesWith(new_arg);
-            }
-        }
-        if (ret_widened) {
-            auto *dst_ret_vt = ::llvm::cast<::llvm::FixedVectorType>(new_ret_ty);
-            for (auto &bb : *new_fn) {
-                if (auto *ret = ::llvm::dyn_cast<::llvm::ReturnInst>(bb.getTerminator())) {
-                    ::llvm::IRBuilder<> ret_builder{ret};
-                    auto *widened_ret = widen_vec_value(
-                        ret_builder, ret->getReturnValue(), dst_ret_vt);
-                    ret->setOperand(0u, widened_ret);
-                }
-            }
-        }
-
-        ::llvm::SmallVector<::llvm::CallInst *, 8u> calls;
-        for (auto *user : fn->users()) {
-            calls.push_back(::llvm::cast<::llvm::CallInst>(user));
-        }
-        for (auto *call : calls) {
-            ::llvm::IRBuilder<> call_builder{call};
-            ::llvm::SmallVector<::llvm::Value *, 16u> new_args;
-            new_args.reserve(new_param_types.size());
-            for (unsigned i = 0u; i < new_param_types.size(); ++i) {
-                auto *arg = call->getArgOperand(i);
-                if (param_widened[i]) {
-                    arg = widen_vec_value(
-                        call_builder, arg,
-                        ::llvm::cast<::llvm::FixedVectorType>(new_param_types[i]));
-                }
-                new_args.push_back(arg);
-            }
-            auto *new_call = call_builder.CreateCall(new_fn, new_args);
-            new_call->setCallingConv(call->getCallingConv());
-            new_call->setTailCallKind(call->getTailCallKind());
-            new_call->setDebugLoc(call->getDebugLoc());
-            new_call->copyMetadata(*call);
-            if (call->getType()->isFPOrFPVectorTy() &&
-                new_call->getType()->isFPOrFPVectorTy()) {
-                new_call->setFastMathFlags(call->getFastMathFlags());
-            }
-            auto call_attrs = call->getAttributes();
-            for (auto attr : call_attrs.getFnAttrs()) {
-                new_call->addFnAttr(attr);
-            }
-            if (!ret_widened) {
-                for (auto attr : call_attrs.getRetAttrs()) {
-                    new_call->addRetAttr(attr);
-                }
-            }
-            for (unsigned i = 0u; i < new_param_types.size(); ++i) {
-                if (!param_widened[i]) {
-                    for (auto attr : call_attrs.getParamAttrs(i)) {
-                        new_call->addParamAttr(i, attr);
-                    }
-                }
-            }
-            if (ret_widened) {
-                auto *narrowed_ret = narrow_vec_value(
-                    call_builder, new_call,
-                    ::llvm::cast<::llvm::FixedVectorType>(old_ret_ty));
-                call->replaceAllUsesWith(narrowed_ret);
-            } else {
-                call->replaceAllUsesWith(new_call);
-            }
-            call->eraseFromParent();
-        }
-        auto orig_name = fn->getName().str();
-        fn->eraseFromParent();
-        new_fn->setName(orig_name);
-    }
-}
-
-void verify_xir_or_error(const xir::Module *module,
-                         luisa::string_view stage) noexcept {
-    auto verification = xir::xir_verify_module(module);
-    if (!verification.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
-            "Invalid XIR at fallback {}: {} ({} error(s) total).",
-            stage, verification.errors.front().message, verification.errors.size());
-    }
-}
-
-[[nodiscard]] bool function_contains_debug_break(
-    Function function,
-    luisa::unordered_set<uint64_t> &visited) noexcept {
-    if (!visited.emplace(function.hash()).second) { return false; }
-    auto contains_debug_break = false;
-    traverse_expressions<false>(
-        function.body(),
-        [](auto) noexcept {},
-        [&](auto statement) noexcept {
-            contains_debug_break |=
-                statement->tag() == Statement::Tag::DEBUG_BREAK;
-        },
-        [](auto) noexcept {});
-    if (contains_debug_break) { return true; }
-    for (auto &&callable : function.custom_callables()) {
-        if (function_contains_debug_break(
-                callable->function(), visited)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-[[nodiscard]] bool function_contains_debug_break(
-    Function function) noexcept {
-    luisa::unordered_set<uint64_t> visited;
-    return function_contains_debug_break(function, visited);
-}
-
-static constexpr uint64_t fallback_aot_magic = 0x4c55414f544d4441ull;
-
-struct FallbackAotHeader {
-    uint64_t magic;
-    uint32_t abi;
-    uint32_t argument_count;
-    uint32_t block_size[3];
-    uint32_t enable_fast_math;
-    uint32_t reserved;
-    uint64_t checksum;
+struct alignas(64) FallbackCooperativeThreadContext {
+    alignas(64) std::array<
+        std::byte, fallback_max_cooperative_frame_bytes> frames{};
+    alignas(64) std::array<
+        std::byte, fallback_max_shared_memory_bytes> shared{};
+    size_t frame_offset{0u};
 };
 
-struct FallbackAotArgument {
-    uint64_t type_hash;
-    uint32_t tag;
-    uint32_t usage;
-    uint64_t type_size;
-};
+[[nodiscard]] FallbackCooperativeThreadContext &
+cooperative_thread_context() noexcept {
+    static thread_local std::unique_ptr<
+        FallbackCooperativeThreadContext>
+        context;
+    if (context == nullptr) {
+        context = std::make_unique<FallbackCooperativeThreadContext>();
+    }
+    return *context;
+}
 
-static_assert(sizeof(FallbackAotHeader) == 48u);
-static_assert(sizeof(FallbackAotArgument) == 24u);
+[[nodiscard]] void *fallback_cooperative_block_begin(
+    size_t shared_memory_size) noexcept {
+    auto &context = cooperative_thread_context();
+    LUISA_ASSERT(
+        shared_memory_size <= context.shared.size(),
+        "Fallback cooperative shared-memory request {} exceeds {} bytes.",
+        shared_memory_size, context.shared.size());
+    context.frame_offset = 0u;
+    return context.shared.data();
+}
 
-struct FallbackShaderCacheMetadata {
-    uint64_t checksum;
-    luisa::string object_name;
-    luisa::string metadata_name;
-    luisa::string serialized;
-    luisa::vector<std::byte> aot;
-};
+[[nodiscard]] void *fallback_cooperative_frame_alloc(
+    size_t size) noexcept {
+    auto &context = cooperative_thread_context();
+    constexpr auto alignment = size_t{64u};
+    auto aligned_size = align_up(size, alignment);
+    auto offset = align_up(context.frame_offset, alignment);
+    LUISA_ASSERT(
+        offset <= context.frames.size() &&
+            aligned_size <= context.frames.size() - offset,
+        "Fallback cooperative coroutine frames exceed {} bytes.",
+        context.frames.size());
+    context.frame_offset = offset + aligned_size;
+    return context.frames.data() + offset;
+}
 
-[[nodiscard]] FallbackShaderCacheMetadata make_shader_cache_metadata(
-    Function kernel, const ShaderOption &option,
-    const llvm::TargetMachine &target_machine) noexcept {
-    auto copy_string = [](llvm::StringRef value) noexcept {
-        return luisa::string{value.data(), value.size()};
+void fallback_cooperative_frame_free(void *) noexcept {}
+
+[[nodiscard]] void *private_thread_workspace(size_t size) noexcept {
+    if (size == 0u) { return nullptr; }
+    LUISA_ASSERT(size <= fallback_max_private_workspace_bytes, "Fallback private workspace exceeds the runtime limit.");
+    struct alignas(64) Chunk {
+        std::byte bytes[64];
     };
-    auto builtin_module = fallback_backend_device_builtin_module();
-    auto builtin_hash = luisa::hash64(
-        builtin_module.data(), builtin_module.size(),
-        luisa::hash64_default_seed);
-    auto native_include_hash = luisa::hash64(
-        option.native_include.data(), option.native_include.size(),
-        luisa::hash64_default_seed);
-    auto argument_hash = luisa::hash64_default_seed;
-    for (auto argument : kernel.arguments()) {
-        argument_hash = luisa::hash_value(
-            argument.type()->description(), argument_hash);
-        argument_hash = luisa::hash_value(
-            luisa::to_underlying(argument.tag()), argument_hash);
-        argument_hash = luisa::hash_value(
-            luisa::to_underlying(
-                kernel.variable_usage(argument.uid())),
-            argument_hash);
-    }
-    auto data_layout =
-        target_machine.createDataLayout().getStringRepresentation();
-    auto target_triple =
-        copy_string(target_machine.getTargetTriple().str());
-    auto target_cpu =
-        copy_string(target_machine.getTargetCPU());
-    auto target_features =
-        copy_string(target_machine.getTargetFeatureString());
-#ifdef NDEBUG
-    static constexpr auto release_build = true;
-#else
-    static constexpr auto release_build = false;
-#endif
-    auto body = luisa::format(
-        "FALLBACK_CACHE_ABI {}\n"
-        "KERNEL_HASH {:016x}\n"
-        "ARGUMENT_HASH {:016x}\n"
-        "ARGUMENT_COUNT {}\n"
-        "BLOCK_SIZE {} {} {}\n"
-        "LLVM_VERSION {}.{}.{}\n"
-        "TARGET_TRIPLE {}\n"
-        "TARGET_CPU {}\n"
-        "TARGET_FEATURES {}\n"
-        "DATA_LAYOUT {}\n"
-        "BUILTIN_HASH {:016x}\n"
-        "NATIVE_INCLUDE_HASH {:016x}\n"
-        "FAST_MATH {}\n"
-        "DEBUG_INFO {}\n"
-        "RELEASE_BUILD {}\n"
-        "XIR_NORMALIZE_CFG {}\n"
-        "XIR_RESTRUCTURE_CFG {}\n"
-        "XIR_ELIMINATE_EARLY_RETURN {}\n",
-        fallback_shader_cache_abi,
-        kernel.hash(),
-        argument_hash,
-        kernel.arguments().size(),
-        kernel.block_size().x,
-        kernel.block_size().y,
-        kernel.block_size().z,
-        LLVM_VERSION_MAJOR,
-        LLVM_VERSION_MINOR,
-        LLVM_VERSION_PATCH,
-        target_triple,
-        target_cpu,
-        target_features,
-        data_layout,
-        builtin_hash,
-        native_include_hash,
-        option.enable_fast_math,
-        option.enable_debug_info,
-        release_build,
-        LUISA_XIR_NORMALIZE_CFG,
-        LUISA_XIR_RESTRUCTURE_CFG,
-        LUISA_XIR_ELIMINATE_EARLY_RETURN);
-    auto checksum = luisa::hash64(
-        body.data(), body.size(), luisa::hash64_default_seed);
-    auto object_name = luisa::format(
-        "kernel_{:016x}.fallback.obj", checksum);
-    luisa::vector<std::byte> aot(
-        sizeof(FallbackAotHeader) +
-        kernel.arguments().size() * sizeof(FallbackAotArgument));
-    FallbackAotHeader aot_header{
-        .magic = fallback_aot_magic,
-        .abi = fallback_shader_cache_abi,
-        .argument_count = static_cast<uint32_t>(kernel.arguments().size()),
-        .block_size = {kernel.block_size().x, kernel.block_size().y, kernel.block_size().z},
-        .enable_fast_math = option.enable_fast_math ? 1u : 0u,
-        .reserved = 0u,
-        .checksum = checksum,
-    };
-    std::memcpy(aot.data(), &aot_header, sizeof(aot_header));
-    auto argument_index = 0u;
-    for (auto argument : kernel.arguments()) {
-        FallbackAotArgument aot_argument{
-            .type_hash = argument.type()->hash(),
-            .tag = luisa::to_underlying(argument.tag()),
-            .usage = luisa::to_underlying(kernel.variable_usage(argument.uid())),
-            .type_size = argument.tag() == Variable::Tag::LOCAL ? argument.type()->size() : 0u,
-        };
-        std::memcpy(aot.data() + sizeof(FallbackAotHeader) +
-                        argument_index * sizeof(FallbackAotArgument),
-                    &aot_argument, sizeof(aot_argument));
-        argument_index++;
-    }
-    return {
-        .checksum = checksum,
-        .object_name = object_name,
-        .metadata_name = luisa::format("{}.metadata", object_name),
-        .serialized = luisa::format(
-            "CHECKSUM {:016x}\n{}", checksum, body),
-        .aot = std::move(aot)};
+    // Independent CPU threads never share these bytes. A packet completes
+    // before its successor reuses the allocation; cooperative/handler paths
+    // cannot opt into this storage policy. Growth happens once on first use.
+    static thread_local std::vector<Chunk> workspace;
+    auto chunks = (size + sizeof(Chunk) - 1u) / sizeof(Chunk);
+    if (workspace.size() < chunks) { workspace.resize(chunks); }
+    return workspace.data();
 }
 
-}// namespace
-
-[[nodiscard]] static luisa::half luisa_fallback_asin_f16(luisa::half x) noexcept { return ::half_float::asin(x); }
-[[nodiscard]] static float luisa_fallback_asin_f32(float x) noexcept { return std::asin(x); }
-[[nodiscard]] static double luisa_fallback_asin_f64(double x) noexcept { return std::asin(x); }
-
-[[nodiscard]] static luisa::half luisa_fallback_acos_f16(luisa::half x) noexcept { return ::half_float::acos(x); }
-[[nodiscard]] static float luisa_fallback_acos_f32(float x) noexcept { return std::acos(x); }
-[[nodiscard]] static double luisa_fallback_acos_f64(double x) noexcept { return std::acos(x); }
-
-[[nodiscard]] static luisa::half luisa_fallback_atan_f16(luisa::half x) noexcept { return ::half_float::atan(x); }
-[[nodiscard]] static float luisa_fallback_atan_f32(float x) noexcept { return std::atan(x); }
-[[nodiscard]] static double luisa_fallback_atan_f64(double x) noexcept { return std::atan(x); }
-
-[[nodiscard]] static luisa::half luisa_fallback_atan2_f16(luisa::half a, luisa::half b) noexcept { return ::half_float::atan2(a, b); }
-[[nodiscard]] static float luisa_fallback_atan2_f32(float a, float b) noexcept { return std::atan2(a, b); }
-[[nodiscard]] static double luisa_fallback_atan2_f64(double a, double b) noexcept { return std::atan2(a, b); }
-
-
-[[nodiscard]] static FallbackCoroutineArena &luisa_coro_arena() noexcept {
-    static thread_local FallbackCoroutineArena arena;
-    return arena;
-}
-
-static void luisa_coro_reset_counter() noexcept { luisa_coro_arena().reset(); }
-
-[[nodiscard]] static void *luisa_coro_alloc(size_t size) noexcept {
-    // No allocations are freed here: codegen marks this helper NoFree.
-    // Cached overflow blocks remain pointer-stable until the worker exits.
-    return luisa_coro_arena().allocate(size);
-}
-
-static void luisa_coro_free(void *ptr) noexcept { /* do nothing */ }
-
-static void *luisa_shared_memory() noexcept {
-    alignas(luisa_coro_allocation_alignment) static thread_local std::byte buffer[luisa::compute::fallback::max_shared_memory_size];
-    return buffer;
-}
-
-static void luisa_fallback_assert(bool condition, const char *message) noexcept {
-    if (!condition) { LUISA_ERROR_WITH_LOCATION("Assertion failed: {}.", message); }
-}
-
-static thread_local const FallbackShader *current_shader{nullptr};
-static thread_local const DeviceInterface::StreamLogCallback *current_device_log_callback{nullptr};
-static thread_local const cpu::CPUFloatingPointState *current_host_fp_state{nullptr};
-
-class FallbackShaderEnvironment {
-private:
-    cpu::ScopedCPUFloatingPointEnvironment _floating_point;
-    const FallbackShader *_previous_shader;
-    const DeviceInterface::StreamLogCallback *_previous_log_callback;
-    const cpu::CPUFloatingPointState *_previous_host_state;
-
-public:
-    FallbackShaderEnvironment(const FallbackShader *shader,
-                              bool enable_fast_math,
-                              const DeviceInterface::StreamLogCallback *log_callback) noexcept
-        : _floating_point{enable_fast_math},
-          _previous_shader{std::exchange(current_shader, shader)},
-          _previous_log_callback{std::exchange(current_device_log_callback, log_callback)},
-          _previous_host_state{std::exchange(current_host_fp_state, _floating_point.saved_state())} {}
-
-    ~FallbackShaderEnvironment() noexcept {
-        current_shader = _previous_shader;
-        current_device_log_callback = _previous_log_callback;
-        current_host_fp_state = _previous_host_state;
-    }
-
-    FallbackShaderEnvironment(const FallbackShaderEnvironment &) = delete;
-    FallbackShaderEnvironment &operator=(const FallbackShaderEnvironment &) = delete;
+struct AssemblyStats {
+    size_t instructions{0u};
+    size_t vector_instructions{0u};
+    size_t branches{0u};
+    size_t calls{0u};
+    size_t stack_references{0u};
+    size_t stack_allocation_bytes{0u};
+    size_t scalar_math_calls{0u};
 };
 
-static void luisa_fallback_cpu_custom(
-    uint64_t callback, uint64_t user_data, void *arg) noexcept {
-    cpu::ScopedCPUFloatingPointEnvironment host_environment{current_host_fp_state};
-    using Callback = void (*)(void *, void *);
-    reinterpret_cast<Callback>(static_cast<uintptr_t>(callback))(
-        reinterpret_cast<void *>(static_cast<uintptr_t>(user_data)), arg);
-}
+struct FallbackPrintDispatchContext {
+    const luisa::vector<std::unique_ptr<ShaderPrintFormatter>>
+        *formatters{nullptr};
+    const DeviceInterface::StreamLogCallback *log_callback{nullptr};
+    const cpu::CPUFloatingPointState *host_fp_state{nullptr};
+};
 
-static void luisa_fallback_debug_break(
-    xir::DebugBreakInst::Callback callback, void *data,
-    xir::DebugBreakInst::Evaluate evaluate) noexcept {
-    cpu::ScopedCPUFloatingPointEnvironment host_environment{current_host_fp_state};
-    callback(data, evaluate);
-}
-
-static void luisa_fallback_print(size_t fmt_id, const std::byte *args) noexcept {
+void fallback_print_callback(
+    void *opaque_context, uint64_t format_id,
+    const void *arguments) noexcept {
+    auto *context = static_cast<const FallbackPrintDispatchContext *>(
+        opaque_context);
+    LUISA_ASSERT(
+        context != nullptr && context->formatters != nullptr &&
+            format_id < context->formatters->size(),
+        "Fallback print callback received invalid format metadata.");
     // Formatting and user callbacks are host work, not shader arithmetic.
-    cpu::ScopedCPUFloatingPointEnvironment host_environment{current_host_fp_state};
-    LUISA_ASSERT(current_shader != nullptr, "Missing active fallback shader in print callback.");
+    cpu::ScopedCPUFloatingPointEnvironment host_environment{context->host_fp_state};
+    auto *formatter = (*context->formatters)[format_id].get();
     static thread_local luisa::string scratch;
     scratch.clear();
-    auto formatter = current_shader->print_formatter(fmt_id);
-    (*formatter)(scratch, {args, formatter->size()});
-    if (current_device_log_callback) {
-        (*current_device_log_callback)(scratch);
+    auto payload = luisa::span<const std::byte>{
+        static_cast<const std::byte *>(arguments),
+        formatter->size()};
+    LUISA_ASSERT(
+        (*formatter)(scratch, payload),
+        "Fallback print callback received a truncated argument pack.");
+    if (context->log_callback != nullptr &&
+        *context->log_callback) {
+        (*context->log_callback)(scratch);
     } else {
         LUISA_INFO("[DEVICE] {}", scratch);
     }
 }
 
-struct FallbackShaderLaunchConfig {
-    uint3 block_id;
-    uint3 dispatch_size;
-    uint3 block_size;
-    uint kernel_id;
+void fallback_assert_fail_callback(const char *message) noexcept {
+    LUISA_ERROR_WITH_LOCATION(
+        "Fallback device assertion failed: {}.",
+        message == nullptr ? "" : message);
+}
+
+[[nodiscard]] AssemblyStats inspect_assembly(
+    luisa::string_view assembly) noexcept {
+    AssemblyStats stats;
+    for (auto line_begin = size_t{0u}; line_begin < assembly.size();) {
+        auto line_end = assembly.find('\n', line_begin);
+        if (line_end == luisa::string_view::npos) {
+            line_end = assembly.size();
+        }
+        auto line = assembly.substr(line_begin, line_end - line_begin);
+        auto first = line.find_first_not_of(" \t");
+        if (first != luisa::string_view::npos) {
+            line.remove_prefix(first);
+        }
+        if (!line.empty() && line.front() != '.' &&
+            line.front() != '#' && line.back() != ':') {
+            auto mnemonic_end = line.find_first_of(" \t");
+            auto mnemonic = line.substr(0u, mnemonic_end);
+            stats.instructions++;
+            stats.vector_instructions +=
+                !mnemonic.empty() &&
+                (mnemonic.front() == 'v' || mnemonic.front() == 'k');
+            stats.branches +=
+                (!mnemonic.empty() && mnemonic.front() == 'j') ||
+                mnemonic.starts_with("loop");
+            auto call = mnemonic.starts_with("call");
+            stats.calls += call;
+            stats.stack_references +=
+                line.find("%rsp") != luisa::string_view::npos ||
+                line.find("%rbp") != luisa::string_view::npos;
+            if (call) {
+                constexpr std::array scalar_math_symbols{
+                    "sinf", "cosf", "tanf", "asinf", "acosf",
+                    "atanf", "atan2f", "expf", "exp2f", "exp10f",
+                    "logf", "log2f", "log10f", "powf"};
+                stats.scalar_math_calls += std::any_of(
+                    scalar_math_symbols.begin(),
+                    scalar_math_symbols.end(),
+                    [&](luisa::string_view symbol) noexcept {
+                        return line.find(symbol) !=
+                               luisa::string_view::npos;
+                    });
+            }
+            if (mnemonic == "subq" &&
+                line.find("%rsp") != luisa::string_view::npos) {
+                auto dollar = line.find('$');
+                auto comma = line.find(',', dollar);
+                if (dollar != luisa::string_view::npos &&
+                    comma != luisa::string_view::npos) {
+                    auto immediate = line.substr(
+                        dollar + 1u, comma - dollar - 1u);
+                    auto bytes = size_t{0u};
+                    auto [end, error] = std::from_chars(
+                        immediate.data(),
+                        immediate.data() + immediate.size(), bytes);
+                    if (error == std::errc{} &&
+                        end == immediate.data() + immediate.size()) {
+                        stats.stack_allocation_bytes =
+                            std::max(
+                                stats.stack_allocation_bytes, bytes);
+                    }
+                }
+            }
+        }
+        line_begin = line_end + (line_end < assembly.size() ? 1u : 0u);
+    }
+    return stats;
+}
+
+void dump_compilation_artifacts(
+    luisa::string_view directory, luisa::string_view kernel_name,
+    uint32_t width, luisa::string_view assembly,
+    luisa::string_view object) noexcept {
+    static std::atomic_uint64_t sequence{0u};
+    std::error_code error;
+    // `directory` comes from std::getenv(), i.e. ANSI-code-page bytes: decode it
+    // with path_from_narrow() instead of path's implicit narrow conversion, which
+    // throws on bytes the code page cannot represent (this code is noexcept).
+    luisa::filesystem::path path;
+    if (!luisa::path_from_narrow(directory, path)) [[unlikely]] {
+        LUISA_WARNING(
+            "Fallback assembly directory '{}' cannot be represented in the ANSI code page.",
+            directory);
+        return;
+    }
+    luisa::filesystem::create_directories(path, error);
+    if (error) {
+        LUISA_WARNING(
+            "Failed to create Fallback assembly directory '{}': {}.",
+            directory, error.message());
+        return;
+    }
+    auto safe_name = std::string{kernel_name};
+    for (auto &character : safe_name) {
+        auto safe = (character >= 'a' && character <= 'z') ||
+                    (character >= 'A' && character <= 'Z') ||
+                    (character >= '0' && character <= '9') ||
+                    character == '_' || character == '-';
+        if (!safe) { character = '_'; }
+    }
+    auto timestamp = std::chrono::system_clock::now()
+                         .time_since_epoch()
+                         .count();
+    auto process_id =
+#ifdef _WIN32
+        static_cast<uint64_t>(_getpid());
+#else
+        static_cast<uint64_t>(getpid());
+#endif
+    auto index = sequence.fetch_add(1u, std::memory_order_relaxed);
+    path /= safe_name + "_w" + std::to_string(width) + "_" +
+            std::to_string(process_id) + "_" +
+            std::to_string(timestamp) + "_" +
+            std::to_string(index);
+    auto assembly_path = path;
+    assembly_path += ".s";
+    std::ofstream assembly_stream{assembly_path, std::ios::binary};
+    assembly_stream.write(
+        assembly.data(), static_cast<std::streamsize>(assembly.size()));
+    if (!assembly_stream) {
+        LUISA_WARNING(
+            "Failed to write Fallback assembly '{}'.",
+            assembly_path.string());
+        return;
+    }
+    LUISA_INFO(
+        "Fallback assembly written to '{}'.", assembly_path.string());
+    if (object.empty()) {
+        LUISA_WARNING(
+            "Fallback JIT object capture was empty for '{}'.",
+            assembly_path.string());
+        return;
+    }
+    auto object_path = path;
+    object_path += ".o";
+    std::ofstream object_stream{object_path, std::ios::binary};
+    object_stream.write(
+        object.data(), static_cast<std::streamsize>(object.size()));
+    if (!object_stream) {
+        LUISA_WARNING(
+            "Failed to write Fallback JIT object '{}'.",
+            object_path.string());
+        return;
+    }
+    LUISA_INFO(
+        "Fallback JIT object written to '{}'.", object_path.string());
+}
+
+// ---------------------------------------------------------------------------
+// CPU AOT package (D13)
+// ---------------------------------------------------------------------------
+// AOT output is self-contained: the LLVM relocatable object is written to
+// ShaderOption::name and a versioned metadata blob to name + ".metadata".
+// The metadata carries everything load_shader() needs to reject a stale or
+// mismatched package before the object reaches the JIT: LLVM version, warp
+// width, block geometry, packet entry kind, argument ABI identities, workspace
+// sizes, and the object size/hash.
+static constexpr uint64_t fallback_cpu_aot_magic = 0x3146544f5541434cull;// "LCAUTOF1"
+static constexpr uint32_t fallback_cpu_aot_version = 1u;
+
+struct FallbackCpuAotHeader {
+    uint64_t magic;  // fallback_cpu_aot_magic
+    uint32_t version;// fallback_cpu_aot_version
+    uint32_t llvm_version_major;
+    uint32_t llvm_version_minor;
+    uint32_t llvm_version_patch;
+    uint32_t warp_width;// effective compiled width (1/2/4/8/16)
+    uint32_t block_size[3];
+    uint32_t blocks_per_task; // 0 for SIMT kernels
+    uint32_t enable_fast_math;// 0 or 1
+    uint32_t entry_kind;      // 0=entry, 1=packet_batch_entry, 2=block_batch_entry
+    uint32_t argument_count;
+    uint64_t argument_buffer_size;
+    uint64_t private_workspace_size;
+    uint64_t ray_query_count;
+    uint64_t schedule_block_count;
+    uint64_t object_size;
+    uint64_t object_hash;// luisa::hash64 of the object bytes
+    // Followed by:
+    //   FallbackCpuAotArgument arguments[argument_count]
+    //   char target_triple[]  (NUL-terminated)
+    //   char entry_symbol[]   (NUL-terminated)
 };
 
-static void fallback_define_common_symbols(::llvm::orc::LLJIT &jit) noexcept {
-    llvm::orc::SymbolMap symbol_map{};
-    auto map_symbol = [&symbol_map, &jit]<typename T>(const char *name, T *function) noexcept {
-        auto address = llvm::orc::ExecutorAddr::fromPtr(function);
-        auto symbol = llvm::orc::ExecutorSymbolDef{address, llvm::JITSymbolFlags::Callable};
-        symbol_map.try_emplace(jit.mangleAndIntern(name), symbol);
-    };
+struct FallbackCpuAotArgument {
+    uint64_t type_hash;
+    uint32_t tag;     // luisa::Variable::Tag
+    uint32_t usage;   // luisa::compute::Usage bitmask
+    uint64_t abi_size;// fallback_packet_argument_abi_size(type)
+};
+static_assert(sizeof(FallbackCpuAotHeader) == 104u);
+static_assert(sizeof(FallbackCpuAotArgument) == 24u);
 
-#include "fallback_device_api_map_symbols.generated.inl.h"
-
-    map_symbol("exp10f", +[](float x) noexcept {
-        return static_cast<float>(std::pow(10.0, static_cast<double>(x)));
-    });
-    map_symbol("exp10", +[](double x) noexcept { return std::pow(10.0, x); });
-    map_symbol("luisa.asin.f16", &luisa_fallback_asin_f16);
-    map_symbol("luisa.asin.f32", &luisa_fallback_asin_f32);
-    map_symbol("luisa.asin.f64", &luisa_fallback_asin_f64);
-    map_symbol("luisa.acos.f16", &luisa_fallback_acos_f16);
-    map_symbol("luisa.acos.f32", &luisa_fallback_acos_f32);
-    map_symbol("luisa.acos.f64", &luisa_fallback_acos_f64);
-    map_symbol("luisa.atan.f16", &luisa_fallback_atan_f16);
-    map_symbol("luisa.atan.f32", &luisa_fallback_atan_f32);
-    map_symbol("luisa.atan.f64", &luisa_fallback_atan_f64);
-    map_symbol("luisa.atan2.f16", &luisa_fallback_atan2_f16);
-    map_symbol("luisa.atan2.f32", &luisa_fallback_atan2_f32);
-    map_symbol("luisa.atan2.f64", &luisa_fallback_atan2_f64);
-    map_symbol("luisa.coro.alloc", &luisa_coro_alloc);
-    map_symbol("luisa.coro.free", &luisa_coro_free);
-    map_symbol("luisa.shared.memory", &luisa_shared_memory);
-    map_symbol("luisa.assert", &luisa_fallback_assert);
-    map_symbol("luisa_cpu_custom", &luisa_fallback_cpu_custom);
-    map_symbol("luisa.debug.break.invoke", &luisa_fallback_debug_break);
-    if (auto error = jit.getMainJITDylib().define(
-            llvm::orc::absoluteSymbols(std::move(symbol_map)))) {
-        auto message = llvm::toString(std::move(error));
-        LUISA_ERROR_WITH_LOCATION(
-            "Failed to define fallback JIT symbols: {}.", message);
-    }
+[[nodiscard]] bool is_supported_fallback_warp_width(uint32_t width) noexcept {
+    return width == 1u || width == 2u || width == 4u || width == 8u || width == 16u;
 }
 
-[[nodiscard]] static FallbackShader::kernel_entry_t *fallback_lookup_kernel_entry(::llvm::orc::LLJIT &jit) noexcept {
-    auto address = jit.lookup("kernel.main");
-    if (!address) {
-        auto message = llvm::toString(address.takeError());
-        LUISA_WARNING_WITH_LOCATION(
-            "Fallback JIT kernel lookup failed: {}.", message);
-        return nullptr;
+[[nodiscard]] luisa::string build_fallback_cpu_aot_metadata(
+    const FallbackCpuAotHeader &header,
+    luisa::span<const FallbackCpuAotArgument> arguments,
+    luisa::string_view target_triple,
+    luisa::string_view entry_symbol) noexcept {
+    luisa::string blob;
+    blob.resize(sizeof(FallbackCpuAotHeader) +
+                arguments.size_bytes() +
+                target_triple.size() + 1u +
+                entry_symbol.size() + 1u);
+    auto *cursor = reinterpret_cast<std::byte *>(blob.data());
+    std::memcpy(cursor, &header, sizeof(header));
+    cursor += sizeof(header);
+    if (!arguments.empty()) {
+        std::memcpy(cursor, arguments.data(), arguments.size_bytes());
+        cursor += arguments.size_bytes();
     }
-    return address->toPtr<FallbackShader::kernel_entry_t>();
+    std::memcpy(cursor, target_triple.data(), target_triple.size());
+    cursor += target_triple.size();
+    *cursor++ = std::byte{0};
+    std::memcpy(cursor, entry_symbol.data(), entry_symbol.size());
+    cursor += entry_symbol.size();
+    *cursor = std::byte{0};
+    return blob;
 }
+}// namespace
 
-FallbackShader::FallbackShader(FallbackDevice *device, const ShaderOption &option, Function kernel) noexcept
-    : _enable_fast_math{option.enable_fast_math} {
-
-    _initialize_target_machine_jit(option);
-
-    _block_size = kernel.block_size();
-    _build_bound_arguments(kernel.bound_arguments());
-    _argument_usages.reserve(kernel.arguments().size());
-    _argument_types.reserve(kernel.arguments().size());
-    for (auto arg : kernel.arguments()) {
-        _argument_usages.emplace_back(kernel.variable_usage(arg.uid()));
-        _argument_types.emplace_back(arg.type());
-    }
-
-    // Compute the dispatch argument layout before trying the cache. Bound
-    // resource handles and uniform values are intentionally absent from the
-    // cache key: they are encoded into this buffer for each dispatch.
-    _argument_buffer_size = 0u;
-    static constexpr auto argument_alignment = 16u;
-    for (auto arg : kernel.arguments()) {
-        switch (arg.tag()) {
-            case Variable::Tag::LOCAL: {
-                _argument_buffer_size += arg.type()->size();
-                _argument_buffer_size = luisa::align(
-                    _argument_buffer_size, argument_alignment);
-                break;
-            }
-            case Variable::Tag::BUFFER: {
-                _argument_buffer_size += sizeof(FallbackBufferView);
-                _argument_buffer_size = luisa::align(
-                    _argument_buffer_size, argument_alignment);
-                break;
-            }
-            case Variable::Tag::TEXTURE: {
-                _argument_buffer_size += sizeof(FallbackTextureView);
-                _argument_buffer_size = luisa::align(
-                    _argument_buffer_size, argument_alignment);
-                break;
-            }
-            case Variable::Tag::BINDLESS_ARRAY: {
-                _argument_buffer_size += sizeof(FallbackBindlessArray *);
-                _argument_buffer_size = luisa::align(
-                    _argument_buffer_size, argument_alignment);
-                break;
-            }
-            case Variable::Tag::ACCEL: {
-                _argument_buffer_size += sizeof(FallbackAccel *);
-                _argument_buffer_size = luisa::align(
-                    _argument_buffer_size, argument_alignment);
-                break;
-            }
-            default: LUISA_ERROR_WITH_LOCATION("Unsupported argument type.");
+FallbackShader::FallbackShader(
+    const ShaderOption &option, Function kernel,
+    uint32_t warp_width, uint32_t dispatch_worker_count,
+    const luisa::BinaryIO *binary_io) noexcept
+    : _block_size{kernel.block_size()} {
+    if (auto allowed = kernel.allowed_warp_size(); allowed.has_value()) {
+        // D6: the device width is the default, but a scalar kernel that pins
+        // set_warp_size(1) keeps compiling at W1 even on a wider device so that
+        // pre-merge fallback kernels keep their scalar semantics. Any other
+        // pinned width must agree with the device, because the packet entry
+        // points are specialised for exactly one width.
+        LUISA_ASSERT(*allowed == 1u || *allowed == 2u || *allowed == 4u ||
+                         *allowed == 8u || *allowed == 16u,
+                     "Unsupported pinned warp size {} on the fallback CPU backend.",
+                     *allowed);
+        if (*allowed == 1u && warp_width != 1u) {
+            static std::once_flag warn_once;
+            std::call_once(warn_once, [&] {
+                LUISA_WARNING_WITH_LOCATION(
+                    "Kernel pins set_warp_size(1); compiling at W1 on a W{} fallback "
+                    "device (further W1-on-wide-device warnings suppressed).",
+                    warp_width);
+            });
+            warp_width = 1u;
+        } else if (*allowed != warp_width) {
+            LUISA_ERROR_WITH_LOCATION(
+                "Fallback kernel requests warp width {}, but the device was created "
+                "with width {}.",
+                *allowed, warp_width);
         }
     }
+    auto block_threads = static_cast<uint64_t>(_block_size.x) *
+                         _block_size.y * _block_size.z;
+    LUISA_ASSERT(
+        warp_width != 0u && block_threads % warp_width == 0u,
+        "Fallback thread block size {} must be a multiple of warp width {}.",
+        block_threads, warp_width);
+    _enable_packet_batch_entry =
+        block_threads > warp_width &&
+        !detail::env_flag(
+            "LUISA_SIMD_DISABLE_PACKET_BATCH_ENTRY");
+    _enable_block_batch_entry =
+        _enable_packet_batch_entry &&
+        !detail::env_flag(
+            "LUISA_SIMD_DISABLE_BLOCK_BATCH_ENTRY");
+    _enable_predicated_acyclic_surface_filter =
+        !detail::env_flag(
+            "LUISA_SIMD_DISABLE_ACYCLIC_SURFACE_FILTER_PREDICATION");
+    _enable_compact_surface_filter_state =
+        !detail::env_flag(
+            "LUISA_SIMD_DISABLE_COMPACT_SURFACE_FILTER_STATE");
+    _enable_w16_sparse_empty_surface_filter_packet_narrowing =
+        !detail::env_flag(
+            "LUISA_SIMD_DISABLE_W16_SPARSE_EMPTY_SURFACE_FILTER_PACKET_NARROWING");
+    _enable_w16_sparse_direct_output_surface_filter_packet_narrowing =
+        !detail::env_flag(
+            "LUISA_SIMD_DISABLE_W16_SPARSE_DIRECT_OUTPUT_SURFACE_FILTER_PACKET_NARROWING");
+    auto *assembly_directory =
+        std::getenv("LUISA_SIMD_DUMP_ASSEMBLY_DIR");
+    auto capture_assembly =
+        detail::env_flag("LUISA_SIMD_REPORT_ASSEMBLY") ||
+        assembly_directory != nullptr;
+    auto report_optimizations =
+        detail::env_flag("LUISA_SIMD_REPORT_OPTIMIZATIONS");
 
-    fallback_define_common_symbols(*_jit);
-
-    auto define_codegen_symbols =
-        [&](const FallbackCodeGenFeedback &feedback) noexcept {
-            llvm::orc::SymbolMap symbol_map{};
-            auto map_symbol = [
-                                  jit = _jit.get(),
-                                  &symbol_map]<typename T>(
-                                  const char *name, T *function) noexcept {
-                auto address =
-                    llvm::orc::ExecutorAddr::fromPtr(function);
-                auto symbol = llvm::orc::ExecutorSymbolDef{
-                    address, llvm::JITSymbolFlags::Callable};
-                symbol_map.try_emplace(
-                    jit->mangleAndIntern(name), symbol);
-            };
-
-            if (!feedback.print_inst_map.empty()) {
-                _print_formatters.reserve(
-                    feedback.print_inst_map.size());
-                for (auto format_id = 0u;
-                     format_id < feedback.print_inst_map.size();
-                     format_id++) {
-                    auto &&[print_inst, llvm_symbol] =
-                        feedback.print_inst_map[format_id];
-                    map_symbol(
-                        llvm_symbol.c_str(),
-                        &luisa_fallback_print);
-                    LUISA_INFO(
-                        "Mapping print instruction #{}: \"{}\" -> {}",
-                        format_id, print_inst->format(), llvm_symbol);
-                    llvm::SmallVector<const Type *, 8u> argument_types;
-                    for (auto operand : print_inst->operand_uses()) {
-                        argument_types.emplace_back(
-                            operand->value()->type());
-                    }
-                    auto argument_pack_type =
-                        Type::structure(16u, argument_types);
-                    _print_formatters.emplace_back(
-                        luisa::make_unique<ShaderPrintFormatter>(
-                            print_inst->format(),
-                            argument_pack_type, false));
-                }
-            }
-            for (auto &&[callback, llvm_symbol] :
-                 feedback.debug_callback_map) {
-                map_symbol(llvm_symbol.c_str(), callback);
-                LUISA_INFO(
-                    "Mapping debug callback: {} -> {}",
-                    reinterpret_cast<void *>(callback), llvm_symbol);
-            }
-            if (!symbol_map.empty()) {
-                if (auto error =
-                        _jit->getMainJITDylib().define(
-                            llvm::orc::absoluteSymbols(
-                                std::move(symbol_map)))) {
-                    auto message = llvm::toString(std::move(error));
-                    LUISA_ERROR_WITH_LOCATION(
-                        "Failed to define fallback shader-specific "
-                        "JIT symbols: {}.",
-                        message);
-                }
-            }
-        };
-
-    auto has_debug_break = function_contains_debug_break(kernel);
-    auto has_cpu_custom = kernel.requires_cpu_custom_op();
-    if (option.compile_only) {
-        LUISA_ASSERT(!option.name.empty(),
-                     "Fallback compile-only shader requires a non-empty output name.");
-        LUISA_ASSERT(kernel.bound_arguments().empty() &&
-                         !kernel.requires_printing() && !has_debug_break && !has_cpu_custom,
-                     "Fallback AOT currently requires an unbound kernel without printing, debug callbacks, or process-local host closures.");
-    }
-    auto cache_enabled =
+    static constexpr uint32_t fallback_shader_cache_abi = 29u;
+    const auto compile_only = option.compile_only;
+    const auto cache_enabled =
+        binary_io != nullptr &&
         option.enable_cache &&
         option.name.empty() &&
+        !compile_only &&
         !kernel.requires_printing() &&
-        !has_debug_break &&
-        !has_cpu_custom &&
-        !LUISA_SHOULD_DUMP_XIR &&
-        !LUISA_SHOULD_DUMP_LLVM_IR &&
-        !LUISA_SHOULD_DUMP_ASM &&
-        device->binary_io() != nullptr;
-    auto cache_metadata = make_shader_cache_metadata(
-        kernel, option, *_target_machine);
-    auto object_enabled = cache_enabled || option.compile_only;
+        !capture_assembly &&
+        !report_optimizations &&
+        !detail::env_flag("LUISA_SIMD_DISABLE_SHADER_CACHE");
 
+    const auto sparse_w1_max_lanes =
+        warp_width > 1u ? fallback_sparse_w1_outlined_max_lanes() : 0u;
+    const char *w1_all_lanes_raw =
+        warp_width > 1u ? std::getenv("LUISA_SIMD_W1_ALL_LANES_NAME") : nullptr;
+    const luisa::string_view w1_all_lanes_name{
+        w1_all_lanes_raw != nullptr ? w1_all_lanes_raw : ""};
+    const uint64_t w1_all_lanes_hash = [&]() noexcept {
+        uint64_t h = 14695981039346656037ull;
+        for (const unsigned char ch : w1_all_lanes_name) {
+            h ^= ch;
+            h *= 1099511628211ull;
+        }
+        return h;
+    }();
+    const uint32_t opt_level_o2 =
+        detail::env_flag("LUISA_SIMD_OPT_LEVEL_O2") ? 1u : 0u;
+
+    const auto cache_stem = cache_enabled ?
+                                luisa::format(
+                                    "kernel.{:016x}.w{}.fm{}.sw1_{}.w1a{:016x}.o{}.fallback",
+                                    kernel.hash(), warp_width,
+                                    option.enable_fast_math ? 1u : 0u,
+                                    sparse_w1_max_lanes, w1_all_lanes_hash,
+                                    opt_level_o2) :
+                                luisa::string{};
+    const auto cache_object_name =
+        cache_enabled ? cache_stem + ".obj" : luisa::string{};
+    const auto cache_meta_name =
+        cache_enabled ? cache_stem + ".meta" : luisa::string{};
+    auto build_cache_key = [&](std::string_view triple) {
+        return luisa::format(
+            "abi={}|hash={:016x}|w={}|workers={}|bs={}x{}x{}|fm={}|pb={}|bb={}|sw1={}|w1all={}|o2={}|triple={}",
+            fallback_shader_cache_abi, kernel.hash(), warp_width,
+            dispatch_worker_count,
+            _block_size.x, _block_size.y, _block_size.z,
+            option.enable_fast_math ? 1u : 0u,
+            _enable_packet_batch_entry ? 1u : 0u,
+            _enable_block_batch_entry ? 1u : 0u,
+            sparse_w1_max_lanes, w1_all_lanes_name, opt_level_o2,
+            triple);
+    };
+
+    bool loaded_from_cache = false;
     if (cache_enabled) {
         Clock cache_clock;
-        auto metadata_stream = device->binary_io()->read_shader_cache(
-            cache_metadata.metadata_name);
-        auto object_stream = device->binary_io()->read_shader_cache(
-            cache_metadata.object_name);
-        auto metadata_matches = false;
-        if (metadata_stream != nullptr &&
-            metadata_stream->length() ==
-                cache_metadata.serialized.size()) {
-            luisa::string serialized;
-            serialized.resize(metadata_stream->length());
-            metadata_stream->read(luisa::span{
-                reinterpret_cast<std::byte *>(serialized.data()),
-                serialized.size()});
-            metadata_matches =
-                serialized == cache_metadata.serialized;
-        }
-        if (metadata_matches &&
-            object_stream != nullptr &&
-            object_stream->length() != 0u) {
-            auto object = object_stream->read(
-                object_stream->length());
-            auto object_buffer =
-                llvm::MemoryBuffer::getMemBufferCopy(
-                    llvm::StringRef{
-                        reinterpret_cast<const char *>(object.data()),
-                        object.size()},
-                    cache_metadata.object_name.c_str());
-            if (auto error =
-                    _jit->addObjectFile(std::move(object_buffer))) {
-                auto message = llvm::toString(std::move(error));
-                LUISA_WARNING_WITH_LOCATION(
-                    "Fallback shader cache object '{}' is invalid: {}. "
-                    "The shader will be recompiled.",
-                    cache_metadata.object_name, message);
-            } else if ((_kernel_entry = fallback_lookup_kernel_entry(*_jit)) != nullptr) {
-                LUISA_VERBOSE(
-                    "Fallback shader cache hit '{}' in {} ms.",
-                    cache_metadata.object_name,
-                    cache_clock.toc());
-                return;
-            }
-            _initialize_target_machine_jit(option);
-            fallback_define_common_symbols(*_jit);
-        } else {
-            LUISA_VERBOSE(
-                "Fallback shader cache miss '{}'.",
-                cache_metadata.object_name);
-        }
-    } else if (option.enable_cache) {
-            LUISA_VERBOSE(
-            "Fallback shader cache disabled for kernel {:016x} "
-            "(named={}, printing={}, debug_break={}, cpu_custom={}, dumping={}).",
-
-                kernel.hash(), !option.name.empty(),
-                kernel.requires_printing(), has_debug_break, has_cpu_custom,
-
-            LUISA_SHOULD_DUMP_XIR ||
-                LUISA_SHOULD_DUMP_LLVM_IR ||
-                LUISA_SHOULD_DUMP_ASM);
-    }
-
-    LUISA_VERBOSE(
-        "======= Fallback Backend JIT Shader Compilation =======");
-
-    Clock translate_clk;
-    xir::AST2XIRConfig xir_config{};
-    xir_config.lower_cpu_custom_ops = true;
-    auto xir_module = xir::ast_to_xir_translate(kernel, xir_config);
-    xir_module->set_name(luisa::format("kernel_{:016x}", kernel.hash()));
-    if (!option.name.empty()) { xir_module->set_location(option.name); }
-    verify_xir_or_error(xir_module.get(), "AST translation");
-    LUISA_VERBOSE("AST to XIR translation done in {} ms.", translate_clk.toc());
-
-    auto inline_ray_query_info =
-        xir::reconstruct_ray_query_loop_pass_run_on_module(
-            xir_module.get());
-    if (!inline_ray_query_info.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
-            "Fallback XIR rejected {} malformed explicit ray-query loop(s).",
-            inline_ray_query_info.error_count);
-    }
-    verify_xir_or_error(xir_module.get(), "explicit ray-query reconstruction");
-
-    if (kernel.requires_autodiff()) {
-        auto inline_info = xir::inline_all_pass_run_on_module(xir_module.get());
-        auto autodiff_info = xir::autodiff_pass_run_on_module(xir_module.get());
-        LUISA_VERBOSE(
-            "Fallback XIR AutoDiff lowering: inlined {} call(s), transformed {} "
-            "scope(s), removed {} instruction(s).",
-            inline_info.inlined_call_count,
-            autodiff_info.transformed_scope_count,
-            autodiff_info.removed_instruction_count);
-        verify_xir_or_error(xir_module.get(), "AutoDiff lowering");
-    }
-
-    // dump for debugging
-    if (LUISA_SHOULD_DUMP_XIR) {
-        auto filename = luisa::format("kernel.{:016x}.xir", kernel.hash());
-        std::ofstream f{filename.c_str()};
-        f << xir::xir_to_text_translate(xir_module.get(), true);
-    }
-
-    xir::PassPipeline pre_cfg;
-    pre_cfg.add("dce", [](xir::Module *m, xir::PassReport &r) {
-        auto i = xir::dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    pre_cfg.add("local-store-forward", [](xir::Module *m, xir::PassReport &r) {
-        auto i = xir::local_store_forward_pass_run_on_module(m, &r);
-        return i.removed_load_count > 0u;
-    });
-    pre_cfg.add("local-load-elimination", [](xir::Module *m, xir::PassReport &r) {
-        auto i = xir::local_load_elimination_pass_run_on_module(m, &r);
-        return i.removed_load_count > 0u;
-    });
-    pre_cfg.add("dce", [](xir::Module *m, xir::PassReport &r) {
-        auto i = xir::dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    // pre_cfg.add("promote-ref-arg", [](xir::Module *m, xir::PassReport &r) {
-    //     auto i = xir::promote_ref_arg_pass_run_on_module(m, &r);
-    //     return i.promoted_ref_arg_count > 0u;
-    // });
-    if (LUISA_XIR_ELIMINATE_EARLY_RETURN) {
-        pre_cfg.add("early-return-elimination", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::early_return_elimination_pass_run_on_module(m, &r);
-            return i.removed_return_count > 0u;
-        });
-    }
-    pre_cfg.add("mem2reg", [](xir::Module *m, xir::PassReport &r) {
-        auto i = xir::mem2reg_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    pre_cfg.add("dce", [](xir::Module *m, xir::PassReport &r) {
-        auto i = xir::dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    if (option.enable_fast_math) {
-        pre_cfg.add("fast-math-simplify", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::fast_math_simplify_pass_run_on_module(
-                m, {.enable_fast_math = true}, &r);
-            return i.changed();
-        });
-        pre_cfg.add("fast-math-dce", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::dce_pass_run_on_module(m, &r);
-            return i.changed();
-        });
-    }
-    auto pre_cfg_stats = pre_cfg.run(xir_module.get());
-    pre_cfg_stats.log("Fallback backend pre-CFG optimization");
-    if (LUISA_SHOULD_DUMP_XIR) {
-        auto filename = luisa::format("kernel.{:016x}.opt.xir", kernel.hash());
-        std::ofstream f{filename.c_str()};
-        f << xir::xir_to_text_translate(xir_module.get(), true);
-    }
-    xir::PassPipeline cfg;
-    cfg.add("lower-ray-query-to-pipeline", [](xir::Module *m, xir::PassReport &r) {
-        auto i = xir::lower_ray_query_to_pipeline_pass_run_on_module(
-            m, &r);
-        if (!i.succeeded()) {
-            LUISA_ERROR_WITH_LOCATION(
-                "Fallback XIR ray-query lowering rejected {} loop(s).",
-                i.error_count);
-        }
-        return i.lowered_loop_count > 0u;
-    });
-    if (LUISA_XIR_NORMALIZE_CFG) {
-        cfg.add("destructure-cfg", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::destructure_cfg_pass_run_on_module(m, &r);
-            if (!i.succeeded()) {
-                LUISA_ERROR_WITH_LOCATION(
-                    "Fallback XIR destructuring failed (errors={}, leaked_blocks={}).",
-                    i.error_count, i.leaked_block_count);
-            }
-            return i.changed();
-        });
-        cfg.add("simplify-cfg", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::simplify_cfg_pass_run_on_module(m, &r);
-            return i.changed();
-        });
-        if (LUISA_XIR_RESTRUCTURE_CFG) {
-            cfg.add("restructure-cfg", [](xir::Module *m, xir::PassReport &r) {
-                auto i = xir::restructure_cfg_pass_run_on_module(m, &r);
-                if (!i.succeeded()) {
-                    LUISA_ERROR_WITH_LOCATION(
-                        "Fallback XIR restructuring failed (irreducible={}, unstructured={}, invalid={}, iteration_limit={}).",
-                        i.irreducible_region_count, i.unstructured_branch_count,
-                        i.invalid_construct_count, i.iteration_limit_count);
-                }
-                return i.changed();
-            });
-        }
-    }
-    auto cfg_stats = cfg.run(xir_module.get());
-    verify_xir_or_error(xir_module.get(), "codegen handoff");
-    cfg_stats.log("Fallback backend CFG normalization");
-    if (LUISA_XIR_NORMALIZE_CFG && LUISA_SHOULD_DUMP_XIR) {
-        auto filename = luisa::format("kernel.{:016x}.norm.xir", kernel.hash());
-        std::ofstream f{filename.c_str()};
-        f << xir::xir_to_text_translate(xir_module.get(), true);
-    }
-
-    // dump for debugging
-    if (LUISA_SHOULD_DUMP_XIR) {
-        auto filename = luisa::format("kernel.{:016x}.opt.rq.xir", kernel.hash());
-        std::ofstream f{filename.c_str()};
-        f << xir::xir_to_text_translate(xir_module.get(), true);
-    }
-
-    auto llvm_ctx = std::make_unique<llvm::LLVMContext>();
-    auto builtin_module = fallback_backend_device_builtin_module();
-    llvm::SMDiagnostic parse_error;
-    auto llvm_module = llvm::parseIR(llvm::MemoryBufferRef{builtin_module, ""}, parse_error, *llvm_ctx);
-    if (!llvm_module) {
-        LUISA_ERROR_WITH_LOCATION("Failed to generate LLVM IR: {}.",
-                                  luisa::string_view{parse_error.getMessage()});
-    }
-
-    Clock codegen_clk;
-    auto codegen_feedback = luisa_fallback_backend_codegen(
-        *llvm_ctx, llvm_module.get(), xir_module.get(),
-        option.enable_fast_math);
-    LUISA_VERBOSE("XIR to LLVM IR code generation done in {} ms.", codegen_clk.toc());
-
-    if (llvm::verifyModule(*llvm_module, &llvm::errs())) {
-        auto filename = luisa::format("kernel.{:016x}.err.ll", kernel.hash());
-        std::error_code ec;
-        llvm::raw_fd_ostream ofs{llvm::StringRef{filename}, ec};
-        if (ec) {
-            LUISA_ERROR_WITH_LOCATION("LLVM module verification failed. Failed to open file for dumping LLVM IR: {}.", ec.message());
-        }
-        llvm_module->print(ofs, nullptr, false, true);
-        LUISA_ERROR_WITH_LOCATION("LLVM module verification failed. IR dumped to '{}'.", filename);
-    }
-
-    define_codegen_symbols(codegen_feedback);
-
-    llvm_module->setDataLayout(_target_machine->createDataLayout());
-#if LLVM_VERSION_MAJOR >= 21
-    llvm_module->setTargetTriple(_target_machine->getTargetTriple());
-#else
-    llvm_module->setTargetTriple(_target_machine->getTargetTriple().str());
-#endif
-
-    std::size_t largest_function_instruction_count = 0u;
-    for (const auto &function : *llvm_module) {
-        if (!function.isDeclaration()) {
-            largest_function_instruction_count = std::max<std::size_t>(
-                largest_function_instruction_count,
-                function.getInstructionCount());
-        }
-    }
-    for (auto &function : *llvm_module) {
-        apply_fallback_math_function_options(function, option.enable_fast_math);
-        if (!function.isDeclaration() &&
-            function.hasLocalLinkage() &&
-            !function.hasFnAttribute(::llvm::Attribute::NoInline) &&
-            !function.hasFnAttribute(::llvm::Attribute::AlwaysInline) &&
-            !function.hasFnAttribute("luisa.cpu.native_math")) {
-            const bool is_generated_callable =
-                function.hasFnAttribute("luisa.fallback.generated_callable");
-            if (!is_generated_callable) {
-                if (function.getInstructionCount() <= 96u) {
-                    function.addFnAttr(::llvm::Attribute::InlineHint);
-                }
-            } else if (function.getInstructionCount() <= 240u) {
-                // Only boost true leaf callables (e.g. cycles_signed_noise_3d)
-                // that do not call other generated callables, avoiding exponential
-                // transitive code bloat in multi-shader modules.
-                bool calls_generated_callable = false;
-                for (const auto &bb : function) {
-                    for (const auto &inst : bb) {
-                        if (const auto *cb = ::llvm::dyn_cast<::llvm::CallBase>(&inst)) {
-                            if (const auto *callee = cb->getCalledFunction();
-                                callee != nullptr &&
-                                callee->hasFnAttribute("luisa.fallback.generated_callable")) {
-                                calls_generated_callable = true;
-                                break;
+        auto probe_jit = luisa::make_unique<LLVMJIT>(false, option.enable_fast_math);
+        if (probe_jit->succeeded()) {
+            const auto expected_key =
+                build_cache_key(probe_jit->target_triple());
+            auto meta_stream =
+                binary_io->read_shader_cache(cache_meta_name);
+            auto obj_stream =
+                binary_io->read_shader_cache(cache_object_name);
+            if (meta_stream != nullptr && meta_stream->length() != 0u &&
+                obj_stream != nullptr && obj_stream->length() != 0u) {
+                luisa::string meta_text;
+                meta_text.resize(meta_stream->length());
+                meta_stream->read(luisa::span{
+                    reinterpret_cast<std::byte *>(meta_text.data()),
+                    meta_text.size()});
+                auto nl = meta_text.find('\n');
+                if (nl != luisa::string::npos &&
+                    luisa::string_view{meta_text.data(), nl} == expected_key) {
+                    auto info = luisa::string_view{meta_text}.substr(nl + 1u);
+                    // Format: kind|arg_bytes|priv_bytes|ray_queries|schedule_blocks|symbol
+                    auto p1 = info.find('|');
+                    auto p2 = p1 == luisa::string_view::npos ?
+                                  luisa::string_view::npos :
+                                  info.find('|', p1 + 1u);
+                    auto p3 = p2 == luisa::string_view::npos ?
+                                  luisa::string_view::npos :
+                                  info.find('|', p2 + 1u);
+                    auto p4 = p3 == luisa::string_view::npos ?
+                                  luisa::string_view::npos :
+                                  info.find('|', p3 + 1u);
+                    auto p5 = p4 == luisa::string_view::npos ?
+                                  luisa::string_view::npos :
+                                  info.find('|', p4 + 1u);
+                    uint32_t entry_kind = 99u;
+                    size_t arg_bytes = 0u;
+                    size_t priv_bytes = 0u;
+                    size_t ray_queries = 0u;
+                    size_t schedule_blocks = 0u;
+                    if (p5 != luisa::string_view::npos &&
+                        std::from_chars(
+                            info.data(), info.data() + p1, entry_kind)
+                                .ec == std::errc{} &&
+                        std::from_chars(
+                            info.data() + p1 + 1u, info.data() + p2, arg_bytes)
+                                .ec == std::errc{} &&
+                        std::from_chars(
+                            info.data() + p2 + 1u, info.data() + p3, priv_bytes)
+                                .ec == std::errc{} &&
+                        std::from_chars(
+                            info.data() + p3 + 1u, info.data() + p4, ray_queries)
+                                .ec == std::errc{} &&
+                        std::from_chars(
+                            info.data() + p4 + 1u, info.data() + p5, schedule_blocks)
+                                .ec == std::errc{}) {
+                        auto sym = info.substr(p5 + 1u);
+                        auto obj_bytes = obj_stream->read(obj_stream->length());
+                        luisa::string_view obj_view{
+                            reinterpret_cast<const char *>(obj_bytes.data()),
+                            obj_bytes.size()};
+                        if (!sym.empty() &&
+                            probe_jit->add_object(obj_view, cache_object_name)) {
+                            if (void *fn = probe_jit->lookup(sym);
+                                fn != nullptr) {
+                                _compiled.jit = std::move(probe_jit);
+                                _compiled.warp_width = warp_width;
+                                _compiled.enable_fast_math =
+                                    option.enable_fast_math;
+                                _compiled.argument_buffer_size = arg_bytes;
+                                _compiled.private_workspace_size = priv_bytes;
+                                _compiled.ray_query_count = ray_queries;
+                                _compiled.schedule_block_count = schedule_blocks;
+                                _compiled.target_triple =
+                                    _compiled.jit->target_triple();
+                                _compiled.entry_symbol.assign(
+                                    sym.data(), sym.size());
+                                if (entry_kind == 2u) {
+                                    _compiled.block_batch_entry = fn;
+                                } else if (entry_kind == 1u) {
+                                    _compiled.packet_batch_entry = fn;
+                                } else {
+                                    _compiled.entry = fn;
+                                }
+                                loaded_from_cache = _compiled.succeeded();
+                                if (loaded_from_cache) {
+                                    LUISA_VERBOSE(
+                                        "Fallback shader cache hit '{}' in {} ms.",
+                                        cache_object_name, cache_clock.toc());
+                                }
                             }
                         }
                     }
-                    if (calls_generated_callable) { break; }
-                }
-                if (!calls_generated_callable) {
-                    function.addFnAttr(::llvm::Attribute::InlineHint);
                 }
             }
         }
     }
 
-    if (LUISA_SHOULD_DUMP_LLVM_IR) {
-        auto filename = luisa::format("kernel.{:016x}.ll", kernel.hash());
-        std::error_code ec;
-        llvm::raw_fd_ostream ofs{llvm::StringRef{filename}, ec};
-        if (ec) {
-            LUISA_WARNING_WITH_LOCATION("Failed to open file for dumping LLVM IR: {}.", ec.message());
-        } else {
-            llvm_module->print(ofs, nullptr, false, true);
-        }
-    }
-
-    // optimize
-    ::llvm::LoopAnalysisManager LAM;
-    ::llvm::FunctionAnalysisManager FAM;
-    ::llvm::CGSCCAnalysisManager CGAM;
-    ::llvm::ModuleAnalysisManager MAM;
-    ::llvm::PipelineTuningOptions PTO;
-    // LLVM's O3 pipeline has superlinear compile-time behavior on very large
-    // generated dispatch functions (notably in SROA and SLP vectorization).
-    // Keep it for normal kernels, but use the minimal O0 pipeline once a
-    // single function is large enough that optimization time and memory
-    // dominate execution-time savings. Keep the IR pipeline at O0, but retain
-    // the O1 machine-code pipeline: LLVM's x86 O0 code generator can fold
-    // four-byte-aligned scalar spill slots into aligned vector loads in very
-    // large functions. O1 uses SelectionDAG with the optimizing register
-    // allocator while avoiding the superlinear IR transforms above.
-    constexpr std::size_t full_o3_instruction_limit = 250'000u;
-    const auto use_bounded_o2 =
-        largest_function_instruction_count > full_o3_instruction_limit &&
-        largest_function_instruction_count <=
-            LUISA_FALLBACK_OPTIMIZATION_INSTRUCTION_LIMIT;
-    const auto use_minimal_optimization =
-        largest_function_instruction_count >
-        LUISA_FALLBACK_OPTIMIZATION_INSTRUCTION_LIMIT;
-    if (use_minimal_optimization) {
-        LUISA_WARNING_WITH_LOCATION(
-            "Fallback LLVM function has {} instructions; using the linear "
-            "SSA IR pipeline and O1 machine-code generation above the "
-            "{}-instruction scalability limit.",
-            largest_function_instruction_count,
-            LUISA_FALLBACK_OPTIMIZATION_INSTRUCTION_LIMIT);
-        _target_machine->setOptLevel(::llvm::CodeGenOptLevel::Less);
-    }
-    PTO.LoopInterleaving = !use_minimal_optimization;
-#if LLVM_VERSION_MAJOR >= 21
-    PTO.LoopInterchange = !use_bounded_o2 && !use_minimal_optimization;
-#endif
-    PTO.LoopVectorization = !use_bounded_o2 && !use_minimal_optimization;
-    PTO.SLPVectorization = !use_bounded_o2 && !use_minimal_optimization;
-    PTO.LoopUnrolling = !use_bounded_o2 && !use_minimal_optimization;
-#if LLVM_VERSION_MAJOR >= 23
-    // LLVM 23 MergeFunctionsPass copies Function-only denormal_fpenv onto its
-    // generated thunk CallInst, which fails LLVM module verification.
-    PTO.MergeFunctions = false;
-#else
-    PTO.MergeFunctions = true;
-#endif
-    auto PB = luisa::compute::detail::make_llvm_pass_builder(
-        llvm_module->getContext(), _target_machine.get(), PTO);
-    PB.registerModuleAnalyses(MAM);
-    PB.registerCGSCCAnalyses(CGAM);
-    PB.registerFunctionAnalyses(FAM);
-    PB.registerLoopAnalyses(LAM);
-    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-#if LLVM_VERSION_MAJOR >= 19
-    _target_machine->registerPassBuilderCallbacks(PB);
-#else
-    _target_machine->registerPassBuilderCallbacks(PB, true);
-#endif
-    Clock clk;
-    clk.tic();
-    ::llvm::ModulePassManager MPM;
-    if (use_minimal_optimization) {
-        MPM.addPass(::llvm::AlwaysInlinerPass{});
-        ::llvm::FunctionPassManager FPM;
-        FPM.addPass(::llvm::PromotePass{});
-        FPM.addPass(::llvm::EarlyCSEPass{/*UseMemorySSA=*/false});
-        FPM.addPass(::llvm::SimplifyCFGPass{});
-        MPM.addPass(::llvm::createModuleToFunctionPassAdaptor(std::move(FPM)));
-    } else if (use_bounded_o2) {
-        MPM = PB.buildPerModuleDefaultPipeline(::llvm::OptimizationLevel::O2);
-    } else {
-        MPM = PB.buildPerModuleDefaultPipeline(::llvm::OptimizationLevel::O3);
-    }
-    run_with_compiler_stack([&]() noexcept {
-        MPM.run(*llvm_module, MAM);
-    });
-    normalize_internal_non_pow2_vector_abi(*llvm_module);
-
-    LUISA_VERBOSE("Optimized LLVM module in {} ms.", clk.toc());
-    if (::llvm::verifyModule(*llvm_module, &::llvm::errs())) {
-        LUISA_ERROR_WITH_LOCATION("Failed to verify module.");
-    }
-
-    if (LUISA_SHOULD_DUMP_LLVM_IR) {
-        auto filename = luisa::format("kernel.{:016x}.opt.ll", kernel.hash());
-        std::error_code ec;
-        llvm::raw_fd_ostream ofs{llvm::StringRef{filename}, ec};
-        if (ec) {
-            LUISA_WARNING_WITH_LOCATION("Failed to open file for dumping optimized LLVM IR: {}.", ec.message());
-        } else {
-            llvm_module->print(ofs, nullptr, false, true);
-        }
-    }
-
-    if (LUISA_SHOULD_DUMP_ASM) {
-        auto asm_name = luisa::format("kernel.{:016x}.s", kernel.hash());
-        std::error_code ec;
-        llvm::raw_fd_ostream ofs{llvm::StringRef{asm_name}, ec};
-        if (ec) {
-            LUISA_WARNING_WITH_LOCATION("Failed to open file for dumping assembly: {}.", ec.message());
-        } else {
-            llvm::legacy::PassManager pass;
-            if (_target_machine->addPassesToEmitFile(pass, ofs, nullptr, llvm::CodeGenFileType::AssemblyFile)) {
-                LUISA_ERROR_WITH_LOCATION("TheTargetMachine can't emit a file of this type");
+    if (!loaded_from_cache) {
+        _compiled = compile_fallback_kernel(
+            kernel, warp_width,
+            kernel.name().empty() ? "fallback_runtime_kernel" : kernel.name(),
+            option.enable_fast_math, capture_assembly,
+            dispatch_worker_count, _enable_packet_batch_entry,
+            _enable_block_batch_entry, cache_enabled || compile_only);
+        if (!_compiled.succeeded()) {
+            luisa::string diagnostics;
+            for (auto &&message : _compiled.diagnostics) {
+                if (!diagnostics.empty()) { diagnostics += '\n'; }
+                diagnostics += message;
             }
-            pass.run(*llvm_module);
-        }
-    }
-
-    // Persist the fully optimized, host-specific relocatable object. This is
-    // the first representation that skips all expensive work on a cache hit:
-    // AST-to-XIR, XIR passes, LLVM IR generation, O3, and machine codegen.
-    if (object_enabled) {
-        Clock object_clock;
-        llvm::SmallVector<char, 0u> object_code;
-        llvm::raw_svector_ostream object_stream{object_code};
-        llvm::legacy::PassManager object_pass;
-        if (_target_machine->addPassesToEmitFile(
-                object_pass, object_stream, nullptr,
-                llvm::CodeGenFileType::ObjectFile)) {
             LUISA_ERROR_WITH_LOCATION(
-                "Fallback target machine cannot emit object files.");
+                "Failed to compile Fallback kernel (warp width {}):\n{}",
+                warp_width, diagnostics);
         }
-        run_with_compiler_stack([&]() noexcept {
-            object_pass.run(*llvm_module);
-        });
+        if (cache_enabled && _compiled.print_formats.empty() &&
+            !_compiled.jit->object().empty() &&
+            !_compiled.entry_symbol.empty()) {
+            const auto &obj = _compiled.jit->object();
+            const uint32_t entry_kind =
+                _compiled.block_batch_entry != nullptr  ? 2u :
+                _compiled.packet_batch_entry != nullptr ? 1u :
+                                                          0u;
+            const auto meta = luisa::format(
+                "{}\n{}|{}|{}|{}|{}|{}",
+                build_cache_key(_compiled.target_triple),
+                entry_kind,
+                _compiled.argument_buffer_size,
+                _compiled.private_workspace_size,
+                _compiled.ray_query_count,
+                _compiled.schedule_block_count,
+                _compiled.entry_symbol);
+            static_cast<void>(binary_io->write_shader_cache(
+                cache_object_name,
+                luisa::span<const std::byte>{
+                    reinterpret_cast<const std::byte *>(obj.data()),
+                    obj.size()}));
+            static_cast<void>(binary_io->write_shader_cache(
+                cache_meta_name,
+                luisa::span<const std::byte>{
+                    reinterpret_cast<const std::byte *>(meta.data()),
+                    meta.size()}));
+        }
+    }
+    if (compile_only) {
+        // ShaderOption::compile_only emits a self-contained AOT package
+        // instead of a usable shader. Anything that cannot be reproduced
+        // from the object alone (bound arguments, printing, host callbacks)
+        // is rejected here rather than silently producing a broken package.
+        LUISA_ASSERT(!option.name.empty(),
+                     "Fallback compile-only shaders require a non-empty ShaderOption::name.");
+        LUISA_ASSERT(binary_io != nullptr,
+                     "Fallback compile-only shaders require a BinaryIO.");
+        LUISA_ASSERT(kernel.bound_arguments().empty() && !kernel.requires_printing(),
+                     "Fallback AOT requires an unbound kernel without printing.");
+        LUISA_ASSERT(_compiled.succeeded() && !_compiled.jit->object().empty(),
+                     "Fallback AOT compilation did not produce an object file.");
+        const auto &object = _compiled.jit->object();
+        luisa::vector<FallbackCpuAotArgument> aot_arguments;
+        aot_arguments.reserve(kernel.arguments().size());
+        for (auto argument : kernel.arguments()) {
+            aot_arguments.emplace_back(FallbackCpuAotArgument{
+                .type_hash = argument.type()->hash(),
+                .tag = luisa::to_underlying(argument.tag()),
+                .usage = luisa::to_underlying(kernel.variable_usage(argument.uid())),
+                .abi_size = fallback_packet_argument_abi_size(argument.type())});
+        }
+        FallbackCpuAotHeader header{};
+        header.magic = fallback_cpu_aot_magic;
+        header.version = fallback_cpu_aot_version;
+        header.llvm_version_major = LLVM_VERSION_MAJOR;
+        header.llvm_version_minor = LLVM_VERSION_MINOR;
+        header.llvm_version_patch = LLVM_VERSION_PATCH;
+        header.warp_width = _compiled.warp_width;
+        header.block_size[0] = _block_size.x;
+        header.block_size[1] = _block_size.y;
+        header.block_size[2] = _block_size.z;
+        header.blocks_per_task = _blocks_per_task;
+        header.enable_fast_math = option.enable_fast_math ? 1u : 0u;
+        header.entry_kind = _compiled.block_batch_entry != nullptr  ? 2u :
+                            _compiled.packet_batch_entry != nullptr ? 1u :
+                                                                      0u;
+        header.argument_count = static_cast<uint32_t>(aot_arguments.size());
+        header.argument_buffer_size = _compiled.argument_buffer_size;
+        header.private_workspace_size = _compiled.private_workspace_size;
+        header.ray_query_count = _compiled.ray_query_count;
+        header.schedule_block_count = _compiled.schedule_block_count;
+        header.object_size = object.size();
+        header.object_hash = luisa::hash64(object.data(), object.size(), luisa::hash64_default_seed);
+        auto metadata = build_fallback_cpu_aot_metadata(
+            header, aot_arguments,
+            _compiled.target_triple, _compiled.entry_symbol);
+        // Write the object first: a partially written package must never be
+        // loadable, and load_shader() requires both files.
+        static_cast<void>(binary_io->write_shader_bytecode(
+            option.name,
+            luisa::span<const std::byte>{
+                reinterpret_cast<const std::byte *>(object.data()),
+                object.size()}));
+        static_cast<void>(binary_io->write_shader_bytecode(
+            luisa::format("{}.metadata", option.name),
+            luisa::span<const std::byte>{
+                reinterpret_cast<const std::byte *>(metadata.data()),
+                metadata.size()}));
         LUISA_VERBOSE(
-            "Fallback machine object generated in {} ms ({} bytes).",
-            object_clock.toc(), object_code.size());
-        luisa::span<const std::byte> object_bytes{
-            reinterpret_cast<const std::byte *>(object_code.data()),
-            object_code.size()};
-        if (cache_enabled) {
-            static_cast<void>(
-                device->binary_io()->write_shader_cache(
-                    cache_metadata.object_name, object_bytes));
-            luisa::span<const std::byte> metadata_bytes{
-                reinterpret_cast<const std::byte *>(
-                    cache_metadata.serialized.data()),
-                cache_metadata.serialized.size()};
-            // Metadata is written last. A partial object write therefore cannot
-            // become a valid cache hit.
-            static_cast<void>(
-                device->binary_io()->write_shader_cache(
-                    cache_metadata.metadata_name, metadata_bytes));
-        } else {
-            static_cast<void>(
-                device->binary_io()->write_shader_bytecode(
-                    option.name, object_bytes));
-            // Publish the type/usage metadata after the complete object.
-            static_cast<void>(
-                device->binary_io()->write_shader_bytecode(
-                    luisa::format("{}.metadata", option.name),
-                    luisa::span<const std::byte>{cache_metadata.aot}));
+            "Fallback AOT package '{}' written (W{}, {} arguments, {} bytes).",
+            option.name, header.warp_width, header.argument_count,
+            header.object_size);
+    }
+    _print_formatters.reserve(_compiled.print_formats.size());
+    for (auto &&format : _compiled.print_formats) {
+        auto *argument_pack_type = Type::structure(
+            16u, luisa::span{format.argument_types});
+        _print_formatters.emplace_back(
+            std::make_unique<ShaderPrintFormatter>(
+                format.format, argument_pack_type, false));
+    }
+    if (detail::env_flag(
+            "LUISA_SIMD_REPORT_OPTIMIZATIONS")) {
+        LUISA_INFO(
+            "Fallback optimization report [{} W{}]: aggregate_allocas={}, "
+            "aggregate_leaf_allocas={}, predicated_diamonds={}, "
+            "predicated_refinement_rounds={}, predicated_forwarded_phis={}, "
+            "predicated_forwarding_blocks={}, "
+            "predicated_widened_update_diamonds={}, "
+            "predicated_wide_select_ladder_diamonds={}, "
+            "predicated_ray_query_filter_diamonds={}, "
+            "buffer_read_latency_hidden_diamonds={}, "
+            "buffer_read_latency_moved_instructions={}, "
+            "buffer_read_latency_generated_selects={}, "
+            "predicated_memory_diamonds={}, "
+            "predicated_memory_instructions={}, "
+            "local_predicated_diamonds={}, "
+            "local_predicated_two_sided_diamonds={}, "
+            "local_predicated_assignment_diamonds={}, "
+            "local_predicated_blocks={}, "
+            "local_predicated_instructions={}, "
+            "nested_predicated_regions={}, "
+            "nested_predicated_blocks={}, "
+            "nested_predicated_instructions={}, "
+            "chained_predicated_regions={}, "
+            "chained_predicated_transitions={}, "
+            "chained_predicated_blocks={}, "
+            "chained_predicated_nested_tails={}, "
+            "chained_predicated_terminal_blocks={}, "
+            "chained_predicated_terminal_instructions={}, "
+            "dispatch_workers={}, native_predicated_loop={}, "
+            "predicated_loops={}, predicated_loop_blocks={}, "
+            "predicated_loop_instructions={}, "
+            "predicated_loop_batch_iterations={}, "
+            "structured_early_exit_loops={}, "
+            "structured_early_exit_loop_blocks={}, "
+            "structured_early_exit_loop_instructions={}, "
+            "structured_early_exit_loop_absorbed_blocks={}, "
+            "cohort_uniform_loop_branches={}, "
+            "factored_selects={}, unswitched_loops={}, "
+            "guarded_unswitched_loops={}, cloned_blocks={}, "
+            "cloned_instructions={}, merged_live_outs={}, "
+            "coherent_mask_reuses={}, "
+            "all_on_region_versions={}, "
+            "all_on_region_blocks={}, "
+            "all_on_region_instructions={}, "
+            "convergence_token_guards={}, "
+            "return_frame_guards={}, "
+            "direct_divergent_children={}, "
+            "unit_dimension_mask_elisions={}, "
+            "linear_1d_thread_ids={}, "
+            "linear_1d_packet_tail_narrowings={}, "
+            "linear_1d_block_coalescings={}, "
+            "direct_control_flow={}, "
+            "predicated_acyclic_surface_filter_handlers={}, "
+            "schedule_blocks={}, convergence_points={}, "
+            "scalar_frame_metadata={}, "
+            "state_slots={}, coalesced_state_slots={}, "
+            "general_colored_state_slots={}, "
+            "instruction_spills={}, cold_slots={}, "
+            "stack_pinned_slots={}, "
+            "ray_queries={}, direct_ray_query_pipelines={}, "
+            "post_reconstruction_ray_query_pipelines={}, "
+            "resident_ray_query_pipelines={}, "
+            "surface_filter_ray_query_pipelines={}, "
+            "ray_query_scratch_slots={}, "
+            "ray_query_scratch_bytes={}, ray_query_status_slots={}, "
+            "ray_query_state_handle_slots={}, "
+            "compact_surface_filter_states={}, "
+            "output_only_empty_surface_filter_states={}, "
+            "direct_output_surface_filter_states={}, "
+            "surface_exclusion_soa_states={}, "
+            "interleaved_private_arrays={}, "
+            "contiguous_private_reads={}, "
+            "contiguous_private_writes={}, "
+            "uniform_buffer_broadcasts={}, contiguous_buffer_reads={}, "
+            "contiguous_buffer_writes={}, transposed_buffer_reads={}, "
+            "transposed_buffer_writes={}, paired_leaf_gathers={}, "
+            "biased_narrow_buffer_gathers={}, "
+            "interleaved_scalar_buffer_read_groups={}, "
+            "interleaved_scalar_buffer_reads={}, "
+            "interleaved_scalar_buffer_read_alias_guards={}, "
+            "guarded_native_texture_reads={}, "
+            "guarded_gathered_native_texture_reads={}, "
+            "guarded_byte4_texture_reads={}, "
+            "guarded_int1_texture_reads={}, "
+            "guarded_half4_texture_reads={}, "
+            "guarded_native_texture_writes={}, "
+            "guarded_byte4_texture_writes={}, "
+            "guarded_int1_texture_writes={}, "
+            "guarded_half4_texture_writes={}.",
+            kernel.name().empty() ? "fallback_runtime_kernel" : kernel.name(),
+            warp_width, _compiled.decomposed_aggregate_alloca_count,
+            _compiled.inserted_aggregate_leaf_alloca_count,
+            _compiled.predicated_diamond_count,
+            _compiled.predicated_refinement_round_count,
+            _compiled.predicated_forwarded_phi_count,
+            _compiled.predicated_forwarding_block_count,
+            _compiled.predicated_widened_update_diamond_count,
+            _compiled.predicated_wide_select_ladder_diamond_count,
+            _compiled.predicated_ray_query_filter_diamond_count,
+            _compiled.buffer_read_latency_hidden_diamond_count,
+            _compiled.buffer_read_latency_moved_instruction_count,
+            _compiled.buffer_read_latency_generated_select_count,
+            _compiled.predicated_memory_diamond_count,
+            _compiled.predicated_memory_instruction_count,
+            _compiled.local_predicated_diamond_count,
+            _compiled.local_predicated_two_sided_diamond_count,
+            _compiled.local_predicated_assignment_diamond_count,
+            _compiled.local_predicated_block_count,
+            _compiled.local_predicated_instruction_count,
+            _compiled.nested_predicated_region_count,
+            _compiled.nested_predicated_block_count,
+            _compiled.nested_predicated_instruction_count,
+            _compiled.chained_predicated_region_count,
+            _compiled.chained_predicated_transition_count,
+            _compiled.chained_predicated_block_count,
+            _compiled.chained_predicated_nested_tail_count,
+            _compiled.chained_predicated_terminal_block_count,
+            _compiled.chained_predicated_terminal_instruction_count,
+            dispatch_worker_count,
+            _compiled.native_predicated_loop,
+            _compiled.predicated_loop_count,
+            _compiled.predicated_loop_block_count,
+            _compiled.predicated_loop_instruction_count,
+            _compiled.predicated_loop_batch_iteration_count,
+            _compiled.structured_early_exit_loop_count,
+            _compiled.structured_early_exit_loop_block_count,
+            _compiled.structured_early_exit_loop_instruction_count,
+            _compiled.structured_early_exit_loop_absorbed_block_count,
+            _compiled.cohort_uniform_loop_branch_count,
+            _compiled.factored_select_count,
+            _compiled.unswitched_loop_count,
+            _compiled.guarded_unswitched_loop_count,
+            _compiled.unswitched_cloned_block_count,
+            _compiled.unswitched_cloned_instruction_count,
+            _compiled.unswitched_live_out_count,
+            _compiled.coherent_mask_reuse_count,
+            _compiled.all_on_region_version_count,
+            _compiled.all_on_region_block_count,
+            _compiled.all_on_region_instruction_count,
+            _compiled.convergence_token_guard_count,
+            _compiled.return_frame_guard_count,
+            _compiled.direct_divergent_child_count,
+            _compiled.unit_dimension_mask_elision_count,
+            _compiled.linear_1d_thread_id_count,
+            _compiled.linear_1d_packet_tail_narrowing_count,
+            _compiled.linear_1d_block_coalescing_count,
+            _compiled.direct_control_flow,
+            _compiled.predicated_acyclic_surface_filter_handler_count,
+            _compiled.schedule_block_count,
+            _compiled.convergence_point_count,
+            _compiled.scalar_frame_metadata,
+            _compiled.state_slot_count,
+            _compiled.coalesced_state_slot_count,
+            _compiled.general_colored_state_slot_count,
+            _compiled.spilled_instruction_count,
+            _compiled.cold_state_slot_count,
+            _compiled.stack_pinned_state_slot_count,
+            _compiled.ray_query_count,
+            _compiled.direct_ray_query_pipeline_count,
+            _compiled.post_reconstruction_ray_query_pipeline_count,
+            _compiled.resident_ray_query_pipeline_count,
+            _compiled.surface_filter_ray_query_pipeline_count,
+            _compiled.ray_query_scratch_slot_count,
+            _compiled.ray_query_scratch_bytes,
+            _compiled.ray_query_status_slot_count,
+            _compiled.ray_query_state_handle_slot_count,
+            _compiled.compact_surface_filter_state_count,
+            _compiled.output_only_empty_surface_filter_state_count,
+            _compiled.direct_output_surface_filter_state_count,
+            _compiled.surface_exclusion_soa_state_count,
+            _compiled.interleaved_private_arrays,
+            _compiled.contiguous_private_read_count,
+            _compiled.contiguous_private_write_count,
+            _compiled.uniform_buffer_broadcast_count,
+            _compiled.contiguous_buffer_read_count,
+            _compiled.contiguous_buffer_write_count,
+            _compiled.transposed_buffer_read_count,
+            _compiled.transposed_buffer_write_count,
+            _compiled.paired_leaf_gather_count,
+            _compiled.biased_narrow_buffer_gather_count,
+            _compiled.interleaved_scalar_buffer_read_group_count,
+            _compiled.interleaved_scalar_buffer_read_count,
+            _compiled.interleaved_scalar_buffer_read_alias_guard_count,
+            _compiled.guarded_native_texture_read_count,
+            _compiled.guarded_gathered_native_texture_read_count,
+            _compiled.guarded_byte4_texture_read_count,
+            _compiled.guarded_int1_texture_read_count,
+            _compiled.guarded_half4_texture_read_count,
+            _compiled.guarded_native_texture_write_count,
+            _compiled.guarded_byte4_texture_write_count,
+            _compiled.guarded_int1_texture_write_count,
+            _compiled.guarded_half4_texture_write_count);
+    }
+    if (capture_assembly) {
+        auto stats = inspect_assembly(_compiled.assembly);
+        LUISA_INFO(
+            "Fallback assembly report [{} W{}]: bytes={}, instructions={}, "
+            "vector_instructions={}, branches={}, calls={}, "
+            "stack_references={}, stack_allocation_bytes={}, "
+            "scalar_math_calls={}.",
+            kernel.name().empty() ? "fallback_runtime_kernel" : kernel.name(),
+            warp_width, _compiled.assembly.size(), stats.instructions,
+            stats.vector_instructions, stats.branches, stats.calls,
+            stats.stack_references, stats.stack_allocation_bytes,
+            stats.scalar_math_calls);
+        if (assembly_directory != nullptr) {
+            dump_compilation_artifacts(
+                assembly_directory,
+                kernel.name().empty() ? "fallback_runtime_kernel" :
+                                        kernel.name(),
+                warp_width, _compiled.assembly,
+                _compiled.jit->object());
         }
-        auto object_buffer =
-            llvm::MemoryBuffer::getMemBufferCopy(
-                llvm::StringRef{
-                    object_code.data(), object_code.size()},
-                cache_metadata.object_name.c_str());
-        if (auto error =
-                _jit->addObjectFile(std::move(object_buffer))) {
-            auto message = llvm::toString(std::move(error));
-            LUISA_ERROR_WITH_LOCATION(
-                "Failed to add fallback machine object '{}': {}.",
-                cache_metadata.object_name, message);
-        }
+    }
+    _entry = reinterpret_cast<Entry *>(_compiled.entry);
+    _packet_batch_entry = reinterpret_cast<PacketBatchEntry *>(
+        _compiled.packet_batch_entry);
+    _block_batch_entry = reinterpret_cast<BlockBatchEntry *>(
+        _compiled.block_batch_entry);
+    // Codegen deliberately keeps scheduler-backed kernels on the established
+    // block-local wrapper. Only a proven direct-CFG body exports the broader
+    // block-range entry.
+    _enable_block_batch_entry = _block_batch_entry != nullptr;
+    _enable_packet_batch_entry = _packet_batch_entry != nullptr;
+    if (_enable_block_batch_entry) {
+        LUISA_ASSERT(
+            _block_batch_entry != nullptr && _entry == nullptr &&
+                _packet_batch_entry == nullptr,
+            "Fallback runtime kernel did not produce an exclusive "
+            "block-batch entry.");
+    } else if (_enable_packet_batch_entry) {
+        LUISA_ASSERT(
+            _packet_batch_entry != nullptr && _entry == nullptr,
+            "Fallback runtime kernel did not produce an exclusive "
+            "packet-batch entry.");
     } else {
-        auto module = llvm::orc::ThreadSafeModule(
-            std::move(llvm_module), std::move(llvm_ctx));
-        if (auto error = _jit->addIRModule(std::move(module))) {
-            auto message = llvm::toString(std::move(error));
-            LUISA_ERROR_WITH_LOCATION(
-                "Failed to add fallback LLVM IR module: {}.",
-                message);
-        }
+        LUISA_ASSERT(
+            _entry != nullptr && _packet_batch_entry == nullptr,
+            "Fallback runtime kernel did not produce a single-packet entry.");
     }
-    bool entry_found = false;
-    run_with_compiler_stack([&]() noexcept {
-        _kernel_entry = fallback_lookup_kernel_entry(*_jit);
-        entry_found = _kernel_entry != nullptr;
-    });
-    LUISA_ASSERT(
-        entry_found, "Fallback JIT compilation failed.");
-}
-
-FallbackShader::FallbackShader(FallbackDevice *device, luisa::string_view name,
-                               luisa::span<const Type *const> arg_types) noexcept
-    : _name{name} {
-    auto *io = device->binary_io();
-    if (io == nullptr) {
-        LUISA_WARNING_WITH_LOCATION("Fallback AOT loading requires a binary IO interface.");
-        return;
+    if (detail::env_flag("LUISA_SIMD_REPORT_JIT_ADDRESS")) {
+        LUISA_INFO(
+            "Fallback JIT entry [{} W{}]: {}.",
+            kernel.name().empty() ? "fallback_runtime_kernel" :
+                                    kernel.name(),
+            warp_width,
+            _enable_block_batch_entry ?
+                _compiled.block_batch_entry :
+            _enable_packet_batch_entry ?
+                _compiled.packet_batch_entry :
+                _compiled.entry);
     }
-    auto metadata_name = luisa::format("{}.metadata", name);
-    auto metadata_stream = io->read_shader_bytecode(metadata_name);
-    if (metadata_stream == nullptr) {
-        LUISA_WARNING_WITH_LOCATION("Fallback AOT metadata '{}' is unavailable.", metadata_name);
-        return;
-    }
-    auto metadata = metadata_stream->read(metadata_stream->length());
-    if (metadata.size() < sizeof(FallbackAotHeader)) {
-        LUISA_WARNING_WITH_LOCATION("Fallback AOT metadata '{}' is truncated.", metadata_name);
-        return;
-    }
-    FallbackAotHeader header{};
-    std::memcpy(&header, metadata.data(), sizeof(header));
-    auto expected_size = sizeof(FallbackAotHeader) +
-                         static_cast<size_t>(header.argument_count) * sizeof(FallbackAotArgument);
-    if (header.magic != fallback_aot_magic ||
-        header.abi != fallback_shader_cache_abi ||
-        header.argument_count != arg_types.size() ||
-        metadata.size() != expected_size) {
-        LUISA_WARNING_WITH_LOCATION(
-            "Fallback AOT metadata '{}' has an incompatible ABI or argument signature.",
-            metadata_name);
-        return;
-    }
-    _enable_fast_math = header.enable_fast_math != 0u;
-    ShaderOption target_option{.enable_fast_math = _enable_fast_math};
-    _initialize_target_machine_jit(target_option);
-    fallback_define_common_symbols(*_jit);
-    _block_size = make_uint3(header.block_size[0], header.block_size[1], header.block_size[2]);
-    static constexpr auto argument_alignment = 16u;
-    _argument_usages.reserve(header.argument_count);
-    _argument_types.reserve(header.argument_count);
-    for (auto i = 0u; i < header.argument_count; i++) {
-        FallbackAotArgument argument{};
-        std::memcpy(&argument,
-                    metadata.data() + sizeof(FallbackAotHeader) +
-                        static_cast<size_t>(i) * sizeof(FallbackAotArgument),
-                    sizeof(argument));
-        if (arg_types[i] == nullptr || arg_types[i]->hash() != argument.type_hash) {
-            LUISA_WARNING_WITH_LOCATION(
-                "Fallback AOT argument {} in '{}' does not match the load signature.",
-                i, metadata_name);
-            _kernel_entry = nullptr;
-            return;
-        }
-        _argument_usages.emplace_back(static_cast<Usage>(argument.usage));
-        _argument_types.emplace_back(arg_types[i]);
-        switch (static_cast<Variable::Tag>(argument.tag)) {
-            case Variable::Tag::LOCAL: _argument_buffer_size += argument.type_size; break;
-            case Variable::Tag::BUFFER: _argument_buffer_size += sizeof(FallbackBufferView); break;
-            case Variable::Tag::TEXTURE: _argument_buffer_size += sizeof(FallbackTextureView); break;
-            case Variable::Tag::BINDLESS_ARRAY: _argument_buffer_size += sizeof(FallbackBindlessArray *); break;
-            case Variable::Tag::ACCEL: _argument_buffer_size += sizeof(FallbackAccel *); break;
-            default:
-                LUISA_WARNING_WITH_LOCATION(
-                    "Fallback AOT argument {} in '{}' has an invalid tag.", i, metadata_name);
-                return;
-        }
-        _argument_buffer_size = luisa::align(_argument_buffer_size, argument_alignment);
-    }
-    auto object_name = luisa::string{name};
-    auto object_stream = io->read_shader_bytecode(object_name);
-    if (object_stream == nullptr || object_stream->length() == 0u) {
-        LUISA_WARNING_WITH_LOCATION("Fallback AOT object '{}' is unavailable or empty.", object_name);
-        _kernel_entry = nullptr;
-        return;
-    }
-    auto object = object_stream->read(object_stream->length());
-    auto object_buffer = llvm::MemoryBuffer::getMemBufferCopy(
-        llvm::StringRef{reinterpret_cast<const char *>(object.data()), object.size()},
-        object_name.c_str());
-    if (auto error = _jit->addObjectFile(std::move(object_buffer))) {
-        auto message = llvm::toString(std::move(error));
-        LUISA_WARNING_WITH_LOCATION(
-            "Fallback AOT object '{}' could not be loaded: {}.", object_name, message);
-        return;
-    }
-    _kernel_entry = fallback_lookup_kernel_entry(*_jit);
-}
-
-class FallbackShaderDispatchBuffer {
-
-public:
-    struct alignas(16) Config {
-        FallbackShader::kernel_entry_t *kernel{};
-        std::array<uint, 3> dispatch_size;
-        std::array<uint, 3> block_size;
-    };
-
-private:
-    static constexpr auto argument_buffer_offset = sizeof(Config);// grid size
-    std::byte *_data;
-
-public:
-    explicit FallbackShaderDispatchBuffer(size_t size) noexcept
-        : _data{luisa::allocate_with_allocator<std::byte>(argument_buffer_offset + size)} {}
-    ~FallbackShaderDispatchBuffer() noexcept {
-        if (_data != nullptr) {
-            luisa::deallocate_with_allocator(_data);
-        }
-    }
-    FallbackShaderDispatchBuffer(FallbackShaderDispatchBuffer &&other) noexcept
-        : _data{std::exchange(other._data, nullptr)} {}
-    FallbackShaderDispatchBuffer(const FallbackShaderDispatchBuffer &) = delete;
-    FallbackShaderDispatchBuffer &operator=(FallbackShaderDispatchBuffer &&) noexcept = delete;
-    FallbackShaderDispatchBuffer &operator=(const FallbackShaderDispatchBuffer &) = delete;
-    [[nodiscard]] auto argument_buffer() noexcept { return _data + argument_buffer_offset; }
-    [[nodiscard]] auto argument_buffer() const noexcept { return const_cast<FallbackShaderDispatchBuffer *>(this)->argument_buffer(); }
-    [[nodiscard]] auto config() noexcept { return reinterpret_cast<Config *>(_data); }
-    [[nodiscard]] auto config() const noexcept { return const_cast<FallbackShaderDispatchBuffer *>(this)->config(); }
-};
-
-void FallbackShader::dispatch(FallbackCommandQueue *queue, luisa::unique_ptr<ShaderDispatchCommand> command) noexcept {
-    if (command->is_indirect()) {
-        // The command stream is encoded on the host while earlier shader tasks
-        // may still be running. Indirect records are host-memory too, so reading
-        // them without a fence observes stale count/size fields. Drain the prior
-        // queue before decoding; subsequently encoded commands then follow the
-        // child dispatch tasks in FIFO order.
-        queue->synchronize();
-        auto indirect = command->indirect_dispatch();
-        auto buffer = reinterpret_cast<FallbackBuffer *>(indirect.handle);
-        auto capacity = (buffer->size_bytes() - sizeof(FallbackIndirectDispatchHeader)) /
-                        sizeof(FallbackIndirectDispatch);
-        LUISA_ASSERT(indirect.offset <= capacity, "Indirect dispatch offset exceeds capacity.");
-        auto header = reinterpret_cast<const FallbackIndirectDispatchHeader *>(buffer->data());
-        auto count = std::min<size_t>(
-            std::min<size_t>(header->count, indirect.max_dispatch_size),
-            capacity - indirect.offset);
-        auto records = reinterpret_cast<const FallbackIndirectDispatch *>(
-            buffer->data() + sizeof(FallbackIndirectDispatchHeader));
-
-        for (auto i = 0u; i < count; i++) {
-            auto &record = records[indirect.offset + i];
-            uint3 size{record.dispatch_size_and_kernel_id[0],
-                       record.dispatch_size_and_kernel_id[1],
-                       record.dispatch_size_and_kernel_id[2]};
-            if (any(size == 0u)) { continue; }
-            uint3 block_size{record.block_size[0], record.block_size[1], record.block_size[2]};
-            _dispatch_one(queue, command.get(), size,
-                          record.dispatch_size_and_kernel_id[3], block_size);
-        }
-        return;
-    }
-    if (command->is_multiple_dispatch()) {
-        auto sizes = command->dispatch_sizes();
-        for (auto i = 0u; i < sizes.size(); i++) {
-            auto size = sizes[i];
-            if (any(size == 0u)) { continue; }
-            _dispatch_one(queue, command.get(), size, i);
-        }
-        return;
-    }
-    _dispatch_one(queue, command.get(), command->dispatch_size(), 0u);
-}
-
-void FallbackShader::_dispatch_one(FallbackCommandQueue *queue, const ShaderDispatchCommand *command,
-                                   uint3 dispatch_size, uint kernel_id,
-                                   uint3 indirect_block_size) noexcept {
-    auto block_size = any(indirect_block_size != 0u) ? indirect_block_size : _block_size;
-
-    FallbackShaderDispatchBuffer dispatch_buffer{_argument_buffer_size};
-    auto dispatch_config = dispatch_buffer.config();
-    dispatch_config->kernel = _kernel_entry;
-    dispatch_config->dispatch_size = {dispatch_size.x, dispatch_size.y, dispatch_size.z};
-    dispatch_config->block_size = {block_size.x, block_size.y, block_size.z};
-
-    auto argument_buffer = dispatch_buffer.argument_buffer();
-    auto argument_buffer_offset = static_cast<size_t>(0u);
-    auto allocate_argument = [&](size_t bytes) noexcept {
-        static constexpr auto alignment = 16u;
-        auto offset = (argument_buffer_offset + alignment - 1u) / alignment * alignment;
-        LUISA_ASSERT(offset + bytes <= _argument_buffer_size,
-                     "Too many arguments in ShaderDispatchCommand");
-        argument_buffer_offset = offset + bytes;
-        return argument_buffer + offset;
-    };
-
-    size_t arg_index = 0u;
-    auto encode_argument = [this, &arg_index, &allocate_argument, &command](const auto &arg) noexcept {
-        using Tag = ShaderDispatchCommand::Argument::Tag;
-        auto current_arg_index = arg_index++;
-        switch (arg.tag) {
-            case Tag::BUFFER: {
-                auto buffer = reinterpret_cast<FallbackBuffer *>(arg.buffer.handle);
-                if (current_arg_index < _argument_types.size() &&
-                    _argument_types[current_arg_index] == Type::of<IndirectDispatchBuffer>()) {
-                    auto capacity = (buffer->size_bytes() - sizeof(FallbackIndirectDispatchHeader)) /
-                                    sizeof(FallbackIndirectDispatch);
-                    LUISA_ASSERT(arg.buffer.offset <= capacity &&
-                                     arg.buffer.size <= capacity - arg.buffer.offset,
-                                 "Indirect dispatch argument range exceeds capacity.");
-                    LUISA_ASSERT(capacity <= std::numeric_limits<uint32_t>::max(),
-                                 "Indirect dispatch capacity exceeds the fallback ABI limit.");
-                    FallbackIndirectDispatchView view{
-                        buffer->data(), static_cast<uint32_t>(arg.buffer.offset),
-                        static_cast<uint32_t>(capacity)};
-
-                    auto ptr = allocate_argument(sizeof(view));
-                    std::memcpy(ptr, &view, sizeof(view));
-                } else {
-                    auto buffer_view = buffer->view(arg.buffer.offset, arg.buffer.size);
-                    auto ptr = allocate_argument(sizeof(buffer_view));
-                    std::memcpy(ptr, &buffer_view, sizeof(buffer_view));
-                }
-                break;
-            }
-            case Tag::TEXTURE: {
-                auto texture = reinterpret_cast<const FallbackTexture *>(arg.texture.handle);
-                auto view = texture->view(arg.texture.level);
-                auto ptr = allocate_argument(sizeof(view));
-                std::memcpy(ptr, &view, sizeof(view));
-                break;
-            }
-            case Tag::UNIFORM: {
-                auto uniform = command->uniform(arg.uniform);
-                auto ptr = allocate_argument(uniform.size_bytes());
-                std::memcpy(ptr, uniform.data(), uniform.size_bytes());
-                break;
-            }
-            case Tag::BINDLESS_ARRAY: {
-                auto bindless = reinterpret_cast<FallbackBindlessArray *>(arg.bindless_array.handle);
-                auto view = bindless->view();
-                auto ptr = allocate_argument(sizeof(view));
-                std::memcpy(ptr, &view, sizeof(view));
-                break;
-            }
-            case Tag::ACCEL: {
-                auto accel = reinterpret_cast<FallbackAccel *>(arg.accel.handle);
-                auto view = accel->view();
-                auto ptr = allocate_argument(sizeof(view));
-                std::memcpy(ptr, &view, sizeof(view));
-                break;
-            }
-            default: LUISA_ERROR_WITH_LOCATION("Unsupported argument type.");
-        }
-    };
-    for (auto &&arg : _bound_arguments) { encode_argument(arg); }
-    for (auto &&arg : command->arguments()) { encode_argument(arg); }
-
-    static constexpr auto roundup_div = [](auto a, auto b) noexcept {
-        return (a + b - 1u) / b;
-    };
-
-    auto grid_size = roundup_div(dispatch_size, block_size);
-    auto grid_count = grid_size.x * grid_size.y * grid_size.z;
-    static const int tile_order_mode = []() noexcept {
-        if (const auto *raw = std::getenv("LUISA_FALLBACK_TILE_ORDER")) {
-            const luisa::string_view sv{raw};
-            if (sv == "bottom_up") { return 1; }
-            if (sv == "strided8") { return 2; }
-            if (sv == "swizzle4x4") { return 3; }
-        }
-        return 0;
-    }();
-    static const bool orig_per_block_env = []() noexcept {
-        if (const auto *s = std::getenv("LUISA_FALLBACK_BACKEND_SCHEDULER")) {
-            if (luisa::string_view{s} == "akari_orig") { return true; }
-        }
-        if (const auto *q = std::getenv("LUISA_FALLBACK_QUEUE_MODE")) {
-            if (luisa::string_view{q} == "orig") { return true; }
-        }
-        return false;
-    }();
-
-    auto decode_block_coords = [](uint block, uint grid_size_x, uint grid_size_y) noexcept -> uint3 {
-        const auto plane_size = grid_size_x * grid_size_y;
-        auto bz = block / plane_size;
-        auto in_plane = block % plane_size;
-        uint bx = 0u;
-        uint by = 0u;
-        if (tile_order_mode == 0) {
-            bx = in_plane % grid_size_x;
-            by = in_plane / grid_size_x;
-        } else if (tile_order_mode == 1) {
-            bx = in_plane % grid_size_x;
-            by = (grid_size_y - 1u) - (in_plane / grid_size_x);
-        } else if (tile_order_mode == 2) {
-            bx = in_plane % grid_size_x;
-            const uint row_idx = in_plane / grid_size_x;
-            constexpr uint stride = 8u;
-            uint acc = 0u;
-            for (uint r = 0u; r < stride; ++r) {
-                const uint count_r = (grid_size_y > r) ? ((grid_size_y - 1u - r) / stride + 1u) : 0u;
-                if (row_idx < acc + count_r) {
-                    by = r + (row_idx - acc) * stride;
-                    break;
-                }
-                acc += count_r;
-            }
-        } else {
-            constexpr uint T = 4u;
-            const uint full_y = (grid_size_y / T) * T;
-            const uint full_plane = grid_size_x * full_y;
-            if (in_plane < full_plane) {
-                const uint full_x = (grid_size_x / T) * T;
-                const uint band_idx = in_plane / (grid_size_x * T);
-                const uint rem = in_plane % (grid_size_x * T);
-                if (rem < full_x * T) {
-                    const uint macro_x = rem / (T * T);
-                    const uint sub = rem % (T * T);
-                    bx = macro_x * T + (sub % T);
-                    by = band_idx * T + (sub / T);
-                } else {
-                    const uint tail = rem - full_x * T;
-                    const uint tail_w = grid_size_x - full_x;
-                    bx = full_x + (tail % tail_w);
-                    by = band_idx * T + (tail / tail_w);
-                }
-            } else {
-                const uint rem = in_plane - full_plane;
-                bx = rem % grid_size_x;
-                by = full_y + (rem / grid_size_x);
-            }
-        }
-        return make_uint3(bx, by, bz);
-    };
-
-    if (orig_per_block_env) {
-        queue->enqueue_parallel(grid_count, [this, queue, decode_block_coords, kernel_id, enable_fast_math = _enable_fast_math, dispatch_buffer = std::move(dispatch_buffer)](auto block) noexcept {
-            auto config = dispatch_buffer.config();
-            auto dispatch_size = config->dispatch_size;
-            auto block_size = config->block_size;
-            auto grid_size_x = roundup_div(dispatch_size[0], block_size[0]);
-            auto grid_size_y = roundup_div(dispatch_size[1], block_size[1]);
-            FallbackShaderLaunchConfig launch_config{
-                .block_id = decode_block_coords(block, grid_size_x, grid_size_y),
-                .dispatch_size = {dispatch_size[0], dispatch_size[1], dispatch_size[2]},
-                .block_size = {block_size[0], block_size[1], block_size[2]},
-                .kernel_id = kernel_id,
-            };
-            auto launch_params = dispatch_buffer.argument_buffer();
-            luisa_coro_reset_counter();
-            FallbackShaderEnvironment environment{
-                this,
-                enable_fast_math,
-                queue->log_callback() ? &queue->log_callback() : nullptr};
-            config->kernel(launch_params, &launch_config);
-        });
-    } else {
-        queue->enqueue_parallel_workers(grid_count, [this, queue, decode_block_coords, kernel_id, enable_fast_math = _enable_fast_math, dispatch_buffer = std::move(dispatch_buffer)](FallbackCommandQueue::ParallelClaimFn next_range) noexcept {
-            auto config = dispatch_buffer.config();
-            auto dispatch_size = config->dispatch_size;
-            auto block_size = config->block_size;
-            auto grid_size_x = roundup_div(dispatch_size[0], block_size[0]);
-            auto grid_size_y = roundup_div(dispatch_size[1], block_size[1]);
-            auto launch_params = dispatch_buffer.argument_buffer();
-            FallbackShaderEnvironment environment{
-                this,
-                enable_fast_math,
-                queue->log_callback() ? &queue->log_callback() : nullptr};
-            FallbackShaderLaunchConfig launch_config{
-                .block_id = make_uint3(0u, 0u, 0u),
-                .dispatch_size = {dispatch_size[0], dispatch_size[1], dispatch_size[2]},
-                .block_size = {block_size[0], block_size[1], block_size[2]},
-                .kernel_id = kernel_id,
-            };
-            uint begin_block = 0u;
-            uint end_block = 0u;
-            while (next_range(begin_block, end_block)) {
-                for (uint block = begin_block; block < end_block; ++block) {
-                    launch_config.block_id = decode_block_coords(block, grid_size_x, grid_size_y);
-                    luisa_coro_reset_counter();
-                    config->kernel(launch_params, &launch_config);
-                }
-            }
-        });
+    _build_bound_arguments(kernel.bound_arguments());
+    _argument_usages.reserve(kernel.arguments().size());
+    for (auto argument : kernel.arguments()) {
+        _argument_usages.emplace_back(
+            kernel.variable_usage(argument.uid()));
     }
 }
 
 FallbackShader::~FallbackShader() noexcept = default;
 
-void FallbackShader::_initialize_target_machine_jit(const ShaderOption &option) noexcept {
-
-    // build JIT engine
-    ::llvm::orc::LLJITBuilder jit_builder;
-    if (auto host = ::llvm::orc::JITTargetMachineBuilder::detectHost()) {
-        ::llvm::TargetOptions options;
-        apply_fallback_math_target_options(
-            options, option.enable_fast_math);
-        options.EnableIPRA = false;// true causes crash
-        options.StackSymbolOrdering = true;
-#ifndef NDEBUG
-        options.TrapUnreachable = true;
-#else
-        options.TrapUnreachable = false;
-#endif
-        const auto &triple = host->getTargetTriple();
-        const bool is_coff = triple.isOSBinFormatCOFF();
-        const bool is_coff_x86 = is_coff && triple.isX86();
-        if (!is_coff) {
-            luisa::compute::detail::enable_llvm_machine_function_splitting(options);
-        }
-        options.EnableMachineOutliner = false;
-        options.NoTrapAfterNoreturn = true;
-        host->setOptions(options);
-        if (is_coff_x86) {
-            host->setRelocationModel(::llvm::Reloc::PIC_);
-            host->setCodeModel(::llvm::CodeModel::Small);
-        }
-        host->setCodeGenOptLevel(::llvm::CodeGenOptLevel::Aggressive);
-        if (triple.isAArch64()) {
-            host->addFeatures({"+neon"});
-        }
-        LUISA_VERBOSE("LLVM JIT target: triplet = {}, features = {}.",
-                      triple.str(), host->getFeatures().getString());
-        if (auto machine = host->createTargetMachine()) {
-            _target_machine = std::move(machine.get());
-        } else {
-            ::llvm::handleAllErrors(machine.takeError(), [&](const ::llvm::ErrorInfoBase &e) {
-                LUISA_WARNING_WITH_LOCATION("JITTargetMachineBuilder::createTargetMachine(): {}.", e.message());
-            });
-            LUISA_ERROR_WITH_LOCATION("Failed to create target machine.");
-        }
-        // LLVM < 22 has no SectionMemoryManager reservation mode; keep its default layer.
-#if LLVM_VERSION_MAJOR >= 22
-        if (is_coff_x86) {
-            // RuntimeDyldCOFFX86_64 requires all sections referenced by 32-bit
-            // image-base-relative relocations (IMAGE_REL_AMD64_ADDR32NB) to be
-            // allocated in a single monotonically ordered address range.
-            jit_builder.setObjectLinkingLayerCreator(
-#if LLVM_VERSION_MAJOR >= 23
-                [](::llvm::orc::ExecutionSession &es, ::llvm::jitlink::JITLinkMemoryManager &)
-#else
-                [](::llvm::orc::ExecutionSession &es)
-#endif
-                    -> ::llvm::Expected<std::unique_ptr<::llvm::orc::ObjectLayer>> {
-                    auto layer = std::make_unique<::llvm::orc::RTDyldObjectLinkingLayer>(
-                        es, [](const ::llvm::MemoryBuffer &) {
-                            return std::make_unique<::llvm::SectionMemoryManager>(
-                                nullptr, /*ReserveAlloc=*/true);
-                        });
-                    layer->setOverrideObjectFlagsWithResponsibilityFlags(true);
-                    layer->setAutoClaimResponsibilityForObjectSymbols(true);
-                    return layer;
-                });
-        }
-#endif
-        jit_builder.setJITTargetMachineBuilder(std::move(*host));
-    } else {
-        ::llvm::handleAllErrors(host.takeError(), [&](const ::llvm::ErrorInfoBase &e) {
-            LUISA_WARNING_WITH_LOCATION("JITTargetMachineBuilder::detectHost(): {}.", e.message());
-        });
-        LUISA_ERROR_WITH_LOCATION("Failed to detect host.");
-    }
-
-    if (auto expected_jit = jit_builder.create()) {
-        _jit = std::move(expected_jit.get());
-    } else {
-        ::llvm::handleAllErrors(expected_jit.takeError(), [](const ::llvm::ErrorInfoBase &err) {
-            LUISA_WARNING_WITH_LOCATION("LLJITBuilder::create(): {}", err.message());
-        });
-        LUISA_ERROR_WITH_LOCATION("Failed to create LLJIT.");
+FallbackShader::FallbackShader(FallbackCompiledKernel compiled, uint3 block_size,
+                               luisa::vector<Usage> argument_usages, uint32_t blocks_per_task) noexcept
+    : _compiled{std::move(compiled)}, _block_size{block_size},
+      _blocks_per_task{blocks_per_task},
+      _argument_usages{std::move(argument_usages)} {
+    LUISA_ASSERT(_compiled.succeeded() && _compiled.print_formats.empty(), "Invalid precompiled Fallback Tile entry.");
+    LUISA_ASSERT(static_cast<uint64_t>(block_size.x) * block_size.y * block_size.z % _compiled.warp_width == 0u,
+                 "Fallback Tile block size must be a multiple of packet width.");
+    _entry = reinterpret_cast<Entry *>(_compiled.entry);
+    _packet_batch_entry = reinterpret_cast<PacketBatchEntry *>(_compiled.packet_batch_entry);
+    _block_batch_entry = reinterpret_cast<BlockBatchEntry *>(_compiled.block_batch_entry);
+    _enable_packet_batch_entry = _packet_batch_entry != nullptr;
+    _enable_block_batch_entry = _block_batch_entry != nullptr;
+    if (auto directory = std::getenv("LUISA_SIMD_DUMP_ASSEMBLY_DIR")) {
+        dump_compilation_artifacts(directory, "tile_xir", _compiled.warp_width,
+                                   _compiled.assembly, _compiled.jit->object());
     }
 }
 
-void FallbackShader::_build_bound_arguments(luisa::span<const Function::Binding> bindings) noexcept {
+void FallbackShader::_build_bound_arguments(
+    luisa::span<const Function::Binding> bindings) noexcept {
     _bound_arguments.reserve(bindings.size());
-    for (auto &&arg : bindings) {
+    for (auto &&binding : bindings) {
         luisa::visit(
-            [&]<typename T>(T binding) noexcept {
+            [&]<typename T>(T value) noexcept {
                 ShaderDispatchCommand::Argument argument{};
                 if constexpr (std::is_same_v<T, Function::BufferBinding>) {
-                    argument.tag = ShaderDispatchCommand::Argument::Tag::BUFFER;
-                    argument.buffer.handle = binding.handle;
-                    argument.buffer.offset = binding.offset;
-                    argument.buffer.size = binding.size;
-                } else if constexpr (std::is_same_v<T, Function::TextureBinding>) {
-                    argument.tag = ShaderDispatchCommand::Argument::Tag::TEXTURE;
-                    argument.texture.handle = binding.handle;
-                    argument.texture.level = binding.level;
-                } else if constexpr (std::is_same_v<T, Function::BindlessArrayBinding>) {
-                    argument.tag = ShaderDispatchCommand::Argument::Tag::BINDLESS_ARRAY;
-                    argument.bindless_array.handle = binding.handle;
-                } else if constexpr (std::is_same_v<T, Function::AccelBinding>) {
-                    argument.tag = ShaderDispatchCommand::Argument::Tag::ACCEL;
-                    argument.accel.handle = binding.handle;
+                    argument.tag = Argument::Tag::BUFFER;
+                    argument.buffer = value;
+                } else if constexpr (
+                    std::is_same_v<T, Function::TextureBinding>) {
+                    argument.tag = Argument::Tag::TEXTURE;
+                    argument.texture = value;
+                } else if constexpr (
+                    std::is_same_v<T, Function::BindlessArrayBinding>) {
+                    argument.tag = Argument::Tag::BINDLESS_ARRAY;
+                    argument.bindless_array = value;
+                } else if constexpr (
+                    std::is_same_v<T, Function::AccelBinding>) {
+                    argument.tag = Argument::Tag::ACCEL;
+                    argument.accel = value;
                 } else {
-                    LUISA_ERROR_WITH_LOCATION("Unsupported binding type.");
+                    LUISA_ERROR_WITH_LOCATION(
+                        "Invalid bound Fallback shader argument.");
                 }
                 _bound_arguments.emplace_back(argument);
             },
-            arg);
+            binding);
     }
 }
 
+void FallbackShader::_dispatch_once(
+    FallbackThreadPool &thread_pool,
+    const void *argument_buffer, uint3 dispatch_size,
+    const DeviceInterface::StreamLogCallback &log_callback,
+    uint32_t kernel_id) const noexcept {
+    auto block_size = _block_size;
+    LUISA_ASSERT(
+        block_size.x != 0u && block_size.y != 0u && block_size.z != 0u,
+        "Fallback kernel block size must be nonzero.");
+    auto ceil_div = [](uint32_t n, uint32_t d) noexcept {
+        return n / d + static_cast<uint32_t>(n % d != 0u);
+    };
+    auto grid_size = make_uint3(
+        ceil_div(dispatch_size.x, block_size.x),
+        ceil_div(dispatch_size.y, block_size.y),
+        ceil_div(dispatch_size.z, block_size.z));
+    auto threads_per_block =
+        block_size.x * block_size.y * block_size.z;
+    LUISA_ASSERT(
+        threads_per_block % _compiled.warp_width == 0u,
+        "Fallback thread block size {} must be a multiple of warp width {}.",
+        threads_per_block, _compiled.warp_width);
+    auto warps_per_block =
+        threads_per_block / _compiled.warp_width;
+    auto grid_xy = static_cast<uint64_t>(grid_size.x) * grid_size.y;
+    auto grid_count = grid_xy * grid_size.z;
+    constexpr auto target_chunks_per_worker = uint64_t{32u};
+    auto target_chunks = static_cast<uint64_t>(
+                             thread_pool.worker_count()) *
+                         target_chunks_per_worker;
+    auto grain_size = grid_count == 0u ?
+                          uint64_t{1u} :
+                          (grid_count - 1u) / target_chunks + 1u;
+    if (_compiled.ray_query_count != 0u ||
+        _compiled.schedule_block_count >= 16u) {
+        auto worker_count = std::max<uint64_t>(
+            static_cast<uint64_t>(thread_pool.worker_count()), 1u);
+        auto balanced_grain = grid_count / (worker_count * 64ull);
+        grain_size = std::clamp<uint64_t>(balanced_grain, 1ull, 8ull);
+    }
+    if (_blocks_per_task != 0u) { grain_size = _blocks_per_task; }
+    thread_pool.parallel_for(
+        grid_count, grain_size,
+        [&](uint64_t begin, uint64_t end) noexcept {
+            // This boundary covers both pool workers and the caller-thread
+            // path, including packet/block batches and cooperative kernels.
+            cpu::ScopedCPUFloatingPointEnvironment shader_environment{_compiled.enable_fast_math};
+            FallbackPrintDispatchContext debug_context{
+                .formatters = &_print_formatters,
+                .log_callback = &log_callback,
+                .host_fp_state = shader_environment.saved_state(),
+            };
+            FallbackPacketLaunchConfig config{};
+            config.dispatch_size[0u] = dispatch_size.x;
+            config.dispatch_size[1u] = dispatch_size.y;
+            config.dispatch_size[2u] = dispatch_size.z;
+            config.block_size[0u] = block_size.x;
+            config.block_size[1u] = block_size.y;
+            config.block_size[2u] = block_size.z;
+            config.grid_size[0u] = grid_size.x;
+            config.grid_size[1u] = grid_size.y;
+            config.grid_size[2u] = grid_size.z;
+            config.kernel_id = kernel_id;
+            config.private_workspace = private_thread_workspace(_compiled.private_workspace_size);
+            config.enable_predicated_acyclic_surface_filter =
+                _enable_predicated_acyclic_surface_filter;
+            if (_enable_compact_surface_filter_state) {
+                config.reserved_runtime_flags |=
+                    fallback_packet_launch_flag_compact_surface_filter_state;
+            }
+            if (_enable_w16_sparse_empty_surface_filter_packet_narrowing) {
+                config.reserved_runtime_flags |=
+                    fallback_packet_launch_flag_w16_sparse_empty_surface_filter_packet_narrowing;
+            }
+            if (_enable_predicated_acyclic_surface_filter &&
+                _enable_w16_sparse_direct_output_surface_filter_packet_narrowing) {
+                config.reserved_runtime_flags |=
+                    fallback_packet_launch_flag_w16_sparse_direct_output_surface_filter_packet_narrowing;
+            }
+            config.debug_context = &debug_context;
+            config.print_callback = fallback_print_callback;
+            config.assert_fail_callback = fallback_assert_fail_callback;
+            config.cooperative_block_begin =
+                fallback_cooperative_block_begin;
+            config.cooperative_frame_alloc =
+                fallback_cooperative_frame_alloc;
+            config.cooperative_frame_free =
+                fallback_cooperative_frame_free;
+            auto set_block_id = [&](uint64_t block) noexcept {
+                config.block_id[0u] = static_cast<uint32_t>(
+                    block % grid_size.x);
+                config.block_id[1u] = static_cast<uint32_t>(
+                    (block / grid_size.x) % grid_size.y);
+                config.block_id[2u] = static_cast<uint32_t>(
+                    block / grid_xy);
+            };
+            if (_enable_block_batch_entry) {
+                constexpr auto max_batch =
+                    std::numeric_limits<uint32_t>::max();
+                while (begin < end) {
+                    set_block_id(begin);
+                    config.thread_index = 0u;
+                    auto block_count = static_cast<uint32_t>(
+                        std::min<uint64_t>(end - begin, max_batch));
+                    _block_batch_entry(
+                        argument_buffer, nullptr, &config,
+                        block_count);
+                    begin += block_count;
+                }
+                return;
+            }
+            for (auto block = begin; block < end; block++) {
+                set_block_id(block);
+                if (_enable_packet_batch_entry) {
+                    config.thread_index = 0u;
+                    _packet_batch_entry(
+                        argument_buffer, nullptr, &config,
+                        warps_per_block);
+                } else {
+                    for (auto warp = uint32_t{0u};
+                         warp < warps_per_block; warp++) {
+                        config.thread_index =
+                            warp * _compiled.warp_width;
+                        _entry(
+                            argument_buffer, nullptr, &config,
+                            _compiled.warp_width);
+                    }
+                }
+            }
+        });
+}
+
+void FallbackShader::dispatch(
+    FallbackThreadPool &thread_pool,
+    const DeviceInterface::StreamLogCallback &log_callback,
+    std::unique_ptr<ShaderDispatchCommand> command) const noexcept {
+    luisa::vector<std::byte> argument_buffer(
+        _compiled.argument_buffer_size, std::byte{});
+    auto offset = size_t{0u};
+    auto allocate = [&](size_t size) noexcept {
+        offset = align_up(offset, 16u);
+        LUISA_ASSERT(
+            offset <= argument_buffer.size() &&
+                size <= argument_buffer.size() - offset,
+            "Fallback shader argument buffer overflow.");
+        auto *result = argument_buffer.data() + offset;
+        offset = align_up(offset + size, 16u);
+        return result;
+    };
+    size_t arg_index = 0u;
+    auto encode = [&](const Argument &argument) noexcept {
+        LUISA_ASSERT(
+            arg_index < _argument_usages.size(),
+            "Fallback shader argument index out of range.");
+        const auto usage = _argument_usages[arg_index++];
+        switch (argument.tag) {
+            case Argument::Tag::BUFFER: {
+                auto *buffer = reinterpret_cast<FallbackBuffer *>(
+                    argument.buffer.handle);
+                auto view = buffer->is_indirect_dispatch_buffer() ?
+                                buffer->view(0u, buffer->size()) :
+                                buffer->view(
+                                    argument.buffer.offset,
+                                    argument.buffer.size);
+                if (buffer->is_indirect_dispatch_buffer()) {
+                    LUISA_ASSERT(
+                        argument.buffer.offset == 0u &&
+                            argument.buffer.size ==
+                                buffer->indirect_dispatch_capacity(),
+                        "Fallback indirect-dispatch shader argument has an "
+                        "invalid logical range.");
+                }
+                std::memcpy(
+                    allocate(sizeof(view)), &view, sizeof(view));
+                break;
+            }
+            case Argument::Tag::UNIFORM: {
+                auto uniform = command->uniform(argument.uniform);
+                std::memcpy(
+                    allocate(uniform.size_bytes()), uniform.data(),
+                    uniform.size_bytes());
+                break;
+            }
+            case Argument::Tag::TEXTURE: {
+                auto *texture = reinterpret_cast<FallbackTexture *>(
+                    argument.texture.handle);
+                auto view = texture->host_view(argument.texture.level);
+                std::memcpy(
+                    allocate(sizeof(view)), &view, sizeof(view));
+                break;
+            }
+            case Argument::Tag::BINDLESS_ARRAY: {
+                auto *array = reinterpret_cast<FallbackBindlessArray *>(
+                    argument.bindless_array.handle);
+                auto view = array->host_view();
+                std::memcpy(
+                    allocate(sizeof(view)), &view, sizeof(view));
+                break;
+            }
+            case Argument::Tag::ACCEL: {
+                auto *accel = reinterpret_cast<FallbackAccel *>(
+                    argument.accel.handle);
+                if ((luisa::to_underlying(usage) &
+                     luisa::to_underlying(Usage::WRITE)) != 0u) {
+                    accel->mark_shader_instance_write();
+                }
+                auto view = accel->host_view();
+                std::memcpy(
+                    allocate(sizeof(view)), &view, sizeof(view));
+                break;
+            }
+        }
+    };
+    for (auto &&argument : _bound_arguments) { encode(argument); }
+    for (auto &&argument : command->arguments()) { encode(argument); }
+    LUISA_ASSERT(
+        _bound_arguments.size() + command->arguments().size() ==
+            _argument_usages.size(),
+        "Fallback shader argument count mismatch.");
+
+    auto *arguments = argument_buffer.empty() ? nullptr :
+                                                argument_buffer.data();
+    if (command->is_indirect()) {
+        auto indirect = command->indirect_dispatch();
+        LUISA_ASSERT(
+            indirect.handle != 0u,
+            "Fallback indirect dispatch has an invalid source handle.");
+        auto *source = reinterpret_cast<FallbackBuffer *>(indirect.handle);
+        LUISA_ASSERT(
+            source->is_indirect_dispatch_buffer(),
+            "Fallback indirect dispatch source is not a backend-owned "
+            "IndirectDispatchBuffer.");
+        auto plan = lc::plan_indirect_dispatch(
+            source->indirect_dispatch_capacity(),
+            indirect.offset, indirect.max_dispatch_size);
+        LUISA_ASSERT(
+            static_cast<bool>(plan),
+            "Invalid Fallback indirect-dispatch range: capacity {}, offset {}, "
+            "maximum count {}, planner error {}.",
+            source->indirect_dispatch_capacity(), indirect.offset,
+            indirect.max_dispatch_size,
+            static_cast<uint32_t>(plan.error));
+        size_t expected_size = 0u;
+        LUISA_ASSERT(
+            lc::IndirectDispatchLayout::try_total_size(
+                source->indirect_dispatch_capacity(), expected_size) &&
+                source->size() == expected_size,
+            "Fallback indirect-dispatch buffer has an invalid physical layout: "
+            "capacity {}, expected {} bytes, got {} bytes.",
+            source->indirect_dispatch_capacity(), expected_size,
+            source->size());
+        auto load_word = [&](size_t word) noexcept {
+            auto value = uint32_t{0u};
+            auto byte_offset = word *
+                               lc::IndirectDispatchLayout::word_size;
+            LUISA_ASSERT(
+                byte_offset <= source->size() &&
+                    sizeof(value) <= source->size() - byte_offset,
+                "Fallback indirect-dispatch record read is out of range.");
+            std::memcpy(
+                &value, source->data() + byte_offset,
+                sizeof(value));
+            return value;
+        };
+        auto command_count = std::min(
+            plan.plan.command_count, load_word(0u));
+        for (auto command_index = uint32_t{0u};
+             command_index < command_count; command_index++) {
+            auto source_index =
+                plan.plan.source_record_offset + command_index;
+            auto record = lc::IndirectDispatchLayout::record_word_offset(
+                source_index);
+            auto group_count = make_uint3(
+                load_word(
+                    record +
+                    lc::IndirectDispatchLayout::group_count_word),
+                load_word(
+                    record +
+                    lc::IndirectDispatchLayout::group_count_word + 1u),
+                load_word(
+                    record +
+                    lc::IndirectDispatchLayout::group_count_word + 2u));
+            if (any(group_count == 0u)) { continue; }
+            auto dispatch_size = make_uint3(
+                load_word(
+                    record +
+                    lc::IndirectDispatchLayout::logical_size_word),
+                load_word(
+                    record +
+                    lc::IndirectDispatchLayout::logical_size_word + 1u),
+                load_word(
+                    record +
+                    lc::IndirectDispatchLayout::logical_size_word + 2u));
+            auto kernel_id = load_word(
+                record + lc::IndirectDispatchLayout::kernel_id_word);
+            _dispatch_once(
+                thread_pool, arguments, dispatch_size,
+                log_callback, kernel_id);
+        }
+        return;
+    }
+    if (command->is_multiple_dispatch()) {
+        auto kernel_id = uint32_t{0u};
+        for (auto dispatch_size : command->dispatch_sizes()) {
+            _dispatch_once(
+                thread_pool, arguments, dispatch_size,
+                log_callback,
+                kernel_id++);
+        }
+    } else {
+        _dispatch_once(
+            thread_pool, arguments, command->dispatch_size(),
+            log_callback);
+    }
+}
+
+Usage FallbackShader::argument_usage(size_t index) const noexcept {
+    LUISA_ASSERT(
+        index < _argument_usages.size(),
+        "Fallback shader argument index out of range.");
+    return _argument_usages[index];
+}
+
+FallbackShader::FallbackShader(
+    const luisa::BinaryIO *binary_io, luisa::string_view name,
+    luisa::span<const Type *const> arg_types,
+    uint32_t device_width, uint32_t dispatch_worker_count) noexcept {
+
+    auto fail = [&](luisa::string_view reason) noexcept {
+        LUISA_WARNING_WITH_LOCATION(
+            "Failed to load AOT fallback shader '{}': {}.", name, reason);
+        _compiled = FallbackCompiledKernel{};
+    };
+    // Every check below is fail-closed: an unreadable, stale, or ABI-mismatched
+    // package leaves the shader invalid instead of handing garbage to the JIT.
+    do {
+        if (binary_io == nullptr) {
+            fail("no BinaryIO is configured");
+            break;
+        }
+        auto metadata_name = luisa::format("{}.metadata", name);
+        auto metadata_stream = binary_io->read_shader_bytecode(metadata_name);
+        auto object_stream = binary_io->read_shader_bytecode(name);
+        if (metadata_stream == nullptr || metadata_stream->length() == 0u) {
+            fail("metadata file is missing or empty");
+            break;
+        }
+        if (object_stream == nullptr || object_stream->length() == 0u) {
+            fail("object file is missing or empty");
+            break;
+        }
+        auto metadata = metadata_stream->read(metadata_stream->length());
+        auto object = object_stream->read(object_stream->length());
+        if (metadata.empty() || object.empty()) {
+            fail("package files are empty");
+            break;
+        }
+        if (metadata.size() < sizeof(FallbackCpuAotHeader)) {
+            fail("truncated metadata header");
+            break;
+        }
+        FallbackCpuAotHeader header{};
+        std::memcpy(&header, metadata.data(), sizeof(header));
+        if (header.magic != fallback_cpu_aot_magic) {
+            fail("metadata magic does not match LCAUTOF1");
+            break;
+        }
+        if (header.version != fallback_cpu_aot_version) {
+            fail(luisa::format("unsupported AOT format version {}", header.version));
+            break;
+        }
+        if (header.llvm_version_major != LLVM_VERSION_MAJOR) {
+            fail(luisa::format(
+                "package was built with LLVM {} but this build uses LLVM {}",
+                header.llvm_version_major, LLVM_VERSION_MAJOR));
+            break;
+        }
+        if (!is_supported_fallback_warp_width(header.warp_width)) {
+            fail(luisa::format("invalid packet width {}", header.warp_width));
+            break;
+        }
+        if (header.warp_width != device_width && header.warp_width != 1u) {
+            fail(luisa::format(
+                "package width W{} does not match the W{} device",
+                header.warp_width, device_width));
+            break;
+        }
+        if (header.argument_count != arg_types.size()) {
+            fail(luisa::format(
+                "package has {} arguments but {} were supplied",
+                header.argument_count, arg_types.size()));
+            break;
+        }
+        const auto argument_bytes =
+            static_cast<size_t>(header.argument_count) * sizeof(FallbackCpuAotArgument);
+        if (metadata.size() < sizeof(FallbackCpuAotHeader) + argument_bytes + 2u) {
+            fail("truncated argument table");
+            break;
+        }
+        auto *argument_data = metadata.data() + sizeof(FallbackCpuAotHeader);
+        auto strings_offset = sizeof(FallbackCpuAotHeader) + argument_bytes;
+        auto strings = luisa::string_view{
+            reinterpret_cast<const char *>(metadata.data()) + strings_offset,
+            metadata.size() - strings_offset};
+        auto triple_end = strings.find('\0');
+        if (triple_end == luisa::string_view::npos) {
+            fail("unterminated target triple");
+            break;
+        }
+        auto symbol_end = strings.find('\0', triple_end + 1u);
+        if (symbol_end == luisa::string_view::npos) {
+            fail("unterminated entry symbol");
+            break;
+        }
+        auto target_triple = strings.substr(0u, triple_end);
+        auto entry_symbol = strings.substr(triple_end + 1u, symbol_end - triple_end - 1u);
+        if (target_triple.empty() || entry_symbol.empty()) {
+            fail("empty target triple or entry symbol");
+            break;
+        }
+        auto argument_ok = true;
+        for (auto i = 0u; i < header.argument_count && argument_ok; i++) {
+            FallbackCpuAotArgument record{};
+            std::memcpy(&record, argument_data + static_cast<size_t>(i) * sizeof(record),
+                        sizeof(record));
+            auto *type = arg_types[i];
+            if (type == nullptr || type->hash() != record.type_hash ||
+                fallback_packet_argument_abi_size(type) != record.abi_size) {
+                fail(luisa::format("argument {} does not match the package", i));
+                argument_ok = false;
+            }
+        }
+        if (!argument_ok) { break; }
+        if (object.size() != header.object_size ||
+            luisa::hash64(object.data(), object.size(), luisa::hash64_default_seed) != header.object_hash) {
+            fail("object size or content hash does not match the metadata");
+            break;
+        }
+        auto jit = luisa::make_unique<LLVMJIT>(false, header.enable_fast_math != 0u);
+        if (!jit->succeeded()) {
+            fail("LLVM JIT is unavailable");
+            break;
+        }
+        if (jit->target_triple() != target_triple) {
+            fail(luisa::format(
+                "package triple '{}' does not match the host triple '{}'",
+                target_triple, jit->target_triple()));
+            break;
+        }
+        auto object_view = luisa::string_view{
+            reinterpret_cast<const char *>(object.data()), object.size()};
+        if (!jit->add_object(object_view, luisa::format("{}.object", name))) {
+            fail("the object was rejected by the LLVM JIT");
+            break;
+        }
+        auto *entry = jit->lookup(entry_symbol);
+        if (entry == nullptr) {
+            fail("the entry symbol is missing from the object");
+            break;
+        }
+
+        _compiled.jit = std::move(jit);
+        _compiled.warp_width = header.warp_width;
+        _compiled.enable_fast_math = header.enable_fast_math != 0u;
+        _compiled.argument_buffer_size = header.argument_buffer_size;
+        _compiled.private_workspace_size = header.private_workspace_size;
+        _compiled.ray_query_count = header.ray_query_count;
+        _compiled.schedule_block_count = header.schedule_block_count;
+        _compiled.target_triple = _compiled.jit->target_triple();
+        _compiled.entry_symbol.assign(entry_symbol.data(), entry_symbol.size());
+        if (header.entry_kind == 2u) {
+            _compiled.block_batch_entry = entry;
+        } else if (header.entry_kind == 1u) {
+            _compiled.packet_batch_entry = entry;
+        } else {
+            _compiled.entry = entry;
+        }
+
+        // The dispatch helpers call these member pointers directly.
+        _entry = reinterpret_cast<Entry *>(_compiled.entry);
+        _packet_batch_entry = reinterpret_cast<PacketBatchEntry *>(
+            _compiled.packet_batch_entry);
+        _block_batch_entry = reinterpret_cast<BlockBatchEntry *>(
+            _compiled.block_batch_entry);
+        _block_size = make_uint3(
+            header.block_size[0], header.block_size[1], header.block_size[2]);
+        _blocks_per_task = header.blocks_per_task;
+        // The recorded entry kind decides which wrappers exist in the object;
+        // the remaining dispatch toggles keep their usual environment defaults.
+        _enable_packet_batch_entry = _packet_batch_entry != nullptr;
+        _enable_block_batch_entry = _block_batch_entry != nullptr;
+        _enable_predicated_acyclic_surface_filter =
+            !detail::env_flag("LUISA_SIMD_DISABLE_ACYCLIC_SURFACE_FILTER_PREDICATION");
+        _enable_compact_surface_filter_state =
+            !detail::env_flag("LUISA_SIMD_DISABLE_COMPACT_SURFACE_FILTER_STATE");
+        _enable_w16_sparse_empty_surface_filter_packet_narrowing =
+            !detail::env_flag("LUISA_SIMD_DISABLE_W16_SPARSE_EMPTY_SURFACE_FILTER_PACKET_NARROWING");
+        _enable_w16_sparse_direct_output_surface_filter_packet_narrowing =
+            !detail::env_flag("LUISA_SIMD_DISABLE_W16_SPARSE_DIRECT_OUTPUT_SURFACE_FILTER_PACKET_NARROWING");
+        static_cast<void>(dispatch_worker_count);
+        _argument_usages.reserve(arg_types.size());
+        for (auto i = 0u; i < header.argument_count; i++) {
+            FallbackCpuAotArgument record{};
+            std::memcpy(&record, argument_data + static_cast<size_t>(i) * sizeof(record),
+                        sizeof(record));
+            _argument_usages.emplace_back(static_cast<Usage>(record.usage));
+        }
+        LUISA_VERBOSE(
+            "Fallback AOT package '{}' loaded (W{}, {} arguments).",
+            name, header.warp_width, header.argument_count);
+    } while (false);
+}
 }// namespace luisa::compute::fallback

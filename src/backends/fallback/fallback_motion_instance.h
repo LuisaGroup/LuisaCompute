@@ -1,28 +1,34 @@
 #pragma once
 
-#include <luisa/core/spin_mutex.h>
-#include <luisa/runtime/rhi/resource.h>
-#include <luisa/runtime/rhi/command.h>
+#include <cstdint>
 
-#include "fallback_prim.h"
+#include <luisa/core/stl/vector.h>
+#include <luisa/runtime/rtx/motion_instance.h>
+
+#include "fallback_primitive.h"
 
 namespace luisa::compute::fallback {
 
-class FallbackMotionInstance final : public FallbackPrimBase {
+class FallbackMotionInstance final : public FallbackPrimitive {
 
 private:
-    luisa::spin_mutex _build_mutex;
-    AccelMotionOption _option;
-    FallbackPrim *_child;
-    luisa::vector<MotionInstanceTransform> _transforms;
+    AccelMotionOption _option{};
+    FallbackPrimitive *_child{nullptr};
+    luisa::vector<MotionInstanceTransform> _keyframes;
+    uint64_t _build_version{0u};
 
 public:
     explicit FallbackMotionInstance(const AccelMotionOption &option) noexcept;
-    void build(luisa::unique_ptr<MotionInstanceBuildCommand> cmd) noexcept;
-    [[nodiscard]] bool is_motion_instance() const noexcept override { return true; }
+    void build(const MotionInstanceBuildCommand &command) noexcept;
+    [[nodiscard]] RTCScene handle() const noexcept override;
     [[nodiscard]] auto option() const noexcept { return _option; }
     [[nodiscard]] auto child() const noexcept { return _child; }
-    [[nodiscard]] auto transforms() const noexcept { return luisa::span{_transforms}; }
+    [[nodiscard]] auto build_version() const noexcept {
+        return _build_version;
+    }
+    [[nodiscard]] auto keyframes() const noexcept {
+        return luisa::span{_keyframes};
+    }
 };
 
 }// namespace luisa::compute::fallback

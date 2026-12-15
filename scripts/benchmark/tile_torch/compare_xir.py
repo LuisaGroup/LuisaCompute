@@ -82,13 +82,13 @@ def main() -> int:
     control = "baseline" if args.baseline else "canonical"
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
-    for key in ("TVM_NUM_THREADS", "OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "LUISA_SIMD_WORKER_COUNT"):
+    for key in ("TVM_NUM_THREADS", "OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "LUISA_FALLBACK_WORKER_COUNT"):
         os.environ[key] = str(args.threads)
     removed = {}
     for key in list(os.environ):
-        if key.startswith("LUISA_SIMD_") and key != "LUISA_SIMD_WORKER_COUNT" or key in ("LUISA_ENABLE_VALIDATION", "DYLD_PRINT_LIBRARIES", "LUISA_TILE_BENCH_DUMP_SOURCE"):
+        if key.startswith(("LUISA_SIMD_", "LUISA_FALLBACK_")) and key != "LUISA_FALLBACK_WORKER_COUNT" or key in ("LUISA_ENABLE_VALIDATION", "DYLD_PRINT_LIBRARIES", "LUISA_TILE_BENCH_DUMP_SOURCE"):
             removed[key] = os.environ.pop(key)
-    os.environ["LUISA_SIMD_WARP_WIDTH"] = "8"
+    os.environ["LUISA_FALLBACK_WARP_WIDTH"] = "8"
     import numpy as np
     import torch
     torch.set_num_threads(args.threads)

@@ -1,4 +1,5 @@
 #include <memory>
+#include <mutex>
 
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/MC/TargetRegistry.h>
@@ -19,11 +20,12 @@
 #include <luisa/core/stl/memory.h>
 
 #include "fallback_buffer.h"
-#include "fallback_texture.h"
+#include "fallback_host_texture.h"
 #include "fallback_stream.h"
-#include "fallback_command_queue.h"
+#include "fallback_texture.h"
 #include "fallback_tex_compress.h"
-#include "fallback_llvm_options.h"
+#include "fallback_tex_compress_llvm.h"
+#include "fallback_thread_pool.h"
 
 namespace luisa::compute::fallback {
 
@@ -120,45 +122,49 @@ using func_type_bc6h_encode_blocks = void(const RGBASurface &src, std::byte *dst
 using func_type_bc7_encode_blocks = void(const RGBASurface &src, std::byte *dst, const BC7EncodeConfig &config);
 
 template<typename T>
-[[nodiscard]] auto create_rgba_surface(FallbackCommandQueue &queue, ImageView<float> src) noexcept {
+[[nodiscard]] auto create_rgba_surface(FallbackThreadPool &pool, ImageView<float> src) noexcept {
     auto size = src.size();
     auto padded_size = (size + 3u) / 4u * 4u;
     auto memory = luisa::allocate_with_allocator<luisa::Vector<T, 4u>>(padded_size.x * padded_size.y);
     auto view = reinterpret_cast<FallbackTexture *>(src.handle())->view(src.level());
     static constexpr auto scanline_height = 4u;
     auto scanline_count = (size.y + scanline_height - 1u) / scanline_height;
-    queue.enqueue_parallel(scanline_count, [view, memory, padded_w = padded_size.x](uint32_t scanline) noexcept {
-        auto size = view.size2d();
-        auto y_begin = scanline * scanline_height;
-        auto dst = memory + y_begin * padded_w;
-        for (auto y = y_begin; y < y_begin + scanline_height; y++) {
-            for (auto x = 0u; x < padded_w; x++) {
-                auto coord = luisa::min(make_uint2(x, y), size - 1u);
-                if constexpr (std::is_same_v<T, uint8_t>) {
-                    const auto storage = view.storage();
-                    if (storage == PixelStorage::BYTE1 || storage == PixelStorage::BYTE2 ||
-                        storage == PixelStorage::BYTE4 || storage == PixelStorage::BYTE4_SRGB) {
-                        auto px = view.template read2d<uint8_t>(coord);
-                        if (storage == PixelStorage::BYTE1 || storage == PixelStorage::BYTE2) {
-                            px.w = 255u;
+    pool.parallel_for(
+        scanline_count, 1u,
+        [view, memory, padded_w = padded_size.x](uint64_t begin, uint64_t end) noexcept {
+            for (auto scanline = begin; scanline < end; ++scanline) {
+                auto size = view.size2d();
+                auto y_begin = scanline * scanline_height;
+                auto dst = memory + y_begin * padded_w;
+                for (auto y = y_begin; y < y_begin + scanline_height; y++) {
+                    for (auto x = 0u; x < padded_w; x++) {
+                        auto coord = luisa::min(make_uint2(x, y), size - 1u);
+                        if constexpr (std::is_same_v<T, uint8_t>) {
+                            const auto storage = view.storage();
+                            if (storage == PixelStorage::BYTE1 || storage == PixelStorage::BYTE2 ||
+                                storage == PixelStorage::BYTE4 || storage == PixelStorage::BYTE4_SRGB) {
+                                auto px = view.template read2d<uint8_t>(coord);
+                                if (storage == PixelStorage::BYTE1 || storage == PixelStorage::BYTE2) {
+                                    px.w = 255u;
+                                }
+                                *(dst++) = px;
+                            } else {
+                                const auto f = view.template read2d<float>(coord);
+                                *(dst++) = make_ubyte4(
+                                    host_texture_detail::float_to_scalar<uint8_t>(f.x),
+                                    host_texture_detail::float_to_scalar<uint8_t>(f.y),
+                                    host_texture_detail::float_to_scalar<uint8_t>(f.z),
+                                    pixel_storage_channel_count(storage) < 4u ?
+                                        static_cast<uint8_t>(255u) :
+                                        host_texture_detail::float_to_scalar<uint8_t>(f.w));
+                            }
+                        } else {
+                            *(dst++) = view.template read2d<T>(coord);
                         }
-                        *(dst++) = px;
-                    } else {
-                        const auto f = view.template read2d<float>(coord);
-                        *(dst++) = make_ubyte4(
-                            detail::float_to_scalar<uint8_t>(f.x),
-                            detail::float_to_scalar<uint8_t>(f.y),
-                            detail::float_to_scalar<uint8_t>(f.z),
-                            pixel_storage_channel_count(storage) < 4u
-                                ? static_cast<uint8_t>(255u)
-                                : detail::float_to_scalar<uint8_t>(f.w));
                     }
-                } else {
-                    *(dst++) = view.template read2d<T>(coord);
                 }
             }
-        }
-    });
+        });
     return RGBASurface{.ptr = reinterpret_cast<std::byte *>(memory),
                        .width = padded_size.x,
                        .height = padded_size.y,
@@ -166,17 +172,19 @@ template<typename T>
 }
 
 template<typename Func, typename Config>
-void run_bc_encode_shader(Func *f, FallbackCommandQueue &queue, const RGBASurface &src, std::byte *dst, const Config &config) noexcept {
+void run_bc_encode_shader(Func *f, FallbackThreadPool &pool, const RGBASurface &src, std::byte *dst, const Config &config) noexcept {
     constexpr auto block_size = 4u;
     LUISA_DEBUG_ASSERT(src.width % block_size == 0 && src.height % block_size == 0, "Invalid image size for BC compression.");
     auto task_count = src.height / block_size;
-    queue.enqueue_parallel(task_count, [=](uint block_y) noexcept {
-        RGBASurface line_src{.ptr = src.ptr + block_y * src.stride * block_size,
-                             .width = src.width,
-                             .height = block_size,
-                             .stride = src.stride};
-        auto line_dst = dst + block_y * (src.width / block_size) * sizeof(uint4);
-        f(line_src, line_dst, config);
+    pool.parallel_for(task_count, 1u, [=](uint64_t begin, uint64_t end) noexcept {
+        for (auto block_y = begin; block_y < end; ++block_y) {
+            RGBASurface line_src{.ptr = src.ptr + block_y * src.stride * block_size,
+                                 .width = src.width,
+                                 .height = block_size,
+                                 .stride = src.stride};
+            auto line_dst = dst + block_y * (src.width / block_size) * sizeof(uint4);
+            f(line_src, line_dst, config);
+        }
     });
 }
 
@@ -187,6 +195,18 @@ class FallbackTexCompressExt final : public FallbackTexCompressInterface {
 public:
     FallbackTexCompressExt() noexcept {
         ::llvm::orc::LLJITBuilder jit_builder;
+        // The packet shader JIT registers the native target lazily; the texture
+        // compressor can be the first LLVM user in a process, so initialise here.
+        static std::once_flag llvm_target_init_once;
+        static bool llvm_target_init_failed = false;
+        std::call_once(llvm_target_init_once, [] {
+            llvm_target_init_failed =
+                ::llvm::InitializeNativeTarget() ||
+                ::llvm::InitializeNativeTargetAsmPrinter();
+        });
+        if (llvm_target_init_failed) {
+            LUISA_ERROR_WITH_LOCATION("Failed to initialize the LLVM native target for texture compression.");
+        }
         if (auto host = ::llvm::orc::JITTargetMachineBuilder::detectHost()) {
             ::llvm::TargetOptions options;
             apply_fallback_math_target_options(options, true);
@@ -279,11 +299,15 @@ public:
                           result.size_bytes(), required_bytes);
             return Result::Failed;
         }
-        auto queue = reinterpret_cast<FallbackStream *>(stream.handle())->queue();
+        auto *fallback_stream = reinterpret_cast<FallbackStream *>(stream.handle());
+        fallback_stream->synchronize();
+        auto &pool = fallback_stream->thread_pool();
         auto dst = reinterpret_cast<FallbackBuffer *>(result.handle())->data() + result.offset_bytes();
-        auto surface = create_rgba_surface<luisa::half>(*queue, src);
-        run_bc_encode_shader(_bc6h_encode_blocks, *queue, surface, dst, make_bc6h_encode_config());
-        queue->enqueue([p = surface.ptr] { luisa::deallocate_with_allocator(p); });
+        auto surface = create_rgba_surface<luisa::half>(pool, src);
+        run_bc_encode_shader(_bc6h_encode_blocks, pool, surface, dst, make_bc6h_encode_config());
+        // The packet task pool is synchronous, so the staging surface is no longer
+        // referenced once the encode returns.
+        luisa::deallocate_with_allocator(surface.ptr);
         return Result::Success;
     }
     Result compress_bc7(Stream &stream, const ImageView<float> &src, const BufferView<uint> &result, float alpha_importance) noexcept override {
@@ -295,11 +319,15 @@ public:
                           result.size_bytes(), required_bytes);
             return Result::Failed;
         }
-        auto queue = reinterpret_cast<FallbackStream *>(stream.handle())->queue();
+        auto *fallback_stream = reinterpret_cast<FallbackStream *>(stream.handle());
+        fallback_stream->synchronize();
+        auto &pool = fallback_stream->thread_pool();
         auto dst = reinterpret_cast<FallbackBuffer *>(result.handle())->data() + result.offset_bytes();
-        auto surface = create_rgba_surface<uint8_t>(*queue, src);
-        run_bc_encode_shader(_bc7_encode_blocks, *queue, surface, dst, make_bc7_encode_config(alpha_importance));
-        queue->enqueue([p = surface.ptr] { luisa::deallocate_with_allocator(p); });
+        auto surface = create_rgba_surface<uint8_t>(pool, src);
+        run_bc_encode_shader(_bc7_encode_blocks, pool, surface, dst, make_bc7_encode_config(alpha_importance));
+        // The packet task pool is synchronous, so the staging surface is no longer
+        // referenced once the encode returns.
+        luisa::deallocate_with_allocator(surface.ptr);
         return Result::Success;
     }
 };

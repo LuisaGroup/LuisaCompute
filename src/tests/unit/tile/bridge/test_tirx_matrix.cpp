@@ -1,7 +1,7 @@
 // Test semantic MMA selection through native TVMx, including real Metal.
 // Covers matrix atoms, transposed operands, ragged global tiles, pipeline
 // versions, ordered math, capability gates, stale tensorization markers, and
-// CPU column SIMD with scalar tails and cancellation-sensitive K ordering.
+// CPU column Fallback with scalar tails and cancellation-sensitive K ordering.
 #include "ut/ut.hpp"
 #include "tile_tirx_test_utils.h"
 #include "tile_llm_test_utils.h"

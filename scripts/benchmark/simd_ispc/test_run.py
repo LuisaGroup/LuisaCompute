@@ -47,7 +47,7 @@ class CompileArgumentsTest(unittest.TestCase):
                 "-o",
                 "target.o",
                 "-c",
-                "/project/benchmark_simd_gemm.cpp",
+                "/project/benchmark_fallback_gemm.cpp",
                 "-O3",
             ]
         )
@@ -60,7 +60,7 @@ class ResultParsingTest(unittest.TestCase):
     def test_extracts_record_from_backend_log_noise(self):
         record = RUN.parse_result(
             "backend log\n"
-            "simd_ispc_suite,implementation=luisa,backend=simd,width=8,"
+            "simd_ispc_suite,implementation=luisa,backend=fallback,width=8,"
             "workers=16,workload=gemm,items=65536,dispatches=128,"
             "median_seconds=0.5,rate_unit=gflop_per_second,median_rate=8.5,"
             "checksum=abc,samples_seconds=0.5;0.6\n"
@@ -75,7 +75,7 @@ class OrderAndStatisticsTest(unittest.TestCase):
 
     def setUp(self):
         self.variants = [
-            RUN.Variant(f"w{width}", "luisa", width, "simd")
+            RUN.Variant(f"w{width}", "luisa", width, "fallback")
             for width in (1, 2, 4, 8)
         ]
 

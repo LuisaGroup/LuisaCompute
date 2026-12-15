@@ -1114,8 +1114,14 @@ void test_stateful_inline_ray_query_corner_cases(Device &device) {
             expect_near(f1.z, 2.0f, "stateful corner odd post object t_max");
             expect_near(f1.w, 2.0f, "stateful corner odd committed t");
         }
+        // query_any terminates on the first committed candidate. Embree's BVH
+        // traversal order is unspecified for any-hit queries, so either the
+        // triangle at t=2 or the procedural primitive at t=3 is a valid single
+        // commit; buffer captures and the 1-call termination bound stay exact.
+        auto any_hit = static_cast<HitType>(u2.z);
         expect(u2.x == extra_init[i] &&
-               u2.z == static_cast<uint>(HitType::Surface) && u2.w == 1u)
+               (any_hit == HitType::Surface || any_hit == HitType::Procedural) &&
+               u2.w == 1u)
             << luisa::format("stateful corner capture/any mismatch lane {}: ({},{},{},{})",
                              i, u2.x, u2.y, u2.z, u2.w);
         expect(f1.x >= 1.0f - tolerance && f1.x <= 8.0f + tolerance)

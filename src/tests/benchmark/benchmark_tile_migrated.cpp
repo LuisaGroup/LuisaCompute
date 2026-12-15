@@ -38,8 +38,8 @@ int run(int argc, char *argv[]) {
                                                                                                     ".input1.bf16";
     constexpr auto output_suffix = std::same_as<T, float> ? ".output.f32" : std::same_as<T, half> ? ".output.f16" :
                                                                                                     ".output.bf16";
-    LUISA_ASSERT((route == "simd" || route == "metal4" || route == "metal" || route == "metal-native" || route == "metal-tirx-mpp" || route == "metal-tirx-reference") && operation, "unknown lowering route or operation: {} / {}", route, argv[2]);
-    LUISA_ASSERT(argc != 16 || route == "simd" || route == "metal", "legacy AST replay has no TileIR lowering options");
+    LUISA_ASSERT((route == "fallback" || route == "simd" || route == "metal4" || route == "metal" || route == "metal-native" || route == "metal-tirx-mpp" || route == "metal-tirx-reference") && operation, "unknown lowering route or operation: {} / {}", route, argv[2]);
+    LUISA_ASSERT(argc != 16 || route == "fallback" || route == "simd" || route == "metal", "legacy AST replay has no TileIR lowering options");
     auto integer = [](string_view text) {
         int64_t value{};
         auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
@@ -103,16 +103,16 @@ int run(int argc, char *argv[]) {
     tile::bridge::xir::PlannerOptions xir_options;
     if (auto value = std::getenv("LUISA_TILE_BENCH_XIR_MAX_UNROLLED")) {
         auto limit = integer(value);
-        LUISA_ASSERT((backend == "simd" || backend == "metal4") && argc != 16 && limit <= UINT32_MAX, "unroll constraint requires the modern SIMD or Metal4 route");
+        LUISA_ASSERT((backend == "fallback" || backend == "simd" || backend == "metal4") && argc != 16 && limit <= UINT32_MAX, "unroll constraint requires the modern Fallback or Metal4 route");
         xir_options.max_unrolled_tile_elements = static_cast<uint32_t>(limit);
         options.xir = &xir_options;
     }
     if (auto value = std::getenv("LUISA_TILE_BENCH_XIR_LOCAL_LANES")) {
         auto text = string_view{value};
         auto parsed = std::from_chars(text.data(), text.data() + text.size(), xir_options.local_lanes);
-        LUISA_ASSERT((backend == "simd" || backend == "metal4") && argc != 16 &&
+        LUISA_ASSERT((backend == "fallback" || backend == "simd" || backend == "metal4") && argc != 16 &&
                          parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size(),
-                     "local lane constraint requires an unsigned integer and the modern SIMD or Metal4 route");
+                     "local lane constraint requires an unsigned integer and the modern Fallback or Metal4 route");
         options.xir = &xir_options;
     }
     options.lowering = backend == "metal" && route != "metal-native" ? tile::Lowering::TIRX : tile::Lowering::NATIVE;

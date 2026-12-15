@@ -5,16 +5,20 @@
 #include <mutex>
 
 #include <luisa/runtime/rtx/mesh.h>
+
 #include "../common/embree_accel_archive.h"
-#include "fallback_prim.h"
+#include "fallback_primitive.h"
 
 namespace luisa::compute::fallback {
 
-[[nodiscard]] bool luisa_fallback_direct_static_mesh_enabled() noexcept;
+[[nodiscard]] bool fallback_direct_static_mesh_enabled() noexcept;
 
-class FallbackMesh final : public FallbackPrim {
+class FallbackMesh final : public FallbackPrimitive {
 
 private:
+    RTCScene _scene{nullptr};
+    RTCGeometry _geometry{nullptr};
+    AccelOption _option{};
     const std::byte *_v_buffer{nullptr};
     size_t _v_offset{0u};
     size_t _v_stride{0u};
@@ -31,9 +35,10 @@ private:
 
 public:
     FallbackMesh(RTCDevice device, const AccelOption &option) noexcept;
-    ~FallbackMesh() noexcept override;
-    void build(luisa::unique_ptr<MeshBuildCommand> cmd) noexcept;
-    [[nodiscard]] bool is_mesh() const noexcept override { return true; }
+    ~FallbackMesh() noexcept;
+
+    void build(const MeshBuildCommand &command) noexcept;
+    [[nodiscard]] const AccelOption &option() const noexcept { return _option; }
     [[nodiscard]] bool is_built() const noexcept {
         std::scoped_lock lock{_blas_mutex};
         return _built;
@@ -53,20 +58,20 @@ public:
     [[nodiscard]] bool is_imported_blas() const noexcept {
         return _is_imported_blas.load(std::memory_order_acquire);
     }
-    [[nodiscard]] uint64_t build_revision() const noexcept override {
+    [[nodiscard]] uint64_t build_revision() const noexcept {
         return _build_revision.load(std::memory_order_acquire);
     }
     [[nodiscard]] bool has_shared_buffers() const noexcept {
         return _v_buffer != nullptr && _t_buffer != nullptr;
     }
-    void bind_shared_buffers(RTCGeometry dst_geom) const noexcept;
+    void bind_shared_buffers(RTCGeometry dst_geometry) const noexcept;
     [[nodiscard]] bool import_from_archive(
         const EmbreeResolvedTriangleGeometry &geom,
         luisa::span<const std::byte> bvh_payload,
         const EmbreeOutOfTreeABI &abi,
         size_t &out_unpacked_bytes,
         EmbreeArchiveStatus &out_status) noexcept;
-    [[nodiscard]] RTCScene committed_handle() const noexcept override;
+    [[nodiscard]] RTCScene handle() const noexcept override;
 };
 
 }// namespace luisa::compute::fallback

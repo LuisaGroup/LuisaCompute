@@ -63,7 +63,7 @@ Planner, bridge, backend and Runtime are separate owners. No Python source or AS
 | XIR planner | Semantic admission, finite candidate enumeration, work extraction | CPU/GPU hardware constants, Runtime allocation or JIT |
 | Backend target info | Candidate widths, extra legality, scheduling and default cost policy | Relaxing TileIR semantics |
 | XIR lowerer | An owned XIR Module and typed argument/dispatch metadata | AST reconstruction or serialization |
-| SIMD backend | Schedule/LLVM compilation, native shader and CPU dispatch | A second Tile language |
+| Fallback CPU backend | Schedule/LLVM packet compilation, native shader and CPU dispatch | A second Tile language |
 | Metal4 backend | XIR/LLVM/AIR compilation, PSO ABI checks and GPU dispatch | CPU home-chunk scheduling or MSL export |
 | Runtime adapter | Shader lifetime, argument/range checking, normal dispatch commands | Hardware scheduling policy |
 
@@ -1328,7 +1328,7 @@ new solver algorithm can substitute for a realizable local-vector family.
   online prefill/decode/GQA; same capture through XIR and native-target TIRx,
   each checked independently against an FP64 oracle. Separate large Runtime
   workspace fixtures bypass the TIRx cross-check but retain full FP64/guards.
-- `test_simd_phi_parallel_copy`: pure PHI cycles, uniform/varying loops,
+- `test_fallback_phi_parallel_copy`: pure PHI cycles, uniform/varying loops,
   packet widths 1/2/4/8/16 and every active-lane count, independent of TileIR.
 - `benchmark_tile_xir`: isolated warm host-wall timing, full output export,
   realized plan and LLVM identity, with planned/canonical/reversed controls.

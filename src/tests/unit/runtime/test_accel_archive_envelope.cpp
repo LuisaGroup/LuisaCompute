@@ -327,6 +327,77 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "cpu_accel_archive_kind_5_6_interop"_test = [] {
+        // D9: the unified fallback device exports kind FALLBACK (5) and must
+        // import both pre-merge SIMD (6) and post-merge FALLBACK (5) CPU
+        // envelopes, while still rejecting GPU backend kinds 1-4.
+        static_assert(luisa::to_underlying(AccelArchiveBackendKind::FALLBACK) == 5u);
+        static_assert(luisa::to_underlying(AccelArchiveBackendKind::SIMD) == 6u);
+        const luisa::vector<PaddedVertex> sv{
+            {0.f, 0.f, 0.f, 0u}, {1.f, 0.f, 0.f, 0u}, {0.f, 1.f, 0.f, 0u}};
+        const luisa::vector<Triangle> st{{0u, 1u, 2u}};
+        const auto desc = make_sample_desc(
+            sv, st, AccelOption{.hint = AccelOption::UsageHint::FAST_TRACE});
+        const std::array<std::byte, 8> compat{
+            std::byte{0x10}, std::byte{0x20}, std::byte{0x30}, std::byte{0x40},
+            std::byte{0x50}, std::byte{0x60}, std::byte{0x70}, std::byte{0x80}};
+        const luisa::vector<std::byte> payload(128u, std::byte{0x5a});
+
+        for (auto archived_kind : {AccelArchiveBackendKind::FALLBACK,
+                                   AccelArchiveBackendKind::SIMD}) {
+            luisa::vector<std::byte> archive;
+            expect(static_cast<bool>(accel_archive::encode_envelope(
+                archived_kind, desc, false, 4096u, compat, payload, archive)));
+            for (auto expected_kind : {AccelArchiveBackendKind::FALLBACK,
+                                       AccelArchiveBackendKind::SIMD}) {
+                AccelArchiveMetadata meta{};
+                uint64_t payload_off = 0u;
+                luisa::span<const std::byte> compat_view;
+                uint8_t payload_csum[16]{};
+                auto res = accel_archive::decode_envelope_prefix(
+                    archive, archive.size(), expected_kind, desc,
+                    meta, payload_off, compat_view, payload_csum);
+                expect(static_cast<bool>(res))
+                    << "CPU archive kind " << luisa::to_underlying(archived_kind)
+                    << " must decode on CPU backend "
+                    << luisa::to_underlying(expected_kind);
+                expect(meta.backend_kind == archived_kind);
+                expect(payload_off == archive.size() - payload.size());
+            }
+            for (auto gpu_kind : {AccelArchiveBackendKind::VULKAN,
+                                  AccelArchiveBackendKind::DX,
+                                  AccelArchiveBackendKind::HIP,
+                                  AccelArchiveBackendKind::CUDA}) {
+                AccelArchiveMetadata meta{};
+                uint64_t payload_off = 0u;
+                luisa::span<const std::byte> compat_view;
+                uint8_t payload_csum[16]{};
+                auto res = accel_archive::decode_envelope_prefix(
+                    archive, archive.size(), gpu_kind, desc,
+                    meta, payload_off, compat_view, payload_csum);
+                expect(res.status == AccelArchiveStatus::UNSUPPORTED_BACKEND)
+                    << "CPU archive must not decode on GPU backend "
+                    << luisa::to_underlying(gpu_kind);
+            }
+        }
+
+        // A GPU archive must not decode on either CPU kind.
+        luisa::vector<std::byte> dx_archive;
+        expect(static_cast<bool>(accel_archive::encode_envelope(
+            AccelArchiveBackendKind::DX, desc, false, 4096u, compat, payload, dx_archive)));
+        for (auto cpu_kind : {AccelArchiveBackendKind::FALLBACK,
+                              AccelArchiveBackendKind::SIMD}) {
+            AccelArchiveMetadata meta{};
+            uint64_t payload_off = 0u;
+            luisa::span<const std::byte> compat_view;
+            uint8_t payload_csum[16]{};
+            auto res = accel_archive::decode_envelope_prefix(
+                dx_archive, dx_archive.size(), cpu_kind, desc,
+                meta, payload_off, compat_view, payload_csum);
+            expect(res.status == AccelArchiveStatus::UNSUPPORTED_BACKEND);
+        }
+    };
+
     "fast_archive_checksum_128_properties"_test = [] {
         // Empty payload agrees between full compute and finalize_payload_checksum.
         uint8_t empty_a[16]{};

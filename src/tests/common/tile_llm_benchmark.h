@@ -1,7 +1,7 @@
 #pragma once
 
 // One capture, input generator, FP64 oracle and Runtime submission protocol for
-// XIR/SIMD, XIR/Metal4 and TIRx/Metal. This is a benchmark, not a dispatch policy.
+// XIR/Fallback, XIR/Metal4 and TIRx/Metal. This is a benchmark, not a dispatch policy.
 #include "tile_llm_test_utils.h"
 #include "metal_benchmark.h"
 #include "metal4_benchmark.h"
@@ -199,7 +199,7 @@ namespace luisa::test::tile_llm {
     std::cout << std::setprecision(12)
               << "{\"implementation\":" << std::quoted(backend == "metal" ? "tile_tirx_metal" : backend == "metal4" ? "tile_xir_metal4" :
                                                                                                                       "tile_xir_simd")
-              << ",\"backend\":" << std::quoted(backend == "simd" ? "cpu" : backend)
+              << ",\"backend\":" << std::quoted((backend == "fallback" || backend == "simd") ? "cpu" : backend)
               << ",\"precision\":\"fp32\",\"fast_math\":false,\"relaxed_precision\":false,\"runtime\":\"luisa\","
                  "\"timing\":\"synchronized_host_wall\",\"batch_policy\":\"one_runtime_command_list_per_batch\",\"operation\":"
               << std::quoted(op)

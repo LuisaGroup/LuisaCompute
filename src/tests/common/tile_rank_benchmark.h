@@ -46,7 +46,7 @@ namespace luisa::test::tile_rank {
     auto samples = positive(argv[7]);
     auto target_ms = positive_ms(argv[8]), warmup_ms = positive_ms(argv[9]);
     LUISA_ASSERT((operation == "topk" || operation == "sort") && (direction == "ascending" || direction == "descending") &&
-                     (backend == "simd" || backend == "metal4" || backend == "metal") &&
+                     (backend == "fallback" || backend == "simd" || backend == "metal4" || backend == "metal") &&
                      samples <= 101 && target_ms <= 10000 && warmup_ms <= 60000,
                  "Invalid ranking operation, direction, backend or timing limits");
     auto prefix = luisa::filesystem::path{argv[10]};

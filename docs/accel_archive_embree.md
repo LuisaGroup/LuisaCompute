@@ -2,7 +2,7 @@
 
 ## 1. Zero Out-of-Tree Patch Requirement
 
-Static triangle BLAS archiving for LuisaCompute's `fallback` and `simd` backends runs **100% out-of-tree inside LuisaCompute** against unmodified Embree 4 binaries on x86-64 and AArch64. No Embree source forks, custom DLLs, `LUISA_EXTRA_EMBREE_BIN` overrides, or CMake dependency changes are required.
+Static triangle BLAS archiving for LuisaCompute's unified `fallback` CPU backend runs **100% out-of-tree inside LuisaCompute** against unmodified Embree 4 binaries on x86-64 and AArch64. No Embree source forks, custom DLLs, `LUISA_EXTRA_EMBREE_BIN` overrides, or CMake dependency changes are required.
 
 When initialized (`EmbreeAccelArchiveExt`), Luisa queries public `RTCDevice` properties (`RTC_DEVICE_PROPERTY_VERSION` in `4.x`, 64-bit pointers, `RTC_DEVICE_PROPERTY_COMPACT_POLYS_ENABLED == 0`), discovers and cross-verifies exact Embree 4 runtime offsets across distinct compact and non-compact probe scenes guarded by OS readable-memory checks, runs a live `Triangle4i` vertex-slot swap test, and executes a full export -> dummy-commit import -> transformed TLAS `rtcIntersect1`/`rtcOccluded1` bit-exact parity self-test before marking archiving supported (`layout_info = "embree4_out_of_tree_bvh4_bvh8_static_tri_v1"`).
 
@@ -32,8 +32,8 @@ No `RTCScene`, `FastAllocator` metadata, vtables, or function pointers are seria
 
 2. **Pre-allocation validation and stock-Embree dummy commit on import**:
    - Outer envelope headers, `CompatBlob` (`embree_version_number`, `build_config_flags`, `required_isa_mask`), and leaf blocks (`geomID == 0`, `primID < triangle_count`, aligned `Triangle4i` vertex offsets) are validated in parallel before allocating or mutating any scene state.
-   - `FallbackMesh::import_from_archive` and `SIMDMesh::import_from_archive` bind a tiny static 1-triangle dummy mesh and invoke stock `rtcCommitScene`, letting Embree allocate the genuine native `BVH4`/`BVH8`, select native SIMD `Accel::Intersectors`, and initialize `scene->vertices[0]`.
+   - `FallbackMesh::import_from_archive` bind a tiny static 1-triangle dummy mesh and invoke stock `rtcCommitScene`, letting Embree allocate the genuine native `BVH4`/`BVH8`, select native SIMD `Accel::Intersectors`, and initialize `scene->vertices[0]`.
    - `embree_import_static_triangle_bvh_oot` allocates one 64-byte-aligned external slab (`EmbreeImportedBVHHandle`), copies leaf blocks and reconstructs relocated 64-bit `NodeRef` pointers in parallel, and swaps `bvh->root`, `bvh->bounds`, `scene->bounds`, and `scene->vertices[0]` (for `Triangle4i`) onto the imported BVH and rebound caller vertex buffer.
 
 3. **Deterministic cleanup (`EmbreeImportedBVHHandle`)**:
-   - Original Embree dummy pointers and bounds are saved inside `EmbreeImportedBVHHandle` and restored before rebuilding, re-importing, freeing the external slab, or calling `rtcReleaseScene` in `~FallbackMesh()` / `~SIMDMesh()`, so stock Embree never attempts to free Luisa's external slab or rebound user buffers.
+   - Original Embree dummy pointers and bounds are saved inside `EmbreeImportedBVHHandle` and restored before rebuilding, re-importing, freeing the external slab, or calling `rtcReleaseScene` in `~FallbackMesh()`, so stock Embree never attempts to free Luisa's external slab or rebound user buffers.

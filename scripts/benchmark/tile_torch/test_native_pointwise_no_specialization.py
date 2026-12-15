@@ -140,7 +140,7 @@ class NativePointwiseNoSpecializationTests(unittest.TestCase):
                 self.verify_mock_manifest(original)
             for key, value in (('LUISA_SIMD_DISABLE_FULL_PACKET_SPECIALIZATION', None),
                                ('LUISA_SIMD_DISABLE_FULL_PACKET_SPECIALIZATION', '0'),
-                               ('LUISA_SIMD_WORKER_COUNT', '8')):
+                               ('LUISA_FALLBACK_WORKER_COUNT', '8')):
                 changed = dict(adapter.FIXED_ENV)
                 if value is None:
                     del changed[key]

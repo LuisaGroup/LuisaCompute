@@ -243,7 +243,7 @@ int main(int argc, char *argv[]) {
         // 1) Struct/array ArithmeticOp::AGGREGATE (including Ray-like and
         //    vector-bearing padded structs) preserved across cached XIR handoff.
         // 2) Diagnostic block/return/call metadata + NoInlineMD on a multi-block
-        //    cached callable legalized by backends such as SIMD.
+        //    cached callable legalized by backends such as Fallback.
         auto *f32_ty = Type::of<float>();
         auto *u8_ty = Type::of<uint8_t>();
         auto *u32_ty = Type::of<uint>();

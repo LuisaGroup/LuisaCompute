@@ -533,7 +533,7 @@ void test_realized_matrix_work() {
     options.max_fragment_scalars_per_lane = 128u;
     options.cost.preferred_fragment_scalars_per_lane = 128u;
     ExecutionLimits limits{32u, 32u, work.shared_memory_bytes};
-    for (auto basis : {MatrixCostBasis::SIMDGROUP_REFERENCE, MatrixCostBasis::METAL_MPP_MEMORY}) {
+    for (auto basis : {MatrixCostBasis::FallbackGROUP_REFERENCE, MatrixCostBasis::METAL_MPP_MEMORY}) {
         for (auto retain : {false, true}) {
             for (auto direct : {false, true}) {
                 options.retain_accumulators = retain;

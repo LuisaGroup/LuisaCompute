@@ -1,4 +1,4 @@
-// Shared packet-local reduction execution checks for SIMD and Metal4.
+// Shared packet-local reduction execution checks for Fallback and Metal4.
 // Covers short/ragged contributions, nonidentity seeds, valid bounds fills,
 // signed zero, eager snapshots and guarded Runtime buffer views.
 #pragma once

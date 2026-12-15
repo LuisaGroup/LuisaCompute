@@ -1,7 +1,7 @@
 // Portable GPU subset of the Tile XIR runtime tests, exercising the
 // TileIR -> XIR bridge -> xir2ast -> create_shader fallback implemented by the
 // DX and VK backends (src/backends/common/tile_xir_kernel.h). Modeled on the
-// SIMD test_xir_runtime.cpp, without its SIMD-only environment constraints and
+// Fallback test_xir_runtime.cpp, without its Fallback-only environment constraints and
 // without packet-local (local_lanes > 1) coverage, which the GPU fallback does
 // not support in v1.
 #include "ut/ut.hpp"

@@ -94,6 +94,26 @@ find_static_backend(luisa::string_view backend_name) noexcept {
     return luisa::nullopt;
 }
 
+// The standalone SIMD CPU backend has been merged into the fallback backend.
+// Accept the old device/plugin name for one release so scripts and applications
+// keep working, but always resolve it to the surviving backend: the dynamic
+// module that is loaded, the reported Device::backend_name(), and the execution
+// model all describe "fallback".
+[[nodiscard]] bool is_legacy_cpu_backend_name(luisa::string_view name) noexcept {
+    return name == "simd";
+}
+
+[[nodiscard]] luisa::string normalize_cpu_backend_alias(
+    luisa::string_view backend_name) noexcept {
+    if (is_legacy_cpu_backend_name(backend_name)) {
+        LUISA_WARNING_WITH_LOCATION(
+            "Backend name 'simd' is deprecated and will be removed in the next "
+            "release; using the unified 'fallback' CPU backend instead.");
+        return luisa::string{"fallback"};
+    }
+    return luisa::string{backend_name};
+}
+
 class ContextImpl {
 
 public:
@@ -339,7 +359,7 @@ Device Context::create_device(
     luisa::string_view backend_name_in,
     const DeviceConfig *settings,
     bool enable_validation) noexcept {
-    luisa::string backend_name{backend_name_in};
+    luisa::string backend_name = detail::normalize_cpu_backend_alias(backend_name_in);
     auto &&m = _impl->load_backend(backend_name);
     auto interface = m.creator(Context{_impl}, settings);
     interface->_backend_name = std::move(backend_name);
@@ -417,6 +437,11 @@ luisa::vector<luisa::string> Context::discover_backends(
 
 DeviceExecutionInfo::Model Context::backend_execution_model(luisa::string_view backend_name) noexcept {
     using Model = DeviceExecutionInfo::Model;
+    // Resolve the one-release "simd" alias without warning: this query is also
+    // used by tests and tools that legitimately probe the legacy name.
+    auto normalized_name = detail::is_legacy_cpu_backend_name(backend_name) ?
+                               luisa::string_view{"fallback"} :
+                               backend_name;
     static constexpr struct {
         luisa::string_view name;
         Model model;
@@ -426,7 +451,7 @@ DeviceExecutionInfo::Model Context::backend_execution_model(luisa::string_view b
 #endif
         {"", Model::UNKNOWN}};
     for (auto &&entry : models) {
-        if (entry.name == backend_name) { return entry.model; }
+        if (entry.name == normalized_name) { return entry.model; }
     }
     return Model::UNKNOWN;
 }
@@ -443,6 +468,7 @@ Device Context::create_default_device() noexcept {
 luisa::vector<luisa::string> Context::backend_device_names(luisa::string_view backend_name_in) const noexcept {
     luisa::string backend_name{backend_name_in};
     for (auto &c : backend_name) { c = static_cast<char>(std::tolower(c)); }
+    backend_name = detail::normalize_cpu_backend_alias(backend_name);
     auto &&m = _impl->load_backend(backend_name);
     luisa::vector<luisa::string> names;
     m.backend_device_names(names);
@@ -458,7 +484,7 @@ const luisa::filesystem::path &Context::data_directory() const noexcept {
 }
 
 const DynamicModule &Context::load_backend(luisa::string_view backend_name) const noexcept {
-    return _impl->load_backend(luisa::string{backend_name}).module;
+    return _impl->load_backend(detail::normalize_cpu_backend_alias(backend_name)).module;
 }
 
 const luisa::filesystem::path &Context::create_runtime_subdir(luisa::string_view folder_name) const noexcept {

@@ -1,7 +1,7 @@
-// Standalone Luisa fallback/SIMD side of the ISPC comparison suite.
+// Standalone Luisa fallback CPU side of the ISPC comparison suite.
 // This source is compiled only by run.py and is not part of project CMake.
 
-#include <luisa/backends/ext/simd_config_ext.h>
+#include <luisa/backends/ext/fallback_config_ext.h>
 #include <luisa/dsl/sugar.h>
 #include <luisa/runtime/buffer.h>
 #include <luisa/runtime/context.h>
@@ -68,7 +68,7 @@ struct Options {
     int argc, char *argv[]) noexcept {
     if (argc < 6 || argc > 7) {
         std::cerr << "Usage: " << (argc > 0 ? argv[0] : "luisa_runner")
-                  << " <runtime-dir> <fallback|simd> <width> <workers>"
+                  << " <runtime-dir> <fallback> <width> <workers>"
                      " <workload> [dump-path]\n";
         return std::nullopt;
     }
@@ -85,16 +85,15 @@ struct Options {
         std::cerr << "Invalid width or worker count.\n";
         return std::nullopt;
     }
-    if (options.backend == "fallback") {
-        if (options.width != 0u) {
-            std::cerr << "Fallback width must be zero.\n";
-            return std::nullopt;
-        }
-    } else if (options.backend != "simd" ||
-               (options.width != 1u && options.width != 2u &&
-                options.width != 4u && options.width != 8u &&
-                options.width != 16u)) {
-        std::cerr << "SIMD width must be 1, 2, 4, 8, or 16.\n";
+    // Width 0 selects the device default; explicit widths must be supported
+    // packet widths. The legacy "simd" device name remains accepted as an alias.
+    if (options.backend != "fallback" && options.backend != "simd") {
+        std::cerr << "Unknown backend '" << options.backend << "'.\n";
+        return std::nullopt;
+    }
+    if (options.width != 0u && options.width != 1u && options.width != 2u &&
+        options.width != 4u && options.width != 8u && options.width != 16u) {
+        std::cerr << "Fallback width must be 0, 1, 2, 4, 8, or 16.\n";
         return std::nullopt;
     }
     if (options.workload != "mandelbrot" &&
@@ -585,15 +584,13 @@ int main(int argc, char *argv[]) {
     if (!options) { return 1; }
     Context context{options->runtime_directory};
     DeviceConfig config{};
-    luisa::unique_ptr<SIMDDeviceConfigExt> simd_config;
-    if (options->backend == "simd") {
-        simd_config = luisa::make_unique<SIMDDeviceConfigExt>(
+    luisa::unique_ptr<FallbackDeviceConfigExt> cpu_config;
+    if (options->width != 0u) {
+        cpu_config = luisa::make_unique<FallbackDeviceConfigExt>(
             options->width, options->workers);
-        config.extension = std::move(simd_config);
+        config.extension = std::move(cpu_config);
     }
-    auto device = context.create_device(
-        options->backend,
-        options->backend == "simd" ? &config : nullptr);
+    auto device = context.create_device(options->backend, &config);
     auto stream = device.create_stream();
     Measurement result{};
     if (options->workload == "mandelbrot") {

@@ -36,234 +36,191 @@ endfunction()
 # Unit Tests
 # =============================================================================
 
-# --- unit/simd: dependency-light Schedule IR semantic model ---
+# --- unit/fallback: dependency-light Schedule IR semantic model ---
 # Keep this target independent from LLVM, Embree, and the runtime backends so
 # divergent-control semantics can be tested in the smallest host build.
-add_executable(test_simd_cohort_scheduler
-        unit/simd/test_cohort_scheduler.cpp)
-target_compile_features(test_simd_cohort_scheduler PRIVATE cxx_std_20)
-target_include_directories(test_simd_cohort_scheduler PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/simd/schedule)
+add_executable(test_fallback_cohort_scheduler
+        unit/fallback/test_fallback_cohort_scheduler.cpp)
+target_compile_features(test_fallback_cohort_scheduler PRIVATE cxx_std_20)
+target_include_directories(test_fallback_cohort_scheduler PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback/schedule)
 # The schedule headers include <luisa/core/stl/optional.h>, which needs the
 # core interface (the bundled EASTL include dirs) even in this LLVM-free test.
-target_link_libraries(test_simd_cohort_scheduler PRIVATE luisa-compute-core)
-add_test(NAME test_simd_cohort_scheduler
-        COMMAND test_simd_cohort_scheduler)
-set_tests_properties(test_simd_cohort_scheduler PROPERTIES
-        LABELS "unit;unit_simd")
-
-add_executable(test_simd_scheduler_model
-        unit/simd/test_scheduler_model.cpp)
-target_compile_features(test_simd_scheduler_model PRIVATE cxx_std_20)
-target_include_directories(test_simd_scheduler_model PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/simd/schedule)
-target_link_libraries(test_simd_scheduler_model PRIVATE luisa-compute-core)
-add_test(NAME test_simd_scheduler_model
-        COMMAND test_simd_scheduler_model)
-set_tests_properties(test_simd_scheduler_model PROPERTIES
-        LABELS "unit;unit_simd")
-
-add_executable(test_simd_reference_warp_collectives
-        unit/simd/test_reference_warp_collectives.cpp)
-target_compile_features(test_simd_reference_warp_collectives PRIVATE cxx_std_20)
-target_include_directories(test_simd_reference_warp_collectives PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/unit/simd
-        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/simd/schedule)
-target_link_libraries(test_simd_reference_warp_collectives PRIVATE luisa-compute-core)
-add_test(NAME test_simd_reference_warp_collectives
-        COMMAND test_simd_reference_warp_collectives)
-set_tests_properties(test_simd_reference_warp_collectives PROPERTIES
-        LABELS "unit;unit_simd")
-
-add_executable(test_simd_embree_packet_support
-        unit/simd/test_simd_embree_packet_support.cpp)
-target_compile_features(test_simd_embree_packet_support PRIVATE cxx_std_20)
-target_include_directories(test_simd_embree_packet_support PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/simd/runtime)
-add_test(NAME test_simd_embree_packet_support
-        COMMAND test_simd_embree_packet_support)
-set_tests_properties(test_simd_embree_packet_support PROPERTIES
-        LABELS "unit;unit_simd")
-
-add_executable(test_simd_schedule_ir
-        unit/simd/test_schedule_ir.cpp
-        ../backends/simd/schedule/schedule_ir.cpp)
-target_compile_features(test_simd_schedule_ir PRIVATE cxx_std_20)
-target_include_directories(test_simd_schedule_ir PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/simd/schedule)
-target_link_libraries(test_simd_schedule_ir PRIVATE luisa-compute-core)
-add_test(NAME test_simd_schedule_ir
-        COMMAND test_simd_schedule_ir)
-set_tests_properties(test_simd_schedule_ir PROPERTIES
-        LABELS "unit;unit_simd")
-
-add_executable(test_simd_thread_pool
-        unit/simd/test_simd_thread_pool.cpp
-        ../backends/simd/runtime/simd_thread_pool.cpp)
-target_compile_features(test_simd_thread_pool PRIVATE cxx_std_20)
-target_include_directories(test_simd_thread_pool PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/simd/runtime)
-target_link_libraries(test_simd_thread_pool PRIVATE
-        luisa-compute-core)
-add_test(NAME test_simd_thread_pool
-        COMMAND test_simd_thread_pool)
-set_tests_properties(test_simd_thread_pool PROPERTIES
-        LABELS "unit;unit_simd")
-
-# Exercise the portable worker-pool protocol without loading LLVM/Embree or
-# compiling a shader. Compile the same production queue implementation here.
-luisa_compute_add_test(test_fallback_command_queue
-        unit/fallback/test_fallback_command_queue.cpp
+target_link_libraries(test_fallback_cohort_scheduler PRIVATE luisa-compute-core)
+add_test(NAME test_fallback_cohort_scheduler
+        COMMAND test_fallback_cohort_scheduler)
+set_tests_properties(test_fallback_cohort_scheduler PROPERTIES
         LABELS "unit;unit_fallback")
-target_sources(test_fallback_command_queue PRIVATE
-        ../backends/fallback/fallback_command_queue.cpp)
-target_include_directories(test_fallback_command_queue PRIVATE
+
+add_executable(test_fallback_scheduler_model
+        unit/fallback/test_fallback_scheduler_model.cpp)
+target_compile_features(test_fallback_scheduler_model PRIVATE cxx_std_20)
+target_include_directories(test_fallback_scheduler_model PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback/schedule)
+target_link_libraries(test_fallback_scheduler_model PRIVATE luisa-compute-core)
+add_test(NAME test_fallback_scheduler_model
+        COMMAND test_fallback_scheduler_model)
+set_tests_properties(test_fallback_scheduler_model PROPERTIES
+        LABELS "unit;unit_fallback")
+
+add_executable(test_fallback_reference_warp_collectives
+        unit/fallback/test_fallback_reference_warp_collectives.cpp)
+target_compile_features(test_fallback_reference_warp_collectives PRIVATE cxx_std_20)
+target_include_directories(test_fallback_reference_warp_collectives PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/unit/fallback
+        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback/schedule)
+target_link_libraries(test_fallback_reference_warp_collectives PRIVATE luisa-compute-core)
+add_test(NAME test_fallback_reference_warp_collectives
+        COMMAND test_fallback_reference_warp_collectives)
+set_tests_properties(test_fallback_reference_warp_collectives PROPERTIES
+        LABELS "unit;unit_fallback")
+
+add_executable(test_fallback_embree_packet_support
+        unit/fallback/test_fallback_embree_packet_support.cpp)
+target_compile_features(test_fallback_embree_packet_support PRIVATE cxx_std_20)
+target_include_directories(test_fallback_embree_packet_support PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback)
-target_link_libraries(test_fallback_command_queue PRIVATE ${CMAKE_DL_LIBS})
-set_tests_properties(test_fallback_command_queue PROPERTIES TIMEOUT 60)
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_test(NAME test_fallback_command_queue_completion
-            COMMAND test_fallback_command_queue completion)
-    set_tests_properties(test_fallback_command_queue_completion PROPERTIES
-            LABELS "unit;unit_fallback" TIMEOUT 60)
-endif ()
+add_test(NAME test_fallback_embree_packet_support
+        COMMAND test_fallback_embree_packet_support)
+set_tests_properties(test_fallback_embree_packet_support PROPERTIES
+        LABELS "unit;unit_fallback")
 
-luisa_compute_add_test(test_simd_warp_uniformity
-        unit/simd/test_warp_uniformity.cpp
-        LABELS "unit;unit_simd;unit_xir")
-target_sources(test_simd_warp_uniformity PRIVATE
-        ../backends/simd/schedule/warp_uniformity.cpp)
-target_include_directories(test_simd_warp_uniformity PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/simd/schedule)
+add_executable(test_fallback_schedule_ir
+        unit/fallback/test_fallback_schedule_ir.cpp
+        ../backends/fallback/schedule/schedule_ir.cpp)
+target_compile_features(test_fallback_schedule_ir PRIVATE cxx_std_20)
+target_include_directories(test_fallback_schedule_ir PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback/schedule)
+target_link_libraries(test_fallback_schedule_ir PRIVATE luisa-compute-core)
+add_test(NAME test_fallback_schedule_ir
+        COMMAND test_fallback_schedule_ir)
+set_tests_properties(test_fallback_schedule_ir PROPERTIES
+        LABELS "unit;unit_fallback")
 
-luisa_compute_add_test(test_simd_xir_to_schedule
-        unit/simd/test_xir_to_schedule.cpp
-        LABELS "unit;unit_simd;unit_xir")
-target_sources(test_simd_xir_to_schedule PRIVATE
-        ../backends/simd/schedule/block_barrier.cpp
-        ../backends/simd/schedule/schedule_ir.cpp
-        ../backends/simd/schedule/warp_uniformity.cpp
-        ../backends/simd/schedule/xir_to_schedule.cpp)
-target_include_directories(test_simd_xir_to_schedule PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/simd/schedule)
+add_executable(test_fallback_thread_pool
+        unit/fallback/test_fallback_thread_pool.cpp
+        ../backends/fallback/fallback_thread_pool.cpp)
+target_compile_features(test_fallback_thread_pool PRIVATE cxx_std_20)
+target_include_directories(test_fallback_thread_pool PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback)
+target_link_libraries(test_fallback_thread_pool PRIVATE
+        luisa-compute-core)
+add_test(NAME test_fallback_thread_pool
+        COMMAND test_fallback_thread_pool)
+set_tests_properties(test_fallback_thread_pool PROPERTIES
+        LABELS "unit;unit_fallback")
 
-if (TARGET luisa-compute-simd-llvm)
-    add_executable(test_fallback_llvm_abi_alignment
-            unit/fallback/test_fallback_llvm_abi_alignment.cpp
-            ../backends/fallback/fallback_codegen.cpp)
-    target_compile_features(test_fallback_llvm_abi_alignment PRIVATE cxx_std_20)
-    target_link_libraries(test_fallback_llvm_abi_alignment PRIVATE luisa-compute-simd-llvm)
-    target_include_directories(test_fallback_llvm_abi_alignment PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback ${LLVM_INCLUDE_DIRS})
-    add_test(NAME test_fallback_llvm_abi_alignment COMMAND test_fallback_llvm_abi_alignment)
-    set_tests_properties(test_fallback_llvm_abi_alignment PROPERTIES
-            LABELS "unit;unit_fallback;unit_llvm")
+luisa_compute_add_test(test_fallback_warp_uniformity
+        unit/fallback/test_fallback_warp_uniformity.cpp
+        LABELS "unit;unit_fallback;unit_xir")
+target_sources(test_fallback_warp_uniformity PRIVATE
+        ../backends/fallback/schedule/warp_uniformity.cpp)
+target_include_directories(test_fallback_warp_uniformity PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback/schedule)
 
-    luisa_compute_add_test(test_simd_phi_parallel_copy unit/simd/test_phi_parallel_copy.cpp
-            LABELS "unit;unit_simd;unit_llvm;integration_simd")
-    target_link_libraries(test_simd_phi_parallel_copy PRIVATE luisa-compute-simd-compiler)
-    target_include_directories(test_simd_phi_parallel_copy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../backends/simd)
+luisa_compute_add_test(test_fallback_xir_to_schedule
+        unit/fallback/test_fallback_xir_to_schedule.cpp
+        LABELS "unit;unit_fallback;unit_xir")
+target_sources(test_fallback_xir_to_schedule PRIVATE
+        ../backends/fallback/schedule/block_barrier.cpp
+        ../backends/fallback/schedule/schedule_ir.cpp
+        ../backends/fallback/schedule/warp_uniformity.cpp
+        ../backends/fallback/schedule/xir_to_schedule.cpp)
+target_include_directories(test_fallback_xir_to_schedule PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback/schedule)
+
+if (TARGET luisa-compute-fallback-llvm)
+    luisa_compute_add_test(test_fallback_phi_parallel_copy unit/fallback/test_fallback_phi_parallel_copy.cpp
+            LABELS "unit;unit_fallback;unit_llvm;integration_fallback")
+    target_link_libraries(test_fallback_phi_parallel_copy PRIVATE luisa-compute-fallback-compiler)
+    target_include_directories(test_fallback_phi_parallel_copy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback)
     add_executable(test_fallback_llvm_native_math
             unit/fallback/test_fallback_llvm_native_math.cpp
-            ../backends/fallback/fallback_codegen.cpp)
+            unit/fallback/test_fallback_llvm_native_math_fast.cpp)
     target_compile_features(test_fallback_llvm_native_math PRIVATE cxx_std_20)
     target_link_libraries(test_fallback_llvm_native_math PRIVATE
-            luisa-compute-simd-llvm)
+            luisa-compute-fallback-llvm)
     target_include_directories(test_fallback_llvm_native_math PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback
             ${LLVM_INCLUDE_DIRS})
     add_test(NAME test_fallback_llvm_native_math
             COMMAND test_fallback_llvm_native_math)
     set_tests_properties(test_fallback_llvm_native_math PROPERTIES
             LABELS "unit;unit_fallback;unit_llvm;integration_fallback")
 
-    add_executable(test_simd_llvm_native_math
-            unit/simd/test_llvm_native_math.cpp
-            unit/simd/test_llvm_native_math_fast.cpp)
-    target_compile_features(test_simd_llvm_native_math PRIVATE cxx_std_20)
-    target_link_libraries(test_simd_llvm_native_math PRIVATE
-            luisa-compute-simd-llvm)
-    target_include_directories(test_simd_llvm_native_math PRIVATE
-            ${LLVM_INCLUDE_DIRS})
-    add_test(NAME test_simd_llvm_native_math
-            COMMAND test_simd_llvm_native_math)
-    set_tests_properties(test_simd_llvm_native_math PROPERTIES
-            LABELS "unit;unit_simd;unit_llvm;integration_simd")
-
     add_executable(benchmark_llvm_native_math
-            unit/simd/benchmark_llvm_native_math.cpp)
+            unit/fallback/benchmark_fallback_llvm_native_math.cpp)
     target_compile_features(benchmark_llvm_native_math PRIVATE cxx_std_20)
     target_link_libraries(benchmark_llvm_native_math PRIVATE
-            luisa-compute-simd-llvm)
+            luisa-compute-fallback-llvm)
     target_include_directories(benchmark_llvm_native_math PRIVATE
             ${LLVM_INCLUDE_DIRS})
 
-    add_executable(benchmark_simd_predicated_if
-            unit/simd/benchmark_predicated_if_conversion.cpp)
-    target_compile_features(benchmark_simd_predicated_if PRIVATE cxx_std_20)
-    target_link_libraries(benchmark_simd_predicated_if PRIVATE
-            luisa-compute-simd-compiler)
-    target_include_directories(benchmark_simd_predicated_if PRIVATE
+    add_executable(benchmark_fallback_predicated_if
+            unit/fallback/benchmark_fallback_predicated_if_conversion.cpp)
+    target_compile_features(benchmark_fallback_predicated_if PRIVATE cxx_std_20)
+    target_link_libraries(benchmark_fallback_predicated_if PRIVATE
+            luisa-compute-fallback-compiler)
+    target_include_directories(benchmark_fallback_predicated_if PRIVATE
             ${LLVM_INCLUDE_DIRS})
 
-    add_executable(benchmark_simd_loop_unswitch
-            unit/simd/benchmark_loop_unswitch.cpp)
-    target_compile_features(benchmark_simd_loop_unswitch PRIVATE cxx_std_20)
-    target_link_libraries(benchmark_simd_loop_unswitch PRIVATE
-            luisa-compute-simd-compiler)
-    target_include_directories(benchmark_simd_loop_unswitch PRIVATE
+    add_executable(benchmark_fallback_loop_unswitch
+            unit/fallback/benchmark_fallback_loop_unswitch.cpp)
+    target_compile_features(benchmark_fallback_loop_unswitch PRIVATE cxx_std_20)
+    target_link_libraries(benchmark_fallback_loop_unswitch PRIVATE
+            luisa-compute-fallback-compiler)
+    target_include_directories(benchmark_fallback_loop_unswitch PRIVATE
             ${LLVM_INCLUDE_DIRS})
 
-    add_executable(benchmark_simd_gemm_assembly
-            unit/simd/benchmark_simd_gemm_assembly.cpp)
-    target_compile_features(benchmark_simd_gemm_assembly PRIVATE cxx_std_20)
-    target_link_libraries(benchmark_simd_gemm_assembly PRIVATE
-            luisa-compute-simd-compiler
+    add_executable(benchmark_fallback_gemm_assembly
+            unit/fallback/benchmark_fallback_gemm_assembly.cpp)
+    target_compile_features(benchmark_fallback_gemm_assembly PRIVATE cxx_std_20)
+    target_link_libraries(benchmark_fallback_gemm_assembly PRIVATE
+            luisa-compute-fallback-compiler
             luisa-compute-dsl)
-    target_include_directories(benchmark_simd_gemm_assembly PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/../backends/simd
+    target_include_directories(benchmark_fallback_gemm_assembly PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../backends/fallback
             ${LLVM_INCLUDE_DIRS})
 
-    luisa_compute_add_test(benchmark_simd_ray_query
-            unit/simd/benchmark_simd_ray_query.cpp)
-    luisa_compute_add_test(benchmark_simd_procedural_ray_query
-            unit/simd/benchmark_simd_procedural_ray_query.cpp)
+    luisa_compute_add_test(benchmark_fallback_ray_query
+            unit/fallback/benchmark_fallback_ray_query.cpp)
+    luisa_compute_add_test(benchmark_fallback_procedural_ray_query
+            unit/fallback/benchmark_fallback_procedural_ray_query.cpp)
     luisa_compute_add_test(benchmark_ast2xir_inline_ray_query
             unit/xir/benchmark_ast2xir_inline_ray_query.cpp)
 
-    add_executable(test_simd_llvm_value_layout
-            unit/simd/test_llvm_value_layout.cpp)
-    target_compile_features(test_simd_llvm_value_layout PRIVATE cxx_std_20)
-    target_link_libraries(test_simd_llvm_value_layout PRIVATE
-            luisa-compute-simd-llvm)
-    target_include_directories(test_simd_llvm_value_layout PRIVATE
+    add_executable(test_fallback_llvm_value_layout
+            unit/fallback/test_fallback_llvm_value_layout.cpp)
+    target_compile_features(test_fallback_llvm_value_layout PRIVATE cxx_std_20)
+    target_link_libraries(test_fallback_llvm_value_layout PRIVATE
+            luisa-compute-fallback-llvm)
+    target_include_directories(test_fallback_llvm_value_layout PRIVATE
             ${LLVM_INCLUDE_DIRS})
-    add_test(NAME test_simd_llvm_value_layout
-            COMMAND test_simd_llvm_value_layout)
-    set_tests_properties(test_simd_llvm_value_layout PROPERTIES
-            LABELS "unit;unit_simd;unit_llvm")
+    add_test(NAME test_fallback_llvm_value_layout
+            COMMAND test_fallback_llvm_value_layout)
+    set_tests_properties(test_fallback_llvm_value_layout PROPERTIES
+            LABELS "unit;unit_fallback;unit_llvm")
 
-    add_executable(test_simd_llvm_warp_collectives
-            unit/simd/test_llvm_warp_collectives.cpp)
-    target_compile_features(test_simd_llvm_warp_collectives PRIVATE cxx_std_20)
-    target_link_libraries(test_simd_llvm_warp_collectives PRIVATE
-            luisa-compute-simd-llvm)
-    target_include_directories(test_simd_llvm_warp_collectives PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/unit/simd
+    add_executable(test_fallback_llvm_warp_collectives
+            unit/fallback/test_fallback_llvm_warp_collectives.cpp)
+    target_compile_features(test_fallback_llvm_warp_collectives PRIVATE cxx_std_20)
+    target_link_libraries(test_fallback_llvm_warp_collectives PRIVATE
+            luisa-compute-fallback-llvm)
+    target_include_directories(test_fallback_llvm_warp_collectives PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/fallback
             ${LLVM_INCLUDE_DIRS})
-    add_test(NAME test_simd_llvm_warp_collectives
-            COMMAND test_simd_llvm_warp_collectives)
-    set_tests_properties(test_simd_llvm_warp_collectives PROPERTIES
-            LABELS "unit;unit_simd;unit_llvm")
+    add_test(NAME test_fallback_llvm_warp_collectives
+            COMMAND test_fallback_llvm_warp_collectives)
+    set_tests_properties(test_fallback_llvm_warp_collectives PROPERTIES
+            LABELS "unit;unit_fallback;unit_llvm")
 
-    add_executable(test_simd_llvm_schedule_codegen
-            unit/simd/test_llvm_schedule_codegen.cpp)
-    target_compile_features(test_simd_llvm_schedule_codegen PRIVATE cxx_std_20)
-    target_link_libraries(test_simd_llvm_schedule_codegen PRIVATE
-            luisa-compute-simd-compiler
+    add_executable(test_fallback_llvm_schedule_codegen
+            unit/fallback/test_fallback_llvm_schedule_codegen.cpp)
+    target_compile_features(test_fallback_llvm_schedule_codegen PRIVATE cxx_std_20)
+    target_link_libraries(test_fallback_llvm_schedule_codegen PRIVATE
+            luisa-compute-fallback-compiler
             luisa-compute-dsl)
-    target_include_directories(test_simd_llvm_schedule_codegen PRIVATE
+    target_include_directories(test_fallback_llvm_schedule_codegen PRIVATE
             ${LLVM_INCLUDE_DIRS})
     # Clang's UBSan function-type check reads an eight-byte signature before
     # every indirect-call target. ORC JIT entry points are not Clang-emitted
@@ -272,13 +229,13 @@ if (TARGET luisa-compute-simd-llvm)
     # UBSan checks enabled for this test while disabling only that incompatible
     # call-site check.
     if (LUISA_COMPUTE_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        set_property(SOURCE unit/simd/test_llvm_schedule_codegen.cpp
+        set_property(SOURCE unit/fallback/test_fallback_llvm_schedule_codegen.cpp
                 APPEND PROPERTY COMPILE_OPTIONS "-fno-sanitize=function")
     endif ()
-    add_test(NAME test_simd_llvm_schedule_codegen
-            COMMAND test_simd_llvm_schedule_codegen)
-    set_tests_properties(test_simd_llvm_schedule_codegen PROPERTIES
-            LABELS "unit;unit_simd;unit_llvm;integration_simd")
+    add_test(NAME test_fallback_llvm_schedule_codegen
+            COMMAND test_fallback_llvm_schedule_codegen)
+    set_tests_properties(test_fallback_llvm_schedule_codegen PROPERTIES
+            LABELS "unit;unit_fallback;unit_llvm;integration_fallback")
 endif ()
 
 # --- unit/core: standalone tests (no backend needed, auto-run via CTest) ---
@@ -1137,14 +1094,14 @@ if (LUISA_COMPUTE_ENABLE_TILE_TIRX_BRIDGE)
     target_link_libraries(benchmark_tile_migrated PRIVATE luisa::tile-tirx)
     target_compile_definitions(benchmark_tile_migrated PRIVATE LUISA_TILE_BENCH_TIRX=1)
 endif ()
-if (TARGET luisa-compute-backend-simd)
-    add_dependencies(benchmark_tile_migrated luisa-compute-backend-simd)
-    add_dependencies(test_tile_migrated luisa-compute-backend-simd)
-    add_test(NAME test_tile_migrated_simd COMMAND test_tile_migrated simd)
-    set_tests_properties(test_tile_migrated_simd PROPERTIES LABELS "integration;integration_tile_xir;integration_simd" TIMEOUT 240)
-    add_dependencies(test_tile_types luisa-compute-backend-simd)
-    add_test(NAME test_tile_types_simd COMMAND test_tile_types simd)
-    set_tests_properties(test_tile_types_simd PROPERTIES LABELS "integration;integration_tile_xir;integration_simd" TIMEOUT 240)
+if (TARGET luisa-compute-backend-fallback)
+    add_dependencies(benchmark_tile_migrated luisa-compute-backend-fallback)
+    add_dependencies(test_tile_migrated luisa-compute-backend-fallback)
+    add_test(NAME test_tile_migrated_fallback COMMAND test_tile_migrated fallback)
+    set_tests_properties(test_tile_migrated_fallback PROPERTIES LABELS "integration;integration_tile_xir;integration_fallback" TIMEOUT 240)
+    add_dependencies(test_tile_types luisa-compute-backend-fallback)
+    add_test(NAME test_tile_types_fallback COMMAND test_tile_types fallback)
+    set_tests_properties(test_tile_types_fallback PROPERTIES LABELS "integration;integration_tile_xir;integration_fallback" TIMEOUT 240)
 endif ()
 if (TARGET luisa-compute-backend-metal AND LUISA_COMPUTE_ENABLE_TILE_TIRX_BRIDGE AND LUISA_TILE_TVM_METAL_RUNTIME_LIBRARY)
     add_test(NAME test_tile_migrated_metal COMMAND test_tile_migrated metal)
@@ -1159,19 +1116,19 @@ target_link_libraries(test_tile_xir_target_info PRIVATE luisa::tile-xir)
 luisa_compute_add_test(test_tile_xir_program_team unit/tile/bridge/test_xir_program_team.cpp LABELS "unit;unit_tile;unit_tile_xir")
 target_link_libraries(test_tile_xir_program_team PRIVATE luisa::tile-xir)
 target_include_directories(test_tile_xir_program_team PRIVATE ${PROJECT_SOURCE_DIR}/src/tile/bridge/xir)
-if (TARGET luisa-compute-backend-simd OR TARGET luisa-compute-backend-metal4)
+if (TARGET luisa-compute-backend-fallback OR TARGET luisa-compute-backend-metal4)
     luisa_compute_add_test(benchmark_tile_xir benchmark/benchmark_tile_xir.cpp)
-    foreach (_tile_xir_backend IN ITEMS simd metal4)
+    foreach (_tile_xir_backend IN ITEMS fallback metal4)
         if (TARGET luisa-compute-backend-${_tile_xir_backend})
             add_dependencies(benchmark_tile_xir luisa-compute-backend-${_tile_xir_backend})
         endif ()
     endforeach ()
 endif ()
-if (TARGET luisa-compute-backend-simd OR TARGET luisa-compute-backend-metal4 OR
+if (TARGET luisa-compute-backend-fallback OR TARGET luisa-compute-backend-metal4 OR
         (TARGET luisa-compute-backend-metal AND LUISA_COMPUTE_ENABLE_TILE_TIRX_BRIDGE AND LUISA_TILE_TVM_METAL_RUNTIME_LIBRARY))
     # Runtime-only linkage keeps LLVM-backed XIR and TVM out of one executable.
     luisa_compute_add_test(test_tile_xir_ranking unit/tile/bridge/test_xir_ranking.cpp)
-    foreach (_ranking_backend IN ITEMS simd metal4)
+    foreach (_ranking_backend IN ITEMS fallback metal4)
         if (TARGET luisa-compute-backend-${_ranking_backend})
             add_dependencies(test_tile_xir_ranking luisa-compute-backend-${_ranking_backend})
             add_test(NAME test_tile_ranking_${_ranking_backend} COMMAND test_tile_xir_ranking ${_ranking_backend})
@@ -1224,13 +1181,13 @@ if (TARGET luisa-compute-backend-metal4)
     set_tests_properties(test_tile_xir_metal PROPERTIES TIMEOUT 240
             FAIL_REGULAR_EXPRESSION "0 asserts;tests skipped")
 endif ()
-if (TARGET luisa-compute-backend-simd)
+if (TARGET luisa-compute-backend-fallback)
     luisa_compute_add_test(test_tile_xir_runtime unit/tile/bridge/test_xir_runtime.cpp
-            LABELS "integration;integration_tile_xir;integration_simd" ARGS simd)
-    add_dependencies(test_tile_xir_runtime luisa-compute-backend-simd)
+            LABELS "integration;integration_tile_xir;integration_fallback" ARGS fallback)
+    add_dependencies(test_tile_xir_runtime luisa-compute-backend-fallback)
     luisa_compute_add_test(test_tile_xir_llm unit/tile/bridge/test_xir_llm.cpp
-            LABELS "integration;integration_tile_xir;integration_simd" ARGS simd)
-    add_dependencies(test_tile_xir_llm luisa-compute-backend-simd)
+            LABELS "integration;integration_tile_xir;integration_fallback" ARGS fallback)
+    add_dependencies(test_tile_xir_llm luisa-compute-backend-fallback)
     foreach (_attention_rejection IN ITEMS heads block)
         add_test(NAME test_tile_xir_llm_reject_${_attention_rejection}
                 COMMAND ${CMAKE_COMMAND}
@@ -1490,6 +1447,12 @@ endforeach ()
 luisa_compute_add_test(test_atomic_queue        unit/runtime/test_atomic_queue.cpp)
 luisa_compute_add_test(test_byte_buffer         unit/runtime/test_byte_buffer.cpp)
 luisa_compute_add_test(test_context             unit/runtime/test_context.cpp)
+if (TARGET luisa-compute-backend-fallback)
+    luisa_compute_add_test(test_fallback_simd_alias
+            unit/runtime/test_fallback_simd_alias.cpp
+            LABELS "unit;unit_runtime;integration_fallback")
+    add_dependencies(test_fallback_simd_alias luisa-compute-backend-fallback)
+endif ()
 luisa_compute_add_test(test_copy                unit/runtime/test_copy.cpp)
 luisa_compute_add_test(test_cpu_callable        unit/runtime/test_cpu_callable.cpp)
 luisa_compute_add_test(test_decoupled_look_back unit/runtime/test_decoupled_look_back.cpp)
@@ -1509,13 +1472,6 @@ if (TARGET luisa-compute-backend-fallback)
                 ENVIRONMENT "LUISA_SINGLE_THREADING=${_fallback_single_threading}"
                 TIMEOUT 120)
     endforeach ()
-    luisa_compute_add_test(test_fallback_coro_allocation
-            unit/runtime/test_fallback_coro_allocation.cpp
-            LABELS "unit;unit_runtime;integration_fallback")
-    add_dependencies(test_fallback_coro_allocation luisa-compute-backend-fallback)
-    luisa_compute_add_test(test_fallback_coro_arena
-            unit/fallback/test_fallback_coro_arena.cpp LABELS "unit;unit_fallback")
-    target_include_directories(test_fallback_coro_arena PRIVATE ../backends/fallback)
 endif ()
 # Host-only CUDA PTX `.version` patcher unit test: no driver/GPU, no backend
 # link; it includes the dependency-light header directly from the CUDA source
@@ -1786,7 +1742,7 @@ luisa_compute_add_test(test_device_test         unit/runtime/test_device.cpp)
 luisa_compute_add_test(test_external_buffer     unit/runtime/test_external_buffer.cpp)
 luisa_compute_add_test(test_gemm                unit/runtime/test_gemm.cpp)
 luisa_compute_add_test(test_block_size_bench    unit/runtime/test_block_size_bench.cpp)
-luisa_compute_add_test(benchmark_simd_gemm      unit/simd/benchmark_simd_gemm.cpp)
+luisa_compute_add_test(benchmark_fallback_gemm      unit/fallback/benchmark_fallback_gemm.cpp)
 luisa_compute_add_test(test_hip_codegen_arithmetic unit/runtime/test_hip_codegen_arithmetic.cpp)
 luisa_compute_add_test(test_hip_fmod unit/runtime/test_hip_fmod.cpp)
 luisa_compute_add_test(test_switch_case_group_runtime unit/runtime/test_switch_case_group_runtime.cpp)
@@ -1843,16 +1799,6 @@ if (TARGET luisa-compute-backend-fallback)
     add_test(NAME test_coro_xir_cache_fallback COMMAND test_coro_xir_cache fallback)
     set_tests_properties(test_coro_xir_cache_fallback PROPERTIES
             LABELS "integration;integration_fallback;integration_coro" TIMEOUT 180)
-endif ()
-if (TARGET luisa-compute-backend-simd)
-    add_dependencies(test_ast_xir_cache luisa-compute-backend-simd)
-    add_test(NAME test_ast_xir_cache_simd COMMAND test_ast_xir_cache simd)
-    set_tests_properties(test_ast_xir_cache_simd PROPERTIES
-            LABELS "integration;integration_simd;integration_xir" TIMEOUT 180)
-    add_dependencies(test_coro_xir_cache luisa-compute-backend-simd)
-    add_test(NAME test_coro_xir_cache_simd COMMAND test_coro_xir_cache simd)
-    set_tests_properties(test_coro_xir_cache_simd PROPERTIES
-            LABELS "integration;integration_simd;integration_coro" TIMEOUT 180)
 endif ()
 if (TARGET luisa-compute-backend-cuda)
     add_dependencies(test_ast_xir_cache luisa-compute-backend-cuda)
@@ -2423,98 +2369,98 @@ luisa_compute_add_test(test_dot2add unit/dsl/test_dot2add.cpp)
 
 # The SIMD backend is a host-only module, so its supported runtime conformance
 # subset is safe to run unattended without a GPU or driver installation.
-if (TARGET luisa-compute-backend-simd)
-    luisa_compute_add_test(test_simd_runtime_widths
-            unit/simd/test_simd_runtime_widths.cpp
-            LABELS integration_simd runtime_simd)
-    luisa_compute_add_test(test_simd_local_memory
-            unit/simd/test_simd_local_memory.cpp
-            LABELS integration_simd runtime_simd)
-    luisa_compute_add_test(test_simd_atomics
-            unit/simd/test_simd_atomics.cpp
-            LABELS integration_simd runtime_simd)
-    luisa_compute_add_test(test_simd_bindless_buffers
-            unit/simd/test_simd_bindless_buffers.cpp
-            LABELS integration_simd runtime_simd)
-    luisa_compute_add_test(test_simd_bindless_textures
-            unit/simd/test_simd_bindless_textures.cpp
-            LABELS integration_simd runtime_simd)
-    luisa_compute_add_test(test_simd_arithmetic
-            unit/simd/test_simd_arithmetic.cpp
-            LABELS integration_simd runtime_simd)
-    luisa_compute_add_test(test_simd_accel
-            unit/simd/test_simd_accel.cpp
-            LABELS integration_simd runtime_simd)
-    luisa_compute_add_test(test_simd_curves
-            unit/simd/test_simd_curves.cpp
-            LABELS integration_simd runtime_simd)
-    luisa_compute_add_test(test_simd_procedural
-            unit/simd/test_simd_procedural.cpp
-            LABELS integration_simd runtime_simd)
-    foreach (_simd_backend_test IN ITEMS
-            test_simd_runtime_widths
-            test_simd_local_memory
-            test_simd_atomics
-            test_simd_bindless_buffers
-            test_simd_bindless_textures
-            test_simd_arithmetic
-            test_simd_accel
-            test_simd_curves
-            test_simd_procedural)
-        add_dependencies(${_simd_backend_test}
-                luisa-compute-backend-simd)
+if (TARGET luisa-compute-backend-fallback)
+    luisa_compute_add_test(test_fallback_runtime_widths
+            unit/fallback/test_fallback_runtime_widths.cpp
+            LABELS integration_fallback runtime_fallback)
+    luisa_compute_add_test(test_fallback_local_memory
+            unit/fallback/test_fallback_local_memory.cpp
+            LABELS integration_fallback runtime_fallback)
+    luisa_compute_add_test(test_fallback_atomics
+            unit/fallback/test_fallback_atomics.cpp
+            LABELS integration_fallback runtime_fallback)
+    luisa_compute_add_test(test_fallback_bindless_buffers
+            unit/fallback/test_fallback_bindless_buffers.cpp
+            LABELS integration_fallback runtime_fallback)
+    luisa_compute_add_test(test_fallback_bindless_textures
+            unit/fallback/test_fallback_bindless_textures.cpp
+            LABELS integration_fallback runtime_fallback)
+    luisa_compute_add_test(test_fallback_arithmetic
+            unit/fallback/test_fallback_arithmetic.cpp
+            LABELS integration_fallback runtime_fallback)
+    luisa_compute_add_test(test_fallback_accel
+            unit/fallback/test_fallback_accel.cpp
+            LABELS integration_fallback runtime_fallback)
+    luisa_compute_add_test(test_fallback_curves
+            unit/fallback/test_fallback_curves.cpp
+            LABELS integration_fallback runtime_fallback)
+    luisa_compute_add_test(test_fallback_procedural
+            unit/fallback/test_fallback_procedural.cpp
+            LABELS integration_fallback runtime_fallback)
+    foreach (_fallback_backend_test IN ITEMS
+            test_fallback_runtime_widths
+            test_fallback_local_memory
+            test_fallback_atomics
+            test_fallback_bindless_buffers
+            test_fallback_bindless_textures
+            test_fallback_arithmetic
+            test_fallback_accel
+            test_fallback_curves
+            test_fallback_procedural)
+        add_dependencies(${_fallback_backend_test}
+                luisa-compute-backend-fallback)
+        set_tests_properties(${_fallback_backend_test} PROPERTIES TIMEOUT 240)
     endforeach ()
-    add_test(NAME test_simd_accel_incoherent_oracle
-            COMMAND $<TARGET_FILE:test_simd_accel>)
-    set_tests_properties(test_simd_accel_incoherent_oracle PROPERTIES
-            LABELS "integration_simd;runtime_simd"
+    add_test(NAME test_fallback_accel_incoherent_oracle
+            COMMAND $<TARGET_FILE:test_fallback_accel>)
+    set_tests_properties(test_fallback_accel_incoherent_oracle PROPERTIES
+            LABELS "integration_fallback;runtime_fallback"
             ENVIRONMENT "LUISA_SIMD_DISABLE_COHERENT_W16_DIRECT_TRACE=1")
-    add_test(NAME test_simd_accel_surface_filter_oracle
-            COMMAND $<TARGET_FILE:test_simd_accel>)
-    set_tests_properties(test_simd_accel_surface_filter_oracle PROPERTIES
-            LABELS "integration_simd;runtime_simd"
+    add_test(NAME test_fallback_accel_surface_filter_oracle
+            COMMAND $<TARGET_FILE:test_fallback_accel>)
+    set_tests_properties(test_fallback_accel_surface_filter_oracle PROPERTIES
+            LABELS "integration_fallback;runtime_fallback"
             ENVIRONMENT "LUISA_SIMD_DISABLE_IN_FILTER_RAY_QUERY_PIPELINE=1")
-    add_test(NAME test_simd_accel_surface_filter_packet_input_oracle
-            COMMAND $<TARGET_FILE:test_simd_accel>)
-    set_tests_properties(test_simd_accel_surface_filter_packet_input_oracle PROPERTIES
-            LABELS "integration_simd;runtime_simd"
+    add_test(NAME test_fallback_accel_surface_filter_packet_input_oracle
+            COMMAND $<TARGET_FILE:test_fallback_accel>)
+    set_tests_properties(test_fallback_accel_surface_filter_packet_input_oracle PROPERTIES
+            LABELS "integration_fallback;runtime_fallback"
             ENVIRONMENT "LUISA_SIMD_DISABLE_IN_FILTER_RAY_PACKET_INPUT=1")
-    add_test(NAME test_simd_accel_surface_filter_candidate_oracle
-            COMMAND $<TARGET_FILE:test_simd_accel>)
-    set_tests_properties(test_simd_accel_surface_filter_candidate_oracle PROPERTIES
-            LABELS "integration_simd;runtime_simd"
+    add_test(NAME test_fallback_accel_surface_filter_candidate_oracle
+            COMMAND $<TARGET_FILE:test_fallback_accel>)
+    set_tests_properties(test_fallback_accel_surface_filter_candidate_oracle PROPERTIES
+            LABELS "integration_fallback;runtime_fallback"
             ENVIRONMENT "LUISA_SIMD_DISABLE_DIRECT_SURFACE_FILTER_CANDIDATE=1")
-    add_test(NAME test_simd_accel_compact_surface_filter_state_oracle
-            COMMAND $<TARGET_FILE:test_simd_accel>)
-    set_tests_properties(test_simd_accel_compact_surface_filter_state_oracle PROPERTIES
-            LABELS "integration_simd;runtime_simd"
+    add_test(NAME test_fallback_accel_compact_surface_filter_state_oracle
+            COMMAND $<TARGET_FILE:test_fallback_accel>)
+    set_tests_properties(test_fallback_accel_compact_surface_filter_state_oracle PROPERTIES
+            LABELS "integration_fallback;runtime_fallback"
             ENVIRONMENT "LUISA_SIMD_DISABLE_COMPACT_SURFACE_FILTER_STATE=1")
-    add_test(NAME test_simd_accel_output_only_empty_surface_filter_oracle
-            COMMAND $<TARGET_FILE:test_simd_accel>)
-    set_tests_properties(test_simd_accel_output_only_empty_surface_filter_oracle PROPERTIES
-            LABELS "integration_simd;runtime_simd"
+    add_test(NAME test_fallback_accel_output_only_empty_surface_filter_oracle
+            COMMAND $<TARGET_FILE:test_fallback_accel>)
+    set_tests_properties(test_fallback_accel_output_only_empty_surface_filter_oracle PROPERTIES
+            LABELS "integration_fallback;runtime_fallback"
             ENVIRONMENT "LUISA_SIMD_DISABLE_OUTPUT_ONLY_EMPTY_SURFACE_FILTER=1")
-    add_test(NAME test_simd_accel_w16_sparse_empty_packet_oracle
-            COMMAND $<TARGET_FILE:test_simd_accel>)
-    set_tests_properties(test_simd_accel_w16_sparse_empty_packet_oracle PROPERTIES
-            LABELS "integration_simd;runtime_simd"
+    add_test(NAME test_fallback_accel_w16_sparse_empty_packet_oracle
+            COMMAND $<TARGET_FILE:test_fallback_accel>)
+    set_tests_properties(test_fallback_accel_w16_sparse_empty_packet_oracle PROPERTIES
+            LABELS "integration_fallback;runtime_fallback"
             ENVIRONMENT "LUISA_SIMD_DISABLE_W16_SPARSE_EMPTY_SURFACE_FILTER_PACKET_NARROWING=1")
-    add_test(NAME test_simd_accel_w16_sparse_direct_output_packet_oracle
-            COMMAND $<TARGET_FILE:test_simd_accel>)
-    set_tests_properties(test_simd_accel_w16_sparse_direct_output_packet_oracle PROPERTIES
-            LABELS "integration_simd;runtime_simd"
-            ENVIRONMENT "LUISA_SIMD_WARP_WIDTH=16;LUISA_SIMD_DISABLE_W16_SPARSE_DIRECT_OUTPUT_SURFACE_FILTER_PACKET_NARROWING=1")
-    add_test(NAME test_simd_accel_direct_output_surface_filter_oracle
-            COMMAND $<TARGET_FILE:test_simd_accel>)
-    set_tests_properties(test_simd_accel_direct_output_surface_filter_oracle PROPERTIES
-            LABELS "integration_simd;runtime_simd"
+    add_test(NAME test_fallback_accel_w16_sparse_direct_output_packet_oracle
+            COMMAND $<TARGET_FILE:test_fallback_accel>)
+    set_tests_properties(test_fallback_accel_w16_sparse_direct_output_packet_oracle PROPERTIES
+            LABELS "integration_fallback;runtime_fallback"
+            ENVIRONMENT "LUISA_FALLBACK_WARP_WIDTH=16;LUISA_SIMD_DISABLE_W16_SPARSE_DIRECT_OUTPUT_SURFACE_FILTER_PACKET_NARROWING=1")
+    add_test(NAME test_fallback_accel_direct_output_surface_filter_oracle
+            COMMAND $<TARGET_FILE:test_fallback_accel>)
+    set_tests_properties(test_fallback_accel_direct_output_surface_filter_oracle PROPERTIES
+            LABELS "integration_fallback;runtime_fallback"
             ENVIRONMENT "LUISA_SIMD_DISABLE_DIRECT_OUTPUT_SURFACE_FILTER=1")
 
-    foreach (_simd_runtime_test IN ITEMS
+    foreach (_fallback_runtime_test IN ITEMS
             test_buffer
             test_buffer_view
             test_buffer_io
-            test_host_transfer_ordering
             test_texture_io
             test_direct_texture_sampling
             test_accel_build_modes
@@ -2529,35 +2475,73 @@ if (TARGET luisa-compute-backend-simd)
             test_warp
             test_warp_prefix_scan
             test_warp_sparse_collectives)
-        add_dependencies(${_simd_runtime_test}
-                luisa-compute-backend-simd)
-        add_test(NAME simd_${_simd_runtime_test}
-                COMMAND $<TARGET_FILE:${_simd_runtime_test}> simd)
-        set_tests_properties(simd_${_simd_runtime_test} PROPERTIES
-                LABELS "integration_simd;runtime_simd")
+        add_dependencies(${_fallback_runtime_test}
+                luisa-compute-backend-fallback)
+        add_test(NAME fallback_${_fallback_runtime_test}
+                COMMAND $<TARGET_FILE:${_fallback_runtime_test}> fallback)
+        set_tests_properties(fallback_${_fallback_runtime_test} PROPERTIES
+                LABELS "integration_fallback;runtime_fallback"
+                TIMEOUT 240)
     endforeach ()
-    foreach (_simd_shared_width IN ITEMS 1 2 4 16)
-        foreach (_simd_shared_test IN ITEMS
+    foreach (_fallback_shared_width IN ITEMS 1 2 4 16)
+        foreach (_fallback_shared_test IN ITEMS
                 test_shared_mem
                 test_shared_memory
                 test_softmax)
             add_test(
-                    NAME simd_${_simd_shared_test}_w${_simd_shared_width}
-                    COMMAND $<TARGET_FILE:${_simd_shared_test}> simd)
+                    NAME fallback_${_fallback_shared_test}_w${_fallback_shared_width}
+                    COMMAND $<TARGET_FILE:${_fallback_shared_test}> fallback)
             set_tests_properties(
-                    simd_${_simd_shared_test}_w${_simd_shared_width}
+                    fallback_${_fallback_shared_test}_w${_fallback_shared_width}
                     PROPERTIES
-                    LABELS "integration_simd;runtime_simd"
+                    LABELS "integration_fallback;runtime_fallback"
+                    TIMEOUT 240
                     ENVIRONMENT
-                    "LUISA_SIMD_WARP_WIDTH=${_simd_shared_width}")
+                    "LUISA_FALLBACK_WARP_WIDTH=${_fallback_shared_width}")
         endforeach ()
     endforeach ()
     add_dependencies(test_bindless_mip
-            luisa-compute-backend-simd)
-    add_test(NAME simd_test_bindless_mip
-            COMMAND $<TARGET_FILE:test_bindless_mip> simd)
-    set_tests_properties(simd_test_bindless_mip PROPERTIES
-            LABELS "integration_simd;runtime_simd")
+            luisa-compute-backend-fallback)
+    add_test(NAME fallback_test_bindless_mip
+            COMMAND $<TARGET_FILE:test_bindless_mip> fallback)
+    set_tests_properties(fallback_test_bindless_mip PROPERTIES
+            LABELS "integration_fallback;runtime_fallback"
+            TIMEOUT 120)
+    # Fallback-only feature ports: AOT compile_only/load_shader, pinned memory and
+    # BC6H/BC7 texture compression must stay covered by the CPU conformance run.
+    foreach (_fallback_feature_runner IN ITEMS
+            test_aot
+            test_pinned_mem
+            test_texture_compress)
+        add_dependencies(${_fallback_feature_runner} luisa-compute-backend-fallback)
+        add_test(NAME fallback_${_fallback_feature_runner}
+                COMMAND $<TARGET_FILE:${_fallback_feature_runner}> fallback)
+        set_tests_properties(fallback_${_fallback_feature_runner} PROPERTIES
+                LABELS "integration_fallback;runtime_fallback"
+                TIMEOUT 300)
+    endforeach ()
+    # Mesh build knobs: direct-static-mesh deferral and SBVH quality must
+    # produce identical traversal results when toggled.
+    foreach (_mesh_knob_case IN ITEMS direct_off sbvh_off)
+        add_test(NAME fallback_test_accel_build_modes_${_mesh_knob_case}
+                COMMAND $<TARGET_FILE:test_accel_build_modes> fallback)
+        if (_mesh_knob_case STREQUAL "direct_off")
+            set(_mesh_knob_env "LUISA_FALLBACK_DIRECT_STATIC_MESH=0")
+        else ()
+            set(_mesh_knob_env "LUISA_FALLBACK_MESH_SBVH=0")
+        endif ()
+        set_tests_properties(fallback_test_accel_build_modes_${_mesh_knob_case} PROPERTIES
+                LABELS "integration_fallback;runtime_fallback"
+                TIMEOUT 240
+                ENVIRONMENT "${_mesh_knob_env}")
+    endforeach ()
+    # One explicit legacy-environment check keeps the deprecated SIMD spelling alive.
+    add_test(NAME fallback_legacy_simd_warp_width_env
+            COMMAND $<TARGET_FILE:test_fallback_runtime_widths>)
+    set_tests_properties(fallback_legacy_simd_warp_width_env PROPERTIES
+            LABELS "integration_fallback;runtime_fallback"
+            ENVIRONMENT "LUISA_SIMD_WARP_WIDTH=4"
+            TIMEOUT 180)
 endif ()
 
 luisa_compute_add_test(test_coro_shared_callable unit/coro/test_coro_shared_callable.cpp)
@@ -2602,7 +2586,7 @@ target_include_directories(test_photon_mapping_plan PRIVATE integration/common)
 # --- unit/osl: OSL (.oso) -> Luisa XIR translator tests (official OSL testsuite categories) ---
 if (TARGET luisa-compute-osl AND TARGET luisa-compute-xir)
     set(_osl_test_default_backend "")
-    foreach (_b IN ITEMS fallback simd dx vk metal cuda hip)
+    foreach (_b IN ITEMS fallback dx vk metal cuda hip)
         if (TARGET luisa-compute-backend-${_b})
             set(_osl_test_default_backend "${_b}")
             break()

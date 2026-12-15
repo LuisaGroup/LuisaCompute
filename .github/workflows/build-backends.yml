@@ -9,10 +9,6 @@ on:
         description: Build and test the fallback CPU backend
         type: boolean
         default: true
-      simd:
-        description: Build and test the SIMD CPU backend
-        type: boolean
-        default: true
       hip:
         description: Build HIP and its LLVM AMDGPU codegen
         type: boolean
@@ -43,7 +39,7 @@ concurrency:
 
 jobs:
   llvm-cpu:
-    name: CPU / LLVM ${{ matrix.llvm }} / fallback + SIMD
+    name: CPU / LLVM ${{ matrix.llvm }} / fallback
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -70,7 +66,6 @@ jobs:
         env:
           LLVM_VERSION: ${{ matrix.llvm }}
           ENABLE_FALLBACK: ${{ github.event_name != 'workflow_dispatch' || inputs.fallback }}
-          ENABLE_SIMD: ${{ github.event_name != 'workflow_dispatch' || inputs.simd }}
         run: |
           set -euo pipefail
           cmake -S . -B build -G Ninja \
@@ -79,7 +74,6 @@ jobs:
             -DCMAKE_CXX_COMPILER="clang++-$LLVM_VERSION" \
             -DLLVM_DIR="/usr/lib/llvm-$LLVM_VERSION/lib/cmake/llvm" \
             -DLUISA_COMPUTE_ENABLE_FALLBACK="$ENABLE_FALLBACK" \
-            -DLUISA_COMPUTE_ENABLE_SIMD="$ENABLE_SIMD" \
             -DLUISA_COMPUTE_ENABLE_HIP=OFF -DLUISA_COMPUTE_ENABLE_CUDA=OFF \
             -DLUISA_COMPUTE_ENABLE_DX=OFF -DLUISA_COMPUTE_ENABLE_METAL=OFF \
             -DLUISA_COMPUTE_ENABLE_VULKAN=OFF -DLUISA_COMPUTE_ENABLE_GUI=OFF \
@@ -92,15 +86,23 @@ jobs:
         run: |
           set -euo pipefail
           ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 \
-            -L '^(unit_core|unit_xir|unit_fallback|unit_simd|unit_llvm)$' \
+            -L '^(unit_core|unit_xir|unit_fallback|unit_llvm)$' \
             --output-junit cpu-tests.xml 2>&1 | tee cpu-tests.log
-      - name: Run SIMD width and inactive-lane numerical regression
-        if: github.event_name != 'workflow_dispatch' || inputs.simd
+      - name: Run fallback width and inactive-lane numerical regression
+        if: github.event_name != 'workflow_dispatch' || inputs.fallback
         run: |
           set -euo pipefail
-          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 \
-            -R '^test_simd_runtime_widths$' --output-junit simd-width-tests.xml \
-            2>&1 | tee simd-width-tests.log
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 180 \
+            -R '^test_fallback_runtime_widths$' --output-junit fallback-width-tests.xml \
+            2>&1 | tee fallback-width-tests.log
+      - name: Run full fallback runtime conformance
+        if: matrix.llvm == 21 && (github.event_name != 'workflow_dispatch' || inputs.fallback)
+        run: |
+          set -euo pipefail
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 240 \
+            -L '^(integration_fallback|runtime_fallback)$' \
+            --output-junit fallback-runtime-tests.xml \
+            2>&1 | tee fallback-runtime-tests.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -109,7 +111,8 @@ jobs:
             *.log
             build/CMakeCache.txt
             build/cpu-tests.xml
-            build/simd-width-tests.xml
+            build/fallback-width-tests.xml
+            build/fallback-runtime-tests.xml
             build/Testing/Temporary/
 
   windows-backends:
@@ -151,7 +154,6 @@ jobs:
       - name: Configure, fully build, then test
         env:
           ENABLE_FALLBACK: ${{ inputs.fallback }}
-          ENABLE_SIMD: ${{ inputs.simd }}
           ENABLE_HIP: ${{ inputs.hip }}
           ENABLE_VULKAN: ${{ inputs.vulkan }}
           ENABLE_DX: ${{ inputs.dx }}
@@ -160,7 +162,6 @@ jobs:
         run: |
           ./scripts/ci/build-windows-backends.ps1 `
             -Fallback ([bool]::Parse($env:ENABLE_FALLBACK)) `
-            -Simd ([bool]::Parse($env:ENABLE_SIMD)) `
             -Hip ([bool]::Parse($env:ENABLE_HIP)) `
             -Vulkan ([bool]::Parse($env:ENABLE_VULKAN)) `
             -Dx ([bool]::Parse($env:ENABLE_DX)) `

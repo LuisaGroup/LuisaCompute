@@ -183,7 +183,7 @@ class LlmBenchmarkTests(unittest.TestCase):
             for pv in ("mma", "reduce"):
                 args = parse_arguments(common + ["--attention-qk", qk, "--attention-pv", pv])
                 inherited = {"LUISA_TILE_BENCH_ATTENTION_QK": "stale-qk", "LUISA_TILE_BENCH_ATTENTION_PV": "stale-pv",
-                             "LUISA_TILE_BENCH_UNRELATED": "stale", "LUISA_SIMD_WARP_WIDTH": "64"}
+                             "LUISA_TILE_BENCH_UNRELATED": "stale", "LUISA_FALLBACK_WARP_WIDTH": "64"}
                 with self.subTest(qk=qk, pv=pv), patch.dict(os.environ, inherited, clear=True):
                     removed = configure_probe_environment(args)
                     self.assertEqual(removed, inherited)
@@ -193,28 +193,28 @@ class LlmBenchmarkTests(unittest.TestCase):
                         else:
                             self.assertEqual(os.environ[key], mode)
                     self.assertNotIn("LUISA_TILE_BENCH_UNRELATED", os.environ)
-                    self.assertEqual(os.environ["LUISA_SIMD_WARP_WIDTH"], "8")
+                    self.assertEqual(os.environ["LUISA_FALLBACK_WARP_WIDTH"], "8")
 
     def test_xir_attention_probe_backend_and_metadata(self):
         common = ["--native", "unused", "--build-dir", "unused", "--output", "unused",
                   "--case", "attention:1,2,1,1,3,4,5", "--attention-qk", "reduce", "--attention-pv", "reduce"]
         dims = (1, 2, 1, 1, 3, 4, 5)
         inputs, output = shapes_for("attention", dims)
-        for backend, runtime in (("cpu", "simd"), ("metal4", "metal4")):
+        for backend, runtime in (("cpu", "fallback"), ("metal4", "metal4")):
             args = parse_arguments(common + ["--backend", backend])
             with patch.dict(os.environ, clear=True):
                 configure_probe_environment(args)
                 self.assertEqual(os.environ["LUISA_TILE_BENCH_XIR_BACKEND"], runtime)
                 self.assertEqual(os.environ["LUISA_TILE_BENCH_ATTENTION_QK"], "reduce")
                 self.assertEqual(os.environ["LUISA_TILE_BENCH_ATTENTION_PV"], "reduce")
-            row = dict(implementation="tile_xir_" + runtime, backend=backend, precision="fp32", fast_math=False,
+                row = dict(implementation="tile_xir_simd" if backend == "cpu" else "tile_xir_" + runtime, backend=backend, precision="fp32", fast_math=False,
                        relaxed_precision=False, runtime="luisa", timing="synchronized_host_wall",
                        batch_policy="one_runtime_command_list_per_batch", operation="attention", dimensions=list(dims),
                        attention_qk="reduce", attention_pv="reduce", attention_block=[1, 3],
                        input_shapes=[list(s) for s in inputs], output_shape=list(output),
                        correctness=dict(checks=2, elements_per_check=10, guard_elements_per_check=34, atol=5e-5, rtol=5e-5),
                        repetitions=10, throughput_us=[1., 2.], latency_us=[3., 4.])
-            check_metadata(row, backend, "attention", dims, (1, 3), 2, attention_qk="reduce", attention_pv="reduce")
+                check_metadata(row, backend, "attention", dims, (1, 3), 2, attention_qk="reduce", attention_pv="reduce")
             del row["attention_pv"]
             with self.assertRaises(ValueError):
                 check_metadata(row, backend, "attention", dims, (1, 3), 2, attention_qk="reduce", attention_pv="reduce")

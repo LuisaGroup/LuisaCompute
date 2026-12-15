@@ -17,7 +17,7 @@ optional TIRx bridge is enabled, Metal privately links it as a second compiler
 route; without that build option, requesting TIRx fails explicitly.
 
 ```{figure} ../../../_static/tile/xir-planning-pipeline.svg
-:alt: TileIR reaches the SIMD backend through XIR, while native Metal MPP and TIRx remain independent compiler routes behind the same Runtime factory.
+:alt: TileIR reaches the fallback CPU backend through XIR, while native Metal MPP and TIRx remain independent compiler routes behind the same Runtime factory.
 :width: 100%
 
 The bridge owns representation, the backend owns machine compilation, and
@@ -56,24 +56,25 @@ the physical target, noalias/range contract and capability checks. Conflicting
 thread constraints are errors, not hints. The existing bridge `compile()` and
 TVM-runtime tests/benchmarks remain intact.
 
-## XIR bridge and SIMD CPU realization
+## XIR bridge and fallback CPU realization
 
 The bridge belongs to `include/luisa/tile/bridge/xir` and
-`src/tile/bridge/xir`, alongside `tirx`, not inside the SIMD backend.
+`src/tile/bridge/xir`, alongside `tirx`, not inside the `fallback` backend.
 `bridge::xir::lower()` returns an owned, verified XIR Module and its kernel,
 dispatch extent and typed argument ABI. It directly builds mutable XIR
 instructions, def-use chains, basic blocks and PHIs. It neither emits a
 serialization format nor reconstructs an AST. The bridge links TileIR and
-XIR; it does not depend on SIMD, LLVM, TVM or Runtime.
+XIR; it does not depend on the `fallback` backend, LLVM, TVM or Runtime.
 
-`SIMDDevice::create_tile_kernel()` privately consumes that result, calls the
-existing XIR-to-Schedule-to-LLVM/ORC compiler, and creates an ordinary
-`SIMDShader`. Buffers, view offsets, worker pools, command lists and resource
+`FallbackDevice::create_tile_kernel()` privately consumes that result, calls
+the XIR-to-Schedule-to-LLVM/ORC packet compiler, and creates an ordinary
+`FallbackShader`. Buffers, view offsets, worker pools, command lists and resource
 lifetimes use the existing Luisa Runtime. `Lowering::NATIVE` selects this
-route on a `simd` device. Requesting TIRx on that factory currently fails
-explicitly; the standalone TIRx CPU compiler/runtime remains the independent
-comparison route. This first integration is CMake-only, like the existing
-SIMD backend and XIR targets; it does not add incomplete XMake substitutes.
+route on a `fallback` device (or the one-release `simd` alias). Requesting TIRx
+on that factory currently fails explicitly; the standalone TIRx CPU
+compiler/runtime remains the independent comparison route. The bridge and the
+`fallback` backend build in both CMake (`luisa::tile-xir`) and xmake (`lc-tile`
++ `lc-backend-fallback`).
 
 The backend first calls `bridge::xir::plan()` to choose root axis order and
 workers per block. It then passes the exact selected map to the lowerer.
@@ -92,8 +93,8 @@ Root parallel domain D
       Tile element e: one scalar XIR SSA value per worker
       buffer address = flatten_buffer(origin(execution coordinate) + e)
 
-SIMD Schedule packs W independent workers into native vector operations.
-It does not equate a Tile's memory dimensions with hardware lanes.
+The fallback packet Schedule packs W independent workers into native vector
+operations. It does not equate a Tile's memory dimensions with hardware lanes.
 ```
 
 This realizes compact row-major, statically shaped buffer arguments, with
@@ -450,7 +451,7 @@ All existing CPU and Metal TIRx tests remain registered.
 CPU-specific regressions also inspect generated LLVM. They require one shared
 TIRx `exp` operation after structural export, exact provider symbols/counts,
 correct automatic-root launch decisions, and full numerical output for a
-ragged three-row exp-plus-reduction kernel. The automatic SIMD suite exercises
+ragged three-row exp-plus-reduction kernel. The automatic fallback packet suite exercises
 proved full packs and unchanged slow tails, including lane-dependent statement
 stores. An explicit Accelerate request on Metal must fail with a target
 diagnostic.

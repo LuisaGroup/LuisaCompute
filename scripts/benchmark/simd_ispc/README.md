@@ -1,6 +1,7 @@
-# Standalone SIMD/ISPC comparisons
+# Standalone CPU (fallback)/ISPC comparisons
 
-This directory contains opt-in performance controls for the SIMD CPU backend.
+This directory contains opt-in performance controls for the unified `fallback`
+CPU backend (the former SIMD packet backend merged into `fallback`).
 It is deliberately outside the project CMake graph and CTest suite. The driver
 requires explicit paths to an existing LuisaCompute build and an ISPC compiler,
 creates every ISPC object and host launcher in a temporary directory, validates
@@ -30,7 +31,7 @@ Example:
 
 ```bash
 python3 scripts/benchmark/simd_ispc/run.py \
-  --build-dir build-simd-fast \
+  --build-dir build-cpu \
   --ispc /path/to/ispc \
   --cpu znver5 \
   --workers 16 \

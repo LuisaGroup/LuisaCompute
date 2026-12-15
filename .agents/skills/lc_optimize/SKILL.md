@@ -65,7 +65,7 @@ Each lane receives the exclusive prefix of all *preceding active* lanes. The fir
 
 | DSL Call | Description |
 |---|---|
-| `set_warp_size(uint8_t)` | Asserted by `luisa_compute_validate_warp_size` (`src/dsl/builtin.cpp:10`): must be `1`, `2`, or a power of two in `[4, 128]` — i.e. one of 1, 2, 4, 8, 16, 32, 64, 128. Call *inside* kernel lambda before compilation; it sets `Function::allowed_warp_size()`, an **exact** width requirement the backend can refuse (CUDA and both Metal backends `LUISA_ERROR` on anything but 32, the CPU fallback on anything but 1, the SIMD backend on anything but its configured width, and Vulkan errors if subgroup-size control is unavailable or out of `[minSubgroupSize, maxSubgroupSize]`). |
+| `set_warp_size(uint8_t)` | Asserted by `luisa_compute_validate_warp_size` (`src/dsl/builtin.cpp:10`): must be `1`, `2`, or a power of two in `[4, 128]` — i.e. one of 1, 2, 4, 8, 16, 32, 64, 128. Call *inside* kernel lambda before compilation; it sets `Function::allowed_warp_size()`, an **exact** width requirement the backend can refuse (CUDA and both Metal backends `LUISA_ERROR` on anything but 32, the unified `fallback` CPU backend on anything other than 1 or its configured device width (width 8 by default on x86-64, 1 on AArch64), and Vulkan errors if subgroup-size control is unavailable or out of `[minSubgroupSize, maxSubgroupSize]`). |
 | `sync_block()` | Full block barrier. All threads in the block must reach it (`CallOp::SYNCHRONIZE_BLOCK`). |
 
 **Critical rule:** Warp operations only communicate within the *same warp*. No `sync_block()` is needed for warp collectives — they are guaranteed to complete within the warp without barriers.
@@ -663,8 +663,7 @@ Every backend implements `DeviceInterface::compute_warp_size()` (`include/luisa/
 | Vulkan | subgroup | `VkPhysicalDeviceSubgroupProperties.subgroupSize` | `src/backends/vk/device.cpp:617`; a pinned size becomes `requiredSubgroupSize` and errors if subgroup-size control is unavailable (`src/backends/vk/compute_shader.cpp:69-85`) |
 | DirectX | wave | D3D12 `WaveLaneCountMax` (`feature_check.wave_lane_count_max()`) | `src/backends/dx/DXApi/LCDevice.cpp:935` → `src/backends/dx/DXRuntime/Device.cpp:442`, `src/backends/dx/Resource/FeatureCheck.cpp:44` — note this is the **maximum** wave width the device supports, not the width a given dispatch uses; pin with `set_warp_size`, which emits `[WaveSize(n)]` and raises the target to shader model 6.6 (`src/backends/common/hlsl/codegen_utils/entry_points.cpp:819`, `src/backends/dx/DXApi/LCDevice.cpp:417`) |
 | Metal / Metal4 | SIMD-group | `[MTLDevice threadExecutionWidth]` | `src/backends/metal/metal_device.cpp:210`, `src/backends/metal4/metal_device.cpp:373`; both reject a pinned size other than 32 (`metal_device.cpp:391`, `metal4/metal_device.cpp:568`) |
-| SIMD (CPU) | configured lane width | device-created `_warp_width` | `src/backends/simd/runtime/simd_device.cpp:181`; a mismatching `set_warp_size` errors (`src/backends/simd/runtime/simd_shader.cpp:297`) |
-| Fallback (CPU) | — | `return 1;` | `src/backends/fallback/fallback_device.cpp:142`; warp collectives degenerate to one lane |
+| Fallback (CPU) | configured packet width (default 8 on x86-64, 1 on AArch64) | device-created `_warp_width` | `src/backends/fallback/fallback_device.cpp`; `set_warp_size(1)` compiles at W1 on any device width, while any other mismatching `set_warp_size` errors (`src/backends/fallback/fallback_shader.cpp`) |
 
 Never hardcode a width. Query `device.compute_warp_size()` on the host and `warp_lane_count()` on the device (it lowers to the *hardware* lane count: `WaveGetLaneCount()` in HLSL, `spv::BuiltIn::SubgroupSize` in SPIR-V, CUDA's `warpSize` — `src/backends/common/hlsl/codegen_utils/variable.cpp:72`, `src/backends/common/spirv/spirv_codegen/emit.cpp:647`, `src/backends/cuda/cuda_builtin/cuda_device_resource.h:2691`). `set_warp_size(n)` is a *request* the backend can reject, not a guarantee.
 
@@ -966,7 +965,7 @@ Before adding a transformation of your own, check whether an existing XIR pass a
 | Recipe below | Real XIR pass / analysis | Test coverage |
 |---|---|---|
 | 10.2 defer stores | `dead_store_elimination`, `local_store_forward`, `defer_local_aggregate_load` | `src/tests/unit/xir/test_xir_pass_defer_local_aggregate_load.cpp` |
-| 10.3 guard/branch hoisting | `loop_unswitch` (invariant-condition cloning; `include/luisa/xir/passes/loop_unswitch.h`) | `src/tests/unit/xir/test_xir_passes.cpp` (also `src/tests/unit/simd/test_llvm_schedule_codegen.cpp`) |
+| 10.3 guard/branch hoisting | `loop_unswitch` (invariant-condition cloning; `include/luisa/xir/passes/loop_unswitch.h`) | `src/tests/unit/xir/test_xir_passes.cpp` (also `src/tests/unit/fallback/test_fallback_llvm_schedule_codegen.cpp`) |
 | 10.4 batched loads/stores | `slp_vectorization`, `fuse_consecutive_buffer_reads` | `src/tests/unit/runtime/test_dsl_slp_vectorization.cpp`, `test_dsl_fuse_buffer_reads.cpp` |
 | 10.6 address strength reduction | `indvar_simplify` ("Strength reduction is plain-CFG-only", `include/luisa/xir/passes/indvar_simplify.h`) | `src/tests/unit/runtime/test_dsl_indvar_strength_reduce.cpp`, `src/tests/unit/xir/test_xir_pass_indvar_simplify.cpp` |
 | 10.7 / hoisting & const-folding | `licm`, `early_cse`, `sccp`, `const_fold` | `src/tests/unit/xir/test_xir_pass_licm.cpp`, `test_xir_pass_early_cse.cpp`, `test_xir_pass_sccp.cpp` |

@@ -130,11 +130,11 @@ The fast implementation resides in:
 These bodies set only LLVM's contraction permission. NaN, infinity, signed
 zero, subnormal, and domain repair are explicit IR operations. The exact
 behavior and numerical envelopes are normative in
-[`../simd/SIMD_NATIVE_EXECUTION_CONTRACT.md`](../simd/SIMD_NATIVE_EXECUTION_CONTRACT.md).
+[`../fallback/CPU_BACKEND_NATIVE_CONTRACT.md`](../fallback/CPU_BACKEND_NATIVE_CONTRACT.md).
 
 ## Validation record
 
-`test_simd_llvm_native_math` builds precise and fast providers together for
+`test_fallback_llvm_native_math` builds precise and fast providers together for
 W2/W3/W4/W8/W16. For each operation and width it checks fixed special values
 and boundaries, 8,192 deterministic raw f32 bit patterns, 8,192 values focused
 on the mathematical domain, and 4,096 values focused on range-reduction and

@@ -54,7 +54,7 @@ void run(Device &device, test::tile_rank::Case fixture, bool tirx) {
 
 int main(int argc, char *argv[]) {
     boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));
-    LUISA_ASSERT(argc >= 2 && (string_view{argv[1]} == "simd" || string_view{argv[1]} == "metal4" || string_view{argv[1]} == "metal"),
+    LUISA_ASSERT(argc >= 2 && (string_view{argv[1]} == "fallback" || string_view{argv[1]} == "simd" || string_view{argv[1]} == "metal4" || string_view{argv[1]} == "metal"),
                  "Usage: test_tile_xir_ranking <simd|metal4|metal> (metal explicitly uses TIRx)");
     auto [context, device] = test::create_device(argc, argv);
     auto tirx = string_view{argv[1]} == "metal";

@@ -12,9 +12,9 @@
 | [planner.cpp:137](bridge/xir/planner.cpp#L137), `read_work/measure` | 旧 local1/common-axis 的 materialized read、snapshot、carry 也使用同一 gather prior，不能只修 program-team 一侧。 |
 | [lower.cpp:180](bridge/xir/lower.cpp#L180), `_storage_index` | 已保留相同 traversal 的 slot、cyclic uniform quotient；这些真实 realization 事实尚未进入成本特征。 |
 | [lower.cpp:612](bridge/xir/lower.cpp#L612), `_read` | owner-local 读与 guarded source-owner load → reconverge → `WARP_READ_LANE` 是不同的路径。 |
-| [emitter_memory.cpp:146](../backends/simd/llvm/llvm_schedule_emitter_memory.cpp#L146), `_find_interleaved_private_arrays` | 闭合 typed 地址树才可 interleave；uniform slot 才能进一步生成连续向量访问。 |
-| [emitter_memory.cpp:251](../backends/simd/llvm/llvm_schedule_emitter_memory.cpp#L251), `_local_load/_local_store` | 连续读为 vector load + mask；连续写为 preserve-load + select + vector store，不是单次 store。否则仍为 masked gather/scatter。 |
-| [emitter_collectives.cpp:175](../backends/simd/llvm/llvm_schedule_emitter_collectives.cpp#L175), `WARP_READ_LANE` | 同 cohort 的 source index 可以取标量再 splat；不能跨 collective epoch 复用该 uniform 事实。 |
+| [emitter_memory.cpp:146](../backends/fallback/llvm/llvm_schedule_emitter_memory.cpp#L146), `_find_interleaved_private_arrays` | 闭合 typed 地址树才可 interleave；uniform slot 才能进一步生成连续向量访问。 |
+| [emitter_memory.cpp:251](../backends/fallback/llvm/llvm_schedule_emitter_memory.cpp#L251), `_local_load/_local_store` | 连续读为 vector load + mask；连续写为 preserve-load + select + vector store，不是单次 store。否则仍为 masked gather/scatter。 |
+| [emitter_collectives.cpp:175](../backends/fallback/llvm/llvm_schedule_emitter_collectives.cpp#L175), `WARP_READ_LANE` | 同 cohort 的 source index 可以取标量再 splat；不能跨 collective epoch 复用该 uniform 事实。 |
 
 CPU 的私有 interleaved 存储是 `(slot * W + lane) * sizeof(T)`。
 即使只有一个 owner active，当前连续读仍读取 W 个存储元素；不能按一个标量字节数计价。
@@ -60,7 +60,7 @@ Schedule 当前只把 warp-uniform index，或 GEP 与 load/store 同 block 的 
 LLVM 后续 CSE、scalarization、寄存器分配仍可改变最终机器指令，不宣称这些事件就是机器指令数。
 
 后端接口只需新增保守默认的 private-realization capability 描述（可 interleave 的标量类型、cohort-private 与 uniform-read-lane 能力、masked-store 实现），与本次 compile flags 一致。
-SIMD 在 [SIMDTileTargetInfo](../backends/simd/runtime/simd_tile.cpp#L26) 提供它；泛型/Metal 默认不采用 CPU 假设。
+SIMD 在 [FallbackTileTargetInfo](../backends/fallback/runtime/simd_tile.cpp#L26) 提供它；泛型/Metal 默认不采用 CPU 假设。
 现有 `ExecutionCostPolicy::evaluate()` 接收新特征后即可覆盖权重，不需要新 solver 或 kernel-name 分支。
 
 实施文件：公开 `planner.h`、内部 access-plan header、`planner.cpp` 两条测量路径、`lower.cpp`，必要时 `resources.h` 接入同一分配描述，以及 SIMD target info；测试落在已有 target-info / SIMD codegen suites。

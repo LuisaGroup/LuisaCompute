@@ -115,7 +115,7 @@ struct SpatialAxis {
     grain = std::min(grain, blocks);
     auto tasks = ceil_div(blocks, grain);
     auto workers = std::min<uint64_t>(tasks, target.worker_count);
-    // SIMDThreadPool executes one whole-range callback on the caller when
+    // FallbackThreadPool executes one whole-range callback on the caller when
     // only one worker can run, regardless of the requested subdivision.
     if (workers == 1u) {
         return {work.arithmetic_per_packet, work.memory_per_packet, packets, blocks, 1u, 1u,

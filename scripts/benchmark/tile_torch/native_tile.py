@@ -28,7 +28,7 @@ ROOT = HERE.parents[2]
 LLVM = Path('/opt/homebrew/opt/llvm@21/bin')
 ALLOWED_IMPORTS = {'_memcpy', '_memset', '_bzero', '___chkstk_darwin'}
 HELPER_SOURCE = HERE / 'native_tile_replay.cpp'
-ABI_HEADER = ROOT / 'src/backends/simd/llvm/llvm_schedule_codegen.h'
+ABI_HEADER = ROOT / 'src/backends/fallback/llvm/llvm_schedule_codegen.h'
 
 
 def sha(path):
@@ -172,7 +172,7 @@ def prepare(args):
                                   (objects[0], 'kernel.o'), (args.log, 'capture.log'), (HELPER_SOURCE, 'native_tile_replay.cpp'),
                                   (Path(__file__), 'native_tile.py')):
             shutil.copy2(source_file, directory / name)
-        header = directory / 'backends/simd/llvm/llvm_schedule_codegen.h'
+        header = directory / 'backends/fallback/llvm/llvm_schedule_codegen.h'
         header.parent.mkdir(parents=True)
         shutil.copy2(ABI_HEADER, header)
         llvm = args.llvm.resolve(strict=True)
@@ -241,7 +241,7 @@ def replay(args):
         for key in ('input_files', 'output_elements', 'atol', 'rtol'):
             if entries[0][key] != entries[1][key]:
                 raise ValueError('validation contract differs: ' + key)
-        for relative in [*entries[0]['input_files'], 'expected.f64', 'native_tile_replay.cpp', 'backends/simd/llvm/llvm_schedule_codegen.h']:
+        for relative in [*entries[0]['input_files'], 'expected.f64', 'native_tile_replay.cpp', 'backends/fallback/llvm/llvm_schedule_codegen.h']:
             if entries[0]['files'][relative] != entries[1]['files'][relative]:
                 raise ValueError('input/oracle/helper ABI differs: ' + relative)
         p, u32, size, d = c.c_void_p, c.c_uint32, c.c_size_t, c.c_double

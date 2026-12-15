@@ -643,8 +643,8 @@ test_proj("benchmark_refcount_pool", "benchmark/benchmark_refcount_pool.cpp")
 if has_config("lc_vk_cuda_interop") and has_config("lc_cuda_backend") and has_config("lc_vk_backend") then
  test_proj("benchmark_cuda_vs_vk_cuda_reorder", "benchmark/benchmark_cuda_vs_vk_cuda_reorder.cpp")
 end
--- Backend selection is explicit at runtime. xmake does not build the SIMD or
--- Metal4 plugins yet; no dependency on their CMake-only target names is added.
+-- Backend selection is explicit at runtime. xmake does not build the Metal4
+-- plugin yet; no dependency on its CMake-only target name is added.
 test_proj("test_tile_xir_ranking", "unit/tile/bridge/test_xir_ranking.cpp", false, function()
     add_deps("lc-tile")
 end)
@@ -677,7 +677,7 @@ end
 test_proj("benchmark_tile_workloads", "benchmark/benchmark_tile_workloads.cpp", false, function()
     add_deps("lc-tile")
     -- CUDA timing needs the CMake driver-linked build; otherwise CUDA
-    -- measurement reports unsupported. SIMD retains host-wall timing.
+    -- measurement reports unsupported. The CPU backend retains host-wall timing.
 end)
 test_proj("test_tile_primitives", "unit/tile/test_tile_primitives.cpp", false, function()
     add_deps("lc-tile")
@@ -811,7 +811,7 @@ test_proj("test_batch_readback", "unit/runtime/test_batch_readback.cpp")
 test_proj("test_resource_ref_count", "unit/runtime/test_resource_ref_count.cpp")
 if has_config("lc_fallback_backend") then
     test_proj("test_fallback_shader_cache", "unit/runtime/test_fallback_shader_cache.cpp")
-    test_proj("test_fallback_coro_allocation", "unit/runtime/test_fallback_coro_allocation.cpp")
+    test_proj("test_fallback_simd_alias", "unit/runtime/test_fallback_simd_alias.cpp")
 end
 test_proj("test_out_of_range", "unit/runtime/test_out_of_range.cpp")
 test_proj("test_buffer_view", "unit/runtime/test_buffer_view.cpp")
@@ -819,7 +819,7 @@ test_proj("test_device_test", "unit/runtime/test_device.cpp")
 test_proj("test_external_buffer", "unit/runtime/test_external_buffer.cpp")
     test_proj("test_gemm", "unit/runtime/test_gemm.cpp")
     test_proj("test_block_size_bench", "unit/runtime/test_block_size_bench.cpp")
-test_proj("benchmark_simd_gemm", "unit/simd/benchmark_simd_gemm.cpp")
+test_proj("benchmark_fallback_gemm", "unit/fallback/benchmark_fallback_gemm.cpp")
 test_proj("test_hip_codegen_arithmetic", "unit/runtime/test_hip_codegen_arithmetic.cpp")
 test_proj("test_hip_fmod", "unit/runtime/test_hip_fmod.cpp")
 test_proj("test_switch_case_group", "unit/dsl/test_switch_case_group.cpp")
@@ -1054,7 +1054,7 @@ end
 
 -- integration/runtime
 test_proj("test_metal4_switch_lookup", "integration/runtime/test_metal4_switch_lookup.cpp")
-test_proj("test_aot", "integration/runtime/test_aot.cpp", true)
+test_proj("test_aot", "integration/runtime/test_aot.cpp")
 test_proj("test_device_debugger", "integration/runtime/test_device_debugger.cpp")
 test_proj("test_function_debugger", "integration/runtime/test_function_debugger.cpp")
   test_proj("test_dstorage_decompression", "integration/runtime/test_dstorage_decompression.cpp", true)

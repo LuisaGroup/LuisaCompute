@@ -389,7 +389,7 @@ def prepare(args):
              HERE / 'native_rows_replay.cpp', '-o', helper], directory, 'helper-build')
     report.update(finished_unix=time.time(), helper=str(helper), helper_sha256=digest(helper),
                   helper_source_sha256=digest(HERE / 'native_rows_replay.cpp'),
-                  abi_header_sha256=digest(REPOSITORY / 'src/backends/simd/llvm/llvm_schedule_codegen.h'),
+                  abi_header_sha256=digest(REPOSITORY / 'src/backends/fallback/llvm/llvm_schedule_codegen.h'),
                   runner_unchanged=report['source_sha256'] == digest(__file__))
     save(directory / 'manifest.json', report)
     if not report['runner_unchanged']:

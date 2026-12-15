@@ -173,7 +173,7 @@ A/B 之间仍可只读 alias；按不同资源分别计算 footprint 时，可�
 分析必须沿用这一例外。
 
 Runtime 的稳定 home chunks 和 work stealing 见
-[`SIMDThreadPool::_parallel_for/_worker_loop`](../backends/simd/runtime/simd_thread_pool.cpp)。
+[`FallbackThreadPool::_parallel_for/_worker_loop`](../backends/fallback/runtime/simd_thread_pool.cpp)。
 task 内执行顺序可建模；跨 task 同核、跨 dispatch 热缓存、共享 L2 的竞争
 都不是这个调度器给出的保证。
 

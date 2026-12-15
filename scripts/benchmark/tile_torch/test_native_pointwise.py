@@ -84,7 +84,7 @@ class NativePointwiseTests(unittest.TestCase):
 
     def test_fixed_environment_contract(self):
         expected = dict(
-            LUISA_SIMD_WARP_WIDTH='8', LUISA_SIMD_WORKER_COUNT='1',
+            LUISA_FALLBACK_WARP_WIDTH='8', LUISA_FALLBACK_WORKER_COUNT='1',
             LUISA_TILE_BENCH_XIR_BACKEND='simd', LUISA_TILE_BENCH_XIR_LOCAL_LANES='8',
             LUISA_TILE_BENCH_XIR_BLOCK_SIZE='32', LUISA_TILE_BENCH_XIR_BLOCKS_PER_TASK='0',
             LUISA_TILE_BENCH_XIR_SEARCH_TASK_GRAIN='0',
@@ -328,7 +328,7 @@ class NativePointwiseTests(unittest.TestCase):
                 with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                     self.verify_mock_manifest(dict(captured_manifest(), **{field: value}))
         manifest = captured_manifest()
-        manifest['fixed_environment']['LUISA_SIMD_WORKER_COUNT'] = '8'
+        manifest['fixed_environment']['LUISA_FALLBACK_WORKER_COUNT'] = '8'
         with self.assertRaises(ValueError):
             self.verify_mock_manifest(manifest)
 

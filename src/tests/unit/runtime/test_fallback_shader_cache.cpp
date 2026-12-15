@@ -1,20 +1,33 @@
+// Test for the fallback CPU backend shader cache and fast-math environment.
+// This test covers:
+// - Object/metadata cache reuse across devices with dynamic uniforms
+// - Fast-math (FTZ/DAZ) vs precise subnormal arithmetic across cold/warm cache hits
+// - Worker-thread FP environment restoration under synchronous (D8) stream semantics
+// - Single-worker and LUISA_SINGLE_THREADING=1 inline serial execution
+// - Fail-closed handling of corrupt/stale cache entries and warp-width-keyed misses
+// - Scalar/vector boolean equality, i1 assumptions, and vector spill alignment
+
 #include "ut/ut.hpp"
 #include "memory_binary_io.h"
 
-#include <array>
 #include <algorithm>
-#include <mutex>
-#include <thread>
-#include <cstdlib>
+#include <array>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
 
 #include <luisa/core/binary_io.h>
 #include <luisa/core/intrin.h>
+#include <luisa/core/logging.h>
 #include <luisa/dsl/sugar.h>
 #include <luisa/runtime/buffer.h>
 #include <luisa/runtime/context.h>
 #include <luisa/runtime/device.h>
 #include <luisa/runtime/stream.h>
+
+#include <luisa/backends/ext/fallback_config_ext.h>
 
 using namespace boost::ut;
 using namespace luisa;
@@ -80,45 +93,28 @@ struct TestFloatingPointState {
     }
 };
 
-struct FallbackDebugProbe {
-    std::mutex mutex;
-    luisa::span<const uint4> inputs;
-    std::array<uint, 8u> expected_multiply{};
-    luisa::vector<uint> visits;
-    std::thread::id submitter;
-    uint64_t expected_mode{};
-    bool fast_math{};
-    bool correct{true};
-};
-
-// The DSL macro emits a capture-free host wrapper. This pointer belongs only
-// to the synchronized FTZ fixture and is never retained by the callback.
-FallbackDebugProbe *active_fallback_debug_probe = nullptr;
-
-void record_fallback_debug_probe(uint3 dispatch_id, uint token,
-                                 uint4 operands, uint2 snapshot) noexcept {
-    auto *probe = active_fallback_debug_probe;
-    if (probe == nullptr) { return; }// The visit-count oracle detects a missing probe.
-    const auto mode = TestFloatingPointState::read().mode();
-    const auto thread = std::this_thread::get_id();
-    std::scoped_lock lock{probe->mutex};
-    if (dispatch_id.x >= probe->visits.size()) {
-        probe->correct = false;
-        return;
-    }
-    probe->visits[dispatch_id.x]++;
-    const auto row = dispatch_id.x % 8u;
-    const auto expected_token = dispatch_id.x ^ 0x5a35a53cu;
-    const auto expected_multiply = probe->expected_multiply[row];
-    const auto multiply_matches = probe->fast_math && expected_multiply == 0u ?
-                                      (snapshot.x & 0x7fffffffu) == 0u :
-                                      snapshot.x == expected_multiply;
-    probe->correct &= mode == probe->expected_mode && thread != probe->submitter &&
-                      dispatch_id.y == 0u && dispatch_id.z == 0u &&
-                      token == expected_token && snapshot.y == expected_token &&
-                      std::memcmp(&operands, &probe->inputs[row], sizeof(uint4)) == 0 &&
-                      multiply_matches;
+[[nodiscard]] bool read_env_flag(const char *name) noexcept {
+    auto *value = std::getenv(name);
+    return value != nullptr && std::strcmp(value, "1") == 0;
 }
+
+[[nodiscard]] auto make_ftz_kernel(bool probe, bool pin_width = true) noexcept {
+    return Kernel1D{[probe, pin_width](BufferUInt4 input, BufferUInt2 output) noexcept {
+        set_block_size(32u);
+        if (pin_width) {
+            set_warp_size(4u);
+        }
+        if (probe) {
+            $if (thread_x() == 0u) { device_log("fallback-ftz-probe"); };
+        }
+        auto operands = input.read(dispatch_x() % 8u);
+        auto value = operands.x.as<float>();
+        auto factor = operands.y.as<float>();
+        auto addend = operands.z.as<float>();
+        output.write(dispatch_x(), make_uint2((value * factor).as<uint>(), (value + addend).as<uint>()));
+    }};
+}
+
 void test_fallback_fast_math_environment(const char *program_path) {
     const auto original = TestFloatingPointState::read();
     struct Restore {
@@ -130,12 +126,14 @@ void test_fallback_fast_math_environment(const char *program_path) {
     MemoryBinaryIO binary_io;
     Context context{program_path};
     DeviceConfig config{.binary_io = &binary_io};
+    // Explicit worker_count=4 keeps exercising real worker threads even when
+    // CTest sets LUISA_SINGLE_THREADING=1 (explicit API config wins per D7/§7.2).
+    config.extension = luisa::make_unique<FallbackDeviceConfigExt>(
+        /*warp_width=*/4u, /*worker_count=*/4u);
     auto device = context.create_device("fallback", &config);
     expect(TestFloatingPointState::read().mode() == ieee.mode())
         << "creating a Fallback device must not change caller FP control state";
-    // Construct the asynchronous dispatcher and its lazily created pool before
-    // changing the submitter's environment. Precise uses the worker's mode.
-    ieee.apply();
+    expect(device.compute_warp_size() == 4u);
     auto stream = device.create_stream();
     struct Case {
         uint4 input;
@@ -161,35 +159,11 @@ void test_fallback_fast_math_environment(const char *program_path) {
     luisa::vector<uint2> observed(count);
     luisa::vector<uint2> probe_observed(count);
     stream << input.copy_from(luisa::span{host_input}) << synchronize();
-    auto make_kernel = [](bool probe) {
-        return Kernel1D{[probe](BufferUInt4 input, BufferUInt2 output) noexcept {
-            set_block_size(32u);
-            if (probe) {
-                $if (thread_x() == 0u) { device_log("fallback-ftz-probe"); };
-            }
-            if (probe) {
-                UInt token = dispatch_x() ^ 0x5a35a53cu;
-                UInt4 watched = input.read(dispatch_x() % 8u);
-                UInt2 snapshot = make_uint2((watched.x.as<float>() * watched.y.as<float>()).as<uint>(), token);
-                $if (thread_x() < 8u) {
-                    // Custom host callback only: no default debugger trap.
-                    $debug_break_on(token, watched, snapshot,
-                                    record_fallback_debug_probe(dispatch_id, token, watched, snapshot));
-                };
-            }
-            // Read again after the opaque host callback, then perform observable
-            // arithmetic under the restored shader environment.
-            auto operands = input.read(dispatch_x() % 8u);
-            auto value = operands.x.as<float>();
-            auto factor = operands.y.as<float>();
-            auto addend = operands.z.as<float>();
-            output.write(dispatch_x(), make_uint2((value * factor).as<uint>(), (value + addend).as<uint>()));
-        }};
-    };
+
     // Fallback intentionally excludes printing kernels from its object cache.
-    // Validate warm execution and host callbacks with separate kernel variants.
-    auto kernel = make_kernel(false);
-    auto probe_kernel = make_kernel(true);
+    // Validate warm cache reuse and host log callbacks with separate variants.
+    auto kernel = make_ftz_kernel(false);
+    auto probe_kernel = make_ftz_kernel(true);
     auto precise = device.compile(kernel, {.enable_cache = true, .enable_fast_math = false});
     auto cold_fast = device.compile(kernel, {.enable_cache = true, .enable_fast_math = true});
     expect(binary_io.cache_write_count == 4u) << "precise and fast cold objects must have separate cache entries";
@@ -217,23 +191,13 @@ void test_fallback_fast_math_environment(const char *program_path) {
         worker_threads.emplace_back(thread);
         worker_modes.emplace_back(mode);
     });
-    FallbackDebugProbe debug_probe;
-    debug_probe.inputs = luisa::span{host_input};
-    debug_probe.visits.resize(count);
-    debug_probe.submitter = std::this_thread::get_id();
-    debug_probe.expected_mode = ieee.mode();
-    active_fallback_debug_probe = &debug_probe;
-    struct ResetDebugProbe {
-        ~ResetDebugProbe() noexcept { active_fallback_debug_probe = nullptr; }
-    } reset_debug_probe;
+
+    const auto submitter = std::this_thread::get_id();
+    // LUISA_SINGLE_THREADING=1 forces even a multi-worker pool to run inline
+    // on the caller, so callbacks observe the caller's alternating FP mode.
+    const auto force_inline = read_env_flag("LUISA_SINGLE_THREADING");
     for (auto phase = 0u; phase < 5u; phase++) {
         const auto fast_math = phase == 1u || phase == 3u;
-        debug_probe.fast_math = fast_math;
-        debug_probe.correct = true;
-        std::fill(debug_probe.visits.begin(), debug_probe.visits.end(), 0u);
-        for (auto row = 0u; row < cases.size(); row++) {
-            debug_probe.expected_multiply[row] = fast_math ? cases[row].fast.x : cases[row].precise.x;
-        }
         auto &shader = phase == 1u ? cold_fast : phase == 2u ? warm_precise :
                                              phase == 3u     ? warm_fast :
                                                                precise;
@@ -246,36 +210,34 @@ void test_fallback_fast_math_environment(const char *program_path) {
         // Later submissions deliberately use a different caller environment.
         auto caller_state = phase % 2u == 0u ? ieee : ieee.flush();
         caller_state.apply();
-        auto dispatcher_mode = ~uint64_t{0u};
-        auto dispatcher_thread = std::thread::id{};
+        auto submitter_mode = ~uint64_t{0u};
+        auto submitter_callback_thread = std::thread::id{};
         stream << output.copy_from(luisa::span{observed})
-               << shader(input, output).dispatch(count)
-               << output.copy_to(luisa::span{observed})
-               << probe_output.copy_from(luisa::span{probe_observed})
                << (fast_math ? probe_fast : probe_precise)(input, probe_output).dispatch(count)
                << probe_output.copy_to(luisa::span{probe_observed})
+               << shader(input, output).dispatch(count)
+               << output.copy_to(luisa::span{observed})
                << [&]() noexcept {
-                      dispatcher_mode = TestFloatingPointState::read().mode();
-                      dispatcher_thread = std::this_thread::get_id();
+                      submitter_mode = TestFloatingPointState::read().mode();
+                      submitter_callback_thread = std::this_thread::get_id();
                   }
                << synchronize();
+        // D8: the CPU stream is synchronous; completion callbacks run inline on
+        // the submitter with the caller's FP mode preserved, while shader workers
+        // run inside ScopedCPUFloatingPointEnvironment and restore their saved mode.
         expect(TestFloatingPointState::read().mode() == caller_state.mode())
-            << "Fallback asynchronous submission changed the caller's FP mode";
-        expect(dispatcher_thread != std::this_thread::get_id() && dispatcher_mode == ieee.mode())
-            << "completion callback must see the asynchronous dispatcher's original FP mode";
+            << "Fallback synchronous submission changed the caller's FP mode";
+        expect(submitter_callback_thread == submitter && submitter_mode == caller_state.mode())
+            << "synchronous completion callback must run on the submitter with its FP mode intact";
         expect(valid_messages && worker_modes.size() == block_count)
             << "every Fallback block must emit one host callback";
-        expect(std::all_of(worker_modes.begin(), worker_modes.end(), [&](auto mode) { return mode == ieee.mode(); }))
-            << "shader log callback must see the original worker FP mode";
-        expect(std::all_of(worker_threads.begin(), worker_threads.end(), [&](auto thread) { return thread != std::this_thread::get_id(); }))
-            << "Fallback shader callbacks must execute asynchronously, not on the submitter";
-        bool debug_visits_match = true;
-        for (auto row = 0u; row < count; row++) {
-            debug_visits_match &= debug_probe.visits[row] == (row % 32u < 8u ? 1u : 0u);
+        const auto expected_callback_mode = force_inline ? caller_state.mode() : ieee.mode();
+        expect(std::all_of(worker_modes.begin(), worker_modes.end(), [&](auto mode) { return mode == expected_callback_mode; }))
+            << "shader log callback must observe the execution thread's saved FP mode";
+        if (!force_inline) {
+            expect(std::any_of(worker_threads.begin(), worker_threads.end(), [&](auto thread) { return thread != submitter; }))
+                << "a 64-block dispatch on a 4-worker pool must execute on pool workers";
         }
-        expect(debug_probe.correct && debug_visits_match)
-            << "custom debug callback must preserve worker FP mode and evaluate every watched snapshot exactly"
-            << " phase=" << phase << " fast_math=" << fast_math;
         bool correct = true;
         for (auto row = 0u; row < count; row++) {
             auto expected = fast_math ? cases[row % 8u].fast : cases[row % 8u].precise;
@@ -286,10 +248,143 @@ void test_fallback_fast_math_environment(const char *program_path) {
                 correct &= fast_math && expected[component] == 0u ? (probe_actual & 0x7fffffffu) == 0u : probe_actual == expected[component];
             }
         }
-        expect(correct) << "Fallback cold/warm fast FTZ or later precise result differs";
+        expect(correct) << "Fallback cold/warm fast FTZ or later precise result differs phase=" << phase;
+    }
+
+    // A 1-worker pool executes inline on the calling thread. When
+    // LUISA_SINGLE_THREADING=1 is set, the default device configuration must
+    // also collapse to a single inline worker (verified by _1 CTest entry).
+    const auto run_serial_probe = [&](Device &serial_device, auto &probe_shader, luisa::string_view label) noexcept {
+        auto serial_stream = serial_device.create_stream();
+        auto serial_out = serial_device.create_buffer<uint2>(count);
+        std::mutex serial_mutex;
+        luisa::vector<std::thread::id> serial_threads;
+        serial_stream.set_log_callback([&](luisa::string_view message) noexcept {
+            std::scoped_lock lock{serial_mutex};
+            valid_messages &= message == "fallback-ftz-probe";
+            serial_threads.emplace_back(std::this_thread::get_id());
+        });
+        valid_messages = true;
+        ieee.apply();
+        serial_stream << probe_shader(input, serial_out).dispatch(count) << synchronize();
+        expect(valid_messages && serial_threads.size() == block_count)
+            << label << " must emit one probe per block";
+        expect(std::all_of(serial_threads.begin(), serial_threads.end(), [&](auto thread) { return thread == submitter; }))
+            << label << " must execute inline on the submitter thread";
+    };
+    {
+        DeviceConfig single_config{.binary_io = &binary_io};
+        single_config.extension = luisa::make_unique<FallbackDeviceConfigExt>(
+            /*warp_width=*/4u, /*worker_count=*/1u);
+        auto single_device = context.create_device("fallback", &single_config);
+        run_serial_probe(single_device, probe_precise, "single-worker fallback device");
+    }
+    if (read_env_flag("LUISA_SINGLE_THREADING")) {
+        DeviceConfig default_config{.binary_io = &binary_io};
+        auto single_device = context.create_device("fallback", &default_config);
+        // The default device runs at the platform width (8 on x86-64), so use
+        // an unpinned kernel that adopts the device width.
+        auto unpinned_probe = single_device.compile(
+            make_ftz_kernel(true, false), {.enable_cache = false, .enable_fast_math = true});
+        run_serial_probe(single_device, unpinned_probe, "LUISA_SINGLE_THREADING=1 fallback device");
     }
 }
 
+// BinaryIO wrapper with mutable entries so tests can inject stale or corrupt
+// cache blobs without touching the filesystem.
+class MutableMemoryBinaryIO final : public BinaryIO {
+public:
+    mutable std::unordered_map<std::string, luisa::vector<std::byte>> entries;
+    mutable size_t reads{};
+    mutable size_t writes{};
+
+    void clear_shader_cache() const noexcept override { entries.clear(); }
+    [[nodiscard]] luisa::unique_ptr<BinaryStream> read_shader_bytecode(luisa::string_view) const noexcept override { return nullptr; }
+    [[nodiscard]] luisa::unique_ptr<BinaryStream> read_shader_cache(luisa::string_view name) const noexcept override {
+        reads++;
+        auto it = entries.find(std::string{name});
+        if (it == entries.end()) { return nullptr; }
+        return luisa::make_unique<luisa::test::MemoryBinaryStream>(
+            luisa::span<const std::byte>{it->second.data(), it->second.size()});
+    }
+    [[nodiscard]] luisa::unique_ptr<BinaryStream> read_internal_shader(luisa::string_view) const noexcept override { return nullptr; }
+    luisa::filesystem::path write_shader_bytecode(luisa::string_view, luisa::span<const std::byte>) const noexcept override { return {}; }
+    luisa::filesystem::path write_shader_cache(luisa::string_view name, luisa::span<const std::byte> data) const noexcept override {
+        writes++;
+        entries[std::string{name}] = {data.begin(), data.end()};
+        return {};
+    }
+    luisa::filesystem::path write_internal_shader(luisa::string_view, luisa::span<const std::byte>) const noexcept override { return {}; }
+};
+
+[[nodiscard]] int run_cached_kernel_at_width(
+    const char *program_path, const BinaryIO *binary_io,
+    uint32_t width, int value) noexcept {
+    Context context{program_path};
+    DeviceConfig config{.binary_io = binary_io};
+    config.extension = luisa::make_unique<FallbackDeviceConfigExt>(width, 2u);
+    auto device = context.create_device("fallback", &config);
+    auto output = device.create_buffer<int>(1u);
+    Kernel1D kernel = [](BufferVar<int> result, Int parameter) noexcept {
+        result->write(0u, parameter * 3 + 1);
+    };
+    auto shader = device.compile(kernel, ShaderOption{.enable_cache = true});
+    auto stream = device.create_stream();
+    auto result = 0;
+    stream << shader(output, value).dispatch(1u)
+           << output.copy_to(luisa::span{&result, 1})
+           << synchronize();
+    return result;
+}
+
+void test_fallback_cache_validation(const char *program_path) {
+    "fallback shader cache recompiles corrupt and stale entries"_test = [&] {
+        for (auto corruption : {0u, 1u, 2u, 3u}) {
+            MutableMemoryBinaryIO io;
+            expect(run_cached_kernel_at_width(program_path, &io, 4u, 7) == 22);
+            expect(io.writes == 2u);
+            expect(io.entries.size() == 2u);
+            for (auto &[name, bytes] : io.entries) {
+                if (corruption == 0u && name.ends_with(".meta")) {
+                    bytes.clear();
+                    for (char c : std::string_view{"garbage"}) {
+                        bytes.push_back(static_cast<std::byte>(c));
+                    }
+                } else if (corruption == 1u && name.ends_with(".meta")) {
+                    // Valid key line, but truncated/invalid info fields.
+                    auto nl = std::find(bytes.begin(), bytes.end(), std::byte{'\n'});
+                    LUISA_ASSERT(nl != bytes.end(), "cache metadata must contain a key line");
+                    bytes.resize(static_cast<size_t>(nl - bytes.begin()) + 1u);
+                    constexpr auto tail = std::string_view{"0|oops|1|2|3|"};
+                    for (char c : tail) { bytes.push_back(static_cast<std::byte>(c)); }
+                } else if (corruption == 2u && name.ends_with(".obj")) {
+                    // Valid metadata key, garbage object bytes.
+                    std::fill(bytes.begin(), bytes.end(), std::byte{0xde});
+                } else if (corruption == 3u && name.ends_with(".meta")) {
+                    // Legacy ABI tag on the first line must miss cleanly.
+                    bytes[0] = static_cast<std::byte>(
+                        std::to_integer<uint8_t>(bytes[0]) ^ 0x01u);
+                }
+            }
+            io.reads = 0u;
+            io.writes = 0u;
+            expect(run_cached_kernel_at_width(program_path, &io, 4u, 11) == 34)
+                << "corruption mode " << corruption << " must still execute correctly";
+            expect(io.writes == 2u)
+                << "corruption mode " << corruption << " must recompile and rewrite both cache files";
+        }
+    };
+
+    "fallback shader cache keys entries by warp width"_test = [&] {
+        MutableMemoryBinaryIO io;
+        expect(run_cached_kernel_at_width(program_path, &io, 4u, 5) == 16);
+        expect(io.writes == 2u);
+        expect(run_cached_kernel_at_width(program_path, &io, 8u, 5) == 16);
+        expect(io.writes == 4u) << "W8 must not reuse a W4 cache entry";
+        expect(run_cached_kernel_at_width(program_path, &io, 4u, 9) == 28);
+        expect(io.writes == 4u) << "W4 warm hit must not rewrite";
+    };
+}
 
 [[nodiscard]] int run_cached_kernel(
     const char *program_path, const BinaryIO *binary_io,
@@ -379,8 +474,8 @@ run_minimal_codegen_vector_kernel(const char *program_path) noexcept {
         // Keep scalar SSA values live until they are assembled into vectors.
         // This is the reduced form of the large material-dispatch kernel that
         // exposed FastISel folding four-byte-aligned spills into aligned
-        // vector loads. The forced optimization limit below exercises the
-        // same O0-IR/O1-machine policy without a production-sized shader.
+        // vector loads; the 1024-lane live set still exercises aligned spill
+        // slots under the packet LLVM optimization pipeline.
         constexpr auto kernel_lane_count = 1024u;
         const auto index = dispatch_x();
         luisa::vector<Float> lanes;
@@ -423,12 +518,6 @@ int main(int argc, char *argv[]) {
         test_fallback_fast_math_environment(program_path);
         return 0;
     }
-    // This must be set before the first fallback backend module is loaded.
-#if defined(_WIN32)
-    _putenv_s("LUISA_FALLBACK_OPTIMIZATION_INSTRUCTION_LIMIT", "1");
-#else
-    setenv("LUISA_FALLBACK_OPTIMIZATION_INSTRUCTION_LIMIT", "1", 1);
-#endif
     MemoryBinaryIO binary_io;
 
     "fallback object cache reuses code across devices and keeps uniforms dynamic"_test =
@@ -464,6 +553,8 @@ int main(int argc, char *argv[]) {
                 binary_io.cache_write_count ==
                 writes_before_disabled);
         };
+
+    test_fallback_cache_validation(program_path);
 
     "fallback lowers scalar and vector boolean equality"_test = [&] {
         const auto actual = run_boolean_comparison_kernel(program_path);

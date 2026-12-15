@@ -1,4 +1,4 @@
-// TileIR -> XIR -> SIMD or Metal4 backend -> ordinary Runtime Stream benchmark.
+// TileIR -> XIR -> Fallback or Metal4 backend -> ordinary Runtime Stream benchmark.
 // Host wall time, with compilation/allocation/upload excluded. No TVM dependency.
 #include "tile_xir_test_utils.h"
 #include "tile_llm_benchmark.h"
@@ -120,10 +120,10 @@ int main(int argc, char *argv[]) {
                 }
             }
         }
-        auto backend = string_view{"simd"};
+        auto backend = string_view{"fallback"};
         if (auto setting = std::getenv("LUISA_TILE_BENCH_XIR_BACKEND")) { backend = setting; }
-        if (backend != "simd" && backend != "metal4") {
-            std::cerr << "LUISA_TILE_BENCH_XIR_BACKEND must be simd or metal4\n";
+        if (backend != "fallback" && backend != "simd" && backend != "metal4") {
+            std::cerr << "LUISA_TILE_BENCH_XIR_BACKEND must be fallback (or the legacy simd alias) or metal4\n";
             return 1;
         }
         if (luisa::string_view{argv[1]} == "rank") { return test::tile_rank::benchmark(argc, argv, backend, {.xir = &planner}); }
@@ -163,7 +163,11 @@ int main(int argc, char *argv[]) {
     log_level_error();
     auto start = Clock::now();
     Context context{argv[0]};
-    auto device = context.create_device("simd");
+    auto backend_name = string_view{"fallback"};
+    if (auto *setting = std::getenv("LUISA_TILE_BENCH_XIR_BACKEND")) { backend_name = setting; }
+    // create_device accepts both the canonical "fallback" name and the
+    // one-release "simd" alias.
+    auto device = context.create_device(backend_name);
     auto stream = device.create_stream(StreamTag::COMPUTE);
     auto runtime_ms = elapsed(start);
     start = Clock::now();

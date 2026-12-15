@@ -1,81 +1,125 @@
+#include "fallback_mesh.h"
+
 #include <cstdlib>
+#include <mutex>
+
 #include <luisa/core/logging.h>
 
 #include "fallback_buffer.h"
-#include "fallback_mesh.h"
 
 namespace luisa::compute::fallback {
 
-[[nodiscard]] bool luisa_fallback_direct_static_mesh_enabled() noexcept {
+[[nodiscard]] bool fallback_direct_static_mesh_enabled() noexcept {
+    // Canonical name first; the pre-merge SIMD spelling stays readable for one
+    // release so existing profiling scripts keep working.
     if (const char *env = std::getenv("LUISA_FALLBACK_DIRECT_STATIC_MESH");
         env != nullptr && env[0] != '\0') {
+        return env[0] != '0';
+    }
+    if (const char *env = std::getenv("LUISA_SIMD_DIRECT_STATIC_MESH");
+        env != nullptr && env[0] != '\0') {
+        static std::once_flag warn_once;
+        std::call_once(warn_once, [] {
+            LUISA_WARNING_WITH_LOCATION(
+                "LUISA_SIMD_DIRECT_STATIC_MESH is deprecated; "
+                "use LUISA_FALLBACK_DIRECT_STATIC_MESH instead.");
+        });
         return env[0] != '0';
     }
     return true;
 }
 
-FallbackMesh::FallbackMesh(RTCDevice device, const AccelOption &option) noexcept
-    : FallbackPrim{device, RTC_GEOMETRY_TYPE_TRIANGLE, option} {}
+FallbackMesh::FallbackMesh(
+    RTCDevice device, const AccelOption &option) noexcept
+    : FallbackPrimitive{Kind::mesh},
+      _scene{rtcNewScene(device)},
+      _geometry{rtcNewGeometry(device, RTC_GEOMETRY_TYPE_TRIANGLE)},
+      _option{option} {
+    fallback_accel_set_flags(_scene, option);
+    rtcSetGeometryBuildQuality(
+        _geometry, fallback_triangle_geometry_build_quality(option));
+    fallback_geometry_enable_argument_filter(_geometry);
+    rtcSetGeometryMask(_geometry, ~0u);
+    rtcAttachGeometry(_scene, _geometry);
+    rtcReleaseGeometry(_geometry);
+}
 
 FallbackMesh::~FallbackMesh() noexcept {
-    std::scoped_lock lock{_blas_mutex};
-    _imported_bvh.restore_and_release();
+    {
+        std::scoped_lock lock{_blas_mutex};
+        _imported_bvh.restore_and_release();
+    }
+    rtcReleaseScene(_scene);
 }
 
-void FallbackMesh::bind_shared_buffers(RTCGeometry dst_geom) const noexcept {
-    if (auto m = motion()) {
-        auto v_count_per_keyframe = _v_count / m.keyframe_count;
-        auto v_buffer_stride = _v_stride * v_count_per_keyframe;
-        rtcSetGeometryTimeRange(dst_geom, m.time_start, m.time_end);
-        rtcSetGeometryTimeStepCount(dst_geom, m.keyframe_count);
-        for (auto i = 0u; i < m.keyframe_count; i++) {
-            rtcSetSharedGeometryBuffer(dst_geom, RTC_BUFFER_TYPE_VERTEX, i, RTC_FORMAT_FLOAT3,
-                                       _v_buffer, _v_offset + i * v_buffer_stride,
-                                       _v_stride, v_count_per_keyframe);
+void FallbackMesh::bind_shared_buffers(RTCGeometry dst_geometry) const noexcept {
+    if (_option.motion) {
+        auto vertices_per_keyframe =
+            _v_count / _option.motion.keyframe_count;
+        auto frame_stride = _v_stride * vertices_per_keyframe;
+        rtcSetGeometryTimeRange(
+            dst_geometry, _option.motion.time_start, _option.motion.time_end);
+        rtcSetGeometryTimeStepCount(
+            dst_geometry, _option.motion.keyframe_count);
+        for (auto frame = 0u; frame < _option.motion.keyframe_count; frame++) {
+            rtcSetSharedGeometryBuffer(
+                dst_geometry, RTC_BUFFER_TYPE_VERTEX, frame,
+                RTC_FORMAT_FLOAT3, _v_buffer,
+                _v_offset + frame * frame_stride,
+                _v_stride, vertices_per_keyframe);
         }
     } else {
-        rtcSetGeometryTimeStepCount(dst_geom, 1u);
-        rtcSetSharedGeometryBuffer(dst_geom, RTC_BUFFER_TYPE_VERTEX, 0u, RTC_FORMAT_FLOAT3,
-                                   _v_buffer, _v_offset, _v_stride, _v_count);
+        rtcSetGeometryTimeStepCount(dst_geometry, 1u);
+        rtcSetSharedGeometryBuffer(
+            dst_geometry, RTC_BUFFER_TYPE_VERTEX, 0u,
+            RTC_FORMAT_FLOAT3, _v_buffer,
+            _v_offset, _v_stride, _v_count);
     }
-    rtcSetSharedGeometryBuffer(dst_geom, RTC_BUFFER_TYPE_INDEX, 0u, RTC_FORMAT_UINT3,
-                               _t_buffer, _t_offset, sizeof(Triangle), _t_count);
+    rtcSetSharedGeometryBuffer(
+        dst_geometry, RTC_BUFFER_TYPE_INDEX, 0u,
+        RTC_FORMAT_UINT3, _t_buffer,
+        _t_offset, sizeof(Triangle), _t_count);
 }
 
-void FallbackMesh::build(luisa::unique_ptr<MeshBuildCommand> cmd) noexcept {
-    auto v_buffer = static_cast<const std::byte *>(
-        reinterpret_cast<FallbackBuffer *>(cmd->vertex_buffer())->data());
-    auto t_buffer = static_cast<const std::byte *>(
-        reinterpret_cast<FallbackBuffer *>(cmd->triangle_buffer())->data());
-    LUISA_DEBUG_ASSERT(cmd->vertex_buffer_size() % cmd->vertex_stride() == 0u, "Invalid vertex buffer size.");
-    LUISA_DEBUG_ASSERT(cmd->triangle_buffer_size() % sizeof(Triangle) == 0u, "Invalid triangle buffer size.");
-    auto v_count = cmd->vertex_buffer_size() / cmd->vertex_stride();
-    auto t_count = cmd->triangle_buffer_size() / sizeof(Triangle);
-    if (auto m = motion()) {
-        LUISA_DEBUG_ASSERT(v_count % m.keyframe_count == 0u, "Invalid vertex buffer size.");
+void FallbackMesh::build(const MeshBuildCommand &command) noexcept {
+    auto *vertices = static_cast<const std::byte *>(
+        reinterpret_cast<FallbackBuffer *>(command.vertex_buffer())->data());
+    auto *triangles = static_cast<const std::byte *>(
+        reinterpret_cast<FallbackBuffer *>(command.triangle_buffer())->data());
+    LUISA_ASSERT(
+        command.vertex_stride() != 0u &&
+            command.vertex_buffer_size() % command.vertex_stride() == 0u,
+        "Invalid Fallback mesh vertex buffer size or stride.");
+    LUISA_ASSERT(
+        command.triangle_buffer_size() % sizeof(Triangle) == 0u,
+        "Invalid Fallback mesh triangle buffer size.");
+    auto vertex_count =
+        command.vertex_buffer_size() / command.vertex_stride();
+    auto triangle_count =
+        command.triangle_buffer_size() / sizeof(Triangle);
+    if (_option.motion) {
+        LUISA_ASSERT(
+            vertex_count % _option.motion.keyframe_count == 0u,
+            "Invalid Fallback motion-mesh vertex count.");
     }
     {
         std::scoped_lock lock{_blas_mutex};
         _imported_bvh.restore_and_release();
-        _v_buffer = v_buffer;
-        _v_offset = cmd->vertex_buffer_offset();
-        _v_stride = cmd->vertex_stride();
-        _v_count = v_count;
-        _t_buffer = t_buffer;
-        _t_offset = cmd->triangle_buffer_offset();
-        _t_count = t_count;
+        _v_buffer = vertices;
+        _v_offset = command.vertex_buffer_offset();
+        _v_stride = command.vertex_stride();
+        _v_count = vertex_count;
+        _t_buffer = triangles;
+        _t_offset = command.triangle_buffer_offset();
+        _t_count = triangle_count;
         _blas_dirty = true;
         _built = true;
         _is_imported_blas.store(false, std::memory_order_release);
         _build_revision.fetch_add(1u, std::memory_order_release);
     }
-    // Mirror Cycles Geometry::need_build_bvh(BVH_LAYOUT_EMBREE): defer committing
-    // the per-mesh BLAS until an RTC_GEOMETRY_TYPE_INSTANCE actually references
-    // this mesh (shared/repeated instances, non-identity transforms, or motion).
-    // Single-reference static identity meshes attached directly via
-    // rtcSetSharedGeometryBuffer never pay BLAS build cost or BLAS memory.
-    if (!luisa_fallback_direct_static_mesh_enabled() || motion() || option().allow_update) {
-        (void)committed_handle();
+    if (!fallback_direct_static_mesh_enabled() ||
+        _option.motion || _option.allow_update) {
+        static_cast<void>(handle());
     }
 }
 
@@ -98,8 +142,8 @@ bool FallbackMesh::import_from_archive(
     };
     const bool ok = embree_mesh_import_from_archive_locked(
         abi,
-        handle(),
-        geometry(),
+        _scene,
+        _geometry,
         geom,
         bvh_payload,
         _imported_bvh,
@@ -110,8 +154,8 @@ bool FallbackMesh::import_from_archive(
         _build_revision,
         [&](const EmbreeTriangleBufferBinding &old_b) noexcept {
             sync_binding(old_b);
-            bind_shared_buffers(geometry());
-            rtcCommitGeometry(geometry());
+            bind_shared_buffers(_geometry);
+            rtcCommitGeometry(_geometry);
         },
         out_unpacked_bytes,
         out_status);
@@ -119,25 +163,15 @@ bool FallbackMesh::import_from_archive(
     return ok;
 }
 
-RTCScene FallbackMesh::committed_handle() const noexcept {
+RTCScene FallbackMesh::handle() const noexcept {
     std::scoped_lock lock{_blas_mutex};
     if (_blas_dirty) {
-        const auto t0 = luisa_fallback_bvh_stats_enabled()
-            ? std::chrono::steady_clock::now()
-            : std::chrono::steady_clock::time_point{};
-        bind_shared_buffers(geometry());
-        rtcCommitGeometry(geometry());
-        rtcCommitScene(handle());
+        bind_shared_buffers(_geometry);
+        rtcCommitGeometry(_geometry);
+        rtcCommitScene(_scene);
         _blas_dirty = false;
-        if (luisa_fallback_bvh_stats_enabled()) {
-            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - t0).count();
-            auto &s = luisa_fallback_bvh_stats();
-            s.blas_commits.fetch_add(1u, std::memory_order_relaxed);
-            s.blas_commit_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
-        }
     }
-    return handle();
+    return _scene;
 }
 
 }// namespace luisa::compute::fallback

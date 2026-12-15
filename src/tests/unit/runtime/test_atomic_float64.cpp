@@ -35,7 +35,7 @@ constexpr auto float64_atomic_element_count = 4096u;
 
 [[nodiscard]] bool is_float64_atomic_backend(Device &device) noexcept {
     auto backend = device.backend_name();
-    // The software (fallback) and SIMD backends do not implement float64
+    // The software (fallback) and Fallback backends do not implement float64
     // atomics: they reject the value type, so running these cases there would
     // only exercise their fatal diagnostic.
     return backend == "cuda" || backend == "dx" || backend == "vk";

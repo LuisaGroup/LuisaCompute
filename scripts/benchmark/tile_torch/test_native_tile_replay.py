@@ -18,12 +18,12 @@ ROOT = HERE.parents[2]
 FIXTURE = r'''
 #include <cstddef>
 #include <cstdint>
-#include "backends/simd/llvm/llvm_schedule_codegen.h"
-using namespace luisa::compute::simd;
+#include "backends/fallback/llvm/llvm_schedule_codegen.h"
+using namespace luisa::compute::fallback;
 namespace {
 uint32_t calls, violations, output_index, mode, width;
 size_t workspace_size;
-void fill_block(const SIMDHostBufferView *args, SIMDPacketLaunchConfig *launch) {
+void fill_block(const FallbackHostBufferView *args, FallbackPacketLaunchConfig *launch) {
     const auto *input = static_cast<const float *>(args[0].data);
     const auto *other = output_index == 2u ? static_cast<const float *>(args[1].data) : nullptr;
     auto *output = static_cast<float *>(args[output_index].data);
@@ -39,7 +39,7 @@ void fill_block(const SIMDHostBufferView *args, SIMDPacketLaunchConfig *launch) 
         }
     }
 }
-void corrupt(const SIMDHostBufferView *args, SIMDPacketLaunchConfig *launch) {
+void corrupt(const FallbackHostBufferView *args, FallbackPacketLaunchConfig *launch) {
     auto *output = static_cast<std::byte *>(args[output_index].data);
     auto *workspace = static_cast<std::byte *>(launch->private_workspace);
     switch (mode) {
@@ -63,20 +63,20 @@ extern "C" void fixture_reset(uint32_t index, uint32_t operation, uint32_t packe
 }
 extern "C" uint32_t fixture_calls() { return calls; }
 extern "C" uint32_t fixture_violations() { return violations; }
-extern "C" void fixture_packets(const void *opaque, void *returns, SIMDPacketLaunchConfig *launch, uint32_t packets) {
+extern "C" void fixture_packets(const void *opaque, void *returns, FallbackPacketLaunchConfig *launch, uint32_t packets) {
     auto total = launch->block_size[0] * launch->block_size[1] * launch->block_size[2];
     auto flat = launch->block_id[0] + launch->grid_size[0] * (launch->block_id[1] + launch->grid_size[1] * launch->block_id[2]);
     violations += returns != nullptr || launch->thread_index != 0u || flat != calls || packets * width != total;
     calls++;
-    fill_block(static_cast<const SIMDHostBufferView *>(opaque), launch);
+    fill_block(static_cast<const FallbackHostBufferView *>(opaque), launch);
     // Mutating these is legal; the adapter must reset them before the next block.
     launch->thread_index = 1234u;
     launch->block_id[0] = launch->block_id[1] = launch->block_id[2] = UINT32_MAX;
     if (calls == launch->grid_size[0] * launch->grid_size[1] * launch->grid_size[2]) {
-        corrupt(static_cast<const SIMDHostBufferView *>(opaque), launch);
+        corrupt(static_cast<const FallbackHostBufferView *>(opaque), launch);
     }
 }
-extern "C" void fixture_blocks(const void *opaque, void *returns, SIMDPacketLaunchConfig *launch, uint32_t blocks) {
+extern "C" void fixture_blocks(const void *opaque, void *returns, FallbackPacketLaunchConfig *launch, uint32_t blocks) {
     violations += returns != nullptr || launch->thread_index != 0u || launch->block_id[0] != 0u ||
                   launch->block_id[1] != 0u || launch->block_id[2] != 0u ||
                   blocks != launch->grid_size[0] * launch->grid_size[1] * launch->grid_size[2];
@@ -86,11 +86,11 @@ extern "C" void fixture_blocks(const void *opaque, void *returns, SIMDPacketLaun
         auto remaining = block / launch->grid_size[0];
         launch->block_id[1] = remaining % launch->grid_size[1];
         launch->block_id[2] = remaining / launch->grid_size[1];
-        fill_block(static_cast<const SIMDHostBufferView *>(opaque), launch);
+        fill_block(static_cast<const FallbackHostBufferView *>(opaque), launch);
     }
     launch->thread_index = 1234u;
     launch->block_id[0] = launch->block_id[1] = launch->block_id[2] = UINT32_MAX;
-    corrupt(static_cast<const SIMDHostBufferView *>(opaque), launch);
+    corrupt(static_cast<const FallbackHostBufferView *>(opaque), launch);
 }
 '''
 

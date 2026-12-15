@@ -9,9 +9,9 @@
 #include <utility>
 #include <vector>
 
-#include "backends/simd/llvm/llvm_schedule_codegen.h"
+#include "backends/fallback/llvm/llvm_schedule_codegen.h"
 
-using namespace luisa::compute::simd;
+using namespace luisa::compute::fallback;
 
 namespace {
 
@@ -44,12 +44,12 @@ Invoke select_native(uint32_t mask) {
     return nullptr;
 }
 
-using TileEntry = void (*)(const void *, void *, SIMDPacketLaunchConfig *, uint32_t);
+using TileEntry = void (*)(const void *, void *, FallbackPacketLaunchConfig *, uint32_t);
 
 struct TileContext {
     TileEntry entry;
-    std::array<SIMDHostBufferView, 4> arguments;
-    SIMDPacketLaunchConfig launch;
+    std::array<FallbackHostBufferView, 4> arguments;
+    FallbackPacketLaunchConfig launch;
     uint32_t packet_width;
 };
 
@@ -87,7 +87,7 @@ extern "C" int replay_native_rows(
         abi > 2u || count < 3u || count > 6u || const_mask >= (1u << count) ||
         !packet_width || !local_lanes || local_lanes > packet_width ||
         rows > UINT32_MAX / local_lanes || !block_size || block_size % packet_width ||
-        workspace_bytes > simd_max_private_workspace_bytes) { return 1; }
+        workspace_bytes > fallback_max_private_workspace_bytes) { return 1; }
     for (auto i = 0u; i < count; i++) {
         if (!arguments[i] || !argument_bytes[i]) { return 2; }
     }

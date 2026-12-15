@@ -34,7 +34,7 @@ import numpy as np
 import native_rows as nr
 
 HERE = Path(__file__).resolve().parent
-ABI_HEADER = Path('src/backends/simd/llvm/llvm_schedule_codegen.h')
+ABI_HEADER = Path('src/backends/fallback/llvm/llvm_schedule_codegen.h')
 VARIANTS = ('off', 'on', 'inductor')
 COMPARISONS = ('pointwise', 'outlined-tail')
 ORDERS = tuple(itertools.permutations(VARIANTS))
@@ -44,7 +44,7 @@ SOURCE_SUFFIXES = {'.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.m
                    '.cmake', '.in', '.py'}
 SOURCE_COVERAGE = 'Selected build-related sources/headers/configuration under include, src, .cmake and cmake (including vendored headers), plus top-level CMake inputs. Excludes docs/results/payloads; not a full generated/external dependency scan.'
 FIXED_ENV = dict(
-    LUISA_SIMD_WARP_WIDTH='8', LUISA_SIMD_WORKER_COUNT='1',
+    LUISA_FALLBACK_WARP_WIDTH='8', LUISA_FALLBACK_WORKER_COUNT='1',
     LUISA_TILE_BENCH_XIR_BACKEND='simd', LUISA_TILE_BENCH_XIR_LOCAL_LANES='8',
     LUISA_TILE_BENCH_XIR_BLOCK_SIZE='32', LUISA_TILE_BENCH_XIR_BLOCKS_PER_TASK='0',
     LUISA_TILE_BENCH_XIR_SEARCH_TASK_GRAIN='0',

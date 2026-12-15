@@ -102,9 +102,19 @@ option(LUISA_COMPUTE_ENABLE_EXPERIMENTAL_CUDA_OPTIX_IR
 set(LUISA_COMPUTE_OPTIX_INCLUDE_DIR "" CACHE PATH
         "OptiX 9.0+ headers directory containing optix.h (empty uses the bundled headers)")
 
-# The SIMD CPU backend is staged behind an explicit option until the Phase 2
-# runtime shell reaches parity with the selected fallback core suite.
-option(LUISA_COMPUTE_ENABLE_SIMD "Enable experimental SIMD CPU backend" OFF)
+# The experimental SIMD CPU backend has been merged into the fallback backend,
+# which is now the single CPU (VECTOR_CPU) backend. Keep a one-release
+# migration guard: passing =OFF (as older scripts do) stays a no-op, while
+# requesting =ON fails with an actionable message instead of silently building
+# a backend that no longer exists.
+if (DEFINED LUISA_COMPUTE_ENABLE_SIMD AND LUISA_COMPUTE_ENABLE_SIMD)
+    message(FATAL_ERROR
+            "LUISA_COMPUTE_ENABLE_SIMD has been removed: the SIMD CPU backend "
+            "was merged into the unified 'fallback' backend, which is enabled "
+            "with -DLUISA_COMPUTE_ENABLE_FALLBACK=ON and executes kernels "
+            "through the packet (VECTOR_CPU) code generator at warp widths "
+            "1/2/4/8/16.")
+endif ()
 
 # TVMx is an optional external compiler bridge rather than a Luisa hardware
 # backend. Keep its headers and libraries out of the TileIR core unless the

@@ -12,6 +12,9 @@
 //     global device sync, and blocked user callbacks on HIP/CUDA ensure transfer
 //     completion does not wait on unrelated application callbacks.
 
+#include <luisa/runtime/context.h>
+#include <luisa/runtime/rhi/device_execution_info.h>
+
 #include "ut/ut.hpp"
 #include "test_device.h"
 
@@ -512,7 +515,14 @@ void run_tests(Device &device, luisa::string_view backend_name, bool run_perf) n
     };
 
     // Isolation check 1: another stream busy/blocked -> verify no global device sync.
-    if (backend_name != "simd") {
+    // A VECTOR_CPU device (the unified fallback CPU backend) dispatches
+    // synchronously on the calling thread, so a cross-stream wait recorded by
+    // these two isolation checks would block the very thread that has to make
+    // progress. Skip them for that execution model instead of naming a backend.
+    auto synchronous_cpu_stream =
+        Context::backend_execution_model(backend_name) ==
+        DeviceExecutionInfo::Model::VECTOR_CPU;
+    if (!synchronous_cpu_stream) {
         "isolation_no_global_device_sync"_test = [&] {
             auto stream_other = device.create_stream();
             if (backend_name == "hip" || backend_name == "cuda") {
@@ -610,7 +620,12 @@ void run_tests(Device &device, luisa::string_view backend_name, bool run_perf) n
 
     // Isolation check 2a: blocked user callback on ANOTHER stream -> neither Case A nor Case B
     // (nor stream.synchronize()) on `stream` may wait on the other stream's callback.
-    if (backend_name != "simd") {
+    // A VECTOR_CPU device (the unified fallback CPU backend) dispatches
+    // synchronously on the calling thread, so a cross-stream wait recorded by
+    // these two isolation checks would block the very thread that has to make
+    // progress. Skip them for that execution model instead of naming a backend.
+    if (Context::backend_execution_model(backend_name) !=
+        DeviceExecutionInfo::Model::VECTOR_CPU) {
         "isolation_no_wait_on_other_stream_callback"_test = [&] {
             auto stream_other = device.create_stream();
             std::atomic_bool cb_started{false};

@@ -134,35 +134,35 @@ if (LUISA_COMPUTE_ENABLE_GUI)
 
 endif ()
 
-if (TARGET luisa-compute-backend-simd)
-    add_dependencies(test_helloworld luisa-compute-backend-simd)
-    add_test(NAME simd_test_helloworld
-            COMMAND $<TARGET_FILE:test_helloworld> simd)
-    set_tests_properties(simd_test_helloworld PROPERTIES
-            LABELS "integration_simd"
+if (TARGET luisa-compute-backend-fallback)
+    add_dependencies(test_helloworld luisa-compute-backend-fallback)
+    add_test(NAME fallback_test_helloworld
+            COMMAND $<TARGET_FILE:test_helloworld> fallback)
+    set_tests_properties(fallback_test_helloworld PROPERTIES
+            LABELS "integration_fallback"
             TIMEOUT 30
             WORKING_DIRECTORY $<TARGET_FILE_DIR:test_helloworld>)
 
-    foreach (_simd_graphics_example IN ITEMS
+    foreach (_fallback_graphics_example IN ITEMS
             image_processing
             shader_toy
             game_of_life
             fire_simulation)
-        set(_simd_graphics_target
-                test_${_simd_graphics_example})
-        if (TARGET ${_simd_graphics_target})
-            add_dependencies(${_simd_graphics_target}
-                    luisa-compute-backend-simd)
-            add_test(NAME simd_graphics_${_simd_graphics_example}
-                    COMMAND $<TARGET_FILE:${_simd_graphics_target}>
-                    simd --offline -c
-                    ${CMAKE_SOURCE_DIR}/docs/gallery/test_${_simd_graphics_example}.png)
+        set(_fallback_graphics_target
+                test_${_fallback_graphics_example})
+        if (TARGET ${_fallback_graphics_target})
+            add_dependencies(${_fallback_graphics_target}
+                    luisa-compute-backend-fallback)
+            add_test(NAME fallback_graphics_${_fallback_graphics_example}
+                    COMMAND $<TARGET_FILE:${_fallback_graphics_target}>
+                    fallback --offline -c
+                    ${CMAKE_SOURCE_DIR}/docs/gallery/test_${_fallback_graphics_example}.png)
             set_tests_properties(
-                    simd_graphics_${_simd_graphics_example} PROPERTIES
-                    LABELS "integration_simd;graphics_simd"
+                    fallback_graphics_${_fallback_graphics_example} PROPERTIES
+                    LABELS "integration_fallback;graphics_fallback"
                     TIMEOUT 120
                     WORKING_DIRECTORY
-                    $<TARGET_FILE_DIR:${_simd_graphics_target}>)
+                    $<TARGET_FILE_DIR:${_fallback_graphics_target}>)
         endif ()
     endforeach ()
 endif ()

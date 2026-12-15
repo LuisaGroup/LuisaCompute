@@ -21,8 +21,7 @@ All test source files live in `src/tests/` under one of the directories below. N
 | `unit/coro/` | device coroutine tests via `coro_test_utils.h` (`state_machine`, `wavefront`, `persistent`, pipelines, radix sort) plus 9 host-only CFG/graph tests | Mixed — the host-only ones are CTest-registered under `unit;unit_coro` |
 | `unit/xir/` | XIR builder, module, translators, and pass tests (early-cse, licm, simplify-cfg, restructure-cfg, etc.) | No (CTest-registered) |
 | `unit/tile/` | Tile IR/DSL/layout/memory/values tests plus `bridge/` (XIR↔Tile, TIRx) | Mostly no (CTest-registered `unit_tile`); the device ones are `test_tile_cuda_ptx` (`ARGS cuda`), `test_tile_native_runtime` (`ARGS metal`), and the `bridge/` GPU tests `test_tile_xir_ranking` / `_llm` / `_metal` / `_runtime` / `_runtime_gpu_dx` / `_runtime_gpu_vk` |
-| `unit/fallback/` | Fallback-backend host tests: command queue, coro arena, LLVM ABI/native math | No (CTest-registered; CMake-only — `src/tests/xmake.lua` has no `unit/fallback` target) |
-| `unit/simd/` | SIMD CPU backend: Schedule IR / scheduler-model / reference collectives (no device) plus `simd`-backend runtime tests (`test_simd_*`, benchmarks) | Mixed; runtime tests create the `simd` device internally. CMake registers all of them; xmake builds only `benchmark_simd_gemm` |
+| `unit/fallback/` | Unified `fallback` CPU backend: Schedule IR / scheduler-model / LLVM packet codegen / native math (no device) plus `fallback`-backend runtime tests (`test_fallback_*`, benchmarks) | Mixed; runtime tests create the `fallback` device internally. CMake registers all of them; xmake builds `benchmark_fallback_gemm` (plus `test_fallback_shader_cache` and `test_fallback_simd_alias` when `lc_fallback_backend` is on) |
 | `integration/runtime/` | bindless, curves, RTX, motion blur, AOT, indirect, denoiser, dstorage (`test_dstorage` upload/API, `test_dstorage_download` download + fail-closed child matrix), present/swapchain, select device, runtime, texture3d, native include, procedural callable, device debugger, mesh tests, transient resource, plus backend-specific tests (CUDA graph, DX raster, memory compact, Metal4 AIR / `test_metal_xir_air*`) | Yes |
 | `integration/xir/` | XIR↔AST roundtrip integration coverage (`test_xir2ast_roundtrip.cpp`) | No (CTest-registered under `unit;unit_xir`) |
 | `benchmark/` | `benchmark_*` executables (command reorder, tile migrated/native/xir/tirx/system/mpp/manual, metal4) — none are CTest-registered | Yes |
@@ -94,7 +93,7 @@ fixtures still require GUI at build time, even when run with `--offline`. XIR ro
 fixtures additionally require XIR. Spectrum data is embedded during the build.
 
 On a compatible configured backend, CTest registers finite Metal4 rendering smoke tests
-(`integration_metal4;rendering`) and SIMD reference-image comparisons (`graphics_simd`).
+(`integration_metal4;rendering`) and CPU reference-image comparisons (`graphics_fallback`).
 Coroutine external-stage and on-demand-texture checks retain their Metal/Metal4 CTest
 registrations. Other GPU executables require a backend argument and are build-only by default.
 Host option-validation, foreground-moment, and render-pass planning tests have `unit_core`
@@ -104,7 +103,7 @@ labels and need no GPU. Interactive GUI/interop demos are not regression fixture
 
 ### Template 1: No-Device Unit Test (CTest-registered)
 
-For tests in `unit/core/`, `unit/ext/`, `unit/xir/`, `unit/fallback/`, the host-side `unit/tile/` + `unit/simd/` tests, `integration/xir/`, and the host-only CFG tests in `unit/coro/` — no GPU backend needed.
+For tests in `unit/core/`, `unit/ext/`, `unit/xir/`, the host-side `unit/fallback/` + `unit/tile/` tests, `integration/xir/`, and the host-only CFG tests in `unit/coro/` — no GPU backend needed.
 
 **Option A — static registration with standalone test functions** (preferred for many small tests):
 
@@ -470,7 +469,7 @@ test_proj("test_glslang_spirv", "unit/ext/test_glslang_spirv.cpp", false, functi
 end)
 ```
 
-**Label strings actually in use** (`src/tests/CMakeLists.txt`; `ctest -L <label>` matches them): most registrations use the family prefix (`unit` or `integration`) plus scope labels — `unit_core`, `unit_ext`, `unit_ast`, `unit_dsl`, `unit_runtime`, `unit_coro`, `unit_xir`, `unit_tile`, `unit_simd`, `unit_fallback`, `unit_metal`, `unit_metal4`, `unit_cuda`, `unit_gui`, `unit_llvm`, `integration_runtime`, `integration_coro`, `integration_render`, `integration_validation`, `integration_metal`, `integration_metal4`, `integration_codegen`, `integration_tile_cuda` / `_native` / `_xir` / `_tirx` / `_timing`, `integration_simd`, plus backend tags built by loops (`hip`, `fallback`, and the `integration_<backend>` forms for `dx`/`vk`/`metal4`/`simd`) and route tags `hlsl`, `spirv`, `spirv_llvm`, `remote`. A few registrations use their own scheme instead (e.g. `integration_simd;runtime_simd`, `runtime;runtime_<backend>`, `unit_coro_runtime`).
+**Label strings actually in use** (`src/tests/CMakeLists.txt`; `ctest -L <label>` matches them): most registrations use the family prefix (`unit` or `integration`) plus scope labels — `unit_core`, `unit_ext`, `unit_ast`, `unit_dsl`, `unit_runtime`, `unit_coro`, `unit_xir`, `unit_tile`, `unit_fallback`, `unit_metal`, `unit_metal4`, `unit_cuda`, `unit_gui`, `unit_llvm`, `integration_runtime`, `integration_coro`, `integration_render`, `integration_validation`, `integration_metal`, `integration_metal4`, `integration_codegen`, `integration_tile_cuda` / `_native` / `_xir` / `_tirx` / `_timing`, `integration_fallback`, plus backend tags built by loops (`hip`, `fallback`, and the `integration_<backend>` forms for `dx`/`vk`/`metal4`) and route tags `hlsl`, `spirv`, `spirv_llvm`, `remote`. A few registrations use their own scheme instead (e.g. `integration_fallback;runtime_fallback`, `graphics_fallback`, `runtime;runtime_<backend>`, `unit_coro_runtime`).
 
 ## Device Helpers (`common/test_device.h`)
 
@@ -482,7 +481,7 @@ All helpers live in `namespace luisa::test` and return/take `DeviceContext { com
   The explicit overload is also the **only** way `--validation` reaches the device: `Context::create_device`'s environment-reading path (`LUISA_ENABLE_VALIDATION=1`) is bypassed by this three-argument overload, so a test that documents a `--validation` flag must parse the flag itself and pass it as `enable_validation` (see `src/tests/integration/runtime/test_dstorage.cpp` and `test_dstorage_download.cpp`). Pass the same flag on to any child process the test spawns, so the same misuse is checked behind the layer and on the raw backend.
   Two more switches belong to a *test*, not to a backend, and are documented here rather than in the backend env-var table: `--negative <case>` re-enters the binary as a child process that performs exactly one fatal misuse (`test_dstorage_download`), and `LUISA_DX_DSTORAGE_DOWNLOAD_ONLY_NO_DLL=1` is read by that test to prove the DX download route needs no `dstorage.dll`.  The download suite also covers validity-masked performance counters, counted serial/delay diagnostics, DX same-stream delayed-I/O progress, Vulkan callback re-entrancy and CUDA multi-window pinned textures.  Run `python scripts/benchmark/dstorage_compare.py --self-test` for the paired statistics/tooling tests; a GPU benchmark build or an unverified CSV is not a passing performance gate.
 
-All three take the backend from `argv[1]`; there is no backend environment variable. Valid names are the installed backend plugin names — `cuda`, `dx`, `fallback`, `hip`, `metal`, `metal4`, `simd`, `vk` (`src/tests/ut/ut.hpp:862-865`; `print_device_usage` advertises "cuda, dx, fallback, hip, metal, vk"). The exact set available depends on which backends were built (e.g. `LUISA_COMPUTE_ENABLE_CUDA`, `LUISA_COMPUTE_ENABLE_DX`, …). The CPU/software backend is `fallback` (or `simd` for the SIMD backend) — there is no `cpu` backend.
+All three take the backend from `argv[1]`; there is no backend environment variable. Valid names are the installed backend plugin names — `cuda`, `dx`, `fallback`, `hip`, `metal`, `metal4`, `simd`, `vk` (`src/tests/ut/ut.hpp:862-865`; `print_device_usage` advertises "cuda, dx, fallback, hip, metal, vk"). The exact set available depends on which backends were built (e.g. `LUISA_COMPUTE_ENABLE_CUDA`, `LUISA_COMPUTE_ENABLE_DX`, …). The unified CPU backend is `fallback` (`VECTOR_CPU` packet JIT + Embree); `simd` is accepted as a deprecated one-release alias that resolves to `fallback` — there is no `cpu` backend.
 
 ## Coroutine Scheduler Tests
 

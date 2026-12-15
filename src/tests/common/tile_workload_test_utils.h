@@ -1,6 +1,6 @@
 #pragma once
 
-// Actual Tile DSL fixtures shared by the CUDA/SIMD workload benchmark.
+// Actual Tile DSL fixtures shared by the CUDA/Fallback workload benchmark.
 // Exported inputs, rather than an operation-name-dependent device substitute,
 // define the independent Python comparison.
 #include "tile_llm_test_utils.h"

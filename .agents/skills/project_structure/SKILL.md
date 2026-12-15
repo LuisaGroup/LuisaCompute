@@ -12,7 +12,7 @@ Layered architecture: **Core** → **AST/XIR** → **DSL/Runtime** → **Backend
 ```
 src/
 ├── ast/          AST (expressions, statements, types, function builder)
-├── backends/ Plugins: CUDA, DX, Metal, Metal4, Vulkan, HIP, fallback, SIMD, remote, common, validation, tools
+├── backends/ Plugins: CUDA, DX, Metal, Metal4, Vulkan, HIP, fallback, remote, common, validation, tools
 ├── clangcxx/ Clang-based C++→GPU shader compiler (experimental)
 ├── core/ Foundation: types, math, logging, platform, STL wrappers
 ├── coro/ Coroutine (split-function) kernel schedulers
@@ -105,8 +105,7 @@ Dynamically loaded (`luisa-backend-<name>.dll/.so`). Each: codegen (AST/XIR→na
 | **Metal4** (`metal4/`) | Metal 4 AIR via LLVM codegen (`llvm_codegen/`, `metal_xir_pipeline.cpp`) |
 | **Vulkan** (`vk/`) | Vulkan + SPIR-V (native XIR→SPIR-V, or experimental AST→LLVM→SPIR-V) |
 | **HIP** (`hip/`) | AMD HIP + HIPRT ray tracing |
-| **Fallback** (`fallback/`) | Native C++ LLVM JIT (`ExecutionEngine`) + Embree |
-| **SIMD** (`simd/`) | Experimental CPU backend: XIR → schedule → LLVM (Embree packets) |
+| **Fallback** (`fallback/`) | Unified CPU backend (`VECTOR_CPU`): XIR → Schedule IR → fixed-width LLVM packet JIT (`schedule/`, `llvm/`) + Embree |
 | **Remote** (`remote/`) | Experimental client/server backend (`remote_protocol.cpp`, `remote_server.cpp`) |
 | **Common** (`common/`) | `hlsl/`, `spirv/`, `spirv_llvm/`, `native_shader/`, `rtx/`, `llvm_native_math.*`, Vulkan swapchain/instance, OIDN denoiser |
 | **Validation** (`validation/`) | Debug layer |
@@ -146,7 +145,7 @@ Split-function / coroutine kernel scheduling on top of DSL + XIR (CMake target `
 - **ext**: git submodules (`.gitmodules`): EASTL, glfw, glslang, imgui, pybind11, spdlog, reproc, SPIRV-Tools, spirv-headers, stb, yyjson, xxhash, marl, HIPRT, magic_enum, llvm-downgrade, tvm; vendored in-tree (not submodules): `volk/`, `half/`, `liblmdb/`, `BTree/`, `tvm_ext/`
 
 ### `src/tests/`
-- `unit/{core,ast,dsl,runtime,xir,coro,tile,ext,fallback,simd}/` — unit tests by layer
+- `unit/{core,ast,dsl,runtime,xir,coro,tile,ext,fallback}/` — unit tests by layer
 - `integration/runtime/` — cross-cutting tests (`test_rtx.cpp`, `test_raster.cpp`, `test_aot.cpp`, `test_metal_xir_air*.cpp`, …); `integration/xir/` — `test_xir2ast_roundtrip.cpp`
 - `benchmark/`, `cuda/`, `ios/` — benchmark and platform-specific tests
 - `common/` — shared headers (`test_device.h`, `tiny_obj_loader.h`, `tinyexr.h`, `*_test_utils.h`)
@@ -157,8 +156,8 @@ Split-function / coroutine kernel scheduling on top of DSL + XIR (CMake target `
 
 ## Build System
 
-- **CMake (primary)**: root + `src/CMakeLists.txt`, targets: `luisa-compute-<name>` (`core`, `vstl`, `tile`, `ast`, `xir`, `runtime`, `dsl`, `coro`, `osl`, `gui`, `backends`, `clangcxx`), aggregate interface `compute` with alias: `luisa::compute`. Backends built by `luisa_compute_add_backend(<name>)` as `MODULE` plugins (`STATIC` on iOS) with `OUTPUT_NAME luisa-backend-<name>`. Options: `LUISA_COMPUTE_ENABLE_CUDA|DX|METAL|METAL4|VULKAN|HIP|FALLBACK|SIMD|REMOTE|DSL|GUI|CLANG_CXX|SAFE_MODE|...` (there is no `..._ENABLE_TENSOR`; the tensor module was removed). Outputs: `${CMAKE_BINARY_DIR}/bin` (+ `/bin/<config>` for multi-config), libs to `${CMAKE_BINARY_DIR}/lib` (`scripts/setup_output_dirs.cmake`).
-- **XMake (secondary)**: `xmake.lua` in root + `src/` and subdirs; module targets `lc-*` (e.g. `lc-runtime`), plugin targets `lc-backend-{dx,cuda,metal,vk,fallback}` — hip/metal4/simd/remote have no xmake targets, CMake only. Options declared as `option("lc_*")` in the root `xmake.lua` (e.g. `lc_dx_backend`, `lc_vk_backend`, `lc_cuda_backend`, `lc_metal_backend`, `lc_fallback_backend`, `lc_enable_dsl`, `lc_enable_simd`); `lc_enable_tensor` does not exist.
+- **CMake (primary)**: root + `src/CMakeLists.txt`, targets: `luisa-compute-<name>` (`core`, `vstl`, `tile`, `ast`, `xir`, `runtime`, `dsl`, `coro`, `osl`, `gui`, `backends`, `clangcxx`), aggregate interface `compute` with alias: `luisa::compute`. Backends built by `luisa_compute_add_backend(<name>)` as `MODULE` plugins (`STATIC` on iOS) with `OUTPUT_NAME luisa-backend-<name>`. Options: `LUISA_COMPUTE_ENABLE_CUDA|DX|METAL|METAL4|VULKAN|HIP|FALLBACK|REMOTE|DSL|GUI|CLANG_CXX|SAFE_MODE|...` (there is no `..._ENABLE_TENSOR`; the tensor module was removed). Outputs: `${CMAKE_BINARY_DIR}/bin` (+ `/bin/<config>` for multi-config), libs to `${CMAKE_BINARY_DIR}/lib` (`scripts/setup_output_dirs.cmake`).
+- **XMake (secondary)**: `xmake.lua` in root + `src/` and subdirs; module targets `lc-*` (e.g. `lc-runtime`), plugin targets `lc-backend-{dx,cuda,metal,vk,fallback}` — hip/metal4/remote have no xmake targets, CMake only. Options declared as `option("lc_*")` in the root `xmake.lua` (e.g. `lc_dx_backend`, `lc_vk_backend`, `lc_cuda_backend`, `lc_metal_backend`, `lc_fallback_backend`, `lc_enable_dsl`, `lc_enable_simd`); `lc_enable_tensor` does not exist.
 - **Bootstrap**: `bootstrap.py` at repo root
 - **IntelliSense**: `update_intellisense.lua`
 
@@ -185,7 +184,7 @@ XIR Module / CFG (src/xir/) + PassPipeline (src/xir/passes/)
                  or AST → XIR → LLVM → PTX (cuda/llvm_codegen/); autodiff requires LLVM
           ├── HIP: AST → device C++ or XIR → LLVM (hip/llvm_codegen/)
           ├── Metal4: XIR → AIR via LLVM (src/backends/metal4/llvm_codegen/)
-          ├── Fallback / SIMD: XIR → LLVM (JIT / CPU packet schedule)
+          ├── Fallback (CPU): XIR → Schedule IR → fixed-width LLVM packet JIT
           └── xir2ast (src/xir/translators/xir2ast.cpp): XIR → AST, used by the DX/VK tile paths
         │
         ▼
@@ -226,4 +225,4 @@ Runtime execution (src/runtime/)
 - **New backend**: `src/backends/<name>/`, implement `DeviceInterface`, add `add_subdirectory(<name>)` behind a `LUISA_COMPUTE_ENABLE_<NAME>` guard in `src/backends/CMakeLists.txt` and call `luisa_compute_add_backend(<name> ...)` there
 - **New XIR pass**: `src/xir/passes/`, register in `src/xir/CMakeLists.txt`
 - **New runtime resource**: define in `include/luisa/runtime/rhi/resource.h`, implement per-backend, expose in `runtime/` + `include/luisa/runtime/`
-- `hip/`, `metal4/`, `simd/`, `remote/` backends and `clangcxx/` are OFF by default (CMake) and experimental. There is no `tensor/` module any more (`add_subdirectory(tensor)` is commented out in `src/CMakeLists.txt` and `src/xmake.lua`); `examples/tensor/` is a hand-written DSL example.
+- `hip/`, `metal4/`, `remote/` backends and `clangcxx/` are OFF by default (CMake) and experimental. There is no `tensor/` module any more (`add_subdirectory(tensor)` is commented out in `src/CMakeLists.txt` and `src/xmake.lua`); `examples/tensor/` is a hand-written DSL example.

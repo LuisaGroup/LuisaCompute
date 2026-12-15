@@ -2,7 +2,6 @@ param(
     [string]$EnvironmentFile = "$PSScriptRoot/../../.ci/deps/environment.json",
     [string]$BuildDirectory = 'build-backends',
     [bool]$Fallback = $true,
-    [bool]$Simd = $true,
     [bool]$Hip = $false,
     [bool]$Vulkan = $false,
     [bool]$Dx = $false,
@@ -30,7 +29,6 @@ $configure = @(
     "-DTBB_DIR=$($envs.tbb)/lib/cmake/tbb",
     "-DZLIB_LIBRARY=$($envs.rocm)/lib/rocm_sysdeps/lib/zs.lib",
     "-DLUISA_COMPUTE_ENABLE_FALLBACK=$(OnOff $Fallback)",
-    "-DLUISA_COMPUTE_ENABLE_SIMD=$(OnOff $Simd)",
     "-DLUISA_COMPUTE_ENABLE_HIP=$(OnOff $Hip)",
     "-DLUISA_COMPUTE_ENABLE_VULKAN=$(OnOff $Vulkan)",
     "-DLUISA_COMPUTE_ENABLE_DX=$(OnOff $Dx)",
@@ -50,7 +48,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Configure failed.' }
 & cmake --build $BuildDirectory --parallel $Parallel 2>&1 | Tee-Object "$BuildDirectory/build.log"
 if ($LASTEXITCODE -ne 0) { throw 'Full build failed; no tests were run.' }
 $bin = Join-Path $BuildDirectory 'bin'
-if ($Fallback -or $Simd) {
+if ($Fallback) {
     Copy-Item "$($envs.embree)/bin/embree4.dll" $bin -Force
     Copy-Item "$($envs.tbb)/redist/intel64/vc14/tbb12.dll" $bin -Force
 }
@@ -61,14 +59,18 @@ if ($Hip) {
     Copy-Item "$($envs.rocm)/bin/hiprtc-builtins0716.dll" $bin -Force
 }
 & ctest --test-dir $BuildDirectory --output-on-failure --no-tests=error --timeout 120 `
-    -L '^(unit_core|unit_xir|unit_fallback|unit_simd|unit_llvm|hlsl)$' `
+    -L '^(unit_core|unit_xir|unit_fallback|unit_llvm|hlsl)$' `
     --output-junit cpu-tests.xml 2>&1 | Tee-Object "$BuildDirectory/cpu-tests.log"
 if ($LASTEXITCODE -ne 0) { throw 'CPU tests failed.' }
-if ($Simd) {
-    & ctest --test-dir $BuildDirectory --output-on-failure --no-tests=error --timeout 120 `
-        -R '^test_simd_runtime_widths$' --output-junit simd-width-tests.xml `
-        2>&1 | Tee-Object "$BuildDirectory/simd-width-tests.log"
-    if ($LASTEXITCODE -ne 0) { throw 'SIMD width tests failed.' }
+if ($Fallback) {
+    & ctest --test-dir $BuildDirectory --output-on-failure --no-tests=error --timeout 180 `
+        -R '^test_fallback_runtime_widths$' --output-junit fallback-width-tests.xml `
+        2>&1 | Tee-Object "$BuildDirectory/fallback-width-tests.log"
+    if ($LASTEXITCODE -ne 0) { throw 'fallback width tests failed.' }
+    & ctest --test-dir $BuildDirectory --output-on-failure --no-tests=error --timeout 240 `
+        -L '^(integration_fallback|runtime_fallback)$' --output-junit fallback-runtime-tests.xml `
+        2>&1 | Tee-Object "$BuildDirectory/fallback-runtime-tests.log"
+    if ($LASTEXITCODE -ne 0) { throw 'fallback runtime tests failed.' }
 }
 if ($RunGpuTests) {
     $backends = @()

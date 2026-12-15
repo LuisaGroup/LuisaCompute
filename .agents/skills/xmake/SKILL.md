@@ -45,7 +45,7 @@ Every option is declared as `option("lc_*")` in root `xmake.lua` — including t
 | Option | Default | Meaning |
 |---|---|---|
 | `lc_dx_backend`, `lc_vk_backend`, `lc_cuda_backend`, `lc_metal_backend` | true | GPU backends → targets `lc-backend-dx`, `lc-backend-vk`, `lc-backend-cuda`, `lc-backend-metal` |
-| `lc_fallback_backend` | false | CPU fallback backend `lc-backend-fallback`; needs `lc_llvm_path` + `lc_embree_path` |
+| `lc_fallback_backend` | false | Unified CPU backend `lc-backend-fallback` (`VECTOR_CPU`: XIR → Schedule IR → fixed-width LLVM packet JIT + Embree; also serves the one-release `simd` alias); needs `lc_llvm_path` + `lc_embree_path` |
 | `lc_enable_xir` | true | XIR support; also pulls in `lc-coro` (`src/xmake.lua`) and gates `lc_vk_backend_use_xir_spirv` |
 | `lc_vk_backend_use_xir_spirv` | true | native XIR→SPIR-V codegen for Vulkan, the default compute route (mirrors the CMake side, `LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV`, ON); the only codegen of a strict XIR build |
 | `lc_vk_backend_use_ast_llvm_spirv` | false | experimental AST→LLVM→SPIR-V route; requires `lc_llvm_path`, mutually exclusive with the row above |

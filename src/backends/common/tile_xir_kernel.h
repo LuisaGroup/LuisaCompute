@@ -138,7 +138,7 @@ public:
         return fail("Tile XIR target requires a power-of-two warp size");
     }
     auto planner_options = tile_options.xir ? *tile_options.xir : tile::bridge::xir::PlannerOptions{};
-    // The GPU fallback never reads the SIMD backend's LUISA_SIMD_* test
+    // The GPU fallback never reads the fallback CPU backend's LUISA_SIMD_* test
     // environment constraints; the Runtime/XIR conflict check below is the
     // only exact block-width reconciliation.
     if (tile_options.threads_per_group != 0u) {

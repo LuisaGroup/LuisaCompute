@@ -1,21 +1,25 @@
 #pragma once
 
-#include <luisa/core/spin_mutex.h>
 #include <luisa/runtime/rtx/curve.h>
 
-#include "fallback_prim.h"
+#include "fallback_primitive.h"
 
 namespace luisa::compute::fallback {
 
-class FallbackCurve final : public FallbackPrim {
+class FallbackCurve final : public FallbackPrimitive {
 
 private:
-    luisa::spin_mutex _geom_mutex;
+    RTCScene _scene{nullptr};
+    RTCGeometry _geometry{nullptr};
+    AccelMotionOption _motion{};
+    CurveBasis _basis{};
 
 public:
-    [[nodiscard]] bool is_curve() const noexcept override { return true; }
     FallbackCurve(RTCDevice device, const AccelOption &option) noexcept;
-    void build(luisa::unique_ptr<CurveBuildCommand> cmd) noexcept;
+    ~FallbackCurve() noexcept;
+
+    void build(const CurveBuildCommand &command) noexcept;
+    [[nodiscard]] RTCScene handle() const noexcept override { return _scene; }
 };
 
 }// namespace luisa::compute::fallback

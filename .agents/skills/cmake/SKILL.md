@@ -77,7 +77,6 @@ Auto-finds `cmake` and `ninja` (PATH → `.deps/` → pip). Auto-prepares MSVC e
 | `LUISA_COMPUTE_ENABLE_GUI` | ON | GUI support (GLFW/ImGui) |
 | `LUISA_COMPUTE_ENABLE_CUDA_EXT_LCUB` | OFF | CUDA extension: LCUB |
 | `LUISA_COMPUTE_ENABLE_CLANG_CXX` | OFF | ClangTooling-based C++ shading language |
-| `LUISA_COMPUTE_ENABLE_SIMD` | OFF | Experimental SIMD CPU backend (`src/backends/simd/`) |
 | `LUISA_COMPUTE_ENABLE_REMOTE` | OFF | Experimental C++ remote backend (`src/backends/remote/`) |
 | `LUISA_COMPUTE_ENABLE_TILE_TIRX_BRIDGE` | OFF | Native C++ TileIR to TVM TIRx bridge |
 | `LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV` | ON | Native XIR-to-SPIR-V codegen path for Vulkan |
@@ -189,7 +188,7 @@ luisa_compute_add_executable(test_basic_traits unit/core/test_basic_traits.cpp)
 source (via `luisa_compute_add_executable`) and adds `./` and `./common` to its
 include paths. With `LABELS`, registers a CTest entry; `ARGS` becomes the test's
 argv, used to pin a backend for a GPU integration test (e.g. `ARGS metal4`,
-`ARGS simd`). Without `LABELS`, it just builds the binary and any
+`ARGS fallback`). Without `LABELS`, it just builds the binary and any
 device test is invoked manually with a backend argument.
 ```cmake
 luisa_compute_add_test(test_basic_traits unit/core/test_basic_traits.cpp LABELS "unit;unit_core")

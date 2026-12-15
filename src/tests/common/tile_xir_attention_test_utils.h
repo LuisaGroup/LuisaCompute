@@ -1,7 +1,7 @@
 #pragma once
 
 // Program-team projection/reduction and full online attention regressions
-// shared by SIMD and Metal4. The key and value phases use different axes;
+// shared by Fallback and Metal4. The key and value phases use different axes;
 // ragged outputs must not predicate away lanes needed by a collective read.
 #include "ut/ut.hpp"
 #include "tile_llm_test_utils.h"

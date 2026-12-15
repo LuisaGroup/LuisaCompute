@@ -88,9 +88,7 @@ if (LUISA_COMPUTE_ENABLE_FALLBACK)
     add_subdirectory(fallback)
 endif ()
 
-if (LUISA_COMPUTE_ENABLE_SIMD)
-    add_subdirectory(simd)
-endif ()
+
 
 if (LUISA_COMPUTE_ENABLE_REMOTE)
     add_subdirectory(remote)

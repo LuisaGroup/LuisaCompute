@@ -1,7 +1,7 @@
-// Standalone ISPC side of the SIMD comparison suite.
+// Standalone ISPC side of the CPU (fallback) comparison suite.
 // This source is compiled only by run.py and is not part of project CMake.
 
-#include "simd_thread_pool.h"
+#include "fallback_thread_pool.h"
 
 #include <algorithm>
 #include <array>
@@ -201,7 +201,7 @@ template<typename Dispatch>
 
 [[nodiscard]] Measurement run_mandelbrot(
     const Variant &variant,
-    luisa::compute::simd::SIMDThreadPool &pool,
+    luisa::compute::fallback::FallbackThreadPool &pool,
     std::string_view dump_path) noexcept {
     auto count = static_cast<size_t>(mandelbrot_width) * mandelbrot_height;
     std::vector<uint32_t> output(count);
@@ -224,7 +224,7 @@ template<typename Dispatch>
 
 [[nodiscard]] Measurement run_masked_stream(
     const Variant &variant,
-    luisa::compute::simd::SIMDThreadPool &pool,
+    luisa::compute::fallback::FallbackThreadPool &pool,
     std::string_view dump_path) noexcept {
     std::vector<float> a(stream_element_count);
     std::vector<float> b(stream_element_count);
@@ -264,7 +264,7 @@ template<typename Dispatch>
 
 [[nodiscard]] Measurement run_aos_to_soa(
     const Variant &variant,
-    luisa::compute::simd::SIMDThreadPool &pool,
+    luisa::compute::fallback::FallbackThreadPool &pool,
     std::string_view dump_path) noexcept {
     std::vector<float> input(static_cast<size_t>(aos_element_count) * 4u);
     std::vector<float> output(static_cast<size_t>(aos_element_count) * 4u);
@@ -304,7 +304,7 @@ template<typename Dispatch>
 
 [[nodiscard]] Measurement run_gemm(
     const Variant &variant,
-    luisa::compute::simd::SIMDThreadPool &pool,
+    luisa::compute::fallback::FallbackThreadPool &pool,
     std::string_view dump_path) noexcept {
     auto element_count = static_cast<size_t>(gemm_matrix_size) *
                          gemm_matrix_size;
@@ -364,7 +364,7 @@ template<typename Dispatch>
 
 [[nodiscard]] Measurement run_path_trace(
     const Variant &variant,
-    luisa::compute::simd::SIMDThreadPool &pool,
+    luisa::compute::fallback::FallbackThreadPool &pool,
     std::string_view dump_path) noexcept {
     auto count = static_cast<size_t>(path_width) * path_height;
     std::vector<float> output(count * 4u);
@@ -404,7 +404,7 @@ int main(int argc, char *argv[]) {
             return variant.name == options->target;
         });
     auto &variant = *variant_iter;
-    luisa::compute::simd::SIMDThreadPool pool{options->workers};
+    luisa::compute::fallback::FallbackThreadPool pool{options->workers};
     Measurement result{};
     if (options->workload == "mandelbrot") {
         result = run_mandelbrot(variant, pool, options->dump_path);

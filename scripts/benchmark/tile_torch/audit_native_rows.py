@@ -119,7 +119,7 @@ def main():
         op, dims = row['operation'], row['dimensions']
         measurement = json.loads((source / 'measurement.json').read_text())
         check_metadata(measurement, 'cpu', op, dims, (1, 1), 3)
-        for key, value in {'LUISA_SIMD_WORKER_COUNT': '1', 'LUISA_SIMD_WARP_WIDTH': '8',
+        for key, value in {'LUISA_FALLBACK_WORKER_COUNT': '1', 'LUISA_FALLBACK_WARP_WIDTH': '8',
                            'LUISA_TILE_BENCH_XIR_LOCAL_LANES': str(row['local_lanes']), 'LUISA_TILE_BENCH_XIR_BLOCK_SIZE': '32',
                            'LUISA_SIMD_DISABLE_LOAD_REDUCTION_FUSION': '1', 'LUISA_SIMD_ENABLE_FULL_PACKET_SPECIALIZATION': '1',
                            'LUISA_SIMD_ENABLE_PREDICATED_MEMORY_EFFECTS': '1', 'LUISA_SIMD_ENABLE_COHORT_PRIVATE_ACCESS': '1'}.items():

@@ -54,7 +54,7 @@ int main(int argc, char *argv[]) {
     };
     if (argc == 1) { return 0; }
     auto backend = string_view{argv[1]};
-    if (backend != "metal" && backend != "simd") { return 2; }
+    if (backend != "metal" && backend != "fallback" && backend != "simd") { return 2; }
     if (argc > 3 || (argc == 3 && !migrated::parse(argv[2]))) { return 2; }
     Context context{argv[0]};
     auto device = context.create_device(backend);

@@ -33,13 +33,13 @@
 #include <limits>
 #include <vector>
 
-#include "backends/simd/llvm/llvm_schedule_codegen.h"
+#include "backends/fallback/llvm/llvm_schedule_codegen.h"
 
-using namespace luisa::compute::simd;
+using namespace luisa::compute::fallback;
 
 namespace {
 
-using TileEntry = void (*)(const void *, void *, SIMDPacketLaunchConfig *, uint32_t);
+using TileEntry = void (*)(const void *, void *, FallbackPacketLaunchConfig *, uint32_t);
 
 struct alignas(64) Chunk {
     std::byte bytes[64];
@@ -66,8 +66,8 @@ struct GuardedStorage {
 
 struct TileContext {
     TileEntry entry;
-    SIMDHostBufferView *arguments;
-    SIMDPacketLaunchConfig launch;
+    FallbackHostBufferView *arguments;
+    FallbackPacketLaunchConfig launch;
     uint32_t block_count;
     uint32_t packets_per_block;
     uint32_t abi;
@@ -107,7 +107,7 @@ int replay_impl(
         sample_count > 100u || (sample_count != 0u && (!samples || !target_ms)) ||
         target_ms > 10000u || warmup_ms > 10000u ||
         !std::isfinite(atol) || !std::isfinite(rtol) || atol < 0.0 || rtol < 0.0 ||
-        workspace_bytes > simd_max_private_workspace_bytes) { return 1; }
+        workspace_bytes > fallback_max_private_workspace_bytes) { return 1; }
     *repetitions = 0u;
     *max_abs_error = 0.0;
     if (samples != nullptr) { std::fill_n(samples, sample_count, std::numeric_limits<double>::quiet_NaN()); }
@@ -149,13 +149,13 @@ int replay_impl(
     }
     if (output_count == 0u) { return 3; }
     std::vector<GuardedStorage> buffers;
-    std::vector<SIMDHostBufferView> views;
+    std::vector<FallbackHostBufferView> views;
     buffers.reserve(count);
     views.reserve(count);
     for (auto i = 0u; i < count; i++) {
         auto &buffer = buffers.emplace_back(argument_bytes[i]);
         std::memcpy(buffer.data(), arguments[i], argument_bytes[i]);
-        views.emplace_back(SIMDHostBufferView{buffer.data(), argument_bytes[i]});
+        views.emplace_back(FallbackHostBufferView{buffer.data(), argument_bytes[i]});
     }
     GuardedStorage workspace{workspace_bytes};
     std::fill_n(workspace.data(), workspace_bytes, std::byte{0});

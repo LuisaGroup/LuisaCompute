@@ -367,7 +367,7 @@ int run(int argc, char *argv[]) {
     options.pattern = argv[8];
     vector<int64_t> schedule;
     uint64_t samples{}, sample_ms{}, warmup_ms{}, graph_batch{}, sampled_oracle{};
-    if ((options.backend != "cuda" && options.backend != "simd") ||
+    if ((options.backend != "cuda" && options.backend != "fallback" && options.backend != "simd") ||
         (options.lowering != "native" && options.lowering != "tirx") ||
         (options.pattern != "random" && options.pattern != "cancellation" && options.pattern != "adversarial") ||
         !dimensions(argv[5], options.dimensions) || !dimensions(argv[6], schedule) || schedule.size() != 3u ||

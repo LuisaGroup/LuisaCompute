@@ -205,7 +205,7 @@ int main(int argc, char *argv[]) {
     if (argc == 1) { return 0; }
     if (argc != 2) { return 2; }
     auto backend = string_view{argv[1]};
-    if (backend != "metal" && backend != "simd") { return 2; }
+    if (backend != "metal" && backend != "fallback" && backend != "simd") { return 2; }
     Context context{argv[0]};
     auto device = context.create_device(backend);
     auto stream = device.create_stream(StreamTag::COMPUTE);
@@ -236,7 +236,7 @@ int main(int argc, char *argv[]) {
         test_gemm<uint8_t, int32_t>(device, stream, options);
     };
     "bf16_mma_accumulator_default_is_backend_qualified"_test = [&] {
-        if (backend == "simd") {
+        if (backend == "fallback" || backend == "simd") {
             test_gemm<t::bf16, t::bf16>(device, stream, options);
             return;
         }

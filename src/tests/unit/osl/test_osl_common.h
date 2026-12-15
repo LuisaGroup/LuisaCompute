@@ -27,7 +27,7 @@
 namespace luisa::test::osl_test {
 
 // Keep all structs 16-byte aligned in descending alignment order so host C++,
-// HLSL StructuredBuffer, SPIR-V std430, LLVM Fallback, and SIMD layouts match.
+// HLSL StructuredBuffer, SPIR-V std430, LLVM Fallback, and Fallback layouts match.
 struct TestShaderGlobals {
     luisa::float3 P{};
     luisa::float3 dPdx{1.0f, 0.0f, 0.0f};

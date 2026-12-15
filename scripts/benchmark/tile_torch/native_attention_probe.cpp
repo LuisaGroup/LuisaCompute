@@ -15,7 +15,7 @@
 //
 // The existing ABI-0 function signature is reused, but each call is one whole
 // operation, not a packet: the driver must request exactly one logical block.
-// Arguments are four SIMDHostBufferView descriptors in Q,K,V,O order; the
+// Arguments are four FallbackHostBufferView descriptors in Q,K,V,O order; the
 // return-lane pointer is unused and launch metadata is never mutated. The
 // caller supplies attention_probe_workspace_bytes() aligned scratch through
 // launch.private_workspace. No operator copies or caller allocations occur
@@ -27,7 +27,7 @@
 // Configure and query BLAS single-threading outside the timer, on the same
 // calling thread. This TLS setting is not changed by either timed entry.
 
-#include "backends/simd/llvm/llvm_schedule_codegen.h"
+#include "backends/fallback/llvm/llvm_schedule_codegen.h"
 
 #include <Accelerate/Accelerate.h>
 #include <arm_neon.h>
@@ -53,8 +53,8 @@
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
 
-using luisa::compute::simd::SIMDHostBufferView;
-using luisa::compute::simd::SIMDPacketLaunchConfig;
+using luisa::compute::fallback::FallbackHostBufferView;
+using luisa::compute::fallback::FallbackPacketLaunchConfig;
 
 namespace {
 
@@ -179,8 +179,8 @@ extern "C" __attribute__((visibility("default"))) uint32_t attention_probe_threa
 }
 
 extern "C" __attribute__((visibility("default"))) void attention_online_neon(
-    const void *arguments, void *, SIMDPacketLaunchConfig *launch, uint32_t) noexcept {
-    auto views = static_cast<const SIMDHostBufferView *>(arguments);
+    const void *arguments, void *, FallbackPacketLaunchConfig *launch, uint32_t) noexcept {
+    auto views = static_cast<const FallbackHostBufferView *>(arguments);
     auto query = static_cast<const float *>(views[0].data);
     auto keys = static_cast<const float *>(views[1].data);
     auto values = static_cast<const float *>(views[2].data);
@@ -203,8 +203,8 @@ extern "C" __attribute__((visibility("default"))) void attention_online_neon(
 }
 
 extern "C" __attribute__((visibility("default"))) void attention_dense_accelerate(
-    const void *arguments, void *, SIMDPacketLaunchConfig *launch, uint32_t) noexcept {
-    auto views = static_cast<const SIMDHostBufferView *>(arguments);
+    const void *arguments, void *, FallbackPacketLaunchConfig *launch, uint32_t) noexcept {
+    auto views = static_cast<const FallbackHostBufferView *>(arguments);
     auto query = static_cast<const float *>(views[0].data);
     auto keys = static_cast<const float *>(views[1].data);
     auto values = static_cast<const float *>(views[2].data);

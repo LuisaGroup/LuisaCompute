@@ -757,7 +757,7 @@ int main(int argc, char *argv[]) {
         }
     }
     LUISA_ASSERT(!metal_mpp || (backend == "metal" && uses_matrix(operation) && cfg.execution_scope == exec::Scope::GROUP), "MPP benchmarking requires Metal group GEMM; backend='{}', operation='{}', scope='{}'.", backend, operation, execution_scope);
-    LUISA_ASSERT(!metal_subgroup_reductions || (backend == "metal" && cfg.execution_scope == exec::Scope::AUTOMATIC && (operation == "sum" || operation == "softmax" || operation == "rmsnorm" || operation == "layernorm" || operation == "residual_layernorm" || operation == "cross_entropy")), "SIMD-group reductions require automatic Metal sum, softmax, RMSNorm, residual LayerNorm, LayerNorm, or cross-entropy; backend='{}', operation='{}', scope='{}'.", backend, operation, execution_scope);
+    LUISA_ASSERT(!metal_subgroup_reductions || (backend == "metal" && cfg.execution_scope == exec::Scope::AUTOMATIC && (operation == "sum" || operation == "softmax" || operation == "rmsnorm" || operation == "layernorm" || operation == "residual_layernorm" || operation == "cross_entropy")), "Fallback-group reductions require automatic Metal sum, softmax, RMSNorm, residual LayerNorm, LayerNorm, or cross-entropy; backend='{}', operation='{}', scope='{}'.", backend, operation, execution_scope);
     auto vector_mode = argc >= 17 ? luisa::string_view{argv[16]} : luisa::string_view{"vectorize"};
     LUISA_ASSERT(vector_mode == "vectorize" || vector_mode == "no-vectorize" || vector_mode == "auto-vectorize", "Vector mode must be vectorize, no-vectorize, or auto-vectorize; got '{}'.", vector_mode);
     auto vectorize = vector_mode != "no-vectorize";

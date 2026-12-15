@@ -33,6 +33,23 @@ on_load(function(target)
     if target:is_plat("windows") then
         target:add("cxxflags", "/bigobj", {tools = "cl"})
     end
+    -- Mirror CMake's backend_models.inl so Context::backend_execution_model()
+    -- answers device-free queries in xmake builds without loading a plugin.
+    local metadata_dir = path.join(target:autogendir(), "runtime-metadata")
+    os.mkdir(metadata_dir)
+    local models = {}
+    local function add_model(config_name, backend_name, model)
+        if has_config(config_name) then
+            table.insert(models, string.format('{"%s", Model::%s},', backend_name, model))
+        end
+    end
+    add_model("lc_dx_backend", "dx", "GPU")
+    add_model("lc_vk_backend", "vk", "GPU")
+    add_model("lc_cuda_backend", "cuda", "GPU")
+    add_model("lc_metal_backend", "metal", "GPU")
+    add_model("lc_fallback_backend", "fallback", "VECTOR_CPU")
+    io.writefile(path.join(metadata_dir, "backend_models.inl"), table.concat(models, "\n") .. "\n")
+    target:add("includedirs", metadata_dir)
     target:add("files", rela("../ast/*.cpp"), rela("**.cpp"))
     if has_config("lc_enable_xir") then
         local ir_path = rela("../xir")

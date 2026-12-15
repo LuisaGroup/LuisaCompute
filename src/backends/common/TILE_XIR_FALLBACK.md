@@ -1,7 +1,7 @@
 # Tile XIR→AST Fallback (DX / VK)
 
 DeviceInterface::create_tile_kernel is an optional native Tile compiler hook.
-CUDA, Metal, Metal4, and SIMD/CPU implement their target-specific paths. DX and
+CUDA, Metal, Metal4, and the `fallback` CPU backend implement their target-specific paths. DX and
 VK first lower the bounded dense-FP32 MMA family through
 `src/backends/common/hlsl/tile_codegen.cpp`; all other Tile programs retain the
 shared fallback in `src/backends/common/tile_xir_kernel.h`:
@@ -74,7 +74,7 @@ for GPU backends:
   never inherits CPU home chunks, work stealing, or caller-thread activation
   costs.
 - Ordered reductions disable fast math (`OrderedReductionAnalysis`), matching
-  the SIMD/Metal gate.
+  the fallback/Metal gate.
 - `metadata.disjoint_writes` stays `false`: the realization performs no
   view-forwarding that would require the invocation-time noalias contract.
 

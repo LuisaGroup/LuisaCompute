@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and run the standalone Luisa SIMD/ISPC comparison suite.
+"""Build and run the standalone Luisa CPU (fallback)/ISPC comparison suite.
 
 This driver intentionally does not invoke CMake or modify a CMake cache. It
 uses compile flags and libraries from an existing LuisaCompute build, while
@@ -146,12 +146,12 @@ def load_compile_command(build_directory: pathlib.Path) -> list[str]:
     candidates = [
         entry
         for entry in database
-        if pathlib.Path(entry.get("file", "")).name == "benchmark_simd_gemm.cpp"
+        if pathlib.Path(entry.get("file", "")).name == "benchmark_fallback_gemm.cpp"
     ]
     if not candidates:
         raise RuntimeError(
-            "compile_commands.json has no benchmark_simd_gemm.cpp entry; "
-            "build the benchmark_simd_gemm target first"
+            "compile_commands.json has no benchmark_fallback_gemm.cpp entry; "
+            "build the benchmark_fallback_gemm target first"
         )
     entry = candidates[0]
     if "arguments" in entry:
@@ -175,7 +175,7 @@ def reusable_compile_arguments(command: Sequence[str]) -> tuple[str, list[str]]:
         if argument in options_without_value:
             index += 1
             continue
-        if argument.endswith("benchmark_simd_gemm.cpp"):
+        if argument.endswith("benchmark_fallback_gemm.cpp"):
             index += 1
             continue
         result.append(argument)
@@ -206,11 +206,9 @@ def build_runners(
 ) -> tuple[pathlib.Path, pathlib.Path, str]:
     build_directory = args.build_dir.resolve()
     binary_directory = (args.runtime_dir or build_directory / "bin").resolve()
-    require_file(binary_directory / "libluisa-backend-simd.so", "SIMD backend")
-    if args.include_fallback:
-        require_file(
-            binary_directory / "libluisa-backend-fallback.so", "fallback backend"
-        )
+    require_file(
+        binary_directory / "libluisa-backend-fallback.so", "fallback backend"
+    )
 
     original_compile_command = load_compile_command(build_directory)
     compiler, compile_arguments = reusable_compile_arguments(original_compile_command)
@@ -282,11 +280,15 @@ def build_runners(
     command_log.append(command)
     run_checked(command, cwd=REPOSITORY_ROOT)
 
-    thread_pool_directory = REPOSITORY_ROOT / "src/backends/simd/runtime"
+    thread_pool_directory = REPOSITORY_ROOT / "src/backends/fallback"
     thread_pool_source = require_file(
-        thread_pool_directory / "simd_thread_pool.cpp", "SIMD thread-pool source"
+        thread_pool_directory / "fallback_thread_pool.cpp",
+        "fallback thread-pool source",
     )
-    require_file(thread_pool_directory / "simd_thread_pool.h", "SIMD thread-pool header")
+    require_file(
+        thread_pool_directory / "fallback_thread_pool.h",
+        "fallback thread-pool header",
+    )
     ispc_runner = temporary_directory / "ispc_runner"
     command = [
         compiler,
@@ -486,7 +488,7 @@ def make_variants(args: argparse.Namespace) -> list[Variant]:
     if args.include_fallback:
         variants.append(Variant("fallback", "luisa", 0, "fallback"))
     variants.extend(
-        Variant(f"simd-w{width}", "luisa", width, "simd")
+        Variant(f"fallback-w{width}", "luisa", width, "fallback")
         for width in args.luisa_widths
     )
     variants.extend(
@@ -722,7 +724,7 @@ def summarize(
         comparisons: dict[str, Any] = {}
         for ispc_target, (_, width) in ISPC_TARGETS.items():
             ispc_name = f"ispc-{ispc_target}"
-            luisa_name = f"simd-w{width}"
+            luisa_name = f"fallback-w{width}"
             if ispc_name in values and luisa_name in values:
                 comparisons[f"{ispc_name}/{luisa_name}"] = paired_ratio_summary(
                     values[ispc_name], values[luisa_name]
@@ -759,7 +761,7 @@ def print_summary(summary: dict[str, Any], workloads: Sequence[str]) -> None:
             )
         comparisons = summary["ispc_over_luisa"][workload]
         if comparisons:
-            print("\nISPC / same-width Luisa SIMD:\n")
+            print("\nISPC / same-width Luisa fallback:\n")
             for name, value in comparisons.items():
                 print(
                     f"- {name}: {value['geomean']:.3f}x "
@@ -771,7 +773,7 @@ def print_summary(summary: dict[str, Any], workloads: Sequence[str]) -> None:
 def make_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Build and measure standalone Luisa SIMD/ISPC controls without "
+            "Build and measure standalone Luisa CPU (fallback)/ISPC controls without "
             "invoking or modifying the project CMake build graph."
         )
     )
