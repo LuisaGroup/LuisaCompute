@@ -416,14 +416,15 @@ bool detect_llvm_loop_trip(const Loop *L, uint64_t &trip_out) noexcept {
         }
     }
     if (!have_step || step == 0) { return false; }
-    auto cmp = cond->getPredicate();
-    bool invert = BI->getSuccessor(0) != header && BI->getSuccessor(0) != L->getLoopLatch();
-    if (BI->getSuccessor(0) != header && BI->getSuccessor(0) != L->getLoopLatch()) {
-        // Continue condition may be on the false edge.
-        invert = true;
-    } else {
-        invert = false;
-    }
+        auto cmp = cond->getPredicate();
+    // The loop-continuing edge is whichever header successor lies inside the
+    // loop. Using the latch block here was wrong for multi-block loop bodies
+    // whose header directly branches to the body entry (not the latch), which
+    // inverted the bound comparison and disabled trip-count recognition.
+    bool succ0_in_loop = L->contains(BI->getSuccessor(0));
+    bool succ1_in_loop = L->contains(BI->getSuccessor(1));
+    if (succ0_in_loop == succ1_in_loop) { return false; }
+    bool invert = !succ0_in_loop;
     if (!lhs_is_iv) {
         switch (cmp) {
             case CmpInst::ICMP_SLT: cmp = CmpInst::ICMP_SGT; break;

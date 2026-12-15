@@ -617,23 +617,77 @@ static AllocaInst *load_alloca(Value *v) noexcept {
       return false;
   }
   static bool analyze_structured_loop_trip(LoopInst *loop, FunctionDefinition *def,
-                                           luisa::span<BasicBlock *const> rpo_blocks,
-                                           const luisa::unordered_set<const BasicBlock *> &region,
-                                           uint64_t &trip_out, bool &known_out) noexcept {
+                                         luisa::span<BasicBlock *const> rpo_blocks,
+                                         const luisa::unordered_set<const BasicBlock *> &region,
+                                         uint64_t &trip_out, bool &known_out) noexcept {
     known_out = false;
     trip_out = 0u;
+    (void)def;
     if (loop == nullptr || loop->prepare_block() == nullptr ||
         loop->body_block() == nullptr || loop->update_block() == nullptr) {
         return false;
     }
     auto *prep = loop->prepare_block();
-    if (!prep->is_terminated()) { return false; }
+    auto *body = loop->body_block();
+    if (!prep->is_terminated() || !body->is_terminated()) { return false; }
     auto *term = prep->terminator();
-    if (!term->isa<ConditionalBranchInst>()) { return false; }
-    auto *cb = static_cast<ConditionalBranchInst *>(term);
-    Value *cond = strip_casts(cb->condition());
-    if (cond == nullptr || !cond->isa<ArithmeticInst>()) { return false; }
-    auto *cmp = static_cast<ArithmeticInst *>(cond);
+    Value *cond = nullptr;
+    bool body_condition = false;
+    bool continue_on_true = true;
+    auto arm_status = [&](BasicBlock *arm) noexcept -> int {
+        // 1 = continue arm, 0 = break/exit arm, -1 = unknown
+        if (arm == nullptr) { return -1; }
+        if (arm == loop->update_block()) { return 1; }
+        if (arm == loop->merge_block()) { return 0; }
+        if (!arm->is_terminated()) { return -1; }
+        auto *at = arm->terminator();
+        if (at->isa<ContinueInst>()) { return 1; }
+        if (at->isa<BreakInst>()) { return 0; }
+        if (at->isa<BranchInst>()) {
+            auto *br = static_cast<BranchInst *>(at);
+            if (br->target_block() == loop->update_block()) { return 1; }
+            if (br->target_block() == loop->merge_block()) { return 0; }
+        }
+        return -1;
+    };
+    if (term->isa<ConditionalBranchInst>()) {
+        auto *cb = static_cast<ConditionalBranchInst *>(term);
+        cond = cb->condition();
+        if (cb->true_block() == body) {
+            continue_on_true = true;
+        } else if (cb->false_block() == body) {
+            continue_on_true = false;
+        } else {
+            return false;
+        }
+    } else if (term->isa<BranchInst>() &&
+               static_cast<BranchInst *>(term)->target_block() == body) {
+        // Rotated / canonicalized structured loop: the loop condition lives in
+        // the body block terminator and guards continue (update) vs break.
+        body_condition = true;
+        auto *bt = body->terminator();
+        if (bt->isa<IfInst>() || bt->isa<ConditionalBranchInst>()) {
+            auto *cbi = static_cast<ConditionalBranchTerminatorInstruction *>(bt);
+            cond = cbi->condition();
+            int ts = arm_status(cbi->true_block());
+            int fs = arm_status(cbi->false_block());
+            if (ts == 1 && fs == 0) {
+                continue_on_true = true;
+            } else if (ts == 0 && fs == 1) {
+                continue_on_true = false;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if (cond == nullptr) { return false; }
+    Value *cond_value = strip_casts(cond);
+    if (cond_value == nullptr || !cond_value->isa<ArithmeticInst>()) { return false; }
+    auto *cmp = static_cast<ArithmeticInst *>(cond_value);
     auto cmp_op = cmp->op();
     if (cmp_op != ArithmeticOp::BINARY_LESS && cmp_op != ArithmeticOp::BINARY_GREATER &&
         cmp_op != ArithmeticOp::BINARY_LESS_EQUAL && cmp_op != ArithmeticOp::BINARY_GREATER_EQUAL &&
@@ -643,70 +697,158 @@ static AllocaInst *load_alloca(Value *v) noexcept {
     if (cmp->operand_count() < 2u) { return false; }
     Value *lhs = strip_casts(cmp->operand(0u));
     Value *rhs = strip_casts(cmp->operand(1u));
-    AllocaInst *iv_alloca = load_alloca(lhs);
-    Value *bound_value = rhs;
+    AllocaInst *iv_alloca = nullptr;
+    PhiInst *iv_phi = nullptr;
+    auto match_operand = [&](Value *v, int64_t &next_step, bool &is_next) noexcept -> bool {
+        is_next = false;
+        next_step = 0;
+        Value *x = strip_casts(v);
+        if (x == nullptr) { return false; }
+        auto is_induction = [&](Value *y) noexcept -> bool {
+            if (y == nullptr) { return false; }
+            if (auto *a = load_alloca(y)) {
+                if (iv_phi != nullptr) { return false; }
+                if (iv_alloca != nullptr && iv_alloca != a) { return false; }
+                iv_alloca = a;
+                return true;
+            }
+            if (y->isa<PhiInst>()) {
+                auto *p = static_cast<PhiInst *>(y);
+                if (p->parent_block() != prep) { return false; }
+                if (iv_alloca != nullptr) { return false; }
+                if (iv_phi != nullptr && iv_phi != p) { return false; }
+                iv_phi = p;
+                return true;
+            }
+            return false;
+        };
+        if (is_induction(x)) { return true; }
+        if (x->isa<ArithmeticInst>()) {
+            auto *add = static_cast<ArithmeticInst *>(x);
+            if (add->op() == ArithmeticOp::BINARY_ADD && add->operand_count() >= 2u) {
+                Value *a = strip_casts(add->operand(0u));
+                Value *b = strip_casts(add->operand(1u));
+                int64_t st = 0;
+                if (is_induction(a) && decode_constant_int(b, st)) {
+                    is_next = true;
+                    next_step = st;
+                    return true;
+                }
+                if (is_induction(b) && decode_constant_int(a, st)) {
+                    is_next = true;
+                    next_step = st;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
     bool lhs_is_induction = true;
-    if (iv_alloca == nullptr) {
-        iv_alloca = load_alloca(rhs);
-        bound_value = lhs;
-        lhs_is_induction = false;
+    bool compare_uses_next = false;
+    int64_t compare_next_step = 0;
+    Value *bound_value = nullptr;
+    if (match_operand(lhs, compare_next_step, compare_uses_next)) {
+        lhs_is_induction = true;
+        bound_value = rhs;
+    } else {
+        if (iv_alloca != nullptr || iv_phi != nullptr) {
+            // partial match on lhs leaves state; reset and try rhs
+            iv_alloca = nullptr;
+            iv_phi = nullptr;
+        }
+        if (match_operand(rhs, compare_next_step, compare_uses_next)) {
+            lhs_is_induction = false;
+            bound_value = lhs;
+        } else {
+            return false;
+        }
     }
-    if (iv_alloca == nullptr) { return false; }
-      int64_t bound = 0;
-      if (!resolve_loop_constant(bound_value, rpo_blocks, region, bound)) {
-          return false;
-      }
+    if (iv_alloca == nullptr && iv_phi == nullptr) { return false; }
+    int64_t bound = 0;
+    if (!resolve_loop_constant(bound_value, rpo_blocks, region, bound)) {
+        return false;
+    }
 
-    // Find the induction update in the update block.
+    // Find the induction update.
     int64_t step = 0;
     bool found_update = false;
-    auto *update = loop->update_block();
-    for (auto *inst : update->instructions()) {
-        if (!inst->isa<StoreInst>()) { continue; }
-        auto *store = static_cast<StoreInst *>(inst);
-        auto *var = strip_casts(store->variable());
-        if (var != iv_alloca) { continue; }
-        auto *val = strip_casts(store->value());
-        if (val == nullptr || !val->isa<ArithmeticInst>()) { continue; }
-        auto *add = static_cast<ArithmeticInst *>(val);
-        if (add->op() != ArithmeticOp::BINARY_ADD || add->operand_count() < 2u) { continue; }
-        Value *a = strip_casts(add->operand(0u));
-        Value *b = strip_casts(add->operand(1u));
-        if (load_alloca(a) == iv_alloca) {
-            if (decode_constant_int(b, step)) { found_update = true; }
-        } else if (load_alloca(b) == iv_alloca) {
-            if (decode_constant_int(a, step)) { found_update = true; }
+    if (iv_alloca != nullptr) {
+        auto *update = loop->update_block();
+        for (auto *inst : update->instructions()) {
+            if (!inst->isa<StoreInst>()) { continue; }
+            auto *store = static_cast<StoreInst *>(inst);
+            auto *var = strip_casts(store->variable());
+            if (var != iv_alloca) { continue; }
+            auto *val = strip_casts(store->value());
+            if (val == nullptr || !val->isa<ArithmeticInst>()) { continue; }
+            auto *add = static_cast<ArithmeticInst *>(val);
+            if (add->op() != ArithmeticOp::BINARY_ADD || add->operand_count() < 2u) { continue; }
+            Value *a = strip_casts(add->operand(0u));
+            Value *b = strip_casts(add->operand(1u));
+            if (load_alloca(a) == iv_alloca) {
+                if (decode_constant_int(b, step)) { found_update = true; }
+            } else if (load_alloca(b) == iv_alloca) {
+                if (decode_constant_int(a, step)) { found_update = true; }
+            }
+            if (found_update) { break; }
         }
-        if (found_update) { break; }
+    } else {
+        // SSA Phi induction variable (structured loop after mem2reg):
+        // phi(start_outside, add(phi, step)).
+        for (size_t i = 0u; i < iv_phi->incoming_count(); ++i) {
+            auto incoming = iv_phi->incoming(i);
+            Value *val = strip_casts(incoming.value);
+            if (val == nullptr || !val->isa<ArithmeticInst>()) { continue; }
+            auto *add = static_cast<ArithmeticInst *>(val);
+            if (add->op() != ArithmeticOp::BINARY_ADD || add->operand_count() < 2u) { continue; }
+            Value *a = strip_casts(add->operand(0u));
+            Value *b = strip_casts(add->operand(1u));
+            if (a == iv_phi) {
+                if (decode_constant_int(b, step)) { found_update = true; break; }
+            } else if (b == iv_phi) {
+                if (decode_constant_int(a, step)) { found_update = true; break; }
+            }
+        }
+    }
+    if (!found_update && compare_uses_next) {
+        step = compare_next_step;
+        found_update = step != 0;
     }
     if (!found_update || step == 0) { return false; }
 
-    // Find the initial value stored before the loop region.
+    // Find the initial value outside the loop region.
     int64_t start = 0;
     bool found_start = false;
-    for (auto *block : rpo_blocks) {
-        if (block == nullptr || region.contains(block)) { continue; }
-        if (!block->is_terminated()) { /* instructions still valid */ }
-        for (auto *inst : block->instructions()) {
-            if (!inst->isa<StoreInst>()) { continue; }
-            auto *store = static_cast<StoreInst *>(inst);
-            if (strip_casts(store->variable()) != iv_alloca) { continue; }
+    if (iv_alloca != nullptr) {
+        for (auto *block : rpo_blocks) {
+            if (block == nullptr || region.contains(block)) { continue; }
+            for (auto *inst : block->instructions()) {
+                if (!inst->isa<StoreInst>()) { continue; }
+                auto *store = static_cast<StoreInst *>(inst);
+                if (strip_casts(store->variable()) != iv_alloca) { continue; }
+                int64_t v = 0;
+                if (decode_constant_int(store->value(), v)) {
+                    start = v;
+                    found_start = true;
+                }
+            }
+        }
+    } else {
+        for (size_t i = 0u; i < iv_phi->incoming_count(); ++i) {
+            auto incoming = iv_phi->incoming(i);
+            if (incoming.block != nullptr && region.contains(incoming.block)) { continue; }
             int64_t v = 0;
-            if (decode_constant_int(store->value(), v)) {
+            if (decode_constant_int(incoming.value, v)) {
                 start = v;
                 found_start = true;
+                break;
             }
         }
     }
     if (!found_start) { return false; }
 
     // Determine effective predicate after operand orientation and branch polarity.
-    bool invert = false;
-    if (cb->true_block() != loop->body_block() && cb->false_block() == loop->body_block()) {
-        invert = true;
-    } else if (cb->true_block() != loop->body_block()) {
-        return false;
-    }
+    bool invert = !continue_on_true;
     if (!lhs_is_induction) {
         switch (cmp_op) {
             case ArithmeticOp::BINARY_LESS: cmp_op = ArithmeticOp::BINARY_GREATER; break;
@@ -728,58 +870,64 @@ static AllocaInst *load_alloca(Value *v) noexcept {
         }
     }
 
-    auto ceil_div = [](int64_t a, int64_t b) noexcept -> int64_t {
-        return a <= 0 ? 0 : (a + b - 1) / b;
+    auto canonical_count = [&](int64_t seq_start, int64_t b, int64_t st,
+                               ArithmeticOp op, int64_t &out) noexcept -> bool {
+        out = 0;
+        switch (op) {
+            case ArithmeticOp::BINARY_LESS:
+                if (st > 0) {
+                    out = seq_start < b ? (b - seq_start + st - 1) / st : 0;
+                    return true;
+                }
+                return false;
+            case ArithmeticOp::BINARY_LESS_EQUAL:
+                if (st > 0) {
+                    out = seq_start <= b ? (b - seq_start) / st + 1 : 0;
+                    return true;
+                }
+                return false;
+            case ArithmeticOp::BINARY_GREATER:
+                if (st < 0) {
+                    out = seq_start > b ? (seq_start - b + (-st) - 1) / (-st) : 0;
+                    return true;
+                }
+                return false;
+            case ArithmeticOp::BINARY_GREATER_EQUAL:
+                if (st < 0) {
+                    out = seq_start >= b ? (seq_start - b) / (-st) + 1 : 0;
+                    return true;
+                }
+                return false;
+            case ArithmeticOp::BINARY_NOT_EQUAL:
+                if (st > 0 && b >= seq_start && ((b - seq_start) % st) == 0) {
+                    out = (b - seq_start) / st;
+                    return true;
+                }
+                if (st < 0 && b <= seq_start && ((seq_start - b) % (-st)) == 0) {
+                    out = (seq_start - b) / (-st);
+                    return true;
+                }
+                return false;
+            case ArithmeticOp::BINARY_EQUAL:
+                if (seq_start == b) {
+                    out = 0;
+                    return true;
+                }
+                return false;
+            default:
+                return false;
+        }
     };
     int64_t count = 0;
-    bool known = false;
-    switch (cmp_op) {
-        case ArithmeticOp::BINARY_LESS:
-            if (step > 0 && start < bound) {
-                count = ceil_div(bound - start, step);
-                known = true;
-            } else if (step < 0 && start < bound) {
-                count = 0;
-                known = true;
-            }
-            break;
-        case ArithmeticOp::BINARY_LESS_EQUAL:
-            if (step > 0 && start <= bound) {
-                count = (bound - start) / step + 1;
-                known = true;
-            }
-            break;
-        case ArithmeticOp::BINARY_GREATER:
-            if (step < 0 && start > bound) {
-                count = ceil_div(start - bound, -step);
-                known = true;
-            }
-            break;
-        case ArithmeticOp::BINARY_GREATER_EQUAL:
-            if (step < 0 && start >= bound) {
-                count = (start - bound) / (-step) + 1;
-                known = true;
-            }
-            break;
-        case ArithmeticOp::BINARY_NOT_EQUAL:
-            if (step > 0 && bound >= start && ((bound - start) % step) == 0) {
-                count = (bound - start) / step;
-                known = true;
-            } else if (step < 0 && bound <= start && ((start - bound) % (-step)) == 0) {
-                count = (start - bound) / (-step);
-                known = true;
-            }
-            break;
-        case ArithmeticOp::BINARY_EQUAL:
-            if (start == bound) {
-                count = 0;
-                known = true;
-            }
-            break;
-        default:
-            break;
+    if (body_condition) {
+        int64_t check_start = compare_uses_next ? start + step : start;
+        int64_t checks = 0;
+        if (!canonical_count(check_start, bound, step, cmp_op, checks)) { return false; }
+        count = checks + 1;
+    } else {
+        int64_t check_start = compare_uses_next ? start + step : start;
+        if (!canonical_count(check_start, bound, step, cmp_op, count)) { return false; }
     }
-    if (!known) { return false; }
     known_out = true;
     trip_out = static_cast<uint64_t>(std::max<int64_t>(0, count));
     return true;
