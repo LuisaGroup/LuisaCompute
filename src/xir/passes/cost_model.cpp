@@ -461,7 +461,7 @@ static void collect_successors(BasicBlock *block, luisa::vector<BasicBlock *> &o
 }
 
 static void collect_edges(BasicBlock *block, const UniformityAnalysis &uniformity,
-                          const XirCostOptions &options,
+                          const XirCostOptions &options, bool is_loop_header,
                           luisa::vector<std::pair<BasicBlock *, double>> &out) noexcept {
     out.clear();
     if (block == nullptr || !block->is_terminated()) { return; }
@@ -475,7 +475,11 @@ static void collect_edges(BasicBlock *block, const UniformityAnalysis &uniformit
             auto *cb = static_cast<ConditionalBranchTerminatorInstruction *>(term);
             auto cond = cb->condition();
             bool uniform = cond == nullptr || uniformity.is_uniform(cond);
-            double factor = uniform ? options.uniform_branch_arm_factor : options.divergent_branch_arm_factor;
+            // Loop headers are counted through their loop trip weight; their
+            // conditional edges must not discount the loop entry/exit arms.
+            double factor = is_loop_header ? 1.0 :
+                            (uniform ? options.uniform_branch_arm_factor
+                                     : options.divergent_branch_arm_factor);
             add(cb->true_block(), factor);
             add(cb->false_block(), factor);
             break;
@@ -494,7 +498,9 @@ static void collect_edges(BasicBlock *block, const UniformityAnalysis &uniformit
             auto *val = static_cast<IndexedBranchTerminatorInstruction *>(term)->value();
             bool uniform = val == nullptr || uniformity.is_uniform(val);
             auto count = 1u + ib->case_count();
-            double factor = uniform ? 1.0 / static_cast<double>(count) : options.divergent_branch_arm_factor;
+            double factor = is_loop_header ? 1.0 :
+                            (uniform ? 1.0 / static_cast<double>(count)
+                                     : options.divergent_branch_arm_factor);
             add(ib->default_block(), factor);
             for (auto i = 0u; i < ib->case_count(); ++i) { add(ib->case_block(i), factor); }
             break;
@@ -1089,7 +1095,7 @@ static void analyze_function(FunctionDefinition *def,
         auto f = freq[bi];
         if (!(f > 0.0)) { continue; }
         luisa::vector<std::pair<BasicBlock *, double>> edges;
-        collect_edges(rpo[bi], uniformity, options, edges);
+        collect_edges(rpo[bi], uniformity, options, loop_headers.contains(bi), edges);
         for (auto &[target, factor] : edges) {
             auto it = block_index.find(target);
             if (it == block_index.end()) { continue; }
@@ -1101,7 +1107,11 @@ static void analyze_function(FunctionDefinition *def,
     luisa::vector<double> block_weight(rpo.size(), 1.0);
     for (auto bi = 0u; bi < rpo.size(); ++bi) {
         auto f = freq[bi];
-        if (!(f > 1.0)) { f = 1.0; }
+        // Preserve genuine branch-arm frequencies in (0, 1]. Only blocks with
+        // no propagated frequency receive a tiny floor; join blocks whose
+        // divergent arms over-count (e.g. 0.75 + 0.75) are capped at 1.0.
+        if (!(f > 0.0)) { f = 1.0e-3; }
+        if (f > 1.0) { f = 1.0; }
         block_weight[bi] = f * block_loop_weight[bi];
     }
 

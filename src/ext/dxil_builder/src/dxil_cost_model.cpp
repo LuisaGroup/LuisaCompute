@@ -591,6 +591,10 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
         }
         loop_records.emplace_back(rec);
     }
+    std::unordered_set<const BasicBlock *> loop_headers;
+    for (auto &rec : loop_records) {
+        if (auto *header = rec.loop->getHeader()) { loop_headers.insert(header); }
+    }
     auto block_loop_depth_of = [&](const BasicBlock *BB) noexcept -> uint32_t {
         auto it = block_loop_depth.find(BB);
         return it == block_loop_depth.end() ? 0u : it->second;
@@ -650,7 +654,7 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
         if (term == nullptr) { continue; }
         double factor = 1.0;
         if (auto *BI = dyn_cast<BranchInst>(term)) {
-            if (BI->isConditional()) {
+            if (BI->isConditional() && !loop_headers.count(blocks[bi])) {
                 bool uniform = value_is_uniform(ctx, BI->getCondition());
                 factor = uniform ? options.uniform_branch_arm_factor : options.divergent_branch_arm_factor;
             }
@@ -663,7 +667,11 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
     std::vector<double> block_weight(blocks.size(), 1.0);
     for (auto i = 0u; i < blocks.size(); ++i) {
         auto f = freq[i];
-        if (!(f > 1.0)) { f = 1.0; }
+        // Preserve genuine branch-arm frequencies in (0, 1]. Only blocks with
+        // propagated frequency receive a tiny floor; divergent joins that over-count
+        // (e.g. 0.75 + 0.75) are capped at 1.0.
+        if (!(f > 0.0)) { f = 1.0e-3; }
+        if (f > 1.0) { f = 1.0; }
         block_weight[i] = f * block_loop_weight_of(blocks[i]);
     }
 

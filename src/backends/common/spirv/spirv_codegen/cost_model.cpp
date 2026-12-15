@@ -706,6 +706,10 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
             loops.push_back(rec);
         }
     }
+    std::unordered_set<uint32_t> loop_headers;
+    for (auto &rec : loops) {
+        if (auto *header = rec.loop->GetHeaderBlock()) { loop_headers.insert(header->id()); }
+    }
     // Loop depth and weight product per block.
     std::unordered_map<uint32_t, uint32_t> block_depth;
     std::unordered_map<uint32_t, double> block_loop_weight;
@@ -806,7 +810,7 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
         auto &s = succs[b];
         double factor = 1.0;
         auto ce = cond_edges.find(b);
-        if (ce != cond_edges.end()) { factor = ce->second.second; }
+        if (ce != cond_edges.end() && !loop_headers.count(b)) { factor = ce->second.second; }
         for (auto to : s) {
             auto it_pos = rpo_pos.find(to);
             if (it_pos == rpo_pos.end() || it_pos->second <= rpo_pos[b]) { continue; }
@@ -815,7 +819,11 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
     }
     for (auto *bb : blocks) {
         auto f = freq[bb->id()];
-        if (!(f > 1.0)) { f = 1.0; }
+        // Preserve genuine branch-arm frequencies in (0, 1]. Only blocks with
+        // propagated frequency receive a tiny floor; divergent joins that over-count
+        // (e.g. 0.75 + 0.75) are capped at 1.0.
+        if (!(f > 0.0)) { f = 1.0e-3; }
+        if (f > 1.0) { f = 1.0; }
         ctx.block_weight[bb->id()] = f * block_loop_weight[bb->id()];
     }
 
