@@ -1264,16 +1264,33 @@ static void analyze_function(FunctionDefinition *def,
     }
 
     // Def block map and per-block use/def sets for liveness.
+    // PHI operands are edge-specific: an incoming value is live only on the
+    // edge from its predecessor block, not in the PHI's own block or other
+    // predecessors. Attribute PHI uses to the predecessor edge and exclude
+    // them from block-local use sets.
     luisa::unordered_map<const Value *, uint32_t> def_block;
     def_block.reserve(rpo.size() * 8u + 16u);
     luisa::vector<luisa::unordered_set<const Value *>> use_sets(rpo.size()), def_sets(rpo.size());
+    luisa::vector<luisa::unordered_set<const Value *>> phi_edge_uses(rpo.size());
     for (auto bi = 0u; bi < rpo.size(); ++bi) {
         auto *block = rpo[bi];
         for (auto *inst : block->instructions()) {
-            for (auto i = 0u; i < inst->operand_count(); ++i) {
-                auto *operand = inst->operand(i);
-                if (!is_tracked_value(operand)) { continue; }
-                if (!def_sets[bi].contains(operand)) { use_sets[bi].emplace(operand); }
+            if (inst->isa<PhiInst>()) {
+                auto *phi = static_cast<PhiInst *>(inst);
+                for (auto i = 0u; i < phi->incoming_count(); ++i) {
+                    auto incoming = phi->incoming(i);
+                    if (!is_tracked_value(incoming.value) || incoming.block == nullptr) { continue; }
+                    auto pred_it = block_index.find(incoming.block);
+                    if (pred_it != block_index.end()) {
+                        phi_edge_uses[pred_it->second].emplace(incoming.value);
+                    }
+                }
+            } else {
+                for (auto i = 0u; i < inst->operand_count(); ++i) {
+                    auto *operand = inst->operand(i);
+                    if (!is_tracked_value(operand)) { continue; }
+                    if (!def_sets[bi].contains(operand)) { use_sets[bi].emplace(operand); }
+                }
             }
             if (is_tracked_value(inst)) {
                 def_sets[bi].emplace(inst);
@@ -1281,11 +1298,21 @@ static void analyze_function(FunctionDefinition *def,
             }
         }
     }
+    auto same_value_set = [](const luisa::unordered_set<const Value *> &a,
+                             const luisa::unordered_set<const Value *> &b) noexcept -> bool {
+        if (a.size() != b.size()) { return false; }
+        for (auto *v : a) {
+            if (!b.contains(v)) { return false; }
+        }
+        return true;
+    };
     luisa::vector<luisa::unordered_set<const Value *>> live_in(rpo.size()), live_out(rpo.size());
-    for (uint32_t iter = 0u; iter < 64u; ++iter) {
-        bool changed = false;
-        for (auto bi = 0u; bi < rpo.size(); ++bi) {
-            luisa::unordered_set<const Value *> new_out;
+    for (;;) {
+        bool any_changed = false;
+        // Backward dataflow in reverse RPO for fast convergence.
+        for (size_t ri = rpo.size(); ri > 0u; --ri) {
+            auto bi = static_cast<uint32_t>(ri - 1u);
+            luisa::unordered_set<const Value *> new_out = phi_edge_uses[bi];
             for (auto s : succs[bi]) {
                 for (auto *v : live_in[s]) { new_out.emplace(v); }
             }
@@ -1293,22 +1320,14 @@ static void analyze_function(FunctionDefinition *def,
             for (auto *v : new_out) {
                 if (!def_sets[bi].contains(v)) { new_in.emplace(v); }
             }
-            if (new_out.size() != live_out[bi].size() || new_in.size() != live_in[bi].size()) {
-                changed = true;
-            } else {
-                for (auto *v : new_out) {
-                    if (!live_out[bi].contains(v)) { changed = true; break; }
-                }
-                for (auto *v : new_in) {
-                    if (!live_in[bi].contains(v)) { changed = true; break; }
-                }
-            }
-            if (changed) {
+            if (!same_value_set(new_out, live_out[bi]) ||
+                !same_value_set(new_in, live_in[bi])) {
                 live_out[bi] = std::move(new_out);
                 live_in[bi] = std::move(new_in);
+                any_changed = true;
             }
         }
-        if (!changed) { break; }
+        if (!any_changed) { break; }
     }
     luisa::vector<uint32_t> block_peak(rpo.size(), 0u);
     luisa::vector<double> block_alu_cycles(rpo.size(), 0.0);
@@ -1326,7 +1345,9 @@ static void analyze_function(FunctionDefinition *def,
         metrics.max_loop_carried_phis_32b = std::max(metrics.max_loop_carried_phis_32b, phi_slots);
     }
 
-    // Intra-block liveness peaks.
+    // Intra-block liveness peaks. PHI definitions begin at block entry and
+    // PHI incoming operands live on predecessor edges, so only erase PHI defs
+    // here without re-adding their operands.
     for (auto bi = 0u; bi < rpo.size(); ++bi) {
         auto *block = rpo[bi];
         luisa::unordered_set<const Value *> live = live_out[bi];
@@ -1336,9 +1357,11 @@ static void analyze_function(FunctionDefinition *def,
         for (size_t idx = insts.size(); idx > 0u; --idx) {
             auto *inst = insts[idx - 1u];
             if (is_tracked_value(inst)) { live.erase(inst); }
-            for (auto i = 0u; i < inst->operand_count(); ++i) {
-                auto *op = inst->operand(i);
-                if (is_tracked_value(op)) { live.emplace(op); }
+            if (!inst->isa<PhiInst>()) {
+                for (auto i = 0u; i < inst->operand_count(); ++i) {
+                    auto *op = inst->operand(i);
+                    if (is_tracked_value(op)) { live.emplace(op); }
+                }
             }
             peak = std::max(peak, slots_of_set(live));
         }

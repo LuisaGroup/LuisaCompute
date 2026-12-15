@@ -676,15 +676,30 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
         block_weight[i] = f * block_loop_weight_of(blocks[i]);
     }
 
-    // Def block map + liveness sets.
+    // Def block map + liveness sets. PHI operands are edge-specific: attribute
+    // each incoming value to the predecessor block edge instead of the PHI's
+    // own block/use set.
     std::vector<std::unordered_set<const Value *>> use_sets(blocks.size()), def_sets(blocks.size());
+    std::vector<std::unordered_set<const Value *>> phi_edge_uses(blocks.size());
     for (auto bi = 0u; bi < blocks.size(); ++bi) {
         auto *BB = blocks[bi];
         for (auto &I : *BB) {
-            for (auto oi = 0u; oi < I.getNumOperands(); ++oi) {
-                auto *op = I.getOperand(oi);
-                if (!is_tracked_value(op)) { continue; }
-                if (!def_sets[bi].count(op)) { use_sets[bi].insert(op); }
+            if (auto *phi = dyn_cast<PHINode>(&I)) {
+                for (auto i = 0u; i < phi->getNumIncomingValues(); ++i) {
+                    auto *op = phi->getIncomingValue(i);
+                    if (!is_tracked_value(op)) { continue; }
+                    auto *pred = phi->getIncomingBlock(i);
+                    auto it = block_index.find(pred);
+                    if (it != block_index.end()) {
+                        phi_edge_uses[it->second].insert(op);
+                    }
+                }
+            } else {
+                for (auto oi = 0u; oi < I.getNumOperands(); ++oi) {
+                    auto *op = I.getOperand(oi);
+                    if (!is_tracked_value(op)) { continue; }
+                    if (!def_sets[bi].count(op)) { use_sets[bi].insert(op); }
+                }
             }
             if (is_tracked_value(&I)) {
                 def_sets[bi].insert(&I);
@@ -692,16 +707,30 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
             }
         }
     }
+    auto same_set = [](const std::unordered_set<const Value *> &a,
+                       const std::unordered_set<const Value *> &b) noexcept -> bool {
+        if (a.size() != b.size()) { return false; }
+        for (auto *v : a) {
+            if (!b.count(v)) { return false; }
+        }
+        return true;
+    };
     std::vector<std::unordered_set<const Value *>> live_in(blocks.size()), live_out(blocks.size());
     auto slots_sum = [](const std::unordered_set<const Value *> &s) noexcept -> uint32_t {
         uint32_t total = 0u;
         for (auto *v : s) { total += value_slots(v); }
         return total;
     };
-    for (uint32_t iter = 0u; iter < 64u; ++iter) {
-        bool changed = false;
-        for (auto bi = 0u; bi < blocks.size(); ++bi) {
-            std::unordered_set<const Value *> new_out;
+    std::vector<uint32_t> live_order = rpo;
+    for (uint32_t b = 0u; b < blocks.size(); ++b) {
+        if (rpo_pos[b] == 0xffffffffu) { live_order.push_back(b); }
+    }
+    for (;;) {
+        bool any_changed = false;
+        // Backward dataflow in reverse RPO for fast convergence.
+        for (size_t ri = live_order.size(); ri > 0u; --ri) {
+            auto bi = live_order[ri - 1u];
+            std::unordered_set<const Value *> new_out = phi_edge_uses[bi];
             for (auto s : succ[bi]) {
                 for (auto *v : live_in[s]) { new_out.insert(v); }
             }
@@ -709,22 +738,13 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
             for (auto *v : new_out) {
                 if (!def_sets[bi].count(v)) { new_in.insert(v); }
             }
-            if (new_out.size() != live_out[bi].size() || new_in.size() != live_in[bi].size()) {
-                changed = true;
-            } else {
-                for (auto *v : new_out) {
-                    if (!live_out[bi].count(v)) { changed = true; break; }
-                }
-                for (auto *v : new_in) {
-                    if (!live_in[bi].count(v)) { changed = true; break; }
-                }
-            }
-            if (changed) {
+            if (!same_set(new_out, live_out[bi]) || !same_set(new_in, live_in[bi])) {
                 live_out[bi] = std::move(new_out);
                 live_in[bi] = std::move(new_in);
+                any_changed = true;
             }
         }
-        if (!changed) { break; }
+        if (!any_changed) { break; }
     }
     for (auto bi = 0u; bi < blocks.size(); ++bi) {
         auto *BB = blocks[bi];
@@ -733,9 +753,11 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
         for (auto it = BB->rbegin(), end = BB->rend(); it != end; ++it) {
             auto &I = *it;
             if (is_tracked_value(&I)) { live.erase(&I); }
-            for (auto oi = 0u; oi < I.getNumOperands(); ++oi) {
-                auto *op = I.getOperand(oi);
-                if (is_tracked_value(op)) { live.insert(op); }
+            if (!isa<PHINode>(&I)) {
+                for (auto oi = 0u; oi < I.getNumOperands(); ++oi) {
+                    auto *op = I.getOperand(oi);
+                    if (is_tracked_value(op)) { live.insert(op); }
+                }
             }
             peak = std::max(peak, slots_sum(live));
         }
