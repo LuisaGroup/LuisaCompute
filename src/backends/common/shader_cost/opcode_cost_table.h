@@ -80,19 +80,22 @@ struct CostTableWeights {
     double uniform_discount{1.0};
 
     // Memory / synchronization cycle weights used by finalize_stage_cost_model().
-    double mem_global_load{4.0};
-    double mem_global_store{4.0};
-    double mem_shared_load{1.5};
-    double mem_shared_store{1.5};
-    double mem_local_load{2.0};
-    double mem_local_store{2.0};
-    double mem_texture{16.0};
-    double mem_atomic{16.0};
-    double mem_ray_query{32.0};
-    double mem_barrier{32.0};
-    double mem_wave{1.0};
-    double mem_branch{1.0};
-    double mem_byte{0.125};
+    // Calibrated on the RTX 4060 (Ada sm_89) Gallery corpus (323 saturated
+    // kernels across cuda/dx/vk) via robust centered log-residual fit; see
+    // docs/source/internals/xir_cost_model_review.md.
+    double mem_global_load{80.34};
+    double mem_global_store{80.34};
+    double mem_shared_load{0.74};
+    double mem_shared_store{1.19};
+    double mem_local_load{1.27};
+    double mem_local_store{1.11};
+    double mem_texture{13.32};
+    double mem_atomic{321.37};
+    double mem_ray_query{11.59};
+    double mem_barrier{11.59};
+    double mem_wave{0.98};
+    double mem_branch{0.41};
+    double mem_byte{1.41};
 };
 
 [[nodiscard]] CostTableWeights cost_table_for_profile(TargetArchProfile profile) noexcept;
