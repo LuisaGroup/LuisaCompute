@@ -167,6 +167,11 @@ enum class ConcurrentFileReadHint : uint32_t {
 // POSIX). Callers with an existing mmap path (such as GGUF readers) can gate
 // positional routing on this query for clean cross-platform behavior and easy
 // single-binary A/B testing.
+//
+// NOTE: this is only a routing hint for callers that ALSO have an mmap path.
+// It is NOT a capability query for ConcurrentFileReader: positional reads via
+// ReadFile-with-OVERLAPPED / pread are usable on every supported platform, and
+// direct callers (such as BinaryFileStream) must not gate on this function.
 [[nodiscard]] LUISA_CORE_API bool prefers_concurrent_positional_read() noexcept;
 
 // Opens a read-only file for concurrent positional reads.
@@ -177,6 +182,19 @@ enum class ConcurrentFileReadHint : uint32_t {
 // Returns nullptr on failure.
 [[nodiscard]] LUISA_CORE_API ConcurrentFileReader *concurrent_file_reader_open(
     luisa::string_view path_utf8,
+    ConcurrentFileReadHint hint = ConcurrentFileReadHint::Default,
+    uint32_t max_concurrency = 0u,
+    uint64_t *out_size_bytes = nullptr) noexcept;
+
+// Opens a read-only file from a native-narrow path without reinterpreting it
+// as UTF-8:
+// - Windows: ANSI code page (CP_ACP) bytes, matching std::fopen / BinaryFileStream;
+//   empty paths and paths containing embedded NUL bytes fail closed. Conversion
+//   happens inside luisa-core with no allocation crossing module boundaries.
+// - POSIX: raw path bytes, delegated directly to concurrent_file_reader_open().
+// Returns nullptr on failure.
+[[nodiscard]] LUISA_CORE_API ConcurrentFileReader *concurrent_file_reader_open_narrow(
+    luisa::string_view path_narrow,
     ConcurrentFileReadHint hint = ConcurrentFileReadHint::Default,
     uint32_t max_concurrency = 0u,
     uint64_t *out_size_bytes = nullptr) noexcept;

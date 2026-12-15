@@ -483,6 +483,44 @@ void reg_concurrent_file_reader() {
             expect(failures.load() == 0u) << "oversubscribed concurrent reads failed";
             luisa::platform::concurrent_file_reader_destroy(small);
         }
+        // Narrow opener: ASCII path, size, read, hints, and fail-closed inputs.
+        {
+            uint64_t narrow_size = 0u;
+            auto *narrow_reader = luisa::platform::concurrent_file_reader_open_narrow(
+                utf8, luisa::platform::ConcurrentFileReadHint::Default, 0u, &narrow_size);
+            expect(static_cast<bool>(narrow_reader != nullptr));
+            if (narrow_reader != nullptr) {
+                expect(narrow_size == kCfrTestFileBytes);
+                std::vector<std::byte> buffer(4096u);
+                expect(luisa::platform::concurrent_file_reader_read(
+                    narrow_reader, 123u, buffer.data(), buffer.size()));
+                expect(cfr_verify_bytes(buffer, 123u));
+                luisa::platform::concurrent_file_reader_destroy(narrow_reader);
+            }
+            for (auto hint : {luisa::platform::ConcurrentFileReadHint::Default,
+                              luisa::platform::ConcurrentFileReadHint::Sequential,
+                              luisa::platform::ConcurrentFileReadHint::Random}) {
+                uint64_t hinted_size = 0u;
+                auto *hinted = luisa::platform::concurrent_file_reader_open_narrow(
+                    utf8, hint, 2u, &hinted_size);
+                expect(static_cast<bool>(hinted != nullptr));
+                if (hinted != nullptr) {
+                    expect(hinted_size == kCfrTestFileBytes);
+                    std::byte first{};
+                    expect(luisa::platform::concurrent_file_reader_read(
+                        hinted, 0u, &first, 1u));
+                    expect(static_cast<uint8_t>(first) == cfr_expected_byte(0u));
+                    luisa::platform::concurrent_file_reader_destroy(hinted);
+                }
+            }
+            expect(luisa::platform::concurrent_file_reader_open_narrow(
+                       luisa::string_view{}) == nullptr);
+            constexpr char embedded_nul[] = {'a', 'b', '\0', 'c'};
+            expect(luisa::platform::concurrent_file_reader_open_narrow(
+                       luisa::string_view{embedded_nul, sizeof(embedded_nul)}) == nullptr);
+            expect(luisa::platform::concurrent_file_reader_open_narrow(
+                       luisa::string_view{"luisa_nonexistent_narrow_xyz_12345.tmp"}) == nullptr);
+        }
         // Invalid path / null handle create fail closed.
         expect(luisa::platform::concurrent_file_reader_open(luisa::string_view{}) == nullptr);
         expect(luisa::platform::concurrent_file_reader_open(

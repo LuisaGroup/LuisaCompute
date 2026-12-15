@@ -952,6 +952,45 @@ ConcurrentFileReader *concurrent_file_reader_open(
     return reader;
 }
 
+ConcurrentFileReader *concurrent_file_reader_open_narrow(
+    luisa::string_view path_narrow,
+    ConcurrentFileReadHint hint,
+    uint32_t max_concurrency,
+    uint64_t *out_size_bytes) noexcept {
+    if (path_narrow.empty()) { return nullptr; }
+    if (std::memchr(path_narrow.data(), '\0', path_narrow.size()) != nullptr) {
+        return nullptr;
+    }
+    // Preserve fopen()'s ANSI code page (CP_ACP) path semantics without
+    // allocating across module boundaries: measure with the exported primitive,
+    // fill a stack buffer or a local (std::nothrow) heap buffer, then open wide.
+    const auto needed = narrow_to_wide_acp(path_narrow, nullptr, 0u);
+    if (needed == 0u) { return nullptr; }
+    constexpr size_t stack_capacity = 512u;
+    wchar_t stack_buffer[stack_capacity];
+    const bool heap_allocated = needed >= stack_capacity;
+    wchar_t *wide = stack_buffer;
+    if (heap_allocated) {
+        if (needed > static_cast<size_t>(INT_MAX) - 1u) { return nullptr; }
+        wide = new (std::nothrow) wchar_t[needed + 1u];
+        if (wide == nullptr) { return nullptr; }
+    }
+    const auto written = narrow_to_wide_acp(path_narrow, wide, heap_allocated ? needed + 1u : stack_capacity);
+    if (written == 0u) {
+        if (heap_allocated) { delete[] wide; }
+        return nullptr;
+    }
+    // narrow_to_wide_acp()'s returned count may or may not include the
+    // terminator depending on the Windows build; the buffer always has room
+    // for `needed` wchar_t (plus one when heap allocated), so terminate safely.
+    const auto capacity = heap_allocated ? needed + 1u : stack_capacity;
+    const auto terminator = std::min<size_t>(written, capacity - 1u);
+    wide[terminator] = L'\0';
+    auto *reader = concurrent_file_reader_open_wide(wide, hint, max_concurrency, out_size_bytes);
+    if (heap_allocated) { delete[] wide; }
+    return reader;
+}
+
 ConcurrentFileReader *concurrent_file_reader_from_native_handle(
     void *native_handle,
     ConcurrentFileReadHint hint,
@@ -990,6 +1029,34 @@ struct ConcurrentFileReader {
     bool owned{false};
     static constexpr size_t kMaxSingleReadBytes = size_t{1u} << 30u;
 };
+
+namespace concurrent_file_reader_posix_detail {
+
+[[nodiscard]] int open_read_flags() noexcept {
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    return flags;
+}
+
+void apply_fadvise_hint(int fd, ConcurrentFileReadHint hint) noexcept {
+#if defined(__linux__)
+    int advice = POSIX_FADV_NORMAL;
+    switch (hint) {
+        case ConcurrentFileReadHint::Sequential: advice = POSIX_FADV_SEQUENTIAL; break;
+        case ConcurrentFileReadHint::Random: advice = POSIX_FADV_RANDOM; break;
+        case ConcurrentFileReadHint::Default:
+        default: break;
+    }
+    static_cast<void>(::posix_fadvise(fd, 0, 0, advice));
+#else
+    static_cast<void>(fd);
+    static_cast<void>(hint);
+#endif
+}
+
+}// namespace concurrent_file_reader_posix_detail
 
 bool prefers_concurrent_positional_read() noexcept {
     return false;
@@ -1047,7 +1114,8 @@ ConcurrentFileReader *concurrent_file_reader_open(
     uint64_t *out_size_bytes) noexcept {
     if (path_utf8.empty()) { return nullptr; }
     luisa::string path{path_utf8};
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    const int fd = ::open(
+        path.c_str(), concurrent_file_reader_posix_detail::open_read_flags());
     if (fd < 0) { return nullptr; }
     struct stat st {};
     if (::fstat(fd, &st) != 0 || st.st_size < 0) {
@@ -1055,18 +1123,7 @@ ConcurrentFileReader *concurrent_file_reader_open(
         return nullptr;
     }
     static_cast<void>(max_concurrency);
-#if defined(__linux__)
-    int advice = POSIX_FADV_NORMAL;
-    switch (hint) {
-        case ConcurrentFileReadHint::Sequential: advice = POSIX_FADV_SEQUENTIAL; break;
-        case ConcurrentFileReadHint::Random: advice = POSIX_FADV_RANDOM; break;
-        case ConcurrentFileReadHint::Default:
-        default: break;
-    }
-    static_cast<void>(::posix_fadvise(fd, 0, 0, advice));
-#else
-    static_cast<void>(hint);
-#endif
+    concurrent_file_reader_posix_detail::apply_fadvise_hint(fd, hint);
     auto *reader = new (std::nothrow) ConcurrentFileReader{};
     if (reader == nullptr) {
         ::close(fd);
@@ -1080,15 +1137,26 @@ ConcurrentFileReader *concurrent_file_reader_open(
     return reader;
 }
 
+ConcurrentFileReader *concurrent_file_reader_open_narrow(
+    luisa::string_view path_narrow,
+    ConcurrentFileReadHint hint,
+    uint32_t max_concurrency,
+    uint64_t *out_size_bytes) noexcept {
+    // POSIX paths are plain byte strings; the narrow and UTF-8 openers are
+    // intentionally identical.
+    return concurrent_file_reader_open(
+        path_narrow, hint, max_concurrency, out_size_bytes);
+}
+
 ConcurrentFileReader *concurrent_file_reader_from_native_handle(
     void *native_handle,
     ConcurrentFileReadHint hint,
     uint32_t max_concurrency) noexcept {
-    static_cast<void>(hint);
     static_cast<void>(max_concurrency);
     if (native_handle == nullptr) { return nullptr; }
     const int fd = static_cast<int>(reinterpret_cast<intptr_t>(native_handle));
     if (fd < 0) { return nullptr; }
+    concurrent_file_reader_posix_detail::apply_fadvise_hint(fd, hint);
     auto *reader = new (std::nothrow) ConcurrentFileReader{};
     if (reader == nullptr) { return nullptr; }
     reader->fd = fd;
@@ -1114,6 +1182,7 @@ struct ConcurrentFileReader {};
 bool prefers_concurrent_positional_read() noexcept { return false; }
 bool concurrent_file_reader_read(ConcurrentFileReader *, uint64_t, void *, size_t, uint32_t *) noexcept { return false; }
 ConcurrentFileReader *concurrent_file_reader_open(luisa::string_view, ConcurrentFileReadHint, uint32_t, uint64_t *) noexcept { return nullptr; }
+ConcurrentFileReader *concurrent_file_reader_open_narrow(luisa::string_view, ConcurrentFileReadHint, uint32_t, uint64_t *) noexcept { return nullptr; }
 ConcurrentFileReader *concurrent_file_reader_from_native_handle(void *, ConcurrentFileReadHint, uint32_t) noexcept { return nullptr; }
 void concurrent_file_reader_destroy(ConcurrentFileReader *) noexcept {}
 void *concurrent_file_reader_native_handle(const ConcurrentFileReader *) noexcept { return nullptr; }
