@@ -49,9 +49,11 @@ namespace detail {
 /// another module never carries a foreign descriptor.
 ///
 /// `read()` and `set_pos()` update a shared sequential cursor and are NOT safe
-/// for concurrent use on one object. Use `read_at()` (path-opened streams only)
-/// for lock-free concurrent positional reads on a shared stream, or give each
-/// thread its own stream.
+/// for concurrent use on one object. `read_at()` is lock-free and thread-safe
+/// when the stream is backed by the platform reader (normal path construction).
+/// A FILE*-backed stream (explicit FILE* construction or platform-open fallback)
+/// is not synchronized for concurrent use; give each thread its own stream in
+/// that case.
 class LUISA_CORE_API BinaryFileStream : public BinaryStream {
 private:
     ::FILE *_file{nullptr};
@@ -84,9 +86,10 @@ public:
     void read(luisa::span<std::byte> dst) noexcept override;
     using BinaryStream::read;//猜猜为啥需要这一行？
     /// Reads up to `dst.size()` bytes at `offset` without changing `pos()`.
-    /// Safe for concurrent calls on a path-opened stream; on a FILE*-constructed
-    /// stream this falls back to seek+fread and is NOT synchronized (single-thread
-    /// use only). No-op when invalid, `offset >= length()`, or `dst` is empty.
+    /// Safe for concurrent calls on a platform-backed path-opened stream; on a
+    /// FILE*-backed stream this falls back to seek+fread and is NOT synchronized
+    /// (single-thread use only). No-op when invalid, `offset >= length()`, or
+    /// `dst` is empty.
     void read_at(size_t offset, luisa::span<std::byte> dst) noexcept;
     void set_pos(size_t pos) noexcept;
     void close() noexcept;

@@ -1142,8 +1142,12 @@ ConcurrentFileReader *concurrent_file_reader_open_narrow(
     ConcurrentFileReadHint hint,
     uint32_t max_concurrency,
     uint64_t *out_size_bytes) noexcept {
-    // POSIX paths are plain byte strings; the narrow and UTF-8 openers are
-    // intentionally identical.
+    // POSIX paths are plain byte strings. Reject embedded NULs here instead of
+    // letting open(path.c_str()) silently open a truncated prefix.
+    if (path_narrow.empty() ||
+        std::memchr(path_narrow.data(), '\0', path_narrow.size()) != nullptr) {
+        return nullptr;
+    }
     return concurrent_file_reader_open(
         path_narrow, hint, max_concurrency, out_size_bytes);
 }

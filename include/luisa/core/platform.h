@@ -188,10 +188,10 @@ enum class ConcurrentFileReadHint : uint32_t {
 
 // Opens a read-only file from a native-narrow path without reinterpreting it
 // as UTF-8:
-// - Windows: ANSI code page (CP_ACP) bytes, matching std::fopen / BinaryFileStream;
-//   empty paths and paths containing embedded NUL bytes fail closed. Conversion
-//   happens inside luisa-core with no allocation crossing module boundaries.
+// - Windows: ANSI code page (CP_ACP) bytes, matching std::fopen / BinaryFileStream.
+//   Conversion happens inside luisa-core with no allocation crossing module boundaries.
 // - POSIX: raw path bytes, delegated directly to concurrent_file_reader_open().
+// Empty paths and paths containing embedded NUL bytes fail closed on all platforms.
 // Returns nullptr on failure.
 [[nodiscard]] LUISA_CORE_API ConcurrentFileReader *concurrent_file_reader_open_narrow(
     luisa::string_view path_narrow,

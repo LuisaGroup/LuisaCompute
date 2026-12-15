@@ -483,11 +483,14 @@ void reg_concurrent_file_reader() {
             expect(failures.load() == 0u) << "oversubscribed concurrent reads failed";
             luisa::platform::concurrent_file_reader_destroy(small);
         }
-        // Narrow opener: ASCII path, size, read, hints, and fail-closed inputs.
+        // Narrow opener: native-narrow path, size, read, hints, and fail-closed inputs.
         {
+            const auto narrow = luisa::platform::path_to_narrow(temp.path);
+            const auto narrow_view = luisa::string_view{narrow.data(), narrow.size()};
+            expect(!narrow.empty());
             uint64_t narrow_size = 0u;
             auto *narrow_reader = luisa::platform::concurrent_file_reader_open_narrow(
-                utf8, luisa::platform::ConcurrentFileReadHint::Default, 0u, &narrow_size);
+                narrow_view, luisa::platform::ConcurrentFileReadHint::Default, 0u, &narrow_size);
             expect(static_cast<bool>(narrow_reader != nullptr));
             if (narrow_reader != nullptr) {
                 expect(narrow_size == kCfrTestFileBytes);
@@ -502,7 +505,7 @@ void reg_concurrent_file_reader() {
                               luisa::platform::ConcurrentFileReadHint::Random}) {
                 uint64_t hinted_size = 0u;
                 auto *hinted = luisa::platform::concurrent_file_reader_open_narrow(
-                    utf8, hint, 2u, &hinted_size);
+                    narrow_view, hint, 2u, &hinted_size);
                 expect(static_cast<bool>(hinted != nullptr));
                 if (hinted != nullptr) {
                     expect(hinted_size == kCfrTestFileBytes);
