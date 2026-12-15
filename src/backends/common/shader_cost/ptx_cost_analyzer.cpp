@@ -127,6 +127,11 @@ struct FunctionInfo {
     unordered_map<string, int> label_to_block;
     unordered_map<string, uint32_t> reg_slots;
     vector<int> loop_depth;
+    // Natural-loop CFG summary derived from dominators (not layout intervals).
+    struct Loop { int header{-1}; vector<int> blocks; double weight{1.0}; };
+    vector<int> rpo;
+    vector<vector<int>> predecessors;
+    vector<Loop> loops;
 };
 
 static vector<string> split_operands(string_view rest) noexcept {
@@ -586,12 +591,153 @@ static bool parse_local_directive(const string &stmt, FunctionInfo & /*fn*/, uin
     return true;
 }
 
+static void build_natural_loops(FunctionInfo &fn) noexcept {
+    const size_t n = fn.blocks.size();
+    fn.predecessors.assign(n, {});
+    fn.loops.clear();
+    fn.loop_depth.assign(n, 0);
+    if (n == 0u) { return; }
+    for (size_t i = 0; i < n; ++i) {
+        for (int s : fn.blocks[i].successors) {
+            if (s >= 0 && static_cast<size_t>(s) < n) {
+                fn.predecessors[static_cast<size_t>(s)].emplace_back(static_cast<int>(i));
+            }
+        }
+    }
+    // DFS postorder from block 0 (PTX entry).
+    vector<int> post;
+    vector<char> visited(n, 0);
+    vector<std::pair<int, size_t>> stack;
+    visited[0] = 1;
+    stack.emplace_back(0, 0u);
+    while (!stack.empty()) {
+        auto &frame = stack.back();
+        auto &succ = fn.blocks[static_cast<size_t>(frame.first)].successors;
+        if (frame.second < succ.size()) {
+            int to = succ[frame.second++];
+            if (to >= 0 && static_cast<size_t>(to) < n && !visited[static_cast<size_t>(to)]) {
+                visited[static_cast<size_t>(to)] = 1;
+                stack.emplace_back(to, 0u);
+            }
+        } else {
+            post.emplace_back(frame.first);
+            stack.pop_back();
+        }
+    }
+    fn.rpo.assign(post.rbegin(), post.rend());
+    // Reachable set is exactly fn.rpo; dominator bitsets over all blocks.
+    const size_t words = (n + 63u) / 64u;
+    vector<vector<uint64_t>> dom(n, vector<uint64_t>(words, 0u));
+    vector<char> reachable(n, 0);
+    for (int b : fn.rpo) {
+        reachable[static_cast<size_t>(b)] = 1;
+        for (size_t w = 0; w < words; ++w) { dom[static_cast<size_t>(b)][w] = ~0ull; }
+    }
+    auto dominate = [&](int a, int b) noexcept -> bool {
+        size_t aa = static_cast<size_t>(a), bb = static_cast<size_t>(b);
+        return (dom[bb][aa / 64u] >> (aa % 64u)) & 1ull;
+    };
+    auto set_bit = [&](vector<uint64_t> &bs, size_t bit) noexcept { bs[bit / 64u] |= (1ull << (bit % 64u)); };
+    auto clear_bit = [&](vector<uint64_t> &bs, size_t bit) noexcept { bs[bit / 64u] &= ~(1ull << (bit % 64u)); };
+    const int entry = fn.rpo.front();
+    // Clear bits for unreachable blocks; entry starts as {entry}, all other
+    // reachable blocks start with the universe of reachable blocks.
+    for (size_t b = 0; b < n; ++b) {
+        if (!reachable[b]) { for (size_t w = 0; w < words; ++w) { dom[b][w] = 0u; } continue; }
+        for (size_t w = 0; w < words; ++w) {
+            for (size_t bit = 0; bit < 64u; ++bit) {
+                size_t idx = w * 64u + bit;
+                if (idx >= n || !reachable[idx]) { dom[b][w] &= ~(1ull << bit); }
+            }
+        }
+    }
+    for (size_t w = 0; w < words; ++w) { dom[static_cast<size_t>(entry)][w] = 0u; }
+    set_bit(dom[static_cast<size_t>(entry)], static_cast<size_t>(entry));
+    // Clear bits for unreachable blocks and non-self bits for entry.
+    for (size_t b = 0; b < n; ++b) {
+        if (!reachable[b]) { for (size_t w = 0; w < words; ++w) { dom[b][w] = 0u; } continue; }
+        for (size_t w = 0; w < words; ++w) {
+            for (size_t bit = 0; bit < 64u; ++bit) {
+                size_t idx = w * 64u + bit;
+                if (idx >= n || !reachable[idx]) { dom[b][w] &= ~(1ull << bit); }
+            }
+        }
+        if (b != 0u) { clear_bit(dom[b], 0u); } // entry dominance handled by intersection
+    }
+    set_bit(dom[0], 0u);
+    for (uint32_t iter = 0; iter < 64u; ++iter) {
+        bool changed = false;
+        for (int bi : fn.rpo) {
+            size_t b = static_cast<size_t>(bi);
+            vector<uint64_t> new_dom(words, 0u);
+            if (bi == entry) {
+                set_bit(new_dom, b);
+            } else {
+                new_dom.assign(words, ~0ull);
+                bool have_pred = false;
+                for (int p : fn.predecessors[b]) {
+                    if (!reachable[static_cast<size_t>(p)]) { continue; }
+                    if (!have_pred) { new_dom = dom[static_cast<size_t>(p)]; have_pred = true; }
+                    else { for (size_t w = 0; w < words; ++w) { new_dom[w] &= dom[static_cast<size_t>(p)][w]; } }
+                }
+                if (!have_pred) { continue; }
+                set_bit(new_dom, b);
+            }
+            if (new_dom != dom[b]) { dom[b] = std::move(new_dom); changed = true; }
+        }
+        if (!changed) { break; }
+    }
+    // Back edges u -> v where v dominates u; collect natural loops by header.
+    struct HeaderLoop { int header; vector<char> in_loop; };
+    vector<HeaderLoop> header_loops;
+    auto find_header_loop = [&](int header) -> size_t {
+        for (size_t i = 0; i < header_loops.size(); ++i) {
+            if (header_loops[i].header == header) { return i; }
+        }
+        header_loops.push_back(HeaderLoop{header, vector<char>(n, 0)});
+        header_loops.back().in_loop[static_cast<size_t>(header)] = 1;
+        return header_loops.size() - 1u;
+    };
+    for (int u : fn.rpo) {
+        for (int s : fn.blocks[static_cast<size_t>(u)].successors) {
+            if (s < 0 || static_cast<size_t>(s) >= n || !reachable[static_cast<size_t>(s)]) { continue; }
+            if (!dominate(s, u)) { continue; }
+            auto li = find_header_loop(s);
+            auto &loop = header_loops[li];
+            vector<int> work{u};
+            if (!loop.in_loop[static_cast<size_t>(u)]) { loop.in_loop[static_cast<size_t>(u)] = 1; }
+            while (!work.empty()) {
+                int b = work.back(); work.pop_back();
+                for (int p : fn.predecessors[static_cast<size_t>(b)]) {
+                    if (p < 0 || static_cast<size_t>(p) >= n || !reachable[static_cast<size_t>(p)]) { continue; }
+                    if (!loop.in_loop[static_cast<size_t>(p)]) {
+                        loop.in_loop[static_cast<size_t>(p)] = 1;
+                        work.emplace_back(p);
+                    }
+                }
+            }
+        }
+    }
+    for (auto &hl : header_loops) {
+        FunctionInfo::Loop loop;
+        loop.header = hl.header;
+        for (size_t b = 0; b < n; ++b) {
+            if (hl.in_loop[b]) {
+                loop.blocks.emplace_back(static_cast<int>(b));
+                fn.loop_depth[b] += 1;
+            }
+        }
+        fn.loops.emplace_back(std::move(loop));
+    }
+}
+
 static FunctionInfo *parse_function(const vector<string> &body_lines,
                                     string name) noexcept {
     auto *fn = new FunctionInfo{};
     fn->name = std::move(name);
     Block current;
     bool current_has_label = false;
+    bool terminated = false;
     auto start_new_block = [&](const string &label) {
         if (!current.insts.empty() || current_has_label) {
             fn->blocks.emplace_back(std::move(current));
@@ -622,6 +768,7 @@ static FunctionInfo *parse_function(const vector<string> &body_lines,
                 }
                 if (!ok) { break; }
                 start_new_block(maybe_label);
+                terminated = false;
                 chunk = trim(string_view{chunk}.substr(colon + 1u));
             }
             if (chunk.empty()) { continue; }
@@ -638,6 +785,10 @@ static FunctionInfo *parse_function(const vector<string> &body_lines,
                     parse_reg_directive(chunk, *fn);
                 }
                 continue;
+            }
+            if (terminated) {
+                start_new_block("");
+                terminated = false;
             }
             // Parse predicate prefix.
             bool predicated = false;
@@ -660,7 +811,9 @@ static FunctionInfo *parse_function(const vector<string> &body_lines,
                 statement = statement.substr(e);
             }
             auto inst = parse_instruction(statement, predicated, predicate_reg);
+            bool terminates_block = inst.is_bra || inst.is_terminal;
             current.insts.emplace_back(std::move(inst));
+            if (terminates_block) { terminated = true; }
         }
     }
     if (!current.insts.empty() || current_has_label) {
@@ -676,47 +829,37 @@ static FunctionInfo *parse_function(const vector<string> &body_lines,
     }
     for (size_t i = 0; i < fn->blocks.size(); ++i) {
         auto &block = fn->blocks[i];
-        const ParsedInst *term = nullptr;
-        for (const auto &inst : block.insts) {
-            if (inst.is_bra || inst.is_terminal) { term = &inst; }
-        }
         bool unconditional = false;
-        bool conditional = false;
-        const ParsedInst *branch_inst = nullptr;
+        bool has_branch = false;
+        int branch_target = -1;
         for (const auto &inst : block.insts) {
             if (inst.is_bra) {
-                branch_inst = &inst;
-                if (inst.predicated) { conditional = true; }
-                else { unconditional = true; }
+                has_branch = true;
+                if (inst.predicated) {
+                    // Predicated branch: target plus fall-through.
+                } else {
+                    unconditional = true;
+                }
+                if (!inst.branch_target.empty()) {
+                    auto it = fn->label_to_block.find(inst.branch_target);
+                    if (it != fn->label_to_block.end()) { branch_target = it->second; }
+                }
             } else if (inst.is_terminal) {
                 unconditional = true;
             }
         }
-        if (branch_inst != nullptr && !branch_inst->branch_target.empty()) {
-            auto it = fn->label_to_block.find(branch_inst->branch_target);
-            if (it != fn->label_to_block.end()) {
-                block.successors.emplace_back(it->second);
-            }
-        }
-        if ((conditional || branch_inst == nullptr) && !unconditional && i + 1u < fn->blocks.size()) {
+        auto add_unique = [&](int t) {
+            if (t < 0 || static_cast<size_t>(t) >= fn->blocks.size()) { return; }
+            for (int existing : block.successors) { if (existing == t) { return; } }
+            block.successors.emplace_back(t);
+        };
+        if (has_branch) { add_unique(branch_target); }
+        if (!unconditional && i + 1u < fn->blocks.size()) {
             block.falls_through = true;
-            block.successors.emplace_back(static_cast<int>(i + 1u));
-        }
-        (void)term;
-    }
-
-    // Loop depth: mark back-edge intervals (labels are normally emitted in
-    // layout order, so [target, source] is a good approximation of the loop).
-    fn->loop_depth.assign(fn->blocks.size(), 0);
-    for (size_t i = 0; i < fn->blocks.size(); ++i) {
-        for (int s : fn->blocks[i].successors) {
-            if (s >= 0 && static_cast<size_t>(s) <= i) {
-                for (size_t b = static_cast<size_t>(s); b <= i; ++b) {
-                    fn->loop_depth[b] += 1;
-                }
-            }
+            add_unique(static_cast<int>(i + 1u));
         }
     }
+    build_natural_loops(*fn);
     return fn;
 }
 
@@ -728,16 +871,57 @@ static uint32_t reg_slots(const FunctionInfo &fn, const string &reg) noexcept {
 
 static void analyze_function(FunctionInfo &fn, const PtxCostAnalyzeOptions &options,
                              StageCostReport &report, uint32_t &next_loop_id) noexcept {
+    const size_t n = fn.blocks.size();
     const auto weights = cost_table_for_profile(options.profile);
     const auto &dw = options.dynamic_weights;
 
-    // Static per-block weights.
+    // Per-block dynamic weight: natural loops (weighted by assumed trip
+    // count) multiplied by RPO branch-frequency propagation.
     vector<double> block_weight(fn.blocks.size(), 1.0);
-    for (size_t i = 0; i < fn.blocks.size(); ++i) {
-        auto depth = fn.loop_depth[i];
-        double w = 1.0;
-        for (uint32_t d = 0; d < depth; ++d) { w *= dw.unknown_loop_trip_count; }
-        block_weight[i] = w;
+    vector<double> block_loop_weight(n, 1.0);
+    vector<char> is_loop_header(n, 0);
+    for (auto &loop : fn.loops) {
+        loop.weight = std::min(dw.unknown_loop_trip_count, dw.max_loop_trip_count);
+        if (loop.weight < 1.0) { loop.weight = 1.0; }
+        if (loop.header >= 0 && static_cast<size_t>(loop.header) < n) {
+            is_loop_header[static_cast<size_t>(loop.header)] = 1;
+        }
+        for (int b : loop.blocks) {
+            if (b >= 0 && static_cast<size_t>(b) < n) { block_loop_weight[static_cast<size_t>(b)] *= loop.weight; }
+        }
+    }
+    vector<int> rpo_pos(n, -1);
+    for (size_t i = 0; i < fn.rpo.size(); ++i) { rpo_pos[static_cast<size_t>(fn.rpo[i])] = static_cast<int>(i); }
+    vector<double> freq(n, 0.0);
+    if (!fn.rpo.empty()) { freq[static_cast<size_t>(fn.rpo.front())] = 1.0; }
+    for (int bi : fn.rpo) {
+        double f = freq[static_cast<size_t>(bi)];
+        if (!(f > 0.0)) { continue; }
+        bool has_cond = false;
+        bool has_uncond = false;
+        for (const auto &inst : fn.blocks[static_cast<size_t>(bi)].insts) {
+            if (inst.is_bra) {
+                if (inst.predicated) { has_cond = true; }
+                else { has_uncond = true; }
+            } else if (inst.is_terminal) { has_uncond = true; }
+        }
+        double factor = 1.0;
+        if (!is_loop_header[static_cast<size_t>(bi)] && has_cond && !has_uncond) {
+            factor = dw.divergent_branch_arm_factor;
+        }
+        for (int to : fn.blocks[static_cast<size_t>(bi)].successors) {
+            if (to < 0 || static_cast<size_t>(to) >= n) { continue; }
+            auto pos_to = rpo_pos[static_cast<size_t>(to)];
+            auto pos_from = rpo_pos[static_cast<size_t>(bi)];
+            if (pos_to < 0 || pos_to <= pos_from) { continue; }
+            freq[static_cast<size_t>(to)] += f * factor;
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        double f = freq[i];
+        if (!(f > 0.0)) { f = 1.0e-3; }
+        if (f > 1.0) { f = 1.0; }
+        block_weight[i] = f * block_loop_weight[i];
     }
 
     // Local declarations & defects.
@@ -768,7 +952,6 @@ static void analyze_function(FunctionInfo &fn, const PtxCostAnalyzeOptions &opti
     }
 
     // Use/def sets and liveness.
-    const size_t n = fn.blocks.size();
     struct BlockLive {
         unordered_map<string, bool> use;
         unordered_map<string, bool> def;
@@ -1009,33 +1192,34 @@ static void analyze_function(FunctionInfo &fn, const PtxCostAnalyzeOptions &opti
         report.alu.critical_path_cycles = std::max(report.alu.critical_path_cycles, chain_max * weight);
     }
 
-    // Hot loops from back-edge intervals.
-    for (size_t i = 0; i < n; ++i) {
-        for (int s : fn.blocks[i].successors) {
-            if (s >= 0 && static_cast<size_t>(s) <= i) {
-                LoopCostSummary summary;
-                summary.loop_id = next_loop_id++;
-                summary.depth = static_cast<uint32_t>(std::max(1, fn.loop_depth[static_cast<size_t>(s)]));
-                summary.static_trip_count = 0u;
-                summary.assumed_weight = dw.unknown_loop_trip_count;
-                double body = 0.0;
-                uint32_t peak = 0u;
-                for (size_t b = static_cast<size_t>(s); b <= i && b < n; ++b) {
-                    peak = std::max(peak, block_peak[b]);
-                    for (const auto &inst : fn.blocks[b].insts) {
-                        if (inst.alu) {
-                            body += op_class_weight(weights, inst.alu_class) * inst.lanes;
-                        }
-                    }
-                }
-                summary.body_alu_cycles = body;
-                summary.peak_live_regs_32b = peak;
-                summary.invariant_op_count = 0u;
-                report.hot_loops.emplace_back(summary);
+    for (auto &loop : fn.loops) {
+        LoopCostSummary summary;
+        summary.loop_id = next_loop_id++;
+        uint32_t max_depth = 1u;
+        for (int b : loop.blocks) {
+            if (b >= 0 && static_cast<size_t>(b) < n) {
+                max_depth = std::max(max_depth, static_cast<uint32_t>(fn.loop_depth[static_cast<size_t>(b)]));
             }
         }
-    }
-}
+        summary.depth = max_depth;
+        summary.static_trip_count = 0u;
+        summary.assumed_weight = loop.weight;
+        double body = 0.0;
+        uint32_t peak = 0u;
+        for (int b : loop.blocks) {
+            if (b < 0 || static_cast<size_t>(b) >= n) { continue; }
+            peak = std::max(peak, block_peak[static_cast<size_t>(b)]);
+            for (const auto &inst : fn.blocks[static_cast<size_t>(b)].insts) {
+                if (inst.alu) {
+                    body += op_class_weight(weights, inst.alu_class) * inst.lanes;
+                }
+            }
+        }
+        summary.body_alu_cycles = body;
+        summary.peak_live_regs_32b = peak;
+        summary.invariant_op_count = 0u;
+        report.hot_loops.emplace_back(summary);
+    }}
 
 }// namespace lc::cost::ptx_detail
 
