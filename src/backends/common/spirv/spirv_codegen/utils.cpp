@@ -1199,7 +1199,8 @@ void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
 [[nodiscard]] auto luisa_spirv_backend_translate_ast_to_xir(
     Function kernel, const ShaderOption &option,
     bool validate_handoff,
-    lc::cost::KernelStatsReport *stats_out) noexcept
+    lc::cost::KernelStatsReport *stats_out,
+    lc::cost::TargetArchProfile profile) noexcept
     -> luisa::unique_ptr<xir::Module> {
     Clock translate_clock;
     auto xir_module = xir::ast_to_xir_translate(kernel, {});
@@ -1209,7 +1210,7 @@ void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
     dump_xir_stage(xir_module.get(), kernel.hash(), {});
     LUISA_VERBOSE("XIR translation done in {} ms.", translate_clock.toc());
 
-    constexpr auto cost_profile = lc::cost::TargetArchProfile::GenericGPU;
+    const auto cost_profile = profile;
     const bool collect_stats = stats_out != nullptr;
     xir::PassPipeline::Observer pass_observer;
     const xir::PassPipeline::Observer *observer = nullptr;

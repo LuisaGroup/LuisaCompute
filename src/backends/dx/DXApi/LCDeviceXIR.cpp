@@ -23,6 +23,7 @@
 #include "../../common/shader_abi/binding_to_arg.h"
 #include <dxil_codegen/entry.h>
 #include <dxil_codegen/target.h>
+#include "../../common/shader_cost/opcode_cost_table.h"
 
 namespace lc::dx {
 namespace {
@@ -106,6 +107,21 @@ namespace {
         feature_check.int64_group_shared_atomics_supported();
     target.enable_ser = false;            // M4
     target.use_fallback_rtx = use_fallback_rtx;
+    {
+        DXGI_ADAPTER_DESC1 desc{};
+        luisa::string adapter_name;
+        if (native_device.adapter != nullptr &&
+            SUCCEEDED(native_device.adapter->GetDesc1(&desc))) {
+            for (auto c : desc.Description) {
+                if (c == 0) { break; }
+                adapter_name.push_back(c < 128 ? static_cast<char>(c) : '?');
+            }
+            target.profile = lc::cost::profile_from_pci_vendor_device(
+                static_cast<uint32_t>(desc.VendorId),
+                static_cast<uint32_t>(desc.DeviceId),
+                adapter_name);
+        }
+    }
     return target;
 }
 

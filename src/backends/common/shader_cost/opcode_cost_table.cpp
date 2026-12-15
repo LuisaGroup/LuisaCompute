@@ -19,6 +19,45 @@ TargetArchProfile profile_from_cuda_arch(uint32_t sm) noexcept {
     return TargetArchProfile::GenericGPU;
 }
 
+TargetArchProfile profile_from_pci_vendor_device(
+    uint32_t vendor_id, uint32_t device_id, luisa::string_view adapter_name) noexcept {
+    static_cast<void>(device_id);
+    auto name = adapter_name;
+    char lowered[256];
+    auto n = name.size() < sizeof(lowered) - 1u ? name.size() : sizeof(lowered) - 1u;
+    for (size_t i = 0u; i < n; ++i) {
+        auto c = name[i];
+        if (c >= 'A' && c <= 'Z') { c = static_cast<char>(c - 'A' + 'a'); }
+        lowered[i] = c;
+    }
+    auto view = luisa::string_view{lowered, n};
+    auto has = [view](luisa::string_view token) noexcept {
+        return view.find(token) != luisa::string_view::npos;
+    };
+    switch (vendor_id) {
+        case 0x10deu:// NVIDIA
+            if (has("rtx 50") || has("blackwell") || has("b100") || has("b200") || has("gb2")) {
+                return TargetArchProfile::NvidiaBlackwell;
+            }
+            if (has("rtx 40") || has("ada") || has("l40") || has("l4 ") || has("rtx 4090") || has("rtx 4080") || has("rtx 4070") || has("rtx 4060")) {
+                return TargetArchProfile::NvidiaAda;
+            }
+            break;
+        case 0x1002u:// AMD
+            if (has("rx 7") || has("rdna 3") || has("rdna3") || has("7900") || has("7800") || has("7700") || has("7600")) {
+                return TargetArchProfile::AmdRdna3;
+            }
+            break;
+        case 0x8086u:// Intel
+            if (has("arc") || has("xe")) {
+                return TargetArchProfile::IntelXe;
+            }
+            break;
+        default: break;
+    }
+    return TargetArchProfile::GenericGPU;
+}
+
 CostTableWeights cost_table_for_profile(TargetArchProfile profile) noexcept {
     CostTableWeights w{};
     switch (profile) {

@@ -355,7 +355,8 @@ SpirvResult SpirvCodegenEntry::compile_spirv(
     // this module; skip the duplicate handoff validation inside AST-to-XIR.
     auto xir_module = luisa::compute::spirv::luisa_spirv_backend_translate_ast_to_xir(
         kernel, opt, /*validate_handoff=*/false,
-        collect_stats ? &xir_stats : nullptr);
+        collect_stats ? &xir_stats : nullptr,
+        target_features.profile);
     if (profile) {
         LUISA_INFO(
             "Vulkan native AST-to-XIR finished for kernel '{}'",
@@ -390,7 +391,7 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     SpirvTargetFeatures target_features,
     bool write_stats_file) {
     const bool collect_stats = !opt.stats_file_path.empty();
-    constexpr auto cost_profile = lc::cost::TargetArchProfile::GenericGPU;
+    const auto cost_profile = target_features.profile;
     lc::cost::KernelStatsReport cost_report;
     if (collect_stats) {
         cost_report.kernel_name = kernel.name();

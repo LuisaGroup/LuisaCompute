@@ -12,6 +12,7 @@
 #include <luisa/core/stl/vector.h>
 #include "shader_serializer.h"
 #include "../common/shader_cost/shader_cost_types.h"
+#include "../common/shader_cost/opcode_cost_table.h"
 #if defined(LUISA_XIR_TO_SPIRV) || defined(LUISA_AST_LLVM_TO_SPIRV)
 #include <spirv_codegen/cost_model.h>
 #define LUISA_VK_SHADER_COST_ENABLED 1
@@ -187,6 +188,12 @@ ComputeShader *ComputeShader::compile(
         "features 0x{:016x} or unknown features 0x{:016x}.",
         feature_check.missing_required_bits,
         feature_check.unknown_required_bits);
+    if (stats_out != nullptr &&
+        stats_out->profile == lc::cost::TargetArchProfile::GenericGPU) {
+        auto const &props = device->properties();
+        stats_out->profile = lc::cost::profile_from_pci_vendor_device(
+            props.vendorID, props.deviceID, props.deviceName);
+    }
     auto artifact_requirements =
         SpirvArtifactFeatureRequirements{required_spirv_features};
     luisa::optional<vstd::MD5> expected_shader_md5;

@@ -327,7 +327,7 @@ if (option.enable_debug_info || module_has_direct_size_query(module) ||
     // -----------------------------------------------------------------------
     luisa::dxil::BuildResult build_result;
     const bool collect_stats = !option.stats_file_path.empty();
-    constexpr auto cost_profile = lc::cost::TargetArchProfile::GenericGPU;
+    const auto cost_profile = target.profile;
     // The resolved wave size and the target requirements the emitted module really
     // depends on are reported by the emission context, so a failed compile still
     // describes what it decided before it stopped.

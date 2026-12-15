@@ -706,7 +706,8 @@ normalize_function_definition(const xir::Function *function) noexcept {
 [[nodiscard]] bool lower_autodiff_in_xir(DxilNormalizeResult &result,
                                          xir::Module *module,
                                          bool optimize,
-                                         const xir::OptimizationPipelineOptions &pipeline_options) noexcept {
+                                         const xir::OptimizationPipelineOptions &pipeline_options,
+                                         lc::cost::TargetArchProfile cost_profile) noexcept {
     // 1. Autodiff needs one whole-program body and inlining cannot remove a
     //    cycle, so recursion is rejected before the first mutation.
     if (!reject_recursive_calls(result, module)) { return false; }
@@ -774,7 +775,7 @@ normalize_function_definition(const xir::Function *function) noexcept {
           bool collect_cleanup_stats = !result.xir_stages.empty();
           if (collect_cleanup_stats) {
               cleanup_observer = lc::cost::make_xir_pass_observer(
-                  result.pass_trace, lc::cost::TargetArchProfile::GenericGPU,
+                  result.pass_trace, cost_profile,
                   pipeline_options.enable_fast_math);
           }
           auto cleanup_stats = cleanup.run(module, collect_cleanup_stats ? &cleanup_observer : nullptr);
@@ -910,7 +911,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     xir::OptimizationPipelineOptions pipeline_options{
         .enable_fast_math = option.enable_fast_math};
     const bool collect_stats = !option.stats_file_path.empty();
-    constexpr auto cost_profile = lc::cost::TargetArchProfile::GenericGPU;
+    const auto cost_profile = target.profile;
 
     // -----------------------------------------------------------------------
     // 1. AST -> XIR
@@ -984,7 +985,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     // argument promotion, destructuring, callable legalization, mem2reg)
     // continues unchanged.
     if (module_has_autodiff_construct(module.get())) {
-        if (!lower_autodiff_in_xir(result, module.get(), optimize, pipeline_options)) {
+        if (!lower_autodiff_in_xir(result, module.get(), optimize, pipeline_options, cost_profile)) {
             return result;
         }
     }

@@ -99,6 +99,10 @@ struct CostTableWeights {
 };
 
 [[nodiscard]] CostTableWeights cost_table_for_profile(TargetArchProfile profile) noexcept;
+// Derives an architecture cost profile from PCI vendor/device ids and an
+// adapter/device name (Vulkan VkPhysicalDeviceProperties or DXGI_ADAPTER_DESC).
+[[nodiscard]] TargetArchProfile profile_from_pci_vendor_device(
+    uint32_t vendor_id, uint32_t device_id, luisa::string_view adapter_name) noexcept;
 [[nodiscard]] double op_class_weight(const CostTableWeights &weights, AluOpClass op_class) noexcept;
 
 // Accumulates `lanes` operations of `op_class` into `alu`, returning the single-op

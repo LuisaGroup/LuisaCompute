@@ -59,7 +59,8 @@ create_spirv_codegen_post_restructure_pipeline() noexcept;
 [[nodiscard]] auto luisa_spirv_backend_translate_ast_to_xir(
     Function kernel, const ShaderOption &option,
     bool validate_handoff = true,
-    lc::cost::KernelStatsReport *stats_out = nullptr) noexcept
+    lc::cost::KernelStatsReport *stats_out = nullptr,
+    lc::cost::TargetArchProfile profile = lc::cost::TargetArchProfile::GenericGPU) noexcept
     -> luisa::unique_ptr<xir::Module>;
 
 }// namespace luisa::compute::spirv

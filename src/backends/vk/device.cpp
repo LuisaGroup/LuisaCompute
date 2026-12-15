@@ -19,6 +19,7 @@
 #include <luisa/core/stl/memory.h>
 #include "../common/shader_cost/cost_report_serializer.h"
 #include "../common/shader_cost/shader_cost_types.h"
+#include "../common/shader_cost/opcode_cost_table.h"
 #if defined(LUISA_XIR_TO_SPIRV) || defined(LUISA_AST_LLVM_TO_SPIRV)
 #include <spirv_codegen/cost_model.h>
 #define LUISA_VK_COST_MODEL_ENABLED 1
@@ -304,6 +305,11 @@ bool write_serial_spirv_cost_report(
     report.enable_fast_math = option.enable_fast_math;
     report.enable_debug_info = option.enable_debug_info;
     report.profile = lc::cost::TargetArchProfile::GenericGPU;
+    if (device != nullptr) {
+        auto const &props = device->properties();
+        report.profile = lc::cost::profile_from_pci_vendor_device(
+            props.vendorID, props.deviceID, props.deviceName);
+    }
     lc::spirv::SpirvCostAnalyzeOptions analyze_options{};
     analyze_options.profile = report.profile;
     analyze_options.enable_fast_math = option.enable_fast_math;
@@ -5450,7 +5456,11 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             stats_report.target_desc = "vulkan_1_2";
             stats_report.enable_fast_math = option.enable_fast_math;
             stats_report.enable_debug_info = option.enable_debug_info;
-            stats_report.profile = lc::cost::TargetArchProfile::GenericGPU;
+            {
+                auto const &props = properties();
+                stats_report.profile = lc::cost::profile_from_pci_vendor_device(
+                    props.vendorID, props.deviceID, props.deviceName);
+            }
         }
         auto shader = ComputeShader::compile(
             _binary_io,
@@ -5653,6 +5663,10 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     auto target_features =
         lc::spirv::SpirvTargetFeatures::from_enabled_mask(
             enabled_spirv_features);
+    target_features.profile = lc::cost::profile_from_pci_vendor_device(
+        _vk_device->properties.vendorID,
+        _vk_device->properties.deviceID,
+        _vk_device->properties.deviceName);
     auto float_atomic_policy = detail::plan_vulkan_float_atomic_codegen(
         _vk_device->properties.vendorID);
     if (float_atomic_policy

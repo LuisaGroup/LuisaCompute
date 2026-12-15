@@ -8,6 +8,7 @@
 #include <luisa/core/stl/optional.h>
 #include <luisa/core/stl/string.h>
 #include <luisa/runtime/rhi/resource.h>
+#include "../../shader_cost/shader_cost_types.h"
 
 // Native XIR -> DXIL target contract.
 //
@@ -110,6 +111,9 @@ struct DxilTarget {
     uint32_t validator_minor{7u};
     // Version of the codegen policy this snapshot was built for.
     uint32_t policy_version{kDxilCodegenAbiVersion};
+    // Cost-model architecture profile derived from the adapter (not hashed
+    // into the emitted DXIL cache identity; reporting metadata only).
+    lc::cost::TargetArchProfile profile{lc::cost::TargetArchProfile::GenericGPU};
 
     // True when the snapshot is internally consistent: a valid compute shader
     // model >= cs_6_0, an ordered model interval, valid wave lane bounds, a
