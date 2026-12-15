@@ -28,9 +28,14 @@
 #include "sparse_residency_registry.h"
 #include "upload_buffer.h"
 
+namespace luisa::platform {
+struct ConcurrentFileReader;
+}// namespace luisa::platform
+
 namespace lc::vk {
 
 class VkDStorageState;
+class VkDStorageFile;
 
 /// File-local copy-engine types.  The engine itself (worker threads, job
 /// publication, wake-up protocol) is entirely inside
@@ -38,10 +43,13 @@ class VkDStorageState;
 /// visible here, because `VkDStorageStream` batches its host copies in a
 /// `luisa::vector<StagingCopyTask>`.
 namespace vk_dstorage_detail {
-/// One deferred host copy into the staging slot: `size` bytes from `src` to
-/// `dst_off` bytes into the slot's mapping.
+/// One deferred host copy into the staging slot: `size` bytes from `src` (memory)
+/// or from `file` at `file_offset` to `dst_off` bytes into the slot's mapping.
 struct StagingCopyTask {
     const std::byte *src{nullptr};
+    VkDStorageFile *file{nullptr};
+    uint64_t file_offset{0u};
+    uint64_t cancellation_tag{0u};
     size_t dst_off{0u};
     size_t size{0u};
 };
@@ -204,6 +212,9 @@ class VkDStorageFile {
     /// Read-only view of the whole file, or null when the mapping failed and
     /// `read()` has to fall back to positional reads.
     const std::byte *_mapped_data{nullptr};
+    /// Concurrent positional reader wrapping `_file_handle` for read-only,
+    /// non-overlapped unmapped handles. Destroyed before `_file_handle`.
+    luisa::platform::ConcurrentFileReader *_concurrent_reader{nullptr};
     /// Zero-copy import of the mapping, invalid when the extension or the view
     /// rejects it (requests then use the staging ring as before).
     vk_dstorage_detail::VkImportedHostBuffer _imported;
@@ -302,6 +313,8 @@ public:
     /// Base of the read-only file mapping, or null when the file could not be
     /// mapped (`read()` then serves every request with positional reads).
     [[nodiscard]] const std::byte *mapped_data() const noexcept { return _mapped_data; }
+    /// True when this file has a lock-free concurrent positional reader attached.
+    [[nodiscard]] bool has_concurrent_reader() const noexcept { return _concurrent_reader != nullptr; }
     /// True when the file was opened in streaming mode: no mapping exists at all
     /// and every request is served by a positional read into the staging ring.
     [[nodiscard]] bool is_streaming() const noexcept { return _streaming; }
@@ -1378,8 +1391,9 @@ luisa::DefaultBlob<> _reusable_file_scratch;
     /// fanned out over the shared worker pool, then clears the task list.  Called
     /// by `_flush_slot` before the slot is published to the GPU, so *every* flush
     /// path (slot full, alignment overflow, texture request, end of dispatch) sees
-    /// fully materialised bytes.
-    void _materialize_slot_copies(StagingSlot &slot) noexcept;
+    /// fully materialised bytes. Returns false when a deferred file read failed
+    /// (the failure was already reported).
+    [[nodiscard]] bool _materialize_slot_copies(StagingSlot &slot) noexcept;
     /// Submits the already-ended command buffer `cb` (recorded in ring buffer
     /// `cmd_index`) on the transfer queue: tail wait, timeline signal, fence
     /// bookkeeping.  `slot_or_null` is the staging slot whose host fill that

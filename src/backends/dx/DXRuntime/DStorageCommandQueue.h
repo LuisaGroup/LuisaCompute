@@ -18,6 +18,10 @@ class DStorageFileControl;
 class DStorageAppendReceipt;
 }// namespace luisa::compute
 
+namespace luisa::platform {
+struct ConcurrentFileReader;
+}// namespace luisa::platform
+
 namespace lc::dx {
 
 using namespace luisa::compute;
@@ -61,6 +65,9 @@ public:
     HANDLE file_mapping{nullptr};
     /// `MapViewOfFile` view of `file_mapping` (`mapped_data()`), null when unmapped.
     std::byte const *mapped_view{nullptr};
+    /// Concurrent positional reader wrapping `os_handle` (read-only, non-overlapped,
+    /// unmapped handles only). Destroyed in `~DStorageFileImpl` BEFORE `os_handle`.
+    luisa::platform::ConcurrentFileReader *concurrent_reader{nullptr};
     /// Read-only view of the whole file, or null.  A non-null view turns every
     /// upload read into a plain `memcpy` with no syscall and no `io_mtx` (the same
     /// route the Vulkan and CUDA backends use).

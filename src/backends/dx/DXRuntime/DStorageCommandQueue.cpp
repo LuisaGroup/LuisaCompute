@@ -3,6 +3,7 @@
 #include <DXApi/ext.h>
 #include <DXRuntime/DxDownloadEngine.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/platform.h>
 #include <luisa/runtime/rhi/dstorage.h>
 #include <luisa/runtime/rhi/dstorage_command.h>
 #include <luisa/runtime/dstorage.h>
@@ -98,6 +99,10 @@ DStorageFileImpl::~DStorageFileImpl() noexcept {
     // races an in-flight DMA or a positional write.  Windows also keeps the
     // name alive until this point, which is what the "synchronize before
     // deleting a file" note of the handle contract relies on.
+    if (concurrent_reader != nullptr) {
+        luisa::platform::concurrent_file_reader_destroy(concurrent_reader);
+        concurrent_reader = nullptr;
+    }
     // The section has to be unmapped *before* the OS handle is closed: a mapped view
     // keeps the file object (and its name) alive, and the frontend deletes the file
     // right after the last reference is dropped.
@@ -242,6 +247,15 @@ bool DStorageFileImpl::read_at(size_t offset, void *dst, size_t size) noexcept {
         // Read-only memory mapping: no syscall, no `io_mtx` and no page-fault storm
         // on the caller's thread, exactly like the Vulkan and CUDA read paths.
         std::memcpy(dst, mapped_view + offset, size);
+        return true;
+    }
+    if (concurrent_reader != nullptr) {
+        uint32_t err = 0u;
+        if (!luisa::platform::concurrent_file_reader_read(
+                concurrent_reader, static_cast<uint64_t>(offset), dst, size, &err)) {
+            last_error.store(err, std::memory_order_release);
+            return false;
+        }
         return true;
     }
     std::lock_guard lck{io_mtx};

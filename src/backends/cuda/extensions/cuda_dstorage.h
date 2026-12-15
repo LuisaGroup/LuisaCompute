@@ -19,6 +19,10 @@
 #include "../cuda_device.h"
 #include "cuda_dstorage_upload_engine.h"
 
+namespace luisa::platform {
+struct ConcurrentFileReader;
+}// namespace luisa::platform
+
 #ifdef LUISA_COMPUTE_ENABLE_NVCOMP
 
 #include <nvcomp/gdeflate.hpp>
@@ -893,6 +897,9 @@ private:
     void *_file_handle;
     void *_file_mapping;
     void *_mapped_pointer;
+    /// Concurrent positional reader wrapping `_file_handle` for read-only,
+    /// non-overlapped streaming handles. Destroyed before `_file_handle`.
+    luisa::platform::ConcurrentFileReader *_concurrent_reader{nullptr};
     CUdeviceptr _device_address;
     /// Physical size/capacity snapshot. Growth on independent download streams
     /// may prepare capacity concurrently with positional reads/writes.

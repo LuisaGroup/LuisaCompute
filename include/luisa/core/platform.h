@@ -136,6 +136,94 @@ LUISA_CORE_API void disable_message_box() noexcept;
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Lock-free concurrent positional read-only file reader.
+//
+// On Windows, reading large files concurrently through `MapViewOfFile` incurs
+// per-4 KiB working-set soft page faults contending on the process Working Set
+// Lock, while sharing a single synchronous Win32 `HANDLE` serializes threads
+// on `FILE_OBJECT::Lock` inside ntoskrnl. This primitive maintains a lock-free
+// pool of independent kernel `FILE_OBJECT` handles lazily cloned via
+// `ReOpenFile`, allowing concurrent NTFS `FastIoRead` (`FsRtlCopyRead`) calls
+// with zero process working-set faults and zero RSS bloat.
+//
+// On POSIX, `pread()` is already positional and lock-free concurrent on a
+// single file descriptor; this type wraps the fd with identical semantics.
+//
+// Allocator safety: always created and destroyed inside `luisa-core` via the
+// exported functions below (never `delete`d by callers).
+// ---------------------------------------------------------------------------
+struct ConcurrentFileReader;
+
+enum class ConcurrentFileReadHint : uint32_t {
+    Default = 0u,    // Balanced OS caching (best for random/chunked MoE reads)
+    Sequential = 1u, // Sequential read-ahead hint (FILE_FLAG_SEQUENTIAL_SCAN / POSIX_FADV_SEQUENTIAL)
+    Random = 2u,     // Random-access hint (FILE_FLAG_RANDOM_ACCESS / POSIX_FADV_RANDOM)
+};
+
+// Returns true on platforms where multi-handle positional reads outperform
+// first-touch / working-set-constrained whole-file mmap copies for multi-page
+// reads (true on Windows unless `LUISA_WIN_CONCURRENT_FILE_READ=0`; false on
+// POSIX). Callers with an existing mmap path (such as GGUF readers) can gate
+// positional routing on this query for clean cross-platform behavior and easy
+// single-binary A/B testing.
+[[nodiscard]] LUISA_CORE_API bool prefers_concurrent_positional_read() noexcept;
+
+// Opens a read-only file for concurrent positional reads.
+// - `path_utf8`: UTF-8 path (converted strictly with CP_UTF8 on Windows).
+// - `hint`: OS cache-manager access pattern hint.
+// - `max_concurrency`: max pooled OS handles (0 = auto, clamped to [1, 64]).
+// - `out_size_bytes`: optional; receives file byte length on success.
+// Returns nullptr on failure.
+[[nodiscard]] LUISA_CORE_API ConcurrentFileReader *concurrent_file_reader_open(
+    luisa::string_view path_utf8,
+    ConcurrentFileReadHint hint = ConcurrentFileReadHint::Default,
+    uint32_t max_concurrency = 0u,
+    uint64_t *out_size_bytes = nullptr) noexcept;
+
+#if defined(LUISA_PLATFORM_WINDOWS) || defined(_WIN32) || defined(_WIN64)
+// UTF-16 overload on Windows for callers that already hold a wide path
+// (e.g. `std::filesystem::path::c_str()`).
+[[nodiscard]] LUISA_CORE_API ConcurrentFileReader *concurrent_file_reader_open_wide(
+    const wchar_t *path_wide,
+    ConcurrentFileReadHint hint = ConcurrentFileReadHint::Default,
+    uint32_t max_concurrency = 0u,
+    uint64_t *out_size_bytes = nullptr) noexcept;
+#endif
+
+// Wraps an ALREADY-OPENED read-only OS file handle WITHOUT taking ownership:
+// the caller MUST destroy this reader BEFORE closing `native_handle`.
+// - Windows: `native_handle` is a synchronous read-only Win32 `HANDLE`
+//   (opened WITHOUT `FILE_FLAG_OVERLAPPED`).
+// - POSIX: `native_handle` is `(void *)(intptr_t)fd` (fd >= 0).
+// Returns nullptr if `native_handle` is null / INVALID_HANDLE_VALUE / fd < 0.
+[[nodiscard]] LUISA_CORE_API ConcurrentFileReader *concurrent_file_reader_from_native_handle(
+    void *native_handle,
+    ConcurrentFileReadHint hint = ConcurrentFileReadHint::Default,
+    uint32_t max_concurrency = 0u) noexcept;
+
+// Closes all reader-owned handles (never closing a borrowed `native_handle`)
+// and frees the reader inside `luisa-core`. Safe on nullptr.
+LUISA_CORE_API void concurrent_file_reader_destroy(ConcurrentFileReader *reader) noexcept;
+
+// Returns the primary OS handle (`HANDLE` on Windows, `(void *)(intptr_t)fd`
+// on POSIX), or nullptr when `reader == nullptr`. Does not transfer ownership.
+[[nodiscard]] LUISA_CORE_API void *concurrent_file_reader_native_handle(
+    const ConcurrentFileReader *reader) noexcept;
+
+// Thread-safe, lock-free positional exact read of `size` bytes at `offset`
+// into `dst`. Returns true iff all `size` bytes were read.
+// - `size == 0` succeeds immediately without I/O (as long as `reader != nullptr`).
+// - On failure, stores the native OS error code (`GetLastError()` / `errno`, or
+//   `ERROR_HANDLE_EOF` on Windows / `0` on POSIX for premature EOF) into
+//   `*out_native_error` when non-null.
+[[nodiscard]] LUISA_CORE_API bool concurrent_file_reader_read(
+    ConcurrentFileReader *reader,
+    uint64_t offset,
+    void *dst,
+    size_t size,
+    uint32_t *out_native_error = nullptr) noexcept;
+
 }// namespace platform
 }// namespace luisa
 

@@ -1,10 +1,12 @@
 #include <cuda.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <string>
 #include <luisa/core/clock.h>
 #include <luisa/core/magic_enum.h>
+#include <luisa/core/platform.h>
 #include <luisa/runtime/dstorage.h>
 #include "cuda_dstorage.h"
 #include "cuda_cufile.h"
@@ -252,6 +254,10 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path) noexcep
     : CUDAMappedFile{device, path, DStorageFileOpenOption{}} {}
 
 CUDAMappedFile::~CUDAMappedFile() noexcept {
+    if (_concurrent_reader != nullptr) {
+        luisa::platform::concurrent_file_reader_destroy(_concurrent_reader);
+        _concurrent_reader = nullptr;
+    }
     if (_device_address) {
         LUISA_CHECK_CUDA(cuMemHostUnregister(_mapped_pointer));
     }
@@ -290,6 +296,10 @@ bool CUDAMappedFile::read(uint64_t offset, size_t size, void *dst) noexcept {
         // the transfer is a `cuMemcpyHtoDAsync` or a device-to-device copy.
         std::memcpy(dst, static_cast<const std::byte *>(_mapped_pointer) + offset, size);
         return true;
+    }
+    if (_concurrent_reader != nullptr) {
+        return luisa::platform::concurrent_file_reader_read(
+            _concurrent_reader, offset, dst, size);
     }
 #ifdef LUISA_PLATFORM_WINDOWS
     // Positional read: the handle is synchronous (no FILE_FLAG_OVERLAPPED), so an
@@ -546,8 +556,14 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path,
         LUISA_WARNING_WITH_LOCATION("Failed to open file: {}", luisa::string{path});
         return;
     }
-    auto file_handle = CreateFileW(wide_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD open_flags = FILE_ATTRIBUTE_NORMAL;
+    if (option.sequential_access && !option.bypass_os_cache) {
+        open_flags |= FILE_FLAG_SEQUENTIAL_SCAN;
+    }
+    auto file_handle = CreateFileW(
+        wide_path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, open_flags, nullptr);
     if (file_handle == INVALID_HANDLE_VALUE) {
         LUISA_WARNING_WITH_LOCATION("Failed to open file: {}", luisa::string{path});
         return;
@@ -559,9 +575,14 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path,
         return;
     }
     if (wants_streaming(static_cast<size_t>(file_size.QuadPart))) {
+        auto const read_hint = (option.sequential_access && !option.bypass_os_cache)
+                                   ? luisa::platform::ConcurrentFileReadHint::Sequential
+                                   : luisa::platform::ConcurrentFileReadHint::Default;
         _file_handle = file_handle;
         _size_bytes = static_cast<size_t>(file_size.QuadPart);
         _streaming = true;
+        _concurrent_reader = luisa::platform::concurrent_file_reader_from_native_handle(
+            file_handle, read_hint, 0u);
         _prepared_physical_size = _size_bytes;
         _committed_frontier = _size_bytes;
         return;
@@ -599,9 +620,14 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path,
         (void)::posix_fadvise(file_handle, 0, 0, POSIX_FADV_SEQUENTIAL);
     }
     if (wants_streaming(static_cast<size_t>(file_stat.st_size))) {
+        auto const read_hint = (option.sequential_access && !option.bypass_os_cache)
+                                   ? luisa::platform::ConcurrentFileReadHint::Sequential
+                                   : luisa::platform::ConcurrentFileReadHint::Default;
         _file_handle = reinterpret_cast<void *>(static_cast<uint64_t>(file_handle));
         _size_bytes = static_cast<size_t>(file_stat.st_size);
         _streaming = true;
+        _concurrent_reader = luisa::platform::concurrent_file_reader_from_native_handle(
+            _file_handle, read_hint, 0u);
         _prepared_physical_size = _size_bytes;
         _committed_frontier = _size_bytes;
         return;
@@ -640,6 +666,11 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path,
         _mapped_pointer = nullptr;
         _file_mapping = nullptr;
         _streaming = true;
+        auto const read_hint = (option.sequential_access && !option.bypass_os_cache)
+                                   ? luisa::platform::ConcurrentFileReadHint::Sequential
+                                   : luisa::platform::ConcurrentFileReadHint::Default;
+        _concurrent_reader = luisa::platform::concurrent_file_reader_from_native_handle(
+            _file_handle, read_hint, 0u);
         return;
     }
     LUISA_CHECK_CUDA(cuMemHostGetDevicePointer(&_device_address, _mapped_pointer, 0));
@@ -2707,7 +2738,13 @@ CUDADStorageUploadEngine::CUDADStorageUploadEngine(
     // A single-slot ring cannot prefetch, but it is still correct: `acquire()`
     // retires the in-flight copy before handing the slot out again.
     auto max_readers = std::min(kUploadRingMaxReaders, std::max(slots - 1u, 1u));
-    auto readers = io_threads != 0u ? io_threads : 1u;
+    uint32_t default_readers = 1u;
+    if (slots > 1u && max_readers >= 2u) {
+        auto hw = std::thread::hardware_concurrency();
+        if (hw == 0u) { hw = 4u; }
+        default_readers = std::clamp<uint32_t>(hw / 2u, 2u, max_readers);
+    }
+    auto readers = io_threads != 0u ? io_threads : default_readers;
     readers = std::clamp(readers, 1u, max_readers);
     _budget = budget;
     _chunk = chunk;
