@@ -630,9 +630,12 @@ end
 -- VulkanShaderCompileExt (run with `xmake run test_vk_shader_compile_pool vk`).
 test_proj("test_vk_shader_compile_pool", "unit/runtime/test_vk_shader_compile_pool.cpp")
 
--- Reference-count block recycle bins (lock-free CAS pool vs spin_mutex pool);
--- host only. Run with `xmake run benchmark_refcount_pool [threads...]`.
-test_proj("benchmark_refcount_pool", "benchmark/benchmark_refcount_pool.cpp")
+    -- Reference-count block recycle bins (lock-free CAS pool vs spin_mutex pool);
+    -- host only. Run with `xmake run benchmark_refcount_pool [threads...]`.
+    test_proj("benchmark_refcount_pool", "benchmark/benchmark_refcount_pool.cpp")
+    -- Platform-optimized BinaryFileStream reads vs stdio baseline (huge/fragmented/
+    -- ordered/unordered/concurrent); host only. Run with `--help` for options.
+    test_proj("benchmark_binary_file_stream", "benchmark/benchmark_binary_file_stream.cpp")
     -- Verification benchmark for the lc_optimize SKILL.md Part II claims
     -- (roofline, vectorization, cp.async pipelining, launch overhead); run with
     -- `xmake run benchmark_part2_verify <backend> [--csv out.csv]`.

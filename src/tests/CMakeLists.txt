@@ -303,6 +303,12 @@ luisa_compute_add_test(test_pool               unit/core/test_pool.cpp          
 add_executable(benchmark_refcount_pool benchmark/benchmark_refcount_pool.cpp)
 target_compile_features(benchmark_refcount_pool PRIVATE cxx_std_20)
 target_link_libraries(benchmark_refcount_pool PRIVATE luisa-compute-core)
+# Benchmark: platform-optimized BinaryFileStream reads (stdio baseline vs platform
+# positional reader across huge/fragmented/ordered/unordered/concurrent workloads).
+# Host only -- no device, no backend, no LLVM.
+add_executable(benchmark_binary_file_stream benchmark/benchmark_binary_file_stream.cpp)
+target_compile_features(benchmark_binary_file_stream PRIVATE cxx_std_20)
+target_link_libraries(benchmark_binary_file_stream PRIVATE luisa-compute-core)
 luisa_compute_add_test(test_type               unit/core/test_type.cpp               LABELS "unit;unit_core")
 luisa_compute_add_test(test_stl_containers     unit/core/test_stl_containers.cpp     LABELS "unit;unit_core")
 foreach (_map_rejection IN ITEMS mutable const)

@@ -259,10 +259,13 @@ constexpr uint32_t kPollsPerClockCheck = 64u;
     return 0u;
 }
 
-/// One host-side copy of the dispatch: `size` bytes from `src` into
-/// `dst_off` of the staging slot being filled.
+/// One host-side copy of the dispatch: `size` bytes from `src` (memory) or
+/// from `file` at `file_offset` into `dst_off` of the staging slot being filled.
 struct StagingCopyTask {
     std::byte const *src{nullptr};
+    DStorageFileImpl *file{nullptr};
+    uint64_t file_offset{0u};
+    uint64_t tag{0u};
     size_t dst_off{0u};
     size_t size{0u};
 };
@@ -273,13 +276,41 @@ struct WorkerSlice {
     size_t end{0u};
 };
 
+/// Lightweight atomic failure capture of one `CopyWorkerPool` run.
+struct CopyErrorState {
+    std::atomic<bool> failed{false};
+    std::atomic<size_t> first_task{std::numeric_limits<size_t>::max()};
+    std::atomic<uint32_t> native_error{0u};
+};
+
 /// The single definition of "how a slice is copied", so the inline caller and the
 /// background workers cannot diverge.
 inline void copy_slice(std::byte *base, StagingCopyTask const *tasks,
-                       WorkerSlice slice) noexcept {
+                       WorkerSlice slice, CopyErrorState *error_state = nullptr) noexcept {
     for (auto i = slice.begin; i < slice.end; ++i) {
+        if (error_state != nullptr &&
+            error_state->failed.load(std::memory_order_relaxed)) {
+            return;
+        }
         auto const &task = tasks[i];
-        std::memcpy(base + task.dst_off, task.src, task.size);
+        if (task.src != nullptr) {
+            std::memcpy(base + task.dst_off, task.src, task.size);
+        } else if (task.file == nullptr ||
+                   !task.file->read_at(static_cast<size_t>(task.file_offset),
+                                       base + task.dst_off, task.size)) {
+            if (error_state != nullptr) {
+                bool expected = false;
+                if (error_state->failed.compare_exchange_strong(
+                        expected, true, std::memory_order_acq_rel)) {
+                    error_state->first_task.store(i, std::memory_order_release);
+                    auto const err = task.file != nullptr
+                                         ? task.file->last_error.load(std::memory_order_acquire)
+                                         : 0u;
+                    error_state->native_error.store(err, std::memory_order_release);
+                }
+            }
+            return;
+        }
     }
 }
 
@@ -301,6 +332,7 @@ private:
     // ---- published job, valid between the generation bump and `_remaining == 0` --
     std::byte *_job_base{nullptr};
     StagingCopyTask const *_job_tasks{nullptr};
+    CopyErrorState *_job_error{nullptr};
     WorkerSlice _job_slices[kMaxCopyThreads]{};
     // ---- wake-up protocol ------------------------------------------------------
     std::mutex _mtx;
@@ -329,7 +361,7 @@ public:
     /// returns once every slice has been copied.  `slices` must hold exactly
     /// `thread_count()` entries.
     void run(std::byte *base, StagingCopyTask const *tasks,
-             WorkerSlice const *slices) noexcept;
+             WorkerSlice const *slices, CopyErrorState *error_state = nullptr) noexcept;
 };
 
 void CopyWorkerPool::_ensure_workers() noexcept {
@@ -384,21 +416,22 @@ void CopyWorkerPool::_worker_main(uint32_t index) noexcept {
         }
         if (_stop.load(std::memory_order_seq_cst)) { return; }
         if (index < kMaxCopyThreads) {
-            copy_slice(_job_base, _job_tasks, _job_slices[index]);
+            copy_slice(_job_base, _job_tasks, _job_slices[index], _job_error);
         }
         _remaining.fetch_sub(1u, std::memory_order_release);
     }
 }
 
 void CopyWorkerPool::run(std::byte *base, StagingCopyTask const *tasks,
-                         WorkerSlice const *slices) noexcept {
+                         WorkerSlice const *slices, CopyErrorState *error_state) noexcept {
     if (_thread_count <= 1u) {
-        copy_slice(base, tasks, slices[0]);
+        copy_slice(base, tasks, slices[0], error_state);
         return;
     }
     std::lock_guard run_lock{_run_mtx};
     _job_base = base;
     _job_tasks = tasks;
+    _job_error = error_state;
     for (auto i = uint32_t{0u}; i < _thread_count; ++i) { _job_slices[i] = slices[i]; }
     _remaining.store(_thread_count - 1u, std::memory_order_relaxed);
     _ensure_workers();
@@ -416,8 +449,9 @@ void CopyWorkerPool::run(std::byte *base, StagingCopyTask const *tasks,
     }
     // Slice 0 runs on *this* thread only after the job is published, i.e. genuinely
     // in parallel with workers 1..N-1.
-    copy_slice(base, tasks, slices[0]);
+    copy_slice(base, tasks, slices[0], error_state);
     while (_remaining.load(std::memory_order_acquire) != 0u) { LUISA_INTRIN_PAUSE(); }
+    _job_error = nullptr;
 }
 
 CopyWorkerPool::~CopyWorkerPool() noexcept {
@@ -1441,22 +1475,38 @@ bool DxUploadEngine::Impl::materialize_deferred() noexcept {
     if (copy_pool == nullptr && copy_threads > 1u) {
         copy_pool = luisa::make_shared<dx_upload_detail::CopyWorkerPool>(copy_threads);
     }
+    constexpr size_t kMinFileReadSplitBytes = 64ull * 1024ull;
+    dx_upload_detail::CopyErrorState error_state{};
+    bool used_split = false;
     if (copy_pool != nullptr && copy_pool->thread_count() > 1u) {
+        used_split = true;
         // Split every task that is larger than one share into 64-byte pieces so even
         // a single 4 MiB copy is spread over all cores, then hand one contiguous
-        // index range to each thread.
+        // index range to each thread. File reads use a 64 KiB (4 KiB aligned)
+        // floor so a fragmented request is never sub-split into tiny syscalls.
         auto const threads = copy_pool->thread_count();
         size_t total = 0u;
         for (auto const &task : deferred_tasks) { total += task.size; }
         auto const share = std::max<size_t>(64u, align_up((total + 2u * threads - 1u) / (2u * threads), 64u));
+        auto const file_share = std::max<size_t>(kMinFileReadSplitBytes, align_up(share, 4096u));
         split_tasks.clear();
         for (auto const &task : deferred_tasks) {
             auto done = size_t{0u};
-            while (done < task.size) {
-                auto piece = std::min(share, task.size - done);
-                split_tasks.emplace_back(dx_upload_detail::StagingCopyTask{
-                    task.src + done, task.dst_off + done, piece});
-                done += piece;
+            if (task.src != nullptr) {
+                while (done < task.size) {
+                    auto piece = std::min(share, task.size - done);
+                    split_tasks.emplace_back(dx_upload_detail::StagingCopyTask{
+                        task.src + done, nullptr, 0u, task.tag, task.dst_off + done, piece});
+                    done += piece;
+                }
+            } else {
+                while (done < task.size) {
+                    auto piece = std::min(file_share, task.size - done);
+                    split_tasks.emplace_back(dx_upload_detail::StagingCopyTask{
+                        nullptr, task.file, task.file_offset + done, task.tag,
+                        task.dst_off + done, piece});
+                    done += piece;
+                }
             }
         }
         auto const count = split_tasks.size();
@@ -1467,11 +1517,33 @@ bool DxUploadEngine::Impl::materialize_deferred() noexcept {
             auto end = std::min<size_t>(begin + per, count);
             slices[i] = dx_upload_detail::WorkerSlice{begin, end};
         }
-        copy_pool->run(base, split_tasks.data(), slices.data());
+        copy_pool->run(base, split_tasks.data(), slices.data(), &error_state);
     } else {
-        for (auto const &task : deferred_tasks) {
-            std::memcpy(base + task.dst_off, task.src, task.size);
+        copy_slice(base, deferred_tasks.data(),
+                   dx_upload_detail::WorkerSlice{0u, deferred_tasks.size()}, &error_state);
+    }
+    if (error_state.failed.load(std::memory_order_acquire)) {
+        auto const index = error_state.first_task.load(std::memory_order_acquire);
+        auto const &tasks = used_split ? split_tasks : deferred_tasks;
+        auto const native_err = static_cast<int64_t>(
+            error_state.native_error.load(std::memory_order_acquire));
+        if (index < tasks.size()) {
+            auto const &t = tasks[index];
+            auto const code = native_err != 0
+                                  ? dstorage_classify_native_error(native_err)
+                                  : DStorageErrorCode::IoError;
+            fail_request(code, native_err, t.tag,
+                         luisa::format("cannot read {} byte(s) at source offset {}",
+                                       t.size, t.file_offset));
+        } else {
+            auto const code = native_err != 0
+                                  ? dstorage_classify_native_error(native_err)
+                                  : DStorageErrorCode::IoError;
+            fail_request(code, native_err, 0u,
+                         "the host staging copy of an upload submission failed");
         }
+        deferred_tasks.clear();
+        return false;
     }
     deferred_tasks.clear();
     return true;
@@ -1486,8 +1558,7 @@ bool DxUploadEngine::Impl::flush_staged(bool release) noexcept {
         return true;
     }
     if (!materialize_deferred()) {
-        fail_request(DStorageErrorCode::DeviceError, 0, 0u,
-                     "the host staging copy of an upload submission failed");
+        // `materialize_deferred` already reported the failing request.
         abort_staged();
         return false;
     }
@@ -2104,7 +2175,9 @@ bool DxUploadEngine::Impl::emit_buffer(SourceRef const &src, Buffer *dst,
     // offset, destination offset and byte count), so every view is copied
     // directly with no read-modify-write round trip and no 512-byte padding.
     auto const *direct = src.direct;
-    auto const can_defer = defer_copies && direct != nullptr;
+    auto const can_defer_file =
+        src.from_file && src.file != nullptr && src.file->concurrent_reader != nullptr;
+    auto const can_defer = defer_copies && (direct != nullptr || can_defer_file);
     size_t consumed = 0u;
     while (consumed < bytes) {
         auto remaining = bytes - consumed;
@@ -2125,8 +2198,19 @@ bool DxUploadEngine::Impl::emit_buffer(SourceRef const &src, Buffer *dst,
             return false;
         }
         if (can_defer) {
-            deferred_tasks.emplace_back(dx_upload_detail::StagingCopyTask{
-                direct + consumed, offset, take});
+            if (direct != nullptr) {
+                deferred_tasks.emplace_back(dx_upload_detail::StagingCopyTask{
+                    direct + consumed, nullptr, 0u, tag, offset, take});
+            } else {
+                size_t absolute = 0u;
+                if (!dstorage_checked_add(src.file_offset, consumed, absolute)) {
+                    fail_request(DStorageErrorCode::OutOfRange, 0, tag,
+                                 "the buffer upload source offset overflows");
+                    return false;
+                }
+                deferred_tasks.emplace_back(dx_upload_detail::StagingCopyTask{
+                    nullptr, src.file, static_cast<uint64_t>(absolute), tag, offset, take});
+            }
         } else if (!read_source(src, consumed, staging[current_staging].mapped + offset, take)) {
             auto native_err =
                 src.from_file && src.file != nullptr

@@ -1,11 +1,13 @@
 // Load Xlib before masking its macros: Volk can defer Xlib.h until VMA
-// includes vulkan.h. Keep the frontend enums usable in unity builds too.
+// includes vulkan.h. Keep the frontend enums usable in unity builds too:
+// these macros stay undefined for the rest of the translation unit because a
+// unity batch includes other backend sources after this file, and restoring
+// Xlib's `None`/`Status` poisons their enum names (for example
+// `CullMode::None` in native_raster_shader.cpp).
 #if defined(VK_USE_PLATFORM_XLIB_KHR)
 #include <X11/Xlib.h>
 #endif
 
-#pragma push_macro("Status")
-#pragma push_macro("None")
 #undef Status
 #undef None
 
@@ -32,6 +34,7 @@
 #include <vector>
 #include <luisa/core/intrin.h>
 #include <luisa/core/magic_enum.h>
+#include <luisa/core/platform.h>
 #include <luisa/runtime/rhi/pixel.h>
 // `StreamSignalEventCommand` signals the staging ring's timeline event in the very
 // same native submission as the copy batch it retires.
@@ -899,13 +902,35 @@ struct WorkerSlice {
     size_t end{0u};
 };
 
+/// Lightweight atomic failure capture of one `CopyWorkerPool` run.
+struct CopyErrorState {
+    std::atomic<bool> failed{false};
+    std::atomic<size_t> first_task{std::numeric_limits<size_t>::max()};
+};
+
 /// Copies every task in `slice`.  The single definition of "how a slice is copied",
 /// so the inline caller and the background workers cannot diverge.
 inline void copy_slice(std::byte *base, StagingCopyTask const *tasks,
-                       WorkerSlice slice) noexcept {
+                       WorkerSlice slice, CopyErrorState *error_state = nullptr) noexcept {
     for (auto i = slice.begin; i < slice.end; ++i) {
+        if (error_state != nullptr &&
+            error_state->failed.load(std::memory_order_relaxed)) {
+            return;
+        }
         auto const &task = tasks[i];
-        std::memcpy(base + task.dst_off, task.src, task.size);
+        if (task.src != nullptr) {
+            std::memcpy(base + task.dst_off, task.src, task.size);
+        } else if (task.file == nullptr ||
+                   !task.file->read(task.file_offset, task.size, base + task.dst_off)) {
+            if (error_state != nullptr) {
+                bool expected = false;
+                if (error_state->failed.compare_exchange_strong(
+                        expected, true, std::memory_order_acq_rel)) {
+                    error_state->first_task.store(i, std::memory_order_release);
+                }
+            }
+            return;
+        }
     }
 }
 
@@ -926,6 +951,7 @@ private:
     // ---- published job, valid between the generation bump and `remaining == 0` --
     std::byte *_job_base{nullptr};
     StagingCopyTask const *_job_tasks{nullptr};
+    CopyErrorState *_job_error{nullptr};
     WorkerSlice _job_slices[kMaxCopyThreads]{};
 
     // ---- wake-up protocol ------------------------------------------------------
@@ -957,7 +983,7 @@ public:
     /// returns once every slice has been copied.  `slices` must hold exactly
     /// `thread_count()` entries.
     void run(std::byte *base, StagingCopyTask const *tasks,
-             WorkerSlice const *slices) noexcept;
+             WorkerSlice const *slices, CopyErrorState *error_state = nullptr) noexcept;
 };
 
 void CopyWorkerPool::_ensure_workers() noexcept {
@@ -1025,23 +1051,24 @@ void CopyWorkerPool::_worker_main(uint32_t index) noexcept {
         // `_job_slices` and the job pointers were published before the generation
         // bump this thread just observed (seq_cst), so they are visible.
         if (index < kMaxCopyThreads) {
-            copy_slice(_job_base, _job_tasks, _job_slices[index]);
+            copy_slice(_job_base, _job_tasks, _job_slices[index], _job_error);
         }
         _remaining.fetch_sub(1u, std::memory_order_release);
     }
 }
 
 void CopyWorkerPool::run(std::byte *base, StagingCopyTask const *tasks,
-                         WorkerSlice const *slices) noexcept {
+                         WorkerSlice const *slices, CopyErrorState *error_state) noexcept {
     // Single-threaded pool: the whole job is this thread's slice, and there is nothing
     // to publish (no worker can ever be woken).
     if (_thread_count <= 1u) {
-        copy_slice(base, tasks, slices[0]);
+        copy_slice(base, tasks, slices[0], error_state);
         return;
     }
     std::lock_guard run_lock{_run_mtx};
     _job_base = base;
     _job_tasks = tasks;
+    _job_error = error_state;
     for (auto i = uint32_t{0u}; i < _thread_count; ++i) { _job_slices[i] = slices[i]; }
     _remaining.store(_thread_count - 1u, std::memory_order_relaxed);
     _ensure_workers();
@@ -1065,8 +1092,9 @@ void CopyWorkerPool::run(std::byte *base, StagingCopyTask const *tasks,
     // parallel with workers 1..N-1.  Running it first (as an earlier revision did) made
     // the fan-out purely sequential: the caller copied 1/N of the slot while every
     // worker was still asleep, and the workers only started once it had finished.
-    copy_slice(base, tasks, slices[0]);
+    copy_slice(base, tasks, slices[0], error_state);
     while (_remaining.load(std::memory_order_acquire) != 0u) { LUISA_INTRIN_PAUSE(); }
+    _job_error = nullptr;
 }
 
 CopyWorkerPool::~CopyWorkerPool() noexcept {
@@ -1216,6 +1244,15 @@ VkDStorageFile::VkDStorageFile(Device *device, luisa::string_view path,
     // file must not carry a stale whole-file read view (the plan's §7), and a mapped
     // *writable* view would be exactly the driver-fragile import the plan defers.
     auto const map_readable = option.access == DStorageFileAccess::ReadOnly;
+    auto const read_hint = (option.sequential_access && !option.bypass_os_cache)
+                               ? luisa::platform::ConcurrentFileReadHint::Sequential
+                               : luisa::platform::ConcurrentFileReadHint::Default;
+    auto attach_concurrent_reader = [&]() noexcept {
+        if (map_readable && _mapped_data == nullptr && _file_handle != nullptr) {
+            _concurrent_reader = luisa::platform::concurrent_file_reader_from_native_handle(
+                _file_handle, read_hint, 0u);
+        }
+    };
 #if defined(_WIN32)
     auto wide_path = vk_utf8_to_wide_path(path);
     if (wide_path.empty()) { return; }
@@ -1231,8 +1268,11 @@ VkDStorageFile::VkDStorageFile(Device *device, luisa::string_view path,
     // writes through this very handle while a second handle of the same OS file may
     // legitimately exist (the test suite checks exactly that).
     auto const desired_access = map_readable ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE);
+    auto const share_mode = map_readable
+                                ? (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                                : (FILE_SHARE_READ | FILE_SHARE_WRITE);
     auto handle = CreateFileW(wide_path.c_str(), desired_access,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              share_mode,
                               nullptr, OPEN_EXISTING, flags, nullptr);
     if (handle == INVALID_HANDLE_VALUE) { return; }
     LARGE_INTEGER size{};
@@ -1254,21 +1294,25 @@ VkDStorageFile::VkDStorageFile(Device *device, luisa::string_view path,
     if (_size_bytes.load(std::memory_order_relaxed) == 0u) {
         // Nothing to map: the handle alone keeps the (empty) file open, which is
         // what `open_file_handle` reports as an unusable file.
+        attach_concurrent_reader();
         return;
     }
     if (!option.allow_full_mmap &&
         (_size_bytes.load(std::memory_order_relaxed) > kMaxFullMmapBytes || option.bypass_os_cache)) {
         _streaming = true;
+        attach_concurrent_reader();
         return;
     }
-    auto mapping = CreateFileMappingA(handle, nullptr, PAGE_READONLY, 0u, 0u, nullptr);
+    auto mapping = CreateFileMappingW(handle, nullptr, PAGE_READONLY, 0u, 0u, nullptr);
     if (mapping == nullptr) {
         // Keep the handle: every read falls back to positional `ReadFile`.
+        attach_concurrent_reader();
         return;
     }
     auto view = MapViewOfFile(mapping, FILE_MAP_READ, 0u, 0u, 0u);
     if (view == nullptr) {
         CloseHandle(mapping);
+        attach_concurrent_reader();
         return;
     }
     _file_mapping = mapping;
@@ -1295,17 +1339,22 @@ VkDStorageFile::VkDStorageFile(Device *device, luisa::string_view path,
         _streaming = true;
         return;
     }
-    if (_size_bytes.load(std::memory_order_relaxed) == 0u) { return; }
+    if (_size_bytes.load(std::memory_order_relaxed) == 0u) {
+        attach_concurrent_reader();
+        return;
+    }
     if (!option.allow_full_mmap &&
         (_size_bytes.load(std::memory_order_relaxed) > kMaxFullMmapBytes || option.bypass_os_cache)) {
         // Streaming mode: keep the descriptor, map nothing.
         _streaming = true;
+        attach_concurrent_reader();
         return;
     }
     auto mapping = ::mmap(nullptr, _size_bytes.load(std::memory_order_relaxed),
                           PROT_READ, MAP_PRIVATE, fd, 0);
     if (mapping == MAP_FAILED) {
         // Keep the descriptor: every read falls back to positional `pread`.
+        attach_concurrent_reader();
         return;
     }
     _mapped_data = static_cast<const std::byte *>(mapping);
@@ -1380,6 +1429,10 @@ VkDStorageFile::VkDStorageFile(Device *, luisa::string_view path,
 }
 
 VkDStorageFile::~VkDStorageFile() noexcept {
+    if (_concurrent_reader != nullptr) {
+        luisa::platform::concurrent_file_reader_destroy(_concurrent_reader);
+        _concurrent_reader = nullptr;
+    }
     // Release the imported VkBuffer/VkDeviceMemory BEFORE unmapping the file view:
     // Vulkan requires the imported host pointer to remain valid until vkFreeMemory.
     _imported.reset();
@@ -1424,6 +1477,10 @@ bool VkDStorageFile::read(uint64_t offset, size_t size, void *dst) noexcept {
     if (_mapped_data != nullptr) {
         std::memcpy(dst, _mapped_data + offset, size);
         return true;
+    }
+    if (_concurrent_reader != nullptr) {
+        return luisa::platform::concurrent_file_reader_read(
+            _concurrent_reader, offset, dst, size);
     }
 #if defined(_WIN32)
     // Positional read: the handle is synchronous (no FILE_FLAG_OVERLAPPED), so an
@@ -2848,11 +2905,47 @@ DStorageQueueStatus VkDStorageStream::query_status() const noexcept {
     return status;
 }
 
-void VkDStorageStream::_materialize_slot_copies(StagingSlot &slot) noexcept {
-    if (_slot_copies.empty()) { return; }
+bool VkDStorageStream::_materialize_slot_copies(StagingSlot &slot) noexcept {
+    if (_slot_copies.empty()) { return true; }
     auto *base = static_cast<std::byte *>(slot.buffer->mapped_ptr());
     auto const total = _slot_copy_bytes;
     auto const threads = _copy_threads;
+    constexpr size_t kMinFileReadSplitBytes = 64ull * 1024ull;
+    auto report_failed_task = [&](vk_dstorage_detail::StagingCopyTask const &failed_task) noexcept {
+        auto const message = luisa::format(
+            "Failed to read {} byte(s) at offset {} from '{}'.",
+            failed_task.size, failed_task.file_offset,
+            failed_task.file != nullptr ? failed_task.file->path() : luisa::string_view{});
+        if (_has_error_handler.load(std::memory_order_acquire)) {
+            _report_error_locked(DStorageErrorCode::IoError, 0,
+                                 failed_task.cancellation_tag, message);
+        } else {
+            LUISA_ERROR_WITH_LOCATION("{}", message);
+        }
+    };
+    auto finish_with_error = [&](vk_dstorage_detail::StagingCopyTask const *tasks,
+                                 size_t count,
+                                 vk_dstorage_detail::CopyErrorState const &error_state) noexcept {
+        auto const index = error_state.first_task.load(std::memory_order_acquire);
+        if (tasks != nullptr && index < count) {
+            report_failed_task(tasks[index]);
+        } else {
+            luisa::string const message = "Failed to read a deferred file range.";
+            if (_has_error_handler.load(std::memory_order_acquire)) {
+                _report_error_locked(DStorageErrorCode::IoError, 0, 0u, message);
+            } else {
+                LUISA_ERROR_WITH_LOCATION("{}", message);
+            }
+        }
+        _slot_copies.clear();
+        _split_copies.clear();
+        _slot_copy_bytes = 0u;
+    };
+    auto clear_tasks = [&]() noexcept {
+        _slot_copies.clear();
+        _split_copies.clear();
+        _slot_copy_bytes = 0u;
+    };
     auto const serial_slice = vk_dstorage_detail::WorkerSlice{0u, _slot_copies.size()};
     // Whether the batch uses the deferred path at all was decided once in
     // `dispatch()` (from the batch's total staged bytes), so all this has to check is
@@ -2860,27 +2953,35 @@ void VkDStorageStream::_materialize_slot_copies(StagingSlot &slot) noexcept {
     // silently disable the fan-out for every batch whose slots are smaller than the
     // threshold (a 256 MiB batch has 4 MiB slots), i.e. for exactly the batches the
     // threshold just decided to defer.
+    vk_dstorage_detail::CopyErrorState error_state{};
     if (threads <= 1u || _copy_pool == nullptr) {
         // Single-threaded pool or a deliberately single-threaded run: no dispatch.
-        vk_dstorage_detail::copy_slice(base, _slot_copies.data(), serial_slice);
-        _slot_copies.clear();
-        _slot_copy_bytes = 0u;
-        return;
+        vk_dstorage_detail::copy_slice(base, _slot_copies.data(), serial_slice, &error_state);
+        if (error_state.failed.load(std::memory_order_acquire)) {
+            finish_with_error(_slot_copies.data(), _slot_copies.size(), error_state);
+            return false;
+        }
+        clear_tasks();
+        return true;
     }
     // ---- one task array whose largest task is ~1/(2N) of the job -------------
     // Splitting only the *large* tasks is what unifies "a single 4 MiB copy" and
     // "1024 x 64 KiB fragments" into the same contiguous-range partition: after the
     // split both have at least ~2N tasks, so a byte-balanced index range per thread
-    // is also a byte-balanced amount of work.
+    // is also a byte-balanced amount of work.  File-backed tasks use a 64 KiB
+    // (4 KiB aligned) split floor so small fragments stay one syscall each.
     auto const min_tasks = static_cast<size_t>(threads) * 2u;
     auto const chunk = std::max<size_t>(
         64u, vk_dstorage_detail::align_up(
                  (total + min_tasks - 1u) / min_tasks, 64u));
+    auto const file_chunk = std::max<size_t>(
+        kMinFileReadSplitBytes, vk_dstorage_detail::align_up(chunk, 4096u));
     auto *tasks = _slot_copies.data();
     auto count = _slot_copies.size();
     bool split = false;
     for (auto const &task : _slot_copies) {
-        if (task.size > chunk) {
+        auto const limit = task.src != nullptr ? chunk : file_chunk;
+        if (task.size > limit) {
             split = true;
             break;
         }
@@ -2889,18 +2990,32 @@ void VkDStorageStream::_materialize_slot_copies(StagingSlot &slot) noexcept {
         _split_copies.clear();
         _split_copies.reserve(count + min_tasks);
         for (auto const &task : _slot_copies) {
-            if (task.size <= chunk) {
-                _split_copies.emplace_back(task);
-                continue;
-            }
-            // Sub-slices are cut on a 64-byte grid relative to the task start, so a
-            // split introduces no alignment the original copy did not already have
-            // (`chunk` is 64-byte aligned) while still covering every byte exactly
-            // once, including a trailing piece that is not a multiple of 64.
-            for (auto offset = size_t{0u}; offset < task.size; offset += chunk) {
-                auto const piece = std::min(chunk, task.size - offset);
-                _split_copies.emplace_back(vk_dstorage_detail::StagingCopyTask{
-                    task.src + offset, task.dst_off + offset, piece});
+            if (task.src != nullptr) {
+                if (task.size <= chunk) {
+                    _split_copies.emplace_back(task);
+                    continue;
+                }
+                // Sub-slices are cut on a 64-byte grid relative to the task start, so a
+                // split introduces no alignment the original copy did not already have
+                // (`chunk` is 64-byte aligned) while still covering every byte exactly
+                // once, including a trailing piece that is not a multiple of 64.
+                for (auto offset = size_t{0u}; offset < task.size; offset += chunk) {
+                    auto const piece = std::min(chunk, task.size - offset);
+                    _split_copies.emplace_back(vk_dstorage_detail::StagingCopyTask{
+                        task.src + offset, nullptr, 0u, task.cancellation_tag,
+                        task.dst_off + offset, piece});
+                }
+            } else {
+                if (task.size <= file_chunk) {
+                    _split_copies.emplace_back(task);
+                    continue;
+                }
+                for (auto offset = size_t{0u}; offset < task.size; offset += file_chunk) {
+                    auto const piece = std::min(file_chunk, task.size - offset);
+                    _split_copies.emplace_back(vk_dstorage_detail::StagingCopyTask{
+                        nullptr, task.file, task.file_offset + offset, task.cancellation_tag,
+                        task.dst_off + offset, piece});
+                }
             }
         }
         tasks = _split_copies.data();
@@ -2934,28 +3049,56 @@ void VkDStorageStream::_materialize_slot_copies(StagingSlot &slot) noexcept {
         // Everything landed in slice 0 (the job is smaller than one full share), so
         // there is nothing to fan out: copy it on this thread and leave the pool alone
         // instead of publishing a job that only one thread would work on.
-        vk_dstorage_detail::copy_slice(base, tasks, slices[0]);
-        _slot_copies.clear();
-        _split_copies.clear();
-        _slot_copy_bytes = 0u;
-        return;
+        vk_dstorage_detail::copy_slice(base, tasks, slices[0], &error_state);
+        if (error_state.failed.load(std::memory_order_acquire)) {
+            finish_with_error(tasks, count, error_state);
+            return false;
+        }
+        clear_tasks();
+        return true;
     }
-    _copy_pool->run(base, tasks, slices);
-    _slot_copies.clear();
-    _split_copies.clear();
-    _slot_copy_bytes = 0u;
+    _copy_pool->run(base, tasks, slices, &error_state);
+    if (error_state.failed.load(std::memory_order_acquire)) {
+        finish_with_error(tasks, count, error_state);
+        return false;
+    }
+    clear_tasks();
+    return true;
 }
 
 void VkDStorageStream::_flush_slot(
     StagingSlot &slot, size_t slot_used,
     luisa::vector<luisa::move_only_function<void()>> *final_callbacks) noexcept {
-    bool const has_copies = !_pending_copies.empty();
     bool const has_callbacks = final_callbacks != nullptr && !final_callbacks->empty();
     // The request walk now only *records* what has to be copied into the slot, so the
     // bytes are materialised here - the single choke point every flush path (slot
     // full, alignment overflow, texture request, end of dispatch) goes through, and
     // always before `flush_range` publishes them.
-    _materialize_slot_copies(slot);
+    if (!_materialize_slot_copies(slot)) {
+        // A deferred file read failed: drop the poisoned staging copies, never submit
+        // them to the GPU, keep `slot.submitted` monotonic across partial flushes,
+        // and still retire the callbacks in order.
+        _pending_copies.clear();
+        if (slot_used > slot.submitted) { slot.submitted = slot_used; }
+        if (has_callbacks) {
+            auto callbacks = std::move(*final_callbacks);
+            final_callbacks->clear();
+            if (_direct_mode) {
+                _run_callbacks_after_drain(callbacks);
+            } else if (auto *stream = _ensure_copy_stream()) {
+                luisa::vector<luisa::unique_ptr<Command>> empty_cmds;
+                _copy_stream_dirty.store(true, std::memory_order_release);
+                stream->dispatch(
+                    vstd::span<const luisa::unique_ptr<Command>>{
+                        empty_cmds.data(), empty_cmds.size()},
+                    std::move(callbacks), {}, /*inqueue_limit=*/false);
+            } else {
+                for (auto &callback : callbacks) { callback(); }
+            }
+        }
+        return;
+    }
+    bool const has_copies = !_pending_copies.empty();
     if (!has_copies && !has_callbacks) { return; }
     // `slot_used` is this slot's cumulative watermark, so the bytes carried by *this*
     // submission - what it accounts as backlog and what the host has to publish - start
@@ -7201,6 +7344,9 @@ StagingSlot *cur_slot = nullptr;
                             auto *dst_ptr = static_cast<std::byte *>(
                                                 cur_slot->buffer->mapped_ptr()) +
                                             write_off;
+                            bool const defer_file_read =
+                                src_ptr == nullptr && defer_copies && file != nullptr &&
+                                file->has_concurrent_reader();
                             if (src_ptr != nullptr && !defer_copies) {
                                 std::memcpy(dst_ptr, src_ptr + consumed, take);
                             } else if (src_ptr != nullptr) {
@@ -7216,7 +7362,28 @@ StagingSlot *cur_slot = nullptr;
                                 } else {
                                     _slot_copies.emplace_back(
                                         vk_dstorage_detail::StagingCopyTask{
-                                            chunk_src, write_off, take});
+                                            chunk_src, nullptr, 0u, item.cancellation_tag,
+                                            write_off, take});
+                                }
+                                _slot_copy_bytes += take;
+                            } else if (defer_file_read) {
+                                // Defer the unmapped file read so the worker pool fans the
+                                // staging fill across independent handles.
+                                auto const chunk_file_offset =
+                                    static_cast<uint64_t>(src_offset + consumed);
+                                if (!_slot_copies.empty() &&
+                                    _slot_copies.back().file == file &&
+                                    _slot_copies.back().cancellation_tag == item.cancellation_tag &&
+                                    _slot_copies.back().file_offset + _slot_copies.back().size ==
+                                        chunk_file_offset &&
+                                    _slot_copies.back().dst_off + _slot_copies.back().size ==
+                                        write_off) {
+                                    _slot_copies.back().size += take;
+                                } else {
+                                    _slot_copies.emplace_back(
+                                        vk_dstorage_detail::StagingCopyTask{
+                                            nullptr, file, chunk_file_offset,
+                                            item.cancellation_tag, write_off, take});
                                 }
                                 _slot_copy_bytes += take;
                             } else if (!file->read(src_offset + consumed, take, dst_ptr)) [[unlikely]] {
@@ -8404,5 +8571,5 @@ void Device::unregister_dstorage_buffer(uint64_t registration_handle) noexcept {
 
 }// namespace lc::vk
 
-#pragma pop_macro("None")
-#pragma pop_macro("Status")
+// Deliberately do not restore Xlib's `None`/`Status` macros here: see the top
+// of this file (a unity batch continues with other backend sources).

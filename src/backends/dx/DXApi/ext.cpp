@@ -24,6 +24,7 @@
 #include <luisa/core/blob.h>
 #include <luisa/core/stl/filesystem.h>
 #include <luisa/core/magic_enum.h>
+#include <luisa/core/platform.h>
 #include <algorithm>
 #include <cstring>
 #include <malloc.h>
@@ -462,6 +463,13 @@ constexpr size_t dx_dstorage_max_full_mmap_bytes = 256ull * 1024ull * 1024ull;
                 ::CloseHandle(mapping);
             }
         }
+    }
+    if (impl->mapped_view == nullptr) {
+        auto const read_hint = (sequential_access && !bypass_os_cache)
+                                   ? luisa::platform::ConcurrentFileReadHint::Sequential
+                                   : luisa::platform::ConcurrentFileReadHint::Default;
+        impl->concurrent_reader = luisa::platform::concurrent_file_reader_from_native_handle(
+            os_handle, read_hint, 0u);
     }
     f.handle = reinterpret_cast<uint64_t>(impl);
     f.size_bytes = length;
