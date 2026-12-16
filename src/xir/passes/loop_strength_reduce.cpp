@@ -280,7 +280,12 @@ struct SCEVMaterializeContext {
     if (scev->type() != ctx.type) { return nullptr; }
     switch (scev->kind()) {
         case SCEV::Kind::CONSTANT: {
-            auto *constant = static_cast<const SCEVConstant *>(scev)->constant();
+            // Re-intern the constant through the module: SCEV synthesis may
+            // hold analysis-owned detached constants that die with the
+            // SCEVAnalysis and must never be leaked into the IR as operands.
+            uint64_t bits = 0u;
+            if (!decode_scev_constant_bits(scev, bits)) { return nullptr; }
+            auto *constant = make_integer_constant(ctx.module, ctx.type, bits);
             if (constant == nullptr || constant->type() != ctx.type) { return nullptr; }
             return constant;
         }

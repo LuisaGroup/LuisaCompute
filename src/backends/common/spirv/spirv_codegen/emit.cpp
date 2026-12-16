@@ -85,6 +85,7 @@ SpirvCodegenEntry::~SpirvCodegenEntry() noexcept {
     _synthetic_blocks.clear();
     _control_flow_plan.reset();
     _current_xir_block = nullptr;
+    _preemitted_loop_merge_prepare = nullptr;
     _deferred_phis.clear();
     _deferred_phi_incomings_by_predecessor.clear();
     _print_info.clear();
@@ -189,6 +190,53 @@ spirv_codegen_canonicalized_structure_index_operands(
         default: break;
     }
     return canonicalized;
+}
+
+// Whether SPIR-V emission of this XIR instruction can create additional
+// physical blocks. A structured Loop.prepare block is the SPIR-V loop header
+// and must remain a single physical block containing OpLoopMerge, so any
+// such instruction inside a prepare payload needs a separate continuation
+// header block. The classification is deliberately conservative: every
+// opcode that has a multi-block SPIR-V lowering is listed, and a false
+// positive only adds one forwarding block to a rare prepare shape.
+[[nodiscard]] bool spirv_instruction_may_split_physical_block(
+    const xir::Instruction *instruction) noexcept {
+    if (instruction == nullptr) { return false; }
+    switch (instruction->derived_instruction_tag()) {
+        case xir::DerivedInstructionTag::ARITHMETIC: {
+            auto *arith = static_cast<const xir::ArithmeticInst *>(instruction);
+            if (arith->op() != xir::ArithmeticOp::BINARY_MOD) { return false; }
+            auto *type = arith->type();
+            if (type == nullptr) { return false; }
+            auto *element = type->is_vector() || type->is_matrix() ?
+                    type->element() :
+                    type;
+            return element != nullptr && element->is_float();
+        }
+        case xir::DerivedInstructionTag::ATOMIC:
+        case xir::DerivedInstructionTag::RESOURCE_QUERY:
+        case xir::DerivedInstructionTag::RESOURCE_WRITE:
+        case xir::DerivedInstructionTag::RAY_QUERY_OBJECT_READ:
+        case xir::DerivedInstructionTag::RAY_QUERY_OBJECT_WRITE:
+        case xir::DerivedInstructionTag::PRINT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] bool spirv_loop_prepare_requires_header_split(
+    const xir::BasicBlock *block) noexcept {
+    if (block == nullptr) { return false; }
+    for (auto *instruction : block->instructions()) {
+        if (instruction->is_terminator() || instruction->isa<xir::PhiInst>()) {
+            continue;
+        }
+        if (spirv_instruction_may_split_physical_block(instruction)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }// namespace
@@ -1096,6 +1144,30 @@ bool SpirvCodegenEntry::_emit_block(const xir::BasicBlock *bb) noexcept {
         _current_xir_block = saved_xir_block;
         return true;
     }
+    // OpLoopMerge must stay in the physical loop header that receives the
+    // backedge. An instruction in the Loop.prepare payload may expand into
+    // multiple physical blocks (masked word writes, exact float remainder,
+    // ray-query traversal, print, ...), which would move the prepare
+    // terminator and its OpLoopMerge into a tail block while the backedge
+    // still targets the prepare entry. Emit the merge instruction in the
+    // entry header and route the remaining prepare payload through a
+    // continuation block so the header stays a single physical block.
+    if (auto *loop = _control_flow_plan->loop_with_prepare(bb);
+        loop != nullptr && loop->prepare == bb &&
+        spirv_loop_prepare_requires_header_split(bb)) {
+        LUISA_ASSERT(loop->prepare_kind != SpirvLoopPrepareKind::INVALID,
+                     "SPIR-V loop prepare header split requires a canonical prepare.");
+        LUISA_ASSERT(_builder.getBuildPoint() == entry &&
+                     !entry->isTerminated(),
+                     "SPIR-V loop prepare header split requires an unterminated entry block.");
+        _emit_loop_merge(*loop);
+        auto *continuation = _create_physical_block();
+        LUISA_ASSERT(continuation != entry,
+                     "SPIR-V loop prepare continuation must be a distinct block.");
+        _builder.createBranch(false, continuation);
+        _set_current_tail(continuation);
+        _preemitted_loop_merge_prepare = bb;
+    }
     for (auto *inst : bb->instructions()) {
         LUISA_ASSERT(_builder.getBuildPoint() != nullptr && !_builder.getBuildPoint()->isTerminated(),
                      "SPIR-V attempted to emit instruction {} after a physical block terminator.",
@@ -1108,6 +1180,7 @@ bool SpirvCodegenEntry::_emit_block(const xir::BasicBlock *bb) noexcept {
                      "SPIR-V instruction emission cleared the physical build point.");
         _block_tail[bb] = _builder.getBuildPoint();
     }
+    _preemitted_loop_merge_prepare = nullptr;
     _current_xir_block = saved_xir_block;
     return true;
 }

@@ -1741,6 +1741,23 @@ int main(int argc, char *argv[]) {
           auto is_phi = [](xir::DerivedInstructionTag tag) noexcept {
               return tag == xir::DerivedInstructionTag::PHI;
           };
+          auto count_select = [](const xir::Module *module) noexcept {
+              auto count = size_t{0u};
+              for (auto *function : module->function_list()) {
+                  auto *definition = function->definition();
+                  if (definition == nullptr) { continue; }
+                  definition->traverse_instructions(
+                      [&](const xir::Instruction *instruction) noexcept {
+                          if (instruction->derived_instruction_tag() ==
+                                  xir::DerivedInstructionTag::ARITHMETIC &&
+                              static_cast<const xir::ArithmeticInst *>(instruction)->op() ==
+                                  xir::ArithmeticOp::SELECT) {
+                              ++count;
+                          }
+                      });
+              }
+              return count;
+          };
           // The lowering may not depend on the optional optimization schedule.
           for (auto optimize : {true, false}) {
               auto normalized = normalize_ast_to_dxil_xir(
@@ -1755,8 +1772,18 @@ int main(int argc, char *argv[]) {
                   << "an AUTODIFF_* instruction survived into the native handoff";
               expect(count_tag(module, is_structured_terminator) == 0u)
                   << "the normalized module must be a raw CFG";
-              expect(count_tag(module, is_phi) != 0u)
-                  << "the branching/looping kernel must recover native PHIs";
+              if (optimize) {
+                  // The optional optimization schedule may legitimately if-convert
+                  // the pure `$if` diamond into `SELECT`s and collapse the CFG, so
+                  // require native SSA selection in either form.
+                  expect(count_tag(module, is_phi) != 0u ||
+                         count_select(module) != 0u)
+                      << "the optimized branching/looping kernel must recover "
+                         "native PHIs or if-converted SELECTs";
+              } else {
+                  expect(count_tag(module, is_phi) != 0u)
+                      << "the unoptimized branching/looping kernel must recover native PHIs";
+              }
           }
           // The same kernel compiles and validates on every supported shader model,
           // with and without the optional optimization schedule.

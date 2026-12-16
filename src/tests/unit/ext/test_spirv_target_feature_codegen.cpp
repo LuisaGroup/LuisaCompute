@@ -2664,6 +2664,51 @@ int main(int argc, char *argv[]) {
         check(compile_spirv_fixture(matrix_kernel, features), 3u);
     };
 
+    // A constant-true warp count bits predicate must lower to subgroup
+    // arithmetic instead of a ballot when subgroup arithmetic is available.
+    // NVIDIA's compiler crashes when a live ballot-derived value feeds an
+    // integer div/mul sequence (the wave-atomic const-increment reconstruction
+    // feeds such arithmetic), and the two forms are bit-identical on active
+    // invocations. Without subgroup arithmetic the ballot form stays exact.
+    "spirv_constant_true_warp_count_bits_avoid_ballot"_test = [] {
+        Kernel1D kernel = [](BufferUInt out) noexcept {
+            auto active = warp_active_count_bits(def(true));
+            auto prefix = warp_prefix_count_bits(def(true));
+            out.write(0u, active + prefix);
+        };
+        constexpr auto arithmetic_mask =
+            lc::spirv::target_feature::subgroup_basic |
+            lc::spirv::target_feature::subgroup_arithmetic;
+        auto arithmetic = compile_spirv_fixture(
+            kernel,
+            lc::spirv::SpirvTargetFeatures::from_enabled_mask(
+                arithmetic_mask | lc::spirv::target_feature::subgroup_ballot));
+        expect(eq(arithmetic.required_features, arithmetic_mask));
+        expect(!contains(arithmetic.text, "OpGroupNonUniformBallot"))
+            << arithmetic.text;
+        expect(!contains(arithmetic.text, "GroupNonUniformBallot"))
+            << arithmetic.text;
+        expect(eq(count_occurrences(arithmetic.text,
+                                    "OpGroupNonUniformIAdd"),
+                  2u))
+            << arithmetic.text;
+        expect(contains(arithmetic.text, "ExclusiveScan"));
+        expect(contains(arithmetic.text, "Reduce"));
+        constexpr auto ballot_mask =
+            lc::spirv::target_feature::subgroup_basic |
+            lc::spirv::target_feature::subgroup_ballot;
+        auto ballot = compile_spirv_fixture(
+            kernel,
+            lc::spirv::SpirvTargetFeatures::from_enabled_mask(ballot_mask));
+        expect(eq(ballot.required_features, ballot_mask));
+        expect(contains(ballot.text, "OpGroupNonUniformBallot "))
+            << ballot.text;
+        expect(contains(ballot.text, "OpGroupNonUniformBallotBitCount"))
+            << ballot.text;
+        expect(!contains(ballot.text, "OpGroupNonUniformIAdd"))
+            << ballot.text;
+    };
+
     // A3: replicated composites are emitted only for actual splats and only when
     // the negotiated feature is on.
     "spirv_replicated_composites_are_gated_and_exact"_test = [] {

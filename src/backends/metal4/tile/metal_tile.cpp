@@ -156,7 +156,9 @@ ShaderCreationInfo MetalDevice::create_tile_kernel(
         option.enable_fast_math &= !ordered_reduction && !strict_mma;
         // Tile lowering already produces plain CFG/SSA. Do not run the AST
         // destructuring/inlining pipeline again, or invent a separate pass list.
-        auto cleanup = xir::create_ssa_optimization_pipeline({.enable_fast_math = option.enable_fast_math});
+        auto cleanup = xir::create_ssa_optimization_pipeline(
+            {.enable_fast_math = option.enable_fast_math,
+             .target_has_downstream_llvm_opt = true});
         if (!cleanup.run(lowered.module.get()).succeeded()) { return fail("Metal4 Tile XIR SSA cleanup failed"); }
         static_cast<void>(xir::simplify_cfg_pass_run_on_module(lowered.module.get()));
         auto verification = xir::xir_verify_module(lowered.module.get(), {.require_reachable_blocks = true});

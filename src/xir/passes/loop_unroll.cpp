@@ -871,9 +871,20 @@ struct TripMaterializeContext {
     if (scev->type() != ctx.type) { return nullptr; }
     switch (scev->kind()) {
         case SCEV::Kind::CONSTANT: {
+            // Re-intern the constant through the module: SCEV synthesis may
+            // hold analysis-owned detached constants that die with the
+            // SCEVAnalysis and must never be leaked into the IR as operands.
             auto *constant = static_cast<const SCEVConstant *>(scev)->constant();
-            if (constant == nullptr || constant->type() != ctx.type) { return nullptr; }
-            return constant;
+            uint64_t bits = 0u;
+            if (constant == nullptr || constant->type() != ctx.type ||
+                !decode_constant_bits(constant, bits)) {
+                return nullptr;
+            }
+            auto *materialized = make_integer_constant(ctx.module, ctx.type, bits);
+            if (materialized == nullptr || materialized->type() != ctx.type) {
+                return nullptr;
+            }
+            return materialized;
         }
         case SCEV::Kind::UNKNOWN: {
             auto *value = static_cast<const SCEVUnknown *>(scev)->value();

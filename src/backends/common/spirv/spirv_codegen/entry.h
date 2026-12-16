@@ -96,6 +96,12 @@ private:
     // control-flow plan. Never consulted to invent or redirect an edge.
     luisa::unique_ptr<ControlFlowOptimizationPlan> _control_flow_optimization;
     const xir::BasicBlock *_current_xir_block{nullptr};
+    // A Loop.prepare XIR block whose non-phi instructions can expand into
+    // multiple physical blocks emits its OpLoopMerge in the prepare entry
+    // block and branches to a continuation block before emitting the
+    // remaining prepare payload. The terminator emission then skips the
+    // already emitted OpLoopMerge for this exact prepare block.
+    const xir::BasicBlock *_preemitted_loop_merge_prepare{nullptr};
 
     static constexpr size_t invalid_phi_node_index = ~size_t{0u};
     struct DeferredPhiNodeIncoming {

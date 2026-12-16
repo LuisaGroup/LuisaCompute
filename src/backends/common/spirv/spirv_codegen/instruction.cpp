@@ -6358,6 +6358,28 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
         _require_subgroup_type(
             inst->operand(0)->type(), xir::to_string(inst->op()));
     };
+    auto is_constant_true_bool = [](const xir::Value *value) noexcept {
+        if (value == nullptr || !value->isa<xir::Constant>()) { return false; }
+        auto *constant = static_cast<const xir::Constant *>(value);
+        return constant->type() != nullptr && constant->type()->is_bool() &&
+               constant->as<bool>();
+    };
+    // A ballot of a constantly true predicate followed by a ballot bit count
+    // is exactly a subgroup reduction/scan of 1 over the active invocations.
+    // Emit the arithmetic form when available: NVIDIA's compiler currently
+    // crashes on a live ballot-derived value that feeds an integer div/mul
+    // sequence, and the arithmetic form is bit-identical.
+    auto emit_constant_true_count_bits = [&](spv::Id result_type,
+                                             uint32_t group_op) noexcept {
+        enable_subgroup_arithmetic();
+        auto one = _builder.makeUintConstant(1u);
+        return _builder.createOp(
+            spv::Op::OpGroupNonUniformIAdd, result_type,
+            std::vector<spv::IdImmediate>{
+                {true, subgroup_scope},
+                {false, group_op},
+                {true, one}});
+    };
     // Scalar and vector values lower to exactly one subgroup read. SPIR-V admits
     // only scalar/vector result types for these instructions, so a matrix is
     // decomposed into its column vectors, read one column at a time, and
@@ -6649,6 +6671,12 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
             break;
         }
         case xir::ThreadGroupOp::WARP_ACTIVE_COUNT_BITS: {
+            if (_target_features.subgroup_arithmetic &&
+                is_constant_true_bool(inst->operand(0))) {
+                id = emit_constant_true_count_bits(
+                    _convert_type(inst->type(), Usage::READ), group_op_reduce);
+                break;
+            }
             enable_subgroup_ballot();
             auto val = _emit_value(inst->operand(0));
             auto uint_type = _builder.makeUintType(32);
@@ -6684,6 +6712,13 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
             break;
         }
         case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS: {
+            if (_target_features.subgroup_arithmetic &&
+                is_constant_true_bool(inst->operand(0))) {
+                id = emit_constant_true_count_bits(
+                    _convert_type(inst->type(), Usage::READ),
+                    group_op_exclusive_scan);
+                break;
+            }
             enable_subgroup_ballot();
             auto val = _emit_value(inst->operand(0));
             auto uint_type = _builder.makeUintType(32);

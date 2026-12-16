@@ -6,6 +6,7 @@
 #include <luisa/xir/passes/const_fold.h>
 
 #include <luisa/ast/type.h>
+#include <luisa/core/stl/format.h>
 #include <luisa/core/stl/hash.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/stl/vector.h>

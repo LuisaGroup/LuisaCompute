@@ -197,7 +197,9 @@ void SpirvCodegenEntry::_emit_branch_inst(const xir::BranchInst *inst) noexcept 
         auto *body_target = _physical_block(target);
         LUISA_ASSERT(body_target != nullptr,
                      "SPIR-V Loop prepare has an unbound body target.");
-        _emit_loop_merge(*loop);
+        if (_preemitted_loop_merge_prepare != inst->parent_block()) {
+            _emit_loop_merge(*loop);
+        }
         _builder.createBranch(false, body_target);
         return;
     }
@@ -225,7 +227,9 @@ void SpirvCodegenEntry::_emit_conditional_branch_inst(const xir::ConditionalBran
                 targets[1u] == loop->merge_target,
             "SPIR-V codegen received a noncanonical conditional "
             "Loop.prepare.");
-        _emit_loop_merge(*loop);
+        if (_preemitted_loop_merge_prepare != inst->parent_block()) {
+            _emit_loop_merge(*loop);
+        }
     }
     // A non-prepare raw conditional is a planner-proved direct boundary guard.
     // It deliberately carries no OpSelectionMerge: its convergence belongs to

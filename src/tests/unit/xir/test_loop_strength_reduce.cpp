@@ -265,6 +265,72 @@ struct SharedBaseLoop {
     return loop;
 }
 
+// Two independent innermost loops whose byte-buffer indices are
+// `(iv << 4) + 4`. The SCEV for the shift synthesizes a stride constant 16
+// that is deliberately absent from the module, so the analysis owns it as a
+// detached constant; LSR must re-intern it instead of leaking it into the IR.
+struct SyntheticStrideLoops {
+    Module *module{nullptr};
+    KernelFunction *kernel{nullptr};
+    ResourceArgument *buffer{nullptr};
+    BasicBlock *entry{nullptr};
+    std::array<BasicBlock *, 2> headers{};
+    std::array<BasicBlock *, 2> bodies{};
+    std::array<PhiInst *, 2> ivs{};
+};
+
+[[nodiscard]] SyntheticStrideLoops make_synthetic_stride_loops(Module &m) noexcept {
+    SyntheticStrideLoops f;
+    f.module = &m;
+    f.kernel = m.create_kernel();
+    auto *def = f.kernel->definition();
+    f.buffer = f.kernel->create_resource_argument(Type::buffer(nullptr));
+    f.entry = f.kernel->create_body_block();
+    auto *pre1 = def->create_basic_block();
+    auto *exit = def->create_basic_block();
+    for (auto i = 0u; i < 2u; ++i) {
+        f.headers[i] = def->create_basic_block();
+        f.bodies[i] = def->create_basic_block();
+    }
+    auto *zero = make_integer_constant(m, Type::of<uint32_t>(), 0u);
+    auto *one = make_integer_constant(m, Type::of<uint32_t>(), 1u);
+    auto *four = make_integer_constant(m, Type::of<uint32_t>(), 4u);
+    auto *bound = make_integer_constant(m, Type::of<uint32_t>(), 8u);
+    XIRBuilder b;
+    b.set_insertion_point(f.entry);
+    b.br(f.headers[0]);
+    for (auto i = 0u; i < 2u; ++i) {
+        auto *header = f.headers[i];
+        auto *body = f.bodies[i];
+        auto *next = i == 0u ? pre1 : exit;
+        b.set_insertion_point(header);
+        f.ivs[i] = b.phi(Type::of<uint32_t>());
+        auto *cmp = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+                           {f.ivs[i], bound});
+        b.cond_br(cmp, body, next);
+        b.set_insertion_point(body);
+        auto *scaled = b.call(Type::of<uint32_t>(),
+                              ArithmeticOp::BINARY_SHIFT_LEFT,
+                              {f.ivs[i], four});
+        auto *index = b.call(Type::of<uint32_t>(),
+                             ArithmeticOp::BINARY_ADD,
+                             {scaled, four});
+        static_cast<void>(b.call(Type::of<float>(),
+                                 ResourceReadOp::BYTE_BUFFER_READ,
+                                 {f.buffer, index}));
+        auto *inc = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                           {f.ivs[i], one});
+        b.br(header);
+        f.ivs[i]->add_incoming(zero, i == 0u ? f.entry : pre1);
+        f.ivs[i]->add_incoming(inc, body);
+    }
+    b.set_insertion_point(pre1);
+    b.br(f.headers[1]);
+    b.set_insertion_point(exit);
+    b.return_void();
+    return f;
+}
+
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -653,6 +719,69 @@ int main(int argc, char *argv[]) {
         expect(!function_info.changed());
         auto module_info = loop_strength_reduce_pass_run_on_module(&m);
         expect(!module_info.changed());
+        expect_valid(m);
+    };
+
+    "lsr_materializes_module_owned_constants_across_loops"_test = [] {
+        Module m;
+        auto f = make_synthetic_stride_loops(m);
+        expect_valid(m);
+        expect(header_phi_count(f.headers[0]) == 1u);
+        expect(header_phi_count(f.headers[1]) == 1u);
+
+        // The synthesized stride (1 << 4 == 16) must be absent from the module
+        // so SCEV synthesis has to allocate a detached analysis-owned constant.
+        auto module_has_16 = false;
+        for (auto *c : m.constant_list()) {
+            uint64_t bits = 0u;
+            if (constant_bits(c, bits) && bits == 16u) { module_has_16 = true; }
+        }
+        expect(!module_has_16);
+
+        auto info = loop_strength_reduce_pass_run_on_function(f.kernel);
+        expect(info.changed());
+        expect(info.created_iv_phi_count == 2u);
+        expect(info.reduced_user_count == 2u);
+        expect_valid(m);
+
+        // Every materialized stride operand must be a module-owned constant,
+        // never a detached SCEV constant that dies with the SCEVAnalysis.
+        auto checked_steps = 0u;
+        for (auto i = 0u; i < 2u; ++i) {
+            expect(header_phi_count(f.headers[i]) == 2u);
+            auto *iv_phi = static_cast<PhiInst *>(
+                f.headers[i]->instructions().front()->next());
+            expect(iv_phi->isa<PhiInst>());
+            expect(iv_phi->type() == Type::of<uint32_t>());
+            for (auto k = 0u; k < iv_phi->incoming_count(); ++k) {
+                auto incoming = iv_phi->incoming(k);
+                if (incoming.block != f.bodies[i]) { continue; }
+                expect(incoming.value->isa<ArithmeticInst>());
+                auto *step = static_cast<ArithmeticInst *>(incoming.value);
+                expect(step->op() == ArithmeticOp::BINARY_ADD);
+                expect(step->operand(0u) == iv_phi ||
+                       step->operand(1u) == iv_phi);
+                auto *stride_value = step->operand(0u) == iv_phi ?
+                                         step->operand(1u) :
+                                         step->operand(0u);
+                uint64_t bits = 0u;
+                expect(constant_bits(stride_value, bits));
+                expect(bits == 16u);
+                auto in_module = false;
+                for (auto *c : m.constant_list()) {
+                    if (c == stride_value) { in_module = true; break; }
+                }
+                expect(in_module)
+                    << "materialized stride must be a module-owned constant";
+                ++checked_steps;
+            }
+        }
+        expect(checked_steps == 2u);
+
+        // A second analysis/run over both loops must not dereference a freed
+        // operand and must be idempotent.
+        auto second = loop_strength_reduce_pass_run_on_function(f.kernel);
+        expect(!second.changed());
         expect_valid(m);
     };
 
