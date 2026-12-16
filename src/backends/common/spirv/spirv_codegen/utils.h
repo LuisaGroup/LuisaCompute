@@ -6,6 +6,8 @@
 #include <luisa/xir/passes/pass_pipeline.h>
 #include "../../shader_cost/shader_cost_types.h"
 
+#include "../../shader_cost/shader_cost_types.h"
+
 namespace lc::cost {
 struct KernelStatsReport;
 }

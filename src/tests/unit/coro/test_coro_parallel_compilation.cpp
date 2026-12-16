@@ -82,5 +82,65 @@ int main(int argc, char *argv[]) {
                       << " extent=" << extent << " dispatch_ms=" << elapsed << '\n';
         }
     }
+    if (device.compute_warp_size() == 32u) {
+        // Non-rendering continuations with different live exports. Count the
+        // actual key reads too: a silently bypassed gather must fail this test.
+        constexpr uint extent = 12301u;
+        auto output = device.create_buffer<uint>(count);
+        auto completed = device.create_buffer<uint>(count);
+        auto reads = device.create_buffer<uint>(4u);
+        Coroutine<void()> partition{[&] {
+            auto i = dispatch_x();
+            $if((i & 1u) == 0u) {
+                UInt a = i * 17u;
+                $suspend("partition_a", coro_frame_export("even_product", a));
+                output->write(i, a + 7u);
+            } $else {
+                UInt b = i + 8u;
+                $suspend("partition_b", coro_frame_export("odd_offset", b));
+                output->write(i, b ^ 123u);
+            };
+            completed->atomic(i).fetch_add(1u);
+        }};
+        for (bool two_pass : {false, true}) {
+            coro::WavefrontCoroSchedulerConfig config;
+            config.thread_count = 4099u;
+            config.largest_continuation_first = true;
+            config.incremental_continuation_counts = true;
+            config.fused_continuation_counts = true;
+            config.compact_token = true;
+            config.frame_pack_min_jaccard_pct = 75u;
+            config.block_local_sort_two_pass = two_pass;
+            config.block_local_sorts.push_back({"partition_a", [&](const coro::WavefrontCoroSortInput &input) {
+                auto key = input.read<uint>("even_product");
+                reads->atomic(key & 1u).fetch_add(1u);
+                return def(key >> 1u);
+            }});
+            if (two_pass) {
+                config.block_local_sorts.push_back({"partition_b", [&](const coro::WavefrontCoroSortInput &input) {
+                    auto key = input.read<uint>("odd_offset");
+                    reads->atomic(2u + (key & 1u)).fetch_add(1u);
+                    return def(key >> 1u);
+                }});
+            }
+            coro::WavefrontCoroScheduler<> task{device, partition, config};
+            uint probes[4]{};
+            stream << output.copy_from(sentinel.data()) << completed.copy_from(zero.data())
+                   << reads.copy_from(zero.data());
+            stream << task().dispatch(extent);
+            stream << output.copy_to(actual.data()) << completed.copy_to(visits.data())
+                   << reads.copy_to(probes) << synchronize();
+            LUISA_ASSERT(probes[0] && !probes[1] && !probes[2] && (bool(probes[3]) == two_pass),
+                         "Unexpected block-local reads: {} {} {} {}.", probes[0], probes[1], probes[2], probes[3]);
+            for (uint i = 0u; i < count; ++i) {
+                auto expected = i >= extent ? untouched : (i & 1u) ? ((i + 8u) ^ 123u) : i * 17u + 7u;
+                LUISA_ASSERT(actual[i] == expected && visits[i] == uint(i < extent),
+                             "Block-local two_pass={} index {}: output {} / {}, visits {}.",
+                             two_pass, i, actual[i], expected, visits[i]);
+            }
+            std::cout << "BLOCK SORT PASS two_pass=" << two_pass
+                      << " reads=" << probes[0] << "/" << probes[3] << '\n';
+        }
+    }
     std::cout << "CORO PARALLEL COMPILATION PASS\n";
 }
