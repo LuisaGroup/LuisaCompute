@@ -127,6 +127,14 @@ struct AccelOption {
         FAST_TRACE,// build with best quality
         FAST_BUILD // optimize for frequent rebuild
     };
+    // Explicit placement is for a build-once triangle TLAS with fixed BLAS
+    // addresses. Use only for traversal; no instance-buffer reads or updates.
+    // PREFER_DEVICE allows nonlocal placement if a local allocation is unsafe.
+    enum struct Storage : uint8_t {
+        DEFAULT,
+        HOST,
+        PREFER_DEVICE
+    };
     enum struct MotionMode : uint8_t {
         MATRIX,
         SRT,
@@ -152,6 +160,7 @@ struct AccelOption {
 
     // motion blur
     Motion motion;
+    Storage storage{Storage::DEFAULT};
 };
 
 using AccelUsageHint = AccelOption::UsageHint;
@@ -242,6 +251,14 @@ struct ShaderOption {
     ///   LLVM HIP backend). This field is useful for interoperation with external callables.
     /// \sa ExternalCallable
     luisa::string native_include;
+    /// \brief Optional output file path for shader cost-model & optimization statistics.
+    /// \details Empty by default, which completely disables cost-model analysis
+    ///   (zero compile-time overhead and zero file I/O). When non-empty, the backend
+    ///   runs read-only static/ISA analysis across compilation stages and writes the
+    ///   serialized comprehensive statistics report (JSON) to this path. This option is
+    ///   strictly observational: it never alters optimization passes, codegen choices,
+    ///   or emitted shader binaries, and is excluded from ShaderOption hashing/cache keys.
+    luisa::string stats_file_path;
 };
 
 class Resource;
@@ -459,6 +476,8 @@ struct hash<compute::ShaderOption> {
                                        (static_cast<uint>(option.force_ray_query_pipeline) << force_ray_query_pipeline_shift) |
                                        (static_cast<uint>(option.assume_no_packed_textures) << assume_no_packed_textures_shift),
                                    seed);
+        // `stats_file_path` (like `time_trace`) is intentionally excluded from the
+        // hash so shader cache identity and AOT binary keys are unaffected.
         auto name_hash = hash_value(option.name, seed);
         auto native_include_hash = hash_value(option.native_include, seed);
         auto max_registers_hash = hash_value(option.max_registers, seed);
@@ -476,9 +495,11 @@ struct hash<compute::AccelOption> {
         constexpr auto hint_shift = 0u;
         constexpr auto allow_compaction_shift = 8u;
         constexpr auto allow_update_shift = 9u;
+        constexpr auto storage_shift = 10u;
         return hash_value((static_cast<uint>(option.hint) << hint_shift) |
                               (static_cast<uint>(option.allow_compaction) << allow_compaction_shift) |
-                              (static_cast<uint>(option.allow_update) << allow_update_shift),
+                              (static_cast<uint>(option.allow_update) << allow_update_shift) |
+                              (static_cast<uint>(option.storage) << storage_shift),
                           seed);
     }
 };

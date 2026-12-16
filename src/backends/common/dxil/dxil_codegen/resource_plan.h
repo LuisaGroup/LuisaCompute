@@ -107,6 +107,9 @@ struct DxilResourceEntry {
     // Byte offset of this argument's resource-size word inside `_Global`, or
     // `~size_t{0}` when the shader has no trailer for it.
     size_t trailer_byte_offset{~size_t{0u}};
+    // Captured textures know their view base mip at compile time. Unbound
+    // textures read the same value from `trailer_byte_offset` instead.
+    luisa::optional<uint32_t> texture_fixed_base_level{};
     // M3c: compile-time slot capacity of a *captured* `IndirectDispatchBuffer`
     // (`Function::BufferBinding::size`, which carries the slot count rather than a
     // byte size for that type). Unbound arguments leave it empty: their capacity is

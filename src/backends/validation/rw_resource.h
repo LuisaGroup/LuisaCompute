@@ -3,7 +3,7 @@
 #include "resource.h"
 #include <luisa/core/logging.h>
 #include <luisa/ast/usage.h>
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/rhi/dstorage.h>
 #include "range.h"
 
 namespace lc::validation {
@@ -57,7 +57,7 @@ protected:
     static RWResource *_get(uint64_t handle);
 
 public:
-    auto handle() const { return _handle; }
+    auto handle() const noexcept { return _handle; }
     /// Mark this resource as safely deferrable (see `_deferred_retire`).
     void set_deferred_retire(bool v) noexcept { _deferred_retire = v; }
     [[nodiscard]] auto deferred_retire() const noexcept { return _deferred_retire; }
@@ -86,8 +86,8 @@ public:
     virtual void set(Stream *stream, Usage usage, Range range) {
         set_usage(stream, this, usage, range);
     }
-    auto non_simultaneous() const { return _non_simultaneous; }
-    auto const &info() const { return _info; }
+    auto non_simultaneous() const noexcept { return _non_simultaneous; }
+    auto const &info() const noexcept { return _info; }
     RWResource(RWResource &&) = delete;
     RWResource(RWResource const &) = delete;
     RWResource(uint64_t handle, Tag tag, bool non_simultaneous);
@@ -97,6 +97,12 @@ public:
     /// diagnose a dead stream or attribute its old frames to a new stream that
     /// happens to receive the same handle.
     static void retire_stream(uint64_t stream_handle) noexcept;
+    /// Erase every recorded reference to `stream` from the synchronization state
+    /// of the surviving resources (waiter lists and event signaller maps).  A
+    /// stream may be destroyed while another stream still remembers it from an
+    /// earlier `wait_event`; dereferencing that stale pointer later would be a
+    /// use-after-free.
+    static void forget_stream(Stream *stream) noexcept;
     template<typename T>
         requires(std::is_same_v<T, RWResource> || std::is_base_of_v<RWResource, T>)
     static T *get(uint64_t handle) {

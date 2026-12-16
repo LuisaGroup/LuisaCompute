@@ -720,8 +720,9 @@ if (LUISA_COMPUTE_ENABLE_VULKAN)
 # to compile: SPIR-V 1.6 revision 8 (spirv-headers f6f78c7) added the
 # "AccessShape" operand of SPV_QCOM_image_vector_read_write, which only
 # becomes SPV_OPERAND_TYPE_ACCESS_SHAPE from SPIRV-Tools #7062 on. Move both
-# submodules together, keeping the spirv-headers revision equal to the
-# spirv_headers_revision pinned by src/ext/SPIRV-Tools/DEPS.
+  # submodules together, keeping the spirv-headers revision equal to the SHA in
+  # src/ext/spirv-headers.pin (see the note there for why the pin does not live
+  # in src/ext/SPIRV-Tools/DEPS).
 set(SPIRV-Headers_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/spirv-headers CACHE PATH "" FORCE)
 set(SPIRV_HEADER_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/spirv-headers/include CACHE PATH "" FORCE)
 set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
@@ -732,14 +733,21 @@ set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
 # error inside a generated *_tables_body.inc. Skipped when the sources are
 # not a git checkout (release tarballs, SDK exports).
 find_package(Git QUIET)
-if (GIT_EXECUTABLE
-        AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/spirv-headers/.git"
-        AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Tools/DEPS")
-    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Tools/DEPS"
-            LUISA_SPIRV_TOOLS_DEPS_HEADERS_PIN REGEX "'spirv_headers_revision'[ \t]*:")
-    if (LUISA_SPIRV_TOOLS_DEPS_HEADERS_PIN MATCHES
-            "spirv_headers_revision'[ \t]*:[ \t]*'([0-9a-f]+)'")
-        set(LUISA_SPIRV_HEADERS_EXPECTED_PIN "${CMAKE_MATCH_1}")
+  # The expected revision comes from spirv-headers.pin next to this file, NOT
+  # from the vendored SPIRV-Tools/DEPS. The build never reads DEPS -- it only
+  # feeds Chromium's gclient -- and every upstream "roll deps" merge rewrites
+  # spirv_headers_revision there, which silently re-pointed this guard and made
+  # an unrelated submodule bump (b1047d04b) fail every Vulkan configure.
+  set(LUISA_SPIRV_HEADERS_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/spirv-headers.pin")
+  if (GIT_EXECUTABLE
+          AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/spirv-headers/.git"
+          AND EXISTS "${LUISA_SPIRV_HEADERS_PIN_FILE}")
+      # No "$" anchor: the file is checked out with CRLF on Windows, and a
+      # trailing CR would defeat an end-anchored match.
+      file(STRINGS "${LUISA_SPIRV_HEADERS_PIN_FILE}" LUISA_SPIRV_HEADERS_PIN_ENTRY
+              REGEX "^[ \t]*[0-9a-f]+" LIMIT_COUNT 1)
+      if (LUISA_SPIRV_HEADERS_PIN_ENTRY MATCHES "^[ \t]*([0-9a-f]+)")
+          set(LUISA_SPIRV_HEADERS_EXPECTED_PIN "${CMAKE_MATCH_1}")
         execute_process(
                 COMMAND "${CMAKE_COMMAND}" -E env
                 --unset=GIT_DIR --unset=GIT_WORK_TREE
@@ -754,22 +762,32 @@ if (GIT_EXECUTABLE
                     "Failed to inspect the spirv-headers submodule revision.\n"
                     "${LUISA_SPIRV_HEADERS_HEAD_ERROR}")
         endif ()
-        if (NOT LUISA_SPIRV_HEADERS_HEAD STREQUAL LUISA_SPIRV_HEADERS_EXPECTED_PIN)
-            message(FATAL_ERROR
-                    "src/ext/spirv-headers is at ${LUISA_SPIRV_HEADERS_HEAD}, but the "
-                    "bundled SPIRV-Tools pins spirv-headers "
-                    "${LUISA_SPIRV_HEADERS_EXPECTED_PIN} (src/ext/SPIRV-Tools/DEPS).\n"
-                    "SPIRV-Tools generates its operand tables from the SPIR-V grammar "
-                    "in spirv-headers, so the two submodules must be bumped together; "
-                    "a newer spirv-headers breaks the build with an unknown "
-                    "SPV_OPERAND_TYPE_* enumerant.\n"
-                    "Run: git submodule update src/ext/spirv-headers")
-        endif ()
-        unset(LUISA_SPIRV_HEADERS_HEAD)
-        unset(LUISA_SPIRV_HEADERS_EXPECTED_PIN)
-    endif ()
-    unset(LUISA_SPIRV_TOOLS_DEPS_HEADERS_PIN)
-endif ()
+          if (NOT LUISA_SPIRV_HEADERS_HEAD STREQUAL LUISA_SPIRV_HEADERS_EXPECTED_PIN)
+              file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/spirv-headers/include/spirv/unified1/spirv.core.grammar.json"
+                      LUISA_SPIRV_GRAMMAR_REVISION REGEX "\"revision\"[ \t]*:" LIMIT_COUNT 1)
+              if (LUISA_SPIRV_GRAMMAR_REVISION MATCHES "\"revision\"[ \t]*:[ \t]*([0-9]+)")
+                  set(LUISA_SPIRV_GRAMMAR_REVISION "${CMAKE_MATCH_1}")
+              endif ()
+              message(FATAL_ERROR
+                      "src/ext/spirv-headers is at ${LUISA_SPIRV_HEADERS_HEAD}, but "
+                      "src/ext/spirv-headers.pin expects "
+                      "${LUISA_SPIRV_HEADERS_EXPECTED_PIN}.\n"
+                      "Bundled SPIRV-Tools generates its operand and instruction tables "
+                      "from the SPIR-V grammar in spirv-headers, so a newer grammar can "
+                      "emit SPV_OPERAND_TYPE_* enumerants it has no name for.\n"
+                      "Checkout grammar: ${LUISA_SPIRV_GRAMMAR_REVISION}\n"
+                      "To advance the pin: build once with LUISA_COMPUTE_ENABLE_VULKAN=ON, "
+                      "then update src/ext/spirv-headers.pin and commit both submodule "
+                      "pointers together.\n"
+                      "To return to the pinned revision: git submodule update "
+                      "src/ext/spirv-headers")
+              unset(LUISA_SPIRV_GRAMMAR_REVISION)
+          endif ()
+          unset(LUISA_SPIRV_HEADERS_HEAD)
+          unset(LUISA_SPIRV_HEADERS_EXPECTED_PIN)
+      endif ()
+      unset(LUISA_SPIRV_HEADERS_PIN_ENTRY)
+  endif ()
 add_subdirectory(SPIRV-Tools)
 # SPIRV-Tools adds /WX to its base MSVC warning list even when SPIRV_WERROR is
 # disabled. Append /WX- so warnings in the bundled dependency stay non-fatal.

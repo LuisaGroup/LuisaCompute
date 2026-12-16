@@ -431,8 +431,10 @@ public:
     [[nodiscard]] luisa::dxil::ValueId emit_texture_sample(const xir::Instruction *instruction,
                                                           const TextureSampleShape &shape,
                                                           luisa::dxil::ValueId texture_handle,
-                                                          luisa::dxil::ValueId sampler_handle,
-                                                          uint32_t base) noexcept;
+                                                         luisa::dxil::ValueId sampler_handle,
+                                                         uint32_t base,
+                                                         const DxilResourceEntry *resource = nullptr) noexcept;
+
     // Configured-sampler handle: `idx = clamp(address, 0, 3) * 4 + clamp(filter, 0, 3)`
     // (address-major/filter-minor, `GlobalSamplers.cpp`). Constant selectors were
     // validated by the dialect, dynamic ones are saturated here.
@@ -723,8 +725,11 @@ private:
     // Global bindless descriptor heaps keyed by `DxilResourceKind` (the three
     // `Bindless*Heap` enumerators).
     luisa::unordered_map<uint32_t, luisa::dxil::ResourceId> _bindless_heap_resources;
-    // Direct texture argument handles, keyed by AST argument index.
+    // Direct texture declarations/handles, keyed by AST argument index. A
+    // READ_WRITE texture has distinct SRV and UAV resources and handles.
+    luisa::unordered_map<size_t, luisa::dxil::ResourceId> _texture_resources;
     luisa::unordered_map<size_t, luisa::dxil::ValueId> _texture_handles;
+    luisa::unordered_map<size_t, luisa::dxil::ValueId> _texture_uav_handles;
     luisa::unordered_map<const xir::Value *, size_t> _resource_argument_indices;
     luisa::unordered_map<const xir::Value *, DxilBufferResource> _buffer_resources;
     // Intraprocedural uniformity proofs, cached per XIR function.

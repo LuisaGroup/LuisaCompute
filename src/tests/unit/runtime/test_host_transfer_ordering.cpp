@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <luisa/luisa-compute.h>
+#include <luisa/dsl/sugar.h>
 
 using namespace luisa;
 using namespace luisa::compute;
@@ -476,6 +477,38 @@ void run_tests(Device &device, luisa::string_view backend_name, bool run_perf) n
 
     "case_b_event_only_readback_and_control"_test = [&] {
         verify_case_b_core(stream, backend_name);
+    };
+
+    // A transfer between timing events must still observe the immediately
+    // preceding kernel. Reuse the same staging allocation across a short
+    // dispatch and a long one so a stale read is distinguishable from zero.
+    "dispatch_before_bulk_download"_test = [&] {
+        constexpr auto n = 1u << 21u;
+        auto input = device.create_buffer<uint2>(n);
+        auto output = device.create_buffer<uint2>(n);
+        auto produce = device.compile<1>([&](UInt epoch, UInt iterations) noexcept {
+            auto index = dispatch_id().x;
+            UInt value = input->read(index).x;
+            $for (step, iterations) {
+                value = value * 1664525u + 1013904223u;
+            };
+            output->write(index, make_uint2(value, epoch));
+        });
+        std::vector<uint2> host(n);
+        for (auto epoch = 1u; epoch <= 2u; ++epoch) {
+            auto iterations = epoch == 1u ? 3u : (run_perf ? 4096u : 32u);
+            std::fill(host.begin(), host.end(), make_uint2(epoch, 0u));
+            stream << input.copy_from(host.data()) << synchronize();
+            stream << produce(epoch, iterations).dispatch(n)
+                   << output.copy_to(host.data()) << synchronize();
+            auto expected = epoch;
+            for (auto i = 0u; i < iterations; ++i) {
+                expected = expected * 1664525u + 1013904223u;
+            }
+            expect(std::all_of(host.begin(), host.end(), [&](uint2 value) noexcept {
+                return value.x == expected && value.y == epoch;
+            })) << backend_name << " stale bulk readback at epoch " << epoch;
+        }
     };
 
     // Isolation check 1: another stream busy/blocked -> verify no global device sync.

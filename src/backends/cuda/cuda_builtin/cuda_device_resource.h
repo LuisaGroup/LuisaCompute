@@ -1118,6 +1118,35 @@ template<typename T>
     return v;
 }
 
+[[nodiscard]] __device__ inline float lc_texture_gradient_level(lc_float2 size, lc_float2 dx, lc_float2 dy) noexcept {
+    auto sx = dx * size;
+    auto sy = dy * size;
+    auto rho2 = fmaxf(lc_dot(sx, sx), lc_dot(sy, sy));
+    return 0.5f * log2f(fmaxf(rho2, 1.0f));
+}
+
+[[nodiscard]] __device__ inline float lc_texture_gradient_level(lc_float3 size, lc_float3 dx, lc_float3 dy) noexcept {
+    auto sx = dx * size;
+    auto sy = dy * size;
+    auto rho2 = fmaxf(lc_dot(sx, sx), lc_dot(sy, sy));
+    return 0.5f * log2f(fmaxf(rho2, 1.0f));
+}
+
+[[nodiscard]] __device__ inline float lc_tex2d_gradient_level_handle(unsigned long long t, lc_float2 dx, lc_float2 dy) noexcept {
+    lc_uint2 size;
+    asm("txq.width.b32 %0, [%1];" : "=r"(size.x) : "l"(t));
+    asm("txq.height.b32 %0, [%1];" : "=r"(size.y) : "l"(t));
+    return lc_texture_gradient_level(lc_make_float2(size), dx, dy);
+}
+
+[[nodiscard]] __device__ inline float lc_tex3d_gradient_level_handle(unsigned long long t, lc_float3 dx, lc_float3 dy) noexcept {
+    lc_uint3 size;
+    asm("txq.width.b32 %0, [%1];" : "=r"(size.x) : "l"(t));
+    asm("txq.height.b32 %0, [%1];" : "=r"(size.y) : "l"(t));
+    asm("txq.depth.b32 %0, [%1];" : "=r"(size.z) : "l"(t));
+    return lc_texture_gradient_level(lc_make_float3(size), dx, dy);
+}
+
 template<typename T>
 [[nodiscard]] __device__ inline lc_float4 lc_texture_sample2d(LCTexture2D<T> tex, lc_float2 uv, lc_uint filter, lc_uint address) noexcept {
     auto t = lc_surface_tex_handle(tex.surface, filter, address);
@@ -1136,17 +1165,20 @@ template<typename T>
 [[nodiscard]] __device__ inline lc_float4 lc_texture_sample2d_grad(LCTexture2D<T> tex, lc_float2 uv, lc_float2 ddx, lc_float2 ddy, lc_uint filter, lc_uint address) noexcept {
     auto t = lc_surface_tex_handle(tex.surface, filter, address);
     auto base = tex.surface.base_level();
-    if (base != 0u) {
-        auto s = exp2f(static_cast<float>(base));
-        ddx = ddx * s;
-        ddy = ddy * s;
-    }
-    return lc_tex2d_sample_grad_handle(t, uv, ddx, ddy);
+    auto scale = exp2f(static_cast<float>(base));
+    auto level = lc_texture_gradient_level(
+        lc_make_float2(lc_texture_size(tex)), ddx * scale, ddy * scale);
+    return lc_tex2d_sample_level_handle(t, uv, level + static_cast<float>(base));
 }
 
 template<typename T>
-[[nodiscard]] __device__ inline lc_float4 lc_texture_sample2d_grad_level(LCTexture2D<T> tex, lc_float2 uv, lc_float2 ddx, lc_float2 ddy, float, lc_uint filter, lc_uint address) noexcept {
-    return lc_texture_sample2d_grad(tex, uv, ddx, ddy, filter, address);
+[[nodiscard]] __device__ inline lc_float4 lc_texture_sample2d_grad_level(LCTexture2D<T> tex, lc_float2 uv, lc_float2 ddx, lc_float2 ddy, float level, lc_uint filter, lc_uint address) noexcept {
+    auto t = lc_surface_tex_handle(tex.surface, filter, address);
+    auto base = tex.surface.base_level();
+    auto scale = exp2f(static_cast<float>(base));
+    auto gradient = lc_texture_gradient_level(
+        lc_make_float2(lc_texture_size(tex)), ddx * scale, ddy * scale);
+    return lc_tex2d_sample_level_handle(t, uv, fmaxf(level, gradient) + static_cast<float>(base));
 }
 
 template<typename T>
@@ -1167,17 +1199,20 @@ template<typename T>
 [[nodiscard]] __device__ inline lc_float4 lc_texture_sample3d_grad(LCTexture3D<T> tex, lc_float3 uvw, lc_float3 ddx, lc_float3 ddy, lc_uint filter, lc_uint address) noexcept {
     auto t = lc_surface_tex_handle(tex.surface, filter, address);
     auto base = tex.surface.base_level();
-    if (base != 0u) {
-        auto s = exp2f(static_cast<float>(base));
-        ddx = ddx * s;
-        ddy = ddy * s;
-    }
-    return lc_tex3d_sample_grad_handle(t, uvw, ddx, ddy);
+    auto scale = exp2f(static_cast<float>(base));
+    auto level = lc_texture_gradient_level(
+        lc_make_float3(lc_texture_size(tex)), ddx * scale, ddy * scale);
+    return lc_tex3d_sample_level_handle(t, uvw, level + static_cast<float>(base));
 }
 
 template<typename T>
-[[nodiscard]] __device__ inline lc_float4 lc_texture_sample3d_grad_level(LCTexture3D<T> tex, lc_float3 uvw, lc_float3 ddx, lc_float3 ddy, float, lc_uint filter, lc_uint address) noexcept {
-    return lc_texture_sample3d_grad(tex, uvw, ddx, ddy, filter, address);
+[[nodiscard]] __device__ inline lc_float4 lc_texture_sample3d_grad_level(LCTexture3D<T> tex, lc_float3 uvw, lc_float3 ddx, lc_float3 ddy, float level, lc_uint filter, lc_uint address) noexcept {
+    auto t = lc_surface_tex_handle(tex.surface, filter, address);
+    auto base = tex.surface.base_level();
+    auto scale = exp2f(static_cast<float>(base));
+    auto gradient = lc_texture_gradient_level(
+        lc_make_float3(lc_texture_size(tex)), ddx * scale, ddy * scale);
+    return lc_tex3d_sample_level_handle(t, uvw, fmaxf(level, gradient) + static_cast<float>(base));
 }
 
 template<typename T, typename V>
@@ -1324,12 +1359,18 @@ __device__ void lc_bindless_byte_buffer_write(LCBindlessArray array, lc_uint ind
     return lc_tex3d_sample_grad_handle(array.slots[index].tex3d, p, dx, dy);
 }
 
-[[nodiscard]] __device__ auto lc_bindless_texture_sample2d_grad_level(LCBindlessArray array, lc_uint index, lc_float2 p, lc_float2 dx, lc_float2 dy, float) noexcept {
-    return lc_bindless_texture_sample2d_grad(array, index, p, dx, dy);
+[[nodiscard]] __device__ auto lc_bindless_texture_sample2d_grad_level(LCBindlessArray array, lc_uint index, lc_float2 p, lc_float2 dx, lc_float2 dy, float level) noexcept {
+    lc_assume(__isGlobal(array.slots));
+    auto t = array.slots[index].tex2d;
+    auto gradient = lc_tex2d_gradient_level_handle(t, dx, dy);
+    return lc_tex2d_sample_level_handle(t, p, fmaxf(level, gradient));
 }
 
-[[nodiscard]] __device__ auto lc_bindless_texture_sample3d_grad_level(LCBindlessArray array, lc_uint index, lc_float3 p, lc_float3 dx, lc_float3 dy, float) noexcept {
-    return lc_bindless_texture_sample3d_grad(array, index, p, dx, dy);
+[[nodiscard]] __device__ auto lc_bindless_texture_sample3d_grad_level(LCBindlessArray array, lc_uint index, lc_float3 p, lc_float3 dx, lc_float3 dy, float level) noexcept {
+    lc_assume(__isGlobal(array.slots));
+    auto t = array.slots[index].tex3d;
+    auto gradient = lc_tex3d_gradient_level_handle(t, dx, dy);
+    return lc_tex3d_sample_level_handle(t, p, fmaxf(level, gradient));
 }
 
 [[nodiscard]] __device__ auto lc_bindless_texture_sample2d_sampler(LCBindlessArray array, lc_uint index, lc_float2 p, lc_uint filter, lc_uint address) noexcept {
@@ -1356,12 +1397,16 @@ __device__ void lc_bindless_byte_buffer_write(LCBindlessArray array, lc_uint ind
     return lc_tex3d_sample_grad_handle(lc_bindless_texture_handle3d_sampler(array, index, filter, address), p, dx, dy);
 }
 
-[[nodiscard]] __device__ auto lc_bindless_texture_sample2d_grad_level_sampler(LCBindlessArray array, lc_uint index, lc_float2 p, lc_float2 dx, lc_float2 dy, float, lc_uint filter, lc_uint address) noexcept {
-    return lc_tex2d_sample_grad_handle(lc_bindless_texture_handle2d_sampler(array, index, filter, address), p, dx, dy);
+[[nodiscard]] __device__ auto lc_bindless_texture_sample2d_grad_level_sampler(LCBindlessArray array, lc_uint index, lc_float2 p, lc_float2 dx, lc_float2 dy, float level, lc_uint filter, lc_uint address) noexcept {
+    auto t = lc_bindless_texture_handle2d_sampler(array, index, filter, address);
+    auto gradient = lc_tex2d_gradient_level_handle(t, dx, dy);
+    return lc_tex2d_sample_level_handle(t, p, fmaxf(level, gradient));
 }
 
-[[nodiscard]] __device__ auto lc_bindless_texture_sample3d_grad_level_sampler(LCBindlessArray array, lc_uint index, lc_float3 p, lc_float3 dx, lc_float3 dy, float, lc_uint filter, lc_uint address) noexcept {
-    return lc_tex3d_sample_grad_handle(lc_bindless_texture_handle3d_sampler(array, index, filter, address), p, dx, dy);
+[[nodiscard]] __device__ auto lc_bindless_texture_sample3d_grad_level_sampler(LCBindlessArray array, lc_uint index, lc_float3 p, lc_float3 dx, lc_float3 dy, float level, lc_uint filter, lc_uint address) noexcept {
+    auto t = lc_bindless_texture_handle3d_sampler(array, index, filter, address);
+    auto gradient = lc_tex3d_gradient_level_handle(t, dx, dy);
+    return lc_tex3d_sample_level_handle(t, p, fmaxf(level, gradient));
 }
 
 [[nodiscard]] __device__ auto lc_bindless_texture_size2d(LCBindlessArray array, lc_uint index) noexcept {
@@ -3227,13 +3272,23 @@ LC_WARP_ALL_EQ(lc_double)// TODO
 template<typename T, typename F>
 [[nodiscard]] __device__ auto lc_warp_active_reduce_impl(T x, F f) noexcept {
     auto mask = LC_WARP_ACTIVE_MASK;
-    auto lane = lc_warp_lane_id();
-    if (auto y = __shfl_xor_sync(mask, x, 0x10u); mask & (1u << (lane ^ 0x10u))) { x = f(x, y); }
-    if (auto y = __shfl_xor_sync(mask, x, 0x08u); mask & (1u << (lane ^ 0x08u))) { x = f(x, y); }
-    if (auto y = __shfl_xor_sync(mask, x, 0x04u); mask & (1u << (lane ^ 0x04u))) { x = f(x, y); }
-    if (auto y = __shfl_xor_sync(mask, x, 0x02u); mask & (1u << (lane ^ 0x02u))) { x = f(x, y); }
-    if (auto y = __shfl_xor_sync(mask, x, 0x01u); mask & (1u << (lane ^ 0x01u))) { x = f(x, y); }
-    return x;
+    T result = x;
+    auto has_value = false;
+    // Butterfly shuffles do not form a connected reduction tree when arbitrary
+    // lanes are inactive. Walk the same sparse mask on every active lane so all
+    // participating lanes execute the same sequence of synchronization points.
+    for (auto source = 0u; source < lc_warp_size(); ++source) {
+        auto value = __shfl_sync(mask, x, source);
+        if ((mask & (1u << source)) != 0u) {
+            if (has_value) {
+                result = f(result, value);
+            } else {
+                result = value;
+                has_value = true;
+            }
+        }
+    }
+    return result;
 }
 
 template<typename T>
@@ -3573,14 +3628,16 @@ template<typename T, typename F>
 [[nodiscard]] __device__ auto lc_warp_prefix_reduce_impl(T x, T unit, F f) noexcept {
     auto mask = LC_WARP_ACTIVE_MASK;
     auto lane = lc_warp_lane_id();
-    x = __shfl_sync(mask, x, lc_warp_prev_active_lane());
-    x = (lane == lc_warp_first_active_lane()) ? unit : x;
-    if (auto y = __shfl_up_sync(mask, x, 0x01u); lane >= 0x01u && (mask & (1u << (lane - 0x01u)))) { x = f(x, y); }
-    if (auto y = __shfl_up_sync(mask, x, 0x02u); lane >= 0x02u && (mask & (1u << (lane - 0x02u)))) { x = f(x, y); }
-    if (auto y = __shfl_up_sync(mask, x, 0x04u); lane >= 0x04u && (mask & (1u << (lane - 0x04u)))) { x = f(x, y); }
-    if (auto y = __shfl_up_sync(mask, x, 0x08u); lane >= 0x08u && (mask & (1u << (lane - 0x08u)))) { x = f(x, y); }
-    if (auto y = __shfl_up_sync(mask, x, 0x10u); lane >= 0x10u && (mask & (1u << (lane - 0x10u)))) { x = f(x, y); }
-    return x;
+    auto result = unit;
+    // Exclusive scan over the sparse physical mask. Every active lane executes
+    // every shuffle; only the accumulation is lane-dependent.
+    for (auto source = 0u; source < lc_warp_size(); ++source) {
+        auto value = __shfl_sync(mask, x, source);
+        if (source < lane && (mask & (1u << source)) != 0u) {
+            result = f(result, value);
+        }
+    }
+    return result;
 }
 
 template<typename T>

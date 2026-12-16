@@ -290,6 +290,9 @@ public:
                                                    bool update_hash_in_place = false) noexcept;
     [[nodiscard]] static luisa::vector<std::byte> sign_retail_hash(luisa::span<const std::byte> container_bytes) noexcept;
     [[nodiscard]] static DisassembleResult disassemble(luisa::span<const std::byte> container_or_bitcode_bytes) noexcept;
+    [[nodiscard]] static DxilCostResult analyze_cost(
+        luisa::span<const std::byte> container_or_bitcode_bytes,
+        const DxilCostOptions &options = {}) noexcept;
 
     // =======================================================================
     // RAII structured control-flow helpers (analogous to spv::Builder::If)

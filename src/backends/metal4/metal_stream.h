@@ -10,6 +10,7 @@
 #include <luisa/runtime/rhi/stream_tag.h>
 #include <luisa/runtime/rhi/device_interface.h>
 #include <luisa/runtime/command_list.h>
+#include <luisa/runtime/dstorage_command_list.h>
 #include "../common/host_transfer_range.h"
 #include "metal_api.h"
 #include "metal_stage_buffer_pool.h"
@@ -104,6 +105,9 @@ protected:
     void _record_pending_host_downloads(luisa::span<const luisa::unique_ptr<Command>> cmds, const SubmissionHandle &submission) noexcept;
     void _do_dispatch(MetalCommandEncoder &encoder, CommandList &&list) noexcept;
     virtual void _encode(MetalCommandEncoder &encoder, Command *command) noexcept;
+    /// Submit a direct-storage list: it never becomes a generic `CommandList`.
+    void _do_dispatch_dstorage(MetalCommandEncoder &encoder, DStorageCommandList &&list) noexcept;
+    virtual void _encode_dstorage(MetalCommandEncoder &encoder, const DStorageCommand &command) noexcept;
     void _emit_shader_log(NS::String *subsystem,
                           NS::String *category,
                           NS::String *message) const noexcept;
@@ -127,6 +131,7 @@ public:
     virtual void wait(MetalEvent *event, uint64_t value) noexcept;
     virtual void synchronize() noexcept;
     virtual void dispatch(CommandList &&list) noexcept;
+    virtual void dispatch(DStorageCommandList &&list) noexcept;
     void present(MetalSwapchain *swapchain, MetalTexture *image) noexcept;
     virtual void set_name(luisa::string_view name) noexcept;
     [[nodiscard]] auto device() const noexcept { return _queue->device(); }

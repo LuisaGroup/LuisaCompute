@@ -24,7 +24,7 @@
 // file I/O staging path.
 
 #include <luisa/core/stl/string.h>
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/rhi/dstorage.h>
 
 #if defined(__has_include)
 #if __has_include(<cufile.h>)
@@ -38,7 +38,7 @@
 
 namespace luisa::compute::cuda::cufile {
 
-/// Process-wide native configuration latched by `CUDADStorageExt::configure()`.
+/// Process-wide native configuration latched by `CUDA configure_dstorage()`.
 /// A backend without a native engine keeps the values for reporting only.
 struct NativeConfig {
     size_t max_direct_io_size_kb{0u};

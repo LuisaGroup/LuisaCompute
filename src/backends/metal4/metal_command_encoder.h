@@ -4,7 +4,7 @@
 #include <luisa/core/stl/vector.h>
 #include <luisa/runtime/rhi/command.h>
 #include <luisa/runtime/command_list.h>
-#include <luisa/backends/ext/dstorage_cmd.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
 #include "metal_api.h"
 #include "metal_accel.h"
 #include "metal_stream.h"

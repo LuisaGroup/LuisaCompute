@@ -114,6 +114,10 @@ class GlslFileIncluder final : public glslang::TShader::Includer {
 private:
     [[nodiscard]] static IncludeResult *read_file(
         const luisa::filesystem::path &path) {
+        // `std::ifstream` stays instead of `luisa::BinaryFileStream`: this
+        // overload opens the platform path (a GLSL include path may be
+        // Unicode), whereas the luisa stream only takes a `luisa::string` and
+        // would re-enter the lossy ANSI conversion documented below.
         std::ifstream file{path, std::ios::binary | std::ios::ate};
         if (!file) { return nullptr; }
         auto end = file.tellg();

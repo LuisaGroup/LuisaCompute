@@ -624,7 +624,8 @@ vstd::vector<SavedArgument> ShaderSerializer::serialize_saved_args(
         auto &saved = result.emplace_back(
             argument.second, argument.first);
         if (enable_buffer_metadata &&
-            argument.first.type()->is_buffer()) {
+            (argument.first.type()->is_buffer() ||
+             argument.first.type()->is_texture())) {
             saved.set_buffer_metadata_index(
                 next_buffer_metadata_index++);
         }

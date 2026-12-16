@@ -2237,7 +2237,7 @@ def mode_self_test(args: argparse.Namespace) -> int:
         # The *selected* route is what proves the file route; a request alone is not.
         wrong_route_staged = route_files("route_wrongroute", ROUTE_MIN_RUNS,
                                          make_route(25.0, 26.0,
-                                                    selected_route="Legacy"))
+                                                    selected_route="Auto"))
         code, output = run_captured(mode_route,
                                     route_argv(wrong_route_staged, good_serial))
         check("a staged row whose selected route is not the requested one is refused "

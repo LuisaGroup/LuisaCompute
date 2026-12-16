@@ -18,6 +18,9 @@ struct CodegenResult;
 struct SpirvShaderCapabilities;
 }// namespace lc::hlsl
 #endif
+namespace lc::cost {
+struct KernelStatsReport;
+}
 namespace lc::vk {
 using namespace luisa;
 using namespace luisa::compute;
@@ -68,10 +71,13 @@ vstd::span<uint const> spv_code,
         uint32_t push_constant_size = 32u,
 detail::ShaderCodegenDialect codegen_dialect =
               detail::ShaderCodegenDialect::HLSL_SPIRV,
-          bool enable_driver_optimization = true,
-          // Plan P2.3: internal kernels keep the classic set-0 path (they
-          // allocate and bind their own set outside the command encoder).
-          bool allow_push_descriptors = true);
+            bool enable_driver_optimization = true,
+            // Plan P2.3: internal kernels keep the classic set-0 path (they
+            // allocate and bind their own set outside the command encoder).
+            bool allow_push_descriptors = true,
+            // Cost-model Tier-2: request executable statistics capture for this
+            // pipeline only (never part of cache identity).
+            bool capture_pipeline_stats = false);
     ~ComputeShader();
 #ifndef LC_NO_HLSL_BUILTIN
     // Legacy HLSL-to-SPIR-V compile route (compatibility builds only).
@@ -100,8 +106,10 @@ detail::ShaderCodegenDialect codegen_dialect =
         uint32_t push_constant_size = 32u,
         detail::ShaderCodegenDialect codegen_dialect =
             detail::ShaderCodegenDialect::HLSL_SPIRV,
-        bool enable_driver_optimization = true,
-        vstd::string_view dump_name_override = {});
+          bool enable_driver_optimization = true,
+          vstd::string_view dump_name_override = {},
+          bool bypass_cache_read = false,
+          lc::cost::KernelStatsReport *stats_out = nullptr);
 #endif
 };
 }// namespace lc::vk

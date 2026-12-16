@@ -1,6 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <mutex>
+#include <luisa/core/stl/functional.h>
+#include <luisa/core/stl/string.h>
+#include <luisa/core/stl/unordered_map.h>
 #include <luisa/runtime/command_list.h>
 #include <luisa/runtime/stream.h>
 #include <luisa/core/clock.h>
@@ -10,16 +14,9 @@ namespace luisa::compute {
 
 struct DeviceStats {
 private:
-    struct DeviceHandle {
-        uint64_t device_handle;
-        uint64_t resource_handle;
-        [[nodiscard]] bool operator=(DeviceHandle const &b) const noexcept {
-            return device_handle == b.device_handle && resource_handle == b.resource_handle;
-        }
-    };
     luisa::unordered_map<uint64_t, StreamStats> _stream_stats;
     luisa::unordered_map<uint64_t, EventStats> _events_stats;
-    bool clk_ticked = false;
+    bool _clk_ticked{false};
     std::atomic_uint64_t _unfinished_stage{};
     StreamStats &_get_stream_stats(uint64_t stream_handle);
     EventStats &_get_event_stats(uint64_t event_handle);
@@ -43,6 +40,6 @@ public:
     void wait_event(uint64_t event_handle, uint64_t stream_handle, uint64_t fence_index);
     luisa::move_only_function<void()> dispatch_stream(uint64_t stream_handle, luisa::string &&dispatch_name, bool &require_tic, double *&start_time_ptr);
     void finalize();
-    auto const &stream_stats() const { return _stream_stats; }
+    [[nodiscard]] auto const &stream_stats() const noexcept { return _stream_stats; }
 };
 }// namespace luisa::compute

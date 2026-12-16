@@ -1,3 +1,4 @@
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -43,6 +44,12 @@
 #include <luisa/core/stl/algorithm.h>
 #include <luisa/core/stl/filesystem.h>
 #include <luisa/core/stl/string.h>
+#include <luisa/xir/passes/cost_model.h>
+#include "../common/shader_cost/shader_cost_types.h"
+#include "../common/shader_cost/cost_report_serializer.h"
+#include "../common/shader_cost/ptx_cost_analyzer.h"
+#include "../common/shader_cost/xir_cost_bridge.h"
+#include "cuda_isa_cost.h"
 
 #include "optix_error.h"
 #include "native_shader_ext.h"
@@ -145,13 +152,27 @@ void verify_xir_or_error(const xir::Module *module, luisa::string_view stage,
     }
 }
 
-[[nodiscard]] auto luisa_cuda_backend_translate_ast_to_xir(Function kernel, const ShaderOption &option) noexcept {
+[[nodiscard]] auto luisa_cuda_backend_translate_ast_to_xir(
+    Function kernel, const ShaderOption &option,
+    lc::cost::KernelStatsReport *stats_out = nullptr) noexcept {
     Clock translate_clk;
     auto xir_module = xir::ast_to_xir_translate(kernel, {});
     xir_module->set_name(luisa::format("kernel_{:016x}", kernel.hash()));
     if (!option.name.empty()) { xir_module->set_location(option.name); }
     verify_xir_or_error(xir_module.get(), "AST translation");
     LUISA_VERBOSE("AST to XIR translation done in {} ms.", translate_clk.toc());
+    const bool collect_stats = stats_out != nullptr;
+    xir::PassPipeline::Observer pass_observer;
+    const xir::PassPipeline::Observer *observer = nullptr;
+    if (collect_stats) {
+        stats_out->stages.emplace_back(lc::cost::make_xir_stage_report(
+            "xir_initial", xir_module.get(), stats_out->profile,
+            option.enable_fast_math));
+        pass_observer = lc::cost::make_xir_pass_observer(
+            stats_out->pass_trace, stats_out->profile,
+            option.enable_fast_math);
+        observer = &pass_observer;
+    }
 
     auto inline_ray_query_info =
         xir::reconstruct_ray_query_loop_pass_run_on_module(
@@ -217,7 +238,7 @@ void verify_xir_or_error(const xir::Module *module, luisa::string_view stage,
         auto i = xir::dce_pass_run_on_module(m, &r);
         return i.changed();
     });
-    auto pre_cfg_stats = pipeline.run(xir_module.get());
+    auto pre_cfg_stats = pipeline.run(xir_module.get(), observer);
     verify_xir_or_error(xir_module.get(), "pre-CFG optimization");
     pre_cfg_stats.log("CUDA backend pre-CFG optimization");
     if (LUISA_SHOULD_DUMP_XIR) {
@@ -271,7 +292,7 @@ void verify_xir_or_error(const xir::Module *module, luisa::string_view stage,
         auto i = xir::unused_callable_removal_pass_run_on_module(m, &r);
         return i.removed_callable_count > 0u;
     });
-    auto cfg_stats = cfg.run(xir_module.get());
+    auto cfg_stats = cfg.run(xir_module.get(), observer);
     verify_xir_or_error(xir_module.get(), "codegen handoff");
     cfg_stats.log("CUDA backend CFG normalization");
 
@@ -280,6 +301,11 @@ void verify_xir_or_error(const xir::Module *module, luisa::string_view stage,
         auto filename = luisa::format("kernel.{:016x}.opt.rq.xir", kernel.hash());
         std::ofstream f{filename.c_str()};
         f << xir::xir_to_text_translate(xir_module.get(), true);
+    }
+    if (collect_stats) {
+        stats_out->stages.emplace_back(lc::cost::make_xir_stage_report(
+            "xir_post_opt", xir_module.get(), stats_out->profile,
+            option.enable_fast_math));
     }
     return xir_module;
 }
@@ -529,8 +555,14 @@ namespace cuda_device_detail_2 {
 }
 
 [[nodiscard]] static auto cuda_array_channels(PixelFormat format) noexcept {
-    // CUDA arrays only allow 1, 2, or 4 channels; BC1 (CU_AD_FORMAT_BC1_UNORM)
-    // and BC6H report 3 logical channels in LuisaCompute and require 4 here.
+    // CUDA arrays take the channel count of the *CUDA* format, which is not
+    // always the logical LuisaCompute one: BC1 (CU_AD_FORMAT_BC1_UNORM) is a
+    // 4-channel format in CUDA even though LuisaCompute describes it as RGB, so
+    // its 3 logical channels widen to 4. BC6H is the opposite case: it is a
+    // genuine 3-channel format ("3 channel unsigned half-float" in cuda.h) and
+    // cuArray3DCreate/cuMipmappedArrayCreate reject a 4-channel descriptor
+    // with CUDA_ERROR_INVALID_VALUE.
+    if (format == PixelFormat::BC6HUF16) { return 3u; }
     auto channels = pixel_format_channel_count(format);
     return channels == 3u ? 4u : channels;
 }
@@ -1123,8 +1155,10 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
                                                        luisa::span<const char *const> nvrtc_options,
                                                        CUDAShaderMetadata expected_metadata,
                                                        luisa::vector<ShaderDispatchCommand::Argument> bound_arguments,
-                                                       luisa::function<luisa::string(CUDAShaderMetadata &)> generate_ptx) noexcept {
-
+                                                       luisa::function<luisa::string(CUDAShaderMetadata &)> generate_ptx,
+                                                       lc::cost::KernelStatsReport *cost_report) noexcept {
+    const bool collect_stats = cost_report != nullptr;
+    const auto cuda_arch = _handle.compute_capability();
     // Binary OptiX IR has a separate cache namespace and sidecar format.
     auto optix_ir = expected_metadata.code_format == CUDAShaderMetadata::CodeFormat::OPTIX_IR;
     auto extension = optix_ir ? ".optixir"sv : ".ptx"sv;
@@ -1138,8 +1172,10 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
         !name.ends_with(".optixir") && !name.ends_with(".OPTIXIR")) { name.append(extension); }
     auto metadata_name = luisa::format("{}.metadata", name);
 
-    // try disk cache
+    // try disk cache (bypassed when cost statistics were requested so the
+    // report is emitted for a warm cache too)
     auto ptx = [&] {
+        if (collect_stats) { return luisa::vector<std::byte>{}; }
         luisa::unique_ptr<BinaryStream> ptx_stream;
         luisa::unique_ptr<BinaryStream> metadata_stream;
         if (uses_user_path) {
@@ -1212,7 +1248,30 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
         }
     }
 
+    if (collect_stats &&
+        expected_metadata.code_format == CUDAShaderMetadata::CodeFormat::PTX &&
+        !ptx.empty()) {
+        auto ptx_view = luisa::string_view{
+            reinterpret_cast<const char *>(ptx.data()), ptx.size()};
+        if (!ptx_view.empty() && ptx_view.back() == '\0') {
+            ptx_view.remove_suffix(1u);
+        }
+        lc::cost::PtxCostAnalyzeOptions ptx_options{};
+        ptx_options.profile = lc::cost::profile_from_cuda_arch(cuda_arch);
+        ptx_options.enable_fast_math = option.enable_fast_math;
+        ptx_options.stage_name = "ptx";
+        cost_report->stages.emplace_back(
+            lc::cost::analyze_ptx_cost(ptx_view, ptx_options));
+        analyze_ptx_hardware_isa_offline(
+            ptx_view, cuda_arch, expected_metadata.max_register_count,
+            cost_report->hw_isa);
+    }
+
     if (option.compile_only) {// no shader object should be created
+        if (collect_stats) {
+            static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+                *cost_report, option.stats_file_path));
+        }
         return ShaderCreationInfo::make_invalid();
     }
 
@@ -1228,6 +1287,16 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
             expected_metadata, std::move(bound_arguments),
             option.enable_cache || uses_user_path);
     });
+    if (collect_stats) {
+        if (p != nullptr && p->is_native()) {
+            record_cuda_live_function_stats(
+                static_cast<CUfunction>(p->handle()),
+                expected_metadata.block_size, cuda_arch,
+                cost_report->hw_isa);
+        }
+        static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+            *cost_report, option.stats_file_path));
+    }
 #ifndef NDEBUG
     p->set_name(std::move(name));
 #endif
@@ -1271,6 +1340,19 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
 #endif
     }
     auto texture_sampler_masks = analyze_cuda_texture_sampler_masks(kernel);
+    const bool collect_stats = !option.stats_file_path.empty();
+    const auto cuda_arch = _handle.compute_capability();
+    lc::cost::KernelStatsReport cost_report;
+    if (collect_stats) {
+        cost_report.kernel_name = kernel.name();
+        cost_report.kernel_hash = kernel.hash();
+        cost_report.block_size = kernel.block_size();
+        cost_report.enable_fast_math = option.enable_fast_math;
+        cost_report.enable_debug_info = option.enable_debug_info;
+        cost_report.profile = lc::cost::profile_from_cuda_arch(cuda_arch);
+        cost_report.target_desc = luisa::format("sm_{}", cuda_arch);
+        cost_report.backend = use_llvm_codegen ? "cuda_ptx" : "nvrtc_ptx";
+    }
 #if defined(LUISA_ENABLE_XIR) && defined(LUISA_COMPUTE_ENABLE_LLVM)
     if (use_llvm_codegen) {
         // LLVM lowers PrintInst to CUDA's device-side vprintf ABI. It neither
@@ -1291,8 +1373,10 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
             LUISA_ERROR_WITH_LOCATION("LUISA_CUDA_LLVM_OPTIX_IR=1 requires configuring LUISA_COMPUTE_ENABLE_EXPERIMENTAL_CUDA_OPTIX_IR=ON.");
 #endif
         }
-        generate_ptx = [this, &kernel, &option, code_format, &texture_sampler_masks](CUDAShaderMetadata &generated_metadata) {
-            auto xir_module = cuda_device_detail::luisa_cuda_backend_translate_ast_to_xir(kernel, option);
+        generate_ptx = [this, &kernel, &option, code_format, &texture_sampler_masks,
+                        &cost_report, collect_stats](CUDAShaderMetadata &generated_metadata) {
+            auto xir_module = cuda_device_detail::luisa_cuda_backend_translate_ast_to_xir(
+                kernel, option, collect_stats ? &cost_report : nullptr);
             CUDACodegenLLVMConfig config{
                 .source_file = option.name,
                 .bindings = kernel.bound_arguments(),
@@ -1309,11 +1393,22 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
                 .output_format = code_format == CUDAShaderMetadata::CodeFormat::OPTIX_IR ?
                                      CUDACodegenLLVMConfig::OutputFormat::OPTIX_IR :
                                      CUDACodegenLLVMConfig::OutputFormat::PTX,
+                .collect_cost_metrics = collect_stats,
             };
             auto result = luisa_compute_cuda_codegen_llvm(*xir_module, config);
             generated_metadata.ray_query_payload_count = result.ray_query_payload_count;
             generated_metadata.ray_query_payload_rw_mask = result.ray_query_payload_rw_mask;
             generated_metadata.requires_procedural_ray_query = result.requires_procedural_ray_query;
+            if (collect_stats) {
+                if (result.llvm_pre_opt_cost.has_value()) {
+                    cost_report.stages.emplace_back(
+                        std::move(*result.llvm_pre_opt_cost));
+                }
+                if (result.llvm_post_opt_cost.has_value()) {
+                    cost_report.stages.emplace_back(
+                        std::move(*result.llvm_post_opt_cost));
+                }
+            }
             return std::move(result.code);
         };
     }
@@ -1518,7 +1613,8 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
     return _load_or_compile_shader(option.name, scratch.string(),
                                    option, nvrtc_options,
                                    metadata, std::move(bound_arguments),
-                                   std::move(generate_ptx));
+                                   std::move(generate_ptx),
+                                   collect_stats ? &cost_report : nullptr);
 }
 
 ShaderCreationInfo CUDADevice::load_shader(luisa::string_view name_in,
@@ -1760,6 +1856,10 @@ void CUDADevice::destroy_accel(uint64_t handle) noexcept {
 }
 
 string CUDADevice::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::GPU}.encode();
+    }
     if (property == "device_name") {
         return "cuda";
     }
@@ -1784,6 +1884,9 @@ string CUDADevice::query(luisa::string_view property) noexcept {
             }
             return luisa::string{};
         });
+    }
+    if (property == "compute_capability") {
+        return luisa::format("{}", _handle.compute_capability());
     }
     if (property == "multi_processor_count") {
         // Execution-unit count of the device this DeviceInterface is bound to
@@ -1820,7 +1923,6 @@ DeviceExtension *CUDADevice::extension(luisa::string_view name) noexcept {
 #if LUISA_BACKEND_ENABLE_OIDN
     LUISA_COMPUTE_CREATE_CUDA_EXTENSION(Denoiser, _denoiser_ext)
 #endif
-    LUISA_COMPUTE_CREATE_CUDA_EXTENSION(DStorage, _dstorage_ext)
     LUISA_COMPUTE_CREATE_CUDA_EXTENSION(PinnedMemory, _pinned_memory_ext)
     LUISA_COMPUTE_CREATE_CUDA_EXTENSION(AccelArchive, _accel_archive_ext)
     if (name == CudaGraphExt::name) {

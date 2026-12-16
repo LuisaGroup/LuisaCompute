@@ -75,6 +75,11 @@ struct RestructureCFGInfo {
     // closed if an earlier action consumed it.
     size_t loop_continue_region_block_visit_count{0u};
     size_t loop_continue_region_edge_visit_count{0u};
+    // Dominator-tree nodes visited by the single lexical-scope walk that
+    // resolves the nearest active break/continue scope of every reachable
+    // block. It is executed once per immutable CFG version, never once per
+    // loop site, so this count stays O(blocks) and never O(loops * blocks).
+    size_t loop_continue_scope_dom_visit_count{0u};
     size_t loop_continue_planned_rewrite_count{0u};
     size_t loop_continue_applied_rewrite_count{0u};
     // Dense CHK work performed by the ancestry-only rebuilds above. The
@@ -236,6 +241,12 @@ struct RestructureCFGInfo {
     size_t unstructured_branch_count{0u};
     size_t invalid_construct_count{0u};
     size_t iteration_limit_count{0u};
+    // Post-restructure recheck rounds that only released deferred exit-dispatch
+    // provenance. Such a round performs no rewrite and therefore does not
+    // consume the rewrite budget; the count records the residual scheduling
+    // work and must stay 0 when every generated dispatch was already folded in
+    // the round that created it.
+    size_t post_restructure_dispatch_clear_round_count{0u};
     [[nodiscard]] bool changed() const noexcept {
         return restructured_loop_count != 0u ||
                restructured_if_count != 0u ||

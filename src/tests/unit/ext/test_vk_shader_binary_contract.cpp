@@ -351,6 +351,53 @@ int main(int argc, char *argv[]) {
         expect(eq(mixed.local_binding_count, 3u));
     };
 
+    "vk_native_texture_metadata_requires_the_argument_buffer"_test = [] {
+        using namespace lc::vk;
+        using namespace lc::vk::detail;
+        using lc::shader_abi::Property;
+        using lc::shader_abi::ShaderVariableType;
+        auto texture = SavedArgument{};
+        texture.tag = luisa::compute::Type::Tag::TEXTURE;
+        texture.var_usage = luisa::compute::Usage::READ;
+        texture.set_buffer_metadata_index(0u);
+        constexpr std::array with_argument_buffer{
+            Property{ShaderVariableType::SamplerHeap, 1u, 0u,
+                     descriptor_interface_sampler_count},
+            Property{ShaderVariableType::StructuredBuffer, 0u, 0u, 1u},
+            Property{ShaderVariableType::SRVTextureHeap, 0u, 1u, 1u},
+            Property{ShaderVariableType::SPIRVIndirectDispatch, 0u, 2u, 1u}};
+        constexpr std::array without_argument_buffer{
+            Property{ShaderVariableType::SamplerHeap, 1u, 0u,
+                     descriptor_interface_sampler_count},
+            Property{ShaderVariableType::SRVTextureHeap, 0u, 0u, 1u},
+            Property{ShaderVariableType::SPIRVIndirectDispatch, 0u, 1u, 1u}};
+        auto request = [&](auto &&properties) noexcept {
+            return ShaderInterfaceRequest{
+                .properties = properties,
+                .arguments = luisa::span{&texture, 1u},
+                .stage_mask = DescriptorInterfaceStageMask::COMPUTE,
+                .dialect = ShaderCodegenDialect::XIR_SPIRV};
+        };
+
+        auto valid = plan_shader_interface(
+            request(luisa::span{with_argument_buffer}));
+        expect(static_cast<bool>(valid))
+            << shader_interface_error_name(valid.error);
+        expect(eq(valid.argument_buffer_binding_count, 1u));
+        expect(eq(valid.resource_binding_count, 1u));
+
+        auto missing_buffer = plan_shader_interface(
+            request(luisa::span{without_argument_buffer}));
+        expect(missing_buffer.error ==
+               ShaderInterfaceError::ARGUMENT_BUFFER_BINDING_MISMATCH);
+
+        texture.resource_aux = SavedArgument::invalid_buffer_metadata_index;
+        auto missing_metadata = plan_shader_interface(
+            request(luisa::span{with_argument_buffer}));
+        expect(missing_metadata.error ==
+               ShaderInterfaceError::DIALECT_ARGUMENT_TRAILER_MISMATCH);
+    };
+
     "vk_shader_binary_sizes_are_overflow_checked"_test = [] {
         uint64_t value = 0u;
         expect(lc::vk::detail::checked_binary_product(7u, 11u, value));

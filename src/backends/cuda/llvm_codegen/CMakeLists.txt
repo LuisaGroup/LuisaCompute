@@ -40,8 +40,9 @@ if (LUISA_COMPUTE_CUDA_LINKED_LLVM)
             cuda_codegen_llvm_device_bitcode.cpp cuda_codegen_llvm_device_bitcode.h
             cuda_codegen_llvm_config.h
             cuda_codegen_llvm.cpp cuda_codegen_llvm.h
-            cuda_codegen_llvm_impl.cpp cuda_codegen_llvm_impl.h
-            cuda_codegen_llvm_impl_analysis.cpp
+              cuda_codegen_llvm_impl.cpp cuda_codegen_llvm_impl.h
+              cuda_cost_model.cpp cuda_cost_model.h
+              cuda_codegen_llvm_impl_analysis.cpp
             cuda_codegen_llvm_impl_type.cpp
             cuda_codegen_llvm_impl_inst.cpp
             cuda_codegen_llvm_impl_sreg.cpp

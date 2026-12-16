@@ -736,6 +736,29 @@ void MetalStream::_do_dispatch(MetalCommandEncoder &encoder,
     }
 }
 
+void MetalStream::_do_dispatch_dstorage(MetalCommandEncoder &encoder,
+                                         DStorageCommandList &&list) noexcept {
+    if (list.empty()) { return; }
+    auto commands = list.steal_commands();
+    auto callbacks = list.steal_callbacks();
+    {
+        std::scoped_lock lock{_dispatch_mutex};
+        for (auto const &command : commands) { _encode_dstorage(encoder, command); }
+        encoder.submit(std::move(callbacks));
+    }
+}
+
+void MetalStream::_encode_dstorage(MetalCommandEncoder &, const DStorageCommand &) noexcept {
+    LUISA_ERROR_WITH_LOCATION(
+        "This Metal stream cannot carry a direct-storage request; create the stream "
+        "through Device::create_dstorage_stream().");
+}
+
+void MetalStream::dispatch(DStorageCommandList &&list) noexcept {
+    MetalCommandEncoder encoder{this};
+    _do_dispatch_dstorage(encoder, std::move(list));
+}
+
 void MetalStream::dispatch(CommandList &&list) noexcept {
     auto profile = metal_command_buffer_profiling_enabled();
     auto begin = profile ? std::chrono::steady_clock::now() :

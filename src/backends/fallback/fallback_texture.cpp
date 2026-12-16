@@ -62,7 +62,7 @@ void FallbackTextureView::copy_to(void *data) const noexcept {
     memcpy(data, this->_data, this->size_bytes());
 }
 
-void FallbackTextureView::copy_from(FallbackTextureView dst) const noexcept {
+void FallbackTextureView::copy_to(FallbackTextureView dst) const noexcept {
     LUISA_ASSERT(size_bytes() == dst.size_bytes(), "Texture sizes must match.");
     std::memcpy(dst._data, _data, size_bytes());
 }
@@ -190,7 +190,8 @@ FallbackTexture::~FallbackTexture() noexcept {
 FallbackTextureView FallbackTexture::view(uint level) const noexcept {
     auto size = luisa::max(make_uint3(_size[0], _size[1], _size[2]) >> level, 1u);
     return FallbackTextureView{_data + (static_cast<size_t>(_mip_offsets[level]) << _pixel_stride_shift),
-                               _dimension, size.x, size.y, size.z, storage(), _pixel_stride_shift};
+                               _dimension, size.x, size.y, size.z, storage(), _pixel_stride_shift,
+                               this, level};
 }
 
 // template<typename T>

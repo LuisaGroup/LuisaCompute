@@ -4,6 +4,8 @@
 #include "structural_closure.h"
 
 #include "../../backend_print_code.h"
+#include "../../shader_cost/shader_cost_types.h"
+#include "../../shader_cost/xir_cost_bridge.h"
 #include <cstdlib>
 #include <fstream>
 #include <luisa/core/clock.h>
@@ -1185,8 +1187,9 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
 }
 
 void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
-                  luisa::string_view name) noexcept {
-    auto stats = pipeline.run(module);
+                  luisa::string_view name,
+                  const xir::PassPipeline::Observer *observer = nullptr) noexcept {
+    auto stats = pipeline.run(module, observer);
     LUISA_VERBOSE("{} done in {} ms.", name, stats.total_ms);
     stats.log(name);
 }
@@ -1195,7 +1198,9 @@ void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
 
 [[nodiscard]] auto luisa_spirv_backend_translate_ast_to_xir(
     Function kernel, const ShaderOption &option,
-    bool validate_handoff) noexcept
+    bool validate_handoff,
+    lc::cost::KernelStatsReport *stats_out,
+    lc::cost::TargetArchProfile profile) noexcept
     -> luisa::unique_ptr<xir::Module> {
     Clock translate_clock;
     auto xir_module = xir::ast_to_xir_translate(kernel, {});
@@ -1205,11 +1210,27 @@ void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
     dump_xir_stage(xir_module.get(), kernel.hash(), {});
     LUISA_VERBOSE("XIR translation done in {} ms.", translate_clock.toc());
 
+    const auto cost_profile = profile;
+    const bool collect_stats = stats_out != nullptr;
+    xir::PassPipeline::Observer pass_observer;
+    const xir::PassPipeline::Observer *observer = nullptr;
+    if (collect_stats) {
+        stats_out->profile = cost_profile;
+        stats_out->enable_fast_math = option.enable_fast_math;
+        stats_out->enable_debug_info = option.enable_debug_info;
+        stats_out->stages.emplace_back(lc::cost::make_xir_stage_report(
+            "xir_initial", xir_module.get(), cost_profile,
+            option.enable_fast_math));
+        pass_observer = lc::cost::make_xir_pass_observer(
+            stats_out->pass_trace, cost_profile, option.enable_fast_math);
+        observer = &pass_observer;
+    }
+
     auto optimize = optional_optimization_enabled();
     if (optimize) {
         auto pipeline = make_structured_optimization_pipeline(option);
         run_pipeline(xir_module.get(), pipeline,
-                     "SPIR-V structured optimization");
+                     "SPIR-V structured optimization", observer);
         verify_xir_or_error(xir_module.get(), "structured optimization");
         dump_xir_stage(xir_module.get(), kernel.hash(), "structured_opt");
     }
@@ -1218,7 +1239,7 @@ void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
         auto pre_autodiff =
             make_pre_autodiff_legalization_pipeline(optimize, option);
         run_pipeline(xir_module.get(), pre_autodiff,
-                     "SPIR-V pre-autodiff legalization");
+                     "SPIR-V pre-autodiff legalization", observer);
         verify_xir_or_error(
             xir_module.get(), "pre-autodiff legalization",
             {.require_unique_merge_blocks = true,
@@ -1227,13 +1248,14 @@ void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
 
         auto autodiff = make_autodiff_lowering_pipeline();
         run_pipeline(xir_module.get(), autodiff,
-                     "SPIR-V autodiff lowering");
+                     "SPIR-V autodiff lowering", observer);
         verify_xir_or_error(xir_module.get(), "autodiff lowering");
         dump_xir_stage(xir_module.get(), kernel.hash(), "ad");
     }
 
     auto legalization = make_spirv_legalization_pipeline(optimize, option);
-    run_pipeline(xir_module.get(), legalization, "SPIR-V XIR legalization");
+    run_pipeline(xir_module.get(), legalization, "SPIR-V XIR legalization",
+                 observer);
     // Preserve the exact handoff IR when source dumping is enabled, including
     // invalid modules. This makes a fail-closed dialect diagnostic actionable
     // without changing the validation or emission boundary.
@@ -1281,6 +1303,11 @@ void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
                 dialect.diagnostics.front().message,
                 dialect.diagnostics.size());
         }
+    }
+    if (collect_stats) {
+        stats_out->stages.emplace_back(lc::cost::make_xir_stage_report(
+            "xir_post_opt", xir_module.get(), cost_profile,
+            option.enable_fast_math));
     }
     return xir_module;
 }

@@ -2,7 +2,10 @@
 // Created by Mike Smith on 2022/5/23.
 //
 
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include <luisa/core/intrin.h>
+#include <luisa/runtime/dispatch_buffer.h>
+#include <cstring>
 
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/MC/TargetRegistry.h>
@@ -32,8 +35,37 @@
 // extensions
 #include "fallback_tex_compress.h"
 #include "../common/embree_accel_archive.h"
+#include <luisa/backends/ext/pinned_memory_ext.hpp>
 
 namespace luisa::compute::fallback {
+
+namespace {
+
+class FallbackPinnedMemoryExt final : public PinnedMemoryExt {
+private:
+    FallbackDevice *_device;
+
+public:
+    explicit FallbackPinnedMemoryExt(FallbackDevice *device) noexcept
+        : _device{device} {}
+    [[nodiscard]] DeviceInterface *device() const noexcept override { return _device; }
+
+protected:
+    [[nodiscard]] BufferCreationInfo _pin_host_memory(
+        const Type *elem_type, size_t elem_count,
+        void *host_ptr, const PinnedMemoryOption &) noexcept override {
+        // Every fallback buffer already aliases CPU-accessible memory, so no
+        // additional registration or mapping is required.
+        return _device->create_buffer(elem_type, elem_count, host_ptr);
+    }
+    [[nodiscard]] BufferCreationInfo _allocate_pinned_memory(
+        const Type *elem_type, size_t elem_count,
+        const PinnedMemoryOption &) noexcept override {
+        return _device->create_buffer(elem_type, elem_count, nullptr);
+    }
+};
+
+}// namespace
 
 FallbackDevice::FallbackDevice(Context &&ctx, const DeviceConfig *config) noexcept
     : DeviceInterface{std::move(ctx)} {
@@ -171,15 +203,25 @@ uint64_t FallbackDevice::memory_granularity() const noexcept {
 
 BufferCreationInfo FallbackDevice::create_buffer(const Type *element, size_t elem_count, void *external_memory) noexcept {
     BufferCreationInfo info{};
-    if (element == Type::of<void>()) {
+    if (element == Type::of<IndirectKernelDispatch>()) {
+        LUISA_ASSERT(external_memory == nullptr,
+                     "Indirect dispatch buffers cannot wrap external memory.");
+        info.element_stride = sizeof(FallbackIndirectDispatch);
+        info.total_size_bytes = sizeof(FallbackIndirectDispatchHeader) +
+                                info.element_stride * elem_count;
+    } else if (element == Type::of<void>()) {
         info.element_stride = 1u;
+        info.total_size_bytes = info.element_stride * elem_count;
     } else {
         info.element_stride = element->size();
+        info.total_size_bytes = info.element_stride * elem_count;
     }
-    info.total_size_bytes = info.element_stride * elem_count;
     auto buffer = external_memory == nullptr ?
                       luisa::new_with_allocator<FallbackBuffer>(info.total_size_bytes) :
                       luisa::new_with_allocator<FallbackBuffer>(static_cast<std::byte *>(external_memory), info.total_size_bytes);
+    if (element == Type::of<IndirectKernelDispatch>()) {
+        std::memset(buffer->data(), 0, sizeof(FallbackIndirectDispatchHeader));
+    }
     info.handle = reinterpret_cast<uint64_t>(buffer);
     info.native_handle = reinterpret_cast<void *>(buffer->data());
     return info;
@@ -241,6 +283,13 @@ ShaderCreationInfo FallbackDevice::create_shader(const ShaderOption &option, Fun
     Clock clk;
     auto shader = luisa::new_with_allocator<FallbackShader>(this, option, kernel);
     LUISA_VERBOSE("Shader compilation took {} ms.", clk.toc());
+    if (option.compile_only) {
+        auto compile_ok = shader->valid();
+        luisa::delete_with_allocator(shader);
+        auto info = ShaderCreationInfo::make_invalid();
+        info.compile_ok = compile_ok;
+        return info;
+    }
     ShaderCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(shader);
     info.native_handle = reinterpret_cast<void *>(shader->native_handle());
@@ -249,7 +298,18 @@ ShaderCreationInfo FallbackDevice::create_shader(const ShaderOption &option, Fun
 }
 
 ShaderCreationInfo FallbackDevice::load_shader(luisa::string_view name, luisa::span<const Type *const> arg_types) noexcept {
-    return ShaderCreationInfo();
+    auto shader = luisa::new_with_allocator<FallbackShader>(this, name, arg_types);
+    if (!shader->valid()) {
+        luisa::delete_with_allocator(shader);
+        auto info = ShaderCreationInfo::make_invalid();
+        info.compile_ok = false;
+        return info;
+    }
+    ShaderCreationInfo info{};
+    info.handle = reinterpret_cast<uint64_t>(shader);
+    info.native_handle = reinterpret_cast<void *>(shader->native_handle());
+    info.block_size = shader->block_size();
+    return info;
 }
 
 Usage FallbackDevice::shader_argument_usage(uint64_t handle, size_t index) noexcept {
@@ -327,10 +387,21 @@ ResourceCreationInfo FallbackDevice::create_accel(const AccelOption &option) noe
 }
 
 string FallbackDevice::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::SCALAR_CPU}.encode();
+    }
     return DeviceInterface::query(property);
 }
 
 DeviceExtension *FallbackDevice::extension(luisa::string_view name) noexcept {
+    if (name == PinnedMemoryExt::name) {
+        std::scoped_lock lock{_ext_mutex};
+        if (_pinned_memory_ext == nullptr) {
+            _pinned_memory_ext = luisa::make_unique<FallbackPinnedMemoryExt>(this);
+        }
+        return _pinned_memory_ext.get();
+    }
     if (name == TexCompressExt::name) {
         std::scoped_lock lock{_ext_mutex};
         if (_tex_compress_ext == nullptr) { _tex_compress_ext = create_fallback_tex_compress_ext(); }

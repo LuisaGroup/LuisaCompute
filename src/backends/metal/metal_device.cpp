@@ -1,3 +1,4 @@
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
 
@@ -788,6 +789,10 @@ void MetalDevice::destroy_accel(uint64_t handle) noexcept {
 }
 
 luisa::string MetalDevice::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::GPU}.encode();
+    }
     if (property == "total_memory") {
         return luisa::format("{}", _handle->recommendedMaxWorkingSetSize());
     }
@@ -800,11 +805,6 @@ luisa::string MetalDevice::query(luisa::string_view property) noexcept {
 
 DeviceExtension *MetalDevice::extension(luisa::string_view name) noexcept {
     return with_autorelease_pool([=, this]() noexcept -> DeviceExtension * {
-        if (name == DStorageExt::name) {
-            std::scoped_lock lock{_ext_mutex};
-            if (!_dstorage_ext) { _dstorage_ext = luisa::make_unique<MetalDStorageExt>(this); }
-            return _dstorage_ext.get();
-        }
         if (name == PinnedMemoryExt::name) {
             std::scoped_lock lock{_ext_mutex};
             if (!_pinned_memory_ext) { _pinned_memory_ext = luisa::make_unique<MetalPinnedMemoryExt>(this); }

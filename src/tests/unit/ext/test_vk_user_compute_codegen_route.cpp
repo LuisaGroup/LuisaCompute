@@ -32,14 +32,15 @@ int main(int argc, char *argv[]) {
 
         expect(native_include.contains(
             vk_route::UserComputeHlslFallbackReason::NATIVE_INCLUDE));
-        expect(printing.contains(
+        static_assert(printing.uses_native_xir_spirv());
+        expect(!printing.contains(
             vk_route::UserComputeHlslFallbackReason::PRINTING));
         expect(async_copy.contains(
             vk_route::UserComputeHlslFallbackReason::ASYNC_COPY));
         expect(motion_blur.contains(
             vk_route::UserComputeHlslFallbackReason::MOTION_BLUR));
         expect(native_include.requires_hlsl_fallback());
-        expect(printing.requires_hlsl_fallback());
+        expect(printing.uses_native_xir_spirv());
         expect(async_copy.requires_hlsl_fallback());
         expect(motion_blur.requires_hlsl_fallback());
     };

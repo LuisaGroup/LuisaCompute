@@ -139,6 +139,7 @@ private:
     luisa::vector<luisa::shared_ptr<const FunctionDefinition>> _cache_owners;
     luisa::unordered_map<uint64_t, Function *> _generated_callable_definitions;
     luisa::unordered_map<uint64_t, ExternalFunction *> _generated_external_functions;
+    luisa::unordered_map<const Type *, ExternalFunction *> _cpu_custom_functions;
     luisa::unordered_map<ConstantData, Constant *> _generated_constants;
     luisa::unordered_map<TypedLiteral, Constant *> _generated_literals;
     luisa::unordered_map<const Type *, Constant *> _generated_zero_constants;
@@ -797,7 +798,11 @@ private:
             case CallOp::ATOMIC_FETCH_XOR: return atomic_call(AtomicOp::FETCH_XOR);
             case CallOp::ATOMIC_FETCH_MIN: return atomic_call(AtomicOp::FETCH_MIN);
             case CallOp::ATOMIC_FETCH_MAX: return atomic_call(AtomicOp::FETCH_MAX);
-            case CallOp::ADDRESS_OF: LUISA_ERROR_WITH_LOCATION("Removed address_of operation.");
+            case CallOp::ADDRESS_OF: {
+                LUISA_ASSERT(_config.lower_cpu_custom_ops,
+                             "Raw local addresses require an explicitly opted-in host-JIT backend.");
+                return resource_call(ResourceQueryOp::LOCAL_DEVICE_ADDRESS);
+            }
             case CallOp::BUFFER_READ: return resource_call(ResourceReadOp::BUFFER_READ);
             case CallOp::BUFFER_VOLATILE_READ: return resource_call(ResourceReadOp::BUFFER_VOLATILE_READ);
             case CallOp::BUFFER_WRITE: return resource_call(ResourceWriteOp::BUFFER_WRITE);
@@ -1551,15 +1556,35 @@ private:
                 return _module->create_constant(string_id->type(), &value);
             }
             case Expression::Tag::FUNC_REF: LUISA_NOT_IMPLEMENTED();
-            // `CpuCallable` runs a host closure against real values and cannot be
-            // translated into shader code by *any* backend of this tree (the CUDA AST
-            // codegen, the LLVM-to-SPIR-V route, the Metal and the HLSL codegens all
-            // reject it as well); the XIR route reports the same, with the reason.
-            case Expression::Tag::CPUCUSTOM:
-                LUISA_ERROR_WITH_LOCATION(
-                    "CpuCallable cannot be compiled into a shader: its body is a host "
-                    "closure that reads and writes host addresses, and no backend of this "
-                    "build implements CpuCustomOp lowering.");
+            case Expression::Tag::CPUCUSTOM: {
+                auto custom = static_cast<const CpuCustomOpExpr *>(expr);
+                LUISA_ASSERT(_config.lower_cpu_custom_ops,
+                             "CpuCallable requires an explicitly opted-in host-JIT backend.");
+                LUISA_ASSERT(custom->arg() != nullptr && custom->arg()->type() == custom->type(),
+                             "CpuCallable argument and result types must match.");
+                auto [iter, inserted] = _cpu_custom_functions.try_emplace(custom->type(), nullptr);
+                if (inserted) {
+                    auto external = _module->create_external_function(nullptr);
+                    external->set_name("luisa_cpu_custom");
+                    external->create_argument(Type::of<uint64_t>(), false);
+                    external->create_argument(Type::of<uint64_t>(), false);
+                    external->create_argument(custom->type(), true);
+                    iter->second = external;
+                }
+                // CpuCallable has value-in/value-out semantics. Always use a local
+                // copy so rvalues are legal and the host closure cannot overwrite a
+                // source lvalue unless the DSL assigns the returned value.
+                auto input = _translate_expression(b, custom->arg(), true);
+                auto temporary = b.alloca_local(custom->type());
+                b.store(temporary, input);
+                auto callback = reinterpret_cast<uint64_t>(custom->func());
+                auto user_data = reinterpret_cast<uint64_t>(custom->user_data());
+                auto callback_value = _module->create_constant(Type::of<uint64_t>(), &callback);
+                auto user_data_value = _module->create_constant(Type::of<uint64_t>(), &user_data);
+                static_cast<void>(b.call(nullptr, iter->second,
+                                         {callback_value, user_data_value, temporary}));
+                return b.load(custom->type(), temporary);
+            }
             case Expression::Tag::GPUCUSTOM: LUISA_NOT_IMPLEMENTED();
         }
         return nullptr;

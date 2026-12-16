@@ -303,6 +303,12 @@ luisa_compute_add_test(test_pool               unit/core/test_pool.cpp          
 add_executable(benchmark_refcount_pool benchmark/benchmark_refcount_pool.cpp)
 target_compile_features(benchmark_refcount_pool PRIVATE cxx_std_20)
 target_link_libraries(benchmark_refcount_pool PRIVATE luisa-compute-core)
+# Benchmark: platform-optimized BinaryFileStream reads (stdio baseline vs platform
+# positional reader across huge/fragmented/ordered/unordered/concurrent workloads).
+# Host only -- no device, no backend, no LLVM.
+add_executable(benchmark_binary_file_stream benchmark/benchmark_binary_file_stream.cpp)
+target_compile_features(benchmark_binary_file_stream PRIVATE cxx_std_20)
+target_link_libraries(benchmark_binary_file_stream PRIVATE luisa-compute-core)
 luisa_compute_add_test(test_type               unit/core/test_type.cpp               LABELS "unit;unit_core")
 luisa_compute_add_test(test_stl_containers     unit/core/test_stl_containers.cpp     LABELS "unit;unit_core")
 foreach (_map_rejection IN ITEMS mutable const)
@@ -501,27 +507,36 @@ target_include_directories(test_command_reorder_ranges PRIVATE ../backends/commo
 # (`DStorageStreamType`, `DStorageStreamOption::type`, the conservative
 # `DStorageCapabilities::supports_download` default): no device is created,
 # so it runs in every configuration.
-luisa_compute_add_test(test_dstorage_stream_option unit/ext/test_dstorage_stream_option.cpp LABELS "unit;unit_ext")
+luisa_compute_add_test(test_dstorage_stream_option unit/runtime/test_dstorage_stream_option.cpp LABELS "unit;unit_runtime")
 # Host-only contract test for the download-phase public API slice (appended
 # stream/file/host options, the shared file-growth control block, append
 # receipts, write command/descriptor semantics, device views): no device,
 # no driver and no file.
-luisa_compute_add_test(test_dstorage_public_api unit/ext/test_dstorage_public_api.cpp LABELS "unit;unit_ext")
+luisa_compute_add_test(test_dstorage_public_api unit/runtime/test_dstorage_public_api.cpp LABELS "unit;unit_runtime")
 # Host-only contract test for the write command/validation phase (appended write
 # UUIDs, checked size/layout planning, fixed/grow/append destinations, the
 # ordered-versus-unordered overlap policy, the write batch representation): no
 # device, driver or file.
-luisa_compute_add_test(test_dstorage_write_plan unit/ext/test_dstorage_write_plan.cpp LABELS "unit;unit_ext")
+luisa_compute_add_test(test_dstorage_write_plan unit/runtime/test_dstorage_write_plan.cpp LABELS "unit;unit_runtime")
+# Host-only regression test for the `DStorageStream::Delegate` contract: a pending
+# request/callback must be *committed* before a `synchronize()` or an explicit
+# `DStorageCommandListCommit`, in record order.  Mock device, no GPU/driver/file.
+luisa_compute_add_test(test_dstorage_stream_delegate unit/runtime/test_dstorage_stream_delegate.cpp LABELS "unit;unit_runtime")
+# Host-only unit test for the shared CPU GDeflate 1.0 codec (checked bounds,
+# round trips, reusable GDeflateEncoder scratch stability, malformed inputs).
+luisa_compute_add_test(test_dstorage_gdeflate_cpu unit/runtime/test_dstorage_gdeflate_cpu.cpp LABELS "unit;unit_runtime")
+target_sources(test_dstorage_gdeflate_cpu PRIVATE ../backends/common/dstorage_gdeflate_cpu.cpp)
+target_include_directories(test_dstorage_gdeflate_cpu PRIVATE ../backends/common)
 # A/B benchmark for the vk/dx command-reordering pass (needs a GPU device, so it
 # is not CTest-registered): benchmark_command_reorder <dx|vk> [dispatches] [threads] [iters] [rounds]
 luisa_compute_add_test(benchmark_command_reorder benchmark/benchmark_command_reorder.cpp)
-# Transfer benchmark for the DStorageExt extension.  Upload: the historical ten patterns
+# Transfer benchmark for direct storage.  Upload: the historical ten patterns
 # (large/small fragments, ordered/unordered, disk/host -> GPU) whose archived pre-06 CSVs
 # stay comparable; download: opt-in device -> file/host workloads (--direction download|both),
 # including fixed views, positioned growth, appends with receipts, and the
 # backend-owned/raw host destinations.  Usage:
 #   benchmark_dstorage <cuda|dx|vk> [--rounds N] [--warmup N] [--large-mb N] [--staging-mb N]
-#       [--direction upload|download|both] [--upload-mode legacy|host-staged]
+#       [--direction upload|download|both] [--upload-mode auto|host-staged|native]
 #       [--download-file-io auto|host-staged] [--download-guard-mb N] [--no-verify]
 #       [--machine LABEL --driver LABEL --filesystem LABEL --route-label LABEL] [--csv PATH]
 # A default run writes the historical 15-column CSV; download runs (and labelled runs) append
@@ -1577,6 +1592,8 @@ luisa_compute_add_test(test_ast_json_serde      unit/ast/test_ast_json_serde.cpp
         LABELS "unit;unit_ast")
 luisa_compute_add_test(test_switch_case_group unit/dsl/test_switch_case_group.cpp
         LABELS "unit;unit_ast;unit_xir;unit_dsl")
+luisa_compute_add_test(test_minimal_coro unit/dsl/test_minimal_coro.cpp
+        LABELS "unit;unit_dsl")
 luisa_compute_add_test(test_xir_restructure_shared_switch unit/xir/test_xir_restructure_shared_switch.cpp
         LABELS "unit;unit_xir")
 if (LUISA_COMPUTE_ENABLE_REMOTE)
@@ -2632,5 +2649,57 @@ if (WIN32)
     # End-to-end DSL companion of the RayQuery PSO repro (takes a backend arg).
     if (LUISA_COMPUTE_ENABLE_DX)
         luisa_compute_add_test(test_repro_nv_rayquery_dsl repro/test_repro_nv_rayquery_dsl.cpp)
+    endif ()
+endif ()
+
+# --- Multi-tier shader ALU cost model ---------------------------------------
+if (TARGET luisa-compute-shader-cost)
+    luisa_compute_add_test(test_codegen_cost_model unit/ext/test_codegen_cost_model.cpp
+            LABELS "unit;unit_ext")
+    target_link_libraries(test_codegen_cost_model PRIVATE
+            luisa-compute-shader-cost
+            luisa-compute-dsl
+            luisa-compute-runtime
+            luisa-compute-shader-abi
+            luisa-compute-xir)
+    if (TARGET luisa-compute-dxil-codegen AND TARGET luisa-compute-ext-dxil-builder)
+        target_link_libraries(test_codegen_cost_model PRIVATE
+                luisa-compute-dxil-codegen
+                luisa-compute-ext-dxil-builder)
+        target_compile_definitions(test_codegen_cost_model PRIVATE LUISA_COST_TEST_HAS_DXIL=1)
+        if (MSVC)
+            target_compile_options(test_codegen_cost_model PRIVATE /bigobj)
+        endif ()
+    endif ()
+    if (TARGET luisa-compute-spirv)
+        target_link_libraries(test_codegen_cost_model PRIVATE luisa-compute-spirv)
+        target_compile_definitions(test_codegen_cost_model PRIVATE LUISA_COST_TEST_HAS_SPIRV=1)
+    endif ()
+endif ()
+luisa_compute_add_test(test_shader_cost_model unit/runtime/test_shader_cost_model.cpp
+        LABELS "unit;unit_runtime")
+target_link_libraries(test_shader_cost_model PRIVATE
+        luisa-compute-dsl
+        luisa-compute-runtime)
+
+# Agent-facing multi-backend cost harness + 5 automated oracles.
+if (TARGET luisa-compute-shader-cost)
+    luisa_compute_add_test(codegen_cost_harness benchmark/codegen_cost_harness.cpp)
+    target_link_libraries(codegen_cost_harness PRIVATE
+            luisa-compute-shader-cost
+            luisa-compute-dsl
+            luisa-compute-runtime)
+    if (TARGET luisa-compute-dxil-codegen AND TARGET luisa-compute-ext-dxil-builder)
+        target_link_libraries(codegen_cost_harness PRIVATE
+                luisa-compute-dxil-codegen
+                luisa-compute-ext-dxil-builder)
+        target_compile_definitions(codegen_cost_harness PRIVATE LUISA_COST_HARNESS_HAS_DXIL=1)
+        if (MSVC)
+            target_compile_options(codegen_cost_harness PRIVATE /bigobj)
+        endif ()
+    endif ()
+    if (TARGET luisa-compute-spirv)
+        target_link_libraries(codegen_cost_harness PRIVATE luisa-compute-spirv)
+        target_compile_definitions(codegen_cost_harness PRIVATE LUISA_COST_HARNESS_HAS_SPIRV=1)
     endif ()
 endif ()

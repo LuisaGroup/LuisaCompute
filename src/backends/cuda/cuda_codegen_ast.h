@@ -112,7 +112,11 @@ private:
     // published back to the caller by a single struct assignment.
     void _emit_variable_decl(Function f, Variable v, bool force_const,
                              bool resource_member = false) noexcept;
-    void _emit_type_name(const Type *type, bool hack_float_to_int = false) noexcept;
+    // `with_prefix == false` drops the leading "lc_" of a scalar/builtin name so
+// that callers can build derived identifiers (for example "float2" out of
+// "lc_float2" for the device-side `lc_make_<T>` conversion helpers).
+    void _emit_type_name(const Type *type, bool hack_float_to_int = false,
+                         bool with_prefix = true) noexcept;
     void _emit_function(Function f) noexcept;
     void _emit_variable_name(Variable v) noexcept;
     void _emit_indent() noexcept;

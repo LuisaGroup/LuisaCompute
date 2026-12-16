@@ -231,14 +231,15 @@ struct TextureDescriptorRoles {
     }
 
     auto has_uniform_argument = false;
-    auto has_buffer_argument = false;
-    auto has_any_buffer_metadata = false;
+    auto has_any_resource_metadata = false;
     for (auto argument : request.arguments) {
         has_uniform_argument |= !is_runtime_resource_tag(argument.tag);
-        has_buffer_argument |= argument.tag == Type::Tag::BUFFER;
-        has_any_buffer_metadata |= argument.has_buffer_metadata();
-        if (is_native && argument.tag == Type::Tag::BUFFER &&
-            !argument.has_buffer_metadata()) {
+        has_any_resource_metadata |= argument.has_resource_metadata();
+        if (is_native &&
+            ((argument.tag == Type::Tag::BUFFER &&
+              !argument.has_buffer_metadata()) ||
+             (argument.tag == Type::Tag::TEXTURE &&
+              !argument.has_texture_metadata()))) {
             return fail(
                 ShaderInterfaceError::DIALECT_ARGUMENT_TRAILER_MISMATCH);
         }
@@ -268,7 +269,7 @@ struct TextureDescriptorRoles {
         }
     }
     if ((is_native && request.validation_count != 0u) ||
-        (!is_native && has_any_buffer_metadata)) {
+        (!is_native && has_any_resource_metadata)) {
         return fail(
             ShaderInterfaceError::DIALECT_ARGUMENT_TRAILER_MISMATCH);
     }
@@ -388,7 +389,7 @@ struct TextureDescriptorRoles {
         return fail(ShaderInterfaceError::LOCAL_BINDING_COUNT_MISMATCH);
     }
     auto argument_buffer_required =
-        has_uniform_argument || (is_native && has_buffer_argument) ||
+        has_uniform_argument || (is_native && has_any_resource_metadata) ||
         (dialect == ShaderCodegenDialect::HLSL_SPIRV &&
          request.validation_count != 0u);
     if (argument_buffer_required && !has_argument_buffer) {

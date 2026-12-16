@@ -1,13 +1,14 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
-
 #include <dxil_builder/dxil_builder.h>
 
 #include <luisa/core/basic_types.h>
 #include <luisa/core/stl/optional.h>
 #include <luisa/core/stl/string.h>
 #include <luisa/runtime/rhi/resource.h>
+#include "../../shader_cost/shader_cost_types.h"
 
 // Native XIR -> DXIL target contract.
 //
@@ -22,7 +23,7 @@ namespace lc::dxil {
 // persisted in every produced artifact and participates in the native cache
 // identity, so a plan/target built for another codegen contract is rejected
 // instead of being reinterpreted (plans 05 §6.1 and 05 §7).
-constexpr uint32_t kDxilCodegenAbiVersion = 1u;
+constexpr uint32_t kDxilCodegenAbiVersion = 2u;
 
 // Target capabilities a kernel may require from the selected device. This is a
 // *requirement* mask: codegen only sets a bit that the emitted DXIL really
@@ -110,6 +111,9 @@ struct DxilTarget {
     uint32_t validator_minor{7u};
     // Version of the codegen policy this snapshot was built for.
     uint32_t policy_version{kDxilCodegenAbiVersion};
+    // Cost-model architecture profile derived from the adapter (not hashed
+    // into the emitted DXIL cache identity; reporting metadata only).
+    lc::cost::TargetArchProfile profile{lc::cost::TargetArchProfile::GenericGPU};
 
     // True when the snapshot is internally consistent: a valid compute shader
     // model >= cs_6_0, an ordered model interval, valid wave lane bounds, a
@@ -167,5 +171,24 @@ struct DxilTarget {
 // `LUISA_DX_PROFILE_COMPILATION=1` fills `DxilResult::timings` with native
 // phase, validation, cache and PSO timings.
 [[nodiscard]] bool is_compilation_profiling_enabled() noexcept;
+
+// Instruction-count threshold above which a shader is a megakernel: from
+// `OptLevel::O2` on, such a shader disables generic loop unrolling and caps the
+// aggressive fixed-point budget, so a large dispatch does not turn a bounded
+// compile into an unbounded one.
+//
+// `LUISA_DX_DISABLE_FAST_OPT=1` removes the fast path (the threshold becomes
+// unreachable, i.e. every shader is compiled with the full pipeline);
+// `LUISA_DX_FAST_OPT_THRESHOLD=<n>` overrides the instruction count. Both are
+// part of the native cache identity (see `compute_cache_policy_hash`), so
+// changing either one invalidates previously cached containers cleanly.
+[[nodiscard]] size_t resolve_dxil_large_shader_threshold() noexcept;
+
+// `LUISA_DXIL_RES_MAY_ALIAS=1` forces the conservative aliasing model on every
+// kernel. Without it the plan only reports aliasing when the kernel itself
+// demands it (a volatile access or a printer UAV), matching DXC's
+// `-default-linkage`/`ResMayAlias=false` default so the O2+ hoisting passes stay
+// enabled.
+[[nodiscard]] bool is_dxil_res_may_alias_forced() noexcept;
 
 }// namespace lc::dxil

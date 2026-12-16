@@ -70,7 +70,7 @@ struct DxilUniformPlan {
     }
 };
 
-// One trailer word per buffer, bindless-array, acceleration-structure and
+// One trailer word per buffer, direct-texture, bindless-array, acceleration-structure and
 // indirect-dispatch-buffer argument, in AST argument order - exactly the traversal
 // the DX runtime performs when it appends `pending_validations` after the uniform
 // payload.
@@ -86,6 +86,10 @@ struct DxilUniformPlan {
 // such a query still needs the complete trailer, because the host encoder has one
 // single switch (`validation_count != 0`) for it.
 [[nodiscard]] bool module_has_direct_size_query(const xir::Module *module) noexcept;
+
+// Direct gradient sampling needs the bound view's base mip so derivatives can
+// be scaled by 2^base before the hardware computes its view-relative LOD.
+[[nodiscard]] bool module_has_direct_texture_gradient(const xir::Module *module) noexcept;
 
 // True when any reachable instruction writes a GPU-authored indirect dispatch
 // record or its count. Such a shader reads the dispatch-buffer *slot capacity* from

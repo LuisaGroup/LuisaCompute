@@ -235,6 +235,7 @@ after_build(function(target)
 end)
 add_files("*.cpp")
 add_files("../common/default_binary_io.cpp")
+add_files("../common/embree_accel_archive.cpp")
 add_files(
     "../common/llvm_native_math.cpp",
     "../common/llvm_native_math_atan2.cpp",

@@ -47,10 +47,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
+#include <yyjson.h>
 #include <luisa/core/binary_io.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
@@ -71,6 +75,7 @@
 #include <spirv-tools/libspirv.hpp>
 #include <spirv/unified1/spirv.hpp11>
 
+#include "spirv_codegen/cost_model.h"
 #include "spirv_codegen/entry.h"
 #endif
 
@@ -99,6 +104,7 @@ struct Options {
     uint32_t batch{20u};
     uint32_t warmup{10u};
     luisa::string json_path;
+    luisa::string stats_dir;
     bool skip_static{false};
     bool verify_only{false};
 };
@@ -109,7 +115,7 @@ void print_usage(const char *exe) noexcept {
         "usage: %s <backend> [--case ALL|BM-1|BM-2a|BM-2b|BM-3a|BM-3b|BM-4a|BM-4b|"
         "BM-5a|BM-5b|BM-6|BM-7a|BM-7b]\n"
         "       [--samples N] [--batch N] [--warmup N] [--json <path>] "
-        "[--skip-static] [--verify-only]\n"
+        "[--stats-dir <dir>] [--skip-static] [--verify-only]\n"
         "\n"
         "  <backend>      vk, dx or cuda\n"
         "  --case NAME    run a single benchmark case (default: ALL)\n"
@@ -118,6 +124,7 @@ void print_usage(const char *exe) noexcept {
         "(default: 20)\n"
         "  --warmup N     warmup dispatches per case (default: 10)\n"
         "  --json PATH    write a JSON report of every case\n"
+        "  --stats-dir DIR emit ShaderOption::stats_file_path reports per case\n"
         "  --skip-static  skip the static SPIR-V opcode census / validation\n"
         "  --verify-only  only run the correctness oracles, no timing\n",
         exe);
@@ -159,6 +166,13 @@ void print_usage(const char *exe) noexcept {
                 return false;
             }
             options.json_path = luisa::string{value};
+        } else if (argument == "--stats-dir") {
+            auto value = take_value();
+            if (value == nullptr) {
+                std::fprintf(stderr, "--stats-dir requires a directory\n");
+                return false;
+            }
+            options.stats_dir = luisa::string{value};
         } else if (argument == "--skip-static") {
             options.skip_static = true;
         } else if (argument == "--verify-only") {
@@ -330,6 +344,15 @@ struct SpvCounts {
     uint64_t nonwritable{0u};
     uint64_t aliased{0u};
     uint64_t no_contraction{0u};
+    uint64_t cost_total_instructions{0u};
+    double cost_static_alu_cycles{0.0};
+    double cost_dynamic_alu_cycles{0.0};
+    uint32_t cost_peak_live_regs_32b{0u};
+    uint32_t cost_peak_loop_live_regs_32b{0u};
+    uint32_t cost_constant_foldable_ops{0u};
+    uint32_t cost_dead_pure_instructions{0u};
+    uint32_t cost_uncontracted_fma_candidates{0u};
+    uint32_t cost_unintended_libdevice_calls{0u};
 
     void accumulate(const SpvCounts &other) noexcept {
         words += other.words;
@@ -348,6 +371,15 @@ struct SpvCounts {
         nonwritable += other.nonwritable;
         aliased += other.aliased;
         no_contraction += other.no_contraction;
+        cost_total_instructions += other.cost_total_instructions;
+        cost_static_alu_cycles += other.cost_static_alu_cycles;
+        cost_dynamic_alu_cycles += other.cost_dynamic_alu_cycles;
+        cost_peak_live_regs_32b += other.cost_peak_live_regs_32b;
+        cost_peak_loop_live_regs_32b += other.cost_peak_loop_live_regs_32b;
+        cost_constant_foldable_ops += other.cost_constant_foldable_ops;
+        cost_dead_pure_instructions += other.cost_dead_pure_instructions;
+        cost_uncontracted_fma_candidates += other.cost_uncontracted_fma_candidates;
+        cost_unintended_libdevice_calls += other.cost_unintended_libdevice_calls;
     }
 };
 
@@ -470,6 +502,22 @@ void count_spirv_opcodes(const std::vector<uint32_t> &binary,
         return false;
     }
     count_spirv_opcodes(result.spv_bin, counts);
+    lc::spirv::SpirvCostAnalyzeOptions cost_options;
+    cost_options.profile = lc::cost::TargetArchProfile::GenericGPU;
+    cost_options.enable_fast_math = option.enable_fast_math;
+    cost_options.stage_name = "spirv_static";
+    auto cost = lc::spirv::analyze_spirv_cost(
+        luisa::span<const uint32_t>{result.spv_bin.data(), result.spv_bin.size()},
+        cost_options);
+    counts.cost_total_instructions += cost.total_instructions;
+    counts.cost_static_alu_cycles += cost.alu.static_alu_cycles;
+    counts.cost_dynamic_alu_cycles += cost.alu.dynamic_alu_cycles;
+    counts.cost_peak_live_regs_32b += cost.pressure.peak_live_regs_32b;
+    counts.cost_peak_loop_live_regs_32b += cost.pressure.peak_loop_live_regs_32b;
+    counts.cost_constant_foldable_ops += cost.defects.constant_foldable_ops;
+    counts.cost_dead_pure_instructions += cost.defects.dead_pure_instructions;
+    counts.cost_uncontracted_fma_candidates += cost.defects.uncontracted_fma_candidates;
+    counts.cost_unintended_libdevice_calls += cost.defects.unintended_libdevice_calls;
     return true;
 }
 
@@ -489,6 +537,12 @@ struct CaseResult {
     std::string unit{"-"};
     bool static_done{false};
     SpvCounts spv;
+    bool cost_stats_loaded{false};
+    double static_alu_cycles{0.0};
+    double dynamic_alu_cycles{0.0};
+    uint32_t peak_live_regs_32b{0u};
+    uint32_t physical_vgprs{0u};
+    uint64_t spill_bytes{0u};
 
     void fail(std::string reason) noexcept {
         ok = false;
@@ -633,6 +687,25 @@ struct BenchContext {
     return context.has_static_inspection && !context.options.skip_static;
 }
 
+[[nodiscard]] luisa::string cost_stats_path(const Options &options,
+                                            std::string_view case_name) noexcept {
+    if (options.stats_dir.empty()) { return {}; }
+    std::string path{options.stats_dir.c_str()};
+    path += "/";
+    path += options.backend.c_str();
+    path += "_";
+    path += std::string{case_name};
+    path += ".json";
+    return luisa::string{path.c_str()};
+}
+
+[[nodiscard]] ShaderOption shader_option_with_cost_stats(
+    const Options &options, std::string_view case_name,
+    ShaderOption option = {}) noexcept {
+    option.stats_file_path = cost_stats_path(options, case_name);
+    return option;
+}
+
 // Appends the reason the static census did not run. Idempotent: cases that
 // evaluate more than one configuration (BM-7a compiles two optimization levels)
 // must not repeat the same explanation.
@@ -739,7 +812,8 @@ void run_bm1(BenchContext &context, CaseResult &result) {
            << scales.copy_from(luisa::span{host_scales})
            << synchronize();
 
-    auto shader = device.compile(kernel);
+    auto shader = device.compile(
+        kernel, shader_option_with_cost_stats(context.options, "BM-1"));
 
     // --- verification -----------------------------------------------------
     std::vector<float> host_out(bm1_n);
@@ -853,7 +927,8 @@ void run_bm2a(BenchContext &context, CaseResult &result) {
            << flags.copy_from(luisa::span{host_flags})
            << synchronize();
 
-    auto shader = device.compile(kernel);
+    auto shader = device.compile(
+        kernel, shader_option_with_cost_stats(context.options, "BM-2a"));
 
     std::vector<float> host_out(bm2a_n);
     stream << shader(a, b, flags, out, bm2a_w, bm2a_h).dispatch(bm2a_w, bm2a_h)
@@ -950,7 +1025,8 @@ void run_bm2b(BenchContext &context, CaseResult &result) {
            << flags.copy_from(luisa::span{host_flags})
            << synchronize();
 
-    auto shader = device.compile(kernel);
+    auto shader = device.compile(
+        kernel, shader_option_with_cost_stats(context.options, "BM-2b"));
 
     // The two kernel parameters are bound to the very same buffer.
     auto enqueue = [&] {
@@ -1109,7 +1185,8 @@ void run_bm3a(BenchContext &context, CaseResult &result) {
            << b.copy_from(luisa::span{host_b})
            << synchronize();
 
-    auto shader = device.compile(kernel);
+    auto shader = device.compile(
+        kernel, shader_option_with_cost_stats(context.options, "BM-3a"));
     // `dispatch` takes the total thread count: one thread per 4x4 micro-tile.
     auto threads = bm3a_m / bm3a_micro;
     auto enqueue = [&] { stream << shader(a, b, c).dispatch(threads, threads); };
@@ -1249,7 +1326,8 @@ void run_bm3b(BenchContext &context, CaseResult &result) {
 
     stream << particles.copy_from(luisa::span{host_particles}) << synchronize();
 
-    auto shader = device.compile(kernel);
+    auto shader = device.compile(
+        kernel, shader_option_with_cost_stats(context.options, "BM-3b"));
     auto enqueue = [&] {
         stream << shader(particles, out, bm3b_w, bm3b_h).dispatch(bm3b_w, bm3b_h);
     };
@@ -1432,7 +1510,8 @@ void run_bm4a(BenchContext &context, CaseResult &result) {
 
     stream << in.copy_from(luisa::span{host_in}) << synchronize();
 
-    auto shader = device.compile(kernel);
+    auto shader = device.compile(
+        kernel, shader_option_with_cost_stats(context.options, "BM-4a"));
     auto enqueue = [&] { stream << shader(in, out).dispatch(bm4a_n); };
     enqueue();
 
@@ -1556,7 +1635,9 @@ void run_bm4b(BenchContext &context, CaseResult &result) {
         Clock clock;
         clock.tic();
         for (auto &entry : entries) {
-            shaders.emplace_back(device.compile(entry.kernel));
+            shaders.emplace_back(device.compile(
+                  entry.kernel,
+                  shader_option_with_cost_stats(context.options, "BM-4b")));
         }
         auto elapsed = clock.toc();
         round_ms.emplace_back(elapsed);
@@ -1653,7 +1734,8 @@ void run_bm5a(BenchContext &context, CaseResult &result) {
     };
 
     stream << in.copy_from(luisa::span{host_in}) << synchronize();
-    auto shader = device.compile(kernel);
+    auto shader = device.compile(
+        kernel, shader_option_with_cost_stats(context.options, "BM-5a"));
     auto enqueue = [&] {
         stream << shader(in, out, bm5a_dim).dispatch(bm5a_dim, bm5a_dim);
     };
@@ -1839,7 +1921,9 @@ void run_bm5b(BenchContext &context, CaseResult &result) {
 
     // Strict-math oracle: fast math must be off.
     auto shader = device.compile(
-        kernel, ShaderOption{.enable_fast_math = false});
+        kernel, shader_option_with_cost_stats(
+            context.options, "BM-5b",
+            ShaderOption{.enable_fast_math = false}));
     auto enqueue = [&] {
         stream << shader(in_float, in_uint, out_float, out_uint)
                       .dispatch(bm5b_n);
@@ -1996,7 +2080,8 @@ void run_bm6(BenchContext &context, CaseResult &result) {
            << extra.copy_from(luisa::span{host_extra})
            << synchronize();
 
-    auto shader = device.compile(kernel);
+    auto shader = device.compile(
+        kernel, shader_option_with_cost_stats(context.options, "BM-6"));
     auto enqueue = [&] { stream << shader(in, out, extra).dispatch(bm6_n); };
     enqueue();
 
@@ -2182,7 +2267,9 @@ void run_bm7a(BenchContext &context, CaseResult &result) {
         // stores, so a warm entry would hide the level change.
         context.io.clear_shader_cache();
         auto shader = device.compile(
-            kernel, ShaderOption{.enable_cache = false});
+            kernel, shader_option_with_cost_stats(
+                context.options, "BM-7a",
+                ShaderOption{.enable_cache = false}));
         stream << shader(table, keys, out).dispatch(bm7a_n) << synchronize();
         std::vector<uint32_t> host_out(bm7a_n);
         stream << out.copy_to(luisa::span{host_out}) << synchronize();
@@ -2312,7 +2399,9 @@ void run_bm7b(BenchContext &context, CaseResult &result) {
     stream << buffer.copy_from(luisa::span{host_initial}) << synchronize();
 
     // --- Case 1 -----------------------------------------------------------
-    auto read_only_shader = device.compile(read_only_kernel);
+    auto read_only_shader = device.compile(
+        read_only_kernel,
+        shader_option_with_cost_stats(context.options, "BM-7b"));
     auto enqueue_case1 = [&] {
         stream << read_only_shader(buffer, out).dispatch(bm7b_n);
     };
@@ -2350,7 +2439,9 @@ void run_bm7b(BenchContext &context, CaseResult &result) {
     // --- Case 2: ro_buf aliases the written rw_buf ------------------------
     // Reset the buffer first so the check is a genuine "store then reload".
     stream << buffer.copy_from(luisa::span{host_initial}) << synchronize();
-    auto aliased_shader = device.compile(aliased_kernel);
+    auto aliased_shader = device.compile(
+        aliased_kernel,
+        shader_option_with_cost_stats(context.options, "BM-7b"));
     auto enqueue_case2 = [&] {
         // The same device buffer is bound to both parameters.
         stream << aliased_shader(buffer, buffer, out).dispatch(bm7b_n);
@@ -2480,6 +2571,7 @@ void print_table(const std::vector<CaseResult> &results) noexcept {
                     static_cast<unsigned long long>(spv.nonwritable),
                     static_cast<unsigned long long>(spv.aliased),
                     static_cast<unsigned long long>(spv.no_contraction));
+
     }
     std::printf("\n");
     for (auto &result : results) {
@@ -2516,6 +2608,58 @@ void print_table(const std::vector<CaseResult> &results) noexcept {
         }
     }
     return escaped;
+}
+
+void load_cost_stats_summary(const Options &options, CaseResult &result) noexcept {
+    if (options.stats_dir.empty()) { return; }
+    auto path = cost_stats_path(options, result.name);
+    std::ifstream input{std::filesystem::path{path.c_str()}, std::ios::binary};
+    if (!input.is_open()) { return; }
+    input.seekg(0, std::ios::end);
+    auto end = input.tellg();
+    if (end <= 0) { return; }
+    input.seekg(0, std::ios::beg);
+    std::string bytes(static_cast<size_t>(end), '\0');
+    input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (!input) { return; }
+    auto *doc = yyjson_read(bytes.data(), bytes.size(), YYJSON_READ_NOFLAG);
+    if (doc == nullptr) { return; }
+    auto *root = yyjson_doc_get_root(doc);
+    auto *stages = root == nullptr ? nullptr : yyjson_obj_get(root, "stages");
+    if (stages != nullptr && yyjson_is_arr(stages) && yyjson_arr_size(stages) > 0u) {
+        auto *stage = yyjson_arr_get(stages, yyjson_arr_size(stages) - 1u);
+        auto *alu = yyjson_obj_get(stage, "alu");
+        auto *pressure = yyjson_obj_get(stage, "pressure");
+        if (alu != nullptr) {
+            auto *sv = yyjson_obj_get(alu, "static_alu_cycles");
+            auto *dv = yyjson_obj_get(alu, "dynamic_alu_cycles");
+            if (sv != nullptr && yyjson_is_num(sv)) { result.static_alu_cycles = yyjson_get_num(sv); }
+            if (dv != nullptr && yyjson_is_num(dv)) { result.dynamic_alu_cycles = yyjson_get_num(dv); }
+        }
+        if (pressure != nullptr) {
+            auto *pv = yyjson_obj_get(pressure, "peak_live_regs_32b");
+            if (pv != nullptr && yyjson_is_uint(pv)) {
+                result.peak_live_regs_32b = static_cast<uint32_t>(yyjson_get_uint(pv));
+            }
+        }
+    }
+    auto *hw = yyjson_obj_get(root, "hw_isa");
+    if (hw != nullptr) {
+        auto *vgpr = yyjson_obj_get(hw, "physical_vgprs");
+        auto *sl = yyjson_obj_get(hw, "spill_load_bytes");
+        auto *ss = yyjson_obj_get(hw, "spill_store_bytes");
+        if (vgpr != nullptr && yyjson_is_uint(vgpr)) {
+            result.physical_vgprs = static_cast<uint32_t>(yyjson_get_uint(vgpr));
+        }
+        if (sl != nullptr && yyjson_is_uint(sl)) {
+            result.spill_bytes += yyjson_get_uint(sl);
+        }
+        if (ss != nullptr && yyjson_is_uint(ss)) {
+            result.spill_bytes += yyjson_get_uint(ss);
+        }
+    }
+    result.cost_stats_loaded = true;
+    yyjson_doc_free(doc);
 }
 
 [[nodiscard]] bool write_json_report(const Options &options,
@@ -2568,6 +2712,18 @@ void print_table(const std::vector<CaseResult> &results) noexcept {
         std::fprintf(file, "      \"throughput\": %.6f,\n", result.throughput);
         std::fprintf(file, "      \"throughput_unit\": \"%s\",\n",
                      json_escape(result.unit).c_str());
+        std::fprintf(file, "      \"cost_stats_loaded\": %s,\n",
+                     result.cost_stats_loaded ? "true" : "false");
+        std::fprintf(file, "      \"static_alu_cycles\": %.6f,\n",
+                     result.static_alu_cycles);
+        std::fprintf(file, "      \"dynamic_alu_cycles\": %.6f,\n",
+                     result.dynamic_alu_cycles);
+        std::fprintf(file, "      \"peak_live_regs_32b\": %u,\n",
+                     result.peak_live_regs_32b);
+        std::fprintf(file, "      \"physical_vgprs\": %u,\n",
+                     result.physical_vgprs);
+        std::fprintf(file, "      \"spill_bytes\": %llu,\n",
+                     static_cast<unsigned long long>(result.spill_bytes));
         std::fprintf(file, "      \"note\": \"%s\",\n",
                      json_escape(result.note).c_str());
         std::fprintf(file, "      \"static\": {\n");
@@ -2605,8 +2761,26 @@ void print_table(const std::vector<CaseResult> &results) noexcept {
                      static_cast<unsigned long long>(spv.nonwritable));
         std::fprintf(file, "        \"op_aliased\": %llu,\n",
                      static_cast<unsigned long long>(spv.aliased));
-        std::fprintf(file, "        \"op_no_contraction\": %llu\n",
+        std::fprintf(file, "        \"op_no_contraction\": %llu,\n",
                      static_cast<unsigned long long>(spv.no_contraction));
+        std::fprintf(file, "        \"cost_total_instructions\": %llu,\n",
+                     static_cast<unsigned long long>(spv.cost_total_instructions));
+        std::fprintf(file, "        \"cost_static_alu_cycles\": %.6f,\n",
+                     spv.cost_static_alu_cycles);
+        std::fprintf(file, "        \"cost_dynamic_alu_cycles\": %.6f,\n",
+                     spv.cost_dynamic_alu_cycles);
+        std::fprintf(file, "        \"cost_peak_live_regs_32b\": %u,\n",
+                     spv.cost_peak_live_regs_32b);
+        std::fprintf(file, "        \"cost_peak_loop_live_regs_32b\": %u,\n",
+                     spv.cost_peak_loop_live_regs_32b);
+        std::fprintf(file, "        \"cost_constant_foldable_ops\": %u,\n",
+                     spv.cost_constant_foldable_ops);
+        std::fprintf(file, "        \"cost_dead_pure_instructions\": %u,\n",
+                     spv.cost_dead_pure_instructions);
+        std::fprintf(file, "        \"cost_uncontracted_fma_candidates\": %u,\n",
+                     spv.cost_uncontracted_fma_candidates);
+        std::fprintf(file, "        \"cost_unintended_libdevice_calls\": %u\n",
+                     spv.cost_unintended_libdevice_calls);
         std::fprintf(file, "      }\n");
         std::fprintf(file, "    }%s\n", i + 1u == results.size() ? "" : ",");
     }
@@ -2620,6 +2794,16 @@ void print_table(const std::vector<CaseResult> &results) noexcept {
 int main(int argc, char *argv[]) {
     Options options;
     if (!parse_options(argc, argv, options)) { return 2; }
+    if (!options.stats_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(
+            std::filesystem::path{options.stats_dir.c_str()}, ec);
+        if (ec) {
+            std::fprintf(stderr, "could not create --stats-dir '%s': %s\n",
+                         options.stats_dir.c_str(), ec.message().c_str());
+            return 2;
+        }
+    }
     if (!case_filter_is_known(options)) {
         std::fprintf(stderr, "unknown --case '%s'\n", options.case_filter.c_str());
         print_usage(argv[0]);
@@ -2710,6 +2894,7 @@ int main(int argc, char *argv[]) {
         result.name = entry.name;
         std::fprintf(stderr, "  running %-7s ...\n", entry.name);
         entry.run(bench, result);
+        load_cost_stats_summary(options, result);
         std::fprintf(stderr, "  %-7s %s%s%s\n", entry.name,
                      result.ok ? "ok" : "FAILED",
                      result.note.empty() ? "" : " - ",

@@ -69,8 +69,9 @@ set(LUISA_COMPUTE_XIR_SOURCES
         translators/xir2text.cpp
 
         # passes
-        passes/early_cse.cpp
-        passes/helpers.cpp
+          passes/early_cse.cpp
+          passes/cost_model.cpp
+          passes/helpers.cpp
         passes/dce.cpp
         passes/uniformity_analysis.cpp
         passes/dom_tree.cpp

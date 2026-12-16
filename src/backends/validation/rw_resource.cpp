@@ -1,5 +1,6 @@
 #include "rw_resource.h"
 #include "stream.h"
+#include "event.h"
 #include <luisa/core/basic_traits.h>
 #include <luisa/core/logging.h>
 namespace lc::validation {
@@ -85,6 +86,21 @@ void RWResource::dispose(uint64_t handle) {
     if (iter != res_map.map.end()) {
         delete iter->second;
         res_map.map.erase(iter);
+    }
+}
+void RWResource::forget_stream(Stream *stream) noexcept {
+    std::lock_guard lck{mtx};
+    for (auto &&[handle, resource] : res_map.map) {
+        static_cast<void>(handle);
+        switch (static_cast<Resource *>(resource)->tag()) {
+            case Tag::STREAM:
+                static_cast<Stream *>(resource)->erase_waiter(stream);
+                break;
+            case Tag::EVENT:
+                static_cast<Event *>(resource)->signaled.erase(stream);
+                break;
+            default: break;
+        }
     }
 }
 void RWResource::retire_stream(uint64_t stream_handle) noexcept {

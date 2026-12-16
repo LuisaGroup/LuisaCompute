@@ -10,8 +10,8 @@
 // - the artifacts a batch writes are byte-identical to the ones a serial compile
 //   writes (same names, same sizes, same bytes), which is the cache contract the
 //   phase must preserve
-// - the compatibility HLSL-to-SPIR-V route (a printing kernel) is reported with
-//   `serial_fallback` and still produces a valid shader
+// - when built in, the compatibility HLSL-to-SPIR-V route (native source
+//   injection) is reported with `serial_fallback` and produces a valid shader
 // - `compile_only` requests persist their artifact and create no shader object
 // - ordinary `Device::create_shader` calls from several threads are safe and
 //   ordered: every handle works, and no batch is involved
@@ -508,6 +508,7 @@ static void test_worker_counts_agree() {
     };
 }
 
+#if LUISA_TEST_VK_HAS_DXC_COMPATIBILITY
 static void test_hlsl_route_falls_back_to_serial() {
     "vk_shader_compile_hlsl_route_serial_fallback"_test = [] {
         MemoryBinaryIO binary_io;
@@ -520,26 +521,22 @@ static void test_hlsl_route_falls_back_to_serial() {
         if (ext == nullptr) { return; }
         expect(!ext->capabilities().parallel_hlsl_compatibility_route)
             << "the compatibility HLSL route is documented as serial";
-        // Printing forces the compatibility HLSL-to-SPIR-V route, which this
-        // backend does not prepare on a worker.
-        auto printer_kernel = [](BufferFloat buffer) noexcept {
-            auto x = cast<float>(dispatch_id().x);
-            device_log("value {}", x);
-            buffer.write(dispatch_id().x, x);
-        };
+        // Native source injection still requires the compatibility
+        // HLSL-to-SPIR-V route, which this backend does not prepare on a worker.
         auto normal_kernel = [](BufferFloat buffer) noexcept {
             buffer.write(dispatch_id().x, 1.0f);
         };
-        // The DSL kernels own the ASTs the requests point at.
+        // The DSL kernel owns the AST both requests point at.
         Kernel1D<Buffer<float>> normal{normal_kernel};
-        Kernel1D<Buffer<float>> printer{printer_kernel};
+        ShaderOption compatibility_option;
+        compatibility_option.native_include = "// force the compatibility route\n";
         luisa::vector<VulkanShaderCompileRequest> requests;
         requests.emplace_back(VulkanShaderCompileRequest{
             .option = ShaderOption{},
             .kernel = normal.function()->function()});
         requests.emplace_back(VulkanShaderCompileRequest{
-            .option = ShaderOption{},
-            .kernel = printer.function()->function()});
+            .option = compatibility_option,
+            .kernel = normal.function()->function()});
         CompiledBatch results{device};
         expect(ext->compile_shaders(
                    luisa::span<const VulkanShaderCompileRequest>{requests},
@@ -566,6 +563,7 @@ static void test_hlsl_route_falls_back_to_serial() {
         for (auto i = 0u; i < 4u; i++) { expect(std::abs(host[i] - 1.0f) < 1e-6f); }
     };
 }
+#endif
 
 static void test_compile_only_batch() {
     "vk_shader_compile_compile_only"_test = [] {
@@ -1289,7 +1287,9 @@ int main(int argc, char *argv[]) {
     test_serial_path_is_unchanged();
     test_batch_order_and_results();
     test_worker_counts_agree();
+#if LUISA_TEST_VK_HAS_DXC_COMPATIBILITY
     test_hlsl_route_falls_back_to_serial();
+#endif
     test_compile_only_batch();
     test_concurrent_ordinary_create();
     test_shutdown_with_live_work();

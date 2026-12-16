@@ -9,6 +9,7 @@
 #include <luisa/core/stl/vector.h>
 
 #include <dxil_builder/dxil_config.h>
+#include <dxil_builder/dxil_cost.h>
 
 namespace luisa::dxil {
 
@@ -31,33 +32,24 @@ struct BuildOptions {
     bool strip_reflection{false};
     bool strip_root_signature{false};
     bool run_mem2reg_before_canon{true};
-    uint32_t aggressive_opt_max_iterations{10u};
+    // Fixed-point budget of the O3 aggressive optimizer. 5 is the upstream DXC
+    // default (`DxilAggressiveOptimizeOpts::MaxIterations`), so a megakernel is
+    // not asked to iterate a budget twice as large as the reference compiler.
+    uint32_t aggressive_opt_max_iterations{5u};
+    // When false, the three generic LLVM loop-unroll passes of the pipeline
+    // (Phase A O3 `LoopUnroll`, Phase B-Opt Stage 4 `SimpleLoopUnroll` and
+    // Stage 9 `LoopUnroll`) are skipped. `DxilLoopUnroll` stays unconditional:
+    // it honors explicit `[unroll]` hints and performs DXIL-aware unrolling, so
+    // disabling generic unrolling never drops a hint the shader asked for.
+    bool enable_generic_loop_unroll{true};
     bool disable_gvn_load_pre{false};
     bool no_sink{false};
     bool structurize_loop_exits{true};
     bool enable_aggressive_reassociation{true};
+    bool collect_cost_metrics{false};
+    DxilCostOptions cost_options{};
     luisa::string debug_name{};
     luisa::vector<std::byte> private_data{};
-};
-
-// Severity of a recorded diagnostic message.
-enum class DiagnosticSeverity : uint8_t {
-    Info = 0u,
-    Warning = 1u,
-    Error = 2u,
-};
-
-struct DiagnosticMessage {
-    DiagnosticSeverity severity{DiagnosticSeverity::Error};
-    luisa::string message;
-};
-
-// Diagnostics collected while building, validating or disassembling a shader.
-struct LUISA_DXIL_BUILDER_API Diagnostics {
-    luisa::vector<DiagnosticMessage> messages;
-
-    [[nodiscard]] bool has_errors() const noexcept;
-    [[nodiscard]] luisa::string format_all() const noexcept;
 };
 
 // Result of Builder::build().
@@ -68,6 +60,8 @@ struct LUISA_DXIL_BUILDER_API BuildResult {
     luisa::Hash128 shader_hash{};             // 16-byte HASH part digest (supports .data(), .to_string())
     Diagnostics diagnostics;
     double elapsed_ms{0.0};// measured with luisa::Clock
+    DxilCostMetrics pre_opt_cost{};
+    DxilCostMetrics post_opt_cost{};
     bool succeeded{false};
 
     [[nodiscard]] bool ok() const noexcept { return succeeded && !container_bytes.empty(); }

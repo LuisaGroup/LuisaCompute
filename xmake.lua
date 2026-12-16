@@ -132,6 +132,11 @@ option("lc_sdk_dir", {default = false})
 option("lc_toolchain", {default = false})
 -- Windows runtime library (MT/MD/MTd/MDd)
 option("lc_win_runtime", {default = false})
+-- disable Windows CRT debug assertion/abort dialogs and WER popups, routing diagnostics to stderr
+option("lc_disable_win_message_box", {
+    default = true,
+    description = "Disable Windows CRT/WER message boxes on fatal errors and route diagnostics to stderr.",
+    showmenu = true})
 -- additional optimization flags
 option("lc_optimize", {default = false})
 -- custom LLVM installation path
@@ -176,8 +181,6 @@ option("lc_imgui_use_xrepo", {default = false})
 -- use xmake-repo glfw package instead of bundled
 option("lc_glfw_use_xrepo", {default = false})
 -- use xmake-repo yyjson package instead of bundled
-option("lc_disable_win_message_box", {default = true})
-
 option("lc_yyjson_use_xrepo", {default = false})
 -- Internal project paths stay relative to os.projectdir(). Absolute paths
 -- captured through a junction/subst drive differ from the same checkout's real

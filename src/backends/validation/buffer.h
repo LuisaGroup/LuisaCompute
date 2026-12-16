@@ -24,9 +24,9 @@ public:
                 (_indirect_dispatch_capacity != 0u),
             "Validation indirect-dispatch buffers require a positive capacity.");
     }
-          auto tile_size() const { return _tile_size; }
-      /// Total size in bytes, or 0 when the size is not tracked by the caller.
-      [[nodiscard]] auto size_bytes() const noexcept { return _size_bytes; }
+    auto tile_size() const noexcept { return _tile_size; }
+    /// Total size in bytes, or 0 when the size is not tracked by the caller.
+    [[nodiscard]] auto size_bytes() const noexcept { return _size_bytes; }
     [[nodiscard]] bool is_indirect_dispatch_buffer() const noexcept {
         return _is_indirect_dispatch;
     }

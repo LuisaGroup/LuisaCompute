@@ -9,7 +9,7 @@ using namespace luisa::compute;
 
 class DXHDRExtImpl : public DXHDRExt, public vstd::IOperatorNewBase {
 public:
-    DXHDRExt *ptr;
+    DXHDRExt *ptr{nullptr};
     DXHDRExtImpl(DXHDRExt *ptr) noexcept : ptr(ptr) {}
     SwapchainCreationInfo create_swapchain(
         const DXSwapchainOption &option,

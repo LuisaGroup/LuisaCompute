@@ -519,9 +519,18 @@ int main(int argc, char *argv[]) {
             auto error = luisa::string{};
             expect(validate_dxil_container(result.dxil_container, &error))
                 << error;
-            auto view = luisa::string_view{disassemble(result)};
-            expect(view.find("extractvalue") == luisa::string_view::npos)
-                << "no extractvalue may reach the final DXIL";
+            auto text = disassemble(result);
+            // Only DXIL intrinsic return structs (`%dx.types.*`, e.g. CBufRet from
+            // `dsp_c`) may appear in `extractvalue`; no user aggregate may survive.
+            auto view = luisa::string_view{text};
+            size_t pos = 0u;
+            while ((pos = view.find("extractvalue ", pos)) != luisa::string_view::npos) {
+                auto rest = view.substr(pos + 13u);
+                expect(rest.starts_with("%dx.types."))
+                    << "non-DXIL-struct extractvalue reached final DXIL:\n"
+                    << text;
+                pos += 13u;
+            }
         }
     };
 
@@ -576,6 +585,37 @@ int main(int argc, char *argv[]) {
                                 dialect.diagnostics.front().message);
                 }
             }
+        }
+        // Two distinct, non-volatile UAV arguments do *not* make the block
+        // aliasing: that is DXC's default (`ResMayAlias = false`), and it is what
+        // keeps the O2+ `DxilSimpleGVNHoist`/`GVNHoist` passes scheduled.
+        {
+            Kernel1D plain_pair_kernel = [](BufferFloat out0, BufferFloat out1) noexcept {
+                auto i = dispatch_x();
+                auto v = out0.read(i);
+                out0.write(i, v + 1.0f);
+                out1.write(i, v + 2.0f);
+            };
+            auto plain_ast = plain_pair_kernel.function()->function();
+            auto plain_uniforms = plan_argument_block(plain_ast);
+            expect(plain_uniforms.valid) << plain_uniforms.diagnostic;
+            auto plain_normalized = normalize_ast_to_dxil_xir(
+                plain_ast, ShaderOption{.enable_cache = false},
+                make_default_test_target(5u));
+            expect(plain_normalized.succeeded())
+                << (plain_normalized.diagnostics.empty() ?
+                        luisa::string{} :
+                        plain_normalized.diagnostics.front().message);
+            auto plain_resources = plan_resources(plain_ast, plain_normalized.module.get(),
+                                                 plain_uniforms, make_default_test_target(5u));
+            expect(plain_resources.valid) << plain_resources.diagnostic;
+            auto uav_count = 0u;
+            for (auto &&entry : plain_resources.resources) {
+                if (entry.kind == DxilResourceKind::BufferUAV) { ++uav_count; }
+            }
+            expect(uav_count == 2u) << "the kernel must bind two buffer UAVs";
+            expect(!plain_resources.resources_may_alias)
+                << "distinct non-volatile UAV arguments must keep ResMayAlias off";
         }
         // A volatile buffer pair marks the UAV globally coherent and enables
         // aliasing in the resource plan.

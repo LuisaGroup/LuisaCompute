@@ -1,3 +1,4 @@
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include "simd_device.h"
 
 #include <algorithm>
@@ -227,6 +228,14 @@ SIMDDevice::~SIMDDevice() noexcept {
 
 void *SIMDDevice::native_handle() const noexcept {
     return const_cast<SIMDDevice *>(this);
+}
+
+luisa::string SIMDDevice::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::VECTOR_CPU}.encode();
+    }
+    return DeviceInterface::query(property);
 }
 
 uint SIMDDevice::compute_warp_size() const noexcept { return _warp_width; }

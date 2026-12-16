@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <initializer_list>
 #include <type_traits>
-
 #include <luisa/ast/type_registry.h>
 #include <luisa/core/stl/format.h>
 #include <luisa/core/stl/vector.h>
@@ -14,11 +13,13 @@
 #include <luisa/xir/metadata/reg2mem_spill.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/verifier.h>
-
+#include <spirv-tools/libspirv.hpp>
 #include "spirv_codegen/arithmetic_support.h"
 #include "spirv_codegen/call_graph_validation.h"
 #include "spirv_codegen/control_flow_plan.h"
 #include "spirv_codegen/dialect.h"
+#include "spirv_codegen/entry.h"
+
 
 using namespace boost::ut;
 using namespace boost::ut::literals;
@@ -265,9 +266,12 @@ int main(int argc, char *argv[]) {
         expect_complete_matrix(AtomicOp::FETCH_MAX, 0u);
         expect_complete_matrix(
             luisa::compute::xir::CastOp::BITWISE_CAST, 0u);
-        expect_complete_matrix(
-            ResourceQueryOp::ACCEL_SIZE, 7u);
-        expect_unsupported(ResourceQueryOp::ACCEL_SIZE, "instance-count query");
+        expect_complete_matrix(ResourceQueryOp::LOCAL_DEVICE_ADDRESS, 7u);
+        expect(lc::spirv::spirv_xir_dialect_support(ResourceQueryOp::ACCEL_SIZE).support ==
+               lc::spirv::SpirvXIRDialectSupport::SUPPORTED);
+        expect_unsupported(ResourceQueryOp::LOCAL_DEVICE_ADDRESS,
+                           "host-JIT local addresses");
+
         expect_complete_matrix(
             ResourceReadOp::COOPERATIVE_VECTOR_NOT_EQUAL, 44u);
         expect_complete_matrix(
@@ -286,8 +290,8 @@ int main(int argc, char *argv[]) {
         expect_complete_matrix(
             RayQueryObjectWriteOp::RAY_QUERY_OBJECT_PROCEED, 0u);
         expect_complete_matrix(DerivedSpecialRegisterTag::RASTER_BASE_INSTANCE, 4u);
-        expect_complete_matrix(
-            DerivedInstructionTag::INDEXED_BRANCH, 14u, 1u);
+        expect_complete_matrix(DerivedInstructionTag::INDEXED_BRANCH, 13u, 1u);
+
     };
 
     "spirv_xir_kernel_abi_requires_exact_ast_xir_pairing"_test = [] {
@@ -2492,11 +2496,165 @@ int main(int argc, char *argv[]) {
         expect_generic_xir_valid(
             module,
             "a zero bindless element stride is valid generic XIR and must be rejected by the native SPIR-V dialect");
-        auto validation =
-            lc::spirv::validate_spirv_xir_codegen_dialect(&module);
-        expect_only_diagnostic_at(
-            validation, kernel, body, size,
-            "nonzero element stride");
-        expect(has_diagnostic(validation, "division undefined"));
-    };
+          auto validation =
+              lc::spirv::validate_spirv_xir_codegen_dialect(&module);
+          expect_only_diagnostic_at(
+              validation, kernel, body, size,
+              "nonzero element stride");
+          expect(has_diagnostic(validation, "division undefined"));
+      };
+
+      "spirv_print_record_sizing_matches_the_type_layout_boundaries"_test = [] {
+          // The native printer record size is
+          //   (max(4, max member alignment) + packed size + 15) & ~15,
+          // and dialect validation must reproduce it without interning a
+          // throwaway structure type. These boundary fixtures only pass if the
+          // arithmetic is exact: a record that lands on the 1 MiB payload limit
+          // is accepted, and 16 bytes more is rejected.
+          auto print_record_bytes = [](size_t array_elements) noexcept {
+              // struct<align 4> { array<uint32, N> } => alignment 4,
+              // size = 4 * N, record = align16(4 + 4 * N).
+              return (size_t{4u} + array_elements * 4u + 15u) & ~size_t{15u};
+          };
+          // Exactly the payload capacity: 4 + 4 * 262140 = 1048576.
+          expect(print_record_bytes(262140u) == 1024u * 1024u);
+          // One extra 16-byte record beyond the payload capacity.
+          expect(print_record_bytes(262144u) == 1024u * 1024u + 16u);
+
+          auto make_module = [](size_t array_elements) noexcept {
+              auto module = luisa::make_unique<Module>();
+              auto *kernel = module->create_kernel();
+              auto *body = kernel->create_body_block();
+              XIRBuilder builder;
+              builder.set_insertion_point(body);
+              if (array_elements == 0u) {
+                  builder.print("empty", {});
+              } else {
+                  auto *value = module->create_undefined(
+                      Type::array(Type::of<uint32_t>(), array_elements));
+                  builder.print("value {}", {value});
+              }
+              builder.return_void();
+              return module;
+          };
+
+          auto empty = make_module(0u);
+          auto empty_validation =
+              lc::spirv::validate_spirv_xir_codegen_dialect(empty.get());
+          expect(empty_validation.succeeded())
+              << "an operand-free print has a 16-byte record";
+
+          auto one = make_module(1u);
+          expect(lc::spirv::validate_spirv_xir_codegen_dialect(one.get())
+                     .succeeded())
+              << "a 4-byte payload still needs only one 16-byte record";
+
+          auto at_capacity = make_module(262140u);
+          expect(lc::spirv::validate_spirv_xir_codegen_dialect(
+                     at_capacity.get())
+                     .succeeded())
+              << "a record of exactly 1 MiB must be accepted";
+
+          auto over_capacity = make_module(262144u);
+          auto over_validation =
+              lc::spirv::validate_spirv_xir_codegen_dialect(
+                  over_capacity.get());
+          expect(!over_validation.succeeded())
+              << "a record larger than 1 MiB must be rejected";
+          expect(has_diagnostic(over_validation, "printer payload"))
+              << "the record-size rejection must name the printer payload";
+      };
+
+      "spirv_print_large_record_emits_a_bounded_structured_clear"_test = [] {
+          // Clearing a print record must never be unrolled per 4-byte word.
+          // Small records keep the straight-line form; larger ones emit one
+          // canonical structured OpLoopMerge. Both must validate.
+          auto disassemble = [](luisa::compute::Function function) noexcept {
+              auto compiled = lc::spirv::SpirvCodegenEntry::compile_spirv(
+                  function, ShaderOption{.enable_cache = false,
+                                         .enable_fast_math = false});
+              spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+              expect(tools.Validate(compiled.spv_bin.data(),
+                                    compiled.spv_bin.size()))
+                  << "print lowering must emit valid SPIR-V";
+              std::string text;
+              expect(tools.Disassemble(compiled.spv_bin.data(),
+                                       compiled.spv_bin.size(), &text))
+                  << "failed to disassemble the print fixture";
+              return std::make_pair(std::move(text),
+                                    compiled.spv_bin.size());
+          };
+          auto count_occurrences = [](std::string_view text,
+                                      std::string_view needle) noexcept {
+              auto count = size_t{0u};
+              for (auto position = text.find(needle);
+                   position != std::string_view::npos;
+                   position = text.find(needle, position + needle.size())) {
+                  ++count;
+              }
+              return count;
+          };
+
+          Kernel1D empty_kernel = [](BufferUInt out) noexcept {
+              auto index = dispatch_x();
+              out.write(index, 1u);
+              device_log("empty");
+          };
+          Kernel1D small_kernel = [](BufferUInt out) noexcept {
+              auto index = dispatch_x();
+              out.write(index, 1u);
+              device_log("small {}", index);
+          };
+          // 20 operands => alignment 4 + 80 payload bytes => 96-byte record,
+          // i.e. 24 words, which is past the unrolled-clear threshold.
+          Kernel1D large_kernel = [](BufferUInt out) noexcept {
+              auto index = dispatch_x();
+              out.write(index, 1u);
+              device_log(
+                  "large {} {} {} {} {} {} {} {} {} {} "
+                  "{} {} {} {} {} {} {} {} {} {}",
+                  index, index, index, index, index,
+                  index, index, index, index, index,
+                  index, index, index, index, index,
+                  index, index, index, index, index);
+          };
+
+          auto [empty_text, empty_words] =
+              disassemble(empty_kernel.function()->function());
+          static_cast<void>(empty_words);
+          auto [small_text, small_words] =
+              disassemble(small_kernel.function()->function());
+          auto [large_text, large_words] =
+              disassemble(large_kernel.function()->function());
+
+          expect(count_occurrences(empty_text, "OpLoopMerge") == 0u)
+              << "an operand-free 16-byte record must stay unrolled";
+          expect(count_occurrences(empty_text, "OpUDiv") == 0u)
+              << "print word-offset lowering must not emit OpUDiv (even with opt disabled)";
+          expect(count_occurrences(empty_text, "OpShiftRightLogical") >= 1u)
+              << "print word-offset must be derived by shifting the byte offset";
+          expect(count_occurrences(small_text, "OpLoopMerge") == 0u)
+              << "a 16-byte record must stay fully unrolled";
+          expect(count_occurrences(large_text, "OpLoopMerge") == 1u)
+              << "a 96-byte record must clear through one structured loop";
+          expect(count_occurrences(small_text, "OpShiftRightLogical") >= 1u)
+              << "the word offset must be derived by shifting the byte offset";
+          expect(count_occurrences(large_text, "OpShiftRightLogical") >= 1u)
+              << "the word offset must be derived by shifting the byte offset";
+          // The 20 payload operands legitimately cost one store each. Anything
+          // beyond that would be the unrolled per-word record clear, which used
+          // to add one store per 4 record bytes (24 here).
+          auto small_store_count =
+              count_occurrences(small_text, "OpStore");
+          auto large_store_count =
+              count_occurrences(large_text, "OpStore");
+          expect(large_store_count <= small_store_count + 20u + 8u)
+              << "a larger record must not cost one inlined store per word: "
+              << "small=" << small_store_count
+              << " large=" << large_store_count;
+          expect(large_words <= small_words + 700u)
+              << "a larger record must not blow up the module: small="
+              << small_words << " words, large=" << large_words << " words";
+      };
 }
+

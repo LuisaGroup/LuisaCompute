@@ -1,8 +1,11 @@
+#include <cctype>
+#include <charconv>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <utility>
-#include <vector>
+#include <luisa/core/stl/vector.h>
 #include "cuda_error.h"
 #include "cuda_buffer.h"
 
@@ -31,15 +34,29 @@ class DeviceBlockCache {
 
 private:
     std::mutex _mutex;
-    std::map<std::pair<CUcontext, size_t>, std::vector<CUdeviceptr>> _blocks;
+    // `std::map` stays: the cache erases by key in `_detach`, and `luisa::map`
+    // (frozenca B-tree) cannot do that here - `erase` instantiates
+    // `std::iter_swap` on an iterator whose `operator*` is a proxy pair, which
+    // MSVC rejects with C2668 ('eastl::swap' ambiguous) from fc/btree.h.
+    std::map<std::pair<CUcontext, size_t>, luisa::vector<CUdeviceptr>> _blocks;
     size_t _cached_bytes{0u};
     size_t _cap_bytes{0u};
     bool _enabled{false};
 
 private:
     DeviceBlockCache() noexcept {
-        auto env = std::getenv("LUISA_CUDA_ALLOC_CACHE_MB");
-        auto mb = env == nullptr ? 256 : std::atoi(env);
+        // The variable keeps its historical contract: unset means the 256 MB
+        // default, and an empty, non-numeric, out-of-range or non-positive value
+        // disables the cache (the previous `std::atoi` answer of 0 for those).
+        auto mb = 256;
+        if (auto env = std::getenv("LUISA_CUDA_ALLOC_CACHE_MB"); env != nullptr) {
+            auto *begin = env;
+            while (*begin != '\0' && std::isspace(static_cast<unsigned char>(*begin)) != 0) { ++begin; }
+            // `std::from_chars` rejects a leading '+' that `std::atoi` accepted.
+            if (*begin == '+') { ++begin; }
+            mb = 0;
+            static_cast<void>(std::from_chars(begin, begin + std::strlen(begin), mb));
+        }
         _enabled = mb > 0;
         _cap_bytes = static_cast<size_t>(_enabled ? mb : 0) << 20;
     }
@@ -52,8 +69,8 @@ private:
     }
 
     /// Detach every block cached for `context`; the caller frees them.
-    [[nodiscard]] std::vector<CUdeviceptr> _detach(CUcontext context) noexcept {
-        std::vector<CUdeviceptr> detached;
+    [[nodiscard]] luisa::vector<CUdeviceptr> _detach(CUcontext context) noexcept {
+        luisa::vector<CUdeviceptr> detached;
         std::scoped_lock lock{_mutex};
         for (auto it = _blocks.begin(); it != _blocks.end();) {
             if (it->first.first != context) {

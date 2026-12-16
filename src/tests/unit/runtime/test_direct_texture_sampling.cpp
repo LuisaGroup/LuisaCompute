@@ -153,9 +153,13 @@ enum Result : uint32_t {
 
 [[nodiscard]] float gradient_lod(
     uint32_t base_level, float2 ddx, float2 ddy) noexcept {
+    // A non-zero base view scales derivatives by 2^base before the hardware
+    // computes its footprint; the selected relative LOD is then offset by base.
+    // This is the established CUDA LLVM and direct-texture white-box contract.
     auto size = static_cast<float>(mip_size(base_level));
-    auto dx = ddx * size;
-    auto dy = ddy * size;
+    auto scale = std::exp2(static_cast<float>(base_level));
+    auto dx = ddx * (size * scale);
+    auto dy = ddy * (size * scale);
     auto rho2 = std::max(dot(dx, dx), dot(dy, dy));
     return 0.5f * std::log2(std::max(rho2, 1.0f));
 }

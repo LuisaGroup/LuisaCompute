@@ -88,8 +88,9 @@ endif ()
 add_library(luisa-compute-ext-dxil-builder SHARED
         src/dxil_builder.cpp
         src/dxil_pipeline.cpp
-        src/dxil_container_bridge.cpp
-        src/dxil_disassembler_bridge.cpp)
+          src/dxil_container_bridge.cpp
+          src/dxil_disassembler_bridge.cpp
+          src/dxil_cost_model.cpp)
 add_library(luisa::dxil-builder ALIAS luisa-compute-ext-dxil-builder)
 target_compile_features(luisa-compute-ext-dxil-builder PUBLIC cxx_std_20)
 set_target_properties(luisa-compute-ext-dxil-builder PROPERTIES

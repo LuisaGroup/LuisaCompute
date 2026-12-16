@@ -149,7 +149,7 @@ struct DxFileJob {
 /// positional `WriteFile` against a record drained by `GetQueuedCompletionStatus`;
 /// blocking metadata work (`SetEndOfFile`, allocation information,
 /// `FlushFileBuffers`) is posted as an internal work item so it never occupies
-/// the caller's thread.  The service is per device/extension (`DStorageExtImpl`)
+/// the caller's thread.  The service is per device/extension (`DxDStorageState`)
 /// and shared by every download stream, so several streams writing one file are
 /// ordered by the file's own job queue instead of by one engine owning the
 /// handle.

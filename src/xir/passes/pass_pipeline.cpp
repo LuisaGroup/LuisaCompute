@@ -138,18 +138,26 @@ void PassPipeline::_merge_record(Stats::Record &record,
 }
 
 PassPipeline::Stats::Record PassPipeline::_run_entry(const Entry &entry,
-                                                      Module *module) noexcept {
+                                                      Module *module,
+                                                      const Observer *observer) noexcept {
     if (trace_passes_enabled()) {
         LUISA_VERBOSE("Starting XIR pass '{}'.", entry.name);
     }
     if (!entry.is_group) {
+        if (observer != nullptr && observer->before_pass) {
+            observer->before_pass(entry.name, module);
+        }
         luisa::Clock clock;
         PassReport report;
         auto changed = entry.run(module, report);
+        auto elapsed_ms = clock.toc();
+        if (observer != nullptr && observer->after_pass) {
+            observer->after_pass(entry.name, module, elapsed_ms, changed);
+        }
         auto record = Stats::Record{
             .name = entry.name,
             .invocations = 1u,
-            .elapsed_ms = clock.toc(),
+            .elapsed_ms = elapsed_ms,
             .changed = changed,
             .converged = true,
             .iteration_limit_reached = false,
@@ -180,7 +188,7 @@ PassPipeline::Stats::Record PassPipeline::_run_entry(const Entry &entry,
     for (uint32_t iteration = 0u; iteration < entry.max_iterations; ++iteration) {
         auto any_changed = false;
         for (size_t i = 0u; i < entry.children.size(); ++i) {
-            auto child = _run_entry(entry.children[i], module);
+            auto child = _run_entry(entry.children[i], module, observer);
             any_changed |= child.changed;
             if (iteration == 0u) {
                 record.children.emplace_back(std::move(child));
@@ -219,17 +227,18 @@ PassPipeline::Stats::Record PassPipeline::_run_entry(const Entry &entry,
 }
 
 void PassPipeline::_run_entries(luisa::span<const Entry> entries,
-                                Module *module, Stats &stats) noexcept {
+                                Module *module, Stats &stats,
+                                const Observer *observer) noexcept {
     for (auto &entry : entries) {
-        stats.records.emplace_back(_run_entry(entry, module));
+        stats.records.emplace_back(_run_entry(entry, module, observer));
     }
 }
 
-PassPipeline::Stats PassPipeline::run(Module *module) const noexcept {
+PassPipeline::Stats PassPipeline::run(Module *module, const Observer *observer) const noexcept {
     Stats stats;
     stats.records.reserve(_entries.size());
     luisa::Clock total_clock;
-    _run_entries(_entries, module, stats);
+    _run_entries(_entries, module, stats, observer);
     stats.total_ms = total_clock.toc();
     return stats;
 }

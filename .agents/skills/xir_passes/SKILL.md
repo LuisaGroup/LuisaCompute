@@ -1,6 +1,6 @@
 ---
 name: xir-passes
-description: Implement, compose, test, and debug LuisaCompute XIR transformation and analysis passes. Use when modifying files under src/xir/passes or include/luisa/xir/passes, changing CFG or SSA invariants, authoring a PassPipeline, or diagnosing pass-order, reachability, PHI, dominance, aliasing, or memory-effect bugs.
+description: Implement, compose, test, measure, and debug LuisaCompute XIR transformation and analysis passes. Use when modifying files under src/xir/passes or include/luisa/xir/passes, changing CFG or SSA invariants, authoring a PassPipeline, profiling passes with the read-only shader cost model (analyze_xir_module_cost, PassPipeline::Observer, ShaderOption::stats_file_path), or diagnosing pass-order, reachability, PHI, dominance, aliasing, or memory-effect bugs.
 ---
 
 # XIR Pass Development
@@ -338,6 +338,89 @@ When a pass change affects this boundary, add both:
 2. a Metal4 runtime test for JIT compute, or the dedicated raster test. The
    AIR-only backend fails closed, and the dedicated raster test exercises AIR
    end to end.
+
+## Measure pass impact with the read-only cost model
+
+Use the multi-tier shader cost model to inspect XIR pass deltas, lowering
+blowups, register pressure, and backend parity across `dx`, `vk`, and `cuda`.
+
+Keep the cost model strictly observational:
+
+- Never feed cost-model metrics back into optimization decisions, pass
+  schedules, loop-unroll cutoffs, or lowering heuristics.
+- Keep `ShaderOption::stats_file_path` empty and `PassPipeline::run`
+  `observer = nullptr` by default so normal builds incur zero overhead and
+  emitted binaries stay byte-for-byte identical.
+- Preserve the acyclic layer boundary: `include/luisa/xir/passes/cost_model.h`
+  and `src/xir/passes/cost_model.cpp` emit pure POD `XirModuleCostMetrics` and
+  must never depend on `lc-shader-cost` (`src/backends/common/shader_cost/`).
+
+### Direct XIR analysis and per-pass observation
+
+`xir::analyze_xir_module_cost` works on both structured and plain CFG:
+
+~~~cpp
+#include <luisa/xir/passes/cost_model.h>
+#include <luisa/xir/passes/pass_pipeline.h>
+
+auto before = xir::analyze_xir_module_cost(
+    module, xir::XirCostOptions{.enable_fast_math = true});
+
+// Optional: attach lc::cost::make_xir_pass_observer from
+// src/backends/common/shader_cost/xir_cost_bridge.h when linking lc-shader-cost.
+luisa::vector<lc::cost::PassDeltaEntry> pass_trace;
+auto observer = lc::cost::make_xir_pass_observer(
+    pass_trace, lc::cost::TargetArchProfile::GenericGPU, true);
+auto stats = pipeline.run(module, &observer);
+~~~
+
+- `XirModuleCostMetrics` reports per-`XirOpClass` lane-normalized
+  `op_static`/`op_dynamic`/`op_uniform`/`op_divergent` counts, memory/control
+  counts, 32-bit liveness pressure (`peak_live_regs_32b`,
+  `peak_loop_live_regs_32b`, `max_loop_carried_phis_32b`), defect signals
+  (`dead_pure_instructions`, `constant_foldable_ops`, `loop_invariant_pure_ops`,
+  `uncontracted_fma_candidates`, `unpromoted_scalar_allocas`, etc.),
+  `critical_path_static_ops`, and `hot_loops`.
+- `PassPipeline::Observer` fires `before_pass` / `after_pass` around leaf pass
+  invocations (including each fixed-point iteration); `make_xir_pass_observer`
+  skips re-analysis when `changed == false` and records `delta_static_alu_cycles`,
+  `delta_dynamic_alu_cycles`, `delta_peak_live_regs_32b`, and
+  `delta_local_alloca_ops`.
+- Use `lc::cost::make_xir_stage_report` and
+  `lc::cost::write_kernel_stats_report_to_file` (zero-dependency
+  `vstd::StringBuilder` JSON writer in `lc-shader-cost`) when serializing
+  standalone XIR or multi-stage reports.
+
+### End-to-end backend capture and diagnostic harness
+
+From DSL or runtime code, pass `ShaderOption::stats_file_path` to emit a full
+`KernelStatsReport` JSON (`xir_initial`, `xir_post_opt`, backend pre/post-opt
+IR or PTX stages, `pass_trace`, and Tier-1.5/Tier-2 `hw_isa` where supported):
+
+~~~cpp
+auto shader = device.compile(
+    kernel,
+    ShaderOption{.enable_fast_math = true,
+                 .stats_file_path = "out/my_kernel_stats.json"});
+~~~
+
+`stats_file_path` is excluded from `luisa::hash<ShaderOption>` and forces
+backends (`dx`, `vk`, `cuda`) to bypass shader-cache reads so warm caches still
+emit fresh reports without altering cached binaries. When using
+`compile_only = true` on `dx` or `vk`, also set a non-empty `option.name`.
+
+Run the cost-model tests, 5-oracle cross-backend harness, benchmark capture,
+and calibration script via xmake:
+
+~~~sh
+xmake run test_codegen_cost_model
+xmake run test_shader_cost_model vk
+xmake run test_shader_cost_model dx
+xmake run test_shader_cost_model cuda
+xmake run codegen_cost_harness --backends dx,vk,cuda --out-dir .kimix_cache/cost_out --json .kimix_cache/cost_summary.json
+xmake run benchmark_spirv_opt_passes vk --case BM-1 --stats-dir .kimix_cache/bm_stats --json .kimix_cache/bm_stats/vk.json
+python scripts/calibrate_cost_model.py --stats-dir bin/release/.kimix_cache/bm_stats
+~~~
 
 ## Test behavior and shape
 

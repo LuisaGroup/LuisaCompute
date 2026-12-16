@@ -86,7 +86,7 @@ BufferCreationInfo HIPPinnedMemoryExt::_allocate_pinned_memory(
     ScopedHIPContext guard{static_cast<hipCtx_t>(_device->native_handle())};
     auto buffer = HIPBuffer::create_host_buffer(
         layout.size_bytes, option.write_combined);
-    return make_buffer_creation_info(buffer, layout);
+    return buffer ? make_buffer_creation_info(buffer, layout) : BufferCreationInfo::make_invalid();
 }
 
 DeviceInterface *HIPPinnedMemoryExt::device() const noexcept {

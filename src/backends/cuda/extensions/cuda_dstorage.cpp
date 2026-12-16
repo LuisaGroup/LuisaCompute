@@ -1,11 +1,13 @@
 #include <cuda.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <string>
 #include <luisa/core/clock.h>
 #include <luisa/core/magic_enum.h>
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/core/platform.h>
+#include <luisa/runtime/dstorage.h>
 #include "cuda_dstorage.h"
 #include "cuda_cufile.h"
 
@@ -213,7 +215,7 @@ CUDAPinnedMemory::CUDAPinnedMemory(
     (void)device;
     _usage = option.usage;
     // A CPU-readable download destination must never be write-combined (reads
-    // from WC memory are pathologically slow); `DStorageExt` already downgrades
+    // from WC memory are pathologically slow); the runtime frontend already downgrades
     // a conflicting request, this is the backend's own guarantee.
     auto write_combined = option.write_combined &&
                           !dstorage_host_memory_is_cpu_readable(option.usage);
@@ -252,6 +254,10 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path) noexcep
     : CUDAMappedFile{device, path, DStorageFileOpenOption{}} {}
 
 CUDAMappedFile::~CUDAMappedFile() noexcept {
+    if (_concurrent_reader != nullptr) {
+        luisa::platform::concurrent_file_reader_destroy(_concurrent_reader);
+        _concurrent_reader = nullptr;
+    }
     if (_device_address) {
         LUISA_CHECK_CUDA(cuMemHostUnregister(_mapped_pointer));
     }
@@ -290,6 +296,10 @@ bool CUDAMappedFile::read(uint64_t offset, size_t size, void *dst) noexcept {
         // the transfer is a `cuMemcpyHtoDAsync` or a device-to-device copy.
         std::memcpy(dst, static_cast<const std::byte *>(_mapped_pointer) + offset, size);
         return true;
+    }
+    if (_concurrent_reader != nullptr) {
+        return luisa::platform::concurrent_file_reader_read(
+            _concurrent_reader, offset, dst, size);
     }
 #ifdef LUISA_PLATFORM_WINDOWS
     // Positional read: the handle is synchronous (no FILE_FLAG_OVERLAPPED), so an
@@ -546,8 +556,14 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path,
         LUISA_WARNING_WITH_LOCATION("Failed to open file: {}", luisa::string{path});
         return;
     }
-    auto file_handle = CreateFileW(wide_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD open_flags = FILE_ATTRIBUTE_NORMAL;
+    if (option.sequential_access && !option.bypass_os_cache) {
+        open_flags |= FILE_FLAG_SEQUENTIAL_SCAN;
+    }
+    auto file_handle = CreateFileW(
+        wide_path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, open_flags, nullptr);
     if (file_handle == INVALID_HANDLE_VALUE) {
         LUISA_WARNING_WITH_LOCATION("Failed to open file: {}", luisa::string{path});
         return;
@@ -559,9 +575,14 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path,
         return;
     }
     if (wants_streaming(static_cast<size_t>(file_size.QuadPart))) {
+        auto const read_hint = (option.sequential_access && !option.bypass_os_cache)
+                                   ? luisa::platform::ConcurrentFileReadHint::Sequential
+                                   : luisa::platform::ConcurrentFileReadHint::Default;
         _file_handle = file_handle;
         _size_bytes = static_cast<size_t>(file_size.QuadPart);
         _streaming = true;
+        _concurrent_reader = luisa::platform::concurrent_file_reader_from_native_handle(
+            file_handle, read_hint, 0u);
         _prepared_physical_size = _size_bytes;
         _committed_frontier = _size_bytes;
         return;
@@ -599,9 +620,14 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path,
         (void)::posix_fadvise(file_handle, 0, 0, POSIX_FADV_SEQUENTIAL);
     }
     if (wants_streaming(static_cast<size_t>(file_stat.st_size))) {
+        auto const read_hint = (option.sequential_access && !option.bypass_os_cache)
+                                   ? luisa::platform::ConcurrentFileReadHint::Sequential
+                                   : luisa::platform::ConcurrentFileReadHint::Default;
         _file_handle = reinterpret_cast<void *>(static_cast<uint64_t>(file_handle));
         _size_bytes = static_cast<size_t>(file_stat.st_size);
         _streaming = true;
+        _concurrent_reader = luisa::platform::concurrent_file_reader_from_native_handle(
+            _file_handle, read_hint, 0u);
         _prepared_physical_size = _size_bytes;
         _committed_frontier = _size_bytes;
         return;
@@ -621,7 +647,7 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path,
     if (!cuda_dstorage_detail::file_registration_enabled()) {
         return;
     }
-    // A read-only mapping is only ever read by the device (the legacy upload
+    // A read-only mapping is only ever read by the device (the mapped upload
     // route), so the read-only registration stays enabled for it exactly as
     // before.
     if (auto ret = cuMemHostRegister(_mapped_pointer, _size_bytes,
@@ -640,6 +666,11 @@ CUDAMappedFile::CUDAMappedFile(CUdevice device, luisa::string_view path,
         _mapped_pointer = nullptr;
         _file_mapping = nullptr;
         _streaming = true;
+        auto const read_hint = (option.sequential_access && !option.bypass_os_cache)
+                                   ? luisa::platform::ConcurrentFileReadHint::Sequential
+                                   : luisa::platform::ConcurrentFileReadHint::Default;
+        _concurrent_reader = luisa::platform::concurrent_file_reader_from_native_handle(
+            _file_handle, read_hint, 0u);
         return;
     }
     LUISA_CHECK_CUDA(cuMemHostGetDevicePointer(&_device_address, _mapped_pointer, 0));
@@ -869,9 +900,9 @@ static void cuda_compress_cpu(nvcomp::PimplManager &manager,
 
 }// namespace detail
 
-void CUDADStorageExt::compress(const void *data, size_t size_bytes,
-                               DStorageExt::Compression algorithm,
-                               DStorageExt::CompressionQuality quality,
+void CUDADStorageState::compress(const void *data, size_t size_bytes,
+                               DStorageCompression algorithm,
+                               DStorageCompressionQuality quality,
                                vector<std::byte> &result) noexcept {
     Clock clk;
     switch (algorithm) {
@@ -966,11 +997,11 @@ void CUDADStorageExt::compress(const void *data, size_t size_bytes,
                   size_bytes, result.size(), ratio, luisa::to_string(algorithm), clk.toc());
 }
 
-ResourceCreationInfo CUDADStorageExt::create_stream_handle(const DStorageStreamOption &option) noexcept {
+ResourceCreationInfo CUDADStorageState::create_stream_handle(const DStorageStreamOption &option) noexcept {
     // ---- direction and mode guard ----------------------------------------
-    // `DStorageExt::create_stream()` already runs the generic
-    // capability-aware check; the backend repeats it because validation is
-    // optional and a custom command UUID is rejected only at dispatch.
+    // `Device::create_dstorage_stream()` already runs the generic
+    // capability-aware check; the backend repeats it because callers can reach
+    // DeviceInterface directly and validation is optional.
     if (!dstorage_is_known_stream_type(option.type)) {
         LUISA_WARNING_WITH_LOCATION(
             "CUDA DirectStorage rejects an unknown stream direction ({}).",
@@ -1019,7 +1050,7 @@ ResourceCreationInfo CUDADStorageExt::create_stream_handle(const DStorageStreamO
     // `CUDADStorageUploadEngine`), which is exactly the documented host-staged
     // route.  Requests the ring cannot serve correctly (nvCOMP input, sparse
     // tiles) are rejected at dispatch instead of being silently served by the
-    // legacy mmap route.
+    // backend-selected mmap route.
     // The CUDA upload path maps files into host memory and registers pinned host
     // memory, so a single stream handles both source types transparently: the
     // `source` option is honored by accepting every value (there is no native
@@ -1043,7 +1074,7 @@ ResourceCreationInfo CUDADStorageExt::create_stream_handle(const DStorageStreamO
     }
     if (auto *engine = p->is_download() ? nullptr : p->upload_engine()) {
         // An upload stream whose ring geometry cannot be honoured is only usable on
-        // the legacy route: a mapped-file read never allocates the ring, so the
+        // the mapped route: a mapped-file read never allocates the ring, so the
         // stream stays as cheap as before, but a positional (streaming) read of that
         // stream has to fail at dispatch instead of pinning more than the caller
         // allowed.  Only a *forced* `HostStaged` stream has to be rejectable here,
@@ -1083,7 +1114,7 @@ ResourceCreationInfo CUDADStorageExt::create_stream_handle(const DStorageStreamO
     return info;
 }
 
-DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(luisa::string_view path) noexcept {
+DStorageFileCreationInfo CUDADStorageState::open_file_handle(luisa::string_view path) noexcept {
     auto file = _device->with_handle([=, device = _device->handle().device()] {
         return luisa::new_with_allocator<CUDAMappedFile>(device, path);
     });
@@ -1095,9 +1126,9 @@ DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(luisa::string_vi
     if (!file->is_valid()) {
         LUISA_WARNING_WITH_LOCATION("Failed to map file: {}", path);
         luisa::delete_with_allocator(file);
-        return DStorageExt::FileCreationInfo::make_invalid();
+        return DStorageFileCreationInfo::make_invalid();
     }
-    DStorageExt::FileCreationInfo info{};
+    DStorageFileCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(file);
     info.native_handle = file->mapped_pointer();
     info.size_bytes = file->size_bytes();
@@ -1106,9 +1137,9 @@ DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(luisa::string_vi
     return info;
 }
 
-DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(
+DStorageFileCreationInfo CUDADStorageState::open_file_handle(
     luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
-    // Read-only keeps the legacy mapping/registration route byte-for-byte; a
+    // Read-only keeps the mapped/registration route byte-for-byte; a
     // writable open is a positional handle that never maps the file (a
     // `ReadWrite` file must not keep a stale whole-file read view).
     auto file = _device->with_handle([=, device = _device->handle().device()] {
@@ -1118,7 +1149,7 @@ DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(
         LUISA_WARNING_WITH_LOCATION("Failed to open file ({} access): {}",
                                     dstorage_file_access_name(option.access), path);
         luisa::delete_with_allocator(file);
-        return DStorageExt::FileCreationInfo::make_invalid();
+        return DStorageFileCreationInfo::make_invalid();
     }
     if (auto granted = file->access();
         !dstorage_file_access_covers(granted, option.access)) {
@@ -1128,7 +1159,7 @@ DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(
             dstorage_file_access_name(granted), path,
             dstorage_file_access_name(option.access));
         _device->with_handle([file] { file->release(); });
-        return DStorageExt::FileCreationInfo::make_invalid();
+        return DStorageFileCreationInfo::make_invalid();
     }
     if (file->is_streaming()) {
         LUISA_VERBOSE("CUDA DStorage: '{}' opened positionally ({} access, "
@@ -1136,7 +1167,7 @@ DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(
                       path, dstorage_file_access_name(file->access()),
                       file->size_bytes());
     }
-    DStorageExt::FileCreationInfo info{};
+    DStorageFileCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(file);
     info.native_handle = file->mapped_pointer();
     info.size_bytes = file->size_bytes();
@@ -1144,7 +1175,7 @@ DStorageExt::FileCreationInfo CUDADStorageExt::open_file_handle(
     return info;
 }
 
-DStorageExt::FileCreationInfo CUDADStorageExt::create_file_handle(
+DStorageFileCreationInfo CUDADStorageState::create_file_handle(
     luisa::string_view path, size_t initial_size_bytes,
     const DStorageFileCreateOption &option) noexcept {
     auto file = _device->with_handle([=, device = _device->handle().device()] {
@@ -1156,19 +1187,19 @@ DStorageExt::FileCreationInfo CUDADStorageExt::create_file_handle(
             "CUDA DirectStorage could not create '{}' ({} byte(s)).",
             path, initial_size_bytes);
         luisa::delete_with_allocator(file);
-        return DStorageExt::FileCreationInfo::make_invalid();
+        return DStorageFileCreationInfo::make_invalid();
     }
     if (file->size_bytes() != initial_size_bytes) {
         LUISA_WARNING_WITH_LOCATION(
             "Created '{}' reports {} byte(s) instead of the requested {}.",
             path, file->size_bytes(), initial_size_bytes);
         _device->with_handle([file] { file->release(); });
-        return DStorageExt::FileCreationInfo::make_invalid();
+        return DStorageFileCreationInfo::make_invalid();
     }
     // `preallocate` is honoured by the exact-size creation above; a physical
     // preallocation that does not extend the file's logical EOF is not
     // implemented (`physical_preallocation_completed` stays false).
-    DStorageExt::FileCreationInfo info{};
+    DStorageFileCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(file);
     info.native_handle = nullptr;// a created output is never mapped
     info.size_bytes = file->size_bytes();
@@ -1176,7 +1207,7 @@ DStorageExt::FileCreationInfo CUDADStorageExt::create_file_handle(
     return info;
 }
 
-bool CUDADStorageExt::configure(const DStorageConfig &config) noexcept {
+bool CUDADStorageState::configure(const DStorageConfig &config) noexcept {
     // The CUDA path has no process-global native configuration, so a
     // re-configuration is accepted and only affects what is created afterwards.
     _configured = true;
@@ -1202,7 +1233,7 @@ bool CUDADStorageExt::configure(const DStorageConfig &config) noexcept {
     return true;
 }
 
-DStorageCapabilities CUDADStorageExt::query_capabilities() const noexcept {
+DStorageCapabilities CUDADStorageState::query_capabilities() const noexcept {
     DStorageCapabilities caps{};
     // Ask the backend itself, so the mask always agrees with
     // `supports_compression()` (nvCOMP may be compiled out).
@@ -1250,6 +1281,9 @@ DStorageCapabilities CUDADStorageExt::query_capabilities() const noexcept {
     // The staged download engine (D2H into a bounded pinned ring plus
     // positional OS writes) exists, so `Download` streams are real.  Everything
     // that would need a native/GPUDirect route stays false.
+    // The upload direction is reported explicitly; the capability mask above is
+    // the only compression source.
+    caps.supports_upload = true;
     caps.supports_download = true;
     caps.supports_sparse_download = false;// CUDA has no sparse resources here
     caps.supports_zero_copy_host_download = true;
@@ -1273,14 +1307,14 @@ DStorageCapabilities CUDADStorageExt::query_capabilities() const noexcept {
     // capability is real.  It never claims native (cuFile) reads or hardware-direct
     // I/O: `supports_native_file_upload` and `upload_hardware_direct_io` stay false.
     //
-    // The ring is created lazily for `Legacy`/`Auto` streams (a mapped legacy read
+    // The ring is created lazily for `Auto` streams (a mapped read
     // never allocates it) and eagerly for the forced `HostStaged` stream that this
-    // capability advertises, so reporting it costs a `Legacy` stream nothing.
+    // capability advertises, so reporting it costs an `Auto` stream nothing.
     caps.supports_upload_host_staged_io = true;
     return caps;
 }
 
-DStorageExt::HostMemoryInfo CUDADStorageExt::allocate_host_memory_handle(
+DStorageHostMemoryInfo CUDADStorageState::allocate_host_memory_handle(
     size_t size_bytes, const DStorageHostMemoryOption &option) noexcept {
     if (size_bytes == 0u) [[unlikely]] {
         LUISA_WARNING("Cannot allocate an empty host memory range.");
@@ -1306,7 +1340,7 @@ DStorageExt::HostMemoryInfo CUDADStorageExt::allocate_host_memory_handle(
     return info;
 }
 
-void CUDADStorageExt::free_host_memory_handle(uint64_t handle) noexcept {
+void CUDADStorageState::free_host_memory_handle(uint64_t handle) noexcept {
     // Give back the *frontend* reference only: every in-flight copy holds one of
     // its own until its stream event fired (see `CUDADStorageSourceRecycler`), so
     // a `DStorageHostMemory` may be destroyed right after the dispatch.  The
@@ -1317,7 +1351,7 @@ void CUDADStorageExt::free_host_memory_handle(uint64_t handle) noexcept {
     }
 }
 
-void CUDADStorageExt::close_file_handle(uint64_t handle) noexcept {
+void CUDADStorageState::close_file_handle(uint64_t handle) noexcept {
     // Same deferred contract: the mapping / registration / OS handle are released
     // with the last reference (`cuMemHostUnregister` + `munmap` need the context).
     auto *file = reinterpret_cast<CUDAMappedFile *>(handle);
@@ -1326,7 +1360,7 @@ void CUDADStorageExt::close_file_handle(uint64_t handle) noexcept {
     }
 }
 
-DStorageExt::PinnedMemoryInfo CUDADStorageExt::pin_host_memory(void *ptr, size_t size_bytes) noexcept {
+DStoragePinnedMemoryInfo CUDADStorageState::pin_host_memory(void *ptr, size_t size_bytes) noexcept {
     auto p = _device->with_handle([=, device = _device->handle().device()] {
         return luisa::new_with_allocator<CUDAPinnedMemory>(device, ptr, size_bytes);
     });
@@ -1335,16 +1369,16 @@ DStorageExt::PinnedMemoryInfo CUDADStorageExt::pin_host_memory(void *ptr, size_t
     if (p->host_pointer() == nullptr) {
         LUISA_WARNING_WITH_LOCATION("Failed to pin host memory.");
         luisa::delete_with_allocator(p);
-        return DStorageExt::PinnedMemoryInfo::make_invalid();
+        return DStoragePinnedMemoryInfo::make_invalid();
     }
-    DStorageExt::PinnedMemoryInfo info{};
+    DStoragePinnedMemoryInfo info{};
     info.handle = reinterpret_cast<uint64_t>(p);
     info.native_handle = p->host_pointer();
     info.size_bytes = size_bytes;
     return info;
 }
 
-DStorageExt::PinnedMemoryInfo CUDADStorageExt::pin_host_memory(
+DStoragePinnedMemoryInfo CUDADStorageState::pin_host_memory(
     void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
     auto p = _device->with_handle([=, device = _device->handle().device()] {
         return luisa::new_with_allocator<CUDAPinnedMemory>(device, ptr, size_bytes, usage);
@@ -1353,19 +1387,19 @@ DStorageExt::PinnedMemoryInfo CUDADStorageExt::pin_host_memory(
         LUISA_WARNING_WITH_LOCATION("Failed to pin host memory ({} usage).",
                                     dstorage_host_memory_usage_name(usage));
         luisa::delete_with_allocator(p);
-        return DStorageExt::PinnedMemoryInfo::make_invalid();
+        return DStoragePinnedMemoryInfo::make_invalid();
     }
-    DStorageExt::PinnedMemoryInfo info{};
+    DStoragePinnedMemoryInfo info{};
     info.handle = reinterpret_cast<uint64_t>(p);
     info.native_handle = p->host_pointer();
     info.size_bytes = size_bytes;
     return info;
 }
 
-void CUDADStorageExt::unpin_host_memory(uint64_t handle) noexcept {
+void CUDADStorageState::unpin_host_memory(uint64_t handle) noexcept {
     // The driver unregistration is deferred to the last in-flight copy.  The
     // caller still owns the *bytes* of a `pin_memory()` range (see the lifetime
-    // note on `DStorageExt`), so it must keep them alive until the transfers
+    // note on the runtime direct-storage API), so it must keep them alive until the transfers
     // complete - or use `allocate_host_memory()` for a fire-and-forget lifetime.
     auto *pinned = reinterpret_cast<CUDAPinnedMemory *>(handle);
     if (pinned != nullptr) {
@@ -2390,12 +2424,12 @@ CUDADStorageStream::CUDADStorageStream(CUDADevice *device,
     // stream never allocates it (upload-only options are ignored by documented
     // rule and must not size an unused engine).
     //
-    // The engine only resolves its geometry here.  A `Legacy`/`Auto` stream keeps
+    // The engine only resolves its geometry here.  An `Auto` stream keeps
     // the historical footprint (no pinned arena, no reader thread) until its first
     // positional read needs the ring; only a *forced* `HostStaged` stream creates
-    // it eagerly, because such a stream promises that no request takes the legacy
-    // route, and the creation is then owned by `create_stream_handle()`, which can
-    // still reject the stream.
+    // it eagerly, because such a stream promises that no request takes the
+    // mapped/registration route, and the creation is then owned by
+    // `create_stream_handle()`, which can still reject the stream.
     _upload_file_io_mode = option.upload_file_io_mode;
     _upload_engine = luisa::make_unique<CUDADStorageUploadEngine>(this, option, io_threads);
 }
@@ -2465,29 +2499,29 @@ void CUDADStorageStream::report_error(DStorageErrorCode code, int64_t native_cod
     }
 }
 
-void CUDADStorageExt::set_stream_error_callback(
+void CUDADStorageState::set_stream_error_callback(
     uint64_t stream_handle, DStorageErrorCallback callback) noexcept {
     auto *stream = reinterpret_cast<CUDADStorageStream *>(stream_handle);
     if (stream != nullptr) { stream->set_error_callback(std::move(callback)); }
 }
 
-DStorageErrorRecord CUDADStorageExt::poll_stream_last_error(uint64_t stream_handle) noexcept {
+DStorageErrorRecord CUDADStorageState::poll_stream_last_error(uint64_t stream_handle) noexcept {
     auto *stream = reinterpret_cast<CUDADStorageStream *>(stream_handle);
     return stream == nullptr ? DStorageErrorRecord{} : stream->poll_last_error();
 }
 
-void CUDADStorageExt::cancel_stream_requests(uint64_t stream_handle,
+void CUDADStorageState::cancel_stream_requests(uint64_t stream_handle,
                                              uint64_t mask, uint64_t value) noexcept {
     auto *stream = reinterpret_cast<CUDADStorageStream *>(stream_handle);
     if (stream != nullptr) { stream->cancel_requests(mask, value); }
 }
 
-DStorageQueueStatus CUDADStorageExt::query_stream_queue_status(uint64_t stream_handle) const noexcept {
+DStorageQueueStatus CUDADStorageState::query_stream_queue_status(uint64_t stream_handle) const noexcept {
     auto *stream = reinterpret_cast<CUDADStorageStream *>(stream_handle);
     return stream == nullptr ? DStorageQueueStatus{} : stream->query_status();
 }
 
-DStorageStreamInfo CUDADStorageExt::query_stream_info_handle(uint64_t stream_handle) const noexcept {
+DStorageStreamInfo CUDADStorageState::query_stream_info_handle(uint64_t stream_handle) const noexcept {
     DStorageStreamInfo info{};
     auto *stream = reinterpret_cast<CUDADStorageStream *>(stream_handle);
     if (stream == nullptr) { return info; }
@@ -2527,7 +2561,7 @@ DStorageStreamInfo CUDADStorageExt::query_stream_info_handle(uint64_t stream_han
         // stream actually allocated, and the worker count is the reader pool.  The
         // download fields above are never repurposed for it.
         //
-        // The ring is created lazily for `Legacy`/`Auto`, so a stream that has not
+        // The ring is created lazily for `Auto`, so a stream that has not
         // served a positional read yet reports `0` bytes and `0` readers (the
         // documented "nothing allocated" value) instead of a geometry it does not
         // occupy; a forced `HostStaged` stream always has it and reports the actual
@@ -2553,19 +2587,21 @@ DStorageStreamInfo CUDADStorageExt::query_stream_info_handle(uint64_t stream_han
     return info;
 }
 
-DStorageFileInfo CUDADStorageExt::query_file_info_handle(uint64_t file_handle) const noexcept {
+DStorageFileInfo CUDADStorageState::query_file_info_handle(uint64_t file_handle) const noexcept {
     DStorageFileInfo info{};
     auto *file = reinterpret_cast<CUDAMappedFile *>(file_handle);
     if (file == nullptr) { return info; }
     info.access = file->access();
-    // A mapped read-only file uses the legacy upload route; a positional handle
-    // (streaming read, or any writable open) is served by the bounded
-    // positional-reader/H2D ring, i.e. the host-staged route.  This is the route of
-    // the *file object*: a stream that forces
-    // `DStorageUploadFileIOMode::HostStaged` moves even a mapped file onto the ring,
-    // and that is reported on the stream (`query_stream_info()`), not by relabeling
-    // the shared file handle for every other stream that still uses its mapping.
-    info.selected_upload_mode = file->has_mapping() ? DStorageUploadFileIOMode::Legacy : DStorageUploadFileIOMode::HostStaged;
+    // A mapped read-only file is served by the backend-selected (mmap/registration)
+    // upload route, i.e. `Auto`; a positional handle (streaming read, or any
+    // writable open) is served by the bounded positional-reader/H2D ring, i.e. the
+    // host-staged route.  This is the route of the *file object*: a stream that
+    // forces `DStorageUploadFileIOMode::HostStaged` moves even a mapped file onto
+    // the ring, and that is reported on the stream (`query_stream_info()`), not by
+    // relabeling the shared file handle for every other stream that still uses its
+    // mapping.  `Auto` is the public "the backend selected its own route" mode and
+    // deliberately does not claim a concrete native/mmap implementation.
+    info.selected_upload_mode = file->has_mapping() ? DStorageUploadFileIOMode::Auto : DStorageUploadFileIOMode::HostStaged;
     // Downloads always go through the staged D2H + positional OS writer here.
     // A read-only handle cannot be a write destination at all, but it also never
     // claims a native/direct download route.
@@ -2652,8 +2688,8 @@ CUDADStorageUploadEngine::CUDADStorageUploadEngine(
     uint32_t io_threads) noexcept
     : _stream{stream} {
 
-    // Geometry only: nothing is pinned and no thread starts here, so a `Legacy`
-    // or `Auto` stream that never serves a positional (streaming) read keeps its
+    // Geometry only: nothing is pinned and no thread starts here, so an `Auto`
+    // stream that never serves a positional (streaming) read keeps its
     // historical footprint.  `ensure_ring()` allocates on first use.
     //
     // `staging_buffer_size == 0` means "the backend default".  An explicit value is
@@ -2702,7 +2738,13 @@ CUDADStorageUploadEngine::CUDADStorageUploadEngine(
     // A single-slot ring cannot prefetch, but it is still correct: `acquire()`
     // retires the in-flight copy before handing the slot out again.
     auto max_readers = std::min(kUploadRingMaxReaders, std::max(slots - 1u, 1u));
-    auto readers = io_threads != 0u ? io_threads : 1u;
+    uint32_t default_readers = 1u;
+    if (slots > 1u && max_readers >= 2u) {
+        auto hw = std::thread::hardware_concurrency();
+        if (hw == 0u) { hw = 4u; }
+        default_readers = std::clamp<uint32_t>(hw / 2u, 2u, max_readers);
+    }
+    auto readers = io_threads != 0u ? io_threads : default_readers;
     readers = std::clamp(readers, 1u, max_readers);
     _budget = budget;
     _chunk = chunk;
@@ -3238,5 +3280,152 @@ void unregister_buffer(void *device_ptr) noexcept {
 }
 
 }// namespace cufile
+
+}// namespace luisa::compute::cuda
+
+namespace luisa::compute::cuda {
+
+// ---------------------------------------------------------------------------
+// Device entry points
+//
+// The native state lives in one device-owned object (created on first use and
+// destroyed with the device, before the CUDA context); these methods are pure
+// forwarding, so the encoder/stream code above is unchanged by the migration.
+// ---------------------------------------------------------------------------
+
+CUDADStorageState *CUDADevice::dstorage_state() noexcept {
+    std::scoped_lock lock{_ext_mutex};
+    if (!_dstorage) {
+        _dstorage = luisa::make_unique<CUDADStorageState>(this);
+    }
+    return _dstorage.get();
+}
+
+DStorageCapabilities CUDADevice::query_dstorage_capabilities() const noexcept {
+    return const_cast<CUDADevice *>(this)->dstorage_state()->query_capabilities();
+}
+
+bool CUDADevice::configure_dstorage(const DStorageConfig &config) noexcept {
+    return dstorage_state()->configure(config);
+}
+
+ResourceCreationInfo CUDADevice::create_dstorage_stream(const DStorageStreamOption &option) noexcept {
+    return dstorage_state()->create_stream_handle(option);
+}
+
+void CUDADevice::destroy_dstorage_stream(uint64_t stream_handle) noexcept {
+    destroy_stream(stream_handle);
+}
+
+void CUDADevice::synchronize_dstorage_stream(uint64_t stream_handle) noexcept {
+    synchronize_stream(stream_handle);
+}
+
+void CUDADevice::dispatch_dstorage(uint64_t stream_handle, DStorageCommandList &&list) noexcept {
+    // Direct dispatch still executes CUDA driver calls. Keep the same context guard
+    // as ordinary dispatch, including on a dedicated or foreign-context thread.
+    with_handle([&] {
+        auto *stream = static_cast<CUDAStream *>(
+            reinterpret_cast<void *>(stream_handle));
+        LUISA_ASSERT(stream != nullptr && stream->is_dstorage_stream(),
+                     "dispatch_dstorage(0x{:x}): not a CUDA direct-storage stream.",
+                     stream_handle);
+        static_cast<CUDADStorageStream *>(stream)->dispatch_dstorage(std::move(list));
+    });
+}
+
+void CUDADevice::set_dstorage_stream_log_callback(
+    uint64_t stream_handle, const StreamLogCallback &callback) noexcept {
+    set_stream_log_callback(stream_handle, callback);
+}
+
+DStorageFileCreationInfo CUDADevice::open_dstorage_file(
+    luisa::string_view path, const DStorageFileOpenOption &option) noexcept {
+    return dstorage_state()->open_file_handle(path, option);
+}
+
+DStorageFileCreationInfo CUDADevice::create_dstorage_file(
+    luisa::string_view path, size_t initial_size_bytes,
+    const DStorageFileCreateOption &option) noexcept {
+    return dstorage_state()->create_file_handle(path, initial_size_bytes, option);
+}
+
+void CUDADevice::close_dstorage_file(uint64_t file_handle) noexcept {
+    dstorage_state()->close_file_handle(file_handle);
+}
+
+DStorageFileInfo CUDADevice::query_dstorage_file_info(uint64_t file_handle) const noexcept {
+    return const_cast<CUDADevice *>(this)->dstorage_state()->query_file_info_handle(file_handle);
+}
+
+DStoragePinnedMemoryInfo CUDADevice::pin_dstorage_memory(
+    void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept {
+    return dstorage_state()->pin_host_memory(ptr, size_bytes, usage);
+}
+
+void CUDADevice::unpin_dstorage_memory(uint64_t handle) noexcept {
+    dstorage_state()->unpin_host_memory(handle);
+}
+
+DStorageHostMemoryInfo CUDADevice::allocate_dstorage_host_memory(
+    size_t size_bytes, const DStorageHostMemoryOption &option) noexcept {
+    return dstorage_state()->allocate_host_memory_handle(size_bytes, option);
+}
+
+void CUDADevice::free_dstorage_host_memory(uint64_t handle) noexcept {
+    dstorage_state()->free_host_memory_handle(handle);
+}
+
+void CUDADevice::set_dstorage_stream_error_callback(
+    uint64_t stream_handle, DStorageErrorCallback callback) noexcept {
+    dstorage_state()->set_stream_error_callback(stream_handle, std::move(callback));
+}
+
+DStorageErrorRecord CUDADevice::poll_dstorage_stream_last_error(uint64_t stream_handle) noexcept {
+    return dstorage_state()->poll_stream_last_error(stream_handle);
+}
+
+void CUDADevice::cancel_dstorage_stream_requests(
+    uint64_t stream_handle, uint64_t mask, uint64_t value) noexcept {
+    dstorage_state()->cancel_stream_requests(stream_handle, mask, value);
+}
+
+DStorageQueueStatus CUDADevice::query_dstorage_stream_queue_status(uint64_t stream_handle) const noexcept {
+    return const_cast<CUDADevice *>(this)->dstorage_state()->query_stream_queue_status(stream_handle);
+}
+
+DStorageStreamInfo CUDADevice::query_dstorage_stream_info(uint64_t stream_handle) const noexcept {
+    return const_cast<CUDADevice *>(this)->dstorage_state()->query_stream_info_handle(stream_handle);
+}
+
+void CUDADevice::dstorage_compress(const void *data, size_t size_bytes,
+                                   DStorageCompression algorithm,
+                                   DStorageCompressionQuality quality,
+                                   luisa::vector<std::byte> &result) noexcept {
+    dstorage_state()->compress(data, size_bytes, algorithm, quality, result);
+}
+
+luisa::unique_ptr<DStorageCompressor> CUDADevice::create_dstorage_compressor(
+    DStorageCompression algorithm, DStorageCompressionQuality quality,
+    uint32_t threads) noexcept {
+    return dstorage_state()->create_compressor(algorithm, quality, threads);
+}
+
+ResourceCreationInfo CUDADevice::register_dstorage_buffer(
+    uint64_t buffer_handle, size_t size_bytes, DStorageStreamType type) noexcept {
+    // This backend has no native (cuFile) buffer registration; the frontend gate
+    // (`supports_device_registration == false`) keeps callers away, and a direct
+    // call fails closed instead of pretending a registration exists.
+    (void)buffer_handle;
+    (void)size_bytes;
+    (void)type;
+    LUISA_NOT_IMPLEMENTED("CUDADevice::register_dstorage_buffer");
+    return ResourceCreationInfo::make_invalid();
+}
+
+void CUDADevice::unregister_dstorage_buffer(uint64_t registration_handle) noexcept {
+    (void)registration_handle;
+    LUISA_NOT_IMPLEMENTED("CUDADevice::unregister_dstorage_buffer");
+}
 
 }// namespace luisa::compute::cuda

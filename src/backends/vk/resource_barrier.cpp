@@ -18,8 +18,8 @@ static constexpr VkPipelineStageFlagBits2 kBarrierSyncMap[] = {
     VK_PIPELINE_STAGE_2_COPY_BIT,                                                              // kCopySource,
     VK_PIPELINE_STAGE_2_COPY_BIT,                                                              // kCopyDest,
     VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,                                  // kBuildAccel,
-    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR,                                   // kCopyAccelSrc
-    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR,                                   // kCopyAccelDst
+    accel_copy_stage,                                                                         // kCopyAccelSrc
+    accel_copy_stage,                                                                         // kCopyAccelDst
     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,//kDepthRead
     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,//kDepthWrite
     VK_PIPELINE_STAGE_2_CLEAR_BIT,                                                             //kDepthClear

@@ -88,19 +88,29 @@ end)
 -- (`DStorageStreamType`, `DStorageStreamOption::type`, the conservative
 -- `DStorageCapabilities::supports_download` default): no device is created,
 -- so it runs in every configuration.
-test_proj("test_dstorage_stream_option", "unit/ext/test_dstorage_stream_option.cpp")
+test_proj("test_dstorage_stream_option", "unit/runtime/test_dstorage_stream_option.cpp")
 -- Host-only contract test for the download-phase *public API slice*
 -- (appended stream/file/host options, the shared file-growth control
 -- block, append receipts, write command/descriptor semantics and device
 -- views): again no device, no driver and no file, so it runs in every
 -- configuration.
-test_proj("test_dstorage_public_api", "unit/ext/test_dstorage_public_api.cpp")
+test_proj("test_dstorage_public_api", "unit/runtime/test_dstorage_public_api.cpp")
 -- Host-only contract test for the write command/validation phase: the appended
 -- write UUIDs, the checked size/layout planning shared by validation and backend
 -- dispatch (buffer/texture/mip/sparse, fixed/grow/append destinations), the
 -- ordered-versus-unordered destination overlap policy and the write batch
 -- representation.  No device, driver or file.
-test_proj("test_dstorage_write_plan", "unit/ext/test_dstorage_write_plan.cpp")
+test_proj("test_dstorage_write_plan", "unit/runtime/test_dstorage_write_plan.cpp")
+-- Host-only regression test for the `DStorageStream::Delegate` contract: a pending
+-- request/callback must be committed before a `synchronize()` or an explicit
+-- `DStorageCommandListCommit`, in record order (mock device, no GPU/driver/file).
+test_proj("test_dstorage_stream_delegate", "unit/runtime/test_dstorage_stream_delegate.cpp")
+-- Host-only unit test for the shared CPU GDeflate 1.0 codec (checked bounds,
+-- round trips, reusable GDeflateEncoder scratch stability, malformed inputs).
+test_proj("test_dstorage_gdeflate_cpu", "unit/runtime/test_dstorage_gdeflate_cpu.cpp", false, function()
+    add_includedirs("../backends/common")
+    add_files("../backends/common/dstorage_gdeflate_cpu.cpp")
+end)
 
 test_proj("test_vk_cuda_launch_command", "unit/ext/test_vk_cuda_launch_command.cpp")
 test_proj("test_vk_cuda_command_owns_blob", "unit/ext/test_vk_cuda_command_owns_blob.cpp")
@@ -291,7 +301,7 @@ end)
     -- section): only the static inspection is compiled out.
     -- Run with `xmake run benchmark_spirv_opt_passes vk --samples 30 --batch 20`.
     test_proj("benchmark_spirv_opt_passes", "benchmark/benchmark_spirv_opt_passes.cpp", false, function()
-        add_deps("lc-spirv")
+        add_deps("lc-spirv", "lc-yyjson")
         add_defines("LUISA_BENCHMARK_HAS_SPIRV_CODEGEN=1")
     end)
     if has_config('lc_vk_backend_use_xir_spirv') then
@@ -334,6 +344,9 @@ if has_config("lc_vk_backend") then
         add_files("../backends/vk/spirv_motion_patch.cpp")
         add_includedirs("../backends/vk")
         add_deps("lc-volk")
+    end)
+    test_proj("test_vk_user_compute_codegen_route", "unit/ext/test_vk_user_compute_codegen_route.cpp", false, function()
+        add_includedirs("../backends/vk")
     end)
     test_proj("test_vk_native_route_guard", "unit/runtime/test_vk_native_route_guard.cpp", false, function()
         if has_config('lc_vk_backend_use_xir_spirv') then
@@ -565,7 +578,7 @@ end)
 -- A/B benchmark for the vk/dx command-reordering pass; run with
 -- `xmake run benchmark_command_reorder vk` (or dx).
 test_proj("benchmark_command_reorder", "benchmark/benchmark_command_reorder.cpp")
--- Transfer benchmark for DStorageExt: the ten upload patterns (large/small fragments,
+-- Transfer benchmark for direct storage: the ten upload patterns (large/small fragments,
 -- ordered/unordered, disk/host -> GPU) that the archived pre-06 baselines cover, plus the
 -- opt-in download workloads (`--direction download|both`) and the route/geometry metadata
 -- CSV.  Run with `xmake run benchmark_dstorage <cuda|dx|vk>`; a default run writes the
@@ -606,7 +619,9 @@ test_proj("benchmark_vk_shader_compile", "benchmark/benchmark_vk_shader_compile.
 if not (has_config("lc_vk_backend") and
         (has_config("lc_vk_backend_use_xir_spirv") or
          has_config("lc_vk_backend_use_ast_llvm_spirv"))) then
-    test_proj("benchmark_spirv_opt_passes", "benchmark/benchmark_spirv_opt_passes.cpp")
+    test_proj("benchmark_spirv_opt_passes", "benchmark/benchmark_spirv_opt_passes.cpp", false, function()
+        add_deps("lc-yyjson")
+    end)
 end
 -- `benchmark_procedural_ray_query <dx|cuda|vk> [--rounds N] [--width W] [--height H]
   --  [--workload zoo|many|shadow|bounce]` reports ms and Mray/s per workload.
@@ -615,9 +630,12 @@ end
 -- VulkanShaderCompileExt (run with `xmake run test_vk_shader_compile_pool vk`).
 test_proj("test_vk_shader_compile_pool", "unit/runtime/test_vk_shader_compile_pool.cpp")
 
--- Reference-count block recycle bins (lock-free CAS pool vs spin_mutex pool);
--- host only. Run with `xmake run benchmark_refcount_pool [threads...]`.
-test_proj("benchmark_refcount_pool", "benchmark/benchmark_refcount_pool.cpp")
+    -- Reference-count block recycle bins (lock-free CAS pool vs spin_mutex pool);
+    -- host only. Run with `xmake run benchmark_refcount_pool [threads...]`.
+    test_proj("benchmark_refcount_pool", "benchmark/benchmark_refcount_pool.cpp")
+    -- Platform-optimized BinaryFileStream reads vs stdio baseline (huge/fragmented/
+    -- ordered/unordered/concurrent); host only. Run with `--help` for options.
+    test_proj("benchmark_binary_file_stream", "benchmark/benchmark_binary_file_stream.cpp")
     -- Verification benchmark for the lc_optimize SKILL.md Part II claims
     -- (roofline, vectorization, cp.async pipelining, launch overhead); run with
     -- `xmake run benchmark_part2_verify <backend> [--csv out.csv]`.
@@ -746,6 +764,7 @@ test_proj("test_accel_archive", "integration/runtime/test_accel_archive.cpp")
   test_proj("test_accel_tlas_instances", "unit/runtime/test_accel_tlas_instances.cpp")
   test_proj("test_accel_visibility", "unit/runtime/test_accel_visibility.cpp")
 test_proj("test_atomic", "unit/runtime/test_atomic.cpp")
+test_proj("test_counted_local_array", "unit/runtime/test_counted_local_array.cpp")
 test_proj("test_atomic_float64", "unit/runtime/test_atomic_float64.cpp")
 test_proj("test_atomic_queue", "unit/runtime/test_atomic_queue.cpp")
 test_proj("test_byte_buffer", "unit/runtime/test_byte_buffer.cpp")
@@ -778,6 +797,18 @@ test_proj("test_hip_wave_size", "unit/runtime/test_hip_wave_size.cpp")
 test_proj("test_mha_warp_reduction", "unit/runtime/test_mha_warp_reduction.cpp")
 test_proj("test_ray_query_world_ray", "unit/runtime/test_ray_query_world_ray.cpp")
 test_proj("test_opacity_micromap_header", "unit/runtime/test_opacity_micromap_header.cpp")
+-- Host-only accel-archive codec/envelope test: needs the CUDA accel-archive
+-- codec header and, when the pinned OptiX headers are checked out, the same
+-- size/alignment asserts as the CMake target (src/tests/CMakeLists.txt).
+test_proj("test_accel_archive_envelope", "unit/runtime/test_accel_archive_envelope.cpp", false, function()
+    add_includedirs("../backends/cuda/extensions")
+    if os.isfile(path.join(os.projectdir(), "src/ext/optix/include/optix_types.h")) then
+        add_sysincludedirs("../ext/optix/include")
+        add_defines("LUISA_TEST_HAS_PINNED_OPTIX_HEADERS=1")
+    else
+        add_defines("LUISA_TEST_HAS_PINNED_OPTIX_HEADERS=0")
+    end
+end)
 test_proj("test_buffer_io", "unit/runtime/test_buffer_io.cpp")
 test_proj("test_host_transfer_ordering", "unit/runtime/test_host_transfer_ordering.cpp")
 test_proj("test_buffer", "unit/runtime/test_buffer.cpp")
@@ -785,6 +816,7 @@ test_proj("test_batch_readback", "unit/runtime/test_batch_readback.cpp")
 test_proj("test_resource_ref_count", "unit/runtime/test_resource_ref_count.cpp")
 if has_config("lc_fallback_backend") then
     test_proj("test_fallback_shader_cache", "unit/runtime/test_fallback_shader_cache.cpp")
+    test_proj("test_fallback_coro_allocation", "unit/runtime/test_fallback_coro_allocation.cpp")
 end
 test_proj("test_out_of_range", "unit/runtime/test_out_of_range.cpp")
 test_proj("test_buffer_view", "unit/runtime/test_buffer_view.cpp")
@@ -796,6 +828,13 @@ test_proj("benchmark_simd_gemm", "unit/simd/benchmark_simd_gemm.cpp")
 test_proj("test_hip_codegen_arithmetic", "unit/runtime/test_hip_codegen_arithmetic.cpp")
 test_proj("test_hip_fmod", "unit/runtime/test_hip_fmod.cpp")
 test_proj("test_switch_case_group", "unit/dsl/test_switch_case_group.cpp")
+-- Host-only coroutine DSL coverage (no backend argument): the two kernels only
+-- build the coroutine AST, so this runs once instead of once per backend.
+test_proj("test_minimal_coro", "unit/dsl/test_minimal_coro.cpp", false, function()
+ add_deps("lc-coro")
+ end)
+-- Host GUI coverage of the native window event pump (no swapchain involved).
+test_proj("test_native_window_events", "unit/runtime/test_native_window_events.cpp", true)
 if has_config("lc_enable_xir") then
     test_proj("test_switch_case_group_runtime", "unit/runtime/test_switch_case_group_runtime.cpp", false, function()
         add_deps("lc-coro")
@@ -1194,8 +1233,24 @@ end
       test_proj("test_cuda_llvm_ray_query_images", "unit/runtime/test_cuda_llvm_ray_query_images.cpp")
       test_proj("test_cuda_llvm_bool_reductions", "unit/runtime/test_cuda_llvm_bool_reductions.cpp")
       -- Host-only PTX `.version` patcher test; no CUDA device/backend link.
-      test_proj("test_cuda_ptx_version", "unit/runtime/test_cuda_ptx_version.cpp", false, function()
-          add_includedirs("../backends/cuda")
+test_proj("test_cuda_ptx_version", "unit/runtime/test_cuda_ptx_version.cpp", false, function()
+ add_includedirs("../backends/cuda")
+ end)
+      -- CUDA whitebox texture test: it inspects cuda::CUDATexture (zero CUtexObject
+      -- and sampler-table guarantees), so it needs the backend headers and the CUDA
+      -- toolkit includes, exactly like the CMake target (LUISA_TEST_CUDA_WHITEBOX).
+      test_proj("test_texture_direct_sample", "unit/runtime/test_texture_direct_sample.cpp", false, function()
+add_includedirs("../backends/cuda")
+    -- cuda_texture.h includes <cuda.h>; the configured toolkit root is recorded by
+    -- xmake as the `cuda` configuration value (falling back to CUDA_PATH).
+    local cuda_root = get_config("cuda")
+    if type(cuda_root) ~= "string" or cuda_root == "" then
+        cuda_root = os.getenv("CUDA_PATH")
+    end
+    if type(cuda_root) == "string" and cuda_root ~= "" then
+        add_sysincludedirs(path.join(cuda_root, "include"))
+    end
+    add_defines("LUISA_TEST_CUDA_WHITEBOX=1")
       end)
       test_proj("test_cuda_graph", "integration/runtime/test_cuda_graph.cpp")
       test_proj("test_cuda_graph_dag", "integration/runtime/test_cuda_graph_dag.cpp")
@@ -1486,3 +1541,35 @@ if is_plat("windows") then
     -- backend (takes a backend argument like any other device test).
     test_proj("test_repro_nv_rayquery_dsl", "repro/test_repro_nv_rayquery_dsl.cpp")
 end
+
+-- Multi-tier shader ALU cost model: host-only analyzer/serializer tests and
+-- cross-backend runtime contract tests (run with `xmake run test_shader_cost_model <backend>`).
+test_proj("test_codegen_cost_model", "unit/ext/test_codegen_cost_model.cpp", false, function()
+    add_deps("lc-shader-cost", "lc-dsl", "lc-runtime", "lc-shader-abi", "lc-yyjson")
+    if has_config("lc_enable_dxil_builder") and has_config("lc_enable_xir") then
+        add_deps("lc-dxil-codegen", "lc-dxil-builder")
+        add_defines("LUISA_COST_TEST_HAS_DXIL=1")
+        add_cxxflags("/bigobj", {tools = "cl"})
+    end
+    if has_config("lc_vk_backend") and has_config("lc_vk_backend_use_xir_spirv") then
+        add_deps("lc-spirv")
+        add_defines("LUISA_COST_TEST_HAS_SPIRV=1")
+    end
+end)
+test_proj("test_shader_cost_model", "unit/runtime/test_shader_cost_model.cpp", false, function()
+    add_deps("lc-shader-cost", "lc-yyjson")
+end)
+-- Agent-facing multi-backend cost harness + 5 automated oracles.
+-- Run with `xmake run codegen_cost_harness --backends dx,vk,cuda --out-dir ...`.
+test_proj("codegen_cost_harness", "benchmark/codegen_cost_harness.cpp", false, function()
+    add_deps("lc-shader-cost", "lc-yyjson")
+    if has_config("lc_enable_dxil_builder") and has_config("lc_enable_xir") then
+        add_deps("lc-dxil-codegen", "lc-dxil-builder")
+        add_defines("LUISA_COST_HARNESS_HAS_DXIL=1")
+        add_cxxflags("/bigobj", {tools = "cl"})
+    end
+    if has_config("lc_vk_backend") and has_config("lc_vk_backend_use_xir_spirv") then
+        add_deps("lc-spirv")
+        add_defines("LUISA_COST_HARNESS_HAS_SPIRV=1")
+    end
+end)

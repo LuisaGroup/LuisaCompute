@@ -36,6 +36,10 @@
 #include "../cuda_error.h"
 #include "../cuda_shader_metadata.h"
 #include "../cuda_shader_tile.h"
+#include "../cuda_isa_cost.h"
+#include "../../common/shader_cost/shader_cost_types.h"
+#include "../../common/shader_cost/ptx_cost_analyzer.h"
+#include "../../common/shader_cost/cost_report_serializer.h"
 
 #ifdef LUISA_CUDA_TILE_TIRX
 #include <luisa/tile/bridge/tirx/compiler.h>
@@ -50,6 +54,47 @@ namespace cuda_tile_detail {
 // The ABI marker participates in cache identity. Bump it whenever the
 // generated-kernel or launch ABI changes so stale PTX files are never reused.
 constexpr auto cuda_tile_direct_buffer_abi = "cuda-tile-direct-buffers-v2-typed";
+
+// D9: Tile kernels bypass create_shader/_load_or_compile_shader, so emit the
+// same cost-model stats report explicitly when requested. TIRx produces PTX
+// (full PTX stage + hardware ISA); the native TileIR path only exposes
+// cubin/handles at this layer, so it still records driver ISA facts.
+void emit_tile_stats(const ShaderOption &option,
+                     luisa::string_view kernel_name,
+                     uint64_t kernel_hash,
+                     uint3 block,
+                     uint32_t cuda_arch,
+                     luisa::span<const std::byte> ptx_data,
+                     void *native_handle) noexcept {
+    if (option.stats_file_path.empty()) { return; }
+    lc::cost::KernelStatsReport report;
+    report.kernel_name = luisa::string{kernel_name};
+    report.kernel_hash = kernel_hash;
+    report.block_size = block;
+    report.backend = "cuda_tile_tirx";
+    report.target_desc = luisa::format("sm_{}", cuda_arch);
+    report.enable_fast_math = option.enable_fast_math;
+    report.enable_debug_info = option.enable_debug_info;
+    report.profile = lc::cost::profile_from_cuda_arch(cuda_arch);
+    if (!ptx_data.empty()) {
+        luisa::string_view ptx_view{reinterpret_cast<const char *>(ptx_data.data()), ptx_data.size()};
+        if (!ptx_view.empty() && ptx_view.back() == '\0') { ptx_view.remove_suffix(1u); }
+        lc::cost::PtxCostAnalyzeOptions ptx_options{};
+        ptx_options.profile = report.profile;
+        ptx_options.enable_fast_math = option.enable_fast_math;
+        ptx_options.stage_name = "ptx";
+        report.stages.emplace_back(lc::cost::analyze_ptx_cost(ptx_view, ptx_options));
+        analyze_ptx_hardware_isa_offline(
+            ptx_view, cuda_arch, option.max_registers, report.hw_isa);
+    }
+    if (native_handle != nullptr) {
+        record_cuda_live_function_stats(
+            static_cast<CUfunction>(native_handle), block, cuda_arch,
+            report.hw_isa);
+    }
+    static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+        report, option.stats_file_path));
+}
 
 [[nodiscard]] bool end_with_ptx(luisa::string_view name) noexcept {
     return name.ends_with(".ptx") || name.ends_with(".PTX");
@@ -707,6 +752,16 @@ ShaderCreationInfo CUDADevice::create_tile_kernel(const ShaderOption &option,
         }
         auto load_ms = load_clock.toc();
         LUISA_VERBOSE("CUDA Tile module load took {} ms.", load_ms);
+        if (!option.stats_file_path.empty()) {
+            with_handle([&]() noexcept {
+                cuda_tile_detail::emit_tile_stats(
+                    option, kernel.name(), luisa::hash_value(kernel.name()),
+                    block, _handle.compute_capability(),
+                    luisa::span<const std::byte>{ptx.data(), ptx.size()},
+                    shader->handle());
+                return 0;
+            });
+        }
         ShaderCreationInfo info{};
         info.handle = reinterpret_cast<uint64_t>(shader);
         info.native_handle = shader->handle();
@@ -1456,6 +1511,15 @@ ShaderCreationInfo CUDADevice::create_tile_kernel(const ShaderOption &option,
             metadata.realization += "; program-partition-ineligible-or-unavailable: ";
             metadata.realization += artifact.partition_diagnostic;
         }
+    }
+    if (!option.stats_file_path.empty()) {
+        with_handle([&]() noexcept {
+            cuda_tile_detail::emit_tile_stats(
+                option, kernel.name(), luisa::hash_value(kernel.name()),
+                block, _handle.compute_capability(),
+                luisa::span<const std::byte>{}, shader->handle());
+            return 0;
+        });
     }
     ShaderCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(shader);

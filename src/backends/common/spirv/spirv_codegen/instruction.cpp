@@ -3078,11 +3078,13 @@ spv::Id SpirvCodegenEntry::_resolve_resource_argument(
     } else if (property_type == ShaderVariableType::SRVTextureHeap) {
         _is_storage_image_map[id] = false;
     }
-    if (arg->type()->is_buffer()) {
+    if (arg->type()->is_buffer() || arg->type()->is_texture()) {
         auto metadata_index = 0u;
         for (auto a : arg->parent_function()->arguments()) {
             if (a == arg) { break; }
-            if (a->type()->is_buffer()) { ++metadata_index; }
+            if (a->type()->is_buffer() || a->type()->is_texture()) {
+                ++metadata_index;
+            }
         }
         _direct_buffer_metadata_indices.emplace(id, metadata_index);
     } else if (arg->type()->is_bindless_array() &&
@@ -4125,7 +4127,8 @@ void SpirvCodegenEntry::_emit_resource_query_inst(const xir::ResourceQueryInst *
     };
     auto emit_texture_sample = [&](spv::Id image, LoadedSampler sampler,
                                    bool image_nonuniform, size_t uv_operand,
-                                   SpirvTextureSampleOpInfo info) noexcept -> spv::Id {
+                                   SpirvTextureSampleOpInfo info,
+                                   spv::Id gradient_scale) noexcept -> spv::Id {
         auto image_type = _builder.getTypeId(image);
         auto sampled_image_type = _builder.makeSampledImageType(image_type, "sampled_image");
         auto sampled_image = _builder.createOp(
@@ -4141,6 +4144,16 @@ void SpirvCodegenEntry::_emit_resource_query_inst(const xir::ResourceQueryInst *
         } else if (info.gradients) {
             params.gradX = _emit_value(inst->operand(uv_operand + 1u));
             params.gradY = _emit_value(inst->operand(uv_operand + 2u));
+            if (gradient_scale != spv::NoResult) {
+                params.gradX = _builder.createBinOp(
+                    spv::Op::OpVectorTimesScalar,
+                    _builder.getTypeId(params.gradX), params.gradX,
+                    gradient_scale);
+                params.gradY = _builder.createBinOp(
+                    spv::Op::OpVectorTimesScalar,
+                    _builder.getTypeId(params.gradY), params.gradY,
+                    gradient_scale);
+            }
             if (info.lod_clamp) {
                 _require_target_feature(
                     target_feature::shader_resource_min_lod,
@@ -4156,6 +4169,19 @@ void SpirvCodegenEntry::_emit_resource_query_inst(const xir::ResourceQueryInst *
     };
 
     switch (inst->op()) {
+        case xir::ResourceQueryOp::ACCEL_SIZE: {
+            auto instance_buffer = _resolve_accel_instance_buffer(inst->operand(0));
+            id = _builder.createArrayLength(instance_buffer, 0u, 32u);
+            // Native accel instance descriptors use the untyped uint32 word
+            // ABI; one MeshInst record occupies 64 bytes (16 words).
+            id = _builder.createBinOp(
+                spv::Op::OpUDiv, _builder.makeUintType(32u), id,
+                _builder.makeUintConstant(16u));
+            if (inst->type()->is_uint64()) {
+                id = _builder.createUnaryOp(spv::Op::OpUConvert, type, id);
+            }
+            break;
+        }
         case xir::ResourceQueryOp::BUFFER_SIZE: {
             auto buffer = _emit_value(inst->operand(0));
             if (_direct_buffer_metadata_indices.contains(buffer)) {
@@ -4322,6 +4348,7 @@ void SpirvCodegenEntry::_emit_resource_query_inst(const xir::ResourceQueryInst *
                          xir::to_string(inst->op()));
             auto uv_operand = info.direct ? 1u : 2u;
             spv::Id image = spv::NoResult;
+            spv::Id gradient_scale = spv::NoResult;
             bool image_nonuniform = false;
             LoadedSampler sampler{};
             if (info.direct) {
@@ -4339,6 +4366,17 @@ void SpirvCodegenEntry::_emit_resource_query_inst(const xir::ResourceQueryInst *
                     LUISA_ERROR_WITH_LOCATION(
                         "SPIR-V direct texture sampling requires a sampled-image (read-only/SRV) "
                         "binding, but resource specialization selected a storage-image parameter.");
+                }
+                if (info.gradients) {
+                    auto base_level = _load_direct_buffer_metadata(
+                        texture, StorageBufferMetadataField::DESCRIPTOR_BIAS_BYTES,
+                        _builder.makeUintType(32u));
+                    auto base_float = _builder.createUnaryOp(
+                        spv::Op::OpConvertUToF, _builder.makeFloatType(32u),
+                        base_level);
+                    gradient_scale = _builder.createBuiltinCall(
+                        _builder.makeFloatType(32u), _glsl450,
+                        GLSLstd450Exp2, std::vector<spv::Id>{base_float});
                 }
                 image = _load_texture(texture);
                 sampler = load_configured_sampler(
@@ -4364,7 +4402,8 @@ void SpirvCodegenEntry::_emit_resource_query_inst(const xir::ResourceQueryInst *
                     sampler = load_sampler(sampler_index, true, image_nonuniform);
                 }
             }
-            id = emit_texture_sample(image, sampler, image_nonuniform, uv_operand, info);
+            id = emit_texture_sample(image, sampler, image_nonuniform,
+                                     uv_operand, info, gradient_scale);
             break;
         }
         case xir::ResourceQueryOp::RAY_TRACING_QUERY_ALL_MOTION_BLUR:
@@ -6722,6 +6761,159 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
         _value_map.emplace(inst, id);
     }
 }
+
+void SpirvCodegenEntry::_emit_print_inst(const xir::PrintInst *inst) noexcept {
+    LUISA_ASSERT(inst != nullptr, "SPIR-V print emission received a null instruction.");
+    auto info_iter = _print_info.find(inst);
+    LUISA_ASSERT(info_iter != _print_info.end() &&
+                     info_iter->second.type != nullptr &&
+                     _print_counter_id != spv::NoResult &&
+                     _print_buffer_id != spv::NoResult,
+                 "SPIR-V print site has no frozen format or printer descriptors.");
+    auto pack_type = info_iter->second.type;
+    auto alignment = std::max<size_t>(4u, pack_type->alignment());
+    auto record_bytes = (alignment + pack_type->size() + 15ull) & ~15ull;
+    constexpr auto printer_capacity = size_t{1024u * 1024u};
+    LUISA_ASSERT(record_bytes != 0u && record_bytes <= printer_capacity,
+                 "SPIR-V print record size {} exceeds the {} byte payload.",
+                 record_bytes, printer_capacity);
+
+    std::vector<spv::Id> operand_values;
+    operand_values.reserve(inst->operand_count());
+    for (auto operand_use : inst->operand_uses()) {
+        operand_values.emplace_back(_emit_value(operand_use->value()));
+    }
+
+    auto uint_type = _builder.makeUintType(32u);
+    auto zero = _builder.makeUintConstant(0u);
+    auto counter_ptr = _create_access_chain(
+        spv::StorageClass::StorageBuffer, _print_counter_id, {zero, zero});
+    auto scope = _builder.makeUintConstant(
+        static_cast<uint32_t>(spv::Scope::Device));
+    auto relaxed = _builder.makeUintConstant(
+        static_cast<uint32_t>(spv::MemorySemanticsMask::MaskNone));
+    auto offset = _builder.createOp(
+        spv::Op::OpAtomicIAdd, uint_type,
+        {counter_ptr, scope, relaxed,
+         _builder.makeUintConstant(static_cast<uint32_t>(record_bytes))});
+
+    // A reservation beyond capacity is deliberately not written. The counter
+    // still advances, exactly like the existing DX/Vulkan host ABI.
+    auto in_bounds = _builder.createBinOp(
+        spv::Op::OpULessThanEqual, _builder.makeBoolType(), offset,
+        _builder.makeUintConstant(
+            static_cast<uint32_t>(printer_capacity - record_bytes)));
+    auto *write_block = _create_physical_block();
+    auto *merge_block = _create_physical_block();
+    auto selection_merge = luisa::make_unique<spv::Instruction>(
+        spv::Op::OpSelectionMerge);
+    selection_merge->reserveOperands(2u);
+    selection_merge->addIdOperand(merge_block->getId());
+    selection_merge->addImmediateOperand(
+        spv::SelectionControlMask::MaskNone);
+    _builder.getBuildPoint()->addInstruction(
+        to_std_unique_ptr(std::move(selection_merge)));
+    _builder.createConditionalBranch(in_bounds, write_block, merge_block);
+    _set_current_tail(write_block);
+
+    // Clear the complete aligned record so padding is deterministic, then
+    // overwrite word zero with the operand-only format-table index.
+    //
+    // The scanner only ever advances the counter by 16-byte-aligned record
+    // sizes, so `offset` is always a multiple of four and a logical shift is
+    // exactly the integer division by four (and strictly cheaper).
+    auto word_offset = _builder.createBinOp(
+        spv::Op::OpShiftRightLogical, uint_type, offset,
+        _builder.makeUintConstant(2u));
+    auto word_pointer = [&](spv::Id index) noexcept {
+        return _create_access_chain(
+            spv::StorageClass::StorageBuffer, _print_buffer_id, {zero, index});
+    };
+    // Word zero holds the format index, so it is written exactly once instead
+    // of being zeroed and immediately overwritten.
+    _builder.createStore(
+        _builder.makeUintConstant(static_cast<uint32_t>(info_iter->second.index)),
+        word_pointer(word_offset));
+    auto record_words = static_cast<uint32_t>(record_bytes / 4u);
+    // Small records stay unrolled: no loop or branch overhead on the common
+    // scalar/vector device_log site. Larger records are cleared by one compact
+    // structured loop. Unrolled clearing used to emit up to 262,144 inline
+    // OpIAdd + OpAccessChain + OpStore triples per print site, which bloats the
+    // module, the optimizer input, and the driver compile time while producing
+    // no faster code for a record larger than a cache line.
+    constexpr auto unrolled_clear_limit_words = uint32_t{16u};
+    if (record_words > 1u) {
+        if (record_words <= unrolled_clear_limit_words) {
+            for (auto word = uint32_t{1u}; word < record_words; ++word) {
+                auto index = _builder.createBinOp(
+                    spv::Op::OpIAdd, uint_type, word_offset,
+                    _builder.makeUintConstant(word));
+                _builder.createStore(zero, word_pointer(index));
+            }
+        } else {
+            auto *preheader = _builder.getBuildPoint();
+            LUISA_ASSERT(preheader != nullptr && !preheader->isTerminated(),
+                         "SPIR-V print clear loop requires an unterminated preheader.");
+            auto *clear_header = _create_physical_block();
+            auto *clear_body = _create_physical_block();
+            auto *clear_continue = _create_physical_block();
+            auto *clear_merge = _create_physical_block();
+
+            _builder.createBranch(false, clear_header);
+
+            _set_current_tail(clear_header);
+            auto word_phi_inst_uptr = luisa::make_unique<spv::Instruction>(
+                _builder.getUniqueId(), uint_type, spv::Op::OpPhi);
+            auto *word_phi_inst = word_phi_inst_uptr.get();
+            auto word_phi = word_phi_inst->getResultId();
+            word_phi_inst->reserveOperands(4u);
+            word_phi_inst->addIdOperand(_builder.makeUintConstant(1u));
+            word_phi_inst->addIdOperand(preheader->getId());
+            clear_header->addInstruction(
+                to_std_unique_ptr(std::move(word_phi_inst_uptr)));
+            auto in_record = _builder.createBinOp(
+                spv::Op::OpULessThan, _builder.makeBoolType(), word_phi,
+                _builder.makeUintConstant(record_words));
+            _builder.createLoopMerge(
+                clear_merge, clear_continue,
+                spv::LoopControlMask::MaskNone, {});
+            _builder.createConditionalBranch(
+                in_record, clear_body, clear_merge);
+
+            _set_current_tail(clear_body);
+            auto clear_index = _builder.createBinOp(
+                spv::Op::OpIAdd, uint_type, word_offset, word_phi);
+            _builder.createStore(zero, word_pointer(clear_index));
+            _builder.createBranch(false, clear_continue);
+
+            _set_current_tail(clear_continue);
+            auto next_word = _builder.createBinOp(
+                spv::Op::OpIAdd, uint_type, word_phi,
+                _builder.makeUintConstant(1u));
+            _builder.createBranch(false, clear_header);
+            word_phi_inst->addIdOperand(next_word);
+            word_phi_inst->addIdOperand(clear_continue->getId());
+
+            _set_current_tail(clear_merge);
+        }
+    }
+
+    if (!operand_values.empty()) {
+        auto payload = _builder.createCompositeConstruct(
+            _convert_type(pack_type, Usage::READ), operand_values);
+        auto payload_offset = _builder.createBinOp(
+            spv::Op::OpIAdd, uint_type, offset,
+            _builder.makeUintConstant(static_cast<uint32_t>(alignment)));
+        _emit_buffer_write_impl(
+            _print_buffer_id, payload_offset, payload, pack_type,
+            std::gcd(size_t{16u}, alignment));
+    }
+    if (!_builder.getBuildPoint()->isTerminated()) {
+        _builder.createBranch(false, merge_block);
+    }
+    _set_current_tail(merge_block);
+}
+
 void SpirvCodegenEntry::_emit_instruction(const xir::Instruction *inst) noexcept {
     auto set_result = [&](spv::Id id) noexcept {
         if (inst->type() != nullptr) {
@@ -7129,9 +7321,8 @@ case xir::DerivedInstructionTag::CAST: {
             LUISA_ERROR_WITH_LOCATION("Instruction {} should be eliminated before SPIR-V codegen.",
                                       xir::to_string(inst->derived_instruction_tag()));
         case xir::DerivedInstructionTag::PRINT:
-            LUISA_ERROR_WITH_LOCATION(
-                "SPIR-V codegen received PRINT after dialect validation; "
-                "silently dropping its side effect is forbidden.");
+            _emit_print_inst(static_cast<const xir::PrintInst *>(inst));
+            break;
         case xir::DerivedInstructionTag::CLOCK: {
             _require_target_feature(
                 target_feature::shader_device_clock,

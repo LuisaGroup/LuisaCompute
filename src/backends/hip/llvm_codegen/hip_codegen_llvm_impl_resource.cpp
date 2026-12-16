@@ -1126,6 +1126,8 @@ llvm::Value *HIPCodegenLLVMImpl::_translate_resource_query_inst(IB &b, FunctionC
             return _safe_fp_cast(
                 b, llvm_value, _get_llvm_type(inst->type())->reg_type);
         }
+        case xir::ResourceQueryOp::LOCAL_DEVICE_ADDRESS:
+            LUISA_ERROR_WITH_LOCATION("Host-JIT local addresses are not available in HIP LLVM code generation.");
         case xir::ResourceQueryOp::BUFFER_DEVICE_ADDRESS: {
             auto llvm_buffer = _get_llvm_value(b, func_ctx, inst->operand(0));
             auto llvm_result_type = _get_llvm_type(inst->type())->reg_type;

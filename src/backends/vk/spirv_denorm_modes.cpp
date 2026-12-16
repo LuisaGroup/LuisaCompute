@@ -5,7 +5,7 @@
 namespace lc::vk {
 
 size_t strip_unsupported_denorm_modes(
-    std::vector<uint32_t> &words,
+    luisa::vector<uint32_t> &words,
     bool keep_preserve, bool keep_flush) noexcept {
     constexpr uint32_t kSpvMagic = 0x07230203u;
     constexpr uint32_t kOpExecutionMode = 16u;
@@ -16,7 +16,7 @@ size_t strip_unsupported_denorm_modes(
     constexpr uint32_t kCapabilityDenormFlushToZero = 4465u;
     if (words.size() < 5u || words[0] != kSpvMagic) { return 0u; }
     auto removed = size_t{0u};
-    auto out = std::vector<uint32_t>{};
+    auto out = luisa::vector<uint32_t>{};
     out.reserve(words.size());
     out.insert(out.end(), words.begin(), words.begin() + 5);
     auto kept = [&](uint32_t capability_or_mode) noexcept {

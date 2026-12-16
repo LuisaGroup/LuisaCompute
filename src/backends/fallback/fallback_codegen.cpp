@@ -22,6 +22,7 @@
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/logging.h>
 #include <luisa/runtime/rtx/hit.h>
+#include <luisa/runtime/dispatch_buffer.h>
 #include <luisa/dsl/rtx/ray_query.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/builder.h>
@@ -131,10 +132,13 @@ namespace fallback_codegen_detail {
         }
         return exponent_bits == 32u ? n : b.CreateTrunc(n, i32_type);
     };
-    auto callee = module.getOrInsertFunction(
-        call_scalar_type->isFloatTy() ? "ldexpf" : "ldexp",
-        llvm::FunctionType::get(call_scalar_type, {call_scalar_type, i32_type}, false));
-    if (auto *function = llvm::dyn_cast<llvm::Function>(callee.getCallee())) {
+    // Call the LLVM intrinsic instead of the C library entry point: the JIT
+    // only resolves the symbols this process imports, and `ldexpf` is not
+    // one of them, so a plain libm call fails with "JIT session error:
+    // Symbols not found: [ ldexpf ]".
+    auto *callee = llvm::Intrinsic::getOrInsertDeclaration(
+        &module, llvm::Intrinsic::ldexp, {call_scalar_type, i32_type});
+    if (auto *function = callee) {
         function->setDoesNotAccessMemory();
         function->setDoesNotThrow();
         function->setWillReturn();
@@ -200,6 +204,8 @@ private:
 #undef LUISA_FALLBACK_BACKEND_DECL_BUILTIN_VARIABLE
         static constexpr size_t builtin_variable_count = 5;
         llvm::Value *builtin_variables[builtin_variable_count] = {};
+        // Carried in the unused fourth lane of the dispatch-size ABI vector.
+        llvm::Value *kernel_id = nullptr;
     };
 
 private:
@@ -338,6 +344,9 @@ private:
                 if (t == Type::of<RayQueryAll>() || t == Type::of<RayQueryAny>()) {
                     return api::luisa_fallback_ray_query_object_size();
                 }
+                if (t == Type::of<IndirectDispatchBuffer>()) {
+                    return sizeof(FallbackIndirectDispatchView);
+                }
                 break;
             }
             default: break;
@@ -358,6 +367,9 @@ private:
             case Type::Tag::CUSTOM: {
                 if (t == Type::of<RayQueryAll>() || t == Type::of<RayQueryAny>()) {
                     return api::luisa_fallback_ray_query_object_alignment();
+                }
+                if (t == Type::of<IndirectDispatchBuffer>()) {
+                    return alignof(FallbackIndirectDispatchView);
                 }
                 break;
             }
@@ -505,7 +517,7 @@ private:
             case Type::Tag::TEXTURE: {
                 auto llvm_ptr_type = llvm::PointerType::get(_llvm_context, 0);
                 auto llvm_i64_type = llvm::Type::getInt64Ty(_llvm_context);
-                return llvm::StructType::get(_llvm_context, {llvm_ptr_type, llvm_i64_type});
+                return llvm::StructType::get(_llvm_context, {llvm_ptr_type, llvm_i64_type, llvm_ptr_type, llvm_i64_type});
             }
             case Type::Tag::BINDLESS_ARRAY: {
                 auto llvm_ptr_type = llvm::PointerType::get(_llvm_context, 0);
@@ -517,6 +529,12 @@ private:
                 return llvm::StructType::get(_llvm_context, {llvm_ptr_type, llvm_ptr_type});
             }
             case Type::Tag::CUSTOM: {
+                if (t == Type::of<IndirectDispatchBuffer>()) {
+                    auto llvm_ptr_type = llvm::PointerType::get(_llvm_context, 0);
+                    auto llvm_i32_type = llvm::Type::getInt32Ty(_llvm_context);
+                    return llvm::StructType::get(
+                        _llvm_context, {llvm_ptr_type, llvm_i32_type, llvm_i32_type});
+                }
                 if (t == Type::of<RayQueryAll>() || t == Type::of<RayQueryAny>()) {
                     auto size = api::luisa_fallback_ray_query_object_size();
                     LUISA_ASSERT(size % 16 == 0, "Ray query object size should be 16-byte aligned.");
@@ -663,6 +681,8 @@ private:
             case xir::DerivedSpecialRegisterTag::WARP_LANE_ID: return llvm::ConstantInt::get(b.getInt32Ty(), 0);// CPU only has one lane
             case xir::DerivedSpecialRegisterTag::DISPATCH_ID: return current.builtin_variables[CurrentFunction::builtin_variable_index_dispatch_id];
             case xir::DerivedSpecialRegisterTag::KERNEL_ID:
+                LUISA_ASSERT(current.kernel_id != nullptr, "Fallback kernel ID is unavailable.");
+                return current.kernel_id;
             case xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS:
             case xir::DerivedSpecialRegisterTag::RASTER_OBJECT_ID:
                 LUISA_NOT_IMPLEMENTED();
@@ -671,6 +691,16 @@ private:
             case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE: return current.builtin_variables[CurrentFunction::builtin_variable_index_dispatch_size];
         }
         LUISA_ERROR_WITH_LOCATION("Invalid special register.");
+    }
+
+    [[nodiscard]] llvm::Value *_widen_builtin_to_abi(CurrentFunction &current, IRBuilder &b,
+                                                      size_t index) noexcept {
+        auto value = _widen_vec3_to_abi(b, current.builtin_variables[index]);
+        if (index == CurrentFunction::builtin_variable_index_dispatch_size &&
+            current.kernel_id != nullptr) {
+            value = b.CreateInsertElement(value, current.kernel_id, b.getInt32(3u));
+        }
+        return value;
     }
 
     [[nodiscard]] llvm::Value *_lookup_value(CurrentFunction &current, IRBuilder &b, const xir::Value *v, bool load_global = true) noexcept {
@@ -794,20 +824,26 @@ private:
             return b.CreateExtractElement(llvm_base, llvm_index);
         }
         // otherwise we have to use GEP
+        llvm::AllocaInst *temp_alloca = nullptr;
         if (!llvm_base->getType()->isPointerTy()) {// create a temporary alloca if base is not a pointer
             auto llvm_base_type = _translate_type(base->type(), false);
-            auto llvm_temp = b.CreateAlloca(llvm_base_type);
+            temp_alloca = b.CreateAlloca(llvm_base_type);
             auto alignment = _get_type_alignment(base->type());
-            if (llvm_temp->getAlign() < alignment) {
-                llvm_temp->setAlignment(llvm::Align{alignment});
+            if (temp_alloca->getAlign() < alignment) {
+                temp_alloca->setAlignment(llvm::Align{alignment});
             }
-            b.CreateAlignedStore(llvm_base, llvm_temp, llvm::MaybeAlign{alignment});
-            llvm_base = llvm_temp;
+            _emit_lifetime_start(b, temp_alloca, base->type());
+            b.CreateAlignedStore(llvm_base, temp_alloca, llvm::MaybeAlign{alignment});
+            llvm_base = temp_alloca;
         }
         // GEP and load the element
         auto llvm_gep = _translate_gep(current, b, inst->type(), base->type(), llvm_base, indices);
         auto llvm_type = _translate_type(inst->type(), true);
-        return b.CreateAlignedLoad(llvm_type, llvm_gep, llvm::MaybeAlign{_get_type_alignment(inst->type())});
+        auto *loaded = b.CreateAlignedLoad(llvm_type, llvm_gep, llvm::MaybeAlign{_get_type_alignment(inst->type())});
+        if (temp_alloca != nullptr) {
+            _emit_lifetime_end(b, temp_alloca, base->type());
+        }
+        return loaded;
     }
 
     [[nodiscard]] llvm::Value *_translate_insert(CurrentFunction &current, IRBuilder &b,
@@ -834,13 +870,16 @@ private:
         if (llvm_base->getType()->isPointerTy()) {
             llvm_base = b.CreateAlignedLoad(llvm_base_type, llvm_base, llvm::MaybeAlign{alignment});
         }
+        _emit_lifetime_start(b, llvm_temp, base->type());
         // store the base
         b.CreateAlignedStore(llvm_base, llvm_temp, llvm::MaybeAlign{alignment});
         // GEP and store the element
         auto llvm_gep = _translate_gep(current, b, value->type(), base->type(), llvm_temp, indices);
         b.CreateAlignedStore(llvm_value, llvm_gep, llvm::MaybeAlign{_get_type_alignment(value->type())});
         // load the modified value
-        return b.CreateAlignedLoad(llvm_base_type, llvm_temp, llvm::MaybeAlign{alignment});
+        auto *loaded = b.CreateAlignedLoad(llvm_base_type, llvm_temp, llvm::MaybeAlign{alignment});
+        _emit_lifetime_end(b, llvm_temp, base->type());
+        return loaded;
     }
 
     [[nodiscard]] llvm::Value *_translate_unary_minus(CurrentFunction &current, IRBuilder &b, const xir::Value *operand) noexcept {
@@ -1909,38 +1948,21 @@ private:
         );
     }
 
-    void _validate_static_byte_buffer_alignment(
-        CurrentFunction &current, IRBuilder &b, const xir::Value *offset,
-        const Type *access_type) noexcept {
-        auto llvm_offset = _lookup_value(current, b, offset);
-        if (auto constant = llvm::dyn_cast<llvm::ConstantInt>(llvm_offset)) {
-            auto alignment = _get_type_alignment(access_type);
-            auto byte_offset = constant->getZExtValue();
-            if (byte_offset % alignment != 0u) {
-                LUISA_ERROR_WITH_LOCATION(
-                    "Misaligned fallback byte-buffer access: type {} at byte "
-                    "offset {} requires {}-byte alignment. Use an aligned "
-                    "offset or a packed scalar array type (for example "
-                    "std::array<float, 3> instead of float3).",
-                    access_type->description(), byte_offset, alignment);
-            }
-        }
-    }
-
+    // The byte-buffer contract allows a value of any type at any byte offset:
+    // DX, CUDA and Vulkan scalarize such an access, so `float3` at byte offset 1
+    // is a legal kernel (see unit/dsl/test_dsl.cpp). A statically misaligned
+    // offset therefore cannot be an error: the accesses below are emitted with
+    // alignment 1 so LLVM lowers them to safe (scalarized) loads/stores.
     [[nodiscard]] llvm::Value *_translate_buffer_write(CurrentFunction &current, IRBuilder &b,
                                                        const xir::ResourceWriteInst *inst,
                                                        bool is_volatile, bool byte_address = false) noexcept {
         auto buffer = inst->operand(0u);
         auto slot = inst->operand(1u);
         auto value = inst->operand(2u);
-        if (byte_address) {
-            _validate_static_byte_buffer_alignment(
-                current, b, slot, value->type());
-        }
         auto llvm_elem_ptr = _get_buffer_element_ptr(current, b, buffer, slot, byte_address);
         auto llvm_value = _lookup_value(current, b, value);// Get the value to write
-        auto alignment = _get_type_alignment(value->type());
-        return b.CreateAlignedStore(llvm_value, llvm_elem_ptr, llvm::MaybeAlign{alignment}, is_volatile);
+        auto alignment = byte_address ? llvm::MaybeAlign{1u} : llvm::MaybeAlign{_get_type_alignment(value->type())};
+        return b.CreateAlignedStore(llvm_value, llvm_elem_ptr, alignment, is_volatile);
     }
 
     [[nodiscard]] llvm::Value *_translate_buffer_read(CurrentFunction &current, IRBuilder &b,
@@ -1948,14 +1970,10 @@ private:
                                                       bool is_volatile, bool byte_address = false) noexcept {
         auto buffer = inst->operand(0u);
         auto slot = inst->operand(1u);
-        if (byte_address) {
-            _validate_static_byte_buffer_alignment(
-                current, b, slot, inst->type());
-        }
         auto llvm_elem_ptr = _get_buffer_element_ptr(current, b, buffer, slot, byte_address);
-        auto alignment = _get_type_alignment(inst->type());
+        auto alignment = byte_address ? llvm::MaybeAlign{1u} : llvm::MaybeAlign{_get_type_alignment(inst->type())};
         auto llvm_element_type = _translate_type(inst->type(), true);// Type of the value being read
-        return b.CreateAlignedLoad(llvm_element_type, llvm_elem_ptr, llvm::MaybeAlign{alignment}, is_volatile);
+        return b.CreateAlignedLoad(llvm_element_type, llvm_elem_ptr, alignment, is_volatile);
     }
 
     [[nodiscard]] llvm::Value *_translate_buffer_size(CurrentFunction &current, IRBuilder &b,
@@ -1977,12 +1995,20 @@ private:
 
     [[nodiscard]] llvm::Value *_translate_buffer_device_address(CurrentFunction &current, IRBuilder &b,
                                                                 const xir::ResourceQueryInst *inst) noexcept {
-        auto buffer = inst->operand(0u);
-        LUISA_ASSERT(buffer->type()->is_buffer(), "Invalid buffer type.");
-        auto llvm_buffer = _lookup_value(current, b, buffer);
-        auto llvm_buffer_ptr = b.CreateExtractValue(llvm_buffer, {0});
-        auto llvm_int_type = _translate_type(inst->type(), false);
-        return b.CreatePtrToInt(llvm_buffer_ptr, llvm_int_type);
+    auto buffer = inst->operand(0u);
+    auto llvm_buffer = _lookup_value(current, b, buffer);
+    auto llvm_int_type = _translate_type(inst->type(), false);
+    if (!buffer->type()->is_buffer()) {
+        // Host-only ADDRESS_OF lowering already produced the actual local
+        // pointer. Preserve that pointer as an integer for CpuCallable and raw
+        // device-address accesses instead of attempting a buffer-struct extract.
+        LUISA_ASSERT(llvm_buffer->getType()->isPointerTy(),
+                     "A raw local address must be represented by an LLVM pointer.");
+        return b.CreatePtrToInt(llvm_buffer, llvm_int_type);
+    }
+    auto llvm_buffer_ptr = b.CreateExtractValue(llvm_buffer, {0});
+    return b.CreatePtrToInt(llvm_buffer_ptr, llvm_int_type);
+
     }
 
     [[nodiscard]] llvm::Value *_translate_device_address_read(CurrentFunction &current, IRBuilder &b,
@@ -2199,19 +2225,15 @@ private:
         auto bindless = inst->operand(0);
         auto slot_index = inst->operand(1);
         auto index_or_offset = inst->operand(2);
-        if (byte_address) {
-            _validate_static_byte_buffer_alignment(
-                current, b, index_or_offset, result_type);
-        }
         auto llvm_slot = _load_bindless_array_slot(current, b, llvm_slot_type, bindless, slot_index);
         auto llvm_buffer_ptr = b.CreateExtractValue(llvm_slot, {0});
         auto llvm_offset = _lookup_value(current, b, index_or_offset);
         llvm_offset = b.CreateZExtOrTrunc(llvm_offset, b.getInt64Ty());
         auto llvm_addressing_type = byte_address ? b.getInt8Ty() : _translate_type(result_type, false);
         auto llvm_target_address = b.CreateInBoundsGEP(llvm_addressing_type, llvm_buffer_ptr, {llvm_offset});
-        auto alignment = _get_type_alignment(result_type);
+        auto alignment = byte_address ? llvm::MaybeAlign{1u} : llvm::MaybeAlign{_get_type_alignment(result_type)};
         auto llvm_result_type = _translate_type(result_type, true);
-        return b.CreateAlignedLoad(llvm_result_type, llvm_target_address, llvm::MaybeAlign{alignment});
+        return b.CreateAlignedLoad(llvm_result_type, llvm_target_address, alignment);
     }
 
     [[nodiscard]] llvm::Value *_translate_bindless_buffer_write(CurrentFunction &current, IRBuilder &b,
@@ -2222,10 +2244,6 @@ private:
         auto slot_index = inst->operand(1);
         auto index_or_offset = inst->operand(2);
         auto value = inst->operand(3);
-        if (byte_address) {
-            _validate_static_byte_buffer_alignment(
-                current, b, index_or_offset, value->type());
-        }
         auto llvm_slot = _load_bindless_array_slot(current, b, llvm_slot_type, bindless, slot_index);
         auto llvm_buffer_ptr = b.CreateExtractValue(llvm_slot, {0});
         auto llvm_offset = _lookup_value(current, b, index_or_offset);
@@ -2233,8 +2251,8 @@ private:
         auto llvm_value = _lookup_value(current, b, value);
         auto llvm_addressing_type = byte_address ? b.getInt8Ty() : _translate_type(value->type(), false);
         auto llvm_target_address = b.CreateInBoundsGEP(llvm_addressing_type, llvm_buffer_ptr, {llvm_offset});
-        auto alignment = _get_type_alignment(value->type());
-        return b.CreateAlignedStore(llvm_value, llvm_target_address, llvm::MaybeAlign{alignment});
+        auto alignment = byte_address ? llvm::MaybeAlign{1u} : llvm::MaybeAlign{_get_type_alignment(value->type())};
+        return b.CreateAlignedStore(llvm_value, llvm_target_address, alignment);
     }
 
     [[nodiscard]] llvm::Value *_translate_bindless_buffer_size(CurrentFunction &current, IRBuilder &b,
@@ -2440,6 +2458,35 @@ private:
         auto llvm_value_alloca = _create_abi_temporary(b, llvm_value_type, inst->type());
         b.CreateCall(llvm_func, {llvm_view_alloca, llvm_coord_alloca, llvm_value_alloca});
         return b.CreateLoad(llvm_value_type, llvm_value_alloca);
+    }
+
+    [[nodiscard]] llvm::Value *_translate_texture_sample(CurrentFunction &current, IRBuilder &b,
+                                                         llvm::StringRef llvm_func_name,
+                                                         const xir::ResourceQueryInst *inst) noexcept {
+        auto view = inst->operand(0u);
+        LUISA_ASSERT(view->type()->is_texture(), "Invalid texture view type.");
+        auto llvm_func = _llvm_module->getFunction(llvm_func_name);
+        LUISA_ASSERT(llvm_func != nullptr, "Function not found.");
+        auto llvm_view = _lookup_value(current, b, view);
+        auto llvm_view_alloca = _create_abi_temporary(b, llvm_view->getType(), view->type());
+        b.CreateStore(llvm_view, llvm_view_alloca);
+        llvm::SmallVector<llvm::Value *, 8u> llvm_args{llvm_view_alloca};
+        for (auto arg_use : inst->operand_uses().subspan(1)) {
+            auto arg = arg_use->value();
+            auto llvm_arg = _lookup_value(current, b, arg);
+            if (arg->type()->is_scalar()) {
+                llvm_args.emplace_back(llvm_arg);
+            } else {
+                auto llvm_arg_alloca = _create_abi_temporary(b, llvm_arg->getType(), arg->type());
+                b.CreateStore(llvm_arg, llvm_arg_alloca);
+                llvm_args.emplace_back(llvm_arg_alloca);
+            }
+        }
+        auto llvm_result_type = _translate_type(inst->type(), true);
+        auto llvm_result_alloca = _create_abi_temporary(b, llvm_result_type, inst->type());
+        llvm_args.emplace_back(llvm_result_alloca);
+        b.CreateCall(llvm_func, llvm_args);
+        return b.CreateLoad(llvm_result_type, llvm_result_alloca);
     }
 
     [[nodiscard]] llvm::Value *_translate_texture_write(CurrentFunction &current, IRBuilder &b,
@@ -3214,7 +3261,7 @@ private:
                     auto arg_index = proc_member_to_arg[member_index];
                     auto llvm_arg = arg_index < captured_arg_uses.size() ?
                                         _lookup_value(current, b, captured_arg_uses[arg_index]->value()) :
-                                        _widen_vec3_to_abi(b, current.builtin_variables[arg_index - captured_arg_uses.size()]);
+                                        _widen_builtin_to_abi(current, b, arg_index - captured_arg_uses.size());
                     auto llvm_member = b.CreateStructGEP(llvm_struct_type, llvm_struct_alloca, member_index);
                     b.CreateStore(llvm_arg, llvm_member);
                 }
@@ -3286,7 +3333,7 @@ private:
                 auto arg_index = member_to_captured_arg[member_index];
                 auto llvm_arg = arg_index < captured_arg_uses.size() ?
                                     _lookup_value(current, b, captured_arg_uses[arg_index]->value()) :
-                                    _widen_vec3_to_abi(b, current.builtin_variables[arg_index - captured_arg_uses.size()]);
+                                    _widen_builtin_to_abi(current, b, arg_index - captured_arg_uses.size());
                 auto llvm_member = b.CreateStructGEP(llvm_struct_type, llvm_struct_alloca, member_index);
                 b.CreateStore(llvm_arg, llvm_member);
             }
@@ -4057,14 +4104,14 @@ private:
             case xir::ResourceQueryOp::BYTE_BUFFER_SIZE: return _translate_buffer_size(current, b, inst, true);
             case xir::ResourceQueryOp::TEXTURE2D_SIZE: return _translate_texture_size(current, b, inst);
             case xir::ResourceQueryOp::TEXTURE3D_SIZE: return _translate_texture_size(current, b, inst);
-            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE: break;
-            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_LEVEL: break;
-            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_GRAD: break;
-            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_GRAD_LEVEL: break;
-            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE: break;
-            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_LEVEL: break;
-            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_GRAD: break;
-            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_GRAD_LEVEL: break;
+            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE: return _translate_texture_sample(current, b, "luisa.texture2d.sample", inst);
+            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_LEVEL: return _translate_texture_sample(current, b, "luisa.texture2d.sample.level", inst);
+            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_GRAD: return _translate_texture_sample(current, b, "luisa.texture2d.sample.grad", inst);
+            case xir::ResourceQueryOp::TEXTURE2D_SAMPLE_GRAD_LEVEL: return _translate_texture_sample(current, b, "luisa.texture2d.sample.grad.level", inst);
+            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE: return _translate_texture_sample(current, b, "luisa.texture3d.sample", inst);
+            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_LEVEL: return _translate_texture_sample(current, b, "luisa.texture3d.sample.level", inst);
+            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_GRAD: return _translate_texture_sample(current, b, "luisa.texture3d.sample.grad", inst);
+            case xir::ResourceQueryOp::TEXTURE3D_SAMPLE_GRAD_LEVEL: return _translate_texture_sample(current, b, "luisa.texture3d.sample.grad.level", inst);
             case xir::ResourceQueryOp::BINDLESS_TEXTURE2D_SAMPLE: return _translate_bindless_texture_access(current, b, "luisa.bindless.texture2d.sample", inst);
             case xir::ResourceQueryOp::BINDLESS_TEXTURE2D_SAMPLE_LEVEL: return _translate_bindless_texture_access(current, b, "luisa.bindless.texture2d.sample.level", inst);
             case xir::ResourceQueryOp::BINDLESS_TEXTURE2D_SAMPLE_GRAD: return _translate_bindless_texture_access(current, b, "luisa.bindless.texture2d.sample.grad", inst);
@@ -4087,7 +4134,8 @@ private:
             case xir::ResourceQueryOp::BINDLESS_TEXTURE3D_SIZE_LEVEL: return _translate_bindless_texture_access(current, b, "luisa.bindless.texture3d.size.level", inst);
             case xir::ResourceQueryOp::BINDLESS_BUFFER_SIZE: return _translate_bindless_buffer_size(current, b, inst);
             case xir::ResourceQueryOp::BINDLESS_BYTE_BUFFER_SIZE: return _translate_bindless_buffer_size(current, b, inst, true);
-            case xir::ResourceQueryOp::BUFFER_DEVICE_ADDRESS: return _translate_buffer_device_address(current, b, inst);
+            case xir::ResourceQueryOp::BUFFER_DEVICE_ADDRESS:
+            case xir::ResourceQueryOp::LOCAL_DEVICE_ADDRESS: return _translate_buffer_device_address(current, b, inst);
             case xir::ResourceQueryOp::BINDLESS_BUFFER_DEVICE_ADDRESS: return _translate_bindless_buffer_device_address(current, b, inst);
             case xir::ResourceQueryOp::RAY_TRACING_INSTANCE_TRANSFORM: return _translate_accel_access(current, b, "luisa.accel.instance.transform", inst);
             case xir::ResourceQueryOp::RAY_TRACING_INSTANCE_USER_ID: return _translate_accel_access(current, b, "luisa.accel.instance.user.id", inst);
@@ -4199,8 +4247,52 @@ private:
             case xir::ResourceWriteOp::RAY_TRACING_SET_INSTANCE_USER_ID: return _translate_accel_access(current, b, "luisa.accel.set.instance.user.id", inst);
             case xir::ResourceWriteOp::RAY_TRACING_SET_INSTANCE_MOTION_MATRIX: return _translate_accel_access(current, b, "luisa.accel.set.instance.motion.matrix", inst);
             case xir::ResourceWriteOp::RAY_TRACING_SET_INSTANCE_MOTION_SRT: return _translate_accel_access(current, b, "luisa.accel.set.instance.motion.srt", inst);
-            case xir::ResourceWriteOp::INDIRECT_DISPATCH_SET_KERNEL: break;
-            case xir::ResourceWriteOp::INDIRECT_DISPATCH_SET_COUNT: break;
+            case xir::ResourceWriteOp::INDIRECT_DISPATCH_SET_COUNT: {
+                auto indirect = _lookup_value(current, b, inst->operand(0));
+                if (indirect->getType()->isPointerTy()) {
+                    indirect = b.CreateAlignedLoad(
+                        _translate_type(inst->operand(0)->type(), true), indirect,
+                        llvm::MaybeAlign{alignof(FallbackIndirectDispatchView)});
+                }
+                auto data = b.CreateExtractValue(indirect, 0u, "indirect.data");
+                auto count = b.CreateZExtOrTrunc(
+                    _lookup_value(current, b, inst->operand(1)), b.getInt32Ty());
+                return b.CreateStore(count, data);
+            }
+            case xir::ResourceWriteOp::INDIRECT_DISPATCH_SET_KERNEL: {
+                auto indirect = _lookup_value(current, b, inst->operand(0));
+                if (indirect->getType()->isPointerTy()) {
+                    indirect = b.CreateAlignedLoad(
+                        _translate_type(inst->operand(0)->type(), true), indirect,
+                        llvm::MaybeAlign{alignof(FallbackIndirectDispatchView)});
+                }
+                auto data = b.CreateExtractValue(indirect, 0u, "indirect.data");
+                auto view_offset = b.CreateExtractValue(indirect, 1u, "indirect.offset");
+                auto index = b.CreateZExtOrTrunc(
+                    _lookup_value(current, b, inst->operand(1)), b.getInt32Ty());
+                auto record_index = b.CreateAdd(index, view_offset, "indirect.index");
+                auto byte_offset = b.CreateAdd(
+                    b.CreateMul(b.CreateZExt(record_index, b.getInt64Ty()),
+                                b.getInt64(sizeof(FallbackIndirectDispatch))),
+                    b.getInt64(sizeof(FallbackIndirectDispatchHeader)),
+                    "indirect.record.offset");
+                auto record = b.CreateInBoundsPtrAdd(data, byte_offset);
+                auto store_word = [&](size_t offset, llvm::Value *value) noexcept {
+                    auto address = b.CreateInBoundsPtrAdd(record, b.getInt64(offset));
+                    return b.CreateStore(
+                        b.CreateZExtOrTrunc(value, b.getInt32Ty()), address);
+                };
+                auto block_size = _lookup_value(current, b, inst->operand(2));
+                auto dispatch_size = _lookup_value(current, b, inst->operand(3));
+                for (auto i = 0u; i < 3u; i++) {
+                    store_word(sizeof(uint32_t) * i,
+                               b.CreateExtractElement(block_size, i));
+                    store_word(sizeof(uint32_t) * (4u + i),
+                               b.CreateExtractElement(dispatch_size, i));
+                }
+                return store_word(sizeof(uint32_t) * 7u,
+                                  _lookup_value(current, b, inst->operand(4)));
+            }
             case xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE:
             case xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE:
             case xir::ResourceWriteOp::COOPERATIVE_VECTOR_STORE:
@@ -4260,20 +4352,34 @@ private:
                 LUISA_ERROR_WITH_LOCATION("Invalid static cast.");
             }
             case xir::CastOp::BITWISE_CAST: {
-                // create a temporary alloca
-                auto alignment = std::max(_get_type_alignment(src_type),
-                                          _get_type_alignment(dst_type));
                 LUISA_ASSERT(_get_type_size(src_type) == _get_type_size(dst_type), "Bitwise cast size mismatch.");
                 auto llvm_src_type = _translate_type(src_type, true);
                 auto llvm_dst_type = _translate_type(dst_type, true);
+                if (llvm_src_type == llvm_dst_type) {
+                    return llvm_value;
+                }
+                if (llvm_src_type->isSingleValueType() &&
+                    llvm_dst_type->isSingleValueType() &&
+                    !llvm_src_type->isPointerTy() &&
+                    !llvm_dst_type->isPointerTy() &&
+                    llvm_src_type->getPrimitiveSizeInBits() == llvm_dst_type->getPrimitiveSizeInBits() &&
+                    llvm_src_type->getPrimitiveSizeInBits() != 0u) {
+                    return b.CreateBitCast(llvm_value, llvm_dst_type);
+                }
+                // create a temporary alloca for aggregates or padded types (e.g. float3 <-> uint4)
+                auto alignment = std::max(_get_type_alignment(src_type),
+                                          _get_type_alignment(dst_type));
                 auto llvm_temp = b.CreateAlloca(llvm_src_type);
                 if (llvm_temp->getAlign() < alignment) {
                     llvm_temp->setAlignment(llvm::Align{alignment});
                 }
+                _emit_lifetime_start(b, llvm_temp, src_type);
                 // store src value
                 b.CreateAlignedStore(llvm_value, llvm_temp, llvm::MaybeAlign{alignment});
                 // load dst value
-                return b.CreateAlignedLoad(llvm_dst_type, llvm_temp, llvm::MaybeAlign{alignment});
+                auto *loaded = b.CreateAlignedLoad(llvm_dst_type, llvm_temp, llvm::MaybeAlign{alignment});
+                _emit_lifetime_end(b, llvm_temp, src_type);
+                return loaded;
             }
         }
         LUISA_ERROR_WITH_LOCATION("Invalid cast operation.");
@@ -4468,7 +4574,60 @@ private:
                 "Split workgroup barriers (SPLIT_BARRIER_ARRIVE/WAIT) are not "
                 "supported by the fallback backend.");
         }
-        LUISA_NOT_IMPLEMENTED();
+
+        // Fallback exposes a one-lane warp. Every collective therefore has an
+        // exact, deterministic identity form; no cross-thread approximation is
+        // involved. Keeping these operations in the JIT is important for
+        // portable kernels whose block size is larger than the warp size.
+        auto operand = [&](size_t index) noexcept {
+            return _lookup_value(current, b, inst->operand(index));
+        };
+        auto result_type = _translate_type(inst->type(), true);
+        auto zero = llvm::Constant::getNullValue(result_type);
+        auto one = [&]() noexcept -> llvm::Value * {
+            if (result_type->isVectorTy()) {
+                auto scalar_type = result_type->getScalarType();
+                auto scalar_one = scalar_type->isFloatingPointTy() ?
+                                      llvm::ConstantFP::get(scalar_type, 1.0) :
+                                      llvm::ConstantInt::get(scalar_type, 1u);
+                return b.CreateVectorSplat(llvm::cast<llvm::VectorType>(result_type)->getElementCount(), scalar_one);
+            }
+            return result_type->isFloatingPointTy() ?
+                       llvm::ConstantFP::get(result_type, 1.0) :
+                       llvm::ConstantInt::get(result_type, 1u);
+        };
+        auto predicate = [&]() noexcept {
+            auto value = operand(0u);
+            return b.CreateICmpNE(value, llvm::Constant::getNullValue(value->getType()));
+        };
+        switch (inst->op()) {
+            case xir::ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE: return one();
+            case xir::ThreadGroupOp::WARP_FIRST_ACTIVE_LANE: return zero;
+            case xir::ThreadGroupOp::WARP_ACTIVE_ALL_EQUAL: return one();
+            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_AND:
+            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_OR:
+            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_XOR:
+            case xir::ThreadGroupOp::WARP_ACTIVE_MAX:
+            case xir::ThreadGroupOp::WARP_ACTIVE_MIN:
+            case xir::ThreadGroupOp::WARP_ACTIVE_PRODUCT:
+            case xir::ThreadGroupOp::WARP_ACTIVE_SUM:
+            case xir::ThreadGroupOp::WARP_ACTIVE_ALL:
+            case xir::ThreadGroupOp::WARP_ACTIVE_ANY:
+            case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
+            case xir::ThreadGroupOp::WARP_READ_LANE: return operand(0u);
+            case xir::ThreadGroupOp::WARP_ACTIVE_COUNT_BITS:
+                return b.CreateSelect(predicate(), one(), zero);
+            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_MASK: {
+                auto bit = b.CreateSelect(predicate(), b.getInt32(1u), b.getInt32(0u));
+                return b.CreateInsertElement(zero, bit, static_cast<uint64_t>(0u));
+            }
+            case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS: return zero;
+            case xir::ThreadGroupOp::WARP_PREFIX_SUM: return zero;
+            case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT: return one();
+            default: break;
+        }
+        LUISA_ERROR_WITH_LOCATION("Unexpected fallback thread-group operation: {}.",
+                                  xir::to_string(inst->op()));
     }
 
     [[nodiscard]] llvm::Value *_translate_instruction(CurrentFunction &current, IRBuilder &b,
@@ -4707,11 +4866,13 @@ private:
                 const uint callee_sreg_usage = _analyze_special_register_usage(callee_xir);
                 for (auto i = 0u; i < CurrentFunction::builtin_variable_count; i++) {
                     if ((callee_sreg_usage & (1u << i)) != 0u) {
-                        llvm_args.emplace_back(_widen_vec3_to_abi(b, current.builtin_variables[i]));
+                        llvm_args.emplace_back(_widen_builtin_to_abi(current, b, i));
                     }
                 }
                 auto llvm_call = b.CreateCall(llvm_func, llvm_args);
-                llvm_call->setCallingConv(llvm::CallingConv::Fast);
+                llvm_call->setCallingConv(
+                    callee_xir->derived_function_tag() == xir::DerivedFunctionTag::EXTERNAL ?
+                        llvm::CallingConv::C : llvm::CallingConv::Fast);
                 for (auto [slot, slot_type] : temp_slots) {
                     _emit_lifetime_end(b, slot, slot_type);
                 }
@@ -4869,8 +5030,11 @@ private:
         llvm::Value *block_size{};
         llvm::Value *block_size_x{};
         llvm::Value *block_size_y{};
+        llvm::Value *block_size_z{};
+        uint3 static_block_size{};
         llvm::Value *thread_count{};
         llvm::Value *dispatch_size{};
+        llvm::Value *kernel_id{};
         llvm::SmallVector<llvm::Value *, 32u> args{};
     };
 
@@ -4901,6 +5065,23 @@ private:
         auto llvm_kernel_config = llvm_wrapper_function->getArg(1);
         llvm_kernel_params->setName("launch.params");
         llvm_kernel_config->setName("launch.config");
+        // Host launch argument and config buffers are read-only, 16-byte aligned,
+        // never captured, and strictly disjoint from all device buffers/textures/shared memory.
+        // Marking them noalias + readonly lets LICM hoist buffer view loads out of the thread loop.
+        llvm_wrapper_function->addParamAttr(0, llvm::Attribute::NoAlias);
+        llvm_wrapper_function->addParamAttr(0, llvm::Attribute::ReadOnly);
+        llvm_wrapper_function->addParamAttr(0, llvm::Attribute::NoUndef);
+        _add_nocapture_param_attr(llvm_wrapper_function, 0);
+        llvm_wrapper_function->addParamAttr(0, llvm::Attribute::getWithAlignment(_llvm_context, llvm::Align{16u}));
+        if (!f->arguments().empty()) {
+            llvm_wrapper_function->addParamAttr(0, llvm::Attribute::NonNull);
+        }
+        llvm_wrapper_function->addParamAttr(1, llvm::Attribute::NoAlias);
+        llvm_wrapper_function->addParamAttr(1, llvm::Attribute::ReadOnly);
+        llvm_wrapper_function->addParamAttr(1, llvm::Attribute::NoUndef);
+        llvm_wrapper_function->addParamAttr(1, llvm::Attribute::NonNull);
+        _add_nocapture_param_attr(llvm_wrapper_function, 1);
+        llvm_wrapper_function->addParamAttr(1, llvm::Attribute::getWithAlignment(_llvm_context, llvm::Align{16u}));
         _llvm_functions.emplace(f, llvm_wrapper_function);
 
         // create the entry block for the wrapper function
@@ -4931,11 +5112,17 @@ private:
             }
         }
         // pad the last argument
-        if (auto total_size = luisa::align(param_size_accum, param_alignment);
-            total_size > param_size_accum) {
-            auto llvm_padding_type = llvm::ArrayType::get(llvm_i8_type, total_size - param_size_accum);
+        const auto total_param_size = luisa::align(param_size_accum, param_alignment);
+        if (total_param_size > param_size_accum) {
+            auto llvm_padding_type = llvm::ArrayType::get(llvm_i8_type, total_param_size - param_size_accum);
             llvm_param_types.emplace_back(llvm_padding_type);
         }
+        if (total_param_size > 0u) {
+            llvm_wrapper_function->addParamAttr(
+                0, llvm::Attribute::getWithDereferenceableBytes(_llvm_context, total_param_size));
+        }
+        llvm_wrapper_function->addParamAttr(
+            1, llvm::Attribute::getWithDereferenceableBytes(_llvm_context, 3u * sizeof(uint3)));
         auto llvm_params_struct_type = llvm::StructType::create(_llvm_context, llvm_param_types, "LaunchParams");
         // load the params
         auto llvm_param_ptr = llvm_wrapper_function->getArg(0);
@@ -4971,6 +5158,7 @@ private:
                 llvm_builtin_storage_type,// block_id
                 llvm_builtin_storage_type,// dispatch_size
                 llvm_builtin_storage_type,// block_size (optionally read)
+                llvm::Type::getInt32Ty(_llvm_context),// kernel_id
             },
             "LaunchConfig");
         auto llvm_i32_type = llvm::Type::getInt32Ty(_llvm_context);
@@ -4982,6 +5170,11 @@ private:
         };
         auto llvm_block_id = load_builtin("block_id", 0);
         auto llvm_dispatch_size = load_builtin("dispatch_size", 1);
+        auto llvm_kernel_id_ptr = b.CreateStructGEP(
+            llvm_launch_config_struct_type, llvm_config_ptr, 3u, "kernel_id.ptr");
+        auto llvm_kernel_id = b.CreateAlignedLoad(
+            llvm_i32_type, llvm_kernel_id_ptr,
+            llvm::MaybeAlign{alignof(uint)}, "kernel_id");
         auto static_block_size = f->block_size();
         auto llvm_block_size = !all(static_block_size == 0u) ?
                                    llvm::cast<llvm::Value>(_translate_literal(Type::of<uint3>(), &static_block_size, true)) :
@@ -5013,8 +5206,11 @@ private:
             .block_size = llvm_block_size,
             .block_size_x = llvm_block_size_x,
             .block_size_y = llvm_block_size_y,
+            .block_size_z = llvm_block_size_z,
+            .static_block_size = static_block_size,
             .thread_count = llvm_thread_count,
             .dispatch_size = llvm_dispatch_size,
+            .kernel_id = llvm_kernel_id,
             .args = std::move(llvm_args),
         };
     }
@@ -5063,7 +5259,11 @@ private:
                 case CurrentFunction::builtin_variable_index_dispatch_size: builtin_v3 = llvm_wrapper.dispatch_size; break;
                 default: LUISA_ERROR_WITH_LOCATION("Invalid builtin variable index.");
             }
-            call_args.emplace_back(_widen_vec3_to_abi(b, builtin_v3));
+            auto abi = _widen_vec3_to_abi(b, builtin_v3);
+            if (i == CurrentFunction::builtin_variable_index_dispatch_size) {
+                abi = b.CreateInsertElement(abi, llvm_wrapper.kernel_id, b.getInt32(3u));
+            }
+            call_args.emplace_back(abi);
         }
         auto llvm_call = b.CreateCall(llvm_kernel, call_args);
         llvm_call->setCallingConv(llvm::CallingConv::Fast);
@@ -5071,31 +5271,11 @@ private:
     }
 
     [[nodiscard]] llvm::Function *_translate_kernel_function(const xir::KernelFunction *f) noexcept {
-        // void kernel_wrapper(Params *params, LaunchConfig *config) {
-        // entry:
-        //   ...
-        //   br loop;
-        //   i = alloca i32
-        //   store 0, i
-        // loop:
-        //   load i
-        //   thread_id_x = i % block_size.x;
-        //   thread_id_y = (i / block_size.x) % block_size.y;
-        //   thread_id_z = i / (block_size.x * block_size.y);
-        //   thread_id = (thread_id_x, thread_id_y, thread_id_z);
-        //   dispatch_id = block_id * block_size + thread_id;
-        //   in_range = reduce_and(dispatch_id < dispatch_size);
-        //   br in_range, body, update;
-        // body:
-        //   call f(params, thread_id, block_id, dispatch_id, block_size, dispatch_size);
-        //   br update;
-        // update:
-        //   next_i = i + 1;
-        //   store next_i, i
-        //   br next_i < thread_count, loop, merge;
-        // merge:
-        //   ret;
-        // }
+        // Precompute the active per-axis thread bounds [0, active_{x,y,z}) once per block
+        // and emit branch-free nested loops (z -> y -> x) matching the exact thread order
+        // (tx + block_size.x * (ty + block_size.y * tz)). This removes per-thread udiv/urem
+        // and <3 x i32> in-range branches inside the loop, exposing a clean unit-stride
+        // dispatch_id.x induction variable so LLVM's LoopVectorizer can vectorize across threads.
 
         // create the kernel function
         auto llvm_kernel = _translate_function_definition(f, llvm::Function::PrivateLinkage, "kernel", false);
@@ -5103,44 +5283,139 @@ private:
         // create the wrapper function
         auto llvm_wrapper = _create_kernel_wrapper(f);
 
-        // thread-in-block loop
         IRBuilder b{llvm_wrapper.entry_block};
-        auto llvm_i_alloca = b.CreateAlloca(b.getInt32Ty(), nullptr, "loop.i.alloca");
-        b.CreateStore(b.getInt32(0), llvm_i_alloca);
+        auto *i32_ty = b.getInt32Ty();
+        auto *zero = b.getInt32(0);
+        auto *one = b.getInt32(1);
+        auto *v3_ty = llvm::FixedVectorType::get(i32_ty, 3u);
 
-        // loop head
-        auto llvm_loop_block = llvm::BasicBlock::Create(_llvm_context, "loop.head", llvm_wrapper.func);
-        b.CreateBr(llvm_loop_block);
-        b.SetInsertPoint(llvm_loop_block);
+        auto *bx = b.CreateExtractElement(llvm_wrapper.block_id, static_cast<uint64_t>(0), "block_id.x");
+        auto *by = b.CreateExtractElement(llvm_wrapper.block_id, static_cast<uint64_t>(1), "block_id.y");
+        auto *bz = b.CreateExtractElement(llvm_wrapper.block_id, static_cast<uint64_t>(2), "block_id.z");
 
-        // compute thread id
-        auto llvm_i = b.CreateLoad(b.getInt32Ty(), llvm_i_alloca, "loop.i");
-        auto llvm_invoke_index = _compute_kernel_invoke_index(llvm_wrapper, b, llvm_i);
+        auto *dsx = b.CreateExtractElement(llvm_wrapper.dispatch_size, static_cast<uint64_t>(0), "dispatch_size.x");
+        auto *dsy = b.CreateExtractElement(llvm_wrapper.dispatch_size, static_cast<uint64_t>(1), "dispatch_size.y");
+        auto *dsz = b.CreateExtractElement(llvm_wrapper.dispatch_size, static_cast<uint64_t>(2), "dispatch_size.z");
 
-        // branch
-        auto llvm_loop_body_block = llvm::BasicBlock::Create(_llvm_context, "loop.body", llvm_wrapper.func);
-        auto llvm_loop_update_block = llvm::BasicBlock::Create(_llvm_context, "loop.update", llvm_wrapper.func);
-        b.CreateCondBr(llvm_invoke_index.in_range, llvm_loop_body_block, llvm_loop_update_block);
+        auto *base_x = b.CreateNUWMul(bx, llvm_wrapper.block_size_x, "base.x");
+        auto *base_y = b.CreateNUWMul(by, llvm_wrapper.block_size_y, "base.y");
+        auto *base_z = b.CreateNUWMul(bz, llvm_wrapper.block_size_z, "base.z");
 
-        // loop body
-        b.SetInsertPoint(llvm_loop_body_block);
-        _invoke_kernel_function(llvm_wrapper, llvm_kernel, b, llvm_invoke_index);
-        b.CreateBr(llvm_loop_update_block);
+        llvm::Value *in_bounds = b.CreateAnd(
+            b.CreateAnd(b.CreateICmpULT(base_x, dsx), b.CreateICmpULT(base_y, dsy)),
+            b.CreateICmpULT(base_z, dsz));
+        if (all(llvm_wrapper.static_block_size == 0u)) {
+            auto *non_zero_bs = b.CreateAnd(
+                b.CreateAnd(b.CreateICmpNE(llvm_wrapper.block_size_x, zero),
+                            b.CreateICmpNE(llvm_wrapper.block_size_y, zero)),
+                b.CreateICmpNE(llvm_wrapper.block_size_z, zero));
+            in_bounds = b.CreateAnd(in_bounds, non_zero_bs);
+        }
 
-        // loop update
-        b.SetInsertPoint(llvm_loop_update_block);
-        auto llvm_next_i = b.CreateNUWAdd(llvm_i, b.getInt32(1), "loop.i.next");
-        b.CreateStore(llvm_next_i, llvm_i_alloca);
-        auto llvm_loop_cond = b.CreateICmpULT(llvm_next_i, llvm_wrapper.thread_count, "loop.cond");
-        auto llvm_loop_merge_block = llvm::BasicBlock::Create(_llvm_context, "loop.merge", llvm_wrapper.func);
-        b.CreateCondBr(llvm_loop_cond, llvm_loop_block, llvm_loop_merge_block);
+        auto *active_entry = llvm::BasicBlock::Create(_llvm_context, "block.active", llvm_wrapper.func);
+        auto *exit_block = llvm::BasicBlock::Create(_llvm_context, "loop.merge", llvm_wrapper.func);
+        b.CreateCondBr(in_bounds, active_entry, exit_block);
 
-        // loop merge
-        b.SetInsertPoint(llvm_loop_merge_block);
+        b.SetInsertPoint(active_entry);
+        auto compute_active = [&](llvm::Value *bs, llvm::Value *ds, llvm::Value *base,
+                                  uint static_bs, const char *name) noexcept -> llvm::Value * {
+            if (static_bs == 1u) { return one; }
+            auto *rem = b.CreateNUWSub(ds, base);
+            return b.CreateBinaryIntrinsic(llvm::Intrinsic::umin, bs, rem, nullptr, name);
+        };
+        auto *active_x = compute_active(llvm_wrapper.block_size_x, dsx, base_x, llvm_wrapper.static_block_size.x, "active.x");
+        auto *active_y = compute_active(llvm_wrapper.block_size_y, dsy, base_y, llvm_wrapper.static_block_size.y, "active.y");
+        auto *active_z = compute_active(llvm_wrapper.block_size_z, dsz, base_z, llvm_wrapper.static_block_size.z, "active.z");
+
+        const bool loop_z = llvm_wrapper.static_block_size.z != 1u;
+        const bool loop_y = llvm_wrapper.static_block_size.y != 1u;
+        const bool loop_x = llvm_wrapper.static_block_size.x != 1u;
+
+        llvm::BasicBlock *z_head = nullptr;
+        llvm::PHINode *tz_phi = nullptr;
+        llvm::Value *tz = zero;
+        llvm::Value *dz = base_z;
+        if (loop_z) {
+            auto *preheader = b.GetInsertBlock();
+            z_head = llvm::BasicBlock::Create(_llvm_context, "loop.z.head", llvm_wrapper.func);
+            b.CreateBr(z_head);
+            b.SetInsertPoint(z_head);
+            tz_phi = b.CreatePHI(i32_ty, 2u, "thread_id.z");
+            tz_phi->addIncoming(zero, preheader);
+            tz = tz_phi;
+            dz = b.CreateNUWAdd(base_z, tz, "dispatch_id.z");
+        }
+        auto *tid_z = b.CreateInsertElement(llvm::PoisonValue::get(v3_ty), tz, static_cast<uint64_t>(2));
+        auto *did_z = b.CreateInsertElement(llvm::PoisonValue::get(v3_ty), dz, static_cast<uint64_t>(2));
+
+        llvm::BasicBlock *y_head = nullptr;
+        llvm::PHINode *ty_phi = nullptr;
+        llvm::Value *ty = zero;
+        llvm::Value *dy = base_y;
+        if (loop_y) {
+            auto *preheader = b.GetInsertBlock();
+            y_head = llvm::BasicBlock::Create(_llvm_context, "loop.y.head", llvm_wrapper.func);
+            b.CreateBr(y_head);
+            b.SetInsertPoint(y_head);
+            ty_phi = b.CreatePHI(i32_ty, 2u, "thread_id.y");
+            ty_phi->addIncoming(zero, preheader);
+            ty = ty_phi;
+            dy = b.CreateNUWAdd(base_y, ty, "dispatch_id.y");
+        }
+        auto *tid_yz = b.CreateInsertElement(tid_z, ty, static_cast<uint64_t>(1));
+        auto *did_yz = b.CreateInsertElement(did_z, dy, static_cast<uint64_t>(1));
+
+        llvm::BasicBlock *x_head = nullptr;
+        llvm::PHINode *tx_phi = nullptr;
+        llvm::Value *tx = zero;
+        llvm::Value *dx = base_x;
+        if (loop_x) {
+            auto *preheader = b.GetInsertBlock();
+            x_head = llvm::BasicBlock::Create(_llvm_context, "loop.x.head", llvm_wrapper.func);
+            b.CreateBr(x_head);
+            b.SetInsertPoint(x_head);
+            tx_phi = b.CreatePHI(i32_ty, 2u, "thread_id.x");
+            tx_phi->addIncoming(zero, preheader);
+            tx = tx_phi;
+            dx = b.CreateNUWAdd(base_x, tx, "dispatch_id.x");
+        }
+        auto *tid = b.CreateInsertElement(tid_yz, tx, static_cast<uint64_t>(0), "thread_id");
+        auto *did = b.CreateInsertElement(did_yz, dx, static_cast<uint64_t>(0), "dispatch_id");
+        _invoke_kernel_function(llvm_wrapper, llvm_kernel, b, KernelInvokeIndex{
+            .thread_id = tid,
+            .dispatch_id = did,
+            .in_range = b.getTrue(),
+        });
+
+        if (loop_x) {
+            auto *next_x = b.CreateNUWAdd(tx, one, "tx.next");
+            tx_phi->addIncoming(next_x, b.GetInsertBlock());
+            auto *x_exit = (loop_y || loop_z) ?
+                               llvm::BasicBlock::Create(_llvm_context, "loop.x.exit", llvm_wrapper.func) :
+                               exit_block;
+            b.CreateCondBr(b.CreateICmpULT(next_x, active_x), x_head, x_exit);
+            if (loop_y || loop_z) { b.SetInsertPoint(x_exit); }
+        }
+        if (loop_y) {
+            auto *next_y = b.CreateNUWAdd(ty, one, "ty.next");
+            ty_phi->addIncoming(next_y, b.GetInsertBlock());
+            auto *y_exit = loop_z ?
+                               llvm::BasicBlock::Create(_llvm_context, "loop.y.exit", llvm_wrapper.func) :
+                               exit_block;
+            b.CreateCondBr(b.CreateICmpULT(next_y, active_y), y_head, y_exit);
+            if (loop_z) { b.SetInsertPoint(y_exit); }
+        }
+        if (loop_z) {
+            auto *next_z = b.CreateNUWAdd(tz, one, "tz.next");
+            tz_phi->addIncoming(next_z, b.GetInsertBlock());
+            b.CreateCondBr(b.CreateICmpULT(next_z, active_z), z_head, exit_block);
+        }
+        if (!loop_x && !loop_y && !loop_z) {
+            b.CreateBr(exit_block);
+        }
+
+        b.SetInsertPoint(exit_block);
         b.CreateRetVoid();
-
-        // hoist the alloca to the entry block and return the kernel wrapper
-        _move_llvm_inst_to_block_begin(llvm_i_alloca, llvm_wrapper.entry_block);
         return llvm_wrapper.func;
     }
 
@@ -5348,6 +5623,10 @@ private:
                     llvm_func->addParamAttr(param_idx, llvm::Attribute::NonNull);
                     _add_nocapture_param_attr(llvm_func, param_idx);
                     llvm_func->addParamAttr(param_idx, llvm::Attribute::getWithAlignment(_llvm_context, llvm::Align{_get_type_alignment(arg->type())}));
+                    if (auto arg_size = _get_type_size(arg->type()); arg_size > 0u) {
+                        llvm_func->addParamAttr(
+                            param_idx, llvm::Attribute::getWithDereferenceableBytes(_llvm_context, arg_size));
+                    }
                 }
                 ++param_idx;
             }
@@ -5392,6 +5671,9 @@ private:
                     default: LUISA_ERROR_WITH_LOCATION("Invalid builtin variable index.");
                 }
                 llvm_arg->setName(llvm::Twine{bname}.concat(".abi"));
+                if (builtin == CurrentFunction::builtin_variable_index_dispatch_size) {
+                    current.kernel_id = unpack_b.CreateExtractElement(llvm_arg, unpack_b.getInt32(3u), "kernel_id");
+                }
                 auto narrowed = _narrow_vec3_from_abi(unpack_b, llvm_arg);
                 narrowed->setName(bname);
                 current.builtin_variables[builtin] = narrowed;
@@ -5609,12 +5891,474 @@ private:
                 case xir::DerivedFunctionTag::RASTER_STAGE:
                     LUISA_ERROR_WITH_LOCATION(
                         "Fallback code generation does not support raster-stage functions.");
-                case xir::DerivedFunctionTag::EXTERNAL: LUISA_NOT_IMPLEMENTED();
+                case xir::DerivedFunctionTag::EXTERNAL: {
+                    auto name = f->name().value_or(std::string_view{});
+                    LUISA_ASSERT(name == "luisa_cpu_custom",
+                                 "Unsupported fallback external function '{}'.", name);
+                    auto void_type = llvm::Type::getVoidTy(_llvm_context);
+                    auto i64_type = llvm::Type::getInt64Ty(_llvm_context);
+                    auto ptr_type = llvm::PointerType::get(_llvm_context, 0);
+                    auto function_type = llvm::FunctionType::get(
+                        void_type, {i64_type, i64_type, ptr_type}, false);
+                    auto external = _llvm_module->getOrInsertFunction(
+                        llvm::StringRef{name.data(), name.size()}, function_type);
+                    auto function = llvm::cast<llvm::Function>(external.getCallee());
+                    function->setCallingConv(llvm::CallingConv::C);
+                    function->setDoesNotThrow();
+                    return function;
+                }
             }
             LUISA_ERROR_WITH_LOCATION("Invalid function type.");
         }();
         _llvm_functions.emplace(f, llvm_func);
         return llvm_func;
+    }
+
+    // Scalarize 1-lane (<1 x float>) native math helpers into true scalar float functions.
+    // Leaving <1 x T> vectors and @llvm.masked.gather.v1i32 inlined into loops prevents
+    // LLVM's LoopVectorizer and SLPVectorizer from vectorizing loops/adjacent calls that
+    // use scalar transcendental math (exp, log, sin, cos, tanh, pow, fmod, etc.).
+    void _scalarize_v1_native_math_helpers() noexcept {
+        auto is_v1_type = [](const llvm::Type *ty) noexcept {
+            auto *vt = llvm::dyn_cast_or_null<llvm::FixedVectorType>(ty);
+            return vt != nullptr && vt->getNumElements() == 1u;
+        };
+        auto scalarize_type = [&](llvm::Type *ty) noexcept -> llvm::Type * {
+            if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(ty);
+                vt != nullptr && vt->getNumElements() == 1u) {
+                return vt->getElementType();
+            }
+            return ty;
+        };
+        auto is_constant_zero_index = [](const llvm::Value *v) noexcept {
+            auto *ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(v);
+            return ci != nullptr && ci->isZero();
+        };
+        auto scalarize_constant = [&](const llvm::Constant *c) noexcept -> llvm::Constant * {
+            if (!is_v1_type(c->getType())) { return const_cast<llvm::Constant *>(c); }
+            auto *elem_ty = scalarize_type(c->getType());
+            if (llvm::isa<llvm::PoisonValue>(c)) { return llvm::PoisonValue::get(elem_ty); }
+            if (llvm::isa<llvm::UndefValue>(c)) { return llvm::UndefValue::get(elem_ty); }
+            if (llvm::isa<llvm::ConstantAggregateZero>(c)) { return llvm::Constant::getNullValue(elem_ty); }
+            return c->getAggregateElement(0u);
+        };
+        auto get_masked_gather_info = [&](const llvm::IntrinsicInst *ii,
+                                          llvm::Value *&ptrs,
+                                          llvm::Value *&mask,
+                                          llvm::Align &align) noexcept -> bool {
+            if (ii->arg_size() == 3u) {
+                ptrs = ii->getArgOperand(0);
+                mask = ii->getArgOperand(1);
+                align = ii->getParamAlign(0).valueOrOne();
+                return true;
+            }
+            if (ii->arg_size() == 4u) {
+                ptrs = ii->getArgOperand(0);
+                auto *align_ci = llvm::dyn_cast<llvm::ConstantInt>(ii->getArgOperand(1));
+                if (align_ci == nullptr || align_ci->isZero()) { return false; }
+                mask = ii->getArgOperand(2);
+                align = llvm::Align{align_ci->getZExtValue()};
+                return true;
+            }
+            return false;
+        };
+
+        luisa::unordered_set<llvm::Function *> candidates;
+        for (auto &fn : *_llvm_module) {
+            if (fn.isDeclaration() ||
+                !fn.hasLocalLinkage() ||
+                !fn.hasFnAttribute("luisa.cpu.native_math") ||
+                !is_v1_type(fn.getReturnType())) {
+                continue;
+            }
+            bool all_v1_or_scalar = true;
+            for (const auto &arg : fn.args()) {
+                if (arg.getType()->isVectorTy() && !is_v1_type(arg.getType())) {
+                    all_v1_or_scalar = false;
+                    break;
+                }
+            }
+            if (all_v1_or_scalar) {
+                candidates.emplace(&fn);
+            }
+        }
+        if (candidates.empty()) { return; }
+
+        auto can_scalarize = [&](const llvm::Function *fn) noexcept -> bool {
+            for (const auto &bb : *fn) {
+                for (const auto &inst : bb) {
+                    if (inst.getType()->isVectorTy() && !is_v1_type(inst.getType())) {
+                        return false;
+                    }
+                    for (const auto &op : inst.operands()) {
+                        if (auto *c = llvm::dyn_cast<llvm::Constant>(op.get())) {
+                            if (is_v1_type(c->getType()) && scalarize_constant(c) == nullptr) {
+                                return false;
+                            }
+                        }
+                    }
+                    if (llvm::isa<llvm::UnaryOperator>(&inst) ||
+                        llvm::isa<llvm::BinaryOperator>(&inst) ||
+                        llvm::isa<llvm::CastInst>(&inst) ||
+                        llvm::isa<llvm::CmpInst>(&inst) ||
+                        llvm::isa<llvm::SelectInst>(&inst) ||
+                        llvm::isa<llvm::GetElementPtrInst>(&inst) ||
+                        llvm::isa<llvm::PHINode>(&inst) ||
+#if LLVM_VERSION_MAJOR >= 23
+                        llvm::isa<llvm::UncondBrInst>(&inst) ||
+                        llvm::isa<llvm::CondBrInst>(&inst) ||
+#else
+                        llvm::isa<llvm::BranchInst>(&inst) ||
+#endif
+                        llvm::isa<llvm::ReturnInst>(&inst)) {
+                        continue;
+                    }
+                    if (auto *ee = llvm::dyn_cast<llvm::ExtractElementInst>(&inst)) {
+                        if (is_v1_type(ee->getVectorOperandType()) && is_constant_zero_index(ee->getIndexOperand())) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (auto *ie = llvm::dyn_cast<llvm::InsertElementInst>(&inst)) {
+                        if (is_v1_type(ie->getType()) && is_constant_zero_index(ie->getOperand(2))) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (auto *ii = llvm::dyn_cast<llvm::IntrinsicInst>(&inst)) {
+                        switch (ii->getIntrinsicID()) {
+                            case llvm::Intrinsic::vector_reduce_and:
+                            case llvm::Intrinsic::vector_reduce_or:
+                                if (is_v1_type(ii->getArgOperand(0)->getType())) { continue; }
+                                return false;
+                            case llvm::Intrinsic::masked_gather: {
+                                llvm::Value *ptrs = nullptr;
+                                llvm::Value *mask = nullptr;
+                                llvm::Align align;
+                                if (!is_v1_type(ii->getType()) || !get_masked_gather_info(ii, ptrs, mask, align)) {
+                                    return false;
+                                }
+                                auto *mc = llvm::dyn_cast<llvm::Constant>(mask);
+                                if (mc == nullptr || !mc->isAllOnesValue()) { return false; }
+                                continue;
+                            }
+                            case llvm::Intrinsic::sqrt:
+                            case llvm::Intrinsic::trunc:
+                            case llvm::Intrinsic::fabs:
+                            case llvm::Intrinsic::floor:
+                            case llvm::Intrinsic::ceil:
+                            case llvm::Intrinsic::rint:
+                            case llvm::Intrinsic::nearbyint:
+                            case llvm::Intrinsic::round:
+                            case llvm::Intrinsic::copysign:
+                            case llvm::Intrinsic::minnum:
+                            case llvm::Intrinsic::maxnum:
+                            case llvm::Intrinsic::fma:
+                            case llvm::Intrinsic::is_fpclass:
+                                continue;
+                            default:
+                                return false;
+                        }
+                    }
+                    if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+                        auto *callee = ci->getCalledFunction();
+                        if (callee != nullptr && candidates.contains(callee)) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // Fixed-point prune in case a candidate calls a non-scalarizable helper.
+        for (;;) {
+            luisa::vector<llvm::Function *> to_remove;
+            for (auto *fn : candidates) {
+                if (!can_scalarize(fn)) {
+                    to_remove.push_back(fn);
+                }
+            }
+            if (to_remove.empty()) { break; }
+            for (auto *fn : to_remove) {
+                candidates.erase(fn);
+            }
+        }
+        if (candidates.empty()) { return; }
+
+        // Create scalar declarations for every candidate first so mutual calls resolve cleanly.
+        luisa::unordered_map<llvm::Function *, llvm::Function *> scalar_fns;
+        scalar_fns.reserve(candidates.size());
+        for (auto *old_fn : candidates) {
+            llvm::SmallVector<llvm::Type *, 4u> scalar_param_tys;
+            for (const auto &arg : old_fn->args()) {
+                scalar_param_tys.push_back(scalarize_type(arg.getType()));
+            }
+            auto *scalar_fn_ty = llvm::FunctionType::get(
+                scalarize_type(old_fn->getReturnType()), scalar_param_tys, false);
+            auto new_name = old_fn->getName().str();
+            if (auto pos = new_name.find("_v1_"); pos != std::string::npos) {
+                new_name.replace(pos, 4u, "_scalar_");
+            } else if (new_name.size() >= 3u && new_name.compare(new_name.size() - 3u, 3u, "_v1") == 0) {
+                new_name.replace(new_name.size() - 3u, 3u, "_scalar");
+            } else {
+                new_name += "_scalar";
+            }
+            auto *new_fn = llvm::Function::Create(
+                scalar_fn_ty, old_fn->getLinkage(), new_name, *_llvm_module);
+            new_fn->setCallingConv(old_fn->getCallingConv());
+            new_fn->copyAttributesFrom(old_fn);
+            for (unsigned i = 0u; i < old_fn->arg_size(); ++i) {
+                new_fn->getArg(i)->setName(old_fn->getArg(i)->getName());
+            }
+            scalar_fns.emplace(old_fn, new_fn);
+        }
+
+        auto copy_inst_flags = [](llvm::Value *dst_val, const llvm::Instruction &src) noexcept {
+            auto *dst = llvm::dyn_cast<llvm::Instruction>(dst_val);
+            if (dst == nullptr) { return; }
+            if (llvm::isa<llvm::FPMathOperator>(dst) && llvm::isa<llvm::FPMathOperator>(&src)) {
+                dst->setFastMathFlags(src.getFastMathFlags());
+            }
+            if (auto *bo_dst = llvm::dyn_cast<llvm::BinaryOperator>(dst)) {
+                if (auto *obo_src = llvm::dyn_cast<llvm::OverflowingBinaryOperator>(&src)) {
+                    bo_dst->setHasNoUnsignedWrap(obo_src->hasNoUnsignedWrap());
+                    bo_dst->setHasNoSignedWrap(obo_src->hasNoSignedWrap());
+                }
+                if (auto *peo_src = llvm::dyn_cast<llvm::PossiblyExactOperator>(&src)) {
+                    bo_dst->setIsExact(peo_src->isExact());
+                }
+            }
+            dst->copyMetadata(src);
+        };
+
+        // Translate function bodies.
+        for (auto &&[old_fn, new_fn] : scalar_fns) {
+            luisa::unordered_map<const llvm::BasicBlock *, llvm::BasicBlock *> bb_map;
+            for (const auto &old_bb : *old_fn) {
+                bb_map.emplace(&old_bb, llvm::BasicBlock::Create(_llvm_context, old_bb.getName(), new_fn));
+            }
+            luisa::unordered_map<const llvm::Value *, llvm::Value *> val_map;
+            for (unsigned i = 0u; i < old_fn->arg_size(); ++i) {
+                val_map.emplace(old_fn->getArg(i), new_fn->getArg(i));
+            }
+            auto map_value = [&](const llvm::Value *v) noexcept -> llvm::Value * {
+                if (auto it = val_map.find(v); it != val_map.end()) {
+                    return it->second;
+                }
+                if (auto *c = llvm::dyn_cast<llvm::Constant>(v)) {
+                    return scalarize_constant(c);
+                }
+                return const_cast<llvm::Value *>(v);
+            };
+
+            luisa::vector<std::pair<const llvm::PHINode *, llvm::PHINode *>> phis;
+            for (const auto &old_bb : *old_fn) {
+                auto *new_bb = bb_map.at(&old_bb);
+                llvm::IRBuilder<> b{new_bb};
+                for (const auto &inst : old_bb) {
+                    llvm::Value *mapped = nullptr;
+                    if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+                        auto *new_phi = b.CreatePHI(scalarize_type(phi->getType()), phi->getNumIncomingValues(), phi->getName());
+                        copy_inst_flags(new_phi, inst);
+                        phis.emplace_back(phi, new_phi);
+                        mapped = new_phi;
+                    } else if (auto *uo = llvm::dyn_cast<llvm::UnaryOperator>(&inst)) {
+                        mapped = b.CreateUnOp(uo->getOpcode(), map_value(uo->getOperand(0)), uo->getName());
+                        copy_inst_flags(mapped, inst);
+                    } else if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+                        mapped = b.CreateBinOp(bo->getOpcode(), map_value(bo->getOperand(0)), map_value(bo->getOperand(1)), bo->getName());
+                        copy_inst_flags(mapped, inst);
+                    } else if (auto *cast_inst = llvm::dyn_cast<llvm::CastInst>(&inst)) {
+                        mapped = b.CreateCast(cast_inst->getOpcode(), map_value(cast_inst->getOperand(0)), scalarize_type(cast_inst->getType()), cast_inst->getName());
+                        copy_inst_flags(mapped, inst);
+                    } else if (auto *cmp = llvm::dyn_cast<llvm::CmpInst>(&inst)) {
+                        mapped = b.CreateCmp(cmp->getPredicate(), map_value(cmp->getOperand(0)), map_value(cmp->getOperand(1)), cmp->getName());
+                        copy_inst_flags(mapped, inst);
+                    } else if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+                        mapped = b.CreateSelect(map_value(sel->getCondition()), map_value(sel->getTrueValue()), map_value(sel->getFalseValue()), sel->getName());
+                        copy_inst_flags(mapped, inst);
+                    } else if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&inst)) {
+                        llvm::SmallVector<llvm::Value *, 4u> indices;
+                        for (const auto &idx : gep->indices()) {
+                            indices.push_back(map_value(idx.get()));
+                        }
+                        mapped = gep->isInBounds() ?
+                                     b.CreateInBoundsGEP(gep->getSourceElementType(), map_value(gep->getPointerOperand()), indices, gep->getName()) :
+                                     b.CreateGEP(gep->getSourceElementType(), map_value(gep->getPointerOperand()), indices, gep->getName());
+                        copy_inst_flags(mapped, inst);
+                    } else if (auto *ee = llvm::dyn_cast<llvm::ExtractElementInst>(&inst)) {
+                        mapped = map_value(ee->getVectorOperand());
+                    } else if (auto *ie = llvm::dyn_cast<llvm::InsertElementInst>(&inst)) {
+                        mapped = map_value(ie->getOperand(1));
+                    } else if (auto *ii = llvm::dyn_cast<llvm::IntrinsicInst>(&inst)) {
+                        const auto id = ii->getIntrinsicID();
+                        switch (id) {
+                            case llvm::Intrinsic::vector_reduce_and:
+                            case llvm::Intrinsic::vector_reduce_or:
+                                mapped = map_value(ii->getArgOperand(0));
+                                break;
+                            case llvm::Intrinsic::masked_gather: {
+                                llvm::Value *ptrs = nullptr;
+                                llvm::Value *mask = nullptr;
+                                llvm::Align align;
+                                static_cast<void>(get_masked_gather_info(ii, ptrs, mask, align));
+                                mapped = b.CreateAlignedLoad(scalarize_type(ii->getType()), map_value(ptrs), align, ii->getName());
+                                copy_inst_flags(mapped, inst);
+                                break;
+                            }
+                            case llvm::Intrinsic::sqrt:
+                            case llvm::Intrinsic::trunc:
+                            case llvm::Intrinsic::fabs:
+                            case llvm::Intrinsic::floor:
+                            case llvm::Intrinsic::ceil:
+                            case llvm::Intrinsic::rint:
+                            case llvm::Intrinsic::nearbyint:
+                            case llvm::Intrinsic::round:
+                                mapped = b.CreateUnaryIntrinsic(id, map_value(ii->getArgOperand(0)), nullptr, ii->getName());
+                                copy_inst_flags(mapped, inst);
+                                break;
+                            case llvm::Intrinsic::copysign:
+                            case llvm::Intrinsic::minnum:
+                            case llvm::Intrinsic::maxnum:
+                                mapped = b.CreateBinaryIntrinsic(id, map_value(ii->getArgOperand(0)), map_value(ii->getArgOperand(1)), nullptr, ii->getName());
+                                copy_inst_flags(mapped, inst);
+                                break;
+                            case llvm::Intrinsic::fma:
+                                mapped = b.CreateIntrinsic(
+                                    llvm::Intrinsic::fma, {scalarize_type(ii->getType())},
+                                    {map_value(ii->getArgOperand(0)), map_value(ii->getArgOperand(1)), map_value(ii->getArgOperand(2))},
+                                    nullptr, ii->getName());
+                                copy_inst_flags(mapped, inst);
+                                break;
+                            case llvm::Intrinsic::is_fpclass:
+                                mapped = b.CreateIntrinsic(
+                                    llvm::Intrinsic::is_fpclass, {scalarize_type(ii->getArgOperand(0)->getType())},
+                                    {map_value(ii->getArgOperand(0)), map_value(ii->getArgOperand(1))},
+                                    nullptr, ii->getName());
+                                copy_inst_flags(mapped, inst);
+                                break;
+                            default:
+                                LUISA_ERROR_WITH_LOCATION("Unexpected intrinsic in v1 native math scalarizer.");
+                        }
+                    } else if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+                        auto *new_callee = scalar_fns.at(ci->getCalledFunction());
+                        llvm::SmallVector<llvm::Value *, 4u> new_args;
+                        for (const auto &arg : ci->args()) {
+                            new_args.push_back(map_value(arg.get()));
+                        }
+                        auto *new_call = b.CreateCall(new_callee, new_args, ci->getName());
+                        new_call->setCallingConv(ci->getCallingConv());
+                        new_call->setTailCallKind(ci->getTailCallKind());
+                        copy_inst_flags(new_call, inst);
+                        mapped = new_call;
+#if LLVM_VERSION_MAJOR >= 23
+                    } else if (auto *ubr = llvm::dyn_cast<llvm::UncondBrInst>(&inst)) {
+                        auto *new_br = b.CreateBr(bb_map.at(ubr->getSuccessor()));
+                        new_br->copyMetadata(*ubr);
+                        mapped = new_br;
+                    } else if (auto *cbr = llvm::dyn_cast<llvm::CondBrInst>(&inst)) {
+                        auto *new_br = b.CreateCondBr(map_value(cbr->getCondition()),
+                                                      bb_map.at(cbr->getSuccessor(0)),
+                                                      bb_map.at(cbr->getSuccessor(1)));
+                        new_br->copyMetadata(*cbr);
+                        mapped = new_br;
+#else
+                    } else if (auto *br = llvm::dyn_cast<llvm::BranchInst>(&inst)) {
+                        llvm::BranchInst *new_br = br->isConditional() ?
+                                                       b.CreateCondBr(map_value(br->getCondition()),
+                                                                      bb_map.at(br->getSuccessor(0)),
+                                                                      bb_map.at(br->getSuccessor(1))) :
+                                                       b.CreateBr(bb_map.at(br->getSuccessor(0)));
+                        new_br->copyMetadata(*br);
+                        mapped = new_br;
+#endif
+                    } else if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+                        mapped = b.CreateRet(map_value(ret->getReturnValue()));
+                    } else {
+                        LUISA_ERROR_WITH_LOCATION("Unexpected instruction in v1 native math scalarizer.");
+                    }
+                    val_map.emplace(&inst, mapped);
+                }
+            }
+            for (auto &&[old_phi, new_phi] : phis) {
+                for (unsigned i = 0u; i < old_phi->getNumIncomingValues(); ++i) {
+                    new_phi->addIncoming(map_value(old_phi->getIncomingValue(i)),
+                                         bb_map.at(old_phi->getIncomingBlock(i)));
+                }
+            }
+        }
+
+        // Rewrite all call sites of the old v1 helpers to call the new scalar helpers directly.
+        llvm::SmallVector<llvm::Instruction *, 32u> maybe_dead;
+        for (auto &&[old_fn, new_fn] : scalar_fns) {
+            llvm::SmallVector<llvm::CallInst *, 16u> calls;
+            for (auto *user : old_fn->users()) {
+                if (auto *ci = llvm::dyn_cast<llvm::CallInst>(user);
+                    ci != nullptr && ci->getCalledFunction() == old_fn &&
+                    !scalar_fns.contains(ci->getFunction())) {
+                    calls.push_back(ci);
+                }
+            }
+            for (auto *old_call : calls) {
+                llvm::IRBuilder<> b{old_call};
+                llvm::SmallVector<llvm::Value *, 4u> scalar_args;
+                for (const auto &arg_use : old_call->args()) {
+                    llvm::Value *arg = arg_use.get();
+                    if (!is_v1_type(arg->getType())) {
+                        scalar_args.push_back(arg);
+                    } else if (auto *ie = llvm::dyn_cast<llvm::InsertElementInst>(arg);
+                               ie != nullptr && is_constant_zero_index(ie->getOperand(2))) {
+                        scalar_args.push_back(ie->getOperand(1));
+                        maybe_dead.push_back(ie);
+                    } else if (auto *c = llvm::dyn_cast<llvm::Constant>(arg)) {
+                        scalar_args.push_back(scalarize_constant(c));
+                    } else {
+                        scalar_args.push_back(b.CreateExtractElement(arg, static_cast<uint64_t>(0)));
+                    }
+                }
+                auto *new_call = b.CreateCall(new_fn, scalar_args, old_call->getName());
+                new_call->setCallingConv(old_call->getCallingConv());
+                new_call->setTailCallKind(old_call->getTailCallKind());
+                copy_inst_flags(new_call, *old_call);
+
+                llvm::SmallVector<llvm::ExtractElementInst *, 4u> direct_extracts;
+                llvm::SmallVector<llvm::Use *, 4u> other_uses;
+                for (auto &use : old_call->uses()) {
+                    if (auto *ee = llvm::dyn_cast<llvm::ExtractElementInst>(use.getUser());
+                        ee != nullptr && is_constant_zero_index(ee->getIndexOperand())) {
+                        direct_extracts.push_back(ee);
+                    } else {
+                        other_uses.push_back(&use);
+                    }
+                }
+                for (auto *ee : direct_extracts) {
+                    ee->replaceAllUsesWith(new_call);
+                    ee->eraseFromParent();
+                }
+                if (!other_uses.empty()) {
+                    auto *wrapped = b.CreateInsertElement(
+                        llvm::PoisonValue::get(old_call->getType()), new_call, static_cast<uint64_t>(0));
+                    for (auto *use : other_uses) {
+                        use->set(wrapped);
+                    }
+                }
+                old_call->eraseFromParent();
+            }
+        }
+        for (auto *inst : maybe_dead) {
+            if (inst->use_empty()) {
+                inst->eraseFromParent();
+            }
+        }
+        for (auto &&[old_fn, _] : scalar_fns) {
+            old_fn->dropAllReferences();
+        }
+        for (auto &&[old_fn, _] : scalar_fns) {
+            old_fn->eraseFromParent();
+        }
     }
 
 public:
@@ -5632,6 +6376,7 @@ public:
         }
         _llvm_module = llvm_module;
         _translate_module(module);
+        _scalarize_v1_native_math_helpers();
         // Consistently enforce fastcc on all module-internal (local-linkage)
         // non-address-taken non-coroutine device functions and their call sites,
         // keeping kernel.main, external runtime symbols, and C callback wrappers

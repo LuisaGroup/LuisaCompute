@@ -1,4 +1,4 @@
-# Backend and LLVM compatibility CI
+﻿# Backend and LLVM compatibility CI
 
 `build-backends.yml` adds a Linux CPU matrix for LLVM 20, 21, 22, 23,
 and 24, plus a manually selected Windows backend build. Every job completes
@@ -66,4 +66,4 @@ CTest XML and configure/build/runtime logs are uploaded even on failure.
 Keep execution-policy failures distinct from compiler or numerical failures;
 do not disable machine security controls to make a test execute.
 
-The Windows DXC runtime remains the project's pinned DX SDK from scripts/sdks.cmake. The Vulkan SDK provides platform tooling and headers; its DXC DLL is not substituted into the build. The HLSL atomic regression compiles and validates actual SPIR-V using the project DXC runtime.
+The native DX profile is SDK-free: every shader comes from the native XIR -> DXIL compiler and the upload/download/GDeflate routes are in-process software, so no DX SDK archive is fetched, extracted or deployed. The legacy (non-XIR) DX HLSL route is the only DXC consumer, and it uses the DXC-only XMake package in scripts/find_sdk.lua (or an explicit local `--lc_sdk_dir`); there is no CMake SDK metadata file any more. The Vulkan SDK provides platform tooling and headers; its DXC DLL is not substituted into the build. The HLSL atomic regression compiles and validates actual SPIR-V using the project DXC runtime.

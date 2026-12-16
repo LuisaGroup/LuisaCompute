@@ -87,6 +87,7 @@ InstructionMemoryInfo get_memory_info(Instruction *inst) noexcept {
                 case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_SAMPLER:
                 case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER:
                 case ResourceQueryOp::BUFFER_DEVICE_ADDRESS:
+                case ResourceQueryOp::LOCAL_DEVICE_ADDRESS:
                 case ResourceQueryOp::BINDLESS_BUFFER_DEVICE_ADDRESS:
                     return {MemoryScope::GLOBAL, MemoryEffects::NONE, false};
 

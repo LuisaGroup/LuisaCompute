@@ -1234,15 +1234,19 @@ int main(int argc, char *argv[]) {
         //   vk    the Vulkan driver's default FP32 denormal mode (no DenormPreserve):
         //         same behaviour as cuda -- ldexp(1, -127) and ldexp(x, -149) come
         //         back as +-0, but ldexp(3, -127) is exact.
+        //   fallback  fast-math dispatch explicitly enables x86 FTZ/DAZ (or the
+        //         Arm equivalent) for the JIT call tree, so subnormal results flush
+        //         to signed zero while normal results remain bit-exact.
         //   dx    HLSL ldexp() is x * exp2(n), so the *scale factor* is flushed as
         //         well and every n <= -127 returns +-0, even for the normal result
         //         ldexp(3, -127).
         //
         // So a zero result is accepted only where the target demonstrably flushes:
-        // for a subnormal expected value on cuda/dx/vk, and for any n <= -127 on dx.
-        // Everything else -- the normal results above included, and every value
-        // outside the denormal range -- must compare bit-exactly.
-        auto flushes_subnormal_results = backend == "cuda" || backend == "dx" || backend == "vk";
+        // for a subnormal expected value on cuda/dx/vk/fallback, and for any
+        // n <= -127 on dx. Everything else -- the normal results above included,
+        // and every value outside the denormal range -- must compare bit-exactly.
+        auto flushes_subnormal_results = backend == "cuda" || backend == "dx" ||
+                                         backend == "vk" || backend == "fallback";
         auto flushes_denormal_scale = backend == "dx";
         auto is_subnormal = [](float x) noexcept {
             auto bits = std::bit_cast<uint32_t>(x) & 0x7fffffffu;

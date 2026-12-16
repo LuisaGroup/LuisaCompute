@@ -2,7 +2,7 @@
 
 // X11's X.h defines `None` as a macro; this header names the
 // DStorageCompression::None enumerator below, so follow the same guard as
-// dstorage_ext_interface.h.
+// luisa/runtime/rhi/device_interface.h and luisa/runtime/rhi/dstorage.h.
 #ifdef None
 #undef None
 #endif
@@ -13,9 +13,15 @@
 #include <mutex>
 #include <thread>
 
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/dstorage_command_list.h>
+#include <luisa/runtime/rhi/dstorage.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
 #include "../cuda_device.h"
 #include "cuda_dstorage_upload_engine.h"
+
+namespace luisa::platform {
+struct ConcurrentFileReader;
+}// namespace luisa::platform
 
 #ifdef LUISA_COMPUTE_ENABLE_NVCOMP
 
@@ -64,7 +70,7 @@ namespace luisa::compute::cuda::detail {
 namespace luisa::compute {
 // Forward declarations of the download growth/receipt state: the file control
 // block and append receipt are only needed through `luisa::shared_ptr` here, so
-// the backend header stays free of the frontend `dstorage_ext.hpp` include.
+// the backend header stays free of the frontend `luisa/runtime/dstorage.h` include.
 class DStorageFileControl;
 class DStorageAppendReceipt;
 }// namespace luisa::compute
@@ -667,7 +673,7 @@ public:
     }
 };
 
-/// The stream a `CUDADStorageExt` hands out: a normal `CUDAStream` (an
+/// The stream a `CUDADStorageState` hands out: a normal `CUDAStream` (an
 /// `nvCOMP`-capable `CUDACompressionStream` when nvCOMP is enabled) plus the
 /// per-stream asynchronous-error and backlog state Phase 3 needs.
 ///
@@ -706,8 +712,8 @@ private:
     std::atomic_uint32_t _pending_requests{0u};
     std::atomic_uint64_t _pending_bytes{0u};
     /// ---- direction and download engine -----------------------------------
-    /// A stream is created as exactly one direction; the other direction's
-    /// command UUIDs are rejected at dispatch before any work.
+    /// A stream is created as exactly one direction; a command of the other
+    /// direction is rejected at dispatch before any work.
     DStorageStreamType _type{DStorageStreamType::Upload};
     /// The bounded readback/output ring of a `Download` stream *and* the single
     /// worker that drains it; null on an `Upload` stream (whose file requests use
@@ -717,17 +723,17 @@ private:
     /// Selected download file I/O mode (`Auto`/`HostStaged` are the modes this
     /// build can honour; `Native` is rejected at creation).
     DStorageFileIOMode _download_file_io_mode{DStorageFileIOMode::Auto};
-    /// Selected upload file I/O mode.  `Legacy`/`Auto` keep the historical
+    /// Selected upload file I/O mode.  `Auto` (the default) keeps the historical
     /// mmap/registration route for a mapped file; `HostStaged` forces every
     /// uncompressed file request through the bounded positional-read ring.
-    DStorageUploadFileIOMode _upload_file_io_mode{DStorageUploadFileIOMode::Legacy};
+    DStorageUploadFileIOMode _upload_file_io_mode{DStorageUploadFileIOMode::Auto};
     /// The bounded positional-reader / pinned-H2D ring of an `Upload` stream; null
     /// on a `Download` stream (whose readback ring is `_download_engine`).
     ///
     /// It exists on every `Upload` stream, but it is *lazy*: it only holds geometry
     /// until `ensure_ring()` succeeds, which happens on the first positional
     /// (streaming) read - or at creation for a stream that forces
-    /// `DStorageUploadFileIOMode::HostStaged`.  A `Legacy`/`Auto` stream that only
+    /// `DStorageUploadFileIOMode::HostStaged`.  An `Auto` stream that only
     /// ever reads mapped files therefore pins no staging memory and starts no
     /// reader thread.
     luisa::unique_ptr<CUDADStorageUploadEngine> _upload_engine;
@@ -749,12 +755,13 @@ public:
     /// default) and never silently overrides the per-stream geometry.
     ///
     /// Construction itself never allocates pinned memory for an upload stream, so
-    /// the historical `Legacy` route keeps its cost; `create_stream_handle()` is what
+    /// the default `Auto` route keeps its cost; `create_stream_handle()` is what
     /// creates the ring eagerly (and can reject the stream) for a forced
     /// `HostStaged` stream.
     CUDADStorageStream(CUDADevice *device, const DStorageStreamOption &option,
                        uint32_t io_threads = 0u) noexcept;
     ~CUDADStorageStream() noexcept override;
+    [[nodiscard]] bool is_dstorage_stream() const noexcept override { return true; }
     [[nodiscard]] auto type() const noexcept { return _type; }
     [[nodiscard]] bool is_download() const noexcept {
         return _type == DStorageStreamType::Download;
@@ -771,7 +778,7 @@ public:
     [[nodiscard]] auto upload_file_io_mode() const noexcept { return _upload_file_io_mode; }
     /// True when the caller forced positional host reads for every file request of
     /// this upload stream (`DStorageUploadFileIOMode::HostStaged`), i.e. no request
-    /// may take the legacy mmap/registration route behind its back.  Such a stream
+    /// may take the mapped/registration route behind its back.  Such a stream
     /// creates its ring at stream creation; every other upload stream creates it on
     /// the first positional read.
     [[nodiscard]] bool upload_host_staged() const noexcept {
@@ -796,7 +803,7 @@ public:
         return _pending_requests.load(std::memory_order_relaxed);
     }
     /// Alias kept for the generic `CUDAStream` hook.
-    void drain_host_stages() noexcept { drain_download_stages(); }
+    void drain_host_stages() noexcept override { drain_download_stages(); }
     /// Conservative retirement guard for the ordinary host-download tracker.
     /// A completed CUDA stream does not imply that deferred raw/file stages ran.
     [[nodiscard]] bool has_host_stages() const noexcept override {
@@ -890,6 +897,9 @@ private:
     void *_file_handle;
     void *_file_mapping;
     void *_mapped_pointer;
+    /// Concurrent positional reader wrapping `_file_handle` for read-only,
+    /// non-overlapped streaming handles. Destroyed before `_file_handle`.
+    luisa::platform::ConcurrentFileReader *_concurrent_reader{nullptr};
     CUdeviceptr _device_address;
     /// Physical size/capacity snapshot. Growth on independent download streams
     /// may prepare capacity concurrently with positional reads/writes.
@@ -941,7 +951,7 @@ private:
     /// explicitly allowed a whole-file mapping.
     static constexpr size_t kMaxFullPinBytes = 256ull * 1024ull * 1024ull;
     /// Intrusive reference count.  The frontend `DStorageFile` owns one reference
-    /// (given up by `CUDADStorageExt::close_file_handle`), and every submission
+    /// (given up by `CUDADStorageState::close_file_handle`), and every submission
     /// that reads the mapping retains one more until the stream event that retires
     /// its copies has fired (see `CUDADStorageSourceRecycler`).  The mapping and
     /// the `cuMemHostRegister` registration are released with the last reference,
@@ -1133,11 +1143,11 @@ public:
 /// `create_compressor(None)` never returns null.
 class CUDACopyDStorageCompressor final : public DStorageCompressor {
 public:
-    [[nodiscard]] size_t compress_bound(size_t input_size_bytes) const noexcept override {
+    [[nodiscard]] size_t compress_bound(size_t input_size_bytes) const noexcept {
         return input_size_bytes;
     }
     [[nodiscard]] size_t compress(const void *src, size_t src_bytes,
-                                  void *dst, size_t dst_capacity) noexcept override {
+                                  void *dst, size_t dst_capacity) noexcept {
         if (dst == nullptr || (src == nullptr && src_bytes != 0u) ||
             src_bytes > dst_capacity) {
             return 0u;
@@ -1147,7 +1157,7 @@ public:
     }
 };
 
-class CUDADStorageExt final : public DStorageExt {
+class CUDADStorageState final {
 
 private:
     CUDADevice *_device;
@@ -1164,7 +1174,13 @@ private:
     DStorageNativeIOConfig _native_io;
 
 public:
-    explicit CUDADStorageExt(CUDADevice *device) noexcept
+    using Compression = DStorageCompression;
+    using CompressionQuality = DStorageCompressionQuality;
+    using FileCreationInfo = DStorageFileCreationInfo;
+    using PinnedMemoryInfo = DStoragePinnedMemoryInfo;
+    using HostMemoryInfo = DStorageHostMemoryInfo;
+
+    explicit CUDADStorageState(CUDADevice *device) noexcept
         : _device{device} {}
 
 public:
@@ -1172,8 +1188,8 @@ public:
                   size_t size_bytes,
                   Compression algorithm,
                   CompressionQuality quality,
-                  vector<std::byte> &result) noexcept override;
-    [[nodiscard]] bool supports_compression(Compression algorithm) const noexcept override {
+                  vector<std::byte> &result) noexcept;
+    [[nodiscard]] bool supports_compression(Compression algorithm) const noexcept {
         if (algorithm == Compression::None) { return true; }
 #ifdef LUISA_COMPUTE_ENABLE_NVCOMP
         switch (algorithm) {
@@ -1189,49 +1205,49 @@ public:
         return false;
     }
 
-protected:
-    [[nodiscard]] DeviceInterface *device() const noexcept override { return _device; }
-    [[nodiscard]] bool configure(const DStorageConfig &config) noexcept override;
-    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept override;
-    [[nodiscard]] ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept override;
-    [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path) noexcept override;
+public:
+    [[nodiscard]] DeviceInterface *device() const noexcept { return _device; }
+    [[nodiscard]] bool configure(const DStorageConfig &config) noexcept;
+    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept;
+    [[nodiscard]] ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept;
+    [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path) noexcept;
     [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path,
-                                                    const DStorageFileOpenOption &option) noexcept override;
+                                                    const DStorageFileOpenOption &option) noexcept;
     [[nodiscard]] FileCreationInfo create_file_handle(
         luisa::string_view path, size_t initial_size_bytes,
-        const DStorageFileCreateOption &option) noexcept override;
-    void close_file_handle(uint64_t handle) noexcept override;
-    [[nodiscard]] PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept override;
+        const DStorageFileCreateOption &option) noexcept;
+    void close_file_handle(uint64_t handle) noexcept;
+    [[nodiscard]] PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept;
     /// Usage-aware pin: a mutable (`Bidirectional`) range is a legal download
     /// destination, a `Upload` one is not.
     [[nodiscard]] PinnedMemoryInfo pin_host_memory(
         void *ptr, size_t size_bytes,
-        DStorageHostMemoryUsage usage) noexcept override;
-    void unpin_host_memory(uint64_t handle) noexcept override;
+        DStorageHostMemoryUsage usage) noexcept;
+    void unpin_host_memory(uint64_t handle) noexcept;
     [[nodiscard]] HostMemoryInfo allocate_host_memory_handle(size_t size_bytes,
-                                                             const DStorageHostMemoryOption &option) noexcept override;
-    void free_host_memory_handle(uint64_t handle) noexcept override;
+                                                             const DStorageHostMemoryOption &option) noexcept;
+    void free_host_memory_handle(uint64_t handle) noexcept;
     // ---- Phase 3: error reporting & flow control -----------------------
     // The handle of a DStorage stream is its `CUDADStorageStream` (see
     // `create_stream_handle`), so every one of these is one cast plus a
     // forward.
     void set_stream_error_callback(uint64_t stream_handle,
-                                   DStorageErrorCallback callback) noexcept override;
+                                   DStorageErrorCallback callback) noexcept;
     [[nodiscard]] DStorageErrorRecord poll_stream_last_error(
-        uint64_t stream_handle) noexcept override;
+        uint64_t stream_handle) noexcept;
     void cancel_stream_requests(uint64_t stream_handle,
-                                uint64_t mask, uint64_t value) noexcept override;
+                                uint64_t mask, uint64_t value) noexcept;
     [[nodiscard]] DStorageQueueStatus query_stream_queue_status(
-        uint64_t stream_handle) const noexcept override;
+        uint64_t stream_handle) const noexcept;
     /// Route of one direct-storage stream: direction plus the effective
     /// download ring geometry.  Native registration is reported honestly
     /// (`false`) because this build has no cuFile engine.
     [[nodiscard]] DStorageStreamInfo query_stream_info_handle(
-        uint64_t stream_handle) const noexcept override;
+        uint64_t stream_handle) const noexcept;
     /// Route of one file handle: selected per-direction file I/O mode,
     /// hardware-direct proof (never claimed) and alignments.
     [[nodiscard]] DStorageFileInfo query_file_info_handle(
-        uint64_t file_handle) const noexcept override;
+        uint64_t file_handle) const noexcept;
 
 public:
     /// `None` gets a zero-allocation copy compressor.  Every other format is an
@@ -1242,11 +1258,21 @@ public:
     [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_compressor(
         Compression algorithm,
         CompressionQuality quality = CompressionQuality::Default,
-        uint32_t threads = 0u) noexcept override {
+        uint32_t threads = 0u) noexcept {
+        (void)threads;
         if (algorithm == Compression::None) {
             return luisa::make_unique<CUDACopyDStorageCompressor>();
         }
-        return DStorageExt::create_compressor(algorithm, quality, threads);
+        auto index = luisa::to_underlying(algorithm);
+        if (index >= 32u ||
+            (query_capabilities().supported_compressions & (1u << index)) == 0u) {
+            return nullptr;
+        }
+        // nvCOMP is the only native codec here and `compress()` is its single
+        // implementation, so every advertised non-copy algorithm uses the
+        // allocating default. Unsupported codecs must return null, not a wrapper
+        // that fails only when first used.
+        return luisa::make_unique<DefaultDStorageCompressor>(_device, algorithm, quality);
     }
 };
 

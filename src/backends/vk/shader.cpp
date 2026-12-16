@@ -260,7 +260,7 @@ Shader::Shader(
                 v.pImmutableSamplers = device->samplers().data();
                 break;
             default:
-                assert(false);
+                LUISA_DEBUG_ASSERT(false, "Unknown Vulkan shader variable type.");
                 break;
         }
         auto bindless = i.array_size == ~0u;
@@ -283,15 +283,15 @@ Shader::Shader(
             bindings[0u].size() ==
                 interface_plan.local_binding_count,
         "Vulkan descriptor layout construction drifted from its validated plan.");
-vstd::push_back_all(_binds, binds);
-    for (auto const &argument : _saved_arguments) {
-        if (argument.has_buffer_metadata()) {
-            auto next = static_cast<size_t>(
-                            argument.buffer_metadata_index()) +
-                        1u;
-            _buffer_metadata_count = std::max(_buffer_metadata_count, next);
+    vstd::push_back_all(_binds, binds);
+        for (auto const &argument : _saved_arguments) {
+            if (argument.has_resource_metadata()) {
+                auto next = static_cast<size_t>(
+                                argument.buffer_metadata_index()) +
+                            1u;
+                _buffer_metadata_count = std::max(_buffer_metadata_count, next);
+            }
         }
-    }
     uint32_t max_local_register_plus_one = 0u;
     for (auto const &property : _binds) {
         if (property.type != shader_abi::ShaderVariableType::ConstantValue &&

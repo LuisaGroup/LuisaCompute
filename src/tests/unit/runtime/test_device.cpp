@@ -10,6 +10,7 @@
 #include <luisa/dsl/sugar.h>
 #include <luisa/runtime/buffer.h>
 #include <luisa/runtime/device.h>
+#include <luisa/runtime/rhi/device_memory_info.h>
 #include <luisa/runtime/stream.h>
 
 #include <array>
@@ -20,6 +21,27 @@ using namespace luisa::compute;
 using namespace boost::ut;
 
 namespace {
+
+void test_memory_info_protocol() {
+    DeviceMemoryInfo sample;
+    sample.total_bytes = UINT64_MAX;
+    sample.free_bytes = 0;
+    sample.blas_allocation_alignment_bytes = 65536u;
+    sample.local_budget_bytes = 10;
+    sample.local_usage_bytes = 12;
+    auto decoded = DeviceMemoryInfo::decode(sample.encode() + " future_bytes=1");
+    expect(decoded && decoded->total_bytes == UINT64_MAX && decoded->free_bytes == 0u &&
+           decoded->blas_allocation_alignment_bytes == 65536u &&
+           !decoded->nonlocal_free_bytes && decoded->local_usage_bytes == 12u &&
+           decoded->local_budget_bytes == 10u)
+        << "Preserve missing, zero, full-width and over-budget values";
+    for (auto text : {"", "unknown=1", "free_bytes=", "free_bytes=-1", "free_bytes=1x",
+                      "free_bytes=0 free_bytes=1", "total_bytes=1 free_bytes=2",
+                      "free_bytes=18446744073709551616", "discrete_host_mapping=2",
+                      "blas_allocation_alignment_bytes=0", "blas_allocation_alignment_bytes=3"}) {
+        expect(!DeviceMemoryInfo::decode(text).has_value()) << text;
+    }
+}
 
 void test_wrapped_device(Device device) {
     expect(static_cast<bool>(device)) << "context must create a valid device";
@@ -78,6 +100,7 @@ void test_wrapped_device(Device device) {
 }// namespace
 
 int main(int argc, char *argv[]) {
+    test_memory_info_protocol();
     auto dc = luisa::test::create_device_from_ut(argc, argv);
     if (!dc) { return 0; }
     test_wrapped_device(std::move(dc->device));

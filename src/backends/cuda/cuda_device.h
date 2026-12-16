@@ -15,11 +15,15 @@
 #include "cuda_shader_metadata.h"
 #include "extensions/cuda_external_ext.h"
 
+namespace lc::cost {
+struct KernelStatsReport;
+}
+
 namespace luisa::compute::cuda {
 
 class CUDAOldDenoiserExt;
 class CUDADenoiserExt;
-class CUDADStorageExt;
+class CUDADStorageState;
 class CUDAPinnedMemoryExt;
 class CUDAAccelArchiveExt;
 class CudaGraphExtImpl;
@@ -169,7 +173,7 @@ private:
     // shaders) dies while this device's CUDA context is still alive.
     std::mutex _ext_mutex;
     luisa::unique_ptr<DeviceConfigExt> _device_config_ext;
-    luisa::unique_ptr<CUDADStorageExt> _dstorage_ext;
+    luisa::unique_ptr<CUDADStorageState> _dstorage;
     luisa::unique_ptr<CUDAPinnedMemoryExt> _pinned_memory_ext;
     luisa::unique_ptr<CUDAAccelArchiveExt> _accel_archive_ext;
     luisa::unique_ptr<CudaGraphExtImpl> _cuda_graph_ext;
@@ -189,9 +193,10 @@ private:
         luisa::string name,
         const string &source, const ShaderOption &option,
         luisa::span<const char *const> nvrtc_options,
-        CUDAShaderMetadata expected_metadata,
-        luisa::vector<ShaderDispatchCommand::Argument> bound_arguments,
-        luisa::function<luisa::string(CUDAShaderMetadata &)> generate_ptx = {}) noexcept;
+                                 CUDAShaderMetadata expected_metadata,
+                                 luisa::vector<ShaderDispatchCommand::Argument> bound_arguments,
+                                 luisa::function<luisa::string(CUDAShaderMetadata &)> generate_ptx = {},
+                                 lc::cost::KernelStatsReport *cost_report = nullptr) noexcept;
 
 public:
     CUDADevice(Context &&ctx, size_t device_id, const BinaryIO *io, bool use_lmdb,
@@ -280,6 +285,9 @@ private:
     std::atomic_uint64_t _pdl_driver_fallbacks{0u};
 
 public:
+    /// Direct-storage native state (configuration, codec pools, pinned ranges).
+    /// Lazily created; owned by this device and destroyed before the CUDA context.
+    [[nodiscard]] CUDADStorageState *dstorage_state() noexcept;
     BufferCreationInfo create_buffer(const Type *element, size_t elem_count, void *external_memory) noexcept override;
     void destroy_buffer(uint64_t handle) noexcept override;
     ResourceCreationInfo create_texture(PixelFormat format, uint dimension, uint width, uint height, uint depth, uint mipmap_levels,
@@ -292,6 +300,43 @@ public:
     void synchronize_stream(uint64_t stream_handle) noexcept override;
     void set_stream_log_callback(uint64_t stream_handle, const StreamLogCallback &callback) noexcept override;
     void dispatch(uint64_t stream_handle, CommandList &&list) noexcept override;
+    // ---- direct storage ---------------------------------------------------
+    [[nodiscard]] DStorageCapabilities query_dstorage_capabilities() const noexcept override;
+    [[nodiscard]] bool configure_dstorage(const DStorageConfig &config) noexcept override;
+    [[nodiscard]] ResourceCreationInfo create_dstorage_stream(const DStorageStreamOption &option) noexcept override;
+    void destroy_dstorage_stream(uint64_t stream_handle) noexcept override;
+    void synchronize_dstorage_stream(uint64_t stream_handle) noexcept override;
+    void dispatch_dstorage(uint64_t stream_handle, DStorageCommandList &&list) noexcept override;
+    void set_dstorage_stream_log_callback(uint64_t stream_handle, const StreamLogCallback &callback) noexcept override;
+    [[nodiscard]] DStorageFileCreationInfo open_dstorage_file(
+        luisa::string_view path, const DStorageFileOpenOption &option) noexcept override;
+    [[nodiscard]] DStorageFileCreationInfo create_dstorage_file(
+        luisa::string_view path, size_t initial_size_bytes,
+        const DStorageFileCreateOption &option) noexcept override;
+    void close_dstorage_file(uint64_t file_handle) noexcept override;
+    [[nodiscard]] DStorageFileInfo query_dstorage_file_info(uint64_t file_handle) const noexcept override;
+    [[nodiscard]] DStoragePinnedMemoryInfo pin_dstorage_memory(
+        void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept override;
+    void unpin_dstorage_memory(uint64_t handle) noexcept override;
+    [[nodiscard]] DStorageHostMemoryInfo allocate_dstorage_host_memory(
+        size_t size_bytes, const DStorageHostMemoryOption &option) noexcept override;
+    void free_dstorage_host_memory(uint64_t handle) noexcept override;
+    void set_dstorage_stream_error_callback(uint64_t stream_handle, DStorageErrorCallback callback) noexcept override;
+    [[nodiscard]] DStorageErrorRecord poll_dstorage_stream_last_error(uint64_t stream_handle) noexcept override;
+    void cancel_dstorage_stream_requests(uint64_t stream_handle, uint64_t mask, uint64_t value) noexcept override;
+    [[nodiscard]] DStorageQueueStatus query_dstorage_stream_queue_status(uint64_t stream_handle) const noexcept override;
+    [[nodiscard]] DStorageStreamInfo query_dstorage_stream_info(uint64_t stream_handle) const noexcept override;
+    void dstorage_compress(const void *data, size_t size_bytes,
+                           DStorageCompression algorithm,
+                           DStorageCompressionQuality quality,
+                           luisa::vector<std::byte> &result) noexcept override;
+    [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_dstorage_compressor(
+        DStorageCompression algorithm, DStorageCompressionQuality quality,
+        uint32_t threads) noexcept override;
+    [[nodiscard]] ResourceCreationInfo register_dstorage_buffer(
+        uint64_t buffer_handle, size_t size_bytes, DStorageStreamType type) noexcept override;
+    void unregister_dstorage_buffer(uint64_t registration_handle) noexcept override;
+
     SwapchainCreationInfo create_swapchain(const SwapchainOption &option, uint64_t stream_handle) noexcept override;
     void destroy_swapchain(uint64_t handle) noexcept override;
     void present_display_in_stream(uint64_t stream_handle, uint64_t swapchain_handle, uint64_t image_handle) noexcept override;

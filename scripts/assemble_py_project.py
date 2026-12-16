@@ -1,4 +1,4 @@
-"""Assemble a runnable Python project tree from LuisaCompute sources + built artifacts.
+﻿"""Assemble a runnable Python project tree from LuisaCompute sources + built artifacts.
 
 Links `src/py/luisa` (the package) and `src/tests/python` (the test suite) into a single
 self-contained tree (default: `bin/py`) by copying:
@@ -26,8 +26,11 @@ from pathlib import Path
 # luisa-*.dll pattern to copy, minus this stale leftover backend (not built in this config).
 LOADED_DLL_EXCLUDE = {"luisa-backend-fallback.dll"}
 
-# SDK dlls needed by the dx backend (DXC / DirectStorage).
-SDK_DLLS = ["dxcompiler.dll", "dxil.dll", "dstorage.dll", "dstoragecore.dll"]
+# Normal assembly is SDK-free: the DX backend needs no support DLL at all (its
+# uploader, download engine and GDeflate codec are in-process software).  The only
+# opt-in legacy payload is the DXC pair, which a *legacy non-XIR* HLSL build may
+# need; it is copied only when `--dxc-sdk-dir` names a directory explicitly.
+DXC_SDK_DLLS = ["dxcompiler.dll", "dxil.dll"]
 
 PACKAGE_GLOBS = ("*.py", "*.pyi")
 TEST_GLOBS = ("*.py",)
@@ -125,26 +128,19 @@ def copy_artifacts(bin_dir: Path, dst_dylibs: Path, manifest: list[str]) -> int:
     return n
 
 
-def newest_dx_sdk(sdks_root: Path) -> Path:
-    """Pick the newest dx_sdk_* directory (lexicographic timestamp suffix wins)."""
-    candidates = [
-        d
-        for d in sdks_root.glob("dx_sdk_*")
-        if d.is_dir() and not d.name.startswith("linux_")
-    ]
-    if not candidates:
-        raise FileNotFoundError(f"No dx_sdk_* directory under {sdks_root}")
-    return max(candidates, key=lambda d: d.name)
+def copy_dxc_sdk_dlls(sdk_dir: Path, dst_dylibs: Path, manifest: list[str]) -> int:
+    """Copy exactly the two DXC files of an explicit legacy SDK directory.
 
-
-def copy_sdk_dlls(sdk_dir: Path, dst_dylibs: Path, manifest: list[str]) -> int:
+    There is no discovery and no DirectStorage filename: a missing file is an error
+    instead of a silently incomplete assembly.
+    """
     n = 0
-    for name in SDK_DLLS:
+    for name in DXC_SDK_DLLS:
         src = sdk_dir / name
         if not src.exists():
-            raise FileNotFoundError(f"SDK dll missing: {src}")
+            raise FileNotFoundError(f"DXC dll missing: {src}")
         shutil.copy2(src, dst_dylibs / name)
-        manifest.append(f"sdk       {name}")
+        manifest.append(f"dxc {name}")
         n += 1
     return n
 
@@ -174,6 +170,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip copying the test/helper .py files.",
     )
+    parser.add_argument(
+        "--dxc-sdk-dir",
+        default=None,
+        help="Legacy opt-in: directory holding dxcompiler.dll and dxil.dll "
+             "(copied verbatim). Normal assembly needs no SDK directory.",
+    )
     args = parser.parse_args(argv)
 
     src_root = Path(args.src_root).resolve() if args.src_root else Path(__file__).resolve().parent.parent
@@ -182,9 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     src_pkg = src_root / "src" / "py" / "luisa"
     src_tests = src_root / "src" / "tests" / "python"
     bin_dir = src_root / "bin" / args.mode
-    sdks_root = src_root / "SDKs"
-
-    for label, p in (("package source", src_pkg), ("build artifacts", bin_dir), ("SDKs", sdks_root)):
+    for label, p in (("package source", src_pkg), ("build artifacts", bin_dir)):
         if not p.is_dir():
             print(f"ERROR: {label} not found: {p}", file=sys.stderr)
             return 2
@@ -203,12 +203,15 @@ def main(argv: list[str] | None = None) -> int:
         total += copy_tests(src_tests, out, manifest)
         total += copy_assets(src_tests.parent, src_tests, out, manifest)
     total += copy_artifacts(bin_dir, dst_dylibs, manifest)
-    sdk_dir = newest_dx_sdk(sdks_root)
-    total += copy_sdk_dlls(sdk_dir, dst_dylibs, manifest)
 
     print(f"Assembled Python project tree at: {out}")
     print(f"  artifacts from : {bin_dir}")
-    print(f"  dx SDK from    : {sdk_dir}")
+    if args.dxc_sdk_dir is not None:
+        # Explicit legacy opt-in: exactly the two DXC files, never a DirectStorage
+        # DLL and never a discovered "newest" SDK directory.
+        total += copy_dxc_sdk_dlls(Path(args.dxc_sdk_dir).resolve(),
+                                   dst_dylibs, manifest)
+        print(f"  dxc SDK from : {Path(args.dxc_sdk_dir).resolve()}")
     print(f"  {total} files copied")
     for line in manifest:
         print(f"    {line}")

@@ -6,7 +6,14 @@ _config_project({
 })
 -- `lc-shader-abi` owns the target-neutral property/binding metadata; this native
 -- code generator must not depend on `lc-hlsl-codegen`.
-add_deps("lc-vstl", 'lc-runtime', 'lc-shader-abi', 'lc-glslang', 'spirv-tools')
+  add_deps("lc-vstl", 'lc-runtime', 'lc-shader-abi', 'lc-glslang', 'spirv-tools', 'lc-shader-cost')
+  add_includedirs("../../../ext/SPIRV-Tools/build_generated", {
+      public = false
+  })
+  add_includedirs("../../../ext/spirv-headers/include",
+                  "../../../ext/spirv-headers/include/spirv/unified1", {
+      public = false
+  })
 on_load(function(target)
     if not target:is_plat("windows") then
         target:add("cxflags", "-fms-extensions", {

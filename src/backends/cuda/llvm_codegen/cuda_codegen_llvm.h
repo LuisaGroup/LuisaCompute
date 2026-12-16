@@ -5,6 +5,8 @@
 #pragma once
 
 #include "cuda_codegen_llvm_config.h"
+#include <luisa/core/stl/optional.h>
+#include "../../common/shader_cost/shader_cost_types.h"
 
 namespace luisa::compute::xir {
 class Module;
@@ -17,6 +19,9 @@ struct CUDACodegenLLVMResult {
     uint32_t ray_query_payload_count{2u};
     uint32_t ray_query_payload_rw_mask{0u};
     bool requires_procedural_ray_query{false};
+    luisa::optional<lc::cost::StageCostReport> llvm_pre_opt_cost;
+    luisa::optional<lc::cost::StageCostReport> llvm_post_opt_cost;
+    bool huge_ir_throttled{false};
 };
 
 [[nodiscard]] CUDACodegenLLVMResult luisa_compute_cuda_codegen_llvm(

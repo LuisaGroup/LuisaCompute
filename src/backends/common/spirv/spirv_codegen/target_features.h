@@ -4,6 +4,7 @@
 
 #include <luisa/xir/op.h>
 
+#include "../../shader_cost/shader_cost_types.h"
 #include "target_feature_mask.h"
 
 namespace lc::spirv {
@@ -37,6 +38,8 @@ enum class SpirvRoundPolicy : uint8_t {
 // codegen may emit optional SPIR-V instructions and capabilities only when the
 // corresponding bit is true.
 struct SpirvTargetFeatures {
+    // Cost-model architecture profile derived from the physical device.
+    lc::cost::TargetArchProfile profile{lc::cost::TargetArchProfile::GenericGPU};
     bool sampled_image_array_dynamic_indexing{false};
     bool sampled_image_array_non_uniform_indexing{false};
     bool sampler_anisotropy{false};

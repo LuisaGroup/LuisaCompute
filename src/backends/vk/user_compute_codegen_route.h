@@ -119,16 +119,16 @@ plan_user_compute_codegen_route(
     };
     add(requirements.native_include,
         UserComputeHlslFallbackReason::NATIVE_INCLUDE);
-    add(requirements.printing,
-        UserComputeHlslFallbackReason::PRINTING);
+    // PRINTING is implemented by native XIR-to-SPIR-V with the same record ABI
+    // as the compatibility path. Keep its persisted reason bit for old artifact
+    // decisions, but never route a new print-only kernel away from native code.
     add(requirements.fallback_rtx,
         UserComputeHlslFallbackReason::FALLBACK_RTX);
     add(requirements.async_copy,
         UserComputeHlslFallbackReason::ASYNC_COPY);
     add(requirements.motion_blur,
         UserComputeHlslFallbackReason::MOTION_BLUR);
-    add(requirements.accel_size,
-        UserComputeHlslFallbackReason::ACCEL_SIZE);
+    // ACCEL_SIZE reads the native instance-buffer runtime-array length.
     add(requirements.bfloat16,
         UserComputeHlslFallbackReason::BFLOAT16);
     add(requirements.ray_query_cluster_id,

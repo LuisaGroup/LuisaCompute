@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <cstring>
 #include <mutex>
 #include <luisa/core/stl/vector.h>
@@ -9,11 +9,12 @@
 #include <luisa/backends/ext/pinned_memory_ext.hpp>
 #include <luisa/backends/ext/raster_ext_interface.h>
 #include <luisa/backends/ext/dx_cuda_interop.h>
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/rhi/dstorage.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
 #include <luisa/core/dynamic_module.h>
 #include <luisa/core/stl/filesystem.h>
 #include <DXRuntime/DxFileIoService.h>
-#include <dstorage/dstorage.h>
+#include <DXRuntime/DxDownloadEngine.h>
 #include "../d3dx12.h"
 #ifdef LCDX_ENABLE_CUDA
 #include <cuda.h>
@@ -22,18 +23,52 @@
 using Microsoft::WRL::ComPtr;
 
 namespace lc::dx {
+
 class LCDevice;
+class DxNativeTexCompressor;
+
 using namespace luisa::compute;
+
 class Device;
+
+// Texture compression (`TexCompressExt`).
+//
+// The two profiles compile their kernels differently but expose the same surface:
+// * `LUISA_ENABLE_XIR`: the BC6H/BC7 encoders are native XIR -> DXIL compute
+//   kernels owned by `DxNativeTexCompressor`, compiled on demand through
+//   `Device::compile`. Nothing here reads HLSL source, a precompiled `.dxil` blob
+//   or `dxcompiler`.
+// * legacy profile: the seven-pass HLSL builtins of `BuiltinKernel` drive the
+//   `LCCmdBuffer::CompressBC` hardware path.
 class DxTexCompressExt final : public TexCompressExt, public vstd::IOperatorNewBase {
+
 public:
     static constexpr size_t BLOCK_SIZE = 16;
-    Device *device;
-    DxTexCompressExt(Device *device);
-    ~DxTexCompressExt() = default;
+
+#ifdef LUISA_ENABLE_XIR
+    explicit DxTexCompressExt(LCDevice *device);
+    // Defined in the translation unit: the owned compressor is an incomplete type
+    // here, so the destructor has to be out of line.
+    ~DxTexCompressExt() noexcept;
+    DxTexCompressExt(DxTexCompressExt const &) = delete;
+    DxTexCompressExt &operator=(DxTexCompressExt const &) = delete;
+
     Result compress_bc6h(Stream &stream, ImageView<float> const &src, luisa::compute::BufferView<uint> const &result) noexcept override;
     Result compress_bc7(Stream &stream, ImageView<float> const &src, luisa::compute::BufferView<uint> const &result, float alphaImportance) noexcept override;
     Result check_builtin_shader() noexcept override;
+
+private:
+    LCDevice *_device;
+    luisa::unique_ptr<DxNativeTexCompressor> _native;
+#else
+    Device *device;
+    DxTexCompressExt(Device *device);
+    ~DxTexCompressExt() = default;
+
+    Result compress_bc6h(Stream &stream, ImageView<float> const &src, luisa::compute::BufferView<uint> const &result) noexcept override;
+    Result compress_bc7(Stream &stream, ImageView<float> const &src, luisa::compute::BufferView<uint> const &result, float alphaImportance) noexcept override;
+    Result check_builtin_shader() noexcept override;
+#endif
 };
 struct NativeTextureDesc {
     D3D12_RESOURCE_STATES initState;
@@ -251,29 +286,22 @@ public:
     }
 };
 
-/// Stateful GDeflate compressor owning one dedicated
-/// `IDStorageCompressionCodec`.
+/// Stateful GDeflate compressor over the shared CPU codec.
 ///
-/// `IDStorageCompressionCodec` is documented as *not* thread-safe, so the
-/// instance is exclusively owned (one thread at a time, no internal lock) and
-/// `CompressBuffer` writes straight into the caller's buffer, which makes a
-/// repeated compression loop allocation free.
+/// The encoder workspace is exclusively owned (one thread at a time, no internal
+/// lock), `compress_bound()` sizes it once, and every `compress()` writes straight
+/// into the caller's buffer: a repeated compression loop neither allocates a
+/// result vector nor grows the codec scratch.
 class DxDStorageCompressor final : public DStorageCompressor {
 private:
-    ComPtr<IDStorageCompressionCodec> _codec;
-    DSTORAGE_COMPRESSION _quality;
+    /// Owning scratch of the shared CPU encoder (defined in the translation unit).
+    struct Workspace;
+    luisa::unique_ptr<Workspace> _workspace;
+    DStorageCompressionQuality _quality;
+    uint32_t _threads;
 public:
-    DxDStorageCompressor(ComPtr<IDStorageCompressionCodec> codec,
-                         DStorageCompressionQuality quality) noexcept
-        : _codec{std::move(codec)},
-          _quality{[quality]() noexcept {
-              switch (quality) {
-                  case DStorageCompressionQuality::Fastest: return DSTORAGE_COMPRESSION_FASTEST;
-                  case DStorageCompressionQuality::Best: return DSTORAGE_COMPRESSION_BEST_RATIO;
-                  case DStorageCompressionQuality::Default:
-                  default: return DSTORAGE_COMPRESSION_DEFAULT;
-              }
-          }()} {}
+    DxDStorageCompressor(DStorageCompressionQuality quality, uint32_t threads) noexcept;
+    ~DxDStorageCompressor() noexcept override;
     DxDStorageCompressor(DxDStorageCompressor const &) = delete;
     DxDStorageCompressor &operator=(DxDStorageCompressor const &) = delete;
     DxDStorageCompressor(DxDStorageCompressor &&) = delete;
@@ -308,39 +336,29 @@ struct DxDownloadHostRange {
     bool retained{false};
 };
 
-class DStorageExtImpl final : public DStorageExt, public vstd::IOperatorNewBase {
-    /// Runtime directory the (lazily loaded) DirectStorage modules live in.
-    luisa::filesystem::path _runtime_dir;
-    /// The DirectStorage modules are loaded on first *upload* use only: a
-    /// download-only stream/file must not require (or even load) them.
-    luisa::DynamicModule _dstorage_core_module;
-    luisa::DynamicModule _dstorage_module;
-    ComPtr<IDStorageFactory> _factory;
-    // Free list of GDeflate codecs.  `IDStorageCompressionCodec` is documented
-    // as *not* thread-safe (`dstorage.h`, IDStorageCompressionCodec), so a
-    // single shared codec would corrupt the output of two concurrent
-    // `compress()` calls.  A caller pops one under `_mtx`, uses it with no lock
-    // held, and pushes it back afterwards.
-    vstd::vector<ComPtr<IDStorageCompressionCodec>> _codec_pool;
-    vstd::spin_mutex _spin_mtx;
-    std::mutex _mtx;
-    LCDevice *_mdevice;
-    // DirectStorage configuration and staging-buffer size are process-global
-    // and latched at first use (see the `IDStorageFactory` docs in
-    // `dstorage/dstorage.h`).  They are recorded here so later, conflicting
-    // requests can be reported instead of silently ignored.
-    bool _config_set{false};
-    bool _is_hdd = false;
-    bool _staging_applied{false};
-    bool _dll_warning_issued{false};
-    size_t _staging_buffer_size = DStorageStreamOption::default_staging_buffer_size;
-    // Values latched by `configure()` (see `DStorageConfig`).  DirectStorage's
-    // configuration is process-global and can only be set before the factory
-    // exists, so a later, conflicting request is reported instead of silently
-    // taking effect.
-    bool _configured{false};
-    uint32_t _io_threads{0u};
-    bool _disable_gpu_decompression{false};
+class DxDStorageState final : public vstd::IOperatorNewBase {
+  public:
+      using Compression = DStorageCompression;
+      using CompressionQuality = DStorageCompressionQuality;
+      using FileCreationInfo = DStorageFileCreationInfo;
+      using PinnedMemoryInfo = DStoragePinnedMemoryInfo;
+      using HostMemoryInfo = DStorageHostMemoryInfo;
+
+/// Runtime directory of the backend (kept for diagnostics only: the software
+/// direct-storage routes load no module from it).
+luisa::filesystem::path _runtime_dir;
+vstd::spin_mutex _spin_mtx;
+std::mutex _mtx;
+LCDevice *_mdevice;
+// Per-device configuration recorded by `configure()`.  Nothing is process-global
+// any more: every value below is read when a *new* software engine is created, so
+// a later reconfiguration only affects future streams and never invalidates an
+// existing one.
+bool _is_hdd = false;
+size_t _staging_buffer_size = DStorageStreamOption::default_staging_buffer_size;
+bool _configured{false};
+uint32_t _io_threads{0u};
+bool _disable_gpu_decompression{false};
     /// A registered host range: a caller pin (`pin_host_memory`) or a
     /// backend-owned allocation (`allocate_host_memory_handle`).  The recorded
     /// usage is what keeps a const-originated pin upload-only: a download
@@ -395,20 +413,7 @@ class DStorageExtImpl final : public DStorageExt, public vstd::IOperatorNewBase 
     /// Deterministic 1-based creation ordinal of a writable file, used by the
     /// test-only delay hook (`LUISA_DX_DSTORAGE_IO_DELAY_FILE`).
     std::atomic_uint32_t _file_ordinal{0u};
-    /// Load `dstorage.dll` / `dstoragecore.dll` if they are not loaded yet.
-    /// Never called by a download stream or a download-created file.
-    void _load_modules() noexcept;
-    void _ensure_modules() noexcept;
-    [[nodiscard]] bool _init_factory();
-    [[nodiscard]] bool _init_factory_nolock() noexcept;
-    void _set_config(bool hdd) noexcept;
-
 public:
-    auto factory() const { return _factory.Get(); }
-    /// Lazily initialise the DirectStorage factory (upload-side read handle of a
-    /// `ReadWrite` file).  Never called by a download stream.
-    [[nodiscard]] bool ensure_dstorage_factory() noexcept { return _init_factory(); }
-    [[nodiscard]] IDStorageFactory *dstorage_factory() noexcept { return _factory.Get(); }
 /// Shared completion-record file I/O service of the download engines.  The
       /// worker count is the resolved `DStorageConfig::io_threads` budget, so the
       /// value a stream reports as `effective_io_threads` is the real pool.
@@ -421,49 +426,64 @@ public:
     [[nodiscard]] uint32_t next_file_ordinal() noexcept {
         return _file_ordinal.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     }
-    DeviceInterface *device() const noexcept override;
-    DStorageExtImpl(luisa::filesystem::path const &runtime_dir, LCDevice *device) noexcept;
-    ~DStorageExtImpl() noexcept;
-    ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept override;
-    [[nodiscard]] bool configure(const DStorageConfig &config) noexcept override;
-    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept override;
-    FileCreationInfo open_file_handle(luisa::string_view path) noexcept override;
+    DeviceInterface *device() const noexcept;
+    DxDStorageState(luisa::filesystem::path const &runtime_dir, LCDevice *device) noexcept;
+    ~DxDStorageState() noexcept;
+    ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept;
+    [[nodiscard]] bool configure(const DStorageConfig &config) noexcept;
+    [[nodiscard]] DStorageCapabilities query_capabilities() const noexcept;
+    FileCreationInfo open_file_handle(luisa::string_view path) noexcept;
     FileCreationInfo open_file_handle(luisa::string_view path,
-                                      const DStorageFileOpenOption &option) noexcept override;
+                                      const DStorageFileOpenOption &option) noexcept;
     FileCreationInfo create_file_handle(luisa::string_view path, size_t initial_size_bytes,
-                                        const DStorageFileCreateOption &option) noexcept override;
-    void close_file_handle(uint64_t handle) noexcept override;
-    PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept override;
+                                        const DStorageFileCreateOption &option) noexcept;
+    void close_file_handle(uint64_t handle) noexcept;
+    PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept;
     PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes,
-                                     DStorageHostMemoryUsage usage) noexcept override;
-    void unpin_host_memory(uint64_t handle) noexcept override;
+                                     DStorageHostMemoryUsage usage) noexcept;
+    void unpin_host_memory(uint64_t handle) noexcept;
     HostMemoryInfo allocate_host_memory_handle(size_t size_bytes,
-                                               const DStorageHostMemoryOption &option) noexcept override;
-    void free_host_memory_handle(uint64_t handle) noexcept override;
+                                               const DStorageHostMemoryOption &option) noexcept;
+    void free_host_memory_handle(uint64_t handle) noexcept;
     // ---- Phase 3: error reporting & flow control --------------------------
     // The handle of a DStorage stream is its `DStorageCommandQueue` (see
     // `create_stream_handle`), so every one of these is one cast plus a forward.
     void set_stream_error_callback(uint64_t stream_handle,
-                                   DStorageErrorCallback callback) noexcept override;
+                                   DStorageErrorCallback callback) noexcept;
     [[nodiscard]] DStorageErrorRecord poll_stream_last_error(
-        uint64_t stream_handle) noexcept override;
+        uint64_t stream_handle) noexcept;
     void cancel_stream_requests(uint64_t stream_handle,
-                                uint64_t mask, uint64_t value) noexcept override;
+                                uint64_t mask, uint64_t value) noexcept;
     [[nodiscard]] DStorageQueueStatus query_stream_queue_status(
-        uint64_t stream_handle) const noexcept override;
+        uint64_t stream_handle) const noexcept;
     [[nodiscard]] DStorageStreamInfo query_stream_info_handle(
-        uint64_t stream_handle) const noexcept override;
+        uint64_t stream_handle) const noexcept;
     [[nodiscard]] DStorageFileInfo query_file_info_handle(
-        uint64_t file_handle) const noexcept override;
+        uint64_t file_handle) const noexcept;
     /// Resolve the host range a download write names.  Returns false (fail
     /// closed) when the handle is unknown, the range is out of bounds, or the
     /// recorded usage is not a CPU-readable download destination.
     [[nodiscard]] bool resolve_download_host_range(
         uint64_t handle, size_t offset_bytes, size_t size_bytes,
         DxDownloadHostRange &out) noexcept;
+    /// Resolve the host range an upload *source* names.  Returns false (fail
+    /// closed) when the handle is unknown, the range is out of bounds, or the
+    /// recorded usage is not an upload source.  `retained` reports whether the
+    /// call took a reference on a backend-owned allocation (which the caller then
+    /// has to give back through `release_host_alloc()` exactly once).
+    struct UploadHostRange {
+        std::byte const *ptr{nullptr};
+        size_t size_bytes{0u};
+        uint64_t handle{0u};
+        bool owned{false};
+        bool retained{false};
+    };
+    [[nodiscard]] bool resolve_upload_host_range(
+        uint64_t handle, size_t offset_bytes, size_t size_bytes,
+        UploadHostRange &out) noexcept;
     /// Current process-wide configuration snapshot (latched values).
     [[nodiscard]] DStorageConfig config_snapshot() const noexcept;
-    [[nodiscard]] bool supports_compression(Compression algorithm) const noexcept override {
+    [[nodiscard]] bool supports_compression(Compression algorithm) const noexcept {
         return algorithm == Compression::None ||
                algorithm == Compression::GDeflate;
     }
@@ -479,17 +499,14 @@ public:
     void compress(
         const void *data, size_t size_bytes,
         Compression algorithm, CompressionQuality quality,
-        luisa::vector<std::byte> &result) noexcept override;
-    /// One dedicated `IDStorageCompressionCodec` per compressor (see
-    /// `DxDStorageCompressor`), created with `threads` workers (0 = one per
-    /// hardware thread).
+        luisa::vector<std::byte> &result) noexcept;
+    /// One dedicated CPU-codec workspace per compressor (see
+    /// `DxDStorageCompressor`).  `threads` remains an accepted hint: the current
+    /// codec is single threaded per compressor, so a parallel claim is never made.
     [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_compressor(
         Compression algorithm,
         CompressionQuality quality = CompressionQuality::Default,
-        uint32_t threads = 0u) noexcept override;
-    /// Create a GDeflate codec through `dstorage.dll`, or null when the runtime
-    /// is unavailable.
-    [[nodiscard]] ComPtr<IDStorageCompressionCodec> create_codec(uint32_t threads) noexcept;
+        uint32_t threads = 0u) noexcept;
 };
 class DxPinnedMemoryExt : public PinnedMemoryExt {
     LCDevice *_device;

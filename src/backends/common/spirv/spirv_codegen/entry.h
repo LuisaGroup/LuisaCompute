@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../../storage_buffer_metadata.h"
+#include "../../shader_cost/shader_cost_types.h"
+#include <luisa/core/stl/optional.h>
 
 #include <luisa/core/binary_io.h>
 #include <luisa/ast/function.h>
@@ -60,6 +62,7 @@ struct SpirvResult {
     // Global unbounded buffer heap only. Per-array metadata is represented by
     // SPIRVBindlessBufferMetadata properties and may exist without this heap.
     bool useBufferBindless{false};
+    luisa::optional<lc::cost::KernelStatsReport> cost_report;
 };
 class SpirvCodegenEntry {
 
@@ -151,6 +154,8 @@ private:
     bool _has_argument_buffer{false};
     spv::Id _argument_buffer_id{spv::NoResult};
     spv::Id _indirect_dispatch_buffer_id{spv::NoResult};
+    spv::Id _print_counter_id{spv::NoResult};
+    spv::Id _print_buffer_id{spv::NoResult};
     struct DispatchMetadataState {
         spv::Id packed{spv::NoResult};
         spv::Id dispatch_size{spv::NoResult};
@@ -345,6 +350,7 @@ private:
     Usage _resource_argument_binding_usage(const xir::Argument *argument) const noexcept;
     bool _emit_block(const xir::BasicBlock *bb) noexcept;
     void _emit_instruction(const xir::Instruction *inst) noexcept;
+    void _emit_print_inst(const xir::PrintInst *inst) noexcept;
     [[nodiscard]] spv::Block *_resolve_branch_target(const xir::BasicBlock *bb) const noexcept;
 
     void _emit_if_inst(const xir::IfInst *inst) noexcept;
@@ -436,14 +442,16 @@ public:
     [[nodiscard]] auto move_print_formats() && noexcept { return std::move(_print_formats); }
     static SpirvResult compile_spirv(
         Function kernel, const ShaderOption &option,
-        SpirvTargetFeatures target_features = {});
+        SpirvTargetFeatures target_features = {},
+        bool write_stats_file = true);
     // Direct native-XIR entry used by backend conformance tests and tools that
     // already own a legalized module. The AST function still defines the
     // external kernel ABI and descriptor bindings.
     static SpirvResult compile_spirv_xir(
         Function kernel, const xir::Module *module,
         const ShaderOption &option,
-        SpirvTargetFeatures target_features = {});
+        SpirvTargetFeatures target_features = {},
+        bool write_stats_file = true);
 
 private:
     [[nodiscard]] vstd::vector<std::pair<Variable, Usage>>

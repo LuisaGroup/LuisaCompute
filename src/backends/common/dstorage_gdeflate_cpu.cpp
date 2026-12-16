@@ -1,8 +1,12 @@
-#include "dstorage_gdeflate_cpu.h"
+﻿#include "dstorage_gdeflate_cpu.h"
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <vector>
+
+#include <luisa/runtime/rhi/dstorage_command.h>
+#include <luisa/runtime/rhi/dstorage_write_plan.h>
 
 namespace lc::dstorage_gdeflate {
 
@@ -687,11 +691,12 @@ constexpr uint32_t max_distance = 65536u;
 }
 
 void lz77(const uint8_t *data, size_t size, uint32_t chain_limit,
-          std::vector<Token> &tokens) noexcept {
-    tokens.clear();
-    if (size == 0u) { return; }
-    std::vector<int32_t> head(hash_size, -1);
-    std::vector<int32_t> prev(size, -1);
+            std::vector<Token> &tokens,
+            std::vector<int32_t> &head, std::vector<int32_t> &prev) noexcept {
+      tokens.clear();
+      if (size == 0u) { return; }
+      head.assign(hash_size, -1);
+      prev.assign(size, -1);
     size_t pos = 0u;
     while (pos < size) {
         auto best_length = size_t{0u};
@@ -937,6 +942,22 @@ private:
     }
 
 public:
+    /// Pre-size the per-page output and lane-slot vectors so `encode_page()` never
+    /// reallocates during repeated `GDeflateEncoder::compress()` calls.
+    void reserve(size_t max_page_bytes) {
+        // Worst-case 64 KiB fixed-Huffman page is ~65536 * 9 / 32 = 18432 words
+        // plus block headers and end-of-block padding; stored fallback is ~16384
+        // words.  `max_page_bytes / 4 + 4096` (20480 words for 64 KiB) strictly
+        // dominates both, and `max_words / lane_count + 128` dominates per-lane
+        // refill slots.
+        auto const max_words = (max_page_bytes + 3u) / 4u + 4096u;
+        auto const max_lane_slots = (max_words / lane_count) + 256u;
+        _words.reserve(max_words);
+        for (auto l = 0u; l < lane_count; l++) {
+            _slots[l].reserve(max_lane_slots);
+        }
+    }
+
     void reset() noexcept {
         _words.assign(lane_count, 0u);
         for (auto l = 0u; l < lane_count; l++) {
@@ -975,6 +996,15 @@ public:
             if (_words.size() < out.size()) { std::swap(out, _words); }
         }
     }
+    /// Capacity (in bytes) of the temporary words this encoder holds.  Stable
+    /// across repeated `encode_page()` calls once the vectors grew to their peak.
+    [[nodiscard]] size_t scratch_capacity_bytes() const noexcept {
+        size_t total = _words.capacity() * sizeof(uint32_t);
+        for (auto l = 0u; l < lane_count; l++) {
+            total += _slots[l].capacity() * sizeof(uint32_t);
+        }
+        return total;
+    }
 };
 
 } // namespace
@@ -983,21 +1013,49 @@ public:
 // Public API
 // ---------------------------------------------------------------------------
 
+namespace {
+/// Tile count of a container holding `uncompressed_size` bytes.  `1 + (n - 1) / tile_size`
+/// instead of `(n + tile_size - 1) / tile_size`, so a hostile `SIZE_MAX` request
+/// cannot wrap into a small tile count.
+[[nodiscard]] size_t container_tile_count(size_t uncompressed_size) noexcept {
+    if (uncompressed_size == 0u) { return 1u; }
+    return 1u + (uncompressed_size - 1u) / tile_size;
+}
+/// Checked bound of the container header + tile offset table.
+[[nodiscard]] bool container_prefix_bytes(size_t num_tiles, size_t &out) noexcept {
+    out = 0u;
+    if (num_tiles == 0u || num_tiles > 0xFFFFu) { return false; }
+    size_t table = 0u;
+    if (!luisa::compute::dstorage_checked_mul(num_tiles, 4u, table)) { return false; }
+    return luisa::compute::dstorage_checked_add(container_header_bytes, table, out);
+}
+[[nodiscard]] uint32_t chain_limit_of(
+    luisa::compute::DStorageCompressionQuality quality) noexcept {
+    return quality == luisa::compute::DStorageCompressionQuality::Fastest
+               ? 8u
+               : (quality == luisa::compute::DStorageCompressionQuality::Best ? 128u : 32u);
+}
+}// namespace
 size_t gdeflate_compress_bound(size_t uncompressed_size) noexcept {
     if (uncompressed_size == 0u) { return container_header_bytes + 4u; }
-    auto num_tiles = (uncompressed_size + tile_size - 1u) / tile_size;
-    auto bound = container_header_bytes + 4u * num_tiles;
+    auto num_tiles = container_tile_count(uncompressed_size);
+    if (num_tiles > 0xFFFFu) { return 0u; }
+    size_t bound = 0u;
+    if (!container_prefix_bytes(num_tiles, bound)) { return 0u; }
     for (size_t tile = 0u; tile < num_tiles; tile++) {
         auto offset = tile * tile_size;
         auto coverage = std::min(tile_size, uncompressed_size - offset);
         // A non-compressed page costs one word per 32 input bytes (a lane pulls
         // one word every four rounds) plus the per-block headers and the final
         // partial words; 4 KiB of slack covers every page layout.
-        bound += coverage + 4096u;
+        size_t page_bound = 0u;
+        if (!luisa::compute::dstorage_checked_add(coverage, 4096u, page_bound) ||
+            !luisa::compute::dstorage_checked_add(bound, page_bound, bound)) {
+            return 0u;
+        }
     }
     return bound;
 }
-
 bool gdeflate_inspect(const void *src, size_t src_bytes,
                       size_t &uncompressed_size, uint32_t &num_tiles) noexcept {
     ContainerInfo info;
@@ -1006,50 +1064,59 @@ bool gdeflate_inspect(const void *src, size_t src_bytes,
     num_tiles = info.num_tiles;
     return true;
 }
-
-bool gdeflate_compress(const void *src, size_t src_bytes,
-                       void *dst, size_t dst_capacity,
-                       size_t &out_size,
-                       luisa::compute::DStorageCompressionQuality quality,
-                       uint32_t num_threads) noexcept {
-    (void)num_threads;
+// ---------------------------------------------------------------------------
+// Reusable encoder scratch (see the header).  The free `gdeflate_compress()`
+// below owns one of these on the stack, so both entry points share exactly one
+// implementation and one wire format.
+// ---------------------------------------------------------------------------
+struct GDeflateEncoder::Impl {
+    std::vector<Token> tokens;
+    std::vector<int32_t> head;
+    std::vector<int32_t> prev;
+    std::vector<uint32_t> tile_words;
+    std::vector<uint32_t> tile_sizes;
+    PageEncoder encoder;
+    /// Largest input this scratch is prepared for (0 = nothing prepared yet).
+    size_t prepared_bytes{0u};
+};
+namespace {
+/// Compress with an explicit scratch owner.  `impl` must already be prepared for
+/// `src_bytes` (see `prepare_encoder`), so this only clears/reuses its vectors.
+[[nodiscard]] bool compress_with_encoder(
+    GDeflateEncoder::Impl &impl,
+    const void *src, size_t src_bytes,
+    void *dst, size_t dst_capacity, size_t &out_size,
+    luisa::compute::DStorageCompressionQuality quality) noexcept {
     out_size = 0u;
-    if (dst == nullptr) { return false; }
-    if (src_bytes == 0u) { return false; }
-    if (src == nullptr) { return false; }
+    if (dst == nullptr || src == nullptr || src_bytes == 0u) { return false; }
     auto input = static_cast<const uint8_t *>(src);
     auto output = static_cast<uint8_t *>(dst);
-    auto num_tiles = (src_bytes + tile_size - 1u) / tile_size;
-    if (num_tiles > 0xFFFFu) { return false; }
+    auto num_tiles = container_tile_count(src_bytes);
     auto last_tile_size = src_bytes - (num_tiles - 1u) * tile_size;
-    auto table_bytes = num_tiles * 4u;
-    if (dst_capacity < container_header_bytes + table_bytes) { return false; }
-
-    auto chain_limit = quality == luisa::compute::DStorageCompressionQuality::Fastest
-                           ? 8u
-                           : (quality == luisa::compute::DStorageCompressionQuality::Best
-                                  ? 128u
-                                  : 32u);
-
-    std::vector<Token> tokens;
-    std::vector<uint32_t> tile_words;
-    std::vector<uint32_t> best_words;
-    std::vector<uint32_t> tile_sizes(num_tiles, 0u);
-    PageEncoder encoder;
-    auto write_pos = container_header_bytes + table_bytes;
+    size_t table_bytes = 0u;
+    size_t write_pos = 0u;
+    if (!luisa::compute::dstorage_checked_mul(num_tiles, 4u, table_bytes) ||
+        !luisa::compute::dstorage_checked_add(container_header_bytes, table_bytes, write_pos)) {
+        return false;
+    }
+    if (dst_capacity < write_pos) { return false; }
+    auto chain_limit = chain_limit_of(quality);
+    // The tile offset table stores 32-bit sizes/offsets relative to the start of
+    // tile 0, so the whole body must stay addressable by a uint32 running offset.
+    if (src_bytes > std::numeric_limits<uint32_t>::max()) { return false; }
+    impl.tile_sizes.assign(num_tiles, 0u);
     for (auto tile = 0u; tile < num_tiles; tile++) {
         auto offset = static_cast<size_t>(tile) * tile_size;
         auto size = tile + 1u == num_tiles ? last_tile_size : tile_size;
         auto page = input + offset;
-        lz77(page, size, chain_limit, tokens);
-        encoder.encode_page(tokens, page, size, tile_words);
-        auto bytes = tile_words.size() * 4u;
+        lz77(page, size, chain_limit, impl.tokens, impl.head, impl.prev);
+        impl.encoder.encode_page(impl.tokens, page, size, impl.tile_words);
+        auto bytes = impl.tile_words.size() * 4u;
         if (bytes > dst_capacity - write_pos) { return false; }
-        std::memcpy(output + write_pos, tile_words.data(), bytes);
-        tile_sizes[tile] = static_cast<uint32_t>(bytes);
+        std::memcpy(output + write_pos, impl.tile_words.data(), bytes);
+        impl.tile_sizes[tile] = static_cast<uint32_t>(bytes);
         write_pos += bytes;
     }
-
     // Container header.
     output[0] = container_id;
     output[1] = container_magic;
@@ -1060,16 +1127,77 @@ bool gdeflate_compress(const void *src, size_t src_bytes,
               tile_size_idx_64k | (last_field << bitfield_last_tile_shift));
     // Tile offset table: [0] is the size of the LAST tile, [i >= 1] is the byte
     // offset of tile i relative to the start of tile 0.
-    store_u32(output + container_header_bytes, tile_sizes.back());
+    store_u32(output + container_header_bytes, impl.tile_sizes.back());
     auto running = 0u;
     for (auto tile = 1u; tile < num_tiles; tile++) {
-        running += tile_sizes[tile - 1u];
+        auto next = static_cast<uint64_t>(running) + impl.tile_sizes[tile - 1u];
+        if (next > std::numeric_limits<uint32_t>::max()) { return false; }
+        running = static_cast<uint32_t>(next);
         store_u32(output + container_header_bytes + tile * 4u, running);
     }
     out_size = write_pos;
     return true;
 }
-
+/// Size the scratch of `impl` for an input of `input_size` bytes.
+[[nodiscard]] bool prepare_encoder(GDeflateEncoder::Impl &impl, size_t input_size) noexcept {
+    if (input_size == 0u) { return false; }
+    auto num_tiles = container_tile_count(input_size);
+    if (num_tiles > 0xFFFFu) { return false; }
+    if (impl.prepared_bytes >= input_size) { return true; }
+    // `tile_words` and `encoder._words` hold ONE encoded tile at a time (and are
+    // swapped in `PageEncoder::encode_page`).  A 64 KiB page needs at most ~18432
+    // 32-bit words (fixed Huffman of 64 KiB 9-bit literals) or ~16384 words
+    // (stored block), so `tile_size / 4 + 4096` (20480 words = 80 KiB) strictly
+    // covers every page layout without allocating per tile count.
+    constexpr size_t max_page_words = (tile_size / 4u) + 4096u;
+    impl.tokens.reserve(static_cast<size_t>(tile_size) + 1u);
+    impl.head.resize(hash_size);
+    impl.prev.reserve(tile_size);
+    impl.tile_words.reserve(max_page_words);
+    impl.tile_sizes.reserve(num_tiles);
+    impl.encoder.reserve(tile_size);
+    impl.prepared_bytes = input_size;
+    return true;
+}
+}// namespace
+GDeflateEncoder::GDeflateEncoder() noexcept
+    : _impl{std::make_unique<Impl>()} {}
+GDeflateEncoder::~GDeflateEncoder() noexcept = default;
+bool GDeflateEncoder::prepare(size_t input_size) noexcept {
+    return prepare_encoder(*_impl, input_size);
+}
+bool GDeflateEncoder::compress(const void *src, size_t src_bytes,
+                               void *dst, size_t dst_capacity,
+                               size_t &out_size,
+                               luisa::compute::DStorageCompressionQuality quality) noexcept {
+    out_size = 0u;
+    if (!prepare_encoder(*_impl, src_bytes)) { return false; }
+    return compress_with_encoder(*_impl, src, src_bytes, dst, dst_capacity, out_size, quality);
+}
+size_t GDeflateEncoder::scratch_capacity_bytes() const noexcept {
+    auto &impl = *_impl;
+    size_t total = 0u;
+    total += impl.tokens.capacity() * sizeof(Token);
+    total += impl.head.capacity() * sizeof(int32_t);
+    total += impl.prev.capacity() * sizeof(int32_t);
+    total += impl.tile_words.capacity() * sizeof(uint32_t);
+    total += impl.tile_sizes.capacity() * sizeof(uint32_t);
+    total += impl.encoder.scratch_capacity_bytes();
+    return total;
+}
+bool gdeflate_compress(const void *src, size_t src_bytes,
+                       void *dst, size_t dst_capacity,
+                       size_t &out_size,
+                       luisa::compute::DStorageCompressionQuality quality,
+                       uint32_t num_threads) noexcept {
+    (void)num_threads;
+    out_size = 0u;
+    // The free entry point keeps its historical contract (allocate, compress, drop
+    // the scratch): the reusable path is `GDeflateEncoder`.
+    GDeflateEncoder encoder;
+    if (!encoder.prepare(src_bytes)) { return false; }
+    return encoder.compress(src, src_bytes, dst, dst_capacity, out_size, quality);
+}
 bool gdeflate_decompress(const void *src, size_t src_bytes,
                          void *dst, size_t dst_capacity,
                          size_t &out_size,

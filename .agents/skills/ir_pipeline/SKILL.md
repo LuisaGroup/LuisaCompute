@@ -13,8 +13,13 @@ Treat these files as the source of truth:
 - `include/luisa/xir/` and `src/xir/` for the XIR object model.
 - `include/luisa/xir/passes/` and `src/xir/passes/` for pass contracts and implementations.
 - `include/luisa/xir/passes/pass_pipeline.h` and
-  `src/xir/passes/pass_pipeline.cpp` for pipeline composition and current
-  factory expansions.
+  `src/xir/passes/pass_pipeline.cpp` for pipeline composition, optional
+  read-only `PassPipeline::Observer` instrumentation, and current factory
+  expansions.
+- `include/luisa/xir/passes/cost_model.h`, `src/xir/passes/cost_model.cpp`, and
+  `src/backends/common/shader_cost/` (`lc-shader-cost`) for the read-only
+  multi-tier cost model and `ShaderOption::stats_file_path` reporting (see the
+  `xir-passes` skill for usage and diagnostic harness commands).
 - `src/xir/translators/xir2text.cpp` for debugging output.
 - `src/backends/metal4/metal_xir_pipeline.cpp` for the Metal4-specific XIR
   schedule.

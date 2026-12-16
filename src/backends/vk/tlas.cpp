@@ -65,6 +65,8 @@ void Tlas::pre_build(
     luisa::span<AccelBuildCommand::Modification const> modifications,
     AccelBuildRequest request) {
     using namespace tlas_detail;
+    LUISA_ASSERT(!_accel || _instance_buffer,
+                 "Cannot rebuild a traversal-only static acceleration structure.");
     _resize_instance(instance_count);
 
     // Recompute motion state from ground truth: the live instance table plus

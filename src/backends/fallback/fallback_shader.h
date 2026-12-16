@@ -44,6 +44,7 @@ private:
     size_t _shared_memory_size{};
     luisa::vector<ShaderDispatchCommand::Argument> _bound_arguments{};
     luisa::vector<Usage> _argument_usages{};
+    luisa::vector<const Type *> _argument_types{};
     luisa::vector<luisa::unique_ptr<ShaderPrintFormatter>> _print_formatters;
 
     uint3 _block_size;
@@ -54,14 +55,21 @@ private:
 private:
     void _initialize_target_machine_jit(const ShaderOption &option) noexcept;
     void _build_bound_arguments(luisa::span<const Function::Binding> bindings) noexcept;
+    void _dispatch_one(FallbackCommandQueue *queue, const ShaderDispatchCommand *command,
+                       uint3 dispatch_size, uint kernel_id,
+                       uint3 indirect_block_size = make_uint3(0u)) noexcept;
 
 public:
     // void dispatch(ThreadPool &pool, const ShaderDispatchCommand *command) const noexcept;
     void dispatch(FallbackCommandQueue *queue, luisa::unique_ptr<ShaderDispatchCommand> command) noexcept;
     FallbackShader(FallbackDevice *device, const ShaderOption &option, Function kernel) noexcept;
+    FallbackShader(FallbackDevice *device, luisa::string_view name,
+                   luisa::span<const Type *const> arg_types) noexcept;
     ~FallbackShader() noexcept;
 
+    [[nodiscard]] auto valid() const noexcept { return _kernel_entry != nullptr; }
     [[nodiscard]] auto argument_buffer_size() const noexcept { return _argument_buffer_size; }
+    [[nodiscard]] auto block_size() const noexcept { return _block_size; }
     [[nodiscard]] auto argument_usage(size_t index) const noexcept {
         return index < _argument_usages.size() ? _argument_usages[index] : Usage::NONE;
     }

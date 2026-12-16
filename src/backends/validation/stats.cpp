@@ -107,10 +107,10 @@ luisa::move_only_function<void()> DeviceStats::dispatch_stream(uint64_t stream_h
     });
     new_scope->finished_time = 0.;
     auto &v = stream.stream_scopes.emplace_back(std::move(new_scope));
-    require_tic = !clk_ticked;
+    require_tic = !_clk_ticked;
     start_time_ptr = &v->start_time;
-    if (!clk_ticked) {
-        clk_ticked = true;
+    if (!_clk_ticked) {
+        _clk_ticked = true;
     }
     return func;
 }
@@ -149,7 +149,7 @@ void DeviceStats::reset_frame() {
         i.second.wait_stream.get_container().clear();
 #endif
     }
-    clk_ticked = false;
+    _clk_ticked = false;
 }
 static DeviceStats *stats_ptr{};
 static std::mutex stats_mtx;

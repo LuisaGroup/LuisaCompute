@@ -777,6 +777,17 @@ struct FallbackAccelRoles {
     return roles;
 }
 
+// Legacy traversal shaders can declare an unused instance SRV alongside
+// their TLAS. Only that read-only ABI slot can use the device's zero buffer.
+// Native role masks explicitly identify real instance access.
+[[nodiscard]] static const Buffer *accel_instance_binding(
+    const Tlas *tlas, bool legacy_read_only_traversal) noexcept {
+    if (auto *instances = tlas->instance_buffer()) { return instances; }
+    LUISA_ASSERT(legacy_read_only_traversal && tlas->accel() && tlas->accel_buffer(),
+                 "Cannot access an unbuilt or traversal-only Vulkan accel instance buffer.");
+    return tlas->device()->indirect_dispatch_dummy();
+}
+
 struct ResourceBarrierVisitor {
     ResourceBarrier *barrier;
     SavedArgumentCursor arguments;
@@ -950,6 +961,16 @@ struct ResourceBarrierVisitor {
         LUISA_ASSERT(bf.level < rt->mip(),
                      "Texture argument base mip {} is outside {} mip levels.",
                      bf.level, rt->mip());
+        if (argument.has_texture_metadata()) {
+            LUISA_ASSERT(buffer_metadata != nullptr &&
+                             argument.buffer_metadata_index() < buffer_metadata->size(),
+                         "Missing Vulkan XIR/SPIR-V texture metadata slot {}.",
+                         argument.buffer_metadata_index());
+            // Texture records share the 32-byte metadata trailer with buffers;
+            // their first u64 is the view base mip used by gradient sampling.
+            (*buffer_metadata)[argument.buffer_metadata_index()] =
+                StorageBufferMetadata{.descriptor_bias_bytes = bf.level};
+        }
         auto descriptor_roles =
             detail::texture_descriptor_roles(argument.var_usage);
         if (descriptor_roles.storage) {
@@ -1145,11 +1166,9 @@ struct ResourceBarrierVisitor {
             !instance || instance_write == writes,
             "Vulkan accel instance descriptor writability disagrees with saved usage.");
         if (instance) {
-            LUISA_ASSERT(
-                tlas->instance_buffer() != nullptr,
-                "Cannot access an uninitialized Vulkan accel instance buffer.");
+            auto *instances = accel_instance_binding(tlas, !native && traversal && !instance_write);
             barrier->record(
-                BufferView(tlas->instance_buffer()),
+                BufferView(instances),
                 instance_write ? uav_usage : read_usage);
         }
         if (traversal) {
@@ -1506,14 +1525,25 @@ struct BindPropVisitor {
                 binding == nullptr ?
                     std::numeric_limits<uint32_t>::max() :
                     static_cast<uint32_t>(binding->type));
-            LUISA_ASSERT(tlas->instance_buffer() != nullptr,
-                         "Cannot bind an uninitialized Vulkan accel instance buffer.");
+            auto *instances = accel_instance_binding(tlas, !native && reads && !writable);
             auto idx = desc_index++;
+            auto instance_bytes = static_cast<size_t>(instances->byte_size());
+            if (native) {
+                LUISA_ASSERT(tlas->instance_buffer() != nullptr &&
+                                 instances == tlas->instance_buffer(),
+                             "Cannot bind an uninitialized Vulkan accel instance buffer.");
+                instance_bytes = static_cast<size_t>(tlas->last_instance_count()) * 64u;
+                LUISA_ASSERT(instance_bytes != 0u &&
+                                 instance_bytes <= instances->byte_size(),
+                             "Native Vulkan accel instance queries require a built, nonempty instance buffer.");
+            }
             auto buffer_descs = cmdbuffer->temp_desc->allocate_memory<VkDescriptorBufferInfo>();
+            // Native OpArrayLength must report the logical instance count,
+            // not the backing allocation's growth capacity.
             *buffer_descs = VkDescriptorBufferInfo{
-                tlas->instance_buffer()->vk_buffer(),
+                instances->vk_buffer(),
                 0,
-                tlas->instance_buffer()->byte_size()};
+                instance_bytes};
             cmdbuffer->write_desc_sets->emplace_back(VkWriteDescriptorSet{
                 VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 nullptr,
@@ -5083,11 +5113,11 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
             }
             for (auto const &info : shader->captured_dynamic_accels()) {
                 if (info.has_instance) {
-                    LUISA_ASSERT(
-                        info.tlas->instance_buffer() != nullptr,
-                        "Cannot access an uninitialized Vulkan accel instance buffer.");
+                    auto *instances = accel_instance_binding(
+                        info.tlas, shader->codegen_dialect() != detail::ShaderCodegenDialect::XIR_SPIRV &&
+                                       info.has_traversal && !info.instance_write);
                     resource_barrier->record(
-                        BufferView(info.tlas->instance_buffer()),
+                        BufferView(instances),
                         info.instance_write ? visitor.uav_usage : visitor.read_usage);
                 }
                 if (info.has_traversal) {
@@ -5131,11 +5161,17 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
             validation_values.size(), shader->validation_count());
 
         if (!buffer_metadata.empty()) {
-            for (auto i = 0u; i < buffer_metadata.size(); ++i) {
-                LUISA_ASSERT(buffer_metadata[i].logical_size_bytes != 0u,
+            for (auto const &argument : shader->saved_arguments()) {
+                if (!argument.has_buffer_metadata()) { continue; }
+                auto slot = argument.buffer_metadata_index();
+                LUISA_ASSERT(slot < buffer_metadata.size() &&
+                                 buffer_metadata[slot].logical_size_bytes != 0u,
                              "Vulkan XIR/SPIR-V buffer metadata slot {} was not populated.",
-                             i);
+                             slot);
             }
+            // A texture's base mip zero is a valid all-zero payload, so its
+            // population is checked by the typed visitor rather than by the
+            // nonzero buffer-size invariant above.
         }
 
         ArgumentBlockTrailerPlacement emitted_trailer{};

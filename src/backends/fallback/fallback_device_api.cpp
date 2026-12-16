@@ -643,43 +643,84 @@ inline void texture_coord_linear_1d(
     return {result.x, result.y, result.z, result.w};
 }
 
-[[nodiscard]] float4 luisa_fallback_bindless_texture2d_sample_level(const Texture *handle, uint sampler, float u, float v, float level) noexcept {
-    auto tex = reinterpret_cast<const FallbackTexture *>(handle);
+[[nodiscard]] static float texture2d_gradient_lod(const FallbackTexture *tex, uint base_level,
+                                                   float dudx, float dudy,
+                                                   float dvdx, float dvdy) noexcept {
+    auto size = make_float2(tex->view(base_level).size2d());
+    auto scale = std::exp2(static_cast<float>(base_level));
+    auto dx = make_float2(dudx, dvdx) * (size * scale);
+    auto dy = make_float2(dudy, dvdy) * (size * scale);
+    auto rho2 = std::max(luisa::dot(dx, dx), luisa::dot(dy, dy));
+    return 0.5f * std::log2(std::max(rho2, 1.0f));
+}
+
+[[nodiscard]] static float4 texture2d_sample_level(const FallbackTexture *tex, uint base_level,
+                                                    uint sampler, float u, float v, float level) noexcept {
+    LUISA_ASSUME(base_level < tex->mip_levels());
     auto s = Sampler::decode(sampler);
     auto filter = s.filter();
-    if (level <= 0.f || tex->mip_levels() <= 1u) {
-        return luisa_fallback_bindless_texture2d_sample(handle, sampler, u, v);
+    auto max_relative_level = tex->mip_levels() - 1u - base_level;
+    level = std::clamp(level, 0.0f, static_cast<float>(max_relative_level));
+    if (level == 0.0f) {
+        auto view = tex->view(base_level);
+        auto result = filter == Sampler::Filter::POINT ?
+                          texture_sample_point(view, s.address(), make_float2(u, v)) :
+                          texture_sample_linear(view, s.address(), make_float2(u, v));
+        return {result.x, result.y, result.z, result.w};
     }
-    if (filter == Sampler::Filter::POINT) {
-        auto level0 = std::min(static_cast<uint32_t>(std::floor(level + 0.5f)), tex->mip_levels() - 1u);
-        auto res = texture_sample_point(tex->view(level0), s.address(), make_float2(u, v));
-        return {res.x, res.y, res.z, res.w};
+    if (filter == Sampler::Filter::POINT || filter == Sampler::Filter::LINEAR_POINT) {
+        auto relative = std::min(static_cast<uint32_t>(std::floor(level + 0.5f)), max_relative_level);
+        auto view = tex->view(base_level + relative);
+        auto result = filter == Sampler::Filter::POINT ?
+                          texture_sample_point(view, s.address(), make_float2(u, v)) :
+                          texture_sample_linear(view, s.address(), make_float2(u, v));
+        return {result.x, result.y, result.z, result.w};
     }
-    if (filter == Sampler::Filter::LINEAR_POINT) {
-        auto level0 = std::min(static_cast<uint32_t>(std::floor(level + 0.5f)), tex->mip_levels() - 1u);
-        auto v0 = texture_sample_linear(tex->view(level0), s.address(), make_float2(u, v));
-        return {v0.x, v0.y, v0.z, v0.w};
-    }
-    auto level0 = std::min(static_cast<uint32_t>(level), tex->mip_levels() - 1u);
-    auto view0 = tex->view(level0);
-    auto v0 = texture_sample_linear(view0, s.address(), make_float2(u, v));
-    if (level0 == tex->mip_levels() - 1u) {
-        return {v0.x, v0.y, v0.z, v0.w};
-    }
-    auto view1 = tex->view(level0 + 1);
-    auto v1 = texture_sample_linear(view1, s.address(), make_float2(u, v));
+    auto relative = std::min(static_cast<uint32_t>(level), max_relative_level);
+    auto v0 = texture_sample_linear(tex->view(base_level + relative), s.address(), make_float2(u, v));
+    if (relative == max_relative_level) { return {v0.x, v0.y, v0.z, v0.w}; }
+    auto v1 = texture_sample_linear(tex->view(base_level + relative + 1u), s.address(), make_float2(u, v));
     auto result = luisa::lerp(v0, v1, luisa::fract(level));
     return {result.x, result.y, result.z, result.w};
 }
 
-// TODO: implement
-[[nodiscard]] float4 luisa_fallback_bindless_texture2d_sample_grad(const Texture *handle, uint sampler, float u, float v, float dudx, float dudy, float dvdx, float dvdy) noexcept {
-    return luisa_fallback_bindless_texture2d_sample(handle, sampler, u, v);
+[[nodiscard]] float4 luisa_fallback_bindless_texture2d_sample_level(const Texture *handle, uint sampler, float u, float v, float level) noexcept {
+    return texture2d_sample_level(reinterpret_cast<const FallbackTexture *>(handle), 0u, sampler, u, v, level);
 }
 
-// TODO: implement
+[[nodiscard]] float4 luisa_fallback_texture2d_sample_level(const TextureView *handle, uint sampler, float u, float v, float level) noexcept {
+    return texture2d_sample_level(reinterpret_cast<const FallbackTexture *>(handle->_texture),
+                                  static_cast<uint>(handle->_level), sampler, u, v, level);
+}
+
+[[nodiscard]] float4 luisa_fallback_texture2d_sample(const TextureView *handle, uint sampler, float u, float v) noexcept {
+    return luisa_fallback_texture2d_sample_level(handle, sampler, u, v, 0.0f);
+}
+
+[[nodiscard]] float4 luisa_fallback_bindless_texture2d_sample_grad(const Texture *handle, uint sampler, float u, float v, float dudx, float dudy, float dvdx, float dvdy) noexcept {
+    auto tex = reinterpret_cast<const FallbackTexture *>(handle);
+    auto level = texture2d_gradient_lod(tex, 0u, dudx, dudy, dvdx, dvdy);
+    return texture2d_sample_level(tex, 0u, sampler, u, v, level);
+}
+
 [[nodiscard]] float4 luisa_fallback_bindless_texture2d_sample_grad_level(const Texture *handle, uint sampler, float u, float v, float dudx, float dudy, float dvdx, float dvdy, float level) noexcept {
-    return luisa_fallback_bindless_texture2d_sample_level(handle, sampler, u, v, level);
+    auto tex = reinterpret_cast<const FallbackTexture *>(handle);
+    auto gradient = texture2d_gradient_lod(tex, 0u, dudx, dudy, dvdx, dvdy);
+    return texture2d_sample_level(tex, 0u, sampler, u, v, std::max(level, gradient));
+}
+
+[[nodiscard]] float4 luisa_fallback_texture2d_sample_grad(const TextureView *handle, uint sampler, float u, float v, float dudx, float dudy, float dvdx, float dvdy) noexcept {
+    auto tex = reinterpret_cast<const FallbackTexture *>(handle->_texture);
+    auto base_level = static_cast<uint>(handle->_level);
+    auto level = texture2d_gradient_lod(tex, base_level, dudx, dudy, dvdx, dvdy);
+    return texture2d_sample_level(tex, base_level, sampler, u, v, level);
+}
+
+[[nodiscard]] float4 luisa_fallback_texture2d_sample_grad_level(const TextureView *handle, uint sampler, float u, float v, float dudx, float dudy, float dvdx, float dvdy, float level) noexcept {
+    auto tex = reinterpret_cast<const FallbackTexture *>(handle->_texture);
+    auto base_level = static_cast<uint>(handle->_level);
+    auto gradient = texture2d_gradient_lod(tex, base_level, dudx, dudy, dvdx, dvdy);
+    return texture2d_sample_level(tex, base_level, sampler, u, v, std::max(level, gradient));
 }
 
 [[nodiscard]] inline auto texture_sample_point(FallbackTextureView view, Sampler::Address address, luisa::float3 uv) noexcept {
@@ -733,43 +774,84 @@ inline void texture_coord_linear_1d(
     return {result.x, result.y, result.z, result.w};
 }
 
-[[nodiscard]] float4 luisa_fallback_bindless_texture3d_sample_level(const Texture *handle, uint sampler, float u, float v, float w, float level) noexcept {
-    auto tex = reinterpret_cast<const FallbackTexture *>(handle);
+[[nodiscard]] static float texture3d_gradient_lod(const FallbackTexture *tex, uint base_level,
+                                                   float dudx, float dvdx, float dwdx,
+                                                   float dudy, float dvdy, float dwdy) noexcept {
+    auto size = make_float3(tex->view(base_level).size3d());
+    auto scale = std::exp2(static_cast<float>(base_level));
+    auto dx = make_float3(dudx, dvdx, dwdx) * (size * scale);
+    auto dy = make_float3(dudy, dvdy, dwdy) * (size * scale);
+    auto rho2 = std::max(luisa::dot(dx, dx), luisa::dot(dy, dy));
+    return 0.5f * std::log2(std::max(rho2, 1.0f));
+}
+
+[[nodiscard]] static float4 texture3d_sample_level(const FallbackTexture *tex, uint base_level,
+                                                    uint sampler, float u, float v, float w, float level) noexcept {
+    LUISA_ASSUME(base_level < tex->mip_levels());
     auto s = Sampler::decode(sampler);
     auto filter = s.filter();
-    if (level <= 0.f || tex->mip_levels() <= 1u) {
-        return luisa_fallback_bindless_texture3d_sample(handle, sampler, u, v, w);
+    auto max_relative_level = tex->mip_levels() - 1u - base_level;
+    level = std::clamp(level, 0.0f, static_cast<float>(max_relative_level));
+    if (level == 0.0f) {
+        auto view = tex->view(base_level);
+        auto result = filter == Sampler::Filter::POINT ?
+                          texture_sample_point(view, s.address(), make_float3(u, v, w)) :
+                          texture_sample_linear(view, s.address(), make_float3(u, v, w));
+        return {result.x, result.y, result.z, result.w};
     }
-    if (filter == Sampler::Filter::POINT) {
-        auto level0 = std::min(static_cast<uint32_t>(std::floor(level + 0.5f)), tex->mip_levels() - 1u);
-        auto res = texture_sample_point(tex->view(level0), s.address(), make_float3(u, v, w));
-        return {res.x, res.y, res.z, res.w};
+    if (filter == Sampler::Filter::POINT || filter == Sampler::Filter::LINEAR_POINT) {
+        auto relative = std::min(static_cast<uint32_t>(std::floor(level + 0.5f)), max_relative_level);
+        auto view = tex->view(base_level + relative);
+        auto result = filter == Sampler::Filter::POINT ?
+                          texture_sample_point(view, s.address(), make_float3(u, v, w)) :
+                          texture_sample_linear(view, s.address(), make_float3(u, v, w));
+        return {result.x, result.y, result.z, result.w};
     }
-    if (filter == Sampler::Filter::LINEAR_POINT) {
-        auto level0 = std::min(static_cast<uint32_t>(std::floor(level + 0.5f)), tex->mip_levels() - 1u);
-        auto v0 = texture_sample_linear(tex->view(level0), s.address(), make_float3(u, v, w));
-        return {v0.x, v0.y, v0.z, v0.w};
-    }
-    auto level0 = std::min(static_cast<uint32_t>(level), tex->mip_levels() - 1u);
-    auto view0 = tex->view(level0);
-    auto v0 = texture_sample_linear(view0, s.address(), make_float3(u, v, w));
-    if (level0 == tex->mip_levels() - 1u) {
-        return {v0.x, v0.y, v0.z, v0.w};
-    }
-    auto view1 = tex->view(level0 + 1);
-    auto v1 = texture_sample_linear(view1, s.address(), make_float3(u, v, w));
+    auto relative = std::min(static_cast<uint32_t>(level), max_relative_level);
+    auto v0 = texture_sample_linear(tex->view(base_level + relative), s.address(), make_float3(u, v, w));
+    if (relative == max_relative_level) { return {v0.x, v0.y, v0.z, v0.w}; }
+    auto v1 = texture_sample_linear(tex->view(base_level + relative + 1u), s.address(), make_float3(u, v, w));
     auto result = luisa::lerp(v0, v1, luisa::fract(level));
     return {result.x, result.y, result.z, result.w};
 }
 
-// TODO: implement
-[[nodiscard]] float4 luisa_fallback_bindless_texture3d_sample_grad(const Texture *handle, uint sampler, float u, float v, float w, float dudx, float dvdx, float dwdx, float dudy, float dvdy, float dwdy) noexcept {
-    return luisa_fallback_bindless_texture3d_sample(handle, sampler, u, v, w);
+[[nodiscard]] float4 luisa_fallback_bindless_texture3d_sample_level(const Texture *handle, uint sampler, float u, float v, float w, float level) noexcept {
+    return texture3d_sample_level(reinterpret_cast<const FallbackTexture *>(handle), 0u, sampler, u, v, w, level);
 }
 
-// TODO: implement
+[[nodiscard]] float4 luisa_fallback_texture3d_sample_level(const TextureView *handle, uint sampler, float u, float v, float w, float level) noexcept {
+    return texture3d_sample_level(reinterpret_cast<const FallbackTexture *>(handle->_texture),
+                                  static_cast<uint>(handle->_level), sampler, u, v, w, level);
+}
+
+[[nodiscard]] float4 luisa_fallback_texture3d_sample(const TextureView *handle, uint sampler, float u, float v, float w) noexcept {
+    return luisa_fallback_texture3d_sample_level(handle, sampler, u, v, w, 0.0f);
+}
+
+[[nodiscard]] float4 luisa_fallback_bindless_texture3d_sample_grad(const Texture *handle, uint sampler, float u, float v, float w, float dudx, float dvdx, float dwdx, float dudy, float dvdy, float dwdy) noexcept {
+    auto tex = reinterpret_cast<const FallbackTexture *>(handle);
+    auto level = texture3d_gradient_lod(tex, 0u, dudx, dvdx, dwdx, dudy, dvdy, dwdy);
+    return texture3d_sample_level(tex, 0u, sampler, u, v, w, level);
+}
+
 [[nodiscard]] float4 luisa_fallback_bindless_texture3d_sample_grad_level(const Texture *handle, uint sampler, float u, float v, float w, float dudx, float dvdx, float dwdx, float dudy, float dvdy, float dwdy, float level) noexcept {
-    return luisa_fallback_bindless_texture3d_sample_level(handle, sampler, u, v, w, level);
+    auto tex = reinterpret_cast<const FallbackTexture *>(handle);
+    auto gradient = texture3d_gradient_lod(tex, 0u, dudx, dvdx, dwdx, dudy, dvdy, dwdy);
+    return texture3d_sample_level(tex, 0u, sampler, u, v, w, std::max(level, gradient));
+}
+
+[[nodiscard]] float4 luisa_fallback_texture3d_sample_grad(const TextureView *handle, uint sampler, float u, float v, float w, float dudx, float dvdx, float dwdx, float dudy, float dvdy, float dwdy) noexcept {
+    auto tex = reinterpret_cast<const FallbackTexture *>(handle->_texture);
+    auto base_level = static_cast<uint>(handle->_level);
+    auto level = texture3d_gradient_lod(tex, base_level, dudx, dvdx, dwdx, dudy, dvdy, dwdy);
+    return texture3d_sample_level(tex, base_level, sampler, u, v, w, level);
+}
+
+[[nodiscard]] float4 luisa_fallback_texture3d_sample_grad_level(const TextureView *handle, uint sampler, float u, float v, float w, float dudx, float dvdx, float dwdx, float dudy, float dvdy, float dwdy, float level) noexcept {
+    auto tex = reinterpret_cast<const FallbackTexture *>(handle->_texture);
+    auto base_level = static_cast<uint>(handle->_level);
+    auto gradient = texture3d_gradient_lod(tex, base_level, dudx, dvdx, dwdx, dudy, dvdy, dwdy);
+    return texture3d_sample_level(tex, base_level, sampler, u, v, w, std::max(level, gradient));
 }
 
 [[nodiscard]] float4 luisa_fallback_bindless_texture2d_read_level(const Texture *handle, uint x, uint y, uint level) noexcept {

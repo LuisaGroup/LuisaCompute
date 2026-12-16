@@ -2,10 +2,17 @@
 // Created by mike on 12/25/25.
 //
 
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include <luisa/core/dll_export.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/stl/hash.h>
 #include <luisa/runtime/dispatch_buffer.h>
+#include <luisa/runtime/rhi/device_memory_info.h>
+#ifdef _WIN32
+#include "../common/device_memory_info_win32.h"
+#endif
+#include <limits>
+#include <tuple>
 
 #include "hip_check.h"
 #include "hip_buffer.h"
@@ -24,6 +31,7 @@
 #include "hip_accel.h"
 #include "hip_pinned_memory.h"
 #include "hip_accel_archive_ext.h"
+#include "hip_accel_builder.h"
 #include "hip_device.h"
 
 #ifdef LUISA_COMPUTE_ENABLE_LLVM
@@ -53,6 +61,7 @@
 #endif
 #pragma pop_macro("NO_ERROR")
 #include "llvm_codegen/hip_codegen_llvm.h"
+#include "hiprt_wrapper_table.h"
 #endif
 
 namespace luisa::compute::hip {
@@ -66,7 +75,7 @@ static constexpr char hip_shader_cache_magic[] = "LCHIPCCH";
 static constexpr auto hip_shader_cache_artifact_version = 2u;
 // Increment whenever the HIP lowering or final-compilation contract changes in
 // a way that can alter generated code without changing the kernel AST hash.
-static constexpr auto hip_shader_cache_codegen_revision = 95u;
+static constexpr auto hip_shader_cache_codegen_revision = 98u;
 static constexpr auto hip_shader_cache_max_artifact_size = 1ull << 30u;
 static constexpr auto hip_shader_cache_payload_hash_seed =
     0x4849504341434845ull;
@@ -697,12 +706,38 @@ HIPDevice::HIPDevice(Context &&ctx, const DeviceConfig *config) noexcept
                       luisa::make_unique<DefaultBinaryIO>(context()) :
                       nullptr},
       _io{_default_io == nullptr ? config->binary_io : _default_io.get()},
-      _device_id{config == nullptr || config->device_index == ~0ull ? 0 : static_cast<int>(config->device_index)} {
+      _device_id{0} {
     auto device_count = 0;
     LUISA_CHECK_HIP(hipGetDeviceCount(&device_count));
-    LUISA_ASSERT(_device_id >= 0 && _device_id < device_count,
-                 "HIP device index out of range (required = {}, count = {}).",
-                 _device_id, device_count);
+    LUISA_ASSERT(device_count > 0, "No HIP devices are visible.");
+    if (config && config->device_index != std::numeric_limits<size_t>::max()) {
+        LUISA_ASSERT(config->device_index < static_cast<size_t>(device_count),
+                     "HIP device index out of range (required = {}, count = {}).",
+                     config->device_index, device_count);
+        _device_id = static_cast<int>(config->device_index);
+    } else if (device_count > 1) {
+        // Only rank the devices visible to HIP. Preserve explicit indices
+        // and enumeration order for equivalent adapters.
+        std::tuple<bool, bool, bool, size_t> best{};
+        for (auto i = 0; i < device_count; ++i) {
+            hipDeviceProp_t props{};
+            if (hipGetDeviceProperties(&props, i) != hipSuccess) { continue; }
+            bool supported = true;
+            bool has_wrapper = false;
+#ifdef LUISA_COMPUTE_ENABLE_LLVM
+            auto arch = std::string_view{props.gcnArchName};
+            arch = arch.substr(0u, arch.find(':'));
+            supported = llvm::AMDGPU::parseArchAMDGCN(
+                            llvm::StringRef{arch.data(), arch.size()}) != llvm::AMDGPU::GK_NONE;
+            has_wrapper = find_hiprt_wrapper(arch) != nullptr;
+#endif
+            auto rank = std::tuple{supported, has_wrapper, !props.integrated, props.totalGlobalMem};
+            if (rank > best) {
+                best = rank;
+                _device_id = i;
+            }
+        }
+    }
     LUISA_CHECK_HIP(hipDeviceGet(&_hip_device, _device_id));
     LUISA_CHECK_HIP(hipDevicePrimaryCtxRetain(&_hip_context, _hip_device));
 
@@ -779,6 +814,7 @@ HIPDevice::~HIPDevice() noexcept {
     {
         std::scoped_lock lock{_extension_mutex};
         _accel_archive_ext.reset();
+        _accel_builder.reset();
     }
     LUISA_CHECK_HIP(hipDevicePrimaryCtxRelease(_hip_device));
     _hip_context = nullptr;
@@ -922,8 +958,53 @@ void HIPDevice::destroy_motion_instance(uint64_t handle) noexcept {
 }
 
 luisa::string HIPDevice::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::GPU,
+                         .independent_procedural_bounds = true}.encode();
+    }
     if (property == "amdgpu_arch") {
         return _amdgpu_arch;
+    }
+    if (property == DeviceMemoryInfo::query_name ||
+        property == "total_memory" || property == "free_memory") {
+        DeviceMemoryInfo info;
+        with_device([&] {
+            size_t available{}, total{};
+            if (hipMemGetInfo(&available, &total) == hipSuccess && total && available <= total) {
+                info.total_bytes = total;
+                info.free_bytes = available;
+            }
+        });
+        if (property != DeviceMemoryInfo::query_name) {
+            auto bytes = property == "total_memory" ? info.total_bytes : info.free_bytes;
+            return bytes ? luisa::format("{}", *bytes) : luisa::string{};
+        }
+        hipDeviceProp_t props{};
+        if (hipGetDeviceProperties(&props, _device_id) == hipSuccess) {
+            info.discrete_host_mapping = props.canMapHostMemory && !props.integrated;
+#ifdef _WIN32
+            // HIP ordinals can be remapped. Match the actual Windows adapter.
+            uint64_t luid{};
+            static_assert(sizeof(props.luid) == sizeof(luid));
+            std::memcpy(&luid, props.luid, sizeof(luid));
+            auto mask = props.luidDeviceNodeMask;
+            if (!luid) {
+                // Older HIP SDKs expose only the device property.
+                auto read_luid = [&]<typename D>(D device) {
+                    char bytes[8]{};
+                    if constexpr (requires { hipDeviceGetLuid(bytes, &mask, device); }) {
+                        if (hipDeviceGetLuid(bytes, &mask, device) == hipSuccess) {
+                            std::memcpy(&luid, bytes, sizeof(luid));
+                        }
+                    }
+                };
+                read_luid(_hip_device);
+            }
+            if (luid && mask <= 1u) { luisa::compute::detail::query_dxgi_memory(info, luid); }
+#endif
+        }
+        return info.encode();
     }
     // Diagnostic state used by the lifecycle regression. Keeping this behind
     // Device::query avoids exposing backend implementation types publicly.
@@ -946,7 +1027,30 @@ size_t HIPDevice::compute_max_shared_memory_size() const noexcept {
     });
 }
 
+StaticAccelSizes HIPAccelBuilder::query_sizes(uint32_t count) noexcept {
+    HIPDeviceGuard guard{static_cast<hipCtx_t>(_device->native_handle())};
+    return _sizes(_device->hiprt_context(), count);
+}
+
+StaticAccelBuild HIPAccelBuilder::build(
+    uint64_t stream, uint64_t accel, std::span<const Accel::Modification> instances,
+    uint64_t local_cap) noexcept {
+    if (!stream || !accel || stream == invalid_resource_handle || accel == invalid_resource_handle ||
+        instances.empty() || instances.size() >= (1ull << hiprt::InstanceIDBits)) { return {}; }
+    auto &queue = *reinterpret_cast<HIPStream *>(stream);
+    if (queue.device() != _device) { return {}; }
+    HIPDeviceGuard guard{static_cast<hipCtx_t>(_device->native_handle())};
+    return _build(_device->hiprt_context(), queue, *reinterpret_cast<HIPAccel *>(accel), instances, local_cap);
+}
+
 DeviceExtension *HIPDevice::extension(luisa::string_view name) noexcept {
+    if (name == AccelBuildInterface::name) {
+        std::scoped_lock lock{_extension_mutex};
+        if (!_accel_builder) {
+            _accel_builder = luisa::make_unique<HIPAccelBuilder>(this);
+        }
+        return _accel_builder.get();
+    }
     if (name == PinnedMemoryExt::name) {
         std::scoped_lock lock{_extension_mutex};
         if (_pinned_memory_ext == nullptr) {
@@ -1134,6 +1238,12 @@ ResourceCreationInfo HIPDevice::create_stream(StreamTag stream_tag) noexcept {
 void HIPDevice::destroy_stream(uint64_t handle) noexcept {
     with_device([&] {
         auto stream = reinterpret_cast<HIPStream *>(handle);
+        HIPAccelArchiveExt *archive = nullptr;
+        {
+            std::scoped_lock lock{_extension_mutex};
+            archive = _accel_archive_ext.get();
+        }
+        if (archive != nullptr) { archive->on_stream_destroy(stream->handle()); }
         delete_with_allocator(stream);
     });
 }

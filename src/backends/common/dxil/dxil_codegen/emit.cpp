@@ -55,6 +55,12 @@ DxilCodegenContext::DxilCodegenContext(luisa::compute::Function ast_kernel,
     _builder.set_validator_version(target.validator_major, validator_minor);
     // The native profile never relies on min-precision float conversions.
     _builder.set_use_min_precision(false);
+    // Legacy DXC always compiles with `-all_resources_bound`, and the DirectX
+    // backend binds every descriptor a kernel can reach for the lifetime of the
+    // PSO (the root signature is created with the complete argument list, and a
+    // bindless heap never shrinks). Advertising the flag to the runtime lets the
+    // driver skip its own out-of-bounds/`ResourceDescriptorHeap` fallbacks.
+    _builder.set_all_resources_bound(true);
     // Preserve binary32 subnormals on SM 6.2+ for strict (non-fast-math)
     // shaders (matches IEEE-754 boundary behavior for ldexp/fmod). Fast-math
     // shaders use `Any` (DXC's default) consistently across all kernels so a

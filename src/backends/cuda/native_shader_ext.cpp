@@ -101,7 +101,7 @@ NativeShaderCompileResult CUDANativeShaderExt::compile(
     luisa::string source_storage;
     luisa::string_view source;
     luisa::vector<luisa::filesystem::path> include_dirs;
-    if (!detail::native_shader_resolve_source_and_include_dirs(
+          if (!luisa::compute::detail::native_shader_resolve_source_and_include_dirs(
             info, source_storage, source, include_dirs, result.error)) {
         return result;
     }
@@ -226,7 +226,7 @@ NativeShaderCompileResult CUDANativeShaderExt::compile(
         result.bindings.emplace_back(binding);
     }
     // canonical order == binding order == buffer-parameter order
-    detail::native_shader_canonicalize_bindings(result.bindings);
+          luisa::compute::detail::native_shader_canonicalize_bindings(result.bindings);
     result.block_size = block_size;
     result.push_constant_size = merged.uniform_bytes;
     result.dynamic_shared_memory_bytes = info.dynamic_shared_memory_bytes;

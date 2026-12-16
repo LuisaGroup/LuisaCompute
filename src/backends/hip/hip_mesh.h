@@ -90,6 +90,7 @@ public:
     [[nodiscard]] bool is_static_triangle_mesh() const noexcept override {
         return !_option.motion.is_enabled();
     }
+    [[nodiscard]] hiprtContext hiprt_context() const noexcept { return _hiprt_ctx; }
     [[nodiscard]] bool is_built() const noexcept {
         std::scoped_lock lock{_mutex};
         return _built && _geometry != nullptr;

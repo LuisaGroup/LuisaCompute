@@ -18,7 +18,7 @@
 #include "cuda_command_encoder.h"
 #include "native_shader_ext.h"
 
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/runtime/dstorage.h>
 #include "extensions/cuda_dstorage.h"
 
 #undef None
@@ -456,31 +456,27 @@ void CUDACommandEncoder::visit(BindlessArrayUpdateCommand *command) noexcept {
     bindless_array->update(*this, command);
 }
 
+void CUDACommandEncoder::encode_dstorage(const DStorageCommand &command) noexcept {
+    // A direct-storage request launches no grid.
+    _pdl_predecessor_is_kernel = false;
+    auto is_read = luisa::compute::dstorage_command_is_read(command);
+    // A read may join the pending-copy queue; anything else has to observe the
+    // queued copies in exactly the order they were encoded.
+    if (!_pending_dstorage_copies.empty() && !is_read) { _flush_dstorage_copies(); }
+    auto &mutable_command = const_cast<DStorageCommand &>(command);
+    luisa::visit(
+        [this]<typename T>(T &cmd) noexcept {
+            if constexpr (luisa::compute::detail::is_dstorage_command_v<T>) { visit(&cmd); }
+        },
+        mutable_command);
+}
+
 void CUDACommandEncoder::visit(CustomCommand *command) noexcept {
-    // Custom commands other than a queued direct-storage read are encoded right
-    // away, so they must not overtake the queue.
-    if (!_is_dstorage_read(command)) {
-        _flush_dstorage_copies();
-    }
+    // Direct-storage requests never reach this visitor (`encode_dstorage` is
+    // their only entry point), so every remaining custom command observes the
+    // queued copies first.
+    if (!_pending_dstorage_copies.empty()) { _flush_dstorage_copies(); }
     switch (command->custom_cmd_uuid()) {
-        case to_underlying(CustomCommandUUID::DSTORAGE_READ): {
-            auto ds_command = static_cast<DStorageReadCommand *>(command);
-            visit(ds_command);
-            break;
-        }
-        case to_underlying(CustomCommandUUID::DSTORAGE_READ_BATCH): {
-            auto ds_command = static_cast<DStorageReadBatchCommand *>(command);
-            visit(ds_command);
-            break;
-        }
-        case to_underlying(CustomCommandUUID::DSTORAGE_WRITE): {
-            visit(static_cast<DStorageWriteCommand *>(command));
-            break;
-        }
-        case to_underlying(CustomCommandUUID::DSTORAGE_WRITE_BATCH): {
-            visit(static_cast<DStorageWriteBatchCommand *>(command));
-            break;
-        }
         case to_underlying(CustomCommandUUID::CUDA_LCUB_COMMAND): {
             auto lcub_command = static_cast<CudaLCubCommand *>(command);
             LUISA_ASSERT(lcub_command != nullptr, "Invalid CudaLCuBCommand.");
@@ -1058,7 +1054,7 @@ namespace {
 /// A request variant the stream's selected upload route cannot serve (nvCOMP input
 /// on a forced `HostStaged` stream, a compressed read whose source has no device
 /// address, a missing ring) is *rejected explicitly*: it is never silently handed
-/// to another route, in particular never to the legacy mmap path behind the
+/// to another route, in particular never to the mapped path behind the
 /// caller's back.  Without an error handler the rejection is fatal, which is the
 /// documented direct-storage fail-closed contract.
 void dstorage_read_reject(CUDADStorageStream *stream, DStorageErrorCode code,
@@ -1080,9 +1076,9 @@ void CUDACommandEncoder::_encode_dstorage_read(
     uint64_t cancellation_tag) noexcept {
     auto *dstream = static_cast<CUDADStorageStream *>(_stream);
     // ---- direction guard --------------------------------------------------
-    // A stream is created as exactly one direction.  Validation is optional and
-    // a custom command reaches this visitor directly, so the wrong direction is
-    // rejected here as well, before any byte is encoded.
+    // A stream is created as exactly one direction. Validation is optional and
+    // DeviceInterface can be called directly, so the wrong direction is rejected
+    // here as well, before any byte is encoded.
     if (dstream->is_download()) {
         LUISA_ERROR_WITH_LOCATION(
             "A direct-storage read command was submitted to a Download stream. "
@@ -1090,8 +1086,8 @@ void CUDACommandEncoder::_encode_dstorage_read(
             "streams and events.");
         return;
     }
-    // The DStorage extension only ever hands out `CUDADStorageStream`s (see
-    // `CUDADStorageExt::create_stream_handle`).
+    // The device entry point has checked the internal type tag before this cast
+    // (see `CUDADevice::create_dstorage_stream` / `dispatch_dstorage`).
     // ---- Phase 3: flow control -------------------------------------------
     // An active `cancel_requests()` filter drops every matching request before
     // anything is encoded.  Work that already reached the stream is unaffected,
@@ -1140,7 +1136,7 @@ void CUDACommandEncoder::_encode_dstorage_read(
             // unsupported in this build - decompression would need the source in
             // device memory, i.e. a staging round trip that this route does not
             // implement.  The request is rejected with that reason; it is never
-            // silently served by the legacy mmap path.
+            // silently served by the mapped path.
             if (dstream->upload_host_staged() || source_file->device_address() == 0u) {
                 dstorage_read_reject(
                     dstream, DStorageErrorCode::Unsupported, cancellation_tag,
@@ -1150,7 +1146,7 @@ void CUDACommandEncoder::_encode_dstorage_read(
                         "combination is unsupported here (and is not silently re-routed "
                         "to the mmap path): either read the file uncompressed through "
                         "DStorageUploadFileIOMode::HostStaged, or keep the file mapped "
-                        "(Legacy/Auto) so its registration can feed the decompressor.",
+                        "(Auto) so its registration can feed the decompressor.",
                         luisa::to_string(compression),
                         dstream->upload_host_staged() ?
                             "this stream forces DStorageUploadFileIOMode::HostStaged, "
@@ -1664,8 +1660,8 @@ void CUDACommandEncoder::_encode_dstorage_write(
             append->receipt->set_failed();
         }
     };
-    // Validation is optional and a custom command reaches this visitor directly,
-    // so the direction is re-checked here: an upload stream never accepts a
+    // Validation is optional and DeviceInterface can be called directly, so the
+    // direction is re-checked here: an upload stream never accepts a
     // write, and a download stream never accepts an upload-source command.
     if (!dstream->is_download()) {
         LUISA_ERROR_WITH_LOCATION(
@@ -1930,7 +1926,7 @@ void CUDACommandEncoder::_encode_dstorage_write(
             dstorage_write_reject(
                 dstream, DStorageErrorCode::Unsupported, cancellation_tag,
                 luisa::format("DStorage write reservation failed ({}).",
-                              reservation.status == DStorageFileControl::Reservation::ResultCode::GrowthFailed ? "GrowthFailed" : "Overflow"),
+                              reservation.status == DStorageFileControl::Reservation::Status::GrowthFailed ? "GrowthFailed" : "Overflow"),
                 true);
             return;
         }
@@ -2202,12 +2198,12 @@ void CUDACommandEncoder::_encode_streaming_file_read(
     // rejected request never leaves a submission that nothing retires.
     auto const needs_ring =
         !luisa::holds_alternative<DStorageReadCommand::MemoryRequest>(request);
-    // The ring is created lazily (`Legacy`/`Auto`) so that a stream whose files keep
+    // The ring is created lazily (`Auto`) so that a stream whose files keep
     // their mapping never pins staging memory nor starts a reader thread.  This is
     // the first point where the ring is actually needed, and the context is current
     // here, so this is where it is created.  A failure is a *request*-level,
     // recoverable error (reported through the stream's error contract, fatal only
-    // without a handler): it must not take down the stream, whose legacy reads still
+    // without a handler): it must not take down the stream, whose mapped reads still
     // work, and it must not dereference a missing ring.
     if (needs_ring && !engine->ensure_ring()) {
         // A rejected geometry is the caller's option (Unsupported); a failed

@@ -17,8 +17,6 @@ using namespace boost::ut;
 using namespace boost::ut::literals;
 
 void test_indirect(Device &device) {
-    log_level_verbose();
-
     Stream stream = device.create_stream();
     constexpr auto kernel_block_size = make_uint3(64, 1, 1);
     constexpr auto dispatch_count = 16u;

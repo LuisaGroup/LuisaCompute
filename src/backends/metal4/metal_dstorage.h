@@ -1,7 +1,9 @@
 #pragma once
 
 #include <luisa/core/stl/unordered_map.h>
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/dstorage_command_list.h>
+#include <luisa/runtime/rhi/dstorage.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
 
 #include "metal_api.h"
 #include "metal_stream.h"
@@ -71,7 +73,7 @@ private:
     spin_mutex _event_mutex;
 
 private:
-    void _encode(MetalCommandEncoder &encoder, Command *command) noexcept override;
+    void _encode_dstorage(MetalCommandEncoder &encoder, const DStorageCommand &command) noexcept override;
 
 public:
     explicit MetalIOStream(MTL::Device *device) noexcept;
@@ -83,30 +85,38 @@ public:
     void signal(MetalEvent *event, uint64_t value) noexcept override;
     void wait(MetalEvent *event, uint64_t value) noexcept override;
     void synchronize() noexcept override;
-    void dispatch(CommandList &&list) noexcept override;
+    void dispatch(DStorageCommandList &&list) noexcept override;
     void set_name(luisa::string_view name) noexcept override;
 };
 
 class MetalDevice;
 
-class MetalDStorageExt : public DStorageExt {
+class MetalDStorageState {
+  public:
+      using Compression = DStorageCompression;
+      using CompressionQuality = DStorageCompressionQuality;
+      using FileCreationInfo = DStorageFileCreationInfo;
+      using PinnedMemoryInfo = DStoragePinnedMemoryInfo;
+      using HostMemoryInfo = DStorageHostMemoryInfo;
+
 
 private:
+    friend class MetalDevice;
     MetalDevice *_device;
 
 protected:
-    [[nodiscard]] DeviceInterface *device() const noexcept override;
-    [[nodiscard]] ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept override;
-    [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path) noexcept override;
-    [[nodiscard]] PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept override;
-    void close_file_handle(uint64_t handle) noexcept override;
-    void unpin_host_memory(uint64_t handle) noexcept override;
+    [[nodiscard]] DeviceInterface *device() const noexcept;
+    [[nodiscard]] ResourceCreationInfo create_stream_handle(const DStorageStreamOption &option) noexcept;
+    [[nodiscard]] FileCreationInfo open_file_handle(luisa::string_view path) noexcept;
+    [[nodiscard]] PinnedMemoryInfo pin_host_memory(void *ptr, size_t size_bytes) noexcept;
+    void close_file_handle(uint64_t handle) noexcept;
+    void unpin_host_memory(uint64_t handle) noexcept;
 
 public:
-    explicit MetalDStorageExt(MetalDevice *device) noexcept;
+    explicit MetalDStorageState(MetalDevice *device) noexcept;
     void compress(const void *data, size_t size_bytes,
                   Compression algorithm, CompressionQuality quality,
-                  luisa::vector<std::byte> &result) noexcept override;
+                  luisa::vector<std::byte> &result) noexcept;
 };
 
 }// namespace luisa::compute::metal

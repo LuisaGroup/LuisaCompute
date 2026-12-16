@@ -274,12 +274,11 @@ void LCEvent::signal(DStorageCommandQueue *queue, uint64_t fenceIdx) const {
         queue->download_engine()->publish_event(publication);
         return;
     }
-    // Legacy DirectStorage upload stream: a real GPU signal (`EnqueueSignal`).
+    // Software DirectStorage upload stream: a real GPU signal on the upload COPY queue.
     auto plan = record_gpu_signal(fenceIdx);
     if (plan.aborted) { return; }
     // One submission signals the public fence *and* the completion mirror of this
-    // value on every native queue that holds its work, so the mirror proves exactly
-    // the same work (an AnySource stream owns two independent queues).
+    // value on the upload COPY queue, so the mirror proves exactly the same work.
     queue->SignalAfterWait(_fence.Get(), fenceIdx,
                            plan.mirror_fence, plan.predecessor,
                            _mirror.Get(), fenceIdx);

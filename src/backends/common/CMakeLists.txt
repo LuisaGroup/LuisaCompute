@@ -395,6 +395,7 @@ endif ()
 # native SPIR-V code generators and the native DX root-signature layout, so it
 # has to be configured before any of them.
 add_subdirectory(shader_abi)
+add_subdirectory(shader_cost)
 # Strict XIR closure (plans 06/08): a CMake build lowers every shader with the
 # native code generators (XIR -> SPIR-V, XIR -> DXIL) and never with HLSL, so
 # `common/hlsl` is not configured at all. No target may include, build or link

@@ -104,9 +104,10 @@ public:
         vstd::function<lc::dxil::DxilResult()> const &codegen,
         vstd::optional<vstd::MD5> const &checkMD5,
         vstd::vector<luisa::compute::Argument> &&bindings,
-        uint3 blockSize,
-        vstd::string_view fileName,
-        CacheType cacheType);
+          uint3 blockSize,
+          vstd::string_view fileName,
+          CacheType cacheType,
+          bool bypass_cache_read = false);
     // ---------------------------------------------------------------------
     // Native XIR -> DXIL AOT
     // ---------------------------------------------------------------------

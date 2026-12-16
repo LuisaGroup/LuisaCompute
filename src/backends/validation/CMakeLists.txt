@@ -5,10 +5,9 @@ set(LUISA_COMPUTE_VALIDATION_SOURCES
         buffer.h
         depth_buffer.h
         device.cpp device.h
-        dstorage_ext_impl.cpp dstorage_ext_impl.h
         dx_hdr_ext_impl.cpp dx_hdr_ext_impl.h
-                  native_res_ext_impl.cpp native_res_ext_impl.h
-          native_shader_ext_impl.cpp native_shader_ext_impl.h
+        native_res_ext_impl.cpp native_res_ext_impl.h
+        native_shader_ext_impl.cpp native_shader_ext_impl.h
         event.h
         mesh.h
         curve.cpp curve.h
@@ -24,7 +23,7 @@ set(LUISA_COMPUTE_VALIDATION_SOURCES
         sparse_heap.cpp sparse_heap.h
         stream.cpp stream.h
         stream_func.h
-        stats.cpp        stats.h
+        stats.cpp stats.h
         swap_chain.h
         vk_cuda_interop_impl.cpp vk_cuda_interop_impl.h
         dx_cuda_interop_impl.cpp dx_cuda_interop_impl.h

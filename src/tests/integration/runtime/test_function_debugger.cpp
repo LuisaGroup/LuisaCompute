@@ -154,6 +154,7 @@ void test_function_debugger(Device &device) {
         luisa::vector<float> input_host(8u, 1.f);
         auto messages = run_with_log_capture(device, [&](Stream &stream) {
             stream << buffer.copy_from(luisa::span{input_host})
+                   << output.copy_from(luisa::span{output_host})
                    << shader(buffer, output).dispatch(thread_count)
                    << output.copy_to(luisa::span{output_host})
                    << synchronize();
@@ -207,6 +208,7 @@ void test_function_debugger(Device &device) {
       luisa::vector<float> input_host(8u, 1.f);
       auto messages = run_with_log_capture(device, [&](Stream &stream) {
           stream << buffer.copy_from(input_host.data())
+                 << output.copy_from(luisa::span{output_host})
                  << shader(buffer, output).dispatch(2u)
                  << output.copy_to(luisa::span{output_host})
                  << synchronize();
@@ -253,6 +255,7 @@ void test_function_debugger(Device &device) {
         luisa::vector<uint> output_host(2u, 0u);
         auto messages = run_with_log_capture(device, [&](Stream &stream) {
             stream << values.copy_from(luisa::span{input_host})
+                   << output.copy_from(luisa::span{output_host})
                    << shader(values, output).dispatch(2u)
                    << output.copy_to(luisa::span{output_host})
                    << synchronize();
@@ -500,6 +503,7 @@ void test_function_debugger(Device &device) {
             heap.emplace_on_update(0u, buffer.view(0u, 8u));
             stream << heap.update()
                    << buffer.copy_from(luisa::span{input_host})
+                   << output.copy_from(luisa::span{output_host})
                    << shader(heap, output).dispatch(2u)
                    << output.copy_to(luisa::span{output_host})
                    << synchronize();
@@ -608,6 +612,7 @@ void test_function_debugger(Device &device) {
         luisa::vector<float> input_host(8u, 1.f);
         auto messages = run_with_log_capture(device, [&](Stream &stream) {
             stream << buffer.copy_from(luisa::span{input_host})
+                   << output.copy_from(luisa::span{output_host})
                    << shader(buffer, output).dispatch(2u)
                    << output.copy_to(luisa::span{output_host})
                    << synchronize();
@@ -641,6 +646,7 @@ void test_function_debugger(Device &device) {
           luisa::vector<float> output_host(2u, 0.f);
           auto messages = run_with_log_capture(device, [&](Stream &stream) {
               stream << buffer.copy_from(luisa::span{input_host})
+                     << output.copy_from(luisa::span{output_host})
                      << shader(buffer, output, 2.5f).dispatch(2u)
                      << output.copy_to(luisa::span{output_host})
                      << synchronize();
@@ -716,6 +722,7 @@ void test_function_debugger(Device &device) {
                        << triangles.copy_from(luisa::span{triangle_data})
                        << mesh.build()
                        << accel.build()
+                       << output.copy_from(luisa::span{output_host})
                        << shader(accel, output).dispatch(4u)
                        << output.copy_to(luisa::span{output_host})
                        << synchronize();

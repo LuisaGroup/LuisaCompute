@@ -28,6 +28,7 @@
 #include <luisa/dsl/syntax.h>
 #include <luisa/dsl/cluster_launch_control.h>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 
@@ -35,6 +36,20 @@ using namespace luisa;
 using namespace luisa::compute;
 using namespace boost::ut;
 using namespace boost::ut::literals;
+
+namespace {
+
+[[nodiscard]] bool supports_sm90(Device &device) noexcept {
+    auto text = device.query("compute_capability");
+    auto capability = 0u;
+    std::from_chars(text.data(), text.data() + text.size(), capability);
+    if (capability >= 90u) { return true; }
+    LUISA_INFO("mbarrier/cluster launch control requires SM 90+; skipping on compute capability {}.",
+               text.empty() ? luisa::string_view{"unknown"} : luisa::string_view{text});
+    return false;
+}
+
+}// namespace
 
 // 1. mbarrier_arrive + mbarrier_test_wait_parity across P phases.
 //    thread0 arrives once per phase; every thread spins on test_wait_parity
@@ -399,6 +414,7 @@ int main(int argc, char *argv[]) {
                    backend);
         return 0;
     }
+    if (!supports_sm90(device)) { return 0; }
     // Optional single-test selection: test_mbarrier_fence <backend> <name>
     // (Boost.UT convention; exact literal match on the test name).
     auto filter = argc > 2 ? luisa::string_view{argv[2]} : luisa::string_view{};

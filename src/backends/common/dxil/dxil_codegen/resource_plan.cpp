@@ -14,6 +14,7 @@
 #include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/resource.h>
 
+#include "target.h"// `is_dxil_res_may_alias_forced`
 #include "type.h"
 
 namespace lc::dxil {
@@ -447,19 +448,9 @@ DxilResourcePlan plan_resources(Function kernel,
             // -----------------------------------------------------------------
             auto dimension = static_cast<uint32_t>(type->dimension());
             auto writable = usage_has_write(usage);
-            if (writable && scanned.sampled) {
-                // Sampling reads through an SRV, writing needs a UAV, and this ABI
-                // has exactly one property per texture argument: a simultaneous
-                // sample + write cannot be represented (`03 §2`).
-                plan.valid = false;
-                plan.diagnostic = luisa::format(
-                    "kernel texture argument {} ('{}') is both sampled and written; "
-                    "the native XIR-to-DXIL profile binds one property per texture "
-                    "argument (an SRV for sampling, a UAV for writing), so split the "
-                    "kernel into a sampling pass and a writing pass",
-                    i, type->description());
-                return plan;
-            }
+            auto readable = (luisa::to_underlying(usage) &
+                             luisa::to_underlying(Usage::READ)) != 0u;
+            if (!readable && !writable) { readable = true; }
             auto element = type->element();
             if (element == nullptr) {
                 plan.valid = false;
@@ -467,38 +458,71 @@ DxilResourcePlan plan_resources(Function kernel,
                     "kernel texture argument {} has no element type", i);
                 return plan;
             }
-                // M4d-2: DXGI has no BF16 texture format, so a `bfloat16` texture element
-                // fails closed instead of being bound as a binary32 (or binary16) view.
-                if (dxil_has_bfloat16_element(element)) {
-                    plan.valid = false;
-                    plan.diagnostic = luisa::format(
-                        "kernel texture argument {} ('{}') has a bfloat16 element type, "
-                        "which has no DXGI texture format",
-                        i, type->description());
-                    return plan;
-                }
-            auto register_index = writable ? plan.uav_count++ : plan.srv_count++;
-            plan.properties.emplace_back(lc::shader_abi::Property{
-                writable ? lc::shader_abi::ShaderVariableType::UAVTextureHeap :
-                           lc::shader_abi::ShaderVariableType::SRVTextureHeap,
-                0u, register_index, 1u});
-            DxilResourceEntry entry{
-                .kind = writable ? DxilResourceKind::TextureUAV :
-                                   DxilResourceKind::TextureSRV,
-                .ast_arg_index = i,
-                .register_index = register_index,
-                .register_space = 0u,
-                .raw = false,
-                .struct_stride = 0u,
-                .element_type = element,
-                .texture_dimension = dimension,
-                .channel = texture_channel(element),
-                .name = luisa::format("{}_{}d{}", writable ? "tex_uav" : "tex_srv",
-                                      dimension, register_index)};
-            if (auto *word = uniforms.trailer_word(i)) {
-                entry.trailer_byte_offset = word->byte_offset;
+            // DXGI has no BF16 texture format, so a `bfloat16` texture element
+            // fails closed instead of being bound as a binary32 (or binary16) view.
+            if (dxil_has_bfloat16_element(element)) {
+                plan.valid = false;
+                plan.diagnostic = luisa::format(
+                    "kernel texture argument {} ('{}') has a bfloat16 element type, "
+                    "which has no DXGI texture format",
+                    i, type->description());
+                return plan;
             }
-            plan.resources.emplace_back(std::move(entry));
+            luisa::optional<uint32_t> fixed_base_level;
+            if (i < kernel.bound_arguments().size()) {
+                if (auto binding = luisa::get_if<Function::TextureBinding>(
+                        &kernel.bound_arguments()[i])) {
+                    fixed_base_level = binding->level;
+                }
+            }
+            // Sampling requires an SRV and storage writes require a UAV. The DX
+            // runtime already binds two descriptors for a READ_WRITE texture, so
+            // declare both roles in that exact order instead of rejecting a legal
+            // read/sample-plus-write kernel.
+            if (readable) {
+                auto register_index = plan.srv_count++;
+                plan.properties.emplace_back(lc::shader_abi::Property{
+                    lc::shader_abi::ShaderVariableType::SRVTextureHeap,
+                    0u, register_index, 1u});
+                DxilResourceEntry entry{
+                    .kind = DxilResourceKind::TextureSRV,
+                    .ast_arg_index = i,
+                    .register_index = register_index,
+                    .register_space = 0u,
+                    .raw = false,
+                    .struct_stride = 0u,
+                    .element_type = element,
+                    .texture_dimension = dimension,
+                    .channel = texture_channel(element),
+                    .name = luisa::format("tex_srv_{}d{}", dimension, register_index)};
+                entry.texture_fixed_base_level = fixed_base_level;
+                if (auto *word = uniforms.trailer_word(i)) {
+                    entry.trailer_byte_offset = word->byte_offset;
+                }
+                plan.resources.emplace_back(std::move(entry));
+            }
+            if (writable) {
+                auto register_index = plan.uav_count++;
+                plan.properties.emplace_back(lc::shader_abi::Property{
+                    lc::shader_abi::ShaderVariableType::UAVTextureHeap,
+                    0u, register_index, 1u});
+                DxilResourceEntry entry{
+                    .kind = DxilResourceKind::TextureUAV,
+                    .ast_arg_index = i,
+                    .register_index = register_index,
+                    .register_space = 0u,
+                    .raw = false,
+                    .struct_stride = 0u,
+                    .element_type = element,
+                    .texture_dimension = dimension,
+                    .channel = texture_channel(element),
+                    .name = luisa::format("tex_uav_{}d{}", dimension, register_index)};
+                entry.texture_fixed_base_level = fixed_base_level;
+                if (auto *word = uniforms.trailer_word(i)) {
+                    entry.trailer_byte_offset = word->byte_offset;
+                }
+                plan.resources.emplace_back(std::move(entry));
+            }
             continue;
         }
         if (type->is_bindless_array()) {
@@ -701,19 +725,24 @@ DxilResourcePlan plan_resources(Function kernel,
         }
         plan.resources.emplace_back(std::move(entry));
     }
-    // Distinct arguments may bind overlapping views of one resource, and a
-    // volatile access must never be reordered against another access to the same
-    // memory: allow aliasing conservatively (plan 04 §5.1).
-    auto buffer_uav_count = 0u;
-    for (auto &&entry : plan.resources) {
-        if (entry.kind == DxilResourceKind::BufferUAV ||
-            entry.kind == DxilResourceKind::AccelInstanceUAV) {
-            // M4c: a writable acceleration structure is an ordinary structured UAV
-            // over the instance stream, so it aliases like any other buffer UAV.
-            ++buffer_uav_count;
-        }
-    }
-    plan.resources_may_alias = buffer_uav_count >= 2u;
+    // Aliasing model of the emitted module (plan 04 §5.1).
+    //
+    // Distinct, non-volatile UAV *arguments* are treated as non-aliasing, which is
+    // DXC's default (`ResMayAlias = false`, only `-res-may-alias` turns it on):
+    // keeping `DxilModule::GetResMayAlias()` false is what lets the O2+ pipeline
+    // schedule `DxilSimpleGVNHoist`/`GVNHoist` and hoist redundant UAV loads out of
+    // loops. A kernel that really can alias keeps the conservative model:
+    //
+    // * any volatile access anywhere in the kernel (`volatile_read`/`volatile_write`,
+    //   which is also what a `globally_coherent` argument implies), because a
+    //   volatile access must never be reordered against another access to the same
+    //   memory;
+    // * the printer UAVs (below), because `printf` writes an implicit side buffer
+    //   that no argument describes;
+    // * `LUISA_DXIL_RES_MAY_ALIAS=1`, which forces the conservative model on every
+    //   kernel so a user (or a debugging session) can rule the hoisting passes out
+    //   instead of blaming them.
+    plan.resources_may_alias = is_dxil_res_may_alias_forced();
     for (auto &&entry : plan.resources) {
         if (entry.volatile_access) { plan.resources_may_alias = true; }
     }

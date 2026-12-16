@@ -663,6 +663,8 @@ public:
     LUISA_MAKE_COMMAND_COMMON(StreamTag::COMPUTE)
 };
 
+namespace detail { struct AccelPlacement; }
+
 class AccelBuildCommand final : public Command {
 
 public:
@@ -732,16 +734,19 @@ private:
     AccelBuildRequest _request;
     bool _update_instance_buffer_only;
     luisa::vector<Modification> _modifications;
+    luisa::shared_ptr<detail::AccelPlacement> _placement;
 
 public:
     AccelBuildCommand(uint64_t handle, uint32_t instance_count,
                       AccelBuildRequest request,
                       luisa::vector<Modification> modifications,
-                      bool update_instance_buffer_only) noexcept
+                      bool update_instance_buffer_only,
+                      luisa::shared_ptr<detail::AccelPlacement> placement = {}) noexcept
         : Command{Command::Tag::EAccelBuildCommand},
           _handle{handle}, _instance_count{instance_count},
           _request{request}, _update_instance_buffer_only{update_instance_buffer_only},
-          _modifications{std::move(modifications)} {}
+          _modifications{std::move(modifications)}, _placement{std::move(placement)} {}
+    [[nodiscard]] auto placement() const noexcept { return _placement.get(); }
     void set_handle(uint64_t handle) noexcept { _handle = handle; }
     void set_modifications(luisa::vector<Modification> &&modifications) noexcept {
         _modifications = std::move(modifications);

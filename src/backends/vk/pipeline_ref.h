@@ -1,8 +1,19 @@
 #pragma once
 #include <volk.h>
 #include <atomic>
+#include <mutex>
 
 namespace lc::vk {
+
+namespace detail {
+// Pipeline and pipeline-layout destruction can retire concurrently on the
+// stream worker and the shader-owning thread. Keep the native calls ordered:
+// the Vulkan loader/validation path does not reliably tolerate that overlap.
+[[nodiscard]] inline std::mutex &pipeline_destruction_mutex() noexcept {
+    static std::mutex mutex;
+    return mutex;
+}
+}// namespace detail
 
 class Device;
 
@@ -54,6 +65,7 @@ private:
     ~PipelineRef() noexcept = default;
 
     void do_destroy() noexcept {
+        std::lock_guard lock{detail::pipeline_destruction_mutex()};
         if (pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(device, pipeline, alloc_callbacks);
             pipeline = VK_NULL_HANDLE;

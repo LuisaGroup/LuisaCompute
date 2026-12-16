@@ -302,6 +302,7 @@ void write_saved_argument(std::byte *dst, SavedArgument const &value) noexcept {
     std::memcpy(dst + offsetof(SavedArgument, tag), &value.tag, sizeof(value.tag));
     std::memcpy(dst + offsetof(SavedArgument, var_usage), &value.var_usage, sizeof(value.var_usage));
     std::memcpy(dst + offsetof(SavedArgument, is_raw_byte_buffer), &value.is_raw_byte_buffer, sizeof(value.is_raw_byte_buffer));
+    std::memcpy(dst + offsetof(SavedArgument, has_texture_base_level), &value.has_texture_base_level, sizeof(value.has_texture_base_level));
     std::memcpy(dst + offsetof(SavedArgument, struct_size), &value.struct_size, sizeof(value.struct_size));
 }
 

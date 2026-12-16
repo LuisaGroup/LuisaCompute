@@ -10,26 +10,26 @@ file(GLOB LUISA_COMPUTE_VK_SOURCES CONFIGURE_DEPENDS *.cpp *.h)
 list(REMOVE_ITEM LUISA_COMPUTE_VK_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/hlsl_spirv_opt.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/vk_raster_ext.cpp")
-      luisa_compute_add_backend(vk SOURCES ${LUISA_COMPUTE_VK_SOURCES} ../common/default_binary_io.cpp
+      luisa_compute_add_backend(vk MODEL GPU SOURCES ${LUISA_COMPUTE_VK_SOURCES} ../common/default_binary_io.cpp
     ../common/dstorage_gdeflate_cpu.cpp)
       # `luisa-compute-shader-abi` owns the target-neutral binding metadata
       # (ShaderVariableType/Property, binding_to_arg, artifact type identity).
 # `luisa-compute-hlsl-codegen` is deliberately absent: a strict XIR build
 # generates every module natively and never links the HLSL/DXC module.
-target_link_libraries(luisa-compute-backend-vk PRIVATE luisa-compute-ext-volk luisa-compute-shader-abi luisa::tile-xir)
-      # The native shader extension (native_shader_ext.cpp / glslang_compiler.cpp)
-      # compiles GLSL at runtime through the bundled glslang and needs its
-      # default resource limits, exactly like the standalone glslang tool.
-      if (TARGET glslang)
-          target_link_libraries(luisa-compute-backend-vk PRIVATE glslang)
-      endif ()
-      if (TARGET glslang-default-resource-limits)
-          target_link_libraries(luisa-compute-backend-vk PRIVATE glslang-default-resource-limits)
-      endif ()
-      if (TARGET SPIRV-Tools-opt)
-          target_link_libraries(luisa-compute-backend-vk PRIVATE SPIRV-Tools-opt)
-          target_compile_definitions(luisa-compute-backend-vk PRIVATE LUISA_VK_HAS_SPIRV_TOOLS_OPT=1)
-      endif ()
+  target_link_libraries(luisa-compute-backend-vk PRIVATE luisa-compute-ext-volk luisa-compute-shader-abi luisa-compute-shader-cost luisa::tile-xir)
+    # The native shader extension (native_shader_ext.cpp / glslang_compiler.cpp)
+    # compiles GLSL at runtime through the bundled glslang and needs its
+    # default resource limits, exactly like the standalone glslang tool.
+    if (TARGET glslang)
+        target_link_libraries(luisa-compute-backend-vk PRIVATE glslang)
+    endif ()
+    if (TARGET glslang-default-resource-limits)
+        target_link_libraries(luisa-compute-backend-vk PRIVATE glslang-default-resource-limits)
+    endif ()
+    if (TARGET SPIRV-Tools-opt)
+        target_link_libraries(luisa-compute-backend-vk PRIVATE SPIRV-Tools-opt)
+        target_compile_definitions(luisa-compute-backend-vk PRIVATE LUISA_VK_HAS_SPIRV_TOOLS_OPT=1)
+    endif ()
 
 # The software ray-tracing fallback (src/backends/common/rtx): the library that
 # answers `create_mesh` / `create_accel` when the user asked for the fallback

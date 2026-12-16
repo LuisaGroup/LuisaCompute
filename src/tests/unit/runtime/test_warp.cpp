@@ -25,7 +25,9 @@ using namespace boost::ut::literals;
 
 void test_warp_lane_id_multidimensional(Device &device) {
     auto warp_size = device.compute_warp_size();
-    constexpr uint block_size_x = 8u;
+    // A one-lane fallback warp uses one column; GPU warps retain the original
+    // eight-column fixture and dispatch shape.
+    auto block_size_x = std::min(8u, std::max(warp_size, 1u));
     expect(warp_size != 0u && warp_size % block_size_x == 0u) << "warp size must be a non-zero multiple of the test block width";
     if (warp_size == 0u || warp_size % block_size_x != 0u) { return; }
 

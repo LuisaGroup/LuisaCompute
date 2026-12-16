@@ -36,6 +36,9 @@ class ShaderCompiler;
 }// namespace lc::hlsl
 #endif
 namespace lc::vk {
+
+class VkDStorageStream;
+class VkDStorageState;
 static constexpr uint kShaderModel = 65u;
 static constexpr uint kHighShaderModel = 66u;
 static constexpr uint kTensorShaderModel = 69u;
@@ -49,28 +52,6 @@ using namespace luisa::compute;
 static constexpr size_t kSparseBufferSize = 65536ull;
 class Event;
 
-/// A stream-like object owned by a device *extension* rather than by the
-/// backend's built-in `Stream`.
-///
-/// `Device::create_stream` rejects anything that is not GRAPHICS/COMPUTE/COPY
-/// (see `stream.cpp`), so an extension that needs its own command stream (e.g.
-/// `DStorageExt`) allocates a `CustomStream`, registers it through
-/// `Device::add_custom_stream`, and lets the device route
-/// `dispatch` / `synchronize_stream` / `destroy_stream` / `signal_event` /
-/// `wait_event` / `set_stream_log_callback` to it.  Handles that are not in the
-/// registry keep the pre-existing `reinterpret_cast<Stream *>` behavior, so
-/// normal streams are completely unaffected.
-class CustomStream {
-public:
-    virtual ~CustomStream() = default;
-    virtual void dispatch(CommandList &&list) noexcept = 0;
-    virtual void synchronize() noexcept = 0;
-    virtual void signal(Event *event, uint64_t fence) noexcept = 0;
-    virtual void wait(Event *event, uint64_t fence) noexcept = 0;
-    virtual void set_log_callback(const DeviceInterface::StreamLogCallback &callback) noexcept {
-        static_cast<void>(callback);
-    }
-};
 
 class Device : public DeviceInterface, public vstd::IOperatorNewBase {
     friend class Texture;
@@ -181,11 +162,14 @@ class Device : public DeviceInterface, public vstd::IOperatorNewBase {
     CommandReorderExtImpl _command_reorder_ext{this};
     std::mutex _ext_mtx;
     vstd::unordered_set<Stream *> _streams;
-    // Extension-owned command streams (see `CustomStream`).  The registry never
-    // owns the objects: `destroy_stream` removes and deletes them, and ~Device
-    // deletes any leftover so a misbehaving extension cannot leak them.
-    std::mutex _custom_stream_mtx;
-    vstd::unordered_map<uint64_t, CustomStream *> _custom_streams;
+      // Direct-storage command streams.  The registry never owns the objects:
+      // `destroy_dstorage_stream` removes and deletes them, and ~Device deletes any
+      std::mutex _dstorage_stream_mtx;
+      vstd::unordered_map<uint64_t, VkDStorageStream *> _dstorage_streams;
+      /// Device-owned direct-storage state (copy pool, live stream list, latched
+      /// configuration).  Created on first use; destroyed with the device, after
+      /// every native DStorage stream has been drained.
+      luisa::unique_ptr<VkDStorageState> _dstorage;
     luisa::unique_ptr<VulkanDeviceConfigExt> _config_ext;
     VkInstance _instance{};
     vstd::optional<vks::VulkanDevice> _vk_device;
@@ -209,6 +193,10 @@ class Device : public DeviceInterface, public vstd::IOperatorNewBase {
     // holds plain values and function pointers, so destruction order relative
     // to the logical device does not matter.
     detail::OptionalExtensionRegistry _optional_extensions;
+    bool _supports_memory_budget{};
+#ifdef _WIN32
+    uint64_t _memory_adapter_luid{};
+#endif
     // Bitmask of optional extensions the backend actually routes work through
     // (see `mark_optional_extension_active`). Atomic: streams record command
     // lists concurrently and each may mark a fast path on first use.
@@ -343,7 +331,7 @@ class Device : public DeviceInterface, public vstd::IOperatorNewBase {
     bool _denorm_preserve_float32{false};
     bool _denorm_flush_float32{false};
     // VK_EXT_external_memory_host: enables zero-copy host-pointer import for
-    // DStorageExt pinned host memory and memory-mapped files.
+    // Direct-storage pinned host memory and memory-mapped files.
     bool _external_memory_host_enabled{false};
     VkDeviceSize _min_imported_host_pointer_alignment{0u};
     void _init_device(VkPhysicalDevice external_physical_device, VkDevice external_device, uint32_t selected_device);
@@ -582,7 +570,10 @@ public:
     // logical device, so the native codegen may lower exact splat composites to
     // replicated instructions. Imported logical devices cannot attest their
     // enabled feature chain and therefore keep this false.
-    bool shader_replicated_composites_enabled : 1 {false};
+          bool shader_replicated_composites_enabled : 1 {false};
+      // VK_KHR_pipeline_executable_properties (optional, Tier-2 cost stats).
+      // Enabled on owned devices when exposed; never required for compilation.
+      bool pipeline_executable_properties_enabled : 1 {false};
     // Number of VkCooperativeVectorPropertiesNV entries the driver enumerated,
     // including the packed/quantized ones the Info log's sanity guard hides.
     uint32_t cooperative_vector_config_count{0u};
@@ -903,9 +894,8 @@ public:
     // In-flight throttle switch of this device (`_inqueue_limit`): a replay
     // submission uses the same bound as an ordinary batch.
     [[nodiscard]] bool inqueue_limit() const noexcept { return _inqueue_limit; }
-    // Validated stream lookup by handle (plan P4 keeps the extension away from
-    // `reinterpret_cast<Stream *>`); `nullptr` for an unknown handle or for an
-    // extension-owned `CustomStream`.
+    // Validated stream lookup by handle; `nullptr` for an unknown handle or a
+    // native DStorage stream, which is deliberately not replay-recordable.
     [[nodiscard]] Stream *find_stream(uint64_t handle) noexcept;
     // Device-scoped Vulkan pipeline cache (plan P1.3). Every DSL shader
     // (compute, raster, ray tracing) creates its pipeline into this cache; the
@@ -1001,13 +991,52 @@ public:
     void dispatch(
         uint64_t stream_handle, CommandList &&list) noexcept override;
 
-    /// Register an extension-owned stream handle (see `CustomStream`).
-    void add_custom_stream(uint64_t handle, CustomStream *stream) noexcept;
-    /// Look up a registered custom stream; `nullptr` when `handle` is a normal
-    /// `Stream`.
-    [[nodiscard]] CustomStream *find_custom_stream(uint64_t handle) noexcept;
-    /// Remove a registered custom stream from the registry without deleting it.
-    [[nodiscard]] CustomStream *remove_custom_stream(uint64_t handle) noexcept;
+      // ---- direct storage ---------------------------------------------------
+      [[nodiscard]] DStorageCapabilities query_dstorage_capabilities() const noexcept override;
+      [[nodiscard]] bool configure_dstorage(const DStorageConfig &config) noexcept override;
+      [[nodiscard]] ResourceCreationInfo create_dstorage_stream(const DStorageStreamOption &option) noexcept override;
+      void destroy_dstorage_stream(uint64_t stream_handle) noexcept override;
+      void synchronize_dstorage_stream(uint64_t stream_handle) noexcept override;
+      void dispatch_dstorage(uint64_t stream_handle, DStorageCommandList &&list) noexcept override;
+      void set_dstorage_stream_log_callback(uint64_t stream_handle, const StreamLogCallback &callback) noexcept override;
+      [[nodiscard]] DStorageFileCreationInfo open_dstorage_file(
+          luisa::string_view path, const DStorageFileOpenOption &option) noexcept override;
+      [[nodiscard]] DStorageFileCreationInfo create_dstorage_file(
+          luisa::string_view path, size_t initial_size_bytes,
+          const DStorageFileCreateOption &option) noexcept override;
+      void close_dstorage_file(uint64_t file_handle) noexcept override;
+      [[nodiscard]] DStorageFileInfo query_dstorage_file_info(uint64_t file_handle) const noexcept override;
+      [[nodiscard]] DStoragePinnedMemoryInfo pin_dstorage_memory(
+          void *ptr, size_t size_bytes, DStorageHostMemoryUsage usage) noexcept override;
+      void unpin_dstorage_memory(uint64_t handle) noexcept override;
+      [[nodiscard]] DStorageHostMemoryInfo allocate_dstorage_host_memory(
+          size_t size_bytes, const DStorageHostMemoryOption &option) noexcept override;
+      void free_dstorage_host_memory(uint64_t handle) noexcept override;
+      void set_dstorage_stream_error_callback(uint64_t stream_handle, DStorageErrorCallback callback) noexcept override;
+      [[nodiscard]] DStorageErrorRecord poll_dstorage_stream_last_error(uint64_t stream_handle) noexcept override;
+      void cancel_dstorage_stream_requests(uint64_t stream_handle, uint64_t mask, uint64_t value) noexcept override;
+      [[nodiscard]] DStorageQueueStatus query_dstorage_stream_queue_status(uint64_t stream_handle) const noexcept override;
+      [[nodiscard]] DStorageStreamInfo query_dstorage_stream_info(uint64_t stream_handle) const noexcept override;
+      void dstorage_compress(const void *data, size_t size_bytes,
+                             DStorageCompression algorithm,
+                             DStorageCompressionQuality quality,
+                             luisa::vector<std::byte> &result) noexcept override;
+      [[nodiscard]] luisa::unique_ptr<DStorageCompressor> create_dstorage_compressor(
+          DStorageCompression algorithm, DStorageCompressionQuality quality,
+          uint32_t threads) noexcept override;
+      [[nodiscard]] ResourceCreationInfo register_dstorage_buffer(
+          uint64_t buffer_handle, size_t size_bytes, DStorageStreamType type) noexcept override;
+      void unregister_dstorage_buffer(uint64_t registration_handle) noexcept override;
+
+
+      /// Register a direct-storage stream handle.
+      void add_dstorage_stream(uint64_t handle, VkDStorageStream *stream) noexcept;
+      /// Look up a registered direct-storage stream; `nullptr` otherwise.
+      [[nodiscard]] VkDStorageStream *find_dstorage_stream(uint64_t handle) noexcept;
+      /// Remove a registered direct-storage stream without deleting it.
+      [[nodiscard]] VkDStorageStream *remove_dstorage_stream(uint64_t handle) noexcept;
+      /// Lazily created, device-owned direct-storage state.
+      [[nodiscard]] VkDStorageState *dstorage_state() noexcept;
 
     // swap chain
     SwapchainCreationInfo create_swapchain(const SwapchainOption &option, uint64_t stream_handle) noexcept override;

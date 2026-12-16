@@ -104,6 +104,8 @@ struct alignas(8) CommittedHit {
 static_assert(sizeof(CommittedHit) == 24u, "CommittedHit size mismatch");
 static_assert(alignof(CommittedHit) == 8u, "CommittedHit align mismatch");
 
+struct alignas(16u) Texture;
+
 struct alignas(16u) TextureView {
     void *_data;
     uint _width : 16u;
@@ -112,6 +114,8 @@ struct alignas(16u) TextureView {
     uint _storage : 8u;
     uint _dimension : 4u;
     uint _pixel_stride_shift : 4u;
+    const Texture *_texture;
+    uint64_t _level;
 };
 
 struct alignas(16u) PackedTextureView {
@@ -119,9 +123,7 @@ struct alignas(16u) PackedTextureView {
     uint64_t extra;
 };
 
-static_assert(sizeof(TextureView) == 16 && sizeof(PackedTextureView) == 16);
-
-struct alignas(16) Texture;
+static_assert(sizeof(TextureView) == 32 && sizeof(PackedTextureView) == 16);
 
 struct alignas(16) BindlessSlot {
     const void *buffer;
@@ -152,6 +154,16 @@ void luisa_fallback_texture2d_write_int(void *texture_data, uint64_t texture_dat
 void luisa_fallback_texture3d_write_float(void *texture_data, uint64_t texture_data_extra, uint x, uint y, uint z, float4 value) noexcept;
 void luisa_fallback_texture3d_write_uint(void *texture_data, uint64_t texture_data_extra, uint x, uint y, uint z, uint4 value) noexcept;
 void luisa_fallback_texture3d_write_int(void *texture_data, uint64_t texture_data_extra, uint x, uint y, uint z, int4 value) noexcept;
+
+[[nodiscard]] float4 luisa_fallback_texture2d_sample(const TextureView *handle, uint sampler, float u, float v) noexcept;
+[[nodiscard]] float4 luisa_fallback_texture2d_sample_level(const TextureView *handle, uint sampler, float u, float v, float level) noexcept;
+[[nodiscard]] float4 luisa_fallback_texture2d_sample_grad(const TextureView *handle, uint sampler, float u, float v, float dudx, float dudy, float dvdx, float dvdy) noexcept;
+[[nodiscard]] float4 luisa_fallback_texture2d_sample_grad_level(const TextureView *handle, uint sampler, float u, float v, float dudx, float dudy, float dvdx, float dvdy, float level) noexcept;
+
+[[nodiscard]] float4 luisa_fallback_texture3d_sample(const TextureView *handle, uint sampler, float u, float v, float w) noexcept;
+[[nodiscard]] float4 luisa_fallback_texture3d_sample_level(const TextureView *handle, uint sampler, float u, float v, float w, float level) noexcept;
+[[nodiscard]] float4 luisa_fallback_texture3d_sample_grad(const TextureView *handle, uint sampler, float u, float v, float w, float dudx, float dvdx, float dwdx, float dudy, float dvdy, float dwdy) noexcept;
+[[nodiscard]] float4 luisa_fallback_texture3d_sample_grad_level(const TextureView *handle, uint sampler, float u, float v, float w, float dudx, float dvdx, float dwdx, float dudy, float dvdy, float dwdy, float level) noexcept;
 
 [[nodiscard]] float4 luisa_fallback_bindless_texture2d_sample(const Texture *handle, uint sampler, float u, float v) noexcept;
 [[nodiscard]] float4 luisa_fallback_bindless_texture2d_sample_level(const Texture *handle, uint sampler, float u, float v, float level) noexcept;

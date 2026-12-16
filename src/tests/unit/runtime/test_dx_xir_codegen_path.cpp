@@ -15,8 +15,9 @@
 //  5  native AOT: `ShaderOption{.compile_only = true}` writes a v8 `XIR_DXIL`
 //     artifact, and `device.load_shader()` instantiates it into a fresh buffer that
 //     executes with the exact same values;
-//  6  the HLSL-only extensions (`RasterExt`, `TexCompressExt`, `NativeShaderExt`)
-//     are absent from the device;
+//  6  the HLSL-only extensions (`RasterExt`, `NativeShaderExt`) are absent from the
+// device, while `TexCompressExt` is present and its native BC6H/BC7 encoder
+// kernels compile;
 //  7  `ShaderOption::native_include` fails closed in a child process (verified by
 //     exit status, because the rejection is a `LUISA_ERROR` abort);
 //  8  the process never loads `dxcompiler.dll`/`dxil.dll`.
@@ -1243,20 +1244,152 @@ check(mismatches == 0u)
          << luisa::format("the terminated query visited {} candidates, expected 1",
                           host_words[3].z);
  };
- auto case_dx_xir_hlsl_extensions_are_absent = [] {
-        auto &device = shared_device().device;
-        check(device.extension<RasterExt>() == nullptr)
-            << "RasterExt belongs to the HLSL raster path and must be absent";
-        check(device.extension<TexCompressExt>() == nullptr)
-            << "TexCompressExt depends on HLSL builtin kernels and must be absent";
-        check(device.extension<NativeShaderExt>() == nullptr)
-            << "NativeShaderExt compiles HLSL and must be absent";
-        // `AccelArchiveExt` stays available in the strict native profile: its only
-        // shader (the archive content checksum) is produced by the native
-        // XIR -> DXIL builtin `build_native_builtin_accel_archive_checksum`.
-        check(device.extension<AccelArchiveExt>() != nullptr)
-            << "AccelArchiveExt must stay registered in the native XIR profile";
-    };
+ // Regression repro for the OR-composed parity mask reported to TDR on the
+ // initial native DXIL compiler. Keep the straight-line expression separate
+ // from the loop-carried form so a failure identifies the relevant stage.
+ auto case_dx_xir_or_composed_mask = [] {
+     auto &device = shared_device().device;
+     auto stream = device.create_stream();
+     constexpr auto count = 257u;
+     auto input = device.create_buffer<uint2>(count);
+     auto output = device.create_buffer<uint2>(count);
+     luisa::vector<uint2> host_input(count);
+     for (auto i = 0u; i < count; ++i) {
+         host_input[i] = make_uint2(i * 0x9e3779b9u, i * 3u + 1u);
+     }
+
+     Kernel1D straight_line = [](BufferUInt2 in, BufferUInt2 out) noexcept {
+         auto i = dispatch_x();
+         auto values = in.read(i);
+         auto x = values.x;
+         auto y = values.y;
+         x = (x & ~1u) | (y & 1u);
+         out.write(i, make_uint2(x, y));
+     };
+     auto straight_shader = device.compile(
+         straight_line, ShaderOption{.enable_cache = false});
+
+     Kernel1D loop_carried = [](BufferUInt2 in, BufferUInt2 out) noexcept {
+         auto i = dispatch_x();
+         auto values = in.read(i);
+         auto x = values.x & 1u;
+         auto y = values.y;
+         auto iteration = def(0u);
+         $while (iteration < 16u) {
+             // Make forward progress independently of the parity bit, then use
+             // the exact reported OR composition in the loop exit dataflow.
+             x = x + 2u;
+             x = (x & ~1u) | (y & 1u);
+             y = y + 1u;
+             iteration = iteration + 1u;
+         };
+         out.write(i, make_uint2(x, iteration));
+     };
+     // Third form: the OR composition is part of the *loop continuation*
+     // condition and the body updates its operands conditionally. This is the
+     // dataflow a parity-gated exit produces, so one kernel covers CFG, PHI and
+     // the loop-exit path. `iteration` bounds the trip count, which keeps the
+     // host oracle exact and the dispatch finite.
+ Kernel1D parity_exit = [](BufferUInt2 in, BufferUInt2 out) noexcept {
+ auto i = dispatch_x();
+ auto values = in.read(i);
+ auto x = values.x & 31u;
+ auto y = values.y;
+         auto iteration = def(0u);
+         $while ((((x & ~1u) | (y & 1u)) < 32u) & (iteration < 16u)) {
+             auto masked = (x & ~1u) | (y & 1u);
+             $if ((masked & 2u) == 0u) {
+                 x = x + 4u;
+             } $else {
+                 x = x + 2u;
+             };
+             y = y + 1u;
+             iteration = iteration + 1u;
+         };
+         out.write(i, make_uint2(x, iteration));
+     };
+     auto parity_shader = device.compile(
+         parity_exit, ShaderOption{.enable_cache = false});
+
+     auto loop_shader = device.compile(
+         loop_carried, ShaderOption{.enable_cache = false});
+
+     luisa::vector<uint2> host_output(count);
+     stream << input.copy_from(luisa::span{host_input})
+            << straight_shader(input, output).dispatch(count)
+            << output.copy_to(luisa::span{host_output})
+            << synchronize();
+     auto straight_mismatches = 0u;
+     for (auto i = 0u; i < count; ++i) {
+         auto expected = (host_input[i].x & ~1u) | (host_input[i].y & 1u);
+         if (host_output[i].x != expected || host_output[i].y != host_input[i].y) {
+             ++straight_mismatches;
+         }
+     }
+     check(straight_mismatches == 0u)
+         << luisa::format("{} straight-line OR-mask values are wrong", straight_mismatches);
+
+     stream << loop_shader(input, output).dispatch(count)
+            << output.copy_to(luisa::span{host_output})
+            << synchronize();
+     auto loop_mismatches = 0u;
+     for (auto i = 0u; i < count; ++i) {
+         auto x = host_input[i].x & 1u;
+         auto y = host_input[i].y;
+         for (auto iteration = 0u; iteration < 16u; ++iteration) {
+             x = (x + 2u & ~1u) | (y & 1u);
+             ++y;
+         }
+         if (host_output[i].x != x || host_output[i].y != 16u) {
+             ++loop_mismatches;
+         }
+     }
+     check(loop_mismatches == 0u)
+         << luisa::format("{} loop-carried OR-mask values are wrong", loop_mismatches);
+     stream << parity_shader(input, output).dispatch(count)
+            << output.copy_to(luisa::span{host_output})
+            << synchronize();
+     auto parity_mismatches = 0u;
+     for (auto i = 0u; i < count; ++i) {
+         auto x = host_input[i].x & 31u;
+         auto y = host_input[i].y;
+         auto iteration = 0u;
+         while ((((x & ~1u) | (y & 1u)) < 32u) && iteration < 16u) {
+             auto masked = (x & ~1u) | (y & 1u);
+             x += (masked & 2u) == 0u ? 4u : 2u;
+             ++y;
+             ++iteration;
+         }
+         if (host_output[i].x != x || host_output[i].y != iteration) {
+             ++parity_mismatches;
+         }
+     }
+     check(parity_mismatches == 0u)
+         << luisa::format("{} parity-gated loop-exit values are wrong", parity_mismatches);
+ };
+
+auto case_dx_xir_hlsl_extensions_are_absent = [] {
+            auto &device = shared_device().device;
+            check(device.extension<RasterExt>() == nullptr)
+                << "RasterExt belongs to the HLSL raster path and must be absent";
+            // `TexCompressExt` stays available in the strict native profile: its
+            // BC6H/BC7 encoders are native XIR -> DXIL kernels, so the extension
+            // must be registered *and* its builtins must compile.
+            auto *tex_compress = device.extension<TexCompressExt>();
+            check(tex_compress != nullptr)
+                << "TexCompressExt must be registered in the native XIR profile";
+            if (tex_compress != nullptr) {
+                check(tex_compress->check_builtin_shader() == TexCompressExt::Result::Success)
+                    << "the native BC6H/BC7 encoders must compile";
+            }
+            check(device.extension<NativeShaderExt>() == nullptr)
+                << "NativeShaderExt compiles HLSL and must be absent";
+            // `AccelArchiveExt` stays available in the strict native profile: its only
+            // shader (the archive content checksum) is produced by the native
+            // XIR -> DXIL builtin `build_native_builtin_accel_archive_checksum`.
+            check(device.extension<AccelArchiveExt>() != nullptr)
+                << "AccelArchiveExt must stay registered in the native XIR profile";
+        };
 
 // -----------------------------------------------------------------------
       // M2b-1. Nested structure, padded vectors/matrices and 16/64-bit scalars.
@@ -3125,10 +3258,11 @@ check(mismatches == 0u)
     failed_cases += run_case("dx_xir_m4c_accel_instances", case_dx_xir_m4c_accel_instances) != 0u;
  failed_cases += run_case("dx_xir_m4c_direct_traces", case_dx_xir_m4c_direct_traces) != 0u;
  failed_cases += run_case("dx_xir_m4c_stateful_traverse", case_dx_xir_m4c_stateful_traverse) != 0u;
- failed_cases += run_case("dx_xir_hlsl_extensions_are_absent", case_dx_xir_hlsl_extensions_are_absent) != 0u;
+     failed_cases += run_case("dx_xir_or_composed_mask", case_dx_xir_or_composed_mask) != 0u;
+    failed_cases += run_case("dx_xir_hlsl_extensions_are_absent", case_dx_xir_hlsl_extensions_are_absent) != 0u;
     failed_cases += run_case("dx_xir_process_does_not_load_dxc", case_dx_xir_process_does_not_load_dxc) != 0u;
     failed_cases += run_case("dx_xir_native_include_rejected_in_child_process", case_dx_xir_native_include_rejected_in_child_process) != 0u;
-    LUISA_INFO("{} assertion(s), {} failure(s), {} of 25 case(s) failed",
+    LUISA_INFO("{} assertion(s), {} failure(s), {} of 26 case(s) failed",
                g_assertions, g_failures, failed_cases);
     return g_failures == 0u ? 0 : 1;
 }

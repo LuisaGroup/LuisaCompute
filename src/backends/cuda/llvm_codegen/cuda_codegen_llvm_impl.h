@@ -26,6 +26,8 @@
 #include <luisa/core/stl/unordered_map.h>
 
 #include "cuda_codegen_llvm_config.h"
+#include <luisa/core/stl/optional.h>
+#include "../../common/shader_cost/shader_cost_types.h"
 
 namespace luisa::compute::cuda {
 
@@ -214,7 +216,10 @@ private:
     std::vector<llvm::CallInst *> _ray_query_trace_calls;
     uint32_t _ray_query_payload_count{2u};
     uint32_t _ray_query_payload_rw_mask{0u};
-    bool _requires_procedural_ray_query{false};
+          bool _requires_procedural_ray_query{false};
+      luisa::optional<lc::cost::StageCostReport> _llvm_pre_opt_cost;
+      luisa::optional<lc::cost::StageCostReport> _llvm_post_opt_cost;
+      bool _huge_ir_throttled{false};
     llvm::DenseMap<const Type *, std::unique_ptr<LLVMTypeInfo>> _xir_to_llvm_type;
     llvm::DenseMap<const xir::Value *, llvm::Constant *> _xir_to_llvm_global;
     llvm::DenseMap<const xir::KernelFunction *, std::unique_ptr<KernelArgumentStruct>> _kernel_arg_struct_types;
@@ -462,8 +467,11 @@ public:
     explicit CUDACodegenLLVMImpl(CUDACodegenLLVMConfig config) noexcept;
     [[nodiscard]] luisa::string generate(const xir::Module &xir_module) noexcept;
     [[nodiscard]] uint32_t ray_query_payload_count() const noexcept { return _ray_query_payload_count; }
-    [[nodiscard]] uint32_t ray_query_payload_rw_mask() const noexcept { return _ray_query_payload_rw_mask; }
-    [[nodiscard]] bool requires_procedural_ray_query() const noexcept { return _requires_procedural_ray_query; }
+      [[nodiscard]] uint32_t ray_query_payload_rw_mask() const noexcept { return _ray_query_payload_rw_mask; }
+      [[nodiscard]] bool requires_procedural_ray_query() const noexcept { return _requires_procedural_ray_query; }
+      [[nodiscard]] const luisa::optional<lc::cost::StageCostReport> &llvm_pre_opt_cost() const noexcept { return _llvm_pre_opt_cost; }
+      [[nodiscard]] const luisa::optional<lc::cost::StageCostReport> &llvm_post_opt_cost() const noexcept { return _llvm_post_opt_cost; }
+      [[nodiscard]] bool huge_ir_throttled() const noexcept { return _huge_ir_throttled; }
 };
 
 }// namespace luisa::compute::cuda

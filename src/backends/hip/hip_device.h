@@ -17,6 +17,7 @@ namespace luisa::compute::hip {
 
 class HIPPinnedMemoryExt;
 class HIPAccelArchiveExt;
+class HIPAccelBuilder;
 class HIPMotionMeshBuiltin;
 
 class HIPDevice final : public luisa::compute::DeviceInterface {
@@ -36,6 +37,7 @@ private:
     std::mutex _extension_mutex;
     luisa::unique_ptr<HIPPinnedMemoryExt> _pinned_memory_ext{nullptr};
     luisa::unique_ptr<HIPAccelArchiveExt> _accel_archive_ext{nullptr};
+    luisa::unique_ptr<HIPAccelBuilder> _accel_builder{nullptr};
     mutable std::mutex _motion_mesh_builtin_mutex;
     mutable luisa::unique_ptr<HIPMotionMeshBuiltin> _motion_mesh_builtin{nullptr};
     std::mutex _shader_module_retirement_mutex;

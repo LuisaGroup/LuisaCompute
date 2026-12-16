@@ -414,6 +414,45 @@ LUISA_FALLBACK_WRAPPER void luisa_fallback_wrapper_texture3d_size(const TextureV
     return (filter << 2u) | address;
 }
 
+// Direct texture arguments carry the owning texture and selected base level in
+// addition to the packed level view used by read/write/size operations. This
+// lets explicit LOD and gradient sampling address the remaining mip chain.
+LUISA_FALLBACK_WRAPPER void luisa_fallback_wrapper_texture2d_sample(const TextureView *handle, const float2 *uv, uint filter, uint address, float4 *out) noexcept {
+    *out = luisa_fallback_texture2d_sample(handle, luisa_fallback_explicit_sampler(filter, address), uv->x, uv->y);
+}
+
+LUISA_FALLBACK_WRAPPER void luisa_fallback_wrapper_texture2d_sample_level(const TextureView *handle, const float2 *uv, float level, uint filter, uint address, float4 *out) noexcept {
+    *out = luisa_fallback_texture2d_sample_level(handle, luisa_fallback_explicit_sampler(filter, address), uv->x, uv->y, level);
+}
+
+LUISA_FALLBACK_WRAPPER void luisa_fallback_wrapper_texture2d_sample_grad(const TextureView *handle, const float2 *uv, const float2 *ddx, const float2 *ddy, uint filter, uint address, float4 *out) noexcept {
+    *out = luisa_fallback_texture2d_sample_grad(handle, luisa_fallback_explicit_sampler(filter, address), uv->x, uv->y,
+                                                ddx->x, ddx->y, ddy->x, ddy->y);
+}
+
+LUISA_FALLBACK_WRAPPER void luisa_fallback_wrapper_texture2d_sample_grad_level(const TextureView *handle, const float2 *uv, const float2 *ddx, const float2 *ddy, float level, uint filter, uint address, float4 *out) noexcept {
+    *out = luisa_fallback_texture2d_sample_grad_level(handle, luisa_fallback_explicit_sampler(filter, address), uv->x, uv->y,
+                                                      ddx->x, ddx->y, ddy->x, ddy->y, level);
+}
+
+LUISA_FALLBACK_WRAPPER void luisa_fallback_wrapper_texture3d_sample(const TextureView *handle, const float3 *uvw, uint filter, uint address, float4 *out) noexcept {
+    *out = luisa_fallback_texture3d_sample(handle, luisa_fallback_explicit_sampler(filter, address), uvw->x, uvw->y, uvw->z);
+}
+
+LUISA_FALLBACK_WRAPPER void luisa_fallback_wrapper_texture3d_sample_level(const TextureView *handle, const float3 *uvw, float level, uint filter, uint address, float4 *out) noexcept {
+    *out = luisa_fallback_texture3d_sample_level(handle, luisa_fallback_explicit_sampler(filter, address), uvw->x, uvw->y, uvw->z, level);
+}
+
+LUISA_FALLBACK_WRAPPER void luisa_fallback_wrapper_texture3d_sample_grad(const TextureView *handle, const float3 *uvw, const float3 *ddx, const float3 *ddy, uint filter, uint address, float4 *out) noexcept {
+    *out = luisa_fallback_texture3d_sample_grad(handle, luisa_fallback_explicit_sampler(filter, address), uvw->x, uvw->y, uvw->z,
+                                                ddx->x, ddx->y, ddx->z, ddy->x, ddy->y, ddy->z);
+}
+
+LUISA_FALLBACK_WRAPPER void luisa_fallback_wrapper_texture3d_sample_grad_level(const TextureView *handle, const float3 *uvw, const float3 *ddx, const float3 *ddy, float level, uint filter, uint address, float4 *out) noexcept {
+    *out = luisa_fallback_texture3d_sample_grad_level(handle, luisa_fallback_explicit_sampler(filter, address), uvw->x, uvw->y, uvw->z,
+                                                      ddx->x, ddx->y, ddx->z, ddy->x, ddy->y, ddy->z, level);
+}
+
 struct alignas(16) TextureHeader {
     const uint8_t *data;
     unsigned short size[3];

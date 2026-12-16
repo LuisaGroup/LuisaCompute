@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -573,6 +574,63 @@ struct EnvelopeSlices {
         REQUIRE_COND(verify_trace_parity(ref_trace, fl_trace,
                                          verify_csum ? "direct_file_verified" : "direct_file_fast", true),
                      "Direct file import trace parity check failed");
+    }
+
+    // Mixed sources, out-of-order offsets and an invalid sibling. A failed
+    // slice must not disturb valid items or change the result ordering.
+    for (bool verify : {true, false}) {
+        const auto path = opts.archive_dir / "batch.pack";
+        auto pack = archive_bytes;
+        pack.insert(pack.end(), archive_bytes.begin(), archive_bytes.end());
+        REQUIRE_COND(write_binary_file(path, luisa::span<const std::byte>{pack}),
+                     "Could not write batch test pack");
+        const auto name = path.string();
+        auto first = device.create_mesh(vb, tb, blas_opt);
+        auto invalid = device.create_mesh(vb, tb, blas_opt);
+        auto memory = device.create_mesh(vb, tb, blas_opt);
+        auto last = device.create_mesh(vb, tb, blas_opt);
+        const Mesh *meshes[] = {&first, &invalid, &memory, &last};
+        std::array<AccelArchiveBatchImportItem, 4u> batch{};
+        std::array<AccelArchiveResult, 4u> results{};
+        for (size_t i = 0u; i < batch.size(); ++i) {
+            auto &item = batch[i];
+            item.mesh_handle = meshes[i]->handle();
+            item.expected_desc = make_accel_archive_mesh_desc(*meshes[i], blas_opt, geom_hash);
+            item.geometry_binding = make_accel_archive_geometry_binding(*meshes[i]);
+            if (i == 2u) {
+                item.archive_bytes = archive_bytes;
+            } else {
+                item.file_path = name;
+                item.file_offset = i == 0u ? archive_bytes.size() : i == 1u ? pack.size() : 0u;
+                item.file_size = archive_bytes.size();
+            }
+        }
+        AccelArchiveImportOptions options{};
+        options.verify_payload_checksum = verify;
+        if (verify) {
+            // Simulate loading on a temporary compilation stream. Its
+            // staging slots must be reusable after that stream is gone.
+            auto loading = device.create_stream();
+            import_mesh_archive_batch(ext, loading, batch, options, results);
+            loading.synchronize();
+        } else {
+            import_mesh_archive_batch(ext, stream, batch, options, results);
+            stream.synchronize();
+        }
+        REQUIRE_COND(!results[1], "Truncated slice was accepted");
+        for (auto i : {0u, 2u, 3u}) {
+            REQUIRE_COND(static_cast<bool>(results[i]), results[i].message.c_str());
+            Accel batch_accel = device.create_accel();
+            const Mesh *one[] = {meshes[i]};
+            populate_tlas_from_descriptors(batch_accel, one, inst_descs);
+            stream << batch_accel.build() << synchronize();
+            auto actual = run_trace_suite(device, stream, batch_accel);
+            REQUIRE_COND(verify_trace_parity(ref_trace, actual, "batch", true),
+                         "Batch archive trace mismatch");
+        }
+        ext->invalidate_cached_file(name);
+        const uint64_t retiring[] = {first.handle(), memory.handle(), last.handle()};
+        ext->release_mesh_blas_batch(stream.handle(), retiring);
     }
 
     // Release temporary vb/tb on hardware backends and confirm restored BLAS still traces cleanly.

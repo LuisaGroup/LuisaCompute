@@ -65,7 +65,7 @@ if (LLVM_FOUND AND embree_FOUND)
             ../common/default_binary_io.cpp
     )
 
-    luisa_compute_add_backend(fallback SOURCES ${LUISA_FALLBACK_BACKEND_SOURCES})
+    luisa_compute_add_backend(fallback MODEL SCALAR_CPU SOURCES ${LUISA_FALLBACK_BACKEND_SOURCES})
 
     # The fallback JIT consumes this module through LLVM's C++ API. LLVM
     # bitcode is not stable across downstream distributions, even when their

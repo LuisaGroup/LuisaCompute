@@ -59,17 +59,16 @@ static void lower_phi_nodes_in_function(FunctionDefinition *def, Reg2MemInfo &in
 }
 
 static void lower_cross_block_uses_in_function(FunctionDefinition *def, Reg2MemInfo &info) noexcept {
-    // Compute dominator tree to avoid unnecessary alloca creation.
-    // We only need to lower values to allocas when the defining block
-    // does NOT dominate a cross-block use — otherwise SSA dominance
-    // guarantees the value is already available at the use site.
     // Cross-block repair queries ancestry only. Dominance frontiers are a
     // separate derived relation and have no observer in this operation.
-    auto dom_tree = compute_dom_tree(
-        static_cast<Function *>(def),
-        {.compute_dominance_frontiers = false});
-
-    luisa::vector<Instruction *> candidates;
+    //
+    // Stage 1 is a dominance-free pre-scan for the exact necessary condition
+    // of is_non_dominating_cross_block_use: an ordinary (non-PHI) user that
+    // lives in a different block than the definition. Most helper callables
+    // have no such use at all, and computing a dominator tree for them is pure
+    // overhead on the hottest repair path (early-return elimination runs it for
+    // every pointer-carrying callable).
+    luisa::vector<Instruction *> cross_block_candidates;
     def->traverse_instructions([&](Instruction *inst) noexcept {
         if (inst->is_terminator()) { return; }
         if (inst->type() == nullptr) { return; }
@@ -78,8 +77,31 @@ static void lower_cross_block_uses_in_function(FunctionDefinition *def, Reg2MemI
         if (inst->isa<PhiInst>()) { return; }
         auto def_block = inst->parent_block();
         if (def_block == nullptr) { return; }
+        for (auto use : inst->use_list()) {
+            auto u = use->user();
+            if (u == nullptr) { continue; }
+            auto u_val = static_cast<Value *>(u);
+            if (!u_val->isa<Instruction>()) { continue; }
+            auto user_inst = static_cast<Instruction *>(u_val);
+            if (user_inst->isa<PhiInst>()) { continue; }
+            auto use_block = user_inst->parent_block();
+            if (use_block == nullptr || use_block == def_block) { continue; }
+            cross_block_candidates.emplace_back(inst);
+            break;
+        }
+    });
+    if (cross_block_candidates.empty()) { return; }
+
+    // Stage 2 verifies dominance on the reduced candidate set only.
+    auto dom_tree = compute_dom_tree(
+        static_cast<Function *>(def),
+        {.compute_dominance_frontiers = false});
+
+    luisa::vector<Instruction *> candidates;
+    for (auto *inst : cross_block_candidates) {
+        auto def_block = inst->parent_block();
         // Skip instructions in unreachable blocks (not in dom tree)
-        if (!dom_tree.contains(def_block)) { return; }
+        if (def_block == nullptr || !dom_tree.contains(def_block)) { continue; }
         // Only consider this instruction as a candidate if it has at least
         // one cross-block use that is NOT dominated by the defining block.
         for (auto use : inst->use_list()) {
@@ -94,7 +116,7 @@ static void lower_cross_block_uses_in_function(FunctionDefinition *def, Reg2MemI
                 break;
             }
         }
-    });
+    }
     if (candidates.empty()) { return; }
     XIRBuilder b;
     auto entry_head = def->body_block()->instructions().head_sentinel();

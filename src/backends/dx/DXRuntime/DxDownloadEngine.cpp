@@ -5,9 +5,9 @@
 #include <Resource/Buffer.h>
 #include <Resource/TextureBase.h>
 #include <Resource/SparseTexture.h>
-#include <luisa/backends/ext/dstorage_cmd.h>
-#include <luisa/backends/ext/dstorage_ext.hpp>
-#include <luisa/backends/ext/dstorage_write_plan.h>
+#include <luisa/runtime/rhi/dstorage_command.h>
+#include <luisa/runtime/dstorage.h>
+#include <luisa/runtime/rhi/dstorage_write_plan.h>
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -234,7 +234,7 @@ struct DxdlFileRetain {
 
 /// Keeps a backend-owned host allocation alive until its host stage published.
 struct DxdlHostRetain {
-    DStorageExtImpl *ext{nullptr};
+    DxDStorageState *ext{nullptr};
     uint64_t handle{0u};
     ~DxdlHostRetain() noexcept {
         if (ext != nullptr) { ext->release_host_alloc(handle); }
@@ -254,6 +254,9 @@ struct DxdlOperation {
     DStorageFileImpl *file{nullptr};
     luisa::shared_ptr<DStorageFileControl> control;
     luisa::shared_ptr<DStorageAppendReceipt> receipt;
+    /// Shared with this append's file-growth entry. The publication sets it after
+    /// retiring queue accounting; only then may the receipt become observable.
+    luisa::shared_ptr<std::atomic_bool> accounting_retired;
     uint64_t cancellation_tag{0u};
     std::shared_ptr<DxdlFileRetain> file_retain;
     std::shared_ptr<DxdlHostRetain> host_retain;
@@ -663,7 +666,7 @@ luisa::string_view dx_download_option_error(
 struct DxDownloadEngine::Impl {
     Device *device{nullptr};
     DStorageCommandQueue *queue{nullptr};
-    DStorageExtImpl *ext{nullptr};
+    DxDStorageState *ext{nullptr};
     DxDownloadGeometry geometry{};
     bool page_aligned_io{false};
     bool valid{false};
@@ -871,7 +874,7 @@ mutable std::mutex error_mtx;
 
     struct Encoder;
 
-    Impl(Device *dev, DStorageCommandQueue *q, DStorageExtImpl *e,
+    Impl(Device *dev, DStorageCommandQueue *q, DxDStorageState *e,
          const DStorageStreamOption &option, const DStorageConfig &config) noexcept;
     ~Impl() noexcept;
 
@@ -1010,6 +1013,13 @@ mutable std::mutex error_mtx;
     /// Completion of one asynchronous file stage (worker thread).
     static void stage_job_done(DxFileJob *job, DxFileJob::Status status,
                                size_t bytes, uint32_t error) noexcept;
+    /// Retire the queue accounting of one record (idempotent).
+    ///
+    /// It runs *before* any public completion state of the record becomes
+    /// observable (its append receipt, its event value, its stream fence, its
+    /// callbacks), so `query_queue_status().pending_requests` can never still count
+    /// a request whose receipt/event already reports completion.
+    void retire_accounting(DxdlPublication &publication) noexcept;
     /// Publish the receipt/event/callback tail of one record (in stream order).
     void finalize(DxdlPublication &publication) noexcept;
     /// Publish the event value of `publication` on the event's host-only fence,
@@ -1018,7 +1028,7 @@ mutable std::mutex error_mtx;
     void complete(uint64_t frame) noexcept;
 
     [[nodiscard]] uint64_t execute(
-        vstd::span<const luisa::unique_ptr<Command>> commands,
+        const luisa::vector<luisa::compute::DStorageCommand> &commands,
         luisa::vector<luisa::move_only_function<void()>> &&funcs) noexcept;
 };
 
@@ -1028,7 +1038,7 @@ mutable std::mutex error_mtx;
 // ---------------------------------------------------------------------------
 
 DxDownloadEngine::Impl::Impl(
-    Device *dev, DStorageCommandQueue *q, DStorageExtImpl *e,
+    Device *dev, DStorageCommandQueue *q, DxDStorageState *e,
     const DStorageStreamOption &option, const DStorageConfig &config) noexcept
     : device{dev}, queue{q}, ext{e} {
     geometry = dx_download_resolve_geometry(option, config);
@@ -1741,13 +1751,13 @@ void DxDownloadEngine::Impl::configure_diagnostics() noexcept {
             kind = parsed;
         }
     }
-    auto value = std::strtoul(scan, nullptr, 10);
-    if (value == 0ul) {
+    auto value = static_cast<uint64_t>(std::strtoul(scan, nullptr, 10));
+    if (value == 0u) {
         // Zero means "no delay": a requested but empty delay is not an armed hook
         // and is therefore never counted as one.
         return;
     }
-    constexpr unsigned long max_delay_us = 60ul * 1000ul * 1000ul;
+    constexpr uint64_t max_delay_us = 60u * 1000u * 1000u;
     if (value > max_delay_us) {
         LUISA_WARNING("DirectX download: LUISA_DX_DSTORAGE_DELAY_US is clamped from "
                       "{} to {} microseconds.",
@@ -2670,6 +2680,23 @@ void DxDownloadEngine::Impl::publish_event_record(DxdlPublication &publication) 
     evt->publish_finished(publication.event_value);
 }
 
+void DxDownloadEngine::Impl::retire_accounting(DxdlPublication &publication) noexcept {
+    // Ordered host retirement watermark: monotonic, and updated for a failed
+    // record too (its requests leave the backlog exactly like a successful one).
+    // The counters are moved out first, so a second call (finalize after an early
+    // retirement, or `release_owned` after this) cannot subtract twice.
+    auto requests = std::exchange(publication.retire_requests, uint32_t{0u});
+    auto bytes = std::exchange(publication.retire_bytes, uint64_t{0u});
+    if (requests != 0u) {
+        dxdl_count_add(counters.host_retired_requests, requests);
+        pending_requests.fetch_sub(requests, std::memory_order_relaxed);
+    }
+    if (bytes != 0u) {
+        dxdl_count_add(counters.host_retired_bytes, bytes);
+        pending_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+}
+
 void DxDownloadEngine::Impl::finalize(DxdlPublication &publication) noexcept {
     // Everything the record owns -- the asynchronous jobs (and their embedded
     // OVERLAPPED records), the assembled payloads, the ring slots, the retained
@@ -2679,6 +2706,25 @@ void DxDownloadEngine::Impl::finalize(DxdlPublication &publication) noexcept {
     // ring were still full of this record's slots at that point, the re-entrant
     // submission would wait for a credit only this finalize could produce and the
     // stream would dead-lock.
+    // The record's completion token (its append receipt), its event value, its
+    // stream fence and its callbacks are published below.  Retire the queue
+    // accounting first, so none of them can ever be observable while
+    // `query_queue_status().pending_requests` still counts this request.
+    retire_accounting(publication);
+    // The receipts were held back by `DStorageFileImpl::complete_growth` (it runs on
+    // an I/O worker, i.e. before the accounting above); publishing them here keeps
+    // the token and the retired accounting coherent while the committed frontier
+    // itself already advanced at commit time.
+    // Mark every operation before publishing any receipt: one publication may
+    // contain several appends to one file, and its accounting covers all of them.
+    for (auto &op : publication.ops) {
+        if (op != nullptr && op->accounting_retired != nullptr) {
+            op->accounting_retired->store(true, std::memory_order_release);
+        }
+    }
+    for (auto &op : publication.ops) {
+        if (op != nullptr && op->file != nullptr) { op->file->publish_ready_receipts(); }
+    }
     auto release_owned = [this](DxdlPublication &p, bool recycle_slots) noexcept {
         // Assembled payloads of the record are freed together with its jobs: give
         // their live bytes back so the auxiliary-staging peak stays truthful.
@@ -2698,18 +2744,10 @@ void DxDownloadEngine::Impl::finalize(DxdlPublication &publication) noexcept {
         retire_slots(p, recycle_slots);
         p.resources.reset();
         p.ops.clear();
-        // Ordered host retirement watermark: monotonic, and updated for a failed
-        // record too (its requests leave the backlog exactly like a successful one).
-        dxdl_count_add(counters.host_retired_requests, p.retire_requests);
-        dxdl_count_add(counters.host_retired_bytes, p.retire_bytes);
-        if (p.retire_requests != 0u) {
-            pending_requests.fetch_sub(p.retire_requests, std::memory_order_relaxed);
-            p.retire_requests = 0u;
-        }
-        if (p.retire_bytes != 0u) {
-            pending_bytes.fetch_sub(p.retire_bytes, std::memory_order_relaxed);
-            p.retire_bytes = 0u;
-        }
+        // Idempotent: the accounting is normally already retired before the
+        // record's terminal state was published (see `retire_accounting`), and this
+        // covers the abandoned/failed-without-publication paths.
+        retire_accounting(p);
     };
     auto run_callbacks = [this](DxdlPublication &p) noexcept {
         // Ordered after the release above: a callback may re-enter the stream.
@@ -3510,7 +3548,7 @@ namespace {
 
 /// Resolve the destination range of one write into a CPU/file/readback target.
 [[nodiscard]] bool dxdl_resolve_destination(
-    DStorageExtImpl *ext,
+    DxDStorageState *ext,
     const DStorageWriteCommand::Destination &destination,
     DStorageFileImpl *&file, DxdlResolvedDestination &resolved,
     DStorageWriteDestinationState &state,
@@ -4342,8 +4380,10 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
             return false;
         }
         (void)append->receipt->set_reserved(reservation.offset_bytes);
+        auto accounting_retired = luisa::make_shared<std::atomic_bool>(false);
         auto sequence = file->begin_growth(reservation.frontier_after,
-                                           append->control, append->receipt);
+                                           append->control, append->receipt,
+                                           accounting_retired);
         if (sequence == DStorageFileImpl::invalid_growth_sequence) {
             file->report_growth_failure();
             (void)append->receipt->set_failed();
@@ -4356,6 +4396,7 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
         op->file = file;
         op->control = append->control;
         op->receipt = append->receipt;
+        op->accounting_retired = std::move(accounting_retired);
         op->cancellation_tag = cancellation_tag;
         batch.ops.emplace_back(op);
         op->file_retain = file_token;
@@ -4384,6 +4425,7 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
     size_t zero_offset = 0u;
     size_t zero_size = 0u;
     uint64_t growth_sequence = dxdl_no_sequence;
+    luisa::shared_ptr<std::atomic_bool> growth_accounting_retired;
     if (plan.grows) {
         auto append = luisa::get_if<DStorageWriteCommand::AppendFileDestination>(&destination);
         auto reservation = append != nullptr
@@ -4392,7 +4434,7 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
                                                              plan.data_size_bytes);
         if (!reservation.ok()) {
             if (receipt != nullptr) { (void)receipt->set_failed(); }
-            auto code = reservation.status == DStorageFileControl::Reservation::ResultCode::GrowthFailed
+            auto code = reservation.status == DStorageFileControl::Reservation::Status::GrowthFailed
                             ? DStorageErrorCode::IoError
                             : DStorageErrorCode::OutOfRange;
             impl.fail_request(code, static_cast<int64_t>(reservation.status),
@@ -4416,7 +4458,9 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
                               "request is rejected.");
             return false;
         }
-        growth_sequence = file->begin_growth(frontier, control, receipt);
+        growth_accounting_retired = luisa::make_shared<std::atomic_bool>(false);
+        growth_sequence = file->begin_growth(frontier, control, receipt,
+                                             growth_accounting_retired);
         if (growth_sequence == DStorageFileImpl::invalid_growth_sequence) {
             // The receipt is already `Reserved` at this point: it has to reach a
             // terminal state, or a caller polling it would wait forever.
@@ -4464,6 +4508,7 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
     op->file = file;
     op->control = control;
     op->receipt = receipt;
+    op->accounting_retired = std::move(growth_accounting_retired);
     op->cancellation_tag = cancellation_tag;
     batch.ops.emplace_back(op);
     op->file_retain = file_token;
@@ -4546,7 +4591,7 @@ bool DxDownloadEngine::Impl::Encoder::encode_write(
 // ---------------------------------------------------------------------------
 
 uint64_t DxDownloadEngine::Impl::execute(
-    vstd::span<const luisa::unique_ptr<Command>> commands,
+    const luisa::vector<luisa::compute::DStorageCommand> &commands,
     luisa::vector<luisa::move_only_function<void()>> &&funcs) noexcept {
     // Only the encoder lock is timed (two clock reads per *submission*, never per
     // byte or per record): it is the one lock a submitter waits on in a steady
@@ -4563,37 +4608,33 @@ uint64_t DxDownloadEngine::Impl::execute(
         std::lock_guard rule_lock{error_mtx};
         for (auto &&rule : cancel_rules) { encoder.cancel_rules.emplace_back(rule); }
     }
-    for (auto &&command : commands) {
-        if (command->tag() != Command::Tag::ECustomCommand) [[unlikely]] {
-            LUISA_ERROR_WITH_LOCATION(
-                "Only DStorage commands are allowed in a DirectStorage stream.");
-        }
-        auto uuid = static_cast<CustomCommand const *>(command.get())->custom_cmd_uuid();
-        if (uuid == static_cast<int>(CustomCommandUUID::DSTORAGE_WRITE)) {
-            auto *write = static_cast<DStorageWriteCommand const *>(command.get());
-            (void)encoder.encode_write(write->source(), write->destination(),
-                                       write->texture_download_mode(),
-                                       write->flush_on_completion(),
-                                       write->cancellation_tag());
-        } else if (uuid == static_cast<int>(CustomCommandUUID::DSTORAGE_WRITE_BATCH)) {
-            auto *batch = static_cast<DStorageWriteBatchCommand const *>(command.get());
-            auto flush = batch->flush_on_completion();
-            for (auto &&desc : batch->requests()) {
-                (void)encoder.encode_write(
-                    desc.source, desc.destination, desc.texture_download_mode,
-                    flush || desc.flush_on_completion(),
-                    batch->cancellation_tag());
-            }
-        } else if (uuid == static_cast<int>(CustomCommandUUID::DSTORAGE_READ) ||
-                   uuid == static_cast<int>(CustomCommandUUID::DSTORAGE_READ_BATCH)) {
-            // A Download stream never accepts a read: the directions have separate
-            // native queues and there is no mixed-direction contract.
-            fail_request(DStorageErrorCode::Unsupported, 0, 0u,
-                         "A DStorage read command cannot be submitted to a Download "
-                         "stream; create a separate Upload stream.");
-        } else {
-            LUISA_ERROR_WITH_LOCATION(
-                "Only DStorage commands are allowed in this stream.");
+    for (auto const &command : commands) {
+        switch (luisa::compute::dstorage_command_kind(command)) {
+            case luisa::compute::DStorageCommandKind::Write: {
+                auto const &write = luisa::get<luisa::compute::DStorageWriteCommand>(command);
+                (void)encoder.encode_write(write.source(), write.destination(),
+                                           write.texture_download_mode(),
+                                           write.flush_on_completion(),
+                                           write.cancellation_tag());
+            } break;
+            case luisa::compute::DStorageCommandKind::WriteBatch: {
+                auto const &batch = luisa::get<luisa::compute::DStorageWriteBatchCommand>(command);
+                auto flush = batch.flush_on_completion();
+                for (auto &&desc : batch.requests()) {
+                    (void)encoder.encode_write(
+                        desc.source, desc.destination, desc.texture_download_mode,
+                        flush || desc.flush_on_completion(),
+                        batch.cancellation_tag());
+                }
+            } break;
+            case luisa::compute::DStorageCommandKind::Read:
+            case luisa::compute::DStorageCommandKind::ReadBatch:
+                // A Download stream never accepts a read: the directions have separate
+                // native queues and there is no mixed-direction contract.
+                fail_request(DStorageErrorCode::Unsupported, 0, 0u,
+                             "A DStorage read command cannot be submitted to a Download "
+                             "stream; create a separate Upload stream.");
+                break;
         }
     }
     dxdl_count_add(counters.commands, static_cast<uint64_t>(commands.size()));
@@ -4672,7 +4713,7 @@ void DxDownloadEngine::Impl::complete(uint64_t frame) noexcept {
 // ---------------------------------------------------------------------------
 
 DxDownloadEngine::DxDownloadEngine(
-    Device *device, DStorageCommandQueue *queue, DStorageExtImpl *ext,
+    Device *device, DStorageCommandQueue *queue, DxDStorageState *ext,
     const DStorageStreamOption &option, const DStorageConfig &config) noexcept
     : _impl{luisa::make_unique<Impl>(device, queue, ext, option, config)} {}
 
@@ -4822,7 +4863,7 @@ void DxDownloadEngine::publish_event(const DxDownloadEventPublication &publicati
 }
 
 uint64_t DxDownloadEngine::execute(
-    vstd::span<const luisa::unique_ptr<Command>> commands,
+    const luisa::vector<luisa::compute::DStorageCommand> &commands,
     luisa::vector<luisa::move_only_function<void()>> &&funcs) noexcept {
     return _impl->execute(commands, std::move(funcs));
 }

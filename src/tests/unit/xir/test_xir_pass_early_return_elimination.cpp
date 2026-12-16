@@ -4,10 +4,13 @@
 #include <luisa/xir/builder.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/instructions/alloca.h>
+#include <luisa/xir/instructions/arithmetic.h>
 #include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/instructions/if.h>
+#include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/instructions/return.h>
+#include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/switch.h>
 #include <luisa/xir/metadata/comment.h>
 #include <luisa/xir/metadata/location.h>
@@ -15,6 +18,7 @@
 #include <luisa/xir/module.h>
 #include <luisa/xir/undefined.h>
 #include <luisa/xir/passes/early_return_elimination.h>
+#include <luisa/xir/passes/reg2mem.h>
 #include <luisa/xir/verifier.h>
 
 using namespace luisa;
@@ -479,6 +483,133 @@ void reg_early_return_elimination() {
                 expect(inner->merge_block() == body);
             }
         }
+    };
+
+    "early_return_repairs_previously_dominating_sibling_arm_rvalue"_test = [] {
+        // Before elimination, the early-return arm has no edge to the merge, so
+        // the sibling arm is the sole predecessor of the merge and an rvalue
+        // defined there is valid SSA. Eliminating the early return adds the
+        // missing edge and destroys that dominance, so the cross-block repair
+        // must spill the value.
+        Module m;
+        auto *kernel = m.create_kernel();
+        auto *body = kernel->create_body_block();
+        auto *condition =
+            kernel->create_value_argument(Type::of<bool>());
+        auto *one = m.create_constant_one(Type::of<int>());
+        auto *two = m.create_constant_one(Type::of<int>());
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *slot = b.alloca_local(Type::of<int>());
+        auto *if_inst = b.if_(condition);
+        auto *early = if_inst->create_true_block();
+        auto *sibling = if_inst->create_false_block();
+        auto *merge = if_inst->create_merge_block();
+        b.set_insertion_point(early);
+        b.return_void();
+        b.set_insertion_point(sibling);
+        auto *sum = b.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {one, two});
+        b.br(merge);
+        b.set_insertion_point(merge);
+        b.store(slot, sum);
+        b.return_void();
+        expect(xir_verify_module(&m).succeeded());
+
+        auto info =
+            early_return_elimination_pass_run_on_function(kernel);
+        expect(info.removed_return_count == 1u);
+        expect(xir_verify_module(&m).succeeded());
+        auto audit = audit_reg2mem_spills_on_function(kernel);
+        expect(audit.remaining_cross_block_spill_count >= 1u)
+            << "a cross-block rvalue that lost dominance must be spilled";
+    };
+
+    "early_return_batched_merge_targets_multiple_chain_segments"_test = [] {
+        // Two sequential selections form a three-block merge chain. Each early
+        // return must resolve to its own nearest enclosing chain merge, so both
+        // chain segments below the first one get conditionalized.
+        Module m;
+        auto *kernel = m.create_kernel();
+        auto *body = kernel->create_body_block();
+        auto *condition =
+            kernel->create_value_argument(Type::of<bool>());
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *first_if = b.if_(condition);
+        auto *first_true = first_if->create_true_block();
+        auto *first_false = first_if->create_false_block();
+        auto *first_merge = first_if->create_merge_block();
+        b.set_insertion_point(first_true);
+        b.return_void();
+        b.set_insertion_point(first_false);
+        b.br(first_merge);
+
+        b.set_insertion_point(first_merge);
+        auto *second_if = b.if_(condition);
+        auto *second_true = second_if->create_true_block();
+        auto *second_false = second_if->create_false_block();
+        auto *second_merge = second_if->create_merge_block();
+        b.set_insertion_point(second_true);
+        b.return_void();
+        b.set_insertion_point(second_false);
+        b.br(second_merge);
+        b.set_insertion_point(second_merge);
+        b.return_void();
+        expect(xir_verify_module(&m).succeeded());
+
+        auto info =
+            early_return_elimination_pass_run_on_function(kernel);
+        expect(info.removed_return_count == 2u);
+        auto *def = kernel->definition();
+        expect(count_terminator_kind(
+                   def, DerivedInstructionTag::RETURN) == 1u);
+        // Each conditionalized chain block becomes a flag-guarded selection.
+        auto flag_guarded_selections = size_t{0u};
+        def->traverse_basic_blocks([&](BasicBlock *bb) noexcept {
+            if (!bb->is_terminated()) { return; }
+            auto *term = bb->terminator();
+            if (!term->isa<IfInst>()) { return; }
+            auto *guard = static_cast<IfInst *>(term)->condition();
+            if (guard != nullptr && guard->isa<LoadInst>()) {
+                ++flag_guarded_selections;
+            }
+        });
+        expect(flag_guarded_selections == 2u)
+            << "both chain segments must be conditionalized; got "
+            << flag_guarded_selections;
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "early_return_without_cross_block_rvalue_uses_produces_no_spills"_test = [] {
+        // The dominance-free pre-scan must still run the exact repair when a
+        // cross-block use exists, and must not invent spills when none does.
+        Module m;
+        auto *kernel = m.create_kernel();
+        auto *body = kernel->create_body_block();
+        auto *condition =
+            kernel->create_value_argument(Type::of<bool>());
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *if_inst = b.if_(condition);
+        auto *early = if_inst->create_true_block();
+        auto *sibling = if_inst->create_false_block();
+        auto *merge = if_inst->create_merge_block();
+        b.set_insertion_point(early);
+        b.return_void();
+        b.set_insertion_point(sibling);
+        b.br(merge);
+        b.set_insertion_point(merge);
+        b.return_void();
+        expect(xir_verify_module(&m).succeeded());
+
+        auto info =
+            early_return_elimination_pass_run_on_function(kernel);
+        expect(info.removed_return_count == 1u);
+        expect(xir_verify_module(&m).succeeded());
+        auto audit = audit_reg2mem_spills_on_function(kernel);
+        expect(audit.remaining_cross_block_spill_count == 0u);
+        expect(audit.remaining_invalid_spill_count == 0u);
     };
 }
 

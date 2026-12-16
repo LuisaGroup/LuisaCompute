@@ -1,4 +1,4 @@
-import("net.http")
+﻿import("net.http")
 import("utils.archive")
 import("lib.detect.find_file")
 import("core.project.config")
@@ -144,14 +144,18 @@ function on_install_sdk(target, rule_name)
     if type(libnames) == "string" or (type(libnames) == "table" and type(libnames["name"]) == "string") then
         libnames = {libnames}
     end
+    -- An empty SDK list is the *native* XIR profile: no download, no extracted SDK
+    -- directory and no job graph.  The check is deliberately the first statement, so
+    -- an accidental direct invocation cannot create `SDKs/` or touch the network
+    -- either.
+    if not libnames or #libnames == 0 then
+        return
+    end
     local sdks = sdks()
     local _sdk_dir = sdk_dir(custom_sdk_dir)
     os.mkdir(_sdk_dir)
     import("async.jobgraph")
     import("async.runjobs")
-    if #libnames == 0 then
-        return
-    end
     local jobs = jobgraph.new()
     local job_count = 0
     for _, lib in ipairs(libnames) do
@@ -241,9 +245,10 @@ function on_install_sdk(target, rule_name)
                 print("Package " .. sdk_name .. " hash mismatch, extracting.")
                 unzip()
             end
-            -- Allowlist mode (`file_allowlist`, plan 08 §2): a strict XIR build
-            -- deploys only the named runtime redistributables of an SDK, never a
-            -- source compiler (`dxcompiler.dll`, `dxil.dll`, `libdxcompiler.so`).
+            -- Allowlist mode (`file_allowlist`): a configuration that requests an
+            -- SDK deploys only the files its own allowlist names, so the legacy DX
+            -- route can ship DXC while nothing else of an archive is extracted into
+            -- the runtime output.
             local file_allowlist
             if type(lib) == "table" then
                 file_allowlist = lib["file_allowlist"]

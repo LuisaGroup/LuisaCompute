@@ -1,4 +1,4 @@
-includes("common")
+﻿includes("common")
 target("lc_backend_sdk")
 do
     set_kind("phony")
@@ -10,15 +10,15 @@ do
     local libnames = {}
     -- Per-SDK deployment allowlist, keyed by the SDK name used in `libnames`.
     local file_allowlists = {}
-    if os.host() == "windows" and has_config("lc_dx_backend") then
+    -- The DX SDK archive exists *only* for the legacy non-XIR HLSL route, which
+    -- links `lc-hlsl-codegen` and therefore needs DXC.  A strict XIR build compiles
+    -- every shader with the native XIR -> DXIL compiler, so it requests no DX SDK at
+    -- all: no download, no extracted directory and no rule invocation.  The
+    -- deployment allowlist carries the two DXC files only; a DirectStorage payload
+    -- is never fetched or deployed by any configuration.
+    if not strict_xir and os.host() == "windows" and has_config("lc_dx_backend") then
         table.insert(libnames, 'dx_sdk')
-        if strict_xir then
-            -- `dstorage.dll` / `dstoragecore.dll` are the DirectStorage runtime
-            -- libraries the DX backend loads; they are not compilers. The DXC
-            -- entries of the same archive (`dxcompiler.dll`, `dxil.dll`) are
-            -- never deployed by an XIR build.
-            file_allowlists.dx_sdk = {'dstorage.dll', 'dstoragecore.dll'}
-        end
+        file_allowlists.dx_sdk = {'dxcompiler.dll', 'dxil.dll'}
     end
     -- `vk_sdk` is the Linux DXC runtime (`libdxcompiler.so`) of the legacy
     -- Vulkan HLSL compatibility route. It has no consumer in an XIR build, so it

@@ -139,6 +139,10 @@ bool Function::requires_printing() const noexcept {
     return _builder->requires_printing();
 }
 
+bool Function::requires_cpu_custom_op() const noexcept {
+    return _builder->requires_cpu_custom_op();
+}
+
 bool Function::requires_noinline() const noexcept {
     return _builder->requires_noinline();
 }

@@ -41,6 +41,7 @@
 // The binding metadata is target-neutral: it lives in `common/shader_abi`,
 // not in the legacy HLSL codegen module.
 #include "../common/shader_abi/shader_property.h"
+#include "../common/shader_cost/shader_cost_types.h"
 #ifndef LC_NO_HLSL_BUILTIN
 namespace lc::hlsl {
 class ShaderCompiler;
@@ -101,6 +102,9 @@ struct PreparedComputeShader {
     // Pre-P1.3 per-shader PSO blob name to fold into the device cache (cache-hit
     // path, plan P1.3). Empty means "no legacy seed".
     luisa::string pso_seed_name;
+
+    // ---- cost-model report (only when ShaderOption::stats_file_path non-empty)
+    luisa::optional<lc::cost::KernelStatsReport> cost_report;
 
     // ---- serial fallback payload ---------------------------------------------
     bool fallback_requires_sampler_anisotropy{false};

@@ -62,7 +62,7 @@ constexpr auto k_bindless_texture_mask = 0x0fffffffu;
 
 // One `i32`/`f32` lane of a *vector* value (`insertelement`-built values are
 // taken apart with `extractelement`).
-[[nodiscard]] luisa::dxil::ValueId vector_lane_of(luisa::dxil::Builder &builder,
+[[nodiscard]] luisa::dxil::ValueId bindless_vector_lane_of(luisa::dxil::Builder &builder,
                                                  luisa::dxil::ValueId value,
                                                  const Type *type, uint32_t lane) noexcept {
     if (!value) { return {}; }
@@ -73,7 +73,7 @@ constexpr auto k_bindless_texture_mask = 0x0fffffffu;
 
 // One lane of a DXIL aggregate result (`%dx.types.ResRet.*`,
 // `%dx.types.Dimensions`): `extractvalue` by constant index.
-[[nodiscard]] luisa::dxil::ValueId struct_lane_of(luisa::dxil::Builder &builder,
+[[nodiscard]] luisa::dxil::ValueId bindless_struct_lane_of(luisa::dxil::Builder &builder,
                                                  luisa::dxil::ValueId value,
                                                  uint32_t lane) noexcept {
     if (!value) { return {}; }
@@ -384,7 +384,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_bindless_read(const xir::Instructi
             std::array<luisa::dxil::ValueId, 3u> coordinates{};
             auto dimensions = is_2d ? 2u : 3u;
             for (auto i = 0u; i < dimensions; ++i) {
-                auto lane = vector_lane_of(_builder, coord, coord_type, i);
+                auto lane = bindless_vector_lane_of(_builder, coord, coord_type, i);
                 if (!lane) {
                     add_error_at(instruction, "failed to select a coordinate lane");
                     return {};
@@ -419,7 +419,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_bindless_read(const xir::Instructi
             luisa::vector<luisa::dxil::ValueId> lanes;
             lanes.reserve(4u);
             for (auto i = 0u; i < 4u; ++i) {
-                auto lane = struct_lane_of(_builder, loaded, i);
+                auto lane = bindless_struct_lane_of(_builder, loaded, i);
                 if (!lane) {
                     add_error_at(instruction, "failed to extract a bindless texture lane");
                     return {};
@@ -526,7 +526,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_bindless_query(const xir::Instruct
                 add_error_at(instruction, "failed to query the bindless buffer dimensions");
                 return {};
             }
-            auto byte_size = struct_lane_of(_builder, dimensions, 0u);
+            auto byte_size = bindless_struct_lane_of(_builder, dimensions, 0u);
             if (!byte_size) {
                 add_error_at(instruction, "failed to extract the bindless buffer size");
                 return {};
@@ -606,7 +606,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_bindless_query(const xir::Instruct
             luisa::vector<luisa::dxil::ValueId> lanes;
             lanes.reserve(result_type->dimension());
             for (auto i = 0u; i < result_type->dimension(); ++i) {
-                auto lane = struct_lane_of(_builder, dimensions, i);
+                auto lane = bindless_struct_lane_of(_builder, dimensions, i);
                 if (!lane) {
                     add_error_at(instruction, "failed to extract a bindless dimension lane");
                     return {};

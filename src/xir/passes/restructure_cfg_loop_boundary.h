@@ -34,6 +34,10 @@ struct LoopContinueRewrite {
 struct LoopContinueBatchStats {
     size_t region_block_visit_count{0u};
     size_t region_edge_visit_count{0u};
+    // Dominator-tree nodes visited by the single lexical-scope walk that
+    // resolves the nearest active break/continue scope of every reachable
+    // block. This is executed once per analysis, never once per loop site.
+    size_t scope_dom_visit_count{0u};
 };
 
 // Plans every loop-continue normalization query against one immutable CFG and

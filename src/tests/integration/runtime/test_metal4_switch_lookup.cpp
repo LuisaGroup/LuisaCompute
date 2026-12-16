@@ -52,6 +52,7 @@ int main(int argc, char *argv[]) {
                 stream << shader(output, bias).dispatch(count);
             }
             stream << output.copy_to(luisa::span{actual}) << synchronize();
+
             for (uint i = 0u; i < count; i++) {
                 auto index = (i + bias) % 20u;
                 expect(actual[i] == (index < values.size() ? values[index] : default_value))

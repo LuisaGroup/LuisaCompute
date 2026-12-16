@@ -1,11 +1,13 @@
 #include "entry.h"
 #include "atomic_target_contract.h"
+#include "cost_model.h"
 #include "dialect.h"
 #include "dump.h"
 #include "optimizer.h"
 #include "texture_sampling.h"
 #include "utils.h"
 #include "../../backend_print_code.h"
+#include "../../shader_cost/cost_report_serializer.h"
 #include "../../env_flag.h"
 #include <SPIRV/disassemble.h>
 #include <luisa/core/clock.h>
@@ -339,30 +341,68 @@ SpirvCodegenEntry::_collect_kernel_argument_roles(
 
 SpirvResult SpirvCodegenEntry::compile_spirv(
     Function kernel, const ShaderOption &opt,
-    SpirvTargetFeatures target_features) {
+    SpirvTargetFeatures target_features,
+    bool write_stats_file) {
     auto profile = profile_native_spirv();
     if (profile) {
         LUISA_INFO(
             "Vulkan native AST-to-XIR begin for kernel '{}'",
             kernel.name());
     }
+    const bool collect_stats = !opt.stats_file_path.empty();
+    lc::cost::KernelStatsReport xir_stats;
     // compile_spirv_xir immediately runs validate_spirv_xir_codegen_dialect on
     // this module; skip the duplicate handoff validation inside AST-to-XIR.
     auto xir_module = luisa::compute::spirv::luisa_spirv_backend_translate_ast_to_xir(
-        kernel, opt, /*validate_handoff=*/false);
+        kernel, opt, /*validate_handoff=*/false,
+        collect_stats ? &xir_stats : nullptr,
+        target_features.profile);
     if (profile) {
         LUISA_INFO(
             "Vulkan native AST-to-XIR finished for kernel '{}'",
             kernel.name());
     }
-    return compile_spirv_xir(
-        kernel, xir_module.get(), opt, target_features);
+    auto result = compile_spirv_xir(
+        kernel, xir_module.get(), opt, target_features,
+        /*write_stats_file=*/false);
+    if (collect_stats && result.cost_report.has_value()) {
+        luisa::vector<lc::cost::StageCostReport> stages;
+        stages.reserve(xir_stats.stages.size() +
+                       result.cost_report->stages.size());
+        for (auto &stage : xir_stats.stages) {
+            stages.emplace_back(std::move(stage));
+        }
+        for (auto &stage : result.cost_report->stages) {
+            stages.emplace_back(std::move(stage));
+        }
+        result.cost_report->stages = std::move(stages);
+        result.cost_report->pass_trace = std::move(xir_stats.pass_trace);
+        if (write_stats_file) {
+            static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+                *result.cost_report, opt.stats_file_path));
+        }
+    }
+    return result;
 }
 
 SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     Function kernel, const xir::Module *xir_module,
     const ShaderOption &opt,
-    SpirvTargetFeatures target_features) {
+    SpirvTargetFeatures target_features,
+    bool write_stats_file) {
+    const bool collect_stats = !opt.stats_file_path.empty();
+    const auto cost_profile = target_features.profile;
+    lc::cost::KernelStatsReport cost_report;
+    if (collect_stats) {
+        cost_report.kernel_name = kernel.name();
+        cost_report.kernel_hash = kernel.hash();
+        cost_report.block_size = kernel.block_size();
+        cost_report.backend = "spirv";
+        cost_report.target_desc = "vulkan_1_2";
+        cost_report.enable_fast_math = opt.enable_fast_math;
+        cost_report.enable_debug_info = opt.enable_debug_info;
+        cost_report.profile = cost_profile;
+    }
     auto profile = profile_native_spirv();
     Clock phase_clock;
     auto report_phase = [&](const char *phase) noexcept {
@@ -574,8 +614,26 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
                              kernel.name(), kernel.hash());
         report_phase("pre-optimization validation");
     }
+    if (collect_stats) {
+        SpirvCostAnalyzeOptions cost_options{};
+        cost_options.profile = cost_profile;
+        cost_options.enable_fast_math = opt.enable_fast_math;
+        cost_options.stage_name = "spirv_pre_opt";
+        cost_report.stages.emplace_back(analyze_spirv_cost(
+            luisa::span<const uint32_t>{words.data(), words.size()},
+            cost_options));
+    }
     auto optimizer_report = optimize_spirv(
         words, std::move(optimizer_options));
+    if (collect_stats) {
+        SpirvCostAnalyzeOptions cost_options{};
+        cost_options.profile = cost_profile;
+        cost_options.enable_fast_math = opt.enable_fast_math;
+        cost_options.stage_name = "spirv_post_opt";
+        cost_report.stages.emplace_back(analyze_spirv_cost(
+            luisa::span<const uint32_t>{words.data(), words.size()},
+            cost_options));
+    }
     report_phase("SPIR-V optimization");
     if (!optimizer_report.attempted) {
         LUISA_INFO("SPIR-V optimization skipped (preset={})",
@@ -657,7 +715,7 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     auto use_buffer = codegen._use_buffer_bindless;
     auto constant_ubo_data = std::move(codegen._constant_ubo_data);
     auto required_target_features = codegen._required_target_features;
-    return SpirvResult{
+    SpirvResult result{
         .spv_bin = std::move(words),
         .properties = std::move(props),
         .argument_usages = std::move(argument_usages),
@@ -668,5 +726,13 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
         .useTex2DBindless = use_tex2d,
         .useTex3DBindless = use_tex3d,
         .useBufferBindless = use_buffer};
+    if (collect_stats) {
+        result.cost_report = std::move(cost_report);
+        if (write_stats_file) {
+            static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+                *result.cost_report, opt.stats_file_path));
+        }
+    }
+    return result;
 }
 }// namespace lc::spirv

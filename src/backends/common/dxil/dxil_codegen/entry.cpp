@@ -9,6 +9,9 @@
 #include <luisa/xir/module.h>
 
 #include "../../dump_artifact.h"
+#include "../../shader_cost/cost_report_serializer.h"
+#include "../../shader_cost/opcode_cost_table.h"
+#include "../../shader_cost/xir_cost_bridge.h"
 
 #include "dialect.h"
 #include "dump_dxil.h"
@@ -102,6 +105,132 @@ find_xir_kernel(const luisa::compute::xir::Module *module) noexcept {
     return nullptr;
 }
 
+[[nodiscard]] luisa::string_view shader_model_kind_prefix(luisa::dxil::ShaderKind kind) noexcept {
+    switch (kind) {
+        case luisa::dxil::ShaderKind::Compute: return "cs";
+        case luisa::dxil::ShaderKind::Vertex: return "vs";
+        case luisa::dxil::ShaderKind::Pixel: return "ps";
+        case luisa::dxil::ShaderKind::Geometry: return "gs";
+        case luisa::dxil::ShaderKind::Hull: return "hs";
+        case luisa::dxil::ShaderKind::Domain: return "ds";
+        case luisa::dxil::ShaderKind::Mesh: return "ms";
+        case luisa::dxil::ShaderKind::Amplification: return "as";
+        case luisa::dxil::ShaderKind::Library: return "lib";
+        case luisa::dxil::ShaderKind::Node: return "node";
+        default: return "cs";
+    }
+}
+
+[[nodiscard]] luisa::string shader_model_desc(const luisa::dxil::ShaderModel &model) noexcept {
+    return luisa::format("{}_{}_{}", shader_model_kind_prefix(model.kind), model.major, model.minor);
+}
+
+[[nodiscard]] lc::cost::StageCostReport map_dxil_cost_to_stage_report(
+    luisa::string_view stage_name,
+    const luisa::dxil::DxilCostMetrics &m,
+    lc::cost::TargetArchProfile profile) noexcept {
+    lc::cost::StageCostReport stage;
+    stage.stage = luisa::string{stage_name};
+    stage.total_instructions = m.total_instructions;
+    stage.total_basic_blocks = m.total_basic_blocks;
+    stage.binary_bytes = m.binary_bytes;
+    auto weights = lc::cost::cost_table_for_profile(profile);
+    for (uint32_t i = 0u; i < lc::cost::kAluOpClassCount && i < luisa::dxil::kDxilOpClassCount; ++i) {
+        const auto &c = m.alu_ops[i];
+        lc::cost::record_alu_op_counts(stage.alu, weights,
+                                       static_cast<lc::cost::AluOpClass>(i),
+                                       c.static_ops, c.dynamic_ops,
+                                       c.uniform_ops, c.divergent_ops);
+    }
+    stage.alu.critical_path_cycles = m.critical_path_static_ops * weights.fp32_simple;
+    stage.mem_ctrl.global_loads = m.global_loads;
+    stage.mem_ctrl.global_stores = m.global_stores;
+    stage.mem_ctrl.shared_loads = m.shared_loads;
+    stage.mem_ctrl.shared_stores = m.shared_stores;
+    stage.mem_ctrl.local_alloca_loads = m.local_alloca_loads;
+    stage.mem_ctrl.local_alloca_stores = m.local_alloca_stores;
+    stage.mem_ctrl.texture_ops = m.texture_ops;
+    stage.mem_ctrl.atomic_ops = m.atomic_ops;
+    stage.mem_ctrl.ray_query_ops = m.ray_query_ops;
+    stage.mem_ctrl.barriers = m.barriers;
+    stage.mem_ctrl.wave_ops = m.wave_ops;
+    stage.mem_ctrl.conditional_branches = m.conditional_branches;
+    stage.mem_ctrl.non_inlined_calls = m.non_inlined_calls;
+    stage.mem_ctrl.aligned_16_mem_ops = m.aligned_16_mem_ops;
+    stage.mem_ctrl.dynamic_global_loads = m.dynamic_global_loads;
+    stage.mem_ctrl.dynamic_global_stores = m.dynamic_global_stores;
+    stage.mem_ctrl.dynamic_shared_loads = m.dynamic_shared_loads;
+    stage.mem_ctrl.dynamic_shared_stores = m.dynamic_shared_stores;
+    stage.mem_ctrl.dynamic_local_alloca_loads = m.dynamic_local_alloca_loads;
+    stage.mem_ctrl.dynamic_local_alloca_stores = m.dynamic_local_alloca_stores;
+    stage.mem_ctrl.dynamic_texture_ops = m.dynamic_texture_ops;
+    stage.mem_ctrl.dynamic_atomic_ops = m.dynamic_atomic_ops;
+    stage.mem_ctrl.dynamic_ray_query_ops = m.dynamic_ray_query_ops;
+    stage.mem_ctrl.dynamic_barriers = m.dynamic_barriers;
+    stage.mem_ctrl.dynamic_wave_ops = m.dynamic_wave_ops;
+    stage.mem_ctrl.dynamic_conditional_branches = m.dynamic_conditional_branches;
+    stage.mem_ctrl.global_load_bytes = m.global_load_bytes;
+    stage.mem_ctrl.global_store_bytes = m.global_store_bytes;
+    stage.mem_ctrl.shared_load_bytes = m.shared_load_bytes;
+    stage.mem_ctrl.shared_store_bytes = m.shared_store_bytes;
+    stage.mem_ctrl.local_alloca_load_bytes = m.local_alloca_load_bytes;
+    stage.mem_ctrl.local_alloca_store_bytes = m.local_alloca_store_bytes;
+    stage.mem_ctrl.dynamic_global_load_bytes = m.dynamic_global_load_bytes;
+    stage.mem_ctrl.dynamic_global_store_bytes = m.dynamic_global_store_bytes;
+    stage.mem_ctrl.dynamic_shared_load_bytes = m.dynamic_shared_load_bytes;
+    stage.mem_ctrl.dynamic_shared_store_bytes = m.dynamic_shared_store_bytes;
+    stage.mem_ctrl.dynamic_local_alloca_load_bytes = m.dynamic_local_alloca_load_bytes;
+    stage.mem_ctrl.dynamic_local_alloca_store_bytes = m.dynamic_local_alloca_store_bytes;
+    stage.pressure.peak_live_regs_32b = m.peak_live_regs_32b;
+    stage.pressure.peak_loop_live_regs_32b = m.peak_loop_live_regs_32b;
+    stage.pressure.max_loop_carried_phis_32b = m.max_loop_carried_phis_32b;
+    stage.pressure.local_alloca_bytes = m.local_alloca_bytes;
+    stage.pressure.dynamic_local_array_accesses = m.dynamic_local_array_accesses;
+    stage.defects.uncontracted_fma_candidates = m.uncontracted_fma_candidates;
+    stage.defects.redundant_cast_roundtrips = m.redundant_cast_roundtrips;
+    stage.defects.unfolded_bitfield_decodes = m.unfolded_bitfield_decodes;
+    stage.defects.constant_foldable_ops = m.constant_foldable_ops;
+    stage.defects.dead_pure_instructions = m.dead_pure_instructions;
+    stage.defects.same_block_cse_duplicates = m.same_block_cse_duplicates;
+    stage.defects.fp_div_by_constant = m.fp_div_by_constant;
+    stage.defects.int_div_mod_by_constant = m.int_div_mod_by_constant;
+    stage.defects.loop_invariant_pure_ops = m.loop_invariant_pure_ops;
+    stage.defects.unpromoted_scalar_allocas = m.unpromoted_scalar_allocas;
+    stage.defects.unintended_libdevice_calls = m.unintended_libdevice_calls;
+    stage.hot_loops.reserve(m.hot_loops.size());
+    for (const auto &l : m.hot_loops) {
+        lc::cost::LoopCostSummary summary;
+        summary.loop_id = l.loop_id;
+        summary.depth = l.depth;
+        summary.static_trip_count = l.static_trip_count;
+        summary.assumed_weight = l.assumed_weight;
+        summary.body_alu_cycles = l.body_alu_cycles;
+        summary.peak_live_regs_32b = l.peak_live_regs_32b;
+        summary.invariant_op_count = l.invariant_op_count;
+        stage.hot_loops.emplace_back(summary);
+    }
+    lc::cost::finalize_stage_cost_model(stage, weights);
+    return stage;
+}
+
+// Whole-module instruction count used by the megakernel policy: every function
+// definition (the kernel, its callables and any helper the normalization emitted)
+// contributes all instructions of all of its basic blocks. Counting the module,
+// not just the kernel entry, is what makes the threshold a proxy for the work the
+// builder's optimization pipeline has to perform.
+[[nodiscard]] size_t count_module_instructions(const luisa::compute::xir::Module *module) noexcept {
+    if (module == nullptr) { return 0u; }
+    size_t count = 0u;
+    for (auto *function : module->function_list()) {
+        auto *definition = function->definition();
+        if (definition == nullptr) { continue; }
+        for (auto *block : definition->basic_blocks()) {
+            count += block->instructions().count_size();
+        }
+    }
+    return count;
+}
+
 // Validate + emit an already normalized module. Both public entries funnel
 // through this function, so the *only* difference between them is whether AST
 // normalization ran first.
@@ -109,7 +238,8 @@ void compile_dxil_xir_impl(DxilResult &result,
                            luisa::compute::Function kernel,
                            const luisa::compute::xir::Module *module,
                            const luisa::compute::ShaderOption &option,
-                           const DxilTarget &target) noexcept {
+                           const DxilTarget &target,
+                           const DxilNormalizeResult *normalized = nullptr) noexcept {
     // -----------------------------------------------------------------------
     // 1. AST/XIR ABI agreement
     // -----------------------------------------------------------------------
@@ -144,8 +274,10 @@ void compile_dxil_xir_impl(DxilResult &result,
     // exists (the latter reads the dispatch-buffer capacity from its own word); a
     // debug shader always needs it (plan 00 §3.3).
     auto validation_word_count = size_t{0u};
-    if (option.enable_debug_info || module_has_direct_size_query(module) ||
-        module_has_indirect_dispatch_write(module)) {
+if (option.enable_debug_info || module_has_direct_size_query(module) ||
+    module_has_direct_texture_gradient(module) ||
+    module_has_indirect_dispatch_write(module)) {
+
         validation_word_count = count_resource_trailer_words(kernel);
     }
     auto uniforms = plan_argument_block(kernel, validation_word_count);
@@ -194,6 +326,8 @@ void compile_dxil_xir_impl(DxilResult &result,
     // 4. Emission + build + validation
     // -----------------------------------------------------------------------
     luisa::dxil::BuildResult build_result;
+    const bool collect_stats = !option.stats_file_path.empty();
+    const auto cost_profile = target.profile;
     // The resolved wave size and the target requirements the emitted module really
     // depends on are reported by the emission context, so a failed compile still
     // describes what it decided before it stopped.
@@ -247,6 +381,27 @@ void compile_dxil_xir_impl(DxilResult &result,
         build_options.debug_name = kernel.name().empty() ?
                                        luisa::string{"luisa_dxil"} :
                                        luisa::string{kernel.name()};
+        // Megakernel policy (plan 01 §6): a module whose instruction count
+        // reaches the threshold is compiled with a bounded pipeline. Generic
+        // LLVM unrolling is quadratic in the module size and the aggressive
+        // fixed point multiplies the whole pipeline, so on a large kernel they
+        // dominate the compile without improving the emitted code; the
+        // DXIL-aware `DxilLoopUnroll` still honors every explicit unroll hint.
+        // The threshold and its opt-out come from the resolved native policy, so
+        // the decision is part of the cache identity (`compute_cache_policy_hash`).
+        if (build_options.opt_level >= luisa::dxil::OptLevel::O2) {
+            auto large_threshold = resolve_dxil_large_shader_threshold();
+            auto inst_count = count_module_instructions(module);
+            if (inst_count >= large_threshold) {
+                build_options.enable_generic_loop_unroll = false;
+                build_options.aggressive_opt_max_iterations =
+                    std::min(build_options.aggressive_opt_max_iterations, 2u);
+            }
+        }
+        if (collect_stats) {
+            build_options.collect_cost_metrics = true;
+            build_options.cost_options.enable_fast_math = option.enable_fast_math;
+        }
         if (profiling) { clock.tic(); }
         build_result = context.builder().build(build_options);
         if (profiling) { result.timings.builder_build_ms = clock.toc(); }
@@ -357,6 +512,31 @@ void compile_dxil_xir_impl(DxilResult &result,
         // A sampler heap is a plain descriptor table on every shader model; it
         // carries no additional device requirement.
     }
+    if (collect_stats) {
+        lc::cost::KernelStatsReport report;
+        report.kernel_name = kernel.name();
+        report.kernel_hash = kernel.hash();
+        report.block_size = kernel.block_size();
+        report.backend = "dxil";
+        report.target_desc = shader_model_desc(shader_model);
+        report.enable_fast_math = option.enable_fast_math;
+        report.enable_debug_info = option.enable_debug_info;
+        report.profile = cost_profile;
+        if (normalized != nullptr) {
+            report.stages = normalized->xir_stages;
+            report.pass_trace = normalized->pass_trace;
+        } else {
+            report.stages.emplace_back(lc::cost::make_xir_stage_report(
+                "xir_post_opt", module, cost_profile, option.enable_fast_math));
+        }
+        report.stages.emplace_back(map_dxil_cost_to_stage_report(
+            "dxil_pre_opt", build_result.pre_opt_cost, cost_profile));
+        report.stages.emplace_back(map_dxil_cost_to_stage_report(
+            "dxil_post_opt", build_result.post_opt_cost, cost_profile));
+        result.cost_report = report;
+        static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+            report, option.stats_file_path));
+    }
 }
 
 }// namespace
@@ -402,7 +582,7 @@ DxilResult compile_dxil(luisa::compute::Function kernel,
     }
     append_diagnostics(result, "normalize", normalized.diagnostics);
     if (!normalized.succeeded()) { return result; }
-    compile_dxil_xir_impl(result, kernel, normalized.module.get(), option, target);
+    compile_dxil_xir_impl(result, kernel, normalized.module.get(), option, target, &normalized);
     return result;
 }
 

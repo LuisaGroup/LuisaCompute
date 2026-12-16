@@ -159,6 +159,11 @@ int main(int argc, char *argv[]) {
     Device device = ctx.create_device(argv[1]);
     Stream stream = device.create_stream();
     auto warp_size = device.compute_warp_size();
+    if (warp_size < 8u) {
+        LUISA_INFO("FP4 warp matmul requires at least eight lanes; the fallback "
+                   "backend only support warp size 1, so the device case is skipped.");
+        return 0;
+    }
 
     std::mt19937 gen(42);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);

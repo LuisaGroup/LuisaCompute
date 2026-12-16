@@ -30,6 +30,7 @@ private:
     vstd::unique_ptr<DefaultBuffer> _accel_buffer;
     VkDeviceSize _accel_size{0u};
     bool _is_compacted{false};
+    bool _triangle_geometry{false};
     bool _compaction_query_written{false};
     VkQueryPool _compaction_query_pool{VK_NULL_HANDLE};
     Stream *_pending_compaction_stream{nullptr};
@@ -77,6 +78,7 @@ public:
     [[nodiscard]] auto accel_size() const noexcept { return _accel_size; }
     [[nodiscard]] auto last_primitive_count() const noexcept { return _last_primitive_count; }
     [[nodiscard]] bool is_compacted() const noexcept { return _is_compacted; }
+    [[nodiscard]] bool is_triangle_geometry() const noexcept { return _triangle_geometry; }
     [[nodiscard]] bool compaction_query_written() const noexcept { return _compaction_query_written; }
     [[nodiscard]] auto &option() const { return _option; }
     [[nodiscard]] bool has_motion() const noexcept override { return _motion_geometry_attached; }

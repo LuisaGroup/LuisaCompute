@@ -1,7 +1,7 @@
 /*
- * Tutorial 12: Direct Storage (`DStorageExt`) in both directions
+ * Tutorial 12: Direct Storage (`Device::create_dstorage_stream`) in both directions
  *
- * `DStorageExt` moves bytes between the file system / pinned host memory and the
+ * The runtime direct-storage API moves bytes between the file system / pinned host memory and the
  * GPU without going through LuisaCompute's ordinary upload commands.  This
  * tutorial walks through the whole public contract of the extension on a small,
  * deterministic payload:
@@ -31,7 +31,7 @@
  *
  * Backends: `dx` and `vk` implement both directions; `cuda` implements both but has
  * no sparse resources, so the sparse section is skipped there.  Every other backend
- * (e.g. `fallback`) has no `DStorageExt` at all and the tutorial exits cleanly with
+ * (e.g. `fallback`) has no direct storage at all and the tutorial exits cleanly with
  * a message.
  *
  * Usage: tutorial_12_dstorage <backend> [--keep-files] [--offline]
@@ -49,7 +49,7 @@
 #include <string_view>
 
 #include <luisa/luisa-compute.h>
-#include <luisa/backends/ext/dstorage_ext.hpp>
+#include <luisa/runtime/dstorage.h>
 
 using namespace luisa;
 using namespace luisa::compute;
@@ -168,18 +168,18 @@ int main(int argc, char *argv[]) {
 
     Context context{argv[0]};
     Device device = context.create_device(backend);
-    auto *ext = device.extension<DStorageExt>();
+    auto *ext = &device;
     if (ext == nullptr) {
-        LUISA_INFO("Backend \"{}\" does not implement DStorageExt "
+        LUISA_INFO("Backend \"{}\" has no direct storage "
                    "(the fallback/CPU backends have no direct-storage path), so this "
                    "tutorial has nothing to do here. Run it with dx, vk or cuda.",
                    device.backend_name());
         return 0;
     }
 
-    auto const caps = ext->query_capabilities();
+    auto const caps = ext->query_dstorage_capabilities();
     LUISA_INFO("=================================================================");
-    LUISA_INFO("DStorageExt on '{}'", device.backend_name());
+    LUISA_INFO("Direct storage on '{}'", device.backend_name());
     LUISA_INFO("  supports_download             {}", caps.supports_download);
     LUISA_INFO("  supports_sparse_download      {}", caps.supports_sparse_download);
     LUISA_INFO("  supports_host_allocation      {}", caps.supports_host_allocation);
@@ -212,13 +212,13 @@ int main(int argc, char *argv[]) {
     auto input_path = temp_dir.file("input.bin");
     write_host_file(input_path, pattern);
     {
-        auto upload_stream = ext->create_stream(DStorageStreamOption{
+        auto upload_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .source = DStorageStreamSource::FileSource});
         if (!upload_stream) {
             LUISA_ERROR("Cannot create the upload stream.");
             return 1;
         }
-        auto input_file = ext->open_file(input_path.string());
+        auto input_file = ext->open_dstorage_file(input_path.string());
         if (!input_file) {
             LUISA_ERROR("Cannot open \"{}\".", input_path.string());
             return 1;
@@ -236,14 +236,14 @@ int main(int argc, char *argv[]) {
         }
         // A Download stream has its own queue/ring, so it is a *separate* stream
         // object.  Ordering between the two directions is explicit (see step 3).
-        auto download_stream = ext->create_stream(DStorageStreamOption{
+        auto download_stream = ext->create_dstorage_stream(DStorageStreamOption{
             .source = DStorageStreamSource::FileSource,
             .type = DStorageStreamType::Download});
         if (!download_stream) {
             LUISA_ERROR("Cannot create the download stream.");
             return 1;
         }
-        auto const stream_info = ext->query_stream_info(download_stream);
+        auto const stream_info = download_stream.query_info();
         LUISA_INFO("Download stream: type = {}, ring slots = {}, chunk = {} byte(s), "
                    "budget = {} byte(s), io threads = {}.",
                    dstorage_stream_type_name(stream_info.type),
@@ -257,7 +257,7 @@ int main(int argc, char *argv[]) {
         // range the backend itself can write, so a backend that supports the
         // zero-copy route needs no readback ring plus `memcpy`.
         if (caps.supports_host_allocation && caps.supports_zero_copy_host_download) {
-            auto owned = ext->allocate_host_memory(
+            auto owned = ext->allocate_dstorage_host_memory(
                 kPayloadBytes, DStorageHostMemoryOption{
                                    .usage = DStorageHostMemoryUsage::Download});
             if (!owned) {
@@ -308,7 +308,7 @@ int main(int argc, char *argv[]) {
         auto fixed_path = temp_dir.file("out_fixed.bin");
         auto fixed_written = false;
         {
-            auto file = ext->create_file(fixed_path.string(), kPayloadBytes);
+            auto file = ext->create_dstorage_file(fixed_path.string(), kPayloadBytes);
             if (!file) {
                 LUISA_ERROR("Cannot create \"{}\".", fixed_path.string());
                 any_failed = true;
@@ -336,7 +336,7 @@ int main(int argc, char *argv[]) {
         auto grow_path = temp_dir.file("out_grow.bin");
         auto grown_written = false;
         {
-            auto file = ext->create_file(grow_path.string(), 0u);
+            auto file = ext->create_dstorage_file(grow_path.string(), 0u);
             if (!file) {
                 LUISA_ERROR("Cannot create \"{}\".", grow_path.string());
                 any_failed = true;
@@ -361,7 +361,7 @@ int main(int argc, char *argv[]) {
         auto append_path = temp_dir.file("out_append.bin");
         auto appends_written = false;
         {
-            auto file = ext->create_file(append_path.string(), 0u);
+            auto file = ext->create_dstorage_file(append_path.string(), 0u);
             if (!file) {
                 LUISA_ERROR("Cannot create \"{}\".", append_path.string());
                 any_failed = true;
@@ -401,7 +401,7 @@ int main(int argc, char *argv[]) {
         // backends that implement them; `synchronize()` is used here because it
         // exists on every backend, including hosts without the Vulkan ICD the CUDA
         // event implementation needs.)
-        if (auto grown = ext->open_file(grow_path.string()); grown) {
+        if (auto grown = ext->open_dstorage_file(grow_path.string()); grown) {
             auto round_trip = device.create_buffer<uint8_t>(kPayloadBytes);
             upload_stream << grown.copy_to(round_trip) << synchronize();
             luisa::vector<uint8_t> readback(kPayloadBytes);
@@ -412,7 +412,7 @@ int main(int argc, char *argv[]) {
             // The route of one file handle is a public report, not a guess:
             // `query_file_info()` answers with the *selected* per-direction mode and
             // the access/size state the shared control block holds.
-            auto info = ext->query_file_info(grown);
+            auto info = ext->query_dstorage_file_info(grown);
             LUISA_INFO("  file route: access = {}, committed = {} byte(s), "
                        "upload mode = {}, download mode = {}.",
                        dstorage_file_access_name(info.access), info.committed_logical_size,
@@ -490,7 +490,7 @@ int main(int argc, char *argv[]) {
                              "size (checked, no header, no padding)");
                     auto sparse_written = false;
                     {
-                        auto file = ext->create_file(sparse_path.string(), packed_bytes);
+                        auto file = ext->create_dstorage_file(sparse_path.string(), packed_bytes);
                         if (!file) {
                             LUISA_ERROR("Cannot create \"{}\".", sparse_path.string());
                             any_failed = true;

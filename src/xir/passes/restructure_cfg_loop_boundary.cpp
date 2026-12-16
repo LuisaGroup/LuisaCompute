@@ -2,6 +2,7 @@
 
 #include "restructure_cfg_selection_merge.h"
 
+#include <luisa/core/logging.h>
 #include <luisa/core/stl/algorithm.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/stl/vector.h>
@@ -18,6 +19,7 @@
 #include <luisa/xir/passes/dom_tree.h>
 
 #include <cstdint>
+#include <set>
 #include <utility>
 
 namespace luisa::compute::xir {
@@ -119,11 +121,35 @@ void restructure_cfg_loop_boundary_traverse_structured_successors(
 
 class LoopContinueBatchAnalysis::Impl {
 private:
+    enum struct ScopeKind : uint8_t {
+        LOOP,
+        SWITCH,
+    };
+    struct Scope {
+        BasicBlock *header{nullptr};
+        BasicBlock *merge{nullptr};
+        BasicBlock *continue_target{nullptr};
+        ScopeKind kind{ScopeKind::LOOP};
+        size_t depth{0u};
+        bool can_be_active{true};
+    };
+
     FunctionDefinition *_definition;
     const DomTree &_dominance;
     luisa::unordered_set<BasicBlock *> _function_blocks;
     luisa::unordered_set<BasicBlock *>
         _structured_forwarding_barriers;
+    // Function-wide lexical scope universe. The nearest active break scope and
+    // the nearest active continue scope of every reachable block depend only on
+    // the immutable CFG and its dominator tree, never on the loop site being
+    // queried. They are therefore resolved exactly once per analysis into two
+    // dense tables indexed by DomTreeNode::preorder_index(), which turns every
+    // per-loop boundary guard into an O(1) load instead of a full
+    // dominator-tree walk plus two pointer hash maps per loop site.
+    luisa::vector<Scope> _scopes;
+    luisa::unordered_map<BasicBlock *, size_t> _scope_by_header;
+    luisa::vector<BasicBlock *> _expected_break_merge;
+    luisa::vector<BasicBlock *> _expected_continue_target;
     luisa::vector<LoopContinueRewrite> _rewrites;
     LoopContinueBatchStats _stats;
 
@@ -132,6 +158,26 @@ private:
         BasicBlock *block) const noexcept {
         return block != nullptr &&
                _function_blocks.contains(block);
+    }
+
+    [[nodiscard]] BasicBlock *_expected_target(
+        const luisa::vector<BasicBlock *> &table,
+        BasicBlock *block) const noexcept {
+        if (block == nullptr || table.empty()) { return nullptr; }
+        auto *node = _dominance.node_or_null(block);
+        if (node == nullptr) { return nullptr; }
+        auto index = node->preorder_index();
+        return index < table.size() ? table[index] : nullptr;
+    }
+
+    [[nodiscard]] BasicBlock *_expected_break_merge_for(
+        BasicBlock *block) const noexcept {
+        return _expected_target(_expected_break_merge, block);
+    }
+
+    [[nodiscard]] BasicBlock *_expected_continue_target_for(
+        BasicBlock *block) const noexcept {
+        return _expected_target(_expected_continue_target, block);
     }
 
     void _append(size_t site_index,
@@ -152,11 +198,121 @@ private:
             .kind = kind});
     }
 
+    // One sparse event walk over the dominator tree resolves, for every
+    // reachable block, the nearest lexical Loop-or-Switch scope (Break) and the
+    // nearest lexical Loop scope (Continue). Both are exactly the predicates
+    // applied by lower_noncanonical_structured_boundaries:
+    //
+    //   scope.header dom B && !(scope.merge dom B)
+    //
+    // evaluated for all B in O((V + S) log S) instead of O(V * S), and executed
+    // once per immutable CFG version instead of once per loop site. The walk
+    // uses the DFS stack height as the dominator depth, so it never re-walks
+    // parent pointers.
+    void _build_expected_targets(
+        const luisa::unordered_map<BasicBlock *, luisa::vector<size_t>>
+            &merge_events) noexcept {
+        auto *root = _dominance.root();
+        if (root == nullptr || _scopes.empty()) { return; }
+        auto node_count = _dominance.nodes().size();
+        _expected_break_merge.resize(node_count, nullptr);
+        _expected_continue_target.resize(node_count, nullptr);
+
+        using ActiveScopeKey =
+            std::pair<size_t, size_t>;// (dom depth, scope index)
+        std::set<ActiveScopeKey> active_break_scopes;
+        std::set<ActiveScopeKey> active_continue_scopes;
+        struct WalkFrame {
+            const DomTreeNode *node{nullptr};
+            size_t next_child{0u};
+            size_t activated_scope{SIZE_MAX};
+            luisa::vector<size_t> suspended_scopes;
+        };
+        luisa::vector<WalkFrame> walk;
+        walk.emplace_back(WalkFrame{.node = root});
+        while (!walk.empty()) {
+            auto &frame = walk.back();
+            auto *block = frame.node->block();
+            if (frame.next_child == 0u) {
+                ++_stats.scope_dom_visit_count;
+                if (auto iter = merge_events.find(block);
+                    iter != merge_events.end()) {
+                    for (auto scope_index : iter->second) {
+                        auto key = ActiveScopeKey{
+                            _scopes[scope_index].depth, scope_index};
+                        if (active_break_scopes.erase(key) != 0u) {
+                            active_continue_scopes.erase(key);
+                            frame.suspended_scopes.emplace_back(
+                                scope_index);
+                        }
+                    }
+                }
+                if (auto iter = _scope_by_header.find(block);
+                    iter != _scope_by_header.end() &&
+                    _scopes[iter->second].can_be_active) {
+                    auto scope_index = iter->second;
+                    // The DFS stack holds precisely the ancestor chain of
+                    // `block`, so its height is the exact dominator depth.
+                    auto depth = walk.size() - 1u;
+                    _scopes[scope_index].depth = depth;
+                    auto key = ActiveScopeKey{depth, scope_index};
+                    active_break_scopes.emplace(key);
+                    if (_scopes[scope_index].kind == ScopeKind::LOOP) {
+                        active_continue_scopes.emplace(key);
+                    }
+                    frame.activated_scope = scope_index;
+                }
+                // Record the expected targets AFTER activating this block's own
+                // scope. LoopContinueBatchAnalysis only queries retargetable
+                // predecessors: Branch/ConditionalBranch/IndexedBranch never
+                // activate a scope (so before == after), whereas retargeting a
+                // SwitchInst edge spawns a child proxy block strictly dominated
+                // by the SwitchInst where the switch's own break scope IS
+                // active (while its continue scope remains the enclosing loop).
+                auto table_index = frame.node->preorder_index();
+                LUISA_DEBUG_ASSERT(
+                    table_index < _expected_break_merge.size(),
+                    "Dominator preorder index is out of range.");
+                _expected_break_merge[table_index] =
+                    active_break_scopes.empty() ?
+                        nullptr :
+                        _scopes[active_break_scopes.rbegin()->second].merge;
+                _expected_continue_target[table_index] =
+                    active_continue_scopes.empty() ? nullptr :
+                                                     _scopes[active_continue_scopes.rbegin()->second].continue_target;
+            }
+            auto children = frame.node->children();
+            if (frame.next_child < children.size()) {
+                walk.emplace_back(WalkFrame{
+                    .node = children[frame.next_child++]});
+                continue;
+            }
+            if (frame.activated_scope != SIZE_MAX) {
+                auto scope_index = frame.activated_scope;
+                auto key = ActiveScopeKey{
+                    _scopes[scope_index].depth, scope_index};
+                active_break_scopes.erase(key);
+                active_continue_scopes.erase(key);
+            }
+            for (auto scope_index : frame.suspended_scopes) {
+                auto key = ActiveScopeKey{
+                    _scopes[scope_index].depth, scope_index};
+                active_break_scopes.emplace(key);
+                if (_scopes[scope_index].kind == ScopeKind::LOOP) {
+                    active_continue_scopes.emplace(key);
+                }
+            }
+            walk.pop_back();
+        }
+    }
+
 public:
     Impl(FunctionDefinition *definition,
          const DomTree &dominance) noexcept
         : _definition{definition}, _dominance{dominance} {
         if (_definition == nullptr) { return; }
+        luisa::unordered_map<BasicBlock *, luisa::vector<size_t>>
+            merge_events;
         for (auto *block : _definition->basic_blocks()) {
             _function_blocks.emplace(block);
             if (!block->is_terminated()) { continue; }
@@ -179,7 +335,45 @@ public:
                     static_cast<SimpleLoopInst *>(terminator)
                         ->body_block());
             }
+            if (!_dominance.contains(block)) { continue; }
+            auto scope = Scope{.header = block};
+            if (terminator->isa<LoopInst>()) {
+                auto *loop = static_cast<LoopInst *>(terminator);
+                scope.merge = loop->merge_block();
+                scope.continue_target = loop->update_block();
+            } else if (terminator->isa<SimpleLoopInst>()) {
+                auto *loop = static_cast<SimpleLoopInst *>(terminator);
+                scope.merge = loop->merge_block();
+                scope.continue_target = loop->body_block();
+            } else if (terminator->isa<SwitchInst>()) {
+                scope.kind = ScopeKind::SWITCH;
+                scope.merge =
+                    static_cast<SwitchInst *>(terminator)
+                        ->merge_block();
+            } else {
+                continue;
+            }
+            auto index = _scopes.size();
+            _scope_by_header.emplace(block, index);
+            _scopes.emplace_back(scope);
+            if (scope.merge == nullptr ||
+                !_dominance.contains(scope.merge)) {
+                // Mirrors lower_noncanonical_structured_boundaries: an
+                // unbounded or unreachable merge keeps the scope active
+                // everywhere below its header and is never suspended. Because
+                // the expected target of such a scope is null, an outer
+                // Break/Continue can never be authorized across it.
+                continue;
+            }
+            if (_dominance.dominates(scope.merge, block)) {
+                // A merge that dominates its own header suspends the scope
+                // everywhere and therefore cannot authorize any Break target.
+                _scopes[index].can_be_active = false;
+            } else if (_dominance.dominates(block, scope.merge)) {
+                merge_events[scope.merge].emplace_back(index);
+            }
         }
+        _build_expected_targets(merge_events);
     }
 
     void plan(size_t site_index,
@@ -194,8 +388,6 @@ public:
         auto allow_loop_entry_in_region =
             loop_entry == body && body == continue_target;
         luisa::unordered_set<BasicBlock *> loop_region;
-        luisa::vector<std::pair<BasicBlock *, BasicBlock *>>
-            nested_switch_scopes;
         luisa::vector<BasicBlock *> work;
         auto enqueue = [&](BasicBlock *block) noexcept {
             if (!_is_live(block) || block == merge) { return; }
@@ -232,6 +424,9 @@ public:
                         restructure_cfg_loop_boundary_structured_statement_merge(terminator);
                     nested_merge != nullptr &&
                     nested_merge != merge) {
+                    // The merge is also an outer-loop continuation, so region
+                    // discovery must retain it even though the nested body is
+                    // opaque to this traversal.
                     enqueue(nested_merge);
                 }
                 continue;
@@ -245,20 +440,11 @@ public:
             // normalize.
             //
             // Walk all Switch successors here. A raw edge to this loop's
-            // merge may temporarily become Break(M); the subsequent lexical
-            // context pass proves whether a nearer Switch is active and, in
-            // that case, converts only that non-local Break back to an
-            // ordinary Branch. Thus the two independent scope dimensions are
+            // merge may temporarily become Break(M); the lexical-scope tables
+            // computed once in the constructor prove whether a nearer Switch
+            // is active and, in that case, the guarded rewrite below is simply
+            // never planned. Thus the two independent scope dimensions are
             // handled without guessing from reachability.
-            if (terminator->isa<SwitchInst>()) {
-                auto *switch_merge =
-                    restructure_cfg_loop_boundary_structured_statement_merge(
-                        terminator);
-                if (switch_merge != nullptr && switch_merge != merge) {
-                    nested_switch_scopes.emplace_back(
-                        block, switch_merge);
-                }
-            }
             restructure_cfg_loop_boundary_traverse_structured_successors(
                 block, [&](BasicBlock *successor) noexcept {
                     ++_stats.region_edge_visit_count;
@@ -275,75 +461,15 @@ public:
         }
 
         // Break denotes the nearest lexical Loop-or-Switch scope, whereas
-        // Continue denotes the nearest Loop scope. Compute, in one sparse
-        // dominator-tree event walk, the blocks for which a nested Switch is
-        // active. Outer-loop break edges at those blocks must remain ordinary
-        // Branch edges; converting them to Break would name the nearer Switch
-        // and the context canonicalizer would immediately undo the rewrite.
-        //
-        // A Switch activates at its header and is suspended for the complete
-        // dominator subtree rooted at its merge. This is exactly the predicate
-        //
-        //   switch.header dom B && !(switch.merge dom B),
-        //
-        // evaluated for all B in O(V + S) rather than O(V*S).
-        luisa::unordered_set<BasicBlock *>
-            nested_switch_break_forbidden;
-        if (!nested_switch_scopes.empty() &&
-            _dominance.root() != nullptr) {
-            luisa::unordered_map<BasicBlock *, size_t>
-                switch_starts;
-            luisa::unordered_map<BasicBlock *, size_t>
-                switch_ends;
-            for (auto [header, switch_merge] :
-                 nested_switch_scopes) {
-                ++switch_starts[header];
-                ++switch_ends[switch_merge];
-            }
-            struct DomFrame {
-                const DomTreeNode *node{nullptr};
-                size_t next_child{0u};
-                size_t activated{0u};
-                size_t suspended{0u};
-            };
-            luisa::vector<DomFrame> dom_work;
-            dom_work.emplace_back(
-                DomFrame{.node = _dominance.root()});
-            auto active_switch_count = size_t{0u};
-            while (!dom_work.empty()) {
-                auto &frame = dom_work.back();
-                if (frame.next_child == 0u) {
-                    auto *block = frame.node->block();
-                    if (auto iter = switch_ends.find(block);
-                        iter != switch_ends.end()) {
-                        frame.suspended =
-                            iter->second < active_switch_count ?
-                                iter->second :
-                                active_switch_count;
-                        active_switch_count -= frame.suspended;
-                    }
-                    if (auto iter = switch_starts.find(block);
-                        iter != switch_starts.end()) {
-                        frame.activated = iter->second;
-                        active_switch_count += frame.activated;
-                    }
-                    if (active_switch_count != 0u &&
-                        loop_region.contains(block)) {
-                        nested_switch_break_forbidden.emplace(
-                            block);
-                    }
-                }
-                auto children = frame.node->children();
-                if (frame.next_child < children.size()) {
-                    dom_work.emplace_back(DomFrame{
-                        .node = children[frame.next_child++]});
-                    continue;
-                }
-                active_switch_count -= frame.activated;
-                active_switch_count += frame.suspended;
-                dom_work.pop_back();
-            }
-        }
+        // Continue denotes the nearest Loop scope. The lexical validator in
+        // restructure_cfg.cpp rewrites any Break/Continue whose target is not
+        // the nearest active scope of its dimension back to a plain Branch, so
+        // this analysis may only plan an annotation that the validator would
+        // keep. Both nearest-active-scope relations are already resolved for
+        // every reachable block by the constructor (one dominator-tree walk per
+        // CFG version, O(1) per query here), which also means an enclosing loop
+        // never forbids an inner loop from normalizing its own break: at a
+        // block inside the inner loop the inner scope is the nearest one.
 
         // Boundary equivalence is the least reverse closure of a boundary
         // under payload-free Branch edges, with every declared structured
@@ -379,10 +505,16 @@ public:
                                 predecessor == excluded_forwarder) {
                                 return;
                             }
-                            if (kind ==
-                                    LoopContinueRewriteKind::BREAK &&
-                                nested_switch_break_forbidden.contains(
-                                    predecessor)) {
+                            // An annotation is canonical only if it names the
+                            // nearest active scope of its own dimension.
+                            // Planning anything else would be undone by the
+                            // lexical validator on the next round, so it is
+                            // rejected here with one dense table load.
+                            auto expected =
+                                kind == LoopContinueRewriteKind::BREAK ?
+                                    _expected_break_merge_for(predecessor) :
+                                    _expected_continue_target_for(predecessor);
+                            if (expected != replacement_target) {
                                 return;
                             }
                             _append(site_index, predecessor, alias,

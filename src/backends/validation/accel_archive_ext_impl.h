@@ -66,6 +66,18 @@ public:
         const AccelArchiveGeometryBinding &geometry_binding,
         luisa::string_view file_path,
         const AccelArchiveImportOptions &options) noexcept override;
+
+    // Inherit the portable batch path so each mesh is tracked through
+    // validated_import_impl, including geometry rebinding and stream usage.
+    void invalidate_cached_file(luisa::string_view file_path) noexcept override {
+        _native->invalidate_cached_file(file_path);
+    }
+
+    void release_mesh_blas_batch(
+        uint64_t stream_handle,
+        luisa::span<const uint64_t> mesh_handles) noexcept override {
+        _native->release_mesh_blas_batch(stream_handle, mesh_handles);
+    }
 };
 
 }// namespace lc::validation

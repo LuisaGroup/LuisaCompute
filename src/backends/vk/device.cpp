@@ -1,3 +1,4 @@
+#include <luisa/runtime/rhi/device_execution_info.h>
 #include "device.h"
 #include "device_feature_plan.h"
 #include "float_atomic_policy.h"
@@ -14,7 +15,15 @@
 #include <luisa/ast/op.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/stl/string.h>
 #include <luisa/core/stl/memory.h>
+#include "../common/shader_cost/cost_report_serializer.h"
+#include "../common/shader_cost/shader_cost_types.h"
+#include "../common/shader_cost/opcode_cost_table.h"
+#if defined(LUISA_XIR_TO_SPIRV) || defined(LUISA_AST_LLVM_TO_SPIRV)
+#include <spirv_codegen/cost_model.h>
+#define LUISA_VK_COST_MODEL_ENABLED 1
+#endif
 #include "log.h"
 #include <luisa/vstl/config.h>
 #include <luisa/core/binary_file_stream.h>
@@ -24,6 +33,7 @@
 #endif
 #include "native_shader_ext.h"
 #include "vk_accel_archive_ext.h"
+#include "vk_accel_builder.h"
 #ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/hlsl_codegen.h"
 #endif
@@ -33,6 +43,7 @@
 #include "../common/shader_abi/binding_to_arg.h"
 #include "../common/shader_abi/type_md5.h"
 #include <luisa/runtime/context.h>
+#include <luisa/runtime/rhi/device_memory_info.h>
 #ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/shader_compiler.h"
 #endif
@@ -60,14 +71,12 @@
 #include "sparse_buffer.h"
 #include "sparse_heap.h"
 #include "pinned_memory_ext.h"
-// `vk_raster_ext.cpp` is a compatibility-only translation unit (it lowers raster
-// shaders through the HLSL codegen), so a strict XIR build excludes it and must
-// not register its extension either.
-#ifndef LC_NO_HLSL_BUILTIN
+// RasterExt owns depth-buffer resources as well as the legacy DSL shader
+// entry points. Strict builds provide those resources through the same small
+// interface while their shader entry points fail closed.
 #include "vk_raster_ext.h"
-#endif
 #include "vk_native_res_ext.h"
-#include "dstorage_ext.h"
+#include "dstorage.h"
 #include <luisa/backends/ext/raster_ext_interface.h>
 #include <luisa/runtime/dispatch_buffer.h>
 #ifdef LUISA_VULKAN_ENABLE_CUDA_INTEROP
@@ -94,10 +103,237 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#if defined(_WIN32)
+#include "../common/device_memory_info_win32.h"
+#endif
 
 namespace lc::vk {
 using namespace std::string_literals;
+
+namespace cost_detail {
+
+void query_vk_pipeline_executable_stats(
+    Device *device, VkPipeline pipeline,
+    lc::cost::HardwareIsaStats &out) noexcept {
+#ifdef LUISA_VK_COST_MODEL_ENABLED
+    if (device == nullptr || pipeline == VK_NULL_HANDLE ||
+        !device->pipeline_executable_properties_enabled) {
+        return;
+    }
+    auto vk_device = device->logic_device();
+    auto get_properties = vkGetPipelineExecutablePropertiesKHR;
+    auto get_statistics = vkGetPipelineExecutableStatisticsKHR;
+    if (get_properties == nullptr || get_statistics == nullptr) {
+        return;
+    }
+    VkPipelineInfoKHR pipeline_info{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR,
+        .pNext = nullptr,
+        .pipeline = pipeline};
+    uint32_t executable_count = 0u;
+    if (get_properties(vk_device, &pipeline_info, &executable_count, nullptr) !=
+            VK_SUCCESS ||
+        executable_count == 0u) {
+        return;
+    }
+    std::vector<VkPipelineExecutablePropertiesKHR> executables(executable_count);
+    for (auto &executable : executables) {
+        executable = VkPipelineExecutablePropertiesKHR{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR,
+            .pNext = nullptr};
+    }
+    auto query_count = executable_count;
+    auto query_result = get_properties(
+        vk_device, &pipeline_info, &query_count, executables.data());
+    if (query_result != VK_SUCCESS && query_result != VK_INCOMPLETE) {
+        return;
+    }
+    executable_count = std::min(query_count,
+                                static_cast<uint32_t>(executables.size()));
+    bool any_statistic = false;
+    for (uint32_t i = 0u; i < executable_count; ++i) {
+        VkPipelineExecutableInfoKHR executable_info{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR,
+            .pNext = nullptr,
+            .pipeline = pipeline,
+            .executableIndex = i};
+        uint32_t statistic_count = 0u;
+        if (get_statistics(vk_device, &executable_info, &statistic_count,
+                           nullptr) != VK_SUCCESS ||
+            statistic_count == 0u) {
+            continue;
+        }
+        std::vector<VkPipelineExecutableStatisticKHR> statistics(statistic_count);
+        for (auto &statistic : statistics) {
+            statistic = VkPipelineExecutableStatisticKHR{
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR,
+                .pNext = nullptr};
+        }
+        query_count = statistic_count;
+        query_result = get_statistics(
+            vk_device, &executable_info, &query_count, statistics.data());
+        if (query_result != VK_SUCCESS && query_result != VK_INCOMPLETE) {
+            continue;
+        }
+        statistic_count = std::min(query_count,
+                                   static_cast<uint32_t>(statistics.size()));
+        for (uint32_t j = 0u; j < statistic_count; ++j) {
+            auto const &statistic = statistics[j];
+            double value = 0.0;
+            bool is_sentinel = false;
+            switch (statistic.format) {
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+                    value = statistic.value.b32 == VK_TRUE ? 1.0 : 0.0;
+                    break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+                    if (statistic.value.i64 < 0 ||
+                        statistic.value.i64 == std::numeric_limits<int64_t>::max() ||
+                        statistic.value.i64 == static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                        is_sentinel = true;
+                    } else {
+                        value = static_cast<double>(statistic.value.i64);
+                    }
+                    break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+                    if (statistic.value.u64 == std::numeric_limits<uint64_t>::max() ||
+                        statistic.value.u64 == std::numeric_limits<uint32_t>::max()) {
+                        is_sentinel = true;
+                    } else {
+                        value = static_cast<double>(statistic.value.u64);
+                    }
+                    break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
+                    if (!std::isfinite(statistic.value.f64) ||
+                        statistic.value.f64 < 0.0) {
+                        is_sentinel = true;
+                    } else {
+                        value = statistic.value.f64;
+                    }
+                    break;
+                default:
+                    continue;
+            }
+            if (is_sentinel) { continue; }
+            luisa::string lower_name;
+            if (statistic.name != nullptr) {
+                for (auto p = statistic.name; *p != '\0'; ++p) {
+                    auto c = *p;
+                    if (c >= 'A' && c <= 'Z') {
+                        c = static_cast<char>(c - 'A' + 'a');
+                    }
+                    lower_name.push_back(c);
+                }
+            }
+            auto contains = [&](const char *needle) noexcept {
+                return lower_name.find(needle) != luisa::string::npos;
+            };
+            auto as_u32 = [&]() noexcept -> uint32_t {
+                // Treat negative, non-finite, or >= UINT32_MAX values as
+                // driver-reported "unknown / N/A" sentinels (e.g. NVIDIA
+                // Vulkan reports ~0u / large sentinels for stack size).
+                if (!std::isfinite(value) || value <= 0.0 ||
+                    value >= static_cast<double>(
+                                 std::numeric_limits<uint32_t>::max())) {
+                    return 0u;
+                }
+                return static_cast<uint32_t>(value);
+            };
+            auto as_u64 = [&]() noexcept -> uint64_t {
+                if (!std::isfinite(value) || value <= 0.0 ||
+                    value >= static_cast<double>(
+                                 std::numeric_limits<uint64_t>::max())) {
+                    return 0ull;
+                }
+                return static_cast<uint64_t>(value);
+            };
+            any_statistic = true;
+            if (contains("sgpr")) {
+                out.physical_sgprs = as_u32();
+            } else if (contains("spill")) {
+                if (contains("store")) {
+                    out.spill_store_bytes = as_u32();
+                } else if (contains("load")) {
+                    out.spill_load_bytes = as_u32();
+                } else {
+                    out.spill_store_bytes =
+                        std::max(out.spill_store_bytes, as_u32());
+                }
+            } else if (contains("vgpr") || contains("register")) {
+                out.physical_vgprs = as_u32();
+            } else if (contains("scratch") || contains("local memory") ||
+                       contains("stack")) {
+                out.stack_frame_bytes =
+                    std::max(out.stack_frame_bytes, as_u32());
+            } else if (contains("shared") || contains("lds")) {
+                out.static_shared_bytes =
+                    std::max(out.static_shared_bytes, as_u32());
+            } else if (contains("occupancy")) {
+                out.theoretical_occupancy =
+                    value > 1.0 ? value / 100.0 : value;
+            } else if (contains("instruction")) {
+                out.isa_total_insts =
+                    std::max(out.isa_total_insts, as_u64());
+            }
+        }
+    }
+    if (any_statistic) {
+        out.available = true;
+        out.source = "vk_exec_props";
+    }
+#endif
+}
+
+bool write_serial_spirv_cost_report(
+    luisa::compute::Function kernel,
+    const luisa::compute::ShaderOption &option,
+    luisa::span<const uint32_t> spv_words,
+    luisa::string_view backend,
+    Device *device = nullptr,
+    VkPipeline pipeline = VK_NULL_HANDLE) noexcept {
+#ifdef LUISA_VK_COST_MODEL_ENABLED
+    if (option.stats_file_path.empty()) {
+        return false;
+    }
+    lc::cost::KernelStatsReport report;
+    report.kernel_name = kernel.name();
+    report.kernel_hash = kernel.hash();
+    report.block_size = kernel.block_size();
+    report.backend = luisa::string{backend};
+    report.target_desc = "vulkan_1_2";
+    report.enable_fast_math = option.enable_fast_math;
+    report.enable_debug_info = option.enable_debug_info;
+    report.profile = lc::cost::TargetArchProfile::GenericGPU;
+    if (device != nullptr) {
+        auto const &props = device->properties();
+        report.profile = lc::cost::profile_from_pci_vendor_device(
+            props.vendorID, props.deviceID, props.deviceName);
+    }
+    lc::spirv::SpirvCostAnalyzeOptions analyze_options{};
+    analyze_options.profile = report.profile;
+    analyze_options.enable_fast_math = option.enable_fast_math;
+    analyze_options.stage_name = "spirv_final";
+    report.stages.emplace_back(
+        lc::spirv::analyze_spirv_cost(spv_words, analyze_options));
+    if (device != nullptr && pipeline != VK_NULL_HANDLE) {
+        query_vk_pipeline_executable_stats(device, pipeline, report.hw_isa);
+    }
+    return lc::cost::write_kernel_stats_report_to_file(
+        report, option.stats_file_path);
+#else
+    static_cast<void>(kernel);
+    static_cast<void>(option);
+    static_cast<void>(spv_words);
+    static_cast<void>(backend);
+    static_cast<void>(device);
+    static_cast<void>(pipeline);
+    return false;
+#endif
+}
+
+}// namespace cost_detail
+
 namespace {
 namespace vk_device_detail {
 
@@ -1171,9 +1407,11 @@ Device::Device(Context &&ctx_arg, DeviceConfig const *configs)
     _pipeline_cache.create(this);
 
     {
-        constexpr auto dummy_word_count =
-            IndirectDispatchLayout::header_word_count +
-            IndirectDispatchLayout::record_word_count;
+        // The legacy HLSL traversal ABI also reserves an unused, read-only
+        // instance descriptor. Share one immutable zero record per device.
+        constexpr auto dummy_word_count = std::max<size_t>(
+            IndirectDispatchLayout::header_word_count + IndirectDispatchLayout::record_word_count,
+            sizeof(VkAccelerationStructureInstanceKHR) / sizeof(uint32_t));
         std::array<uint32_t, dummy_word_count> zero_words{};
         _indirect_dispatch_dummy = luisa::make_unique<UploadBuffer>(
             this, sizeof(zero_words));
@@ -1222,20 +1460,18 @@ if (_config_ext) {
         [](DeviceExtension *ext) {
             delete static_cast<VkPinnedMemoryExt *>(ext);
         });
-#ifndef LC_NO_HLSL_BUILTIN
-      _exts.try_emplace(
+    _exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
-          luisa::string{RasterExt::name},
+        luisa::string{RasterExt::name},
 #else
-          RasterExt::name,
+        RasterExt::name,
 #endif
-          [](Device *device) -> DeviceExtension * {
-              return new VkRasterExt(device);
-          },
-          [](DeviceExtension *ext) {
-              delete static_cast<VkRasterExt *>(ext);
-          });
-#endif
+        [](Device *device) -> DeviceExtension * {
+            return new VkRasterExt(device);
+        },
+        [](DeviceExtension *ext) {
+            delete static_cast<VkRasterExt *>(ext);
+        });
     _exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
         luisa::string{NativeResourceExt::name},
@@ -1272,19 +1508,17 @@ if (_config_ext) {
         [](DeviceExtension *ext) {
             delete static_cast<VkAccelArchiveExt *>(ext);
         });
-    // Direct storage: the Vulkan backend provides a host-staged fallback
-    // (see src/backends/vk/dstorage_ext.{h,cpp}).
     _exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
-        luisa::string{DStorageExt::name},
+        luisa::string{AccelBuildInterface::name},
 #else
-        DStorageExt::name,
+        AccelBuildInterface::name,
 #endif
         [](Device *device) -> DeviceExtension * {
-            return new VkDStorageExt(device);
+            return new VkAccelBuilder(device, device->_supports_memory_budget);
         },
         [](DeviceExtension *ext) {
-            delete static_cast<VkDStorageExt *>(ext);
+            delete static_cast<VkAccelBuilder *>(ext);
         });
 
 #ifdef LUISA_VULKAN_ENABLE_CUDA_INTEROP
@@ -1414,6 +1648,18 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
 
     // Store properties (including limits), features and memory properties of the physical device (so that examples can check against them)
     auto supported_ext = detail::supported_exts(physical_device);
+    _supports_memory_budget = supported_ext.find(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) != supported_ext.end();
+#if defined(_WIN32)
+    {
+        VkPhysicalDeviceIDProperties id{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 props{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+        vkGetPhysicalDeviceProperties2(physical_device, &props);
+        if (id.deviceLUIDValid && id.deviceNodeMask == 1u) {
+            static_assert(sizeof(_memory_adapter_luid) == sizeof(id.deviceLUID));
+            std::memcpy(&_memory_adapter_luid, id.deviceLUID, sizeof(_memory_adapter_luid));
+        }
+    }
+#endif
     VkPhysicalDeviceFeatures device_features{};
     vkGetPhysicalDeviceFeatures(physical_device, &device_features);
     auto storage_image_format_features =
@@ -1492,6 +1738,28 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
             _enable_device_exts.emplace_back(name);
         }
     };
+    // VK_KHR_pipeline_executable_properties is an optional, observational
+    // extension used only when ShaderOption::stats_file_path asks for it.
+    // Probe both the extension name and its feature bit; an imported logical
+    // device cannot attest its enabled feature chain and stays off.
+    bool enable_pipeline_executable_properties = false;
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR
+        pipeline_executable_properties_features{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
+            .pNext = nullptr,
+            .pipelineExecutableInfo = VK_FALSE};
+    if (external_device == VK_NULL_HANDLE &&
+        supports_device_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 properties_features2{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &pipeline_executable_properties_features};
+        vkGetPhysicalDeviceFeatures2(physical_device, &properties_features2);
+        if (pipeline_executable_properties_features.pipelineExecutableInfo == VK_TRUE) {
+            enable_device_extension(
+                VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+            enable_pipeline_executable_properties = true;
+        }
+    }
     // ---- optional extension negotiation ------------------------------
     // Everything negotiated here is optional: the backend keeps a fallback
     // path, so an unsupported or switched-off extension only costs the
@@ -3226,9 +3494,14 @@ if (_optional_extensions.requested(
         feature_next = &workgroup_memory_explicit_layout_features;
     }
 #endif
-    VkPhysicalDeviceSynchronization2Features barrier_feature{
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
-        .pNext = feature_next,
+      if (enable_pipeline_executable_properties) {
+          pipeline_executable_properties_features.pNext = feature_next;
+          pipeline_executable_properties_features.pipelineExecutableInfo = VK_TRUE;
+          feature_next = &pipeline_executable_properties_features;
+      }
+      VkPhysicalDeviceSynchronization2Features barrier_feature{
+          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+          .pNext = feature_next,
         .synchronization2 =
             required_device_features.supported ? VK_TRUE : VK_FALSE};
     // Variable pointers to storage buffers are required by cooperative
@@ -3330,8 +3603,11 @@ if (_optional_extensions.requested(
         !external_device && bfloat16_coopmat_enabled;
     this->float8_coopmat_enabled =
         !external_device && float8_coopmat_enabled;
-    VK_CHECK_RESULT(_vk_device->create_logical_device(device_features, _enable_device_exts, &vk12_feature, surface_enabled));
-    if (external_device != VK_NULL_HANDLE) {
+      VK_CHECK_RESULT(_vk_device->create_logical_device(device_features, _enable_device_exts, &vk12_feature, surface_enabled));
+      this->pipeline_executable_properties_enabled =
+          external_device == VK_NULL_HANDLE &&
+          enable_pipeline_executable_properties;
+      if (external_device != VK_NULL_HANDLE) {
         _vk_device->queue_family_indices.graphics =
             external_graphics_queue_family_index;
         _vk_device->queue_family_indices.compute =
@@ -3856,22 +4132,26 @@ Device::~Device() {
     // pipeline cache, the BinaryIO and the logical device - is both sufficient and
     // the last point at which it is safe.
     shutdown_shader_compile_pool();
-    // Extension-owned streams must go first: their destructors synchronize and
+    // Native DStorage streams must go first: their destructors synchronize and
     // destroy the internal COPY stream they own, which needs both the logical
     // device and `_streams` to still be alive.
     {
-        vstd::vector<CustomStream *> leftovers;
+        vstd::vector<VkDStorageStream *> leftovers;
         {
-            std::lock_guard lck{_custom_stream_mtx};
-            leftovers.reserve(_custom_streams.size());
-            for (auto &i : _custom_streams) {
+            std::lock_guard lck{_dstorage_stream_mtx};
+            leftovers.reserve(_dstorage_streams.size());
+            for (auto &i : _dstorage_streams) {
                 leftovers.emplace_back(i.second);
             }
-            _custom_streams.clear();
+            _dstorage_streams.clear();
         }
         for (auto *stream : leftovers) {
             delete stream;
         }
+        // Only after every native direct-storage stream is gone: the state owns the
+        // device-wide copy pool and the stream registry, and its destructor drains
+        // them against a live logical device.
+        _dstorage.reset();
     }
     _gpu_timeline.reset();
     if (_vk_device) {
@@ -4141,22 +4421,22 @@ void Device::destroy_bindless_array(uint64_t handle) noexcept {
 }
 
 // stream
-void Device::add_custom_stream(uint64_t handle, CustomStream *stream) noexcept {
-    std::lock_guard lck{_custom_stream_mtx};
-    auto emplaced = _custom_streams.try_emplace(handle, stream).second;
-    LUISA_ASSERT(emplaced, "Duplicate Vulkan custom-stream handle registered.");
+void Device::add_dstorage_stream(uint64_t handle, VkDStorageStream *stream) noexcept {
+    std::lock_guard lck{_dstorage_stream_mtx};
+    auto emplaced = _dstorage_streams.try_emplace(handle, stream).second;
+            LUISA_ASSERT(emplaced, "Duplicate Vulkan direct-storage stream handle registered.");
 }
-CustomStream *Device::find_custom_stream(uint64_t handle) noexcept {
-    std::lock_guard lck{_custom_stream_mtx};
-    auto iter = _custom_streams.find(handle);
-    return iter == _custom_streams.end() ? nullptr : iter->second;
+VkDStorageStream *Device::find_dstorage_stream(uint64_t handle) noexcept {
+    std::lock_guard lck{_dstorage_stream_mtx};
+    auto iter = _dstorage_streams.find(handle);
+    return iter == _dstorage_streams.end() ? nullptr : iter->second;
 }
-CustomStream *Device::remove_custom_stream(uint64_t handle) noexcept {
-    std::lock_guard lck{_custom_stream_mtx};
-    auto iter = _custom_streams.find(handle);
-    if (iter == _custom_streams.end()) { return nullptr; }
+VkDStorageStream *Device::remove_dstorage_stream(uint64_t handle) noexcept {
+    std::lock_guard lck{_dstorage_stream_mtx};
+    auto iter = _dstorage_streams.find(handle);
+    if (iter == _dstorage_streams.end()) { return nullptr; }
     auto *stream = iter->second;
-    _custom_streams.erase(iter);
+    _dstorage_streams.erase(iter);
     return stream;
 }
 ResourceCreationInfo Device::create_stream(StreamTag stream_tag) noexcept {
@@ -4174,9 +4454,9 @@ Stream *Device::find_stream(uint64_t handle) noexcept {
     if (handle == 0u) { return nullptr; }
     std::lock_guard lck{_stream_mtx};
     auto *stream = reinterpret_cast<Stream *>(handle);
-    // Only a handle the device really registered is returned: a public extension
-    // must not reinterpret an unchecked integer, and an extension-owned
-    // `CustomStream` is not a recordable stream.
+    // Only a handle the device really registered is returned: a caller must not
+    // reinterpret an unchecked integer, and a native DStorage stream is not a
+    // replay-recordable stream.
     for (auto *candidate : _streams) {
         if (candidate == stream) { return stream; }
     }
@@ -4184,12 +4464,6 @@ Stream *Device::find_stream(uint64_t handle) noexcept {
 }
 
 void Device::destroy_stream(uint64_t handle) noexcept {
-    if (auto *custom = remove_custom_stream(handle)) {
-        // Unregister before deleting: the destructor must not be able to
-        // re-enter this path for its own handle.
-        delete custom;
-        return;
-    }
     auto *stream = reinterpret_cast<Stream *>(handle);
     {
         std::lock_guard lck{_stream_mtx};
@@ -4208,18 +4482,10 @@ void Device::destroy_stream(uint64_t handle) noexcept {
     delete stream;
 }
 void Device::synchronize_stream(uint64_t stream_handle) noexcept {
-    if (auto *custom = find_custom_stream(stream_handle)) {
-        custom->synchronize();
-        return;
-    }
     reinterpret_cast<Stream *>(stream_handle)->sync();
 }
 void Device::dispatch(
     uint64_t stream_handle, CommandList &&list) noexcept {
-    if (auto *custom = find_custom_stream(stream_handle)) {
-        custom->dispatch(std::move(list));
-        return;
-    }
     reinterpret_cast<Stream *>(stream_handle)->dispatch(list.commands(), list.steal_callbacks(), list.presents(), _inqueue_limit);
 }
 
@@ -4253,6 +4519,63 @@ bool Device::print_code() {
 }
 
 luisa::string Device::query(luisa::string_view property) noexcept {
+    using Execution = luisa::compute::DeviceExecutionInfo;
+    if (property == Execution::query_name) {
+        return Execution{.model = Execution::Model::GPU,
+                         .independent_procedural_bounds = !use_fallback_rtx(),
+                         .instance_update_stride = use_fallback_rtx() ? 0u : 64u,
+                         .driver_pipeline_optimization = true,
+                         .timeline_active = _gpu_timeline != nullptr,
+                         .batch_copy_cmd = true}.encode();
+    }
+    if (property == luisa::compute::DeviceMemoryInfo::query_name) {
+        luisa::compute::DeviceMemoryInfo info;
+        const auto physical = physical_device();
+        if (!physical) { return info.encode(); }
+#if defined(_WIN32)
+        // DXGI reports process charges separately from Vulkan heap headroom.
+        if (_memory_adapter_luid) {
+            luisa::compute::detail::query_dxgi_memory(info, _memory_adapter_luid);
+        }
+#endif
+        if (!_supports_memory_budget) { return info.encode(); }
+
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mem{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                                              .pNext = &budget};
+        vkGetPhysicalDeviceMemoryProperties2(physical, &mem);
+        const auto &memory = mem.memoryProperties;
+        VkDeviceSize local_size = 0u, nonlocal_size = 0u;
+        for (uint32_t i = 0u; i < memory.memoryTypeCount; ++i) {
+            const auto &type = memory.memoryTypes[i];
+            const auto flags = type.propertyFlags;
+            if (flags & (VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) { continue; }
+            const auto h = type.heapIndex;
+            const auto &heap = memory.memoryHeaps[h];
+            const bool local = (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u;
+            if (local != ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u) ||
+                (!local && !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) { continue; }
+
+            // Select by immutable capacity and memory type order. Aliases of
+            // a heap count once, and changes in usage cannot switch the heap
+            // between two snapshots used for allocation accounting.
+            auto &size = local ? local_size : nonlocal_size;
+            if (heap.size <= size) { continue; }
+            size = heap.size;
+            const auto limit = std::min(heap.size, budget.heapBudget[h]);
+            (local ? info.free_bytes : info.nonlocal_free_bytes) =
+                limit - std::min(limit, budget.heapUsage[h]);
+            if (local) { info.total_bytes = heap.size; }
+#if !defined(_WIN32)
+            (local ? info.local_budget_bytes : info.nonlocal_budget_bytes) = budget.heapBudget[h];
+            (local ? info.local_usage_bytes : info.nonlocal_usage_bytes) = budget.heapUsage[h];
+#endif
+        }
+        info.discrete_host_mapping = properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                                     info.nonlocal_free_bytes.has_value() ? 1u : 0u;
+        return info.encode();
+    }
     // Plan P6.1: the 14 core Vulkan limits. Answered from the one capability
     // record captured at creation, which is also what
     // VulkanExtensionStatusExt::capability_status() reports, so a query answer and
@@ -4325,7 +4648,7 @@ if (property == "vk_descriptor_update_template_path") {
      // what gives a compute kernel the indirect-dispatch metadata ABI), "hlsl" when
      // it was not and every kernel therefore takes the compatibility HLSL route.
      // It is the device default, not a per-kernel promise: a kernel that needs the
-     // HLSL fallback (printing, native_include, async copy, motion blur,
+     // HLSL fallback (native_include, async copy, motion blur,
      // accel.size(), BF16 without the feature, ray-query cluster id) takes it even
      // on a "native" device. Reported, never read back to change behaviour.
 #ifdef LUISA_XIR_TO_SPIRV
@@ -4510,23 +4833,27 @@ if (property == "vk_descriptor_update_template_path") {
         // UINT64_MAX by max_timeline_semaphore_value_difference().
         return luisa::format("{}", max_timeline_semaphore_value_difference());
     }
-    if (property == "vk_timeline_active") {
+    // Older applications queried these capabilities using backend-specific keys.
+    if (property.starts_with("vk_timeline_") || property == "vk_batch_copy_cmd") {
+        property = property.substr(3u);
+    }
+    if (property == "timeline_active") {
         return _gpu_timeline ? "1" : "0";
     }
-    if (property == "vk_batch_copy_cmd") {
+    if (property == "batch_copy_cmd") {
         return "1";
     }
-    if (property == "vk_timeline_submit_seq") {
+    if (property == "timeline_submit_seq") {
         return _gpu_timeline ? luisa::format("{}", _gpu_timeline->last_submit_seq()) : "";
     }
-    if (property == "vk_timeline_flush") {
+    if (property == "timeline_flush") {
         if (_gpu_timeline) {
             _gpu_timeline->flush();
             return "1";
         }
         return "0";
     }
-    constexpr luisa::string_view mark_prefix{"vk_timeline_mark:"};
+    constexpr luisa::string_view mark_prefix{"timeline_mark:"};
     if (property.starts_with(mark_prefix)) {
         if (_gpu_timeline) {
             _gpu_timeline->add_marker(property.substr(mark_prefix.size()));
@@ -4534,7 +4861,7 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "";
     }
-    constexpr luisa::string_view label_prefix{"vk_timeline_label:"};
+    constexpr luisa::string_view label_prefix{"timeline_label:"};
     if (property.starts_with(label_prefix)) {
         if (_gpu_timeline) {
             auto rest = property.substr(label_prefix.size());
@@ -4546,7 +4873,7 @@ if (property == "vk_descriptor_update_template_path") {
                 if (c2 != luisa::string_view::npos) {
                     auto handle_sv = rem.substr(0u, c2);
                     auto name = rem.substr(c2 + 1u);
-                    std::string handle_str{handle_sv.data(), handle_sv.size()};
+                    luisa::string handle_str{handle_sv.data(), handle_sv.size()};
                     char *end_ptr = nullptr;
                     auto handle_val = std::strtoull(handle_str.c_str(), &end_ptr, 10);
                     if (end_ptr != handle_str.c_str()) {
@@ -4558,10 +4885,12 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "0";
     }
-    constexpr luisa::string_view stream_enable_prefix{"vk_stream_timing_enable:"};
+    // Accept the original plugin-specific spelling as an alias.
+    if (property.starts_with("vk_stream_timing_")) { property = property.substr(3u); }
+    constexpr luisa::string_view stream_enable_prefix{"stream_timing_enable:"};
     if (property.starts_with(stream_enable_prefix)) {
         auto rest = property.substr(stream_enable_prefix.size());
-        std::string handle_str{rest.data(), rest.size()};
+        luisa::string handle_str{rest.data(), rest.size()};
         char *end_ptr = nullptr;
         auto handle_val = std::strtoull(handle_str.c_str(), &end_ptr, 10);
         if (end_ptr != handle_str.c_str() && *end_ptr == '\0') {
@@ -4574,10 +4903,10 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "0";
     }
-    constexpr luisa::string_view stream_disable_prefix{"vk_stream_timing_disable:"};
+    constexpr luisa::string_view stream_disable_prefix{"stream_timing_disable:"};
     if (property.starts_with(stream_disable_prefix)) {
         auto rest = property.substr(stream_disable_prefix.size());
-        std::string handle_str{rest.data(), rest.size()};
+        luisa::string handle_str{rest.data(), rest.size()};
         char *end_ptr = nullptr;
         auto handle_val = std::strtoull(handle_str.c_str(), &end_ptr, 10);
         if (end_ptr != handle_str.c_str() && *end_ptr == '\0') {
@@ -4590,10 +4919,10 @@ if (property == "vk_descriptor_update_template_path") {
         }
         return "0";
     }
-    constexpr luisa::string_view stream_read_prefix{"vk_stream_timing_read:"};
+    constexpr luisa::string_view stream_read_prefix{"stream_timing_read:"};
     if (property.starts_with(stream_read_prefix)) {
         auto rest = property.substr(stream_read_prefix.size());
-        std::string handle_str{rest.data(), rest.size()};
+        luisa::string handle_str{rest.data(), rest.size()};
         char *end_ptr = nullptr;
         auto handle_val = std::strtoull(handle_str.c_str(), &end_ptr, 10);
         if (end_ptr != handle_str.c_str() && *end_ptr == '\0') {
@@ -4864,8 +5193,10 @@ uint64_t data[] = {
           // cannot express (codegen peepholes, preset composition). v22: no LICM
           // in `compute`, `OpBitFieldSExtract` / redundant-mask folds. v23:
           // genuine fixed-point iteration and conservative memory effects for
-          // cooperative accesses and split barriers.
-          luisa::hash_value("luisa-vk-xir-spv-cache-v23"sv),
+          // cooperative accesses and split barriers. v24: native printer
+          // records and direct-texture base-mip metadata/gradient scaling.
+          // v25: pointer-callable early-return repair and native ACCEL_SIZE.
+          luisa::hash_value("luisa-vk-xir-spv-cache-v25"sv),
         kernel.hash(),
         kernel.body()->hash(),
         luisa::hash_value(block_size),
@@ -4960,6 +5291,7 @@ ShaderCreationInfo Device::_create_shader_hlsl(
     // directly.  Off (the default) keeps the legacy 32-bit emulation.
     spirv_capabilities.maintenance9_bitwise =
         optional_extension_enabled(detail::OptionalExtension::MAINTENANCE9);
+    const bool collect_stats = !option.stats_file_path.empty();
     auto code = [&]() -> hlsl::CodegenResult {
         hlsl::CodegenUtility util;
         // The traversal and the argument layout of a fallback acceleration
@@ -5042,9 +5374,11 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             option.enable_driver_optimization);
         if (cache_result.shader) {
             delete static_cast<ComputeShader *>(cache_result.shader);
-            LUISA_VERBOSE("ComputeShader (HLSL compile-only) loaded from cache.");
-            info.block_size = kernel.block_size();
-            return info;
+            if (!collect_stats) {
+                LUISA_VERBOSE("ComputeShader (HLSL compile-only) loaded from cache.");
+                info.block_size = kernel.block_size();
+                return info;
+            }
         }
         auto comp_result = compile_hlsl_compute_to_spirv(
             Device::compiler(),
@@ -5089,6 +5423,14 @@ ShaderCreationInfo Device::_create_shader_hlsl(
                 vk_device_detail::conservative_spirv_artifact_requirements(
                     this, requires_sampler_anisotropy));
         }
+        if (collect_stats) {
+            static_cast<void>(cost_detail::write_serial_spirv_cost_report(
+                kernel, option,
+                luisa::span<const uint32_t>{
+                    reinterpret_cast<const uint32_t *>(buffer->GetBufferPointer()),
+                    buffer->GetBufferSize() / sizeof(uint32_t)},
+                "dxc_spirv"));
+        }
     } else {
         vstd::string_view file_name;
         vstd::string cache_name;
@@ -5105,6 +5447,21 @@ ShaderCreationInfo Device::_create_shader_hlsl(
         }
         auto validation_count = code.validation_count;
         auto dump_name_view = !option.name.empty() ? vstd::string_view{option.name} : vstd::string_view{kernel.name()};
+        lc::cost::KernelStatsReport stats_report;
+        if (collect_stats) {
+            stats_report.kernel_name = kernel.name();
+            stats_report.kernel_hash = kernel.hash();
+            stats_report.block_size = kernel.block_size();
+            stats_report.backend = "dxc_spirv";
+            stats_report.target_desc = "vulkan_1_2";
+            stats_report.enable_fast_math = option.enable_fast_math;
+            stats_report.enable_debug_info = option.enable_debug_info;
+            {
+                auto const &props = properties();
+                stats_report.profile = lc::cost::profile_from_pci_vendor_device(
+                    props.vendorID, props.deviceID, props.deviceName);
+            }
+        }
         auto shader = ComputeShader::compile(
             _binary_io,
             this,
@@ -5125,7 +5482,16 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             push_constant_size,
             detail::ShaderCodegenDialect::HLSL_SPIRV,
             option.enable_driver_optimization,
-            dump_name_view);
+            dump_name_view,
+            /*bypass_cache_read=*/collect_stats,
+            collect_stats ? &stats_report : nullptr);
+        if (collect_stats && shader != nullptr &&
+            !stats_report.stages.empty()) {
+            cost_detail::query_vk_pipeline_executable_stats(
+                this, shader->pipeline(), stats_report.hw_isa);
+            static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+                stats_report, option.stats_file_path));
+        }
         LUISA_VERBOSE(
             "ComputeShader (HLSL) created, pipeline: {}",
             reinterpret_cast<void *>(shader->pipeline()));
@@ -5162,9 +5528,8 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     auto builtin_calls = kernel.propagated_builtin_callables();
     auto requires_motion_blur =
         builtin_calls.uses_raytracing_motion_blur();
-    // The native XIR-to-SPIR-V route cannot answer the `accel.size()` query
-    // (CallOp::ACCEL_SIZE); the compatibility HLSL route reads its result from
-    // the host-injected validation slot of the argument-block trailer.
+    // Native ACCEL_SIZE reads the instance buffer's runtime-array length;
+    // only the compatibility route needs a host-injected validation word.
     auto requires_accel_size = builtin_calls.test(CallOp::ACCEL_SIZE);
     // The device traces in software *and* this kernel uses the ray-tracing call
     // ops: a software traversal is HLSL text
@@ -5298,6 +5663,10 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     auto target_features =
         lc::spirv::SpirvTargetFeatures::from_enabled_mask(
             enabled_spirv_features);
+    target_features.profile = lc::cost::profile_from_pci_vendor_device(
+        _vk_device->properties.vendorID,
+        _vk_device->properties.deviceID,
+        _vk_device->properties.deviceName);
     auto float_atomic_policy = detail::plan_vulkan_float_atomic_codegen(
         _vk_device->properties.vendorID);
     if (float_atomic_policy
@@ -5314,8 +5683,9 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         effective_required_subgroup_size(kernel, option.compile_only);
     auto shader_md5 = vk_device_detail_2::compute_shader_cache_md5(
         kernel, option, target_features, required_subgroup_size);
-    auto require_print_code = print_code();
-    auto type_md5 = shader_abi::get_type_md5(kernel);
+      auto require_print_code = print_code();
+      const bool collect_stats = !option.stats_file_path.empty();
+      auto type_md5 = shader_abi::get_type_md5(kernel);
     auto uses_user_path = !option.name.empty();
     auto serde_type = (option.compile_only || uses_user_path) ? SerdeType::kByteCode : SerdeType::kCache;
     auto use_binary_io = option.compile_only || uses_user_path || option.enable_cache;
@@ -5325,9 +5695,10 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     luisa::string shader_name = uses_user_path ? option.name : luisa::format("{}.spv", shader_md5.to_string(false));
     auto compile_native_spirv = [&] {
         Clock codegen_clock;
-        auto result =
-            lc::spirv::SpirvCodegenEntry::compile_spirv(
-                kernel, option, target_features);
+          auto result =
+              lc::spirv::SpirvCodegenEntry::compile_spirv(
+                  kernel, option, target_features,
+                  /*write_stats_file=*/!collect_stats);
         if (profile) {
             LUISA_INFO(
                 "Vulkan native AST-to-SPIR-V total: {:.3f} ms",
@@ -5352,13 +5723,13 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         return ShaderSerializer::read_shader_artifact(
             serde_type, _binary_io, shader_name);
     };
-    if (require_print_code || !use_binary_io ||
+    if (require_print_code || collect_stats || !use_binary_io ||
         ShaderSerializer::require_recompile_from_bytes(
             read_cached_artifact(), artifact_requirements())) {
         spv_result = compile_native_spirv();
     }
 
-    if (!spv_result && !option.compile_only && use_binary_io) {
+    if (!spv_result && !collect_stats && !option.compile_only && use_binary_io) {
         ShaderSerializer::ComputeShaderArtifactLoad load;
         if (ShaderSerializer::load_compute_artifact_from_bytes(
                 this, artifact_requirements(), read_cached_artifact(),
@@ -5455,8 +5826,12 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         prepared.codegen_dialect = detail::ShaderCodegenDialect::XIR_SPIRV;
         prepared.enable_driver_optimization = option.enable_driver_optimization;
         prepared.reported_block_size = kernel.block_size();
+        if (collect_stats && spv_result->cost_report.has_value()) {
+            prepared.cost_report = std::move(*spv_result->cost_report);
+        }
         if (option.compile_only) {
-            assert(!option.name.empty());
+            LUISA_DEBUG_ASSERT(!option.name.empty(),
+                               "A compile-only shader needs an explicit name.");
             // Nothing to construct: the artifact above is the whole answer, and the
             // publishing phase writes it.
             prepared.kind = detail::PreparedComputeShader::Kind::READY;
@@ -5533,7 +5908,8 @@ ShaderCreationInfo Device::_create_shader_serial(
         LUISA_VERBOSE("SPIRV-LLVM printed to {}.", filename);
     }
     if (option.compile_only) {
-        assert(!option.name.empty());
+        LUISA_DEBUG_ASSERT(!option.name.empty(),
+                           "A compile-only shader needs an explicit name.");
         info.invalidate();
         auto saved_args = ShaderSerializer::serialize_saved_args(kernel);
         std::lock_guard cache_lock{_shader_cache_mtx};
@@ -5558,31 +5934,50 @@ ShaderCreationInfo Device::_create_shader_serial(
             kernel.allowed_warp_size(),
             vk_device_detail::conservative_spirv_artifact_requirements(
                 this, requires_sampler_anisotropy),
-            detail::ShaderCodegenDialect::LLVM_SPIRV);
-    } else {
-        auto shader = new ComputeShader(
-            this,
-            kernel.block_size(),
-            llvm_result.properties,
-            ShaderSerializer::serialize_saved_args(kernel),
-            {reinterpret_cast<const uint *>(llvm_result.spv_bin.data()),
-             llvm_result.spv_bin.size()},
-            shader_abi::binding_to_arg(kernel.bound_arguments()),
-            llvm_result.useTex2DBindless,
-            llvm_result.useTex3DBindless,
-            llvm_result.useBufferBindless,
-            std::move(llvm_result.printers),
-            {},// LLVM constants are embedded in the module; no constant UBO.
-            0,
-            kernel.allowed_warp_size(),
-            32u,
-            detail::ShaderCodegenDialect::LLVM_SPIRV,
-            option.enable_driver_optimization);
-        LUISA_VERBOSE("ComputeShader (LLVM) created, pipeline: {}",
-                      reinterpret_cast<void *>(shader->pipeline()));
-        info.handle = reinterpret_cast<uint64_t>(shader);
-        info.native_handle = shader->pipeline();
-    }
+              detail::ShaderCodegenDialect::LLVM_SPIRV);
+          if (!option.stats_file_path.empty()) {
+              static_cast<void>(cost_detail::write_serial_spirv_cost_report(
+                  kernel, option,
+                  luisa::span<const uint32_t>{
+                      reinterpret_cast<const uint32_t *>(llvm_result.spv_bin.data()),
+                      llvm_result.spv_bin.size()},
+                  "llvm_spirv"));
+          }
+      } else {
+          const bool collect_stats = !option.stats_file_path.empty();
+          auto shader = new ComputeShader(
+              this,
+              kernel.block_size(),
+              llvm_result.properties,
+              ShaderSerializer::serialize_saved_args(kernel),
+              {reinterpret_cast<const uint *>(llvm_result.spv_bin.data()),
+               llvm_result.spv_bin.size()},
+              shader_abi::binding_to_arg(kernel.bound_arguments()),
+              llvm_result.useTex2DBindless,
+              llvm_result.useTex3DBindless,
+              llvm_result.useBufferBindless,
+              std::move(llvm_result.printers),
+              {},// LLVM constants are embedded in the module; no constant UBO.
+              0,
+              kernel.allowed_warp_size(),
+              32u,
+              detail::ShaderCodegenDialect::LLVM_SPIRV,
+              option.enable_driver_optimization,
+              /*allow_push_descriptors=*/true,
+              /*capture_pipeline_stats=*/collect_stats);
+          if (collect_stats) {
+              static_cast<void>(cost_detail::write_serial_spirv_cost_report(
+                  kernel, option,
+                  luisa::span<const uint32_t>{
+                      reinterpret_cast<const uint32_t *>(llvm_result.spv_bin.data()),
+                      llvm_result.spv_bin.size()},
+                  "llvm_spirv", this, shader->pipeline()));
+          }
+          LUISA_VERBOSE("ComputeShader (LLVM) created, pipeline: {}",
+                        reinterpret_cast<void *>(shader->pipeline()));
+          info.handle = reinterpret_cast<uint64_t>(shader);
+          info.native_handle = shader->pipeline();
+      }
     info.block_size = kernel.block_size();
     return info;
 #else
@@ -5626,6 +6021,10 @@ ShaderCreationInfo Device::_publish_compute_shader(
             prepared.artifact_name, prepared.artifact_bytes);
     }
     if (!prepared.construct_shader) {
+        if (prepared.cost_report.has_value()) {
+            static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+                *prepared.cost_report, option.stats_file_path));
+        }
         info.invalidate();
         info.block_size = prepared.reported_block_size;
         return info;
@@ -5633,6 +6032,8 @@ ShaderCreationInfo Device::_publish_compute_shader(
     auto profile =
         luisa::compute::detail::env_flag("LUISA_VULKAN_PROFILE_COMPILATION");
     Clock pipeline_clock;
+    const bool collect_stats =
+        !option.stats_file_path.empty() && prepared.cost_report.has_value();
     auto shader = new ComputeShader(
         this,
         prepared.block_size,
@@ -5649,11 +6050,19 @@ ShaderCreationInfo Device::_publish_compute_shader(
         prepared.required_subgroup_size,
         prepared.push_constant_size,
         prepared.codegen_dialect,
-        prepared.enable_driver_optimization);
+        prepared.enable_driver_optimization,
+        /*allow_push_descriptors=*/true,
+        /*capture_pipeline_stats=*/collect_stats);
     if (profile) {
         LUISA_INFO(
             "Vulkan native ComputeShader construction: {:.3f} ms",
             pipeline_clock.toc());
+    }
+    if (collect_stats) {
+        cost_detail::query_vk_pipeline_executable_stats(
+            this, shader->pipeline(), prepared.cost_report->hw_isa);
+        static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+            *prepared.cost_report, option.stats_file_path));
     }
     LUISA_VERBOSE("ComputeShader created successfully, pipeline: {}",
                   reinterpret_cast<void *>(shader->pipeline()));
@@ -5715,14 +6124,14 @@ void Device::destroy_event(uint64_t handle) noexcept {
     delete reinterpret_cast<Event *>(handle);
 }
 void Device::signal_event(uint64_t handle, uint64_t stream_handle, uint64_t fence_value) noexcept {
-    if (auto *custom = find_custom_stream(stream_handle)) {
+    if (auto *custom = find_dstorage_stream(stream_handle)) {
         custom->signal(reinterpret_cast<Event *>(handle), fence_value);
         return;
     }
     reinterpret_cast<Stream *>(stream_handle)->signal(reinterpret_cast<Event *>(handle), fence_value);
 }
 void Device::wait_event(uint64_t handle, uint64_t stream_handle, uint64_t fence_value) noexcept {
-    if (auto *custom = find_custom_stream(stream_handle)) {
+    if (auto *custom = find_dstorage_stream(stream_handle)) {
         custom->wait(reinterpret_cast<Event *>(handle), fence_value);
         return;
     }
@@ -6036,7 +6445,7 @@ void Device::destroy_sparse_buffer(uint64_t handle) noexcept {
 }
 void Device::set_stream_log_callback(uint64_t stream_handle,
                                      const StreamLogCallback &callback) noexcept {
-    if (auto *custom = find_custom_stream(stream_handle)) {
+    if (auto *custom = find_dstorage_stream(stream_handle)) {
         custom->set_log_callback(callback);
         return;
     }

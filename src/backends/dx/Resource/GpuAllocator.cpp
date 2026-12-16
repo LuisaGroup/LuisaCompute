@@ -42,7 +42,8 @@ uint64 GpuAllocator::AllocateTextureHeap(
     using namespace D3D12MA;
     D3D12_HEAP_FLAGS heapFlag =
         isRenderTexture ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
-    assert(!(is_sparse && isRenderTexture));// sparse can not be render texture
+    LUISA_DEBUG_ASSERT(!(is_sparse && isRenderTexture),
+                       "Sparse resources cannot be render textures.");
     ALLOCATION_DESC desc;
     desc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
     desc.Flags = ALLOCATION_FLAGS::ALLOCATION_FLAG_STRATEGY_BEST_FIT;

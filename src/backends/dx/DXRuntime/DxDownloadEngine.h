@@ -1,8 +1,9 @@
-#pragma once
+﻿#pragma once
 #include <DXRuntime/Device.h>
 #include <luisa/core/stl/memory.h>
 #include <luisa/core/stl/string.h>
-#include <luisa/backends/ext/dstorage_ext_interface.h>
+#include <luisa/runtime/dstorage_command_list.h>
+#include <luisa/runtime/rhi/dstorage.h>
 #include <atomic>
 #include <cstdint>
 
@@ -13,7 +14,7 @@ class Command;
 namespace lc::dx {
 
 class DStorageCommandQueue;
-class DStorageExtImpl;
+class DxDStorageState;
 class LCEvent;
 
 /// Resolved geometry of one `Download` stream.
@@ -21,8 +22,7 @@ class LCEvent;
 /// `budget` is the readback-ring memory budget, `chunk` the size of one ring
 /// slot, `slots` the ring depth and `queue_capacity` the bound on outstanding
 /// submissions.  The geometry is deliberately separate from the upload
-/// `staging_buffer_size`: a download stream never sends it to
-/// `IDStorageFactory::SetStagingBufferSize`.
+/// `staging_buffer_size`: a download stream never resolves the upload arena.
 struct DxDownloadGeometry {
     size_t budget_bytes{0u};
     size_t chunk_size{0u};
@@ -118,7 +118,7 @@ struct DxDownloadEventPublication {
 class DxDownloadEngine {
 public:
     DxDownloadEngine(Device *device, DStorageCommandQueue *queue,
-                     DStorageExtImpl *ext,
+                     DxDStorageState *ext,
                      const luisa::compute::DStorageStreamOption &option,
                      const luisa::compute::DStorageConfig &config) noexcept;
     ~DxDownloadEngine() noexcept;
@@ -150,7 +150,7 @@ public:
     void publish_event(const DxDownloadEventPublication &publication) noexcept;
 
     /// Encode and submit one dispatch; returns its stream frame.
-    uint64_t execute(vstd::span<const luisa::unique_ptr<luisa::compute::Command>> commands,
+    uint64_t execute(const luisa::vector<luisa::compute::DStorageCommand> &commands,
                      luisa::vector<luisa::move_only_function<void()>> &&funcs) noexcept;
     /// Wait for every copy, host stage, file write, growth commit and callback of
     /// the submissions up to `frame`.

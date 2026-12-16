@@ -1303,7 +1303,9 @@ constexpr std::array resource_query_wire_ops{
     wire_op(ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_LEVEL_SAMPLER, "bindless_texture3d_sample_level_sampler"sv),
     wire_op(ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_SAMPLER, "bindless_texture3d_sample_grad_sampler"sv),
     wire_op(ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER, "bindless_texture3d_sample_grad_level_sampler"sv),
-    wire_op(ResourceQueryOp::BUFFER_DEVICE_ADDRESS, "buffer_device_address"sv),
+            wire_op(ResourceQueryOp::BUFFER_DEVICE_ADDRESS, "buffer_device_address"sv),
+        wire_op(ResourceQueryOp::LOCAL_DEVICE_ADDRESS, "local_device_address"sv),
+
     wire_op(ResourceQueryOp::BINDLESS_BUFFER_DEVICE_ADDRESS, "bindless_buffer_device_address"sv),
     wire_op(ResourceQueryOp::RAY_TRACING_INSTANCE_TRANSFORM, "ray_tracing_instance_transform"sv),
     wire_op(ResourceQueryOp::RAY_TRACING_INSTANCE_USER_ID, "ray_tracing_instance_user_id"sv),
@@ -3406,7 +3408,8 @@ public:
         case ResourceQueryOp::BYTE_BUFFER_SIZE:
         case ResourceQueryOp::TEXTURE2D_SIZE:
         case ResourceQueryOp::TEXTURE3D_SIZE:
-        case ResourceQueryOp::BUFFER_DEVICE_ADDRESS: return count == 1u;
+        case ResourceQueryOp::BUFFER_DEVICE_ADDRESS:
+        case ResourceQueryOp::LOCAL_DEVICE_ADDRESS: return count == 1u;
 
         case ResourceQueryOp::BINDLESS_BYTE_BUFFER_SIZE:
         case ResourceQueryOp::BINDLESS_TEXTURE2D_SIZE:
@@ -4156,6 +4159,8 @@ template<typename OperandSpan>
             return resource_argument_valid(base_value) && base->is_buffer() && base->element() == nullptr;
         case ResourceQueryOp::BUFFER_DEVICE_ADDRESS:
             return resource_argument_valid(base_value) && base->is_buffer();
+        case ResourceQueryOp::LOCAL_DEVICE_ADDRESS:
+            return base_value->is_lvalue() && !base->is_resource() && !base->is_custom();
         case ResourceQueryOp::TEXTURE2D_SIZE:
         case ResourceQueryOp::TEXTURE2D_SAMPLE:
         case ResourceQueryOp::TEXTURE2D_SAMPLE_LEVEL:
@@ -4220,6 +4225,7 @@ template<typename OperandSpan>
         case ResourceQueryOp::BINDLESS_BYTE_BUFFER_SIZE:
             return type->is_uint32() || type->is_uint64();
         case ResourceQueryOp::BUFFER_DEVICE_ADDRESS:
+        case ResourceQueryOp::LOCAL_DEVICE_ADDRESS:
         case ResourceQueryOp::BINDLESS_BUFFER_DEVICE_ADDRESS: return type->is_uint64();
         case ResourceQueryOp::TEXTURE2D_SIZE:
         case ResourceQueryOp::BINDLESS_TEXTURE2D_SIZE:
@@ -4335,7 +4341,8 @@ template<typename OperandSpan>
         case ResourceQueryOp::BYTE_BUFFER_SIZE:
         case ResourceQueryOp::TEXTURE2D_SIZE:
         case ResourceQueryOp::TEXTURE3D_SIZE:
-        case ResourceQueryOp::BUFFER_DEVICE_ADDRESS: return true;
+        case ResourceQueryOp::BUFFER_DEVICE_ADDRESS:
+        case ResourceQueryOp::LOCAL_DEVICE_ADDRESS: return true;
         case ResourceQueryOp::ACCEL_SIZE: return true;
         case ResourceQueryOp::BINDLESS_BUFFER_SIZE: return index32_at(1u) && uint_at(2u);
         case ResourceQueryOp::BINDLESS_BYTE_BUFFER_SIZE:

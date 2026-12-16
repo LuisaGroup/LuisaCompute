@@ -852,9 +852,11 @@ void FunctionBuilder::_compute_hash() noexcept {
 
     begin_group(Field::semantic_flags, 1u);
     hashes.emplace_back(static_cast<uint64_t>(_requires_atomic_float) |
-                        static_cast<uint64_t>(_requires_printing) << 1u |
-                        static_cast<uint64_t>(_use_cooperative_operations) << 2u |
-                        static_cast<uint64_t>(_requires_noinline) << 3u);
+        static_cast<uint64_t>(_requires_printing) << 1u |
+        static_cast<uint64_t>(_use_cooperative_operations) << 2u |
+        static_cast<uint64_t>(_requires_noinline) << 3u |
+        static_cast<uint64_t>(_requires_cpu_custom_op) << 4u);
+
 
     // Only a translation root publishes a retained-XIR fingerprint. A shared
     // dependency keeps its snapshot handle for import without perturbing the
@@ -1038,6 +1040,7 @@ const FuncRefExpr *FunctionBuilder::func_ref(Function custom) noexcept {
         _use_cooperative_operations |= f->_use_cooperative_operations;
         _requires_atomic_float |= f->_requires_atomic_float;
         _requires_printing |= f->_requires_printing;
+    _requires_cpu_custom_op |= f->_requires_cpu_custom_op;
     }
     auto expr = _create_expression<FuncRefExpr>(f);
     return expr;
@@ -1118,12 +1121,14 @@ const CallExpr *FunctionBuilder::call(const Type *type, Function custom, luisa::
         _use_cooperative_operations |= f->_use_cooperative_operations;
         _requires_atomic_float |= f->_requires_atomic_float;
         _requires_printing |= f->_requires_printing;
+    _requires_cpu_custom_op |= f->_requires_cpu_custom_op;
     }
     auto expr = _create_expression<CallExpr>(type, Function(iter.first->get()), std::move(call_args));
     return expr;
 }
 
 const CpuCustomOpExpr *FunctionBuilder::call(const Type *type, void (*f)(void *, void *), void (*dtor)(void *), void *data, const Expression *arg) noexcept {
+    _requires_cpu_custom_op = true;
     auto expr = _create_expression<CpuCustomOpExpr>(type, f, dtor, data, arg);
     return expr;
 }

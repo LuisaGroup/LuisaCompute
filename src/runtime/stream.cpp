@@ -4,6 +4,7 @@
 #include <luisa/core/magic_enum.h>
 #include <luisa/runtime/device.h>
 #include <luisa/runtime/stream.h>
+#include "rtx/accel_build_interface.h"
 
 namespace luisa::compute {
 
@@ -23,6 +24,44 @@ void Stream::_dispatch(CommandList &&list) noexcept {
                          to_string(i->stream_tag()), to_string(_stream_tag));
         }
 #endif
+        if (list._has_placed_accel) [[unlikely]] {
+            // The native builder consumes a complete command synchronously.
+            // Flush the prefix first (its BLAS builds may produce addresses
+            // we need). Callbacks and presents stay with the final suffix.
+            auto commands = list.steal_commands();
+            list._has_placed_accel = false;
+            for (auto &cmd : commands) {
+                auto *build = cmd->tag() == Command::Tag::EAccelBuildCommand ?
+                                  static_cast<AccelBuildCommand *>(cmd.get()) : nullptr;
+                if (!build || !build->placement()) {
+                    list.append(std::move(cmd));
+                    continue;
+                }
+                if (!list._commands.empty()) {
+                    CommandList prefix;
+                    prefix._commands.swap(list._commands);
+                    device()->dispatch(handle(), std::move(prefix.commit()).command_list());
+                }
+                _synchronize();
+                auto *state = build->placement();
+                auto *builder = static_cast<AccelBuildInterface *>(
+                    device()->extension(AccelBuildInterface::name));
+                if (builder && state->owner == device() && _stream_tag != StreamTag::COPY &&
+                    build->instance_count() < (1u << 24u)) {
+                    const auto local = state->storage == AccelOption::Storage::PREFER_DEVICE;
+                    auto mods = build->modifications();
+                    state->result->info = builder->build(handle(), build->handle(),
+                                                 {mods.data(), mods.size()}, local ? UINT64_MAX : 0u);
+                }
+                if (!state->result->info.host_bytes && !state->result->info.local_bytes) {
+                    LUISA_ASSERT(&cmd == &commands.back() && list.empty(),
+                                 "Failed TLAS placement with dependent commands. "
+                                 "Check storage_info() before submitting dependent work.");
+                    LUISA_WARNING("Failed to place TLAS with {} instances.", build->instance_count());
+                }
+            }
+            if (list.empty()) { return; }
+        }
         device()->dispatch(handle(), std::move(list));
     }
 }

@@ -52,10 +52,10 @@ if (LUISA_COMPUTE_ENABLE_GUI)
     luisa_compute_add_tutorial(tutorial_11_black_hole      11_black_hole/main.cpp)
 endif ()
 
-# Tutorial 12 needs a backend that implements DStorageExt (dx / vk / cuda).  It is
+# Tutorial 12 needs a backend that implements direct storage (dx / vk / cuda).  It is
 # built here whether or not the GUI is enabled, but deliberately NOT registered with
 # CTest: the offline tutorial test backend defaults to `fallback`, which has no
-# DStorageExt, so a CTest entry would only ever fail.  Run it by hand instead:
+# direct storage, so a CTest entry would only ever fail.  Run it by hand instead:
 #   tutorial_12_dstorage dx|vk|cuda [--keep-files]
 luisa_compute_add_tutorial(tutorial_12_dstorage 12_dstorage/main.cpp)
 

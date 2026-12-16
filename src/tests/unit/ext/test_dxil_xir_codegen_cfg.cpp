@@ -924,8 +924,8 @@ int main(int argc, char *argv[]) {
                                  .enable_driver_optimization = obeys_driver},
                     target);
                 expect_success(result);
-                auto view = luisa::string_view{disassemble(result)};
-                expect(view.find("switch i32") == luisa::string_view::npos)
+                auto text = disassemble(result);
+                expect(text.find("switch i32") == luisa::string::npos)
                     << "a 64-bit discriminant must never be narrowed to an i32 switch";
             }
         }
@@ -954,9 +954,9 @@ int main(int argc, char *argv[]) {
                 fn, ShaderOption{.enable_cache = false, .enable_driver_optimization = false},
                 make_default_test_target(5u));
             expect_success(result);
-            auto view = luisa::string_view{disassemble(result)};
-            expect(view.find("switch i8") == luisa::string_view::npos);
-            expect(view.find("switch i16") == luisa::string_view::npos);
+            auto text = disassemble(result);
+            expect(text.find("switch i8") == luisa::string::npos);
+            expect(text.find("switch i16") == luisa::string::npos);
         };
         Kernel1D k_i8 = [](BufferVar<int8_t> in, BufferFloat out) noexcept {
             auto i = dispatch_x();
