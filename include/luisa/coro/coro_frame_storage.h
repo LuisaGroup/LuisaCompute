@@ -38,6 +38,10 @@ struct CoroFrameStorageLayout {
     size_t frame_stride{0u};
     size_t size_bytes{0u};
 
+    [[nodiscard]] auto has_compact_token_byte() const noexcept {
+        return field_strides.size() > 6u && field_strides[6u] == 1u;
+    }
+
     [[nodiscard]] auto has_runtime_capacity() const noexcept {
         return !field_capacity_strides.empty();
     }
@@ -151,20 +155,23 @@ struct CoroFrameStorageLayout {
     }
 
     /// Build a runtime-capacity SoA layout that packs 4-byte scalar/vector
-    /// fields belonging to the exact same co-access equivalence class into
-    /// wide 16-byte (`uint4`) and 8-byte (`uint2`) chunks while keeping
-    /// single-field-queried slots (`target_token`, hints, extension keys) and
-    /// reserved slots in dense standalone arrays.
+    /// fields into wide 16-byte (`uint4`) and 8-byte (`uint2`) chunks by exact
+    /// co-access equivalence class first and greedy co-access overlap second,
+    /// omits unreferenced fields (such as unused reserved identity slots), and
+    /// optionally stores `target_token` (field 6) as a 1-byte `ubyte` array.
     [[nodiscard]] static auto make_packed_runtime_soa(
         const CoroFrameDesc &desc, size_t capacity,
         luisa::span<const luisa::vector<size_t>> active_field_sets,
-        luisa::span<const size_t> standalone_fields = {}) noexcept {
+        luisa::span<const size_t> standalone_fields = {},
+        bool compact_token_byte = false,
+        uint32_t min_jaccard_pct = 100u) noexcept {
         LUISA_ASSERT(capacity != 0u,
                      "A runtime-capacity coroutine SoA must contain at least one frame.");
         if (active_field_sets.empty()) {
             return make_runtime_soa(desc, capacity);
         }
         auto field_count = desc.frame_field_count();
+        luisa::vector<uint8_t> referenced(field_count, 0u);
         luisa::vector<uint8_t> standalone(field_count, 0u);
         for (size_t f = 0u;
              f < std::min<size_t>(field_count, CoroFrameDesc::reserved_field_count);
@@ -172,7 +179,15 @@ struct CoroFrameStorageLayout {
             standalone[f] = 1u;
         }
         for (auto f : standalone_fields) {
-            if (f < field_count) { standalone[f] = 1u; }
+            if (f < field_count) {
+                standalone[f] = 1u;
+                referenced[f] = 1u;
+            }
+        }
+        for (const auto &set : active_field_sets) {
+            for (auto f : set) {
+                if (f < field_count) { referenced[f] = 1u; }
+            }
         }
         for (size_t f = 0u; f < field_count; ++f) {
             if (!is_packable_dword_field_type(desc.frame_field_type(f))) {
@@ -202,14 +217,63 @@ struct CoroFrameStorageLayout {
         luisa::vector<StorageGroup> groups;
         groups.reserve(field_count);
 
+        struct LeftoverPair {
+            std::array<uint32_t, 2u> fields{0u, 0u};
+            luisa::vector<uint64_t> sig;
+            uint8_t used{0u};
+        };
+        struct LeftoverSingle {
+            uint32_t field{0u};
+            luisa::vector<uint64_t> sig;
+            uint8_t used{0u};
+        };
+        luisa::vector<LeftoverPair> leftover_pairs;
+        luisa::vector<LeftoverSingle> leftover_singles;
+
+        auto popcount64 = [](uint64_t v) noexcept -> uint32_t {
+            uint32_t c = 0u;
+            while (v != 0ull) {
+                v &= (v - 1ull);
+                ++c;
+            }
+            return c;
+        };
+        auto sig_score = [&](const luisa::vector<uint64_t> &a,
+                             const luisa::vector<uint64_t> &b) noexcept -> uint64_t {
+            uint32_t inter = 0u;
+            uint32_t uni = 0u;
+            for (size_t w = 0u; w < a.size(); ++w) {
+                inter += popcount64(a[w] & b[w]);
+                uni += popcount64(a[w] | b[w]);
+            }
+            if (uni == 0u) { return 0ull; }
+            return (static_cast<uint64_t>(inter) << 16u) |
+                   static_cast<uint64_t>((inter * 1024u) / uni);
+        };
+
+        const bool use_compact_token =
+            compact_token_byte && field_count > 6u && referenced[6u] != 0u;
+
         luisa::vector<uint8_t> placed(field_count, 0u);
         for (size_t f = 0u; f < field_count; ++f) {
             if (placed[f] != 0u) { continue; }
+            if (referenced[f] == 0u) {
+                placed[f] = 1u;
+                continue;
+            }
             auto non_zero = std::any_of(
                 signatures[f].begin(), signatures[f].end(),
                 [](uint64_t w) noexcept { return w != 0ull; });
             if (standalone[f] != 0u || !non_zero) {
                 placed[f] = 1u;
+                if (f == 6u && use_compact_token) {
+                    groups.emplace_back(StorageGroup{
+                        .alignment = 1u,
+                        .stride = 1u,
+                        .width = 1u,
+                        .fields = {6u, 0u, 0u, 0u}});
+                    continue;
+                }
                 auto *type = desc.frame_field_type(f);
                 auto alignment = std::max<size_t>(type->alignment(), 4u);
                 LUISA_ASSERT((alignment & (alignment - 1u)) == 0u,
@@ -228,6 +292,7 @@ struct CoroFrameStorageLayout {
             placed[f] = 1u;
             for (size_t g = f + 1u; g < field_count; ++g) {
                 if (placed[g] == 0u && standalone[g] == 0u &&
+                    referenced[g] != 0u &&
                     signatures[g] == signatures[f]) {
                     equiv.emplace_back(static_cast<uint32_t>(g));
                     placed[g] = 1u;
@@ -244,20 +309,178 @@ struct CoroFrameStorageLayout {
                 cursor += 4u;
             }
             if (cursor + 2u <= equiv.size()) {
+                leftover_pairs.emplace_back(LeftoverPair{
+                    .fields = {equiv[cursor], equiv[cursor + 1u]},
+                    .sig = signatures[f],
+                    .used = 0u});
+                cursor += 2u;
+            }
+            while (cursor < equiv.size()) {
+                leftover_singles.emplace_back(LeftoverSingle{
+                    .field = equiv[cursor],
+                    .sig = signatures[f],
+                    .used = 0u});
+                ++cursor;
+            }
+        }
+
+        auto sig_jaccard_pct = [&](const luisa::vector<uint64_t> &a,
+                                   const luisa::vector<uint64_t> &b) noexcept -> uint32_t {
+            uint32_t inter = 0u;
+            uint32_t uni = 0u;
+            for (size_t w = 0u; w < a.size(); ++w) {
+                inter += popcount64(a[w] & b[w]);
+                uni += popcount64(a[w] | b[w]);
+            }
+            if (uni == 0u || inter == 0u) { return 0u; }
+            return (inter * 100u) / uni;
+        };
+
+        // Stage 2A: greedily merge leftover exact-signature pairs into uint4 chunks
+        // ONLY when their co-access Jaccard similarity >= min_jaccard_pct
+        // (preserving 8B-aligned (0,1) and (2,3) halves for partial uint2 stores
+        // without mixing frequently and rarely accessed fields).
+        if (min_jaccard_pct < 100u) {
+            for (size_t i = 0u; i < leftover_pairs.size(); ++i) {
+                if (leftover_pairs[i].used != 0u) { continue; }
+                size_t best_j = leftover_pairs.size();
+                uint64_t best_score = 0ull;
+                for (size_t j = i + 1u; j < leftover_pairs.size(); ++j) {
+                    if (leftover_pairs[j].used != 0u) { continue; }
+                    if (sig_jaccard_pct(leftover_pairs[i].sig, leftover_pairs[j].sig) < min_jaccard_pct) {
+                        continue;
+                    }
+                    auto sc = sig_score(leftover_pairs[i].sig, leftover_pairs[j].sig);
+                    if (best_j == leftover_pairs.size() || sc > best_score) {
+                        best_j = j;
+                        best_score = sc;
+                    }
+                }
+                if (best_j < leftover_pairs.size()) {
+                    leftover_pairs[i].used = 1u;
+                    leftover_pairs[best_j].used = 1u;
+                    groups.emplace_back(StorageGroup{
+                        .alignment = 16u,
+                        .stride = 16u,
+                        .width = 4u,
+                        .fields = {leftover_pairs[i].fields[0],
+                                   leftover_pairs[i].fields[1],
+                                   leftover_pairs[best_j].fields[0],
+                                   leftover_pairs[best_j].fields[1]}});
+                }
+            }
+        }
+
+        // Stage 2B: if an unpaired exact-signature pair remains and >= 2 matching singles exist,
+        // combine them into a uint4 chunk (keeping the exact pair in lanes 0..1).
+        for (size_t i = 0u; i < leftover_pairs.size(); ++i) {
+            if (leftover_pairs[i].used != 0u) { continue; }
+            auto pick_best_single = [&](const luisa::vector<uint64_t> &ref_sig,
+                                        size_t exclude_k) noexcept {
+                size_t best_k = leftover_singles.size();
+                uint64_t best_sc = 0ull;
+                if (min_jaccard_pct >= 100u) { return best_k; }
+                for (size_t k = 0u; k < leftover_singles.size(); ++k) {
+                    if (k == exclude_k || leftover_singles[k].used != 0u) { continue; }
+                    if (sig_jaccard_pct(ref_sig, leftover_singles[k].sig) < min_jaccard_pct) {
+                        continue;
+                    }
+                    auto sc = sig_score(ref_sig, leftover_singles[k].sig);
+                    if (best_k == leftover_singles.size() || sc > best_sc) {
+                        best_k = k;
+                        best_sc = sc;
+                    }
+                }
+                return best_k;
+            };
+            auto k0 = pick_best_single(leftover_pairs[i].sig, leftover_singles.size());
+            auto k1 = (k0 < leftover_singles.size()) ?
+                          pick_best_single(leftover_pairs[i].sig, k0) :
+                          leftover_singles.size();
+            if (k0 < leftover_singles.size() && k1 < leftover_singles.size()) {
+                leftover_singles[k0].used = 1u;
+                leftover_singles[k1].used = 1u;
+                leftover_pairs[i].used = 1u;
+                groups.emplace_back(StorageGroup{
+                    .alignment = 16u,
+                    .stride = 16u,
+                    .width = 4u,
+                    .fields = {leftover_pairs[i].fields[0],
+                               leftover_pairs[i].fields[1],
+                               leftover_singles[k0].field,
+                               leftover_singles[k1].field}});
+            } else {
+                leftover_pairs[i].used = 1u;
                 groups.emplace_back(StorageGroup{
                     .alignment = 8u,
                     .stride = 8u,
                     .width = 2u,
-                    .fields = {equiv[cursor], equiv[cursor + 1u], 0u, 0u}});
-                cursor += 2u;
+                    .fields = {leftover_pairs[i].fields[0],
+                               leftover_pairs[i].fields[1], 0u, 0u}});
             }
-            while (cursor < equiv.size()) {
+        }
+
+        // Stage 2C: greedily pack remaining singles into uint4/uint2 chunks ONLY when
+        // every member has >= min_jaccard_pct overlap with the seed signature.
+        if (min_jaccard_pct < 100u) {
+            for (size_t seed = 0u; seed < leftover_singles.size(); ++seed) {
+                if (leftover_singles[seed].used != 0u) { continue; }
+                std::array<size_t, 4u> picked{seed, 0u, 0u, 0u};
+                uint8_t picked_count = 1u;
+                const auto &seed_sig = leftover_singles[seed].sig;
+                for (uint8_t lane = 1u; lane < 4u; ++lane) {
+                    size_t best_k = leftover_singles.size();
+                    uint64_t best_sc = 0ull;
+                    for (size_t k = seed + 1u; k < leftover_singles.size(); ++k) {
+                        if (leftover_singles[k].used != 0u) { continue; }
+                        bool already = false;
+                        for (uint8_t p = 0u; p < picked_count; ++p) {
+                            if (picked[p] == k) { already = true; break; }
+                        }
+                        if (already) { continue; }
+                        if (sig_jaccard_pct(seed_sig, leftover_singles[k].sig) < min_jaccard_pct) {
+                            continue;
+                        }
+                        auto sc = sig_score(seed_sig, leftover_singles[k].sig);
+                        if (best_k == leftover_singles.size() || sc > best_sc) {
+                            best_k = k;
+                            best_sc = sc;
+                        }
+                    }
+                    if (best_k == leftover_singles.size()) { break; }
+                    picked[picked_count++] = best_k;
+                }
+                if (picked_count == 4u) {
+                    for (uint8_t p = 0u; p < 4u; ++p) { leftover_singles[picked[p]].used = 1u; }
+                    groups.emplace_back(StorageGroup{
+                        .alignment = 16u,
+                        .stride = 16u,
+                        .width = 4u,
+                        .fields = {leftover_singles[picked[0]].field,
+                                   leftover_singles[picked[1]].field,
+                                   leftover_singles[picked[2]].field,
+                                   leftover_singles[picked[3]].field}});
+                } else if (picked_count >= 2u) {
+                    leftover_singles[picked[0]].used = 1u;
+                    leftover_singles[picked[1]].used = 1u;
+                    groups.emplace_back(StorageGroup{
+                        .alignment = 8u,
+                        .stride = 8u,
+                        .width = 2u,
+                        .fields = {leftover_singles[picked[0]].field,
+                                   leftover_singles[picked[1]].field, 0u, 0u}});
+                }
+            }
+        }
+
+        // Stage 2D: emit remaining unmatched singles as standalone 4B fields.
+        for (const auto &s : leftover_singles) {
+            if (s.used == 0u) {
                 groups.emplace_back(StorageGroup{
                     .alignment = 4u,
                     .stride = 4u,
                     .width = 1u,
-                    .fields = {equiv[cursor], 0u, 0u, 0u}});
-                ++cursor;
+                    .fields = {s.field, 0u, 0u, 0u}});
             }
         }
 
@@ -304,7 +527,8 @@ struct CoroFrameStorageLayout {
             "Coroutine SoA allocation size overflows size_t (capacity={}, stride={}).",
             capacity, prefix_stride);
         layout.frame_stride = prefix_stride;
-        layout.size_bytes = prefix_stride * capacity;
+        auto raw_bytes = prefix_stride * capacity;
+        layout.size_bytes = (raw_bytes + 3u) / 4u * 4u;
         LUISA_ASSERT(
             layout.size_bytes <= std::numeric_limits<uint>::max(),
             "Coroutine SoA byte offsets exceed the current 32-bit byte-buffer ABI "
@@ -932,18 +1156,43 @@ inline void coro_frame_copy_fields(
                     break;
                 }
             }
-            if (!all_active) { continue; }
-            auto *vec_type = chunk.width == 4u ? Type::of<uint4>() : Type::of<uint2>();
-            auto chunk_stride = static_cast<uint>(chunk.width) * 4u;
-            auto base_offset = soa_capacity * static_cast<uint>(chunk.capacity_stride);
-            auto source_byte_offset = def(base_offset + source_index * chunk_stride);
-            auto destination_byte_offset = def(base_offset + destination_index * chunk_stride);
-            enqueue_copy(
-                vec_type,
-                luisa::compute::detail::extract_expression(source_byte_offset),
-                luisa::compute::detail::extract_expression(destination_byte_offset));
-            for (uint8_t lane = 0u; lane < chunk.width; ++lane) {
-                field_remaining[chunk.fields[lane]] = 0u;
+            if (all_active) {
+                auto *vec_type = chunk.width == 4u ? Type::of<uint4>() : Type::of<uint2>();
+                auto chunk_stride = static_cast<uint>(chunk.width) * 4u;
+                auto base_offset = soa_capacity * static_cast<uint>(chunk.capacity_stride);
+                auto source_byte_offset = def(base_offset + source_index * chunk_stride);
+                auto destination_byte_offset = def(base_offset + destination_index * chunk_stride);
+                enqueue_copy(
+                    vec_type,
+                    luisa::compute::detail::extract_expression(source_byte_offset),
+                    luisa::compute::detail::extract_expression(destination_byte_offset));
+                for (uint8_t lane = 0u; lane < chunk.width; ++lane) {
+                    field_remaining[chunk.fields[lane]] = 0u;
+                }
+            } else if (chunk.width == 4u) {
+                auto base_offset = soa_capacity * static_cast<uint>(chunk.capacity_stride);
+                if (field_remaining[chunk.fields[0]] != 0u &&
+                    field_remaining[chunk.fields[1]] != 0u) {
+                    auto src_off = def(base_offset + source_index * 16u);
+                    auto dst_off = def(base_offset + destination_index * 16u);
+                    enqueue_copy(
+                        Type::of<uint2>(),
+                        luisa::compute::detail::extract_expression(src_off),
+                        luisa::compute::detail::extract_expression(dst_off));
+                    field_remaining[chunk.fields[0]] = 0u;
+                    field_remaining[chunk.fields[1]] = 0u;
+                }
+                if (field_remaining[chunk.fields[2]] != 0u &&
+                    field_remaining[chunk.fields[3]] != 0u) {
+                    auto src_off = def(base_offset + source_index * 16u + 8u);
+                    auto dst_off = def(base_offset + destination_index * 16u + 8u);
+                    enqueue_copy(
+                        Type::of<uint2>(),
+                        luisa::compute::detail::extract_expression(src_off),
+                        luisa::compute::detail::extract_expression(dst_off));
+                    field_remaining[chunk.fields[2]] = 0u;
+                    field_remaining[chunk.fields[3]] = 0u;
+                }
             }
         }
     }
@@ -952,10 +1201,15 @@ inline void coro_frame_copy_fields(
             field_index < desc->frame_field_count(),
             "Coroutine relocation field {} is outside frame field count {}.",
             field_index, desc->frame_field_count());
+        if (soa && layout.field_strides[field_index] == 0u) {
+            continue;
+        }
         if (!field_remaining.empty() && field_remaining[field_index] == 0u) {
             continue;
         }
-        auto *type = desc->frame_field_type(field_index);
+        auto *type = (soa && field_index == 6u && layout.has_compact_token_byte()) ?
+                         Type::of<ubyte>() :
+                         desc->frame_field_type(field_index);
         auto copy_at_offsets = [&](auto source_offset,
                                    auto destination_offset) noexcept {
             auto source_byte_offset = def(source_offset);
@@ -996,13 +1250,43 @@ inline void coro_frame_store_runtime_soa(
     auto field_count = frame.desc()->frame_field_count();
     luisa::vector<uint8_t> field_active(field_count, 0u);
     for (auto field_index = 0u; field_index < field_count; ++field_index) {
-        if (coro_frame_is_active_field(
+        if (layout.field_strides[field_index] != 0u &&
+            coro_frame_is_active_field(
                 field_index, active_fields, include_reserved_fields)) {
             field_active[field_index] = 1u;
         }
     }
     if (!layout.packed_chunks.empty()) {
         auto *uint_type = Type::of<uint>();
+        auto emit_store_subchunk = [&](const CoroFrameStorageLayout::PackedChunk &chunk,
+                                       uint8_t start_lane, uint8_t sub_width) noexcept {
+            std::array<const Expression *, 4u> words{};
+            for (uint8_t i = 0u; i < sub_width; ++i) {
+                auto field_index = chunk.fields[start_lane + i];
+                auto *type = frame.desc()->frame_field_type(field_index);
+                const Expression *member =
+                    fb->member(type, frame.expression(), field_index);
+                words[i] =
+                    type == uint_type ?
+                        member :
+                        static_cast<const Expression *>(
+                            fb->cast(uint_type, CastOp::BITWISE, member));
+                field_active[field_index] = 0u;
+            }
+            auto *vec_type = sub_width == 4u ? Type::of<uint4>() : Type::of<uint2>();
+            auto *vec = fb->call(
+                vec_type,
+                sub_width == 4u ? CallOp::MAKE_UINT4 : CallOp::MAKE_UINT2,
+                luisa::span<const Expression *const>{words.data(), sub_width});
+            auto offset = def(capacity * static_cast<uint>(chunk.capacity_stride) +
+                              frame_index * (static_cast<uint>(chunk.width) * 4u) +
+                              static_cast<uint>(start_lane) * 4u);
+            coro_frame_mark_raw_access(layout);
+            fb->call(is_volatile ? CallOp::BYTE_BUFFER_VOLATILE_WRITE :
+                                   CallOp::BYTE_BUFFER_WRITE,
+                     {buffer.expression(),
+                      luisa::compute::detail::extract_expression(offset), vec});
+        };
         for (const auto &chunk : layout.packed_chunks) {
             auto all_active = true;
             for (uint8_t lane = 0u; lane < chunk.width; ++lane) {
@@ -1011,32 +1295,18 @@ inline void coro_frame_store_runtime_soa(
                     break;
                 }
             }
-            if (!all_active) { continue; }
-            std::array<const Expression *, 4u> words{};
-            for (uint8_t lane = 0u; lane < chunk.width; ++lane) {
-                auto field_index = chunk.fields[lane];
-                auto *type = frame.desc()->frame_field_type(field_index);
-                const Expression *member =
-                    fb->member(type, frame.expression(), field_index);
-                words[lane] =
-                    type == uint_type ?
-                        member :
-                        static_cast<const Expression *>(
-                            fb->cast(uint_type, CastOp::BITWISE, member));
-                field_active[field_index] = 0u;
+            if (all_active) {
+                emit_store_subchunk(chunk, 0u, chunk.width);
+            } else if (chunk.width == 4u) {
+                if (field_active[chunk.fields[0]] != 0u &&
+                    field_active[chunk.fields[1]] != 0u) {
+                    emit_store_subchunk(chunk, 0u, 2u);
+                }
+                if (field_active[chunk.fields[2]] != 0u &&
+                    field_active[chunk.fields[3]] != 0u) {
+                    emit_store_subchunk(chunk, 2u, 2u);
+                }
             }
-            auto *vec_type = chunk.width == 4u ? Type::of<uint4>() : Type::of<uint2>();
-            auto *vec = fb->call(
-                vec_type,
-                chunk.width == 4u ? CallOp::MAKE_UINT4 : CallOp::MAKE_UINT2,
-                luisa::span<const Expression *const>{words.data(), chunk.width});
-            auto offset = def(capacity * static_cast<uint>(chunk.capacity_stride) +
-                              frame_index * (static_cast<uint>(chunk.width) * 4u));
-            coro_frame_mark_raw_access(layout);
-            fb->call(is_volatile ? CallOp::BYTE_BUFFER_VOLATILE_WRITE :
-                                   CallOp::BYTE_BUFFER_WRITE,
-                     {buffer.expression(),
-                      luisa::compute::detail::extract_expression(offset), vec});
         }
     }
     for (auto field_index = 0u; field_index < field_count; field_index++) {
@@ -1044,7 +1314,10 @@ inline void coro_frame_store_runtime_soa(
         auto offset = def(coro_frame_runtime_soa_offset(
             frame_index, capacity, layout, field_index));
         auto *type = frame.desc()->frame_field_type(field_index);
-        auto *member = fb->member(type, frame.expression(), field_index);
+        const Expression *member = fb->member(type, frame.expression(), field_index);
+        if (field_index == 6u && layout.has_compact_token_byte()) {
+            member = fb->cast(Type::of<ubyte>(), CastOp::STATIC, member);
+        }
         coro_frame_mark_raw_access(layout);
         fb->call(is_volatile ? CallOp::BYTE_BUFFER_VOLATILE_WRITE :
                                CallOp::BYTE_BUFFER_WRITE,
@@ -1064,25 +1337,20 @@ inline void coro_frame_load_runtime_soa_into(
     auto field_count = frame.desc()->frame_field_count();
     luisa::vector<uint8_t> field_active(field_count, 0u);
     for (auto field_index = 0u; field_index < field_count; ++field_index) {
-        if (coro_frame_is_active_field(
+        if (layout.field_strides[field_index] != 0u &&
+            coro_frame_is_active_field(
                 field_index, active_fields, include_reserved_fields)) {
             field_active[field_index] = 1u;
         }
     }
     if (!layout.packed_chunks.empty()) {
         auto *uint_type = Type::of<uint>();
-        for (const auto &chunk : layout.packed_chunks) {
-            auto all_active = true;
-            for (uint8_t lane = 0u; lane < chunk.width; ++lane) {
-                if (field_active[chunk.fields[lane]] == 0u) {
-                    all_active = false;
-                    break;
-                }
-            }
-            if (!all_active) { continue; }
-            auto *vec_type = chunk.width == 4u ? Type::of<uint4>() : Type::of<uint2>();
+        auto emit_load_subchunk = [&](const CoroFrameStorageLayout::PackedChunk &chunk,
+                                      uint8_t start_lane, uint8_t sub_width) noexcept {
+            auto *vec_type = sub_width == 4u ? Type::of<uint4>() : Type::of<uint2>();
             auto offset = def(capacity * static_cast<uint>(chunk.capacity_stride) +
-                              frame_index * (static_cast<uint>(chunk.width) * 4u));
+                              frame_index * (static_cast<uint>(chunk.width) * 4u) +
+                              static_cast<uint>(start_lane) * 4u);
             coro_frame_mark_raw_access(layout);
             auto *vec_call = fb->call(
                 vec_type,
@@ -1092,11 +1360,12 @@ inline void coro_frame_load_runtime_soa_into(
                  luisa::compute::detail::extract_expression(offset)});
             auto *vec_local = fb->local(vec_type);
             fb->assign(vec_local, vec_call);
-            for (uint8_t lane = 0u; lane < chunk.width; ++lane) {
-                auto field_index = chunk.fields[lane];
+            for (uint8_t i = 0u; i < sub_width; ++i) {
+                auto field_index = chunk.fields[start_lane + i];
+                if (field_active[field_index] == 0u) { continue; }
                 auto *type = frame.desc()->frame_field_type(field_index);
                 const Expression *lane_expr =
-                    fb->swizzle(uint_type, vec_local, 1u, lane);
+                    fb->swizzle(uint_type, vec_local, 1u, i);
                 const Expression *value =
                     type == uint_type ?
                         lane_expr :
@@ -1106,6 +1375,28 @@ inline void coro_frame_load_runtime_soa_into(
                 fb->assign(member, value);
                 field_active[field_index] = 0u;
             }
+        };
+        for (const auto &chunk : layout.packed_chunks) {
+            uint8_t active_cnt = 0u;
+            for (uint8_t lane = 0u; lane < chunk.width; ++lane) {
+                if (field_active[chunk.fields[lane]] != 0u) { ++active_cnt; }
+            }
+            if (active_cnt < 2u) { continue; }
+            if (chunk.width == 4u) {
+                const bool lo = field_active[chunk.fields[0]] != 0u &&
+                                field_active[chunk.fields[1]] != 0u;
+                const bool hi = field_active[chunk.fields[2]] != 0u &&
+                                field_active[chunk.fields[3]] != 0u;
+                if (active_cnt >= 3u) {
+                    emit_load_subchunk(chunk, 0u, 4u);
+                } else if (lo) {
+                    emit_load_subchunk(chunk, 0u, 2u);
+                } else if (hi) {
+                    emit_load_subchunk(chunk, 2u, 2u);
+                }
+            } else {
+                emit_load_subchunk(chunk, 0u, 2u);
+            }
         }
     }
     for (auto field_index = 0u; field_index < field_count; field_index++) {
@@ -1114,12 +1405,23 @@ inline void coro_frame_load_runtime_soa_into(
             frame_index, capacity, layout, field_index));
         auto *type = frame.desc()->frame_field_type(field_index);
         coro_frame_mark_raw_access(layout);
-        auto *value = fb->call(
-            type,
-            is_volatile ? CallOp::BYTE_BUFFER_VOLATILE_READ :
-                          CallOp::BYTE_BUFFER_READ,
-            {buffer.expression(),
-             luisa::compute::detail::extract_expression(offset)});
+        const Expression *value = nullptr;
+        if (field_index == 6u && layout.has_compact_token_byte()) {
+            auto *raw_byte = fb->call(
+                Type::of<ubyte>(),
+                is_volatile ? CallOp::BYTE_BUFFER_VOLATILE_READ :
+                              CallOp::BYTE_BUFFER_READ,
+                {buffer.expression(),
+                 luisa::compute::detail::extract_expression(offset)});
+            value = fb->cast(type, CastOp::STATIC, raw_byte);
+        } else {
+            value = fb->call(
+                type,
+                is_volatile ? CallOp::BYTE_BUFFER_VOLATILE_READ :
+                              CallOp::BYTE_BUFFER_READ,
+                {buffer.expression(),
+                 luisa::compute::detail::extract_expression(offset)});
+        }
         auto *member = fb->member(type, frame.expression(), field_index);
         fb->assign(member, value);
     }
@@ -1275,9 +1577,16 @@ template<typename T>
     Expr<uint> soa_capacity, const CoroFrameStorageLayout &layout,
     bool soa, size_t field_index) noexcept {
     if (soa) {
+        LUISA_ASSERT(layout.field_strides[field_index] != 0u,
+                     "Reading unallocated coroutine frame field {}.", field_index);
         auto offset = def(coro_frame_runtime_soa_offset(
             frame_index, soa_capacity, layout, field_index));
         coro_frame_mark_raw_access(layout);
+        if constexpr (std::is_same_v<T, uint>) {
+            if (field_index == 6u && layout.has_compact_token_byte()) {
+                return cast<uint>(buffer.template read<ubyte>(offset));
+            }
+        }
         return buffer.template read<T>(offset);
     }
     return coro_frame_read_field<T>(
@@ -1290,10 +1599,16 @@ inline void coro_frame_write_field(
     Expr<uint> soa_capacity, const CoroFrameStorageLayout &layout,
     bool soa, size_t field_index, V &&value) noexcept {
     if (soa) {
+        LUISA_ASSERT(layout.field_strides[field_index] != 0u,
+                     "Writing unallocated coroutine frame field {}.", field_index);
         auto offset = def(coro_frame_runtime_soa_offset(
             frame_index, soa_capacity, layout, field_index));
         coro_frame_mark_raw_access(layout);
-        buffer.write(offset, std::forward<V>(value));
+        if (field_index == 6u && layout.has_compact_token_byte()) {
+            buffer.write(offset, cast<ubyte>(std::forward<V>(value)));
+        } else {
+            buffer.write(offset, std::forward<V>(value));
+        }
     } else {
         coro_frame_write_field(
             buffer, frame_index, layout, false,

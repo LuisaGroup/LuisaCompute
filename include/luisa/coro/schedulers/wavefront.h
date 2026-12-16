@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <utility>
 
@@ -37,6 +38,35 @@ LUISA_CORO_API void coro_scheduler_compile_shaders(
 struct WavefrontCoroContinuationBlockSize {
     luisa::string continuation;
     uint execution_block_size = 0u;
+};
+
+// Read-only DSL view of one selected frame during block-local gather.
+// The key builder runs while recording the kernel, never on the host per slot.
+// Read only exports defined on every incoming edge of this continuation.
+struct WavefrontCoroSortInput {
+    const CoroFrameDesc &desc;
+    const CoroFrameStorageLayout &layout;
+    const Expr<ByteBuffer> &buffer;
+    const UInt &slot;
+    const UInt &capacity;
+    bool soa;
+
+    template<typename T>
+    [[nodiscard]] auto read(luisa::string_view name) const noexcept {
+        const auto index = desc.field_index(name);
+        LUISA_ASSERT(index != static_cast<size_t>(-1),
+                     "Unknown block-local sort export '{}'.", name);
+        const auto field = CoroFrameDesc::reserved_field_count + index;
+        LUISA_ASSERT(desc.frame_field_type(field) == Type::of<T>(),
+                     "Incorrect type for block-local sort export '{}'.", name);
+        return coro_frame_read_field<T>(buffer, slot, capacity, layout, soa, field);
+    }
+};
+
+struct WavefrontCoroBlockSort {
+    luisa::string continuation;
+    // The low six bits select a bucket in the two-warp histogram.
+    std::function<UInt(const WavefrontCoroSortInput &)> bucket;
 };
 
 struct WavefrontCoroSchedulerConfig {
@@ -129,16 +159,20 @@ struct WavefrontCoroSchedulerConfig {
     // Repack a sparse resume range when its live fraction falls below 1/divisor.
     // Zero uses the standard drain-tail compaction policy.
     uint resume_compaction_divisor = 0u;
-    // Continuations that perform fused tile-local 64-bucket shared-memory
-    // micro-reordering inside gather_selected using exported 'coro_hit_inst'
-    // (zero global radix sort, zero extra kernel launch, L2-window coalesced).
-    luisa::vector<luisa::string> block_local_sort_continuations;
-    // Optional GPU LUT mapping raw exported uint key -> 6-bit bucket [0..63].
-    // When null, hashes the raw uint key directly into 64 buckets.
-    const Buffer<uint> *block_local_sort_key_lut{nullptr};
-    // Number of frame slots per CUDA thread block in gather_selected_sorted
-    // (multiple of 1024 in [1024, 32768]; 0 defaults to 4096).
-    uint block_local_sort_tile_slots{0u};
+    // Optional ordering during selected-token gather (incremental counts,
+    // 32-lane subgroups). Empty by default. Does not change frame layout.
+    luisa::vector<WavefrontCoroBlockSort> block_local_sorts;
+    uint block_local_sort_tile_slots = 1024u; // rounded up to 1024, at most 32768
+    bool block_local_sort_two_pass = false;
+    // Skip bucket scatter if one bucket contains this fraction of live slots.
+    uint block_local_sort_skip_per_mille = 1000u;
+    // Packed runtime SoA. 100 only combines identical field-use signatures.
+    uint frame_pack_min_jaccard_pct = 100u;
+    bool compact_token = false; // requires CUDA and a representable token range
+    // GPU-counted successor launches. Zero steps leaves chaining disabled.
+    uint successor_chain_steps = 0u;
+    uint successor_chain_min_count = 1u;
+    bool successor_chain_allow_split = false;
 };
 
 /// Host-observed work executed by one coroutine graph node during the most
@@ -987,31 +1021,24 @@ private:
             }
         }
         _config.hint_fields = std::move(valid_hint_fields);
-        size_t block_sort_shade_field = static_cast<size_t>(-1);
-        for (auto &name : _config.block_local_sort_continuations) {
-            if (auto node = coro.graph().node_by_name(name)) {
-                if (node->index != 0u && node->index < nc) {
-                    auto f = _find_frame_field_index(coro.frame(), "coro_hit_inst");
-                    if (f != static_cast<size_t>(-1) &&
-                        coro.frame().frame_field_type(f) == Type::of<uint>()) {
-                        block_sort_shade_field = f;
-                        _block_local_sort_at[node->index] = true;
-                        _has_block_local_sort = true;
-                    }
+        using BucketBuilder = decltype(WavefrontCoroBlockSort::bucket);
+        luisa::vector<std::pair<uint, BucketBuilder>> bucket_builders;
+        if (device.compute_warp_size() == 32u && _config.incremental_continuation_counts) {
+            for (const auto &order : _config.block_local_sorts) {
+                const auto *node = coro.graph().node_by_name(order.continuation);
+                if (!node || node->index == 0u || node->index >= nc) {
+                    LUISA_WARNING("Block-local sort continuation '{}' unavailable.", order.continuation);
+                    continue;
                 }
+                LUISA_ASSERT(order.bucket && !_block_local_sort_at[node->index],
+                             "Missing or duplicate bucket builder for '{}'.", order.continuation);
+                bucket_builders.emplace_back(static_cast<uint>(node->index), order.bucket);
+                _block_local_sort_at[node->index] = true;
             }
         }
-        if (device.compute_warp_size() != 32u || !_config.incremental_continuation_counts) {
-            std::fill(_block_local_sort_at.begin(), _block_local_sort_at.end(), false);
-            _has_block_local_sort = false;
-            block_sort_shade_field = static_cast<size_t>(-1);
-        }
-        if (_config.block_local_sort_tile_slots == 0u) {
-            _config.block_local_sort_tile_slots = 4096u;
-        } else {
-            const uint clamped = std::clamp(_config.block_local_sort_tile_slots, 1024u, 32768u);
-            _config.block_local_sort_tile_slots = (clamped + 1023u) & ~1023u;
-        }
+        _has_block_local_sort = !bucket_builders.empty();
+        const auto slots = std::clamp(_config.block_local_sort_tile_slots, 1024u, 32768u);
+        _config.block_local_sort_tile_slots = (slots + 1023u) & ~1023u;
         if (auto hint_count = _valid_hint_field_count(); hint_count != 0u) {
             _hint_field_index = _find_frame_field_index(coro.frame(), "coro_hint");
             if (_hint_field_index == static_cast<size_t>(-1)) {
@@ -1132,12 +1159,10 @@ private:
                         }
                     }
                 }
-                if (_config.frame_buffer_compaction) {
-                    for (size_t q = 1u; q < queue_relocation_fields.size(); ++q) {
-                        if (!queue_relocation_fields[q].empty()) {
-                            active_field_sets.emplace_back(
-                                queue_relocation_fields[q]);
-                        }
+                for (size_t q = 1u; q < queue_relocation_fields.size(); ++q) {
+                    if (!queue_relocation_fields[q].empty()) {
+                        active_field_sets.emplace_back(
+                            queue_relocation_fields[q]);
                     }
                 }
                 for (const auto &boundary : _extension_boundaries) {
@@ -1166,24 +1191,36 @@ private:
                         }
                     }
                 }
+                const bool compact_token_byte = _config.compact_token &&
+                    device.backend_name() == "cuda" && _total_token_count <= 255u;
                 _frame_layout = CoroFrameStorageLayout::make_packed_runtime_soa(
                     coro.frame(), _config.thread_count,
                     luisa::span<const luisa::vector<size_t>>{active_field_sets},
-                    luisa::span<const size_t>{standalone_fields});
+                    luisa::span<const size_t>{standalone_fields},
+                    compact_token_byte, _config.frame_pack_min_jaccard_pct);
                 if (_config.report_stats ||
                     std::getenv("LUISA_CORO_WAVEFRONT_STATS") != nullptr ||
                     std::getenv("LUISA_CORO_SHADER_MAP") != nullptr) {
                     size_t chunks4 = 0u;
                     size_t chunks2 = 0u;
+                    size_t omitted = 0u;
+                    size_t scalar_4b = 0u;
                     for (const auto &chunk : _frame_layout.packed_chunks) {
                         if (chunk.width == 4u) { ++chunks4; }
                         else if (chunk.width == 2u) { ++chunks2; }
                     }
+                    for (size_t f = 0u; f < _frame_layout.field_strides.size(); ++f) {
+                        if (_frame_layout.field_strides[f] == 0u) { ++omitted; }
+                        else if (_frame_layout.field_strides[f] == 4u) { ++scalar_4b; }
+                    }
                     LUISA_INFO(
                         "Wavefront packed SoA layout: fields={} uint4_chunks={} "
-                        "uint2_chunks={} packed_fields={} frame_stride={}B.",
+                        "uint2_chunks={} scalar_4b={} omitted={} packed_fields={} "
+                        "compact_token={} frame_stride={}B.",
                         coro.frame().frame_field_count(), chunks4, chunks2,
-                        chunks4 * 4u + chunks2 * 2u, _frame_layout.frame_stride);
+                        scalar_4b, omitted, chunks4 * 4u + chunks2 * 2u,
+                        _frame_layout.has_compact_token_byte() ? 1u : 0u,
+                        _frame_layout.frame_stride);
                 }
             }
         }
@@ -1867,84 +1904,134 @@ private:
                         BufferUInt write_count, UInt count_slot, UInt selected, UInt n) noexcept {
                         set_block_size(256u);
                         set_warp_size(32u);
-                        Shared<uint> warp_totals{32u};
-                        Shared<uint> block_base{1u};
                         auto frame_buf = Expr<ByteBuffer>{*frame_buffer};
                         $if(dispatch_x() == 0u) { write_count.write(count_slot ^ 1u, 0u); };
                         auto tid = thread_x();
                         auto warp_id = tid >> 5u;
                         auto lane_id = tid & 31u;
-                        auto block_start = block_x() * 1024u + tid;
-                        auto idx0 = block_start;
-                        auto idx1 = block_start + 256u;
-                        auto idx2 = block_start + 512u;
-                        auto idx3 = block_start + 768u;
-                        auto active0 = def(false);
-                        auto active1 = def(false);
-                        auto active2 = def(false);
-                        auto active3 = def(false);
-                        $if(idx0 < n) { active0 = read_scheduler_token(idx0, frame_buf, frame_capacity) == selected; };
-                        $if(idx1 < n) { active1 = read_scheduler_token(idx1, frame_buf, frame_capacity) == selected; };
-                        $if(idx2 < n) { active2 = read_scheduler_token(idx2, frame_buf, frame_capacity) == selected; };
-                        $if(idx3 < n) { active3 = read_scheduler_token(idx3, frame_buf, frame_capacity) == selected; };
-                        auto p0 = warp_prefix_count_bits(active0);
-                        auto c0 = warp_active_count_bits(active0);
-                        auto p1 = warp_prefix_count_bits(active1);
-                        auto c1 = warp_active_count_bits(active1);
-                        auto p2 = warp_prefix_count_bits(active2);
-                        auto c2 = warp_active_count_bits(active2);
-                        auto p3 = warp_prefix_count_bits(active3);
-                        auto c3 = warp_active_count_bits(active3);
-                        $if(lane_id == 0u) {
-                            warp_totals[warp_id] = c0;
-                            warp_totals[8u + warp_id] = c1;
-                            warp_totals[16u + warp_id] = c2;
-                            warp_totals[24u + warp_id] = c3;
-                        };
-                        sync_block();
-                        $if(tid < 32u) {
-                            auto wc = warp_totals[tid];
-                            auto wp = warp_prefix_sum(wc);
-                            auto total = warp_active_sum(wc);
-                            warp_totals[tid] = wp;
-                            $if((tid == 0u) & (total != 0u)) {
-                                block_base[0u] = write_count.atomic(count_slot).fetch_add(total);
+                        if (soa && layout.has_runtime_capacity() && layout.has_compact_token_byte()) {
+                            Shared<uint> warp_totals{8u};
+                            Shared<uint> block_meta{2u}; // [0]=base_out, [1]=total
+                            Shared<uint> tile_out{1024u};
+                            auto block_start = block_x() * 1024u;
+                            auto idx0 = block_start + tid * 4u;
+                            auto active0 = def(false);
+                            auto active1 = def(false);
+                            auto active2 = def(false);
+                            auto active3 = def(false);
+                            $if(idx0 < n) {
+                                auto tok_off = frame_capacity *
+                                                   static_cast<uint>(layout.field_capacity_strides[6u]) +
+                                               idx0;
+                                coro_frame_mark_raw_access(layout);
+                                auto w = frame_buf.read<uint>(tok_off);
+                                active0 = (w & 0xFFu) == selected;
+                                active1 = (idx0 + 1u < n) & (((w >> 8u) & 0xFFu) == selected);
+                                active2 = (idx0 + 2u < n) & (((w >> 16u) & 0xFFu) == selected);
+                                active3 = (idx0 + 3u < n) & ((w >> 24u) == selected);
                             };
-                        };
-                        sync_block();
-                        auto base_out = block_base[0u];
-                        $if(active0) { index.write(base_out + warp_totals[warp_id] + p0, idx0); };
-                        $if(active1) { index.write(base_out + warp_totals[8u + warp_id] + p1, idx1); };
-                        $if(active2) { index.write(base_out + warp_totals[16u + warp_id] + p2, idx2); };
-                        $if(active3) { index.write(base_out + warp_totals[24u + warp_id] + p3, idx3); };
+                            auto local_cnt = ite(active0, 1u, 0u) + ite(active1, 1u, 0u) +
+                                             ite(active2, 1u, 0u) + ite(active3, 1u, 0u);
+                            auto warp_prefix = warp_prefix_sum(local_cnt);
+                            auto warp_sum = warp_active_sum(local_cnt);
+                            $if(lane_id == 0u) { warp_totals[warp_id] = warp_sum; };
+                            sync_block();
+                            $if(tid < 32u) {
+                                // All lanes participate in the prefix scan. A select
+                                // alone would still evaluate the out-of-range load.
+                                auto wc = def(0u);
+                                $if(tid < 8u) { wc = warp_totals[tid]; };
+                                auto wp = warp_prefix_sum(wc);
+                                auto total = warp_active_sum(wc);
+                                $if(tid < 8u) { warp_totals[tid] = wp; };
+                                $if(tid == 0u) {
+                                    block_meta[1u] = total;
+                                    $if(total != 0u) {
+                                        block_meta[0u] = write_count.atomic(count_slot).fetch_add(total);
+                                    };
+                                };
+                            };
+                            sync_block();
+                            auto total = block_meta[1u];
+                            $if(total == 0u) { $return(); };
+                            auto dst = def(warp_totals[warp_id] + warp_prefix);
+                            auto local0 = tid * 4u;
+                            $if(active0) { tile_out[dst] = local0; dst += 1u; };
+                            $if(active1) { tile_out[dst] = local0 + 1u; dst += 1u; };
+                            $if(active2) { tile_out[dst] = local0 + 2u; dst += 1u; };
+                            $if(active3) { tile_out[dst] = local0 + 3u; };
+                            sync_block();
+                            auto base_out = block_meta[0u];
+                            auto j = def(tid);
+                            $while(j < total) {
+                                index.write(base_out + j, block_start + tile_out[j]);
+                                j += 256u;
+                            };
+                        } else {
+                            Shared<uint> warp_totals{32u};
+                            Shared<uint> block_base{1u};
+                            auto block_start = block_x() * 1024u + tid;
+                            auto idx0 = block_start;
+                            auto idx1 = block_start + 256u;
+                            auto idx2 = block_start + 512u;
+                            auto idx3 = block_start + 768u;
+                            auto active0 = def(false);
+                            auto active1 = def(false);
+                            auto active2 = def(false);
+                            auto active3 = def(false);
+                            $if(idx0 < n) { active0 = read_scheduler_token(idx0, frame_buf, frame_capacity) == selected; };
+                            $if(idx1 < n) { active1 = read_scheduler_token(idx1, frame_buf, frame_capacity) == selected; };
+                            $if(idx2 < n) { active2 = read_scheduler_token(idx2, frame_buf, frame_capacity) == selected; };
+                            $if(idx3 < n) { active3 = read_scheduler_token(idx3, frame_buf, frame_capacity) == selected; };
+                            auto p0 = warp_prefix_count_bits(active0);
+                            auto c0 = warp_active_count_bits(active0);
+                            auto p1 = warp_prefix_count_bits(active1);
+                            auto c1 = warp_active_count_bits(active1);
+                            auto p2 = warp_prefix_count_bits(active2);
+                            auto c2 = warp_active_count_bits(active2);
+                            auto p3 = warp_prefix_count_bits(active3);
+                            auto c3 = warp_active_count_bits(active3);
+                            $if(lane_id == 0u) {
+                                warp_totals[warp_id] = c0;
+                                warp_totals[8u + warp_id] = c1;
+                                warp_totals[16u + warp_id] = c2;
+                                warp_totals[24u + warp_id] = c3;
+                            };
+                            sync_block();
+                            $if(tid < 32u) {
+                                auto wc = warp_totals[tid];
+                                auto wp = warp_prefix_sum(wc);
+                                auto total = warp_active_sum(wc);
+                                warp_totals[tid] = wp;
+                                $if((tid == 0u) & (total != 0u)) {
+                                    block_base[0u] = write_count.atomic(count_slot).fetch_add(total);
+                                };
+                            };
+                            sync_block();
+                            auto base_out = block_base[0u];
+                            $if(active0) { index.write(base_out + warp_totals[warp_id] + p0, idx0); };
+                            $if(active1) { index.write(base_out + warp_totals[8u + warp_id] + p1, idx1); };
+                            $if(active2) { index.write(base_out + warp_totals[16u + warp_id] + p2, idx2); };
+                            $if(active3) { index.write(base_out + warp_totals[24u + warp_id] + p3, idx3); };
+                        }
                     };
                 enqueue_compile(
                     _gather_selected_shader, std::move(gather_selected_kernel),
                     detail::coro_scheduler_shader_option(
                         _config.shader_option, "wavefront_gather_selected"),
                     "wavefront_gather_selected");
-                if (_has_block_local_sort &&
-                    block_sort_shade_field != static_cast<size_t>(-1)) {
+                if (_has_block_local_sort) {
                     const uint tile_sort_slots = _config.block_local_sort_tile_slots;
                     const uint tile_sort_iters = tile_sort_slots / 256u;
-                    const bool force_two_pass = [] {
-                        const auto *text = std::getenv("SMARAY_CORO_TILE_SORT_2PASS");
-                        return text != nullptr && *text != '\0' && std::string_view{text} != "0";
-                    }();
-                    const bool use_one_pass = !force_two_pass && tile_sort_iters <= 32u;
-                    const Buffer<uint> *key_lut = _config.block_local_sort_key_lut;
-                    const bool has_lut = key_lut != nullptr && static_cast<bool>(*key_lut);
-                    const uint lut_size = has_lut ? static_cast<uint>(key_lut->size()) : 0u;
-                    LUISA_INFO("Wavefront tile-per-block SMEM micro-scheduler compiled: slots={} pass={} field={} lut={}.",
-                               tile_sort_slots, use_one_pass ? 1u : 2u,
-                               static_cast<int>(block_sort_shade_field), lut_size);
+                    const bool use_one_pass = !_config.block_local_sort_two_pass && tile_sort_iters <= 32u;
+                    const auto skip_threshold = std::min(_config.block_local_sort_skip_per_mille, 1000u);
+                    LUISA_INFO("Wavefront block-local gather: slots={} pass={} continuations={}.",
+                               tile_sort_slots, use_one_pass ? 1u : 2u, bucket_builders.size());
                     Kernel1D gather_selected_sorted_kernel =
                         [frame_buffer, layout = _frame_layout,
-                         soa = _config.global_memory_soa,
-                         read_scheduler_token,
-                         tile_sort_slots, tile_sort_iters, use_one_pass,
-                         shade_field = block_sort_shade_field,
-                         key_lut, has_lut, lut_size](
+                         soa = _config.global_memory_soa, desc = &coro.frame(),
+                         read_scheduler_token, tile_sort_slots, tile_sort_iters, use_one_pass,
+                         skip_threshold, bucket_builders = std::move(bucket_builders)](
                             UInt frame_capacity, BufferUInt index,
                             BufferUInt write_count, UInt count_slot, UInt selected, UInt n) noexcept {
                             set_block_size(256u);
@@ -1960,24 +2047,25 @@ private:
                             $if(tid == 0u) { block_meta[4u] = 0u; };
                             sync_block();
                             auto read_bucket_key = [&](const UInt &slot_idx) noexcept -> UInt {
-                                auto inst = coro_frame_read_field<uint>(
-                                    frame_buf, slot_idx, frame_capacity, layout, soa, shade_field);
-                                if (has_lut) {
-                                    auto lut_buf = Expr<Buffer<uint>>{*key_lut};
-                                    auto mapped = def(0u);
-                                    $if(inst < lut_size) {
-                                        mapped = min(lut_buf.read(inst), 63u);
-                                    } $else {
-                                        mapped = (inst * 2654435761u) >> 26u;
-                                    };
-                                    return mapped;
+                                const WavefrontCoroSortInput input{
+                                    *desc, layout, frame_buf, slot_idx, frame_capacity, soa};
+                                if (bucket_builders.size() == 1u) {
+                                    return bucket_builders.front().second(input) & 63u;
                                 }
-                                return def((inst * 2654435761u) >> 26u);
+                                // Only the selected continuation's exports are live.
+                                auto key = def(0u);
+                                for (const auto &[queue, build] : bucket_builders) {
+                                    $if(selected == queue) { key = build(input); };
+                                }
+                                return key & 63u;
                             };
                             auto block_start = block_x() * tile_sort_slots;
                             if (use_one_pass) {
+                                // Stage local slot offsets (0..tile_sort_slots-1) in SMEM,
+                                // then flush linearly to global memory for 100% coalesced 128B bursts.
+                                Shared<uint> tile_out{tile_sort_slots};
                                 // 1-pass packed-register Tile-per-Block 64-bucket counting sort:
-                                // Reads token, hit.inst, and LUT ONCE; packs (key << 16 | rank)
+                                // Reads token and computes the bucket once; packs (key << 16 | rank)
                                 // into 1 uint register per slot (4/8/16/32 regs) with 0xFFFFFFFF = inactive.
                                 luisa::vector<UInt> packed;
                                 packed.reserve(tile_sort_iters);
@@ -2025,7 +2113,7 @@ private:
                                 sync_block();
                                 auto base_out = block_base[0u];
                                 auto max_bucket = max(block_meta[1u], block_meta[3u]);
-                                auto homogeneous = (max_bucket * 8u >= total * 7u);
+                                auto homogeneous = (max_bucket * 1000u >= total * skip_threshold);
                                 $if(homogeneous) {
                                     for (uint s = 0u; s < tile_sort_iters; ++s) {
                                         auto act = packed[s] != 0xFFFFFFFFu;
@@ -2037,7 +2125,7 @@ private:
                                         };
                                         wbase = warp_read_lane(wbase, 0u);
                                         $if(act) {
-                                            index.write(base_out + wbase + p, block_start + s * 256u + tid);
+                                            tile_out[wbase + p] = s * 256u + tid;
                                         };
                                     }
                                 } $else {
@@ -2046,9 +2134,15 @@ private:
                                         $if(pk != 0xFFFFFFFFu) {
                                             auto k = pk >> 16u;
                                             auto r = pk & 0xFFFFu;
-                                            index.write(base_out + hist[k] + r, block_start + s * 256u + tid);
+                                            tile_out[hist[k] + r] = s * 256u + tid;
                                         };
                                     }
+                                };
+                                sync_block();
+                                auto j = def(tid);
+                                $while(j < total) {
+                                    index.write(base_out + j, block_start + tile_out[j]);
+                                    j += 256u;
                                 };
                             } else {
                                 // 2-pass L2-resident Tile-per-Block 64-bucket counting sort.
@@ -2094,7 +2188,7 @@ private:
                                 sync_block();
                                 auto base_out = block_base[0u];
                                 auto max_bucket = max(block_meta[1u], block_meta[3u]);
-                                auto homogeneous = (max_bucket * 8u >= total * 7u);
+                                auto homogeneous = (max_bucket * 1000u >= total * skip_threshold);
                                 $if(homogeneous) {
                                     $for(step, tile_sort_iters) {
                                         auto idx = block_start + step * 256u + tid;
@@ -3141,9 +3235,9 @@ private:
         };
         const uint pingpong_chain_steps = parse_uint_env(
             "LUISA_CORO_WAVEFRONT_PINGPONG_CHAIN",
-            (_device != nullptr && _device->backend_name() == "cuda" && nc <= 3u) ? 3u : 0u);
+            _config.successor_chain_steps);
         const bool pingpong_chain_allow_split = parse_bool_env(
-            "LUISA_CORO_WAVEFRONT_PINGPONG_CHAIN_ALL", false);
+            "LUISA_CORO_WAVEFRONT_PINGPONG_CHAIN_ALL", _config.successor_chain_allow_split);
         const uint batch_min_count_override = parse_uint_env(
             "LUISA_CORO_WAVEFRONT_BATCH_MIN_COUNT", 0u);
         bool tail_unroll_threshold_set = false;
@@ -5832,7 +5926,7 @@ private:
                                             continue;
                                         }
                                         const uint cand_bound = q_bound[fq];
-                                        if (cand_bound < 2048u) { continue; }
+                                        if (cand_bound < _config.successor_chain_min_count) { continue; }
                                         bool aux_ok = true;
                                         for (size_t a = 0u; a < num_aux; ++a) {
                                             auto &reg = _auxiliary_work[a];
@@ -6007,7 +6101,7 @@ private:
                         } else if (selected_count == scan_count &&
                                    !(_has_hint_sort && selected < _have_hint.size() && _have_hint[selected]) &&
                                    (!(_has_block_local_sort && selected < _block_local_sort_at.size() && _block_local_sort_at[selected]) ||
-                                    (iteration_count == 0u && selected == _deterministic_entry_target))) {
+                                    (selected == _deterministic_entry_target))) {
                             if (_identity_initialized_count < _config.thread_count) {
                                 pending_commands << _init_identity_shader(_config.thread_count)
                                                         .dispatch(_config.thread_count);
