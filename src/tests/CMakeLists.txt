@@ -1911,6 +1911,7 @@ luisa_compute_add_test(test_xir_interchange unit/xir/test_xir_interchange.cpp LA
 luisa_compute_add_test(test_xir2ast_translators unit/xir/test_xir2ast_translators.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_passes unit/xir/test_xir_passes.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_inst_combine unit/xir/test_inst_combine.cpp LABELS "unit;unit_xir")
+luisa_compute_add_test(test_vector_combine unit/xir/test_vector_combine.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_bdce unit/xir/test_bdce.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_resource_origin unit/xir/test_xir_resource_origin.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_promote_ref_forwarding unit/xir/test_xir_pass_promote_ref_forwarding.cpp LABELS "unit;unit_xir;unit_coro")

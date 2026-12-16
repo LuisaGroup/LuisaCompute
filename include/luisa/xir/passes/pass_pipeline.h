@@ -4,6 +4,7 @@
 #include <luisa/core/stl/string.h>
 #include <luisa/core/stl/functional.h>
 #include <luisa/xir/module.h>
+#include <luisa/xir/passes/target_transform_info.h>
 
 namespace luisa::compute::xir {
 
@@ -125,6 +126,11 @@ struct OptimizationPipelineOptions {
     bool enable_loop_strength_reduce{true};
     bool enable_if_conversion{true};
     bool enable_vector_fusion{true};
+    // Opt-in loop vectorization (plain CFG loops). Off by default on GPU
+    // pipelines; CPU SIMD presets may enable it together with a
+    // `prefer_vector_fp32_alu` target policy.
+    bool enable_loop_vectorization{false};
+    TargetTransformPolicy target_policy{};
     // Opt-in conservative code hoisting (GVNHoist). Off by default because
     // hoisting computations out of branch arms can stretch GPU register live
     // ranges across the branch.

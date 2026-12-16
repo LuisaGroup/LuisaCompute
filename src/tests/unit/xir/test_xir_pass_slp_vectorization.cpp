@@ -8,6 +8,7 @@
 #include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/load.h>
+#include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/passes/slp_vectorization.h>
 
@@ -52,6 +53,50 @@ namespace {
 
 [[nodiscard]] bool verify(Module &module) noexcept {
     return xir_verify_module(&module).succeeded();
+}
+
+[[nodiscard]] Constant *u32_const(Module &m, uint32_t v) noexcept {
+    return m.create_constant(Type::of<uint32_t>(), &v);
+}
+
+[[nodiscard]] ArithmeticInst *find_arith(FunctionDefinition *def,
+                                         ArithmeticOp op,
+                                         const Type *type) noexcept {
+    ArithmeticInst *found = nullptr;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (inst->isa<ArithmeticInst>()) {
+            auto *arith = static_cast<ArithmeticInst *>(inst);
+            if (arith->op() == op && (type == nullptr || arith->type() == type)) {
+                found = arith;
+            }
+        }
+    });
+    return found;
+}
+
+[[nodiscard]] size_t count_arith(FunctionDefinition *def,
+                                 ArithmeticOp op,
+                                 const Type *type = nullptr) noexcept {
+    size_t count = 0u;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (inst->isa<ArithmeticInst>()) {
+            auto *arith = static_cast<ArithmeticInst *>(inst);
+            if (arith->op() == op &&
+                (type == nullptr || arith->type() == type)) {
+                count++;
+            }
+        }
+    });
+    return count;
+}
+
+[[nodiscard]] ExternalFunction *make_sink(
+    Module &m, luisa::span<const Type *const> arg_types) noexcept {
+    auto *sink = m.create_external_function(Type::of<void>());
+    for (auto *type : arg_types) {
+        static_cast<void>(sink->create_value_argument(type));
+    }
+    return sink;
 }
 
 }// namespace
@@ -479,8 +524,378 @@ void reg_slp_vectorization() {
     };
 }
 
+
+void reg_slp_vectorization_upgraded() {
+
+    "slp_aggregate_seed_make_float4_add"_test = [] {
+        Module m;
+        auto *fn = m.create_callable(Type::of<float4>());
+        auto *a = fn->create_value_argument(Type::of<float4>());
+        auto *b = fn->create_value_argument(Type::of<float4>());
+        auto *body = fn->create_body_block();
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        luisa::vector<Value *> lanes;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            auto *ai = builder.call(Type::of<float>(), ArithmeticOp::EXTRACT,
+                                    {a, u32_const(m, i)});
+            auto *bi = builder.call(Type::of<float>(), ArithmeticOp::EXTRACT,
+                                    {b, u32_const(m, i)});
+            lanes.emplace_back(builder.call(
+                Type::of<float>(), ArithmeticOp::BINARY_ADD, {ai, bi}));
+        }
+        auto *aggregate = builder.call(
+            Type::of<float4>(), ArithmeticOp::AGGREGATE, lanes);
+        aggregate->add_comment("vector aggregate root");
+        auto *ret = builder.return_(aggregate);
+
+        expect(verify(m));
+        auto options = SLPVectorizationOptions{};
+        auto info = slp_vectorization_pass_run_on_function(fn, options);
+        expect(info.vectorized_tree_count == 1u);
+        expect(info.vectorized_inst_count > 0u);
+        expect(info.rejected_candidate_count == 0u);
+        expect(verify(m));
+        expect(count_arith(fn, ArithmeticOp::BINARY_ADD, Type::of<float>()) == 0u);
+        expect(count_arith(fn, ArithmeticOp::EXTRACT) == 0u);
+        expect(count_arith(fn, ArithmeticOp::AGGREGATE) == 0u);
+        auto *vec_add = find_arith(fn, ArithmeticOp::BINARY_ADD, Type::of<float4>());
+        expect(vec_add != nullptr);
+        expect(vec_add->operand(0) == a);
+        expect(vec_add->operand(1) == b);
+        expect(ret->return_value() == vec_add);
+        expect(!vec_add->metadata_list().empty());
+    };
+
+    "slp_insert_chain_half2_reuses_vector"_test = [] {
+        Module m;
+        auto *fn = m.create_callable(Type::of<half2>());
+        auto *h = fn->create_value_argument(Type::of<half2>());
+        auto *body = fn->create_body_block();
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *e0 = builder.call(Type::of<half>(), ArithmeticOp::EXTRACT,
+                                {h, u32_const(m, 0u)});
+        auto *e1 = builder.call(Type::of<half>(), ArithmeticOp::EXTRACT,
+                                {h, u32_const(m, 1u)});
+        auto *undef = m.create_undefined(Type::of<half2>());
+        auto *ins0 = builder.call(Type::of<half2>(), ArithmeticOp::INSERT,
+                                  {undef, e0, u32_const(m, 0u)});
+        auto *ins1 = builder.call(Type::of<half2>(), ArithmeticOp::INSERT,
+                                  {ins0, e1, u32_const(m, 1u)});
+        auto *ret = builder.return_(ins1);
+
+        expect(verify(m));
+        auto info = slp_vectorization_pass_run_on_function(
+            fn, SLPVectorizationOptions{});
+        expect(info.vectorized_tree_count == 1u);
+        expect(info.rejected_candidate_count == 0u);
+        expect(verify(m));
+        expect(count_arith(fn, ArithmeticOp::INSERT) == 0u);
+        expect(count_arith(fn, ArithmeticOp::EXTRACT) == 0u);
+        expect(ret->return_value() == h);
+    };
+
+    "slp_horizontal_reduction_integer_exact"_test = [] {
+        Module m;
+        auto *fn = m.create_callable(Type::of<int32_t>());
+        auto *v = fn->create_value_argument(
+            Type::vector(Type::of<int32_t>(), 4u));
+        auto *body = fn->create_body_block();
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        luisa::vector<Value *> e;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            e.emplace_back(builder.call(
+                Type::of<int32_t>(), ArithmeticOp::EXTRACT,
+                {v, u32_const(m, i)}));
+        }
+        auto *l0 = builder.call(Type::of<int32_t>(), ArithmeticOp::BINARY_ADD,
+                                {e[0], e[1]});
+        auto *l1 = builder.call(Type::of<int32_t>(), ArithmeticOp::BINARY_ADD,
+                                {e[2], e[3]});
+        auto *root = builder.call(Type::of<int32_t>(), ArithmeticOp::BINARY_ADD,
+                                  {l0, l1});
+        auto *ret = builder.return_(root);
+
+        expect(verify(m));
+        auto info = slp_vectorization_pass_run_on_function(
+            fn, SLPVectorizationOptions{});
+        expect(info.vectorized_tree_count == 1u);
+        expect(info.rejected_candidate_count == 0u);
+        expect(verify(m));
+        expect(count_arith(fn, ArithmeticOp::BINARY_ADD) == 0u);
+        expect(count_arith(fn, ArithmeticOp::EXTRACT) == 0u);
+        auto *reduce = find_arith(fn, ArithmeticOp::REDUCE_SUM, Type::of<int32_t>());
+        expect(reduce != nullptr);
+        if (reduce != nullptr) {
+            expect(reduce->operand(0) == v);
+        }
+        expect(ret->return_value() == reduce);
+    };
+
+    "slp_horizontal_reduction_float_requires_fast_math"_test = [] {
+        auto build = [](Module &m) {
+            auto *fn = m.create_callable(Type::of<float>());
+            auto *v = fn->create_value_argument(
+                Type::vector(Type::of<float>(), 4u));
+            auto *body = fn->create_body_block();
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            luisa::vector<Value *> e;
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                e.emplace_back(builder.call(
+                    Type::of<float>(), ArithmeticOp::EXTRACT,
+                    {v, u32_const(m, i)}));
+            }
+            auto *l0 = builder.call(Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                                    {e[0], e[1]});
+            auto *l1 = builder.call(Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                                    {e[2], e[3]});
+            auto *root = builder.call(Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                                      {l0, l1});
+            builder.return_(root);
+            return fn;
+        };
+        {
+            Module m;
+            auto *fn = build(m);
+            expect(verify(m));
+            auto strict_info = slp_vectorization_pass_run_on_function(
+                fn, SLPVectorizationOptions{.enable_fast_math = false});
+            expect(strict_info.vectorized_tree_count == 0u);
+            expect(strict_info.rejected_candidate_count == 1u);
+            expect(count_arith(fn, ArithmeticOp::REDUCE_SUM) == 0u);
+            expect(count_arith(fn, ArithmeticOp::BINARY_ADD, Type::of<float>()) == 3u);
+            expect(verify(m));
+        }
+        {
+            Module m;
+            auto *fn = build(m);
+            expect(verify(m));
+            auto fast_info = slp_vectorization_pass_run_on_function(
+                fn, SLPVectorizationOptions{.enable_fast_math = true});
+            expect(fast_info.vectorized_tree_count == 1u);
+            expect(verify(m));
+            auto *reduce = find_arith(fn, ArithmeticOp::REDUCE_SUM, Type::of<float>());
+            expect(reduce != nullptr);
+            expect(count_arith(fn, ArithmeticOp::BINARY_ADD, Type::of<float>()) == 0u);
+        }
+    };
+
+    "slp_packed_half2_alu_seed_accepted_under_gpu_default"_test = [] {
+        Module m;
+        auto *k = m.create_kernel();
+        auto *h = k->create_value_argument(Type::of<half2>());
+        const Type *sink_types[2] = {Type::of<half>(), Type::of<half>()};
+        auto *sink = make_sink(m, {sink_types, 2u});
+        auto *body = k->create_body_block();
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *e0 = builder.call(Type::of<half>(), ArithmeticOp::EXTRACT,
+                                {h, u32_const(m, 0u)});
+        auto *e1 = builder.call(Type::of<half>(), ArithmeticOp::EXTRACT,
+                                {h, u32_const(m, 1u)});
+        auto *r0 = builder.call(Type::of<half>(), ArithmeticOp::BINARY_MUL,
+                                {e0, e0});
+        auto *r1 = builder.call(Type::of<half>(), ArithmeticOp::BINARY_MUL,
+                                {e1, e1});
+        builder.call(nullptr, sink, {r0, r1});
+        builder.return_void();
+
+        expect(verify(m));
+        auto info = slp_vectorization_pass_run_on_function(
+            k, SLPVectorizationOptions{});
+        expect(info.vectorized_tree_count == 1u);
+        expect(info.rejected_candidate_count == 0u);
+        expect(verify(m));
+        expect(find_arith(k->definition(), ArithmeticOp::BINARY_MUL,
+                          Type::of<half2>()) != nullptr);
+        expect(count_arith(k->definition(), ArithmeticOp::BINARY_MUL,
+                           Type::of<half>()) == 0u);
+    };
+
+    "slp_standalone_float_pair_gpu_vs_cpu"_test = [] {
+        auto build = [](Module &m) {
+            auto *k = m.create_kernel();
+            auto *v = k->create_value_argument(Type::of<float2>());
+            const Type *sink_types[2] = {Type::of<float>(), Type::of<float>()};
+            auto *sink = make_sink(m, {sink_types, 2u});
+            auto *body = k->create_body_block();
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            auto *e0 = builder.call(Type::of<float>(), ArithmeticOp::EXTRACT,
+                                    {v, u32_const(m, 0u)});
+            auto *e1 = builder.call(Type::of<float>(), ArithmeticOp::EXTRACT,
+                                    {v, u32_const(m, 1u)});
+            auto *r0 = builder.call(
+                Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                {e0, float_const(m, 1.0f)});
+            auto *r1 = builder.call(
+                Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                {e1, float_const(m, 2.0f)});
+            builder.call(nullptr, sink, {r0, r1});
+            builder.return_void();
+            return k;
+        };
+        {
+            Module m;
+            auto *k = build(m);
+            expect(verify(m));
+            auto gpu_info = slp_vectorization_pass_run_on_function(
+                k, SLPVectorizationOptions{});
+            expect(gpu_info.vectorized_tree_count == 0u);
+            expect(gpu_info.rejected_candidate_count == 1u);
+            expect(find_arith(k->definition(), ArithmeticOp::BINARY_ADD,
+                              Type::of<float2>()) == nullptr);
+            expect(verify(m));
+        }
+        {
+            Module m;
+            auto *k = build(m);
+            expect(verify(m));
+            auto cpu_info = slp_vectorization_pass_run_on_function(
+                k, SLPVectorizationOptions{
+                       .target_policy = TargetTransformPolicy::cpu_simd()});
+            expect(cpu_info.vectorized_tree_count == 1u);
+            expect(verify(m));
+            expect(find_arith(k->definition(), ArithmeticOp::BINARY_ADD,
+                              Type::of<float2>()) != nullptr);
+            expect(count_arith(k->definition(), ArithmeticOp::BINARY_ADD,
+                               Type::of<float>()) == 0u);
+        }
+    };
+
+
+    "slp_aggregate_mixed_add_sub_uses_select_mask"_test = [] {
+        Module m;
+        auto *fn = m.create_callable(Type::of<float4>());
+        auto *a = fn->create_value_argument(Type::of<float4>());
+        auto *b = fn->create_value_argument(Type::of<float4>());
+        auto *body = fn->create_body_block();
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        luisa::vector<Value *> lanes;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            auto *ai = builder.call(Type::of<float>(), ArithmeticOp::EXTRACT,
+                                    {a, u32_const(m, i)});
+            auto *bi = builder.call(Type::of<float>(), ArithmeticOp::EXTRACT,
+                                    {b, u32_const(m, i)});
+            auto op = (i & 1u) == 0u ? ArithmeticOp::BINARY_ADD :
+                                       ArithmeticOp::BINARY_SUB;
+            lanes.emplace_back(builder.call(Type::of<float>(), op, {ai, bi}));
+        }
+        auto *aggregate = builder.call(
+            Type::of<float4>(), ArithmeticOp::AGGREGATE, lanes);
+        auto *ret = builder.return_(aggregate);
+
+        expect(verify(m));
+        auto info = slp_vectorization_pass_run_on_function(
+            fn, SLPVectorizationOptions{
+                    .target_policy = TargetTransformPolicy::cpu_simd()});
+        expect(info.vectorized_tree_count == 1u);
+        expect(verify(m));
+        auto *vec_add = find_arith(fn, ArithmeticOp::BINARY_ADD, Type::of<float4>());
+        auto *vec_sub = find_arith(fn, ArithmeticOp::BINARY_SUB, Type::of<float4>());
+        auto *vec_sel = find_arith(fn, ArithmeticOp::SELECT, Type::of<float4>());
+        expect(vec_add != nullptr);
+        expect(vec_sub != nullptr);
+        expect(vec_sel != nullptr);
+        expect(ret->return_value() == vec_sel);
+        expect(count_arith(fn, ArithmeticOp::BINARY_ADD, Type::of<float>()) == 0u);
+        expect(count_arith(fn, ArithmeticOp::EXTRACT) == 0u);
+    };
+    "slp_register_pressure_cap_rejects_excessive_tree"_test = [] {
+        Module m;
+        auto *fn = m.create_callable(Type::of<float4>());
+        auto *a = fn->create_value_argument(Type::of<float4>());
+        auto *b = fn->create_value_argument(Type::of<float4>());
+        auto *body = fn->create_body_block();
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        luisa::vector<Value *> lanes;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            auto *ai = builder.call(Type::of<float>(), ArithmeticOp::EXTRACT,
+                                    {a, u32_const(m, i)});
+            auto *bi = builder.call(Type::of<float>(), ArithmeticOp::EXTRACT,
+                                    {b, u32_const(m, i)});
+            lanes.emplace_back(builder.call(
+                Type::of<float>(), ArithmeticOp::BINARY_ADD, {ai, bi}));
+        }
+        auto *aggregate = builder.call(
+            Type::of<float4>(), ArithmeticOp::AGGREGATE, lanes);
+        builder.return_(aggregate);
+
+        expect(verify(m));
+        auto options = SLPVectorizationOptions{};
+        options.target_policy.max_live_reg_increase_32b = 0u;
+        auto info = slp_vectorization_pass_run_on_function(fn, options);
+        expect(info.vectorized_tree_count == 0u);
+        expect(info.rejected_candidate_count == 1u);
+        expect(find_arith(fn, ArithmeticOp::BINARY_ADD, Type::of<float4>()) == nullptr);
+        expect(count_arith(fn, ArithmeticOp::BINARY_ADD, Type::of<float>()) == 4u);
+        expect(verify(m));
+    };
+
+    "slp_byte_buffer_write_store_seed_vectorizes"_test = [] {
+        Module m;
+        auto *k = m.create_kernel();
+        auto *buffer = k->create_resource_argument(Type::buffer(nullptr));
+        auto *arg = k->create_value_argument(Type::of<uint32_t>());
+        auto *vec = k->create_value_argument(Type::of<float4>());
+        auto *body = k->create_body_block();
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *base = builder.call(
+            Type::of<uint32_t>(), ArithmeticOp::BINARY_SHIFT_LEFT,
+            {arg, u32_const(m, 4u)});
+        luisa::vector<Value *> offsets;
+        luisa::vector<Value *> values;
+        for (uint32_t lane = 0u; lane < 4u; ++lane) {
+            offsets.emplace_back(builder.call(
+                Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                {base, u32_const(m, lane * 4u)}));
+            auto *lane_value = builder.call(
+                Type::of<float>(), ArithmeticOp::EXTRACT,
+                {vec, u32_const(m, lane)});
+            values.emplace_back(builder.call(
+                Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                {lane_value, float_const(m, static_cast<float>(lane + 1u))}));
+        }
+        for (uint32_t lane = 0u; lane < 4u; ++lane) {
+            builder.call(ResourceWriteOp::BYTE_BUFFER_WRITE,
+                         {buffer, offsets[lane], values[lane]});
+        }
+        builder.return_void();
+
+        expect(verify(m));
+        auto info = slp_vectorization_pass_run_on_function(
+            k, SLPVectorizationOptions{});
+        expect(info.vectorized_tree_count == 1u);
+        expect(verify(m));
+        size_t scalar_write_count = 0u;
+        size_t vector_write_count = 0u;
+        k->traverse_instructions([&](Instruction *inst) noexcept {
+            if (inst->isa<ResourceWriteInst>()) {
+                auto *write = static_cast<ResourceWriteInst *>(inst);
+                expect(write->op() == ResourceWriteOp::BYTE_BUFFER_WRITE);
+                if (write->operand(2u)->type() == Type::of<float4>()) {
+                    vector_write_count++;
+                } else if (write->operand(2u)->type() == Type::of<float>()) {
+                    scalar_write_count++;
+                }
+            }
+        });
+        expect(vector_write_count == 1u);
+        expect(scalar_write_count == 0u);
+        expect(find_arith(k->definition(), ArithmeticOp::BINARY_ADD,
+                          Type::of<float4>()) != nullptr);
+    };
+}
+
 int main(int argc, char *argv[]) {
     boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));
     reg_slp_vectorization();
+    reg_slp_vectorization_upgraded();
     return 0;
 }

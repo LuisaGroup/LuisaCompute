@@ -25,6 +25,7 @@
 #include <luisa/xir/passes/loop_fusion.h>
 #include <luisa/xir/passes/loop_vectorization.h>
 #include <luisa/xir/passes/slp_vectorization.h>
+#include <luisa/xir/passes/vector_combine.h>
 #include <luisa/xir/passes/trace_gep.h>
 #include <luisa/xir/passes/defer_local_aggregate_load.h>
 #include <luisa/xir/passes/simplify_libcalls.h>
@@ -583,9 +584,26 @@ void add_simplify_cfg(PassPipeline &p) noexcept {
     });
 }
 
-void add_slp_vectorization(PassPipeline &p) noexcept {
-    p.add("slp-vectorization", [](Module *m, PassReport &r) {
-        auto i = slp_vectorization_pass_run_on_module(m, &r);
+void add_slp_vectorization(PassPipeline &p,
+                           SLPVectorizationOptions options = {}) noexcept {
+    p.add("slp-vectorization", [options](Module *m, PassReport &r) {
+        auto i = slp_vectorization_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
+void add_vector_combine(PassPipeline &p,
+                        VectorCombineOptions options = {}) noexcept {
+    p.add("vector-combine", [options](Module *m, PassReport &r) {
+        auto i = vector_combine_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
+void add_loop_vectorization(PassPipeline &p,
+                            LoopVectorizationOptions options) noexcept {
+    p.add("loop-vectorization", [options](Module *m, PassReport &r) {
+        auto i = loop_vectorization_pass_run_on_module(m, options, &r);
         return i.changed();
     });
 }
@@ -661,9 +679,14 @@ PassPipeline create_post_inline_cleanup_pipeline(OptimizationPipelineOptions opt
     // Inlining exposes new adjacent-store chains; vectorize them before the
     // scalarizer (running later) decomposes vector ops again.
     if (options.enable_vector_fusion) {
-        add_slp_vectorization(p);
+        add_slp_vectorization(p, SLPVectorizationOptions{
+                                    .target_policy = options.target_policy,
+                                    .enable_fast_math = options.enable_fast_math});
         add_load_store_vectorizer(p);
         add_fuse_consecutive_buffer_reads(p);
+        add_vector_combine(p, VectorCombineOptions{
+                                  .target_policy = options.target_policy,
+                                  .enable_fast_math = options.enable_fast_math});
     }
     add_dce(p);
     add_local_store_forward(p);
@@ -672,6 +695,9 @@ PassPipeline create_post_inline_cleanup_pipeline(OptimizationPipelineOptions opt
     add_algebraic_simplify(p, alg_opts);
     add_const_fold(p);
     add_inst_combine(p, inst_combine_opts);
+    add_vector_combine(p, VectorCombineOptions{
+                              .target_policy = options.target_policy,
+                              .enable_fast_math = options.enable_fast_math});
     add_fast_math_simplify(p, fast_math_opts);
     add_bdce(p);
     add_dce(p);
@@ -706,6 +732,9 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     add_simplify_libcalls(core);
     add_const_fold(core);
     add_inst_combine(core, inst_combine_opts);
+    add_vector_combine(core, VectorCombineOptions{
+                                 .target_policy = options.target_policy,
+                                 .enable_fast_math = options.enable_fast_math});
     add_fast_math_simplify(core, fast_math_opts);
     add_select_factor(core);
     add_sccp(core);
@@ -756,6 +785,18 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
             add_sccp(tail);
             add_dce(tail);
         }
+        if (options.enable_loop_vectorization) {
+            add_loop_simplify(tail);
+            add_lcssa(tail);
+            add_loop_vectorization(
+                tail, LoopVectorizationOptions{
+                          .target_policy = options.target_policy,
+                          .packed_fp16_only =
+                              !options.target_policy.prefer_vector_fp32_alu,
+                          .enable_symbolic_trip_count = true,
+                          .enable_fast_math = options.enable_fast_math,
+                          .max_vector_factor = 4u});
+        }
         if (options.enable_loop_strength_reduce) {
             add_loop_simplify(tail);
             add_loop_strength_reduce(tail);
@@ -786,9 +827,14 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     // and CFG cleanup; narrower target widths require explicit target opt-in.
     add_inst_combine(tail, inst_combine_narrow_opts, "inst-combine-narrow");
     if (options.enable_vector_fusion) {
-        add_slp_vectorization(tail);
         add_load_store_vectorizer(tail);
         add_fuse_consecutive_buffer_reads(tail);
+        add_slp_vectorization(tail, SLPVectorizationOptions{
+                                        .target_policy = options.target_policy,
+                                        .enable_fast_math = options.enable_fast_math});
+        add_vector_combine(tail, VectorCombineOptions{
+                                      .target_policy = options.target_policy,
+                                      .enable_fast_math = options.enable_fast_math});
     }
     add_local_store_forward(tail);
     add_local_load_elimination(tail);

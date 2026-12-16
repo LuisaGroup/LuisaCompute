@@ -1132,9 +1132,407 @@ void reg_loop_vectorization_plain_cfg() {
     };
 }
 
+
+namespace {
+
+struct SymbolicLoopFixture {
+    KernelFunction *kernel{nullptr};
+    BasicBlock *entry{nullptr};
+    BasicBlock *header{nullptr};
+    BasicBlock *latch{nullptr};
+    BasicBlock *exit{nullptr};
+    PhiInst *iv{nullptr};
+    AllocaInst *arr_a{nullptr};
+    AllocaInst *arr_b{nullptr};
+    AllocaInst *arr_c{nullptr};
+    Value *bound{nullptr};
+};
+
+// entry -> header { iv = phi(0, iv+1); cond = iv < N; cond_br(cond, latch, exit) }
+// latch { c[iv] = a[iv] + b[iv]; next = iv + 1; br header }
+[[nodiscard]] SymbolicLoopFixture make_symbolic_loop(
+    Module &m, const Type *elem_type, bool with_reduction = false) noexcept {
+    SymbolicLoopFixture loop;
+    loop.kernel = m.create_kernel();
+    loop.entry = loop.kernel->create_body_block();
+    auto *def = loop.kernel->definition();
+    loop.header = def->create_basic_block();
+    loop.latch = def->create_basic_block();
+    loop.exit = def->create_basic_block();
+    auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+    auto *one = m.create_constant_one(Type::of<uint32_t>());
+    loop.bound = loop.kernel->create_value_argument(Type::of<uint32_t>());
+
+    XIRBuilder b;
+    b.set_insertion_point(loop.entry);
+    loop.arr_a = b.alloca_local(Type::array(elem_type, 64u));
+    loop.arr_b = b.alloca_local(Type::array(elem_type, 64u));
+    if (!with_reduction) {
+        loop.arr_c = b.alloca_local(Type::array(elem_type, 64u));
+    }
+    b.br(loop.header);
+
+    b.set_insertion_point(loop.header);
+    loop.iv = b.phi(Type::of<uint32_t>());
+    PhiInst *acc = nullptr;
+    if (with_reduction) {
+        acc = b.phi(elem_type);
+    }
+    auto *cond = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+                        {loop.iv, loop.bound});
+    b.cond_br(cond, loop.latch, loop.exit);
+
+    b.set_insertion_point(loop.latch);
+    auto *pa = gep_array_element(b, m, loop.arr_a, loop.iv, elem_type);
+    auto *va = b.load(elem_type, pa);
+    auto *pb = gep_array_element(b, m, loop.arr_b, loop.iv, elem_type);
+    auto *vb = b.load(elem_type, pb);
+    auto *sum = b.call(elem_type, ArithmeticOp::BINARY_ADD, {va, vb});
+    if (with_reduction) {
+        auto *acc_next = b.call(elem_type, ArithmeticOp::BINARY_ADD, {acc, sum});
+        auto *next = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {loop.iv, one});
+        b.br(loop.header);
+        loop.iv->add_incoming(zero, loop.entry);
+        loop.iv->add_incoming(next, loop.latch);
+        acc->add_incoming(m.create_constant_zero(elem_type), loop.entry);
+        acc->add_incoming(acc_next, loop.latch);
+        b.set_insertion_point(loop.exit);
+        auto *result = b.phi(elem_type);
+        result->add_incoming(acc, loop.header);
+        b.return_void();
+    } else {
+        auto *pc = gep_array_element(b, m, loop.arr_c, loop.iv, elem_type);
+        b.store(pc, sum);
+        auto *next = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {loop.iv, one});
+        b.br(loop.header);
+        loop.iv->add_incoming(zero, loop.entry);
+        loop.iv->add_incoming(next, loop.latch);
+        b.set_insertion_point(loop.exit);
+        b.return_void();
+    }
+    return loop;
+}
+
+[[nodiscard]] size_t count_arith_op(FunctionDefinition *def,
+                                    ArithmeticOp op,
+                                    const Type *type = nullptr) noexcept {
+    size_t count = 0u;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (inst->isa<ArithmeticInst>()) {
+            auto *arith = static_cast<ArithmeticInst *>(inst);
+            if (arith->op() == op &&
+                (type == nullptr || arith->type() == type)) {
+                count++;
+            }
+        }
+    });
+    return count;
+}
+
+}// namespace
+
+void reg_loop_vectorization_upgraded() {
+
+    "plain_symbolic_trip_count_vectorized_with_scalar_epilogue"_test = [] {
+        Module m;
+        auto loop = make_symbolic_loop(m, Type::of<float>());
+        expect_module_valid(m);
+        auto info = loop_vectorization_pass_run_on_function(loop.kernel);
+        expect(info.vectorized_loop_count == 1u);
+        expect(info.created_vector_inst_count > 0u);
+        expect_module_valid(m);
+        // entry + vec header + vec latch + exit + ep_preheader + ep_header + ep_body
+        auto block_count = 0u;
+        for (auto *block : loop.kernel->definition()->basic_blocks()) {
+            static_cast<void>(block);
+            ++block_count;
+        }
+        expect(block_count == 7u);
+        // The vector loop bound is `N & ~(VF - 1)`.
+        auto *header_branch = static_cast<ConditionalBranchInst *>(
+            loop.header->terminator());
+        auto *condition = static_cast<ArithmeticInst *>(header_branch->condition());
+        expect(condition != nullptr);
+        auto found_vec_limit = false;
+        for (auto i = 0u; i < condition->operand_count(); ++i) {
+            auto *operand = condition->operand(i);
+            if (operand != nullptr && operand->isa<ArithmeticInst>()) {
+                auto *mask_op = static_cast<ArithmeticInst *>(operand);
+                if (mask_op->op() == ArithmeticOp::BINARY_BIT_AND) {
+                    found_vec_limit = true;
+                    expect(mask_op->operand(0) == loop.bound);
+                    expect(mask_op->operand(1)->isa<Constant>());
+                }
+            }
+        }
+        expect(found_vec_limit);
+        // Vector recurrence steps the induction by VF = 4.
+        auto found_vec_step = false;
+        for (auto i = 0u; i < loop.iv->incoming_count(); ++i) {
+            auto incoming = loop.iv->incoming(i);
+            if (incoming.block != loop.latch ||
+                !incoming.value->isa<ArithmeticInst>()) {
+                continue;
+            }
+            auto *add = static_cast<ArithmeticInst *>(incoming.value);
+            for (auto j = 0u; j < add->operand_count(); ++j) {
+                auto *operand = add->operand(j);
+                if (operand->isa<Constant>() &&
+                    static_cast<Constant *>(operand)->as<uint32_t>() == 4u) {
+                    found_vec_step = true;
+                }
+            }
+        }
+        expect(found_vec_step);
+        // The scalar epilogue loop iterates the induction by 1.
+        auto found_scalar_step = false;
+        loop.kernel->definition()->traverse_instructions([&](Instruction *inst) noexcept {
+            if (!inst->isa<PhiInst>()) { return; }
+            auto *phi = static_cast<PhiInst *>(inst);
+            if (phi == loop.iv || phi->type() != Type::of<uint32_t>() ||
+                phi->incoming_count() != 2u) {
+                return;
+            }
+            for (auto i = 0u; i < phi->incoming_count(); ++i) {
+                auto incoming = phi->incoming(i);
+                if (!incoming.value->isa<ArithmeticInst>()) { continue; }
+                auto *add = static_cast<ArithmeticInst *>(incoming.value);
+                if (add->op() != ArithmeticOp::BINARY_ADD) { continue; }
+                for (auto j = 0u; j < add->operand_count(); ++j) {
+                    auto *operand = add->operand(j);
+                    if (operand->isa<Constant>() &&
+                        static_cast<Constant *>(operand)->as<uint32_t>() == 1u) {
+                        found_scalar_step = true;
+                    }
+                }
+            }
+        });
+        expect(found_scalar_step);
+        expect(count_vector_aggregates(loop.kernel->definition()) > 0u);
+    };
+
+    "plain_symbolic_reduction_threads_through_epilogue"_test = [] {
+        Module m;
+        auto loop = make_symbolic_loop(m, Type::of<uint32_t>(), true);
+        expect_module_valid(m);
+        // Legacy default: CPU-safe policy with strict math; integer add is exact.
+        auto info = loop_vectorization_pass_run_on_function(loop.kernel);
+        expect(info.vectorized_loop_count == 1u);
+        expect(info.created_vector_inst_count > 0u);
+        expect_module_valid(m);
+        expect(count_arith_op(loop.kernel->definition(),
+                              ArithmeticOp::REDUCE_SUM,
+                              Type::of<uint32_t>()) == 1u);
+        // The exit PHI must consume the epilogue loop's accumulator phi, not
+        // the vector loop's accumulator directly.
+        auto *exit_result = static_cast<PhiInst *>(
+            loop.exit->instructions().front());
+        expect(exit_result != nullptr && exit_result->isa<PhiInst>());
+        auto exit_incoming = exit_result->incoming(0u);
+        expect(exit_incoming.block != loop.header);
+        expect(exit_incoming.value->isa<PhiInst>());
+        expect(static_cast<PhiInst *>(exit_incoming.value) != exit_result);
+    };
+
+    "plain_loop_carried_raw_dependency_rejected"_test = [] {
+        Module m;
+        auto *kernel = m.create_kernel();
+        auto *entry = kernel->create_body_block();
+        auto *def = kernel->definition();
+        auto *header = def->create_basic_block();
+        auto *latch = def->create_basic_block();
+        auto *exit = def->create_basic_block();
+        auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+        auto *one = m.create_constant_one(Type::of<uint32_t>());
+        uint32_t bound_value = 16u;
+        auto *bound = m.create_constant(Type::of<uint32_t>(), &bound_value);
+        uint32_t minus_one_value = static_cast<uint32_t>(-1);
+        auto *minus_one = m.create_constant(Type::of<uint32_t>(), &minus_one_value);
+
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        auto *arr = b.alloca_local(Type::array(Type::of<float>(), 64u));
+        b.br(header);
+        b.set_insertion_point(header);
+        auto *iv = b.phi(Type::of<uint32_t>());
+        auto *prev_index = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                                  {iv, minus_one});
+        auto *cond = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+                            {iv, bound});
+        b.cond_br(cond, latch, exit);
+        b.set_insertion_point(latch);
+        auto *prev_ptr = gep_array_element(
+            b, m, arr, prev_index, Type::of<float>());
+        auto *prev_value = b.load(Type::of<float>(), prev_ptr);
+        auto *updated = b.call(Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                               {prev_value, m.create_constant_one(Type::of<float>())});
+        auto *curr_ptr = gep_array_element(b, m, arr, iv, Type::of<float>());
+        b.store(curr_ptr, updated);
+        auto *next = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {iv, one});
+        b.br(header);
+        b.set_insertion_point(exit);
+        b.return_void();
+        iv->add_incoming(zero, entry);
+        iv->add_incoming(next, latch);
+
+        expect_module_valid(m);
+        auto before = xir_to_text_translate(&m, true);
+        auto info = loop_vectorization_pass_run_on_function(kernel);
+        auto after = xir_to_text_translate(&m, true);
+        expect(info.vectorized_loop_count == 0u);
+        expect(info.created_vector_inst_count == 0u);
+        expect(before == after);
+        expect_module_valid(m);
+    };
+
+    "plain_barrier_and_atomic_inside_loop_rejected"_test = [] {
+        auto run_barrier = []() noexcept {
+            Module m;
+            auto loop = make_vectorizable_loop(m, 16u, 1u);
+            XIRBuilder b;
+            StoreInst *store = nullptr;
+            for (auto *inst : loop.latch->instructions()) {
+                if (inst->isa<StoreInst>()) { store = static_cast<StoreInst *>(inst); break; }
+            }
+            expect(store != nullptr);
+            b.set_insertion_point(store);
+            static_cast<void>(b.synchronize_block());
+            expect_module_valid(m);
+            auto before = xir_to_text_translate(&m, true);
+            auto info = loop_vectorization_pass_run_on_function(loop.kernel);
+            auto after = xir_to_text_translate(&m, true);
+            expect(info.vectorized_loop_count == 0u);
+            expect(info.created_vector_inst_count == 0u);
+            expect(before == after);
+            expect_module_valid(m);
+        };
+        auto run_atomic = []() noexcept {
+            Module m;
+            auto loop = make_vectorizable_loop(m, 16u, 1u);
+            XIRBuilder b;
+            b.set_insertion_point(loop.entry->terminator()->prev());
+            auto *atomic_array = b.alloca_shared(
+                Type::array(Type::of<uint32_t>(), 1u));
+            StoreInst *store = nullptr;
+            for (auto *inst : loop.latch->instructions()) {
+                if (inst->isa<StoreInst>()) {
+                    store = static_cast<StoreInst *>(inst);
+                    break;
+                }
+            }
+            expect(store != nullptr);
+            b.set_insertion_point(store);
+            uint32_t zero_index = 0u;
+            auto *index = m.create_constant(Type::of<uint32_t>(), &zero_index);
+            auto *one = m.create_constant_one(Type::of<uint32_t>());
+            luisa::vector<Value *> indices;
+            indices.emplace_back(index);
+            static_cast<void>(b.atomic_fetch_add(
+                Type::of<uint32_t>(), atomic_array,
+                luisa::span<Value *const>{indices.data(), indices.size()}, one));
+            expect_module_valid(m);
+            auto before = xir_to_text_translate(&m, true);
+            auto info = loop_vectorization_pass_run_on_function(loop.kernel);
+            auto after = xir_to_text_translate(&m, true);
+            expect(info.vectorized_loop_count == 0u);
+            expect(info.created_vector_inst_count == 0u);
+            expect(before == after);
+            expect_module_valid(m);
+        };
+        run_barrier();
+        run_atomic();
+    };
+
+    "plain_gpu_packed_fp16_only_mode_vs_cpu_simd"_test = [] {
+        // Packed 16-bit loop accepted in GPU packed-fp16-only mode.
+        {
+            Module m;
+            auto loop = make_symbolic_loop(m, Type::of<half>());
+            uint32_t bound_value = 16u;
+            auto *bound = m.create_constant(Type::of<uint32_t>(), &bound_value);
+            // Replace the symbolic bound with a constant bound for this case.
+            auto *cmp = static_cast<ArithmeticInst *>(
+                static_cast<ConditionalBranchInst *>(
+                    loop.header->terminator())->condition());
+            cmp->set_operand(1u, bound);
+            expect_module_valid(m);
+            auto info = loop_vectorization_pass_run_on_function(
+                loop.kernel,
+                LoopVectorizationOptions{
+                    .target_policy = TargetTransformPolicy::gpu_default(),
+                    .packed_fp16_only = true,
+                    .enable_fast_math = false});
+            expect(info.vectorized_loop_count == 1u);
+            expect(info.created_vector_inst_count > 0u);
+            expect_module_valid(m);
+            expect(count_arith_op(loop.kernel->definition(),
+                                  ArithmeticOp::BINARY_ADD,
+                                  Type::vector(Type::of<half>(), 4u)) == 1u);
+        }
+        // Scalar-gather float loop rejected in GPU packed-fp16-only mode.
+        {
+            Module m;
+            auto loop = make_vectorizable_loop(m, 16u, 1u);
+            auto before = xir_to_text_translate(&m, true);
+            auto info = loop_vectorization_pass_run_on_function(
+                loop.kernel,
+                LoopVectorizationOptions{
+                    .target_policy = TargetTransformPolicy::gpu_default(),
+                    .packed_fp16_only = true,
+                    .enable_fast_math = false});
+            auto after = xir_to_text_translate(&m, true);
+            expect(info.vectorized_loop_count == 0u);
+            expect(info.created_vector_inst_count == 0u);
+            expect(before == after);
+            expect_module_valid(m);
+        }
+        // CPU SIMD policy accepts the float loop.
+        {
+            Module m;
+            auto loop = make_vectorizable_loop(m, 16u, 1u);
+            auto info = loop_vectorization_pass_run_on_function(
+                loop.kernel,
+                LoopVectorizationOptions{
+                    .target_policy = TargetTransformPolicy::cpu_simd(),
+                    .packed_fp16_only = false,
+                    .enable_fast_math = false});
+            expect(info.vectorized_loop_count == 1u);
+            expect(info.created_vector_inst_count > 0u);
+            expect_module_valid(m);
+        }
+    };
+
+    "plain_float_reduction_allowed_with_fast_math"_test = [] {
+        Module m;
+        auto loop = make_symbolic_loop(m, Type::of<float>(), true);
+        uint32_t bound_value = 16u;
+        auto *bound = m.create_constant(Type::of<uint32_t>(), &bound_value);
+        auto *cmp = static_cast<ArithmeticInst *>(
+            static_cast<ConditionalBranchInst *>(
+                loop.header->terminator())->condition());
+        cmp->set_operand(1u, bound);
+        expect_module_valid(m);
+        auto info = loop_vectorization_pass_run_on_function(
+            loop.kernel,
+            LoopVectorizationOptions{
+                .target_policy = TargetTransformPolicy::cpu_simd(),
+                .packed_fp16_only = false,
+                .enable_fast_math = true});
+        expect(info.vectorized_loop_count == 1u);
+        expect_module_valid(m);
+        expect(count_arith_op(loop.kernel->definition(),
+                              ArithmeticOp::REDUCE_SUM,
+                              Type::of<float>()) == 1u);
+    };
+}
+
 int main(int argc, char *argv[]) {
     boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));
     reg_loop_vectorization();
     reg_loop_vectorization_plain_cfg();
+    reg_loop_vectorization_upgraded();
     return 0;
 }

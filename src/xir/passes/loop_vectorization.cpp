@@ -1,5 +1,8 @@
 #include <luisa/xir/passes/loop_vectorization.h>
 #include <luisa/xir/passes/pass_pipeline.h>
+#include <luisa/xir/passes/alias_analysis.h>
+#include <luisa/xir/passes/memory_ssa.h>
+#include <luisa/xir/passes/scalar_evolution.h>
 #include <luisa/core/logging.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/constant.h>
@@ -16,6 +19,7 @@
 
 #include "helpers.h"
 #include "natural_loop.h"
+#include "transform_cost.h"
 
 namespace luisa::compute::xir {
 
@@ -97,12 +101,59 @@ struct AffineIndex {
     Value *index;
     GEPInst *address_inst;
     bool from_gep;
+    bool offset_known{false};
+    int64_t offset{0};
 };
+
+// Decodes an integer constant as a signed element offset of `type` (sign
+// extending the narrow bit pattern so `iv + 0xFFFFFFFFu` is offset -1).
+[[nodiscard]] bool decode_index_offset(Value *value, const Type *type,
+                                       int64_t &out) noexcept {
+    if (value == nullptr || !value->isa<Constant>() || type == nullptr) {
+        return false;
+    }
+    auto *constant = static_cast<Constant *>(value);
+    int64_t raw = 0;
+    if (constant->type() == nullptr) { return false; }
+    if (constant->type()->is_int8()) {
+        raw = constant->as<int8_t>();
+    } else if (constant->type()->is_uint8()) {
+        raw = constant->as<uint8_t>();
+    } else if (constant->type()->is_int16()) {
+        raw = constant->as<int16_t>();
+    } else if (constant->type()->is_uint16()) {
+        raw = constant->as<uint16_t>();
+    } else if (constant->type()->is_int32()) {
+        raw = constant->as<int32_t>();
+    } else if (constant->type()->is_uint32()) {
+        raw = constant->as<uint32_t>();
+    } else if (constant->type()->is_int64()) {
+        raw = constant->as<int64_t>();
+    } else if (constant->type()->is_uint64()) {
+        auto unsigned_value = constant->as<uint64_t>();
+        if (unsigned_value > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) { return false; }
+        raw = static_cast<int64_t>(unsigned_value);
+    } else {
+        return false;
+    }
+    uint32_t width = static_cast<uint32_t>(type->size() * 8u);
+    if (width == 0u || width > 64u) { return false; }
+    uint64_t bits = static_cast<uint64_t>(raw);
+    if (width < 64u) {
+        bits &= (uint64_t{1u} << width) - 1u;
+        if ((bits & (uint64_t{1u} << (width - 1u))) != 0u) {
+            bits |= ~((uint64_t{1u} << width) - 1u);
+        }
+    }
+    out = static_cast<int64_t>(bits);
+    return true;
+}
 
 // Match an address of the form buffer/alloca indexed by iv or iv + const.
 [[nodiscard]] bool match_unit_stride_address(Value *address, PhiInst *iv,
                                              const NaturalLoop &loop,
                                              AffineIndex &out) noexcept {
+    out = AffineIndex{};
     if (address == nullptr) { return false; }
     if (address->isa<GEPInst>()) {
         auto *gep = static_cast<GEPInst *>(address);
@@ -119,10 +170,19 @@ struct AffineIndex {
     } else {
         return false;
     }
-    // index must be iv or add(iv, invariant)
-    if (out.index == iv) { return true; }
+    // index must be iv or add/sub(iv, invariant constant)
+    if (out.index == iv) {
+        out.offset_known = true;
+        out.offset = 0;
+        return true;
+    }
     if (out.index->isa<ArithmeticInst>()) {
         auto *add = static_cast<ArithmeticInst *>(out.index);
+        auto *index_block = add->parent_block();
+        auto index_block_ok =
+            index_block == nullptr ||
+            !loop.contains(index_block) ||
+            index_block == loop.header;
         if (add->op() == ArithmeticOp::BINARY_ADD && add->operand_count() == 2u) {
             for (auto i = 0u; i < 2u; ++i) {
                 if (add->operand(i) == iv) {
@@ -130,24 +190,79 @@ struct AffineIndex {
                     auto *other_block = other->isa<Instruction>() ?
                                             static_cast<Instruction *>(other)->parent_block() :
                                             nullptr;
-                    auto *index_block = add->parent_block();
                     // Gather/scatter instructions are currently emitted at
                     // the beginning of the compute block. A body-defined
                     // address expression would not dominate those new uses
                     // and is later erased with the scalar body. Header- or
                     // preheader-defined affine indices do dominate.
-                    if ((index_block == nullptr ||
-                         !loop.contains(index_block) ||
-                         index_block == loop.header) &&
+                    if (index_block_ok &&
                         (other_block == nullptr ||
                          !loop.contains(other_block))) {
+                        out.offset_known = decode_index_offset(
+                            other, other->type(), out.offset);
+                        // Unknown loop-invariant offsets remain legal here;
+                        // same-base dependence analysis rejects them
+                        // conservatively.
                         return true;
                     }
                 }
             }
+        } else if (add->op() == ArithmeticOp::BINARY_SUB &&
+                   add->operand_count() == 2u &&
+                   add->operand(0u) == iv) {
+            auto *other = add->operand(1u);
+            auto *other_block = other->isa<Instruction>() ?
+                                    static_cast<Instruction *>(other)->parent_block() :
+                                    nullptr;
+            if (index_block_ok &&
+                (other_block == nullptr || !loop.contains(other_block))) {
+                int64_t value = 0;
+                if (decode_index_offset(other, other->type(), value)) {
+                    out.offset_known = true;
+                    out.offset = -value;
+                }
+                return true;
+            }
         }
     }
     return false;
+}
+
+[[nodiscard]] bool loop_vectorization_is_packed_16bit(const Type *type) noexcept {
+    return type != nullptr &&
+           (type->is_float16() || type->is_int16() || type->is_uint16());
+}
+
+[[nodiscard]] bool loop_vectorization_is_forbidden_instruction(
+    Instruction *inst, bool is_header, bool is_terminator) noexcept {
+    if (inst == nullptr) { return true; }
+    switch (inst->derived_instruction_tag()) {
+        case DerivedInstructionTag::PHI:
+            return !is_header;
+        case DerivedInstructionTag::ARITHMETIC:
+        case DerivedInstructionTag::GEP:
+        case DerivedInstructionTag::LOAD:
+        case DerivedInstructionTag::STORE:
+            return is_terminator || get_memory_info(inst).is_volatile;
+        case DerivedInstructionTag::BRANCH:
+            return is_header || !is_terminator;
+        case DerivedInstructionTag::CONDITIONAL_BRANCH:
+            return !is_header || !is_terminator;
+        default:
+            // Atomics, barriers/warp ops, calls, ray queries, coroutines,
+            // resource ops, allocas, switch/indexed branches, returns, etc.
+            return true;
+    }
+}
+
+[[nodiscard]] ArithmeticOp reduction_instruction_op(ArithmeticOp op) noexcept {
+    switch (op) {
+        case ArithmeticOp::BINARY_ADD: return ArithmeticOp::REDUCE_SUM;
+        case ArithmeticOp::BINARY_MUL: return ArithmeticOp::REDUCE_PRODUCT;
+        case ArithmeticOp::MIN: return ArithmeticOp::REDUCE_MIN;
+        case ArithmeticOp::MAX: return ArithmeticOp::REDUCE_MAX;
+        default: return op;
+    }
 }
 
 struct VectorizationPlan {
@@ -381,36 +496,56 @@ public:
             return false;
         }
     }
-    // Stores and loads must not alias: every stored base must differ from
-    // every loaded base. Store groups must also have distinct bases; grouping
-    // stores by instruction across lanes changes their interleaving and is
-    // not legal for overlapping affine ranges.
-    for (auto *inst : plan.memory_insts) {
-        if (!inst->isa<StoreInst>()) { continue; }
-        auto *store = static_cast<StoreInst *>(inst);
-        AffineIndex store_addr;
-        static_cast<void>(match_unit_stride_address(store->variable(), iv, loop, store_addr));
-        for (auto *other : plan.memory_insts) {
-            if (!other->isa<LoadInst>()) { continue; }
-            AffineIndex load_addr;
-            static_cast<void>(match_unit_stride_address(other->operand(0u), iv, loop, load_addr));
-            if (store_addr.base == load_addr.base) { return false; }
-        }
-        for (auto *other : plan.memory_insts) {
-            if (other == inst || !other->isa<StoreInst>()) { continue; }
-            AffineIndex other_addr;
-            static_cast<void>(match_unit_stride_address(
-                static_cast<StoreInst *>(other)->variable(), iv, loop,
-                other_addr));
-            if (store_addr.base == other_addr.base) { return false; }
-        }
-    }
     plan.recurrence = recurrence;
     return true;
 }
 
-[[nodiscard]] uint32_t vector_factor_for(const VectorizationPlan &plan,
-                                         const Type *fallback_elem) noexcept {
+// Verifies loop-carried memory dependences for the scalar gather/scatter
+// lowering. The vectorized loop processes chunks of `vf` consecutive
+// iterations by gathering all lane loads before scattering all lane stores,
+// so same-base accesses are only legal when their constant element offsets are
+// separated by at least `vf` (disjoint lane ranges inside a chunk and across
+// chunks). Distinct bases must be proven no-alias by alias analysis.
+[[nodiscard]] bool memory_dependencies_legal(
+    const VectorizationPlan &plan, const NaturalLoop &loop,
+    PhiInst *iv, uint32_t vf) noexcept {
+    for (auto *a : plan.memory_insts) {
+        if (!a->isa<StoreInst>()) { continue; }
+        auto *store = static_cast<StoreInst *>(a);
+        AffineIndex store_addr;
+        if (!match_unit_stride_address(
+                store->variable(), iv, loop, store_addr)) {
+            return false;
+        }
+        for (auto *b : plan.memory_insts) {
+            if (a == b) { continue; }
+            Value *b_address = b->isa<StoreInst>() ?
+                                   static_cast<StoreInst *>(b)->variable() :
+                                   b->operand(0u);
+            AffineIndex other_addr;
+            if (!match_unit_stride_address(
+                    b_address, iv, loop, other_addr)) {
+                return false;
+            }
+            if (store_addr.base == other_addr.base) {
+                if (!store_addr.offset_known || !other_addr.offset_known) {
+                    return false;
+                }
+                auto distance = store_addr.offset - other_addr.offset;
+                if (distance < 0) { distance = -distance; }
+                if (distance < static_cast<int64_t>(vf)) { return false; }
+            } else if (alias_analysis_query(a, b) != AliasResult::NoAlias) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] uint32_t vector_factor_for(
+    const VectorizationPlan &plan, const Type *fallback_elem,
+    const LoopVectorizationOptions &options,
+    const TransformCostEstimator &cost) noexcept {
     // All arithmetic must share one element type family; choose VF by size.
     // A load-only reduction body has no arithmetic and falls back to the
     // accumulator's element type.
@@ -421,8 +556,19 @@ public:
     for (auto *arith : plan.arith_insts) {
         if (arith->type() != elem && !arith->type()->is_bool()) { return 0u; }
     }
-    if (!elem->is_arithmetic() || elem->is_bool()) { return 0u; }
-    return elem->size() >= 8u ? 2u : 4u;
+    if (!elem->is_arithmetic() || elem->is_bool() || elem->is_quantized()) {
+        return 0u;
+    }
+    uint32_t vf = elem->size() >= 8u ? 2u : 4u;
+    if (options.max_vector_factor < 2u ||
+        options.target_policy.max_vector_lanes < 2u) {
+        return 0u;
+    }
+    if (options.max_vector_factor < vf) { vf = 2u; }
+    if (options.target_policy.max_vector_lanes < vf) { vf = 2u; }
+    if (vf != 2u && vf != 4u) { return 0u; }
+    if (!cost.is_legal_vector_type(elem, vf)) { return 0u; }
+    return vf;
 }
 
 namespace {
@@ -440,18 +586,82 @@ namespace {
         return false;                                                \
     } while (false)
 
-[[nodiscard]] bool try_vectorize_loop(FunctionDefinition *def, const NaturalLoop &loop,
-                                      LoopVectorizationInfo &info) noexcept {
+[[nodiscard]] bool try_vectorize_loop(
+    FunctionDefinition *def, const NaturalLoop &loop,
+    const LoopVectorizationOptions &options,
+    LoopVectorizationInfo &info, MemorySSA *mssa) noexcept {
     if (loop.preheader == nullptr || loop.latches.size() != 1u ||
         loop.exit_blocks.size() != 1u) {
         LUISA_VEC_REJECT("missing preheader/single latch/single exit");
     }
-    auto bounds = analyze_loop_bounds(loop);
-    if (!bounds.is_valid() || !bounds.stride_is_constant || bounds.stride != 1 ||
-        !bounds.trip_count_is_constant) {
-        LUISA_VEC_REJECT("no constant unit-stride trip count");
+    if (loop.exit_edges.size() != 1u ||
+        loop.exit_edges.front().first != loop.header) {
+        LUISA_VEC_REJECT("non-canonical loop exit edge");
     }
-    auto trip_count = bounds.constant_trip_count;
+    // Reject loops containing barriers, atomics, calls, ray-query operations,
+    // volatile accesses, coroutine operations, allocas, switches/indexed
+    // branches, or non-canonical internal branches.
+    {
+        for (auto *inst : loop.header->instructions()) {
+            if (loop_vectorization_is_forbidden_instruction(
+                    inst, true, inst->is_terminator())) {
+                LUISA_VEC_REJECT("forbidden instruction in loop header");
+            }
+        }
+        for (auto *block : loop.body_blocks) {
+            for (auto *inst : block->instructions()) {
+                if (loop_vectorization_is_forbidden_instruction(
+                        inst, false, inst->is_terminator())) {
+                    LUISA_VEC_REJECT("forbidden instruction in loop body");
+                }
+            }
+        }
+    }
+    auto bounds = analyze_loop_bounds(loop);
+    if (!bounds.is_valid() || !bounds.stride_is_constant ||
+        bounds.stride != 1 || !bounds.normalized_strict_less) {
+        LUISA_VEC_REJECT("no unit-stride canonical counted loop");
+    }
+    if (bounds.comparison_inst == nullptr || bounds.bound_value == nullptr ||
+        bounds.induction_phi == nullptr ||
+        bounds.bound_value->type() != bounds.induction_phi->type()) {
+        LUISA_VEC_REJECT("malformed loop bound comparison");
+    }
+    bool symbolic_trip = false;
+    uint64_t trip_count = 0u;
+    if (bounds.trip_count_is_constant) {
+        trip_count = bounds.constant_trip_count;
+    } else {
+        if (!options.enable_symbolic_trip_count) {
+            LUISA_VEC_REJECT("symbolic trip count disabled");
+        }
+        SCEVAnalysis scev;
+        auto scev_info = scev.analyze(def);
+        if (scev_info.invalid_function_count != 0u) {
+            LUISA_VEC_REJECT("scev analysis failed");
+        }
+        auto trip = scev.get_trip_count(loop.header);
+        if (!trip.is_known || trip.is_constant ||
+            trip.symbolic_count == nullptr) {
+            LUISA_VEC_REJECT("unknown trip count");
+        }
+        if (trip.induction_phi != nullptr &&
+            trip.induction_phi != bounds.induction_phi) {
+            LUISA_VEC_REJECT("scev induction mismatch");
+        }
+        int64_t start_constant = 0;
+        if (!decode_constant_int_loopvec_detail::decode_constant_int(
+                bounds.start_value, start_constant) ||
+            start_constant != 0) {
+            LUISA_VEC_REJECT("symbolic trip count requires zero start");
+        }
+        auto *iv_type = bounds.induction_phi->type();
+        if (iv_type == nullptr ||
+            !(iv_type->is_int() || iv_type->is_uint())) {
+            LUISA_VEC_REJECT("symbolic trip count requires integer iv");
+        }
+        symbolic_trip = true;
+    }
     auto *latch = loop.latches.front();
     // The latch must branch back unconditionally.
     auto *latch_term = latch->terminator();
@@ -528,8 +738,14 @@ namespace {
         if (reduction.phi != nullptr) { return false; }// at most one reduction
         auto *acc = static_cast<PhiInst *>(inst);
         auto *type = acc->type();
-        if (type == nullptr || !type->is_scalar() || !type->is_arithmetic() ||
-            type->is_bool() || type->is_float()) {
+        if (type == nullptr || !type->is_scalar() ||
+            !type->is_arithmetic() || type->is_bool() ||
+            type->is_quantized()) {
+            return false;
+        }
+        // Floating-point horizontal reassociation requires an explicit
+        // fast-math contract; integer add/mul/min/max are exact.
+        if (type->is_float() && !options.enable_fast_math) {
             return false;
         }
         Value *start = nullptr;
@@ -585,10 +801,15 @@ namespace {
     if (plan.arith_insts.empty() && reduction.phi == nullptr) {
         LUISA_VEC_REJECT("no arithmetic and no reduction");
     }
+    TransformCostEstimator cost{options.target_policy};
     auto vf = vector_factor_for(plan, reduction.phi != nullptr ?
                                            reduction.phi->type() :
-                                           nullptr);
-    if (vf == 0u || trip_count < vf) { LUISA_VEC_REJECT("bad vector factor"); }
+                                           nullptr,
+                                options, cost);
+    if (vf == 0u ||
+        (!symbolic_trip && trip_count < vf)) {
+        LUISA_VEC_REJECT("bad vector factor");
+    }
 
     auto *module = def->parent_module();
     auto *elem_type = plan.arith_insts.empty() ?
@@ -619,6 +840,77 @@ namespace {
             }
         }
     }
+    // Loop-carried memory dependence legality: same-base accesses need
+    // disjoint constant element offsets separated by at least VF; distinct
+    // bases must be proven NoAlias.
+    if (!memory_dependencies_legal(plan, loop, iv, vf)) {
+        LUISA_VEC_REJECT("unsafe loop-carried memory dependence");
+    }
+    // MemorySSA legality: every loop memory operation must have a valid
+    // access, and the loop must not contain clobber-all accesses.
+    if (mssa == nullptr || !mssa->is_valid()) {
+        LUISA_VEC_REJECT("memory ssa unavailable");
+    }
+    for (auto *inst : plan.memory_insts) {
+        auto *access = mssa->get_access(inst);
+        if (access == nullptr || mssa->is_clobber_all(access)) {
+            LUISA_VEC_REJECT("clobber-all loop memory access");
+        }
+    }
+    // GPU-safe mode only accepts packed 16-bit ALU loops (the current
+    // gather/scatter lowering is not a contiguous vector memory op).
+    if (options.packed_fp16_only &&
+        !loop_vectorization_is_packed_16bit(elem_type)) {
+        LUISA_VEC_REJECT("packed-fp16-only rejects scalar gather loop");
+    }
+    // Target-aware profitability gate: vector body cost must be strictly
+    // cheaper than VF scalar iterations, and the vector register footprint
+    // must respect the policy cap.
+    {
+        uint32_t scalar_alu_cost = 0u;
+        uint32_t vector_alu_cost = 0u;
+        for (auto *arith : plan.arith_insts) {
+            auto *result_type = arith->type();
+            auto *op_element = (result_type != nullptr &&
+                                result_type->is_vector()) ?
+                                   result_type->element() :
+                                   result_type;
+            scalar_alu_cost += cost.scalar_op_cost(arith->op(), op_element);
+            vector_alu_cost += cost.vector_op_cost(
+                arith->op(), op_element, vf);
+        }
+        if (reduction.phi != nullptr) {
+            vector_alu_cost += cost.reduction_cost(
+                reduction_instruction_op(reduction.op), elem_type, vf);
+        }
+        uint32_t load_count = 0u;
+        uint32_t store_count = 0u;
+        for (auto *inst : plan.memory_insts) {
+            if (inst->isa<LoadInst>()) {
+                ++load_count;
+            } else {
+                ++store_count;
+            }
+        }
+        auto memory_count = load_count + store_count;
+        auto scalar_body_cost =
+            scalar_alu_cost +
+            memory_count * cost.scalar_memory_cost(elem_type);
+        auto scalar_total =
+            static_cast<uint64_t>(vf) * scalar_body_cost;
+        auto vector_body_cost =
+            vector_alu_cost +
+            memory_count * cost.vector_memory_cost(elem_type, vf) +
+            load_count * cost.insert_cost(1u) +
+            store_count * vf * cost.extract_cost(1u);
+        if (static_cast<uint64_t>(vector_body_cost) >= scalar_total) {
+            LUISA_VEC_REJECT("vector body not strictly profitable");
+        }
+        if (cost.register_slots_32b(vector_type) >
+            options.target_policy.max_live_reg_increase_32b) {
+            LUISA_VEC_REJECT("vector register pressure exceeds policy cap");
+        }
+    }
 
     // The scalar instructions below are erased or replaced by one-to-many
     // gather/scatter operations. XIR metadata can carry semantic constraints,
@@ -645,13 +937,209 @@ namespace {
     for (auto *instruction : plan.arith_insts) {
         if (has_metadata(instruction)) { return false; }
     }
+    Value *symbolic_mask = nullptr;
+    if (symbolic_trip) {
+        // The symbolic epilogue clones header scalar instructions and the
+        // loop body into new blocks; block/instruction annotations would be
+        // duplicated across the vector loop and its scalar epilogue.
+        if (!loop.header->metadata_list().empty() ||
+            !compute->metadata_list().empty() ||
+            (latch != compute && !latch->metadata_list().empty())) {
+            return false;
+        }
+        auto past_phis = false;
+        for (auto *inst : loop.header->instructions()) {
+            if (!past_phis && inst->isa<PhiInst>()) { continue; }
+            past_phis = true;
+            if (inst->is_terminator()) { continue; }
+            if (has_metadata(inst)) { return false; }
+        }
+        // Validate that every external use of a loop-defined value is a
+        // canonical LCSSA incoming on an exit-block PHI for the induction or
+        // reduction accumulator. Everything else would need explicit
+        // live-out threading through the scalar epilogue loop.
+        auto *exit_block = loop.exit_blocks.front();
+        luisa::vector<BasicBlock *> blocks;
+        blocks.emplace_back(loop.header);
+        for (auto *b : loop.body_blocks) { blocks.emplace_back(b); }
+        for (auto *block : blocks) {
+            for (auto *inst : block->instructions()) {
+                for (auto *use : inst->use_list()) {
+                    auto *user = use->user();
+                    if (user == nullptr || !user->isa<Instruction>()) {
+                        return false;
+                    }
+                    auto *user_inst = static_cast<Instruction *>(user);
+                    auto *user_block = user_inst->parent_block();
+                    if (user_block != nullptr &&
+                        loop.contains(user_block)) {
+                        continue;
+                    }
+                    if (user_inst->isa<PhiInst>() &&
+                        user_block == exit_block &&
+                        (inst == iv ||
+                         (reduction.phi != nullptr &&
+                          inst == reduction.phi))) {
+                        continue;
+                    }
+                    return false;
+                }
+            }
+        }
+        // Validate the header bound comparison contains the original bound
+        // operand before any mutation.
+        auto bound_operand_found = false;
+        for (auto i = 0u; i < bounds.comparison_inst->operand_count(); ++i) {
+            if (bounds.comparison_inst->operand(i) == bounds.bound_value) {
+                bound_operand_found = true;
+                break;
+            }
+        }
+        if (!bound_operand_found) { return false; }
+        symbolic_mask = make_int_constant(
+            module, iv->type(), -static_cast<int64_t>(vf));
+        if (symbolic_mask == nullptr) { return false; }
+    }
+
+    // Symbolic trip count: keep the vector main loop for the bulk multiple
+    // of VF iterations and emit a scalar remainder epilogue loop executing the
+    // trailing `N % VF` iterations.
+    if (symbolic_trip) {
+        auto *exit_block = loop.exit_blocks.front();
+        auto *orig_branch = static_cast<ConditionalBranchInst *>(
+            loop.header->terminator());
+        luisa::vector<Instruction *> header_scalar_insts;
+        {
+            auto past_phis = false;
+            for (auto *inst : loop.header->instructions()) {
+                if (!past_phis && inst->isa<PhiInst>()) { continue; }
+                past_phis = true;
+                if (inst->is_terminator()) { continue; }
+                header_scalar_insts.emplace_back(inst);
+            }
+        }
+        luisa::vector<BasicBlock *> template_blocks;
+        if (compute != latch) { template_blocks.emplace_back(compute); }
+        template_blocks.emplace_back(latch);
+
+        auto *ep_preheader = def->create_basic_block();
+        auto *ep_header = def->create_basic_block();
+        auto *ep_body = def->create_basic_block();
+
+        // Epilogue preheader carries the LCSSA exit values of the vector loop.
+        XIRBuilder pre_builder;
+        pre_builder.set_insertion_point(ep_preheader);
+        auto *iv_exit = pre_builder.phi(iv->type());
+        iv_exit->add_incoming(iv, loop.header);
+        PhiInst *acc_exit = nullptr;
+        if (reduction.phi != nullptr) {
+            acc_exit = pre_builder.phi(reduction.phi->type());
+            acc_exit->add_incoming(reduction.phi, loop.header);
+        }
+        pre_builder.br(ep_header);
+
+        // Epilogue header: induction and (optional) reduction accumulator
+        // phis, cloned scalar header instructions, and the exit test.
+        XIRBuilder header_builder;
+        header_builder.set_insertion_point(ep_header);
+        auto *ep_iv = header_builder.phi(iv->type());
+        ep_iv->add_incoming(iv_exit, ep_preheader);
+        PhiInst *ep_acc = nullptr;
+        if (reduction.phi != nullptr) {
+            ep_acc = header_builder.phi(reduction.phi->type());
+            ep_acc->add_incoming(acc_exit, ep_preheader);
+        }
+        PeelValueResolver resolver;
+        resolver.emplace(iv, ep_iv);
+        if (reduction.phi != nullptr) {
+            resolver.emplace(reduction.phi, ep_acc);
+        }
+        for (auto *inst : header_scalar_insts) {
+            auto *cloned = inst->clone_with_metadata(header_builder, resolver);
+            resolver.emplace(inst, cloned);
+        }
+        auto true_is_body = loop.contains(orig_branch->true_block());
+        auto *ep_branch_condition = resolver.resolve(orig_branch->condition());
+        LUISA_ASSERT(ep_branch_condition != nullptr,
+                     "Loop vectorization lost the epilogue condition.");
+        if (true_is_body) {
+            header_builder.cond_br(ep_branch_condition, ep_body, exit_block);
+        } else {
+            header_builder.cond_br(ep_branch_condition, exit_block, ep_body);
+        }
+
+        // Epilogue body: clone of the original scalar body with the
+        // induction and accumulator mapped to the epilogue phis.
+        XIRBuilder body_builder;
+        body_builder.set_insertion_point(ep_body);
+        for (auto *tb : template_blocks) {
+            for (auto *inst : tb->instructions()) {
+                if (inst->is_terminator()) { continue; }
+                auto *cloned = inst->clone_with_metadata(body_builder, resolver);
+                resolver.emplace(inst, cloned);
+            }
+        }
+        auto *ep_next = resolver.resolve(recurrence);
+        LUISA_ASSERT(ep_next != nullptr,
+                     "Loop vectorization lost the epilogue recurrence.");
+        ep_iv->add_incoming(ep_next, ep_body);
+        if (reduction.phi != nullptr) {
+            auto *ep_combine = resolver.resolve(reduction.combine);
+            LUISA_ASSERT(ep_combine != nullptr,
+                         "Loop vectorization lost the epilogue reduction.");
+            ep_acc->add_incoming(ep_combine, ep_body);
+        }
+        body_builder.br(ep_header);
+
+        // Retarget the vector loop's exit edge to the epilogue preheader.
+        if (orig_branch->true_block() == exit_block) {
+            orig_branch->set_true_target(ep_preheader);
+        } else {
+            LUISA_ASSERT(orig_branch->false_block() == exit_block,
+                         "Loop vectorization lost the header exit edge.");
+            orig_branch->set_false_target(ep_preheader);
+        }
+        // Exit-block PHIs now observe the epilogue loop's exit edge.
+        for (auto *inst : exit_block->instructions()) {
+            if (!inst->isa<PhiInst>()) { break; }
+            auto *phi = static_cast<PhiInst *>(inst);
+            for (auto i = 0u; i < phi->incoming_count(); ++i) {
+                auto incoming = phi->incoming(i);
+                if (incoming.block != loop.header) { continue; }
+                Value *mapped = incoming.value;
+                if (mapped == iv) {
+                    mapped = ep_iv;
+                } else if (reduction.phi != nullptr &&
+                           mapped == reduction.phi) {
+                    mapped = ep_acc;
+                }
+                phi->set_incoming(i, mapped, ep_header);
+            }
+        }
+        // Vector main-loop bound: vec_limit = bound & ~(VF - 1).
+        XIRBuilder preheader_builder;
+        preheader_builder.set_insertion_point(
+            loop.preheader->terminator()->prev());
+        auto *vec_limit = preheader_builder.call(
+            iv->type(), ArithmeticOp::BINARY_BIT_AND,
+            {bounds.bound_value, symbolic_mask});
+        auto bound_replaced = false;
+        for (auto i = 0u; i < bounds.comparison_inst->operand_count(); ++i) {
+            if (bounds.comparison_inst->operand(i) == bounds.bound_value) {
+                bounds.comparison_inst->set_operand(i, vec_limit);
+                bound_replaced = true;
+            }
+        }
+        LUISA_ASSERT(bound_replaced,
+                     "Loop vectorization lost the symbolic loop bound.");
+    }
 
     // Remainder handling: when the trip count is not a multiple of the
     // vector factor, tighten the loop bound to the largest multiple and
     // peel the trailing iterations as straight-line scalar clones between
     // the header's exit edge and the exit block.
     auto remainder = trip_count % vf;
-    if (remainder != 0u) {
+    if (!symbolic_trip && remainder != 0u) {
         // Peeling a reduction's trailing iterations would require threading
         // the accumulator through the peel chain; rejected for now.
         if (reduction.phi != nullptr) { return false; }
@@ -935,25 +1423,19 @@ namespace {
         }
     }
 
-    // Reduction: fold the packed lanes horizontally with the reduction op,
-    // then combine with the scalar accumulator. The accumulator phi's latch
-    // incoming is rewired to the new combine; the original combine is erased
-    // below. Keeping the accumulator scalar avoids materializing identity
-    // elements for arbitrary element types.
+    // Reduction: fold the packed lanes horizontally with the native
+    // REDUCE_* operation, then combine with the scalar accumulator. The
+    // accumulator phi's latch incoming is rewired to the new combine; the
+    // original combine is erased below. Keeping the accumulator scalar avoids
+    // materializing identity elements for arbitrary element types.
     if (reduction.phi != nullptr) {
         auto it = scalar_to_vector.find(reduction.value);
         LUISA_ASSERT(it != scalar_to_vector.end(),
                      "Loop vectorization lost the reduction value.");
         auto *vec_x = it->second;
-        Value *folded = nullptr;
-        for (auto k = 0u; k < vf; ++k) {
-            auto *lane_const = module->create_constant(Type::of<uint32_t>(), &k);
-            auto *lane = builder.call(elem_type, ArithmeticOp::EXTRACT,
-                                      {vec_x, lane_const});
-            folded = folded == nullptr ?
-                         lane :
-                         builder.call(elem_type, reduction.op, {folded, lane});
-        }
+        auto *folded = builder.call(
+            elem_type, reduction_instruction_op(reduction.op), {vec_x});
+        info.created_vector_inst_count++;
         auto *new_combine = builder.call(elem_type, reduction.op,
                                          {reduction.phi, folded});
         for (auto i = 0u; i < reduction.phi->incoming_count(); ++i) {
@@ -1001,7 +1483,19 @@ namespace {
 
 }// namespace
 
-static void loop_vectorization_run(Function *function, LoopVectorizationInfo &info) noexcept {
+[[nodiscard]] static LoopVectorizationOptions
+legacy_loop_vectorization_options() noexcept {
+    return LoopVectorizationOptions{
+        .target_policy = TargetTransformPolicy::cpu_simd(),
+        .packed_fp16_only = false,
+        .enable_symbolic_trip_count = true,
+        .enable_fast_math = false,
+        .max_vector_factor = 4u};
+}
+
+static void loop_vectorization_run(
+    Function *function, const LoopVectorizationOptions &options,
+    LoopVectorizationInfo &info) noexcept {
     if (function == nullptr) { return; }
     auto *def = function->definition();
     if (def == nullptr) { return; }
@@ -1013,14 +1507,17 @@ static void loop_vectorization_run(Function *function, LoopVectorizationInfo &in
         return;
     }
     // Vectorization can create a peeled remainder CFG and rewrites loop
-    // recurrences. Never carry NaturalLoop/DominatorTree facts across a
-    // successful mutation: rediscover before considering another loop.
+    // recurrences. Never carry NaturalLoop/DominatorTree/MemorySSA facts
+    // across a successful mutation: rediscover before considering another
+    // loop.
     for (;;) {
         auto dom_tree = compute_dom_tree(def);
         auto loops = discover_natural_loops(def, dom_tree);
+        MemorySSA mssa;
+        mssa.build(def, dom_tree);
         auto vectorized = false;
         for (auto &loop : loops) {
-            if (try_vectorize_loop(def, loop, info)) {
+            if (try_vectorize_loop(def, loop, options, info, &mssa)) {
                 vectorized = true;
                 break;
             }
@@ -1049,19 +1546,27 @@ static void loop_vectorization_run(Function *function, LoopVectorizationInfo &in
 
 }// namespace detail
 
-LoopVectorizationInfo loop_vectorization_pass_run_on_function(Function *function) noexcept {
+LoopVectorizationInfo loop_vectorization_pass_run_on_function(
+    Function *function, LoopVectorizationOptions options) noexcept {
     LoopVectorizationInfo info;
-    detail::loop_vectorization_run(function, info);
+    detail::loop_vectorization_run(function, options, info);
     return info;
 }
 
-LoopVectorizationInfo loop_vectorization_pass_run_on_module(Module *module,
-                                                            PassReport *report) noexcept {
+LoopVectorizationInfo loop_vectorization_pass_run_on_function(
+    Function *function) noexcept {
+    return loop_vectorization_pass_run_on_function(
+        function, detail::legacy_loop_vectorization_options());
+}
+
+LoopVectorizationInfo loop_vectorization_pass_run_on_module(
+    Module *module, LoopVectorizationOptions options,
+    PassReport *report) noexcept {
     LoopVectorizationInfo info;
     if (detail::loop_vectorization_preflight_module(module, info)) {
         if (module != nullptr) {
             for (auto *function : module->function_list()) {
-                detail::loop_vectorization_run(function, info);
+                detail::loop_vectorization_run(function, options, info);
             }
         }
     }
@@ -1071,6 +1576,12 @@ LoopVectorizationInfo loop_vectorization_pass_run_on_module(Module *module,
         report->set("structured_cfg_error_count", info.structured_cfg_error_count);
     }
     return info;
+}
+
+LoopVectorizationInfo loop_vectorization_pass_run_on_module(
+    Module *module, PassReport *report) noexcept {
+    return loop_vectorization_pass_run_on_module(
+        module, detail::legacy_loop_vectorization_options(), report);
 }
 
 }// namespace luisa::compute::xir

@@ -153,6 +153,8 @@ set(LUISA_COMPUTE_XIR_SOURCES
         passes/loop_vectorization.cpp
         passes/hoist_constant_array.cpp
         passes/slp_vectorization.cpp
+        passes/transform_cost.cpp
+        passes/vector_combine.cpp
         passes/lower_break_continue.cpp
         passes/destructure_cfg.cpp
         passes/div_rem_pairs.cpp
