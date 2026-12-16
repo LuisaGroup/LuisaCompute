@@ -4843,6 +4843,20 @@ if (property == "vk_descriptor_update_template_path") {
         // "dx_cluster_acceleration_structure".
         return cluster_acceleration_structure_enabled ? "1" : "0";
     }
+    if (property == "vk_ray_query_cluster_id") {
+        // CallOp::RAY_QUERY_CLUSTER_ID (OpRayQueryGetIntersectionClusterIdNV)
+        // is currently lowered only through the compatibility HLSL-to-SPIR-V
+        // route, so it is unavailable when the HLSL compiler is omitted
+        // (LC_NO_HLSL_BUILTIN) or when strict native XIR-to-SPIR-V is required.
+#ifdef LC_NO_HLSL_BUILTIN
+        return "0";
+#else
+        return (cluster_acceleration_structure_enabled &&
+                !vk_device_detail::require_native_xir_spirv()) ?
+                   "1" :
+                   "0";
+#endif
+    }
     if (property == "shader_device_clock") {
         return _shader_device_clock_enabled ? "true" : "false";
     }

@@ -849,6 +849,14 @@ struct test_outcome {
         LUISA_WARNING(
             "[test_rtx_cluster] the cluster BLAS was never built, so there is no "
             "cluster to read an ID from; skipping the cluster-identity section.");
+    } else if (device.query("vk_ray_query_cluster_id") != "1") {
+        LUISA_WARNING(
+            "[test_rtx_cluster] Vulkan shader-visible cluster ID "
+            "(OpRayQueryGetIntersectionClusterIdNV) is unavailable on this build "
+            "or configuration (requires the HLSL-to-SPIR-V compatibility route "
+            "without LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV). Skipping the "
+            "cluster-identity section; the cluster geometry was still validated "
+            "by the sections above.");
     } else {
         // The probe kernel. `proceed()` publishes a candidate only for geometry the
         // instance does not declare opaque, so one kernel serves both runs: an opaque
