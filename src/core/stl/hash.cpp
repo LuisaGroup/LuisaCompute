@@ -26,6 +26,7 @@ LUISA_CORE_API Hash128 hash128_and_copy(void *dst, const void *src, size_t size,
         return reinterpret_cast<Hash128 &>(result);
     }
     XXH3_state_t state;
+    XXH3_INITSTATE(&state);
     XXH3_128bits_reset_withSeed(&state, seed);
     const auto *in = static_cast<const std::byte *>(src);
     auto *out = static_cast<std::byte *>(dst);
