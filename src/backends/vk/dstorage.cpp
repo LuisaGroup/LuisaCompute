@@ -1,11 +1,13 @@
 // Load Xlib before masking its macros: Volk can defer Xlib.h until VMA
-// includes vulkan.h. Keep the frontend enums usable in unity builds too.
+// includes vulkan.h. Keep the frontend enums usable in unity builds too:
+// these macros stay undefined for the rest of the translation unit because a
+// unity batch includes other backend sources after this file, and restoring
+// Xlib's `None`/`Status` poisons their enum names (for example
+// `CullMode::None` in native_raster_shader.cpp).
 #if defined(VK_USE_PLATFORM_XLIB_KHR)
 #include <X11/Xlib.h>
 #endif
 
-#pragma push_macro("Status")
-#pragma push_macro("None")
 #undef Status
 #undef None
 
@@ -8569,5 +8571,5 @@ void Device::unregister_dstorage_buffer(uint64_t registration_handle) noexcept {
 
 }// namespace lc::vk
 
-#pragma pop_macro("None")
-#pragma pop_macro("Status")
+// Deliberately do not restore Xlib's `None`/`Status` macros here: see the top
+// of this file (a unity batch continues with other backend sources).
