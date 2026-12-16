@@ -5540,7 +5540,7 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
             auto byte_index = _emit_value(inst->operand(1));
             auto byte_alignment = std::gcd(
                 xir::integer_value_guaranteed_alignment(
-                    inst->operand(1), 4u),
+                    inst->operand(1), spirv_max_aligned_access),
                 _direct_buffer_bias_alignment(inst->operand(0)));
             id = _emit_buffer_read(
                 buffer, byte_index, inst->type(), nullptr,
@@ -5556,7 +5556,7 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
             auto byte_index = _emit_value(inst->operand(1));
             auto byte_alignment = std::gcd(
                 xir::integer_value_guaranteed_alignment(
-                    inst->operand(1), 4u),
+                    inst->operand(1), spirv_max_aligned_access),
                 _direct_buffer_bias_alignment(inst->operand(0)));
             id = _emit_buffer_read(
                 buffer, byte_index, inst->type(), nullptr,
@@ -5907,7 +5907,7 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
             auto value_type = inst->operand(2)->type();
             auto byte_alignment = std::gcd(
                 xir::integer_value_guaranteed_alignment(
-                    inst->operand(1), 4u),
+                    inst->operand(1), spirv_max_aligned_access),
                 _direct_buffer_bias_alignment(inst->operand(0)));
             _emit_buffer_write(
                 buffer, byte_index, value, value_type, nullptr,
@@ -5922,7 +5922,7 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
             auto value_type = inst->operand(2)->type();
             auto byte_alignment = std::gcd(
                 xir::integer_value_guaranteed_alignment(
-                    inst->operand(1), 4u),
+                    inst->operand(1), spirv_max_aligned_access),
                 _direct_buffer_bias_alignment(inst->operand(0)));
             _emit_buffer_write(
                 buffer, byte_index, value, value_type, nullptr,

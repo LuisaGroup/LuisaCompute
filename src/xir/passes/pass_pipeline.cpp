@@ -16,6 +16,7 @@
 #include <luisa/xir/passes/gvn.h>
 #include <luisa/xir/passes/phi_cleanup.h>
 #include <luisa/xir/passes/fuse_consecutive_buffer_reads.h>
+#include <luisa/xir/passes/load_store_vectorizer.h>
 #include <luisa/xir/passes/if_conversion.h>
 #include <luisa/xir/passes/licm.h>
 #include <luisa/xir/passes/indvar_simplify.h>
@@ -556,6 +557,13 @@ void add_fuse_consecutive_buffer_reads(PassPipeline &p) noexcept {
     });
 }
 
+void add_load_store_vectorizer(PassPipeline &p) noexcept {
+    p.add("load-store-vectorizer", [](Module *m, PassReport &r) {
+        auto i = load_store_vectorizer_pass_run_on_module(m, {}, &r);
+        return i.changed();
+    });
+}
+
 }// namespace
 
 PassPipeline create_basic_optimization_pipeline(OptimizationPipelineOptions options) noexcept {
@@ -614,6 +622,7 @@ PassPipeline create_post_inline_cleanup_pipeline(OptimizationPipelineOptions opt
     // scalarizer (running later) decomposes vector ops again.
     if (options.enable_vector_fusion) {
         add_slp_vectorization(p);
+        add_load_store_vectorizer(p);
         add_fuse_consecutive_buffer_reads(p);
     }
     add_dce(p);
@@ -714,6 +723,7 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     add_inst_combine(tail, inst_combine_narrow_opts, "inst-combine-narrow");
     if (options.enable_vector_fusion) {
         add_slp_vectorization(tail);
+        add_load_store_vectorizer(tail);
         add_fuse_consecutive_buffer_reads(tail);
     }
     add_local_store_forward(tail);

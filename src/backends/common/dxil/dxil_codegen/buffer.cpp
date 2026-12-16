@@ -2,9 +2,9 @@
 
 #include <algorithm>
 #include <array>
-
 #include <luisa/core/stl/format.h>
 #include <luisa/xir/instructions/resource.h>
+#include <luisa/xir/passes/integer_alignment.h>
 
 namespace lc::dxil {
 
@@ -30,6 +30,22 @@ namespace {
     auto alignment = std::min({base_alignment, declared_alignment, 16u});
     alignment = std::min(alignment, lowest_set_bit_or(byte_offset, 1u << 30u));
     return alignment == 0u ? 1u : alignment;
+}
+
+// Proven alignment of a buffer access's byte base. For a byte-addressed buffer
+// the index operand *is* the byte offset, so the XIR alignment proof (exact
+// modulo the index bit width) directly bounds the address alignment. A typed
+// buffer with a multi-byte element indexes elements instead of bytes, so its
+// declared element alignment remains the proof.
+[[nodiscard]] uint32_t proven_buffer_base_alignment(
+    const DxilBufferResource &resource, const xir::Value *index_operand) noexcept {
+    if (resource.byte_addressed || resource.stride <= 1u) {
+        auto index_alignment = xir::integer_value_guaranteed_alignment(
+            index_operand, 16u);
+        return static_cast<uint32_t>(
+            std::clamp<size_t>(index_alignment, 1u, 16u));
+    }
+    return std::max(resource.element_alignment, 1u);
 }
 
 // Maximum number of lanes one raw buffer operation can move for a scalar width.
@@ -444,12 +460,10 @@ luisa::dxil::ValueId DxilCodegenContext::emit_load_scalar(const DxilAddress &add
     if (address.is_buffer()) {
         auto coords = buffer_coords(_builder, address, byte_offset);
         if (!coords.index) { return {}; }
-        auto alignment = address.stride <= 1u ?
-                             proven_alignment(1u, 0u, size) :
-                             proven_alignment(address.alignment, byte_offset, size);
-        auto loaded = _builder.create_raw_buffer_load(address.handle, coords.index,
-                                                      coords.element_offset, 0x1u,
-                                                      alignment, ssa);
+          auto alignment = proven_alignment(address.alignment, byte_offset, size);
+          auto loaded = _builder.create_raw_buffer_load(address.handle, coords.index,
+                                                        coords.element_offset, 0x1u,
+                                                        alignment, ssa);
         if (!loaded) {
             add_error("codegen", luisa::format(
                                      "failed to load a {}-bit value from a buffer",
@@ -562,12 +576,10 @@ void DxilCodegenContext::emit_store_scalar(const DxilAddress &address, const Typ
     if (address.is_buffer()) {
         auto coords = buffer_coords(_builder, address, byte_offset);
         if (!coords.index) { return; }
-        auto alignment = address.stride <= 1u ?
-                             proven_alignment(1u, 0u, size) :
-                             proven_alignment(address.alignment, byte_offset, size);
-        std::array<luisa::dxil::ValueId, 4u> values{value, {}, {}, {}};
-        _builder.create_raw_buffer_store(address.handle, coords.index, coords.element_offset,
-                                         values, 0x1u, alignment, ssa);
+          auto alignment = proven_alignment(address.alignment, byte_offset, size);
+          std::array<luisa::dxil::ValueId, 4u> values{value, {}, {}, {}};
+          _builder.create_raw_buffer_store(address.handle, coords.index, coords.element_offset,
+                                           values, 0x1u, alignment, ssa);
         return;
     }
     if (size == 2u) {
@@ -648,9 +660,8 @@ luisa::dxil::ValueId DxilCodegenContext::emit_load_value(const DxilAddress &addr
                     auto ssa = _types.register_type(element);
                     auto coords = buffer_coords(_builder, address, offset);
                     if (!coords.index) { return {}; }
-                    auto alignment = address.stride <= 1u ?
-                                         proven_alignment(1u, 0u, element_size) :
-                                         proven_alignment(address.alignment, offset, element_size);
+                    auto alignment = proven_alignment(
+                        address.alignment, offset, type->alignment());
                     // `rawBufferLoad` is overloaded on the *scalar* type; the
                     // component count comes from the write mask.
                     auto loaded = _builder.create_raw_buffer_load(
@@ -783,10 +794,9 @@ void DxilCodegenContext::emit_store_value(const DxilAddress &address, const Type
                     auto ssa = _types.register_type(element);
                     auto coords = buffer_coords(_builder, address, offset);
                     if (!coords.index) { return; }
-                    auto alignment = address.stride <= 1u ?
-                                         proven_alignment(1u, 0u, element_size) :
-                                         proven_alignment(address.alignment, offset, element_size);
-                    std::array<luisa::dxil::ValueId, 4u> values{};
+                      auto alignment = proven_alignment(
+                          address.alignment, offset, type->alignment());
+                      std::array<luisa::dxil::ValueId, 4u> values{};
                     for (auto i = 0u; i < count; ++i) {
                         values[i] = count == 1u && start == 0u ?
                                         value :
@@ -926,7 +936,9 @@ luisa::dxil::ValueId DxilCodegenContext::emit_buffer_read(
         add_error_at(instruction, "the buffer read index is not available");
         return {};
     }
-    auto &resource = it->second;
+      auto &resource = it->second;
+      auto base_alignment =
+          proven_buffer_base_alignment(resource, index_operand);
       // M4a: a debug out-of-range read is reported and the invocation aborts *before*
     // the invalid address is formed. The bound is the element count for a structured
     // (or one-byte typed) buffer and the byte size for a `void`/byte-address buffer,
@@ -954,15 +966,15 @@ luisa::dxil::ValueId DxilCodegenContext::emit_buffer_read(
     // The descriptor *kind* comes from the bound view, not from the addressing form: a
     // one-byte element is byte-addressed but is still a stride-1 `StructuredBuffer` on
     // an SM 6.9+ target, whose access needs the defined element-offset coordinate.
-    DxilAddress address{
-        .kind = resource.stride == 0u ? DxilAddress::Kind::RawBuffer :
-                                        DxilAddress::Kind::StructuredBuffer,
-        .handle = resource.handle,
-        .base = base,
-        .stride = resource.stride,
-        .alignment = resource.element_alignment,
-        .layout = DxilLayoutKind::Physical};
-    auto value = emit_load_value(address, load_type, 0u);
+      DxilAddress address{
+          .kind = resource.stride == 0u ? DxilAddress::Kind::RawBuffer :
+                                          DxilAddress::Kind::StructuredBuffer,
+          .handle = resource.handle,
+          .base = base,
+          .stride = resource.stride,
+          .alignment = base_alignment,
+          .layout = DxilLayoutKind::Physical};
+      auto value = emit_load_value(address, load_type, 0u);
     if (!value) {
         add_error_at(instruction,
                      luisa::format("failed to read '{}' from a buffer ({})",
@@ -1006,7 +1018,9 @@ void DxilCodegenContext::emit_buffer_write(const xir::Instruction *instruction) 
         add_error_at(instruction, "the buffer write operand is not available");
         return;
     }
-    auto &resource = it->second;
+      auto &resource = it->second;
+      auto base_alignment =
+          proven_buffer_base_alignment(resource, index_operand);
       // M4a: a debug out-of-range write is reported and the invocation aborts *before*
     // the invalid address is formed, so no neighbouring element can be corrupted.
     if (is_debug_oob_check_enabled(_option)) {
@@ -1027,15 +1041,15 @@ void DxilCodegenContext::emit_buffer_write(const xir::Instruction *instruction) 
                                       _builder.make_int_constant(
                                           32u, static_cast<uint64_t>(element->size())));
     }
-    DxilAddress address{
-        .kind = resource.stride == 0u ? DxilAddress::Kind::RawBuffer :
-                                        DxilAddress::Kind::StructuredBuffer,
-        .handle = resource.handle,
-        .base = base,
-        .stride = resource.stride,
-        .alignment = resource.element_alignment,
-        .layout = DxilLayoutKind::Physical};
-    emit_store_value(address, value_type, value, 0u);
+      DxilAddress address{
+          .kind = resource.stride == 0u ? DxilAddress::Kind::RawBuffer :
+                                          DxilAddress::Kind::StructuredBuffer,
+          .handle = resource.handle,
+          .base = base,
+          .stride = resource.stride,
+          .alignment = base_alignment,
+          .layout = DxilLayoutKind::Physical};
+      emit_store_value(address, value_type, value, 0u);
     (void)op;
 }
 

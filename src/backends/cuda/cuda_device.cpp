@@ -38,6 +38,7 @@
 #include <luisa/xir/passes/early_return_elimination.h>
 #include <luisa/xir/passes/early_cse.h>
 #include <luisa/xir/passes/fuse_consecutive_buffer_reads.h>
+#include <luisa/xir/passes/load_store_vectorizer.h>
 #include <luisa/xir/passes/select_factor.h>
 #include <luisa/xir/passes/autodiff.h>
 #include <luisa/xir/passes/inline.h>
@@ -283,6 +284,10 @@ void verify_xir_or_error(const xir::Module *module, luisa::string_view stage,
         // adjacent byte-buffer accesses and same-block duplicates, and select
         // factoring gives the downstream LLVM O3 optimizer simpler value trees
         // without duplicating its heavy scalar passes.
+        cfg.add("load-store-vectorizer", [](xir::Module *m, xir::PassReport &r) {
+            auto i = xir::load_store_vectorizer_pass_run_on_module(m, {}, &r);
+            return i.changed();
+        });
         cfg.add("fuse-consecutive-buffer-reads", [](xir::Module *m, xir::PassReport &r) {
             auto i = xir::fuse_consecutive_buffer_reads_pass_run_on_module(m, &r);
             return i.changed();
