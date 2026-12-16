@@ -386,6 +386,9 @@ int main() {
         expect(has_leaf(stats, "slp-vectorization"));
         expect(has_leaf(stats, "licm"));
         expect(has_leaf(stats, "early-cse"));
+        expect(has_leaf(stats, "separate-const-offset-from-gep"));
+        expect(has_leaf(stats, "slsr"));
+        expect(has_leaf(stats, "nary-reassociate"));
         expect(has_leaf(stats, "adce"));
         expect(!has_leaf(stats, "jump-threading"));
     };
@@ -403,6 +406,9 @@ int main() {
         expect(has_leaf(stats, "early-cse"));
         expect(has_leaf(stats, "cvp"));
         expect(has_leaf(stats, "reassociate"));
+        expect(has_leaf(stats, "separate-const-offset-from-gep"));
+        expect(has_leaf(stats, "slsr"));
+        expect(has_leaf(stats, "nary-reassociate"));
         expect(has_leaf(stats, "select-factor"));
         expect(!has_leaf(stats, "jump-threading"));
         expect(!has_leaf(stats, "loop-rotation"));

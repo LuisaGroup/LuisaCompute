@@ -31,6 +31,9 @@
 #include <luisa/xir/passes/simplify_libcalls.h>
 #include <luisa/xir/passes/select_factor.h>
 #include <luisa/xir/passes/reassociate.h>
+#include <luisa/xir/passes/nary_reassociate.h>
+#include <luisa/xir/passes/separate_const_offset_from_gep.h>
+#include <luisa/xir/passes/slsr.h>
 #include <luisa/xir/passes/cvp.h>
 #include <luisa/xir/passes/bdce.h>
 #include <luisa/xir/passes/div_rem_pairs.h>
@@ -474,6 +477,28 @@ void add_reassociate(PassPipeline &p) noexcept {
     });
 }
 
+void add_separate_const_offset_from_gep(PassPipeline &p) noexcept {
+    p.add("separate-const-offset-from-gep", [](Module *m, PassReport &r) {
+        auto i = separate_const_offset_from_gep_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_slsr(PassPipeline &p) noexcept {
+    p.add("slsr", [](Module *m, PassReport &r) {
+        auto i = slsr_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_nary_reassociate(PassPipeline &p,
+                          NaryReassociateOptions options = {}) noexcept {
+    p.add("nary-reassociate", [options](Module *m, PassReport &r) {
+        auto i = nary_reassociate_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
 void add_indvar_simplify(PassPipeline &p) noexcept {
     p.add("indvar-simplify", [](Module *m, PassReport &r) {
         auto i = indvar_simplify_pass_run_on_module(m, &r);
@@ -820,6 +845,15 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     } else {
         add_loop_deletion(tail);
     }
+    // Plan 09: straight-line address arithmetic strength reduction. The
+    // canonical base + const split feeds EarlyCSE; SLSR and nary-reassociate
+    // then reduce repeated multiplies and expose common subexpressions before
+    // GVN and load-store-vectorizer (which runs later in the tail).
+    add_separate_const_offset_from_gep(tail);
+    add_early_cse(tail);
+    add_slsr(tail);
+    add_nary_reassociate(tail, NaryReassociateOptions{
+                                   .enable_fast_math = options.enable_fast_math});
     if (options.enable_gvn_hoist) {
         add_gvn_hoist(tail);
     }

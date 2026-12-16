@@ -1062,6 +1062,9 @@ if has_config("lc_enable_xir") then
     test_proj("test_xir_pass_mutation_safety", "unit/xir/test_xir_pass_mutation_safety.cpp", false, function()
         add_defines("LUISA_ENABLE_XIR")
     end)
+    test_proj("test_address_strength_reduction", "unit/xir/test_address_strength_reduction.cpp", false, function()
+        add_defines("LUISA_ENABLE_XIR")
+    end)
 
     coro_xir_test_proj("test_coro_graph", "unit/coro/test_coro_graph.cpp")
     coro_xir_test_proj("test_coro_state_machine", "unit/coro/test_coro_state_machine.cpp")

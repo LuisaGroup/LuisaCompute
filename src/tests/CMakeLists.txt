@@ -2083,6 +2083,7 @@ luisa_compute_add_test(test_xir_pass_sccp unit/xir/test_xir_pass_sccp.cpp LABELS
 luisa_compute_add_test(test_xir_pass_slp_vectorization unit/xir/test_xir_pass_slp_vectorization.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_pipeline unit/xir/test_xir_pass_pipeline.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_mutation_safety unit/xir/test_xir_pass_mutation_safety.cpp LABELS "unit;unit_xir")
+luisa_compute_add_test(test_address_strength_reduction unit/xir/test_address_strength_reduction.cpp LABELS "unit;unit_xir")
 
 # =============================================================================
 # Integration Tests (require GPU backends, NOT auto-run via CTest)

@@ -124,6 +124,9 @@ set(LUISA_COMPUTE_XIR_SOURCES
         passes/reg2mem.cpp
         passes/promote_ref_arg.cpp
         passes/reassociate.cpp
+        passes/nary_reassociate.cpp
+        passes/separate_const_offset_from_gep.cpp
+        passes/slsr.cpp
         passes/algebraic_simplify.cpp
         passes/fast_math_simplify.cpp
         passes/inst_combine.cpp
