@@ -5,22 +5,27 @@
 #include <luisa/xir/function.h>
 #include <luisa/xir/instructions/arithmetic.h>
 #include <luisa/xir/instructions/autodiff.h>
+#include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/clock.h>
+#include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/instructions/ray_query.h>
 #include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/module.h>
+#include <luisa/xir/passes/alias_analysis.h>
 #include <luisa/xir/passes/dom_tree.h>
 #include <luisa/xir/passes/gvn.h>
+#include <luisa/xir/passes/memory_ssa.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/core/stl/algorithm.h>
 
 #include "coro_semantic_graph.h"
 #include "helpers.h"
+#include "memory_ssa_internal.h"
 
 namespace luisa::compute::xir {
 
@@ -84,7 +89,14 @@ struct GVNState {
     uint64_t next_vn = 1;
     const DomTree *dom_tree = nullptr;
     const CoroSemanticGraph *coro_graph = nullptr;
+    const MemorySSA *memory_ssa = nullptr;
+    luisa::unordered_map<Instruction *, MemoryAccess *> read_clobbers;
     size_t rejected_cross_suspend_count = 0u;
+
+    [[nodiscard]] MemoryAccess *get_read_clobber(Instruction *inst) const noexcept {
+        auto it = read_clobbers.find(inst);
+        return it == read_clobbers.end() ? nullptr : it->second;
+    }
 
     [[nodiscard]] uint64_t get_vn(Value *value) noexcept {
         if (value == nullptr) return 0;
@@ -210,6 +222,11 @@ struct GVNState {
                 rr_a->bindless_access() != rr_b->bindless_access()) {
                 return false;
             }
+            auto clobber_a = state.get_read_clobber(a);
+            auto clobber_b = state.get_read_clobber(b);
+            if (clobber_a == nullptr || clobber_a != clobber_b) {
+                return false;
+            }
             break;
         }
         case DerivedInstructionTag::RAY_QUERY_OBJECT_READ: {
@@ -219,8 +236,15 @@ struct GVNState {
             break;
         }
         case DerivedInstructionTag::GEP:
-        case DerivedInstructionTag::LOAD:
             break;
+        case DerivedInstructionTag::LOAD: {
+            auto clobber_a = state.get_read_clobber(a);
+            auto clobber_b = state.get_read_clobber(b);
+            if (clobber_a == nullptr || clobber_a != clobber_b) {
+                return false;
+            }
+            break;
+        }
         default:
             return false;
     }
@@ -258,8 +282,27 @@ struct GVNState {
             h = hash_operand_vns(vns, false, h);
             break;
         }
-        // LOAD / CALL / RESOURCE_READ / RAY_QUERY_OBJECT_READ are excluded
-        // by can_value_number() and never reach this switch.
+        case DerivedInstructionTag::LOAD: {
+            auto *clobber = state.get_read_clobber(inst);
+            auto id = clobber == nullptr ? uint32_t{0u} : clobber->id();
+            h = luisa::hash64(&id, sizeof(id), h);
+            auto vns = state.get_operand_vns(inst);
+            h = hash_operand_vns(vns, false, h);
+            break;
+        }
+        case DerivedInstructionTag::RESOURCE_READ: {
+            auto *read = static_cast<ResourceReadInst *>(inst);
+            auto op = read->op();
+            h = luisa::hash64(&op, sizeof(op), h);
+            auto access = read->bindless_access().encoded();
+            h = luisa::hash64(&access, sizeof(access), h);
+            auto *clobber = state.get_read_clobber(inst);
+            auto id = clobber == nullptr ? uint32_t{0u} : clobber->id();
+            h = luisa::hash64(&id, sizeof(id), h);
+            auto vns = state.get_operand_vns(inst);
+            h = hash_operand_vns(vns, false, h);
+            break;
+        }
         case DerivedInstructionTag::RESOURCE_QUERY: {
             auto rq = static_cast<ResourceQueryInst *>(inst);
             auto op = rq->op();
@@ -277,7 +320,19 @@ struct GVNState {
 
 static void process_instruction_for_gvn(Instruction *inst, BasicBlock *block, GVNState &state, GVNInfo &info) noexcept {
     if (inst->type() == nullptr) return;
-    if (!can_value_number(inst)) return;
+    if (!can_value_number(inst)) {
+        if (state.memory_ssa == nullptr) return;
+        MemoryPartition partition{};
+        if (!memory_ssa_is_dedup_candidate_read(inst, partition)) return;
+        auto *access = state.memory_ssa->get_access(inst, partition);
+        if (access == nullptr ||
+            access->kind() != MemoryAccessKind::USE) {
+            return;
+        }
+        auto *clobber = state.memory_ssa->get_clobbering_access(access);
+        if (clobber == nullptr) return;
+        state.read_clobbers.emplace(inst, clobber);
+    }
     auto hash = compute_instruction_hash(inst, state);
     if (auto leader = state.find_leader(hash, block, inst)) {
         // A shared instruction is not a unique metadata owner. Keep either
@@ -307,16 +362,242 @@ static void process_instruction_for_gvn(Instruction *inst, BasicBlock *block, GV
     return false;
 }
 
+static void gvn_pass_on_function(Function *function, GVNInfo &info) noexcept;
+
+[[nodiscard]] static bool instruction_available_in_block(
+    Value *value, BasicBlock *block, const DomTree &dom_tree) noexcept {
+    if (value == nullptr) { return false; }
+    if (!value->isa<Instruction>()) { return true; }
+    auto *inst = static_cast<Instruction *>(value);
+    auto *inst_block = inst->parent_block();
+    if (inst_block == nullptr) { return false; }
+    if (inst_block == block) { return !inst->is_terminator(); }
+    return dom_tree.contains(inst_block) && dom_tree.contains(block) &&
+           dom_tree.dominates(inst_block, block);
+}
+
+[[nodiscard]] static bool instruction_dominates_block_end(
+    Instruction *inst, BasicBlock *block, const DomTree &dom_tree) noexcept {
+    if (inst == nullptr || block == nullptr) { return false; }
+    auto *inst_block = inst->parent_block();
+    if (inst_block == nullptr) { return false; }
+    if (inst_block == block) { return !inst->is_terminator(); }
+    return dom_tree.contains(inst_block) && dom_tree.contains(block) &&
+           dom_tree.dominates(inst_block, block);
+}
+
+[[nodiscard]] static bool loads_have_same_address(LoadInst *a, LoadInst *b) noexcept {
+    return a != nullptr && b != nullptr && a->type() == b->type() &&
+           a->variable() == b->variable();
+}
+
+// Conservative Load PRE: only for LOCAL/SHARED alloca loads whose address is
+// a static constant in-bounds GEP path. Given a merge block M whose load's
+// clobbering access is a MemoryPhi in M, if an equivalent value (an identical
+// load or a MustAlias store) is available on every predecessor except one P,
+// and P has M as its single successor, insert the load in P and replace the
+// load in M with a phi. Global buffer reads are never speculated.
+static void perform_conservative_load_pre(FunctionDefinition *def,
+                                          const DomTree &dom_tree,
+                                          MemorySSA &mssa,
+                                          GVNInfo &info) noexcept {
+    struct Candidate {
+        LoadInst *load;
+        MemoryAccess *clobber;
+        MemoryPartition partition;
+        BasicBlock *block;
+    };
+    luisa::vector<Candidate> candidates;
+    def->traverse_basic_blocks(
+        BasicBlockTraversalOrder::REVERSE_POST_ORDER,
+        [&](BasicBlock *block) noexcept {
+            for (auto *inst : block->instructions()) {
+                if (!inst->isa<LoadInst>()) { continue; }
+                auto *load = static_cast<LoadInst *>(inst);
+                if (!load->metadata_list().empty()) { continue; }
+                MemoryPartition partition{};
+                if (!memory_ssa_is_dedup_candidate_read(inst, partition)) { continue; }
+                if (partition != MemoryPartition::LOCAL &&
+                    partition != MemoryPartition::SHARED) {
+                    continue;
+                }
+                AllocaInst *base_alloca = nullptr;
+                if (!memory_ssa_pointer_is_static_in_bounds(load->variable(), base_alloca)) {
+                    continue;
+                }
+                if (base_alloca == nullptr ||
+                    base_alloca->is_shared() != (partition == MemoryPartition::SHARED)) {
+                    continue;
+                }
+                auto *access = mssa.get_access(inst, partition);
+                if (access == nullptr || access->kind() != MemoryAccessKind::USE) { continue; }
+                auto *clobber = mssa.get_clobbering_access(access);
+                if (clobber == nullptr ||
+                    clobber->kind() != MemoryAccessKind::PHI ||
+                    clobber->block() != block) {
+                    continue;
+                }
+                candidates.emplace_back(Candidate{load, clobber, partition, block});
+            }
+        });
+    for (auto &candidate : candidates) {
+        auto *load = candidate.load;
+        auto *block = candidate.block;
+        if (load == nullptr || !load->is_linked() || load->parent_block() != block) { continue; }
+        if (load->use_list().empty()) { continue; }
+        auto *phi = candidate.clobber;
+        if (phi->incoming_count() < 2u) { continue; }
+        // The replacement phi must list exactly the CFG predecessors. Memory
+        // phis only track dominator-tree-reachable predecessors, so fail
+        // closed when an unreachable predecessor edge exists.
+        auto all_predecessors_reachable = true;
+        block->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
+            if (!dom_tree.contains(pred)) { all_predecessors_reachable = false; }
+        });
+        if (!all_predecessors_reachable) { continue; }
+        BasicBlock *missing_pred = nullptr;
+        luisa::unordered_map<BasicBlock *, Value *> pred_values;
+        auto failed = false;
+        for (size_t i = 0u; i < phi->incoming_count(); ++i) {
+            auto incoming = phi->incoming(i);
+            auto *pred = incoming.block;
+            if (pred == nullptr || !dom_tree.contains(pred)) {
+                failed = true;
+                break;
+            }
+            auto *path_clobber = mssa.resolve_clobbering_access_from(
+                incoming.access, load, 64u);
+            if (path_clobber == nullptr) {
+                failed = true;
+                break;
+            }
+            Value *available = nullptr;
+            if (path_clobber->kind() == MemoryAccessKind::DEF &&
+                !path_clobber->is_clobber_all()) {
+                auto *def_inst = path_clobber->instruction();
+                MemoryPartition write_partition{};
+                if (def_inst != nullptr &&
+                    memory_ssa_is_forwardable_write(def_inst, write_partition) &&
+                    write_partition == candidate.partition &&
+                    alias_analysis_query(def_inst, load) == AliasResult::MustAlias &&
+                    instruction_dominates_block_end(def_inst, pred, dom_tree)) {
+                    auto *written = memory_ssa_written_value(def_inst);
+                    if (written != nullptr && written->type() == load->type()) {
+                        available = written;
+                    }
+                }
+            }
+            if (available == nullptr) {
+                luisa::vector<Instruction *> pred_insts;
+                for (auto *inst : pred->instructions()) {
+                    pred_insts.emplace_back(inst);
+                }
+                for (auto it = pred_insts.rbegin(); it != pred_insts.rend(); ++it) {
+                    auto *candidate_inst = *it;
+                    if (!candidate_inst->isa<LoadInst>()) { continue; }
+                    auto *other_load = static_cast<LoadInst *>(candidate_inst);
+                    if (other_load == load || !other_load->metadata_list().empty() ||
+                        !loads_have_same_address(other_load, load)) {
+                        continue;
+                    }
+                    auto *other_access = mssa.get_access(other_load, candidate.partition);
+                    if (other_access == nullptr ||
+                        other_access->kind() != MemoryAccessKind::USE) {
+                        continue;
+                    }
+                    if (mssa.get_clobbering_access(other_access) == path_clobber) {
+                        available = other_load;
+                        break;
+                    }
+                }
+            }
+            if (available == nullptr) {
+                if (missing_pred != nullptr) {
+                    failed = true;
+                    break;
+                }
+                missing_pred = pred;
+            } else {
+                pred_values.emplace(pred, available);
+            }
+        }
+        if (failed || missing_pred == nullptr) { continue; }
+        if (missing_pred == block || !dom_tree.contains(missing_pred)) { continue; }
+        // The load is inserted at the end of the missing predecessor: it must
+        // have the merge block as its only successor so it does not execute on
+        // any other edge, and it must end with a plain branch terminator.
+        size_t successor_count = 0u;
+        BasicBlock *only_successor = nullptr;
+        missing_pred->traverse_successors(false, [&](BasicBlock *succ) noexcept {
+            ++successor_count;
+            only_successor = succ;
+        });
+        if (successor_count != 1u || only_successor != block) { continue; }
+        if (!missing_pred->is_terminated()) { continue; }
+        auto *terminator = missing_pred->terminator();
+        if (!terminator->isa<BranchInst>() &&
+            !terminator->isa<ConditionalBranchInst>()) {
+            continue;
+        }
+        // The address operand must be available at the end of the missing
+        // predecessor (the static in-bounds proof only covers the alloca base
+        // and constant indices, not a GEP defined inside the merge block).
+        if (!instruction_available_in_block(load->variable(), missing_pred, dom_tree)) {
+            continue;
+        }
+        luisa::vector<PhiIncoming> incomings;
+        incomings.reserve(phi->incoming_count());
+        auto complete = true;
+        for (size_t i = 0u; i < phi->incoming_count(); ++i) {
+            auto *pred = phi->incoming(i).block;
+            if (pred == missing_pred) {
+                incomings.emplace_back(PhiIncoming{load, pred});
+                continue;
+            }
+            auto iter = pred_values.find(pred);
+            if (iter == pred_values.end()) {
+                complete = false;
+                break;
+            }
+            incomings.emplace_back(PhiIncoming{iter->second, pred});
+        }
+        if (!complete) { continue; }
+        XIRBuilder builder;
+        builder.set_insertion_point(terminator->prev());
+        auto *new_load = builder.load(load->type(), load->variable());
+        // Replace the pending phi incoming with the freshly inserted load.
+        for (auto &incoming : incomings) {
+            if (incoming.block == missing_pred) {
+                incoming.value = new_load;
+                break;
+            }
+        }
+        builder.set_insertion_point(block->instructions().head_sentinel());
+        auto *new_phi = builder.phi(load->type(), incomings);
+        load->replace_all_uses_with(new_phi);
+        load->remove_self();
+        ++info.replaced_inst_count;
+        ++info.removed_inst_count;
+    }
+}
+
 static void gvn_pass_on_function(Function *function, GVNInfo &info) noexcept {
     if (function == nullptr || !function->is_definition()) return;
     auto def = static_cast<FunctionDefinition *>(function);
     if (def->body_block() == nullptr) return;
+    auto use_memory_ssa = !contains_structured_control_flow(def) &&
+                          !memory_ssa_function_has_coro_ops(def);
     auto dom_tree = compute_dom_tree(
-        function, {.compute_dominance_frontiers = false});
+        function, {.compute_dominance_frontiers = use_memory_ssa});
     CoroSemanticGraph coro_graph{def};
+    MemorySSA memory_ssa;
+    if (use_memory_ssa) {
+        memory_ssa.build(def, dom_tree);
+    }
     GVNState state;
     state.dom_tree = &dom_tree;
     state.coro_graph = coro_graph.valid() ? &coro_graph : nullptr;
+    state.memory_ssa = memory_ssa.is_valid() ? &memory_ssa : nullptr;
     luisa::vector<BasicBlock *> blocks;
     if (coro_graph.valid()) {
         blocks.reserve(coro_graph.block_count());
@@ -379,6 +660,14 @@ static void gvn_pass_on_function(Function *function, GVNInfo &info) noexcept {
             }
         }
     } while (changed);
+    if (state.memory_ssa != nullptr) {
+        if (!to_remove.empty()) {
+            memory_ssa.build(def, dom_tree);
+        }
+        if (memory_ssa.is_valid()) {
+            perform_conservative_load_pre(def, dom_tree, memory_ssa, info);
+        }
+    }
 }
 
 }// namespace detail

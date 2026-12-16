@@ -34,6 +34,9 @@
 #include <luisa/xir/passes/div_rem_pairs.h>
 #include <luisa/xir/passes/loop_rotation.h>
 #include <luisa/xir/passes/simplify_cfg.h>
+#include <luisa/xir/passes/memcpy_opt.h>
+#include <luisa/xir/passes/merged_load_store_motion.h>
+#include <luisa/xir/passes/gvn_hoist_sink.h>
 
 #include <cstdlib>
 
@@ -483,6 +486,41 @@ void add_gvn(PassPipeline &p) noexcept {
     });
 }
 
+void add_merged_load_store_motion(PassPipeline &p) noexcept {
+    p.add("merged-load-store-motion", [](Module *m, PassReport &r) {
+        auto i = merged_load_store_motion_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_memcpy_opt(PassPipeline &p) noexcept {
+    p.add("memcpy-opt", [](Module *m, PassReport &r) {
+        auto i = memcpy_opt_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_gvn_hoist(PassPipeline &p) noexcept {
+    p.add("gvn-hoist", [](Module *m, PassReport &r) {
+        auto i = gvn_hoist_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_gvn_sink(PassPipeline &p) noexcept {
+    p.add("gvn-sink", [](Module *m, PassReport &r) {
+        auto i = gvn_sink_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_sink(PassPipeline &p) noexcept {
+    p.add("sink", [](Module *m, PassReport &r) {
+        auto i = sink_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
 void add_if_conversion(PassPipeline &p) noexcept {
     p.add("if-conversion", [](Module *m, PassReport &r) {
         auto i = if_conversion_pass_run_on_module(m, &r);
@@ -652,11 +690,24 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
         add_licm(tail);
         add_const_fold(tail);
     }
+    if (options.enable_gvn_hoist) {
+        add_gvn_hoist(tail);
+    }
+    // Diamond load hoisting and store sinking run before GVN and
+    // if-conversion so both see merged memory operations and pure diamonds.
+    add_merged_load_store_motion(tail);
     add_gvn(tail);
+    add_memcpy_opt(tail);
     if (options.enable_if_conversion) {
         add_if_conversion(tail);
     }
     add_phi_cleanup(tail);
+    // Plan 04 order: dead-store-elimination feeds gvn-sink / sink right before
+    // simplify-cfg + inst-combine-narrow + dce, shrinking live ranges for GPU
+    // register pressure.
+    add_dead_store_elimination(tail);
+    add_gvn_sink(tail);
+    add_sink(tail);
     add_simplify_cfg(tail);
     // TruncInstCombine-style i64 -> i32 narrowing runs once after the core
     // and CFG cleanup; narrower target widths require explicit target opt-in.

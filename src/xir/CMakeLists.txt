@@ -131,6 +131,10 @@ set(LUISA_COMPUTE_XIR_SOURCES
         passes/inst_combine_bits.cpp
         passes/inst_combine_agg.cpp
         passes/alias_analysis.cpp
+        passes/memory_ssa.cpp
+        passes/memcpy_opt.cpp
+        passes/merged_load_store_motion.cpp
+        passes/gvn_hoist_sink.cpp
         passes/const_fold.cpp
         passes/dead_arg_elim.cpp
         passes/cvp.cpp

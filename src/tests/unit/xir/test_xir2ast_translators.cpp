@@ -1676,7 +1676,7 @@ void reg_xir2ast_ast_roundtrip() {
                 buffer->write(idx, value);
             }
             $else {
-                buffer->write(idx, 0.0f);
+                buffer->write(idx + 1u, 0.0f);
             };
         };
         auto original = ast_to_xir_translate(kernel.function()->function(), {});

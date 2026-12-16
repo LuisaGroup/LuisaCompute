@@ -123,6 +123,10 @@ struct OptimizationPipelineOptions {
     bool enable_loop_rotation{true};
     bool enable_if_conversion{true};
     bool enable_vector_fusion{true};
+    // Opt-in conservative code hoisting (GVNHoist). Off by default because
+    // hoisting computations out of branch arms can stretch GPU register live
+    // ranges across the branch.
+    bool enable_gvn_hoist{false};
     bool preserve_convergence{false};
     // true for targets with a strong downstream LLVM optimizer (CUDA/HIP/Metal4),
     // false for SPIR-V/DXIL XIR-level work.

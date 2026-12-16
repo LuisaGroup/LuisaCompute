@@ -1,5 +1,10 @@
+#include <luisa/ast/type.h>
 #include <luisa/core/stl/algorithm.h>
+#include <luisa/core/stl/unordered_map.h>
+#include <luisa/xir/builder.h>
+#include <luisa/xir/passes/alias_analysis.h>
 #include <luisa/xir/passes/licm.h>
+#include <luisa/xir/passes/memory_ssa.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/instructions/loop.h>
@@ -9,9 +14,12 @@
 #include <luisa/xir/instructions/arithmetic.h>
 #include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/gep.h>
+#include <luisa/xir/instructions/load.h>
+#include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/resource.h>
 
 #include "helpers.h"
+#include "memory_ssa_internal.h"
 #include "natural_loop.h"
 
 namespace luisa::compute::xir {
@@ -335,6 +343,7 @@ struct PreparedPlainLoop {
 
 [[nodiscard]] bool licm_on_plain_cfg_loop(const PreparedPlainLoop &prepared,
                                           const DomTree &dom_tree,
+                                          const MemorySSA *mssa,
                                           LICMInfo &info) noexcept {
     auto &loop = *prepared.loop;
     auto *header = loop.header;
@@ -456,15 +465,62 @@ struct PreparedPlainLoop {
             if (inst->is_terminator()) { return; }
             if (inst->isa<PhiInst>()) { return; }
             if (inst->isa<AllocaInst>()) { return; }
-            if (is_forbidden_to_hoist(inst)) { return; }
             auto mem = get_memory_info(inst);
-            if (!mem.is_pure()) { return; }
+            if (mem.is_pure()) {
+                if (is_forbidden_to_hoist(inst)) { return; }
+                if (!all_operands_invariant(inst)) { return; }
+                auto *bb = inst->parent_block();
+                if (bb == nullptr || !loop_blocks.contains(bb)) { return; }
+                if (!inst_guaranteed_to_execute(inst) &&
+                    !is_safe_to_speculate(inst)) {
+                    return;
+                }
+                invariant_in_loop.insert(inst);
+                marked = true;
+                return;
+            }
+            if (mssa == nullptr) { return; }
+            MemoryPartition partition{};
+            if (!memory_ssa_is_dedup_candidate_read(inst, partition)) { return; }
             if (!all_operands_invariant(inst)) { return; }
             auto *bb = inst->parent_block();
             if (bb == nullptr || !loop_blocks.contains(bb)) { return; }
-            if (!inst_guaranteed_to_execute(inst) &&
-                !is_safe_to_speculate(inst)) {
+            auto *access = mssa->get_access(inst, partition);
+            if (access == nullptr ||
+                access->kind() != MemoryAccessKind::USE) {
                 return;
+            }
+            auto *clobber = mssa->get_clobbering_access(access);
+            if (clobber == nullptr) { return; }
+            if (clobber->kind() == MemoryAccessKind::DEF) {
+                auto *clobber_block = clobber->block();
+                if (clobber_block == nullptr ||
+                    loop_blocks.contains(clobber_block) ||
+                    !dom_tree.contains(clobber_block) ||
+                    !dom_tree.dominates(clobber_block, header)) {
+                    return;
+                }
+            } else if (clobber->kind() != MemoryAccessKind::LIVE_ON_ENTRY) {
+                // A memory phi or unresolved walk cannot prove loop invariance.
+                return;
+            }
+            if (partition == MemoryPartition::GLOBAL) {
+                // Never speculatively hoist a global buffer/texture read out
+                // of a loop that could execute zero times.
+                if (!inst_guaranteed_to_execute(inst)) { return; }
+            } else {
+                // Local/shared alloca: static constant in-bounds GEP paths may
+                // be hoisted without a zero-trip speculation hazard.
+                AllocaInst *base_alloca = nullptr;
+                auto static_in_bounds =
+                    inst->isa<LoadInst>() &&
+                    memory_ssa_pointer_is_static_in_bounds(
+                        static_cast<LoadInst *>(inst)->variable(), base_alloca) &&
+                    base_alloca != nullptr &&
+                    base_alloca->is_shared() == (partition == MemoryPartition::SHARED);
+                if (!static_in_bounds && !inst_guaranteed_to_execute(inst)) {
+                    return;
+                }
             }
             invariant_in_loop.insert(inst);
             marked = true;
@@ -580,6 +636,354 @@ void licm_structured_on_function_def(FunctionDefinition *def, LICMInfo &info) no
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Bounded loop-local scalar promotion
+// ---------------------------------------------------------------------------
+
+static constexpr size_t kMaxPromotedScalarSlotsPerLoop = 8u;
+
+[[nodiscard]] static size_t scalar_promotion_slots(const Type *type) noexcept {
+    if (type == nullptr || !type->is_scalar()) { return 0u; }
+    if (type->is_resource() || type->is_custom()) { return 0u; }
+    auto bytes = static_cast<size_t>(type->size());
+    if (bytes == 0u) { return 0u; }
+    auto slots = (bytes + 3u) / 4u;
+    return slots <= 2u ? slots : 0u;
+}
+
+// Reverse postorder of the loop subgraph rooted at `header`. Returns false
+// when an in-loop block is unreachable from the header.
+[[nodiscard]] static bool collect_loop_rpo(
+    BasicBlock *header,
+    const luisa::unordered_set<BasicBlock *> &loop_blocks,
+    luisa::vector<BasicBlock *> &rpo) noexcept {
+    rpo.clear();
+    if (header == nullptr || !loop_blocks.contains(header)) { return false; }
+    struct Frame {
+        BasicBlock *block;
+        luisa::vector<BasicBlock *> successors;
+        size_t next_successor{0u};
+    };
+    luisa::unordered_map<BasicBlock *, uint8_t> state;
+    luisa::vector<Frame> stack;
+    luisa::vector<BasicBlock *> postorder;
+    auto push_frame = [&](BasicBlock *block) noexcept {
+        Frame frame;
+        frame.block = block;
+        if (block->is_terminated()) {
+            block->traverse_successors(false, [&](BasicBlock *succ) noexcept {
+                if (loop_blocks.contains(succ)) {
+                    frame.successors.emplace_back(succ);
+                }
+            });
+        }
+        stack.emplace_back(std::move(frame));
+    };
+    state.emplace(header, 1u);
+    push_frame(header);
+    while (!stack.empty()) {
+        auto &frame = stack.back();
+        if (frame.next_successor < frame.successors.size()) {
+            auto *succ = frame.successors[frame.next_successor++];
+            if (state.find(succ) != state.end()) { continue; }
+            state.emplace(succ, 1u);
+            push_frame(succ);
+        } else {
+            state[frame.block] = 2u;
+            postorder.emplace_back(frame.block);
+            stack.pop_back();
+        }
+    }
+    if (postorder.size() != loop_blocks.size()) { return false; }
+    rpo.reserve(postorder.size());
+    for (auto it = postorder.rbegin(); it != postorder.rend(); ++it) {
+        rpo.emplace_back(*it);
+    }
+    return !rpo.empty() && rpo.front() == header;
+}
+
+// Promotes a non-escaping LOCAL scalar alloca accessed only by direct
+// MustAlias loads/stores inside the loop into loop-carried SSA values:
+//   - an initial load is placed at the end of the dedicated preheader,
+//   - loads inside the loop are replaced by the current SSA value,
+//   - stores inside the loop update that SSA value,
+//   - phis are created at the header and at multi-predecessor loop blocks,
+//   - the final value is stored at the start of the dedicated exit block.
+[[nodiscard]] static bool try_promote_local_alloca(
+    const NaturalLoop &loop,
+    const DomTree &dom_tree,
+    AllocaInst *alloca,
+    LICMInfo &info) noexcept {
+    if (alloca == nullptr || !alloca->is_local()) { return false; }
+    auto *type = alloca->type();
+    if (scalar_promotion_slots(type) == 0u) { return false; }
+    auto *header = loop.header;
+    auto *preheader = loop.preheader;
+    if (header == nullptr || preheader == nullptr) { return false; }
+    if (!preheader->is_terminated()) { return false; }
+    auto *preheader_terminator = preheader->terminator();
+    if (!preheader_terminator->isa<BranchInst>()) { return false; }
+    if (static_cast<BranchInst *>(preheader_terminator)->target_block() != header) {
+        return false;
+    }
+    if (!dom_tree.contains(preheader) || !dom_tree.contains(header) ||
+        !dom_tree.dominates(preheader, header)) {
+        return false;
+    }
+    // Require a single dedicated exit edge whose target has exactly one
+    // predecessor (the exit source inside the loop).
+    if (loop.exit_edges.size() != 1u) { return false; }
+    auto exit_source = loop.exit_edges.front().first;
+    auto exit_block = loop.exit_edges.front().second;
+    if (exit_source == nullptr || exit_block == nullptr) { return false; }
+    luisa::unordered_set<BasicBlock *> loop_blocks;
+    loop_blocks.emplace(header);
+    for (auto *bb : loop.body_blocks) { loop_blocks.emplace(bb); }
+    if (!loop_blocks.contains(exit_source) || loop_blocks.contains(exit_block)) {
+        return false;
+    }
+    if (!dom_tree.contains(exit_source) || !dom_tree.contains(exit_block)) {
+        return false;
+    }
+    size_t exit_pred_count = 0u;
+    auto exit_pred_ok = true;
+    exit_block->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
+        ++exit_pred_count;
+        if (pred != exit_source) { exit_pred_ok = false; }
+    });
+    if (exit_pred_count != 1u || !exit_pred_ok) { return false; }
+    if (block_has_coro_boundary(preheader) || block_has_coro_boundary(exit_block)) {
+        return false;
+    }
+    for (auto *bb : loop_blocks) {
+        if (block_has_coro_boundary(bb) || !bb->is_terminated()) { return false; }
+        auto *terminator = bb->terminator();
+        if (!terminator->isa<BranchInst>() &&
+            !terminator->isa<ConditionalBranchInst>()) {
+            return false;
+        }
+        auto successors_ok = true;
+        bb->traverse_successors(false, [&](BasicBlock *succ) noexcept {
+            if (!loop_blocks.contains(succ) && succ != exit_block) {
+                successors_ok = false;
+            }
+        });
+        if (!successors_ok) { return false; }
+    }
+
+    // Every use of the alloca must be a direct whole-slot load/store with
+    // matching type and no metadata (non-escaping, MustAlias accesses).
+    auto has_in_loop_store = false;
+    auto has_in_loop_load = false;
+    luisa::vector<LoadInst *> in_loop_loads;
+    luisa::vector<StoreInst *> in_loop_stores;
+    for (auto &&use : alloca->use_list()) {
+        auto *user = use->user();
+        if (user == nullptr || !user->isa<Instruction>()) { return false; }
+        auto *inst = static_cast<Instruction *>(user);
+        if (!inst->metadata_list().empty()) { return false; }
+        if (inst->isa<LoadInst>()) {
+            auto *load = static_cast<LoadInst *>(inst);
+            if (load->variable() != alloca || load->type() != type) { return false; }
+            auto *bb = load->parent_block();
+            if (bb != nullptr && loop_blocks.contains(bb)) {
+                has_in_loop_load = true;
+                in_loop_loads.emplace_back(load);
+            }
+        } else if (inst->isa<StoreInst>()) {
+            auto *store = static_cast<StoreInst *>(inst);
+            if (store->variable() != alloca ||
+                use != store->operand_use(StoreInst::operand_index_variable)) {
+                return false;
+            }
+            auto *value = store->value();
+            if (value == nullptr || value->type() != type) { return false; }
+            auto *bb = store->parent_block();
+            if (bb != nullptr && loop_blocks.contains(bb)) {
+                has_in_loop_store = true;
+                in_loop_stores.emplace_back(store);
+            }
+        } else {
+            // GEP partial accesses, calls, atomics, stored pointers, etc. all
+            // prevent safe whole-slot scalar promotion.
+            return false;
+        }
+    }
+    if (!has_in_loop_store || !has_in_loop_load) { return false; }
+    // Prove through the public alias query that every in-loop access is
+    // MustAlias with the anchor access.
+    if (!in_loop_stores.empty()) {
+        auto *anchor = static_cast<Instruction *>(in_loop_stores.front());
+        for (auto *load : in_loop_loads) {
+            if (alias_analysis_query(anchor, load) != AliasResult::MustAlias) {
+                return false;
+            }
+        }
+        for (auto *store : in_loop_stores) {
+            if (alias_analysis_query(anchor, store) != AliasResult::MustAlias) {
+                return false;
+            }
+        }
+    }
+
+    luisa::vector<BasicBlock *> rpo;
+    if (!collect_loop_rpo(header, loop_blocks, rpo)) { return false; }
+    luisa::unordered_map<BasicBlock *, size_t> rpo_index;
+    for (size_t i = 0u; i < rpo.size(); ++i) { rpo_index.emplace(rpo[i], i); }
+    if (!rpo_index.contains(header)) { return false; }
+
+    luisa::unordered_map<BasicBlock *, luisa::vector<BasicBlock *>> in_preds;
+    for (auto *bb : rpo) {
+        luisa::vector<BasicBlock *> preds;
+        bb->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
+            if (loop_blocks.contains(pred)) { preds.emplace_back(pred); }
+        });
+        if (bb != header) {
+            size_t total_predecessors = 0u;
+            bb->traverse_predecessors(false, [&](BasicBlock *) noexcept {
+                ++total_predecessors;
+            });
+            if (total_predecessors != preds.size() || preds.empty()) { return false; }
+            if (preds.size() == 1u) {
+                auto iter = rpo_index.find(preds.front());
+                if (iter == rpo_index.end() || iter->second >= rpo_index.at(bb)) {
+                    // A single-predecessor block whose unique predecessor is
+                    // only reached through it cannot carry an SSA value.
+                    return false;
+                }
+            }
+        } else {
+            size_t outside_count = 0u;
+            auto has_preheader = false;
+            header->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
+                if (!loop_blocks.contains(pred)) {
+                    ++outside_count;
+                    if (pred == preheader) { has_preheader = true; }
+                }
+            });
+            if (outside_count != 1u || !has_preheader) { return false; }
+        }
+        in_preds.emplace(bb, std::move(preds));
+    }
+
+    // Snapshot instruction order before mutation.
+    luisa::unordered_map<BasicBlock *, luisa::vector<Instruction *>> block_insts;
+    for (auto *bb : rpo) {
+        auto &insts = block_insts[bb];
+        for (auto *inst : bb->instructions()) { insts.emplace_back(inst); }
+    }
+
+    XIRBuilder builder;
+    luisa::unordered_map<BasicBlock *, PhiInst *> block_phi;
+    for (auto *bb : rpo) {
+        auto needs_phi = bb == header || in_preds.at(bb).size() > 1u;
+        if (!needs_phi) { continue; }
+        builder.set_insertion_point(bb->instructions().head_sentinel());
+        auto *phi = builder.phi(type);
+        block_phi.emplace(bb, phi);
+    }
+    builder.set_insertion_point(preheader_terminator->prev());
+    auto *init_load = builder.load(type, alloca);
+
+    // Symbolic forward propagation: records load replacements and store
+    // updates without mutating the IR first, so a validation failure can roll
+    // back by only removing the freshly created phis and initial load.
+    luisa::unordered_map<BasicBlock *, Value *> exit_values;
+    luisa::unordered_map<Value *, Value *> replaced_load_value;
+    luisa::vector<std::pair<LoadInst *, Value *>> load_replacements;
+    luisa::vector<Instruction *> to_remove;
+    auto fail = [&]() noexcept -> bool {
+        for (auto &[bb, phi] : block_phi) {
+            static_cast<void>(bb);
+            phi->remove_self();
+        }
+        init_load->remove_self();
+        return false;
+    };
+    for (auto *bb : rpo) {
+        Value *current = nullptr;
+        auto phi_iter = block_phi.find(bb);
+        if (phi_iter != block_phi.end()) {
+            current = phi_iter->second;
+        } else {
+            auto &preds = in_preds.at(bb);
+            if (preds.empty()) { return fail(); }
+            auto iter = exit_values.find(preds.front());
+            if (iter == exit_values.end() || iter->second == nullptr) {
+                return fail();
+            }
+            current = iter->second;
+        }
+        auto *own_phi = phi_iter != block_phi.end() ?
+                            static_cast<Instruction *>(phi_iter->second) :
+                            nullptr;
+        for (auto *inst : block_insts.at(bb)) {
+            if (inst == own_phi) { continue; }
+            if (inst->isa<LoadInst>()) {
+                auto *load = static_cast<LoadInst *>(inst);
+                if (load->variable() == alloca) {
+                    load_replacements.emplace_back(load, current);
+                    replaced_load_value.emplace(load, current);
+                    to_remove.emplace_back(load);
+                }
+            } else if (inst->isa<StoreInst>()) {
+                auto *store = static_cast<StoreInst *>(inst);
+                if (store->variable() == alloca) {
+                    auto *value = store->value();
+                    if (auto rep = replaced_load_value.find(value);
+                        rep != replaced_load_value.end()) {
+                        value = rep->second;
+                    }
+                    if (value == nullptr) { return fail(); }
+                    current = value;
+                    to_remove.emplace_back(store);
+                }
+            }
+        }
+        if (current == nullptr) { return fail(); }
+        exit_values.emplace(bb, current);
+    }
+    auto exit_iter = exit_values.find(exit_source);
+    if (exit_iter == exit_values.end()) { return fail(); }
+    for (auto &[bb, phi] : block_phi) {
+        if (bb == header) {
+            auto fill_ok = true;
+            header->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
+                Value *value = nullptr;
+                if (pred == preheader) {
+                    value = init_load;
+                } else {
+                    auto iter = exit_values.find(pred);
+                    if (iter != exit_values.end()) { value = iter->second; }
+                }
+                if (value == nullptr) {
+                    fill_ok = false;
+                    return;
+                }
+                phi->add_incoming(value, pred);
+            });
+            if (!fill_ok) { return fail(); }
+        } else {
+            for (auto *pred : in_preds.at(bb)) {
+                auto iter = exit_values.find(pred);
+                if (iter == exit_values.end() || iter->second == nullptr) {
+                    return fail();
+                }
+                phi->add_incoming(iter->second, pred);
+            }
+        }
+    }
+    for (auto &[load, value] : load_replacements) {
+        load->replace_all_uses_with(value);
+    }
+    builder.set_insertion_point(exit_block->instructions().head_sentinel());
+    builder.store(alloca, exit_iter->second);
+    for (auto *inst : to_remove) { inst->remove_self(); }
+    ++info.promoted_scalar_count;
+    return true;
+}
+
 void licm_plain_cfg_on_function_def(FunctionDefinition *def, LICMInfo &info) noexcept {
     auto dom_tree = compute_dom_tree(def);
     auto natural_loops = discover_natural_loops(def, dom_tree);
@@ -616,6 +1020,17 @@ void licm_plain_cfg_on_function_def(FunctionDefinition *def, LICMInfo &info) noe
     }
     if (prepared_loops.empty()) { return; }
 
+    // MemorySSA-backed invariant memory-read hoisting. The analysis is only
+    // used while hoisting read-only (USE) operations, so its def chains stay
+    // valid across hoists; scalar promotion runs afterwards and does not
+    // consume the stale analysis.
+    MemorySSA memory_ssa;
+    auto allow_memory_motion = !memory_ssa_function_has_coro_ops(def);
+    if (allow_memory_motion) {
+        memory_ssa.build(def, dom_tree);
+    }
+    const MemorySSA *mssa = memory_ssa.is_valid() ? &memory_ssa : nullptr;
+
     // Natural loops are ordered inner-to-outer by ascending body size. Repeating
     // the sweep moves an instruction hoisted out of an inner loop further into
     // the preheader of an enclosing loop, and terminates because every hoist
@@ -624,8 +1039,39 @@ void licm_plain_cfg_on_function_def(FunctionDefinition *def, LICMInfo &info) noe
     while (changed) {
         changed = false;
         for (const auto &loop : prepared_loops) {
-            if (licm_on_plain_cfg_loop(loop, dom_tree, info)) {
+            if (licm_on_plain_cfg_loop(loop, dom_tree, mssa, info)) {
                 changed = true;
+            }
+        }
+    }
+
+    // Bounded loop-local scalar promotion, only on plain CFG without coroutine
+    // suspension boundaries.
+    if (!allow_memory_motion) { return; }
+    luisa::vector<AllocaInst *> local_allocas;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (inst->isa<AllocaInst>()) {
+            auto *alloca = static_cast<AllocaInst *>(inst);
+            if (alloca->is_local()) { local_allocas.emplace_back(alloca); }
+        }
+    });
+    if (local_allocas.empty()) { return; }
+    luisa::unordered_set<AllocaInst *> promoted_allocas;
+    for (const auto &prepared : prepared_loops) {
+        if (prepared.loop == nullptr) { continue; }
+        size_t slots_used = 0u;
+        for (auto *alloca : local_allocas) {
+            if (promoted_allocas.contains(alloca) || !alloca->is_linked()) {
+                continue;
+            }
+            auto slots = scalar_promotion_slots(alloca->type());
+            if (slots == 0u ||
+                slots_used + slots > kMaxPromotedScalarSlotsPerLoop) {
+                continue;
+            }
+            if (try_promote_local_alloca(*prepared.loop, dom_tree, alloca, info)) {
+                slots_used += slots;
+                promoted_allocas.emplace(alloca);
             }
         }
     }
