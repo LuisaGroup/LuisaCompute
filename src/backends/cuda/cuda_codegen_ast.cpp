@@ -12,6 +12,7 @@
 
 #include "cuda_texture.h"
 #include "cuda_codegen_ast.h"
+#include "cuda_kernel_entry.h"
 #include "../common/cast.h"
 
 namespace luisa::compute::cuda {
@@ -2394,8 +2395,11 @@ void CUDACodegenAST::visit(const AutoDiffStmt *stmt) {
     stmt->body()->accept(*this);
 }
 
-void CUDACodegenAST::emit(Function f, luisa::string_view device_lib, luisa::string_view native_include) {
-
+void CUDACodegenAST::emit(Function f, luisa::string_view device_lib, luisa::string_view native_include,
+                          luisa::string_view entry_name) {
+    _entry_name = !entry_name.empty() ?
+                      luisa::string{entry_name} :
+                      make_cuda_kernel_entry_name(f.hash(), f.name());
     _requires_printing = f.requires_printing();
     // In fallback mode the kernel is an ordinary CUDA kernel that calls into the
     // software traversal (`cuda_device_fallback_rtx.h`): no OptiX header, no
@@ -2573,10 +2577,12 @@ void CUDACodegenAST::_emit_function(Function f) noexcept {
 
     // signature
     if (f.tag() == Function::Tag::KERNEL) {
-        _scratch << "extern \"C\" __global__ void "
-                 << (_requires_optix ?
-                         "__raygen__main" :
-                         "kernel_main");
+        _scratch << "extern \"C\" __global__ void ";
+        if (_requires_optix) {
+            _scratch << "__raygen__main";
+        } else {
+            _scratch << luisa::string_view{_entry_name};
+        }
     } else if (f.tag() == Function::Tag::CALLABLE) {
         _scratch << "__forceinline__ __device__ ";
         if (f.return_type() != nullptr) {
@@ -2680,7 +2686,7 @@ void CUDACodegenAST::_emit_function(Function f) noexcept {
                      << "      auto block_count = (dispatch_size + block_size - 1u) / block_size;\n"
                      << "      auto nb = dim3(block_count.x, block_count.y, block_count.z);\n"
                      << "      auto bs = dim3(block_size.x, block_size.y, block_size.z);\n"
-                     << "      kernel_main<<<nb, bs>>>(args);\n"
+                     << " " << luisa::string_view{_entry_name} << "<<<nb, bs>>>(args);\n"
                      << "    }\n"
                      << "  }\n"
                      << "}\n\n";

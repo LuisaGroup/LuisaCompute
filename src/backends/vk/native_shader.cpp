@@ -144,6 +144,11 @@ NativeShader::NativeShader(
     VkShaderModule module{VK_NULL_HANDLE};
     VK_CHECK_RESULT(vkCreateShaderModule(
         logic_device, &module_info, Device::alloc_callbacks(), &module));
+    if (!_entry_point.empty()) {
+        device->set_debug_object_name(
+            VK_OBJECT_TYPE_SHADER_MODULE,
+            reinterpret_cast<uint64_t>(module), _entry_point);
+    }
     auto dispose_module = vstd::scope_exit([&] {
         vkDestroyShaderModule(logic_device, module, Device::alloc_callbacks());
     });
@@ -172,6 +177,11 @@ NativeShader::NativeShader(
     VK_CHECK_RESULT(vkCreateComputePipelines(
         logic_device, pipeline_cache, 1u, &pipeline_info,
         Device::alloc_callbacks(), &_pipeline));
+    if (!_entry_point.empty()) {
+        device->set_debug_object_name(
+            VK_OBJECT_TYPE_PIPELINE,
+            reinterpret_cast<uint64_t>(_pipeline), _entry_point);
+    }
     submit_profile::record_pipeline_create();
     // ---- descriptor pool -------------------------------------------------
     vstd::vector<VkDescriptorPoolSize> pool_sizes;

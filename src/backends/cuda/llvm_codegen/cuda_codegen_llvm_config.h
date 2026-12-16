@@ -27,6 +27,10 @@ struct CUDACodegenLLVMConfig {
     };
 
     luisa::string source_file{};
+    // Unique PTX entry point for a compute kernel (see cuda_kernel_entry.h).
+    // Empty keeps the legacy `kernel_main` symbol for host tools that build a
+    // config without a device.
+    luisa::string kernel_entry_name{};
     luisa::span<const Function::Binding> bindings{};
     luisa::span<const uint32_t> texture_sampler_masks{};
     std::array<uint32_t, 3> block_size{};// {0, 0, 0} if dynamic, must be constant for now

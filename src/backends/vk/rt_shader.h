@@ -55,7 +55,8 @@ public:
         bool use_tex2d_bindless,
         bool use_tex3d_bindless,
         bool use_buffer_bindless,
-        vstd::vector<std::pair<luisa::string, luisa::compute::Type const *>> &&printers);
+        vstd::vector<std::pair<luisa::string, luisa::compute::Type const *>> &&printers,
+        vstd::string_view label = {});
     ~RayTracingShader();
 
 #ifndef LC_NO_HLSL_BUILTIN

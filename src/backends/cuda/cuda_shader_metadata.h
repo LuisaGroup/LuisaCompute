@@ -55,6 +55,9 @@ struct CUDAShaderMetadata {
     luisa::vector<Usage> argument_usages;
     luisa::vector<uint32_t> texture_sampler_masks;
     luisa::vector<std::pair<luisa::string, luisa::string>> format_types;
+    // Unique entry symbol of a compute kernel (`luisa_kernel_<...>`). Empty for
+    // ray-tracing/OptiX modules and for legacy sidecars, which load `kernel_main`.
+    luisa::string entry_name{};
 
     [[nodiscard]] auto operator==(const CUDAShaderMetadata &rhs) const noexcept {
         return checksum == rhs.checksum &&
@@ -76,7 +79,8 @@ struct CUDAShaderMetadata {
                argument_types == rhs.argument_types &&
                argument_usages == rhs.argument_usages &&
                texture_sampler_masks == rhs.texture_sampler_masks &&
-               format_types == rhs.format_types;
+               format_types == rhs.format_types &&
+               entry_name == rhs.entry_name;
     }
 };
 

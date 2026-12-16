@@ -87,7 +87,9 @@ public:
     // this is exactly the image this shader was loaded from. Empty for
     // shaders that do not own an importable image (e.g. OptiX pipelines).
     [[nodiscard]] virtual luisa::span<const std::byte> module_image() const noexcept = 0;
-    // The __global__ entry point name ("kernel_main" for compute DSL kernels).
+    // The __global__ entry point name (`luisa_kernel_<hash16>` or
+    // `luisa_kernel_<name>_<hash16>` for compute DSL kernels; see
+    // cuda_kernel_entry.h).
     [[nodiscard]] virtual luisa::string_view entry() const noexcept = 0;
     // The compiled block dimension (DSL set_block_size()).
     [[nodiscard]] virtual uint3 block_size() const noexcept = 0;

@@ -98,6 +98,10 @@ enum class OptionalExtension : uint32_t {
     // dispatch-bounds predicate. Appended so every existing enumerator keeps its
     // numeric identity.
     SHADER_EXPECT_ASSUME,
+    // ---- frame boundary (profiling plan A3) -------------------------------
+    // VK_EXT_frame_boundary: a vendor-neutral frame delimiter for swapchain-less
+    // compute workloads (Nsight Graphics / RenderDoc / RGP headless capture).
+    FRAME_BOUNDARY,
     COUNT
 };
 

@@ -611,6 +611,11 @@ Practical guidance:
 
 ### 5.5 Profiling Is Non-Negotiable
 
+**Concrete CLI workflow (repo tooling):** before relying on vendor prose, use the `.agents/skills/gpu-profiling/SKILL.md` workflow and the scripts under `scripts/profiling/`:
+- `benchmark_kernel_profile <cuda|dx|vk> --kernel <archetype> --json ... --stats-dir ... --artifact-dir ...` gives a named, repeatable kernel with verification, timing percentiles, cost-model stats and `shaders.jsonl`; CUDA compute entries are uniquely named `luisa_kernel_<name>_<hash>` after A1 so `ncu -k regex:` selects one kernel in a multi-kernel process.
+- `test_block_size_bench <backend>` remains the 8-archetype block-size sweep; raw rows land in `benchmark_results/<backend>_block_size_bench.csv` (corpus header shared with the profile harness).
+- `python scripts/profiling/run_bench.py ... [--compare baseline.json]` for variance-aware A/B deltas; `capture_ncu.py --backend cuda --kernel <k> --set detailed --profile-scope --analyze` for SOL/occupancy/stall + ISA + ranked bottleneck; `dump_isa.py` for offline SASS/SPIR-V/DXIL; `analyze_bottleneck.py --run-dir <run>` to fuse everything. Missing tools exit `2`; capture/parse failures exit `3`.
+
 The right size is found empirically:
 - **NVIDIA:** Nsight Compute — check "Speed of Light" throughput and Roofline charts. If memory utilization > 60% while SM utilization < 60%, the kernel is memory-bound → reduce group size.
 - **AMD:** Radeon GPU Profiler — inspect wave occupancy and LDS pressure.

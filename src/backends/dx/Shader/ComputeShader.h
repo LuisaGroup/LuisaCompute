@@ -25,6 +25,9 @@ public:
 
 private:
     ComPtr<ID3D12PipelineState> _pso;
+    // Human-readable kernel label (ShaderOption::name or kernel_<hash>) used
+    // for PIX events and the PSO's debug name.
+    vstd::string _label;
     vstd::vector<luisa::compute::Argument> _arg_bindings;
     Device *_device;
     uint3 _block_size;
@@ -73,6 +76,10 @@ private:
 public:
     static constexpr uint64_t kDispatchIndirectStride = 28;
     ID3D12PipelineState *pso() const { return _pso.Get(); }
+    [[nodiscard]] vstd::string_view label() const noexcept { return _label; }
+    [[nodiscard]] const char *label_c_str() const noexcept { return _label.c_str(); }
+    // Stores the kernel label and applies it to the PSO as its D3D12 debug name.
+    void set_label(vstd::string_view label);
     vstd::span<luisa::compute::Argument const> arg_bindings() const { return _arg_bindings; }
     [[nodiscard]] bool captured_has_uniforms() const noexcept { return _captured_has_uniforms; }
     [[nodiscard]] bool captured_can_fast_preprocess() const noexcept { return _captured_can_fast_preprocess; }
@@ -104,10 +111,23 @@ public:
         vstd::function<lc::dxil::DxilResult()> const &codegen,
         vstd::optional<vstd::MD5> const &checkMD5,
         vstd::vector<luisa::compute::Argument> &&bindings,
-          uint3 blockSize,
-          vstd::string_view fileName,
-          CacheType cacheType,
-          bool bypass_cache_read = false);
+        uint3 blockSize,
+        vstd::string_view fileName,
+        CacheType cacheType,
+        bool bypass_cache_read = false,
+        luisa::string_view stats_file_path = {},
+        luisa::string_view label_override = {});
+    // Records one native DXIL artifact + optional disassembly in the shader
+    // manifest directory (profiling plan A5). No-op when the manifest is off.
+    static void record_native_dxil_manifest(
+        Function kernel,
+        lc::dxil::DxilResult const &result,
+        luisa::string_view label,
+        luisa::string_view shader_name,
+        uint3 block_size,
+        luisa::string_view stats_file_path,
+        double compile_ms) noexcept;
+    // Native XIR -> DXIL AOT
     // ---------------------------------------------------------------------
     // Native XIR -> DXIL AOT
     // ---------------------------------------------------------------------

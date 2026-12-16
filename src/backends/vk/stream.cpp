@@ -6332,6 +6332,32 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                         validate_indirect_dispatch_target(
                             c, shader, indirect, true);
                     }
+                    // VK_EXT_debug_utils label around the dispatch; markers are opt-in,
+                    // so the disabled hot path only checks one cached flag.
+                    const auto marker_enabled = device()->profile_markers_enabled();
+                    if (marker_enabled) [[unlikely]] {
+                        luisa::string marker_label;
+                        auto label_view = shader->label();
+                        if (label_view.empty()) {
+                            marker_label = "shader dispatch";
+                        } else {
+                            marker_label.assign(label_view.data(), label_view.size());
+                        }
+                        if (device()->capture_marker_label_active()) {
+                            auto capture_label = device()->capture_marker_label();
+                            if (!capture_label.empty()) {
+                                marker_label = capture_label + ":" + marker_label;
+                            }
+                        }
+                        device()->begin_debug_label(
+                            _cmdbuffer,
+                            luisa::string_view{marker_label.data(), marker_label.size()});
+                    }
+                    auto dispose_marker = vstd::scope_exit([&] {
+                        if (marker_enabled) [[unlikely]] {
+                            device()->end_debug_label(_cmdbuffer);
+                        }
+                    });
                     // Keep the shader's pipeline alive until this command buffer completes.
                     if (auto *ref = shader->pipeline_ref()) {
                         _state->retain_pipeline(ref);

@@ -8,6 +8,7 @@
 #include <Resource/ClusterAccel.h>
 #include <DXApi/LCSwapChain.h>
 #include "../../common/command_reorder_visitor.h"
+#include "../../common/profile_markers.h"
 #ifndef LUISA_ENABLE_XIR
 #include <Shader/RasterShader.h>
 #endif// LUISA_ENABLE_XIR
@@ -1091,10 +1092,36 @@ public:
         flush_all_pending();
         GraphicsCmdlistBarrierCallback barrier_callback(*bd);
 #ifdef LCDX_ENABLE_WINPIX
-        PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(), "Shader dispatch");
+        auto pix_enabled = luisa::compute::detail::profile_markers_enabled();
         auto dispose_pix = vstd::scope_exit([&]() {
-            PIXEndEvent(bd->get_cb()->cmd_list());
+            if (pix_enabled) [[unlikely]] {
+                PIXEndEvent(bd->get_cb()->cmd_list());
+            }
         });
+        if (pix_enabled) [[unlikely]] {
+            auto shader = reinterpret_cast<ComputeShader const *>(cmd->handle());
+            const char *shader_label =
+                shader != nullptr ? shader->label_c_str() : nullptr;
+            const bool has_shader_label =
+                shader_label != nullptr && shader_label[0] != '\0';
+            if (lc_device != nullptr && lc_device->capture_scope_label_active()) {
+                auto pix_label = lc_device->capture_scope_label();
+                pix_label.push_back(':');
+                if (has_shader_label) {
+                    pix_label.append(shader_label);
+                } else {
+                    pix_label.append("Shader dispatch");
+                }
+                PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(),
+                              "%s", pix_label.c_str());
+            } else if (has_shader_label) {
+                PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(),
+                              "%s", shader_label);
+            } else {
+                PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(),
+                              "Shader dispatch");
+            }
+        }
 #endif
         bind_props->clear();
         auto shader = reinterpret_cast<ComputeShader const *>(cmd->handle());

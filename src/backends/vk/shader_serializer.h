@@ -197,7 +197,8 @@ public:
         SerdeType serde_type,
         BinaryIO const *bin_io,
         uint32_t push_constant_size = 32u,
-        bool enable_driver_optimization = true);
+        bool enable_driver_optimization = true,
+        vstd::string_view label = {});
     static RasterDeserResult try_deser_raster(
         Device *device,
         // invalid md5 for AOT

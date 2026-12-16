@@ -45,7 +45,11 @@ llvm::Function *CUDACodegenLLVMImpl::_declare_llvm_kernel_function(const xir::Ke
         }
         // normal kernels use direct arguments
         auto arg_struct_info = _get_kernel_argument_struct(func);
-        return std::make_pair(llvm::FunctionType::get(llvm_void_type, {arg_struct_info->llvm_type}, false), "kernel_main");
+        auto entry_name = _config.kernel_entry_name.empty() ?
+                              llvm::StringRef{"kernel_main"} :
+                              llvm::StringRef{_config.kernel_entry_name.data(),
+                                              _config.kernel_entry_name.size()};
+        return std::make_pair(llvm::FunctionType::get(llvm_void_type, {arg_struct_info->llvm_type}, false), entry_name);
     }();
     auto llvm_kernel = llvm::Function::Create(llvm_func_type, llvm::Function::ExternalLinkage, llvm_func_name, _llvm_module.get());
     llvm_kernel->setCallingConv(llvm::CallingConv::PTX_Kernel);

@@ -390,6 +390,13 @@ public:
     [[nodiscard]] virtual bool enable_ray_tracing_invocation_reorder() const noexcept {
         return true;
     }
+    // VK_EXT_frame_boundary (profiling plan A3): a vendor-neutral frame delimiter
+    // for swapchain-less compute submissions so Nsight Graphics / RenderDoc / RGP
+    // can capture a headless compute frame. Off by default; LUISA_VK_FRAME_BOUNDARY=1
+    // forces it on for tests and command-line tools that have no config extension.
+    [[nodiscard]] virtual bool enable_frame_boundary() const noexcept {
+        return false;
+    }
     // Opacity micromaps (VK_KHR_opacity_micromap; the EXT alias is accepted
     // when the KHR name is unavailable).
     [[nodiscard]] virtual bool enable_opacity_micromap() const noexcept {

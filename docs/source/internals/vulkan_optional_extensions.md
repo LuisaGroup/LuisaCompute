@@ -87,6 +87,7 @@ returned `true` (the physical device still decides what is possible).
 
 `VK_KHR_robustness2` is special: it is a debugging aid, so the backend only ever
 requests it in non-`NDEBUG` builds.
+`VK_EXT_frame_boundary` is also opt-in by default: `enable_frame_boundary()` returns `false` unless the application overrides it or sets `LUISA_VK_FRAME_BOUNDARY=1`.
 
 ## Querying the result
 
@@ -252,6 +253,12 @@ in `src/backends/vk/resource_barrier_contract.h` (and referenced from
 physical device supports it, because `VkBufferUsageFlags2CreateInfoKHR` is the
 only channel for the 64-bit usage masks newer optional features need.
 
+### Profiling and frame boundaries
+
+| Extension | What the backend does | Fallback |
+| --- | --- | --- |
+| `VK_EXT_frame_boundary` | Opt-in profiling delimiter for swapchain-less compute: the registry negotiates `VkPhysicalDeviceFrameBoundaryFeaturesEXT::frameBoundary`, `VulkanDeviceConfigExt::enable_frame_boundary()` defaults to **false**, and `LUISA_VK_FRAME_BOUNDARY=1` forces it on. `queue_submit_plan` accepts `VkFrameBoundaryEXT` (only) on the submit pNext chain and shares one boundary struct between the legacy and sync2 paths; `DebugCaptureExt` scope start and `benchmark_kernel_profile --frame-boundary` arm a frame boundary for the next real submission (with `VK_FRAME_BOUNDARY_FRAME_END_BIT_EXT`), and scope stop submits a fallback boundary-only submission only when no submission consumed it; a debug-utils label marks the span. | No boundary is chained; the extension reports unsupported/off (fail-closed). `VK_EXT_frame_boundary` is exposed by capture layers such as Nsight Graphics (`ngfx_capture`), not the base NVIDIA driver. |
+
 ### Vendor extensions
 
 `VK_ARM_tensors`, `VK_ARM_data_graph`, `VK_QCOM_tile_shading`,
@@ -267,6 +274,7 @@ invariant that none of them is ever assumed enabled.
 | Target | Covers |
 | --- | --- |
 | `test_vk_extension_registry` | Name/alias resolution, supported/requested/enabled matrix, probe chain contents, alias `VkStructureType`, prerequisite handling, imported devices, `force_enable`, status strings. No GPU needed. |
+| `test_vk_debug_labels` | Debug-utils object naming and dispatch label begin/insert/end wrappers using recording stubs in volk globals (no GPU). |
 | `test_vk_ext_layouts` | Unified image layout policy truth table, the barrier plan's hazard/layout separation (`ImageBarrierPlan` keeps identical stage/access masks while the layout transition disappears), the layout-limiting rule, and the maintenance analysis invariants. The end-to-end proof that barriers are still emitted is the image workload in `test_vk_optional_extensions`. |
 | `test_vk_ext_memory` | Zero-initialize allocation matrix, decompression region validation, tiling control, ASTC 3D mapping, flag width invariant. |
 | `test_vk_ext_copy` | Indirect-copy batching decisions and command layout, device-address indirect dispatch planning. |

@@ -11,6 +11,8 @@
 #include <luisa/vstl/md5.h>
 #include "../../common/backend_print_code.h"
 #include "../../common/env_flag.h"
+#include "../../common/shader_artifact_manifest.h"
+#include "../../common/profile_markers.h"
 #ifdef LUISA_ENABLE_XIR
 #include "../../common/shader_abi/type_md5.h"
 #include <DXRuntime/Device.h>
@@ -146,6 +148,44 @@ ComputeShader *ComputeShader::load_preset_compute(
     return result;
 }
 
+void ComputeShader::record_native_dxil_manifest(
+    Function kernel,
+    lc::dxil::DxilResult const &result,
+    luisa::string_view label,
+    luisa::string_view shader_name,
+    uint3 block_size,
+    luisa::string_view stats_file_path,
+    double compile_ms) noexcept {
+    if (!luisa::compute::detail::shader_manifest_enabled() ||
+        result.dxil_container.empty() || label.empty() ||
+        kernel.builder() == nullptr) {
+        return;
+    }
+    auto artifact_path = luisa::compute::detail::shader_manifest_write_bytes(
+        luisa::format("{}.dxil", label),
+        {reinterpret_cast<std::byte const *>(result.dxil_container.data()),
+         luisa::size_bytes(result.dxil_container)});
+    auto disassembly_path = result.disassembly.empty() ?
+                                luisa::string{} :
+                                luisa::compute::detail::shader_manifest_write_text(
+                                    luisa::format("{}.dump.ll", label),
+                                    {result.disassembly.data(), result.disassembly.size()});
+    luisa::compute::detail::ShaderArtifactRecord record{};
+    record.backend = "dx";
+    record.ast_kernel_name = luisa::string{kernel.name()};
+    record.kernel_hash = luisa::format("{:016x}", kernel.hash());
+    record.shader_name = luisa::string{shader_name};
+    record.symbol = luisa::string{label};
+    record.block_size = block_size;
+    record.codegen_route = "xir_dxil";
+    record.artifact_path = artifact_path;
+    record.artifact_format = "dxil";
+    record.disassembly_path = disassembly_path;
+    record.stats_path = luisa::string{stats_file_path};
+    record.compile_ms = compile_ms;
+    luisa::compute::detail::shader_manifest_append(record);
+}
+
 ComputeShader *ComputeShader::compile_native_dxil(
     BinaryIO const *file_io,
     luisa::compute::Profiler *profiler,
@@ -154,18 +194,24 @@ ComputeShader *ComputeShader::compile_native_dxil(
     vstd::function<lc::dxil::DxilResult()> const &codegen,
     vstd::optional<vstd::MD5> const &checkMD5,
     vstd::vector<luisa::compute::Argument> &&bindings,
-      uint3 blockSize,
-      vstd::string_view fileName,
-      CacheType cacheType,
-      bool bypass_cache_read) {
-      const bool profile_compile = lc::dxil::is_compilation_profiling_enabled();
+    uint3 blockSize,
+    vstd::string_view fileName,
+    CacheType cacheType,
+    bool bypass_cache_read,
+    luisa::string_view stats_file_path,
+    luisa::string_view label_override) {
+    const bool profile_compile = lc::dxil::is_compilation_profiling_enabled();
     auto label = [&]() -> luisa::string {
+        if (!label_override.empty()) { return luisa::string{label_override}; }
         if (!fileName.empty()) { return luisa::string{fileName}; }
-        if (!kernel.name().empty()) { return luisa::string{kernel.name()}; }
-        return luisa::format("{:x}", kernel.hash());
+        if (kernel.builder() != nullptr && !kernel.name().empty()) { return luisa::string{kernel.name()}; }
+        return luisa::format("kernel_{:016x}", kernel.hash());
     };
-      if (!fileName.empty() && !bypass_cache_read) {
-          // Cached path: the artifact is validated against the device's shader model
+    const bool record_manifest =
+        luisa::compute::detail::shader_manifest_enabled() &&
+        kernel.builder() != nullptr;
+    if (!fileName.empty() && !bypass_cache_read && !record_manifest) {
+        // Cached path: the artifact is validated against the device's shader model
         // and feature mask, so an artifact built for a newer target is rejected
         // here (and rebuilt) instead of being handed to `CreateComputePipelineState`.
         vstd::string pso_name = Shader::pso_name(device, fileName);
@@ -191,6 +237,8 @@ ComputeShader *ComputeShader::compile_native_dxil(
                 LUISA_INFO("DX native DXIL cache hit '{}' ({}): {:.3f} ms",
                            label(), fileName, deserialize_clock.toc());
             }
+            auto label_text = label();
+            cached->set_label(vstd::string_view{label_text.data(), label_text.size()});
             if (old_deleted) {
                 cached->_save_pso(cached->pso(), pso_name, file_io, device);
             }
@@ -233,6 +281,14 @@ ComputeShader *ComputeShader::compile_native_dxil(
                  result.disassembly.size()}));
             LUISA_INFO("DX native DXIL dump written: {} ({} B)", ll_name, result.disassembly.size());
         }
+    }
+    if (record_manifest) {
+        auto manifest_label = label();
+        record_native_dxil_manifest(
+            kernel, result,
+            manifest_label,
+            luisa::string_view{fileName.data(), fileName.size()},
+            blockSize, stats_file_path, codegen_clock.toc());
     }
     auto kernel_args = native_saved_arguments(kernel, result);
     auto bindless_count = native_bindless_table_count(result);
@@ -325,6 +381,10 @@ ComputeShader *ComputeShader::compile_native_dxil(
         std::move(pso),
         validation_count);
     cs->_bindless_count = bindless_count;
+    {
+        auto label_text = label();
+        cs->set_label(vstd::string_view{label_text.data(), label_text.size()});
+    }
     if (!fileName.empty()) {
         vstd::string pso_name = Shader::pso_name(device, fileName);
         cs->_save_pso(cs->pso(), pso_name, file_io, device);
@@ -517,6 +577,12 @@ ComputeShader *ComputeShader::_compile_compute_impl(
                                label, buffer->GetBufferSize(), phase_clock.toc());
                 }
                 cs->_bindless_count = bdls_buffer_count;
+                {
+                    auto label = kernel.name().empty() ?
+                                     luisa::format("kernel_{:016x}", kernel.hash()) :
+                                     luisa::string{kernel.name()};
+                    cs->set_label(vstd::string_view{label.data(), label.size()});
+                }
                 if (WriteCache) {
                     cs->_save_pso(cs->pso(), pso_name, file_io, device);
                 }
@@ -899,5 +965,19 @@ void ComputeShader::_init_captured_preprocess() {
 }
 
 ComputeShader::~ComputeShader() {
+}
+void ComputeShader::set_label(vstd::string_view label) {
+    _label = vstd::string{label};
+    if (this->_pso && !_label.empty() &&
+        luisa::compute::detail::profile_markers_enabled()) {
+        // Labels are produced from ASCII kernel/file names; widen byte-for-byte.
+        vstd::vector<wchar_t> wide;
+        luisa::enlarge_by(wide, _label.size() + 1u);
+        for (auto i = 0u; i < _label.size(); ++i) {
+            wide[i] = static_cast<wchar_t>(static_cast<unsigned char>(_label[i]));
+        }
+        wide[_label.size()] = 0;
+        this->_pso->SetName(wide.data());
+    }
 }
 }// namespace lc::dx

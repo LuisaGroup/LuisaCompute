@@ -556,7 +556,8 @@ ShaderSerializer::DeserResult ShaderSerializer::try_deser_compute(
     SerdeType serde_type,
     BinaryIO const *bin_io,
     uint32_t push_constant_size,
-    bool enable_driver_optimization) {
+    bool enable_driver_optimization,
+    vstd::string_view label) {
     DeserResult result{.shader = nullptr};
     ComputeShaderArtifactLoad load;
     const bool loaded = [&]() noexcept {
@@ -591,7 +592,10 @@ ShaderSerializer::DeserResult ShaderSerializer::try_deser_compute(
         load.required_subgroup_size,
         load.push_constant_size,
         load.codegen_dialect,
-        enable_driver_optimization};
+        enable_driver_optimization,
+        /*allow_push_descriptors=*/true,
+        /*capture_pipeline_stats=*/false,
+        label.empty() ? vstd::string_view{file_name.data(), file_name.size()} : label};
     return result;
 }
 vstd::vector<SavedArgument> ShaderSerializer::serialize_saved_args(Function kernel) {

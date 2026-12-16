@@ -267,6 +267,32 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "cuda_shader_metadata_entry_name_roundtrip"_test = [] {
+        auto original = make_metadata(2u);
+        original.entry_name = "luisa_kernel_prof_elementwise_256_0123456789abcdef";
+        auto serialized = serialize_cuda_shader_metadata(original);
+        expect(serialized.find("ENTRY luisa_kernel_prof_elementwise_256_0123456789abcdef ") != string::npos);
+        auto parsed = deserialize_cuda_shader_metadata(serialized);
+        expect(parsed.has_value());
+        if (parsed) {
+            expect(parsed->entry_name == original.entry_name);
+            expect(*parsed == original);
+        }
+        auto modified = original;
+        modified.entry_name = "luisa_kernel_other_0000000000000000";
+        expect(modified != original);
+        auto legacy = deserialize_cuda_shader_metadata(kLegacyMetadata);
+        expect(legacy.has_value());
+        if (legacy) { expect(legacy->entry_name.empty()); }
+    };
+    "cuda_shader_metadata_rejects_duplicate_or_empty_entry"_test = [] {
+        for (auto suffix : {"ENTRY ", "ENTRY a ENTRY b "}) {
+            auto serialized = string{kLegacyMetadata};
+            serialized.append(suffix);
+            expect(!deserialize_cuda_shader_metadata(serialized).has_value())
+                << "invalid entry suffix:" << suffix;
+        }
+    };
     "cuda_shader_metadata_equality_includes_code_format"_test = [] {
         auto ptx = make_metadata(32u);
         auto ir = ptx;

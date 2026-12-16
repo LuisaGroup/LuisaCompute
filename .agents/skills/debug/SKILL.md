@@ -399,4 +399,5 @@ python scripts/mem_monitor.py --kill-gb 6 --interval 0.25 --log mem.log -- bin/d
 - **DSL values** → prefer `Buffer` write + host read-back for bulk inspection; use `device_log` for targeted per-thread messages.
 - **Kernel OOB / NaN / div-by-zero / bad shift** → `add_debug_checks(kernel)` + `enable_debug_info` (Section 6), or `LUISA_AST_DEBUG_KERNEL=1` for the whole app: guards print `lc-debug:` messages and stop the faulting thread.
 - **Backend/codegen issues** → set `LUISA_DUMP_SOURCE=1` to inspect generated shaders and `LUISA_ENABLE_VALIDATION=1` to catch API/resource misuse.
+- **Wrong shader output / generated code** → `LUISA_SHADER_MANIFEST=<dir>` writes `shaders.jsonl` + per-backend artifacts, then `scripts/profiling/dump_isa.py --manifest <dir>/shaders.jsonl --kernel <name>` disassembles SASS/SPIR-V/DXIL offline; see `.agents/skills/gpu-profiling/SKILL.md`.
 - **Memory blow-up / suspected leak** → run under `scripts/mem_monitor.py` with `--kill-gb` (Windows/Linux); constant-rate growth = unbounded accumulation loop, stepwise growth = per-phase leak.

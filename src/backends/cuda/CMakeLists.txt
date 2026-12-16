@@ -67,8 +67,9 @@ if (CUDAToolkit_FOUND)
             cuda_isa_cost.cpp cuda_isa_cost.h
             cuda_sparse_heap.cpp cuda_sparse_heap.h
             cuda_swapchain.cpp cuda_swapchain.h
-            native_shader.cpp native_shader.h
-            native_shader_ext.cpp native_shader_ext.h
+              native_shader.cpp native_shader.h
+              native_shader_ext.cpp native_shader_ext.h
+              cuda_debug_capture.cpp cuda_debug_capture.h
             native_shader_reflection.h
             cuda_callback_context.h
             cuda_builtin_embedded.cpp cuda_builtin_embedded.h

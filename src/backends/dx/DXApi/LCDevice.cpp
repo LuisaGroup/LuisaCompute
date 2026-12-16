@@ -22,6 +22,7 @@
 // strict XIR profile), so its declaration is always needed here - a unity build
 // must not be what makes the name visible.
 #include <DXApi/dx_accel_archive_ext.h>
+#include <DXApi/dx_debug_capture.h>
 #include <DXApi/dx_accel_builder.h>
 #ifndef LUISA_ENABLE_XIR
 #include <DXApi/native_shader_ext.h>
@@ -266,6 +267,18 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
         },
         [](DeviceExtension *ext) {
             delete static_cast<DxAccelBuilder *>(ext);
+        });
+    exts.try_emplace(
+#ifdef LUISA_USE_SYSTEM_STL
+        luisa::string{DebugCaptureExt::name},
+#else
+        DebugCaptureExt::name,
+#endif
+        [](LCDevice *device) -> DeviceExtension * {
+            return new DxDebugCaptureExt(device);
+        },
+        [](DeviceExtension *ext) {
+            delete static_cast<DxDebugCaptureExt *>(ext);
         });
 }
 LCDevice::~LCDevice() = default;
@@ -988,6 +1001,29 @@ DeviceExtension *LCDevice::extension(vstd::string_view name) noexcept {
     }
     return v.ext;
 }
+void LCDevice::set_capture_scope_label(luisa::string_view label) noexcept {
+    std::scoped_lock lock{_capture_label_mutex};
+    if (label.empty()) {
+        _capture_label.clear();
+        _capture_label_active.store(false, std::memory_order_release);
+    } else {
+        _capture_label.assign(label.data(), label.size());
+        _capture_label_active.store(true, std::memory_order_release);
+    }
+}
+
+bool LCDevice::capture_scope_label_active() const noexcept {
+    return _capture_label_active.load(std::memory_order_acquire);
+}
+
+luisa::string LCDevice::capture_scope_label() const noexcept {
+    if (!_capture_label_active.load(std::memory_order_acquire)) {
+        return {};
+    }
+    std::scoped_lock lock{_capture_label_mutex};
+    return _capture_label;
+}
+
 void LCDevice::set_name(luisa::compute::Resource::Tag resource_tag, uint64_t resource_handle, luisa::string_view name) noexcept {
     vstd::vector<wchar_t> vec;
     luisa::enlarge_by(vec, name.size() + 1);

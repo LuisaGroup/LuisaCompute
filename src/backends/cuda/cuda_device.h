@@ -29,6 +29,7 @@ class CUDAAccelArchiveExt;
 class CudaGraphExtImpl;
 class CUDAPdlStreamExtImpl;
 class CUDANativeShaderExt;
+class CUDADebugCaptureExt;
 
 #ifdef LUISA_COMPUTE_ENABLE_NVTT
 class CUDATexCompressExt;
@@ -180,6 +181,7 @@ private:
     luisa::unique_ptr<CUDAPdlStreamExtImpl> _pdl_stream_ext;
     luisa::unique_ptr<CUDAExternalExt> _external_ext;
     luisa::unique_ptr<CUDANativeShaderExt> _native_shader_ext;
+    luisa::unique_ptr<CUDADebugCaptureExt> _debug_capture_ext;
 #if LUISA_BACKEND_ENABLE_OIDN
     luisa::unique_ptr<CUDADenoiserExt> _denoiser_ext;
 #endif
@@ -193,10 +195,13 @@ private:
         luisa::string name,
         const string &source, const ShaderOption &option,
         luisa::span<const char *const> nvrtc_options,
-                                 CUDAShaderMetadata expected_metadata,
-                                 luisa::vector<ShaderDispatchCommand::Argument> bound_arguments,
-                                 luisa::function<luisa::string(CUDAShaderMetadata &)> generate_ptx = {},
-                                 lc::cost::KernelStatsReport *cost_report = nullptr) noexcept;
+        CUDAShaderMetadata expected_metadata,
+        luisa::vector<ShaderDispatchCommand::Argument> bound_arguments,
+        luisa::function<luisa::string(CUDAShaderMetadata &)> generate_ptx = {},
+        lc::cost::KernelStatsReport *cost_report = nullptr,
+        luisa::string ast_kernel_name = {},
+        uint64_t kernel_hash = 0u,
+        luisa::string_view codegen_route = {}) noexcept;
 
 public:
     CUDADevice(Context &&ctx, size_t device_id, const BinaryIO *io, bool use_lmdb,

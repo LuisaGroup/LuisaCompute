@@ -104,6 +104,9 @@ protected:
     vstd::vector<const shader_abi::Property *> _local_descriptor_properties;
     detail::ShaderCodegenDialect _codegen_dialect{
         detail::ShaderCodegenDialect::HLSL_SPIRV};
+    // Kernel label used for debug-utils command-buffer ranges (ShaderOption::name
+    // or kernel_<hash>).
+    vstd::string _label;
     // Plan P2.2: the descriptor-update templates of this shader's set 0, keyed
     // by the write shape the encoder produced for it. Created lazily under the
     // cache's own lock (two streams may record the same shader concurrently) and
@@ -227,6 +230,8 @@ public:
                    nullptr;
     }
     auto codegen_dialect() const noexcept { return _codegen_dialect; }
+    [[nodiscard]] vstd::string_view label() const noexcept { return _label; }
+    void set_label(vstd::string_view label) noexcept { _label = vstd::string{label}; }
     bool has_constant_ubo() const { return _has_constant_ubo; }
     UploadBuffer const *constant_ubo() const { return _constant_ubo.get(); }
     auto printers() const { return luisa::span{_printers}; }
@@ -249,7 +254,8 @@ public:
         // preparation) allocate and bind their own set 0 outside the encoder, so
         // they must keep the classic layout even on a push-capable device.
         // Native-shader paths never construct a `Shader` at all.
-        bool allow_push_descriptors = true);
+        bool allow_push_descriptors = true,
+        vstd::string_view label = {});
     virtual ~Shader();
 };
 }// namespace lc::vk

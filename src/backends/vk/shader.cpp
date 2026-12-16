@@ -50,9 +50,11 @@ Shader::Shader(
     uint validation_count,
     uint32_t push_constant_size,
     detail::ShaderCodegenDialect codegen_dialect,
- bool allow_push_descriptors)
+    bool allow_push_descriptors,
+    vstd::string_view label)
     : Resource{device}, _captured{std::move(captured)}, _saved_arguments(std::move(saved_arguments)),
       _shader_tag(tag), _use_tex2d_bindless(use_tex2d_bindless), _use_tex3d_bindless(use_tex3d_bindless), _use_buffer_bindless(use_buffer_bindless), _printers(std::move(printers)), _validation_count(validation_count), _push_constant_size(push_constant_size), _codegen_dialect(codegen_dialect),
+      _label{vstd::string{label}},
       _shader_instance_id(next_shader_instance_id.fetch_add(1u, std::memory_order_relaxed)) {
     auto argument_contract = plan_saved_argument_contract(
         _saved_arguments, validation_count);

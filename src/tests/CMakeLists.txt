@@ -2703,3 +2703,15 @@ if (TARGET luisa-compute-shader-cost)
         target_compile_definitions(codegen_cost_harness PRIVATE LUISA_COST_HARNESS_HAS_SPIRV=1)
     endif ()
 endif ()
+
+# ---- GPU profiling plan (A1/A2/A4/A5/A6) host tests + harness -------------
+luisa_compute_add_test(test_cuda_kernel_entry_name unit/ext/test_cuda_kernel_entry_name.cpp LABELS "unit;unit_ext")
+target_include_directories(test_cuda_kernel_entry_name PRIVATE ../backends/cuda)
+luisa_compute_add_test(test_shader_artifact_manifest unit/ext/test_shader_artifact_manifest.cpp LABELS "unit;unit_ext")
+target_include_directories(test_shader_artifact_manifest PRIVATE ../backends/common)
+luisa_compute_add_test(test_debug_capture_contract unit/ext/test_debug_capture_contract.cpp LABELS "unit;unit_ext")
+luisa_compute_add_test(test_vk_debug_labels unit/ext/test_vk_debug_labels.cpp LABELS "unit;unit_ext")
+target_include_directories(test_vk_debug_labels PRIVATE ../backends/vk)
+target_link_libraries(test_vk_debug_labels PRIVATE luisa-compute-ext-volk)
+# benchmark_kernel_profile is a GPU harness, not CTest-registered.
+luisa_compute_add_test(benchmark_kernel_profile benchmark/benchmark_kernel_profile.cpp)

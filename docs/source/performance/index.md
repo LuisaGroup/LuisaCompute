@@ -14,5 +14,6 @@ dated regression investigations, preserving their original evidence scope.
 :maxdepth: 1
 
 tile/index
+profiling
 validation
 ```

@@ -43,8 +43,10 @@
 //     individual `VkSemaphoreSubmitInfo` entries and the structure is *not* left
 //     in the `VkSubmitInfo2` pNext chain.
 //
-// pNext rule: only `VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO` is
-// understood. Any other node (`VkProtectedSubmitInfo`,
+// pNext rule: `VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO` is consumed
+// into the per-semaphore infos and an optional
+// `VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT` is preserved as the converted
+// submission's pNext node. Any other node (`VkProtectedSubmitInfo`,
 // `VkDeviceGroupSubmitInfo`, `VkWin32KeyedMutexAcquireReleaseInfoKHR`,
 // `VkD3D12FenceSubmitInfoKHR`, `VkPerformanceQuerySubmitInfoKHR`, ...) has no
 // equivalent in `VkSubmitInfo2`, so the conversion reports
@@ -69,6 +71,17 @@ constexpr auto kInlineSubmitEntries = 4u;
 // One queue submission expressed in the legacy (Vulkan 1.0) vocabulary the backend
 // uses everywhere. This is exactly the `VkSubmitInfo` the backend would issue
 // today, plus the `VkFence` and the queue it goes to.
+//
+// Optional frame boundary (VK_EXT_frame_boundary, profiling plan A3): either pass
+// a `VkFrameBoundaryEXT` node in `pnext` (legacy-compatible) or fill `boundary`
+// so both submission paths build the identical `VkFrameBoundaryEXT` node.
+struct QueueFrameBoundary {
+    uint64_t frame_id{0u};
+    VkFrameBoundaryFlagsEXT flags{VK_FRAME_BOUNDARY_FRAME_END_BIT_EXT};
+    // Optional debug label; encoded as the boundary's opaque tag.
+    const char *label{nullptr};
+};
+
 struct QueueSubmitRequest {
     VkCommandBuffer const *command_buffers{nullptr};
     uint32_t command_buffer_count{0u};
@@ -79,10 +92,13 @@ struct QueueSubmitRequest {
     VkSemaphore const *signal_semaphores{nullptr};
     uint32_t signal_count{0u};
     VkFence fence{VK_NULL_HANDLE};
-    // The exact pNext chain the legacy `VkSubmitInfo` carries. Only a
-    // `VkTimelineSemaphoreSubmitInfo` can be converted (P2.1); anything else makes
-    // the submission take the legacy path.
+    // The exact pNext chain the legacy `VkSubmitInfo` carries. A
+    // `VkTimelineSemaphoreSubmitInfo` and a `VkFrameBoundaryEXT` can be converted
+    // (P2.1/A3); anything else makes the submission take the legacy path.
     void const *pnext{nullptr};
+    // Convenience frame boundary (built into a VkFrameBoundaryEXT node for both
+    // paths). Mutually exclusive with a VkFrameBoundaryEXT already in `pnext`.
+    QueueFrameBoundary const *boundary{nullptr};
 };
 
 // Which native entry point actually performed a submission.
@@ -150,6 +166,11 @@ struct Submit2Plan {
     luisa::fixed_vector<VkCommandBufferSubmitInfo, kInlineSubmitEntries> command_buffers;
     luisa::fixed_vector<VkSemaphoreSubmitInfo, kInlineSubmitEntries> waits;
     luisa::fixed_vector<VkSemaphoreSubmitInfo, kInlineSubmitEntries> signals;
+    // Frame boundary carried into `submit_info2.pNext` when present. Left
+    // uninitialized until a boundary is actually requested so the common
+    // no-boundary submission path does not clear this struct every submit.
+    VkFrameBoundaryEXT frame_boundary;
+    bool has_frame_boundary{false};
     // Filled by `convert_submit2`; its pointers refer to the three vectors above.
     VkSubmitInfo2 submit_info2{};
 
@@ -159,7 +180,8 @@ struct Submit2Plan {
     [[nodiscard]] uint32_t submit_count() const noexcept {
         return submit_info2.commandBufferInfoCount == 0u &&
                        submit_info2.waitSemaphoreInfoCount == 0u &&
-                       submit_info2.signalSemaphoreInfoCount == 0u ?
+                       submit_info2.signalSemaphoreInfoCount == 0u &&
+                       !has_frame_boundary ?
                    0u :
                    1u;
     }
@@ -167,28 +189,45 @@ struct Submit2Plan {
 
 namespace queue_submit_detail {
 
-// Walks the legacy pNext chain looking for the one node that has an equivalent in
-// `VkSubmitInfo2`. `VkTimelineSemaphoreSubmitInfo` and its `_KHR` alias share one
-// sType value, so a single case covers both spellings.
-[[nodiscard]] inline VkTimelineSemaphoreSubmitInfo const *find_timeline_info(
+// Walks the legacy pNext chain looking for the nodes that have an equivalent in
+// `VkSubmitInfo2`: `VkTimelineSemaphoreSubmitInfo` (consumed into the per-semaphore
+// infos) and `VkFrameBoundaryEXT` (kept as a node on the converted submission's
+// pNext chain). Everything else fails closed.
+struct SubmitPnextInfo {
+    VkTimelineSemaphoreSubmitInfo const *timeline{nullptr};
+#if defined(VK_EXT_frame_boundary)
+    VkFrameBoundaryEXT const *frame_boundary{nullptr};
+#endif
+};
+
+[[nodiscard]] inline SubmitPnextInfo find_submit_pnext_info(
     void const *pnext, bool &unsupported) noexcept {
     unsupported = false;
-    auto found = static_cast<VkTimelineSemaphoreSubmitInfo const *>(nullptr);
+    SubmitPnextInfo found{};
     for (auto node = static_cast<VkBaseInStructure const *>(pnext);
          node != nullptr; node = node->pNext) {
         switch (node->sType) {
             case VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO:
-                if (found != nullptr) {
+                if (found.timeline != nullptr) {
                     // Two timeline structures in one chain is not something any
                     // caller means; refuse instead of picking one.
                     unsupported = true;
-                    return nullptr;
+                    return {};
                 }
-                found = reinterpret_cast<VkTimelineSemaphoreSubmitInfo const *>(node);
+                found.timeline = reinterpret_cast<VkTimelineSemaphoreSubmitInfo const *>(node);
                 break;
+#if defined(VK_EXT_frame_boundary)
+            case VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT:
+                if (found.frame_boundary != nullptr) {
+                    unsupported = true;
+                    return {};
+                }
+                found.frame_boundary = reinterpret_cast<VkFrameBoundaryEXT const *>(node);
+                break;
+#endif
             default:
                 unsupported = true;
-                return nullptr;
+                return {};
         }
     }
     return found;
@@ -204,6 +243,7 @@ namespace queue_submit_detail {
     plan.command_buffers.clear();
     plan.waits.clear();
     plan.signals.clear();
+    plan.has_frame_boundary = false;
     plan.submit_info2 = VkSubmitInfo2{};
     // Count/array consistency. Every backend call site passes a null pointer with a
     // zero count; a count without its array (or the reverse) means the caller
@@ -215,8 +255,44 @@ namespace queue_submit_detail {
         (request.signal_count == 0u) == (request.signal_semaphores == nullptr);
     if (!consistent) { return Submit2ConversionStatus::kInvalidRequest; }
     auto unsupported = false;
-    auto timeline = queue_submit_detail::find_timeline_info(request.pnext, unsupported);
+    auto pnext_info = queue_submit_detail::find_submit_pnext_info(request.pnext, unsupported);
     if (unsupported) { return Submit2ConversionStatus::kUnsupportedPNext; }
+    auto timeline = pnext_info.timeline;
+#if defined(VK_EXT_frame_boundary)
+    if (request.boundary != nullptr && pnext_info.frame_boundary != nullptr) {
+        // Two frame boundaries in one submission is contradictory.
+        return Submit2ConversionStatus::kInvalidRequest;
+    }
+    if (pnext_info.frame_boundary != nullptr) {
+        plan.frame_boundary = *pnext_info.frame_boundary;
+        plan.frame_boundary.sType = VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT;
+        plan.frame_boundary.pNext = nullptr;
+        plan.has_frame_boundary = true;
+    } else if (request.boundary != nullptr) {
+        auto &boundary = plan.frame_boundary;
+        boundary.sType = VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT;
+        boundary.pNext = nullptr;
+        boundary.flags = request.boundary->flags;
+        boundary.frameID = request.boundary->frame_id;
+        boundary.imageCount = 0u;
+        boundary.pImages = nullptr;
+        boundary.bufferCount = 0u;
+        boundary.pBuffers = nullptr;
+        boundary.tagName = 0u;
+        boundary.tagSize = 0u;
+        boundary.pTag = nullptr;
+        if (request.boundary->label != nullptr) {
+            size_t length = 0u;
+            while (request.boundary->label[length] != '\0') { ++length; }
+            boundary.tagName = 0u;
+            boundary.tagSize = length;
+            boundary.pTag = request.boundary->label;
+        }
+        plan.has_frame_boundary = true;
+    }
+#else
+    if (request.boundary != nullptr) { return Submit2ConversionStatus::kUnsupportedPNext; }
+#endif
     if (timeline != nullptr) {
         // Vulkan requires the two counts of the chained structure to match the
         // submission's semaphore counts; a mismatch means the values describe a
@@ -273,10 +349,10 @@ namespace queue_submit_detail {
     }
     plan.submit_info2 = VkSubmitInfo2{
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        // Deliberately empty: the timeline structure was consumed above and must
-        // not survive here (its values now live in the semaphore infos), and
-        // nothing else may be chained on a converted submission.
-        .pNext = nullptr,
+        // Deliberately empty except for an optional preserved frame boundary:
+        // the timeline structure was consumed above and must not survive here
+        // (its values now live in the semaphore infos).
+        .pNext = plan.has_frame_boundary ? &plan.frame_boundary : nullptr,
         .flags = 0u,
         .waitSemaphoreInfoCount = static_cast<uint32_t>(plan.waits.size()),
         .pWaitSemaphoreInfos = plan.waits.empty() ? nullptr : plan.waits.data(),
@@ -310,11 +386,21 @@ namespace queue_submit_detail {
 // legacy branch issues the same call as before P2.1.
 [[nodiscard]] inline uint32_t legacy_submit_count(
     QueueSubmitRequest const &request) noexcept {
-    return request.command_buffer_count == 0u &&
-                   request.wait_count == 0u &&
-                   request.signal_count == 0u ?
-               0u :
-               1u;
+    if (request.command_buffer_count != 0u ||
+        request.wait_count != 0u ||
+        request.signal_count != 0u ||
+        request.boundary != nullptr) {
+        return 1u;
+    }
+#if defined(VK_EXT_frame_boundary)
+    // A frame boundary carried only in the caller's pNext chain still needs a
+    // submission to be attached to.
+    for (auto node = static_cast<VkBaseInStructure const *>(request.pnext);
+         node != nullptr; node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT) { return 1u; }
+    }
+#endif
+    return 0u;
 }
 
 // Performs one native submission of `request` on `queue`:

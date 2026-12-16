@@ -8,6 +8,8 @@
 #include "../../common/hlsl/shader_compiler.h"
 #endif
 #include <Shader/ComputeShader.h>
+#include "../DXApi/dx_debug_capture.h"
+#include "../../common/profile_markers.h"
 #include <luisa/core/intrin.h>
 #include <luisa/core/logging.h>
 #include <luisa/runtime/context.h>
@@ -191,6 +193,13 @@ Device::Device(Context &&ctx, DeviceConfig const *settings)
       bc7_try_mode_02(BuiltinKernel::load_bc7_try_mode_02cs_kernel),
       bc7_encode_block(BuiltinKernel::load_bc7_encode_block_cs_kernel) {
     using Microsoft::WRL::ComPtr;
+    // Load PIX's capture hook before D3D12 device creation only when profiling
+    // is opted in. A normal (non-profiled) device creation never probes or loads
+    // PIX; PIX_GPU_CAPTURER_DLL explicitly requests the same preload.
+    if (luisa::compute::detail::profile_markers_enabled() ||
+        std::getenv("PIX_GPU_CAPTURER_DLL") != nullptr) [[unlikely]] {
+        static_cast<void>(ensure_pix_capture_library());
+    }
     size_t index{std::numeric_limits<size_t>::max()};
     bool use_runtime = true;
     bool headless = false;

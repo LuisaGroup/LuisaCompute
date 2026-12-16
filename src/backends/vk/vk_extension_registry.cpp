@@ -5,6 +5,7 @@
 
 #include <luisa/core/logging.h>
 #include <luisa/backends/ext/vk_config_ext.h>
+#include "../common/env_flag.h"
 
 #if defined(__APPLE__)
 #include <vulkan/vulkan_metal.h>
@@ -127,6 +128,14 @@ LC_VK_OPTIONAL_EXTENSION_SWITCH(shader_mixed_float_dot_product, enable_shader_mi
 LC_VK_OPTIONAL_EXTENSION_SWITCH(descriptor_update_template, enable_descriptor_update_template)
 LC_VK_OPTIONAL_EXTENSION_SWITCH(push_descriptor, enable_push_descriptor)
 LC_VK_OPTIONAL_EXTENSION_SWITCH(shader_expect_assume, enable_shader_expect_assume)
+
+// Frame boundary is opt-in through the config extension or the environment
+// override used by command-line tools/tests (profiling plan A3).
+[[nodiscard]] inline bool requested_frame_boundary(
+    const luisa::compute::VulkanDeviceConfigExt &config) noexcept {
+    return config.enable_frame_boundary() ||
+           luisa::compute::detail::env_flag("LUISA_VK_FRAME_BOUNDARY");
+}
 
 #undef LC_VK_OPTIONAL_EXTENSION_SWITCH
 
@@ -728,6 +737,18 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR>,
      check_single_bit<VkPhysicalDeviceShaderExpectAssumeFeaturesKHR,
                       &VkPhysicalDeviceShaderExpectAssumeFeaturesKHR::shaderExpectAssume>},
+    // ---- frame boundary (profiling plan A3) -----------------------------
+    // A vendor-neutral frame delimiter for swapchain-less compute submissions.
+    // No command entry points: the extension only lets VkFrameBoundaryEXT be
+    // chained on a queue submission's pNext.
+    {OptionalExtension::FRAME_BOUNDARY,
+     VK_EXT_FRAME_BOUNDARY_EXTENSION_NAME, nullptr, nullptr,
+     requested_frame_boundary,
+     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT,
+     make_feature_of<VkPhysicalDeviceFrameBoundaryFeaturesEXT,
+                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT>,
+     check_single_bit<VkPhysicalDeviceFrameBoundaryFeaturesEXT,
+                      &VkPhysicalDeviceFrameBoundaryFeaturesEXT::frameBoundary>},
 };
 
 inline constexpr size_t descriptor_count =

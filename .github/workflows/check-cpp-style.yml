@@ -24,3 +24,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check directory case used by the build scripts
         run: python3 scripts/check_path_case.py
+  profiling-script-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run offline profiling parser tests
+        run: python3 -m unittest scripts.test.test_profiling_parsers -v

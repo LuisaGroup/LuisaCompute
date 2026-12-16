@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <luisa/vstl/common.h>
 #include <luisa/runtime/device.h>
 #include <DXRuntime/Device.h>
@@ -8,6 +9,7 @@
 namespace lc::dx {
 using namespace luisa;
 using namespace luisa::compute;
+
 class DxDStorageState;
 
 class LCDevice : public DeviceInterface, public vstd::IOperatorNewBase {
@@ -85,8 +87,13 @@ public:
 public:
 public:
     Device native_device;
-    // Declared *after* `native_device`, and therefore destroyed before it: the
-    // fallback owns buffers and shaders of that device, so it must not outlive
+    // Active DebugCaptureExt scope label, prefixed to PIX dispatch events while a
+    // capture scope is active (profiling plan A4).
+    std::atomic_bool _capture_label_active{false};
+    mutable std::mutex _capture_label_mutex;
+    luisa::string _capture_label;
+    // Declared *after* `native_device`, and therefore destroyed before it:
+    // the fallback owns buffers and shaders of that device, so it must not outlive
     // it.
     mutable std::mutex _fallback_rtx_mutex;
     mutable luisa::unique_ptr<lc::fallback_rtx::FallbackRtxDevice> _fallback_rtx;
@@ -199,6 +206,10 @@ public:
         const AccelOption &option) noexcept override;
     void destroy_procedural_primitive(uint64_t handle) noexcept override;
     DeviceExtension *extension(string_view name) noexcept override;
+    // Active capture scope label used by the PIX dispatch event marker.
+    void set_capture_scope_label(luisa::string_view label) noexcept;
+    [[nodiscard]] bool capture_scope_label_active() const noexcept;
+    [[nodiscard]] luisa::string capture_scope_label() const noexcept;
     void set_name(luisa::compute::Resource::Tag resource_tag, uint64_t resource_handle, luisa::string_view name) noexcept override;
     ResourceCreationInfo allocate_sparse_buffer_heap(size_t byte_size) noexcept override;
     void deallocate_sparse_buffer_heap(uint64_t handle) noexcept override;

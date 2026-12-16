@@ -32,6 +32,10 @@ private:
     bool _allow_indirect_dispatch;
     bool _requires_printing{false};
     bool _requires_optix{false};
+    // Unique entry point for the compute kernel (`luisa_kernel_<hash16>` or
+    // `luisa_kernel_<name>_<hash16>`), set by `emit()` from the device's
+    // ShaderOption so ncu/nsys/NVTX can identify the kernel.
+    luisa::string _entry_name;
     // Compile ray tracing for the software fallback: the emitted traversal is
     // `cuda_device_fallback_rtx.h` instead of OptiX, the kernel is an ordinary
     // `kernel_main`, and the operations the fallback does not implement are
@@ -130,7 +134,8 @@ public:
     CUDACodegenAST(StringScratch &scratch, bool allow_indirect,
                    bool fallback_rtx, bool pdl_prologue) noexcept;
     ~CUDACodegenAST() noexcept override;
-    void emit(Function f, luisa::string_view device_lib, luisa::string_view native_include);
+    void emit(Function f, luisa::string_view device_lib, luisa::string_view native_include,
+              luisa::string_view entry_name = {});
 
 public:
     [[nodiscard]] auto move_print_formats() && noexcept { return std::move(_print_formats); }

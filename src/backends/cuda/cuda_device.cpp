@@ -410,6 +410,9 @@ void verify_xir_or_error(const xir::Module *module, luisa::string_view stage,
 #include "cuda_shader_native.h"
 #include "cuda_shader_optix.h"
 #include "cuda_shader_metadata.h"
+#include "cuda_kernel_entry.h"
+#include "cuda_debug_capture.h"
+#include "../common/shader_artifact_manifest.h"
 #include "optix_api.h"
 #include "cuda_swapchain.h"
 #include "cuda_sparse_heap.h"
@@ -469,8 +472,9 @@ static const bool cuda_llvm_optix_ir_requested = [] {
 #if defined(LUISA_ENABLE_XIR) && defined(LUISA_COMPUTE_ENABLE_LLVM)
 // Bump this when LLVM lowering, the XIR schedule, or the kernel ABI changes.
 // Revision 32 expands CUDASurface to 32B and switches direct texture sampling to hardware tex.
+// Revision 33 names compute entries `luisa_kernel_<hash16>` instead of `kernel_main`.
 namespace cuda_device_detail_2 {
-static constexpr uint64_t cuda_llvm_cache_revision = 32u;
+static constexpr uint64_t cuda_llvm_cache_revision = 33u;
 
 [[nodiscard]] static uint64_t cuda_llvm_shader_hash(Function kernel, const ShaderOption &option,
                                                    uint32_t cuda_arch) noexcept {
@@ -503,7 +507,7 @@ static constexpr uint64_t cuda_llvm_cache_revision = 32u;
         cuda_device_detail::LUISA_XIR_ELIMINATE_EARLY_RETURN,
         texture_storage_hash});
 }
-}  // namespace cuda_device_detail_2
+}// namespace cuda_device_detail_2
 #endif
 
 namespace cuda_device_detail_2 {
@@ -1123,6 +1127,7 @@ template<bool allow_update_expected_metadata>
         if (expected_metadata.argument_usages.empty()) { expected_metadata.argument_usages = metadata->argument_usages; }
         if (expected_metadata.texture_sampler_masks.empty()) { expected_metadata.texture_sampler_masks = metadata->texture_sampler_masks; }
         if (expected_metadata.format_types.empty()) { expected_metadata.format_types = metadata->format_types; }
+        if (expected_metadata.entry_name.empty()) { expected_metadata.entry_name = metadata->entry_name; }
     }
     // Lazy LLVM codegen cannot know the optimized payload capacity yet.
     // Adopt it only after all other cached fields have matched; a rejected
@@ -1156,7 +1161,11 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
                                                        CUDAShaderMetadata expected_metadata,
                                                        luisa::vector<ShaderDispatchCommand::Argument> bound_arguments,
                                                        luisa::function<luisa::string(CUDAShaderMetadata &)> generate_ptx,
-                                                       lc::cost::KernelStatsReport *cost_report) noexcept {
+                                                       lc::cost::KernelStatsReport *cost_report,
+                                                       luisa::string ast_kernel_name,
+                                                       uint64_t kernel_hash,
+                                                       luisa::string_view codegen_route) noexcept {
+    Clock manifest_compile_clock;
     const bool collect_stats = cost_report != nullptr;
     const auto cuda_arch = _handle.compute_capability();
     // Binary OptiX IR has a separate cache namespace and sidecar format.
@@ -1228,8 +1237,8 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
     }
 
     // compile if not found in cache
+    luisa::filesystem::path src_dump_path;
     if (ptx.empty()) {
-        luisa::filesystem::path src_dump_path;
         if (option.enable_debug_info || LUISA_CUDA_DUMP_SOURCE) {
             luisa::span src_data{reinterpret_cast<const std::byte *>(source.data()), source.size()};
             auto src_name = luisa::format("{}.cu", name);
@@ -1267,6 +1276,41 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
             cost_report->hw_isa);
     }
 
+    if (luisa::compute::detail::shader_manifest_enabled() && !ptx.empty()) {
+        auto manifest_symbol = expected_metadata.entry_name.empty() ?
+                                   luisa::string{expected_metadata.kind == CUDAShaderMetadata::Kind::RAY_TRACING ?
+                                                     "__raygen__main" :
+                                                     "kernel_main"} :
+                                   expected_metadata.entry_name;
+        auto ptx_size = ptx.size();
+        if (expected_metadata.code_format == CUDAShaderMetadata::CodeFormat::PTX &&
+            ptx_size != 0u && ptx.back() == std::byte{0}) {
+            --ptx_size;
+        }
+        auto artifact_path = luisa::compute::detail::shader_manifest_write_bytes(
+            luisa::format("{}{}", manifest_symbol,
+                          optix_ir ? ".optixir" : ".ptx"),
+            luisa::span<const std::byte>{ptx.data(), ptx_size});
+        luisa::compute::detail::ShaderArtifactRecord manifest_record{};
+        manifest_record.backend = "cuda";
+        manifest_record.ast_kernel_name = std::move(ast_kernel_name);
+        manifest_record.kernel_hash = luisa::format("{:016x}", kernel_hash);
+        manifest_record.shader_name = luisa::string{option.name};
+        manifest_record.symbol = manifest_symbol;
+        manifest_record.block_size = expected_metadata.block_size;
+        manifest_record.codegen_route = codegen_route.empty() ?
+                                            luisa::string{"cuda_nvrtc_ptx"} :
+                                            luisa::string{codegen_route};
+        manifest_record.artifact_path = artifact_path;
+        manifest_record.artifact_format = optix_ir ? "optixir" : "ptx";
+        manifest_record.source_path = src_dump_path.empty() ?
+                                          luisa::string{} :
+                                          luisa::compute::detail::dump_detail::describe_path(src_dump_path);
+
+        manifest_record.stats_path = luisa::string{option.stats_file_path};
+        manifest_record.compile_ms = manifest_compile_clock.toc();
+        luisa::compute::detail::shader_manifest_append(manifest_record);
+    }
     if (option.compile_only) {// no shader object should be created
         if (collect_stats) {
             static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
@@ -1283,7 +1327,9 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
                 "__raygen__main", expected_metadata, std::move(bound_arguments));
         }
         return new_with_allocator<CUDAShaderNative>(
-            this, std::move(ptx), "kernel_main",
+            this, std::move(ptx),
+            expected_metadata.entry_name.empty() ? "kernel_main" :
+                                                   expected_metadata.entry_name.c_str(),
             expected_metadata, std::move(bound_arguments),
             option.enable_cache || uses_user_path);
     });
@@ -1297,9 +1343,9 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
         static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
             *cost_report, option.stats_file_path));
     }
-#ifndef NDEBUG
-    p->set_name(std::move(name));
-#endif
+    p->set_name(expected_metadata.entry_name.empty() ?
+                    luisa::string{} :
+                    luisa::string{expected_metadata.entry_name});
     ShaderCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(p);
     info.native_handle = p->handle();
@@ -1311,6 +1357,9 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
     if (kernel.allowed_warp_size().value_or(32) != 32) [[unlikely]] {
         LUISA_ERROR("CUDA backend only support warp size 32.");
     }
+    // Unique entry symbol for compute kernels so ncu/nsys/NVTX can identify
+    // kernels inside one process (see cuda_kernel_entry.h).
+    const auto kernel_entry_name = make_cuda_kernel_entry_name(kernel.hash(), option.name);
     // codegen
     StringScratch scratch;
     luisa::function<luisa::string(CUDAShaderMetadata &)> generate_ptx;
@@ -1379,6 +1428,7 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
                 kernel, option, collect_stats ? &cost_report : nullptr);
             CUDACodegenLLVMConfig config{
                 .source_file = option.name,
+                .kernel_entry_name = kernel_entry_name,
                 .bindings = kernel.bound_arguments(),
                 .texture_sampler_masks = texture_sampler_masks,
                 .block_size = {
@@ -1390,9 +1440,7 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
                 .enable_debug_info = option.enable_debug_info,
                 .requires_ray_tracing = kernel.requires_raytracing(),
                 .requires_ray_query = kernel.propagated_builtin_callables().uses_ray_query(),
-                .output_format = code_format == CUDAShaderMetadata::CodeFormat::OPTIX_IR ?
-                                     CUDACodegenLLVMConfig::OutputFormat::OPTIX_IR :
-                                     CUDACodegenLLVMConfig::OutputFormat::PTX,
+                .output_format = code_format == CUDAShaderMetadata::CodeFormat::OPTIX_IR ? CUDACodegenLLVMConfig::OutputFormat::OPTIX_IR : CUDACodegenLLVMConfig::OutputFormat::PTX,
                 .collect_cost_metrics = collect_stats,
             };
             auto result = luisa_compute_cuda_codegen_llvm(*xir_module, config);
@@ -1434,7 +1482,7 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
         }
         Clock clk;
         CUDACodegenAST codegen{scratch, !_cudadevrt_library.empty(), _use_fallback_rtx, pdl_prologue};
-        codegen.emit(kernel, device_lib, option.native_include);
+        codegen.emit(kernel, device_lib, option.native_include, kernel_entry_name);
         ast_requires_procedural_rq = codegen.requires_procedural_ray_query();
         ast_rq_payload_count = codegen.ray_query_payload_count();
         ast_rq_payload_rw_mask = codegen.ray_query_payload_rw_mask();
@@ -1602,19 +1650,25 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
             return usages; }(),
         .texture_sampler_masks = std::move(texture_sampler_masks),
         .format_types = [&fmt = print_formats, uses_cuda_printf] {
-            luisa::vector<std::pair<luisa::string, luisa::string>> t;
-            if (uses_cuda_printf) { return t; }
-            t.reserve(fmt.size());
-            for (auto &&[name, type] : fmt) {
-                t.emplace_back(name, type->description());
-            }
-            return t; }(),
+              luisa::vector<std::pair<luisa::string, luisa::string>> t;
+              if (uses_cuda_printf) { return t; }
+              t.reserve(fmt.size());
+              for (auto &&[name, type] : fmt) {
+                  t.emplace_back(name, type->description());
+              }
+              return t; }(),
+        .entry_name = (kernel.requires_raytracing() && !_use_fallback_rtx) ?
+                          luisa::string{} :
+                          kernel_entry_name,
     };
     return _load_or_compile_shader(option.name, scratch.string(),
                                    option, nvrtc_options,
                                    metadata, std::move(bound_arguments),
                                    std::move(generate_ptx),
-                                   collect_stats ? &cost_report : nullptr);
+                                   collect_stats ? &cost_report : nullptr,
+                                   luisa::string{kernel.name()},
+                                   kernel.hash(),
+                                   use_llvm_codegen ? "cuda_llvm_ptx" : "cuda_nvrtc_ptx");
 }
 
 ShaderCreationInfo CUDADevice::load_shader(luisa::string_view name_in,
@@ -1685,11 +1739,14 @@ ShaderCreationInfo CUDADevice::load_shader(luisa::string_view name_in,
                 "__raygen__main", metadata);
         }
         return new_with_allocator<CUDAShaderNative>(
-            this, std::move(ptx), "kernel_main", metadata);
+            this, std::move(ptx),
+            metadata.entry_name.empty() ? "kernel_main" :
+                                          metadata.entry_name.c_str(),
+            metadata);
     });
-#ifndef NDEBUG
-    p->set_name(std::move(name));
-#endif
+    p->set_name(metadata.entry_name.empty() ?
+                    std::move(name) :
+                    luisa::string{metadata.entry_name});
     ShaderCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(p);
     info.native_handle = p->handle();
@@ -1913,6 +1970,13 @@ string CUDADevice::query(luisa::string_view property) noexcept {
 }
 
 DeviceExtension *CUDADevice::extension(luisa::string_view name) noexcept {
+    if (name == DebugCaptureExt::name) {
+        std::scoped_lock lock{_ext_mutex};
+        if (_debug_capture_ext == nullptr) {
+            _debug_capture_ext = luisa::make_unique<CUDADebugCaptureExt>(this);
+        }
+        return _debug_capture_ext.get();
+    }
 
 #define LUISA_COMPUTE_CREATE_CUDA_EXTENSION(ext, v)                         \
     if (name == ext##Ext::name) {                                           \

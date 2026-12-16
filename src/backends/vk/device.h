@@ -6,6 +6,7 @@
 #include <luisa/vstl/common.h>
 #include <luisa/core/first_fit.h>
 #include "../common/default_binary_io.h"
+#include "../common/profile_markers.h"
 #include "../common/command_reorder_switch.h"
 #include <luisa/backends/ext/command_reorder_ext.h>
 #include "vk_allocator.h"
@@ -193,6 +194,19 @@ class Device : public DeviceInterface, public vstd::IOperatorNewBase {
     // holds plain values and function pointers, so destruction order relative
     // to the logical device does not matter.
     detail::OptionalExtensionRegistry _optional_extensions;
+    // True when VK_EXT_debug_utils is enabled on this device's instance and a
+    // marker-gated profiler name/label call is allowed (LUISA_PROFILE_MARKERS).
+    bool _debug_utils_enabled{};
+    // Cached once after optional-extension negotiation so the per-submission
+    // path checks one bool instead of walking the registry.
+    bool _frame_boundary_enabled{};
+    // Pending VK_EXT_frame_boundary request consumed by the next real queue
+    // submission (profiling plan A3).
+    std::atomic_bool _frame_boundary_pending{false};
+    std::atomic<uint64_t> _frame_boundary_frame_id{0u};
+    std::atomic_bool _capture_label_active{false};
+    mutable std::mutex _capture_label_mutex;
+    luisa::string _capture_label;
     bool _supports_memory_budget{};
 #ifdef _WIN32
     uint64_t _memory_adapter_luid{};
@@ -440,6 +454,42 @@ public:
     [[nodiscard]] uint32_t validation_layer_version() const noexcept {
         return _optional_extensions.validation_layer_version();
     }
+    // VK_EXT_debug_utils is enabled whenever the instance supports it, not only
+    // under validation. Markers are opt-in and off by default (zero-overhead
+    // regular path); LUISA_PROFILE_MARKERS=1 or an active DebugCapture scope
+    // enables them.
+    [[nodiscard]] bool debug_utils_enabled() const noexcept {
+        return _debug_utils_enabled;
+    }
+    [[nodiscard]] bool profile_markers_enabled() const noexcept {
+        return _debug_utils_enabled &&
+               luisa::compute::detail::profile_markers_enabled();
+    }
+    // VK_EXT_frame_boundary helpers (profiling plan A3).
+    [[nodiscard]] bool frame_boundary_enabled() const noexcept {
+        return _frame_boundary_enabled;
+    }
+    // Arms a frame boundary for the next queue submission. Returns false when the
+    // extension was not negotiated (fail closed).
+    bool request_frame_boundary(uint64_t frame_id = 0u) noexcept;
+    bool consume_pending_frame_boundary(uint64_t &frame_id) noexcept;
+    // Submits an empty boundary-only submission on the compute queue (used by
+    // DebugCaptureExt when stopping a capture scope outside a stream batch).
+    bool submit_frame_boundary_submission(uint64_t frame_id = 0u) noexcept;
+    // Active DebugCaptureExt scope label (empty = none). Consumed by the
+    // dispatch debug-utils label so a capture scope is visible in the label.
+    void set_capture_marker_label(luisa::string_view label) noexcept;
+    [[nodiscard]] bool capture_marker_label_active() const noexcept {
+        return _capture_label_active.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] luisa::string capture_marker_label() const noexcept;
+    void set_debug_object_name(VkObjectType type, uint64_t handle,
+                               luisa::string_view name) const noexcept;
+    void begin_debug_label(VkCommandBuffer cmd, luisa::string_view label,
+                           const float color[4] = nullptr) const noexcept;
+    void end_debug_label(VkCommandBuffer cmd) const noexcept;
+    void insert_debug_label(VkCommandBuffer cmd, luisa::string_view label,
+                            const float color[4] = nullptr) const noexcept;
 
 public:
     struct HeapAlloc {

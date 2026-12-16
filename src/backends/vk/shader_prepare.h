@@ -102,6 +102,12 @@ struct PreparedComputeShader {
     // Pre-P1.3 per-shader PSO blob name to fold into the device cache (cache-hit
     // path, plan P1.3). Empty means "no legacy seed".
     luisa::string pso_seed_name;
+    // Disassembly path written by the existing `LUISA_DUMP_SOURCE` dumper,
+    // if any; recorded in the shader-artifact manifest (profiling plan A5).
+    luisa::string disassembly_path;
+    // Time spent in native codegen for this request (manifest diagnostics;
+    // remains 0 for cache hits).
+    double compile_ms{0.0};
 
     // ---- cost-model report (only when ShaderOption::stats_file_path non-empty)
     luisa::optional<lc::cost::KernelStatsReport> cost_report;

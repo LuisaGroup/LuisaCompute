@@ -197,6 +197,9 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
         LUISA_ERROR("DirectX native XIR-to-DXIL target snapshot is invalid: {}",
                     target.validate_reason());
     }
+    const auto shader_label = !option.name.empty() ? luisa::string{option.name} :
+                                                     (!kernel.name().empty() ? luisa::string{kernel.name()} :
+                                                                               luisa::format("kernel_{:016x}", kernel.hash()));
     auto cache_md5 = compute_dx_xir_cache_md5(kernel, option, target);
     ShaderCreationInfo info;
     if (option.compile_only) {
@@ -205,7 +208,13 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
                      "ShaderOption::name, which is the artifact file name.");
         // AOT: compile, then persist the v8 native artifact. No device object is
         // created, so this works in a headless process with no GPU and no DXC.
+        auto compile_clock = Clock{};
         auto result = lc::dxil::compile_dxil(kernel, option, target);
+        if (result.succeeded()) {
+            ComputeShader::record_native_dxil_manifest(
+                kernel, result, shader_label, option.name, kernel.block_size(),
+                option.stats_file_path, compile_clock.toc());
+        }
         bool ok = ComputeShader::save_native_dxil(
             native_device.file_io,
             native_device.profiler,
@@ -250,9 +259,11 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
         cache_md5,
         lc::shader_abi::binding_to_arg(kernel.bound_arguments()),
         kernel.block_size(),
-          file_name,
-          cache_type,
-          !option.stats_file_path.empty());
+        file_name,
+        cache_type,
+        !option.stats_file_path.empty(),
+        option.stats_file_path,
+        shader_label);
     info.block_size = kernel.block_size();
     info.handle = reinterpret_cast<uint64>(res);
     info.native_handle = res->pso();

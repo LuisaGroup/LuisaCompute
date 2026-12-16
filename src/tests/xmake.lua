@@ -1573,3 +1573,18 @@ test_proj("codegen_cost_harness", "benchmark/codegen_cost_harness.cpp", false, f
         add_defines("LUISA_COST_HARNESS_HAS_SPIRV=1")
     end
 end)
+
+-- ---- GPU profiling plan (A1/A2/A4/A5/A6) host tests + harness -------------
+test_proj("test_cuda_kernel_entry_name", "unit/ext/test_cuda_kernel_entry_name.cpp", false, function()
+    add_includedirs("../backends/cuda")
+end)
+test_proj("test_shader_artifact_manifest", "unit/ext/test_shader_artifact_manifest.cpp", false, function()
+    add_includedirs("../backends/common")
+    add_deps("lc-yyjson")
+end)
+test_proj("test_debug_capture_contract", "unit/ext/test_debug_capture_contract.cpp")
+test_proj("test_vk_debug_labels", "unit/ext/test_vk_debug_labels.cpp", false, function()
+    add_includedirs("../backends/vk")
+    add_deps("lc-volk")
+end)
+test_proj("benchmark_kernel_profile", "benchmark/benchmark_kernel_profile.cpp")

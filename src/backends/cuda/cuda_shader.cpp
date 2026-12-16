@@ -5,6 +5,7 @@
 #include <nvtx3/nvToolsExtCuda.h>
 
 #include <luisa/core/logging.h>
+#include "../common/profile_markers.h"
 
 #include "cuda_ptx_version.h"
 #include "cuda_shader_metadata.h"
@@ -130,12 +131,20 @@ void CUDAShader::launch(CUDACommandEncoder &encoder,
         }
     }
 
+    const bool markers_enabled =
+        luisa::compute::detail::profile_markers_enabled();
+    const char *trace_path = std::getenv("LUISA_CUDA_EVENT_TRACE");
+    if (!markers_enabled && trace_path == nullptr) [[likely]] {
+        _launch(encoder, command);
+        return;
+    }
     auto name = [this] {
         std::scoped_lock lock{_name_mutex};
         return _name;
     }();
-    if (!name.empty()) { nvtxRangePushA(name.c_str()); }
-    if (const char *path = std::getenv("LUISA_CUDA_EVENT_TRACE")) {
+    const auto push_nvtx = markers_enabled && !name.empty();
+    if (push_nvtx) { nvtxRangePushA(name.c_str()); }
+    if (trace_path != nullptr) {
         auto stream = encoder.stream()->handle();
         CUevent begin, end;
         LUISA_CHECK_CUDA(cuEventCreate(&begin, CU_EVENT_DEFAULT));
@@ -147,7 +156,7 @@ void CUDAShader::launch(CUDACommandEncoder &encoder,
         auto &trace = launch_trace();
         std::scoped_lock lock{trace.mutex};
         if (trace.output == nullptr) {
-            trace.output = std::fopen(path, "w");
+            trace.output = std::fopen(trace_path, "w");
             LUISA_ASSERT(trace.output != nullptr, "Could not open CUDA diagnostic trace file.");
         }
         trace.launches.emplace_back(ProfiledLaunch{
@@ -155,7 +164,7 @@ void CUDAShader::launch(CUDACommandEncoder &encoder,
     } else {
         _launch(encoder, command);
     }
-    if (!name.empty()) { nvtxRangePop(); }
+    if (push_nvtx) { nvtxRangePop(); }
 }
 
 }// namespace luisa::compute::cuda

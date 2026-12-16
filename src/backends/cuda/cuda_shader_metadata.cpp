@@ -254,6 +254,9 @@ luisa::string serialize_cuda_shader_metadata(const CUDAShaderMetadata &metadata)
             result.append(luisa::to_string(basis)).append(" ");
         }
     }
+    if (!metadata.entry_name.empty()) {
+        result.append("ENTRY ").append(metadata.entry_name).append(" ");
+    }
     return result;
 }
 
@@ -314,6 +317,7 @@ luisa::optional<CUDAShaderMetadata> deserialize_cuda_shader_metadata(luisa::stri
     luisa::optional<luisa::vector<Usage>> argument_usages;
     luisa::optional<luisa::vector<uint32_t>> texture_sampler_masks;
     luisa::optional<luisa::vector<std::pair<luisa::string, luisa::string>>> format_types;
+    luisa::optional<luisa::string> entry_name;
 
     for (;;) {
         auto token = read_token();
@@ -732,6 +736,19 @@ luisa::optional<CUDAShaderMetadata> deserialize_cuda_shader_metadata(luisa::stri
                 types.emplace_back(fmt, type);
             }
             format_types.emplace(std::move(types));
+        } else if (token == "ENTRY") {
+            if (entry_name.has_value()) {
+                LUISA_WARNING_WITH_LOCATION(
+                    "Duplicate entry name in shader metadata.");
+                return luisa::nullopt;
+            }
+            auto name = read_token();
+            if (name.empty()) {
+                LUISA_WARNING_WITH_LOCATION(
+                    "Invalid entry name in shader metadata.");
+                return luisa::nullopt;
+            }
+            entry_name.emplace(name);
         } else {
             LUISA_WARNING_WITH_LOCATION(
                 "Invalid token in shader metadata: {}.", token);
@@ -859,7 +876,8 @@ luisa::optional<CUDAShaderMetadata> deserialize_cuda_shader_metadata(luisa::stri
         .argument_types = std::move(argument_types.value()),
         .argument_usages = std::move(argument_usages.value()),
         .texture_sampler_masks = std::move(texture_sampler_masks).value_or(luisa::vector<uint32_t>{}),
-        .format_types = std::move(format_types.value())};
+        .format_types = std::move(format_types.value()),
+        .entry_name = std::move(entry_name).value_or(luisa::string{})};
 }
 
 }// namespace luisa::compute::cuda

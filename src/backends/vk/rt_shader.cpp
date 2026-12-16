@@ -27,9 +27,9 @@ RayTracingShader::RayTracingShader(
     bool use_tex2d_bindless,
     bool use_tex3d_bindless,
     bool use_buffer_bindless,
-    vstd::vector<std::pair<luisa::string, luisa::compute::Type const *>> &&printers)
-    : Shader{device, ShaderTag::kRayTracingShader, std::move(captured), std::move(saved_args), binds, use_tex2d_bindless, use_tex3d_bindless, use_buffer_bindless, std::move(printers)}, _block_size(block_size) {
-
+    vstd::vector<std::pair<luisa::string, luisa::compute::Type const *>> &&printers,
+    vstd::string_view label)
+    : Shader{device, ShaderTag::kRayTracingShader, std::move(captured), std::move(saved_args), binds, use_tex2d_bindless, use_tex3d_bindless, use_buffer_bindless, std::move(printers), {}, 0, 32u, detail::ShaderCodegenDialect::HLSL_SPIRV, true, label}, _block_size(block_size) {
 
     // Create shader module from SPIR-V
     VkShaderModuleCreateInfo module_create_info{
@@ -41,6 +41,11 @@ RayTracingShader::RayTracingShader(
     auto dispose_module = vstd::scope_exit([&] {
         vkDestroyShaderModule(device->logic_device(), shader_module, Device::alloc_callbacks());
     });
+    if (!_label.empty()) {
+        device->set_debug_object_name(
+            VK_OBJECT_TYPE_SHADER_MODULE,
+            reinterpret_cast<uint64_t>(shader_module), _label);
+    }
 
     // Shader stages: raygen, miss, closesthit
     VkPipelineShaderStageCreateInfo stages[3]{};
@@ -152,6 +157,11 @@ RayTracingShader::RayTracingShader(
     submit_profile::record_pipeline_create();
 
     _pipeline_ref = PipelineRef::create(device->logic_device(), pipeline, Device::alloc_callbacks());
+    if (!_label.empty()) {
+        device->set_debug_object_name(
+            VK_OBJECT_TYPE_PIPELINE,
+            reinterpret_cast<uint64_t>(pipeline), _label);
+    }
 
     // Query RT pipeline properties for SBT
     VkPhysicalDeviceRayTracingPipelinePropertiesKHR rt_props{};
@@ -213,7 +223,6 @@ RayTracingShader::RayTracingShader(
     _hit_region = {sbt_address + raygen_size + miss_size, aligned_handle_size, hit_size};
     _callable_region = {0, 0, 0};
 }
-
 
 RayTracingShader::~RayTracingShader() {
     if (_sbt_vk_buffer) {
@@ -287,7 +296,8 @@ RayTracingShader *RayTracingShader::compile(
                 str.useTex2DBindless,
                 str.useTex3DBindless,
                 str.useBufferBindless,
-                std::move(str.printers));
+                std::move(str.printers),
+                file_name);
             return shader;
         },
         [](auto &&err) {

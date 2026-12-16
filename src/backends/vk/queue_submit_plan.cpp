@@ -80,10 +80,46 @@ QueueSubmitVariant queue_submit(VkQueue queue, Device const *device,
     }
     auto legacy_info = make_legacy_submit_info(request);
     auto legacy_count = legacy_submit_count(request);
+#if defined(VK_EXT_frame_boundary)
+    if (request.boundary != nullptr) {
+        // Only touch the pNext chain when a convenience boundary was requested;
+        // the no-boundary legacy path forwards request.pnext untouched.
+        auto already_chained = false;
+        for (auto node = static_cast<VkBaseInStructure const *>(request.pnext);
+             node != nullptr; node = node->pNext) {
+            if (node->sType == VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT) {
+                already_chained = true;
+                break;
+            }
+        }
+        if (!already_chained) {
+            VkFrameBoundaryEXT local_boundary{};
+            local_boundary.sType = VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT;
+            local_boundary.pNext = request.pnext;
+            local_boundary.flags = request.boundary->flags;
+            local_boundary.frameID = request.boundary->frame_id;
+            local_boundary.imageCount = 0u;
+            local_boundary.pImages = nullptr;
+            local_boundary.bufferCount = 0u;
+            local_boundary.pBuffers = nullptr;
+            if (request.boundary->label != nullptr) {
+                size_t length = 0u;
+                while (request.boundary->label[length] != '\0') { ++length; }
+                local_boundary.tagName = 0u;
+                local_boundary.tagSize = length;
+                local_boundary.pTag = request.boundary->label;
+            }
+            legacy_info.pNext = &local_boundary;
+            VK_CHECK_RESULT(vkQueueSubmit(
+                queue, legacy_count, legacy_count == 0u ? nullptr : &legacy_info,
+                request.fence));
+            return QueueSubmitVariant::kLegacy;
+        }
+    }
+#endif
     VK_CHECK_RESULT(vkQueueSubmit(
         queue, legacy_count, legacy_count == 0u ? nullptr : &legacy_info,
         request.fence));
     return QueueSubmitVariant::kLegacy;
 }
-
 }// namespace lc::vk::detail

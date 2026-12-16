@@ -29,7 +29,12 @@ namespace vk_extension_registry_test_detail {
 using luisa::compute::VulkanDeviceConfigExt;
 
 // Requests every optional extension.
-class AllEnabledConfig final : public VulkanDeviceConfigExt {};
+class AllEnabledConfig final : public VulkanDeviceConfigExt {
+public:
+    // Frame boundary is opt-in by default (profiling plan A3); this config
+    // still asks for every optional extension including it.
+    [[nodiscard]] bool enable_frame_boundary() const noexcept override { return true; }
+};
 
 // Refuses every optional extension.
 class AllDisabledConfig final : public VulkanDeviceConfigExt {
@@ -66,6 +71,7 @@ public:
     LC_TEST_DISABLE(enable_shader_constant_data)
     LC_TEST_DISABLE(enable_shader_abort)
     LC_TEST_DISABLE(enable_shader_expect_assume)
+    LC_TEST_DISABLE(enable_frame_boundary)
     LC_TEST_DISABLE(enable_ray_tracing_invocation_reorder)
     LC_TEST_DISABLE(enable_opacity_micromap)
     LC_TEST_DISABLE(enable_custom_resolve)
@@ -218,6 +224,41 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "vk_optional_extension_frame_boundary_descriptor"_test = [] {
+        expect(luisa::string_view{optional_extension_name(OptionalExtension::FRAME_BOUNDARY)} ==
+               "VK_EXT_frame_boundary");
+        expect(optional_extension_from_name("VK_EXT_frame_boundary") ==
+               OptionalExtension::FRAME_BOUNDARY);
+        auto supported = names({"VK_EXT_frame_boundary"});
+        AllEnabledConfig config;
+        OptionalExtensionRegistry registry;
+        select_names(registry, supported, config, false);
+        auto probe = find_feature(
+            registry.feature_query_chain(),
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT);
+        expect(probe != nullptr)
+            << "a requested, supported frame-boundary extension must be probed";
+        expect(!registry.enabled(OptionalExtension::FRAME_BOUNDARY))
+            << "the probe starts with the feature bit clear";
+        static_cast<VkPhysicalDeviceFrameBoundaryFeaturesEXT *>(probe)->frameBoundary = VK_TRUE;
+        registry.resolve();
+        expect(registry.enabled(OptionalExtension::FRAME_BOUNDARY));
+        auto chain = registry.device_feature_chain(nullptr);
+        expect(find_feature(chain,
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT) == probe);
+        // Default config keeps the extension off and never probes it.
+        SelectiveConfig default_config;
+        OptionalExtensionRegistry off;
+        select_names(off, supported, default_config, false);
+        expect(!off.requested(OptionalExtension::FRAME_BOUNDARY))
+            << "frame boundary is opt-in by default";
+        expect(off.feature_query_chain() == nullptr);
+        // Unsupported device: disabled, request path unchanged.
+        OptionalExtensionRegistry unsupported;
+        select_names(unsupported, {}, config, false);
+        expect(!unsupported.supported(OptionalExtension::FRAME_BOUNDARY));
+        expect(!unsupported.enabled(OptionalExtension::FRAME_BOUNDARY));
+    };
     "vk_optional_extension_no_support_enables_nothing"_test = [] {
         AllEnabledConfig config;
         OptionalExtensionRegistry registry;

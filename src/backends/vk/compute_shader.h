@@ -59,9 +59,9 @@ public:
         uint3 block_size,
         vstd::span<shader_abi::Property const> binds,
         vstd::vector<SavedArgument> &&saved_args,
-vstd::span<uint const> spv_code,
-          vstd::vector<Argument> &&captured,
-          bool use_tex2d_bindless,
+        vstd::span<uint const> spv_code,
+        vstd::vector<Argument> &&captured,
+        bool use_tex2d_bindless,
         bool use_tex3d_bindless,
         bool use_buffer_bindless,
         vstd::vector<std::pair<luisa::string, luisa::compute::Type const *>> &&printers,
@@ -69,15 +69,16 @@ vstd::span<uint const> spv_code,
         uint validation_count = 0,
         luisa::optional<uint8_t> required_subgroup_size = luisa::nullopt,
         uint32_t push_constant_size = 32u,
-detail::ShaderCodegenDialect codegen_dialect =
-              detail::ShaderCodegenDialect::HLSL_SPIRV,
-            bool enable_driver_optimization = true,
-            // Plan P2.3: internal kernels keep the classic set-0 path (they
-            // allocate and bind their own set outside the command encoder).
-            bool allow_push_descriptors = true,
-            // Cost-model Tier-2: request executable statistics capture for this
-            // pipeline only (never part of cache identity).
-            bool capture_pipeline_stats = false);
+        detail::ShaderCodegenDialect codegen_dialect =
+            detail::ShaderCodegenDialect::HLSL_SPIRV,
+        bool enable_driver_optimization = true,
+        // Plan P2.3: internal kernels keep the classic set-0 path (they
+        // allocate and bind their own set outside the command encoder).
+        bool allow_push_descriptors = true,
+        // Cost-model Tier-2: request executable statistics capture for this
+        // pipeline only (never part of cache identity).
+        bool capture_pipeline_stats = false,
+        vstd::string_view label = {});
     ~ComputeShader();
 #ifndef LC_NO_HLSL_BUILTIN
     // Legacy HLSL-to-SPIR-V compile route (compatibility builds only).
@@ -106,10 +107,11 @@ detail::ShaderCodegenDialect codegen_dialect =
         uint32_t push_constant_size = 32u,
         detail::ShaderCodegenDialect codegen_dialect =
             detail::ShaderCodegenDialect::HLSL_SPIRV,
-          bool enable_driver_optimization = true,
-          vstd::string_view dump_name_override = {},
-          bool bypass_cache_read = false,
-          lc::cost::KernelStatsReport *stats_out = nullptr);
+        bool enable_driver_optimization = true,
+        vstd::string_view dump_name_override = {},
+        bool bypass_cache_read = false,
+        lc::cost::KernelStatsReport *stats_out = nullptr,
+        vstd::function<void(vstd::span<const uint32_t>, double)> spirv_observer = {});
 #endif
 };
 }// namespace lc::vk

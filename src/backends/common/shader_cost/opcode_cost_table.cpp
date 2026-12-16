@@ -233,6 +233,12 @@ void finalize_stage_cost_model(StageCostReport &stage,
                 m.dynamic_conditional_branches * weights.mem_branch;
     stage.alu.dynamic_mem_cycles = mem;
     stage.alu.dynamic_sync_cycles = sync;
+    // One execution of the kernel cannot cost less than its static
+    // instruction stream; branch-frequency weighting can undercount a
+    // single predicated arm on NVRTC PTX, so keep the invariant explicit.
+    if (stage.alu.dynamic_alu_cycles < stage.alu.static_alu_cycles) {
+        stage.alu.dynamic_alu_cycles = stage.alu.static_alu_cycles;
+    }
     auto alu = stage.alu.dynamic_alu_cycles;
     auto total = alu + mem + sync;
     stage.alu.estimated_total_cycles = total;

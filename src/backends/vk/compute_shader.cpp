@@ -48,10 +48,11 @@ ComputeShader::ComputeShader(
     luisa::optional<uint8_t> required_subgroup_size,
     uint32_t push_constant_size,
     detail::ShaderCodegenDialect codegen_dialect,
-  bool enable_driver_optimization,
-        bool allow_push_descriptors,
-        bool capture_pipeline_stats)
-      : Shader{device, ShaderTag::kComputeShader, std::move(captured), std::move(saved_args), binds, use_tex2d_bindless, use_tex3d_bindless, use_buffer_bindless, std::move(printers), constant_ubo_data, validation_count, push_constant_size, codegen_dialect, allow_push_descriptors},
+    bool enable_driver_optimization,
+    bool allow_push_descriptors,
+    bool capture_pipeline_stats,
+    vstd::string_view label)
+    : Shader{device, ShaderTag::kComputeShader, std::move(captured), std::move(saved_args), binds, use_tex2d_bindless, use_tex3d_bindless, use_buffer_bindless, std::move(printers), constant_ubo_data, validation_count, push_constant_size, codegen_dialect, allow_push_descriptors, label},
       _block_size(block_size),
       _pipeline_create_flags{
           pipeline_create_flags(enable_driver_optimization)},
@@ -91,6 +92,11 @@ ComputeShader::ComputeShader(
     auto dispose_module = vstd::scope_exit([&] {
         vkDestroyShaderModule(device->logic_device(), shader_module, Device::alloc_callbacks());
     });
+    if (!_label.empty()) {
+        device->set_debug_object_name(
+            VK_OBJECT_TYPE_SHADER_MODULE,
+            reinterpret_cast<uint64_t>(shader_module), _label);
+    }
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_subgroup_size_info{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
     void *stage_next = nullptr;
@@ -142,6 +148,11 @@ ComputeShader::ComputeShader(
             phase_clock.toc());
     }
     _pipeline_ref = PipelineRef::create(device->logic_device(), pipeline, Device::alloc_callbacks());
+    if (!_label.empty()) {
+        device->set_debug_object_name(
+            VK_OBJECT_TYPE_PIPELINE,
+            reinterpret_cast<uint64_t>(pipeline), _label);
+    }
 }
 ComputeShader::~ComputeShader() {
     if (_pipeline_ref) {
@@ -167,11 +178,12 @@ ComputeShader *ComputeShader::compile(
     luisa::optional<uint8_t> required_subgroup_size,
     bool requires_sampler_anisotropy,
     uint32_t push_constant_size,
-      detail::ShaderCodegenDialect codegen_dialect,
-      bool enable_driver_optimization,
-      vstd::string_view dump_name_override,
-      bool bypass_cache_read,
-      lc::cost::KernelStatsReport *stats_out) {
+    detail::ShaderCodegenDialect codegen_dialect,
+    bool enable_driver_optimization,
+    vstd::string_view dump_name_override,
+    bool bypass_cache_read,
+    lc::cost::KernelStatsReport *stats_out,
+    vstd::function<void(vstd::span<const uint32_t>, double)> spirv_observer) {
 
     auto required_spirv_features =
         device->enabled_spirv_artifact_features();
@@ -209,7 +221,8 @@ ComputeShader *ComputeShader::compile(
                .required_subgroup_size = required_subgroup_size},
               std::move(bindings), file_name, serde_type, bin_io,
               push_constant_size,
-              enable_driver_optimization);
+              enable_driver_optimization,
+              dump_name_override.empty() ? vstd::string_view{file_name.data(), file_name.size()} : dump_name_override);
       }
     // cache invalid, need compile
     bool write_cache = !file_name.empty();
@@ -297,6 +310,9 @@ ComputeShader *ComputeShader::compile(
                 }
                 auto spirv_span = luisa::span<const uint>{
                     spirv_words.data(), spirv_words.size()};
+                if (spirv_observer) {
+                    spirv_observer(vstd::span<const uint32_t>{spirv_words.data(), spirv_words.size()}, dxc_clock.toc());
+                }
                 if (!dump_name.empty()) {
                     auto spv_file_name = luisa::format("spv_output_{}.spv", dump_name);
                     auto f = fopen(spv_file_name.c_str(), "wb");
@@ -346,33 +362,35 @@ ComputeShader *ComputeShader::compile(
                       codegen_dialect,
                       enable_driver_optimization,
                       /*allow_push_descriptors=*/true,
-                      /*capture_pipeline_stats=*/stats_out != nullptr);
-                if (write_cache) {
-                    std::lock_guard cache_lock{device->shader_cache_mutex()};
-                    ShaderSerializer::serialize_bytecode(
-                        shader->binds(),
-                        shader->saved_arguments(),
-                        md5,
-                        str.typeMD5,
-                        block_size,
-                        file_name,
-                        spirv_span,
-                        serde_type,
-                        bin_io,
-                        str.useTex2DBindless,
-                        str.useTex3DBindless,
-                        str.useBufferBindless,
-                        shader->printers(),
-                        validation_count,
-                        {},
-                        required_subgroup_size,
-                        artifact_requirements,
-                        codegen_dialect);
-                    // No per-shader PSO artifact (plan P1.3): the pipeline was
-                    // created into the one device cache, which is persisted once
-                    // at device teardown. Writing a per-shader blob here would
-                    // put one file per compiled kernel in the cache directory for
-                    // no reuse benefit.
+                      /*capture_pipeline_stats=*/stats_out != nullptr,
+                      dump_name_override.empty() ? vstd::string_view{file_name} :
+                                                   dump_name_override);
+                  if (write_cache) {
+                      std::lock_guard cache_lock{device->shader_cache_mutex()};
+                      ShaderSerializer::serialize_bytecode(
+                          shader->binds(),
+                          shader->saved_arguments(),
+                          md5,
+                          str.typeMD5,
+                          block_size,
+                          file_name,
+                          spirv_span,
+                          serde_type,
+                          bin_io,
+                          str.useTex2DBindless,
+                          str.useTex3DBindless,
+                          str.useBufferBindless,
+                          shader->printers(),
+                          validation_count,
+                          {},
+                          required_subgroup_size,
+                          artifact_requirements,
+                          codegen_dialect);
+                      // No per-shader PSO artifact (plan P1.3): the pipeline was
+                      // created into the one device cache, which is persisted once
+                      // at device teardown. Writing a per-shader blob here would
+                      // put one file per compiled kernel in the cache directory for
+                      // no reuse benefit.
                 }
                 return shader;
             },

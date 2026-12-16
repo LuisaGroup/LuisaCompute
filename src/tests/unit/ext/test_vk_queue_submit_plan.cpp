@@ -438,6 +438,87 @@ void test_stage_mask_widening_is_exact() {
     expect(stage_mask2_from_legacy(0u) == 0u);
 }
 
+void test_frame_boundary_request_conversion() {
+    using lc::vk::detail::QueueFrameBoundary;
+    QueueFrameBoundary boundary{};
+    boundary.frame_id = 42u;
+    boundary.flags = VK_FRAME_BOUNDARY_FRAME_END_BIT_EXT;
+    boundary.label = "luisa boundary";
+    QueueSubmitRequest request{};
+    request.boundary = &boundary;
+    Submit2Plan plan;
+    expect(convert_submit2(request, plan) == Submit2ConversionStatus::kOk)
+        << "a boundary-only request must convert";
+    expect(plan.has_frame_boundary)
+        << "the plan must carry the boundary";
+    expect(plan.submit_info2.pNext == &plan.frame_boundary)
+        << "the boundary must be chained on the converted submission";
+    auto *chained = static_cast<VkBaseInStructure const *>(plan.submit_info2.pNext);
+    expect(chained != nullptr &&
+           chained->sType == VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT);
+    expect(plan.frame_boundary.frameID == 42u);
+    expect(plan.frame_boundary.flags == VK_FRAME_BOUNDARY_FRAME_END_BIT_EXT);
+    expect(plan.frame_boundary.tagSize == 14u)
+        << "the optional label is carried as the boundary tag";
+    expect(plan.submit_count() == 1u)
+        << "a boundary-only submission still needs one submission";
+    expect(legacy_submit_count(request) == 1u)
+        << "the legacy path must also submit a boundary-only request";
+}
+
+void test_frame_boundary_and_timeline_coexist() {
+    using lc::vk::detail::QueueFrameBoundary;
+    std::array<uint64_t, 1> signal_values{9u};
+    std::array<VkSemaphore, 1> signal_semaphores{fake_semaphore(kSignalASlot)};
+    std::array<VkCommandBuffer, 1> command_buffers{fake_command_buffer(kCommandBufferASlot)};
+    VkTimelineSemaphoreSubmitInfo timeline_info{};
+    timeline_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    timeline_info.waitSemaphoreValueCount = 0u;
+    timeline_info.signalSemaphoreValueCount = 1u;
+    timeline_info.pSignalSemaphoreValues = signal_values.data();
+    VkFrameBoundaryEXT chained_boundary{};
+    chained_boundary.sType = VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT;
+    chained_boundary.pNext = nullptr;
+    chained_boundary.flags = VK_FRAME_BOUNDARY_FRAME_END_BIT_EXT;
+    chained_boundary.frameID = 7u;
+    timeline_info.pNext = &chained_boundary;
+    QueueSubmitRequest request{};
+    request.command_buffers = command_buffers.data();
+    request.command_buffer_count = 1u;
+    request.signal_semaphores = signal_semaphores.data();
+    request.signal_count = 1u;
+    request.pnext = &timeline_info;
+    Submit2Plan plan;
+    expect(convert_submit2(request, plan) == Submit2ConversionStatus::kOk)
+        << "timeline + frame boundary must convert together";
+    expect(plan.signals.size() == 1u && plan.signals[0].value == 9u)
+        << "the timeline values still move into the semaphore infos";
+    expect(plan.has_frame_boundary &&
+           plan.submit_info2.pNext == &plan.frame_boundary)
+        << "the boundary survives as the only SubmitInfo2 pNext node";
+    expect(plan.frame_boundary.pNext == nullptr)
+        << "the consumed timeline node must not be reachable from the boundary";
+    expect(plan.frame_boundary.frameID == 7u);
+    // A frame boundary already in pNext plus a convenience boundary is
+    // contradictory and must fail closed.
+    QueueFrameBoundary extra{};
+    extra.frame_id = 8u;
+    request.boundary = &extra;
+    Submit2Plan conflicting;
+    expect(convert_submit2(request, conflicting) ==
+           Submit2ConversionStatus::kInvalidRequest)
+        << "two frame boundaries in one submission must be rejected";
+    // A request with a standalone boundary field and a timeline chain carries
+    // both nodes into the converted submission.
+    request.pnext = &timeline_info;
+    timeline_info.pNext = nullptr;
+    request.boundary = &extra;
+    Submit2Plan combined;
+    expect(convert_submit2(request, combined) == Submit2ConversionStatus::kOk);
+    expect(combined.has_frame_boundary && combined.frame_boundary.frameID == 8u);
+    expect(combined.submit_info2.pNext == &combined.frame_boundary);
+}
+
 }// namespace
 
 namespace {
@@ -451,6 +532,8 @@ void register_tests() {
     "vk_submit2_invalid_requests_are_rejected"_test = [] { test_invalid_requests(); };
     "vk_submit2_legacy_reproduction"_test = [] { test_legacy_reproduction(); };
     "vk_submit2_stage_mask_widening_is_exact"_test = [] { test_stage_mask_widening_is_exact(); };
+    "vk_submit2_frame_boundary_request_conversion"_test = [] { test_frame_boundary_request_conversion(); };
+    "vk_submit2_frame_boundary_and_timeline_coexist"_test = [] { test_frame_boundary_and_timeline_coexist(); };
 }
 
 }// namespace

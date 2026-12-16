@@ -8,6 +8,7 @@
 #include "log.h"
 #include <algorithm>
 #include <cstdlib>
+#include <optional>
 namespace lc::vk {
 namespace {
 // Phase 3B (opt C): how long `Event::sync` polls before it blocks on the counter.
@@ -159,6 +160,13 @@ void Event::_signal(Stream &stream, uint64_t value, VkCommandBuffer *cmdbuffer) 
     request.signal_count = 1u;
     request.fence = VK_NULL_HANDLE;
     request.pnext = &timelineInfo1;
+    std::optional<detail::QueueFrameBoundary> frame_boundary;
+    if (cmdbuffer != nullptr && device()->frame_boundary_enabled()) [[unlikely]] {
+        frame_boundary.emplace();
+        if (device()->consume_pending_frame_boundary(frame_boundary->frame_id)) {
+            request.boundary = &*frame_boundary;
+        }
+    }
     {
         std::lock_guard queue_lock{stream.queue_mtx()};
         auto config_ext = device()->config_ext();
@@ -355,6 +363,13 @@ void Event::_signal_batch(
     request.signal_count = static_cast<uint32_t>(sig_sems.size());
     request.fence = wait_fence;
     request.pnext = &timeline_info;
+    std::optional<detail::QueueFrameBoundary> frame_boundary;
+    if (cmdbuffer != nullptr && device()->frame_boundary_enabled()) [[unlikely]] {
+        frame_boundary.emplace();
+        if (device()->consume_pending_frame_boundary(frame_boundary->frame_id)) {
+            request.boundary = &*frame_boundary;
+        }
+    }
     {
         std::lock_guard queue_lock{stream.queue_mtx()};
         auto variant = detail::queue_submit(

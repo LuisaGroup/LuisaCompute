@@ -12,6 +12,9 @@
 #include "fallback_rtx_hlsl_codegen.h"
 #endif
 #include "../common/env_flag.h"
+#include "../common/profile_markers.h"
+#include "../common/shader_artifact_manifest.h"
+#include "queue_submit_plan.h"
 #include <luisa/ast/op.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
@@ -55,6 +58,8 @@
 #include "upload_buffer.h"
 #include "indirect_buffer.h"
 #include "stream.h"
+#include "vk_debug_capture.h"
+#include "vk_debug_utils.h"
 #include "event.h"
 #include "submit_profile.h"
 #include "texture.h"
@@ -520,6 +525,7 @@ static std::mutex dispatch_lifetime_mtx;
 static uint32_t live_device_count{};
 static bool vk_instance_surface_enabled{};
 static bool vk_instance_validation_enabled{};
+static bool vk_instance_debug_utils_enabled{};
 static vstd::unordered_set<luisa::string> vk_instance_extra_exts;
 // Instance extensions the backend enabled itself (surface/platform +
 // VK_KHR_get_surface_capabilities2 + VK_KHR_surface_maintenance1). Vulkan
@@ -680,7 +686,10 @@ vstd::unordered_set<luisa::string> supported_exts(VkPhysicalDevice physical_devi
 }
 void create_instance(bool enable_validation, bool &enable_surface, VkInstance &instance, luisa::filesystem::path const &custom_path, luisa::string_view lib_name, luisa::span<luisa::string const> extra_exts) {
     vks::VulkanDevice::init_volk(custom_path, lib_name);
+    bool created = false;
+    bool debug_utils_supported = false;
     if (!instance) {
+        created = true;
         vstd::vector<const char *> instance_exts;
         instance_exts.reserve(8);
         vstd::unordered_set<vstd::string> supported_instance_exts;
@@ -807,12 +816,20 @@ void create_instance(bool enable_validation, bool &enable_surface, VkInstance &i
 #endif
         if (vk_device_detail_3::settings.validation) {
             emplace_instance_ext(VK_EXT_DEBUG_REPORT_EXTENSION_NAME);// SRS - Dependency when VK_EXT_DEBUG_MARKER is enabled
-            if (!emplace_instance_ext(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
-                LUISA_WARNING(
-                    "VK_EXT_debug_utils is unavailable; Vulkan validation "
-                    "messenger output is disabled.");
-                vk_device_detail_3::settings.validation = false;
-            }
+        }
+        // VK_EXT_debug_utils is enabled whenever the instance supports it so the
+        // backend can name resources and record dispatch labels without the
+        // validation layer. Validation keeps its messenger requirement.
+        debug_utils_supported = emplace_instance_ext(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        if (vk_device_detail_3::settings.validation && !debug_utils_supported) {
+            LUISA_WARNING(
+                "VK_EXT_debug_utils is unavailable; Vulkan validation "
+                "messenger output is disabled.");
+            vk_device_detail_3::settings.validation = false;
+        }
+        if (!vk_device_detail_3::settings.validation) {
+            // A disabled validation layer must not keep a leftover debug_utils
+            // messenger setup intended only for validation output.
         }
         {
             auto &recorded = vk_device_detail_3::vk_instance_enabled_extensions;
@@ -826,6 +843,10 @@ void create_instance(bool enable_validation, bool &enable_surface, VkInstance &i
         VK_CHECK_RESULT(vkCreateInstance(&instance_create_info, Device::alloc_callbacks(), &instance));
     }
     volkLoadInstance(instance);
+    if (created) {
+        vk_device_detail_3::vk_instance_debug_utils_enabled =
+            debug_utils_supported;
+    }
 }
 
 void load_or_create_process_instance(
@@ -1398,6 +1419,12 @@ Device::Device(Context &&ctx_arg, DeviceConfig const *configs)
     interop_enabled = false;
 #endif
     _init_device(ext_phy_device, ext_device, device_idx);
+    _debug_utils_enabled = !external_instance &&
+                           detail::vk_device_detail_3::vk_instance_debug_utils_enabled &&
+                           ::vkSetDebugUtilsObjectNameEXT != nullptr &&
+                           ::vkCmdBeginDebugUtilsLabelEXT != nullptr &&
+                           ::vkCmdEndDebugUtilsLabelEXT != nullptr &&
+                           ::vkCmdInsertDebugUtilsLabelEXT != nullptr;
     // One device-scoped VkPipelineCache for every DSL shader (plan P1.3). It is
     // created here, after `_init_device` produced the logical device and the
     // VkPipelineCacheHeaderVersionOne identity, and it is the only cache those
@@ -1519,6 +1546,18 @@ if (_config_ext) {
         },
         [](DeviceExtension *ext) {
             delete static_cast<VkAccelBuilder *>(ext);
+        });
+    _exts.try_emplace(
+#ifdef LUISA_USE_SYSTEM_STL
+        luisa::string{DebugCaptureExt::name},
+#else
+        DebugCaptureExt::name,
+#endif
+        [](Device *device) -> DeviceExtension * {
+            return new VkDebugCaptureExt(device);
+        },
+        [](DeviceExtension *ext) {
+            delete static_cast<VkDebugCaptureExt *>(ext);
         });
 
 #ifdef LUISA_VULKAN_ENABLE_CUDA_INTEROP
@@ -3233,6 +3272,7 @@ if (_optional_extensions.requested(
             VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     }
     _optional_extensions.resolve();
+    _frame_boundary_enabled = optional_extension_enabled(detail::OptionalExtension::FRAME_BOUNDARY);
     for (auto name : _optional_extensions.enabled_extension_names()) {
         enable_device_extension(name);
     }
@@ -5223,6 +5263,58 @@ uint64_t data[] = {
 }// namespace vk_device_detail_2
 #endif
 
+// Profiler-visible label of a DSL kernel: ShaderOption::name, else kernel.name(),
+// else `kernel_<hash16>` (same identity used by the shader caches).
+[[nodiscard]] luisa::string kernel_profiler_label(const ShaderOption &option,
+                                                  Function kernel) noexcept {
+    if (!option.name.empty()) { return luisa::string{option.name}; }
+    if (!kernel.name().empty()) { return luisa::string{kernel.name()}; }
+    return luisa::format("kernel_{:016x}", kernel.hash());
+}
+
+[[nodiscard]] const char *codegen_dialect_name(
+    detail::ShaderCodegenDialect dialect) noexcept {
+    switch (dialect) {
+        case detail::ShaderCodegenDialect::HLSL_SPIRV: return "hlsl_spirv";
+        case detail::ShaderCodegenDialect::XIR_SPIRV: return "xir_spirv";
+        case detail::ShaderCodegenDialect::LLVM_SPIRV: return "llvm_spirv";
+        case detail::ShaderCodegenDialect::VULKAN_BUILTIN: return "vulkan_builtin";
+    }
+    return "unknown";
+}
+
+// Emits one shader-artifact manifest record (profiling plan A5). Writes the
+// SPIR-V words into the manifest directory and links them to the DSL kernel.
+void record_vk_shader_manifest(const ShaderOption &option, Function kernel,
+                               luisa::string_view manifest_label,
+                               luisa::span<const uint32_t> spirv_words,
+                               const char *codegen_route,
+                               double compile_ms,
+                               luisa::string_view disassembly_path = {}) noexcept {
+    if (!luisa::compute::detail::shader_manifest_enabled() || spirv_words.empty()) {
+        return;
+    }
+    auto artifact_path = luisa::compute::detail::shader_manifest_write_bytes(
+        luisa::format("{}.spv", manifest_label),
+        luisa::span<const std::byte>{
+            reinterpret_cast<const std::byte *>(spirv_words.data()),
+            spirv_words.size() * sizeof(uint32_t)});
+    luisa::compute::detail::ShaderArtifactRecord record{};
+    record.backend = "vk";
+    record.ast_kernel_name = luisa::string{kernel.name()};
+    record.kernel_hash = luisa::format("{:016x}", kernel.hash());
+    record.shader_name = luisa::string{option.name};
+    record.symbol = luisa::string{manifest_label};
+    record.block_size = kernel.block_size();
+    record.codegen_route = codegen_route;
+    record.artifact_path = artifact_path;
+    record.artifact_format = "spv";
+    record.disassembly_path = luisa::string{disassembly_path};
+    record.stats_path = luisa::string{option.stats_file_path};
+    record.compile_ms = compile_ms;
+    luisa::compute::detail::shader_manifest_append(record);
+}
+
 ShaderCreationInfo Device::_create_shader_hlsl(
     const ShaderOption &option, Function kernel,
     bool requires_sampler_anisotropy,
@@ -5348,6 +5440,9 @@ ShaderCreationInfo Device::_create_shader_hlsl(
         return kShaderModel;
     }();
 
+    auto profiler_label = kernel_profiler_label(option, kernel);
+    const bool manifest_enabled =
+        luisa::compute::detail::shader_manifest_enabled();
     if (option.compile_only) {
         LUISA_ASSERT(!option.name.empty(),
                      "Vulkan compile-only shader requires a non-empty shader name.");
@@ -5359,19 +5454,23 @@ ShaderCreationInfo Device::_create_shader_hlsl(
                 fclose(file);
             }
         }
-        auto cache_result = ShaderSerializer::try_deser_compute(
-            this,
-            {.shader_md5 = check_md5,
-             .type_md5 = code.typeMD5,
-             .codegen_dialect =
-                 detail::ShaderCodegenDialect::HLSL_SPIRV,
-             .required_subgroup_size = required_subgroup_size},
-            shader_abi::binding_to_arg(kernel.bound_arguments()),
-            option.name,
-            SerdeType::kByteCode,
-            _binary_io,
-            push_constant_size,
-            option.enable_driver_optimization);
+        ShaderSerializer::DeserResult cache_result{};
+        if (!manifest_enabled) {
+            cache_result = ShaderSerializer::try_deser_compute(
+                this,
+                {.shader_md5 = check_md5,
+                 .type_md5 = code.typeMD5,
+                 .codegen_dialect =
+                     detail::ShaderCodegenDialect::HLSL_SPIRV,
+                 .required_subgroup_size = required_subgroup_size},
+                shader_abi::binding_to_arg(kernel.bound_arguments()),
+                option.name,
+                SerdeType::kByteCode,
+                _binary_io,
+                push_constant_size,
+                option.enable_driver_optimization,
+                vstd::string_view{profiler_label.data(), profiler_label.size()});
+        }
         if (cache_result.shader) {
             delete static_cast<ComputeShader *>(cache_result.shader);
             if (!collect_stats) {
@@ -5380,6 +5479,7 @@ ShaderCreationInfo Device::_create_shader_hlsl(
                 return info;
             }
         }
+        Clock manifest_dxc_clock;
         auto comp_result = compile_hlsl_compute_to_spirv(
             Device::compiler(),
             code.result.view(),
@@ -5399,6 +5499,14 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             return info;
         }
         auto &buffer = comp_result.get<0>();
+        if (manifest_enabled) {
+            record_vk_shader_manifest(
+                option, kernel, profiler_label,
+                luisa::span<const uint32_t>{
+                    reinterpret_cast<const uint32_t *>(buffer->GetBufferPointer()),
+                    buffer->GetBufferSize() / sizeof(uint32_t)},
+                "hlsl_spirv", manifest_dxc_clock.toc());
+        }
         {
             auto saved_args = ShaderSerializer::serialize_saved_args(kernel);
             std::lock_guard cache_lock{_shader_cache_mtx};
@@ -5446,7 +5554,7 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             }
         }
         auto validation_count = code.validation_count;
-        auto dump_name_view = !option.name.empty() ? vstd::string_view{option.name} : vstd::string_view{kernel.name()};
+        auto dump_name_view = vstd::string_view{profiler_label.data(), profiler_label.size()};
         lc::cost::KernelStatsReport stats_report;
         if (collect_stats) {
             stats_report.kernel_name = kernel.name();
@@ -5461,6 +5569,14 @@ ShaderCreationInfo Device::_create_shader_hlsl(
                 stats_report.profile = lc::cost::profile_from_pci_vendor_device(
                     props.vendorID, props.deviceID, props.deviceName);
             }
+        }
+        vstd::function<void(vstd::span<const uint32_t>, double)> manifest_observer;
+        if (manifest_enabled) {
+            manifest_observer = [&option, kernel, label = luisa::string{profiler_label}](
+                                    vstd::span<const uint32_t> words, double compile_ms) {
+                record_vk_shader_manifest(
+                    option, kernel, label, words, "hlsl_spirv", compile_ms);
+            };
         }
         auto shader = ComputeShader::compile(
             _binary_io,
@@ -5483,8 +5599,9 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             detail::ShaderCodegenDialect::HLSL_SPIRV,
             option.enable_driver_optimization,
             dump_name_view,
-            /*bypass_cache_read=*/collect_stats,
-            collect_stats ? &stats_report : nullptr);
+            /*bypass_cache_read=*/collect_stats || manifest_enabled,
+            collect_stats ? &stats_report : nullptr,
+            std::move(manifest_observer));
         if (collect_stats && shader != nullptr &&
             !stats_report.stages.empty()) {
             cost_detail::query_vk_pipeline_executable_stats(
@@ -5693,16 +5810,19 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         LUISA_ERROR("Vulkan compile-only shader requires a non-empty shader name.");
     }
     luisa::string shader_name = uses_user_path ? option.name : luisa::format("{}.spv", shader_md5.to_string(false));
+    double codegen_ms = 0.0;
+    luisa::string native_disassembly_path;
     auto compile_native_spirv = [&] {
         Clock codegen_clock;
-          auto result =
-              lc::spirv::SpirvCodegenEntry::compile_spirv(
-                  kernel, option, target_features,
-                  /*write_stats_file=*/!collect_stats);
+        auto result =
+            lc::spirv::SpirvCodegenEntry::compile_spirv(
+                kernel, option, target_features,
+                /*write_stats_file=*/!collect_stats);
+        codegen_ms = codegen_clock.toc();
         if (profile) {
             LUISA_INFO(
                 "Vulkan native AST-to-SPIR-V total: {:.3f} ms",
-                codegen_clock.toc());
+                codegen_ms);
         }
         return result;
     };
@@ -5778,6 +5898,12 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
             if (file) {
                 file << "; === KERNEL: " << kernel.name() << " hash=" << kernel.hash() << " ===\n";
                 spv::Disassemble(file, spv_result->spv_bin);
+                file.close();
+                if (file) {
+                    native_disassembly_path =
+                        luisa::compute::detail::dump_detail::describe_path(
+                            luisa::filesystem::path{filename});
+                }
             }
             LUISA_VERBOSE("SPIRV printed to {}.", filename);
         }
@@ -5825,6 +5951,8 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         prepared.push_constant_size = 32u;
         prepared.codegen_dialect = detail::ShaderCodegenDialect::XIR_SPIRV;
         prepared.enable_driver_optimization = option.enable_driver_optimization;
+        prepared.disassembly_path = std::move(native_disassembly_path);
+        prepared.compile_ms = codegen_ms;
         prepared.reported_block_size = kernel.block_size();
         if (collect_stats && spv_result->cost_report.has_value()) {
             prepared.cost_report = std::move(*spv_result->cost_report);
@@ -5868,6 +5996,7 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
 ShaderCreationInfo Device::_create_shader_serial(
     const ShaderOption &option, Function kernel,
     bool requires_sampler_anisotropy, bool requires_fallback_rtx_traversal) noexcept {
+    auto profiler_label = kernel_profiler_label(option, kernel);
 #ifdef LUISA_AST_LLVM_TO_SPIRV
     ShaderCreationInfo info;
     // === AST LLVM to SPIR-V codegen path ===
@@ -5886,7 +6015,10 @@ ShaderCreationInfo Device::_create_shader_serial(
             "is not enabled on this device.",
             kernel.name());
     }
+    Clock llvm_codegen_clock;
     auto llvm_result = lc::llvm_codegen::compile_spirv(kernel, option);
+    auto llvm_compile_ms = llvm_codegen_clock.toc();
+    luisa::string llvm_disassembly_path;
     for (size_t i = 0; i < llvm_result.properties.size(); ++i) {
         auto &p = llvm_result.properties[i];
         LUISA_VERBOSE("  LLVM prop[{}]: type={}, space={}, reg={}, array_size={}",
@@ -5904,9 +6036,19 @@ ShaderCreationInfo Device::_create_shader_serial(
             file << "; === LLVM KERNEL: " << kernel.name()
                  << " hash=" << kernel.hash() << " ===\n";
             spv::Disassemble(file, std::vector<uint32_t>{llvm_result.spv_bin.begin(), llvm_result.spv_bin.end()});
+            file.close();
+            if (file) {
+                llvm_disassembly_path =
+                    luisa::compute::detail::dump_detail::describe_path(
+                        luisa::filesystem::path{filename});
+            }
         }
         LUISA_VERBOSE("SPIRV-LLVM printed to {}.", filename);
     }
+    record_vk_shader_manifest(
+        option, kernel, profiler_label,
+        luisa::span<const uint32_t>{llvm_result.spv_bin.data(), llvm_result.spv_bin.size()},
+        "llvm_spirv", llvm_compile_ms, llvm_disassembly_path);
     if (option.compile_only) {
         LUISA_DEBUG_ASSERT(!option.name.empty(),
                            "A compile-only shader needs an explicit name.");
@@ -5964,7 +6106,8 @@ ShaderCreationInfo Device::_create_shader_serial(
               detail::ShaderCodegenDialect::LLVM_SPIRV,
               option.enable_driver_optimization,
               /*allow_push_descriptors=*/true,
-              /*capture_pipeline_stats=*/collect_stats);
+              /*capture_pipeline_stats=*/collect_stats,
+              vstd::string_view{profiler_label.data(), profiler_label.size()});
           if (collect_stats) {
               static_cast<void>(cost_detail::write_serial_spirv_cost_report(
                   kernel, option,
@@ -6020,6 +6163,12 @@ ShaderCreationInfo Device::_publish_compute_shader(
             prepared.artifact_type, _binary_io,
             prepared.artifact_name, prepared.artifact_bytes);
     }
+    auto profiler_label = kernel_profiler_label(option, kernel);
+    record_vk_shader_manifest(
+        option, kernel, profiler_label,
+        luisa::span<const uint32_t>{prepared.spirv.data(), prepared.spirv.size()},
+        codegen_dialect_name(prepared.codegen_dialect),
+        prepared.compile_ms, prepared.disassembly_path);
     if (!prepared.construct_shader) {
         if (prepared.cost_report.has_value()) {
             static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
@@ -6052,7 +6201,8 @@ ShaderCreationInfo Device::_publish_compute_shader(
         prepared.codegen_dialect,
         prepared.enable_driver_optimization,
         /*allow_push_descriptors=*/true,
-        /*capture_pipeline_stats=*/collect_stats);
+        /*capture_pipeline_stats=*/collect_stats,
+        vstd::string_view{profiler_label.data(), profiler_label.size()});
     if (profile) {
         LUISA_INFO(
             "Vulkan native ComputeShader construction: {:.3f} ms",
@@ -6140,6 +6290,71 @@ void Device::wait_event(uint64_t handle, uint64_t stream_handle, uint64_t fence_
 void Device::synchronize_event(uint64_t handle, uint64_t fence_value) noexcept {
     reinterpret_cast<Event *>(handle)->sync(fence_value);
 }
+bool Device::request_frame_boundary(uint64_t frame_id) noexcept {
+    if (!frame_boundary_enabled()) { return false; }
+    _frame_boundary_frame_id.store(frame_id, std::memory_order_relaxed);
+    _frame_boundary_pending.store(true, std::memory_order_release);
+    return true;
+}
+bool Device::consume_pending_frame_boundary(uint64_t &frame_id) noexcept {
+    if (!_frame_boundary_pending.load(std::memory_order_acquire)) [[likely]] {
+        return false;
+    }
+    if (!_frame_boundary_pending.exchange(false, std::memory_order_acq_rel)) {
+        return false;
+    }
+    frame_id = _frame_boundary_frame_id.load(std::memory_order_relaxed);
+    return true;
+}
+bool Device::submit_frame_boundary_submission(uint64_t frame_id) noexcept {
+    if (!frame_boundary_enabled()) { return false; }
+    detail::QueueFrameBoundary boundary{};
+    boundary.frame_id = frame_id;
+    boundary.flags = VK_FRAME_BOUNDARY_FRAME_END_BIT_EXT;
+    boundary.label = "luisa frame boundary";
+    detail::QueueSubmitRequest request{};
+    request.boundary = &boundary;
+    _compute_queue_mtx.lock();
+    static_cast<void>(detail::queue_submit(_compute_queue, this, request));
+    _compute_queue_mtx.unlock();
+    return true;
+}
+void Device::set_capture_marker_label(luisa::string_view label) noexcept {
+    std::scoped_lock lock{_capture_label_mutex};
+    if (label.empty()) {
+        _capture_label.clear();
+        _capture_label_active.store(false, std::memory_order_release);
+    } else {
+        _capture_label.assign(label.data(), label.size());
+        _capture_label_active.store(true, std::memory_order_release);
+    }
+}
+luisa::string Device::capture_marker_label() const noexcept {
+    if (!_capture_label_active.load(std::memory_order_acquire)) {
+        return {};
+    }
+    std::scoped_lock lock{_capture_label_mutex};
+    return _capture_label;
+}
+void Device::set_debug_object_name(VkObjectType type, uint64_t handle,
+                                   luisa::string_view name) const noexcept {
+    if (!profile_markers_enabled() || handle == 0u || name.empty()) { return; }
+    detail::record_debug_object_name(logic_device(), type, handle, name);
+}
+void Device::begin_debug_label(VkCommandBuffer cmd, luisa::string_view label,
+                               const float color[4]) const noexcept {
+    if (!profile_markers_enabled() || cmd == VK_NULL_HANDLE || label.empty()) { return; }
+    detail::record_debug_label_begin(cmd, label, color);
+}
+void Device::end_debug_label(VkCommandBuffer cmd) const noexcept {
+    if (!profile_markers_enabled() || cmd == VK_NULL_HANDLE) { return; }
+    detail::record_debug_label_end(cmd);
+}
+void Device::insert_debug_label(VkCommandBuffer cmd, luisa::string_view label,
+                                const float color[4]) const noexcept {
+    if (!profile_markers_enabled() || cmd == VK_NULL_HANDLE || label.empty()) { return; }
+    detail::record_debug_label_insert(cmd, label, color);
+}
 void Device::set_name(luisa::compute::Resource::Tag resource_tag, uint64_t resource_handle, luisa::string_view name) noexcept {
     if (_gpu_timeline && resource_handle != invalid_resource_handle && !name.empty()) {
         const char *kind = "resource";
@@ -6152,6 +6367,35 @@ void Device::set_name(luisa::compute::Resource::Tag resource_tag, uint64_t resou
             default: break;
         }
         _gpu_timeline->add_label(kind, resource_handle, name);
+    }
+    if (profile_markers_enabled() && resource_handle != 0u && !name.empty()) {
+        using Tag = luisa::compute::Resource::Tag;
+        switch (resource_tag) {
+            case Tag::BUFFER: {
+                auto buffer = reinterpret_cast<Buffer const *>(resource_handle);
+                set_debug_object_name(VK_OBJECT_TYPE_BUFFER,
+                                      reinterpret_cast<uint64_t>(buffer->vk_buffer()),
+                                      name);
+            } break;
+            case Tag::TEXTURE:
+            case Tag::DEPTH_BUFFER: {
+                auto texture = reinterpret_cast<Texture const *>(resource_handle);
+                set_debug_object_name(VK_OBJECT_TYPE_IMAGE,
+                                      reinterpret_cast<uint64_t>(texture->vk_image()),
+                                      name);
+            } break;
+            case Tag::SHADER: {
+                auto shader = reinterpret_cast<Shader const *>(resource_handle);
+                auto pipeline_ref = shader->pipeline_ref();
+                set_debug_object_name(
+                    VK_OBJECT_TYPE_PIPELINE,
+                    reinterpret_cast<uint64_t>(pipeline_ref != nullptr ?
+                                                   pipeline_ref->pipeline :
+                                                   VK_NULL_HANDLE),
+                    name);
+            } break;
+            default: break;
+        }
     }
 }
 bool Device::is_event_completed(uint64_t handle, uint64_t fence_value) const noexcept {

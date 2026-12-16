@@ -12,8 +12,21 @@ struct DebugCaptureOption {
         DEVELOPER_TOOLS,
         GPU_TRACE_DOCUMENT,
     };
+    // Selects which in-process capture backend a scope talks to. AUTO lets the
+    // backend pick the best available tool; the explicit values allow a
+    // benchmark/script to force one without relying on discovery order.
+    enum struct Tool : uint32_t {
+        AUTO,
+        PIX,
+        RENDERDOC,
+        NSIGHT_GFX,
+        RGP,
+        NVTX,
+        CUPTI,
+    };
     Output output{Output::DEVELOPER_TOOLS};
     luisa::string file_name;
+    Tool tool{Tool::AUTO};
 };
 
 class DebugCaptureExt;

@@ -111,6 +111,8 @@ def report(rdc, workdir, keep, rdoc_cmd, as_json):
     pipelines = []
     accel = Counter()
     present = None
+    debug_labels = []
+    vulkan_object_names = []
     names = []
     ts_min = ts_max = None
     for a, v, b in parsed:
@@ -150,6 +152,20 @@ def report(rdc, workdir, keep, rdoc_cmd, as_json):
             m = re.search(r"<string[^>]*>([^<]*)</string>", b)
             if m:
                 names.append(m.group(1))
+        elif "DebugUtilsLabelEXT" in name:
+            label = v.get("pLabelName") or v.get("labelName") or ""
+            if not label:
+                m = re.search(r'name="pLabelName"[^>]*>([^<]*)<', b)
+                label = m.group(1) if m else ""
+            if label:
+                debug_labels.append(label)
+        elif "SetDebugUtilsObjectNameEXT" in name:
+            obj = v.get("ObjectName") or v.get("pObjectName") or ""
+            if not obj:
+                m = re.search(r'name="ObjectName"[^>]*>([^<]*)<', b)
+                obj = m.group(1) if m else ""
+            if obj:
+                vulkan_object_names.append(obj)
         elif name.endswith("Present"):
             present = {k: v[k] for k in ("SyncInterval", "Flags") if k in v}
     tex_total = sum(t["approx"] for t in textures)
@@ -158,6 +174,9 @@ def report(rdc, workdir, keep, rdoc_cmd, as_json):
     out["pipeline_bytecode_sizes"] = pipelines
     out["accel_structures"] = dict(accel)
     out["named_resources"] = names
+    out["debug_labels"] = list(dict.fromkeys(debug_labels))
+    out["vulkan_object_names"] = list(dict.fromkeys(vulkan_object_names))
+    out["kernel_labels"] = list(dict.fromkeys(debug_labels + vulkan_object_names + names))
     out["textures"] = textures
     out["buffer_total"] = fmt_bytes(buffer_bytes)
     out["buffer_count"] = buffer_count
@@ -206,6 +225,10 @@ def main():
         print(f"-- Acceleration structures: {rep['accel_structures']} --")
     if rep["named_resources"]:
         print(f"-- Named resources: {rep['named_resources']} --")
+        if rep.get("debug_labels"):
+            print(f"-- Debug labels: {rep['debug_labels']} --")
+        if rep.get("vulkan_object_names"):
+            print(f"-- Vulkan object names: {rep['vulkan_object_names']} --")
     print(f"\n-- Textures ({rep['texture_total_approx']} total) --")
     for t in rep["textures"]:
         print(f"  {t['dim']:10s} {t['w']}x{t['h']} {t['fmt']} mips={t['mips']} ~{fmt_bytes(t['approx'])}")

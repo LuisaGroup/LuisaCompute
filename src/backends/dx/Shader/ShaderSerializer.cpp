@@ -297,6 +297,7 @@ ComputeShader *ShaderSerializer::DeSerializeNative(
         std::move(pso),
         parsed.validation_count);
     cs->_bindless_count = parsed.bindless_count;
+    cs->set_label(name);
     return cs;
 }
 #endif// LUISA_ENABLE_XIR
@@ -534,6 +535,7 @@ ComputeShader *ShaderSerializer::DeSerialize(
         std::move(pso),
         header.validationCount);
     cs->_bindless_count = header.bindless_count;
+    cs->set_label(name);
     return cs;
 }
 RasterShader *ShaderSerializer::RasterDeSerialize(

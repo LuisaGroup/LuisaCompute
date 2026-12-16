@@ -9,6 +9,7 @@
 #include <luisa/xir/module.h>
 
 #include "../../dump_artifact.h"
+#include "../../shader_artifact_manifest.h"
 #include "../../shader_cost/cost_report_serializer.h"
 #include "../../shader_cost/opcode_cost_table.h"
 #include "../../shader_cost/xir_cost_bridge.h"
@@ -477,7 +478,8 @@ if (option.enable_debug_info || module_has_direct_size_query(module) ||
     // -----------------------------------------------------------------------
     auto hash = build_result.shader_hash.data();
     std::copy(hash.begin(), hash.end(), result.shader_hash.begin());
-    if (is_source_dump_enabled() || is_dxil_dump_enabled()) {
+    if (is_source_dump_enabled() || is_dxil_dump_enabled() ||
+        luisa::compute::detail::shader_manifest_enabled()) {
         auto disassembly = luisa::dxil::Builder::disassemble(build_result.container_bytes);
         if (disassembly.succeeded) {
             result.disassembly = std::move(disassembly.text);
