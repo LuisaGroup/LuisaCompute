@@ -123,6 +123,15 @@ struct OptimizationPipelineOptions {
     // true. Strict math never contracts regardless of this flag.
     bool contract_fma{true};
     bool enable_loop_rotation{true};
+    bool enable_loop_unswitch{true};
+    bool enable_loop_sink{true};
+    bool enable_loop_predication{true};
+    bool enable_loop_idiom{true};
+    bool enable_loop_flatten{true};
+    bool enable_loop_versioning_licm{false};
+    bool enable_loop_interchange{false};
+    bool enable_loop_unroll_and_jam{false};
+    bool enable_loop_distribute{false};
     bool enable_loop_unroll{true};
     bool enable_loop_strength_reduce{true};
     bool enable_speculative_execution{true};

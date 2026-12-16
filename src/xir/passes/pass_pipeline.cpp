@@ -41,6 +41,12 @@
 #include <luisa/xir/passes/bdce.h>
 #include <luisa/xir/passes/div_rem_pairs.h>
 #include <luisa/xir/passes/loop_rotation.h>
+#include <luisa/xir/passes/loop_unswitch.h>
+#include <luisa/xir/passes/loop_sink.h>
+#include <luisa/xir/passes/loop_predication.h>
+#include <luisa/xir/passes/loop_idiom.h>
+#include <luisa/xir/passes/loop_versioning_licm.h>
+#include <luisa/xir/passes/loop_nest_opts.h>
 #include <luisa/xir/passes/loop_simplify.h>
 #include <luisa/xir/passes/lcssa.h>
 #include <luisa/xir/passes/loop_unroll.h>
@@ -707,6 +713,53 @@ void add_wave_atomic_optimizer(
     });
 }
 
+void add_loop_idiom(PassPipeline &p, LoopIdiomOptions options = {}) noexcept {
+    p.add("loop-idiom", [options](Module *m, PassReport &r) {
+        auto i = loop_idiom_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
+void add_loop_predication(PassPipeline &p,
+                          LoopPredicationOptions options = {}) noexcept {
+    p.add("loop-predication", [options](Module *m, PassReport &r) {
+        auto i = loop_predication_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
+void add_loop_unswitch(PassPipeline &p,
+                       LoopUnswitchOptions options = {}) noexcept {
+    p.add("loop-unswitch", [options](Module *m, PassReport &r) {
+        auto i = loop_unswitch_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
+void add_loop_nest_opts(PassPipeline &p,
+                        LoopNestOptsOptions options = {}) noexcept {
+    p.add("loop-nest-opts", [options](Module *m, PassReport &r) {
+        auto i = loop_nest_opts_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
+void add_loop_versioning_licm(
+    PassPipeline &p,
+    LoopVersioningLICMOptions options = {}) noexcept {
+    p.add("loop-versioning-licm", [options](Module *m, PassReport &r) {
+        auto i = loop_versioning_licm_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
+void add_loop_sink(PassPipeline &p, LoopSinkOptions options = {}) noexcept {
+    p.add("loop-sink", [options](Module *m, PassReport &r) {
+        auto i = loop_sink_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
 }// namespace
 
 PassPipeline create_basic_optimization_pipeline(OptimizationPipelineOptions options) noexcept {
@@ -865,7 +918,39 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
         add_loop_simplify(tail);
         add_lcssa(tail);
         add_indvar_simplify(tail);
+        if (options.enable_loop_idiom) {
+            add_loop_idiom(tail, LoopIdiomOptions{
+                                      .enable_fast_math =
+                                          options.enable_fast_math});
+        }
         add_loop_deletion(tail);
+        if (options.enable_loop_predication) {
+            add_loop_predication(tail, LoopPredicationOptions{
+                                            .enable_guard_widening = true,
+                                            .enable_break_guard_folding = true,
+                                            .enable_irce = false});
+        }
+        if (options.enable_loop_unswitch) {
+            add_loop_unswitch(tail, LoopUnswitchOptions{
+                                        .max_loop_instruction_count = 64u,
+                                        .max_unswitched_loop_count = 4u,
+                                        .require_uniform_condition = true,
+                                        .allow_trivial_unswitch = true,
+                                        .allow_side_effects_in_loop = true,
+                                        .allow_writes_in_loop = true,
+                                        .allow_symbolic_trip_count = true});
+        }
+        if (options.enable_loop_flatten || options.enable_loop_interchange ||
+            options.enable_loop_unroll_and_jam || options.enable_loop_distribute) {
+            add_loop_nest_opts(tail, LoopNestOptsOptions{
+                                          .enable_flatten = options.enable_loop_flatten,
+                                          .enable_interchange = options.enable_loop_interchange,
+                                          .enable_unroll_and_jam = options.enable_loop_unroll_and_jam,
+                                          .enable_distribute = options.enable_loop_distribute});
+        }
+        if (options.enable_loop_versioning_licm) {
+            add_loop_versioning_licm(tail);
+        }
         if (options.enable_loop_rotation) {
             add_loop_rotation(tail);
             add_licm(tail);
@@ -897,6 +982,9 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
         if (options.enable_loop_strength_reduce) {
             add_loop_simplify(tail);
             add_loop_strength_reduce(tail);
+        }
+        if (options.enable_loop_sink) {
+            add_loop_sink(tail);
         }
     } else {
         add_loop_deletion(tail);

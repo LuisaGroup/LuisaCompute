@@ -1930,6 +1930,7 @@ luisa_compute_add_test(test_xir_pass_pointer_usage unit/xir/test_xir_pass_pointe
 luisa_compute_add_test(test_xir_pass_scalar_evolution unit/xir/test_xir_pass_scalar_evolution.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_loop_canonicalization unit/xir/test_loop_canonicalization.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_loop_unroll unit/xir/test_loop_unroll.cpp LABELS "unit;unit_xir")
+luisa_compute_add_test(test_advanced_loops unit/xir/test_advanced_loops.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_loop_strength_reduce unit/xir/test_loop_strength_reduce.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_integer_alignment unit/xir/test_xir_integer_alignment.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_load_store_vectorizer unit/xir/test_load_store_vectorizer.cpp LABELS "unit;unit_xir")

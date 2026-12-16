@@ -157,6 +157,11 @@ set(LUISA_COMPUTE_XIR_SOURCES
         passes/loop_unroll.cpp
         passes/loop_strength_reduce.cpp
         passes/loop_unswitch.cpp
+        passes/loop_sink.cpp
+        passes/loop_predication.cpp
+        passes/loop_idiom.cpp
+        passes/loop_versioning_licm.cpp
+        passes/loop_nest_opts.cpp
         passes/loop_vectorization.cpp
         passes/hoist_constant_array.cpp
         passes/slp_vectorization.cpp

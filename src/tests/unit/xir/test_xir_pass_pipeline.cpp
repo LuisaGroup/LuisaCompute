@@ -635,4 +635,105 @@ int main() {
             if (e.key == "z") expect(e.value == 4u);
         }
     };
+
+    "factory_ssa_optimization_plan13_loop_options"_test = [] {
+        Module m;
+        auto default_pipeline = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false});
+        auto default_stats = default_pipeline.run(&m);
+        expect(default_stats.succeeded());
+        expect(has_leaf(default_stats, "loop-idiom"));
+        expect(has_leaf(default_stats, "loop-predication"));
+        expect(has_leaf(default_stats, "loop-unswitch"));
+        expect(has_leaf(default_stats, "loop-nest-opts"));
+        expect(has_leaf(default_stats, "loop-sink"));
+        expect(!has_leaf(default_stats, "loop-versioning-licm"));
+        auto names = collect_leaf_names(default_stats);
+        auto index_of = [&](luisa::string_view name) noexcept {
+            for (size_t i = 0u; i < names.size(); ++i) {
+                if (luisa::string_view{names[i]} == name) { return i; }
+            }
+            return SIZE_MAX;
+        };
+        auto idiom_index = index_of("loop-idiom");
+        auto deletion_index = index_of("loop-deletion");
+        auto predication_index = index_of("loop-predication");
+        auto unswitch_index = index_of("loop-unswitch");
+        auto nest_index = index_of("loop-nest-opts");
+        auto rotation_index = index_of("loop-rotation");
+        auto sink_index = index_of("loop-sink");
+        expect(idiom_index != SIZE_MAX);
+        expect(deletion_index != SIZE_MAX);
+        expect(predication_index != SIZE_MAX);
+        expect(unswitch_index != SIZE_MAX);
+        expect(nest_index != SIZE_MAX);
+        expect(rotation_index != SIZE_MAX);
+        expect(sink_index != SIZE_MAX);
+        if (idiom_index != SIZE_MAX && deletion_index != SIZE_MAX &&
+            predication_index != SIZE_MAX && unswitch_index != SIZE_MAX &&
+            nest_index != SIZE_MAX && rotation_index != SIZE_MAX &&
+            sink_index != SIZE_MAX) {
+            expect(idiom_index < deletion_index);
+            expect(deletion_index < predication_index);
+            expect(predication_index < unswitch_index);
+            expect(unswitch_index < nest_index);
+            expect(nest_index < rotation_index);
+            expect(rotation_index < sink_index);
+        }
+        auto opt_in_pipeline = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false,
+             .enable_loop_unswitch = false,
+             .enable_loop_sink = false,
+             .enable_loop_predication = false,
+             .enable_loop_idiom = false,
+             .enable_loop_flatten = false,
+             .enable_loop_versioning_licm = true,
+             .enable_loop_interchange = true,
+             .enable_loop_unroll_and_jam = true,
+             .enable_loop_distribute = true});
+        auto opt_in_stats = opt_in_pipeline.run(&m);
+        expect(opt_in_stats.succeeded());
+        expect(!has_leaf(opt_in_stats, "loop-idiom"));
+        expect(!has_leaf(opt_in_stats, "loop-predication"));
+        expect(!has_leaf(opt_in_stats, "loop-unswitch"));
+        expect(!has_leaf(opt_in_stats, "loop-sink"));
+        expect(has_leaf(opt_in_stats, "loop-versioning-licm"));
+        expect(has_leaf(opt_in_stats, "loop-nest-opts"));
+        auto opt_in_names = collect_leaf_names(opt_in_stats);
+        auto nest_opt_index = SIZE_MAX;
+        auto versioning_index = SIZE_MAX;
+        auto rotation_opt_index = SIZE_MAX;
+        for (size_t i = 0u; i < opt_in_names.size(); ++i) {
+            if (opt_in_names[i] == "loop-nest-opts" &&
+                nest_opt_index == SIZE_MAX) {
+                nest_opt_index = i;
+            }
+            if (opt_in_names[i] == "loop-versioning-licm" &&
+                versioning_index == SIZE_MAX) {
+                versioning_index = i;
+            }
+            if (opt_in_names[i] == "loop-rotation" &&
+                rotation_opt_index == SIZE_MAX) {
+                rotation_opt_index = i;
+            }
+        }
+        expect(nest_opt_index != SIZE_MAX);
+        expect(versioning_index != SIZE_MAX);
+        expect(rotation_opt_index != SIZE_MAX);
+        if (nest_opt_index != SIZE_MAX && versioning_index != SIZE_MAX &&
+            rotation_opt_index != SIZE_MAX) {
+            expect(nest_opt_index < versioning_index);
+            expect(versioning_index < rotation_opt_index);
+        }
+        auto downstream = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false,
+             .target_has_downstream_llvm_opt = true});
+        auto downstream_stats = downstream.run(&m);
+        expect(downstream_stats.succeeded());
+        expect(!has_leaf(downstream_stats, "loop-idiom"));
+        expect(!has_leaf(downstream_stats, "loop-predication"));
+        expect(!has_leaf(downstream_stats, "loop-unswitch"));
+        expect(!has_leaf(downstream_stats, "loop-nest-opts"));
+        expect(!has_leaf(downstream_stats, "loop-sink"));
+    };
 }
