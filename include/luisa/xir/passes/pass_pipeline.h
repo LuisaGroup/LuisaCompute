@@ -121,6 +121,8 @@ struct OptimizationPipelineOptions {
     // true. Strict math never contracts regardless of this flag.
     bool contract_fma{true};
     bool enable_loop_rotation{true};
+    bool enable_loop_unroll{true};
+    bool enable_loop_strength_reduce{true};
     bool enable_if_conversion{true};
     bool enable_vector_fusion{true};
     // Opt-in conservative code hoisting (GVNHoist). Off by default because

@@ -34,6 +34,11 @@
 #include <luisa/xir/passes/bdce.h>
 #include <luisa/xir/passes/div_rem_pairs.h>
 #include <luisa/xir/passes/loop_rotation.h>
+#include <luisa/xir/passes/loop_simplify.h>
+#include <luisa/xir/passes/lcssa.h>
+#include <luisa/xir/passes/loop_unroll.h>
+#include <luisa/xir/passes/loop_strength_reduce.h>
+#include <luisa/xir/passes/mem2reg.h>
 #include <luisa/xir/passes/simplify_cfg.h>
 #include <luisa/xir/passes/memcpy_opt.h>
 #include <luisa/xir/passes/merged_load_store_motion.h>
@@ -480,6 +485,41 @@ void add_loop_rotation(PassPipeline &p) noexcept {
     });
 }
 
+void add_loop_simplify(PassPipeline &p) noexcept {
+    p.add("loop-simplify", [](Module *m, PassReport &r) {
+        auto i = loop_simplify_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_lcssa(PassPipeline &p) noexcept {
+    p.add("lcssa", [](Module *m, PassReport &r) {
+        auto i = lcssa_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_loop_unroll(PassPipeline &p) noexcept {
+    p.add("loop-unroll", [](Module *m, PassReport &r) {
+        auto i = loop_unroll_pass_run_on_module(m, {}, &r);
+        return i.changed();
+    });
+}
+
+void add_loop_strength_reduce(PassPipeline &p) noexcept {
+    p.add("loop-strength-reduce", [](Module *m, PassReport &r) {
+        auto i = loop_strength_reduce_pass_run_on_module(m, {}, &r);
+        return i.changed();
+    });
+}
+
+void add_mem2reg(PassPipeline &p) noexcept {
+    p.add("mem2reg", [](Module *m, PassReport &r) {
+        auto i = mem2reg_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
 void add_gvn(PassPipeline &p) noexcept {
     p.add("gvn", [](Module *m, PassReport &r) {
         auto i = gvn_pass_run_on_module(m, &r);
@@ -677,6 +717,11 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     add_local_load_elimination(core);
     add_dead_store_elimination(core);
     add_dce(core);
+    if (!options.target_has_downstream_llvm_opt) {
+        // Canonicalize loop preheaders and dedicated exits before LICM so
+        // loop-invariant code motion sees canonical plain-CFG loops.
+        add_loop_simplify(p);
+    }
     p.add_fixed_point("ssa-simplify", std::move(core), 8u);
 
     // Canonical one-shot tail: non-monotone or structural rewrites (reassociate,
@@ -691,13 +736,32 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
         // LLVM's own loop passes (CUDA/HIP LLVM 22, Metal4 AIR) handle induction
         // simplification and loop rotation better than XIR-level rewrites;
         // skipping them avoids redundant high-cost work there.
+        add_loop_simplify(tail);
+        add_lcssa(tail);
         add_indvar_simplify(tail);
-    }
-    add_loop_deletion(tail);
-    if (options.enable_loop_rotation && !options.target_has_downstream_llvm_opt) {
-        add_loop_rotation(tail);
-        add_licm(tail);
-        add_const_fold(tail);
+        add_loop_deletion(tail);
+        if (options.enable_loop_rotation) {
+            add_loop_rotation(tail);
+            add_licm(tail);
+            add_const_fold(tail);
+        }
+        if (options.enable_loop_unroll) {
+            add_loop_simplify(tail);
+            add_lcssa(tail);
+            add_loop_unroll(tail);
+            add_sroa(tail);
+            add_mem2reg(tail);
+            add_const_fold(tail);
+            add_inst_combine(tail, inst_combine_opts);
+            add_sccp(tail);
+            add_dce(tail);
+        }
+        if (options.enable_loop_strength_reduce) {
+            add_loop_simplify(tail);
+            add_loop_strength_reduce(tail);
+        }
+    } else {
+        add_loop_deletion(tail);
     }
     if (options.enable_gvn_hoist) {
         add_gvn_hoist(tail);
