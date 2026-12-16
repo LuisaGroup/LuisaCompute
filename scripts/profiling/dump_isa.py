@@ -504,7 +504,7 @@ def _dump_rga(
     rga = common.find_tool("rga") or common.find_tool("RadeonGPUAnalyzer")
     if rga is None:
         return common.EXIT_TOOL_MISSING, {
-            "error": "AMD RGA (rga.exe / RadeonGPUAnalyzer.exe) was not found",
+            "error": "AMD RGA (rga / RadeonGPUAnalyzer) was not found",
         }
     version = common.probe_tool_version(rga, "rga")
     target = arch or ("gfx1100" if "amd" in (gpu or "").lower() or "radeon" in (gpu or "").lower() else "")

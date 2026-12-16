@@ -7,7 +7,9 @@ Run with:
 
 from __future__ import annotations
 
+import ast
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -418,6 +420,77 @@ class BottleneckRuleTests(unittest.TestCase):
 
 
 class ToolDiscoveryTests(unittest.TestCase):
+    def test_no_absolute_or_ad_hoc_paths_in_profiling_scripts(self):
+        scripts = sorted((ROOT / "scripts" / "profiling").glob("*.py")) + [
+            ROOT / "scripts" / "rdc_report.py",
+            ROOT / "scripts" / "rdc_analyze.py",
+            ROOT / "scripts" / "calibrate_cost_model.py",
+        ]
+        drive_path = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]")
+        posix_root = re.compile(
+            r"(?<![A-Za-z0-9_])/(?:home|Users|usr|opt|Applications|mnt|media|var|tmp|etc)(?:/|\\)"
+        )
+        offenders = []
+        for path in scripts:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if ".kimix_cache" in text:
+                offenders.append(str(path.relative_to(ROOT)))
+                continue
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                    continue
+                value = node.value
+                if drive_path.search(value) or posix_root.search(value):
+                    offenders.append(str(path.relative_to(ROOT)))
+                    break
+        self.assertEqual(offenders, [])
+
+    def test_platform_specific_executable_names(self):
+        with mock.patch.object(common, "_is_windows", return_value=True):
+            self.assertEqual(common._tool_executable_names("renderdoccmd")[0], "renderdoccmd.exe")
+        with mock.patch.object(common, "_is_windows", return_value=False):
+            self.assertEqual(common._tool_executable_names("renderdoccmd")[0], "renderdoccmd")
+
+    def test_program_roots_are_env_derived_without_hardcoded_fallback(self):
+        with mock.patch.object(common, "_is_windows", return_value=True):
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(common._windows_program_roots(), [])
+
+    def test_env_override_accepts_install_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            filename = common._tool_executable_names("renderdoccmd")[0]
+            exe = root / filename
+            exe.write_text("stub", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"RENDERDOC_DIR": str(root)}):
+                with mock.patch.object(common, "_known_tool_candidates", return_value=[]):
+                    found = common.find_tool("renderdoccmd", include_cache=False)
+            self.assertEqual(found, exe.resolve())
+
+    def test_explicit_install_directory_and_app_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            direct = root / "direct"
+            direct.mkdir()
+            exe = direct / "renderdoccmd"
+            exe.write_text("stub", encoding="utf-8")
+            bundle = root / "RenderDoc.app" / "Contents" / "MacOS"
+            bundle.mkdir(parents=True)
+            bundle_exe = bundle / "renderdoccmd"
+            bundle_exe.write_text("stub", encoding="utf-8")
+            with mock.patch.object(common, "_is_windows", return_value=False):
+                self.assertEqual(common.resolve_tool("renderdoccmd", str(direct)), exe.resolve())
+                self.assertEqual(
+                    common.resolve_tool("renderdoccmd", str(root / "RenderDoc.app")),
+                    bundle_exe.resolve(),
+                )
+
+    def test_cache_paths_are_portable(self):
+        for path in common.profiling_env_cache_paths():
+            self.assertNotIn(".kimix_cache", str(path))
+            self.assertEqual(path.name, "profiling_env.json")
+
     def test_missing_known_candidate_falls_back_to_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             bogus = Path(tmp) / "missing" / "ncu.exe"

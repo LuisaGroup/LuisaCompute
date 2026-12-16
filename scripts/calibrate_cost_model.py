@@ -16,8 +16,8 @@ and prints suggested target-profile weight adjustments.  Pure Python 3
 standard library only.
 
 Usage:
-    python scripts/calibrate_cost_model.py --stats-dir .kimix_cache/bm_stats \
-        [--bench-json .kimix_cache/bm_stats/vk_bench.json ...] [--json-out out.json]
+    python scripts/calibrate_cost_model.py --stats-dir <stats-dir> \
+        [--bench-json <bench.json> ...] [--json-out <out.json>]
 """
 
 from __future__ import annotations

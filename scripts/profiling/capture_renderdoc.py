@@ -54,10 +54,7 @@ def capture(
     log_path = run_dir / "run.log"
     captures_dir = run_dir / "captures"
     common.ensure_dir(captures_dir)
-    renderdoc_dir = renderdoccmd.parent
-    rdc_cmd = renderdoc_dir / "renderdoccmd.exe"
-    if not rdc_cmd.is_file():
-        rdc_cmd = renderdoccmd
+    rdc_cmd = renderdoccmd
     rdc_script = common.repo_root() / "scripts" / "rdc_report.py"
     analyze_script = common.repo_root() / "scripts" / "rdc_analyze.py"
 
@@ -179,22 +176,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-scope", dest="scope", action="store_false",
                         help="do not pass --profile-scope")
     parser.add_argument("--renderdoc-cmd", default="",
-                        help="path to renderdoccmd(.exe); default uses RENDERDOC_DIR/PATH")
+                        help="path to renderdoccmd; default uses RENDERDOC_DIR/install dirs/PATH")
     parser.add_argument("--capture-template", default="",
                         help="capture filename template (default run_dir/captures/rdc_<kernel>)")
     args = parser.parse_args(argv)
 
-    renderdoccmd = common.find_tool("renderdoccmd")
-    if args.renderdoc_cmd:
-        candidate = Path(args.renderdoc_cmd).expanduser()
-        if candidate.is_file():
-            renderdoccmd = candidate.resolve()
-        elif (candidate / "renderdoccmd.exe").is_file():
-            renderdoccmd = (candidate / "renderdoccmd.exe").resolve()
+    renderdoccmd = common.resolve_tool("renderdoccmd", args.renderdoc_cmd)
     if renderdoccmd is None:
-        print("error: RenderDoc (renderdoccmd.exe) was not found; install RenderDoc "
-              "or set RENDERDOC_DIR", file=sys.stderr)
+        print("error: RenderDoc (renderdoccmd) was not found; install RenderDoc, "
+              "set RENDERDOC_DIR, or pass --renderdoc-cmd", file=sys.stderr)
         return common.EXIT_TOOL_MISSING
+
     exe = common.default_benchmark_exe(args.exe or None)
     if exe is None:
         print("error: benchmark_kernel_profile executable not found", file=sys.stderr)

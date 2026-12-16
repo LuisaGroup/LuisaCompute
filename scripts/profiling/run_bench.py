@@ -173,7 +173,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     exe = common.default_benchmark_exe(args.exe or None)
     if exe is None:
         print(f"error: benchmark_kernel_profile executable not found "
-              f"(looked at '{args.exe or 'build/bin/benchmark_kernel_profile.exe'}')",
+              f"(looked at '{args.exe or 'build/bin/benchmark_kernel_profile'}')",
               file=sys.stderr)
         return common.EXIT_TOOL_MISSING
 

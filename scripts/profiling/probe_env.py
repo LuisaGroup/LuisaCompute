@@ -3,9 +3,10 @@
 
 Search order for every tool: explicit environment override (NCU_PATH, NSYS_PATH,
 NGFX_PATH, PIXTOOL_PATH, RENDERDOC_DIR, RGP_DIR, RGA_PATH, CUDA_PATH,
-VULKAN_SDK), then the known Windows install directories (newest version first),
-then PATH. Known installs are preferred over PATH so a stale SDK entry cannot
-shadow the newer toolkit that is installed.
+VULKAN_SDK), then platform-standard install directories derived from environment
+variables (for example ProgramFiles on Windows, newest version first), then
+PATH, then a saved profiling_env.json. Known installs are preferred over PATH
+so a stale SDK entry cannot shadow the newer toolkit that is installed.
 
 Never fails because a tool is missing: it records found=false and exits 0.
 Writes profiling_env.json (or the path passed via --json).
@@ -48,7 +49,8 @@ def build_environment_report(probe_versions: bool = True) -> Dict[str, Any]:
                 for env_name in (
                     "NCU_PATH", "NSYS_PATH", "NGFX_PATH", "PIXTOOL_PATH",
                     "RENDERDOC_DIR", "RGP_DIR", "RGA_PATH", "CUDA_PATH",
-                    "VULKAN_SDK", "VK_SDK_PATH",
+                    "CUDA_HOME", "CUDA_ROOT", "VULKAN_SDK", "VK_SDK_PATH",
+                    "VULKAN_SDK_PATH",
                 )
             )
             if value

@@ -21,19 +21,22 @@
 #     Case-insensitive substring search across chunk names, resource names and
 #     all parsed field values. Prints a compact hit list plus context fields.
 #
-# Requirements: RenderDoc installed (renderdoccmd.exe), Python 3.8+ stdlib only.
-# The zip.xml export can be ~10x the capture size; it is kept in the output
-# directory (that is the point of deserialization), so mind disk space.
+# Requirements: RenderDoc installed (renderdoccmd via RENDERDOC_DIR, known
+# install dirs, or PATH), Python 3.8+ stdlib only. The zip.xml export can be
+# ~10x the capture size; it is kept in the output directory (that is the point
+# of deserialization), so mind disk space.
 import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from collections import Counter
+from pathlib import Path
 
-DEFAULT_RDOC = os.environ.get("RENDERDOC_DIR", r"C:\Program Files\RenderDoc")
+sys.path.insert(0, str(Path(__file__).resolve().parent / "profiling"))
+
+import lc_prof_common as common
 ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
 FIELD_RE = re.compile(r'<(\w+) name="([^"]+)"[^>]*?(?:string="([^"]*)")?[^>]*>([^<]*)</\1>')
 
@@ -306,22 +309,27 @@ def main():
     ap.add_argument("-o", "--outdir", default="analyzed", help="output root dir (default: ./analyzed)")
     ap.add_argument("--search", metavar="PATTERN", help="search captures for PATTERN instead of full deserialize")
     ap.add_argument("--force", action="store_true", help="re-export even if outputs exist")
-    ap.add_argument("--renderdoc-cmd", default=os.path.join(DEFAULT_RDOC, "renderdoccmd.exe"))
+    ap.add_argument("--renderdoc-cmd", default="",
+                    help="renderdoccmd path/name (default: RENDERDOC_DIR, install dirs, PATH)")
     args = ap.parse_args()
 
-    if not shutil.which(args.renderdoc_cmd) and not os.path.exists(args.renderdoc_cmd):
-        raise SystemExit(f"renderdoccmd not found: {args.renderdoc_cmd}")
+    renderdoccmd = common.resolve_tool("renderdoccmd", args.renderdoc_cmd)
+    if renderdoccmd is None:
+        raise SystemExit(
+            f"renderdoccmd not found: {args.renderdoc_cmd or 'set RENDERDOC_DIR or add it to PATH'}"
+        )
+    rdoc_cmd = str(renderdoccmd)
 
     if args.search:
         for rdc in args.rdc:
-            search_captures(rdc, args.search, args.renderdoc_cmd)
+            search_captures(rdc, args.search, rdoc_cmd)
         return
 
     for rdc in args.rdc:
         stem = os.path.splitext(os.path.basename(rdc))[0]
         outdir = os.path.join(args.outdir, stem)
         print(f"[{stem}] exporting ...")
-        paths = export_capture(rdc, outdir, args.renderdoc_cmd, force=args.force)
+        paths = export_capture(rdc, outdir, rdoc_cmd, force=args.force)
         print(f"[{stem}] parsing ...")
         with open(paths["xml"], "r", encoding="utf-8", errors="replace") as f:
             xml = f.read()

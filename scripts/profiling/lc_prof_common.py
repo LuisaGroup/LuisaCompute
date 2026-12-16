@@ -105,6 +105,26 @@ _TOOL_VERSION_ARGS: Dict[str, List[str]] = {
     "RadeonDeveloperServiceCLI": ["--version"],
 }
 
+_RENDERDOC_LIBRARY_NAMES = ("renderdoc.dll", "librenderdoc.so", "librenderdoc.dylib")
+_TOOL_ALIASES: Dict[str, Sequence[str]] = {
+    "vulkaninfoSDK": ("vulkaninfo",),
+}
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _tool_executable_names(name: str) -> List[str]:
+    """Return executable filenames for a tool key in platform preference order."""
+    aliases = [name] + list(_TOOL_ALIASES.get(name, ()))
+    names: List[str] = []
+    for tool_name in aliases:
+        mapped = _TOOL_EXE_NAMES.get(tool_name, tool_name)
+        base = mapped[:-4] if mapped.lower().endswith(".exe") else mapped
+        names += [base + ".exe", base] if _is_windows() else [base, base + ".exe"]
+    return list(dict.fromkeys(names))
+
 
 # ---------------------------------------------------------------------------
 # Paths and small utilities
@@ -116,25 +136,23 @@ def repo_root() -> Path:
 
 
 def default_benchmark_exe(override: Optional[str] = None) -> Optional[Path]:
-    """Locate benchmark_kernel_profile(.exe) unless an override is provided."""
+    """Locate benchmark_kernel_profile unless an override is provided."""
+    names = _tool_executable_names("benchmark_kernel_profile")
     if override:
         candidate = Path(override).expanduser()
         if candidate.is_file():
             return candidate.resolve()
         # Allow passing a directory that contains the executable.
         if candidate.is_dir():
-            for name in ("benchmark_kernel_profile.exe", "benchmark_kernel_profile"):
+            for name in names:
                 exe = candidate / name
                 if exe.is_file():
                     return exe.resolve()
         return None
     root = repo_root()
-    for rel in (
-        Path("build") / "bin" / "benchmark_kernel_profile.exe",
-        Path("build") / "bin" / "benchmark_kernel_profile",
-        Path("build") / "bin" / "benchmark_kernel_profile.exe",
-    ):
-        candidate = root / rel
+    bin_dir = root / "build" / "bin"
+    for name in names:
+        candidate = bin_dir / name
         if candidate.is_file():
             return candidate.resolve()
     return None
@@ -412,94 +430,137 @@ def _glob_existing(patterns: Iterable[str]) -> List[Path]:
     return found
 
 
+def _windows_program_roots() -> List[Path]:
+    """Return Windows program roots derived from the environment, never literals."""
+    if not _is_windows():
+        return []
+    roots: List[Path] = []
+    seen = set()
+    for env_name in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        value = os.environ.get(env_name)
+        if not value:
+            continue
+        path = Path(value).expanduser()
+        key = str(path).lower()
+        if key not in seen and path.is_dir():
+            seen.add(key)
+            roots.append(path)
+    return roots
+
+
+def _tool_candidate_in_dir(directory: Path, name: str) -> Optional[Path]:
+    """Find a tool inside an install directory, including common app subdirs."""
+    directory = Path(directory).expanduser()
+    names = _tool_executable_names(name)
+    for filename in names:
+        candidate = directory / filename
+        if candidate.is_file():
+            return candidate
+    for sub in ("bin", "Bin", "Contents/MacOS", "target-windows-x64",
+                "target/windows-desktop-win7-x64",
+                "target/windows-desktop-win10-x64"):
+        for filename in names:
+            candidate = directory / sub / filename
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 def _known_tool_candidates(name: str) -> List[Path]:
-    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     candidates: List[Path] = []
-    exe = _TOOL_EXE_NAMES.get(name, name + ".exe")
+    exe_names = _tool_executable_names(name)
+    exe = exe_names[0]
+    program_roots = _windows_program_roots()
+    patterns: List[str] = []
+
     if name == "ncu":
-        candidates += _glob_existing([
-            os.path.join(program_files, "NVIDIA Corporation", "Nsight Compute*",
-                         "target", "windows-desktop-win7-x64", "ncu.exe"),
-            os.path.join(program_files, "NVIDIA Corporation", "Nsight Compute*",
-                         "target", "windows-desktop-win10-x64", "ncu.exe"),
-            os.path.join(program_files, "NVIDIA Corporation", "Nsight Compute*", "**", "ncu.exe"),
-            os.path.join(program_files, "NVIDIA Nsight Compute*", "**", "ncu.exe"),
-        ])
+        for root in program_roots:
+            patterns += [
+                str(root / "NVIDIA Corporation" / "Nsight Compute*" / "target" /
+                    "windows-desktop-win*-x64" / exe),
+                str(root / "NVIDIA Corporation" / "Nsight Compute*" / "**" / exe),
+                str(root / "NVIDIA Nsight Compute*" / "**" / exe),
+            ]
+        candidates += _glob_existing(patterns)
     elif name == "nsys":
-        candidates += _glob_existing([
-            os.path.join(program_files, "NVIDIA Corporation", "Nsight Systems*",
-                         "target-windows-x64", "nsys.exe"),
-            os.path.join(program_files, "NVIDIA Corporation", "Nsight Systems*", "**", "nsys.exe"),
-            os.path.join(program_files, "NVIDIA Nsight Systems*", "**", "nsys.exe"),
-        ])
+        for root in program_roots:
+            patterns += [
+                str(root / "NVIDIA Corporation" / "Nsight Systems*" /
+                    "target-windows-x64" / exe),
+                str(root / "NVIDIA Corporation" / "Nsight Systems*" / "**" / exe),
+                str(root / "NVIDIA Nsight Systems*" / "**" / exe),
+            ]
+        candidates += _glob_existing(patterns)
     elif name == "ngfx":
-        candidates += _glob_existing([
-            os.path.join(program_files, "NVIDIA Corporation", "Nsight Graphics*",
-                         "host", "windows-desktop-nomad-x64", "ngfx.exe"),
-            os.path.join(program_files, "NVIDIA Corporation", "Nsight Graphics*",
-                         "host", "windows-desktop-win*-x64", "ngfx.exe"),
-            os.path.join(program_files, "NVIDIA Corporation", "Nsight Graphics*", "**", "ngfx.exe"),
-            os.path.join(program_files, "NVIDIA Nsight Graphics*", "**", "ngfx.exe"),
-        ])
+        for root in program_roots:
+            patterns += [
+                str(root / "NVIDIA Corporation" / "Nsight Graphics*" / "host" /
+                    "windows-desktop-nomad-x64" / exe),
+                str(root / "NVIDIA Corporation" / "Nsight Graphics*" / "host" /
+                    "windows-desktop-win*-x64" / exe),
+                str(root / "NVIDIA Corporation" / "Nsight Graphics*" / "**" / exe),
+                str(root / "NVIDIA Nsight Graphics*" / "**" / exe),
+            ]
+        candidates += _glob_existing(patterns)
     elif name == "pixtool":
-        candidates += _glob_existing([
-            os.path.join(program_files, "Microsoft PIX", "*", "pixtool.exe"),
-            os.path.join(program_files, "Microsoft PIX", "**", "pixtool.exe"),
-        ])
+        for root in program_roots:
+            patterns += [
+                str(root / "Microsoft PIX" / "*" / exe),
+                str(root / "Microsoft PIX" / "**" / exe),
+            ]
+        candidates += _glob_existing(patterns)
     elif name == "renderdoccmd":
-        candidates += [
-            Path(program_files) / "RenderDoc" / "renderdoccmd.exe",
-            Path(program_files_x86) / "RenderDoc" / "renderdoccmd.exe",
-        ]
-        candidates += _glob_existing([os.path.join(program_files, "RenderDoc*", "renderdoccmd.exe")])
+        for root in program_roots:
+            for exe_name in exe_names:
+                candidates.append(root / "RenderDoc" / exe_name)
+                patterns.append(str(root / "RenderDoc*" / exe_name))
+        candidates += _glob_existing(patterns)
     elif name in ("ptxas", "nvdisasm", "cuobjdump", "nvcc"):
-        cuda_roots = []
+        cuda_roots: List[Path] = []
         for env_name in ("CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"):
             value = os.environ.get(env_name)
             if value:
-                cuda_roots.append(value)
-        candidates += _glob_existing([
-            os.path.join(program_files, "NVIDIA GPU Computing Toolkit", "CUDA", "*",
-                         "bin", exe),
-        ])
+                cuda_roots.append(Path(value).expanduser())
+        for root in program_roots:
+            patterns.append(str(root / "NVIDIA GPU Computing Toolkit" / "CUDA" /
+                                "*" / "bin" / exe))
+        candidates += _glob_existing(patterns)
         for root in cuda_roots:
-            candidates.append(Path(root) / "bin" / exe)
-            candidates.append(Path(root) / exe)
+            for exe_name in exe_names:
+                candidates.append(root / "bin" / exe_name)
+                candidates.append(root / exe_name)
     elif name in ("dxc", "spirv-dis", "spirv-val", "glslc", "vulkaninfoSDK", "vulkaninfo"):
-        sdk_roots = []
+        sdk_roots: List[Path] = []
         for env_name in ("VULKAN_SDK", "VK_SDK_PATH", "VULKAN_SDK_PATH"):
             value = os.environ.get(env_name)
             if value:
-                sdk_roots.append(value)
-        for pattern in (
-            os.path.join(r"C:\VulkanSDK", "*", "Bin"),
-            os.path.join(program_files, "VulkanSDK", "*", "Bin"),
-            os.path.join(program_files, "Vulkan SDK", "*", "Bin"),
-        ):
-            for item in sorted(glob.glob(pattern), reverse=True):
-                candidates.append(Path(item) / exe)
+                sdk_roots.append(Path(value).expanduser())
+        for root in program_roots:
+            for pattern in (root / "VulkanSDK" / "*" / "Bin",
+                            root / "Vulkan SDK" / "*" / "Bin"):
+                for item in sorted(glob.glob(str(pattern)), reverse=True):
+                    sdk_roots.append(Path(item))
         for root in sdk_roots:
-            candidates.append(Path(root) / "Bin" / exe)
-            candidates.append(Path(root) / exe)
+            for exe_name in exe_names:
+                candidates.append(root / "Bin" / exe_name)
+                candidates.append(root / "bin" / exe_name)
+                candidates.append(root / exe_name)
     elif name in ("rga", "RadeonGPUAnalyzer", "RadeonDeveloperPanelCLI",
                   "RadeonDeveloperServiceCLI", "capture_suite"):
         suite_dirs: List[Path] = []
         for env_name in ("RGP_DIR", "RGA_PATH", "RDP_DIR"):
             value = os.environ.get(env_name)
             if value:
-                p = Path(value)
+                p = Path(value).expanduser()
                 if p.is_dir():
                     suite_dirs.append(p)
                 elif p.parent.is_dir():
                     suite_dirs.append(p.parent)
-        for base in (program_files, program_files_x86):
-            for pattern in (
-                os.path.join(base, "AMD", "Radeon Developer Tool Suite*"),
-                os.path.join(base, "AMD", "Radeon GPU Analyzer*"),
-                os.path.join(base, "AMD", "Radeon Developer Tool Suite"),
-            ):
-                for item in sorted(glob.glob(pattern), reverse=True):
+        for base in program_roots:
+            for pattern in (base / "AMD" / "Radeon Developer Tool Suite*",
+                            base / "AMD" / "Radeon GPU Analyzer*",
+                            base / "AMD" / "Radeon Developer Tool Suite"):
+                for item in sorted(glob.glob(str(pattern)), reverse=True):
                     suite_dirs.append(Path(item))
         for suite in suite_dirs:
             if name == "capture_suite":
@@ -507,14 +568,17 @@ def _known_tool_candidates(name: str) -> List[Path]:
                 candidates.append(suite / "RadeonDeveloperToolSuite")
                 candidates.append(suite / "RadeonDeveloperPanelCLI.exe")
             else:
-                candidates.append(suite / exe)
+                for exe_name in exe_names:
+                    candidates.append(suite / exe_name)
                 candidates.append(suite / name)
     elif name == "presentmon":
-        candidates += _glob_existing([
-            os.path.join(program_files, "NVIDIA Corporation", "FrameViewSDK", "bin",
-                         "PresentMon_x64.exe"),
-            os.path.join(program_files, "PresentMon*", "PresentMon*.exe"),
-        ])
+        for root in program_roots:
+            patterns += [
+                str(root / "NVIDIA Corporation" / "FrameViewSDK" / "bin" /
+                    "PresentMon_x64.exe"),
+                str(root / "PresentMon*" / "PresentMon*.exe"),
+            ]
+        candidates += _glob_existing(patterns)
     # Prefer the newest versioned install directory when several are present.
     unique: List[Path] = []
     seen = set()
@@ -526,6 +590,27 @@ def _known_tool_candidates(name: str) -> List[Path]:
     return unique
 
 
+def _resolve_tool_path(name: str, value: str) -> Optional[Path]:
+    """Resolve an explicit tool path, directory, or bare command name."""
+    path = Path(value).expanduser()
+    if path.is_file():
+        return path.resolve()
+    if path.is_dir():
+        candidate = _tool_candidate_in_dir(path, name)
+        return candidate.resolve() if candidate is not None else None
+    looks_like_path = (os.path.isabs(value) or os.sep in value or
+                       (os.altsep is not None and os.altsep in value))
+    if not looks_like_path:
+        which = shutil.which(value)
+        if which:
+            return Path(which).resolve()
+        for filename in _tool_executable_names(name):
+            which = shutil.which(filename)
+            if which:
+                return Path(which).resolve()
+    return None
+
+
 def _resolve_env_override(name: str) -> Optional[Path]:
     env_name = TOOL_ENV_OVERRIDES.get(name)
     if not env_name:
@@ -533,21 +618,14 @@ def _resolve_env_override(name: str) -> Optional[Path]:
     value = os.environ.get(env_name)
     if not value:
         return None
-    path = Path(value).expanduser()
-    if path.is_file():
-        return path.resolve()
-    exe = _TOOL_EXE_NAMES.get(name, name + ".exe")
-    if path.is_dir():
-        for filename in (exe, name, name + ".exe"):
-            candidate = path / filename
-            if candidate.is_file():
-                return candidate.resolve()
-        # RENDERDOC_DIR/RGP_DIR may point at an install root.
-        for sub in ("bin", "target-windows-x64", "target/windows-desktop-win7-x64"):
-            candidate = path / sub / exe
-            if candidate.is_file():
-                return candidate.resolve()
-    return None
+    return _resolve_tool_path(name, value)
+
+
+def resolve_tool(name: str, explicit: str = "") -> Optional[Path]:
+    """Resolve a tool from an explicit path/name or env/install/PATH discovery."""
+    if explicit:
+        return _resolve_tool_path(name, explicit)
+    return find_tool(name)
 
 
 def find_tool(name: str, *, include_cache: bool = True) -> Optional[Path]:
@@ -555,7 +633,6 @@ def find_tool(name: str, *, include_cache: bool = True) -> Optional[Path]:
     override = _resolve_env_override(name)
     if override is not None:
         return override
-    exe = _TOOL_EXE_NAMES.get(name, name)
     candidates = _known_tool_candidates(name)
     if name == "capture_suite":
         for candidate in candidates:
@@ -569,21 +646,19 @@ def find_tool(name: str, *, include_cache: bool = True) -> Optional[Path]:
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
-    which = shutil.which(name) or shutil.which(exe)
-    if which:
-        return Path(which).resolve()
+    for filename in _tool_executable_names(name):
+        which = shutil.which(filename)
+        if which:
+            return Path(which).resolve()
     if include_cache:
-        for cache_path in (
-            Path.cwd() / ".kimix_cache" / "profiling_env.json",
-            repo_root() / ".kimix_cache" / "profiling_env.json",
-        ):
+        for cache_path in profiling_env_cache_paths():
             cached = load_json(cache_path)
             if isinstance(cached, dict):
                 tools = cached.get("tools")
                 if isinstance(tools, dict):
                     entry = tools.get(name)
                     if isinstance(entry, dict) and entry.get("path"):
-                        p = Path(str(entry["path"]))
+                        p = Path(str(entry["path"])).expanduser()
                         if p.is_file():
                             return p.resolve()
     return None
@@ -593,13 +668,14 @@ def resolve_tool_dir(name: str) -> Optional[Path]:
     """Return the directory containing a tool or the RENDERDOC_DIR style root."""
     if name in ("renderdoc", "renderdoc_dir"):
         env = os.environ.get("RENDERDOC_DIR")
-        if env and Path(env).is_dir():
-            return Path(env).resolve()
+        if env:
+            path = Path(env).expanduser()
+            if path.is_dir():
+                return path.resolve()
+            if path.is_file():
+                return path.resolve().parent
         tool = find_tool("renderdoccmd")
-        if tool is not None:
-            return tool.parent
-        default = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "RenderDoc"
-        return default if default.is_dir() else None
+        return tool.parent if tool is not None else None
     tool = find_tool(name)
     return tool.parent if tool is not None else None
 
@@ -654,16 +730,34 @@ def probe_tools(probe_versions: bool = True) -> "OrderedDict[str, Dict[str, Any]
             "version": version,
         }
     renderdoc = resolve_tool_dir("renderdoc")
+    renderdoc_lib: Optional[Path] = None
+    if renderdoc is not None:
+        for base in (renderdoc, renderdoc / "lib",
+                     renderdoc / "Contents" / "MacOS",
+                     renderdoc / "Contents" / "Frameworks"):
+            for lib_name in _RENDERDOC_LIBRARY_NAMES:
+                candidate = base / lib_name
+                if candidate.is_file():
+                    renderdoc_lib = candidate
+                    break
+            if renderdoc_lib is not None:
+                break
     tools["renderdoc"] = {
-        "found": renderdoc is not None and (renderdoc / "renderdoc.dll").is_file(),
-        "path": str(renderdoc / "renderdoc.dll") if renderdoc is not None else "",
+        "found": renderdoc_lib is not None,
+        "path": str(renderdoc_lib.resolve()) if renderdoc_lib is not None else "",
         "version": "",
     }
-    if renderdoc is not None and probe_versions:
-        version = probe_tool_version(renderdoc / "renderdoccmd.exe", "renderdoccmd")
-        tools["renderdoccmd"]["found"] = (renderdoc / "renderdoccmd.exe").is_file()
-        if not tools["renderdoccmd"]["version"]:
-            tools["renderdoccmd"]["version"] = version
+    if renderdoc is not None:
+        for exe_name in _tool_executable_names("renderdoccmd"):
+            candidate = renderdoc / exe_name
+            if not candidate.is_file():
+                continue
+            if not tools["renderdoccmd"]["found"]:
+                tools["renderdoccmd"]["found"] = True
+                tools["renderdoccmd"]["path"] = str(candidate.resolve())
+            if probe_versions and not tools["renderdoccmd"]["version"]:
+                tools["renderdoccmd"]["version"] = probe_tool_version(candidate, "renderdoccmd")
+            break
     presentmon = find_tool("presentmon")
     tools["presentmon"] = {
         "found": presentmon is not None,
@@ -776,12 +870,20 @@ def pick_primary_gpu(gpus: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     return dict(gpus[0])
 
 
+def profiling_env_cache_paths() -> List[Path]:
+    """Return portable locations for a saved probe_env.py JSON snapshot."""
+    candidates: List[Path] = []
+    seen = set()
+    for path in (Path.cwd() / "profiling_env.json", repo_root() / "profiling_env.json"):
+        key = str(path.absolute())
+        if key not in seen:
+            seen.add(key)
+            candidates.append(path)
+    return candidates
+
+
 def load_tool_cache(path: Optional[Path] = None) -> Dict[str, Any]:
-    candidates = [path] if path else [
-        Path.cwd() / "profiling_env.json",
-        Path.cwd() / ".kimix_cache" / "profiling_env.json",
-        repo_root() / ".kimix_cache" / "profiling_env.json",
-    ]
+    candidates = [Path(path).expanduser()] if path else profiling_env_cache_paths()
     for candidate in candidates:
         if candidate is not None and Path(candidate).is_file():
             data = load_json(candidate)

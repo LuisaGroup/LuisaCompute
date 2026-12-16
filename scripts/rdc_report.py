@@ -14,20 +14,22 @@
 #   python scripts/rdc_report.py frame.rdc [--workdir DIR] [--keep-exports]
 #                                          [--renderdoc-cmd PATH] [--json]
 #
-# Requirements: RenderDoc installed (default C:/Program Files/RenderDoc),
-# Python 3.8+ stdlib only. The zip.xml export can be large (~10x capture size);
-# it is written into --workdir (default: next to the .rdc) and removed at exit
-# unless --keep-exports is given.
+# Requirements: RenderDoc installed (renderdoccmd via RENDERDOC_DIR, known
+# install dirs, or PATH), Python 3.8+ stdlib only. The zip.xml export can be
+# large (~10x capture size); it is written into --workdir (default: next to the
+# .rdc) and removed at exit unless --keep-exports is given.
 import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from collections import Counter
+from pathlib import Path
 
-DEFAULT_RDOC = os.environ.get("RENDERDOC_DIR", r"C:\Program Files\RenderDoc")
+sys.path.insert(0, str(Path(__file__).resolve().parent / "profiling"))
+
+import lc_prof_common as common
 ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
 FIELD_RE = re.compile(r'<(\w+) name="([^"]+)"[^>]*?(?:string="([^"]*)")?[^>]*>([^<]*)</\1>')
 
@@ -196,14 +198,18 @@ def main():
     ap.add_argument("rdc")
     ap.add_argument("--workdir", default=None)
     ap.add_argument("--keep-exports", action="store_true")
-    ap.add_argument("--renderdoc-cmd", default=os.path.join(DEFAULT_RDOC, "renderdoccmd.exe"))
+    ap.add_argument("--renderdoc-cmd", default="",
+                    help="renderdoccmd path/name (default: RENDERDOC_DIR, install dirs, PATH)")
     ap.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of text")
     args = ap.parse_args()
     workdir = args.workdir or os.path.dirname(os.path.abspath(args.rdc))
     os.makedirs(workdir, exist_ok=True)
-    if not shutil.which(args.renderdoc_cmd) and not os.path.exists(args.renderdoc_cmd):
-        raise SystemExit(f"renderdoccmd not found: {args.renderdoc_cmd}")
-    rep = report(args.rdc, workdir, args.keep_exports, args.renderdoc_cmd, args.json)
+    renderdoccmd = common.resolve_tool("renderdoccmd", args.renderdoc_cmd)
+    if renderdoccmd is None:
+        raise SystemExit(
+            f"renderdoccmd not found: {args.renderdoc_cmd or 'set RENDERDOC_DIR or add it to PATH'}"
+        )
+    rep = report(args.rdc, workdir, args.keep_exports, str(renderdoccmd), args.json)
     if args.json:
         rep["histogram"] = dict(rep["histogram"])
         rep["chrome_events"] = dict(rep["chrome_events"])
