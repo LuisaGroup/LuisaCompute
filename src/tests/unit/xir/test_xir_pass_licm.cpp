@@ -796,20 +796,20 @@ void reg_licm() {
         auto *header = def->create_basic_block();
         auto *body = def->create_basic_block();
         auto *exit = def->create_basic_block();
-        auto *cond = k->create_value_argument(Type::of<bool>());
-        auto *a = k->create_value_argument(Type::of<int>());
-        auto *one = m.create_constant_one(Type::of<int>());
-        XIRBuilder builder;
-        builder.set_insertion_point(entry);
-        builder.br(header);
-        builder.set_insertion_point(header);
-        builder.cond_br(cond, body, exit);
-        builder.set_insertion_point(body);
-        auto *division = builder.call(
-            Type::of<int>(), ArithmeticOp::BINARY_DIV, {a, one});
-        builder.br(header);
-        builder.set_insertion_point(exit);
-        builder.return_void();
+    auto *cond = k->create_value_argument(Type::of<bool>());
+    auto *a = k->create_value_argument(Type::of<int>());
+    auto *d = k->create_value_argument(Type::of<int>());
+    XIRBuilder builder;
+    builder.set_insertion_point(entry);
+    builder.br(header);
+    builder.set_insertion_point(header);
+    builder.cond_br(cond, body, exit);
+    builder.set_insertion_point(body);
+    auto *division = builder.call(
+        Type::of<int>(), ArithmeticOp::BINARY_DIV, {a, d});
+    builder.br(header);
+    builder.set_insertion_point(exit);
+    builder.return_void();
 
         expect(xir_verify_module(&m).succeeded());
         auto info = licm_pass_run_on_function(k);

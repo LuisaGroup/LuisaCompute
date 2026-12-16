@@ -8,6 +8,7 @@
 #include <luisa/xir/constant.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/instructions/assume.h>
 #include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/loop.h>
@@ -198,6 +199,68 @@ enum struct CountedPredicate {
     }
     return predicate;
 }
+
+[[nodiscard]] bool scev_is_comparison_op(ArithmeticOp op) noexcept {
+    switch (op) {
+        case ArithmeticOp::BINARY_LESS:
+        case ArithmeticOp::BINARY_LESS_EQUAL:
+        case ArithmeticOp::BINARY_GREATER:
+        case ArithmeticOp::BINARY_GREATER_EQUAL:
+        case ArithmeticOp::BINARY_EQUAL:
+        case ArithmeticOp::BINARY_NOT_EQUAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] ArithmeticOp scev_negate_comparison_op(ArithmeticOp op) noexcept {
+    switch (op) {
+        case ArithmeticOp::BINARY_LESS: return ArithmeticOp::BINARY_GREATER_EQUAL;
+        case ArithmeticOp::BINARY_LESS_EQUAL: return ArithmeticOp::BINARY_GREATER;
+        case ArithmeticOp::BINARY_GREATER: return ArithmeticOp::BINARY_LESS_EQUAL;
+        case ArithmeticOp::BINARY_GREATER_EQUAL: return ArithmeticOp::BINARY_LESS;
+        case ArithmeticOp::BINARY_EQUAL: return ArithmeticOp::BINARY_NOT_EQUAL;
+        case ArithmeticOp::BINARY_NOT_EQUAL: return ArithmeticOp::BINARY_EQUAL;
+        default: return op;
+    }
+}
+
+[[nodiscard]] ArithmeticOp scev_swap_comparison_op(ArithmeticOp op) noexcept {
+    switch (op) {
+        case ArithmeticOp::BINARY_LESS: return ArithmeticOp::BINARY_GREATER;
+        case ArithmeticOp::BINARY_LESS_EQUAL: return ArithmeticOp::BINARY_GREATER_EQUAL;
+        case ArithmeticOp::BINARY_GREATER: return ArithmeticOp::BINARY_LESS;
+        case ArithmeticOp::BINARY_GREATER_EQUAL: return ArithmeticOp::BINARY_LESS_EQUAL;
+        default: return op;
+    }
+}
+
+[[nodiscard]] bool scev_comparison_implies_op(
+    ArithmeticOp stronger, ArithmeticOp weaker) noexcept {
+    if (stronger == weaker) { return true; }
+    switch (stronger) {
+        case ArithmeticOp::BINARY_EQUAL:
+            return weaker == ArithmeticOp::BINARY_LESS_EQUAL ||
+                   weaker == ArithmeticOp::BINARY_GREATER_EQUAL;
+        case ArithmeticOp::BINARY_LESS:
+            return weaker == ArithmeticOp::BINARY_LESS_EQUAL ||
+                   weaker == ArithmeticOp::BINARY_NOT_EQUAL;
+        case ArithmeticOp::BINARY_GREATER:
+            return weaker == ArithmeticOp::BINARY_GREATER_EQUAL ||
+                   weaker == ArithmeticOp::BINARY_NOT_EQUAL;
+        default:
+            return false;
+    }
+}
+
+struct SCEVAssumeComparisonFact {
+    const Value *lhs{nullptr};
+    ArithmeticOp op{ArithmeticOp::BINARY_EQUAL};
+    const Value *rhs{nullptr};
+    BasicBlock *block{nullptr};
+    uint32_t position{0u};
+};
 
 [[nodiscard]] Value *peel_bool_not(Value *condition, bool &negated) noexcept {
     negated = false;
@@ -451,6 +514,8 @@ struct SCEVAnalysis::Impl {
     luisa::vector<Argument *> snapshot_arguments;
     luisa::vector<BasicBlock *> snapshot_blocks;
     luisa::vector<InstructionSnapshot> snapshot_instructions;
+    luisa::vector<SCEVAssumeComparisonFact> assume_comparison_facts;
+    luisa::unordered_map<const Instruction *, uint32_t> assume_instruction_positions;
 
     void clear() noexcept {
         def = nullptr;
@@ -468,6 +533,8 @@ struct SCEVAnalysis::Impl {
         any_loop_blocks.clear();
         ordered_blocks.clear();
         plain_loops.clear();
+        assume_comparison_facts.clear();
+        assume_instruction_positions.clear();
         current_loop = nullptr;
         current_natural_loop = nullptr;
         info = {};
@@ -2010,7 +2077,327 @@ struct SCEVAnalysis::Impl {
         return scev;
     }
 
-    void compute_loop_summary(const LoopShape &shape) noexcept {
+    void collect_assume_condition_facts(
+        BasicBlock *block, uint32_t position, const Value *value,
+        bool truth, int depth) noexcept {
+        if (value == nullptr || depth > 8) { return; }
+        auto *type = value->type();
+        if (type == nullptr || !type->is_scalar() || !type->is_bool()) {
+            return;
+        }
+        if (!value->isa<Instruction>()) { return; }
+        auto *inst = static_cast<const Instruction *>(value);
+        if (!inst->isa<ArithmeticInst>()) { return; }
+        auto *arith = static_cast<const ArithmeticInst *>(inst);
+        auto op = arith->op();
+        auto count = arith->operand_count();
+        if ((truth && op == ArithmeticOp::BINARY_BIT_AND) ||
+            (!truth && op == ArithmeticOp::BINARY_BIT_OR)) {
+            if (count != 2u) { return; }
+            auto *op0 = arith->operand(0u);
+            auto *op1 = arith->operand(1u);
+            if (op0 == nullptr || op1 == nullptr ||
+                op0->type() == nullptr || !op0->type()->is_bool() ||
+                op1->type() == nullptr || !op1->type()->is_bool()) {
+                return;
+            }
+            collect_assume_condition_facts(block, position, op0, truth, depth + 1);
+            collect_assume_condition_facts(block, position, op1, truth, depth + 1);
+            return;
+        }
+        if (op == ArithmeticOp::UNARY_BIT_NOT && count == 1u) {
+            auto *operand = arith->operand(0u);
+            if (operand == nullptr || operand->type() == nullptr ||
+                !operand->type()->is_bool()) {
+                return;
+            }
+            collect_assume_condition_facts(
+                block, position, operand, !truth, depth + 1);
+            return;
+        }
+        if (!scev_is_comparison_op(op) || count != 2u) { return; }
+        auto *lhs = arith->operand(0u);
+        auto *rhs = arith->operand(1u);
+        if (lhs == nullptr || rhs == nullptr) { return; }
+        auto *operand_type = lhs->type();
+        if (operand_type == nullptr || operand_type != rhs->type() ||
+            !is_scalar_integer_type(operand_type)) {
+            return;
+        }
+        auto effective = truth ? op : scev_negate_comparison_op(op);
+        assume_comparison_facts.emplace_back(SCEVAssumeComparisonFact{
+            .lhs = lhs,
+            .op = effective,
+            .rhs = rhs,
+            .block = block,
+            .position = position});
+    }
+
+    void collect_plain_assume_facts(const DomTree &dom_tree) noexcept {
+        assume_comparison_facts.clear();
+        assume_instruction_positions.clear();
+        auto has_any_assume = false;
+        for (auto *block : ordered_blocks) {
+            if (block == nullptr || !reachable_blocks.contains(block) ||
+                !dom_tree.contains(block)) {
+                continue;
+            }
+            for (auto *inst : block->instructions()) {
+                if (inst != nullptr && inst->isa<AssumeInst>()) {
+                    has_any_assume = true;
+                    break;
+                }
+            }
+            if (has_any_assume) { break; }
+        }
+        if (!has_any_assume) { return; }
+        for (auto *block : ordered_blocks) {
+            if (block == nullptr || !reachable_blocks.contains(block) ||
+                !dom_tree.contains(block)) {
+                continue;
+            }
+            uint32_t position = 0u;
+            for (auto *inst : block->instructions()) {
+                assume_instruction_positions.emplace(inst, position);
+                if (inst != nullptr && inst->isa<AssumeInst>()) {
+                    auto *assume = static_cast<AssumeInst *>(inst);
+                    if (assume->condition() != nullptr) {
+                        collect_assume_condition_facts(
+                            block, position, assume->condition(), true, 0);
+                    }
+                }
+                ++position;
+            }
+        }
+    }
+
+    [[nodiscard]] bool assume_proves_comparison(
+        const Value *q_lhs, ArithmeticOp q_op, const Value *q_rhs,
+        const Instruction *at, const DomTree *dom_tree) const noexcept {
+        if (dom_tree == nullptr || at == nullptr ||
+            assume_comparison_facts.empty() ||
+            q_lhs == nullptr || q_rhs == nullptr ||
+            q_lhs->type() == nullptr || q_lhs->type() != q_rhs->type() ||
+            !is_scalar_integer_type(q_lhs->type()) ||
+            !scev_is_comparison_op(q_op)) {
+            return false;
+        }
+        auto *type = q_lhs->type();
+        auto *at_block = const_cast<BasicBlock *>(at->parent_block());
+        if (at_block == nullptr || !dom_tree->contains(at_block)) {
+            return false;
+        }
+        auto at_pos_iter = assume_instruction_positions.find(at);
+        if (at_pos_iter == assume_instruction_positions.end()) {
+            return false;
+        }
+        auto at_position = at_pos_iter->second;
+        auto is_unsigned = type->is_uint();
+        auto width = integer_type_width(type);
+        auto u_max = width_mask(width);
+        auto s_min = width >= 64u ?
+                         std::numeric_limits<int64_t>::min() :
+                         -(int64_t{1} << (width - 1u));
+        auto s_max = width >= 64u ?
+                         std::numeric_limits<int64_t>::max() :
+                         ((int64_t{1} << (width - 1u)) - 1);
+
+        struct Normalized {
+            const Value *var{nullptr};
+            ArithmeticOp op{ArithmeticOp::BINARY_EQUAL};
+            uint64_t u_value{0u};
+            int64_t s_value{0};
+            bool valid{false};
+        };
+        auto decode_domain = [&](const Value *value, uint64_t &u_value,
+                                 int64_t &s_value) noexcept -> bool {
+            if (value == nullptr || !value->isa<Constant>() ||
+                value->type() != type) {
+                return false;
+            }
+            uint64_t bits = 0u;
+            if (!decode_constant_bits(value, bits)) { return false; }
+            u_value = bits & u_max;
+            s_value = sign_extend_bits(bits, width);
+            return true;
+        };
+        auto normalize = [&](const Value *lhs, ArithmeticOp op,
+                             const Value *rhs) noexcept -> Normalized {
+            Normalized result;
+            if (lhs == nullptr || rhs == nullptr ||
+                lhs->type() != type || rhs->type() != type) {
+                return result;
+            }
+            if (rhs->isa<Constant>() && !lhs->isa<Constant>()) {
+                if (!decode_domain(rhs, result.u_value, result.s_value)) {
+                    return result;
+                }
+                result.var = lhs;
+                result.op = op;
+                result.valid = true;
+                return result;
+            }
+            if (lhs->isa<Constant>() && !rhs->isa<Constant>()) {
+                if (!decode_domain(lhs, result.u_value, result.s_value)) {
+                    return result;
+                }
+                result.var = rhs;
+                result.op = scev_swap_comparison_op(op);
+                result.valid = true;
+                return result;
+            }
+            return result;
+        };
+        auto q_norm = normalize(q_lhs, q_op, q_rhs);
+        for (auto &&fact : assume_comparison_facts) {
+            if (fact.block == nullptr) { continue; }
+            auto applies = false;
+            if (fact.block == at_block) {
+                applies = fact.position < at_position;
+            } else {
+                applies = dom_tree->dominates(fact.block, at_block);
+            }
+            if (!applies) { continue; }
+            if (fact.lhs->type() != type || fact.rhs->type() != type) {
+                continue;
+            }
+            if (fact.lhs == q_lhs && fact.rhs == q_rhs &&
+                scev_comparison_implies_op(fact.op, q_op)) {
+                return true;
+            }
+            if (fact.lhs == q_rhs && fact.rhs == q_lhs &&
+                scev_comparison_implies_op(
+                    scev_swap_comparison_op(fact.op), q_op)) {
+                return true;
+            }
+            if (!q_norm.valid) { continue; }
+            auto f_norm = normalize(fact.lhs, fact.op, fact.rhs);
+            if (!f_norm.valid || f_norm.var != q_norm.var) { continue; }
+            if (is_unsigned) {
+                auto has_lo = false;
+                auto has_hi = false;
+                uint64_t lo = 0u;
+                uint64_t hi = u_max;
+                switch (f_norm.op) {
+                    case ArithmeticOp::BINARY_EQUAL:
+                        has_lo = true;
+                        has_hi = true;
+                        lo = hi = f_norm.u_value;
+                        break;
+                    case ArithmeticOp::BINARY_GREATER_EQUAL:
+                        has_lo = true;
+                        lo = f_norm.u_value;
+                        break;
+                    case ArithmeticOp::BINARY_GREATER:
+                        if (f_norm.u_value == u_max) { goto next_fact; }
+                        has_lo = true;
+                        lo = f_norm.u_value + 1u;
+                        break;
+                    case ArithmeticOp::BINARY_LESS_EQUAL:
+                        has_hi = true;
+                        hi = f_norm.u_value;
+                        break;
+                    case ArithmeticOp::BINARY_LESS:
+                        if (f_norm.u_value == 0u) { goto next_fact; }
+                        has_hi = true;
+                        hi = f_norm.u_value - 1u;
+                        break;
+                    default:
+                        goto next_fact;
+                }
+                {
+                    auto qc = q_norm.u_value;
+                    auto holds = false;
+                    switch (q_norm.op) {
+                        case ArithmeticOp::BINARY_LESS_EQUAL:
+                            holds = has_hi && hi <= qc;
+                            break;
+                        case ArithmeticOp::BINARY_LESS:
+                            holds = has_hi && hi < qc;
+                            break;
+                        case ArithmeticOp::BINARY_GREATER_EQUAL:
+                            holds = has_lo && lo >= qc;
+                            break;
+                        case ArithmeticOp::BINARY_GREATER:
+                            holds = has_lo && lo > qc;
+                            break;
+                        case ArithmeticOp::BINARY_EQUAL:
+                            holds = has_lo && has_hi && lo == qc && hi == qc;
+                            break;
+                        case ArithmeticOp::BINARY_NOT_EQUAL:
+                            holds = (has_lo && lo > qc) || (has_hi && hi < qc);
+                            break;
+                        default: break;
+                    }
+                    if (holds) { return true; }
+                }
+            } else {
+                auto has_lo = false;
+                auto has_hi = false;
+                int64_t lo = s_min;
+                int64_t hi = s_max;
+                switch (f_norm.op) {
+                    case ArithmeticOp::BINARY_EQUAL:
+                        has_lo = true;
+                        has_hi = true;
+                        lo = hi = f_norm.s_value;
+                        break;
+                    case ArithmeticOp::BINARY_GREATER_EQUAL:
+                        has_lo = true;
+                        lo = f_norm.s_value;
+                        break;
+                    case ArithmeticOp::BINARY_GREATER:
+                        if (f_norm.s_value == s_max) { goto next_fact; }
+                        has_lo = true;
+                        lo = f_norm.s_value + 1;
+                        break;
+                    case ArithmeticOp::BINARY_LESS_EQUAL:
+                        has_hi = true;
+                        hi = f_norm.s_value;
+                        break;
+                    case ArithmeticOp::BINARY_LESS:
+                        if (f_norm.s_value == s_min) { goto next_fact; }
+                        has_hi = true;
+                        hi = f_norm.s_value - 1;
+                        break;
+                    default:
+                        goto next_fact;
+                }
+                {
+                    auto qc = q_norm.s_value;
+                    auto holds = false;
+                    switch (q_norm.op) {
+                        case ArithmeticOp::BINARY_LESS_EQUAL:
+                            holds = has_hi && hi <= qc;
+                            break;
+                        case ArithmeticOp::BINARY_LESS:
+                            holds = has_hi && hi < qc;
+                            break;
+                        case ArithmeticOp::BINARY_GREATER_EQUAL:
+                            holds = has_lo && lo >= qc;
+                            break;
+                        case ArithmeticOp::BINARY_GREATER:
+                            holds = has_lo && lo > qc;
+                            break;
+                        case ArithmeticOp::BINARY_EQUAL:
+                            holds = has_lo && has_hi && lo == qc && hi == qc;
+                            break;
+                        case ArithmeticOp::BINARY_NOT_EQUAL:
+                            holds = (has_lo && lo > qc) || (has_hi && hi < qc);
+                            break;
+                        default: break;
+                    }
+                    if (holds) { return true; }
+                }
+            }
+        next_fact:;
+        }
+        return false;
+    }
+
+    void compute_loop_summary(
+        const LoopShape &shape,
+        const DomTree *plain_dom_tree = nullptr) noexcept {
         auto *header = shape.header;
         if (header == nullptr || !header->is_terminated()) { return; }
         CountedLoopPattern pattern;
@@ -2092,11 +2479,25 @@ struct SCEVAnalysis::Impl {
                     } else {
                         auto *zero = make_zero_constant(type);
                         if (zero != nullptr) {
-                            luisa::vector<const SCEV *> operands;
-                            operands.emplace_back(zero);
-                            operands.emplace_back(bound_scev);
-                            count_scev = simplify(
-                                make_raw_minmax(SCEV::Kind::SMAX, std::move(operands)), 0u);
+                            // `start <= bound` makes `SMax(start, bound)` equal
+                            // to `bound` (e.g. a dominating `assume(N > 0)`
+                            // removes the zero-trip guard from `i = 0; i < N`).
+                            auto guarded = plain_dom_tree != nullptr &&
+                                           assume_proves_comparison(
+                                               pattern.start_value,
+                                               ArithmeticOp::BINARY_LESS_EQUAL,
+                                               pattern.bound_value,
+                                               pattern.comparison,
+                                               plain_dom_tree);
+                            if (guarded) {
+                                count_scev = bound_scev;
+                            } else {
+                                luisa::vector<const SCEV *> operands;
+                                operands.emplace_back(zero);
+                                operands.emplace_back(bound_scev);
+                                count_scev = simplify(
+                                    make_raw_minmax(SCEV::Kind::SMAX, std::move(operands)), 0u);
+                            }
                         }
                     }
                     if (count_scev != nullptr) {
@@ -2267,6 +2668,7 @@ struct SCEVAnalysis::Impl {
 
     void run_plain_cfg() noexcept {
         auto dom = compute_dom_tree(def);
+        collect_plain_assume_facts(dom);
         plain_loops = discover_natural_loops(def, dom);
         info.analyzed_loop_count = plain_loops.size();
         any_loop_blocks.clear();
@@ -2289,7 +2691,7 @@ struct SCEVAnalysis::Impl {
             shape.has_unique_latch = loop.latches.size() == 1u;
             shape.latch = shape.has_unique_latch ? loop.latches.front() : nullptr;
             shape.natural = &loop;
-            compute_loop_summary(shape);
+            compute_loop_summary(shape, &dom);
         }
     }
 

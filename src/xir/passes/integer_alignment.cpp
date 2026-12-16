@@ -605,12 +605,38 @@ void try_extract_mod_fact(
     append_assume_fact(facts, assume, value, alignment, maximum_alignment);
 }
 
-void collect_assume_facts(
-    const AssumeInst *assume, size_t maximum_alignment,
-    luisa::vector<AlignmentAnalysis::AssumeFact> &facts) noexcept {
-    if (assume == nullptr) { return; }
-    auto *condition = assume->condition();
-    if (condition == nullptr || !condition->isa<ArithmeticInst>()) { return; }
+void collect_assume_facts_recursive(
+    const AssumeInst *assume, const Value *condition,
+    size_t maximum_alignment,
+    luisa::vector<AlignmentAnalysis::AssumeFact> &facts,
+    int depth) noexcept {
+    if (condition == nullptr) { return; }
+    static constexpr int kMaxConjunctionDepth = 16;
+    if (depth < kMaxConjunctionDepth &&
+        condition->isa<Instruction>()) {
+        auto *inst = static_cast<const Instruction *>(condition);
+        if (inst->isa<ArithmeticInst>()) {
+            auto *arith = static_cast<const ArithmeticInst *>(inst);
+            if (arith->op() == ArithmeticOp::BINARY_BIT_AND &&
+                arith->operand_count() == 2u) {
+                auto is_scalar_bool = [](const Value *value) noexcept {
+                    return value != nullptr && value->type() != nullptr &&
+                           value->type()->is_scalar() &&
+                           value->type()->is_bool();
+                };
+                auto *op0 = arith->operand(0u);
+                auto *op1 = arith->operand(1u);
+                if (is_scalar_bool(op0) && is_scalar_bool(op1)) {
+                    collect_assume_facts_recursive(
+                        assume, op0, maximum_alignment, facts, depth + 1);
+                    collect_assume_facts_recursive(
+                        assume, op1, maximum_alignment, facts, depth + 1);
+                    return;
+                }
+            }
+        }
+    }
+    if (!condition->isa<ArithmeticInst>()) { return; }
     auto *cmp = static_cast<const ArithmeticInst *>(condition);
     if (cmp->op() != ArithmeticOp::BINARY_EQUAL || cmp->operand_count() != 2u) {
         return;
@@ -621,6 +647,14 @@ void collect_assume_facts(
     try_extract_mask_fact(assume, rhs, lhs, maximum_alignment, facts);
     try_extract_mod_fact(assume, lhs, rhs, maximum_alignment, facts);
     try_extract_mod_fact(assume, rhs, lhs, maximum_alignment, facts);
+}
+
+void collect_assume_facts(
+    const AssumeInst *assume, size_t maximum_alignment,
+    luisa::vector<AlignmentAnalysis::AssumeFact> &facts) noexcept {
+    if (assume == nullptr) { return; }
+    collect_assume_facts_recursive(
+        assume, assume->condition(), maximum_alignment, facts, 0);
 }
 
 [[nodiscard]] size_t max_value_for_offset_type(

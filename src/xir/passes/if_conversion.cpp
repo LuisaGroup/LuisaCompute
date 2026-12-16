@@ -5,6 +5,7 @@
 #include <luisa/xir/constant.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/instructions/assume.h>
 #include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/phi.h>
@@ -512,6 +513,31 @@ static size_t rewrite_phis_in_merge(BasicBlock *merge, BasicBlock *parent,
     // current cond_br terminator.
     auto hoist = [&](BasicBlock *side) noexcept {
         auto side_term = side->terminator();
+        luisa::vector<Instruction *> side_insts;
+        for (auto *inst : side->instructions()) {
+            if (inst == side_term) { break; }
+            side_insts.emplace_back(inst);
+        }
+        // Drop arm-local assumes first (in reverse order so operands lose uses
+        // before ephemeral producers are checked), then drop newly-dead pure
+        // ephemeral instructions in reverse order. Never hoist an arm-local
+        // assume unconditionally into the header.
+        for (auto it = side_insts.rbegin(); it != side_insts.rend(); ++it) {
+            auto *inst = *it;
+            if (inst != nullptr && inst->is_linked() && inst->isa<AssumeInst>()) {
+                inst->remove_self();
+            }
+        }
+        for (auto it = side_insts.rbegin(); it != side_insts.rend(); ++it) {
+            auto *inst = *it;
+            if (inst == nullptr || !inst->is_linked()) { continue; }
+            if (inst->use_list().empty() &&
+                inst->metadata_list().empty() &&
+                !inst->isa<PhiInst>() && !inst->isa<AllocaInst>() &&
+                get_memory_info(inst).is_pure()) {
+                inst->remove_self();
+            }
+        }
         while (!side->instructions().empty()) {
             auto front = side->instructions().front();
             if (front == side_term) break;

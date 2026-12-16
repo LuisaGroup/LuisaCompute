@@ -79,4 +79,17 @@ struct InstructionMemoryInfo {
 [[nodiscard]] LUISA_XIR_API bool is_arithmetic_op_safe_to_speculate(
     ArithmeticOp op) noexcept;
 
+// Returns true when `value` is a pure non-terminator instruction whose
+// transitive users (within `max_depth`) are all `AssumeInst`s, and at least
+// one `AssumeInst` uses it directly or transitively. Such values only keep
+// optimization hints alive and must not inflate loop / branch code-size or
+// register-pressure estimates.
+[[nodiscard]] LUISA_XIR_API bool is_ephemeral_value(
+    const Value *value, size_t max_depth = 8u) noexcept;
+
+// Counts uses of `value` that are not `AssumeInst`s and do not belong to a
+// transitive chain of ephemeral values feeding only `AssumeInst`s.
+[[nodiscard]] LUISA_XIR_API size_t count_non_assume_uses(
+    const Value *value) noexcept;
+
 }// namespace luisa::compute::xir

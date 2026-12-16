@@ -2,6 +2,7 @@
 #include <luisa/core/stl/algorithm.h>
 #include <luisa/xir/passes/inst_combine.h>
 #include <luisa/xir/passes/demanded_bits.h>
+#include <luisa/xir/instructions/assume.h>
 
 #include "helpers.h"
 #include "inst_combine_internal.h"
@@ -1119,11 +1120,23 @@ namespace inst_combine_arith_detail {
         !mul->metadata_list().empty()) {
         return false;
     }
-    if (mul->use_list().count_size() != 1u) { return false; }
-    auto *use = mul->use_list().front();
-    if (use == nullptr || use->user() != static_cast<const User *>(user)) {
-        return false;
+    // Ignore AssumeInst users (and ephemeral chains feeding only assumes):
+    // they do not represent a second real use of the multiply, and the
+    // multiply is left in place while any assume still references it.
+    if (count_non_assume_uses(mul) != 1u) { return false; }
+    auto matched_user = false;
+    for (auto &&use : mul->use_list()) {
+        if (use == nullptr) { continue; }
+        auto *use_user = use->user();
+        if (use_user == nullptr || use_user->isa<AssumeInst>()) { continue; }
+        if (use_user->isa<Instruction>() &&
+            is_ephemeral_value(static_cast<const Instruction *>(use_user))) {
+            continue;
+        }
+        if (use_user != static_cast<const User *>(user)) { return false; }
+        matched_user = true;
     }
+    if (!matched_user) { return false; }
     // Only contract same-block multiplies: pulling a multiply from a dominating
     // block (such as a loop preheader after LICM) into a loop body undoes LICM,
     // increases dynamic work, and can inhibit downstream loop unrolling.
@@ -1176,10 +1189,10 @@ namespace inst_combine_arith_detail {
             auto *inner_fma = static_cast<ArithmeticInst *>(fma_candidate);
             if (!inner_fma->is_linked() || inner_fma->op() != ArithmeticOp::FMA ||
                 inner_fma->type() != type || inner_fma->operand_count() != 3u ||
-                !inner_fma->metadata_list().empty() ||
-                inner_fma->use_list().count_size() != 1u) {
-                return false;
-            }
+        !inner_fma->metadata_list().empty() ||
+        count_non_assume_uses(inner_fma) != 1u) {
+        return false;
+    }
             auto *c1 = inner_fma->operand(2);
             if (c1 == nullptr || !c1->isa<Constant>() ||
                 c1->type() != type) {
@@ -1271,9 +1284,9 @@ namespace inst_combine_arith_detail {
         auto *inner_fma = static_cast<ArithmeticInst *>(lhs);
         if (inner_fma->is_linked() && inner_fma->op() == ArithmeticOp::FMA &&
             inner_fma->type() == type && inner_fma->operand_count() == 3u &&
-            inner_fma->metadata_list().empty() &&
-            inner_fma->use_list().count_size() == 1u &&
-            inner_fma->operand(2)->isa<Constant>() &&
+        inner_fma->metadata_list().empty() &&
+        count_non_assume_uses(inner_fma) == 1u &&
+        inner_fma->operand(2)->isa<Constant>() &&
             inner_fma->operand(2)->type() == type) {
             auto *combined = combine_float_constants(
                 ctx.module, ArithmeticOp::BINARY_SUB,

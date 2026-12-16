@@ -202,9 +202,9 @@ void reg_pass_entry_totality() {
         check_zero_report(1u, [](PassReport *report) noexcept {
             (void)const_fold_pass_run_on_module(nullptr, report);
         });
-        check_zero_report(1u, [](PassReport *report) noexcept {
-            (void)cvp_pass_run_on_module(nullptr, report);
-        });
+    check_zero_report(3u, [](PassReport *report) noexcept {
+        (void)cvp_pass_run_on_module(nullptr, report);
+    });
         check_zero_report(5u, [](PassReport *report) noexcept {
             (void)dce_pass_run_on_module(nullptr, report);
         });

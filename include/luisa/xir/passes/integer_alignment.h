@@ -34,7 +34,8 @@ integer_value_guaranteed_alignment(
 /// Function-scoped alignment analysis. It preserves the stateless contract of
 /// `integer_value_guaranteed_alignment` while adding three facts that require
 /// whole-function context:
-///   - dominating `ASSUME` predicates `(v & mask) == c` and `(v % A) == 0`;
+///   - dominating `ASSUME` predicates `(v & mask) == c` and `(v % A) == 0`
+///     (including leaves of scalar boolean conjunctions `a & b`);
 ///   - a greatest-fixed-point recurrence alignment for loop `PHI` nodes (a
 ///     degenerate cycle without a non-cyclic incoming value stays at one);
 ///   - a non-wrapping span proof for `base + const_offset` accesses.

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/stl/vector.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/constant.h>
@@ -455,10 +456,14 @@ struct Materializer {
 };
 
 void cleanup_dead_arithmetic(luisa::vector<Value *> &worklist) noexcept {
+    // Track erased raw pointers so duplicate worklist entries are never
+    // dereferenced after `remove_self()` destroys the instruction.
+    luisa::unordered_set<const Value *> erased;
     while (!worklist.empty()) {
         auto *value = worklist.back();
         worklist.pop_back();
-        if (value == nullptr || !value->isa<Instruction>()) { continue; }
+        if (value == nullptr || erased.contains(value)) { continue; }
+        if (!value->isa<Instruction>()) { continue; }
         auto *inst = static_cast<Instruction *>(value);
         if (!inst->is_linked() || !inst->isa<ArithmeticInst>() ||
             !inst->metadata_list().empty() || !inst->use_list().empty() ||
@@ -468,13 +473,16 @@ void cleanup_dead_arithmetic(luisa::vector<Value *> &worklist) noexcept {
         luisa::vector<Value *> operands;
         operands.reserve(inst->operand_count());
         for (size_t i = 0u; i < inst->operand_count(); ++i) {
-            if (auto *operand = inst->operand(i); operand != nullptr) {
+            if (auto *operand = inst->operand(i);
+                operand != nullptr && !erased.contains(operand)) {
                 operands.emplace_back(operand);
             }
         }
+        erased.emplace(inst);
         static_cast<void>(inst->remove_self());
         for (auto *operand : operands) {
-            if (operand != nullptr && operand->isa<Instruction>()) {
+            if (operand != nullptr && !erased.contains(operand) &&
+                operand->isa<Instruction>()) {
                 worklist.emplace_back(operand);
             }
         }

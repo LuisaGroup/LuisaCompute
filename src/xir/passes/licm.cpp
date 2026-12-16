@@ -3,6 +3,7 @@
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/passes/alias_analysis.h>
+#include <luisa/xir/passes/cvp.h>
 #include <luisa/xir/passes/licm.h>
 #include <luisa/xir/passes/memory_ssa.h>
 #include <luisa/xir/passes/pass_pipeline.h>
@@ -289,6 +290,7 @@ struct PreparedLoop {
 
 void licm_on_loop(const PreparedLoop &loop,
                   const luisa::unordered_set<BasicBlock *> &reachable_blocks,
+                  const CVPAnalysis &cvp_analysis,
                   LICMInfo &info,
                   const FunctionAttrsAnalysis *attrs) noexcept {
     auto *prepare = loop.prepare;
@@ -336,13 +338,26 @@ void licm_on_loop(const PreparedLoop &loop,
             if (bb == prepare) {
                 can_hoist = true;
             } else {
-                  if (is_forbidden_to_hoist(inst)) { return; }
-                  auto mem = get_memory_info(inst, attrs);
-                  // Moving a memory read from the body into prepare speculates it before
-                  // the loop condition and also requires alias/clobber analysis. Keep
-                  // memory operations in place until the pass can prove both properties.
-                  can_hoist = mem.is_pure() && is_safe_to_speculate(inst, attrs);
+        if (is_forbidden_to_hoist(inst)) { return; }
+        auto mem = get_memory_info(inst, attrs);
+        // Moving a memory read from the body into prepare speculates it before
+        // the loop condition and also requires alias/clobber analysis. Keep
+        // memory operations in place until the pass can prove both properties.
+        auto safe_to_speculate = is_safe_to_speculate(inst, attrs);
+        if (!safe_to_speculate && prepare != nullptr &&
+            inst->isa<ArithmeticInst>()) {
+            auto *arith = static_cast<ArithmeticInst *>(inst);
+            auto op = arith->op();
+            if ((op == ArithmeticOp::BINARY_DIV ||
+                 op == ArithmeticOp::BINARY_MOD) &&
+                arith->operand_count() == 2u &&
+                cvp_analysis.is_safe_integer_div_or_mod(
+                    arith->operand(0u), arith->operand(1u), prepare)) {
+                safe_to_speculate = true;
             }
+        }
+        can_hoist = mem.is_pure() && safe_to_speculate;
+    }
             if (can_hoist) {
                 local_invariant.insert(inst);
                 changed = true;
@@ -378,6 +393,7 @@ struct PreparedPlainLoop {
                                           const DomTree &dom_tree,
                                           const MemorySSA *mssa,
                                           const UniformityAnalysis *uniformity,
+                                          const CVPAnalysis &cvp_analysis,
                                           LICMInfo &info,
                                           const FunctionAttrsAnalysis *attrs) noexcept {
     auto &loop = *prepared.loop;
@@ -501,19 +517,34 @@ struct PreparedPlainLoop {
             if (inst->isa<PhiInst>()) { return; }
             if (inst->isa<AllocaInst>()) { return; }
               auto mem = get_memory_info(inst, attrs);
-              if (mem.is_pure()) {
-                  if (is_forbidden_to_hoist(inst)) { return; }
-                  if (!all_operands_invariant(inst)) { return; }
-                  auto *bb = inst->parent_block();
-                  if (bb == nullptr || !loop_blocks.contains(bb)) { return; }
-                  if (!inst_guaranteed_to_execute(inst) &&
-                      !is_safe_to_speculate(inst, attrs)) {
-                      return;
-                  }
-                invariant_in_loop.insert(inst);
-                marked = true;
-                return;
+    if (mem.is_pure()) {
+        if (is_forbidden_to_hoist(inst)) { return; }
+        if (!all_operands_invariant(inst)) { return; }
+        auto *bb = inst->parent_block();
+        if (bb == nullptr || !loop_blocks.contains(bb)) { return; }
+        if (!inst_guaranteed_to_execute(inst) &&
+            !is_safe_to_speculate(inst, attrs)) {
+            // Integer division/modulo is otherwise not speculatable, but a
+            // dominating assume / edge fact at the preheader can prove the
+            // divisor safe (non-zero and not the INT_MIN / -1 overflow).
+            auto safe_integer_div = false;
+            if (inst->isa<ArithmeticInst>()) {
+                auto *arith = static_cast<ArithmeticInst *>(inst);
+                auto op = arith->op();
+                if ((op == ArithmeticOp::BINARY_DIV ||
+                     op == ArithmeticOp::BINARY_MOD) &&
+                    arith->operand_count() == 2u &&
+                    cvp_analysis.is_safe_integer_div_or_mod(
+                        arith->operand(0u), arith->operand(1u), preheader)) {
+                    safe_integer_div = true;
+                }
             }
+            if (!safe_integer_div) { return; }
+        }
+        invariant_in_loop.insert(inst);
+        marked = true;
+        return;
+    }
             if (mssa == nullptr) { return; }
             MemoryPartition partition{};
             if (!memory_ssa_is_dedup_candidate_read(inst, partition)) { return; }
@@ -663,12 +694,14 @@ void licm_structured_on_function_def(
     }
     if (prepared_loops.empty()) { return; }
 
+    CVPAnalysis cvp_analysis;
+    cvp_analysis.analyze(def);
     bool changed = true;
     while (changed) {
         changed = false;
         for (const auto &loop : prepared_loops) {
             auto before = info.hoisted_count;
-            licm_on_loop(loop, reachable_blocks, info, attrs);
+            licm_on_loop(loop, reachable_blocks, cvp_analysis, info, attrs);
             if (info.hoisted_count > before) { changed = true; }
         }
     }
@@ -1077,12 +1110,14 @@ void licm_plain_cfg_on_function_def(
     // strictly decreases the number of loops containing the instruction.
     UniformityAnalysis uniformity;
     uniformity.analyze(def);
+    CVPAnalysis cvp_analysis;
+    cvp_analysis.analyze(def);
     bool changed = true;
     while (changed) {
         changed = false;
         for (const auto &loop : prepared_loops) {
             if (licm_on_plain_cfg_loop(
-                    loop, dom_tree, mssa, &uniformity, info, attrs)) {
+                    loop, dom_tree, mssa, &uniformity, cvp_analysis, info, attrs)) {
                 changed = true;
             }
         }

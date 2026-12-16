@@ -199,7 +199,10 @@ namespace inst_combine_bits_detail {
             inner_and->type() != type || inner_and->operand_count() != 2u) {
             return false;
         }
-        if (shift->use_list().count_size() != 1u) { return false; }
+        // Keep the strict total-use check: the rewrite below mutates `shift` in
+    // place (its operand changes from `x & M1` to `x`), so an AssumeInst user
+    // must block the rewrite just like any other user.
+    if (shift->use_list().count_size() != 1u) { return false; }
         Value *inner_mask_value = nullptr;
         Value *x = nullptr;
         if (inner_and->operand(1)->isa<Constant>()) {

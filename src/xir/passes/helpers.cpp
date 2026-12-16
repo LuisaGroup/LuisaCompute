@@ -564,6 +564,76 @@ void lower_phi_node_to_local_variable(PhiInst *phi) noexcept {
     }
 }
 
+namespace helpers_detail {
+
+[[nodiscard]] static bool is_pure_non_terminator_instruction(const Value *value) noexcept {
+    if (value == nullptr || !value->isa<Instruction>()) { return false; }
+    auto *inst = static_cast<const Instruction *>(value);
+    if (inst->is_terminator()) { return false; }
+    if (inst->isa<PhiInst>() || inst->isa<AllocaInst>()) { return false; }
+    return get_memory_info(const_cast<Instruction *>(inst)).is_pure();
+}
+
+[[nodiscard]] static bool all_transitive_users_are_assumes(
+    const Value *value, size_t remaining_depth,
+    luisa::vector<const Value *> &active, bool &has_assume_use) noexcept {
+    for (auto &&use : value->use_list()) {
+        if (use == nullptr) { continue; }
+        auto *user = use->user();
+        if (user == nullptr) { continue; }
+        if (user->isa<AssumeInst>()) {
+            has_assume_use = true;
+            continue;
+        }
+        if (remaining_depth == 0u) { return false; }
+        if (!user->isa<Instruction>()) { return false; }
+        if (!is_pure_non_terminator_instruction(user)) { return false; }
+        auto on_active_path = false;
+        for (auto *active_value : active) {
+            if (active_value == user) {
+                on_active_path = true;
+                break;
+            }
+        }
+        if (on_active_path) { continue; }
+        active.emplace_back(user);
+        auto ok = all_transitive_users_are_assumes(
+            user, remaining_depth - 1u, active, has_assume_use);
+        active.pop_back();
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+}// namespace helpers_detail
+
+bool is_ephemeral_value(const Value *value, size_t max_depth) noexcept {
+    if (!helpers_detail::is_pure_non_terminator_instruction(value)) { return false; }
+    auto has_assume_use = false;
+    luisa::vector<const Value *> active;
+    active.emplace_back(value);
+    auto ok = helpers_detail::all_transitive_users_are_assumes(
+        value, max_depth, active, has_assume_use);
+    return ok && has_assume_use;
+}
+
+size_t count_non_assume_uses(const Value *value) noexcept {
+    if (value == nullptr) { return 0u; }
+    size_t count = 0u;
+    for (auto &&use : value->use_list()) {
+        if (use == nullptr) { continue; }
+        auto *user = use->user();
+        if (user == nullptr) { continue; }
+        if (user->isa<AssumeInst>()) { continue; }
+        if (user->isa<Instruction>() &&
+            is_ephemeral_value(static_cast<const Instruction *>(user))) {
+            continue;
+        }
+        ++count;
+    }
+    return count;
+}
+
 void hoist_alloca_instructions_to_entry_block(FunctionDefinition *f) noexcept {
     if (f == nullptr || f->body_block() == nullptr) { return; }
     luisa::vector<AllocaInst *> collected;

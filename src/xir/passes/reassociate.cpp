@@ -4,17 +4,14 @@
 #include <luisa/xir/instructions/arithmetic.h>
 #include <luisa/xir/constant.h>
 
+#include "helpers.h"
+
 namespace luisa::compute::xir {
 
 namespace detail {
 
 [[nodiscard]] static bool has_single_use(const Value *value) noexcept {
-    size_t count = 0;
-    for (auto &&use : value->use_list()) {
-        count++;
-        if (count > 1) return false;
-    }
-    return count == 1;
+    return count_non_assume_uses(value) == 1u;
 }
 
 [[nodiscard]] static int get_operand_rank(const Value *value,

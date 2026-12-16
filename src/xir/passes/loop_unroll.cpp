@@ -586,13 +586,20 @@ void build_constant_overrides(
         for (auto *inst : block->instructions()) {
             auto tag = inst->derived_instruction_tag();
             if (is_forbidden_instruction_tag(tag)) { return false; }
-            if (inst->is_terminator()) {
-                if (!inst->isa<BranchInst>() &&
-                    !inst->isa<ConditionalBranchInst>()) {
-                    return false;
-                }
+        if (inst->is_terminator()) {
+            if (!inst->isa<BranchInst>() &&
+                !inst->isa<ConditionalBranchInst>()) {
+                return false;
             }
-            if (tag == DerivedInstructionTag::THREAD_GROUP) {
+        }
+        // Assumes and the pure values feeding only assumes are optimization
+        // hints: they must not inflate the loop body size or live-in
+        // register-pressure estimates.
+        if (tag == DerivedInstructionTag::ASSUME ||
+            is_ephemeral_value(inst)) {
+            continue;
+        }
+        if (tag == DerivedInstructionTag::THREAD_GROUP) {
                 candidate.has_convergent_ops = true;
             } else if (tag == DerivedInstructionTag::RESOURCE_QUERY) {
                 auto *query = static_cast<ResourceQueryInst *>(inst);

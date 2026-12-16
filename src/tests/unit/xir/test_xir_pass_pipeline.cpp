@@ -417,34 +417,42 @@ int main() {
         expect(default_stats.succeeded());
         expect(has_leaf(default_stats, "ipsccp"));
         expect(has_leaf(default_stats, "func-specialization"));
-        // Both passes run directly before the `ssa-simplify` fixed-point group,
-        // with ipsccp preceding func-specialization.
+        expect(has_leaf(default_stats, "assume-simplify"));
+        // The interprocedural passes and assume-simplify run directly before
+        // the `ssa-simplify` fixed-point group, in declaration order.
         auto ipsccp_index = SIZE_MAX;
         auto func_spec_index = SIZE_MAX;
+        auto assume_simplify_index = SIZE_MAX;
         auto simplify_index = SIZE_MAX;
         for (size_t i = 0u; i < default_stats.records.size(); ++i) {
             auto &&record = default_stats.records[i];
             if (record.name == "ipsccp") { ipsccp_index = i; }
             if (record.name == "func-specialization") { func_spec_index = i; }
+            if (record.name == "assume-simplify") { assume_simplify_index = i; }
             if (record.name == "ssa-simplify") { simplify_index = i; }
         }
         expect(ipsccp_index != SIZE_MAX);
         expect(func_spec_index != SIZE_MAX);
+        expect(assume_simplify_index != SIZE_MAX);
         expect(simplify_index != SIZE_MAX);
         if (ipsccp_index != SIZE_MAX && func_spec_index != SIZE_MAX &&
-            simplify_index != SIZE_MAX) {
+            assume_simplify_index != SIZE_MAX && simplify_index != SIZE_MAX) {
             expect(ipsccp_index < func_spec_index);
-            expect(func_spec_index + 1u == simplify_index);
+            expect(func_spec_index < assume_simplify_index);
+            expect(assume_simplify_index + 1u == simplify_index);
         }
 
         auto disabled_pipeline = create_ssa_optimization_pipeline(
             {.enable_fast_math = false,
              .enable_ipsccp = false,
-             .enable_func_specialization = false});
+             .enable_func_specialization = false,
+             .enable_assume_simplify = false});
         auto disabled_stats = disabled_pipeline.run(&m);
         expect(disabled_stats.succeeded());
         expect(!has_leaf(disabled_stats, "ipsccp"));
         expect(!has_leaf(disabled_stats, "func-specialization"));
+        expect(!has_leaf(disabled_stats, "assume-simplify"));
+        expect(!has_leaf(disabled_stats, "assume-simplify-strip"));
     };
 
     "factory_ssa_optimization_wave_atomic_optimizer_option"_test = [] {
@@ -468,19 +476,26 @@ int main() {
             for (auto &&child : record.children) {
                 if (child.name == "ssa-finalize") {
                     auto wave_index = SIZE_MAX;
+                    auto strip_index = SIZE_MAX;
                     auto final_dce_index = SIZE_MAX;
                     for (size_t i = 0u; i < child.children.size(); ++i) {
                         if (child.children[i].name == "wave-atomic-optimizer" &&
                             wave_index == SIZE_MAX) {
                             wave_index = i;
                         }
+                        if (child.children[i].name == "assume-simplify-strip" &&
+                            strip_index == SIZE_MAX) {
+                            strip_index = i;
+                        }
                         if (child.children[i].name == "dce") {
                             final_dce_index = i;
                         }
                     }
                     expect(wave_index != SIZE_MAX);
+                    expect(strip_index != SIZE_MAX);
                     expect(final_dce_index != SIZE_MAX);
-                    expect(wave_index + 1u == final_dce_index);
+                    expect(wave_index + 1u == strip_index);
+                    expect(strip_index + 1u == final_dce_index);
                 }
                 self(self, child);
             }
@@ -735,5 +750,94 @@ int main() {
         expect(!has_leaf(downstream_stats, "loop-unswitch"));
         expect(!has_leaf(downstream_stats, "loop-nest-opts"));
         expect(!has_leaf(downstream_stats, "loop-sink"));
+    };
+
+    "factory_ssa_optimization_assume_and_constraint_elimination_wiring"_test = [] {
+        Module m;
+        auto default_pipeline = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false});
+        auto default_stats = default_pipeline.run(&m);
+        expect(default_stats.succeeded());
+        expect(has_leaf(default_stats, "assume-simplify"));
+        expect(has_leaf(default_stats, "constraint-elimination"));
+        expect(has_leaf(default_stats, "assume-simplify-strip"));
+
+        // `constraint-elimination` sits inside `ssa-simplify` immediately
+        // after `cvp` and before `bdce`.
+        auto check_core_order = [](auto &&self,
+                                   const PassPipeline::Stats::Record &record) -> void {
+            if (record.name == "ssa-simplify") {
+                auto cvp_index = SIZE_MAX;
+                auto ce_index = SIZE_MAX;
+                auto bdce_index = SIZE_MAX;
+                for (size_t i = 0u; i < record.children.size(); ++i) {
+                    auto &&name = record.children[i].name;
+                    if (name == "cvp" && cvp_index == SIZE_MAX) { cvp_index = i; }
+                    if (name == "constraint-elimination" && ce_index == SIZE_MAX) { ce_index = i; }
+                    if (name == "bdce" && bdce_index == SIZE_MAX) { bdce_index = i; }
+                }
+                expect(cvp_index != SIZE_MAX);
+                expect(ce_index != SIZE_MAX);
+                expect(bdce_index != SIZE_MAX);
+                if (cvp_index != SIZE_MAX && ce_index != SIZE_MAX &&
+                    bdce_index != SIZE_MAX) {
+                    expect(cvp_index < ce_index);
+                    expect(ce_index < bdce_index);
+                }
+            }
+            for (auto &&child : record.children) { self(self, child); }
+        };
+        auto check_finalize_strip = [](auto &&self,
+                                       const PassPipeline::Stats::Record &record) -> void {
+            if (record.name == "ssa-finalize") {
+                auto strip_index = SIZE_MAX;
+                auto final_dce_index = SIZE_MAX;
+                for (size_t i = 0u; i < record.children.size(); ++i) {
+                    auto &&name = record.children[i].name;
+                    if (name == "assume-simplify-strip" && strip_index == SIZE_MAX) {
+                        strip_index = i;
+                    }
+                    if (name == "dce") { final_dce_index = i; }
+                }
+                expect(strip_index != SIZE_MAX);
+                expect(final_dce_index != SIZE_MAX);
+                if (strip_index != SIZE_MAX && final_dce_index != SIZE_MAX) {
+                    expect(strip_index + 1u == final_dce_index);
+                    expect(final_dce_index + 1u == record.children.size());
+                }
+            }
+            for (auto &&child : record.children) { self(self, child); }
+        };
+        for (auto &&record : default_stats.records) {
+            check_core_order(check_core_order, record);
+            check_finalize_strip(check_finalize_strip, record);
+        }
+
+        auto no_ce = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false,
+             .enable_constraint_elimination = false});
+        auto no_ce_stats = no_ce.run(&m);
+        expect(no_ce_stats.succeeded());
+        expect(has_leaf(no_ce_stats, "assume-simplify"));
+        expect(!has_leaf(no_ce_stats, "constraint-elimination"));
+        expect(has_leaf(no_ce_stats, "assume-simplify-strip"));
+
+        auto no_assume = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false,
+             .enable_assume_simplify = false});
+        auto no_assume_stats = no_assume.run(&m);
+        expect(no_assume_stats.succeeded());
+        expect(!has_leaf(no_assume_stats, "assume-simplify"));
+        expect(has_leaf(no_assume_stats, "constraint-elimination"));
+        expect(!has_leaf(no_assume_stats, "assume-simplify-strip"));
+
+        auto downstream = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false,
+             .target_has_downstream_llvm_opt = true});
+        auto downstream_stats = downstream.run(&m);
+        expect(downstream_stats.succeeded());
+        expect(has_leaf(downstream_stats, "assume-simplify"));
+        expect(has_leaf(downstream_stats, "constraint-elimination"));
+        expect(!has_leaf(downstream_stats, "assume-simplify-strip"));
     };
 }

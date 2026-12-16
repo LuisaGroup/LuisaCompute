@@ -444,31 +444,23 @@ void reg_speculative_execution() {
     };
 
     "speculative_execution_rejects_unsafe_and_expensive_ops"_test = [] {
-        expect_not_hoisted(
-            "integer BINARY_DIV", Type::of<int>(),
-            [](Module &m, KernelFunction *, XIRBuilder &b) -> Instruction * {
-                int32_t dividend_value = 12;
-                int32_t divisor_value = 3;
-                auto *dividend = m.create_constant(
-                    Type::of<int>(), &dividend_value);
-                auto *divisor = m.create_constant(
-                    Type::of<int>(), &divisor_value);
-                return b.call(Type::of<int>(), ArithmeticOp::BINARY_DIV,
-                              {dividend, divisor});
-            });
+    expect_not_hoisted(
+        "integer BINARY_DIV", Type::of<int>(),
+        [](Module &, KernelFunction *kernel, XIRBuilder &b) -> Instruction * {
+            auto *dividend = kernel->create_value_argument(Type::of<int>());
+            auto *divisor = kernel->create_value_argument(Type::of<int>());
+            return b.call(Type::of<int>(), ArithmeticOp::BINARY_DIV,
+                          {dividend, divisor});
+        });
 
-        expect_not_hoisted(
-            "integer BINARY_MOD", Type::of<int>(),
-            [](Module &m, KernelFunction *, XIRBuilder &b) -> Instruction * {
-                int32_t dividend_value = 12;
-                int32_t divisor_value = 3;
-                auto *dividend = m.create_constant(
-                    Type::of<int>(), &dividend_value);
-                auto *divisor = m.create_constant(
-                    Type::of<int>(), &divisor_value);
-                return b.call(Type::of<int>(), ArithmeticOp::BINARY_MOD,
-                              {dividend, divisor});
-            });
+    expect_not_hoisted(
+        "integer BINARY_MOD", Type::of<int>(),
+        [](Module &, KernelFunction *kernel, XIRBuilder &b) -> Instruction * {
+            auto *dividend = kernel->create_value_argument(Type::of<int>());
+            auto *divisor = kernel->create_value_argument(Type::of<int>());
+            return b.call(Type::of<int>(), ArithmeticOp::BINARY_MOD,
+                          {dividend, divisor});
+        });
 
         expect_not_hoisted(
             "variable BINARY_SHIFT_LEFT", Type::of<uint32_t>(),
@@ -637,22 +629,20 @@ void reg_speculative_execution() {
             expect(run.info.hoisted_inst_count == 1u);
             expect(xir_verify_module(&m).succeeded());
         }
-        {
-            Module m;
-            int32_t twelve = 12;
-            int32_t three = 3;
-            auto *lhs = m.create_constant(Type::of<int>(), &twelve);
-            auto *rhs = m.create_constant(Type::of<int>(), &three);
-            auto run = build_and_run_triangle(
-                m, Type::of<int>(),
-                [&](Module &, KernelFunction *, XIRBuilder &b) -> Value * {
-                    return b.call(Type::of<int>(),
-                                  ArithmeticOp::BINARY_DIV, {lhs, rhs});
-                },
-                {.max_hoist_cost = 8u, .allow_float_div = true});
-            expect(!run.info.changed());
-            expect(xir_verify_module(&m).succeeded());
-        }
+    {
+        Module m;
+        auto run = build_and_run_triangle(
+            m, Type::of<int>(),
+            [&](Module &, KernelFunction *kernel, XIRBuilder &b) -> Value * {
+                auto *lhs = kernel->create_value_argument(Type::of<int>());
+                auto *rhs = kernel->create_value_argument(Type::of<int>());
+                return b.call(Type::of<int>(),
+                              ArithmeticOp::BINARY_DIV, {lhs, rhs});
+            },
+            {.max_hoist_cost = 8u, .allow_float_div = true});
+        expect(!run.info.changed());
+        expect(xir_verify_module(&m).succeeded());
+    }
         // SQRT costs 3 (rejected under budget 2, accepted by default 4).
         {
             Module m;
@@ -768,72 +758,64 @@ void reg_speculative_execution() {
             expect(run.info.hoisted_inst_count == 2u);
             expect(xir_verify_module(&m).succeeded());
         }
-        // max_not_hoisted breaks the scan on the first unsafe instruction.
-        {
-            Module m;
-            Instruction *second_add = nullptr;
-            auto *zero = m.create_constant_zero(Type::of<uint32_t>());
-            auto *one = m.create_constant_one(Type::of<uint32_t>());
-            int32_t twelve = 12;
-            int32_t three = 3;
-            auto *dividend =
-                m.create_constant(Type::of<int>(), &twelve);
-            auto *divisor =
-                m.create_constant(Type::of<int>(), &three);
-            auto run = build_and_run_triangle(
-                m, Type::of<uint32_t>(),
-                [&](Module &, KernelFunction *, XIRBuilder &b) -> Value * {
-                    auto *safe1 = b.call(Type::of<uint32_t>(),
-                                         ArithmeticOp::BINARY_ADD,
-                                         {zero, one});
-                    auto *unsafe = b.call(Type::of<int>(),
-                                          ArithmeticOp::BINARY_DIV,
-                                          {dividend, divisor});
-                    second_add = b.call(Type::of<uint32_t>(),
-                                        ArithmeticOp::BINARY_ADD,
-                                        {safe1, one});
-                    static_cast<void>(unsafe);
-                    return second_add;
-                },
-                {.max_not_hoisted = 1u});
-            expect(run.info.hoisted_inst_count == 1u);
-            expect(second_add != nullptr &&
-                   second_add->parent_block() == run.then_block);
-            expect(xir_verify_module(&m).succeeded());
-        }
-        // With tolerance 2 the scan continues past the unsafe op.
-        {
-            Module m;
-            Instruction *second_add = nullptr;
-            auto *zero = m.create_constant_zero(Type::of<uint32_t>());
-            auto *one = m.create_constant_one(Type::of<uint32_t>());
-            int32_t twelve = 12;
-            int32_t three = 3;
-            auto *dividend =
-                m.create_constant(Type::of<int>(), &twelve);
-            auto *divisor =
-                m.create_constant(Type::of<int>(), &three);
-            auto run = build_and_run_triangle(
-                m, Type::of<uint32_t>(),
-                [&](Module &, KernelFunction *, XIRBuilder &b) -> Value * {
-                    auto *safe1 = b.call(Type::of<uint32_t>(),
-                                         ArithmeticOp::BINARY_ADD,
-                                         {zero, one});
-                    auto *unsafe = b.call(Type::of<int>(),
-                                          ArithmeticOp::BINARY_DIV,
-                                          {dividend, divisor});
-                    second_add = b.call(Type::of<uint32_t>(),
-                                        ArithmeticOp::BINARY_ADD,
-                                        {safe1, one});
-                    static_cast<void>(unsafe);
-                    return second_add;
-                },
-                {.max_not_hoisted = 2u});
-            expect(run.info.hoisted_inst_count == 2u);
-            expect(second_add != nullptr &&
-                   second_add->parent_block() == run.entry);
-            expect(xir_verify_module(&m).succeeded());
-        }
+// max_not_hoisted breaks the scan on the first unsafe instruction.
+{
+    Module m;
+    Instruction *second_add = nullptr;
+    auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+    auto *one = m.create_constant_one(Type::of<uint32_t>());
+    auto run = build_and_run_triangle(
+        m, Type::of<uint32_t>(),
+        [&](Module &, KernelFunction *kernel, XIRBuilder &b) -> Value * {
+            auto *dividend = kernel->create_value_argument(Type::of<int>());
+            auto *divisor = kernel->create_value_argument(Type::of<int>());
+            auto *safe1 = b.call(Type::of<uint32_t>(),
+                                 ArithmeticOp::BINARY_ADD,
+                                 {zero, one});
+            auto *unsafe = b.call(Type::of<int>(),
+                                  ArithmeticOp::BINARY_DIV,
+                                  {dividend, divisor});
+            second_add = b.call(Type::of<uint32_t>(),
+                                ArithmeticOp::BINARY_ADD,
+                                {safe1, one});
+            static_cast<void>(unsafe);
+            return second_add;
+        },
+        {.max_not_hoisted = 1u});
+    expect(run.info.hoisted_inst_count == 1u);
+    expect(second_add != nullptr &&
+           second_add->parent_block() == run.then_block);
+    expect(xir_verify_module(&m).succeeded());
+}
+// With tolerance 2 the scan continues past the unsafe op.
+{
+    Module m;
+    Instruction *second_add = nullptr;
+    auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+    auto *one = m.create_constant_one(Type::of<uint32_t>());
+    auto run = build_and_run_triangle(
+        m, Type::of<uint32_t>(),
+        [&](Module &, KernelFunction *kernel, XIRBuilder &b) -> Value * {
+            auto *dividend = kernel->create_value_argument(Type::of<int>());
+            auto *divisor = kernel->create_value_argument(Type::of<int>());
+            auto *safe1 = b.call(Type::of<uint32_t>(),
+                                 ArithmeticOp::BINARY_ADD,
+                                 {zero, one});
+            auto *unsafe = b.call(Type::of<int>(),
+                                  ArithmeticOp::BINARY_DIV,
+                                  {dividend, divisor});
+            second_add = b.call(Type::of<uint32_t>(),
+                                ArithmeticOp::BINARY_ADD,
+                                {safe1, one});
+            static_cast<void>(unsafe);
+            return second_add;
+        },
+        {.max_not_hoisted = 2u});
+    expect(run.info.hoisted_inst_count == 2u);
+    expect(second_add != nullptr &&
+           second_add->parent_block() == run.entry);
+    expect(xir_verify_module(&m).succeeded());
+}
     };
 
     "speculative_execution_preserves_metadata_and_reports"_test = [] {

@@ -11,6 +11,7 @@
 #include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/module.h>
+#include <luisa/xir/passes/cvp.h>
 #include <luisa/xir/passes/dom_tree.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/xir/passes/uniformity_analysis.h>
@@ -114,6 +115,7 @@ namespace speculative_execution_detail {
 
 [[nodiscard]] bool is_hoistable_instruction(
     Instruction *inst, const SpeculativeExecutionOptions &options,
+    const CVPAnalysis &cvp_analysis, BasicBlock *header,
     uint32_t &out_cost) noexcept {
     if (inst == nullptr || inst->is_terminator()) { return false; }
     if (!get_memory_info(inst).is_pure()) { return false; }
@@ -121,14 +123,29 @@ namespace speculative_execution_detail {
         case DerivedInstructionTag::ARITHMETIC: {
             auto *arithmetic = static_cast<ArithmeticInst *>(inst);
             auto op = arithmetic->op();
-            if (op == ArithmeticOp::BINARY_DIV) {
-                if (!options.allow_float_div) { return false; }
+            if (op == ArithmeticOp::BINARY_DIV ||
+                op == ArithmeticOp::BINARY_MOD) {
                 auto *type = arithmetic->type();
-                if (type == nullptr || !type->is_float_or_float_vector()) {
-                    return false;
+                if (type == nullptr) { return false; }
+                if (type->is_float_or_float_vector()) {
+                    if (op != ArithmeticOp::BINARY_DIV ||
+                        !options.allow_float_div) {
+                        return false;
+                    }
+                    out_cost = 3u;
+                    return true;
                 }
-                out_cost = 3u;
-                return true;
+                // Integer division/modulo is not generally speculatable, but
+                // a dominating assume / edge fact at the header can prove the
+                // divisor non-zero (and not INT_MIN / -1 for signed).
+                if (arithmetic->operand_count() == 2u &&
+                    cvp_analysis.is_safe_integer_div_or_mod(
+                        arithmetic->operand(0u),
+                        arithmetic->operand(1u), header)) {
+                    out_cost = 3u;
+                    return true;
+                }
+                return false;
             }
             if (!is_arithmetic_op_safe_to_speculate(op)) { return false; }
             out_cost = arithmetic_speculation_cost(op);
@@ -206,6 +223,7 @@ namespace speculative_execution_detail {
 [[nodiscard]] bool hoist_from_arm(
     BasicBlock *header, BasicBlock *arm, const DomTree &dom_tree,
     const SpeculativeExecutionOptions &options,
+    const CVPAnalysis &cvp_analysis,
     SpeculativeExecutionInfo &info, bool &became_empty_branch) noexcept {
     became_empty_branch = false;
     if (header == nullptr || arm == nullptr || arm == header ||
@@ -228,7 +246,8 @@ namespace speculative_execution_detail {
     for (auto *inst : arm_insts) {
         uint32_t inst_cost = 0u;
         auto speculatable =
-            is_hoistable_instruction(inst, options, inst_cost) &&
+            is_hoistable_instruction(
+                inst, options, cvp_analysis, header, inst_cost) &&
             all_operands_dominate_header(inst, header, dom_tree);
         if (!speculatable) {
             ++not_hoisted_count;
@@ -272,6 +291,8 @@ void run_on_definition(FunctionDefinition *def,
     if (dom_tree.root() == nullptr) { return; }
     UniformityAnalysis uniformity;
     uniformity.analyze(def);
+    CVPAnalysis cvp_analysis;
+    cvp_analysis.analyze(def);
     auto loops = discover_natural_loops(def, dom_tree);
     luisa::unordered_set<BasicBlock *> loop_headers;
     for (auto &loop : loops) {
@@ -309,7 +330,7 @@ void run_on_definition(FunctionDefinition *def,
             if (block_has_phi(arm)) { continue; }
             if (!arm->is_terminated()) { continue; }
             auto became_empty = false;
-            if (hoist_from_arm(header, arm, dom_tree, options,
+            if (hoist_from_arm(header, arm, dom_tree, options, cvp_analysis,
                                info, became_empty) &&
                 became_empty) {
                 header_simplified = true;

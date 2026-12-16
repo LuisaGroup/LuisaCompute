@@ -38,6 +38,8 @@
 #include <luisa/xir/passes/separate_const_offset_from_gep.h>
 #include <luisa/xir/passes/slsr.h>
 #include <luisa/xir/passes/cvp.h>
+#include <luisa/xir/passes/assume_simplify.h>
+#include <luisa/xir/passes/constraint_elimination.h>
 #include <luisa/xir/passes/bdce.h>
 #include <luisa/xir/passes/div_rem_pairs.h>
 #include <luisa/xir/passes/loop_rotation.h>
@@ -494,6 +496,26 @@ void add_cvp(PassPipeline &p) noexcept {
     });
 }
 
+void add_assume_simplify(
+    PassPipeline &p, AssumeSimplifyOptions options = {},
+    const char *name = "assume-simplify") noexcept {
+    p.add(name, [options](Module *m, PassReport &r) {
+        auto i = assume_simplify_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
+void add_constraint_elimination(
+    PassPipeline &p,
+    ConstraintEliminationOptions options = {}) noexcept {
+    p.add("constraint-elimination",
+          [options](Module *m, PassReport &r) {
+              auto i = constraint_elimination_pass_run_on_module(
+                  m, options, &r);
+              return i.changed();
+          });
+}
+
 void add_div_rem_pairs(PassPipeline &p) noexcept {
     p.add("div-rem-pairs", [](Module *m, PassReport &r) {
         auto i = div_rem_pairs_pass_run_on_module(m, &r);
@@ -878,6 +900,9 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     add_select_factor(core);
     add_sccp(core);
     add_cvp(core);
+    if (options.enable_constraint_elimination) {
+        add_constraint_elimination(core);
+    }
     add_bdce(core);
     add_div_rem_pairs(core);
     add_phi_cleanup(core);
@@ -900,6 +925,9 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     }
     if (options.enable_func_specialization) {
         add_func_specialization(p);
+    }
+    if (options.enable_assume_simplify) {
+        add_assume_simplify(p);
     }
     p.add_fixed_point("ssa-simplify", std::move(core), 8u);
 
@@ -1043,6 +1071,21 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     add_dead_store_elimination(tail);
     if (options.enable_wave_atomic_optimizer) {
         add_wave_atomic_optimizer(tail, options);
+    }
+    if (options.enable_assume_simplify &&
+        !options.target_has_downstream_llvm_opt) {
+        // DXIL and SPIR-V treat AssumeInst as a semantic no-op; strip the
+        // consumed hints and newly dead ephemeral chains before handoff.
+        // Targets with a downstream LLVM optimizer lower AssumeInst to
+        // `llvm.assume` and keep them.
+        add_assume_simplify(
+            tail,
+            AssumeSimplifyOptions{
+                .decompose_conjunctions = false,
+                .remove_redundant = false,
+                .fold_assume_false_to_unreachable = false,
+                .strip_assumes = true},
+            "assume-simplify-strip");
     }
     add_dce(tail);
     p.add_sequence("ssa-finalize", std::move(tail));

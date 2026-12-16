@@ -98,10 +98,10 @@ namespace inst_combine_agg_detail {
         binop->parent_block() != extract->parent_block() ||
         !is_scalarizable_elementwise_op(binop->op()) ||
         !binop->metadata_list().empty() ||
-        binop->operand_count() == 0u ||
-        binop->use_list().count_size() != 1u) {
-        return false;
-    }
+    binop->operand_count() == 0u ||
+    count_non_assume_uses(binop) != 1u) {
+    return false;
+}
     auto *vector_type = binop->type();
     auto dim = vector_type->dimension();
     if (extract->type() != vector_type->element()) { return false; }

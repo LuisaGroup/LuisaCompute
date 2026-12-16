@@ -162,6 +162,12 @@ struct OptimizationPipelineOptions {
     // true for targets with a strong downstream LLVM optimizer (CUDA/HIP/Metal4),
     // false for SPIR-V/DXIL XIR-level work.
     bool target_has_downstream_llvm_opt{false};
+    // Plan 14: ASSUME normalization/cleanup and difference-constraint
+    // elimination. `assume_simplify` decomposes conjunctions before the SSA
+    // core and strips consumed ephemeral assumes before backend handoff on
+    // targets without a downstream LLVM optimizer.
+    bool enable_assume_simplify{true};
+    bool enable_constraint_elimination{true};
 };
 
 [[nodiscard]] LUISA_XIR_API PassPipeline

@@ -1,11 +1,13 @@
 #include <luisa/xir/passes/sccp.h>
 #include <luisa/xir/passes/pass_pipeline.h>
+#include <luisa/ast/type.h>
 #include <luisa/xir/argument.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/constant.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/undefined.h>
 #include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/instructions/assume.h>
 #include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/indexed_branch.h>
@@ -13,12 +15,15 @@
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/instructions/return.h>
 #include <luisa/xir/metadata/signature_constraint.h>
+#include <luisa/xir/passes/dom_tree.h>
+#include <luisa/xir/user.h>
 #include <luisa/core/stl/hash.h>
 #include <luisa/core/stl/memory.h>
 #include <luisa/core/stl/optional.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/stl/vector.h>
 
+#include <cstring>
 #include <utility>
 
 #include "coro_semantic_graph.h"
@@ -99,6 +104,370 @@ decode_indexed_branch_constant(const Constant *constant) noexcept {
         default: return luisa::nullopt;
     }
 }
+
+namespace sccp_assume_detail {
+
+struct AssumeFact {
+    const Value *subject{nullptr};
+    Constant *replacement{nullptr};
+    const Instruction *assume{nullptr};
+    BasicBlock *assume_block{nullptr};
+    uint32_t assume_position{0u};
+};
+
+[[nodiscard]] static bool is_scalar_bool_value(const Value *value) noexcept {
+    return value != nullptr && value->type() != nullptr &&
+           value->type()->is_scalar() && value->type()->is_bool();
+}
+
+[[nodiscard]] static bool is_scalar_int_or_bool_type(
+    const Type *type) noexcept {
+    if (type == nullptr || !type->is_scalar()) { return false; }
+    return type->is_bool() ||
+           type->is_int8() || type->is_uint8() ||
+           type->is_int16() || type->is_uint16() ||
+           type->is_int32() || type->is_uint32() ||
+           type->is_int64() || type->is_uint64();
+}
+
+[[nodiscard]] static bool is_comparison_op(ArithmeticOp op) noexcept {
+    switch (op) {
+        case ArithmeticOp::BINARY_LESS:
+        case ArithmeticOp::BINARY_GREATER:
+        case ArithmeticOp::BINARY_LESS_EQUAL:
+        case ArithmeticOp::BINARY_GREATER_EQUAL:
+        case ArithmeticOp::BINARY_EQUAL:
+        case ArithmeticOp::BINARY_NOT_EQUAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] static ArithmeticOp negate_comparison(ArithmeticOp op) noexcept {
+    switch (op) {
+        case ArithmeticOp::BINARY_LESS:
+            return ArithmeticOp::BINARY_GREATER_EQUAL;
+        case ArithmeticOp::BINARY_LESS_EQUAL:
+            return ArithmeticOp::BINARY_GREATER;
+        case ArithmeticOp::BINARY_GREATER:
+            return ArithmeticOp::BINARY_LESS_EQUAL;
+        case ArithmeticOp::BINARY_GREATER_EQUAL:
+            return ArithmeticOp::BINARY_LESS;
+        case ArithmeticOp::BINARY_EQUAL:
+            return ArithmeticOp::BINARY_NOT_EQUAL;
+        case ArithmeticOp::BINARY_NOT_EQUAL:
+            return ArithmeticOp::BINARY_EQUAL;
+        default:
+            return op;
+    }
+}
+
+[[nodiscard]] static ArithmeticOp swap_comparison(ArithmeticOp op) noexcept {
+    switch (op) {
+        case ArithmeticOp::BINARY_LESS:
+            return ArithmeticOp::BINARY_GREATER;
+        case ArithmeticOp::BINARY_LESS_EQUAL:
+            return ArithmeticOp::BINARY_GREATER_EQUAL;
+        case ArithmeticOp::BINARY_GREATER:
+            return ArithmeticOp::BINARY_LESS;
+        case ArithmeticOp::BINARY_GREATER_EQUAL:
+            return ArithmeticOp::BINARY_LESS_EQUAL;
+        default:
+            return op;
+    }
+}
+
+[[nodiscard]] static bool function_has_coro_instructions(
+    FunctionDefinition *def) noexcept {
+    if (def == nullptr) { return true; }
+    for (auto *block : def->basic_blocks()) {
+        if (block == nullptr) { continue; }
+        for (auto *inst : block->instructions()) {
+            if (inst == nullptr) { continue; }
+            switch (inst->derived_instruction_tag()) {
+                case DerivedInstructionTag::CORO_SUSPEND:
+                case DerivedInstructionTag::CORO_RESUME:
+                case DerivedInstructionTag::CORO_TERMINATE:
+                    return true;
+                default:
+                    break;
+            }
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] static bool constants_equal(
+    const Constant *a, const Constant *b) noexcept {
+    if (a == b) { return true; }
+    if (a == nullptr || b == nullptr ||
+        a->type() == nullptr || b->type() == nullptr ||
+        a->type() != b->type()) {
+        return false;
+    }
+    if (a->data() == nullptr || b->data() == nullptr) {
+        return false;
+    }
+    return std::memcmp(a->data(), b->data(), a->type()->size()) == 0;
+}
+
+static void record_fact(
+    luisa::vector<AssumeFact> &facts, const Value *subject,
+    Constant *replacement, const Instruction *assume,
+    BasicBlock *block, uint32_t position) noexcept {
+    if (subject == nullptr || replacement == nullptr) { return; }
+    if (subject->isa<Constant>() || !replacement->isa<Constant>()) {
+        return;
+    }
+    if (subject->type() == nullptr ||
+        replacement->type() != subject->type() ||
+        !is_scalar_int_or_bool_type(subject->type())) {
+        return;
+    }
+    facts.emplace_back(AssumeFact{.subject = subject,
+                                  .replacement = replacement,
+                                  .assume = assume,
+                                  .assume_block = block,
+                                  .assume_position = position});
+}
+
+static void collect_condition_facts(
+    Module *module, const Instruction *assume, BasicBlock *block,
+    uint32_t position, const Value *value, bool truth, int depth,
+    luisa::vector<AssumeFact> &facts) noexcept {
+    if (module == nullptr || value == nullptr || depth > 16) { return; }
+    if (!is_scalar_bool_value(value)) { return; }
+    if (!value->isa<Constant>()) {
+        bool bool_value = truth;
+        auto *replacement =
+            module->create_constant(Type::of<bool>(), &bool_value);
+        record_fact(facts, value, replacement, assume, block, position);
+    }
+    if (!value->isa<Instruction>()) { return; }
+    auto *inst = static_cast<const Instruction *>(value);
+    if (!inst->isa<ArithmeticInst>()) { return; }
+    auto *arith = static_cast<const ArithmeticInst *>(inst);
+    auto op = arith->op();
+    auto count = arith->operand_count();
+    if ((truth && op == ArithmeticOp::BINARY_BIT_AND) ||
+        (!truth && op == ArithmeticOp::BINARY_BIT_OR)) {
+        if (count != 2u) { return; }
+        if (!is_scalar_bool_value(arith->operand(0u)) ||
+            !is_scalar_bool_value(arith->operand(1u))) {
+            return;
+        }
+        collect_condition_facts(
+            module, assume, block, position, arith->operand(0u),
+            truth, depth + 1, facts);
+        collect_condition_facts(
+            module, assume, block, position, arith->operand(1u),
+            truth, depth + 1, facts);
+        return;
+    }
+    if (op == ArithmeticOp::UNARY_BIT_NOT && count == 1u &&
+        is_scalar_bool_value(arith->operand(0u))) {
+        collect_condition_facts(
+            module, assume, block, position, arith->operand(0u),
+            !truth, depth + 1, facts);
+        return;
+    }
+    if (!is_comparison_op(op) || count != 2u) { return; }
+    auto *lhs = arith->operand(0u);
+    auto *rhs = arith->operand(1u);
+    if (lhs == nullptr || rhs == nullptr) { return; }
+    auto *operand_type = lhs->type();
+    if (operand_type == nullptr || operand_type != rhs->type()) {
+        return;
+    }
+    // Never propagate floating-point equalities: `+0.0` compares equal to
+    // `-0.0`, and replacing one with the other changes operations like
+    // `rcp`/`copysign`.
+    if (!is_scalar_int_or_bool_type(operand_type)) { return; }
+    auto effective_op = truth ? op : negate_comparison(op);
+    auto try_equality = [&](const Value *subject, ArithmeticOp cmp_op,
+                            const Value *constant_side) noexcept {
+        if (subject == nullptr || subject->isa<Constant>() ||
+            constant_side == nullptr || !constant_side->isa<Constant>() ||
+            subject->type() != constant_side->type()) {
+            return;
+        }
+        auto *constant =
+            static_cast<Constant *>(const_cast<Value *>(constant_side));
+        if (cmp_op == ArithmeticOp::BINARY_EQUAL) {
+            record_fact(facts, subject, constant, assume, block, position);
+        } else if (cmp_op == ArithmeticOp::BINARY_NOT_EQUAL &&
+                   operand_type->is_bool()) {
+            bool value = constant->as<bool>();
+            value = !value;
+            auto *replacement =
+                module->create_constant(Type::of<bool>(), &value);
+            record_fact(facts, subject, replacement, assume, block, position);
+        }
+    };
+    if (rhs->isa<Constant>() && !lhs->isa<Constant>()) {
+        try_equality(lhs, effective_op, rhs);
+    } else if (lhs->isa<Constant>() && !rhs->isa<Constant>()) {
+        try_equality(rhs, swap_comparison(effective_op), lhs);
+    }
+}
+
+// Applies equality and boolean facts implied by executing `AssumeInst`s to
+// operand uses they dominate. Returns the number of replaced operand uses.
+[[nodiscard]] static size_t apply_assume_facts(
+    Module *module, FunctionDefinition *def,
+    const luisa::unordered_set<BasicBlock *> &executable_blocks) noexcept {
+    if (module == nullptr || def == nullptr || def->body_block() == nullptr) {
+        return 0u;
+    }
+    auto has_executable_assume = false;
+    for (auto *block : def->basic_blocks()) {
+        if (block == nullptr || !executable_blocks.contains(block)) {
+            continue;
+        }
+        for (auto *inst : block->instructions()) {
+            if (inst != nullptr && inst->isa<AssumeInst>()) {
+                has_executable_assume = true;
+                break;
+            }
+        }
+        if (has_executable_assume) { break; }
+    }
+    if (!has_executable_assume) { return 0u; }
+    if (contains_structured_control_flow(def) ||
+        function_has_coro_instructions(def)) {
+        return 0u;
+    }
+    auto dom_tree = compute_dom_tree(def);
+    if (dom_tree.root() == nullptr ||
+        dom_tree.root()->block() == nullptr) {
+        return 0u;
+    }
+    luisa::unordered_map<const Instruction *, uint32_t> positions;
+    for (auto *block : def->basic_blocks()) {
+        if (block == nullptr || !dom_tree.contains(block)) { continue; }
+        uint32_t position = 0u;
+        for (auto *inst : block->instructions()) {
+            if (inst != nullptr) {
+                positions.emplace(inst, position++);
+            }
+        }
+    }
+    luisa::vector<AssumeFact> facts;
+    for (auto *block : def->basic_blocks()) {
+        if (block == nullptr || !dom_tree.contains(block) ||
+            !executable_blocks.contains(block)) {
+            continue;
+        }
+        for (auto *inst : block->instructions()) {
+            if (inst == nullptr || !inst->isa<AssumeInst>()) { continue; }
+            auto *assume = static_cast<const AssumeInst *>(inst);
+            if (assume->condition() == nullptr) { continue; }
+            auto pos_iter = positions.find(inst);
+            if (pos_iter == positions.end()) { continue; }
+            collect_condition_facts(
+                module, assume, block, pos_iter->second,
+                assume->condition(), true, 0, facts);
+        }
+    }
+    if (facts.empty()) { return 0u; }
+    luisa::unordered_map<const Value *, luisa::vector<const AssumeFact *>>
+        facts_by_subject;
+    for (auto &fact : facts) {
+        facts_by_subject[fact.subject].emplace_back(&fact);
+    }
+    auto select_constant = [](Constant *&chosen, Constant *candidate) noexcept {
+        if (candidate == nullptr) { return true; }
+        if (chosen == nullptr) {
+            chosen = candidate;
+            return true;
+        }
+        return constants_equal(chosen, candidate);
+    };
+    auto substitutions = size_t{0u};
+    for (auto *block : def->basic_blocks()) {
+        if (block == nullptr || !dom_tree.contains(block) ||
+            !executable_blocks.contains(block)) {
+            continue;
+        }
+        for (auto *user : block->instructions()) {
+            if (user == nullptr) { continue; }
+            auto user_iter = positions.find(user);
+            if (user_iter == positions.end()) { continue; }
+            auto user_position = user_iter->second;
+            if (auto *phi = user->isa<PhiInst>() ?
+                                static_cast<PhiInst *>(user) :
+                                nullptr) {
+                for (size_t i = 0u; i < phi->incoming_count(); ++i) {
+                    auto incoming = phi->incoming_use(i);
+                    auto *use = incoming.value;
+                    if (use == nullptr || incoming.block == nullptr) {
+                        continue;
+                    }
+                    auto *subject = use->value();
+                    if (subject == nullptr || subject->isa<Constant>()) {
+                        continue;
+                    }
+                    auto iter = facts_by_subject.find(subject);
+                    if (iter == facts_by_subject.end()) { continue; }
+                    Constant *chosen = nullptr;
+                    auto conflict = false;
+                    for (auto *fact : iter->second) {
+                        if (!dom_tree.dominates(
+                                fact->assume_block, incoming.block)) {
+                            continue;
+                        }
+                        if (!select_constant(chosen, fact->replacement)) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if (!conflict && chosen != nullptr &&
+                        chosen != subject &&
+                        chosen->type() == subject->type()) {
+                        User::set_operand_use_value(use, chosen);
+                        ++substitutions;
+                    }
+                }
+                continue;
+            }
+            auto uses = user->operand_uses();
+            for (auto *use : uses) {
+                if (use == nullptr) { continue; }
+                auto *subject = use->value();
+                if (subject == nullptr || subject->isa<Constant>()) {
+                    continue;
+                }
+                auto iter = facts_by_subject.find(subject);
+                if (iter == facts_by_subject.end()) { continue; }
+                Constant *chosen = nullptr;
+                auto conflict = false;
+                for (auto *fact : iter->second) {
+                    auto applies = false;
+                    if (fact->assume_block == block) {
+                        applies = fact->assume_position < user_position;
+                    } else {
+                        applies = dom_tree.dominates(fact->assume_block, block);
+                    }
+                    if (!applies) { continue; }
+                    if (!select_constant(chosen, fact->replacement)) {
+                        conflict = true;
+                        break;
+                    }
+                }
+                if (!conflict && chosen != nullptr &&
+                    chosen != subject &&
+                    chosen->type() == subject->type()) {
+                    User::set_operand_use_value(use, chosen);
+                    ++substitutions;
+                }
+            }
+        }
+    }
+    return substitutions;
+}
+
+}// namespace sccp_assume_detail
 
 struct SCCPSolver {
 
@@ -610,6 +979,11 @@ struct SCCPSolver {
         run_worklist();
     }
 
+    [[nodiscard]] size_t propagate_assumes(FunctionDefinition *def) noexcept {
+        return sccp_assume_detail::apply_assume_facts(
+            module, def, executable_blocks);
+    }
+
     SCCPInfo rewrite(FunctionDefinition *def) noexcept {
         SCCPInfo info;
         if (def == nullptr || def->body_block() == nullptr) { return info; }
@@ -968,8 +1342,24 @@ static void run_sccp_on_function(Function *function, SCCPInfo &info) noexcept {
     if (function == nullptr) { return; }
     auto def = function->definition();
     if (def == nullptr || def->body_block() == nullptr) return;
+    auto *module = function->parent_module();
+    constexpr uint32_t kMaxAssumeRounds = 8u;
+    for (uint32_t round = 0u; round < kMaxAssumeRounds; ++round) {
+        SCCPSolver solver;
+        solver.module = module;
+        solver.interprocedural = false;
+        solver.solve(def);
+        auto propagated = solver.propagate_assumes(def);
+        if (propagated == 0u) {
+            auto result = solver.rewrite(def);
+            info.folded_inst_count += result.folded_inst_count;
+            info.removed_branch_count += result.removed_branch_count;
+            return;
+        }
+        info.folded_inst_count += propagated;
+    }
     SCCPSolver solver;
-    solver.module = function->parent_module();
+    solver.module = module;
     solver.interprocedural = false;
     solver.solve(def);
     auto result = solver.rewrite(def);
@@ -978,12 +1368,39 @@ static void run_sccp_on_function(Function *function, SCCPInfo &info) noexcept {
 }
 
 static void run_sccp_on_module(Module *module, SCCPInfo &info) noexcept {
+    constexpr uint32_t kMaxAssumeRounds = 8u;
+    for (uint32_t round = 0u; round < kMaxAssumeRounds; ++round) {
+        SCCPSolver solver;
+        solver.module = module;
+        solver.interprocedural = true;
+        solver.solve_module();
+        auto propagated = size_t{0u};
+        for (auto function : module->function_list()) {
+            auto def = function == nullptr ? nullptr : function->definition();
+            if (def == nullptr || def->body_block() == nullptr) { continue; }
+            if (!solver.executable_blocks.contains(def->body_block())) {
+                continue;
+            }
+            propagated += solver.propagate_assumes(def);
+        }
+        if (propagated == 0u) {
+            for (auto function : module->function_list()) {
+                auto def = function == nullptr ? nullptr : function->definition();
+                if (def == nullptr || def->body_block() == nullptr) { continue; }
+                auto result = solver.rewrite(def);
+                info.folded_inst_count += result.folded_inst_count;
+                info.removed_branch_count += result.removed_branch_count;
+            }
+            return;
+        }
+        info.folded_inst_count += propagated;
+    }
     SCCPSolver solver;
     solver.module = module;
     solver.interprocedural = true;
     solver.solve_module();
     for (auto function : module->function_list()) {
-        auto def = function->definition();
+        auto def = function == nullptr ? nullptr : function->definition();
         if (def == nullptr || def->body_block() == nullptr) { continue; }
         auto result = solver.rewrite(def);
         info.folded_inst_count += result.folded_inst_count;
