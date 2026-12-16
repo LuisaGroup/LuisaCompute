@@ -10,6 +10,9 @@
 #include <luisa/xir/passes/fast_math_simplify.h>
 #include <luisa/xir/passes/const_fold.h>
 #include <luisa/xir/passes/promote_ref_arg.h>
+#include <luisa/xir/passes/arg_promotion.h>
+#include <luisa/xir/passes/ipsccp.h>
+#include <luisa/xir/passes/func_specialization.h>
 #include <luisa/xir/passes/sroa.h>
 #include <luisa/xir/passes/dead_store_elimination.h>
 #include <luisa/xir/passes/sccp.h>
@@ -422,6 +425,27 @@ void add_promote_ref_arg(PassPipeline &p) noexcept {
     });
 }
 
+void add_arg_promotion(PassPipeline &p) noexcept {
+    p.add("arg-promotion", [](Module *m, PassReport &r) {
+        auto i = arg_promotion_pass_run_on_module(m, {}, &r);
+        return i.changed();
+    });
+}
+
+void add_ipsccp(PassPipeline &p) noexcept {
+    p.add("ipsccp", [](Module *m, PassReport &r) {
+        auto i = ipsccp_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_func_specialization(PassPipeline &p) noexcept {
+    p.add("func-specialization", [](Module *m, PassReport &r) {
+        auto i = func_specialization_pass_run_on_module(m, {}, &r);
+        return i.changed();
+    });
+}
+
 void add_sroa(PassPipeline &p) noexcept {
     p.add("sroa", [](Module *m, PassReport &r) {
         auto i = sroa_pass_run_on_module(m, {}, &r);
@@ -714,6 +738,7 @@ PassPipeline create_basic_optimization_pipeline(OptimizationPipelineOptions opti
     add_hoist_constant_array(p);
     add_loop_deletion(p);
     add_promote_ref_arg(p);
+    add_arg_promotion(p);
     add_sroa(p);
     add_dead_store_elimination(p);
     add_bdce(p);
@@ -811,6 +836,17 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
         // Canonicalize loop preheaders and dedicated exits before LICM so
         // loop-invariant code motion sees canonical plain-CFG loops.
         add_loop_simplify(p);
+    }
+    // Interprocedural propagation and specialization run right before the SSA
+    // simplification fixed point so folded constants and specialized callee
+    // clones are immediately simplified. Neither pass removes standalone
+    // callables; backend pipelines own `dead_arg_elim` and
+    // `unused_callable_removal` after this pipeline.
+    if (options.enable_ipsccp) {
+        add_ipsccp(p);
+    }
+    if (options.enable_func_specialization) {
+        add_func_specialization(p);
     }
     p.add_fixed_point("ssa-simplify", std::move(core), 8u);
 

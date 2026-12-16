@@ -9,6 +9,7 @@
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/atomic.h>
 #include <luisa/xir/instructions/branch.h>
+#include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/indexed_branch.h>
 #include <luisa/xir/instructions/load.h>
@@ -154,20 +155,31 @@ static size_t run_straight_line_dse(FunctionDefinition *function) noexcept {
 // ---------------------------------------------------------------------------
 
 [[nodiscard]] static bool has_intervening_dse_blocker(
-    Instruction *s1, Instruction *s2, MemoryPartition partition) noexcept {
+    Instruction *s1, Instruction *s2, MemoryPartition partition,
+    const FunctionAttrsAnalysis *attrs) noexcept {
     auto *b1 = s1->parent_block();
     auto *b2 = s2->parent_block();
     if (b1 == nullptr || b2 == nullptr) { return true; }
     auto blocked_by_inst = [&](Instruction *inst) noexcept -> bool {
         if (inst == nullptr || inst == s1 || inst == s2) { return false; }
         if (inst->isa<AtomicInst>()) { return true; }
-        if (memory_ssa_is_partition_clobber_all(inst, partition)) { return true; }
+        if (inst->isa<CallInst>()) {
+            auto *call = static_cast<CallInst *>(inst);
+            if (memory_ssa_call_may_write_aliasing(s1, call, attrs)) {
+                return true;
+            }
+            if (memory_ssa_call_may_read_aliasing(s1, call, attrs)) {
+                return true;
+            }
+            return false;
+        }
+        if (memory_ssa_is_partition_clobber_all(inst, partition, attrs)) { return true; }
         if (inst->is_terminator()) {
             return !(inst->isa<BranchInst>() ||
                      inst->isa<ConditionalBranchInst>() ||
                      inst->isa<IndexedBranchInst>());
         }
-        auto mem = get_memory_info(inst);
+        auto mem = get_memory_info(inst, attrs);
         if (mem.is_pure()) { return false; }
         if (mem.scope == MemoryScope::NONE) { return true; }
         return alias_analysis_query(s1, inst) != AliasResult::NoAlias;
@@ -270,7 +282,8 @@ struct DSEWriteCandidate {
     return true;
 }
 
-[[nodiscard]] static bool local_store_is_dead_at_exit(StoreInst *store) noexcept {
+[[nodiscard]] static bool local_store_is_dead_at_exit(
+    StoreInst *store, const FunctionAttrsAnalysis *attrs) noexcept {
     auto *b1 = store->parent_block();
     if (b1 == nullptr || !b1->is_terminated()) { return false; }
     auto is_kill = [&](Instruction *inst) noexcept -> bool {
@@ -288,10 +301,16 @@ struct DSEWriteCandidate {
     auto is_observer = [&](Instruction *inst) noexcept -> bool {
         if (inst == store) { return false; }
         if (inst->isa<RasterDiscardInst>()) { return true; }
-        if (memory_ssa_is_partition_clobber_all(inst, MemoryPartition::LOCAL)) {
+        if (inst->isa<CallInst>()) {
+            auto *call = static_cast<CallInst *>(inst);
+            return memory_ssa_call_may_read_aliasing(store, call, attrs) ||
+                   memory_ssa_call_may_write_aliasing(store, call, attrs);
+        }
+        if (memory_ssa_is_partition_clobber_all(
+                inst, MemoryPartition::LOCAL, attrs)) {
             return true;
         }
-        auto mem = get_memory_info(inst);
+        auto mem = get_memory_info(inst, attrs);
         if (inst->isa<AtomicInst>()) {
             return alias_analysis_query(store, inst) != AliasResult::NoAlias;
         }
@@ -348,7 +367,8 @@ struct DSEWriteCandidate {
     return true;
 }
 
-static size_t run_memory_ssa_dse(FunctionDefinition *def) noexcept {
+static size_t run_memory_ssa_dse(
+    FunctionDefinition *def, const FunctionAttrsAnalysis *attrs) noexcept {
     if (def == nullptr || def->body_block() == nullptr) { return 0u; }
     if (contains_structured_control_flow(def) ||
         memory_ssa_function_has_coro_ops(def)) {
@@ -393,7 +413,7 @@ static size_t run_memory_ssa_dse(FunctionDefinition *def) noexcept {
                 continue;
             }
             if (!memory_ssa_write_covers(s2.inst, s1.inst)) { continue; }
-            if (has_intervening_dse_blocker(s1.inst, s2.inst, s1.partition)) {
+            if (has_intervening_dse_blocker(s1.inst, s2.inst, s1.partition, attrs)) {
                 continue;
             }
             mark_dead(s1.inst);
@@ -436,7 +456,7 @@ static size_t run_memory_ssa_dse(FunctionDefinition *def) noexcept {
                 partition != MemoryPartition::LOCAL) {
                 continue;
             }
-            if (local_store_is_dead_at_exit(store) &&
+            if (local_store_is_dead_at_exit(store, attrs) &&
                 dead_local_set.emplace(store).second) {
                 dead_local.emplace_back(store);
             }
@@ -450,22 +470,42 @@ static size_t run_memory_ssa_dse(FunctionDefinition *def) noexcept {
 }
 
 // Run dead store elimination on a function.
-static void run_dead_store_elimination_on_function(Function *function,
-                                                   DeadStoreEliminationInfo &info) noexcept {
+static void run_dead_store_elimination_on_function(
+    Function *function, DeadStoreEliminationInfo &info,
+    const FunctionAttrsAnalysis *attrs) noexcept {
     if (function == nullptr) { return; }
     if (auto def = function->definition()) {
         if (def->body_block() == nullptr) { return; }
         info.eliminated_store_count += run_intra_block_dse(def);
         info.eliminated_store_count += run_straight_line_dse(def);
-        info.eliminated_store_count += run_memory_ssa_dse(def);
+        info.eliminated_store_count += run_memory_ssa_dse(def, attrs);
     }
+}
+
+[[nodiscard]] static bool dse_function_has_call_instruction(Function *function) noexcept {
+    if (function == nullptr) { return false; }
+    auto *def = function->definition();
+    if (def == nullptr) { return false; }
+    for (auto *block : def->basic_blocks()) {
+        for (auto *inst : block->instructions()) {
+            if (inst->isa<CallInst>()) { return true; }
+        }
+    }
+    return false;
 }
 
 }// namespace detail
 
 DeadStoreEliminationInfo dead_store_elimination_pass_run_on_function(Function *function) noexcept {
     DeadStoreEliminationInfo info;
-    detail::run_dead_store_elimination_on_function(function, info);
+    FunctionAttrsAnalysis local_attrs;
+    const FunctionAttrsAnalysis *attrs = nullptr;
+    if (function != nullptr && function->parent_module() != nullptr &&
+        detail::dse_function_has_call_instruction(function)) {
+        local_attrs.analyze(function->parent_module());
+        attrs = &local_attrs;
+    }
+    detail::run_dead_store_elimination_on_function(function, info, attrs);
     return info;
 }
 
@@ -475,8 +515,10 @@ DeadStoreEliminationInfo dead_store_elimination_pass_run_on_module(Module *modul
         if (report != nullptr) { report->set("eliminated_store", 0u); }
         return info;
     }
+    FunctionAttrsAnalysis attrs;
+    attrs.analyze(module);
     for (auto f : module->function_list()) {
-        detail::run_dead_store_elimination_on_function(f, info);
+        detail::run_dead_store_elimination_on_function(f, info, &attrs);
     }
     if (report != nullptr) {
         report->set("eliminated_store", info.eliminated_store_count);

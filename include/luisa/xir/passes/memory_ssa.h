@@ -15,6 +15,7 @@ class BasicBlock;
 class Instruction;
 class DomTree;
 class MemoryAccess;
+class FunctionAttrsAnalysis;
 
 // GPU shaders keep three independent memory-state partitions so that
 // unrelated storage classes never clobber each other:
@@ -120,6 +121,9 @@ private:
     // Resolved clobbering access per queried USE/DEF access. Only successful
     // (non-null, within-budget) resolutions are cached.
     mutable luisa::unordered_map<const MemoryAccess *, MemoryAccess *> _clobber_cache;
+    // Owned per-call memory summaries extracted from FunctionAttrsAnalysis.
+    struct Impl;
+    luisa::unique_ptr<Impl> _impl;
 
 private:
     [[nodiscard]] MemoryAccess *_create_access(MemoryAccessKind kind,
@@ -138,7 +142,12 @@ public:
 
     // Builds (or rebuilds) the analysis. Equivalent to
     // `MemorySSA mssa; mssa.build(def, dom_tree);`.
-    void build(FunctionDefinition *def, const DomTree &dom_tree) noexcept;
+    // When `function_attrs` is null and the function is attached to a module
+    // and contains calls, a local FunctionAttrsAnalysis is computed and its
+    // per-call summaries are copied into this MemorySSA instance, so callers
+    // never need to keep the analysis alive.
+    void build(FunctionDefinition *def, const DomTree &dom_tree,
+               const FunctionAttrsAnalysis *function_attrs = nullptr) noexcept;
 
     [[nodiscard]] bool is_valid() const noexcept { return _valid; }
     [[nodiscard]] FunctionDefinition *function() const noexcept { return _function; }

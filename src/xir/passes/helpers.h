@@ -5,6 +5,7 @@
 #include <luisa/xir/instruction.h>
 #include <luisa/ast/type.h>
 #include <luisa/xir/passes/dom_tree.h>
+#include <luisa/xir/passes/function_attrs.h>
 
 namespace luisa::compute::xir {
 
@@ -45,30 +46,6 @@ LUISA_XIR_API void hoist_alloca_instructions_to_entry_block(FunctionDefinition *
                                    const void *base_data,
                                    const void *exponent_data) noexcept;
 
-enum struct MemoryScope : uint8_t {
-    NONE,
-    LOCAL,
-    SHARED,
-    GLOBAL,
-};
-
-enum struct MemoryEffects : uint8_t {
-    NONE = 0u,
-    READ = 1u,
-    WRITE = 2u,
-    READ_WRITE = 3u,
-};
-
-[[nodiscard]] constexpr MemoryEffects operator|(MemoryEffects a, MemoryEffects b) noexcept {
-    return static_cast<MemoryEffects>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
-}
-[[nodiscard]] constexpr bool has_read(MemoryEffects e) noexcept {
-    return (static_cast<uint8_t>(e) & 1u) != 0u;
-}
-[[nodiscard]] constexpr bool has_write(MemoryEffects e) noexcept {
-    return (static_cast<uint8_t>(e) & 2u) != 0u;
-}
-
 struct InstructionMemoryInfo {
     MemoryScope scope{MemoryScope::NONE};
     MemoryEffects effects{MemoryEffects::NONE};
@@ -92,6 +69,8 @@ struct InstructionMemoryInfo {
 };
 
 [[nodiscard]] LUISA_XIR_API InstructionMemoryInfo get_memory_info(Instruction *inst) noexcept;
+[[nodiscard]] LUISA_XIR_API InstructionMemoryInfo get_memory_info(
+    Instruction *inst, const FunctionAttrsAnalysis *attrs) noexcept;
 
 // Returns whether evaluating an arithmetic operation is total for every
 // verifier-accepted operand bit pattern and has no implicit control/resource

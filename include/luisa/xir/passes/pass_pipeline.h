@@ -147,6 +147,9 @@ struct OptimizationPipelineOptions {
     // subgroup collectives.
     bool enable_wave_atomic_optimizer{false};
     WaveAtomicOptimizerOptions wave_atomic_options{};
+    // Plan 12 interprocedural passes wired into the SSA optimization pipeline.
+    bool enable_ipsccp{true};
+    bool enable_func_specialization{true};
     // true for targets with a strong downstream LLVM optimizer (CUDA/HIP/Metal4),
     // false for SPIR-V/DXIL XIR-level work.
     bool target_has_downstream_llvm_opt{false};

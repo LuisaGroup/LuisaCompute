@@ -72,6 +72,7 @@ set(LUISA_COMPUTE_XIR_SOURCES
           passes/early_cse.cpp
           passes/cost_model.cpp
           passes/helpers.cpp
+        passes/function_attrs.cpp
         passes/dce.cpp
         passes/uniformity_analysis.cpp
         passes/dom_tree.cpp
@@ -123,6 +124,9 @@ set(LUISA_COMPUTE_XIR_SOURCES
         passes/unused_callable_removal.cpp
         passes/reg2mem.cpp
         passes/promote_ref_arg.cpp
+        passes/arg_promotion.cpp
+        passes/ipsccp.cpp
+        passes/func_specialization.cpp
         passes/reassociate.cpp
         passes/nary_reassociate.cpp
         passes/separate_const_offset_from_gep.cpp

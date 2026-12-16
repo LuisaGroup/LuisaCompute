@@ -5,6 +5,7 @@
 #include <luisa/xir/function.h>
 #include <luisa/xir/instruction.h>
 #include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/resource.h>
@@ -26,10 +27,12 @@ struct InstKey {
     DerivedInstructionTag tag;
     luisa::vector<const Value *> operands;
     const Type *type;
+    const Function *callee{nullptr};
     uint64_t sub_op{0};
 
     bool operator==(const InstKey &other) const noexcept {
         if (tag != other.tag || type != other.type || sub_op != other.sub_op ||
+            callee != other.callee ||
             operands.size() != other.operands.size()) {
             return false;
         }
@@ -45,6 +48,7 @@ struct InstKeyHash {
         uint64_t h = key.sub_op;
         h = luisa::hash_combine({h, static_cast<uint64_t>(key.tag)});
         h = luisa::hash_combine({h, reinterpret_cast<uint64_t>(key.type)});
+        h = luisa::hash_combine({h, reinterpret_cast<uint64_t>(key.callee)});
         for (auto *op : key.operands) {
             h = luisa::hash_combine({h, reinterpret_cast<uint64_t>(op)});
         }
@@ -88,13 +92,20 @@ struct MemoryReadKeyHash {
     }
 };
 
-[[nodiscard]] bool can_eliminate_as_duplicate(Instruction *inst) noexcept {
+[[nodiscard]] bool can_eliminate_as_duplicate(
+    Instruction *inst, const FunctionAttrsAnalysis *attrs) noexcept {
     switch (inst->derived_instruction_tag()) {
         case DerivedInstructionTag::ARITHMETIC:
         case DerivedInstructionTag::CAST:
         case DerivedInstructionTag::GEP: return true;
         case DerivedInstructionTag::RESOURCE_QUERY:
-            return get_memory_info(inst).is_safe_to_value_number();
+            return get_memory_info(inst, attrs).is_safe_to_value_number();
+        case DerivedInstructionTag::CALL: {
+            if (attrs == nullptr) { return false; }
+            auto *call = static_cast<CallInst *>(inst);
+            auto *fx = attrs->get(call->callee());
+            return fx != nullptr && fx->is_pure() && !fx->uses_special_register;
+        }
         default: return false;
     }
 }
@@ -119,6 +130,8 @@ struct MemoryReadKeyHash {
             (static_cast<uint64_t>(
                  query->bindless_access().encoded())
              << 32u);
+    } else if (key.tag == DerivedInstructionTag::CALL) {
+        key.callee = static_cast<const CallInst *>(inst)->callee();
     }
     return key;
 }
@@ -173,7 +186,8 @@ struct MemoryReadKeyHash {
     return false;
 }
 
-[[nodiscard]] EarlyCSEInfo early_cse_on_definition(FunctionDefinition *def) noexcept {
+[[nodiscard]] EarlyCSEInfo early_cse_on_definition(
+    FunctionDefinition *def, const FunctionAttrsAnalysis *attrs) noexcept {
     EarlyCSEInfo info{};
     if (def == nullptr || def->body_block() == nullptr) { return info; }
 
@@ -182,7 +196,7 @@ struct MemoryReadKeyHash {
     auto use_memory_ssa = !contains_structured_control_flow(def) &&
                           !memory_ssa_function_has_coro_ops(def);
     if (use_memory_ssa) {
-        memory_ssa.build(def, dom_tree);
+        memory_ssa.build(def, dom_tree, attrs);
     }
     auto *mssa = use_memory_ssa && memory_ssa.is_valid() ? &memory_ssa : nullptr;
 
@@ -192,7 +206,7 @@ struct MemoryReadKeyHash {
         luisa::unordered_map<InstKey, Instruction *, InstKeyHash> seen;
         luisa::unordered_map<MemoryReadKey, Instruction *, MemoryReadKeyHash> seen_memory;
         for (auto *inst : bb->instructions()) {
-            if (can_eliminate_as_duplicate(inst)) {
+            if (can_eliminate_as_duplicate(inst, attrs)) {
                 auto key = make_key(inst);
                 auto it = seen.find(key);
                 if (it != seen.end()) {
@@ -277,16 +291,42 @@ struct MemoryReadKeyHash {
 
 }// namespace
 
+namespace {
+
+[[nodiscard]] bool early_cse_function_has_call_instruction(FunctionDefinition *def) noexcept {
+    if (def == nullptr) { return false; }
+    for (auto *block : def->basic_blocks()) {
+        for (auto *inst : block->instructions()) {
+            if (inst->isa<CallInst>()) { return true; }
+        }
+    }
+    return false;
+}
+
+}// namespace
+
 EarlyCSEInfo early_cse_pass_run_on_function(Function *function) noexcept {
     if (function == nullptr || !function->is_definition()) { return {}; }
-    return early_cse_on_definition(static_cast<FunctionDefinition *>(function));
+    auto *def = static_cast<FunctionDefinition *>(function);
+    FunctionAttrsAnalysis local_attrs;
+    const FunctionAttrsAnalysis *attrs = nullptr;
+    if (function->parent_module() != nullptr &&
+        early_cse_function_has_call_instruction(def)) {
+        local_attrs.analyze(function->parent_module());
+        attrs = &local_attrs;
+    }
+    return early_cse_on_definition(def, attrs);
 }
 
 EarlyCSEInfo early_cse_pass_run_on_module(Module *module, PassReport *report) noexcept {
     EarlyCSEInfo total{};
     if (module != nullptr) {
+        FunctionAttrsAnalysis attrs;
+        attrs.analyze(module);
         for (auto *f : module->function_list()) {
-            auto info = early_cse_pass_run_on_function(f);
+            if (f == nullptr || !f->is_definition()) { continue; }
+            auto info = early_cse_on_definition(
+                static_cast<FunctionDefinition *>(f), &attrs);
             total.eliminated_inst_count += info.eliminated_inst_count;
         }
     }

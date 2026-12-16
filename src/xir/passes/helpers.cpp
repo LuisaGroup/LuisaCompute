@@ -3,6 +3,8 @@
 #include <luisa/xir/function.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/builder.h>
+#include <luisa/xir/instructions/alloca.h>
+#include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/metadata/reg2mem_spill.h>
 
@@ -27,7 +29,77 @@ AllocaInst *trace_pointer_base_local_alloca_inst(Value *pointer) noexcept {
     return nullptr;
 }
 
+namespace detail {
+
+[[nodiscard]] static MemoryScope helpers_max_memory_scope(MemoryScope a, MemoryScope b) noexcept {
+    return static_cast<uint8_t>(a) < static_cast<uint8_t>(b) ? b : a;
+}
+
+[[nodiscard]] static InstructionMemoryInfo helpers_call_memory_info(
+    CallInst *call, const FunctionAttrsAnalysis *attrs) noexcept {
+    if (attrs != nullptr && call != nullptr) {
+        if (const auto *fx = attrs->get(call->callee())) {
+            InstructionMemoryInfo info;
+            info.scope = fx->memory_scope;
+            info.effects = fx->memory_effects;
+            info.is_volatile = fx->is_volatile_or_sync ||
+                               fx->is_convergent ||
+                               fx->may_not_return;
+            // An argmemonly call's effective scope can be narrowed to LOCAL or
+            // SHARED when every touched actual argument is a stack allocation
+            // owned by the caller. Mixed local+shared or any non-alloca actual
+            // keeps the conservative GLOBAL fallback.
+            if (fx->reads_only_args &&
+                !fx->is_volatile_or_sync && !fx->is_convergent) {
+                auto touched_any = false;
+                auto saw_local = false;
+                auto saw_shared = false;
+                auto saw_other = false;
+                auto arg_count = call->argument_count();
+                for (size_t j = 0u; j < fx->arg_effects.size(); ++j) {
+                    if (fx->arg_effects[j] == MemoryEffects::NONE) { continue; }
+                    touched_any = true;
+                    if (j >= arg_count) {
+                        saw_other = true;
+                        break;
+                    }
+                    auto *actual = call->argument(j);
+                    auto *base = trace_pointer_base_value(actual);
+                    if (base != nullptr && base->isa<AllocaInst>()) {
+                        auto *alloca = static_cast<AllocaInst *>(base);
+                        if (alloca->is_shared()) {
+                            saw_shared = true;
+                        } else {
+                            saw_local = true;
+                        }
+                    } else {
+                        saw_other = true;
+                    }
+                }
+                if (touched_any && !saw_other) {
+                    if (saw_shared && !saw_local) {
+                        info.scope = MemoryScope::SHARED;
+                    } else if (saw_local && !saw_shared) {
+                        info.scope = MemoryScope::LOCAL;
+                    } else if (saw_local && saw_shared) {
+                        info.scope = helpers_max_memory_scope(info.scope, MemoryScope::GLOBAL);
+                    }
+                }
+            }
+            return info;
+        }
+    }
+    // Unknown/external call fail-closed fallback.
+    return {MemoryScope::GLOBAL, MemoryEffects::READ_WRITE, true};
+}
+
+}// namespace detail
+
 InstructionMemoryInfo get_memory_info(Instruction *inst) noexcept {
+    return get_memory_info(inst, nullptr);
+}
+
+InstructionMemoryInfo get_memory_info(Instruction *inst, const FunctionAttrsAnalysis *attrs) noexcept {
     auto pointer_scope = [](Value *pointer) noexcept {
         auto base = trace_pointer_base_value(pointer);
         if (base != nullptr && base->isa<AllocaInst>()) {
@@ -173,7 +245,8 @@ InstructionMemoryInfo get_memory_info(Instruction *inst) noexcept {
         case DerivedInstructionTag::THREAD_GROUP:
             return {MemoryScope::SHARED, MemoryEffects::READ_WRITE, true};
         case DerivedInstructionTag::CALL:
-            return {MemoryScope::GLOBAL, MemoryEffects::READ_WRITE, false};
+            return detail::helpers_call_memory_info(
+                static_cast<CallInst *>(inst), attrs);
         case DerivedInstructionTag::PRINT:
         case DerivedInstructionTag::DEBUG_BREAK:
         case DerivedInstructionTag::ASSERT:

@@ -11,6 +11,8 @@
 namespace luisa::compute::xir {
 
 class AllocaInst;
+class CallInst;
+class FunctionAttrsAnalysis;
 
 enum class MemoryAccessRole : uint8_t {
     NONE = 0u,
@@ -22,15 +24,30 @@ enum class MemoryAccessRole : uint8_t {
 // Classifies how `inst` participates in one MemorySSA partition using the
 // centralized get_memory_info() contract plus op-specific rules for GPU
 // memory spaces (barriers, calls, reference arguments, volatile accesses,
-// and stateful ray-query operations).
+// and stateful ray-query operations). When `attrs` is provided, CallInsts use
+// the interprocedural FunctionEffects summary; otherwise calls fail closed.
 [[nodiscard]] MemoryAccessRole memory_ssa_classify_access(
-    Instruction *inst, MemoryPartition partition) noexcept;
+    Instruction *inst, MemoryPartition partition,
+    const FunctionAttrsAnalysis *attrs = nullptr) noexcept;
 
 // True when `inst` acts as a clobber-all memory def in `partition`
-// (barriers for SHARED/GLOBAL, calls for all partitions, volatile resource
-// accesses, atomics in their partition, etc.).
+// (barriers for SHARED/GLOBAL, unknown calls, volatile resource accesses,
+// atomics in their partition, etc.).
 [[nodiscard]] bool memory_ssa_is_partition_clobber_all(
-    Instruction *inst, MemoryPartition partition) noexcept;
+    Instruction *inst, MemoryPartition partition,
+    const FunctionAttrsAnalysis *attrs = nullptr) noexcept;
+
+// True when calling `call` may write memory aliasing `query`. Uses
+// FunctionEffects argmemonly facts; fails closed when `attrs` or the callee
+// summary is unavailable.
+[[nodiscard]] bool memory_ssa_call_may_write_aliasing(
+    Instruction *query, CallInst *call,
+    const FunctionAttrsAnalysis *attrs) noexcept;
+
+// True when calling `call` may read memory aliasing `query`.
+[[nodiscard]] bool memory_ssa_call_may_read_aliasing(
+    Instruction *query, CallInst *call,
+    const FunctionAttrsAnalysis *attrs) noexcept;
 
 // True for stateful ray-query constructors (RAY_TRACING_QUERY_ALL/ANY and the
 // motion-blur variants). These create fresh mutable traversal state and must

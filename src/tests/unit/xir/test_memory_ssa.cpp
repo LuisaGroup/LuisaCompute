@@ -461,7 +461,8 @@ static void reg_memory_ssa() {
         auto *one = int_const(m, 1);
         auto *zero = uint_const(m, 0u);
         auto *index_one = uint_const(m, 1u);
-        auto *callee = make_void_callee(m);
+        auto *callee = m.create_external_function(nullptr);
+        callee->create_reference_argument(Type::of<int>());
         XIRBuilder b;
         b.set_insertion_point(body);
         auto *local = b.alloca_local(Type::of<int>());
@@ -488,7 +489,7 @@ static void reg_memory_ssa() {
         auto *shared_load2 = b.load(Type::of<int>(), shared);
         auto *split_wait = b.split_barrier_wait();
         auto *shared_load3 = b.load(Type::of<int>(), shared);
-        auto *call = b.call(nullptr, callee, std::initializer_list<Value *>{});
+        auto *call = b.call(nullptr, callee, {local});
         auto *local_load2 = b.load(Type::of<int>(), local);
         // Keep values live so the verifier sees ordinary IR.
         b.store(sink, b.call(Type::of<int>(), ArithmeticOp::BINARY_ADD,
@@ -1044,7 +1045,7 @@ static void reg_memory_gvn() {
             Module m;
             auto *k = m.create_kernel();
             auto *buffer = k->create_resource_argument(Type::buffer(Type::of<int>()));
-            auto *callee = make_void_callee(m);
+        auto *callee = m.create_external_function(nullptr);
             auto *body = k->create_body_block();
             auto *zero = uint_const(m, 0u);
             XIRBuilder b;
@@ -1110,7 +1111,8 @@ static void reg_memory_gvn() {
         auto *k = m.create_kernel();
         auto *def = k->definition();
         auto *cond = k->create_value_argument(Type::of<bool>());
-        auto *callee = make_void_callee(m);
+        auto *callee = m.create_external_function(nullptr);
+        callee->create_reference_argument(Type::of<int>());
         auto *entry = k->create_body_block();
         auto *true_block = def->create_basic_block();
         auto *false_block = def->create_basic_block();
@@ -1126,7 +1128,7 @@ static void reg_memory_gvn() {
         b.store(local, one);
         b.br(merge_block);
         b.set_insertion_point(false_block);
-        b.call(nullptr, callee, std::initializer_list<Value *>{});
+        b.call(nullptr, callee, {local});
         b.br(merge_block);
         b.set_insertion_point(merge_block);
         auto *load = b.load(Type::of<int>(), local);
@@ -1728,7 +1730,7 @@ static void reg_memory_dse() {
             auto *k = m.create_kernel();
             auto *def = k->definition();
             auto *buffer = k->create_resource_argument(Type::buffer(Type::of<int>()));
-            auto *callee = make_void_callee(m);
+        auto *callee = m.create_external_function(nullptr);
             auto *entry = k->create_body_block();
             auto *next = def->create_basic_block();
             auto *exit = def->create_basic_block();

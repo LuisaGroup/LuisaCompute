@@ -369,6 +369,20 @@ int main() {
         for (auto &&record : stats.records) {
             expect(record.name != "loop-fusion");
         }
+        expect(has_leaf(stats, "promote-ref-arg"));
+        expect(has_leaf(stats, "arg-promotion"));
+        auto names = collect_leaf_names(stats);
+        auto promote_index = SIZE_MAX;
+        auto arg_promotion_index = SIZE_MAX;
+        for (size_t i = 0u; i < names.size(); ++i) {
+            if (names[i] == "promote-ref-arg") { promote_index = i; }
+            if (names[i] == "arg-promotion") { arg_promotion_index = i; }
+        }
+        expect(promote_index != SIZE_MAX);
+        expect(arg_promotion_index != SIZE_MAX);
+        if (promote_index != SIZE_MAX && arg_promotion_index != SIZE_MAX) {
+            expect(promote_index < arg_promotion_index);
+        }
     };
 
     "factory_ssa_optimization_excludes_unsafe_loop_transforms"_test = [] {
@@ -392,6 +406,45 @@ int main() {
         expect(has_leaf(stats, "adce"));
         expect(has_leaf(stats, "speculative-execution"));
         expect(has_leaf(stats, "jump-threading"));
+        expect(has_leaf(stats, "ipsccp"));
+        expect(has_leaf(stats, "func-specialization"));
+    };
+
+    "factory_ssa_optimization_interprocedural_toggles_and_order"_test = [] {
+        Module m;
+        auto default_pipeline = create_ssa_optimization_pipeline({.enable_fast_math = false});
+        auto default_stats = default_pipeline.run(&m);
+        expect(default_stats.succeeded());
+        expect(has_leaf(default_stats, "ipsccp"));
+        expect(has_leaf(default_stats, "func-specialization"));
+        // Both passes run directly before the `ssa-simplify` fixed-point group,
+        // with ipsccp preceding func-specialization.
+        auto ipsccp_index = SIZE_MAX;
+        auto func_spec_index = SIZE_MAX;
+        auto simplify_index = SIZE_MAX;
+        for (size_t i = 0u; i < default_stats.records.size(); ++i) {
+            auto &&record = default_stats.records[i];
+            if (record.name == "ipsccp") { ipsccp_index = i; }
+            if (record.name == "func-specialization") { func_spec_index = i; }
+            if (record.name == "ssa-simplify") { simplify_index = i; }
+        }
+        expect(ipsccp_index != SIZE_MAX);
+        expect(func_spec_index != SIZE_MAX);
+        expect(simplify_index != SIZE_MAX);
+        if (ipsccp_index != SIZE_MAX && func_spec_index != SIZE_MAX &&
+            simplify_index != SIZE_MAX) {
+            expect(ipsccp_index < func_spec_index);
+            expect(func_spec_index + 1u == simplify_index);
+        }
+
+        auto disabled_pipeline = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false,
+             .enable_ipsccp = false,
+             .enable_func_specialization = false});
+        auto disabled_stats = disabled_pipeline.run(&m);
+        expect(disabled_stats.succeeded());
+        expect(!has_leaf(disabled_stats, "ipsccp"));
+        expect(!has_leaf(disabled_stats, "func-specialization"));
     };
 
     "factory_ssa_optimization_wave_atomic_optimizer_option"_test = [] {

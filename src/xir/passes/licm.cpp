@@ -13,6 +13,7 @@
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/load.h>
@@ -33,7 +34,8 @@ namespace {
         case DerivedValueTag::CONSTANT:
         case DerivedValueTag::ARGUMENT:
         case DerivedValueTag::SPECIAL_REGISTER:
-        case DerivedValueTag::UNDEFINED: return true;
+        case DerivedValueTag::UNDEFINED:
+        case DerivedValueTag::FUNCTION: return true;
         default: return false;
     }
 }
@@ -43,7 +45,8 @@ namespace {
 // cast can be undefined in source/LLVM backends. Integer-to-float and other
 // non-aggregate static casts are total and may be speculated onto a zero-trip
 // loop path.
-[[nodiscard]] bool is_safe_to_speculate(Instruction *inst) noexcept {
+[[nodiscard]] bool is_safe_to_speculate(
+    Instruction *inst, const FunctionAttrsAnalysis *attrs) noexcept {
     if (inst->isa<CastInst>()) {
         auto *cast = static_cast<CastInst *>(inst);
         if (cast->op() == CastOp::BITWISE_CAST) { return true; }
@@ -66,6 +69,14 @@ namespace {
     // dereference) never executes. A future version may hoist a GEP after
     // proving every index in range.
     if (inst->isa<GEPInst>()) { return false; }
+    if (inst->isa<CallInst>()) {
+        // Pure, convergent-free, guaranteed-returning callables may be hoisted
+        // (and speculatively executed when the loop may run zero times).
+        if (attrs == nullptr) { return false; }
+        auto *call = static_cast<CallInst *>(inst);
+        auto *fx = attrs->get(call->callee());
+        return fx != nullptr && fx->is_pure();
+    }
     if (inst->isa<ResourceQueryInst>()) {
         // Only direct-resource metadata queries are total under the XIR
         // resource-binding contract. Bindless queries can index an invalid
@@ -102,7 +113,6 @@ namespace {
     switch (inst->derived_instruction_tag()) {
         case DerivedInstructionTag::THREAD_GROUP:
         case DerivedInstructionTag::CLOCK:
-        case DerivedInstructionTag::CALL:
         case DerivedInstructionTag::ATOMIC:
         case DerivedInstructionTag::RESOURCE_READ:
         case DerivedInstructionTag::RESOURCE_WRITE:
@@ -279,7 +289,8 @@ struct PreparedLoop {
 
 void licm_on_loop(const PreparedLoop &loop,
                   const luisa::unordered_set<BasicBlock *> &reachable_blocks,
-                  LICMInfo &info) noexcept {
+                  LICMInfo &info,
+                  const FunctionAttrsAnalysis *attrs) noexcept {
     auto *prepare = loop.prepare;
     auto *prep_term = loop.prep_term;
     auto &loop_body_blocks = loop.body_blocks;
@@ -325,12 +336,12 @@ void licm_on_loop(const PreparedLoop &loop,
             if (bb == prepare) {
                 can_hoist = true;
             } else {
-                if (is_forbidden_to_hoist(inst)) { return; }
-                auto mem = get_memory_info(inst);
-                // Moving a memory read from the body into prepare speculates it before
-                // the loop condition and also requires alias/clobber analysis. Keep
-                // memory operations in place until the pass can prove both properties.
-                can_hoist = mem.is_pure() && is_safe_to_speculate(inst);
+                  if (is_forbidden_to_hoist(inst)) { return; }
+                  auto mem = get_memory_info(inst, attrs);
+                  // Moving a memory read from the body into prepare speculates it before
+                  // the loop condition and also requires alias/clobber analysis. Keep
+                  // memory operations in place until the pass can prove both properties.
+                  can_hoist = mem.is_pure() && is_safe_to_speculate(inst, attrs);
             }
             if (can_hoist) {
                 local_invariant.insert(inst);
@@ -367,7 +378,8 @@ struct PreparedPlainLoop {
                                           const DomTree &dom_tree,
                                           const MemorySSA *mssa,
                                           const UniformityAnalysis *uniformity,
-                                          LICMInfo &info) noexcept {
+                                          LICMInfo &info,
+                                          const FunctionAttrsAnalysis *attrs) noexcept {
     auto &loop = *prepared.loop;
     auto *header = loop.header;
     auto *preheader = loop.preheader;
@@ -488,16 +500,16 @@ struct PreparedPlainLoop {
             if (inst->is_terminator()) { return; }
             if (inst->isa<PhiInst>()) { return; }
             if (inst->isa<AllocaInst>()) { return; }
-            auto mem = get_memory_info(inst);
-            if (mem.is_pure()) {
-                if (is_forbidden_to_hoist(inst)) { return; }
-                if (!all_operands_invariant(inst)) { return; }
-                auto *bb = inst->parent_block();
-                if (bb == nullptr || !loop_blocks.contains(bb)) { return; }
-                if (!inst_guaranteed_to_execute(inst) &&
-                    !is_safe_to_speculate(inst)) {
-                    return;
-                }
+              auto mem = get_memory_info(inst, attrs);
+              if (mem.is_pure()) {
+                  if (is_forbidden_to_hoist(inst)) { return; }
+                  if (!all_operands_invariant(inst)) { return; }
+                  auto *bb = inst->parent_block();
+                  if (bb == nullptr || !loop_blocks.contains(bb)) { return; }
+                  if (!inst_guaranteed_to_execute(inst) &&
+                      !is_safe_to_speculate(inst, attrs)) {
+                      return;
+                  }
                 invariant_in_loop.insert(inst);
                 marked = true;
                 return;
@@ -566,7 +578,9 @@ struct PreparedPlainLoop {
         candidates, preheader_terminator, info, true, uniformity);
 }
 
-void licm_structured_on_function_def(FunctionDefinition *def, LICMInfo &info) noexcept {
+void licm_structured_on_function_def(
+    FunctionDefinition *def, LICMInfo &info,
+    const FunctionAttrsAnalysis *attrs) noexcept {
     // LICM only hoists non-terminator instructions and never mutates the CFG,
     // so the reachable block set, stable block order, and loop bodies are
     // invariant across outer fixed-point iterations.
@@ -654,7 +668,7 @@ void licm_structured_on_function_def(FunctionDefinition *def, LICMInfo &info) no
         changed = false;
         for (const auto &loop : prepared_loops) {
             auto before = info.hoisted_count;
-            licm_on_loop(loop, reachable_blocks, info);
+            licm_on_loop(loop, reachable_blocks, info, attrs);
             if (info.hoisted_count > before) { changed = true; }
         }
     }
@@ -1008,7 +1022,9 @@ static constexpr size_t kMaxPromotedScalarSlotsPerLoop = 8u;
     return true;
 }
 
-void licm_plain_cfg_on_function_def(FunctionDefinition *def, LICMInfo &info) noexcept {
+void licm_plain_cfg_on_function_def(
+    FunctionDefinition *def, LICMInfo &info,
+    const FunctionAttrsAnalysis *attrs) noexcept {
     auto dom_tree = compute_dom_tree(def);
     auto natural_loops = discover_natural_loops(def, dom_tree);
     if (natural_loops.empty()) { return; }
@@ -1051,7 +1067,7 @@ void licm_plain_cfg_on_function_def(FunctionDefinition *def, LICMInfo &info) noe
     MemorySSA memory_ssa;
     auto allow_memory_motion = !memory_ssa_function_has_coro_ops(def);
     if (allow_memory_motion) {
-        memory_ssa.build(def, dom_tree);
+        memory_ssa.build(def, dom_tree, attrs);
     }
     const MemorySSA *mssa = memory_ssa.is_valid() ? &memory_ssa : nullptr;
 
@@ -1066,7 +1082,7 @@ void licm_plain_cfg_on_function_def(FunctionDefinition *def, LICMInfo &info) noe
         changed = false;
         for (const auto &loop : prepared_loops) {
             if (licm_on_plain_cfg_loop(
-                    loop, dom_tree, mssa, &uniformity, info)) {
+                    loop, dom_tree, mssa, &uniformity, info, attrs)) {
                 changed = true;
             }
         }
@@ -1108,29 +1124,54 @@ void licm_plain_cfg_on_function_def(FunctionDefinition *def, LICMInfo &info) noe
 
 namespace detail {
 
-static void licm_pass_on_function_def(FunctionDefinition *def, LICMInfo &info) noexcept {
+static void licm_pass_on_function_def(
+    FunctionDefinition *def, LICMInfo &info,
+    const FunctionAttrsAnalysis *attrs) noexcept {
     if (def == nullptr || def->body_block() == nullptr) { return; }
     if (contains_structured_control_flow(def)) {
-        licm_structured_on_function_def(def, info);
+        licm_structured_on_function_def(def, info, attrs);
     } else {
-        licm_plain_cfg_on_function_def(def, info);
+        licm_plain_cfg_on_function_def(def, info, attrs);
     }
 }
 
 }// namespace detail
 
+namespace {
+
+[[nodiscard]] bool licm_function_has_call_instruction(FunctionDefinition *def) noexcept {
+    if (def == nullptr) { return false; }
+    for (auto *block : def->basic_blocks()) {
+        for (auto *inst : block->instructions()) {
+            if (inst->isa<CallInst>()) { return true; }
+        }
+    }
+    return false;
+}
+
+}// namespace
+
 LICMInfo licm_pass_run_on_function(FunctionDefinition *def) noexcept {
     LICMInfo info;
-    detail::licm_pass_on_function_def(def, info);
+    FunctionAttrsAnalysis local_attrs;
+    const FunctionAttrsAnalysis *attrs = nullptr;
+    if (def != nullptr && def->parent_module() != nullptr &&
+        licm_function_has_call_instruction(def)) {
+        local_attrs.analyze(def->parent_module());
+        attrs = &local_attrs;
+    }
+    detail::licm_pass_on_function_def(def, info, attrs);
     return info;
 }
 
 LICMInfo licm_pass_run_on_module(Module *module, PassReport *report) noexcept {
     LICMInfo info;
     if (module != nullptr) {
+        FunctionAttrsAnalysis attrs;
+        attrs.analyze(module);
         for (auto f : module->function_list()) {
             if (auto def = f->definition()) {
-                detail::licm_pass_on_function_def(def, info);
+                detail::licm_pass_on_function_def(def, info, &attrs);
             }
         }
     }

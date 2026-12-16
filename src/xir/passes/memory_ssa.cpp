@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/ast/type.h>
@@ -11,6 +13,10 @@
 #include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/thread_group.h>
+#include <luisa/xir/instructions/call.h>
+#include <luisa/xir/argument.h>
+#include <luisa/xir/function.h>
+#include <luisa/xir/module.h>
 #include <luisa/xir/passes/alias_analysis.h>
 #include <luisa/xir/passes/dom_tree.h>
 #include <luisa/xir/passes/memory_ssa.h>
@@ -99,6 +105,487 @@ namespace {
 }
 
 }// namespace
+
+namespace memory_ssa_call_detail {
+
+[[nodiscard]] constexpr size_t partition_slot(MemoryPartition partition) noexcept {
+    return static_cast<size_t>(partition);
+}
+
+struct CallPartitionSummary {
+    MemoryAccessRole role{MemoryAccessRole::NONE};
+    bool clobber_all{false};
+    bool clobber_all_read{false};
+    luisa::vector<Value *> read_args;
+    luisa::vector<Value *> written_args;
+};
+
+struct CallMemorySummary {
+    CallPartitionSummary parts[memory_partition_count];
+};
+
+[[nodiscard]] static MemoryEffects union_arg_effects(const FunctionEffects &fx) noexcept {
+    auto effect = MemoryEffects::NONE;
+    for (auto arg_effect : fx.arg_effects) {
+        effect = effect | arg_effect;
+    }
+    return effect;
+}
+
+[[nodiscard]] static bool has_any_call_access(const CallMemorySummary &summary) noexcept {
+    for (auto &&part : summary.parts) {
+        if (part.role != MemoryAccessRole::NONE) { return true; }
+    }
+    return false;
+}
+
+static void add_concrete_effect(CallPartitionSummary &part,
+                                MemoryEffects effect,
+                                Value *actual) noexcept {
+    if (has_read(effect)) {
+        if (part.role == MemoryAccessRole::NONE) {
+            part.role = MemoryAccessRole::USE;
+        }
+        if (actual != nullptr && part.read_args.size() < 64u) {
+            part.read_args.emplace_back(actual);
+        }
+    }
+    if (has_write(effect)) {
+        if (part.role != MemoryAccessRole::CLOBBER_ALL_DEF) {
+            part.role = MemoryAccessRole::DEF;
+        }
+        if (actual != nullptr && part.written_args.size() < 64u) {
+            part.written_args.emplace_back(actual);
+        }
+    }
+}
+
+static void add_clobber_all_effect(CallPartitionSummary &part,
+                                   MemoryEffects effect) noexcept {
+    if (has_read(effect)) {
+        if (part.role == MemoryAccessRole::NONE) {
+            part.role = MemoryAccessRole::USE;
+        }
+        part.clobber_all_read = true;
+    }
+    if (has_write(effect)) {
+        part.role = MemoryAccessRole::CLOBBER_ALL_DEF;
+        part.clobber_all = true;
+        part.clobber_all_read = true;
+    }
+}
+
+[[nodiscard]] static bool call_has_local_or_ref_arg(CallInst *call) noexcept {
+    if (call == nullptr) { return false; }
+    auto *caller = call->parent_function();
+    for (size_t i = 1u; i < call->operand_count(); ++i) {
+        auto *argument = call->operand(i);
+        if (argument == nullptr) { continue; }
+        auto *base = trace_pointer_base_value(argument);
+        if (base != nullptr && base->isa<AllocaInst>()) {
+            auto *alloca = static_cast<AllocaInst *>(base);
+            if (alloca->is_local() && alloca->parent_function() == caller) {
+                return true;
+            }
+        } else if (base != nullptr && base->isa<Argument>()) {
+            auto *formal = static_cast<const Argument *>(base);
+            if (formal->is_reference() && formal->parent_function() == caller) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void add_actual_arg_effect(CallMemorySummary &summary,
+                                  Value *actual, MemoryEffects effect,
+                                  const Function *caller,
+                                  bool force_clobber_all) noexcept {
+    if (effect == MemoryEffects::NONE) { return; }
+    auto *base = trace_pointer_base_value(actual);
+    if (base != nullptr && base->isa<AllocaInst>()) {
+        auto *alloca = static_cast<AllocaInst *>(base);
+        auto partition = alloca->is_shared() ?
+                             MemoryPartition::SHARED :
+                             MemoryPartition::LOCAL;
+        auto &part = summary.parts[partition_slot(partition)];
+        if (force_clobber_all) {
+            add_clobber_all_effect(part, effect);
+        } else {
+            add_concrete_effect(part, effect, actual);
+        }
+        return;
+    }
+    if (base != nullptr && base->isa<Argument>() &&
+        static_cast<Argument *>(base)->parent_function() == caller && base->is_lvalue()) {
+        // A ReferenceArgument has no intrinsic address space: it may bind local
+        // or shared storage, and the location cannot be disambiguated.
+        add_clobber_all_effect(summary.parts[partition_slot(MemoryPartition::LOCAL)], effect);
+        add_clobber_all_effect(summary.parts[partition_slot(MemoryPartition::SHARED)], effect);
+        return;
+    }
+    if (base != nullptr && base->isa<Argument>() &&
+        static_cast<Argument *>(base)->parent_function() == caller && static_cast<Argument *>(base)->is_resource()) {
+        auto &part = summary.parts[partition_slot(MemoryPartition::GLOBAL)];
+        if (force_clobber_all) {
+            add_clobber_all_effect(part, effect);
+        } else {
+            add_concrete_effect(part, effect, actual);
+        }
+        return;
+    }
+    if (actual != nullptr && actual->type() != nullptr &&
+        actual->type()->is_resource()) {
+        add_clobber_all_effect(summary.parts[partition_slot(MemoryPartition::GLOBAL)], effect);
+        return;
+    }
+    if (actual == nullptr) {
+        add_clobber_all_effect(summary.parts[partition_slot(MemoryPartition::LOCAL)], effect);
+        add_clobber_all_effect(summary.parts[partition_slot(MemoryPartition::SHARED)], effect);
+        if (has_write(effect)) {
+            add_clobber_all_effect(summary.parts[partition_slot(MemoryPartition::GLOBAL)], effect);
+        }
+        return;
+    }
+    // Unknown pointer-like actual: conservative local/shared clobber, matching
+    // the MemoryScope::NONE contract for reference arguments.
+    add_clobber_all_effect(summary.parts[partition_slot(MemoryPartition::LOCAL)], effect);
+    add_clobber_all_effect(summary.parts[partition_slot(MemoryPartition::SHARED)], effect);
+}
+
+static void add_scope_effects(CallMemorySummary &summary,
+                              MemoryScope scope,
+                              bool has_read_effect,
+                              bool has_write_effect) noexcept {
+    if (!has_read_effect && !has_write_effect) { return; }
+    auto effect = (has_read_effect ? MemoryEffects::READ : MemoryEffects::NONE) |
+                  (has_write_effect ? MemoryEffects::WRITE : MemoryEffects::NONE);
+    auto add_partition = [&](MemoryPartition partition) noexcept {
+        auto &part = summary.parts[partition_slot(partition)];
+        if (has_write_effect) {
+            add_clobber_all_effect(part, effect);
+        } else if (part.role == MemoryAccessRole::NONE) {
+            part.role = MemoryAccessRole::USE;
+            part.clobber_all_read = true;
+        } else {
+            part.clobber_all_read = true;
+        }
+    };
+    switch (scope) {
+        case MemoryScope::LOCAL:
+            add_partition(MemoryPartition::LOCAL);
+            break;
+        case MemoryScope::SHARED:
+            add_partition(MemoryPartition::SHARED);
+            break;
+        case MemoryScope::GLOBAL:
+            add_partition(MemoryPartition::GLOBAL);
+            break;
+        case MemoryScope::NONE:
+            add_partition(MemoryPartition::LOCAL);
+            add_partition(MemoryPartition::SHARED);
+            if (has_write_effect) {
+                add_partition(MemoryPartition::GLOBAL);
+            }
+            break;
+    }
+}
+
+static void build_call_summary(CallInst *call,
+                               const FunctionEffects *fx,
+                               CallMemorySummary &summary) noexcept {
+    summary = CallMemorySummary{};
+    if (call == nullptr || fx == nullptr) {
+        // Unknown/external call: keep the legacy fail-closed behavior of
+        // clobbering every partition.
+        for (auto &&part : summary.parts) {
+            part.role = MemoryAccessRole::CLOBBER_ALL_DEF;
+            part.clobber_all = true;
+            part.clobber_all_read = true;
+        }
+        return;
+    }
+    if (fx->is_volatile_or_sync || fx->is_convergent) {
+        for (auto partition : {MemoryPartition::SHARED, MemoryPartition::GLOBAL}) {
+            auto &part = summary.parts[partition_slot(partition)];
+            part.role = MemoryAccessRole::CLOBBER_ALL_DEF;
+            part.clobber_all = true;
+            part.clobber_all_read = true;
+        }
+        if (call_has_local_or_ref_arg(call)) {
+            auto &part = summary.parts[partition_slot(MemoryPartition::LOCAL)];
+            part.role = MemoryAccessRole::CLOBBER_ALL_DEF;
+            part.clobber_all = true;
+            part.clobber_all_read = true;
+        }
+        return;
+    }
+    auto arg_effect_union = union_arg_effects(*fx);
+    auto extra_read = has_read(fx->memory_effects) && !has_read(arg_effect_union);
+    auto extra_write = has_write(fx->memory_effects) && !has_write(arg_effect_union);
+    if (fx->reads_only_args) {
+        auto arg_count = call->argument_count();
+        for (size_t j = 0u; j < fx->arg_effects.size(); ++j) {
+            auto effect = fx->arg_effects[j];
+            if (effect == MemoryEffects::NONE) { continue; }
+            auto *actual = j < arg_count ? call->argument(j) : nullptr;
+            add_actual_arg_effect(summary, actual, effect,
+                                  call->parent_function(), false);
+        }
+        add_scope_effects(summary, fx->memory_scope, extra_read, extra_write);
+        return;
+    }
+    // Not argmemonly: the scope summary clobbers as a whole, while recorded
+    // arg effects still identify the partitions/args the callee touches.
+    add_scope_effects(summary, fx->memory_scope,
+                      has_read(fx->memory_effects),
+                      has_write(fx->memory_effects));
+    auto arg_count = call->argument_count();
+    for (size_t j = 0u; j < fx->arg_effects.size(); ++j) {
+        auto effect = fx->arg_effects[j];
+        if (effect == MemoryEffects::NONE) { continue; }
+        auto *actual = j < arg_count ? call->argument(j) : nullptr;
+        add_actual_arg_effect(summary, actual, effect,
+                              call->parent_function(), true);
+    }
+}
+
+[[nodiscard]] static bool scope_covers_partition(
+    MemoryScope scope, MemoryPartition partition) noexcept {
+    switch (scope) {
+        case MemoryScope::LOCAL: return partition == MemoryPartition::LOCAL;
+        case MemoryScope::SHARED: return partition == MemoryPartition::SHARED;
+        case MemoryScope::GLOBAL: return partition == MemoryPartition::GLOBAL;
+        case MemoryScope::NONE:
+            return partition == MemoryPartition::LOCAL ||
+                   partition == MemoryPartition::SHARED;
+    }
+    return true;
+}
+
+[[nodiscard]] static bool flatten_local_pointer(
+    Value *pointer, Value *&base, luisa::vector<Value *> &indices) noexcept {
+    indices.clear();
+    base = pointer;
+    if (pointer == nullptr) { return false; }
+    luisa::vector<GEPInst *> chain;
+    auto *current = pointer;
+    while (current != nullptr && current->isa<GEPInst>()) {
+        if (chain.size() >= 64u) { return false; }
+        auto *gep = static_cast<GEPInst *>(current);
+        chain.emplace_back(gep);
+        current = gep->base();
+    }
+    base = current;
+    for (auto iter = chain.rbegin(); iter != chain.rend(); ++iter) {
+        auto *gep = *iter;
+        for (size_t i = 0u; i < gep->index_count(); ++i) {
+            if (indices.size() >= 64u) { return false; }
+            indices.emplace_back(gep->index(i));
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] static bool local_pointers_may_alias(Value *a, Value *b) noexcept {
+    if (a == b) { return true; }
+    if (a == nullptr || b == nullptr) { return true; }
+    Value *base_a = nullptr;
+    Value *base_b = nullptr;
+    luisa::vector<Value *> path_a;
+    luisa::vector<Value *> path_b;
+    if (!flatten_local_pointer(a, base_a, path_a) ||
+        !flatten_local_pointer(b, base_b, path_b)) {
+        return true;
+    }
+    if (base_a != base_b) { return false; }
+    if (path_a.empty() || path_b.empty()) { return true; }
+    auto common = std::min(path_a.size(), path_b.size());
+    for (size_t i = 0u; i < common; ++i) {
+        auto *index_a = path_a[i];
+        auto *index_b = path_b[i];
+        if (index_a == index_b) { continue; }
+        uint64_t value_a = 0u;
+        uint64_t value_b = 0u;
+        if (try_decode_constant_nonnegative_integer(index_a, value_a) &&
+            try_decode_constant_nonnegative_integer(index_b, value_b)) {
+            if (value_a != value_b) { return false; }
+        } else {
+            return true;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] static bool pointer_locations_may_alias(
+    MemoryPartition partition, Value *written, Value *query_pointer) noexcept {
+    if (partition == MemoryPartition::GLOBAL) { return true; }
+    auto *base_written = trace_pointer_base_value(written);
+    auto *base_query = trace_pointer_base_value(query_pointer);
+    if (base_written == nullptr || base_query == nullptr) { return true; }
+    auto *written_alloca = base_written->isa<AllocaInst>() ?
+                               static_cast<AllocaInst *>(base_written) :
+                               nullptr;
+    auto *query_alloca = base_query->isa<AllocaInst>() ?
+                             static_cast<AllocaInst *>(base_query) :
+                             nullptr;
+    if (written_alloca != nullptr && query_alloca != nullptr) {
+        if (written_alloca != query_alloca) { return false; }
+        return local_pointers_may_alias(written, query_pointer);
+    }
+    if (written_alloca != nullptr || query_alloca != nullptr) {
+        // A concrete stack alloca owned by the caller cannot alias incoming
+        // reference-argument storage; unknown pointer bases stay conservative.
+        auto *other = written_alloca != nullptr ? base_query : base_written;
+        return !other->isa<Argument>();
+    }
+    // Distinct reference arguments may be bound to the same storage.
+    return true;
+}
+
+enum class ResourceTypeKind : uint8_t {
+    UNKNOWN,
+    BUFFER,
+    TEXTURE,
+    ACCEL,
+};
+
+[[nodiscard]] static ResourceTypeKind resource_type_kind(const Type *type) noexcept {
+    if (type == nullptr) { return ResourceTypeKind::UNKNOWN; }
+    if (type->is_buffer()) { return ResourceTypeKind::BUFFER; }
+    if (type->is_texture()) { return ResourceTypeKind::TEXTURE; }
+    if (type->is_accel()) { return ResourceTypeKind::ACCEL; }
+    return ResourceTypeKind::UNKNOWN;
+}
+
+[[nodiscard]] static bool resource_handles_may_alias(
+    Value *written, Value *query_handle) noexcept {
+    if (written == nullptr || query_handle == nullptr) { return true; }
+    if (written == query_handle) { return true; }
+    if (written->isa<Undefined>() || query_handle->isa<Undefined>()) {
+        return true;
+    }
+    auto kind_written = resource_type_kind(written->type());
+    auto kind_query = resource_type_kind(query_handle->type());
+    if (kind_written != ResourceTypeKind::UNKNOWN &&
+        kind_query != ResourceTypeKind::UNKNOWN &&
+        kind_written != kind_query) {
+        return false;
+    }
+    // Distinct handles of the same resource kind may be bound to the same
+    // buffer/resource or overlapping views.
+    return true;
+}
+
+[[nodiscard]] static bool query_scope_supports_partition(
+    Instruction *query, MemoryPartition partition) noexcept {
+    switch (query->derived_instruction_tag()) {
+        case DerivedInstructionTag::LOAD:
+        case DerivedInstructionTag::STORE:
+        case DerivedInstructionTag::ATOMIC: {
+            auto mem = get_memory_info(query);
+            return scope_covers_partition(mem.scope, partition);
+        }
+        case DerivedInstructionTag::RESOURCE_READ:
+        case DerivedInstructionTag::RESOURCE_WRITE:
+        case DerivedInstructionTag::RESOURCE_QUERY:
+            return partition == MemoryPartition::GLOBAL;
+        default: return true;
+    }
+}
+
+[[nodiscard]] static bool query_may_alias_value(
+    Instruction *query, MemoryPartition partition, Value *value) noexcept {
+    if (query == nullptr || value == nullptr) { return true; }
+    if (value->isa<Undefined>()) { return true; }
+    auto mem = get_memory_info(query);
+    if (mem.is_pure()) { return false; }
+    if (!query_scope_supports_partition(query, partition)) { return false; }
+    switch (query->derived_instruction_tag()) {
+        case DerivedInstructionTag::LOAD: {
+            auto *load = static_cast<LoadInst *>(query);
+            return pointer_locations_may_alias(partition, value, load->variable());
+        }
+        case DerivedInstructionTag::STORE: {
+            auto *store = static_cast<StoreInst *>(query);
+            return pointer_locations_may_alias(partition, value, store->variable());
+        }
+        case DerivedInstructionTag::ATOMIC: {
+            auto *atomic = static_cast<AtomicInst *>(query);
+            if (partition == MemoryPartition::GLOBAL) {
+                return resource_handles_may_alias(value, atomic->base());
+            }
+            return pointer_locations_may_alias(partition, value, atomic->base());
+        }
+        case DerivedInstructionTag::RESOURCE_READ:
+        case DerivedInstructionTag::RESOURCE_WRITE:
+        case DerivedInstructionTag::RESOURCE_QUERY: {
+            if (partition != MemoryPartition::GLOBAL ||
+                query->operand_count() == 0u) {
+                return true;
+            }
+            return resource_handles_may_alias(value, query->operand(0u));
+        }
+        case DerivedInstructionTag::THREAD_GROUP:
+            return partition != MemoryPartition::LOCAL;
+        default:
+            return true;
+    }
+}
+
+[[nodiscard]] static bool summary_part_may_access(
+    const CallPartitionSummary &part,
+    MemoryPartition partition,
+    Instruction *query,
+    bool want_read,
+    bool want_write) noexcept {
+    if (want_write) {
+        if (part.role == MemoryAccessRole::CLOBBER_ALL_DEF) {
+            return true;
+        }
+        if (part.role == MemoryAccessRole::DEF) {
+            if (part.written_args.empty()) { return true; }
+            for (auto *argument : part.written_args) {
+                if (query_may_alias_value(query, partition, argument)) {
+                    return true;
+                }
+            }
+        }
+    }
+    if (want_read) {
+        if (part.role == MemoryAccessRole::CLOBBER_ALL_DEF) {
+            return true;
+        }
+        if (part.role == MemoryAccessRole::DEF ||
+            part.role == MemoryAccessRole::USE) {
+            if (part.clobber_all_read) { return true; }
+            if (part.role == MemoryAccessRole::USE && part.read_args.empty()) {
+                return true;
+            }
+            for (auto *argument : part.read_args) {
+                if (query_may_alias_value(query, partition, argument)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] static bool summary_def_clobbers_query(
+    const CallMemorySummary &summary,
+    MemoryPartition partition,
+    Instruction *query) noexcept {
+    if (query == nullptr) { return true; }
+    auto &&part = summary.parts[partition_slot(partition)];
+    if (part.role != MemoryAccessRole::DEF &&
+        part.role != MemoryAccessRole::CLOBBER_ALL_DEF) {
+        return false;
+    }
+    return summary_part_may_access(part, partition, query, false, true);
+}
+
+}// namespace memory_ssa_call_detail
 
 MemoryAccess::MemoryAccess(MemoryAccessKind kind, MemoryPartition partition,
                            BasicBlock *block, Instruction *instruction,
@@ -189,7 +676,8 @@ namespace {
 }// namespace
 
 MemoryAccessRole memory_ssa_classify_access(Instruction *inst,
-                                            MemoryPartition partition) noexcept {
+                                            MemoryPartition partition,
+                                            const FunctionAttrsAnalysis *attrs) noexcept {
     if (inst == nullptr) { return MemoryAccessRole::NONE; }
     switch (inst->derived_instruction_tag()) {
         case DerivedInstructionTag::ARITHMETIC:
@@ -255,7 +743,16 @@ MemoryAccessRole memory_ssa_classify_access(Instruction *inst,
             return partition == MemoryPartition::LOCAL ?
                        MemoryAccessRole::NONE :
                        MemoryAccessRole::CLOBBER_ALL_DEF;
-        case DerivedInstructionTag::CALL:
+        case DerivedInstructionTag::CALL: {
+            auto *call = static_cast<CallInst *>(inst);
+            const FunctionEffects *fx = attrs != nullptr ?
+                                            attrs->get(call->callee()) :
+                                            nullptr;
+            memory_ssa_call_detail::CallMemorySummary summary;
+            memory_ssa_call_detail::build_call_summary(call, fx, summary);
+            auto &&part = summary.parts[memory_ssa_call_detail::partition_slot(partition)];
+            return part.role;
+        }
         case DerivedInstructionTag::AUTODIFF_SCOPE:
         case DerivedInstructionTag::AUTODIFF_INTRINSIC:
         case DerivedInstructionTag::RAY_QUERY_PIPELINE:
@@ -288,8 +785,53 @@ MemoryAccessRole memory_ssa_classify_access(Instruction *inst,
 }
 
 bool memory_ssa_is_partition_clobber_all(Instruction *inst,
-                                         MemoryPartition partition) noexcept {
-    return memory_ssa_classify_access(inst, partition) == MemoryAccessRole::CLOBBER_ALL_DEF;
+                                         MemoryPartition partition,
+                                         const FunctionAttrsAnalysis *attrs) noexcept {
+    return memory_ssa_classify_access(inst, partition, attrs) == MemoryAccessRole::CLOBBER_ALL_DEF;
+}
+
+bool memory_ssa_call_may_write_aliasing(Instruction *query, CallInst *call,
+                                        const FunctionAttrsAnalysis *attrs) noexcept {
+    if (call == nullptr) { return false; }
+    if (query == nullptr) { return true; }
+    if (get_memory_info(query).is_pure()) { return false; }
+    const FunctionEffects *fx = attrs != nullptr ?
+                                    attrs->get(call->callee()) :
+                                    nullptr;
+    memory_ssa_call_detail::CallMemorySummary summary;
+    memory_ssa_call_detail::build_call_summary(call, fx, summary);
+    for (auto partition : {MemoryPartition::LOCAL,
+                           MemoryPartition::SHARED,
+                           MemoryPartition::GLOBAL}) {
+        auto &&part = summary.parts[memory_ssa_call_detail::partition_slot(partition)];
+        if (memory_ssa_call_detail::summary_part_may_access(
+                part, partition, query, false, true)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool memory_ssa_call_may_read_aliasing(Instruction *query, CallInst *call,
+                                       const FunctionAttrsAnalysis *attrs) noexcept {
+    if (call == nullptr) { return false; }
+    if (query == nullptr) { return true; }
+    if (get_memory_info(query).is_pure()) { return false; }
+    const FunctionEffects *fx = attrs != nullptr ?
+                                    attrs->get(call->callee()) :
+                                    nullptr;
+    memory_ssa_call_detail::CallMemorySummary summary;
+    memory_ssa_call_detail::build_call_summary(call, fx, summary);
+    for (auto partition : {MemoryPartition::LOCAL,
+                           MemoryPartition::SHARED,
+                           MemoryPartition::GLOBAL}) {
+        auto &&part = summary.parts[memory_ssa_call_detail::partition_slot(partition)];
+        if (memory_ssa_call_detail::summary_part_may_access(
+                part, partition, query, true, false)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool memory_ssa_is_stateful_ray_query_constructor(Instruction *inst) noexcept {
@@ -505,6 +1047,12 @@ bool memory_ssa_write_covers(Instruction *overwriter,
     return is_sized_data_type(overwriter_type);
 }
 
+struct MemorySSA::Impl {
+    luisa::unordered_map<const Instruction *,
+                         memory_ssa_call_detail::CallMemorySummary>
+        call_summaries;
+};
+
 MemorySSA::MemorySSA() noexcept = default;
 
 MemorySSA::~MemorySSA() noexcept = default;
@@ -521,7 +1069,8 @@ MemoryAccess *MemorySSA::_create_access(MemoryAccessKind kind,
     return raw;
 }
 
-void MemorySSA::build(FunctionDefinition *def, const DomTree &dom_tree) noexcept {
+void MemorySSA::build(FunctionDefinition *def, const DomTree &dom_tree,
+                      const FunctionAttrsAnalysis *function_attrs) noexcept {
     _function = nullptr;
     _valid = false;
     _next_id = 0u;
@@ -529,6 +1078,7 @@ void MemorySSA::build(FunctionDefinition *def, const DomTree &dom_tree) noexcept
     _blocks.clear();
     _inst_accesses.clear();
     _clobber_cache.clear();
+    if (_impl != nullptr) { _impl->call_summaries.clear(); }
     for (auto &slot : _live_on_entry) { slot = nullptr; }
     if (def == nullptr || def->body_block() == nullptr) { return; }
     // Structured control flow is rejected: MemorySSA is defined over the raw
@@ -538,6 +1088,28 @@ void MemorySSA::build(FunctionDefinition *def, const DomTree &dom_tree) noexcept
     if (root_node == nullptr || root_node->block() != def->body_block() ||
         !dom_tree.contains(def->body_block())) {
         return;
+    }
+
+    // Resolve interprocedural call effects. When the caller did not provide an
+    // analysis, build a local one and copy what MemorySSA needs into owned
+    // per-call summaries so no dangling pointer is ever kept.
+    FunctionAttrsAnalysis local_attrs;
+    const FunctionAttrsAnalysis *effective_attrs = function_attrs;
+    if (effective_attrs == nullptr && def->parent_module() != nullptr) {
+        auto has_call = false;
+        for (auto *block : def->basic_blocks()) {
+            for (auto *inst : block->instructions()) {
+                if (inst->isa<CallInst>()) {
+                    has_call = true;
+                    break;
+                }
+            }
+            if (has_call) { break; }
+        }
+        if (has_call) {
+            local_attrs.analyze(def->parent_module());
+            effective_attrs = &local_attrs;
+        }
     }
 
     luisa::vector<BasicBlock *> blocks;
@@ -569,10 +1141,28 @@ void MemorySSA::build(FunctionDefinition *def, const DomTree &dom_tree) noexcept
         for (auto *inst : block->instructions()) {
             InstAccessEntry entry;
             auto has_any = false;
+            memory_ssa_call_detail::CallMemorySummary call_summary;
+            const memory_ssa_call_detail::CallMemorySummary *call_summary_ptr = nullptr;
+            if (inst->isa<CallInst>()) {
+                auto *call = static_cast<CallInst *>(inst);
+                const FunctionEffects *fx = effective_attrs != nullptr ?
+                                                effective_attrs->get(call->callee()) :
+                                                nullptr;
+                memory_ssa_call_detail::build_call_summary(call, fx, call_summary);
+                call_summary_ptr = &call_summary;
+                if (memory_ssa_call_detail::has_any_call_access(call_summary)) {
+                    if (_impl == nullptr) {
+                        _impl = luisa::make_unique<Impl>();
+                    }
+                    _impl->call_summaries.emplace(inst, call_summary);
+                }
+            }
             for (auto partition : {MemoryPartition::LOCAL,
                                    MemoryPartition::SHARED,
                                    MemoryPartition::GLOBAL}) {
-                auto role = memory_ssa_classify_access(inst, partition);
+                auto role = call_summary_ptr != nullptr ?
+                                call_summary_ptr->parts[partition_index(partition)].role :
+                                memory_ssa_classify_access(inst, partition, effective_attrs);
                 if (role == MemoryAccessRole::NONE) { continue; }
                 auto kind = role == MemoryAccessRole::USE ?
                                 MemoryAccessKind::USE :
@@ -741,9 +1331,22 @@ MemoryAccess *MemorySSA::_resolve_clobber(
             if (query_instruction == nullptr || def_inst == nullptr) {
                 return const_cast<MemoryAccess *>(state);
             }
-            if (alias_analysis_query(
-                    const_cast<Instruction *>(query_instruction),
-                    const_cast<Instruction *>(def_inst)) != AliasResult::NoAlias) {
+            auto clobbers = true;
+            if (def_inst->isa<CallInst>()) {
+                if (_impl != nullptr) {
+                    auto iter = _impl->call_summaries.find(def_inst);
+                    if (iter != _impl->call_summaries.end()) {
+                        clobbers = memory_ssa_call_detail::summary_def_clobbers_query(
+                            iter->second, state->partition(),
+                            const_cast<Instruction *>(query_instruction));
+                    }
+                }
+            } else {
+                clobbers = alias_analysis_query(
+                               const_cast<Instruction *>(query_instruction),
+                               const_cast<Instruction *>(def_inst)) != AliasResult::NoAlias;
+            }
+            if (clobbers) {
                 return const_cast<MemoryAccess *>(state);
             }
             return _resolve_clobber(state->defining_access(),

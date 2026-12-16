@@ -22,6 +22,7 @@
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/arithmetic.h>
 #include <luisa/xir/instructions/atomic.h>
+#include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/load.h>
@@ -30,6 +31,7 @@
 #include <luisa/xir/instructions/store.h>
 
 #include "helpers.h"
+#include "memory_ssa_internal.h"
 
 namespace luisa::compute::xir {
 namespace load_store_vectorizer_detail {
@@ -534,12 +536,12 @@ public:
 // Reordering / hazard / SSA helpers
 // ---------------------------------------------------------------------------
 
-[[nodiscard]] bool is_barrier_instruction(Instruction *inst) noexcept {
+[[nodiscard]] bool is_barrier_instruction(
+    Instruction *inst, const FunctionAttrsAnalysis *attrs) noexcept {
     if (inst == nullptr) { return true; }
     switch (inst->derived_instruction_tag()) {
         case DerivedInstructionTag::ATOMIC:
         case DerivedInstructionTag::THREAD_GROUP:
-        case DerivedInstructionTag::CALL:
         case DerivedInstructionTag::CLOCK:
         case DerivedInstructionTag::PRINT:
         case DerivedInstructionTag::DEBUG_BREAK:
@@ -554,9 +556,18 @@ public:
         case DerivedInstructionTag::CORO_RESUME:
         case DerivedInstructionTag::CORO_TERMINATE:
             return true;
+        case DerivedInstructionTag::CALL: {
+            if (attrs == nullptr) { return true; }
+            auto *call = static_cast<CallInst *>(inst);
+            auto *fx = attrs->get(call->callee());
+            if (fx == nullptr) { return true; }
+            return fx->is_volatile_or_sync ||
+                   fx->is_convergent ||
+                   fx->may_not_return;
+        }
         default: break;
     }
-    return get_memory_info(inst).is_volatile;
+    return get_memory_info(inst, attrs).is_volatile;
 }
 
 [[nodiscard]] bool member_contains(
@@ -572,13 +583,31 @@ public:
     const luisa::vector<Instruction *> &block_instructions,
     uint32_t lo, uint32_t hi,
     const luisa::vector<const Instruction *> &member_insts,
-    bool is_load_chain) noexcept {
+    bool is_load_chain,
+    const FunctionAttrsAnalysis *attrs) noexcept {
     if (lo >= hi || hi >= block_instructions.size()) { return false; }
     for (uint32_t pos = lo + 1u; pos < hi; ++pos) {
         auto *mid = block_instructions[pos];
         if (member_contains(member_insts, mid)) { continue; }
-        if (is_barrier_instruction(mid)) { return false; }
-        auto info = get_memory_info(mid);
+        if (is_barrier_instruction(mid, attrs)) { return false; }
+        if (mid->isa<CallInst>()) {
+            auto *call = static_cast<CallInst *>(mid);
+            for (auto *member : member_insts) {
+                auto *query = const_cast<Instruction *>(member);
+                if (is_load_chain) {
+                    if (memory_ssa_call_may_write_aliasing(query, call, attrs)) {
+                        return false;
+                    }
+                } else {
+                    if (memory_ssa_call_may_write_aliasing(query, call, attrs) ||
+                        memory_ssa_call_may_read_aliasing(query, call, attrs)) {
+                        return false;
+                    }
+                }
+            }
+            continue;
+        }
+        auto info = get_memory_info(mid, attrs);
         if (is_load_chain) {
             if (!info.writes_memory()) { continue; }
         } else {
@@ -963,7 +992,8 @@ void collect_group_plans(
     const AlignmentAnalysis &alignment,
     const LoadStoreVectorizerOptions &options,
     bool heterogeneous_mode,
-    luisa::vector<ByteChainPlan> &plans) noexcept {
+    luisa::vector<ByteChainPlan> &plans,
+    const FunctionAttrsAnalysis *attrs) noexcept {
     luisa::vector<GroupedEntry> entries;
     entries.reserve(mutable_records.size());
     auto *uint32_type = Type::of<uint32_t>();
@@ -1077,11 +1107,11 @@ void collect_group_plans(
                             max_pos_member = i;
                         }
                     }
-                    if (!check_intervening_hazards(
-                            block_instructions, lo, hi,
-                            member_insts, first->is_load)) {
-                        continue;
-                    }
+                      if (!check_intervening_hazards(
+                              block_instructions, lo, hi,
+                              member_insts, first->is_load, attrs)) {
+                          continue;
+                      }
                     Instruction *anchor = nullptr;
                     auto used_fallback_anchor = false;
                     if (first->is_load) {
@@ -1217,6 +1247,7 @@ void vectorize_byte_block(
     Module *module, BasicBlock *block,
     const AlignmentAnalysis &alignment,
     const LoadStoreVectorizerOptions &options,
+    const FunctionAttrsAnalysis *attrs,
     LoadStoreVectorizerInfo &info) noexcept {
     // Re-scan if a load chain used a fallback anchor (moving a definition
     // later in the block), so no sibling plan in the same batch can hoist a
@@ -1233,12 +1264,12 @@ void vectorize_byte_block(
         collect_byte_records(instructions, options, records);
         if (records.size() < 2u) { return; }
         luisa::vector<ByteChainPlan> plans;
-        collect_group_plans(
-            records, instructions, block, positions,
-            alignment, options, false, plans);
-        collect_group_plans(
-            records, instructions, block, positions,
-            alignment, options, true, plans);
+          collect_group_plans(
+              records, instructions, block, positions,
+              alignment, options, false, plans, attrs);
+          collect_group_plans(
+              records, instructions, block, positions,
+              alignment, options, true, plans, attrs);
         if (plans.empty()) { return; }
         auto fallback_index = plans.size();
         for (size_t i = 0u; i < plans.size(); ++i) {
@@ -1409,7 +1440,8 @@ void build_block_snapshots(
     luisa::vector<AllocaAccessRecord> &mutable_records,
     const FunctionBlockSnapshots &snapshots,
     const AlignmentAnalysis &alignment,
-    luisa::vector<AllocaChainPlan> &plans) noexcept {
+    luisa::vector<AllocaChainPlan> &plans,
+    const FunctionAttrsAnalysis *attrs) noexcept {
     struct Entry {
         const BasicBlock *block;
         bool is_load;
@@ -1545,11 +1577,11 @@ void build_block_snapshots(
                         max_pos_member = i;
                     }
                 }
-                if (!check_intervening_hazards(
-                        block_instructions, lo, hi, member_insts,
-                        run_is_load)) {
-                    continue;
-                }
+                  if (!check_intervening_hazards(
+                          block_instructions, lo, hi, member_insts,
+                          run_is_load, attrs)) {
+                      continue;
+                  }
                 Instruction *anchor = nullptr;
                 if (run_is_load) {
                     auto first_index = static_cast<const Value *>(
@@ -1736,6 +1768,7 @@ void vectorize_allocas(
     AlignmentAnalysis &alignment,
     const LoadStoreVectorizerOptions &options,
     bool structured, bool has_coro,
+    const FunctionAttrsAnalysis *attrs,
     LoadStoreVectorizerInfo &info) noexcept {
     if (structured || has_coro ||
         (!options.vectorize_shared_memory &&
@@ -1791,12 +1824,12 @@ void vectorize_allocas(
             }
             auto mutable_records = records;
             luisa::vector<AllocaChainPlan> plans;
-            if (!plan_alloca_for_k(
-                    element_type, array_size, lanes, vector_type,
-                    mutable_records, snapshots,
-                    alignment, plans)) {
-                continue;
-            }
+              if (!plan_alloca_for_k(
+                      element_type, array_size, lanes, vector_type,
+                      mutable_records, snapshots,
+                      alignment, plans, attrs)) {
+                  continue;
+              }
             if (plans.empty()) { continue; }
             apply_alloca_promotion(
                 module, alloca, vector_type, array_size / lanes,
@@ -1816,6 +1849,22 @@ void run_on_function(
     const LoadStoreVectorizerOptions &options,
     LoadStoreVectorizerInfo &info) noexcept {
     if (module == nullptr || def == nullptr) { return; }
+    FunctionAttrsAnalysis local_attrs;
+    const FunctionAttrsAnalysis *attrs = nullptr;
+    auto has_call = false;
+    for (auto *block : def->basic_blocks()) {
+        for (auto *inst : block->instructions()) {
+            if (inst->isa<CallInst>()) {
+                has_call = true;
+                break;
+            }
+        }
+        if (has_call) { break; }
+    }
+    if (has_call) {
+        local_attrs.analyze(module);
+        attrs = &local_attrs;
+    }
     auto structured = contains_structured_control_flow(def);
     DomTree dom_tree;
     const DomTree *dom_ptr = nullptr;
@@ -1829,7 +1878,7 @@ void run_on_function(
     auto before_byte_store_groups = info.vectorized_store_group_count;
     for (auto *block : def->basic_blocks()) {
         vectorize_byte_block(
-            module, block, alignment, options, info);
+            module, block, alignment, options, attrs, info);
     }
     if (info.vectorized_load_group_count != before_byte_load_groups ||
         info.vectorized_store_group_count != before_byte_store_groups) {
@@ -1838,7 +1887,7 @@ void run_on_function(
     auto has_coro = function_has_coro_ops(def);
     vectorize_allocas(
         module, def, dom_ptr, alignment, options,
-        structured, has_coro, info);
+        structured, has_coro, attrs, info);
 }
 
 }// namespace load_store_vectorizer_detail

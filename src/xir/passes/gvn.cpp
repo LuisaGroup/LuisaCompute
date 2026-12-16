@@ -90,6 +90,7 @@ struct GVNState {
     const DomTree *dom_tree = nullptr;
     const CoroSemanticGraph *coro_graph = nullptr;
     const MemorySSA *memory_ssa = nullptr;
+    const FunctionAttrsAnalysis *function_attrs = nullptr;
     luisa::unordered_map<Instruction *, MemoryAccess *> read_clobbers;
     size_t rejected_cross_suspend_count = 0u;
 
@@ -149,19 +150,22 @@ struct GVNState {
     }
 };
 
-[[nodiscard]] static bool can_value_number(Instruction *inst) noexcept {
+[[nodiscard]] static bool can_value_number(
+    Instruction *inst, const FunctionAttrsAnalysis *attrs) noexcept {
     switch (inst->derived_instruction_tag()) {
         case DerivedInstructionTag::ARITHMETIC:
         case DerivedInstructionTag::CAST:
         case DerivedInstructionTag::GEP:
             return true;
         case DerivedInstructionTag::RESOURCE_QUERY:
-            return get_memory_info(inst).is_safe_to_value_number();
+            return get_memory_info(inst, attrs).is_safe_to_value_number();
         case DerivedInstructionTag::CALL: {
-            // Only value-number calls that are guaranteed pure.
-            // Without function attribute analysis, conservatively
-            // skip all calls to avoid unsound CSE of impure calls.
-            return false;
+            // Only value-number calls that are guaranteed pure and do not
+            // read invocation-varying special registers.
+            if (attrs == nullptr) { return false; }
+            auto *call = static_cast<CallInst *>(inst);
+            auto *fx = attrs->get(call->callee());
+            return fx != nullptr && fx->is_pure() && !fx->uses_special_register;
         }
         // RAY_QUERY_OBJECT_READ reads mutable per-thread state that changes
         // after PROCEED/COMMIT/TERMINATE — not safe to value-number.
@@ -313,6 +317,14 @@ struct GVNState {
             h = hash_operand_vns(vns, false, h);
             break;
         }
+        case DerivedInstructionTag::CALL: {
+            auto *call = static_cast<CallInst *>(inst);
+            auto *callee = call->callee();
+            h = luisa::hash64(&callee, sizeof(callee), h);
+            auto vns = state.get_operand_vns(inst);
+            h = hash_operand_vns(vns, false, h);
+            break;
+        }
         default: break;
     }
     return h;
@@ -320,7 +332,7 @@ struct GVNState {
 
 static void process_instruction_for_gvn(Instruction *inst, BasicBlock *block, GVNState &state, GVNInfo &info) noexcept {
     if (inst->type() == nullptr) return;
-    if (!can_value_number(inst)) {
+    if (!can_value_number(inst, state.function_attrs)) {
         if (state.memory_ssa == nullptr) return;
         MemoryPartition partition{};
         if (!memory_ssa_is_dedup_candidate_read(inst, partition)) return;
@@ -352,8 +364,9 @@ static void process_instruction_for_gvn(Instruction *inst, BasicBlock *block, GV
     }
 }
 
-[[nodiscard]] static bool is_safe_to_remove(Instruction *inst) noexcept {
-    auto info = get_memory_info(inst);
+[[nodiscard]] static bool is_safe_to_remove(
+    Instruction *inst, const FunctionAttrsAnalysis *attrs) noexcept {
+    auto info = get_memory_info(inst, attrs);
     if (info.is_removable_if_unused()) return true;
     if (inst->derived_instruction_tag() == DerivedInstructionTag::AUTODIFF_INTRINSIC) {
         auto intrinsic = static_cast<AutodiffIntrinsicInst *>(inst);
@@ -362,7 +375,9 @@ static void process_instruction_for_gvn(Instruction *inst, BasicBlock *block, GV
     return false;
 }
 
-static void gvn_pass_on_function(Function *function, GVNInfo &info) noexcept;
+static void gvn_pass_on_function(
+    Function *function, GVNInfo &info,
+    const FunctionAttrsAnalysis *attrs) noexcept;
 
 [[nodiscard]] static bool instruction_available_in_block(
     Value *value, BasicBlock *block, const DomTree &dom_tree) noexcept {
@@ -581,7 +596,9 @@ static void perform_conservative_load_pre(FunctionDefinition *def,
     }
 }
 
-static void gvn_pass_on_function(Function *function, GVNInfo &info) noexcept {
+static void gvn_pass_on_function(
+    Function *function, GVNInfo &info,
+    const FunctionAttrsAnalysis *attrs) noexcept {
     if (function == nullptr || !function->is_definition()) return;
     auto def = static_cast<FunctionDefinition *>(function);
     if (def->body_block() == nullptr) return;
@@ -592,12 +609,13 @@ static void gvn_pass_on_function(Function *function, GVNInfo &info) noexcept {
     CoroSemanticGraph coro_graph{def};
     MemorySSA memory_ssa;
     if (use_memory_ssa) {
-        memory_ssa.build(def, dom_tree);
+        memory_ssa.build(def, dom_tree, attrs);
     }
     GVNState state;
     state.dom_tree = &dom_tree;
     state.coro_graph = coro_graph.valid() ? &coro_graph : nullptr;
     state.memory_ssa = memory_ssa.is_valid() ? &memory_ssa : nullptr;
+    state.function_attrs = attrs;
     luisa::vector<BasicBlock *> blocks;
     if (coro_graph.valid()) {
         blocks.reserve(coro_graph.block_count());
@@ -627,7 +645,7 @@ static void gvn_pass_on_function(Function *function, GVNInfo &info) noexcept {
     for (auto *block : blocks) {
         block->traverse_instructions([&](Instruction *inst) noexcept {
             if (inst->type() != nullptr && inst->use_list().empty() &&
-                !inst->is_terminator() && is_safe_to_remove(inst)) {
+                !inst->is_terminator() && is_safe_to_remove(inst, attrs)) {
                 to_remove.push_back(inst);
             }
         });
@@ -662,7 +680,7 @@ static void gvn_pass_on_function(Function *function, GVNInfo &info) noexcept {
     } while (changed);
     if (state.memory_ssa != nullptr) {
         if (!to_remove.empty()) {
-            memory_ssa.build(def, dom_tree);
+            memory_ssa.build(def, dom_tree, attrs);
         }
         if (memory_ssa.is_valid()) {
             perform_conservative_load_pre(def, dom_tree, memory_ssa, info);
@@ -672,17 +690,43 @@ static void gvn_pass_on_function(Function *function, GVNInfo &info) noexcept {
 
 }// namespace detail
 
+namespace {
+
+[[nodiscard]] bool gvn_function_has_call_instruction(Function *function) noexcept {
+    if (function == nullptr) { return false; }
+    auto *def = function->definition();
+    if (def == nullptr) { return false; }
+    for (auto *block : def->basic_blocks()) {
+        for (auto *inst : block->instructions()) {
+            if (inst->isa<CallInst>()) { return true; }
+        }
+    }
+    return false;
+}
+
+}// namespace
+
 GVNInfo gvn_pass_run_on_function(Function *function) noexcept {
     GVNInfo info;
-    detail::gvn_pass_on_function(function, info);
+    FunctionAttrsAnalysis local_attrs;
+    const FunctionAttrsAnalysis *attrs = nullptr;
+    if (function != nullptr && function->parent_module() != nullptr &&
+        gvn_function_has_call_instruction(function)) {
+        local_attrs.analyze(function->parent_module());
+        attrs = &local_attrs;
+    }
+    detail::gvn_pass_on_function(function, info, attrs);
     return info;
 }
 
 GVNInfo gvn_pass_run_on_module(Module *module, PassReport *report) noexcept {
     GVNInfo info;
     if (module != nullptr) {
+        FunctionAttrsAnalysis attrs;
+        attrs.analyze(module);
         for (auto f : module->function_list()) {
-            auto sub = gvn_pass_run_on_function(f);
+            auto sub = GVNInfo{};
+            detail::gvn_pass_on_function(f, sub, &attrs);
             info.replaced_inst_count += sub.replaced_inst_count;
             info.removed_inst_count += sub.removed_inst_count;
             info.rejected_cross_suspend_count +=

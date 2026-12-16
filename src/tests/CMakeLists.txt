@@ -1910,6 +1910,7 @@ luisa_compute_add_test(test_xir_translators unit/xir/test_xir_translators.cpp LA
 luisa_compute_add_test(test_xir_interchange unit/xir/test_xir_interchange.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir2ast_translators unit/xir/test_xir2ast_translators.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_passes unit/xir/test_xir_passes.cpp LABELS "unit;unit_xir")
+luisa_compute_add_test(test_ipo_passes unit/xir/test_ipo_passes.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_inst_combine unit/xir/test_inst_combine.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_vector_combine unit/xir/test_vector_combine.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_bdce unit/xir/test_bdce.cpp LABELS "unit;unit_xir")

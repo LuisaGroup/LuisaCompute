@@ -5,6 +5,7 @@
 #include <luisa/xir/passes/dce.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/xir/builder.h>
+#include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/loop.h>
 #include <luisa/xir/instructions/break.h>
 #include <luisa/xir/instructions/continue.h>
@@ -17,8 +18,8 @@ namespace luisa::compute::xir {
 namespace detail {
 
 [[nodiscard]] static bool is_removable_dead_value_candidate(
-    Instruction *inst) noexcept {
-    if (get_memory_info(inst).is_removable_if_unused()) {
+    Instruction *inst, const FunctionAttrsAnalysis *attrs) noexcept {
+    if (get_memory_info(inst, attrs).is_removable_if_unused()) {
         return true;
     }
     if (inst->derived_instruction_tag() ==
@@ -42,6 +43,7 @@ class DeadCodeWorklists {
 
 private:
     DCEInfo &_info;
+    const FunctionAttrsAnalysis *_attrs{nullptr};
     luisa::vector<ManagedPtr<Instruction>> _removed;
     luisa::vector<Instruction *> _dead_value_work;
     luisa::vector<AllocaInst *> _alloca_work;
@@ -82,7 +84,7 @@ private:
         // is exactly the zero-live-user predicate. A linked instruction can
         // make an operand transition to zero users only once.
         if (inst->is_linked() && inst->use_list().empty() &&
-            is_removable_dead_value_candidate(inst)) {
+            is_removable_dead_value_candidate(inst, _attrs)) {
             _dead_value_work.emplace_back(inst);
         }
     }
@@ -135,8 +137,9 @@ private:
     }
 
 public:
-    explicit DeadCodeWorklists(DCEInfo &info) noexcept
-        : _info{info} {}
+    explicit DeadCodeWorklists(
+        DCEInfo &info, const FunctionAttrsAnalysis *attrs) noexcept
+        : _info{info}, _attrs{attrs} {}
 
     void seed(FunctionDefinition *definition) noexcept {
         // Let R be the removable instructions and U(i) the linked users of i.
@@ -499,7 +502,21 @@ static void eliminate_redundant_phi_nodes(luisa::vector<PhiInst *> &phi_nodes, D
     }
 }
 
-void run_dce_pass_on_function(Function *function, DCEInfo &info) noexcept {
+[[nodiscard]] static bool dce_function_has_call_instruction(Function *function) noexcept {
+    if (function == nullptr) { return false; }
+    auto *definition = function->definition();
+    if (definition == nullptr) { return false; }
+    for (auto *block : definition->basic_blocks()) {
+        for (auto *inst : block->instructions()) {
+            if (inst->isa<CallInst>()) { return true; }
+        }
+    }
+    return false;
+}
+
+void run_dce_pass_on_function(
+    Function *function, DCEInfo &info,
+    const FunctionAttrsAnalysis *attrs) noexcept {
     if (function == nullptr) { return; }
     if (auto *definition = function->definition();
         definition != nullptr && definition->body_block() == nullptr) {
@@ -537,7 +554,7 @@ void run_dce_pass_on_function(Function *function, DCEInfo &info) noexcept {
         }
     }
     if (auto *definition = function->definition()) {
-        DeadCodeWorklists worklists{info};
+        DeadCodeWorklists worklists{info, attrs};
         worklists.seed(definition);
         worklists.drain();
     }
@@ -547,7 +564,14 @@ void run_dce_pass_on_function(Function *function, DCEInfo &info) noexcept {
 
 DCEInfo dce_pass_run_on_function(Function *function) noexcept {
     DCEInfo info;
-    detail::run_dce_pass_on_function(function, info);
+    FunctionAttrsAnalysis local_attrs;
+    const FunctionAttrsAnalysis *attrs = nullptr;
+    if (function != nullptr && function->parent_module() != nullptr &&
+        detail::dce_function_has_call_instruction(function)) {
+        local_attrs.analyze(function->parent_module());
+        attrs = &local_attrs;
+    }
+    detail::run_dce_pass_on_function(function, info, attrs);
     return info;
 }
 
@@ -563,8 +587,10 @@ DCEInfo dce_pass_run_on_module(Module *module, PassReport *report) noexcept {
         }
         return info;
     }
+    FunctionAttrsAnalysis attrs;
+    attrs.analyze(module);
     for (auto f : module->function_list()) {
-        detail::run_dce_pass_on_function(f, info);
+        detail::run_dce_pass_on_function(f, info, &attrs);
     }
     if (report != nullptr) {
         report->set("removed_inst", info.removed_inst_count);
