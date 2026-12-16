@@ -760,14 +760,15 @@ int main() {
     "buffer_ranges_are_safe_near_uint64_limit"_test = [] {
         constexpr auto buffer = 80u;
         constexpr auto max_offset = std::numeric_limits<size_t>::max();
-        std::array<std::byte, 8u> data{};
+        std::array<std::byte, 8u> upload_data{};
+        std::array<std::byte, 8u> download_data{};
 
         Reorder disjoint_reorder{FakeReorderFuncTable{
             std::make_shared<FakeReorderState>()}};
         BufferUploadCommand lower_write{
-            buffer, max_offset - 8u, 4u, data.data()};
+            buffer, max_offset - 8u, 4u, upload_data.data()};
         BufferDownloadCommand upper_read{
-            buffer, max_offset - 4u, 4u, data.data()};
+            buffer, max_offset - 4u, 4u, download_data.data()};
         disjoint_reorder.visit(&lower_write);
         disjoint_reorder.visit(&upper_read);
         expect(disjoint_reorder.command_lists().size() == 1u);
@@ -775,9 +776,9 @@ int main() {
         Reorder overlap_reorder{FakeReorderFuncTable{
             std::make_shared<FakeReorderState>()}};
         BufferUploadCommand full_tail_write{
-            buffer, max_offset - 8u, 8u, data.data()};
+            buffer, max_offset - 8u, 8u, upload_data.data()};
         BufferDownloadCommand tail_read{
-            buffer, max_offset - 1u, 1u, data.data()};
+            buffer, max_offset - 1u, 1u, download_data.data()};
         overlap_reorder.visit(&full_tail_write);
         overlap_reorder.visit(&tail_read);
         expect(overlap_reorder.command_lists().size() == 2u);
@@ -788,9 +789,9 @@ int main() {
             Reorder signed_crossing_reorder{FakeReorderFuncTable{
                 std::make_shared<FakeReorderState>()}};
             BufferUploadCommand crossing_write{
-                buffer, signed_boundary - 1u, 4u, data.data()};
+                buffer, signed_boundary - 1u, 4u, upload_data.data()};
             BufferDownloadCommand crossing_read{
-                buffer, signed_boundary + 1u, 1u, data.data()};
+                buffer, signed_boundary + 1u, 1u, download_data.data()};
             signed_crossing_reorder.visit(&crossing_write);
             signed_crossing_reorder.visit(&crossing_read);
             expect(signed_crossing_reorder.command_lists().size() == 2u)
