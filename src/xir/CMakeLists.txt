@@ -126,6 +126,10 @@ set(LUISA_COMPUTE_XIR_SOURCES
         passes/reassociate.cpp
         passes/algebraic_simplify.cpp
         passes/fast_math_simplify.cpp
+        passes/inst_combine.cpp
+        passes/inst_combine_arith.cpp
+        passes/inst_combine_bits.cpp
+        passes/inst_combine_agg.cpp
         passes/alias_analysis.cpp
         passes/const_fold.cpp
         passes/dead_arg_elim.cpp

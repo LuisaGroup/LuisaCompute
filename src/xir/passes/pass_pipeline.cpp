@@ -6,6 +6,7 @@
 #include <luisa/xir/passes/local_store_forward.h>
 #include <luisa/xir/passes/local_load_elimination.h>
 #include <luisa/xir/passes/algebraic_simplify.h>
+#include <luisa/xir/passes/inst_combine.h>
 #include <luisa/xir/passes/fast_math_simplify.h>
 #include <luisa/xir/passes/const_fold.h>
 #include <luisa/xir/passes/promote_ref_arg.h>
@@ -346,6 +347,14 @@ void add_algebraic_simplify(PassPipeline &p,
     });
 }
 
+void add_inst_combine(PassPipeline &p, InstCombineOptions options,
+                      const char *name = "inst-combine") noexcept {
+    p.add(name, [options](Module *m, PassReport &r) {
+        auto i = inst_combine_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
 void add_simplify_libcalls(PassPipeline &p) noexcept {
     p.add("simplify-libcalls", [](Module *m, PassReport &r) {
         auto i = simplify_libcalls_pass_run_on_module(m, &r);
@@ -507,6 +516,10 @@ PassPipeline create_basic_optimization_pipeline(OptimizationPipelineOptions opti
     auto alg_opts = AlgebraicSimplifyOptions{.enable_fast_math = options.enable_fast_math};
     auto fast_math_opts = FastMathSimplifyOptions{
         .enable_fast_math = options.enable_fast_math};
+    auto inst_combine_opts = InstCombineOptions{
+        .enable_fast_math = options.enable_fast_math,
+        .contract_fma = options.contract_fma,
+        .aggressive_narrowing = false};
     PassPipeline p;
     // Structured-CFG-safe passes only: this pipeline runs before
     // destructure_cfg, so plain-CFG-only transforms (if-conversion,
@@ -522,6 +535,7 @@ PassPipeline create_basic_optimization_pipeline(OptimizationPipelineOptions opti
     add_algebraic_simplify(p, alg_opts);
     add_simplify_libcalls(p);
     add_const_fold(p);
+    add_inst_combine(p, inst_combine_opts);
     add_fast_math_simplify(p, fast_math_opts);
     add_select_factor(p);
     add_hoist_constant_array(p);
@@ -537,6 +551,10 @@ PassPipeline create_post_inline_cleanup_pipeline(OptimizationPipelineOptions opt
     auto alg_opts = AlgebraicSimplifyOptions{.enable_fast_math = options.enable_fast_math};
     auto fast_math_opts = FastMathSimplifyOptions{
         .enable_fast_math = options.enable_fast_math};
+    auto inst_combine_opts = InstCombineOptions{
+        .enable_fast_math = options.enable_fast_math,
+        .contract_fma = options.contract_fma,
+        .aggressive_narrowing = false};
     PassPipeline p;
     add_trace_gep(p);
     add_early_cse(p);
@@ -557,6 +575,7 @@ PassPipeline create_post_inline_cleanup_pipeline(OptimizationPipelineOptions opt
     add_dce(p);
     add_algebraic_simplify(p, alg_opts);
     add_const_fold(p);
+    add_inst_combine(p, inst_combine_opts);
     add_fast_math_simplify(p, fast_math_opts);
     add_dce(p);
     add_sroa(p);
@@ -569,6 +588,12 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     auto alg_opts = AlgebraicSimplifyOptions{.enable_fast_math = options.enable_fast_math};
     auto fast_math_opts = FastMathSimplifyOptions{
         .enable_fast_math = options.enable_fast_math};
+    auto inst_combine_opts = InstCombineOptions{
+        .enable_fast_math = options.enable_fast_math,
+        .contract_fma = options.contract_fma,
+        .aggressive_narrowing = false};
+    auto inst_combine_narrow_opts = inst_combine_opts;
+    inst_combine_narrow_opts.aggressive_narrowing = true;
     PassPipeline p;
 
     // Bounded fixed point over the monotone simplification core. Every pass in
@@ -577,15 +602,18 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     PassPipeline core;
     add_trace_gep(core);
     add_early_cse(core);
+    // Run LICM before inst-combine so loop-invariant multiplies are hoisted
+    // before same-block FMA contraction can fold them into loop-variant adds.
+    add_licm(core);
     add_algebraic_simplify(core, alg_opts);
     add_simplify_libcalls(core);
     add_const_fold(core);
+    add_inst_combine(core, inst_combine_opts);
     add_fast_math_simplify(core, fast_math_opts);
     add_select_factor(core);
     add_sccp(core);
     add_cvp(core);
     add_div_rem_pairs(core);
-    add_licm(core);
     add_phi_cleanup(core);
     add_local_store_forward(core);
     add_local_load_elimination(core);
@@ -619,6 +647,9 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     }
     add_phi_cleanup(tail);
     add_simplify_cfg(tail);
+    // TruncInstCombine-style i64 -> i32 narrowing runs once after the core
+    // and CFG cleanup; narrower target widths require explicit target opt-in.
+    add_inst_combine(tail, inst_combine_narrow_opts, "inst-combine-narrow");
     if (options.enable_vector_fusion) {
         add_slp_vectorization(tail);
         add_fuse_consecutive_buffer_reads(tail);
@@ -635,9 +666,14 @@ PassPipeline create_post_restructure_cleanup_pipeline(OptimizationPipelineOption
     auto alg_opts = AlgebraicSimplifyOptions{.enable_fast_math = options.enable_fast_math};
     auto fast_math_opts = FastMathSimplifyOptions{
         .enable_fast_math = options.enable_fast_math};
+    auto inst_combine_opts = InstCombineOptions{
+        .enable_fast_math = options.enable_fast_math,
+        .contract_fma = options.contract_fma,
+        .aggressive_narrowing = false};
     PassPipeline p;
     add_const_fold(p);
     add_algebraic_simplify(p, alg_opts);
+    add_inst_combine(p, inst_combine_opts);
     add_fast_math_simplify(p, fast_math_opts);
     add_dce(p);
     add_early_cse(p);

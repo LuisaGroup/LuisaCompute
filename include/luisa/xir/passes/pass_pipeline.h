@@ -117,6 +117,9 @@ public:
 
 struct OptimizationPipelineOptions {
     bool enable_fast_math{false};
+    // Enables FMA contraction in inst-combine when enable_fast_math is also
+    // true. Strict math never contracts regardless of this flag.
+    bool contract_fma{true};
     bool enable_loop_rotation{true};
     bool enable_if_conversion{true};
     bool enable_vector_fusion{true};
