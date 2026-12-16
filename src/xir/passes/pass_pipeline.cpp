@@ -23,6 +23,15 @@
 #include <luisa/xir/passes/loop_fusion.h>
 #include <luisa/xir/passes/loop_vectorization.h>
 #include <luisa/xir/passes/slp_vectorization.h>
+#include <luisa/xir/passes/trace_gep.h>
+#include <luisa/xir/passes/defer_local_aggregate_load.h>
+#include <luisa/xir/passes/simplify_libcalls.h>
+#include <luisa/xir/passes/select_factor.h>
+#include <luisa/xir/passes/reassociate.h>
+#include <luisa/xir/passes/cvp.h>
+#include <luisa/xir/passes/div_rem_pairs.h>
+#include <luisa/xir/passes/loop_rotation.h>
+#include <luisa/xir/passes/simplify_cfg.h>
 
 #include <cstdlib>
 
@@ -283,75 +292,244 @@ void PassPipeline::Stats::log(luisa::string_view pipeline_name) const noexcept {
     detail::log_records(records, 1u);
 }
 
+namespace {
+
+void add_trace_gep(PassPipeline &p) noexcept {
+    p.add("trace-gep", [](Module *m, PassReport &r) {
+        auto i = trace_gep_pass_run_on_module(m);
+        r.set("traced_gep", i.traced_gep_count);
+        r.set("removed_noop_gep", i.removed_noop_gep_count);
+        return i.changed();
+    });
+}
+
+void add_defer_local_aggregate_load(PassPipeline &p) noexcept {
+    p.add("defer-local-aggregate-load", [](Module *m, PassReport &r) {
+        auto i = defer_local_aggregate_load_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_licm(PassPipeline &p) noexcept {
+    p.add("licm", [](Module *m, PassReport &r) {
+        auto i = licm_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_early_cse(PassPipeline &p) noexcept {
+    p.add("early-cse", [](Module *m, PassReport &r) {
+        auto i = early_cse_pass_run_on_module(m, &r);
+        return i.eliminated_inst_count > 0u;
+    });
+}
+
+void add_local_store_forward(PassPipeline &p) noexcept {
+    p.add("local-store-forward", [](Module *m, PassReport &r) {
+        auto i = local_store_forward_pass_run_on_module(m, &r);
+        return i.removed_load_count > 0u;
+    });
+}
+
+void add_local_load_elimination(PassPipeline &p) noexcept {
+    p.add("local-load-elimination", [](Module *m, PassReport &r) {
+        auto i = local_load_elimination_pass_run_on_module(m, &r);
+        return i.removed_load_count > 0u;
+    });
+}
+
+void add_algebraic_simplify(PassPipeline &p,
+                            AlgebraicSimplifyOptions options) noexcept {
+    p.add("algebraic-simplify", [options](Module *m, PassReport &r) {
+        auto i = algebraic_simplify_pass_run_on_module(m, options, &r);
+        return i.simplified_inst_count > 0u;
+    });
+}
+
+void add_simplify_libcalls(PassPipeline &p) noexcept {
+    p.add("simplify-libcalls", [](Module *m, PassReport &r) {
+        auto i = simplify_libcalls_pass_run_on_module(m, &r);
+        return i.simplified_count > 0u;
+    });
+}
+
+void add_const_fold(PassPipeline &p) noexcept {
+    p.add("const-fold", [](Module *m, PassReport &r) {
+        auto i = const_fold_pass_run_on_module(m, &r);
+        return i.folded_inst_count > 0u;
+    });
+}
+
+void add_fast_math_simplify(PassPipeline &p,
+                            FastMathSimplifyOptions options) noexcept {
+    p.add("fast-math-simplify", [options](Module *m, PassReport &r) {
+        auto i = fast_math_simplify_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
+void add_select_factor(PassPipeline &p) noexcept {
+    p.add("select-factor", [](Module *m, PassReport &r) {
+        auto i = select_factor_pass_run_on_module(m, &r);
+        return i.factored_select_count > 0u;
+    });
+}
+
+void add_hoist_constant_array(PassPipeline &p) noexcept {
+    p.add("hoist-constant-array", [](Module *m, PassReport &r) {
+        auto i = hoist_constant_array_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_loop_deletion(PassPipeline &p) noexcept {
+    p.add("loop-deletion", [](Module *m, PassReport &r) {
+        auto i = loop_deletion_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_promote_ref_arg(PassPipeline &p) noexcept {
+    p.add("promote-ref-arg", [](Module *m, PassReport &r) {
+        auto i = promote_ref_arg_pass_run_on_module(m, &r);
+        return i.promoted_ref_arg_count > 0u;
+    });
+}
+
+void add_sroa(PassPipeline &p) noexcept {
+    p.add("sroa", [](Module *m, PassReport &r) {
+        auto i = sroa_pass_run_on_module(m, {}, &r);
+        return i.changed();
+    });
+}
+
+void add_dead_store_elimination(PassPipeline &p) noexcept {
+    p.add("dead-store-elimination", [](Module *m, PassReport &r) {
+        auto i = dead_store_elimination_pass_run_on_module(m, &r);
+        return i.eliminated_store_count > 0u;
+    });
+}
+
+void add_dce(PassPipeline &p) noexcept {
+    p.add("dce", [](Module *m, PassReport &r) {
+        auto i = dce_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_sccp(PassPipeline &p) noexcept {
+    p.add("sccp", [](Module *m, PassReport &r) {
+        auto i = sccp_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_cvp(PassPipeline &p) noexcept {
+    p.add("cvp", [](Module *m, PassReport &r) {
+        auto i = cvp_pass_run_on_module(m, &r);
+        return i.replaced_inst_count > 0u;
+    });
+}
+
+void add_div_rem_pairs(PassPipeline &p) noexcept {
+    p.add("div-rem-pairs", [](Module *m, PassReport &r) {
+        auto i = div_rem_pairs_pass_run_on_module(m, &r);
+        return i.merged_pair_count > 0u;
+    });
+}
+
+void add_reassociate(PassPipeline &p) noexcept {
+    p.add("reassociate", [](Module *m, PassReport &r) {
+        auto i = reassociate_pass_run_on_module(m, &r);
+        return i.reassociated_inst_count > 0u;
+    });
+}
+
+void add_indvar_simplify(PassPipeline &p) noexcept {
+    p.add("indvar-simplify", [](Module *m, PassReport &r) {
+        auto i = indvar_simplify_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_loop_rotation(PassPipeline &p) noexcept {
+    p.add("loop-rotation", [](Module *m, PassReport &r) {
+        auto i = loop_rotation_pass_run_on_module(m, &r);
+        return i.rotated_loop_count > 0u;
+    });
+}
+
+void add_gvn(PassPipeline &p) noexcept {
+    p.add("gvn", [](Module *m, PassReport &r) {
+        auto i = gvn_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_if_conversion(PassPipeline &p) noexcept {
+    p.add("if-conversion", [](Module *m, PassReport &r) {
+        auto i = if_conversion_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_phi_cleanup(PassPipeline &p) noexcept {
+    p.add("phi-cleanup", [](Module *m, PassReport &r) {
+        auto i = phi_cleanup_pass_run_on_module(m, &r);
+        return i.removed_phi_count > 0u;
+    });
+}
+
+void add_simplify_cfg(PassPipeline &p) noexcept {
+    p.add("simplify-cfg", [](Module *m, PassReport &r) {
+        auto i = simplify_cfg_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_slp_vectorization(PassPipeline &p) noexcept {
+    p.add("slp-vectorization", [](Module *m, PassReport &r) {
+        auto i = slp_vectorization_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_fuse_consecutive_buffer_reads(PassPipeline &p) noexcept {
+    p.add("fuse-consecutive-buffer-reads", [](Module *m, PassReport &r) {
+        auto i = fuse_consecutive_buffer_reads_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+}// namespace
+
 PassPipeline create_basic_optimization_pipeline(OptimizationPipelineOptions options) noexcept {
     auto alg_opts = AlgebraicSimplifyOptions{.enable_fast_math = options.enable_fast_math};
     auto fast_math_opts = FastMathSimplifyOptions{
         .enable_fast_math = options.enable_fast_math};
     PassPipeline p;
-    // Structured loop transforms remain available as explicit passes, but are
-    // excluded from default pipelines until they preserve structured ownership,
-    // loop-carried PHIs, and break/continue semantics.
-    p.add("licm", [](Module *m, PassReport &r) {
-        auto i = licm_pass_run_on_module(m, &r);
-        return i.hoisted_count > 0u;
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("local-store-forward", [](Module *m, PassReport &r) {
-        auto i = local_store_forward_pass_run_on_module(m, &r);
-        return i.removed_load_count > 0u;
-    });
-    p.add("local-load-elimination", [](Module *m, PassReport &r) {
-        auto i = local_load_elimination_pass_run_on_module(m, &r);
-        return i.removed_load_count > 0u;
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("algebraic-simplify", [alg_opts](Module *m, PassReport &r) {
-        auto i = algebraic_simplify_pass_run_on_module(m, alg_opts, &r);
-        return i.simplified_inst_count > 0u;
-    });
-    p.add("const-fold", [](Module *m, PassReport &r) {
-        auto i = const_fold_pass_run_on_module(m, &r);
-        return i.folded_inst_count > 0u;
-    });
-    p.add("hoist-constant-array", [](Module *m, PassReport &r) {
-        auto i = hoist_constant_array_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("loop-deletion", [](Module *m, PassReport &r) {
-        auto i = loop_deletion_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("fast-math-simplify", [fast_math_opts](Module *m, PassReport &r) {
-        auto i = fast_math_simplify_pass_run_on_module(
-            m, fast_math_opts, &r);
-        return i.changed();
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("promote-ref-arg", [](Module *m, PassReport &r) {
-        auto i = promote_ref_arg_pass_run_on_module(m, &r);
-        return i.promoted_ref_arg_count > 0u;
-    });
-    p.add("sroa", [](Module *m, PassReport &r) {
-        auto i = sroa_pass_run_on_module(m, {}, &r);
-        return i.changed();
-    });
-    p.add("dead-store-elimination", [](Module *m, PassReport &r) {
-        auto i = dead_store_elimination_pass_run_on_module(m, &r);
-        return i.eliminated_store_count > 0u;
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
+    // Structured-CFG-safe passes only: this pipeline runs before
+    // destructure_cfg, so plain-CFG-only transforms (if-conversion,
+    // loop-rotation, indvar-simplify) must stay out of it. Loop transforms that
+    // require structured ownership remain explicit opt-in passes.
+    add_trace_gep(p);
+    // Splits static aggregate projections before SROA/mem2reg can forward them.
+    add_defer_local_aggregate_load(p);
+    add_licm(p);
+    add_early_cse(p);
+    add_local_store_forward(p);
+    add_local_load_elimination(p);
+    add_algebraic_simplify(p, alg_opts);
+    add_simplify_libcalls(p);
+    add_const_fold(p);
+    add_fast_math_simplify(p, fast_math_opts);
+    add_select_factor(p);
+    add_hoist_constant_array(p);
+    add_loop_deletion(p);
+    add_promote_ref_arg(p);
+    add_sroa(p);
+    add_dead_store_elimination(p);
+    add_dce(p);
     return p;
 }
 
@@ -360,61 +538,30 @@ PassPipeline create_post_inline_cleanup_pipeline(OptimizationPipelineOptions opt
     auto fast_math_opts = FastMathSimplifyOptions{
         .enable_fast_math = options.enable_fast_math};
     PassPipeline p;
+    add_trace_gep(p);
+    add_early_cse(p);
+    add_select_factor(p);
+    add_simplify_libcalls(p);
+    // Must run before SROA: it splits aggregate snapshots into scalar loads
+    // that SROA/forwarding can promote.
+    add_defer_local_aggregate_load(p);
     // Inlining exposes new adjacent-store chains; vectorize them before the
     // scalarizer (running later) decomposes vector ops again.
-    p.add("slp-vectorization", [](Module *m, PassReport &r) {
-        auto i = slp_vectorization_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("fuse-consecutive-buffer-reads", [](Module *m, PassReport &r) {
-        auto i = fuse_consecutive_buffer_reads_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("local-store-forward", [](Module *m, PassReport &r) {
-        auto i = local_store_forward_pass_run_on_module(m, &r);
-        return i.removed_load_count > 0u;
-    });
-    p.add("local-load-elimination", [](Module *m, PassReport &r) {
-        auto i = local_load_elimination_pass_run_on_module(m, &r);
-        return i.removed_load_count > 0u;
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("algebraic-simplify", [alg_opts](Module *m, PassReport &r) {
-        auto i = algebraic_simplify_pass_run_on_module(m, alg_opts, &r);
-        return i.simplified_inst_count > 0u;
-    });
-    p.add("const-fold", [](Module *m, PassReport &r) {
-        auto i = const_fold_pass_run_on_module(m, &r);
-        return i.folded_inst_count > 0u;
-    });
-    p.add("fast-math-simplify", [fast_math_opts](Module *m, PassReport &r) {
-        auto i = fast_math_simplify_pass_run_on_module(
-            m, fast_math_opts, &r);
-        return i.changed();
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("sroa", [](Module *m, PassReport &r) {
-        auto i = sroa_pass_run_on_module(m, {}, &r);
-        return i.changed();
-    });
-    p.add("dead-store-elimination", [](Module *m, PassReport &r) {
-        auto i = dead_store_elimination_pass_run_on_module(m, &r);
-        return i.eliminated_store_count > 0u;
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
+    if (options.enable_vector_fusion) {
+        add_slp_vectorization(p);
+        add_fuse_consecutive_buffer_reads(p);
+    }
+    add_dce(p);
+    add_local_store_forward(p);
+    add_local_load_elimination(p);
+    add_dce(p);
+    add_algebraic_simplify(p, alg_opts);
+    add_const_fold(p);
+    add_fast_math_simplify(p, fast_math_opts);
+    add_dce(p);
+    add_sroa(p);
+    add_dead_store_elimination(p);
+    add_dce(p);
     return p;
 }
 
@@ -423,65 +570,64 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     auto fast_math_opts = FastMathSimplifyOptions{
         .enable_fast_math = options.enable_fast_math};
     PassPipeline p;
-    // See create_basic_optimization_pipeline: unsafe structured loop transforms
-    // are intentionally opt-in for now.
-    p.add("licm", [](Module *m, PassReport &r) {
-        auto i = licm_pass_run_on_module(m, &r);
-        return i.hoisted_count > 0u;
-    });
-    p.add("algebraic-simplify", [alg_opts](Module *m, PassReport &r) {
-        auto i = algebraic_simplify_pass_run_on_module(m, alg_opts, &r);
-        return i.simplified_inst_count > 0u;
-    });
-    p.add("const-fold", [](Module *m, PassReport &r) {
-        auto i = const_fold_pass_run_on_module(m, &r);
-        return i.folded_inst_count > 0u;
-    });
-    p.add("sccp", [](Module *m, PassReport &r) {
-        auto i = sccp_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("fast-math-simplify", [fast_math_opts](Module *m, PassReport &r) {
-        auto i = fast_math_simplify_pass_run_on_module(
-            m, fast_math_opts, &r);
-        return i.changed();
-    });
-    p.add("slp-vectorization", [](Module *m, PassReport &r) {
-        auto i = slp_vectorization_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("gvn", [](Module *m, PassReport &r) {
-        auto i = gvn_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("if-conversion", [](Module *m, PassReport &r) {
-        auto i = if_conversion_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("phi-cleanup", [](Module *m, PassReport &r) {
-        auto i = phi_cleanup_pass_run_on_module(m, &r);
-        return i.removed_phi_count > 0u;
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("local-store-forward", [](Module *m, PassReport &r) {
-        auto i = local_store_forward_pass_run_on_module(m, &r);
-        return i.removed_load_count > 0u;
-    });
-    p.add("local-load-elimination", [](Module *m, PassReport &r) {
-        auto i = local_load_elimination_pass_run_on_module(m, &r);
-        return i.removed_load_count > 0u;
-    });
-    p.add("dead-store-elimination", [](Module *m, PassReport &r) {
-        auto i = dead_store_elimination_pass_run_on_module(m, &r);
-        return i.eliminated_store_count > 0u;
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
+
+    // Bounded fixed point over the monotone simplification core. Every pass in
+    // this group only folds, removes, value-numbers, or moves an invariant
+    // instruction out of a loop, so one full unchanged round is reached quickly.
+    PassPipeline core;
+    add_trace_gep(core);
+    add_early_cse(core);
+    add_algebraic_simplify(core, alg_opts);
+    add_simplify_libcalls(core);
+    add_const_fold(core);
+    add_fast_math_simplify(core, fast_math_opts);
+    add_select_factor(core);
+    add_sccp(core);
+    add_cvp(core);
+    add_div_rem_pairs(core);
+    add_licm(core);
+    add_phi_cleanup(core);
+    add_local_store_forward(core);
+    add_local_load_elimination(core);
+    add_dead_store_elimination(core);
+    add_dce(core);
+    p.add_fixed_point("ssa-simplify", std::move(core), 8u);
+
+    // Canonical one-shot tail: non-monotone or structural rewrites (reassociate,
+    // loop-rotation, SLP vectorization, CFG simplification) run exactly once
+    // after the fixed point so they cannot oscillate with the simplification
+    // passes. The core already established canonical simplification; this tail
+    // preserves the documented order: reassociate -> loop passes -> GVN ->
+    // if-conversion -> PHI/CFG cleanup -> vector fusion -> memory cleanup.
+    PassPipeline tail;
+    add_reassociate(tail);
+    if (!options.target_has_downstream_llvm_opt) {
+        // LLVM's own loop passes (CUDA/HIP LLVM 22, Metal4 AIR) handle induction
+        // simplification and loop rotation better than XIR-level rewrites;
+        // skipping them avoids redundant high-cost work there.
+        add_indvar_simplify(tail);
+    }
+    add_loop_deletion(tail);
+    if (options.enable_loop_rotation && !options.target_has_downstream_llvm_opt) {
+        add_loop_rotation(tail);
+        add_licm(tail);
+        add_const_fold(tail);
+    }
+    add_gvn(tail);
+    if (options.enable_if_conversion) {
+        add_if_conversion(tail);
+    }
+    add_phi_cleanup(tail);
+    add_simplify_cfg(tail);
+    if (options.enable_vector_fusion) {
+        add_slp_vectorization(tail);
+        add_fuse_consecutive_buffer_reads(tail);
+    }
+    add_local_store_forward(tail);
+    add_local_load_elimination(tail);
+    add_dead_store_elimination(tail);
+    add_dce(tail);
+    p.add_sequence("ssa-finalize", std::move(tail));
     return p;
 }
 
@@ -490,47 +636,16 @@ PassPipeline create_post_restructure_cleanup_pipeline(OptimizationPipelineOption
     auto fast_math_opts = FastMathSimplifyOptions{
         .enable_fast_math = options.enable_fast_math};
     PassPipeline p;
-    p.add("const-fold", [](Module *m, PassReport &r) {
-        auto i = const_fold_pass_run_on_module(m, &r);
-        return i.folded_inst_count > 0u;
-    });
-    p.add("algebraic-simplify", [alg_opts](Module *m, PassReport &r) {
-        auto i = algebraic_simplify_pass_run_on_module(m, alg_opts, &r);
-        return i.simplified_inst_count > 0u;
-    });
-    p.add("fast-math-simplify", [fast_math_opts](Module *m, PassReport &r) {
-        auto i = fast_math_simplify_pass_run_on_module(
-            m, fast_math_opts, &r);
-        return i.changed();
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("early-cse", [](Module *m, PassReport &r) {
-        auto i = early_cse_pass_run_on_module(m, &r);
-        return i.eliminated_inst_count > 0u;
-    });
-    p.add("local-store-forward", [](Module *m, PassReport &r) {
-        auto i = local_store_forward_pass_run_on_module(m, &r);
-        return i.removed_load_count > 0u;
-    });
-    p.add("local-load-elimination", [](Module *m, PassReport &r) {
-        auto i = local_load_elimination_pass_run_on_module(m, &r);
-        return i.removed_load_count > 0u;
-    });
-    p.add("dead-store-elimination", [](Module *m, PassReport &r) {
-        auto i = dead_store_elimination_pass_run_on_module(m, &r);
-        return i.eliminated_store_count > 0u;
-    });
-    p.add("gvn", [](Module *m, PassReport &r) {
-        auto i = gvn_pass_run_on_module(m, &r);
-        return i.changed();
-    });
-    p.add("dce", [](Module *m, PassReport &r) {
-        auto i = dce_pass_run_on_module(m, &r);
-        return i.changed();
-    });
+    add_const_fold(p);
+    add_algebraic_simplify(p, alg_opts);
+    add_fast_math_simplify(p, fast_math_opts);
+    add_dce(p);
+    add_early_cse(p);
+    add_local_store_forward(p);
+    add_local_load_elimination(p);
+    add_dead_store_elimination(p);
+    add_gvn(p);
+    add_dce(p);
     return p;
 }
 

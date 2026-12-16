@@ -36,6 +36,9 @@
 #include <luisa/xir/passes/simplify_cfg.h>
 #include <luisa/xir/passes/fast_math_simplify.h>
 #include <luisa/xir/passes/early_return_elimination.h>
+#include <luisa/xir/passes/early_cse.h>
+#include <luisa/xir/passes/fuse_consecutive_buffer_reads.h>
+#include <luisa/xir/passes/select_factor.h>
 #include <luisa/xir/passes/autodiff.h>
 #include <luisa/xir/passes/inline.h>
 #include <luisa/xir/passes/unused_callable_removal.h>
@@ -276,6 +279,22 @@ void verify_xir_or_error(const xir::Module *module, luisa::string_view stage,
             auto i = xir::simplify_cfg_pass_run_on_module(m, &r);
             return i.changed();
         });
+        // Lightweight cleanup after CFG normalization: block merging exposes
+        // adjacent byte-buffer accesses and same-block duplicates, and select
+        // factoring gives the downstream LLVM O3 optimizer simpler value trees
+        // without duplicating its heavy scalar passes.
+        cfg.add("fuse-consecutive-buffer-reads", [](xir::Module *m, xir::PassReport &r) {
+            auto i = xir::fuse_consecutive_buffer_reads_pass_run_on_module(m, &r);
+            return i.changed();
+        });
+        cfg.add("early-cse", [](xir::Module *m, xir::PassReport &r) {
+            auto i = xir::early_cse_pass_run_on_module(m, &r);
+            return i.eliminated_inst_count > 0u;
+        });
+        cfg.add("select-factor", [](xir::Module *m, xir::PassReport &r) {
+            auto i = xir::select_factor_pass_run_on_module(m, &r);
+            return i.factored_select_count > 0u;
+        });
         // CFG simplification can expose sequential query lifetimes in one
         // block. Reuse the shared normalization pass's idempotent storage proof.
         cfg.add("compact-ray-query-state", normalize_ray_queries);
@@ -473,8 +492,9 @@ static const bool cuda_llvm_optix_ir_requested = [] {
 // Bump this when LLVM lowering, the XIR schedule, or the kernel ABI changes.
 // Revision 32 expands CUDASurface to 32B and switches direct texture sampling to hardware tex.
 // Revision 33 names compute entries `luisa_kernel_<hash16>` instead of `kernel_main`.
+// Revision 34 adds the post-CFG byte-buffer/early-cse/select-factor cleanup.
 namespace cuda_device_detail_2 {
-static constexpr uint64_t cuda_llvm_cache_revision = 33u;
+static constexpr uint64_t cuda_llvm_cache_revision = 34u;
 
 [[nodiscard]] static uint64_t cuda_llvm_shader_hash(Function kernel, const ShaderOption &option,
                                                    uint32_t cuda_arch) noexcept {

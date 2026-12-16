@@ -1125,20 +1125,73 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     }
 
     // -----------------------------------------------------------------------
-    // 8. Optional post-inline cleanup and CFG simplification (never at O0)
+    // 8. Optional post-inline cleanup, SSA optimization and CFG simplification
+    //    (never at O0 or when LUISA_XIR_DISABLE_OPTIMIZATION=1)
     // -----------------------------------------------------------------------
     if (optimize) {
-        auto pipeline = xir::create_post_inline_cleanup_pipeline(pipeline_options);
         xir::PassPipeline::Observer observer;
+        const xir::PassPipeline::Observer *observer_ptr = nullptr;
         if (collect_stats) {
             observer = lc::cost::make_xir_pass_observer(
                 result.pass_trace, cost_profile, option.enable_fast_math);
+            observer_ptr = &observer;
         }
-        auto stats = pipeline.run(module.get(), collect_stats ? &observer : nullptr);
-        if (!stats.succeeded()) {
-            normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
-                           "the post-inline XIR cleanup pipeline did not converge");
+        // 8a. Post-inline cleanup on the raw CFG:  cleans up residual
+        // non-promoted allocas and fuses byte-buffer reads.
+        {
+            auto cleanup = xir::create_post_inline_cleanup_pipeline(pipeline_options);
+            auto stats = cleanup.run(module.get(), observer_ptr);
+            if (!stats.succeeded()) {
+                normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+                               "the post-inline XIR cleanup pipeline did not converge");
+                return result;
+            }
+        }
+        // 8b. SROA / aggregate load deferral in 8a can expose new promotable
+        // scalar allocas; promote them before SSA optimization.
+        auto post_cleanup_mem2reg = xir::mem2reg_pass_run_on_module(module.get());
+        if (post_cleanup_mem2reg.promoted_alloca_count != 0u) {
+            normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+                           luisa::format("secondary mem2reg promoted {} alloca(s), "
+                                         "removed {} store(s) and {} load(s), inserted "
+                                         "{} PHI node(s)",
+                                         post_cleanup_mem2reg.promoted_alloca_count,
+                                         post_cleanup_mem2reg.removed_store_count,
+                                         post_cleanup_mem2reg.removed_load_count,
+                                         post_cleanup_mem2reg.inserted_phi_count));
+        }
+        // 8c. Plain-CFG SSA optimization: the module is raw-CFG after
+        // mem2reg, so LICM, CSE, GVN, SCCP, CVP, reassociation, div/rem
+        // pairing, if-conversion and loop rotation all apply at the XIR level
+        // before the scalarized DXIL handoff. Downstream DXIL LLVM 3.7 cannot
+        // recover these high-level XIR semantics.
+        {
+            auto ssa = xir::create_ssa_optimization_pipeline(pipeline_options);
+            auto stats = ssa.run(module.get(), observer_ptr);
+            if (!stats.succeeded()) {
+                normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+                               "the SSA XIR optimization pipeline did not converge");
+                return result;
+            }
+        }
+        if (!verify_and_report(result, module.get(), "post-ssa-opt XIR")) {
             return result;
+        }
+        // 8d. Drop dead callable arguments / callables exposed by the SSA
+        // passes, then canonicalize the raw CFG for the DXIL handoff.
+        auto dead_arg = xir::dead_arg_elim_pass_run_on_module(module.get());
+        if (dead_arg.removed_arg_count != 0u) {
+            normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+                           luisa::format("removed {} unused callable argument(s) after "
+                                         "SSA optimization",
+                                         dead_arg.removed_arg_count));
+        }
+        auto unused_after_ssa = xir::unused_callable_removal_pass_run_on_module(module.get());
+        if (unused_after_ssa.removed_callable_count != 0u) {
+            normalize_add_diagnostic(result, DxilDiagnosticSeverity::Info, "normalize",
+                           luisa::format("removed {} callable definition(s) that became "
+                                         "unreachable after SSA optimization",
+                                         unused_after_ssa.removed_callable_count));
         }
         // `simplify_cfg` runs on the plain raw CFG domain by contract; it folds
         // constant branches/switch selectors and drops unreachable blocks.

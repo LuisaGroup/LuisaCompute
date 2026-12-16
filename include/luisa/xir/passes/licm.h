@@ -7,7 +7,11 @@ namespace luisa::compute::xir {
 class PassReport;
 
 struct LICMInfo {
+    // Total number of hoisted instruction moves (structured + plain-CFG).
     size_t hoisted_count{0u};
+    size_t hoisted_structured_count{0u};
+    size_t hoisted_plain_cfg_count{0u};
+    [[nodiscard]] bool changed() const noexcept { return hoisted_count > 0u; }
 };
 
 [[nodiscard]] LUISA_XIR_API LICMInfo licm_pass_run_on_function(FunctionDefinition *def) noexcept;

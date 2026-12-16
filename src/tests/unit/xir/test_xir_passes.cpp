@@ -260,7 +260,7 @@ void reg_pass_entry_totality() {
                 nullptr, luisa::span<CallInst *const>{},
                 InlineOptions{}, report);
         });
-        check_zero_report(1u, [](PassReport *report) noexcept {
+        check_zero_report(3u, [](PassReport *report) noexcept {
             (void)licm_pass_run_on_module(nullptr, report);
         });
         check_zero_report(1u, [](PassReport *report) noexcept {

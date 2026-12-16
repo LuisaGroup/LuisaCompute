@@ -1,4 +1,6 @@
 #include "ut/ut.hpp"
+#include <luisa/runtime/rtx/accel.h>
+#include <luisa/runtime/rtx/ray.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/instructions/loop.h>
@@ -7,7 +9,13 @@
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/load.h>
+#include <luisa/xir/instructions/clock.h>
+#include <luisa/xir/instructions/coro.h>
+#include <luisa/xir/instructions/resource.h>
+#include <luisa/xir/instructions/thread_group.h>
+#include <luisa/xir/metadata/comment.h>
 #include <luisa/xir/passes/licm.h>
+#include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/xir/verifier.h>
 
 using namespace luisa;
@@ -726,6 +734,314 @@ void reg_licm() {
         auto info = licm_pass_run_on_function(k);
         expect(info.hoisted_count == 0u);
     };
+    "licm_plain_cfg_hoist_pure_arith_preserves_metadata_and_counters"_test = [] {
+        Module m;
+        auto *k = m.create_kernel();
+        auto *def = k->definition();
+        auto *entry = k->create_body_block();
+        auto *header = def->create_basic_block();
+        auto *body = def->create_basic_block();
+        auto *exit = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *a = k->create_value_argument(Type::of<int>());
+        auto *b = k->create_value_argument(Type::of<int>());
+        XIRBuilder builder;
+        builder.set_insertion_point(entry);
+        builder.br(header);
+        builder.set_insertion_point(header);
+        builder.cond_br(cond, body, exit);
+        builder.set_insertion_point(body);
+        auto *sum = builder.call(Type::of<int>(), ArithmeticOp::BINARY_ADD, {a, b});
+        auto *scaled = builder.call(Type::of<int>(), ArithmeticOp::BINARY_MUL, {sum, a});
+        scaled->create_metadata<CommentMD>()->set_comment("loop invariant");
+        builder.br(header);
+        builder.set_insertion_point(exit);
+        builder.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        PassReport report;
+        auto info = licm_pass_run_on_module(&m, &report);
+        expect(info.hoisted_count == 2u);
+        expect(info.hoisted_plain_cfg_count == 2u);
+        expect(info.hoisted_structured_count == 0u);
+        expect(info.changed());
+        expect(sum->parent_block() == entry);
+        expect(scaled->parent_block() == entry);
+        expect(appears_before(entry, sum, scaled));
+        expect(appears_before(entry, scaled, entry->terminator()));
+        auto *comment = scaled->find_metadata<CommentMD>();
+        expect(comment != nullptr);
+        if (comment != nullptr) {
+            expect(comment->comment() == "loop invariant");
+        }
+        auto report_value = [&](luisa::string_view key) noexcept -> uint64_t {
+            for (auto &&entry_value : report.entries()) {
+                if (entry_value.key == key) { return entry_value.value; }
+            }
+            return ~uint64_t{0u};
+        };
+        expect(report_value("hoisted") == 2u);
+        expect(report_value("hoisted_structured") == 0u);
+        expect(report_value("hoisted_plain_cfg") == 2u);
+        expect(xir_verify_module(&m).succeeded());
+        auto second = licm_pass_run_on_function(k);
+        expect(second.hoisted_count == 0u);
+    };
+
+    "licm_plain_cfg_does_not_speculate_conditional_int_division"_test = [] {
+        Module m;
+        auto *k = m.create_kernel();
+        auto *def = k->definition();
+        auto *entry = k->create_body_block();
+        auto *header = def->create_basic_block();
+        auto *body = def->create_basic_block();
+        auto *exit = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *a = k->create_value_argument(Type::of<int>());
+        auto *one = m.create_constant_one(Type::of<int>());
+        XIRBuilder builder;
+        builder.set_insertion_point(entry);
+        builder.br(header);
+        builder.set_insertion_point(header);
+        builder.cond_br(cond, body, exit);
+        builder.set_insertion_point(body);
+        auto *division = builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_DIV, {a, one});
+        builder.br(header);
+        builder.set_insertion_point(exit);
+        builder.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto info = licm_pass_run_on_function(k);
+        expect(info.hoisted_count == 0u);
+        expect(division->parent_block() == body);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "licm_plain_cfg_hoists_guaranteed_int_division"_test = [] {
+        Module m;
+        auto *k = m.create_kernel();
+        auto *def = k->definition();
+        auto *entry = k->create_body_block();
+        auto *header = def->create_basic_block();
+        auto *body = def->create_basic_block();
+        auto *exit = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *a = k->create_value_argument(Type::of<int>());
+        auto *one = m.create_constant_one(Type::of<int>());
+        XIRBuilder builder;
+        builder.set_insertion_point(entry);
+        builder.br(header);
+        builder.set_insertion_point(header);
+        builder.br(body);
+        builder.set_insertion_point(body);
+        auto *division = builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_DIV, {a, one});
+        builder.cond_br(cond, header, exit);
+        builder.set_insertion_point(exit);
+        builder.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto info = licm_pass_run_on_function(k);
+        // `body` is the only loop-exit edge source, so the division executes
+        // on every terminating path and may be hoisted even though integer
+        // division is not safe to speculate in general.
+        expect(info.hoisted_count == 1u);
+        expect(info.hoisted_plain_cfg_count == 1u);
+        expect(division->parent_block() == entry);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "licm_plain_cfg_never_hoists_convergent_or_stateful_ops"_test = [] {
+        Module m;
+        auto *k = m.create_kernel();
+        auto *def = k->definition();
+        auto *entry = k->create_body_block();
+        auto *header = def->create_basic_block();
+        auto *body = def->create_basic_block();
+        auto *exit = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *u = k->create_value_argument(Type::of<uint>());
+        auto *accel = k->create_resource_argument(Type::of<Accel>());
+        auto *ray = k->create_value_argument(Type::of<Ray>());
+        auto *mask = m.create_constant_one(Type::of<uint>());
+        auto *query_type = Type::custom("LC_RayQueryAll");
+        XIRBuilder builder;
+        builder.set_insertion_point(entry);
+        auto *query_storage = builder.alloca_local(query_type);
+        builder.br(header);
+        builder.set_insertion_point(header);
+        builder.cond_br(cond, body, exit);
+        builder.set_insertion_point(body);
+        auto *warp = builder.call(
+            Type::of<uint>(), ThreadGroupOp::WARP_ACTIVE_SUM, {u});
+        auto *clock = builder.clock();
+        auto *query = builder.call(
+            query_type, ResourceQueryOp::RAY_TRACING_QUERY_ALL,
+            {accel, ray, mask});
+        builder.store(query_storage, query);
+        builder.br(header);
+        builder.set_insertion_point(exit);
+        builder.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto info = licm_pass_run_on_function(k);
+        expect(info.hoisted_count == 0u);
+        expect(warp->parent_block() == body);
+        expect(clock->parent_block() == body);
+        expect(query->parent_block() == body);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "licm_plain_cfg_respects_coro_suspend_boundary"_test = [] {
+        Module m;
+        auto *k = m.create_kernel();
+        auto *def = k->definition();
+        auto *entry = k->create_body_block();
+        auto *header = def->create_basic_block();
+        auto *body = def->create_basic_block();
+        auto *latch = def->create_basic_block();
+        auto *suspend = def->create_basic_block();
+        auto *exit = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *a = k->create_value_argument(Type::of<int>());
+        auto *b = k->create_value_argument(Type::of<int>());
+        XIRBuilder builder;
+        builder.set_insertion_point(entry);
+        builder.br(header);
+        builder.set_insertion_point(header);
+        builder.cond_br(cond, body, exit);
+        builder.set_insertion_point(body);
+        builder.cond_br(cond, latch, suspend);
+        builder.set_insertion_point(latch);
+        auto *sum = builder.call(Type::of<int>(), ArithmeticOp::BINARY_ADD, {a, b});
+        builder.br(header);
+        builder.set_insertion_point(suspend);
+        builder.coro_suspend(7u, "suspend", nullptr);
+        builder.set_insertion_point(exit);
+        builder.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto info = licm_pass_run_on_function(k);
+        expect(info.hoisted_count == 0u);
+        expect(sum->parent_block() == latch);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "licm_plain_cfg_nested_loops_hoist_to_outer_preheader"_test = [] {
+        Module m;
+        auto *k = m.create_kernel();
+        auto *def = k->definition();
+        auto *entry = k->create_body_block();
+        auto *outer_header = def->create_basic_block();
+        auto *outer_body = def->create_basic_block();
+        auto *inner_pre = def->create_basic_block();
+        auto *inner_header = def->create_basic_block();
+        auto *inner_body = def->create_basic_block();
+        auto *inner_exit = def->create_basic_block();
+        auto *outer_exit = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *a = k->create_value_argument(Type::of<int>());
+        auto *b = k->create_value_argument(Type::of<int>());
+        XIRBuilder builder;
+        builder.set_insertion_point(entry);
+        builder.br(outer_header);
+        builder.set_insertion_point(outer_header);
+        builder.cond_br(cond, outer_body, outer_exit);
+        builder.set_insertion_point(outer_body);
+        auto *outer_inv = builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_MUL, {a, b});
+        builder.br(inner_pre);
+        builder.set_insertion_point(inner_pre);
+        builder.br(inner_header);
+        builder.set_insertion_point(inner_header);
+        builder.cond_br(cond, inner_body, inner_exit);
+        builder.set_insertion_point(inner_body);
+        auto *inner_inv = builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {a, b});
+        builder.br(inner_header);
+        builder.set_insertion_point(inner_exit);
+        builder.br(outer_header);
+        builder.set_insertion_point(outer_exit);
+        builder.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto info = licm_pass_run_on_function(k);
+        // inner_inv moves inner body -> inner_pre -> entry (two hoists), and
+        // outer_inv moves outer_body -> entry (one hoist).
+        expect(info.hoisted_count == 3u);
+        expect(info.hoisted_plain_cfg_count == 3u);
+        expect(info.hoisted_structured_count == 0u);
+        expect(inner_inv->parent_block() == entry);
+        expect(outer_inv->parent_block() == entry);
+        expect(appears_before(entry, inner_inv, entry->terminator()));
+        expect(appears_before(entry, outer_inv, entry->terminator()));
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "licm_plain_cfg_skips_multiple_outside_predecessors"_test = [] {
+        Module m;
+        auto *k = m.create_kernel();
+        auto *def = k->definition();
+        auto *entry = k->create_body_block();
+        auto *left = def->create_basic_block();
+        auto *right = def->create_basic_block();
+        auto *header = def->create_basic_block();
+        auto *body = def->create_basic_block();
+        auto *exit = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *a = k->create_value_argument(Type::of<int>());
+        auto *b = k->create_value_argument(Type::of<int>());
+        XIRBuilder builder;
+        builder.set_insertion_point(entry);
+        builder.cond_br(cond, left, right);
+        builder.set_insertion_point(left);
+        builder.br(header);
+        builder.set_insertion_point(right);
+        builder.br(header);
+        builder.set_insertion_point(header);
+        builder.cond_br(cond, body, exit);
+        builder.set_insertion_point(body);
+        auto *sum = builder.call(Type::of<int>(), ArithmeticOp::BINARY_ADD, {a, b});
+        builder.br(header);
+        builder.set_insertion_point(exit);
+        builder.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto info = licm_pass_run_on_function(k);
+        expect(info.hoisted_count == 0u);
+        expect(sum->parent_block() == body);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "licm_simple_loop_hoists_structured_invariant"_test = [] {
+        Module m;
+        BasicBlock *owner;
+        auto *k = make_kernel_with_body(m, owner);
+        auto *a = k->create_value_argument(Type::of<int>());
+        auto *b = k->create_value_argument(Type::of<int>());
+        XIRBuilder builder;
+        builder.set_insertion_point(owner);
+        auto *loop = builder.simple_loop();
+        auto *body = loop->create_body_block();
+        auto *merge = loop->create_merge_block();
+        builder.set_insertion_point(body);
+        auto *sum = builder.call(Type::of<int>(), ArithmeticOp::BINARY_ADD, {a, b});
+        auto *condition = m.create_constant_one(Type::of<bool>());
+        builder.cond_br(condition, body, merge);
+        builder.set_insertion_point(merge);
+        builder.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto info = licm_pass_run_on_function(k);
+        expect(info.hoisted_count == 1u);
+        expect(info.hoisted_structured_count == 1u);
+        expect(info.hoisted_plain_cfg_count == 0u);
+        expect(sum->parent_block() == owner);
+        expect(appears_before(owner, sum, loop));
+        expect(xir_verify_module(&m).succeeded());
+    };
+
 }
 
 int main(int argc, char *argv[]) {

@@ -27,6 +27,7 @@
 #include <luisa/xir/passes/dce.h>
 #include <luisa/xir/passes/dead_arg_elim.h>
 #include <luisa/xir/passes/dead_store_elimination.h>
+#include <luisa/xir/passes/defer_local_aggregate_load.h>
 #include <luisa/xir/passes/destructure_cfg.h>
 #include <luisa/xir/passes/div_rem_pairs.h>
 #include <luisa/xir/passes/early_cse.h>
@@ -53,6 +54,7 @@
 #include <luisa/xir/passes/restructure_cfg.h>
 #include <luisa/xir/passes/scalarizer.h>
 #include <luisa/xir/passes/sccp.h>
+#include <luisa/xir/passes/select_factor.h>
 #include <luisa/xir/passes/simplify_cfg.h>
 #include <luisa/xir/passes/simplify_libcalls.h>
 #include <luisa/xir/passes/sroa.h>
@@ -609,6 +611,10 @@ void verify_xir_or_error(
         r.set("removed_noop_gep", i.removed_noop_gep_count);
         return i.changed();
     });
+    pipeline.add("defer-local-aggregate-load", [](xir::Module *m, xir::PassReport &r) {
+        auto i = xir::defer_local_aggregate_load_pass_run_on_module(m, &r);
+        return i.changed();
+    });
     pipeline.add("local-store-forward", [](xir::Module *m, xir::PassReport &r) {
         auto i = xir::local_store_forward_pass_run_on_module(m, &r);
         return i.removed_load_count > 0u;
@@ -627,6 +633,10 @@ void verify_xir_or_error(
     pipeline.add("simplify-libcalls", [](xir::Module *m, xir::PassReport &r) {
         auto i = xir::simplify_libcalls_pass_run_on_module(m, &r);
         return i.simplified_count > 0u;
+    });
+    pipeline.add("select-factor", [](xir::Module *m, xir::PassReport &r) {
+        auto i = xir::select_factor_pass_run_on_module(m, &r);
+        return i.factored_select_count > 0u;
     });
     pipeline.add("reassociate", [](xir::Module *m, xir::PassReport &r) {
         auto i = xir::reassociate_pass_run_on_module(m, &r);
@@ -978,10 +988,9 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
 
 [[nodiscard]] xir::PassPipeline make_spirv_legalization_pipeline(
     bool optimize, const ShaderOption &option) noexcept {
-    auto algebraic_options = xir::AlgebraicSimplifyOptions{
-        .enable_fast_math = option.enable_fast_math};
     auto optimization_options = xir::OptimizationPipelineOptions{
-        .enable_fast_math = option.enable_fast_math};
+        .enable_fast_math = option.enable_fast_math,
+        .preserve_convergence = true};
     xir::PassPipeline pipeline;
 
     // Everything outside the `optimize` blocks is part of the SPIR-V input
@@ -1076,84 +1085,21 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
             auto i = xir::mem2reg_pass_run_on_module(m, &r);
             return i.changed();
         });
-        pipeline.add("algebraic-simplify", [algebraic_options](
-                                               xir::Module *m,
-                                               xir::PassReport &r) {
-            auto i = xir::algebraic_simplify_pass_run_on_module(
-                m, algebraic_options, &r);
-            return i.simplified_inst_count > 0u;
-        });
-        pipeline.add("const-fold", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::const_fold_pass_run_on_module(m, &r);
-            return i.folded_inst_count > 0u;
-        });
         pipeline.add("hoist-constant-array", [](xir::Module *m, xir::PassReport &r) {
             auto i = xir::hoist_constant_array_pass_run_on_module(m, &r);
             return i.changed();
         });
-        pipeline.add("cvp", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::cvp_pass_run_on_module(m, &r);
-            return i.replaced_inst_count > 0u;
-        });
-        pipeline.add("indvar-simplify", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::indvar_simplify_pass_run_on_module(m, &r);
-            return i.changed();
-        });
-        pipeline.add("loop-rotation", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::loop_rotation_pass_run_on_module(m, &r);
-            return i.rotated_loop_count > 0u;
-        });
-        // Reassociate after inlining exposes new GVN/CSE opportunities.
-        pipeline.add("reassociate", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::reassociate_pass_run_on_module(m, &r);
-            return i.reassociated_inst_count > 0u;
-        });
-        pipeline.add("gvn", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::gvn_pass_run_on_module(m, &r);
-            return i.changed();
-        });
-        pipeline.add("sccp", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::sccp_pass_run_on_module(m, &r);
-            return i.changed();
-        });
-        pipeline.add("dce", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::dce_pass_run_on_module(m, &r);
-            return i.changed();
-        });
-        pipeline.add("early-cse", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::early_cse_pass_run_on_module(m, &r);
-            return i.eliminated_inst_count > 0u;
-        });
-        pipeline.add("local-store-forward", [](xir::Module *m,
-                                               xir::PassReport &r) {
-            auto i = xir::local_store_forward_pass_run_on_module(m, &r);
-            return i.removed_load_count > 0u;
-        });
-        pipeline.add("local-load-elimination", [](xir::Module *m,
-                                                  xir::PassReport &r) {
-            auto i = xir::local_load_elimination_pass_run_on_module(m, &r);
-            return i.removed_load_count > 0u;
-        });
-        pipeline.add("dead-store-elimination", [](xir::Module *m,
-                                                  xir::PassReport &r) {
-            auto i = xir::dead_store_elimination_pass_run_on_module(m, &r);
-            return i.eliminated_store_count > 0u;
-        });
-        pipeline.add("gvn", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::gvn_pass_run_on_module(m, &r);
-            return i.changed();
-        });
-        // After destructure_cfg, all structured regions are lowered to plain
-        // CFG. if_conversion can safely convert eligible diamonds to select
-        // instructions, enabling downstream GVN/CSE to value-number across them.
-        pipeline.add("if-conversion", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::if_conversion_pass_run_on_module(m, &r);
-            return i.changed();
-        });
-        pipeline.add("phi-cleanup", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::phi_cleanup_pass_run_on_module(m, &r);
-            return i.removed_phi_count > 0u;
-        });
+        // The shared plain-CFG SSA pipeline replaces the former ad-hoc pass
+        // order. `preserve_convergence` documents the SPIR-V contract: the
+        // inliner above keeps convergence-sensitive calls intact, and every
+        // pass in the shared pipeline only speculates pure, non-convergent
+        // operations. loop-rotation and if-conversion run before
+        // reg2mem/restructure_cfg and preserve reducibility (rotation is limited
+        // to innermost single-entry natural loops with a canonical header exit,
+        // if-conversion only folds diamonds into selects).
+        pipeline.add_sequence(
+            "ssa-optimization",
+            xir::create_ssa_optimization_pipeline(optimization_options));
         pipeline.add("unused-callable-removal", [](xir::Module *m,
                                                    xir::PassReport &r) {
             auto i = xir::unused_callable_removal_pass_run_on_module(m, &r);

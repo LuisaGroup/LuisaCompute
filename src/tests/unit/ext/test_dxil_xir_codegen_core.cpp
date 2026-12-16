@@ -42,10 +42,12 @@
 #include <luisa/xir/instructions/arithmetic.h>
 #include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/instructions/return.h>
-
+#include <luisa/xir/passes/cost_model.h>
+#include <luisa/xir/verifier.h>
 #include "dxil_codegen/dump_dxil.h"
 #include "dxil_codegen/entry.h"
 #include "dxil_codegen/layout.h"
+#include "dxil_codegen/normalize.h"
 #include "dxil_codegen/resource_plan.h"
 #include "dxil_codegen/target.h"
 #include "dxil_test_utils.h"
@@ -899,10 +901,92 @@ int main(int argc, char *argv[]) {
         }
     };
 
-    // -----------------------------------------------------------------------
-    // On-error dump
-    // -----------------------------------------------------------------------
-    // A failing DXIL compile writes its disassembly (or the raw container) through
+      // -----------------------------------------------------------------------
+      // SSA optimization wiring on the raw-CFG DXIL pre-opt IR
+      // -----------------------------------------------------------------------
+      // Before plan 01 the DXIL normalizer stopped after mem2reg and only ran
+      // post-inline cleanup + simplify_cfg, so plain-CFG-only XIR passes never
+      // ran before the scalarized DXIL handoff. This test drives the AST entry
+      // normalization and checks the actual normalized XIR plus the recorded pass
+      // trace: the integer remainder is eliminated by div-rem-pairs, no dead or
+      // duplicate value survives, and the SSA-only passes are observed.
+      "dxil_ssa_optimization_rewrites_pre_opt_xir"_test = [] {
+          Kernel1D ast = [](BufferUInt out, UInt a, UInt b) noexcept {
+              auto i = dispatch_x();
+              auto acc = def(0u);
+              $for (j, 8u) {
+                  auto d = b | 1u;
+                  auto q = a / d;
+                  auto r = a % d;
+                  acc += q + r;
+              };
+              out.write(i, acc);
+          };
+          auto target = make_default_test_target(5u);
+          auto option = ShaderOption{.enable_cache = false,
+                                     .enable_fast_math = true,
+                                     .stats_file_path = "plan01_dxil_ssa_stats.json"};
+          auto normalized = normalize_ast_to_dxil_xir(
+              ast.function()->function(), option, target);
+          auto diagnostics_text = luisa::string{};
+          for (auto &&diagnostic : normalized.diagnostics) {
+              diagnostics_text.append(diagnostic.message).append("\n");
+          }
+          expect(normalized.succeeded()) << diagnostics_text.c_str();
+          if (!normalized.succeeded()) { return; }
+          expect(xir_verify_module(normalized.module.get()).succeeded());
+
+          auto saw_div_rem_pairs = false;
+          auto saw_cvp = false;
+          auto saw_gvn = false;
+          auto saw_if_conversion = false;
+          auto saw_loop_rotation = false;
+          for (auto &&entry : normalized.pass_trace) {
+              saw_div_rem_pairs |= entry.pass_name == "div-rem-pairs";
+              saw_cvp |= entry.pass_name == "cvp";
+              saw_gvn |= entry.pass_name == "gvn";
+              saw_if_conversion |= entry.pass_name == "if-conversion";
+              saw_loop_rotation |= entry.pass_name == "loop-rotation";
+          }
+          expect(saw_div_rem_pairs) << "SSA div-rem-pairs pass must run on DXIL pre-opt IR";
+          expect(saw_cvp) << "SSA correlated-value propagation must run on DXIL pre-opt IR";
+          expect(saw_gvn) << "SSA GVN must run on DXIL pre-opt IR";
+          expect(saw_if_conversion) << "SSA if-conversion must run on DXIL pre-opt IR";
+          expect(saw_loop_rotation) << "SSA loop rotation must run on DXIL pre-opt IR";
+
+          auto remainder_count = size_t{0u};
+          for (auto *function : normalized.module->function_list()) {
+              if (auto *definition = function->definition();
+                  definition != nullptr) {
+                  definition->traverse_instructions(
+                      [&remainder_count](xir::Instruction *inst) noexcept {
+                          if (inst->isa<xir::ArithmeticInst>()) {
+                              auto *arith = static_cast<xir::ArithmeticInst *>(inst);
+                              if (arith->op() == xir::ArithmeticOp::BINARY_MOD) {
+                                  ++remainder_count;
+                              }
+                          }
+                      });
+              }
+          }
+          expect(remainder_count == 0u)
+              << "div-rem-pairs must eliminate the integer remainder from the DXIL pre-opt IR";
+
+          auto metrics = xir::analyze_xir_module_cost(
+              normalized.module.get(), {.enable_fast_math = true});
+          expect(metrics.dead_pure_instructions == 0u);
+          expect(metrics.same_block_cse_duplicates == 0u);
+          expect(metrics.constant_foldable_ops == 0u);
+          // Only the non-speculatable integer division (a / d) may remain as a
+          // loop-invariant pure operation in the loop; every other invariant is
+          // hoisted by the shared LICM.
+          expect(metrics.loop_invariant_pure_ops <= 1u);
+      };
+
+      // -----------------------------------------------------------------------
+      // On-error dump
+      // -----------------------------------------------------------------------
+      // A failing DXIL compile writes its disassembly (or the raw container) through
     // `dump_dxil_assembly`, gated by `LUISA_DUMP_SOURCE` (`LUISA_DUMP_ON_ERROR`
     // only suppresses). The
     // helper is exercised directly on a validated container so the dump contract

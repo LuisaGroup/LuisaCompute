@@ -117,6 +117,13 @@ public:
 
 struct OptimizationPipelineOptions {
     bool enable_fast_math{false};
+    bool enable_loop_rotation{true};
+    bool enable_if_conversion{true};
+    bool enable_vector_fusion{true};
+    bool preserve_convergence{false};
+    // true for targets with a strong downstream LLVM optimizer (CUDA/HIP/Metal4),
+    // false for SPIR-V/DXIL XIR-level work.
+    bool target_has_downstream_llvm_opt{false};
 };
 
 [[nodiscard]] LUISA_XIR_API PassPipeline

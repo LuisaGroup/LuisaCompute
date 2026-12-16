@@ -7,11 +7,147 @@
 #include <luisa/xir/module.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/instructions/branch.h>
+#include <luisa/xir/instructions/loop.h>
+#include <luisa/xir/instructions/phi.h>
+#include <luisa/xir/verifier.h>
+#include <luisa/core/stl/vector.h>
 
 using luisa::compute::Type;
 using namespace luisa::compute::xir;
 using namespace boost::ut;
 using namespace boost::ut::literals;
+
+namespace {
+
+void collect_leaf_names(const PassPipeline::Stats::Record &record,
+                        luisa::vector<luisa::string> &out) {
+    if (record.children.empty()) {
+        out.emplace_back(record.name);
+    } else {
+        for (auto &&child : record.children) {
+            collect_leaf_names(child, out);
+        }
+    }
+}
+
+[[nodiscard]] luisa::vector<luisa::string> collect_leaf_names(
+    const PassPipeline::Stats &stats) {
+    luisa::vector<luisa::string> names;
+    for (auto &&record : stats.records) {
+        collect_leaf_names(record, names);
+    }
+    return names;
+}
+
+[[nodiscard]] bool has_leaf(const PassPipeline::Stats &stats,
+                            luisa::string_view name) {
+    auto names = collect_leaf_names(stats);
+    for (auto &&candidate : names) {
+        if (luisa::string_view{candidate} == name) { return true; }
+    }
+    return false;
+}
+
+[[nodiscard]] bool record_changed(const PassPipeline::Stats::Record &record) {
+    if (record.changed) { return true; }
+    for (auto &&child : record.children) {
+        if (record_changed(child)) { return true; }
+    }
+    return false;
+}
+
+[[nodiscard]] bool any_changed(const PassPipeline::Stats &stats) {
+    for (auto &&record : stats.records) {
+        if (record_changed(record)) { return true; }
+    }
+    return false;
+}
+
+[[nodiscard]] luisa::unique_ptr<Module> make_representative_plain_cfg_module() {
+    auto module = luisa::make_unique<Module>();
+    auto *kernel = module->create_kernel();
+    auto *def = kernel->definition();
+    auto *entry = kernel->create_body_block();
+    auto *header = def->create_basic_block();
+    auto *body = def->create_basic_block();
+    auto *exit = def->create_basic_block();
+    auto *a = kernel->create_value_argument(Type::of<int>());
+    auto *b = kernel->create_value_argument(Type::of<int>());
+    auto *divisor = kernel->create_value_argument(Type::of<int>());
+    auto *zero_u = module->create_constant_zero(Type::of<uint32_t>());
+    auto *one_u = module->create_constant_one(Type::of<uint32_t>());
+    uint32_t bound_value = 16u;
+    auto *bound = module->create_constant(Type::of<uint32_t>(), &bound_value);
+    auto *zero_i = module->create_constant_zero(Type::of<int>());
+    XIRBuilder builder;
+    builder.set_insertion_point(entry);
+    builder.br(header);
+    builder.set_insertion_point(header);
+    auto *iv = builder.phi(Type::of<uint32_t>());
+    auto *condition = builder.call(Type::of<bool>(),
+                                   ArithmeticOp::BINARY_LESS, {iv, bound});
+    builder.cond_br(condition, body, exit);
+    builder.set_insertion_point(body);
+    auto *invariant = builder.call(Type::of<int>(),
+                                   ArithmeticOp::BINARY_MUL, {a, b});
+    auto *duplicate = builder.call(Type::of<int>(),
+                                   ArithmeticOp::BINARY_MUL, {a, b});
+    auto *identity = builder.call(Type::of<int>(),
+                                  ArithmeticOp::BINARY_ADD, {invariant, zero_i});
+    auto *quotient = builder.call(Type::of<int>(),
+                                  ArithmeticOp::BINARY_DIV, {a, divisor});
+    auto *remainder = builder.call(Type::of<int>(),
+                                   ArithmeticOp::BINARY_MOD, {a, divisor});
+    auto *bump = builder.call(Type::of<uint32_t>(),
+                              ArithmeticOp::BINARY_ADD, {iv, one_u});
+    builder.br(header);
+    builder.set_insertion_point(exit);
+    builder.return_void();
+    iv->add_incoming(zero_u, entry);
+    iv->add_incoming(bump, body);
+    static_cast<void>(duplicate);
+    static_cast<void>(identity);
+    static_cast<void>(quotient);
+    static_cast<void>(remainder);
+    return module;
+}
+
+[[nodiscard]] luisa::unique_ptr<Module> make_representative_structured_module() {
+    auto module = luisa::make_unique<Module>();
+    auto *kernel = module->create_kernel();
+    auto *a = kernel->create_value_argument(Type::of<int>());
+    auto *b = kernel->create_value_argument(Type::of<int>());
+    auto *body = kernel->create_body_block();
+    auto *true_const = module->create_constant_one(Type::of<bool>());
+    auto *zero_i = module->create_constant_zero(Type::of<int>());
+    XIRBuilder builder;
+    builder.set_insertion_point(body);
+    auto *loop = builder.loop();
+    auto *prep = loop->create_prepare_block();
+    auto *lbody = loop->create_body_block();
+    auto *upd = loop->create_update_block();
+    auto *merge = loop->create_merge_block();
+    builder.set_insertion_point(prep);
+    builder.cond_br(true_const, lbody, merge);
+    builder.set_insertion_point(lbody);
+    auto *invariant = builder.call(Type::of<int>(),
+                                   ArithmeticOp::BINARY_ADD, {a, b});
+    auto *duplicate = builder.call(Type::of<int>(),
+                                   ArithmeticOp::BINARY_ADD, {a, b});
+    auto *identity = builder.call(Type::of<int>(),
+                                  ArithmeticOp::BINARY_ADD, {invariant, zero_i});
+    builder.br(upd);
+    builder.set_insertion_point(upd);
+    builder.cond_br(true_const, prep, merge);
+    builder.set_insertion_point(merge);
+    builder.return_void();
+    static_cast<void>(duplicate);
+    static_cast<void>(identity);
+    return module;
+}
+
+}// namespace
 
 int main() {
 
@@ -241,16 +377,84 @@ int main() {
         Module m;
         auto stats = p.run(&m);
         expect(stats.records.size() == p.size());
-        // Structured-CFG-unsafe loop transforms stay opt-in, but
-        // slp-vectorization is block-local and intentionally wired in.
-        auto saw_slp = false;
-        for (auto &&record : stats.records) {
-            expect(record.name != "loop-fusion");
-            expect(record.name != "indvar-simplify");
-            expect(record.name != "loop-vectorization");
-            saw_slp = saw_slp || record.name == "slp-vectorization";
+        expect(stats.succeeded());
+        // Structured-CFG-only loop transforms stay opt-in, but plain-CFG
+        // induction simplification and block-local SLP vectorization are wired.
+        expect(!has_leaf(stats, "loop-fusion"));
+        expect(!has_leaf(stats, "loop-vectorization"));
+        expect(has_leaf(stats, "indvar-simplify"));
+        expect(has_leaf(stats, "slp-vectorization"));
+        expect(has_leaf(stats, "licm"));
+        expect(has_leaf(stats, "early-cse"));
+    };
+
+    "factory_ssa_optimization_respects_options"_test = [] {
+        Module m;
+        auto p = create_ssa_optimization_pipeline(
+            {.enable_fast_math = true,
+             .enable_loop_rotation = false,
+             .enable_if_conversion = false,
+             .enable_vector_fusion = false});
+        auto stats = p.run(&m);
+        expect(stats.succeeded());
+        expect(has_leaf(stats, "licm"));
+        expect(has_leaf(stats, "early-cse"));
+        expect(has_leaf(stats, "cvp"));
+        expect(has_leaf(stats, "reassociate"));
+        expect(has_leaf(stats, "select-factor"));
+        expect(!has_leaf(stats, "loop-rotation"));
+        expect(!has_leaf(stats, "if-conversion"));
+        expect(!has_leaf(stats, "slp-vectorization"));
+        expect(!has_leaf(stats, "fuse-consecutive-buffer-reads"));
+
+        auto downstream = create_ssa_optimization_pipeline(
+            {.enable_fast_math = true,
+             .target_has_downstream_llvm_opt = true});
+        auto downstream_stats = downstream.run(&m);
+        expect(downstream_stats.succeeded());
+        expect(has_leaf(downstream_stats, "licm"));
+        expect(has_leaf(downstream_stats, "early-cse"));
+        expect(has_leaf(downstream_stats, "cvp"));
+        expect(has_leaf(downstream_stats, "reassociate"));
+        expect(has_leaf(downstream_stats, "select-factor"));
+        expect(has_leaf(downstream_stats, "fuse-consecutive-buffer-reads"));
+        expect(!has_leaf(downstream_stats, "loop-rotation"));
+        expect(!has_leaf(downstream_stats, "indvar-simplify"));
+    };
+
+    "factory_pipelines_converge_and_are_idempotent"_test = [] {
+        auto check_factory = [](auto make_pipeline,
+                                OptimizationPipelineOptions options,
+                                bool structured) {
+            auto module = structured ?
+                              make_representative_structured_module() :
+                              make_representative_plain_cfg_module();
+            expect(xir_verify_module(module.get()).succeeded());
+            auto first = make_pipeline(options);
+            auto first_stats = first.run(module.get());
+            expect(first_stats.succeeded());
+            expect(xir_verify_module(module.get()).succeeded());
+            auto second = make_pipeline(options);
+            auto second_stats = second.run(module.get());
+            expect(second_stats.succeeded());
+            expect(!any_changed(second_stats))
+                << "factory pipelines must be idempotent on representative IR";
+            expect(xir_verify_module(module.get()).succeeded());
+        };
+        for (auto fast_math : {false, true}) {
+            OptimizationPipelineOptions options{.enable_fast_math = fast_math};
+            for (auto structured : {false, true}) {
+                check_factory([](OptimizationPipelineOptions o) {
+                    return create_basic_optimization_pipeline(o);
+                }, options, structured);
+                check_factory([](OptimizationPipelineOptions o) {
+                    return create_post_inline_cleanup_pipeline(o);
+                }, options, structured);
+            }
+            check_factory([](OptimizationPipelineOptions o) {
+                return create_ssa_optimization_pipeline(o);
+            }, options, false);
         }
-        expect(saw_slp);
     };
 
     "factory_fast_math_option_controls_radix_pow_canonicalization"_test = [] {

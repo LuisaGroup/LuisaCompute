@@ -389,7 +389,12 @@ void optimize_xir_for_air(
     verify_xir_or_error(module, "AST translation");
 
     auto optimization_options = xir::OptimizationPipelineOptions{
-        .enable_fast_math = option.enable_fast_math};
+        .enable_fast_math = option.enable_fast_math,
+        // AIR is optimized by the downstream LLVM 22 O2 pipeline; the XIR SSA
+        // stage still provides plain-CFG LICM, EarlyCSE, CVP, reassociation,
+        // byte-buffer read fusion and select factoring, while expensive
+        // loop-level rewrites are left to LLVM.
+        .target_has_downstream_llvm_opt = true};
 
     auto basic = xir::create_basic_optimization_pipeline(optimization_options);
     auto basic_stats = basic.run(module);
