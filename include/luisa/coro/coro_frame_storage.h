@@ -6,6 +6,7 @@
 #include <luisa/core/stl/vector.h>
 #include <luisa/coro/coro_graph.h>
 #include <luisa/dsl/coro_frame.h>
+#include <luisa/dsl/expr_traits.h>
 #include <luisa/dsl/resource.h>
 #include <luisa/dsl/shared.h>
 #include <luisa/dsl/stmt.h>
@@ -1605,7 +1606,12 @@ inline void coro_frame_write_field(
             frame_index, soa_capacity, layout, field_index));
         coro_frame_mark_raw_access(layout);
         if (field_index == 6u && layout.has_compact_token_byte()) {
-            buffer.write(offset, cast<ubyte>(std::forward<V>(value)));
+            if constexpr (is_same_expr_v<V, uint>) {
+                buffer.write(offset, cast<ubyte>(std::forward<V>(value)));
+            } else {
+                LUISA_ERROR_WITH_LOCATION(
+                    "Compact coroutine frame tokens must be written as uint.");
+            }
         } else {
             buffer.write(offset, std::forward<V>(value));
         }
