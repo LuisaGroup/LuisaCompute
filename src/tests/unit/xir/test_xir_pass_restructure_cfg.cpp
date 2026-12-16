@@ -5047,9 +5047,10 @@ void reg_restructure_cfg() {
             expect(destructured.succeeded());
             expect(destructured.destructured_switch_count == 1u);
             expect(body->terminator()->isa<IndexedBranchInst>());
-            // Adjacent raw-CFG passes are required to preserve a dynamic
-            // selector, canonical case literals, and default/case aliases.
-            (void)simplify_cfg_pass_run_on_function(kernel);
+            // SCCP is required to preserve a dynamic selector, canonical case
+            // literals, and default/case aliases; Plan 08 simplify_cfg folds
+            // redundant default-alias cases and all-same-target switches while
+            // keeping the resulting CFG valid and restructurable.
             (void)sccp_pass_run_on_function(kernel);
             expect(xir_verify_module(&module).succeeded());
             expect(body->terminator()->isa<IndexedBranchInst>());
@@ -5070,6 +5071,19 @@ void reg_restructure_cfg() {
             expect(second.restructured_switch_count == 1u);
             expect(second.iteration_limit_count == 0u);
             check_structured_switch();
+
+            // Running simplify_cfg on the destructured switch with empty arms
+            // collapses the redundant default-alias and all-same-target arms
+            // cleanly and still restructures and verifies.
+            expect(destructure_cfg_pass_run_on_function(kernel).succeeded());
+            (void)simplify_cfg_pass_run_on_function(kernel);
+            expect(xir_verify_module(&module).succeeded());
+            expect(restructure_cfg_pass_run_on_function(kernel).succeeded());
+            expect(xir_verify_module(
+                       &module,
+                       {.require_no_unstructured_control_flow = true,
+                        .require_unique_merge_blocks = true})
+                       .succeeded());
         }
     };
 

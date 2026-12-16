@@ -423,11 +423,7 @@ void optimize_xir_for_air(
             xir::create_post_inline_cleanup_pipeline(optimization_options), 1u);
         pre_autodiff.add("simplify-cfg", [](xir::Module *m, xir::PassReport &report) {
             auto result = xir::simplify_cfg_pass_run_on_module(m, &report);
-            return result.folded_constant_cond_br_count > 0u ||
-                   result.folded_switch_count > 0u ||
-                   result.threaded_empty_block_count > 0u ||
-                   result.merged_straight_line_count > 0u ||
-                   result.removed_unreachable_block_count > 0u;
+            return result.changed();
         });
         pre_autodiff.add("reg2mem-before-restructure", reg2mem);
         pre_autodiff.add("restructure-cfg-before-autodiff", [](xir::Module *m, xir::PassReport &report) {
@@ -507,11 +503,7 @@ void optimize_xir_for_air(
     });
     cleanup.add("simplify-cfg", [](xir::Module *m, xir::PassReport &report) {
         auto result = xir::simplify_cfg_pass_run_on_module(m, &report);
-        return result.folded_constant_cond_br_count > 0u ||
-               result.folded_switch_count > 0u ||
-               result.threaded_empty_block_count > 0u ||
-               result.merged_straight_line_count > 0u ||
-               result.removed_unreachable_block_count > 0u;
+        return result.changed();
     });
     auto cleanup_stats = cleanup.run(module);
     cleanup_stats.log("Metal XIR cleanup");

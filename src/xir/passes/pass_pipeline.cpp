@@ -44,6 +44,8 @@
 #include <luisa/xir/passes/memcpy_opt.h>
 #include <luisa/xir/passes/merged_load_store_motion.h>
 #include <luisa/xir/passes/gvn_hoist_sink.h>
+#include <luisa/xir/passes/adce.h>
+#include <luisa/xir/passes/jump_threading.h>
 
 #include <cstdlib>
 
@@ -556,6 +558,20 @@ void add_gvn_sink(PassPipeline &p) noexcept {
     });
 }
 
+void add_adce(PassPipeline &p) noexcept {
+    p.add("adce", [](Module *m, PassReport &r) {
+        auto i = adce_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
+void add_jump_threading(PassPipeline &p) noexcept {
+    p.add("jump-threading", [](Module *m, PassReport &r) {
+        auto i = jump_threading_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
 void add_sink(PassPipeline &p) noexcept {
     p.add("sink", [](Module *m, PassReport &r) {
         auto i = sink_pass_run_on_module(m, &r);
@@ -807,6 +823,9 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     if (options.enable_gvn_hoist) {
         add_gvn_hoist(tail);
     }
+    if (options.enable_jump_threading) {
+        add_jump_threading(tail);
+    }
     // Diamond load hoisting and store sinking run before GVN and
     // if-conversion so both see merged memory operations and pure diamonds.
     add_merged_load_store_motion(tail);
@@ -822,6 +841,7 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     add_dead_store_elimination(tail);
     add_gvn_sink(tail);
     add_sink(tail);
+    add_adce(tail);
     add_simplify_cfg(tail);
     // TruncInstCombine-style i64 -> i32 narrowing runs once after the core
     // and CFG cleanup; narrower target widths require explicit target opt-in.

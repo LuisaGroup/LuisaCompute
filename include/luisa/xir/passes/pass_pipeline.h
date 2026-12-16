@@ -135,6 +135,9 @@ struct OptimizationPipelineOptions {
     // hoisting computations out of branch arms can stretch GPU register live
     // ranges across the branch.
     bool enable_gvn_hoist{false};
+    // Opt-in uniformity-aware jump threading (plain CFG). Off by default until
+    // Plan 10 uniformity analysis upgrades land.
+    bool enable_jump_threading{false};
     bool preserve_convergence{false};
     // true for targets with a strong downstream LLVM optimizer (CUDA/HIP/Metal4),
     // false for SPIR-V/DXIL XIR-level work.

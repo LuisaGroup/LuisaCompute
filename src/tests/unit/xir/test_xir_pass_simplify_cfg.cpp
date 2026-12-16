@@ -3,18 +3,25 @@
 #include <luisa/xir/basic_block.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/function.h>
+#include <luisa/xir/instructions/arithmetic.h>
 #include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/instructions/coro.h>
 #include <luisa/xir/instructions/indexed_branch.h>
 #include <luisa/xir/instructions/if.h>
 #include <luisa/xir/instructions/loop.h>
 #include <luisa/xir/instructions/phi.h>
+#include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/instructions/return.h>
+#include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/switch.h>
+#include <luisa/xir/instructions/thread_group.h>
 #include <luisa/xir/instructions/unreachable.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/passes/simplify_cfg.h>
 #include <luisa/xir/passes/coro_cfg_distill.h>
+#include <luisa/xir/passes/pass_pipeline.h>
+#include <luisa/xir/passes/reg2mem.h>
+#include <luisa/xir/passes/restructure_cfg.h>
 #include <luisa/xir/translators/xir2text.h>
 #include <luisa/xir/verifier.h>
 
@@ -55,6 +62,136 @@ namespace {
         if (bb->is_terminated() && bb->terminator()->isa<ConditionalBranchInst>()) ++n;
     });
     return n;
+}
+
+[[nodiscard]] Constant *int_constant(Module &m, int32_t value) noexcept {
+    return m.create_constant(Type::of<int>(), &value);
+}
+
+[[nodiscard]] size_t count_arithmetic(
+    FunctionDefinition *def, ArithmeticOp op) noexcept {
+    size_t n = 0u;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (inst->isa<ArithmeticInst>() &&
+            static_cast<ArithmeticInst *>(inst)->op() == op) {
+            ++n;
+        }
+    });
+    return n;
+}
+
+[[nodiscard]] luisa::vector<ArithmeticInst *> collect_arithmetic(
+    FunctionDefinition *def, ArithmeticOp op) noexcept {
+    luisa::vector<ArithmeticInst *> result;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (inst->isa<ArithmeticInst>() &&
+            static_cast<ArithmeticInst *>(inst)->op() == op) {
+            result.emplace_back(static_cast<ArithmeticInst *>(inst));
+        }
+    });
+    return result;
+}
+
+[[nodiscard]] size_t count_phi_insts(FunctionDefinition *def) noexcept {
+    size_t n = 0u;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (inst->isa<PhiInst>()) { ++n; }
+    });
+    return n;
+}
+
+[[nodiscard]] size_t count_stores(
+    FunctionDefinition *def, BasicBlock *only_block = nullptr) noexcept {
+    size_t n = 0u;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (inst->isa<StoreInst>() &&
+            (only_block == nullptr || inst->parent_block() == only_block)) {
+            ++n;
+        }
+    });
+    return n;
+}
+
+[[nodiscard]] size_t count_thread_group(
+    FunctionDefinition *def, ThreadGroupOp op) noexcept {
+    size_t n = 0u;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (inst->isa<ThreadGroupInst>() &&
+            static_cast<ThreadGroupInst *>(inst)->op() == op) {
+            ++n;
+        }
+    });
+    return n;
+}
+
+[[nodiscard]] size_t count_resource_query(
+    FunctionDefinition *def, ResourceQueryOp op) noexcept {
+    size_t n = 0u;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (inst->isa<ResourceQueryInst>() &&
+            static_cast<ResourceQueryInst *>(inst)->op() == op) {
+            ++n;
+        }
+    });
+    return n;
+}
+
+[[nodiscard]] size_t count_resource_write(
+    FunctionDefinition *def, ResourceWriteOp op) noexcept {
+    size_t n = 0u;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (inst->isa<ResourceWriteInst>() &&
+            static_cast<ResourceWriteInst *>(inst)->op() == op) {
+            ++n;
+        }
+    });
+    return n;
+}
+
+[[nodiscard]] PhiInst *first_phi(BasicBlock *block) noexcept {
+    for (auto *inst : block->instructions()) {
+        if (inst->isa<PhiInst>()) {
+            return static_cast<PhiInst *>(inst);
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] Value *incoming_value_for(
+    PhiInst *phi, BasicBlock *block) noexcept {
+    for (size_t i = 0u; i < phi->incoming_count(); ++i) {
+        auto incoming = phi->incoming(i);
+        if (incoming.block == block) { return incoming.value; }
+    }
+    return nullptr;
+}
+
+void expect_verified(Module &m) noexcept {
+    auto verification = xir_verify_module(&m);
+    expect(verification.succeeded())
+        << (verification.errors.empty() ?
+                "XIR verification failed" :
+                verification.errors.front().message.c_str());
+}
+
+void expect_idempotent(Function *function) noexcept {
+    auto second = simplify_cfg_pass_run_on_function(function);
+    expect(!second.changed())
+        << "simplify_cfg must reach a fixed point in one invocation";
+}
+
+void expect_restructure_compatible(Module &m, Function *function) noexcept {
+    auto *def = function->definition();
+    if (count_phi_insts(def) != 0u) {
+        (void)reg2mem_pass_run_on_function(function);
+        expect_verified(m);
+    }
+    auto info = restructure_cfg_pass_run_on_function(function);
+    expect(info.succeeded());
+    expect(info.irreducible_region_count == 0u);
+    expect(info.unstructured_branch_count == 0u);
+    expect(info.invalid_construct_count == 0u);
+    expect(info.iteration_limit_count == 0u);
 }
 
 }// namespace
@@ -720,6 +857,1043 @@ void reg_simplify_cfg() {
         static_cast<void>(info);
         expect(body->is_terminated() && body->terminator()->isa<IndexedBranchInst>());
         expect(xir_verify_module(&m).succeeded());
+    };
+
+    "fold_cond_br_to_common_successor"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *target = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *value = int_constant(m, 41);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        builder.cond_br(cond, target, target);
+        builder.set_insertion_point(target);
+        auto *phi = builder.phi(Type::of<int>());
+        phi->add_incoming(value, body);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.folded_common_successor_count == 1u);
+        expect(info.folded_constant_cond_br_count == 0u);
+        expect(body->terminator()->isa<BranchInst>());
+        expect(static_cast<BranchInst *>(body->terminator())
+                   ->target_block() == target);
+        expect(phi->incoming_count() == 1u);
+        expect(phi->incoming(0u).block == body);
+        expect(phi->incoming(0u).value == value);
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "fold_indexed_branch_all_default_to_branch"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *target = def->create_basic_block();
+        auto *selector = k->create_value_argument(Type::of<uint32_t>());
+        auto *value = int_constant(m, 17);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *branch = builder.indexed_branch(selector);
+        branch->set_default_block(target);
+        branch->add_case(0u, target);
+        branch->add_case(3u, target);
+        branch->add_case(9u, target);
+        builder.set_insertion_point(target);
+        auto *phi = builder.phi(Type::of<int>());
+        phi->add_incoming(value, body);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.folded_common_successor_count == 1u);
+        expect(body->terminator()->isa<BranchInst>());
+        expect(static_cast<BranchInst *>(body->terminator())
+                   ->target_block() == target);
+        expect(phi->incoming_count() == 1u);
+        expect(phi->incoming(0u).value == value);
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "prune_redundant_indexed_branch_case_equal_to_default"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *default_block = def->create_basic_block();
+        auto *case6_block = def->create_basic_block();
+        auto *case7_block = def->create_basic_block();
+        auto *done = def->create_basic_block();
+        auto *selector = k->create_value_argument(Type::of<uint32_t>());
+        auto *x = k->create_value_argument(Type::of<int>());
+        auto *one = int_constant(m, 1);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *branch = builder.indexed_branch(selector);
+        branch->set_default_block(default_block);
+        branch->add_case(5u, default_block);
+        branch->add_case(6u, case6_block);
+        branch->add_case(7u, case7_block);
+        builder.set_insertion_point(default_block);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {x, one}));
+        builder.br(done);
+        builder.set_insertion_point(case6_block);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_SUB, {x, one}));
+        builder.br(done);
+        builder.set_insertion_point(case7_block);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_BIT_XOR, {x, one}));
+        builder.br(done);
+        builder.set_insertion_point(done);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.folded_common_successor_count == 1u);
+        expect(body->terminator()->isa<IndexedBranchInst>());
+        auto *remaining =
+            static_cast<IndexedBranchInst *>(body->terminator());
+        expect(remaining->case_count() == 2u);
+        expect(remaining->case_value(0u) == 6u);
+        expect(remaining->case_value(1u) == 7u);
+        expect(remaining->case_block(0u) == case6_block);
+        expect(remaining->case_block(1u) == case7_block);
+        expect(remaining->default_block() == default_block);
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "thread_same_cond_branch_true_arm"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *b = def->create_basic_block();
+        auto *t = def->create_basic_block();
+        auto *f = def->create_basic_block();
+        auto *other = def->create_basic_block();
+        auto *done = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *x = k->create_value_argument(Type::of<int>());
+        auto *v = int_constant(m, 4);
+        auto *one = int_constant(m, 1);
+        auto *two = int_constant(m, 2);
+        auto *three = int_constant(m, 3);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        builder.cond_br(cond, b, other);
+        builder.set_insertion_point(b);
+        builder.cond_br(cond, t, f);
+        builder.set_insertion_point(t);
+        auto *phi = builder.phi(Type::of<int>());
+        phi->add_incoming(v, b);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {x, one}));
+        builder.br(done);
+        builder.set_insertion_point(f);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_MUL, {x, two}));
+        builder.br(done);
+        builder.set_insertion_point(other);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_BIT_XOR, {x, three}));
+        builder.br(done);
+        builder.set_insertion_point(done);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.threaded_same_cond_branch_count >= 1u);
+        auto *entry_branch =
+            static_cast<ConditionalBranchInst *>(body->terminator());
+        expect(entry_branch->true_block() == t);
+        expect(entry_branch->false_block() == other);
+        expect(phi->incoming_count() == 1u);
+        expect(phi->incoming(0u).block == body);
+        expect(phi->incoming(0u).value == v);
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "thread_same_cond_branch_negated_condition"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *b = def->create_basic_block();
+        auto *t = def->create_basic_block();
+        auto *f = def->create_basic_block();
+        auto *other = def->create_basic_block();
+        auto *done = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *x = k->create_value_argument(Type::of<int>());
+        auto *one = int_constant(m, 1);
+        auto *two = int_constant(m, 2);
+        auto *three = int_constant(m, 3);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        builder.cond_br(cond, b, other);
+        builder.set_insertion_point(b);
+        auto *not_cond = builder.call(
+            Type::of<bool>(), ArithmeticOp::UNARY_BIT_NOT, {cond});
+        builder.cond_br(not_cond, t, f);
+        builder.set_insertion_point(t);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {x, one}));
+        builder.br(done);
+        builder.set_insertion_point(f);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_MUL, {x, two}));
+        builder.br(done);
+        builder.set_insertion_point(other);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_BIT_XOR, {x, three}));
+        builder.br(done);
+        builder.set_insertion_point(done);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.threaded_same_cond_branch_count >= 1u);
+        auto *entry_branch =
+            static_cast<ConditionalBranchInst *>(body->terminator());
+        // When cond is true on the entry true arm, !cond is false, so the
+        // trivial branch's false target is known.
+        expect(entry_branch->true_block() == f);
+        expect(entry_branch->false_block() == other);
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "thread_same_cond_branch_rejects_loop_header"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *header = def->create_basic_block();
+        auto *t = def->create_basic_block();
+        auto *exit = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *x = k->create_value_argument(Type::of<int>());
+        auto *one = int_constant(m, 1);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        builder.cond_br(cond, header, exit);
+        builder.set_insertion_point(header);
+        builder.cond_br(cond, t, header);
+        builder.set_insertion_point(t);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {x, one}));
+        builder.br(exit);
+        builder.set_insertion_point(exit);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.threaded_same_cond_branch_count == 0u);
+        expect(static_cast<ConditionalBranchInst *>(body->terminator())
+                   ->true_block() == header);
+        expect_verified(m);
+        expect_idempotent(k);
+    };
+
+    "hoist_common_head_instruction_diamond"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *t = def->create_basic_block();
+        auto *f = def->create_basic_block();
+        auto *exit = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *x = k->create_value_argument(Type::of<int>());
+        auto *one = int_constant(m, 1);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        builder.cond_br(cond, t, f);
+        builder.set_insertion_point(t);
+        auto *add_t = builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {x, one});
+        builder.br(exit);
+        builder.set_insertion_point(f);
+        auto *add_f = builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {x, one});
+        builder.br(exit);
+        builder.set_insertion_point(exit);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.hoisted_common_inst_count == 1u);
+        expect(count_arithmetic(def, ArithmeticOp::BINARY_ADD) == 1u);
+        auto adds = collect_arithmetic(def, ArithmeticOp::BINARY_ADD);
+        expect(adds.size() == 1u);
+        if (adds.size() == 1u) {
+            expect(adds[0u]->parent_block() == body);
+            expect(adds[0u]->operand_count() == 2u);
+            expect(adds[0u]->operand(0u) == x);
+            expect(adds[0u]->operand(1u) == one);
+        }
+        static_cast<void>(add_t);
+        static_cast<void>(add_f);
+        expect(body->terminator()->isa<ConditionalBranchInst>() ||
+               body->terminator()->isa<ReturnInst>());
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "hoist_rejects_convergent_and_unsafe_instructions"_test = [] {
+        {
+            // SYNCHRONIZE_BLOCK is convergent and must stay in both arms.
+            Module m;
+            BasicBlock *body;
+            auto *k = make_kernel_with_body(m, body);
+            auto *def = k->definition();
+            auto *t = def->create_basic_block();
+            auto *f = def->create_basic_block();
+            auto *cond = k->create_value_argument(Type::of<bool>());
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            builder.cond_br(cond, t, f);
+            builder.set_insertion_point(t);
+            static_cast<void>(builder.synchronize_block());
+            builder.return_void();
+            builder.set_insertion_point(f);
+            static_cast<void>(builder.synchronize_block());
+            builder.return_void();
+            expect_verified(m);
+            auto info = simplify_cfg_pass_run_on_function(k);
+            expect(info.hoisted_common_inst_count == 0u);
+            expect(count_thread_group(
+                       def, ThreadGroupOp::SYNCHRONIZE_BLOCK) == 2u);
+            expect_verified(m);
+            expect_idempotent(k);
+        }
+        {
+            // WARP_ACTIVE_SUM is a wave collective and must not be hoisted.
+            Module m;
+            BasicBlock *body;
+            auto *k = make_kernel_with_body(m, body);
+            auto *def = k->definition();
+            auto *t = def->create_basic_block();
+            auto *f = def->create_basic_block();
+            auto *cond = k->create_value_argument(Type::of<bool>());
+            auto *x = k->create_value_argument(Type::of<int>());
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            builder.cond_br(cond, t, f);
+            builder.set_insertion_point(t);
+            static_cast<void>(builder.call(
+                Type::of<int>(), ThreadGroupOp::WARP_ACTIVE_SUM, {x}));
+            builder.return_void();
+            builder.set_insertion_point(f);
+            static_cast<void>(builder.call(
+                Type::of<int>(), ThreadGroupOp::WARP_ACTIVE_SUM, {x}));
+            builder.return_void();
+            expect_verified(m);
+            auto info = simplify_cfg_pass_run_on_function(k);
+            expect(info.hoisted_common_inst_count == 0u);
+            expect(count_thread_group(
+                       def, ThreadGroupOp::WARP_ACTIVE_SUM) == 2u);
+            expect_verified(m);
+            expect_idempotent(k);
+        }
+        {
+            // Implicit-LOD texture sampling is derivative-dependent and must
+            // not be hoisted out of divergent arms.
+            Module m;
+            BasicBlock *body;
+            auto *k = make_kernel_with_body(m, body);
+            auto *def = k->definition();
+            auto *t = def->create_basic_block();
+            auto *f = def->create_basic_block();
+            auto *cond = k->create_value_argument(Type::of<bool>());
+            auto *texture = k->create_resource_argument(
+                Type::texture(Type::of<float>(), 2u));
+            auto *uv = m.create_constant_zero(Type::of<float2>());
+            auto *selector = m.create_constant_zero(Type::of<uint32_t>());
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            builder.cond_br(cond, t, f);
+            builder.set_insertion_point(t);
+            static_cast<void>(builder.call(
+                Type::of<float4>(), ResourceQueryOp::TEXTURE2D_SAMPLE,
+                {texture, uv, selector, selector}));
+            builder.return_void();
+            builder.set_insertion_point(f);
+            static_cast<void>(builder.call(
+                Type::of<float4>(), ResourceQueryOp::TEXTURE2D_SAMPLE,
+                {texture, uv, selector, selector}));
+            builder.return_void();
+            expect_verified(m);
+            auto info = simplify_cfg_pass_run_on_function(k);
+            expect(info.hoisted_common_inst_count == 0u);
+            expect(count_resource_query(
+                       def, ResourceQueryOp::TEXTURE2D_SAMPLE) == 2u);
+            expect_verified(m);
+            expect_idempotent(k);
+        }
+        {
+            // Integer division is not safe to speculate.
+            Module m;
+            BasicBlock *body;
+            auto *k = make_kernel_with_body(m, body);
+            auto *def = k->definition();
+            auto *t = def->create_basic_block();
+            auto *f = def->create_basic_block();
+            auto *cond = k->create_value_argument(Type::of<bool>());
+            auto *x = k->create_value_argument(Type::of<int>());
+            auto *y = k->create_value_argument(Type::of<int>());
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            builder.cond_br(cond, t, f);
+            builder.set_insertion_point(t);
+            static_cast<void>(builder.call(
+                Type::of<int>(), ArithmeticOp::BINARY_DIV, {x, y}));
+            builder.return_void();
+            builder.set_insertion_point(f);
+            static_cast<void>(builder.call(
+                Type::of<int>(), ArithmeticOp::BINARY_DIV, {x, y}));
+            builder.return_void();
+            expect_verified(m);
+            auto info = simplify_cfg_pass_run_on_function(k);
+            expect(info.hoisted_common_inst_count == 0u);
+            expect(count_arithmetic(def, ArithmeticOp::BINARY_DIV) == 2u);
+            expect_verified(m);
+            expect_idempotent(k);
+        }
+    };
+
+    "sink_common_tail_pure_instruction_zero_diff"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *t = def->create_basic_block();
+        auto *f = def->create_basic_block();
+        auto *merge = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *x = k->create_value_argument(Type::of<int>());
+        auto *one = int_constant(m, 1);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *slot = builder.alloca_local(Type::of<int>());
+        builder.cond_br(cond, t, f);
+        builder.set_insertion_point(t);
+        static_cast<void>(builder.load(Type::of<int>(), slot));
+        auto *add_t = builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {x, one});
+        builder.br(merge);
+        builder.set_insertion_point(f);
+        static_cast<void>(builder.load(Type::of<int>(), slot));
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {x, one}));
+        builder.br(merge);
+        builder.set_insertion_point(merge);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.sunk_common_inst_count == 1u);
+        expect(info.hoisted_common_inst_count == 0u);
+        expect(count_arithmetic(def, ArithmeticOp::BINARY_ADD) == 1u);
+        auto adds = collect_arithmetic(def, ArithmeticOp::BINARY_ADD);
+        expect(adds.size() == 1u);
+        if (adds.size() == 1u) {
+            expect(adds[0u]->parent_block() == merge);
+            expect(adds[0u]->operand(0u) == x);
+            expect(adds[0u]->operand(1u) == one);
+        }
+        static_cast<void>(add_t);
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "sink_common_tail_pure_instruction_with_differing_operand_creates_phi"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *t = def->create_basic_block();
+        auto *f = def->create_basic_block();
+        auto *merge = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *x = k->create_value_argument(Type::of<int>());
+        auto *one = int_constant(m, 1);
+        auto *two = int_constant(m, 2);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *slot = builder.alloca_local(Type::of<int>());
+        builder.cond_br(cond, t, f);
+        builder.set_insertion_point(t);
+        static_cast<void>(builder.load(Type::of<int>(), slot));
+        auto *add_t = builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {x, one});
+        builder.br(merge);
+        builder.set_insertion_point(f);
+        static_cast<void>(builder.load(Type::of<int>(), slot));
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {x, two}));
+        builder.br(merge);
+        builder.set_insertion_point(merge);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.sunk_common_inst_count == 1u);
+        expect(count_arithmetic(def, ArithmeticOp::BINARY_ADD) == 1u);
+        auto adds = collect_arithmetic(def, ArithmeticOp::BINARY_ADD);
+        expect(adds.size() == 1u);
+        auto *phi = first_phi(merge);
+        expect(phi != nullptr);
+        if (!adds.empty()) {
+            expect(adds[0u]->parent_block() == merge);
+            expect(adds[0u]->operand_count() == 2u);
+            expect(adds[0u]->operand(0u) == x);
+            expect(adds[0u]->operand(1u) == phi);
+        }
+        if (phi != nullptr) {
+            expect(phi->incoming_count() == 2u);
+            expect(incoming_value_for(phi, t) == one);
+            expect(incoming_value_for(phi, f) == two);
+        }
+        static_cast<void>(add_t);
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "sink_common_tail_store_with_differing_value_creates_phi"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *t = def->create_basic_block();
+        auto *f = def->create_basic_block();
+        auto *merge = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *out = k->create_reference_argument(Type::of<int>());
+        auto *one = int_constant(m, 1);
+        auto *two = int_constant(m, 2);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *slot = builder.alloca_local(Type::of<int>());
+        builder.cond_br(cond, t, f);
+        builder.set_insertion_point(t);
+        static_cast<void>(builder.load(Type::of<int>(), slot));
+        static_cast<void>(builder.store(out, one));
+        builder.br(merge);
+        builder.set_insertion_point(f);
+        static_cast<void>(builder.load(Type::of<int>(), slot));
+        static_cast<void>(builder.store(out, two));
+        builder.br(merge);
+        builder.set_insertion_point(merge);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.sunk_common_inst_count == 1u);
+        expect(count_stores(def) == 1u);
+        expect(count_stores(def, merge) == 1u);
+        StoreInst *sunk_store = nullptr;
+        for (auto *inst : merge->instructions()) {
+            if (inst->isa<StoreInst>()) {
+                sunk_store = static_cast<StoreInst *>(inst);
+                break;
+            }
+        }
+        expect(sunk_store != nullptr);
+        auto *phi = first_phi(merge);
+        expect(phi != nullptr);
+        if (sunk_store != nullptr && phi != nullptr) {
+            expect(sunk_store->variable() == out);
+            expect(sunk_store->value() == phi);
+            expect(phi->incoming_count() == 2u);
+            expect(incoming_value_for(phi, t) == one);
+            expect(incoming_value_for(phi, f) == two);
+        }
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "sink_rejects_convergent_and_volatile_instructions"_test = [] {
+        {
+            Module m;
+            BasicBlock *body;
+            auto *k = make_kernel_with_body(m, body);
+            auto *def = k->definition();
+            auto *t = def->create_basic_block();
+            auto *f = def->create_basic_block();
+            auto *merge = def->create_basic_block();
+            auto *cond = k->create_value_argument(Type::of<bool>());
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            builder.cond_br(cond, t, f);
+            builder.set_insertion_point(t);
+            static_cast<void>(builder.synchronize_block());
+            builder.br(merge);
+            builder.set_insertion_point(f);
+            static_cast<void>(builder.synchronize_block());
+            builder.br(merge);
+            builder.set_insertion_point(merge);
+            builder.return_void();
+            expect_verified(m);
+            auto info = simplify_cfg_pass_run_on_function(k);
+            expect(info.sunk_common_inst_count == 0u);
+            expect(info.hoisted_common_inst_count == 0u);
+            expect(count_thread_group(
+                       def, ThreadGroupOp::SYNCHRONIZE_BLOCK) == 2u);
+            expect_verified(m);
+            expect_idempotent(k);
+        }
+        {
+            Module m;
+            BasicBlock *body;
+            auto *k = make_kernel_with_body(m, body);
+            auto *def = k->definition();
+            auto *t = def->create_basic_block();
+            auto *f = def->create_basic_block();
+            auto *merge = def->create_basic_block();
+            auto *cond = k->create_value_argument(Type::of<bool>());
+            auto *x = k->create_value_argument(Type::of<int>());
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            builder.cond_br(cond, t, f);
+            builder.set_insertion_point(t);
+            static_cast<void>(builder.call(
+                Type::of<int>(), ThreadGroupOp::WARP_ACTIVE_SUM, {x}));
+            builder.br(merge);
+            builder.set_insertion_point(f);
+            static_cast<void>(builder.call(
+                Type::of<int>(), ThreadGroupOp::WARP_ACTIVE_SUM, {x}));
+            builder.br(merge);
+            builder.set_insertion_point(merge);
+            builder.return_void();
+            expect_verified(m);
+            auto info = simplify_cfg_pass_run_on_function(k);
+            expect(info.sunk_common_inst_count == 0u);
+            expect(info.hoisted_common_inst_count == 0u);
+            expect(count_thread_group(
+                       def, ThreadGroupOp::WARP_ACTIVE_SUM) == 2u);
+            expect_verified(m);
+            expect_idempotent(k);
+        }
+        {
+            Module m;
+            BasicBlock *body;
+            auto *k = make_kernel_with_body(m, body);
+            auto *def = k->definition();
+            auto *t = def->create_basic_block();
+            auto *f = def->create_basic_block();
+            auto *merge = def->create_basic_block();
+            auto *cond = k->create_value_argument(Type::of<bool>());
+            auto *buffer = k->create_resource_argument(
+                Type::buffer(Type::of<int>()));
+            auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+            auto *one = int_constant(m, 1);
+            auto *two = int_constant(m, 2);
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            builder.cond_br(cond, t, f);
+            builder.set_insertion_point(t);
+            static_cast<void>(builder.call(
+                ResourceWriteOp::BUFFER_VOLATILE_WRITE,
+                {buffer, zero, one}));
+            builder.br(merge);
+            builder.set_insertion_point(f);
+            static_cast<void>(builder.call(
+                ResourceWriteOp::BUFFER_VOLATILE_WRITE,
+                {buffer, zero, two}));
+            builder.br(merge);
+            builder.set_insertion_point(merge);
+            builder.return_void();
+            expect_verified(m);
+            auto info = simplify_cfg_pass_run_on_function(k);
+            expect(info.sunk_common_inst_count == 0u);
+            expect(info.hoisted_common_inst_count == 0u);
+            expect(count_resource_write(
+                       def, ResourceWriteOp::BUFFER_VOLATILE_WRITE) == 2u);
+            expect_verified(m);
+            expect_idempotent(k);
+        }
+    };
+
+    "simplify_one_case_indexed_branch_to_cond_branch"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *true_block = def->create_basic_block();
+        auto *false_block = def->create_basic_block();
+        auto *exit = def->create_basic_block();
+        auto *selector = k->create_value_argument(Type::of<uint32_t>());
+        auto *x = k->create_value_argument(Type::of<int>());
+        auto *one = int_constant(m, 1);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *indexed = builder.indexed_branch(selector);
+        indexed->set_default_block(false_block);
+        indexed->add_case(5u, true_block);
+        indexed->add_comment("single-case switch");
+        builder.set_insertion_point(true_block);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_ADD, {x, one}));
+        builder.br(exit);
+        builder.set_insertion_point(false_block);
+        static_cast<void>(builder.call(
+            Type::of<int>(), ArithmeticOp::BINARY_SUB, {x, one}));
+        builder.br(exit);
+        builder.set_insertion_point(exit);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.simplified_switch_to_branch_or_select_count == 1u);
+        expect(body->terminator()->isa<ConditionalBranchInst>());
+        auto *branch =
+            static_cast<ConditionalBranchInst *>(body->terminator());
+        expect(branch->true_block() == true_block);
+        expect(branch->false_block() == false_block);
+        auto *condition = branch->condition();
+        expect(condition != nullptr && condition->isa<ArithmeticInst>());
+        if (condition != nullptr && condition->isa<ArithmeticInst>()) {
+            auto *equal = static_cast<ArithmeticInst *>(condition);
+            expect(equal->op() == ArithmeticOp::BINARY_EQUAL);
+            expect(equal->operand_count() == 2u);
+            expect(equal->operand(0u) == selector);
+            expect(equal->operand(1u)->isa<Constant>());
+            auto *constant =
+                static_cast<Constant *>(equal->operand(1u));
+            expect(constant->type() == selector->type());
+            expect(constant->as<uint32_t>() == 5u);
+        }
+        expect(!branch->metadata_list().empty())
+            << "terminator metadata must be cloned onto the replacement";
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "simplify_two_case_empty_arm_indexed_branch_to_select_chain"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *b0 = def->create_basic_block();
+        auto *b1 = def->create_basic_block();
+        auto *bd = def->create_basic_block();
+        auto *merge = def->create_basic_block();
+        auto *selector = k->create_value_argument(Type::of<uint32_t>());
+        auto *v0 = int_constant(m, 1);
+        auto *v1 = int_constant(m, 2);
+        auto *vd = int_constant(m, 3);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *indexed = builder.indexed_branch(selector);
+        indexed->set_default_block(bd);
+        indexed->add_case(10u, b0);
+        indexed->add_case(20u, b1);
+        builder.set_insertion_point(b0);
+        builder.br(merge);
+        builder.set_insertion_point(b1);
+        builder.br(merge);
+        builder.set_insertion_point(bd);
+        builder.br(merge);
+        builder.set_insertion_point(merge);
+        auto *phi = builder.phi(Type::of<int>());
+        phi->add_incoming(v0, b0);
+        phi->add_incoming(v1, b1);
+        phi->add_incoming(vd, bd);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.simplified_switch_to_branch_or_select_count == 1u);
+        expect(info.folded_empty_diamond_to_select_count == 0u);
+        expect(count_phi_insts(def) == 0u);
+        auto selects =
+            collect_arithmetic(def, ArithmeticOp::SELECT);
+        auto equals =
+            collect_arithmetic(def, ArithmeticOp::BINARY_EQUAL);
+        expect(selects.size() == 2u);
+        expect(equals.size() == 2u);
+        if (selects.size() == 2u && equals.size() == 2u) {
+            auto *inner = selects[0u];
+            auto *outer = selects[1u];
+            // inner = SELECT(vd, v1, idx == 20)
+            expect(inner->operand_count() == 3u);
+            expect(inner->operand(0u) == vd);
+            expect(inner->operand(1u) == v1);
+            expect(inner->operand(2u) == equals[1u]);
+            // outer = SELECT(inner, v0, idx == 10)
+            expect(outer->operand_count() == 3u);
+            expect(outer->operand(0u) == inner);
+            expect(outer->operand(1u) == v0);
+            expect(outer->operand(2u) == equals[0u]);
+            auto *eq0_constant = static_cast<Constant *>(
+                equals[0u]->operand(1u));
+            auto *eq1_constant = static_cast<Constant *>(
+                equals[1u]->operand(1u));
+            expect(eq0_constant->as<uint32_t>() == 10u);
+            expect(eq1_constant->as<uint32_t>() == 20u);
+        }
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "fold_empty_diamond_to_select_keeps_other_predecessor"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *header = def->create_basic_block();
+        auto *t = def->create_basic_block();
+        auto *f = def->create_basic_block();
+        auto *other = def->create_basic_block();
+        auto *merge = def->create_basic_block();
+        auto *select_cond = k->create_value_argument(Type::of<bool>());
+        auto *arm_cond = k->create_value_argument(Type::of<bool>());
+        auto *v_t = int_constant(m, 1);
+        auto *v_f = int_constant(m, 2);
+        auto *v_o = int_constant(m, 3);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        builder.cond_br(select_cond, header, other);
+        builder.set_insertion_point(header);
+        builder.cond_br(arm_cond, t, f);
+        builder.set_insertion_point(t);
+        builder.br(merge);
+        builder.set_insertion_point(f);
+        builder.br(merge);
+        builder.set_insertion_point(other);
+        builder.br(merge);
+        builder.set_insertion_point(merge);
+        auto *phi = builder.phi(Type::of<int>());
+        phi->add_incoming(v_t, t);
+        phi->add_incoming(v_f, f);
+        phi->add_incoming(v_o, other);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.folded_empty_diamond_to_select_count == 1u);
+        expect(header->terminator()->isa<BranchInst>());
+        expect(static_cast<BranchInst *>(header->terminator())
+                   ->target_block() == merge);
+        auto selects =
+            collect_arithmetic(def, ArithmeticOp::SELECT);
+        expect(selects.size() == 1u);
+        Value *select_value = selects.empty() ? nullptr : selects[0u];
+        if (!selects.empty()) {
+            expect(selects[0u]->parent_block() == header);
+            expect(selects[0u]->operand_count() == 3u);
+            // SELECT(false_val, true_val, cond)
+            expect(selects[0u]->operand(0u) == v_f);
+            expect(selects[0u]->operand(1u) == v_t);
+            expect(selects[0u]->operand(2u) == arm_cond);
+        }
+        expect(phi->incoming_count() == 2u);
+        expect(incoming_value_for(phi, header) == select_value);
+        expect(incoming_value_for(phi, other) == v_o);
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "fold_empty_diamond_single_predecessors_remove_phi"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *t = def->create_basic_block();
+        auto *f = def->create_basic_block();
+        auto *merge = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *v_t = int_constant(m, 1);
+        auto *v_f = int_constant(m, 2);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        builder.cond_br(cond, t, f);
+        builder.set_insertion_point(t);
+        builder.br(merge);
+        builder.set_insertion_point(f);
+        builder.br(merge);
+        builder.set_insertion_point(merge);
+        auto *phi = builder.phi(Type::of<int>());
+        phi->add_incoming(v_t, t);
+        phi->add_incoming(v_f, f);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.folded_empty_diamond_to_select_count == 1u);
+        expect(count_phi_insts(def) == 0u);
+        auto selects =
+            collect_arithmetic(def, ArithmeticOp::SELECT);
+        expect(selects.size() == 1u);
+        if (!selects.empty()) {
+            expect(selects[0u]->parent_block() == body);
+            expect(selects[0u]->operand_count() == 3u);
+            expect(selects[0u]->operand(0u) == v_f);
+            expect(selects[0u]->operand(1u) == v_t);
+            expect(selects[0u]->operand(2u) == cond);
+        }
+        expect(body->terminator()->isa<ReturnInst>());
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "fold_empty_triangle_to_select_direct_arm"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *header = def->create_basic_block();
+        auto *t = def->create_basic_block();
+        auto *other = def->create_basic_block();
+        auto *merge = def->create_basic_block();
+        auto *select_cond = k->create_value_argument(Type::of<bool>());
+        auto *arm_cond = k->create_value_argument(Type::of<bool>());
+        auto *v_t = int_constant(m, 1);
+        auto *v_h = int_constant(m, 2);
+        auto *v_o = int_constant(m, 3);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        builder.cond_br(select_cond, header, other);
+        builder.set_insertion_point(header);
+        // True arm is an empty block jumping to merge; false arm jumps directly.
+        builder.cond_br(arm_cond, t, merge);
+        builder.set_insertion_point(t);
+        builder.br(merge);
+        builder.set_insertion_point(other);
+        builder.br(merge);
+        builder.set_insertion_point(merge);
+        auto *phi = builder.phi(Type::of<int>());
+        phi->add_incoming(v_t, t);
+        phi->add_incoming(v_h, header);
+        phi->add_incoming(v_o, other);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.folded_empty_diamond_to_select_count == 1u);
+        expect(header->terminator()->isa<BranchInst>());
+        expect(static_cast<BranchInst *>(header->terminator())
+                   ->target_block() == merge);
+        auto selects =
+            collect_arithmetic(def, ArithmeticOp::SELECT);
+        expect(selects.size() == 1u);
+        Value *select_value = selects.empty() ? nullptr : selects[0u];
+        if (!selects.empty()) {
+            expect(selects[0u]->parent_block() == header);
+            // cond true -> t -> merge gives v_t; cond false -> direct gives v_h.
+            expect(selects[0u]->operand(0u) == v_h);
+            expect(selects[0u]->operand(1u) == v_t);
+            expect(selects[0u]->operand(2u) == arm_cond);
+        }
+        expect(phi->incoming_count() == 2u);
+        expect(incoming_value_for(phi, header) == select_value);
+        expect(incoming_value_for(phi, other) == v_o);
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "fold_empty_triangle_single_predecessors_remove_phi"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *t = def->create_basic_block();
+        auto *merge = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *v_t = int_constant(m, 1);
+        auto *v_h = int_constant(m, 2);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        builder.cond_br(cond, t, merge);
+        builder.set_insertion_point(t);
+        builder.br(merge);
+        builder.set_insertion_point(merge);
+        auto *phi = builder.phi(Type::of<int>());
+        phi->add_incoming(v_t, t);
+        phi->add_incoming(v_h, body);
+        builder.return_void();
+        expect_verified(m);
+
+        auto info = simplify_cfg_pass_run_on_function(k);
+        expect(info.folded_empty_diamond_to_select_count == 1u);
+        expect(count_phi_insts(def) == 0u);
+        auto selects =
+            collect_arithmetic(def, ArithmeticOp::SELECT);
+        expect(selects.size() == 1u);
+        if (!selects.empty()) {
+            expect(selects[0u]->parent_block() == body);
+            expect(selects[0u]->operand_count() == 3u);
+            expect(selects[0u]->operand(0u) == v_h);
+            expect(selects[0u]->operand(1u) == v_t);
+            expect(selects[0u]->operand(2u) == cond);
+        }
+        expect(body->terminator()->isa<ReturnInst>());
+        expect_verified(m);
+        expect_idempotent(k);
+        expect_restructure_compatible(m, k);
+    };
+
+    "simplify_cfg_report_publishes_new_counters_when_changed"_test = [] {
+        Module m;
+        BasicBlock *body;
+        auto *k = make_kernel_with_body(m, body);
+        auto *def = k->definition();
+        auto *target = def->create_basic_block();
+        auto *cond = k->create_value_argument(Type::of<bool>());
+        auto *value = int_constant(m, 9);
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        builder.cond_br(cond, target, target);
+        builder.set_insertion_point(target);
+        auto *phi = builder.phi(Type::of<int>());
+        phi->add_incoming(value, body);
+        builder.return_void();
+        expect_verified(m);
+
+        PassReport report;
+        auto info = simplify_cfg_pass_run_on_module(&m, &report);
+        expect(info.folded_common_successor_count == 1u);
+        auto found = false;
+        for (auto &&entry : report.entries()) {
+            if (entry.key == "folded_common_successor") {
+                found = true;
+                expect(entry.value == 1u);
+            }
+        }
+        expect(found);
+        // Seven legacy keys plus the one non-zero enhancement counter.
+        expect(report.entries().size() == 8u);
+
+        // The null-module legacy schema remains at seven entries.
+        PassReport null_report;
+        auto null_info = simplify_cfg_pass_run_on_module(nullptr, &null_report);
+        expect(!null_info.changed());
+        expect(null_report.entries().size() == 7u);
     };
 }
 

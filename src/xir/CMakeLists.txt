@@ -158,6 +158,9 @@ set(LUISA_COMPUTE_XIR_SOURCES
         passes/lower_break_continue.cpp
         passes/destructure_cfg.cpp
         passes/div_rem_pairs.cpp
+        passes/break_critical_edges.cpp
+        passes/adce.cpp
+        passes/jump_threading.cpp
         passes/simplify_cfg.cpp
         passes/simplify_libcalls.cpp
         passes/restructure_cfg.cpp

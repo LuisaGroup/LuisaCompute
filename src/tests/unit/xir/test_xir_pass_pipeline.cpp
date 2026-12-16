@@ -386,6 +386,8 @@ int main() {
         expect(has_leaf(stats, "slp-vectorization"));
         expect(has_leaf(stats, "licm"));
         expect(has_leaf(stats, "early-cse"));
+        expect(has_leaf(stats, "adce"));
+        expect(!has_leaf(stats, "jump-threading"));
     };
 
     "factory_ssa_optimization_respects_options"_test = [] {
@@ -402,10 +404,19 @@ int main() {
         expect(has_leaf(stats, "cvp"));
         expect(has_leaf(stats, "reassociate"));
         expect(has_leaf(stats, "select-factor"));
+        expect(!has_leaf(stats, "jump-threading"));
         expect(!has_leaf(stats, "loop-rotation"));
         expect(!has_leaf(stats, "if-conversion"));
         expect(!has_leaf(stats, "slp-vectorization"));
         expect(!has_leaf(stats, "fuse-consecutive-buffer-reads"));
+
+        auto threaded = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false,
+             .enable_jump_threading = true});
+        auto threaded_stats = threaded.run(&m);
+        expect(threaded_stats.succeeded());
+        expect(has_leaf(threaded_stats, "jump-threading"));
+        expect(has_leaf(threaded_stats, "adce"));
 
         auto downstream = create_ssa_optimization_pipeline(
             {.enable_fast_math = true,
