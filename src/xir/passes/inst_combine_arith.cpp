@@ -1,6 +1,7 @@
 #include <luisa/ast/type_registry.h>
 #include <luisa/core/stl/algorithm.h>
 #include <luisa/xir/passes/inst_combine.h>
+#include <luisa/xir/passes/demanded_bits.h>
 
 #include "helpers.h"
 #include "inst_combine_internal.h"
@@ -1382,6 +1383,15 @@ bool is_proven_nonnegative(const Value *value, uint32_t depth) noexcept {
     }
     auto *type = value->type();
     if (!is_signed_int_arith_type(type)) { return false; }
+    // The bounded KnownBits query subsumes the structural cases below and also
+    // proves non-negativity for bitwise/shift/cast results, count operations
+    // (CLZ/CTZ/POPCOUNT), and narrow/widen chains.
+    if (depth == 0u) {
+        auto known = compute_known_bits(value, 8u);
+        if (known.bit_width == int_element_bits(type) && known.is_non_negative()) {
+            return true;
+        }
+    }
     if (value->isa<Constant>()) {
         return int_constant_all_nonnegative(value);
     }

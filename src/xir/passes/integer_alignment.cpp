@@ -1,4 +1,5 @@
 #include <luisa/xir/passes/integer_alignment.h>
+#include <luisa/xir/passes/demanded_bits.h>
 
 #include <algorithm>
 #include <bit>
@@ -230,7 +231,30 @@ size_t integer_value_guaranteed_alignment(
     const Value *value, size_t maximum_alignment) noexcept {
     maximum_alignment = std::bit_floor(maximum_alignment);
     if (maximum_alignment == 0u) { maximum_alignment = 1u; }
-    return IntegerAlignmentAnalysis{maximum_alignment}.analyze(value);
+    auto alignment = IntegerAlignmentAnalysis{maximum_alignment}.analyze(value);
+    if (value == nullptr || value->type() == nullptr ||
+        !(value->type()->is_int() || value->type()->is_uint())) {
+        return alignment;
+    }
+    // KnownBits trailing zeros strengthen the alignment proof for values such
+    // as `(x | 1) + (x | 1)` where the carry chain forces low result bits to
+    // zero even though the modular transfer rules alone only prove 1.
+    auto known = compute_known_bits(value);
+    if (known.bit_width > 0u) {
+        auto trailing_zeros = known.count_min_trailing_zeros();
+        size_t known_alignment = 1u;
+        if (trailing_zeros >= known.bit_width ||
+            trailing_zeros >= std::numeric_limits<size_t>::digits) {
+            // Every bit is known zero (or the guaranteed suffix exceeds the
+            // host word), so the value is divisible by the maximum cap.
+            known_alignment = maximum_alignment;
+        } else if (trailing_zeros > 0u) {
+            known_alignment = std::min(
+                size_t{1u} << trailing_zeros, maximum_alignment);
+        }
+        alignment = std::max(alignment, known_alignment);
+    }
+    return alignment;
 }
 
 }// namespace luisa::compute::xir

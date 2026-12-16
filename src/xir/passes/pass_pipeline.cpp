@@ -30,6 +30,7 @@
 #include <luisa/xir/passes/select_factor.h>
 #include <luisa/xir/passes/reassociate.h>
 #include <luisa/xir/passes/cvp.h>
+#include <luisa/xir/passes/bdce.h>
 #include <luisa/xir/passes/div_rem_pairs.h>
 #include <luisa/xir/passes/loop_rotation.h>
 #include <luisa/xir/passes/simplify_cfg.h>
@@ -433,6 +434,13 @@ void add_sccp(PassPipeline &p) noexcept {
     });
 }
 
+void add_bdce(PassPipeline &p) noexcept {
+    p.add("bdce", [](Module *m, PassReport &r) {
+        auto i = bdce_pass_run_on_module(m, &r);
+        return i.changed();
+    });
+}
+
 void add_cvp(PassPipeline &p) noexcept {
     p.add("cvp", [](Module *m, PassReport &r) {
         auto i = cvp_pass_run_on_module(m, &r);
@@ -543,6 +551,7 @@ PassPipeline create_basic_optimization_pipeline(OptimizationPipelineOptions opti
     add_promote_ref_arg(p);
     add_sroa(p);
     add_dead_store_elimination(p);
+    add_bdce(p);
     add_dce(p);
     return p;
 }
@@ -577,6 +586,7 @@ PassPipeline create_post_inline_cleanup_pipeline(OptimizationPipelineOptions opt
     add_const_fold(p);
     add_inst_combine(p, inst_combine_opts);
     add_fast_math_simplify(p, fast_math_opts);
+    add_bdce(p);
     add_dce(p);
     add_sroa(p);
     add_dead_store_elimination(p);
@@ -613,6 +623,7 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     add_select_factor(core);
     add_sccp(core);
     add_cvp(core);
+    add_bdce(core);
     add_div_rem_pairs(core);
     add_phi_cleanup(core);
     add_local_store_forward(core);
