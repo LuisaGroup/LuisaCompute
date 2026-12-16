@@ -385,16 +385,27 @@ void verify_xir_or_error(
 
 void optimize_xir_for_air(
     xir::Module *module, const ShaderOption &option,
-    MetalRayQueryPipelinePolicy ray_query_policy) noexcept {
+    MetalRayQueryPipelinePolicy ray_query_policy,
+    bool is_raster = false) noexcept {
     verify_xir_or_error(module, "AST translation");
 
     auto optimization_options = xir::OptimizationPipelineOptions{
         .enable_fast_math = option.enable_fast_math,
+        // AIR compute supports the 8/16/32-bit SIMD reductions used by wave
+        // atomic aggregation; raster stages reject every compute WARP_*
+        // operation in AIR preflight, so raster keeps the pass disabled.
+        .enable_wave_atomic_optimizer = !is_raster,
         // AIR is optimized by the downstream LLVM 22 O2 pipeline; the XIR SSA
         // stage still provides plain-CFG LICM, EarlyCSE, CVP, reassociation,
         // byte-buffer read fusion and select factoring, while expensive
         // loop-level rewrites are left to LLVM.
         .target_has_downstream_llvm_opt = true};
+    optimization_options.wave_atomic_options = xir::WaveAtomicOptimizerOptions{
+        .enable_fast_math = option.enable_fast_math,
+        .allow_float_atomic_add = option.enable_fast_math,
+        // Metal4 AIR SIMD reductions only accept 8/16/32-bit integers and
+        // 16/32-bit floats.
+        .allow_int64_atomics = false};
 
     auto basic = xir::create_basic_optimization_pipeline(optimization_options);
     auto basic_stats = basic.run(module);
@@ -566,7 +577,7 @@ metal_translate_raster_ast_to_xir(
                 "raster.{}.{:016x}.metal.xir",
                 stage_name, stage_function.hash()));
     }
-    optimize_xir_for_air(module.get(), option, {});
+    optimize_xir_for_air(module.get(), option, {}, /*is_raster=*/true);
     if (dump_xir_enabled()) {
         dump_xir(
             module.get(),

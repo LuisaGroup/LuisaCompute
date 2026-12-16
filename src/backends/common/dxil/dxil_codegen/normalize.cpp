@@ -910,6 +910,14 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
                     !is_xir_optimization_disabled();
     xir::OptimizationPipelineOptions pipeline_options{
         .enable_fast_math = option.enable_fast_math};
+    pipeline_options.enable_wave_atomic_optimizer = target.enable_wave_ops;
+    pipeline_options.wave_atomic_options.enable_fast_math =
+        option.enable_fast_math;
+    pipeline_options.wave_atomic_options.allow_float_atomic_add =
+        option.enable_fast_math;
+    pipeline_options.wave_atomic_options.allow_int64_atomics =
+        target.enable_int64_atomics ||
+        target.enable_int64_group_shared_atomics;
     const bool collect_stats = !option.stats_file_path.empty();
     const auto cost_profile = target.profile;
 

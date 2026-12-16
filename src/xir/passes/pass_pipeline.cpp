@@ -672,6 +672,17 @@ void add_load_store_vectorizer(PassPipeline &p) noexcept {
     });
 }
 
+void add_wave_atomic_optimizer(
+    PassPipeline &p, OptimizationPipelineOptions options) noexcept {
+    auto wave_options = options.wave_atomic_options;
+    wave_options.enable_fast_math = options.enable_fast_math;
+    p.add("wave-atomic-optimizer", [wave_options](Module *m, PassReport &r) {
+        auto i = wave_atomic_optimizer_pass_run_on_module(
+            m, wave_options, &r);
+        return i.changed();
+    });
+}
+
 }// namespace
 
 PassPipeline create_basic_optimization_pipeline(OptimizationPipelineOptions options) noexcept {
@@ -906,6 +917,9 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     add_local_store_forward(tail);
     add_local_load_elimination(tail);
     add_dead_store_elimination(tail);
+    if (options.enable_wave_atomic_optimizer) {
+        add_wave_atomic_optimizer(tail, options);
+    }
     add_dce(tail);
     p.add_sequence("ssa-finalize", std::move(tail));
     return p;

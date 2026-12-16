@@ -14,6 +14,10 @@ namespace lc::cost {
 struct KernelStatsReport;
 }
 
+namespace lc::spirv {
+struct SpirvTargetFeatures;
+}
+
 namespace luisa::compute::spirv {
 
 struct SpirvInactivePayloadCleanupInfo {
@@ -65,7 +69,8 @@ create_spirv_codegen_post_restructure_pipeline() noexcept;
     Function kernel, const ShaderOption &option,
     bool validate_handoff = true,
     lc::cost::KernelStatsReport *stats_out = nullptr,
-    lc::cost::TargetArchProfile profile = lc::cost::TargetArchProfile::GenericGPU) noexcept
+    lc::cost::TargetArchProfile profile = lc::cost::TargetArchProfile::GenericGPU,
+    const lc::spirv::SpirvTargetFeatures *target_features = nullptr) noexcept
     -> luisa::unique_ptr<xir::Module>;
 
 }// namespace luisa::compute::spirv

@@ -5,6 +5,7 @@
 #include <luisa/core/stl/functional.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/passes/target_transform_info.h>
+#include <luisa/xir/passes/wave_atomic_optimizer.h>
 
 namespace luisa::compute::xir {
 
@@ -141,6 +142,11 @@ struct OptimizationPipelineOptions {
     // place; pass-level callers can still disable it for comparative runs.
     bool enable_jump_threading{true};
     bool preserve_convergence{false};
+    // Opt-in wave-aggregated atomic optimization (Plan 11). Off by default;
+    // backend pipelines enable it only when the target supports the required
+    // subgroup collectives.
+    bool enable_wave_atomic_optimizer{false};
+    WaveAtomicOptimizerOptions wave_atomic_options{};
     // true for targets with a strong downstream LLVM optimizer (CUDA/HIP/Metal4),
     // false for SPIR-V/DXIL XIR-level work.
     bool target_has_downstream_llvm_opt{false};

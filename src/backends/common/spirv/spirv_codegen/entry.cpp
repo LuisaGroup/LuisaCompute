@@ -356,7 +356,7 @@ SpirvResult SpirvCodegenEntry::compile_spirv(
     auto xir_module = luisa::compute::spirv::luisa_spirv_backend_translate_ast_to_xir(
         kernel, opt, /*validate_handoff=*/false,
         collect_stats ? &xir_stats : nullptr,
-        target_features.profile);
+        target_features.profile, &target_features);
     if (profile) {
         LUISA_INFO(
             "Vulkan native AST-to-XIR finished for kernel '{}'",

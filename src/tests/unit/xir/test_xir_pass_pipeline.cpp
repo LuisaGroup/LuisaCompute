@@ -394,6 +394,49 @@ int main() {
         expect(has_leaf(stats, "jump-threading"));
     };
 
+    "factory_ssa_optimization_wave_atomic_optimizer_option"_test = [] {
+        Module m;
+        auto disabled = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false});
+        auto disabled_stats = disabled.run(&m);
+        expect(disabled_stats.succeeded());
+        expect(!has_leaf(disabled_stats, "wave-atomic-optimizer"));
+
+        auto enabled = create_ssa_optimization_pipeline(
+            {.enable_fast_math = true,
+             .enable_wave_atomic_optimizer = true});
+        auto enabled_stats = enabled.run(&m);
+        expect(enabled_stats.succeeded());
+        expect(has_leaf(enabled_stats, "wave-atomic-optimizer"));
+        // The wave atomic pass runs inside `ssa-finalize`, right before the
+        // final DCE leaf.
+        auto check_finalize_order = [](auto &&self,
+                                       const PassPipeline::Stats::Record &record) -> void {
+            for (auto &&child : record.children) {
+                if (child.name == "ssa-finalize") {
+                    auto wave_index = SIZE_MAX;
+                    auto final_dce_index = SIZE_MAX;
+                    for (size_t i = 0u; i < child.children.size(); ++i) {
+                        if (child.children[i].name == "wave-atomic-optimizer" &&
+                            wave_index == SIZE_MAX) {
+                            wave_index = i;
+                        }
+                        if (child.children[i].name == "dce") {
+                            final_dce_index = i;
+                        }
+                    }
+                    expect(wave_index != SIZE_MAX);
+                    expect(final_dce_index != SIZE_MAX);
+                    expect(wave_index + 1u == final_dce_index);
+                }
+                self(self, child);
+            }
+        };
+        for (auto &&record : enabled_stats.records) {
+            check_finalize_order(check_finalize_order, record);
+        }
+    };
+
     "factory_ssa_optimization_respects_options"_test = [] {
         Module m;
         auto p = create_ssa_optimization_pipeline(

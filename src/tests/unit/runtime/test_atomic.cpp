@@ -527,6 +527,137 @@ void test_atomic(Device &device) {
     }
 }
 
+void test_partial_warp_wave_aggregated_atomics(Device &device) {
+    // Verifies wave-aggregated atomics under partial-warp active masks where
+    // lane 0 is inactive (`tid % 3 != 0`): every active lane must receive a
+    // disjoint slot from `fetch_add`/`fetch_sub`, unused-return reductions
+    // (`fetch_max`, `fetch_or`) must match the exact active-lane set, and
+    // fast-math float `fetch_add` must aggregate only active lanes.
+    constexpr uint32_t thread_count = 256u;
+    constexpr uint32_t initial_sub = 100000u;
+
+    auto counters = device.create_buffer<uint32_t>(5u);
+    auto slots = device.create_buffer<uint32_t>(thread_count);
+    auto add_bases = device.create_buffer<uint32_t>(thread_count);
+    auto sub_olds = device.create_buffer<uint32_t>(thread_count);
+    auto float_sum = device.create_buffer<float>(1u);
+
+    Kernel1D int_kernel = [](BufferUInt counters_buf,
+                             BufferUInt slots_buf,
+                             BufferUInt add_bases_buf,
+                             BufferUInt sub_olds_buf) noexcept {
+        set_block_size(64u);
+        auto tid = dispatch_x();
+        slots_buf.write(tid, 0xffffffffu);
+        add_bases_buf.write(tid, 0xffffffffu);
+        sub_olds_buf.write(tid, 0xffffffffu);
+        $if (tid % 3u != 0u) {
+            auto slot = counters_buf.atomic(0u).fetch_add(1u);
+            slots_buf.write(tid, slot);
+
+            auto weight = (tid % 7u) + 1u;
+            auto add_old = counters_buf.atomic(1u).fetch_add(weight);
+            add_bases_buf.write(tid, add_old);
+
+            auto sub_old = counters_buf.atomic(2u).fetch_sub(weight);
+            sub_olds_buf.write(tid, sub_old);
+
+            counters_buf.atomic(3u).fetch_max(tid + 10u);
+            counters_buf.atomic(4u).fetch_or(1u << (tid % 16u));
+        };
+    };
+
+    Kernel1D fast_float_kernel = [](BufferFloat sum_buf) noexcept {
+        set_block_size(64u);
+        auto tid = dispatch_x();
+        $if (tid % 3u != 0u) {
+            sum_buf.atomic(0u).fetch_add(1.0f);
+        };
+    };
+
+    auto int_shader = device.compile(int_kernel, {.enable_cache = false});
+    auto fast_float_shader = device.compile(
+        fast_float_kernel,
+        {.enable_cache = false, .enable_fast_math = true});
+
+    std::array<uint32_t, 5u> host_counters{0u, 0u, initial_sub, 0u, 0u};
+    luisa::vector<uint32_t> host_slots(thread_count, 0u);
+    luisa::vector<uint32_t> host_add_bases(thread_count, 0u);
+    luisa::vector<uint32_t> host_sub_olds(thread_count, 0u);
+    float host_float_sum = 0.0f;
+
+    auto stream = device.create_stream();
+    stream << counters.copy_from(luisa::span{host_counters})
+           << float_sum.copy_from(luisa::span{&host_float_sum, 1u})
+           << int_shader(counters, slots, add_bases, sub_olds).dispatch(thread_count)
+           << fast_float_shader(float_sum).dispatch(thread_count)
+           << counters.copy_to(luisa::span{host_counters})
+           << slots.copy_to(luisa::span{host_slots})
+           << add_bases.copy_to(luisa::span{host_add_bases})
+           << sub_olds.copy_to(luisa::span{host_sub_olds})
+           << float_sum.copy_to(luisa::span{&host_float_sum, 1u})
+           << synchronize();
+
+    uint32_t expected_active = 0u;
+    uint32_t expected_weight_sum = 0u;
+    uint32_t expected_max = 0u;
+    uint32_t expected_or = 0u;
+    for (uint32_t tid = 0u; tid < thread_count; ++tid) {
+        if (tid % 3u != 0u) {
+            ++expected_active;
+            expected_weight_sum += (tid % 7u) + 1u;
+            expected_max = std::max(expected_max, tid + 10u);
+            expected_or |= (1u << (tid % 16u));
+        }
+    }
+
+    expect(host_counters[0] == expected_active);
+    expect(host_counters[1] == expected_weight_sum);
+    expect(host_counters[2] == initial_sub - expected_weight_sum);
+    expect(host_counters[3] == expected_max);
+    expect(host_counters[4] == expected_or);
+    expect(host_float_sum == static_cast<float>(expected_active));
+
+    luisa::vector<uint8_t> slot_seen(expected_active, 0u);
+    luisa::vector<uint8_t> add_covered(expected_weight_sum, 0u);
+    luisa::vector<uint8_t> sub_covered(expected_weight_sum, 0u);
+    for (uint32_t tid = 0u; tid < thread_count; ++tid) {
+        if (tid % 3u == 0u) {
+            expect(host_slots[tid] == 0xffffffffu);
+            expect(host_add_bases[tid] == 0xffffffffu);
+            expect(host_sub_olds[tid] == 0xffffffffu);
+            continue;
+        }
+        const uint32_t weight = (tid % 7u) + 1u;
+        expect(host_slots[tid] < expected_active);
+        if (host_slots[tid] < expected_active) {
+            expect(slot_seen[host_slots[tid]] == 0u);
+            slot_seen[host_slots[tid]] = 1u;
+        }
+        expect(host_add_bases[tid] + weight <= expected_weight_sum);
+        if (host_add_bases[tid] + weight <= expected_weight_sum) {
+            for (uint32_t k = 0u; k < weight; ++k) {
+                expect(add_covered[host_add_bases[tid] + k] == 0u);
+                add_covered[host_add_bases[tid] + k] = 1u;
+            }
+        }
+        expect(host_sub_olds[tid] <= initial_sub &&
+               host_sub_olds[tid] >= initial_sub - expected_weight_sum + weight);
+        if (host_sub_olds[tid] <= initial_sub &&
+            host_sub_olds[tid] >= initial_sub - expected_weight_sum + weight) {
+            const uint32_t lo =
+                host_sub_olds[tid] - weight - (initial_sub - expected_weight_sum);
+            for (uint32_t k = 0u; k < weight; ++k) {
+                expect(sub_covered[lo + k] == 0u);
+                sub_covered[lo + k] = 1u;
+            }
+        }
+    }
+    for (auto seen : slot_seen) { expect(seen == 1u); }
+    for (auto cov : add_covered) { expect(cov == 1u); }
+    for (auto cov : sub_covered) { expect(cov == 1u); }
+}
+
 int main(int argc, char *argv[]) {
     auto dc = luisa::test::create_device_from_ut(argc, argv);
     if (!dc) {
@@ -543,4 +674,5 @@ int main(int argc, char *argv[]) {
     "shared_compare_exchange"_test = [&] { test_shared_compare_exchange(device); };
     "float_atomic_cross_dispatch_visibility"_test = [&] { test_float_atomic_cross_dispatch_visibility(device); };
     "atomic_aggregate_access"_test = [&] { test_atomic(device); };
+    "partial_warp_wave_aggregated_atomics"_test = [&] { test_partial_warp_wave_aggregated_atomics(device); };
 }

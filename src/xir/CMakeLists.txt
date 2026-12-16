@@ -185,6 +185,7 @@ set(LUISA_COMPUTE_XIR_SOURCES
         passes/irreducible_cfg_analysis.cpp
         passes/pass_verification.cpp
         passes/pass_pipeline.cpp
+        passes/wave_atomic_optimizer.cpp
         passes/fuse_consecutive_buffer_reads.cpp
 )
 

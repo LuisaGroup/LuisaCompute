@@ -67,6 +67,12 @@ namespace cuda_device_detail {
     if (auto env = getenv(name)) { return luisa::string_view{env} == "1"; }
     return default_value;
 }
+[[nodiscard]] bool xir_optimization_disabled() noexcept {
+    if (auto env = getenv("LUISA_XIR_DISABLE_OPTIMIZATION")) {
+        return luisa::string_view{env} == "1";
+    }
+    return false;
+}
 // LLVM consumes plain CFG and PHIs directly after shared ray-query lowering.
 const bool LUISA_XIR_NORMALIZE_CFG = _xir_pass_enabled("LUISA_XIR_NORMALIZE_CFG", true);
 const bool LUISA_XIR_ELIMINATE_EARLY_RETURN = _xir_pass_enabled("LUISA_XIR_ELIMINATE_EARLY_RETURN", false);
@@ -300,6 +306,21 @@ void verify_xir_or_error(const xir::Module *module, luisa::string_view stage,
             auto i = xir::select_factor_pass_run_on_module(m, &r);
             return i.factored_select_count > 0u;
         });
+        if (!cuda_device_detail::xir_optimization_disabled()) {
+            cfg.add("wave-atomic-optimizer",
+                    [fast_math = option.enable_fast_math](
+                        xir::Module *m, xir::PassReport &r) {
+                        auto wave_options = xir::WaveAtomicOptimizerOptions{
+                            .enable_fast_math = fast_math,
+                            .allow_float_atomic_add = fast_math,
+                            // CUDA LLVM codegen packs 64-bit values into i32
+                            // shuffle vectors for every wave collective.
+                            .allow_int64_atomics = true};
+                        auto i = xir::wave_atomic_optimizer_pass_run_on_module(
+                            m, wave_options, &r);
+                        return i.changed();
+                    });
+        }
         // CFG simplification can expose sequential query lifetimes in one
         // block. Reuse the shared normalization pass's idempotent storage proof.
         cfg.add("compact-ray-query-state", normalize_ray_queries);

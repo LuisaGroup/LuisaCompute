@@ -2083,6 +2083,7 @@ luisa_compute_add_test(test_xir_pass_loop_vectorization unit/xir/test_xir_pass_l
 luisa_compute_add_test(test_xir_pass_sccp unit/xir/test_xir_pass_sccp.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_slp_vectorization unit/xir/test_xir_pass_slp_vectorization.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_pipeline unit/xir/test_xir_pass_pipeline.cpp LABELS "unit;unit_xir")
+luisa_compute_add_test(test_wave_atomic_optimizer unit/xir/test_wave_atomic_optimizer.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_speculative_execution unit/xir/test_speculative_execution.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_mutation_safety unit/xir/test_xir_pass_mutation_safety.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_address_strength_reduction unit/xir/test_address_strength_reduction.cpp LABELS "unit;unit_xir")

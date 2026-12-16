@@ -2,6 +2,7 @@
 #include "dialect.h"
 #include "pointer_legalization.h"
 #include "structural_closure.h"
+#include "target_features.h"
 
 #include "../../backend_print_code.h"
 #include "../../shader_cost/shader_cost_types.h"
@@ -987,10 +988,21 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
 }
 
 [[nodiscard]] xir::PassPipeline make_spirv_legalization_pipeline(
-    bool optimize, const ShaderOption &option) noexcept {
+    bool optimize, const ShaderOption &option,
+    const lc::spirv::SpirvTargetFeatures *target_features) noexcept {
     auto optimization_options = xir::OptimizationPipelineOptions{
         .enable_fast_math = option.enable_fast_math,
         .preserve_convergence = true};
+    if (target_features != nullptr &&
+        target_features->subgroup_basic &&
+        target_features->subgroup_arithmetic &&
+        target_features->subgroup_ballot) {
+        optimization_options.enable_wave_atomic_optimizer = true;
+        optimization_options.wave_atomic_options.allow_float_atomic_add =
+            option.enable_fast_math;
+        optimization_options.wave_atomic_options.allow_int64_atomics =
+            target_features->subgroup_extended_types;
+    }
     xir::PassPipeline pipeline;
 
     // Everything outside the `optimize` blocks is part of the SPIR-V input
@@ -1146,7 +1158,8 @@ void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
     Function kernel, const ShaderOption &option,
     bool validate_handoff,
     lc::cost::KernelStatsReport *stats_out,
-    lc::cost::TargetArchProfile profile) noexcept
+    lc::cost::TargetArchProfile profile,
+    const lc::spirv::SpirvTargetFeatures *target_features) noexcept
     -> luisa::unique_ptr<xir::Module> {
     Clock translate_clock;
     auto xir_module = xir::ast_to_xir_translate(kernel, {});
@@ -1199,7 +1212,8 @@ void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
         dump_xir_stage(xir_module.get(), kernel.hash(), "ad");
     }
 
-    auto legalization = make_spirv_legalization_pipeline(optimize, option);
+    auto legalization = make_spirv_legalization_pipeline(
+        optimize, option, target_features);
     run_pipeline(xir_module.get(), legalization, "SPIR-V XIR legalization",
                  observer);
     // Preserve the exact handoff IR when source dumping is enabled, including
