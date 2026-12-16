@@ -33,6 +33,12 @@ struct LoopUnswitchOptions {
     // a stricter uniformity or profitability rule here.
     LoopUnswitchCandidateFilter candidate_filter{nullptr};
     const void *candidate_filter_context{nullptr};
+
+    // When true, only unswitch loops whose invariant internal branch condition
+    // is subgroup-uniform according to UniformityAnalysis. Divergent branches
+    // would clone/duplicate work for every subgroup lane, so the opt-in GPU
+    // policy keeps them in place.
+    bool require_uniform_condition{false};
 };
 
 struct LoopUnswitchInfo {

@@ -1920,6 +1920,7 @@ luisa_compute_add_test(test_xir_pass_alias_analysis unit/xir/test_xir_pass_alias
 luisa_compute_add_test(test_memory_ssa unit/xir/test_memory_ssa.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_memory_opts unit/xir/test_memory_opts.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_core_analyses unit/xir/test_xir_pass_core_analyses.cpp LABELS "unit;unit_xir")
+luisa_compute_add_test(test_uniformity_analysis unit/xir/test_uniformity_analysis.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_defer_local_aggregate_load unit/xir/test_xir_pass_defer_local_aggregate_load.cpp LABELS "unit;unit_xir;unit_coro")
 luisa_compute_add_test(test_xir_pass_coro_rematerialize unit/xir/test_xir_pass_coro_rematerialize.cpp LABELS "unit;unit_xir;unit_coro")
 luisa_compute_add_test(test_xir_pass_coro_alloca_scope unit/xir/test_xir_pass_coro_alloca_scope.cpp LABELS "unit;unit_xir;unit_coro")
@@ -2082,6 +2083,7 @@ luisa_compute_add_test(test_xir_pass_loop_vectorization unit/xir/test_xir_pass_l
 luisa_compute_add_test(test_xir_pass_sccp unit/xir/test_xir_pass_sccp.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_slp_vectorization unit/xir/test_xir_pass_slp_vectorization.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_pipeline unit/xir/test_xir_pass_pipeline.cpp LABELS "unit;unit_xir")
+luisa_compute_add_test(test_speculative_execution unit/xir/test_speculative_execution.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_mutation_safety unit/xir/test_xir_pass_mutation_safety.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_address_strength_reduction unit/xir/test_address_strength_reduction.cpp LABELS "unit;unit_xir")
 

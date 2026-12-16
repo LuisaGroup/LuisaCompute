@@ -8,6 +8,7 @@
 #include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/phi.h>
+#include <luisa/xir/passes/uniformity_analysis.h>
 
 #include <algorithm>
 #include <limits>
@@ -15,6 +16,109 @@
 #include "helpers.h"
 
 namespace luisa::compute::xir {
+
+namespace if_conversion_uniformity_detail {
+
+// The subgroup-uniform policy only permits cheap single-cycle operations:
+// simple ALU, bitwise, comparison, select, FMA, and total casts. Division,
+// square roots, transcendentals, matrix/vector composites, and every memory
+// or resource operation are intentionally excluded so a large uniform branch
+// remains a scalar GPU branch instead of executing both arms.
+[[nodiscard]] bool is_cheap_uniform_arithmetic_op(
+    ArithmeticOp op) noexcept {
+    switch (op) {
+        case ArithmeticOp::UNARY_MINUS:
+        case ArithmeticOp::UNARY_BIT_NOT:
+        case ArithmeticOp::BINARY_ADD:
+        case ArithmeticOp::BINARY_SUB:
+        case ArithmeticOp::BINARY_MUL:
+        case ArithmeticOp::BINARY_BIT_AND:
+        case ArithmeticOp::BINARY_BIT_OR:
+        case ArithmeticOp::BINARY_BIT_XOR:
+        case ArithmeticOp::BINARY_ROTATE_LEFT:
+        case ArithmeticOp::BINARY_ROTATE_RIGHT:
+        case ArithmeticOp::BINARY_LESS:
+        case ArithmeticOp::BINARY_GREATER:
+        case ArithmeticOp::BINARY_LESS_EQUAL:
+        case ArithmeticOp::BINARY_GREATER_EQUAL:
+        case ArithmeticOp::BINARY_EQUAL:
+        case ArithmeticOp::BINARY_NOT_EQUAL:
+        case ArithmeticOp::ALL:
+        case ArithmeticOp::ANY:
+        case ArithmeticOp::SELECT:
+        case ArithmeticOp::ABS:
+        case ArithmeticOp::MIN:
+        case ArithmeticOp::MAX:
+        case ArithmeticOp::CLZ:
+        case ArithmeticOp::CTZ:
+        case ArithmeticOp::POPCOUNT:
+        case ArithmeticOp::REVERSE:
+        case ArithmeticOp::ISINF:
+        case ArithmeticOp::ISNAN:
+        case ArithmeticOp::CEIL:
+        case ArithmeticOp::FLOOR:
+        case ArithmeticOp::FRACT:
+        case ArithmeticOp::TRUNC:
+        case ArithmeticOp::ROUND:
+        case ArithmeticOp::RINT:
+        case ArithmeticOp::FMA:
+        case ArithmeticOp::COPYSIGN: return true;
+        default: return false;
+    }
+}
+
+[[nodiscard]] bool is_cheap_uniform_instruction(
+    const Instruction *inst) noexcept {
+    if (inst == nullptr || inst->is_terminator()) { return false; }
+    if (!get_memory_info(const_cast<Instruction *>(inst)).is_pure()) {
+        return false;
+    }
+    switch (inst->derived_instruction_tag()) {
+        case DerivedInstructionTag::ARITHMETIC: {
+            auto *arithmetic = static_cast<const ArithmeticInst *>(inst);
+            return is_cheap_uniform_arithmetic_op(arithmetic->op());
+        }
+        case DerivedInstructionTag::CAST: {
+            auto *cast = static_cast<const CastInst *>(inst);
+            if (cast->op() == CastOp::BITWISE_CAST) { return true; }
+            if (cast->op() != CastOp::STATIC_CAST) { return false; }
+            auto *source = cast->value() == nullptr ?
+                               nullptr :
+                               cast->value()->type();
+            auto *target = cast->type();
+            if (source == nullptr || target == nullptr) { return false; }
+            auto source_is_float =
+                source->is_float_or_float_vector();
+            auto target_is_integer =
+                target->is_int_or_int_vector() ||
+                target->is_uint_or_uint_vector();
+            return !(source_is_float && target_is_integer);
+        }
+        default: return false;
+    }
+}
+
+[[nodiscard]] bool allows_uniform_diamond(
+    BasicBlock *t_block, BasicBlock *f_block,
+    size_t total_instruction_count,
+    const IfConversionOptions &options) noexcept {
+    if (!options.enable_uniformity_filter) { return true; }
+    if (total_instruction_count >
+        options.max_uniform_total_instruction_count) {
+        return false;
+    }
+    for (auto *side : {t_block, f_block}) {
+        if (side == nullptr || !side->is_terminated()) { return false; }
+        auto *side_term = side->terminator();
+        for (auto *inst : side->instructions()) {
+            if (inst == side_term) { break; }
+            if (!is_cheap_uniform_instruction(inst)) { return false; }
+        }
+    }
+    return true;
+}
+
+}// namespace if_conversion_uniformity_detail
 
 namespace detail {
 
@@ -338,6 +442,7 @@ static size_t rewrite_phis_in_merge(BasicBlock *merge, BasicBlock *parent,
 [[nodiscard]] static bool try_convert_diamond(
     BasicBlock *b, IfConversionInfo &info,
     const IfConversionOptions &options,
+    const UniformityAnalysis *uniformity,
     luisa::unordered_set<BasicBlock *> *removed_blocks = nullptr) noexcept {
     if (!b->is_terminated()) return false;
     auto term = b->terminator();
@@ -373,8 +478,15 @@ static size_t rewrite_phis_in_merge(BasicBlock *merge, BasicBlock *parent,
     if (f_merge == nullptr) return false;
     if (t_merge != f_merge) return false;
     auto merge = t_merge;
-    if (saturating_add(t_count, f_count) >
+    auto total_instruction_count = saturating_add(t_count, f_count);
+    if (total_instruction_count >
         options.max_total_instruction_count) {
+        return false;
+    }
+    if (options.enable_uniformity_filter && uniformity != nullptr &&
+        uniformity->is_uniform(cond, UniformityScope::SUBGROUP) &&
+        !if_conversion_uniformity_detail::allows_uniform_diamond(
+            t_block, f_block, total_instruction_count, options)) {
         return false;
     }
     auto live_out_units = size_t{0u};
@@ -449,6 +561,12 @@ static void run_if_conversion_on_function(
     // Snapshot the block list once per outer pass and track deleted side blocks
     // so converting independent diamonds runs in O(blocks * nesting_depth)
     // instead of restarting from block 0 after every single diamond.
+    UniformityAnalysis uniformity;
+    const UniformityAnalysis *uniformity_ptr = nullptr;
+    if (options.enable_uniformity_filter) {
+        uniformity.analyze(function);
+        uniformity_ptr = &uniformity;
+    }
     luisa::vector<BasicBlock *> blocks;
     luisa::unordered_set<BasicBlock *> removed_blocks;
     bool changed = true;
@@ -461,7 +579,9 @@ static void run_if_conversion_on_function(
         });
         for (auto *block : blocks) {
             if (removed_blocks.contains(block)) { continue; }
-            if (try_convert_diamond(block, info, options, &removed_blocks)) {
+            if (try_convert_diamond(
+                    block, info, options, uniformity_ptr,
+                    &removed_blocks)) {
                 changed = true;
             }
         }

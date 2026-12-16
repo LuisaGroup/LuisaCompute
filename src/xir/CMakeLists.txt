@@ -179,6 +179,7 @@ set(LUISA_COMPUTE_XIR_SOURCES
         passes/gvn.cpp
         passes/phi_cleanup.cpp
         passes/if_conversion.cpp
+        passes/speculative_execution.cpp
         passes/select_factor.cpp
         passes/indvar_simplify.cpp
         passes/irreducible_cfg_analysis.cpp

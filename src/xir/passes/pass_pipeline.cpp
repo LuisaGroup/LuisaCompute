@@ -49,6 +49,7 @@
 #include <luisa/xir/passes/gvn_hoist_sink.h>
 #include <luisa/xir/passes/adce.h>
 #include <luisa/xir/passes/jump_threading.h>
+#include <luisa/xir/passes/speculative_execution.h>
 
 #include <cstdlib>
 
@@ -604,9 +605,17 @@ void add_sink(PassPipeline &p) noexcept {
     });
 }
 
-void add_if_conversion(PassPipeline &p) noexcept {
-    p.add("if-conversion", [](Module *m, PassReport &r) {
-        auto i = if_conversion_pass_run_on_module(m, &r);
+void add_if_conversion(PassPipeline &p,
+                       IfConversionOptions options = {}) noexcept {
+    p.add("if-conversion", [options](Module *m, PassReport &r) {
+        auto i = if_conversion_pass_run_on_module(m, options, &r);
+        return i.changed();
+    });
+}
+
+void add_speculative_execution(PassPipeline &p) noexcept {
+    p.add("speculative-execution", [](Module *m, PassReport &r) {
+        auto i = speculative_execution_pass_run_on_module(m, &r);
         return i.changed();
     });
 }
@@ -865,8 +874,12 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     add_merged_load_store_motion(tail);
     add_gvn(tail);
     add_memcpy_opt(tail);
+    if (options.enable_speculative_execution) {
+        add_speculative_execution(tail);
+    }
     if (options.enable_if_conversion) {
-        add_if_conversion(tail);
+        add_if_conversion(
+            tail, IfConversionOptions{.enable_uniformity_filter = true});
     }
     add_phi_cleanup(tail);
     // Plan 04 order: dead-store-elimination feeds gvn-sink / sink right before

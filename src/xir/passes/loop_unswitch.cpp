@@ -12,6 +12,7 @@
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/passes/dom_tree.h>
 #include <luisa/xir/passes/pass_pipeline.h>
+#include <luisa/xir/passes/uniformity_analysis.h>
 #include <luisa/xir/undefined.h>
 
 #include "helpers.h"
@@ -228,6 +229,7 @@ void clone_metadata(const T &source, T &destination) noexcept {
     FunctionDefinition *definition, const NaturalLoop &loop,
     const luisa::vector<NaturalLoop> &all_loops,
     const DomTree &dom_tree, const LoopUnswitchOptions &options,
+    const UniformityAnalysis *uniformity,
     UnswitchPlan &plan) noexcept {
     if (definition == nullptr || loop.header == nullptr ||
         loop.preheader == nullptr || loop.latches.size() != 1u ||
@@ -382,6 +384,10 @@ void clone_metadata(const T &source, T &destination) noexcept {
             (condition_instruction != nullptr &&
              loop.contains(condition_instruction->parent_block())) ||
             !dom_tree.dominates(block, latch) ||
+            (options.require_uniform_condition &&
+             (uniformity == nullptr ||
+              !uniformity->is_uniform(
+                  condition, UniformityScope::SUBGROUP))) ||
             (options.candidate_filter != nullptr &&
              !options.candidate_filter(
                  branch, options.candidate_filter_context))) {
@@ -660,12 +666,18 @@ void run_on_definition(
            options.max_unswitched_loop_count) {
         auto dom_tree = compute_dom_tree(definition);
         auto loops = discover_natural_loops(definition, dom_tree);
+        UniformityAnalysis uniformity;
+        const UniformityAnalysis *uniformity_ptr = nullptr;
+        if (options.require_uniform_condition) {
+            uniformity.analyze(definition);
+            uniformity_ptr = &uniformity;
+        }
         auto transformed = false;
         for (auto &loop : loops) {
             UnswitchPlan plan;
             if (make_plan(
                     definition, loop, loops, dom_tree,
-                    options, plan)) {
+                    options, uniformity_ptr, plan)) {
                 transform_plan(definition, plan, info);
                 transformed = true;
                 break;

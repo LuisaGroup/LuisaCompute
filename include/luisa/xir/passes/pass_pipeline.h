@@ -124,6 +124,7 @@ struct OptimizationPipelineOptions {
     bool enable_loop_rotation{true};
     bool enable_loop_unroll{true};
     bool enable_loop_strength_reduce{true};
+    bool enable_speculative_execution{true};
     bool enable_if_conversion{true};
     bool enable_vector_fusion{true};
     // Opt-in loop vectorization (plain CFG loops). Off by default on GPU
@@ -135,9 +136,10 @@ struct OptimizationPipelineOptions {
     // hoisting computations out of branch arms can stretch GPU register live
     // ranges across the branch.
     bool enable_gvn_hoist{false};
-    // Opt-in uniformity-aware jump threading (plain CFG). Off by default until
-    // Plan 10 uniformity analysis upgrades land.
-    bool enable_jump_threading{false};
+    // Uniformity-aware jump threading (plain CFG). Enabled by default now that
+    // the upgraded UniformityAnalysis (PHIs, loop IVs, SUBGROUP scope) is in
+    // place; pass-level callers can still disable it for comparative runs.
+    bool enable_jump_threading{true};
     bool preserve_convergence{false};
     // true for targets with a strong downstream LLVM optimizer (CUDA/HIP/Metal4),
     // false for SPIR-V/DXIL XIR-level work.

@@ -46,6 +46,15 @@ struct IfConversionOptions {
     // example, a SIMD backend retaining warp-uniform scalar control flow).
     IfConversionCandidateFilter candidate_filter{nullptr};
     const void *candidate_filter_context{nullptr};
+
+    // Opt-in uniformity-aware policy. When true, UniformityAnalysis is computed
+    // for each function. Divergent diamonds keep the full structural budget,
+    // while subgroup-uniform diamonds (which GPUs execute as cheap scalar
+    // branches) are only if-converted when they are tiny and contain only
+    // simple pure ALU/cast/bitop/select/FMA operations. This avoids executing
+    // both arms of a large uniform conditional.
+    bool enable_uniformity_filter{false};
+    size_t max_uniform_total_instruction_count{2u};
 };
 
 struct IfConversionInfo {

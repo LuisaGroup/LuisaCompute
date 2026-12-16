@@ -390,7 +390,8 @@ int main() {
         expect(has_leaf(stats, "slsr"));
         expect(has_leaf(stats, "nary-reassociate"));
         expect(has_leaf(stats, "adce"));
-        expect(!has_leaf(stats, "jump-threading"));
+        expect(has_leaf(stats, "speculative-execution"));
+        expect(has_leaf(stats, "jump-threading"));
     };
 
     "factory_ssa_optimization_respects_options"_test = [] {
@@ -410,11 +411,23 @@ int main() {
         expect(has_leaf(stats, "slsr"));
         expect(has_leaf(stats, "nary-reassociate"));
         expect(has_leaf(stats, "select-factor"));
-        expect(!has_leaf(stats, "jump-threading"));
+        expect(has_leaf(stats, "speculative-execution"));
+        expect(has_leaf(stats, "jump-threading"));
         expect(!has_leaf(stats, "loop-rotation"));
         expect(!has_leaf(stats, "if-conversion"));
         expect(!has_leaf(stats, "slp-vectorization"));
         expect(!has_leaf(stats, "fuse-consecutive-buffer-reads"));
+
+        auto disabled = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false,
+             .enable_speculative_execution = false,
+             .enable_if_conversion = false,
+             .enable_jump_threading = false});
+        auto disabled_stats = disabled.run(&m);
+        expect(disabled_stats.succeeded());
+        expect(!has_leaf(disabled_stats, "speculative-execution"));
+        expect(!has_leaf(disabled_stats, "if-conversion"));
+        expect(!has_leaf(disabled_stats, "jump-threading"));
 
         auto threaded = create_ssa_optimization_pipeline(
             {.enable_fast_math = false,

@@ -326,10 +326,13 @@ struct SymbolicLoop {
     XIRBuilder b;
     b.set_insertion_point(loop.entry);
     if (non_uniform_bound) {
-        // A memory load is dynamically non-uniform across the invocation group.
+        // A memory load at a lane-varying index is dynamically non-uniform
+        // across the invocation group. (A read-only uniform-index load would
+        // now be proven uniform by the upgraded UniformityAnalysis.)
+        auto *lane = m.create_warp_lane_id();
         loop.trip_bound = b.call(
             Type::of<uint32_t>(), ResourceReadOp::BYTE_BUFFER_READ,
-            {buffer, zero});
+            {buffer, lane});
         loop.non_uniform_bound = true;
     } else {
         loop.trip_bound = loop.kernel->create_value_argument(Type::of<uint32_t>());

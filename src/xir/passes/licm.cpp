@@ -6,6 +6,7 @@
 #include <luisa/xir/passes/licm.h>
 #include <luisa/xir/passes/memory_ssa.h>
 #include <luisa/xir/passes/pass_pipeline.h>
+#include <luisa/xir/passes/uniformity_analysis.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/instructions/loop.h>
 #include <luisa/xir/instructions/branch.h>
@@ -205,13 +206,17 @@ struct PreparedLoop {
 };
 
 // Collect the hoistable candidate list in deterministic block order and move
-// the instructions into `insert_before` in dependency order. Returns false
+// the instructions into `insert_before` in dependency order. When uniformity
+// information is available, ready subgroup-uniform candidates are placed
+// before divergent ones so scalar/SGPR-promotable computations appear first in
+// the preheader without changing which instructions are hoisted. Returns false
 // without mutating malformed input when the intra-set dependency graph has a
 // cycle.
 [[nodiscard]] bool hoist_candidates(luisa::vector<Instruction *> &candidates,
                                     Instruction *insert_before,
                                     LICMInfo &info,
-                                    bool plain_cfg) noexcept {
+                                    bool plain_cfg,
+                                    const UniformityAnalysis *uniformity) noexcept {
     if (candidates.empty()) { return false; }
     luisa::unordered_set<Instruction *> remaining;
     remaining.reserve(candidates.size());
@@ -219,27 +224,44 @@ struct PreparedLoop {
     luisa::vector<Instruction *> to_hoist;
     to_hoist.reserve(candidates.size());
     while (!remaining.empty()) {
-        auto made_progress = false;
+        luisa::vector<Instruction *> ready;
         for (auto *inst : candidates) {
             if (!remaining.contains(inst)) { continue; }
-            auto ready = true;
+            auto can_hoist = true;
             for (size_t i = 0u; i < inst->operand_count(); ++i) {
                 auto *operand = inst->operand(i);
                 if (operand != nullptr && operand->isa<Instruction>() &&
                     remaining.contains(static_cast<Instruction *>(operand))) {
-                    ready = false;
+                    can_hoist = false;
                     break;
                 }
             }
-            if (ready) {
-                remaining.erase(inst);
-                to_hoist.emplace_back(inst);
-                made_progress = true;
-            }
+            if (can_hoist) { ready.emplace_back(inst); }
         }
         // Valid SSA cannot contain a non-phi instruction dependency cycle. Do
         // not partially mutate malformed input if one is nevertheless present.
-        if (!made_progress) { return false; }
+        if (ready.empty()) { return false; }
+        if (uniformity != nullptr && ready.size() > 1u) {
+            luisa::vector<Instruction *> prioritized;
+            prioritized.reserve(ready.size());
+            for (auto *inst : ready) {
+                if (uniformity->is_uniform(
+                        inst, UniformityScope::SUBGROUP)) {
+                    prioritized.emplace_back(inst);
+                }
+            }
+            for (auto *inst : ready) {
+                if (!uniformity->is_uniform(
+                        inst, UniformityScope::SUBGROUP)) {
+                    prioritized.emplace_back(inst);
+                }
+            }
+            ready = std::move(prioritized);
+        }
+        for (auto *inst : ready) {
+            remaining.erase(inst);
+            to_hoist.emplace_back(inst);
+        }
     }
     if (to_hoist.empty()) { return false; }
     for (auto *inst : to_hoist) {
@@ -333,7 +355,7 @@ void licm_on_loop(const PreparedLoop &loop,
             }
         }
     }
-    (void)hoist_candidates(candidates, prep_term, info, false);
+    (void)hoist_candidates(candidates, prep_term, info, false, nullptr);
 }
 
 struct PreparedPlainLoop {
@@ -344,6 +366,7 @@ struct PreparedPlainLoop {
 [[nodiscard]] bool licm_on_plain_cfg_loop(const PreparedPlainLoop &prepared,
                                           const DomTree &dom_tree,
                                           const MemorySSA *mssa,
+                                          const UniformityAnalysis *uniformity,
                                           LICMInfo &info) noexcept {
     auto &loop = *prepared.loop;
     auto *header = loop.header;
@@ -539,7 +562,8 @@ struct PreparedPlainLoop {
             }
         }
     }
-    return hoist_candidates(candidates, preheader_terminator, info, true);
+    return hoist_candidates(
+        candidates, preheader_terminator, info, true, uniformity);
 }
 
 void licm_structured_on_function_def(FunctionDefinition *def, LICMInfo &info) noexcept {
@@ -1035,11 +1059,14 @@ void licm_plain_cfg_on_function_def(FunctionDefinition *def, LICMInfo &info) noe
     // the sweep moves an instruction hoisted out of an inner loop further into
     // the preheader of an enclosing loop, and terminates because every hoist
     // strictly decreases the number of loops containing the instruction.
+    UniformityAnalysis uniformity;
+    uniformity.analyze(def);
     bool changed = true;
     while (changed) {
         changed = false;
         for (const auto &loop : prepared_loops) {
-            if (licm_on_plain_cfg_loop(loop, dom_tree, mssa, info)) {
+            if (licm_on_plain_cfg_loop(
+                    loop, dom_tree, mssa, &uniformity, info)) {
                 changed = true;
             }
         }
