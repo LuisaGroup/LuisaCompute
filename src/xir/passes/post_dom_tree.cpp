@@ -19,7 +19,7 @@ inline void PostDomTreeNode::add_frontier(PostDomTreeNode *frontier) noexcept {
     _frontiers.emplace_back(frontier);
 }
 
-inline PostDomTree::PostDomTree() noexcept : _virtual_root{nullptr}, _root{nullptr} {}
+PostDomTree::PostDomTree() noexcept : _virtual_root{nullptr}, _root{nullptr} {}
 
 inline PostDomTreeNode *PostDomTree::add_or_get_node(BasicBlock *block) noexcept {
     if (block == nullptr) {
