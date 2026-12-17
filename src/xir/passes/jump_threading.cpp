@@ -41,6 +41,7 @@
 #include <luisa/xir/undefined.h>
 #include <luisa/xir/value.h>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 #include "natural_loop.h"
 
@@ -399,10 +400,10 @@ void remove_phi_incoming_for_block(BasicBlock *block, BasicBlock *pred) noexcept
 struct ThreadUniformity {
     const UniformityAnalysis &uniformity;
     const PostDomTree &post_dom_tree;
-    luisa::unordered_map<const Value *, bool> memo;
-    luisa::unordered_set<const Value *> visiting;
-    luisa::unordered_map<const BasicBlock *, bool> block_memo;
-    luisa::unordered_set<const BasicBlock *> visiting_blocks;
+    detail::DensePointerMap<const Value *, bool> memo;
+    detail::DensePointerSet<const Value *> visiting;
+    detail::DensePointerMap<const BasicBlock *, bool> block_memo;
+    detail::DensePointerSet<const BasicBlock *> visiting_blocks;
 
     ThreadUniformity(const UniformityAnalysis &u, const PostDomTree &pdt) noexcept
         : uniformity{u}, post_dom_tree{pdt} {}
@@ -1298,7 +1299,7 @@ struct ThreadPlan {
     luisa::vector<BasicBlock *> old_successors;
     luisa::vector<PhiReplacement> direct_phi_replacements;
     luisa::vector<std::pair<PhiInst *, Value *>> known_succ_phi_entries;
-    luisa::unordered_map<const Value *, Value *> phi_map;
+    detail::DensePointerMap<const Value *, Value *> phi_map;
     luisa::vector<Value *> repair_values;
 };
 
@@ -1367,7 +1368,7 @@ struct ThreadPlan {
         direct_ok = false;
     }
 
-    luisa::unordered_set<const Value *> repair_values_seen;
+    detail::DensePointerSet<const Value *> repair_values_seen;
     auto register_repair_value = [&](Value *value) noexcept -> bool {
         if (!is_value_valid_for_repair_phi(value)) { return false; }
         if (repair_values_seen.emplace(value).second) {
@@ -1490,11 +1491,10 @@ struct ThreadPlan {
 
 class ThreadCloneResolver final : public InstructionCloneValueResolver {
 private:
-    const luisa::unordered_map<const Value *, Value *> *_map;
-
+    const detail::DensePointerMap<const Value *, Value *> *_map;
 public:
     explicit ThreadCloneResolver(
-        const luisa::unordered_map<const Value *, Value *> &map) noexcept
+        const detail::DensePointerMap<const Value *, Value *> &map) noexcept
         : _map{&map} {}
 
     [[nodiscard]] Value *resolve(const Value *value) noexcept override {
@@ -1579,7 +1579,7 @@ struct SsaUseSite {
     if (sites.empty()) { return true; }
 
     // Blocks that can reach a use without crossing a definition block.
-    luisa::unordered_set<BasicBlock *> needed;
+    detail::DensePointerSet<BasicBlock *> needed;
     luisa::vector<BasicBlock *> worklist;
     for (auto &site : sites) {
         if (site.use_block != nullptr &&
@@ -1603,8 +1603,8 @@ struct SsaUseSite {
 
     // Iterated dominance frontier of {definition_block, clone_block} pruned to
     // live-in blocks.
-    luisa::unordered_set<BasicBlock *> phi_blocks;
-    luisa::unordered_set<BasicBlock *> frontier_work;
+    detail::DensePointerSet<BasicBlock *> phi_blocks;
+    detail::DensePointerSet<BasicBlock *> frontier_work;
     worklist.clear();
     auto push_frontier_block = [&](BasicBlock *block) noexcept {
         if (block != nullptr && new_dom.contains(block) &&
@@ -1633,7 +1633,7 @@ struct SsaUseSite {
         }
     }
 
-    luisa::unordered_map<BasicBlock *, PhiInst *> new_phis;
+    detail::DensePointerMap<BasicBlock *, PhiInst *> new_phis;
     for (auto *block : phi_blocks) {
         XIRBuilder builder;
         builder.set_insertion_point(block->instructions().head_sentinel());
@@ -1785,7 +1785,7 @@ void remove_unreachable_blocks(
     luisa::vector<ManagedPtr<BasicBlock>> &removed_blocks) noexcept {
     auto *entry = def->body_block();
     if (entry == nullptr) { return; }
-    luisa::unordered_set<BasicBlock *> reachable;
+    detail::DensePointerSet<BasicBlock *> reachable;
     def->traverse_basic_blocks([&](BasicBlock *block) noexcept {
         if (block != nullptr) { reachable.emplace(block); }
     });
@@ -1797,7 +1797,8 @@ void remove_unreachable_blocks(
         }
     }
     if (dead.empty()) { return; }
-    luisa::unordered_set<BasicBlock *> dead_set(dead.begin(), dead.end());
+    detail::DensePointerSet<BasicBlock *> dead_set;
+    for (auto *block : dead) { dead_set.emplace(block); }
     for (auto *block : def->basic_blocks()) {
         if (block == nullptr || dead_set.contains(block)) { continue; }
         for (auto *inst : block->instructions()) {
@@ -1835,7 +1836,7 @@ void run_jump_threading_on_definition(
     for (size_t threaded = 0u;
          threaded < options.max_threads_per_function; ++threaded) {
         luisa::vector<BasicBlock *> reachable_order;
-        luisa::unordered_set<BasicBlock *> reachable;
+        detail::DensePointerSet<BasicBlock *> reachable;
         def->traverse_basic_blocks([&](BasicBlock *block) noexcept {
             if (block != nullptr && reachable.emplace(block).second) {
                 reachable_order.emplace_back(block);
@@ -1847,9 +1848,9 @@ void run_jump_threading_on_definition(
         auto dom_tree = compute_dom_tree(def);
         if (dom_tree.root() == nullptr) { break; }
         auto loops = discover_natural_loops(def, dom_tree);
-        UniformityAnalysis uniformity;
-        uniformity.analyze(def);
-        ThreadUniformity thread_uniformity{uniformity, post_dom_tree};
+        // Build UniformityAnalysis lazily: functions without a structurally
+        // eligible conditional block never need it.
+        luisa::optional<UniformityAnalysis> uniformity;
 
         auto threaded_this_round = false;
         for (auto *block : reachable_order) {
@@ -1874,9 +1875,6 @@ void run_jump_threading_on_definition(
             auto *branch_value = term->isa<ConditionalBranchInst>() ?
                                      static_cast<ConditionalBranchInst *>(term)->condition() :
                                      static_cast<IndexedBranchInst *>(term)->value();
-            if (!thread_uniformity.is_uniform_value(branch_value)) {
-                continue;
-            }
 
             // Duplication and side-effect budget.
             size_t non_phi_count = 0u;
@@ -1906,6 +1904,14 @@ void run_jump_threading_on_definition(
                 }
             }
             if (!block_is_duplicable) { continue; }
+            if (!uniformity.has_value()) {
+                uniformity.emplace();
+                uniformity->analyze(def);
+            }
+            ThreadUniformity thread_uniformity{*uniformity, post_dom_tree};
+            if (!thread_uniformity.is_uniform_value(branch_value)) {
+                continue;
+            }
 
             luisa::vector<BasicBlock *> predecessors;
             block->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
@@ -1919,13 +1925,13 @@ void run_jump_threading_on_definition(
                 if (pred_term->isa<BranchInst>()) {
                     // Unconditional predecessor edge: uniform.
                 } else if (pred_term->isa<ConditionalBranchInst>()) {
-                    if (!uniformity.is_uniform(
+                    if (!uniformity->is_uniform(
                             static_cast<ConditionalBranchInst *>(pred_term)
                                 ->condition())) {
                         continue;
                     }
                 } else if (pred_term->isa<IndexedBranchInst>()) {
-                    if (!uniformity.is_uniform(
+                    if (!uniformity->is_uniform(
                             static_cast<IndexedBranchInst *>(pred_term)
                                 ->value())) {
                         continue;
@@ -1968,6 +1974,20 @@ void run_jump_threading_on_definition(
             if (threaded_this_round) { break; }
         }
         if (!threaded_this_round) { break; }
+        // If no conditional/indexed branch remains anywhere in the function,
+        // threading cannot produce another candidate; skip the full analysis
+        // rebuild.
+        auto any_branch = false;
+        for (auto *block : def->basic_blocks()) {
+            if (block == nullptr || !block->is_terminated()) { continue; }
+            auto *term = block->terminator();
+            if (term->isa<ConditionalBranchInst>() ||
+                term->isa<IndexedBranchInst>()) {
+                any_branch = true;
+                break;
+            }
+        }
+        if (!any_branch) { break; }
     }
 
     if (info.threaded_edge_count != 0u) {

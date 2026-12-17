@@ -327,25 +327,59 @@ void split_block_phis(BasicBlock *target_block,
     if (def == nullptr || def->body_block() == nullptr) { return info; }
     if (contains_structured_control_flow(def)) { return info; }
     if (contains_coro_control_flow(def)) { return info; }
+    if (!function_may_have_loops(def)) { return info; }
     auto max_steps = size_t{1024u};
     for (auto *block : def->basic_blocks()) {
         static_cast<void>(block);
         max_steps += 16u;
     }
     for (auto step = size_t{0u}; step < max_steps; ++step) {
-        auto dom_tree = compute_dom_tree(def);
+        auto dom_tree = compute_dom_tree(
+            def, {.compute_dominance_frontiers = false});
         if (dom_tree.root() == nullptr) { break; }
         auto loops = discover_natural_loops(def, dom_tree);
         if (loops.empty()) { break; }
         auto mutated = false;
+        // Batch pairwise-disjoint loop rewrites per rebuild. A loop whose
+        // blocks or header/exit predecessors overlap an already-mutated loop
+        // is deferred to the next DominatorTree/NaturalLoops rebuild.
+        luisa::unordered_set<BasicBlock *> touched;
+        luisa::vector<BasicBlock *> involved;
+        auto loop_collides = [&](const NaturalLoop &loop) noexcept {
+            involved.clear();
+            auto add = [&](BasicBlock *block) noexcept {
+                if (block != nullptr) { involved.emplace_back(block); }
+            };
+            add(loop.header);
+            for (auto *block : loop.body_blocks) { add(block); }
+            for (auto *latch : loop.latches) { add(latch); }
+            for (auto *exit_block : loop.exit_blocks) {
+                add(exit_block);
+                for (auto *pred : unique_predecessors(exit_block)) {
+                    add(pred);
+                }
+            }
+            if (loop.header != nullptr) {
+                for (auto *pred : unique_predecessors(loop.header)) {
+                    add(pred);
+                }
+            }
+            for (auto *block : involved) {
+                if (touched.contains(block)) { return true; }
+            }
+            return false;
+        };
         // discover_natural_loops orders inner-to-outer; process outer-to-inner.
         for (auto iter = loops.rbegin(); iter != loops.rend(); ++iter) {
             auto &loop = *iter;
+            if (loop_collides(loop)) { continue; }
             if (try_insert_preheader(def, loop, info) ||
                 try_insert_latch(def, loop, info) ||
                 try_split_dedicated_exit(def, loop, info)) {
                 mutated = true;
-                break;
+                for (auto *block : involved) {
+                    touched.emplace(block);
+                }
             }
         }
         if (!mutated) { break; }

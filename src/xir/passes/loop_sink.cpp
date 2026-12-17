@@ -19,6 +19,7 @@
 
 #include <algorithm>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 #include "natural_loop.h"
 
@@ -122,30 +123,21 @@ namespace loop_sink_detail {
 }
 
 struct LiveInTracker {
-    luisa::vector<const Value *> values;
+    detail::DensePointerSet<const Value *> values;
     uint64_t regs{0u};
 
     [[nodiscard]] bool contains(const Value *value) const noexcept {
-        for (auto *candidate : values) {
-            if (candidate == value) { return true; }
-        }
-        return false;
+        return values.contains(value);
     }
 
     void add(const Value *value) noexcept {
-        if (value == nullptr || contains(value)) { return; }
-        values.emplace_back(value);
+        if (value == nullptr || !values.emplace(value).second) { return; }
         regs += register_units(value->type());
     }
 
     void remove(const Value *value) noexcept {
-        for (auto i = values.size(); i-- > 0u;) {
-            if (values[i] == value) {
-                regs -= register_units(value->type());
-                values[i] = values.back();
-                values.pop_back();
-                return;
-            }
+        if (values.erase(value) != 0u) {
+            regs -= register_units(value->type());
         }
     }
 };
@@ -289,6 +281,7 @@ void run_on_definition(
             "unchanged.");
         return;
     }
+    if (!function_may_have_loops(definition)) { return; }
     auto dom_tree = compute_dom_tree(definition);
     auto loops = discover_natural_loops(definition, dom_tree);
     if (loops.empty()) { return; }

@@ -7,6 +7,7 @@
 #include <luisa/xir/module.h>
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/instructions/assume.h>
 #include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/gep.h>
@@ -19,6 +20,7 @@
 #include <luisa/xir/passes/memory_ssa.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 #include "memory_ssa_internal.h"
 #include "natural_loop.h"
@@ -87,7 +89,7 @@ namespace gvn_hoist_sink_detail {
     return false;
 }
 
-using LoopDepthMap = luisa::unordered_map<BasicBlock *, size_t>;
+using LoopDepthMap = detail::DensePointerMap<BasicBlock *, size_t>;
 
 [[nodiscard]] LoopDepthMap compute_loop_depth_map(
     FunctionDefinition *def, const DomTree &dom) noexcept {
@@ -155,110 +157,104 @@ using LoopDepthMap = luisa::unordered_map<BasicBlock *, size_t>;
         if (inst == term) { break; }
         insts.emplace_back(inst);
     }
-    luisa::unordered_set<Instruction *> eligible;
+    detail::DensePointerSet<Instruction *> eligible;
     eligible.reserve(insts.size());
-    for (auto *inst : insts) {
-        if (!sink_candidate_kind_allowed(inst)) { continue; }
-        if (inst->use_list().empty()) { continue; }
+    for (auto *inst : insts) { eligible.emplace(inst); }
+
+    // Shrink to a fixed point with a worklist: an ineligible operand
+    // provider, or a use that stays in the source block, disqualifies its
+    // producers. Only newly invalidated instructions' operands and same-block
+    // users need revalidation.
+    detail::DensePointerSet<Instruction *> queued;
+    luisa::vector<Instruction *> worklist;
+    auto enqueue = [&](Instruction *inst) noexcept {
+        if (inst != nullptr && eligible.contains(inst) &&
+            queued.emplace(inst).second) {
+            worklist.emplace_back(inst);
+        }
+    };
+    for (auto *inst : insts) { enqueue(inst); }
+    auto is_valid = [&](Instruction *inst) noexcept -> bool {
+        if (!sink_candidate_kind_allowed(inst)) { return false; }
+        if (inst->use_list().empty()) { return false; }
         // Every operand must be available at the start of the target block or
         // defined inside this block by another eligible instruction.
-        auto operands_ok = true;
         for (size_t i = 0u; i < inst->operand_count(); ++i) {
             auto *operand = inst->operand(i);
-            if (operand == nullptr) {
-                operands_ok = false;
-                break;
-            }
+            if (operand == nullptr) { return false; }
             if (!operand->isa<Instruction>()) { continue; }
             auto *operand_inst = static_cast<Instruction *>(operand);
             if (operand_inst->parent_block() == block) {
-                // Must be defined earlier in this block and sunk together.
-                if (operand_inst == inst) {
-                    operands_ok = false;
-                    break;
+                if (operand_inst == inst ||
+                    !eligible.contains(operand_inst)) {
+                    return false;
                 }
                 continue;
             }
             if (!value_available_at_block_start(operand, target, dom)) {
-                operands_ok = false;
-                break;
+                return false;
             }
         }
-        if (!operands_ok) { continue; }
-        eligible.emplace(inst);
-    }
-    // Shrink to a fixed point: an ineligible operand provider or a use that
-    // stays in the source block disqualifies its producers.
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        luisa::vector<Instruction *> to_remove;
-        for (auto *inst : insts) {
-            if (!eligible.contains(inst)) { continue; }
-            auto ok = true;
-            // Operand definitions inside the block must also be sunk.
-            for (size_t i = 0u; i < inst->operand_count(); ++i) {
-                auto *operand = inst->operand(i);
-                if (operand != nullptr && operand->isa<Instruction>()) {
-                    auto *operand_inst = static_cast<Instruction *>(operand);
-                    if (operand_inst->parent_block() == block &&
-                        !eligible.contains(operand_inst)) {
-                        ok = false;
-                        break;
-                    }
-                }
+        // All uses must be dominated by the target block after the move.
+        // Users in the same block must themselves be eligible.
+        for (auto &&use : inst->use_list()) {
+            if (use == nullptr) { return false; }
+            auto *user = use->user();
+            if (user == nullptr || !user->isa<Instruction>()) { return false; }
+            auto *user_inst = static_cast<Instruction *>(user);
+            if (user_inst->parent_block() == block) {
+                if (!eligible.contains(user_inst)) { return false; }
+                continue;
             }
-            if (ok) {
-                // All uses must be dominated by the target block after the
-                // move. Users in the same block must themselves be eligible.
-                for (auto &&use : inst->use_list()) {
-                    if (use == nullptr) { ok = false; break; }
-                    auto *user = use->user();
-                    if (user == nullptr || !user->isa<Instruction>()) {
-                        ok = false;
-                        break;
-                    }
-                    auto *user_inst = static_cast<Instruction *>(user);
-                    if (user_inst->parent_block() == block) {
-                        if (!eligible.contains(user_inst)) {
-                            ok = false;
-                            break;
-                        }
-                        continue;
-                    }
-                    if (user_inst->isa<PhiInst>()) {
-                        auto *phi = static_cast<PhiInst *>(user_inst);
-                        size_t index = 0u;
-                        if (!find_phi_incoming_index(phi, use, index)) {
-                            ok = false;
-                            break;
-                        }
-                        auto incoming = phi->incoming(index);
-                        auto *incoming_block = incoming.block;
-                        if (incoming_block == nullptr) { ok = false; break; }
-                        if (incoming_block == target) { continue; }
-                        if (!dom.contains(target) || !dom.contains(incoming_block) ||
-                            !dom.dominates(target, incoming_block)) {
-                            ok = false;
-                            break;
-                        }
-                        continue;
-                    }
-                    auto *use_block = user_inst->parent_block();
-                    if (use_block == nullptr) { ok = false; break; }
-                    if (use_block == target) { continue; }
-                    if (!dom.contains(target) || !dom.contains(use_block) ||
-                        !dom.dominates(target, use_block)) {
-                        ok = false;
-                        break;
-                    }
+            if (user_inst->isa<PhiInst>()) {
+                auto *phi = static_cast<PhiInst *>(user_inst);
+                size_t index = 0u;
+                if (!find_phi_incoming_index(phi, use, index)) {
+                    return false;
                 }
+                auto incoming = phi->incoming(index);
+                auto *incoming_block = incoming.block;
+                if (incoming_block == nullptr) { return false; }
+                if (incoming_block == target) { continue; }
+                if (!dom.contains(target) || !dom.contains(incoming_block) ||
+                    !dom.dominates(target, incoming_block)) {
+                    return false;
+                }
+                continue;
             }
-            if (!ok) { to_remove.emplace_back(inst); }
+            auto *use_block = user_inst->parent_block();
+            if (use_block == nullptr) { return false; }
+            if (use_block == target) { continue; }
+            if (!dom.contains(target) || !dom.contains(use_block) ||
+                !dom.dominates(target, use_block)) {
+                return false;
+            }
         }
-        for (auto *inst : to_remove) {
-            eligible.erase(inst);
-            changed = true;
+        return true;
+    };
+    while (!worklist.empty()) {
+        auto *inst = worklist.back();
+        worklist.pop_back();
+        queued.erase(inst);
+        if (!eligible.contains(inst) || is_valid(inst)) { continue; }
+        eligible.erase(inst);
+        for (size_t i = 0u; i < inst->operand_count(); ++i) {
+            auto *operand = inst->operand(i);
+            if (operand != nullptr && operand->isa<Instruction>()) {
+                auto *operand_inst = static_cast<Instruction *>(operand);
+                if (operand_inst->parent_block() == block) {
+                    enqueue(operand_inst);
+                }
+            }
+        }
+        for (auto &&use : inst->use_list()) {
+            auto *user = use == nullptr ? nullptr : use->user();
+            if (user != nullptr && user->isa<Instruction>()) {
+                auto *user_inst = static_cast<Instruction *>(user);
+                if (user_inst->parent_block() == block) {
+                    enqueue(user_inst);
+                }
+            }
         }
     }
     for (auto *inst : insts) {
@@ -278,7 +274,25 @@ void run_sink_on_definition(FunctionDefinition *def, SinkInfo &info) noexcept {
         def, {.compute_dominance_frontiers = false});
     if (dom.root() == nullptr) { return; }
     auto loop_depth = compute_loop_depth_map(def, dom);
-    luisa::unordered_set<BasicBlock *> reported_deeper_loop;
+    auto loops = discover_natural_loops(def, dom);
+    detail::DensePointerMap<BasicBlock *, BasicBlock *> innermost_loop_header;
+    detail::DensePointerMap<BasicBlock *, size_t> innermost_loop_size;
+    for (auto &loop : loops) {
+        if (loop.header == nullptr) { continue; }
+        auto loop_size = loop.body_blocks.size() + 1u;
+        auto record_block = [&](BasicBlock *block) noexcept {
+            if (block == nullptr) { return; }
+            auto iter = innermost_loop_size.find(block);
+            if (iter == innermost_loop_size.end() ||
+                loop_size < iter->second) {
+                innermost_loop_size[block] = loop_size;
+                innermost_loop_header[block] = loop.header;
+            }
+        };
+        record_block(loop.header);
+        for (auto *block : loop.body_blocks) { record_block(block); }
+    }
+    detail::DensePointerSet<BasicBlock *> reported_deeper_loop;
     for (size_t iteration = 0u; iteration < 32u; ++iteration) {
         auto changed = false;
         def->traverse_basic_blocks([&](BasicBlock *block) noexcept {
@@ -300,6 +314,28 @@ void run_sink_on_definition(FunctionDefinition *def, SinkInfo &info) noexcept {
                     ++info.rejected_deeper_loop_count;
                 }
                 return;
+            }
+            // Integer loop depth alone cannot distinguish a same-depth sibling
+            // loop from an enclosing loop: reject sinking into any natural
+            // loop that does not contain the source block.
+            if (auto target_iter = innermost_loop_header.find(target);
+                target_iter != innermost_loop_header.end() &&
+                target_iter->second != nullptr) {
+                auto *target_header = target_iter->second;
+                auto contains_source = false;
+                for (auto &natural_loop : loops) {
+                    if (natural_loop.header == target_header) {
+                        contains_source =
+                            natural_loop.contains(block);
+                        break;
+                    }
+                }
+                if (!contains_source) {
+                    if (reported_deeper_loop.emplace(block).second) {
+                        ++info.rejected_deeper_loop_count;
+                    }
+                    return;
+                }
             }
             luisa::vector<Instruction *> to_sink;
             if (!compute_sink_set(block, target, dom, to_sink)) { return; }
@@ -570,6 +606,11 @@ void try_hoist_branch(BasicBlock *header, const DomTree &dom,
             auto prefix_pure = true;
             for (auto *inst : arm->instructions()) {
                 if (inst == arm_term) { break; }
+                if (prefix_pure && inst->isa<AssumeInst>()) {
+                    // Never hoist memory reads across an assumption barrier.
+                    prefix_pure = false;
+                    continue;
+                }
                 if (prefix_pure) {
                     bool is_read = false;
                     const MemoryAccess *clobber = nullptr;
@@ -741,7 +782,7 @@ void try_hoist_branch(BasicBlock *header, const DomTree &dom,
 
 void try_sink_merge(BasicBlock *merge, const DomTree &dom,
                     const GVNSinkOptions &options, GVNSinkInfo &info,
-                    luisa::unordered_set<BasicBlock *> &rejected_diff_blocks,
+                    detail::DensePointerSet<BasicBlock *> &rejected_diff_blocks,
                     bool &changed) noexcept {
     if (!dom.contains(merge) || !merge->is_terminated()) { return; }
     luisa::vector<BasicBlock *> preds;
@@ -818,6 +859,37 @@ void try_sink_merge(BasicBlock *merge, const DomTree &dom,
             if (type_a == nullptr || type_a != type_b) { return; }
         }
     }
+    auto is_value_valid_for_phi = [](Value *value) noexcept {
+        return value != nullptr && value->type() != nullptr &&
+               !value->isa<BasicBlock>() && !value->isa<Function>() &&
+               !value->is_lvalue() &&
+               !value->type()->is_resource() &&
+               !value->type()->is_custom();
+    };
+    auto differing_operand_is_phi_legal = [&](size_t k) noexcept {
+        if (base_tag == DerivedInstructionTag::GEP) {
+            // Differing GEP base pointers create lvalue PHIs and differing
+            // indices may be non-constant struct field indices.
+            return false;
+        }
+        if (base_tag == DerivedInstructionTag::ARITHMETIC) {
+            switch (static_cast<ArithmeticInst *>(base)->op()) {
+                case ArithmeticOp::SHUFFLE:
+                    return false;
+                case ArithmeticOp::EXTRACT:
+                    if (k >= 1u) { return false; }
+                    break;
+                case ArithmeticOp::INSERT:
+                    if (k >= 2u) { return false; }
+                    break;
+                default: break;
+            }
+        }
+        for (auto *op : ops) {
+            if (!is_value_valid_for_phi(op->operand(k))) { return false; }
+        }
+        return true;
+    };
     size_t differing_count = 0u;
     for (size_t k = 0u; k < base_count; ++k) {
         auto same = true;
@@ -827,7 +899,15 @@ void try_sink_merge(BasicBlock *merge, const DomTree &dom,
                 break;
             }
         }
-        if (!same) { ++differing_count; }
+        if (!same) {
+            if (!differing_operand_is_phi_legal(k)) {
+                if (rejected_diff_blocks.emplace(merge).second) {
+                    ++info.rejected_operand_diff_count;
+                }
+                return;
+            }
+            ++differing_count;
+        }
     }
     if (differing_count > options.max_differing_operands) {
         if (rejected_diff_blocks.emplace(merge).second) {
@@ -881,6 +961,7 @@ void try_sink_merge(BasicBlock *merge, const DomTree &dom,
     XIRBuilder builder;
     luisa::vector<Value *> new_operands;
     new_operands.reserve(base_count);
+    luisa::vector<PhiInst *> created_phis;
     for (size_t k = 0u; k < base_count; ++k) {
         auto *value0 = base->operand(k);
         auto same = true;
@@ -900,13 +981,21 @@ void try_sink_merge(BasicBlock *merge, const DomTree &dom,
             phi->add_incoming(ops[i]->operand(k), preds[i]);
         }
         new_operands.emplace_back(phi);
-        ++info.created_phi_count;
+        created_phis.emplace_back(phi);
     }
     builder.set_insertion_point(insert_before->prev());
     auto *sunk = create_sunk_like(
         builder, base,
         luisa::span<Value *const>{new_operands.data(), new_operands.size()});
-    if (sunk == nullptr) { return; }
+    if (sunk == nullptr) {
+        for (auto *phi : created_phis) {
+            if (phi->is_linked()) {
+                static_cast<void>(phi->remove_self());
+            }
+        }
+        return;
+    }
+    info.created_phi_count += created_phis.size();
     for (auto *phi : merge_phis) {
         phi->replace_all_uses_with(sunk);
         static_cast<void>(phi->remove_self());
@@ -932,7 +1021,7 @@ void run_gvn_sink_on_definition(FunctionDefinition *def,
     auto dom = compute_dom_tree(
         def, {.compute_dominance_frontiers = false});
     if (dom.root() == nullptr) { return; }
-    luisa::unordered_set<BasicBlock *> rejected_diff_blocks;
+    detail::DensePointerSet<BasicBlock *> rejected_diff_blocks;
     for (size_t iteration = 0u; iteration < 32u; ++iteration) {
         auto changed = false;
         luisa::vector<BasicBlock *> blocks;

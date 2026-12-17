@@ -1,5 +1,6 @@
 #include <luisa/core/logging.h>
 #include <luisa/xir/basic_block.h>
+#include <luisa/xir/function.h>
 
 #include "pointer_containers.h"
 
@@ -83,6 +84,29 @@ void BasicBlock::_do_traverse_successors(bool exclude_self, void *ctx, void (*vi
 
 BasicBlock::BasicBlock(Function *function) noexcept
     : Super{function, nullptr}, _instructions{this} {}
+
+namespace {
+void bump_block_parent_revision(BasicBlock *block) noexcept {
+    if (block == nullptr) { return; }
+    auto *function = block->parent_function();
+    if (function == nullptr) { return; }
+    if (auto *definition = function->definition()) {
+        definition->bump_ir_revision();
+    }
+}
+}// namespace
+
+BasicBlock *BasicBlock::insert_before_self(ManagedPtr<BasicBlock> node) noexcept {
+    auto *p = Super::insert_before_self(std::move(node));
+    bump_block_parent_revision(this);
+    bump_block_parent_revision(p);
+    return p;
+}
+
+ManagedPtr<BasicBlock> BasicBlock::remove_self() noexcept {
+    bump_block_parent_revision(this);
+    return Super::remove_self();
+}
 
 bool BasicBlock::is_terminated() const noexcept {
     return !_instructions.empty() && _instructions.back()->is_terminator();

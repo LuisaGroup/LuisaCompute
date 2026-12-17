@@ -118,14 +118,18 @@ private:
     MemoryAccess *_live_on_entry[memory_partition_count]{nullptr, nullptr, nullptr};
     luisa::unordered_map<const BasicBlock *, BlockEntry> _blocks;
     luisa::unordered_map<const Instruction *, InstAccessEntry> _inst_accesses;
-    // Resolved clobbering access per queried USE/DEF access. Only successful
-    // (non-null, within-budget) resolutions are cached.
+    // Resolved clobbering access per queried USE/DEF access. Successful and
+    // conservative budget-exhausted (null) outcomes are both cached.
     mutable luisa::unordered_map<const MemoryAccess *, MemoryAccess *> _clobber_cache;
     // Owned per-call memory summaries extracted from FunctionAttrsAnalysis.
     struct Impl;
     luisa::unique_ptr<Impl> _impl;
 
 private:
+    struct ClobberWalkMemo {
+        luisa::unordered_map<const MemoryAccess *, const MemoryAccess *> memo;
+        uint32_t cycle_hits{0u};
+    };
     [[nodiscard]] MemoryAccess *_create_access(MemoryAccessKind kind,
                                                MemoryPartition partition,
                                                BasicBlock *block,
@@ -134,7 +138,8 @@ private:
     [[nodiscard]] MemoryAccess *_resolve_clobber(const MemoryAccess *state,
                                                  const Instruction *query_instruction,
                                                  uint32_t &remaining_steps,
-                                                 luisa::vector<const MemoryAccess *> &active_phis) const noexcept;
+                                                 luisa::vector<const MemoryAccess *> &active_phis,
+                                                 ClobberWalkMemo &memo) const noexcept;
 
 public:
     MemorySSA() noexcept;

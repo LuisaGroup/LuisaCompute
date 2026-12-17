@@ -1,5 +1,6 @@
 #include <luisa/core/logging.h>
 #include <luisa/xir/passes/dom_tree.h>
+#include "../pointer_containers.h"
 
 namespace luisa::compute::xir {
 
@@ -94,7 +95,7 @@ void DomTree::compute_dominance_frontiers() noexcept {
         node->_frontiers.clear();
     }
     luisa::fixed_vector<BasicBlock *, 16u> preds;
-    luisa::unordered_map<DomTreeNode *, luisa::unordered_set<DomTreeNode *>> frontiers;
+    detail::DensePointerMap<DomTreeNode *, detail::DensePointerSet<DomTreeNode *>> frontiers;
     for (auto &&[b, node] : _nodes) {
         preds.clear();
         b->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
@@ -194,7 +195,7 @@ DomTree compute_dom_tree(
                  "Dominator reverse postorder does not begin at the root.");
     const auto block_count = reverse_postorder.size();
     local_stats.numbered_block_count = block_count;
-    luisa::unordered_map<BasicBlock *, size_t> block_ids;
+    detail::DensePointerMap<BasicBlock *, size_t> block_ids;
     block_ids.reserve(block_count);
     for (auto id = size_t{0u}; id < block_count; ++id) {
         block_ids.emplace(reverse_postorder[id], id);

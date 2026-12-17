@@ -22,6 +22,7 @@
 #include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/xir/passes/post_dom_tree.h>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 #include "memory_ssa_internal.h"
 
@@ -29,7 +30,7 @@ namespace luisa::compute::xir {
 
 namespace detail {
 
-using LastStoreMap = luisa::unordered_map<AllocaInst *, luisa::vector<std::pair<Value *, StoreInst *>>>;
+using LastStoreMap = DensePointerMap<AllocaInst *, DensePointerMap<Value *, StoreInst *>>;
 
 // Erase all tracked stores whose pointer traces to the given base alloca.
 static void erase_stores_with_base_alloca(
@@ -57,13 +58,10 @@ static luisa::vector<StoreInst *> process_block_dse(
                 auto &entries = last_store[base];
                 StoreInst *prev_store = nullptr;
                 auto updated = false;
-                for (auto &[tracked_ptr, tracked_store] : entries) {
-                    if (tracked_ptr == ptr) {
-                        prev_store = tracked_store;
-                        tracked_store = store;
-                        updated = true;
-                        break;
-                    }
+                if (auto iter = entries.find(ptr); iter != entries.end()) {
+                    prev_store = iter->second;
+                    iter->second = store;
+                    updated = true;
                 }
                 // The newer store proves the previous value dead, but it is
                 // not a unique replacement owner for instruction-local
@@ -75,7 +73,7 @@ static luisa::vector<StoreInst *> process_block_dse(
                     dead_stores.push_back(prev_store);
                 }
                 if (!updated) {
-                    entries.emplace_back(ptr, store);
+                    entries.emplace(ptr, store);
                 }
                 break;
             }
@@ -337,34 +335,63 @@ struct DSEWriteCandidate {
         }
         return -1;
     };
-    luisa::unordered_set<BasicBlock *> visited;
-    luisa::vector<BasicBlock *> worklist;
-    visited.emplace(b1);
-    auto result = process_block(b1, true);
-    if (result == 1) { return false; }
-    if (result == -1) {
-        b1->traverse_successors(false, [&](BasicBlock *succ) noexcept {
-            worklist.emplace_back(succ);
-        });
-    }
-    while (!worklist.empty()) {
-        auto *bb = worklist.back();
-        worklist.pop_back();
-        if (!visited.emplace(bb).second) {
-            // Reaching a cycle without a proven overwrite cannot establish a
-            // path to a function exit; stay conservative.
+    // Three-state CFG DFS: acyclic diamonds converge to the same shared
+    // successor and are not cycles. Only a genuine back-edge to an in-progress
+    // block (or a live observer) keeps the store alive.
+    enum class DeadPathState : uint8_t {
+        UNVISITED,
+        IN_PROGRESS,
+        PROVEN_DEAD,
+        PROVEN_LIVE,
+    };
+    luisa::unordered_map<BasicBlock *, DeadPathState> states;
+    auto block_is_dead = [&](auto &&self, BasicBlock *bb) noexcept -> bool {
+        if (bb == nullptr) { return false; }
+        auto iter = states.find(bb);
+        if (iter != states.end()) {
+            switch (iter->second) {
+                case DeadPathState::PROVEN_DEAD: return true;
+                case DeadPathState::PROVEN_LIVE:
+                case DeadPathState::IN_PROGRESS: return false;
+                case DeadPathState::UNVISITED: break;
+            }
+        }
+        if (!bb->is_terminated()) {
+            states[bb] = DeadPathState::PROVEN_LIVE;
             return false;
         }
-        if (!bb->is_terminated()) { return false; }
-        auto block_result = process_block(bb, false);
-        if (block_result == 1) { return false; }
-        if (block_result == -1) {
+        states[bb] = DeadPathState::IN_PROGRESS;
+        auto result = process_block(bb, false);
+        auto dead = false;
+        if (result == 0) {
+            dead = true;
+        } else if (result == -1) {
+            dead = true;
             bb->traverse_successors(false, [&](BasicBlock *succ) noexcept {
-                worklist.emplace_back(succ);
+                if (dead && !self(self, succ)) { dead = false; }
             });
         }
+        states[bb] = dead ? DeadPathState::PROVEN_DEAD :
+                           DeadPathState::PROVEN_LIVE;
+        return dead;
+    };
+    states[b1] = DeadPathState::IN_PROGRESS;
+    auto result = process_block(b1, true);
+    if (result == 1) {
+        states[b1] = DeadPathState::PROVEN_LIVE;
+        return false;
     }
-    return true;
+    if (result == 0) {
+        states[b1] = DeadPathState::PROVEN_DEAD;
+        return true;
+    }
+    auto dead = true;
+    b1->traverse_successors(false, [&](BasicBlock *succ) noexcept {
+        if (dead && !block_is_dead(block_is_dead, succ)) { dead = false; }
+    });
+    states[b1] = dead ? DeadPathState::PROVEN_DEAD :
+                       DeadPathState::PROVEN_LIVE;
+    return dead;
 }
 
 static size_t run_memory_ssa_dse(
@@ -434,22 +461,26 @@ static size_t run_memory_ssa_dse(
             if (alloca->is_local()) { local_allocas.emplace_back(alloca); }
         }
     });
+    DensePointerMap<AllocaInst *, luisa::vector<StoreInst *>> stores_by_alloca;
+    def->traverse_basic_blocks([&](BasicBlock *block) noexcept {
+        if (block == nullptr) { return; }
+        for (auto *inst : block->instructions()) {
+            if (!inst->isa<StoreInst>()) { continue; }
+            auto *store = static_cast<StoreInst *>(inst);
+            auto *base = trace_pointer_base_value(store->variable());
+            if (base != nullptr && base->isa<AllocaInst>()) {
+                stores_by_alloca[static_cast<AllocaInst *>(base)]
+                    .emplace_back(store);
+            }
+        }
+    });
     luisa::vector<Instruction *> dead_local;
-    luisa::unordered_set<Instruction *> dead_local_set;
+    DensePointerSet<Instruction *> dead_local_set;
     for (auto *alloca : local_allocas) {
         if (!pointer_is_non_escaping_local(alloca)) { continue; }
-        luisa::vector<StoreInst *> stores;
-        def->traverse_basic_blocks([&](BasicBlock *block) noexcept {
-            for (auto *inst : block->instructions()) {
-                if (!inst->isa<StoreInst>()) { continue; }
-                auto *store = static_cast<StoreInst *>(inst);
-                if (trace_pointer_base_value(store->variable()) != alloca) {
-                    continue;
-                }
-                stores.emplace_back(store);
-            }
-        });
-        for (auto *store : stores) {
+        auto stores_iter = stores_by_alloca.find(alloca);
+        if (stores_iter == stores_by_alloca.end()) { continue; }
+        for (auto *store : stores_iter->second) {
             if (!store->metadata_list().empty()) { continue; }
             MemoryPartition partition{};
             if (!memory_ssa_is_forwardable_write(store, partition) ||
@@ -516,9 +547,13 @@ DeadStoreEliminationInfo dead_store_elimination_pass_run_on_module(Module *modul
         return info;
     }
     FunctionAttrsAnalysis attrs;
-    attrs.analyze(module);
+    const FunctionAttrsAnalysis *attrs_ptr = nullptr;
+    if (module_has_any_call(module)) {
+        attrs.analyze(module);
+        attrs_ptr = &attrs;
+    }
     for (auto f : module->function_list()) {
-        detail::run_dead_store_elimination_on_function(f, info, &attrs);
+        detail::run_dead_store_elimination_on_function(f, info, attrs_ptr);
     }
     if (report != nullptr) {
         report->set("eliminated_store", info.eliminated_store_count);

@@ -2,6 +2,7 @@
 #include <mutex>
 #include <utility>
 
+#include <luisa/core/logging.h>
 #include <luisa/ast/type.h>
 #include <luisa/xir/argument.h>
 #include <luisa/xir/basic_block.h>
@@ -20,6 +21,7 @@
 #include <luisa/xir/special_register.h>
 #include <luisa/xir/undefined.h>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 #include "natural_loop.h"
 
@@ -148,7 +150,22 @@ namespace scev_detail {
     auto width = integer_type_width(type);
     auto value = sign_extend_bits(bits, width);
     if (negate) {
-        if (value == std::numeric_limits<int64_t>::min()) { return false; }
+        if (type->is_int()) {
+            // Negating the minimum value of a signed type is not representable
+            // in that type (e.g. i8 i = i - (-128) wraps to i - 128, not
+            // i + 128).
+            auto signed_min = [&]() noexcept -> int64_t {
+                if (type->is_int8()) { return -128; }
+                if (type->is_int16()) { return -32768; }
+                if (type->is_int32()) {
+                    return std::numeric_limits<int32_t>::min();
+                }
+                return std::numeric_limits<int64_t>::min();
+            }();
+            if (value == signed_min) { return false; }
+        } else if (value == std::numeric_limits<int64_t>::min()) {
+            return false;
+        }
         value = -value;
     }
     if (value == 0) { return false; }
@@ -457,7 +474,7 @@ struct SCEVAnalysis::Impl {
         BasicBlock *latch{nullptr};
         bool has_unique_latch{false};
         const NaturalLoop *natural{nullptr};
-        const luisa::unordered_set<BasicBlock *> *blocks{nullptr};
+                  const detail::DensePointerSet<BasicBlock *> *blocks{nullptr};
 
         [[nodiscard]] bool contains(BasicBlock *block) const noexcept {
             if (block == nullptr) { return false; }
@@ -493,16 +510,16 @@ struct SCEVAnalysis::Impl {
     FunctionDefinition *def{nullptr};
     luisa::vector<luisa::unique_ptr<SCEV>> allocated;
     luisa::vector<luisa::unique_ptr<Constant>> detached_constants;
-    luisa::unordered_map<Value *, const SCEV *> cache;
-    luisa::unordered_map<Value *, const SCEV *> results;
-    luisa::unordered_map<BasicBlock *, LoopCountAnalysis> loop_counts;
-    luisa::unordered_set<Value *> active;
-    luisa::unordered_set<Value *> cyclic;
-    luisa::unordered_set<BasicBlock *> owned_blocks;
-    luisa::unordered_set<BasicBlock *> reachable_blocks;
-    luisa::unordered_map<BasicBlock *, luisa::unordered_set<BasicBlock *>> predecessors;
-    luisa::unordered_set<BasicBlock *> loop_blocks;
-    luisa::unordered_set<BasicBlock *> any_loop_blocks;
+    detail::DensePointerMap<Value *, const SCEV *> cache;
+    detail::DensePointerMap<Value *, const SCEV *> results;
+    detail::DensePointerMap<BasicBlock *, LoopCountAnalysis> loop_counts;
+    detail::DensePointerSet<Value *> active;
+    detail::DensePointerSet<Value *> cyclic;
+    detail::DensePointerSet<BasicBlock *> owned_blocks;
+    detail::DensePointerSet<BasicBlock *> reachable_blocks;
+    detail::DensePointerMap<BasicBlock *, detail::DensePointerSet<BasicBlock *>> predecessors;
+    detail::DensePointerSet<BasicBlock *> loop_blocks;
+    detail::DensePointerSet<BasicBlock *> any_loop_blocks;
     luisa::vector<BasicBlock *> ordered_blocks;
     luisa::vector<NaturalLoop> plain_loops;
     LoopInst *current_loop{nullptr};
@@ -510,12 +527,16 @@ struct SCEVAnalysis::Impl {
     SCEVInfo info;
     BasicBlock *snapshot_body{nullptr};
     luisa::weak_ptr<uint8_t> lifetime_token;
+    uint64_t analyzed_revision{0u};
+    detail::DensePointerMap<const Type *, luisa::unordered_map<uint64_t, Constant *>> constant_cache;
     bool snapshot_valid{false};
+#ifndef NDEBUG
     luisa::vector<Argument *> snapshot_arguments;
     luisa::vector<BasicBlock *> snapshot_blocks;
     luisa::vector<InstructionSnapshot> snapshot_instructions;
+#endif
     luisa::vector<SCEVAssumeComparisonFact> assume_comparison_facts;
-    luisa::unordered_map<const Instruction *, uint32_t> assume_instruction_positions;
+    detail::DensePointerMap<const Instruction *, uint32_t> assume_instruction_positions;
 
     void clear() noexcept {
         def = nullptr;
@@ -540,15 +561,21 @@ struct SCEVAnalysis::Impl {
         info = {};
         snapshot_body = nullptr;
         lifetime_token.reset();
+        analyzed_revision = 0u;
+        constant_cache.clear();
         snapshot_valid = false;
+#ifndef NDEBUG
         snapshot_arguments.clear();
         snapshot_blocks.clear();
         snapshot_instructions.clear();
+#endif
     }
 
     void capture_snapshot() noexcept {
         lifetime_token = def->lifetime_token();
+        analyzed_revision = def->ir_revision();
         snapshot_body = def->body_block();
+#ifndef NDEBUG
         for (auto *argument : def->arguments()) { snapshot_arguments.emplace_back(argument); }
         for (auto *block : def->basic_blocks()) {
             snapshot_blocks.emplace_back(block);
@@ -581,6 +608,7 @@ struct SCEVAnalysis::Impl {
                 snapshot_instructions.emplace_back(std::move(snapshot));
             }
         }
+#endif
         snapshot_valid = true;
     }
 
@@ -589,52 +617,65 @@ struct SCEVAnalysis::Impl {
             def->body_block() != snapshot_body) {
             return false;
         }
-        size_t argument_index = 0u;
-        for (auto *argument : def->arguments()) {
-            if (argument_index >= snapshot_arguments.size() || snapshot_arguments[argument_index] != argument) { return false; }
-            ++argument_index;
-        }
-        if (argument_index != snapshot_arguments.size()) { return false; }
-        size_t block_index = 0u;
-        size_t instruction_index = 0u;
-        for (auto *block : def->basic_blocks()) {
-            if (block_index >= snapshot_blocks.size() || snapshot_blocks[block_index] != block) { return false; }
-            ++block_index;
-            for (auto *inst : block->instructions()) {
-                if (instruction_index >= snapshot_instructions.size()) { return false; }
-                auto &snapshot = snapshot_instructions[instruction_index++];
-                if (snapshot.inst != inst || snapshot.parent != inst->parent_block() ||
-                    snapshot.type != inst->type() || snapshot.tag != inst->derived_instruction_tag() ||
-                    snapshot.operands.size() != inst->operand_count()) {
-                    return false;
-                }
-                for (size_t i = 0u; i < inst->operand_count(); ++i) {
-                    if (snapshot.operands[i] != inst->operand(i)) { return false; }
-                }
-                if (inst->isa<PhiInst>()) {
-                    auto blocks = static_cast<PhiInst *>(inst)->incoming_blocks();
-                    if (snapshot.phi_blocks.size() != blocks.size()) { return false; }
-                    for (size_t i = 0u; i < blocks.size(); ++i) {
-                        if (snapshot.phi_blocks[i] != blocks[i]) { return false; }
-                    }
-                } else if (!snapshot.phi_blocks.empty()) {
-                    return false;
-                }
-                if (inst->isa<ArithmeticInst>() &&
-                    snapshot.arithmetic_op != static_cast<ArithmeticInst *>(inst)->op()) {
-                    return false;
-                }
-                if (inst->isa<LoopInst>()) {
-                    auto *loop = static_cast<LoopInst *>(inst);
-                    if (snapshot.loop_body != loop->body_block() || snapshot.loop_update != loop->update_block()) {
+        if (def->ir_revision() != analyzed_revision) { return false; }
+#ifndef NDEBUG
+        // Debug builds additionally verify that no IR mutation path missed a
+        // revision bump by comparing against the full structural snapshot.
+        auto matches_snapshot = [&]() noexcept -> bool {
+            size_t argument_index = 0u;
+            for (auto *argument : def->arguments()) {
+                if (argument_index >= snapshot_arguments.size() || snapshot_arguments[argument_index] != argument) { return false; }
+                ++argument_index;
+            }
+            if (argument_index != snapshot_arguments.size()) { return false; }
+            size_t block_index = 0u;
+            size_t instruction_index = 0u;
+            for (auto *block : def->basic_blocks()) {
+                if (block_index >= snapshot_blocks.size() || snapshot_blocks[block_index] != block) { return false; }
+                ++block_index;
+                for (auto *inst : block->instructions()) {
+                    if (instruction_index >= snapshot_instructions.size()) { return false; }
+                    auto &snapshot = snapshot_instructions[instruction_index++];
+                    if (snapshot.inst != inst || snapshot.parent != inst->parent_block() ||
+                        snapshot.type != inst->type() || snapshot.tag != inst->derived_instruction_tag() ||
+                        snapshot.operands.size() != inst->operand_count()) {
                         return false;
                     }
+                    for (size_t i = 0u; i < inst->operand_count(); ++i) {
+                        if (snapshot.operands[i] != inst->operand(i)) { return false; }
+                    }
+                    if (inst->isa<PhiInst>()) {
+                        auto blocks = static_cast<PhiInst *>(inst)->incoming_blocks();
+                        if (snapshot.phi_blocks.size() != blocks.size()) { return false; }
+                        for (size_t i = 0u; i < blocks.size(); ++i) {
+                            if (snapshot.phi_blocks[i] != blocks[i]) { return false; }
+                        }
+                    } else if (!snapshot.phi_blocks.empty()) {
+                        return false;
+                    }
+                    if (inst->isa<ArithmeticInst>() &&
+                        snapshot.arithmetic_op != static_cast<ArithmeticInst *>(inst)->op()) {
+                        return false;
+                    }
+                    if (inst->isa<LoopInst>()) {
+                        auto *loop = static_cast<LoopInst *>(inst);
+                        if (snapshot.loop_body != loop->body_block() || snapshot.loop_update != loop->update_block()) {
+                            return false;
+                        }
+                    }
+                    auto *merge = inst->control_flow_merge();
+                    if (snapshot.merge != (merge == nullptr ? nullptr : merge->merge_block())) { return false; }
                 }
-                auto *merge = inst->control_flow_merge();
-                if (snapshot.merge != (merge == nullptr ? nullptr : merge->merge_block())) { return false; }
             }
-        }
-        return block_index == snapshot_blocks.size() && instruction_index == snapshot_instructions.size();
+            return block_index == snapshot_blocks.size() &&
+                   instruction_index == snapshot_instructions.size();
+        }();
+        LUISA_DEBUG_ASSERT(
+            matches_snapshot,
+            "XIR function mutated without bumping FunctionDefinition::ir_revision().");
+        if (!matches_snapshot) { return false; }
+#endif
+        return true;
     }
 
     template<typename T, typename... Args>
@@ -656,15 +697,23 @@ struct SCEVAnalysis::Impl {
         auto width = integer_type_width(type);
         auto wanted = bits & width_mask(width);
         // Reuse an existing interned module constant when one matches so
-        // SCEVConstant identity matches the IR constant. Otherwise allocate a
-        // detached constant owned by this analysis: SCEV construction is an
-        // observational analysis and must never mutate the module.
-        for (auto *constant : module->constant_list()) {
-            if (constant == nullptr || constant->type() != type) { continue; }
-            uint64_t existing = 0u;
-            if (decode_constant_bits(constant, existing) && existing == wanted) {
-                return allocate<SCEVConstant>(constant);
+        // SCEVConstant identity matches the IR constant. The per-type lookup
+        // table is populated lazily once from the module constant list.
+        auto type_iter = constant_cache.find(type);
+        if (type_iter == constant_cache.end()) {
+            luisa::unordered_map<uint64_t, Constant *> by_bits;
+            for (auto *constant : module->constant_list()) {
+                if (constant == nullptr || constant->type() != type) { continue; }
+                uint64_t existing = 0u;
+                if (decode_constant_bits(constant, existing)) {
+                    by_bits.emplace(existing, constant);
+                }
             }
+            type_iter = constant_cache.emplace(type, std::move(by_bits)).first;
+        }
+        if (auto constant_iter = type_iter->second.find(wanted);
+            constant_iter != type_iter->second.end()) {
+            return allocate<SCEVConstant>(constant_iter->second);
         }
         auto make_detached = [&](auto value) noexcept -> const SCEV * {
             auto constant = luisa::make_unique<Constant>(module, type, &value);
@@ -863,11 +912,11 @@ struct SCEVAnalysis::Impl {
     }
 
     [[nodiscard]] bool is_loop_invariant(Value *value) noexcept {
-        luisa::unordered_set<Value *> visited;
-        return is_loop_invariant(value, visited);
+    detail::DensePointerSet<Value *> visited;
+    return is_loop_invariant(value, visited);
     }
 
-    [[nodiscard]] bool is_loop_invariant(Value *value, luisa::unordered_set<Value *> &visited) noexcept {
+    [[nodiscard]] bool is_loop_invariant(Value *value, detail::DensePointerSet<Value *> &visited) noexcept {
         if (value == nullptr || !value_belongs_to_function(value)) { return false; }
         if (value->isa<Constant>()) { return true; }
         if (value->isa<Argument>() || value->isa<SpecialRegister>()) { return true; }
@@ -1762,7 +1811,7 @@ struct SCEVAnalysis::Impl {
 
     [[nodiscard]] bool is_region_invariant_value_impl(
         Value *value, const LoopShape &shape,
-        luisa::unordered_set<Value *> &visited) const noexcept {
+        detail::DensePointerSet<Value *> &visited) const noexcept {
         if (value == nullptr) { return false; }
         if (value->isa<Constant>() || value->isa<Argument>() ||
             value->isa<SpecialRegister>()) {
@@ -1792,8 +1841,8 @@ struct SCEVAnalysis::Impl {
 
     [[nodiscard]] bool is_region_invariant_value(Value *value,
                                                  const LoopShape &shape) const noexcept {
-        luisa::unordered_set<Value *> visited;
-        return is_region_invariant_value_impl(value, shape, visited);
+    detail::DensePointerSet<Value *> visited;
+    return is_region_invariant_value_impl(value, shape, visited);
     }
 
     [[nodiscard]] static bool region_has_no_external_successors_except(
@@ -2514,8 +2563,8 @@ struct SCEVAnalysis::Impl {
         loop_counts[header] = summary;
     }
 
-    [[nodiscard]] bool collect_structured_loop_region(
-        LoopInst *loop, luisa::unordered_set<BasicBlock *> &region) noexcept {
+[[nodiscard]] bool collect_structured_loop_region(
+    LoopInst *loop, detail::DensePointerSet<BasicBlock *> &region) noexcept {
         region.clear();
         auto *parent = loop == nullptr ? nullptr : loop->parent_block();
         auto *prepare = loop == nullptr ? nullptr : loop->prepare_block();
@@ -2535,7 +2584,7 @@ struct SCEVAnalysis::Impl {
         region.emplace(prepare);
         region.emplace(body);
         region.emplace(update);
-        luisa::unordered_set<BasicBlock *> processed;
+        detail::DensePointerSet<BasicBlock *> processed;
         while (!worklist.empty()) {
             auto *block = worklist.back();
             worklist.pop_back();
@@ -2704,8 +2753,8 @@ struct SCEVAnalysis::Impl {
         });
         any_loop_blocks.clear();
         for (auto *loop : loops) {
-            luisa::unordered_set<BasicBlock *> region;
-            if (collect_structured_loop_region(loop, region)) {
+    detail::DensePointerSet<BasicBlock *> region;
+    if (collect_structured_loop_region(loop, region)) {
                 for (auto *block : region) { any_loop_blocks.emplace(block); }
             }
         }
@@ -2727,8 +2776,8 @@ struct SCEVAnalysis::Impl {
                 loop->update_block() == nullptr) {
                 continue;
             }
-            luisa::unordered_set<BasicBlock *> region;
-            if (!collect_structured_loop_region(loop, region)) { continue; }
+    detail::DensePointerSet<BasicBlock *> region;
+    if (!collect_structured_loop_region(loop, region)) { continue; }
             LoopShape shape;
             shape.header = loop->prepare_block();
             shape.latch = loop->update_block();
@@ -2842,9 +2891,9 @@ namespace scev_legacy_detail {
 
 struct SCEVLegacyStorage {
     std::mutex mutex;
-    luisa::unordered_map<Function *, luisa::shared_ptr<SCEVAnalysis>> function_analyses;
-    luisa::unordered_map<Function *, luisa::vector<Instruction *>> function_values;
-    luisa::unordered_map<Instruction *, luisa::shared_ptr<SCEVAnalysis>> value_analyses;
+    detail::DensePointerMap<Function *, luisa::shared_ptr<SCEVAnalysis>> function_analyses;
+    detail::DensePointerMap<Function *, luisa::vector<Instruction *>> function_values;
+    detail::DensePointerMap<Instruction *, luisa::shared_ptr<SCEVAnalysis>> value_analyses;
 };
 
 [[nodiscard]] SCEVLegacyStorage &legacy_storage() noexcept {

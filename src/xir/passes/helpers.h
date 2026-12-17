@@ -72,6 +72,50 @@ struct InstructionMemoryInfo {
 [[nodiscard]] LUISA_XIR_API InstructionMemoryInfo get_memory_info(
     Instruction *inst, const FunctionAttrsAnalysis *attrs) noexcept;
 
+[[nodiscard]] inline bool has_single_use(const Value *value) noexcept {
+    if (value == nullptr) { return false; }
+    auto &&uses = value->use_list();
+    return !uses.empty() && uses.front()->next() == nullptr;
+}
+
+[[nodiscard]] inline bool has_at_most_one_use(const Value *value) noexcept {
+    if (value == nullptr) { return true; }
+    auto &&uses = value->use_list();
+    return uses.empty() || uses.front()->next() == nullptr;
+}
+
+[[nodiscard]] inline bool has_exact_two_uses(const Value *value) noexcept {
+    if (value == nullptr) { return false; }
+    auto &&uses = value->use_list();
+    if (uses.empty()) { return false; }
+    auto *first = uses.front();
+    auto *second = first->next();
+    return second != nullptr && second->next() == nullptr;
+}
+
+[[nodiscard]] inline bool has_exact_use_count(const Value *value,
+                                               size_t expected) noexcept {
+    if (expected == 0u) { return value == nullptr || value->use_list().empty(); }
+    if (value == nullptr) { return false; }
+    if (expected == 1u) { return has_single_use(value); }
+    if (expected == 2u) { return has_exact_two_uses(value); }
+    size_t count = 0u;
+    for (auto *use : value->use_list()) {
+        static_cast<void>(use);
+        if (++count > expected) { return false; }
+    }
+    return count == expected;
+}
+
+[[nodiscard]] LUISA_XIR_API bool function_has_coro_ops(
+    const FunctionDefinition *def) noexcept;
+[[nodiscard]] LUISA_XIR_API bool function_has_any_call(
+    const FunctionDefinition *def) noexcept;
+[[nodiscard]] LUISA_XIR_API bool module_has_any_call(
+    const Module *module) noexcept;
+[[nodiscard]] LUISA_XIR_API bool function_may_have_loops(
+    const FunctionDefinition *def) noexcept;
+
 // Returns whether evaluating an arithmetic operation is total for every
 // verifier-accepted operand bit pattern and has no implicit control/resource
 // effect. The implementation is an explicit whitelist: newly added operations

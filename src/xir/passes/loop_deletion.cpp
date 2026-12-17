@@ -660,7 +660,6 @@ void apply_loop_removal(FunctionDefinition *def, LoopRemovalPlan &plan) noexcept
         auto *value = plan.entry_phi_values[i];
         if (phi == nullptr || value == nullptr) { continue; }
         luisa::vector<Use *> uses;
-        uses.reserve(phi->use_list().count_size());
         for (auto *use : phi->use_list()) { uses.emplace_back(use); }
         for (auto *use : uses) {
             auto *user = use->user();

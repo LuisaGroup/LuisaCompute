@@ -24,6 +24,7 @@
 #include <luisa/core/stl/algorithm.h>
 
 #include "coro_semantic_graph.h"
+#include "../pointer_containers.h"
 #include "helpers.h"
 #include "memory_ssa_internal.h"
 
@@ -84,14 +85,14 @@ struct GVNState;
 [[nodiscard]] static bool is_structurally_equal(Instruction *a, Instruction *b, GVNState &state) noexcept;
 
 struct GVNState {
-    luisa::unordered_map<Value *, uint64_t> value_to_vn;
+    detail::DensePointerMap<Value *, uint64_t> value_to_vn;
     luisa::unordered_map<uint64_t, luisa::vector<GVNLeader>> hash_to_leaders;
     uint64_t next_vn = 1;
     const DomTree *dom_tree = nullptr;
     const CoroSemanticGraph *coro_graph = nullptr;
     const MemorySSA *memory_ssa = nullptr;
     const FunctionAttrsAnalysis *function_attrs = nullptr;
-    luisa::unordered_map<Instruction *, MemoryAccess *> read_clobbers;
+    detail::DensePointerMap<Instruction *, MemoryAccess *> read_clobbers;
     size_t rejected_cross_suspend_count = 0u;
 
     [[nodiscard]] MemoryAccess *get_read_clobber(Instruction *inst) const noexcept {
@@ -356,7 +357,8 @@ static void process_instruction_for_gvn(Instruction *inst, BasicBlock *block, GV
             inst->replace_all_uses_with(leader);
             ++info.replaced_inst_count;
         }
-        state.value_to_vn[inst] = state.value_to_vn[leader];
+        auto leader_vn = state.value_to_vn[leader];
+        state.value_to_vn[inst] = leader_vn;
     } else {
         auto vn = state.next_vn++;
         state.record_leader(hash, vn, inst, block);
@@ -471,7 +473,7 @@ static void perform_conservative_load_pre(FunctionDefinition *def,
         });
         if (!all_predecessors_reachable) { continue; }
         BasicBlock *missing_pred = nullptr;
-        luisa::unordered_map<BasicBlock *, Value *> pred_values;
+        detail::DensePointerMap<BasicBlock *, Value *> pred_values;
         auto failed = false;
         for (size_t i = 0u; i < phi->incoming_count(); ++i) {
             auto incoming = phi->incoming(i);
@@ -723,10 +725,14 @@ GVNInfo gvn_pass_run_on_module(Module *module, PassReport *report) noexcept {
     GVNInfo info;
     if (module != nullptr) {
         FunctionAttrsAnalysis attrs;
-        attrs.analyze(module);
+        const FunctionAttrsAnalysis *attrs_ptr = nullptr;
+        if (module_has_any_call(module)) {
+            attrs.analyze(module);
+            attrs_ptr = &attrs;
+        }
         for (auto f : module->function_list()) {
             auto sub = GVNInfo{};
-            detail::gvn_pass_on_function(f, sub, &attrs);
+            detail::gvn_pass_on_function(f, sub, attrs_ptr);
             info.replaced_inst_count += sub.replaced_inst_count;
             info.removed_inst_count += sub.removed_inst_count;
             info.rejected_cross_suspend_count +=

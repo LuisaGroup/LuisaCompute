@@ -10,7 +10,7 @@ namespace luisa::compute::xir {
 
 namespace detail {
 
-[[nodiscard]] static bool has_single_use(const Value *value) noexcept {
+[[nodiscard]] static bool has_single_non_assume_use(const Value *value) noexcept {
     return count_non_assume_uses(value) == 1u;
 }
 
@@ -31,7 +31,7 @@ static void linearize_add_mul_operands(Value *value, ArithmeticOp op,
         // reassociation there is no canonical new operation to own its
         // instruction-local metadata.
         if (inst->op() == op && inst->operand_count() == 2 &&
-            has_single_use(inst) && inst->metadata_list().empty()) {
+            has_single_non_assume_use(inst) && inst->metadata_list().empty()) {
             linearize_add_mul_operands(inst->operand(0), op, operands);
             linearize_add_mul_operands(inst->operand(1), op, operands);
             return;
@@ -71,7 +71,7 @@ static Value *rebuild_left_associative(const Type *type, ArithmeticOp op,
         // The linearizer only flattens single-use internal nodes. Requiring
         // the same property here makes this predicate exactly describe the
         // expression tree from which `operands` was collected.
-        if (!has_single_use(cursor)) { return false; }
+        if (!has_single_non_assume_use(cursor)) { return false; }
     }
     return false;
 }

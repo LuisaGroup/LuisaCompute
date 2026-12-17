@@ -22,6 +22,7 @@
 #include <cstring>
 #include <utility>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 
 namespace luisa::compute::xir {
@@ -656,50 +657,100 @@ static void run_bdce_on_function(
     // Phase 2: fold exact constant-zero identities exposed by Phase 1
     // (for example `x + 0 -> x` after `(y << 8)` trivialized to 0).
     if (!use_edits.empty() || !action_order.empty()) {
-        bool fold_changed = true;
-        while (fold_changed) {
-            fold_changed = false;
-            for (auto *inst : instructions) {
-                if (inst == nullptr || !inst->is_linked()) { continue; }
-                if (inst->is_terminator()) { continue; }
-                if (!inst->metadata_list().empty()) { continue; }
-                if (!get_memory_info(inst).is_removable_if_unused()) { continue; }
-                IntTypeInfo type_info;
-                if (!get_int_type_info(inst->type(), type_info)) { continue; }
-                auto *replacement = try_exact_zero_operand_fold(module, inst, type_info);
-                if (replacement != nullptr &&
-                    replacement->type() == inst->type() &&
-                    replacement != inst) {
-                    inst->replace_all_uses_with(replacement);
-                    auto removed = inst->remove_self();
-                    if (removed != nullptr) { retired.emplace_back(std::move(removed)); }
-                    ++info.simplified_op_count;
-                    fold_changed = true;
+        luisa::vector<Instruction *> fold_worklist;
+        detail::DensePointerSet<Instruction *> fold_queued;
+        auto enqueue_fold = [&](Instruction *inst) noexcept {
+            if (inst == nullptr || !inst->is_linked() ||
+                inst->is_terminator() || !inst->metadata_list().empty() ||
+                !get_memory_info(inst).is_removable_if_unused()) {
+                return;
+            }
+            IntTypeInfo type_info;
+            if (!get_int_type_info(inst->type(), type_info)) { return; }
+            if (fold_queued.emplace(inst).second) {
+                fold_worklist.emplace_back(inst);
+            }
+        };
+        for (auto *inst : instructions) { enqueue_fold(inst); }
+        while (!fold_worklist.empty()) {
+            auto *inst = fold_worklist.back();
+            fold_worklist.pop_back();
+            fold_queued.erase(inst);
+            if (inst == nullptr || !inst->is_linked() ||
+                inst->is_terminator() || !inst->metadata_list().empty() ||
+                !get_memory_info(inst).is_removable_if_unused()) {
+                continue;
+            }
+            IntTypeInfo type_info;
+            if (!get_int_type_info(inst->type(), type_info)) { continue; }
+            auto *replacement = try_exact_zero_operand_fold(module, inst, type_info);
+            if (replacement == nullptr ||
+                replacement->type() != inst->type() ||
+                replacement == inst) {
+                continue;
+            }
+            luisa::vector<Instruction *> former_users;
+            for (auto *use : inst->use_list()) {
+                auto *user = use == nullptr ? nullptr : use->user();
+                if (user != nullptr && user->isa<Instruction>()) {
+                    former_users.emplace_back(
+                        static_cast<Instruction *>(user));
                 }
             }
+            inst->replace_all_uses_with(replacement);
+            auto removed = inst->remove_self();
+            if (removed != nullptr) { retired.emplace_back(std::move(removed)); }
+            ++info.simplified_op_count;
+            for (auto *user : former_users) { enqueue_fold(user); }
         }
     }
 
     // Phase 3: erase integer instructions that became unused as a result of
     // the rewrites above. Only integer types are considered, and annotated or
     // side-effecting instructions are preserved.
-    bool cleanup_changed = true;
-    while (cleanup_changed) {
-        cleanup_changed = false;
-        for (auto *inst : instructions) {
-            if (inst == nullptr || !inst->is_linked()) { continue; }
-            if (!inst->use_list().empty()) { continue; }
-            if (!inst->metadata_list().empty()) { continue; }
-            if (inst->is_terminator()) { continue; }
-            IntTypeInfo type_info;
-            if (!get_int_type_info(inst->type(), type_info)) { continue; }
-            if (!get_memory_info(inst).is_removable_if_unused()) { continue; }
+    {
+        auto phase3_static_candidate =
+            [](Instruction *inst) noexcept -> bool {
+                if (inst == nullptr || !inst->is_linked() ||
+                    !inst->metadata_list().empty() ||
+                    inst->is_terminator()) {
+                    return false;
+                }
+                IntTypeInfo type_info;
+                if (!get_int_type_info(inst->type(), type_info)) { return false; }
+                return get_memory_info(inst).is_removable_if_unused();
+            };
+        luisa::vector<Instruction *> cleanup_worklist;
+        detail::DensePointerSet<Instruction *> cleanup_queued;
+        auto enqueue_cleanup = [&](Instruction *inst) noexcept {
+            if (!phase3_static_candidate(inst)) { return; }
+            if (cleanup_queued.emplace(inst).second) {
+                cleanup_worklist.emplace_back(inst);
+            }
+        };
+        for (auto *inst : instructions) { enqueue_cleanup(inst); }
+        while (!cleanup_worklist.empty()) {
+            auto *inst = cleanup_worklist.back();
+            cleanup_worklist.pop_back();
+            cleanup_queued.erase(inst);
+            if (!phase3_static_candidate(inst) ||
+                !inst->use_list().empty()) {
+                continue;
+            }
+            luisa::vector<Instruction *> operands;
+            for (size_t i = 0u; i < inst->operand_count(); ++i) {
+                auto *operand = inst->operand(i);
+                if (operand != nullptr && operand->isa<Instruction>()) {
+                    operands.emplace_back(
+                        static_cast<Instruction *>(operand));
+                }
+            }
             auto removed = inst->remove_self();
             if (removed != nullptr) {
                 retired.emplace_back(std::move(removed));
                 ++info.dead_inst_count;
-                cleanup_changed = true;
             }
+            for (auto *operand : operands) { enqueue_cleanup(operand); }
         }
     }
 }

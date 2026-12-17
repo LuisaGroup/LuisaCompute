@@ -6,7 +6,7 @@ namespace luisa::compute::xir {
 
 // Plain POD target-capability/policy knobs used by local XIR transformation
 // profitability heuristics. This is intentionally independent from the
-// observational shader cost model (`include/luisa/xir/passes/cost_model.h`):
+// observational shader cost model (kept separate from optimization passes):
 // optimization decisions must never consume cost-model metrics.
 struct TargetTransformPolicy {
     bool prefer_packed_fp16_alu{true};

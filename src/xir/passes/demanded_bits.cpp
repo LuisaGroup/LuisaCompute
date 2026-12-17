@@ -18,6 +18,7 @@
 #include <bit>
 #include <cstring>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 
 namespace luisa::compute::xir {
@@ -301,6 +302,7 @@ struct ActiveValueStack {
     static constexpr uint32_t capacity = 64u;
     const Value *values[capacity]{};
     uint32_t count{0u};
+    uint32_t cycle_hits{0u};
 
     [[nodiscard]] bool contains(const Value *value) const noexcept {
         for (uint32_t i = 0u; i < count; ++i) {
@@ -318,11 +320,12 @@ struct ActiveValueStack {
 
 [[nodiscard]] KnownBits compute_known_bits_impl(
     const Value *value, uint32_t depth, uint32_t max_depth,
-    ActiveValueStack &active) noexcept;
+    ActiveValueStack &active, KnownBitsCache *cache) noexcept;
 
 [[nodiscard]] KnownBits known_bits_of_cast(
     const CastInst *cast, const IntTypeInfo &dst_info,
-    uint32_t depth, uint32_t max_depth, ActiveValueStack &active) noexcept {
+    uint32_t depth, uint32_t max_depth, ActiveValueStack &active,
+    KnownBitsCache *cache) noexcept {
     auto dst_width = dst_info.width;
     auto unknown = KnownBits::make_unknown(dst_width);
     auto *source = cast->value();
@@ -332,7 +335,7 @@ struct ActiveValueStack {
     if (src_info.lanes != dst_info.lanes) { return unknown; }
     if (cast->op() == CastOp::BITWISE_CAST) {
         if (src_info.width != dst_width) { return unknown; }
-        auto kb = compute_known_bits_impl(source, depth, max_depth, active);
+        auto kb = compute_known_bits_impl(source, depth, max_depth, active, cache);
         if (kb.bit_width != dst_width) { return unknown; }
         auto mask = KnownBits::mask_for_width(dst_width);
         return KnownBits{kb.zero & mask, kb.one & mask, dst_width};
@@ -342,13 +345,13 @@ struct ActiveValueStack {
     auto dst_mask = KnownBits::mask_for_width(dst_width);
     if (dst_info.is_bool) {
         if (src_info.is_bool) {
-            auto kb = compute_known_bits_impl(source, depth, max_depth, active);
+            auto kb = compute_known_bits_impl(source, depth, max_depth, active, cache);
             if (kb.bit_width != 1u) { return unknown; }
             return KnownBits{kb.zero & 1u, kb.one & 1u, 1u};
         }
         // Integer to bool is a truthiness conversion: zero maps to false and
         // any known-one bit proves true.
-        auto kb = compute_known_bits_impl(source, depth, max_depth, active);
+        auto kb = compute_known_bits_impl(source, depth, max_depth, active, cache);
         if (kb.bit_width != src_width) { return unknown; }
         if (kb.is_zero()) { return KnownBits::make_constant(1u, 0u); }
         if ((kb.one & kb.width_mask()) != 0u) {
@@ -358,14 +361,14 @@ struct ActiveValueStack {
     }
     if (src_info.is_bool) {
         // bool value is 0 or 1; conversion to an integer zero-extends it.
-        auto kb = compute_known_bits_impl(source, depth, max_depth, active);
+        auto kb = compute_known_bits_impl(source, depth, max_depth, active, cache);
         if (kb.bit_width != 1u) { kb = KnownBits::make_unknown(1u); }
         KnownBits out = KnownBits::make_unknown(dst_width);
         out.zero = (kb.zero & 1u) | (dst_mask & ~uint64_t{1u});
         out.one = kb.one & 1u;
         return out;
     }
-    auto kb = compute_known_bits_impl(source, depth, max_depth, active);
+    auto kb = compute_known_bits_impl(source, depth, max_depth, active, cache);
     if (kb.bit_width != src_width) { return unknown; }
     auto src_mask = KnownBits::mask_for_width(src_width);
     if (dst_width <= src_width) {
@@ -392,7 +395,8 @@ struct ActiveValueStack {
 
 [[nodiscard]] KnownBits known_bits_of_phi(
     const PhiInst *phi, const IntTypeInfo &info,
-    uint32_t depth, uint32_t max_depth, ActiveValueStack &active) noexcept {
+    uint32_t depth, uint32_t max_depth, ActiveValueStack &active,
+    KnownBitsCache *cache) noexcept {
     auto width = info.width;
     auto mask = KnownBits::mask_for_width(width);
     auto unknown = KnownBits::make_unknown(width);
@@ -407,7 +411,7 @@ struct ActiveValueStack {
             incoming_info.width != width || incoming_info.lanes != info.lanes) {
             return unknown;
         }
-        auto kb = compute_known_bits_impl(incoming, depth, max_depth, active);
+        auto kb = compute_known_bits_impl(incoming, depth, max_depth, active, cache);
         if (kb.bit_width != width) { return unknown; }
         zero &= kb.zero;
         one &= kb.one;
@@ -418,7 +422,8 @@ struct ActiveValueStack {
 
 [[nodiscard]] KnownBits known_bits_of_arithmetic(
     const ArithmeticInst *inst, const IntTypeInfo &info,
-    uint32_t depth, uint32_t max_depth, ActiveValueStack &active) noexcept {
+    uint32_t depth, uint32_t max_depth, ActiveValueStack &active,
+    KnownBitsCache *cache) noexcept {
     auto width = info.width;
     auto mask = KnownBits::mask_for_width(width);
     auto unknown = KnownBits::make_unknown(width);
@@ -436,7 +441,7 @@ struct ActiveValueStack {
             operand_info.lanes != info.lanes) {
             return KnownBits::make_unknown(expected_width);
         }
-        auto kb = compute_known_bits_impl(operand, depth, max_depth, active);
+        auto kb = compute_known_bits_impl(operand, depth, max_depth, active, cache);
         if (kb.bit_width != expected_width) {
             return KnownBits::make_unknown(expected_width);
         }
@@ -616,7 +621,7 @@ struct ActiveValueStack {
 
 [[nodiscard]] KnownBits compute_known_bits_impl(
     const Value *value, uint32_t depth, uint32_t max_depth,
-    ActiveValueStack &active) noexcept {
+    ActiveValueStack &active, KnownBitsCache *cache) noexcept {
     IntTypeInfo info;
     if (value == nullptr || !get_int_type_info(value->type(), info)) {
         return KnownBits::make_unknown(0u);
@@ -642,29 +647,47 @@ struct ActiveValueStack {
         return unknown;
     }
     if (active.contains(value)) {
+        ++active.cycle_hits;
         return unknown;
     }
+    auto remaining_depth = static_cast<uint32_t>(max_depth - depth);
+    if (cache != nullptr) {
+        if (auto iter = cache->entries.find(value);
+            iter != cache->entries.end() &&
+            iter->second.remaining_depth >= remaining_depth) {
+            return iter->second.bits;
+        }
+    }
+    auto cycle_hits_before = active.cycle_hits;
     active.push(value);
     auto *inst = static_cast<const Instruction *>(value);
     KnownBits result = unknown;
     if (inst->isa<CastInst>()) {
         result = known_bits_of_cast(
             static_cast<const CastInst *>(inst), info,
-            depth + 1u, max_depth, active);
+            depth + 1u, max_depth, active, cache);
     } else if (inst->isa<ArithmeticInst>()) {
         result = known_bits_of_arithmetic(
             static_cast<const ArithmeticInst *>(inst), info,
-            depth + 1u, max_depth, active);
+            depth + 1u, max_depth, active, cache);
     } else if (inst->isa<PhiInst>()) {
         result = known_bits_of_phi(
             static_cast<const PhiInst *>(inst), info,
-            depth + 1u, max_depth, active);
+            depth + 1u, max_depth, active, cache);
     }
     active.pop();
     result.bit_width = width;
     auto mask = KnownBits::mask_for_width(width);
     result.zero &= mask;
     result.one &= mask & ~result.zero;
+    if (cache != nullptr && active.cycle_hits == cycle_hits_before) {
+        auto iter = cache->entries.find(value);
+        if (iter == cache->entries.end() ||
+            iter->second.remaining_depth < remaining_depth) {
+            cache->entries.insert_or_assign(
+                value, KnownBitsCache::Entry{result, remaining_depth});
+        }
+    }
     return result;
 }
 
@@ -955,6 +978,12 @@ void ensure_operand_known_bits(DemandQuery &query) noexcept {
 }// namespace demanded_bits_detail
 
 KnownBits compute_known_bits(const Value *value, uint32_t max_depth) noexcept {
+    KnownBitsCache local_cache;
+    return compute_known_bits(value, &local_cache, max_depth);
+}
+
+KnownBits compute_known_bits(const Value *value, KnownBitsCache *cache,
+                             uint32_t max_depth) noexcept {
     using namespace demanded_bits_detail;
     IntTypeInfo info;
     if (value == nullptr || !get_int_type_info(value->type(), info)) {
@@ -964,7 +993,7 @@ KnownBits compute_known_bits(const Value *value, uint32_t max_depth) noexcept {
         max_depth = ActiveValueStack::capacity;
     }
     ActiveValueStack active;
-    return compute_known_bits_impl(value, 0u, max_depth, active);
+    return compute_known_bits_impl(value, 0u, max_depth, active, cache);
 }
 
 bool DemandedBitsAnalysis::is_always_live(const Instruction *inst) const noexcept {
@@ -978,12 +1007,14 @@ void DemandedBitsAnalysis::analyze(FunctionDefinition *def) noexcept {
     _definition = def;
     _analyzed = def != nullptr;
     _alive_bits.clear();
+    _analyzed_insts.clear();
     _visited.clear();
     _dead_uses.clear();
+    _known_bits_cache.clear();
     if (def == nullptr || def->body_block() == nullptr) { return; }
 
     luisa::vector<Instruction *> worklist;
-    luisa::unordered_set<const Instruction *> queued;
+    detail::DensePointerSet<const Instruction *> queued;
     auto push = [&](const Instruction *inst) noexcept {
         if (inst != nullptr && queued.emplace(inst).second) {
             worklist.emplace_back(const_cast<Instruction *>(inst));
@@ -992,7 +1023,10 @@ void DemandedBitsAnalysis::analyze(FunctionDefinition *def) noexcept {
 
     luisa::vector<Instruction *> instructions;
     def->traverse_instructions([&](Instruction *inst) noexcept {
-        if (inst != nullptr) { instructions.emplace_back(inst); }
+        if (inst != nullptr) {
+            instructions.emplace_back(inst);
+            _analyzed_insts.emplace(inst);
+        }
     });
 
     // Root seeding: always-live instructions (terminators and side-effecting
@@ -1102,7 +1136,7 @@ void DemandedBitsAnalysis::analyze(FunctionDefinition *def) noexcept {
 }
 
 KnownBits DemandedBitsAnalysis::get_known_bits(const Value *value) const noexcept {
-    return compute_known_bits(value, 6u);
+    return compute_known_bits(value, &_known_bits_cache, 6u);
 }
 
 uint64_t DemandedBitsAnalysis::get_demanded_bits(const Instruction *inst) const noexcept {
@@ -1113,6 +1147,10 @@ uint64_t DemandedBitsAnalysis::get_demanded_bits(const Instruction *inst) const 
     auto mask = KnownBits::mask_for_width(info.width);
     if (auto iter = _alive_bits.find(inst); iter != _alive_bits.end()) {
         return iter->second & mask;
+    }
+    if (_analyzed_insts.contains(inst)) {
+        // Analyzed but never demanded (e.g. dead instruction): zero bits.
+        return 0u;
     }
     return mask;
 }

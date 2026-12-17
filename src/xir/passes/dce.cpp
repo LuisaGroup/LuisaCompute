@@ -588,9 +588,13 @@ DCEInfo dce_pass_run_on_module(Module *module, PassReport *report) noexcept {
         return info;
     }
     FunctionAttrsAnalysis attrs;
-    attrs.analyze(module);
+    const FunctionAttrsAnalysis *attrs_ptr = nullptr;
+    if (module_has_any_call(module)) {
+        attrs.analyze(module);
+        attrs_ptr = &attrs;
+    }
     for (auto f : module->function_list()) {
-        detail::run_dce_pass_on_function(f, info, &attrs);
+        detail::run_dce_pass_on_function(f, info, attrs_ptr);
     }
     if (report != nullptr) {
         report->set("removed_inst", info.removed_inst_count);

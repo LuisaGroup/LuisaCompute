@@ -42,6 +42,7 @@
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/thread_group.h>
 #include <luisa/xir/module.h>
+#include <luisa/xir/metadata/location.h>
 #include <luisa/xir/passes/const_fold.h>
 #include <luisa/xir/passes/loop_idiom.h>
 #include <luisa/xir/passes/loop_nest_opts.h>
@@ -943,12 +944,42 @@ void reg_loop_unswitch_advanced() {
             expect_module_valid(module, "trivial unswitch result");
             auto second = loop_unswitch_pass_run_on_function(fx.function);
             expect(!second.changed());
-            expect_module_restructures(module, fx.function,
-                                       "trivial unswitch restructure");
-        }
-    };
+              expect_module_restructures(module, fx.function,
+                                         "trivial unswitch restructure");
+          }
+      };
 
-    "loop_unswitch_nontrivial_writes_and_symbolic_trip"_test = [] {
+      "loop_unswitch_trivial_both_branches_have_location_md"_test = [] {
+          Module module;
+          auto fx = make_trivial_unswitch_fixture(module, false);
+          auto *old_term = fx.preheader->terminator();
+          expect(old_term != nullptr && old_term->isa<BranchInst>());
+          old_term->metadata_list().push_front(
+              luisa::make_managed<LocationMD>(
+                  luisa::filesystem::path{"preheader.cpp"}, 10));
+          fx.guard_branch->metadata_list().push_front(
+              luisa::make_managed<LocationMD>(
+                  luisa::filesystem::path{"guard.cpp"}, 20));
+          expect_module_valid(module, "location metadata unswitch fixture");
+          auto info = loop_unswitch_pass_run_on_function(fx.function);
+          expect(info.succeeded());
+          expect(info.changed());
+          expect(info.trivial_unswitched_loop_count == 1u);
+          expect(fx.preheader->terminator()->isa<ConditionalBranchInst>());
+          auto *hoisted = static_cast<ConditionalBranchInst *>(
+              fx.preheader->terminator());
+          auto location_count = size_t{0u};
+          for (auto *metadata : hoisted->metadata_list()) {
+              if (metadata != nullptr && metadata->isa<LocationMD>()) {
+                  ++location_count;
+              }
+          }
+          expect(location_count == 1u)
+              << "hoisted branch must carry exactly one LocationMD";
+          expect_module_valid(module, "location metadata unswitch result");
+      };
+
+      "loop_unswitch_nontrivial_writes_and_symbolic_trip"_test = [] {
         {
             Module module;
             auto fx = make_non_trivial_unswitch_fixture(
@@ -1197,13 +1228,46 @@ void reg_loop_predication() {
                initial_cond_br);
         expect(count_arithmetic_op(fx.function, ArithmeticOp::SELECT) >=
                initial_select + 1u);
-        expect(fx.return_inst->return_value() != nullptr);
-        expect_module_valid(module, "irce result");
-        expect_module_restructures(module, fx.function,
-                                   "irce restructure");
-    };
+          expect(fx.return_inst->return_value() != nullptr);
+          expect_module_valid(module, "irce result");
+          expect_module_restructures(module, fx.function,
+                                     "irce restructure");
+      };
 
-    "loop_predication_irce_edge_cases"_test = [] {
+      "loop_predication_irce_shared_header_comparison"_test = [] {
+          Module module;
+          auto *int_type = Type::of<uint32_t>();
+          auto fx = make_irce_fixture(module, int_type, false, 0, false, 0);
+          // Add a second user of the header comparison inside the body. IRCE
+          // must not mutate that comparison in place when deriving the main
+          // loop condition.
+          XIRBuilder b;
+          b.set_insertion_point(fx.body->instructions().head_sentinel());
+          auto *zero = module.create_constant_zero(int_type);
+          auto *one = module.create_constant_one(int_type);
+          auto *keep = b.call(int_type, ArithmeticOp::SELECT,
+                              {one, zero, fx.header_comparison});
+          expect_module_valid(module, "irce shared comparison fixture");
+          auto info = loop_predication_pass_run_on_function(
+              fx.function, {.enable_guard_widening = false,
+                            .enable_break_guard_folding = false});
+          expect(info.changed());
+          expect(info.irce_split_loop_count == 1u);
+          expect(fx.header_comparison != nullptr &&
+                 fx.header_comparison->is_linked());
+          auto shared_use_alive = false;
+          for (auto *use : fx.header_comparison->use_list()) {
+              if (use != nullptr && use->user() == keep) {
+                  shared_use_alive = true;
+              }
+          }
+          expect(shared_use_alive);
+          expect_module_valid(module, "irce shared comparison result");
+          expect_module_restructures(module, fx.function,
+                                     "irce shared comparison restructure");
+      };
+
+      "loop_predication_irce_edge_cases"_test = [] {
         struct Case {
             const char *name;
             const Type *type;
@@ -1900,10 +1964,80 @@ void reg_loop_versioning_licm() {
             expect(static_cast<PhiInst *>(ret->return_value())->parent_block() ==
                    exit);
         }
-        expect_module_restructures(module, fn, "versioning restructure");
-    };
+          expect_module_restructures(module, fn, "versioning restructure");
+      };
 
-    "loop_versioning_licm_refuses_barrier_divergent_index"_test = [] {
+      "loop_versioning_licm_multiple_hoisted_loads"_test = [] {
+          Module module;
+          auto *fn = module.create_callable(Type::of<uint32_t>());
+          auto *buffer =
+              fn->create_resource_argument(Type::buffer(Type::of<uint32_t>()));
+          auto *k_arg = fn->create_value_argument(Type::of<uint32_t>());
+          auto *k2_arg = fn->create_value_argument(Type::of<uint32_t>());
+          auto *n_arg = fn->create_value_argument(Type::of<uint32_t>());
+          auto *init_arg = fn->create_value_argument(Type::of<uint32_t>());
+          auto *preheader = fn->create_body_block();
+          auto *header = fn->create_basic_block();
+          auto *body = fn->create_basic_block();
+          auto *latch = fn->create_basic_block();
+          auto *exit = fn->create_basic_block();
+          auto *zero = module.create_constant_zero(Type::of<uint32_t>());
+          auto *one = module.create_constant_one(Type::of<uint32_t>());
+          XIRBuilder b;
+          b.set_insertion_point(preheader);
+          b.br(header);
+          b.set_insertion_point(header);
+          auto *i_phi = b.phi(Type::of<uint32_t>());
+          auto *sum_phi = b.phi(Type::of<uint32_t>());
+          auto *cmp = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+                             {i_phi, n_arg});
+          b.cond_br(cmp, body, exit);
+          b.set_insertion_point(body);
+          auto *read0 = b.call(Type::of<uint32_t>(),
+                               ResourceReadOp::BUFFER_READ,
+                               {buffer, k_arg});
+          auto *read1 = b.call(Type::of<uint32_t>(),
+                               ResourceReadOp::BUFFER_READ,
+                               {buffer, k2_arg});
+          auto *sum0 = b.call(Type::of<uint32_t>(),
+                              ArithmeticOp::BINARY_ADD,
+                              {sum_phi, read0});
+          auto *sum1 = b.call(Type::of<uint32_t>(),
+                              ArithmeticOp::BINARY_ADD,
+                              {sum0, read1});
+          auto *write = b.call(ResourceWriteOp::BUFFER_WRITE,
+                               {buffer, i_phi, sum1});
+          static_cast<void>(write);
+          b.br(latch);
+          b.set_insertion_point(latch);
+          auto *i_next = b.call(Type::of<uint32_t>(),
+                                ArithmeticOp::BINARY_ADD,
+                                {i_phi, one});
+          b.br(header);
+          i_phi->add_incoming(zero, preheader);
+          i_phi->add_incoming(i_next, latch);
+          sum_phi->add_incoming(init_arg, preheader);
+          sum_phi->add_incoming(sum1, latch);
+          b.set_insertion_point(exit);
+          static_cast<void>(b.return_(sum_phi));
+          expect_module_valid(module, "multiple hoisted loads input");
+          PassReport report;
+          auto info = loop_versioning_licm_pass_run_on_function(
+              fn, {}, &report);
+          expect(info.versioned_loop_count == 1u);
+          expect(info.hoisted_load_count == 2u);
+          expect(has_report_key(report, "hoisted_load", 2u));
+          expect(count_instructions_with_tag(
+                     fn->definition(),
+                     DerivedInstructionTag::RESOURCE_READ) == 4u);
+          expect(count_instructions_with_tag(
+                     fn->definition(),
+                     DerivedInstructionTag::RESOURCE_WRITE) == 2u);
+          expect_module_restructures(module, fn,
+                                     "multiple hoisted loads restructure");
+      };
+
+      "loop_versioning_licm_refuses_barrier_divergent_index"_test = [] {
         Module module;
         auto *fn = module.create_callable(nullptr);
         auto *buffer =
@@ -2235,13 +2369,141 @@ void reg_loop_nest_opts() {
             expect(count_phi_instructions(fn->definition()) == 2u);
             expect_module_restructures(module, fn, "distribute restructure");
         };
-        run_case(false);
-        run_case(true);
-    };
-}
+          run_case(false);
+          run_case(true);
+      };
 
-// ---------------------------------------------------------------------------
-// Part B fail-closed behavior
+      "loop_nest_opts_interchange_rejects_32bit_wrap"_test = [] {
+          Module module;
+          auto *fn = module.create_callable(nullptr);
+          auto *buffer =
+              fn->create_resource_argument(Type::buffer(Type::of<uint32_t>()));
+          auto fx = make_nested_loop_fixture(module, fn, 65537u, 65536u);
+          auto *itype = Type::of<uint32_t>();
+          auto *stride = make_int_constant(module, itype, 65536);
+          auto *zero = module.create_constant_zero(itype);
+          XIRBuilder b;
+          b.set_insertion_point(fx.inner_body->terminator()->prev());
+          auto *mul = b.call(itype, ArithmeticOp::BINARY_MUL,
+                             {fx.inner_phi, stride});
+          auto *idx = b.call(itype, ArithmeticOp::BINARY_ADD,
+                             {mul, fx.outer_phi});
+          auto *write = b.call(ResourceWriteOp::BUFFER_WRITE,
+                               {buffer, idx, zero});
+          static_cast<void>(write);
+          expect_module_valid(module, "interchange wrap input");
+          LoopNestOptsOptions options;
+          options.enable_flatten = false;
+          options.enable_interchange = true;
+          options.enable_unroll_and_jam = false;
+          options.enable_distribute = false;
+          PassReport report;
+          auto info = loop_nest_opts_pass_run_on_function(
+              fn, options, &report);
+          expect(!info.changed());
+          expect(info.interchanged_loop_nest_count == 0u);
+          expect(has_report_key(report, "interchanged_loop_nest", 0u));
+          expect_module_valid(module, "interchange wrap unchanged");
+      };
+
+      "loop_nest_opts_distribute_volatile_rejected"_test = [] {
+          Module module;
+          auto *fn = module.create_callable(nullptr);
+          auto *buffer_a =
+              fn->create_resource_argument(Type::buffer(Type::of<uint32_t>()));
+          auto *buffer_b =
+              fn->create_resource_argument(Type::buffer(Type::of<uint32_t>()));
+          auto *n_arg = fn->create_value_argument(Type::of<uint32_t>());
+          auto *inc_a = fn->create_value_argument(Type::of<uint32_t>());
+          auto *inc_b = fn->create_value_argument(Type::of<uint32_t>());
+          auto *preheader = fn->create_body_block();
+          auto *header = fn->create_basic_block();
+          auto *body = fn->create_basic_block();
+          auto *latch = fn->create_basic_block();
+          auto *exit = fn->create_basic_block();
+          auto *itype = Type::of<uint32_t>();
+          auto *zero = module.create_constant_zero(itype);
+          auto *one = module.create_constant_one(itype);
+          XIRBuilder b;
+          b.set_insertion_point(preheader);
+          b.br(header);
+          b.set_insertion_point(header);
+          auto *i_phi = b.phi(itype);
+          auto *cmp = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+                             {i_phi, n_arg});
+          b.cond_br(cmp, body, exit);
+          b.set_insertion_point(body);
+          auto *read_a = b.call(itype, ResourceReadOp::BUFFER_READ,
+                                {buffer_a, i_phi});
+          auto *add_a = b.call(itype, ArithmeticOp::BINARY_ADD,
+                               {read_a, inc_a});
+          static_cast<void>(b.call(ResourceWriteOp::BUFFER_WRITE,
+                                   {buffer_a, i_phi, add_a}));
+          auto *read_b = b.call(itype, ResourceReadOp::BUFFER_VOLATILE_READ,
+                                {buffer_b, i_phi});
+          auto *add_b = b.call(itype, ArithmeticOp::BINARY_ADD,
+                               {read_b, inc_b});
+          static_cast<void>(b.call(ResourceWriteOp::BUFFER_VOLATILE_WRITE,
+                                   {buffer_b, i_phi, add_b}));
+          b.br(latch);
+          b.set_insertion_point(latch);
+          auto *i_next = b.call(itype, ArithmeticOp::BINARY_ADD,
+                                {i_phi, one});
+          b.br(header);
+          i_phi->add_incoming(zero, preheader);
+          i_phi->add_incoming(i_next, latch);
+          b.set_insertion_point(exit);
+          b.return_void();
+          expect_module_valid(module, "distribute volatile");
+          LoopNestOptsOptions options;
+          options.enable_flatten = false;
+          options.enable_interchange = false;
+          options.enable_unroll_and_jam = false;
+          options.enable_distribute = true;
+          options.distribute_reg_pressure_threshold_32b = 1u;
+          PassReport report;
+          auto info = loop_nest_opts_pass_run_on_function(
+              fn, options, &report);
+          expect(!info.changed());
+          expect(info.distributed_loop_count == 0u);
+          expect(has_report_key(report, "distributed_loop", 0u));
+          expect(count_conditional_branches(fn->definition()) == 1u);
+          expect_module_valid(module, "distribute volatile unchanged");
+      };
+
+      "loop_nest_opts_flatten_shared_cmp_safe"_test = [] {
+          Module module;
+          auto *fn = module.create_callable(nullptr);
+          auto *buffer =
+              fn->create_resource_argument(Type::buffer(Type::of<uint32_t>()));
+          auto fx = make_nested_loop_fixture(module, fn, 4u, 8u);
+          auto *itype = Type::of<uint32_t>();
+          auto *zero = module.create_constant_zero(itype);
+          XIRBuilder b;
+          b.set_insertion_point(fx.outer_cmp);
+          auto *shared_sel = b.call(itype, ArithmeticOp::SELECT,
+                                    {fx.outer_phi, zero, fx.outer_cmp});
+          b.set_insertion_point(fx.inner_body->terminator()->prev());
+          static_cast<void>(b.call(ResourceWriteOp::BUFFER_WRITE,
+                                   {buffer, fx.inner_phi, shared_sel}));
+          expect_module_valid(module, "flatten shared cmp input");
+          LoopNestOptsOptions options;
+          options.enable_flatten = true;
+          options.enable_interchange = false;
+          options.enable_unroll_and_jam = false;
+          options.enable_distribute = false;
+          PassReport report;
+          auto info = loop_nest_opts_pass_run_on_function(
+              fn, options, &report);
+          expect(!info.changed());
+          expect(info.flattened_loop_nest_count == 0u);
+          expect(has_report_key(report, "flattened_loop_nest", 0u));
+          expect_module_valid(module, "flatten shared cmp unchanged");
+      };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Part B fail-closed behavior
 // ---------------------------------------------------------------------------
 
 void reg_advanced_loops_part_b_fail_closed() {

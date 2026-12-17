@@ -289,10 +289,24 @@ void run_on_definition(FunctionDefinition *def,
     }
     auto dom_tree = compute_dom_tree(def);
     if (dom_tree.root() == nullptr) { return; }
-    UniformityAnalysis uniformity;
-    uniformity.analyze(def);
-    CVPAnalysis cvp_analysis;
-    cvp_analysis.analyze(def);
+    // Lazily construct expensive analyses only when a candidate conditional
+    // branch with a hoistable arm is actually encountered.
+    luisa::unique_ptr<UniformityAnalysis> uniformity;
+    luisa::unique_ptr<CVPAnalysis> cvp_analysis;
+    auto ensure_uniformity = [&]() noexcept -> UniformityAnalysis & {
+        if (uniformity == nullptr) {
+            uniformity = luisa::make_unique<UniformityAnalysis>();
+            uniformity->analyze(def);
+        }
+        return *uniformity;
+    };
+    auto ensure_cvp = [&]() noexcept -> CVPAnalysis & {
+        if (cvp_analysis == nullptr) {
+            cvp_analysis = luisa::make_unique<CVPAnalysis>();
+            cvp_analysis->analyze(def);
+        }
+        return *cvp_analysis;
+    };
     auto loops = discover_natural_loops(def, dom_tree);
     luisa::unordered_set<BasicBlock *> loop_headers;
     for (auto &loop : loops) {
@@ -320,9 +334,22 @@ void run_on_definition(FunctionDefinition *def,
             continue;
         }
         if (options.only_divergent_branches &&
-            uniformity.is_uniform(condition, UniformityScope::SUBGROUP)) {
+            ensure_uniformity().is_uniform(
+                condition, UniformityScope::SUBGROUP)) {
             continue;
         }
+        // Check whether any arm has a provisional hoist candidate before
+        // building CVPAnalysis.
+        auto any_candidate_arm = false;
+        for (auto *arm : {true_arm, false_arm}) {
+            if (arm == entry || loop_headers.contains(arm)) { continue; }
+            if (!has_unique_predecessor(arm, header)) { continue; }
+            if (block_has_phi(arm)) { continue; }
+            if (!arm->is_terminated()) { continue; }
+            any_candidate_arm = true;
+            break;
+        }
+        if (!any_candidate_arm) { continue; }
         auto header_simplified = false;
         for (auto *arm : {true_arm, false_arm}) {
             if (arm == entry || loop_headers.contains(arm)) { continue; }
@@ -330,8 +357,8 @@ void run_on_definition(FunctionDefinition *def,
             if (block_has_phi(arm)) { continue; }
             if (!arm->is_terminated()) { continue; }
             auto became_empty = false;
-            if (hoist_from_arm(header, arm, dom_tree, options, cvp_analysis,
-                               info, became_empty) &&
+            if (hoist_from_arm(header, arm, dom_tree, options,
+                               ensure_cvp(), info, became_empty) &&
                 became_empty) {
                 header_simplified = true;
             }

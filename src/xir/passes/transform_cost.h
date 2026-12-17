@@ -11,7 +11,7 @@ namespace luisa::compute::xir::detail {
 
 // Deterministic, lightweight transform-profitability estimator private to
 // `src/xir/passes/`. It is deliberately independent from the observational
-// per-module shader cost model (`cost_model.h`): passes consult these local
+// per-module shader cost model: passes consult these local
 // per-instruction costs to decide whether a rewrite is profitable, while
 // `analyze_xir_module_cost` remains read-only reporting.
 class LUISA_XIR_API TransformCostEstimator {

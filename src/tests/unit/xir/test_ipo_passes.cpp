@@ -529,13 +529,56 @@ static void reg_function_attrs() {
         expect(readonly_info.reads_memory());
         expect(!readonly_info.writes_memory());
         expect(!readonly_info.is_volatile);
-        // Without a FunctionAttrsAnalysis the call remains fail-closed.
-        auto conservative = get_memory_info(pure_call);
-        expect(conservative.scope == MemoryScope::GLOBAL);
-        expect(conservative.effects == MemoryEffects::READ_WRITE);
-        expect(conservative.is_volatile);
-    };
-}
+          // Without a FunctionAttrsAnalysis the call remains fail-closed.
+          auto conservative = get_memory_info(pure_call);
+          expect(conservative.scope == MemoryScope::GLOBAL);
+          expect(conservative.effects == MemoryEffects::READ_WRITE);
+          expect(conservative.is_volatile);
+      };
+
+      "function_attrs_escaped_local_argmemonly_call"_test = [] {
+          Module m;
+          auto *callee = m.create_callable(nullptr);
+          auto *ref = callee->create_reference_argument(Type::of<int32_t>());
+          auto *callee_body = callee->create_body_block();
+          XIRBuilder b;
+          b.set_insertion_point(callee_body);
+          b.store(ref, int_const(m, 3));
+          b.return_void();
+          auto *kernel = m.create_kernel();
+          auto *body = kernel->create_body_block();
+          b.set_insertion_point(body);
+          auto *local = b.alloca_local(Type::of<int32_t>());
+          // Taking the local address makes the alloca escape, so passing it
+          // to an argmemonly writing callee must affect the caller summary.
+          static_cast<void>(b.call(
+              Type::of<uint64_t>(), ResourceQueryOp::LOCAL_DEVICE_ADDRESS,
+              {local}));
+          b.call(nullptr, callee, {local});
+          b.return_void();
+          expect_verify(m);
+          FunctionAttrsAnalysis attrs;
+          attrs.analyze(&m);
+          auto *callee_fx = attrs.get(callee);
+          expect(callee_fx != nullptr);
+          if (callee_fx != nullptr) {
+              expect(callee_fx->reads_only_args);
+              expect(callee_fx->arg_effects.size() == 1u);
+              if (!callee_fx->arg_effects.empty()) {
+                  expect(callee_fx->arg_effects[0] == MemoryEffects::WRITE);
+              }
+          }
+          auto *kernel_fx = attrs.get(kernel);
+          expect(kernel_fx != nullptr);
+          if (kernel_fx != nullptr) {
+              expect(!kernel_fx->is_pure());
+              expect(!kernel_fx->is_readonly());
+              expect(has_write(kernel_fx->memory_effects));
+              expect(!kernel_fx->reads_only_args);
+              expect(kernel_fx->memory_scope == MemoryScope::GLOBAL);
+          }
+      };
+  }
 
 static void reg_consumers() {
 

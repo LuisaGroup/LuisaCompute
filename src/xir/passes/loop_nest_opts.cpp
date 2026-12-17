@@ -500,7 +500,9 @@ struct NestedLoopInfo {
     // inner_preheader: single branch to inner_header, preds == {outer_header}.
     {
         auto *term = inner_preheader->terminator();
-        if (inner_preheader->instructions().count_size() != 1u ||
+        auto &preheader_insts = inner_preheader->instructions();
+        if (preheader_insts.empty() ||
+            preheader_insts.front() != preheader_insts.back() ||
             !term->isa<BranchInst>() ||
             static_cast<BranchInst *>(term)->target_block() != inner_header) {
             return false;
@@ -535,8 +537,11 @@ struct NestedLoopInfo {
     }
     auto *inner_inc = static_cast<ArithmeticInst *>(inner_inc_value);
     {
+        auto &latch_insts = inner_latch->instructions();
         if (!inner_latch->is_terminated() ||
-            inner_latch->instructions().count_size() != 2u ||
+            latch_insts.empty() ||
+            latch_insts.front() == latch_insts.back() ||
+            latch_insts.front()->next() != latch_insts.back() ||
             inner_inc->parent_block() != inner_latch ||
             !is_increment_by_one(inner_inc, inner_phi, itype)) {
             return false;
@@ -559,8 +564,11 @@ struct NestedLoopInfo {
     }
     auto *outer_inc = static_cast<ArithmeticInst *>(outer_inc_value);
     {
+        auto &latch_insts = outer_latch->instructions();
         if (!outer_latch->is_terminated() ||
-            outer_latch->instructions().count_size() != 2u ||
+            latch_insts.empty() ||
+            latch_insts.front() == latch_insts.back() ||
+            latch_insts.front()->next() != latch_insts.back() ||
             outer_inc->parent_block() != outer_latch ||
             !is_increment_by_one(outer_inc, outer_phi, itype)) {
             return false;
@@ -681,6 +689,139 @@ struct AffineForm {
     int64_t c{0};// constant term
 };
 
+struct WideUInt128 {
+    uint64_t lo{0};
+    uint64_t hi{0};
+};
+
+struct WideSigned128 {
+    bool negative{false};
+    WideUInt128 magnitude{};
+};
+
+[[nodiscard]] WideUInt128 wide_mul_u64(uint64_t a, uint64_t b) noexcept {
+    auto a_lo = a & 0xFFFFFFFFu;
+    auto a_hi = a >> 32u;
+    auto b_lo = b & 0xFFFFFFFFu;
+    auto b_hi = b >> 32u;
+    auto p00 = a_lo * b_lo;
+    auto p01 = a_lo * b_hi;
+    auto p10 = a_hi * b_lo;
+    auto p11 = a_hi * b_hi;
+    auto mid = (p00 >> 32u) + (p01 & 0xFFFFFFFFu) + (p10 & 0xFFFFFFFFu);
+    auto lo = (p00 & 0xFFFFFFFFu) | (mid << 32u);
+    auto hi = p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u);
+    return {lo, hi};
+}
+
+[[nodiscard]] bool wide_uint_is_zero(const WideUInt128 &x) noexcept {
+    return x.lo == 0u && x.hi == 0u;
+}
+
+[[nodiscard]] int wide_uint_cmp(const WideUInt128 &a,
+                                const WideUInt128 &b) noexcept {
+    if (a.hi != b.hi) { return a.hi < b.hi ? -1 : 1; }
+    if (a.lo != b.lo) { return a.lo < b.lo ? -1 : 1; }
+    return 0;
+}
+
+[[nodiscard]] WideUInt128 wide_uint_add(const WideUInt128 &a,
+                                        const WideUInt128 &b) noexcept {
+    auto lo = a.lo + b.lo;
+    auto carry = lo < a.lo ? 1u : 0u;
+    return {lo, a.hi + b.hi + carry};
+}
+
+[[nodiscard]] WideUInt128 wide_uint_sub(const WideUInt128 &a,
+                                        const WideUInt128 &b) noexcept {
+    // Requires a >= b.
+    auto borrow = a.lo < b.lo ? 1u : 0u;
+    return {a.lo - b.lo, a.hi - b.hi - borrow};
+}
+
+[[nodiscard]] WideSigned128 wide_from_int64(int64_t value) noexcept {
+    if (value == 0) { return {}; }
+    auto negative = value < 0;
+    auto magnitude = negative ?
+                         static_cast<uint64_t>(-(value + 1)) + 1u :
+                         static_cast<uint64_t>(value);
+    return {negative, {magnitude, 0u}};
+}
+
+[[nodiscard]] WideSigned128 wide_add(const WideSigned128 &a,
+                                     const WideSigned128 &b) noexcept {
+    if (a.negative == b.negative) {
+        auto magnitude = wide_uint_add(a.magnitude, b.magnitude);
+        return {a.negative && !wide_uint_is_zero(magnitude), magnitude};
+    }
+    auto cmp = wide_uint_cmp(a.magnitude, b.magnitude);
+    if (cmp == 0) { return {}; }
+    if (cmp > 0) {
+        auto magnitude = wide_uint_sub(a.magnitude, b.magnitude);
+        return {a.negative, magnitude};
+    }
+    auto magnitude = wide_uint_sub(b.magnitude, a.magnitude);
+    return {b.negative, magnitude};
+}
+
+[[nodiscard]] WideSigned128 wide_mul_int64(int64_t a, int64_t b) noexcept {
+    auto a_negative = a < 0;
+    auto b_negative = b < 0;
+    auto a_mag = a_negative ?
+                     static_cast<uint64_t>(-(a + 1)) + 1u :
+                     static_cast<uint64_t>(a);
+    auto b_mag = b_negative ?
+                     static_cast<uint64_t>(-(b + 1)) + 1u :
+                     static_cast<uint64_t>(b);
+    auto mag = wide_mul_u64(a_mag, b_mag);
+    return {(a_negative != b_negative) && !wide_uint_is_zero(mag), mag};
+}
+
+[[nodiscard]] bool wide_fits_in_integer_type(const WideSigned128 &value,
+                                             uint32_t width,
+                                             bool is_signed) noexcept {
+    if (width == 0u || width > 64u) { return false; }
+    if (wide_uint_is_zero(value.magnitude)) { return true; }
+    if (!is_signed) {
+        if (value.negative || value.magnitude.hi != 0u) { return false; }
+        if (width == 64u) { return true; }
+        auto max_value = (uint64_t{1u} << width) - 1u;
+        return value.magnitude.lo <= max_value;
+    }
+    if (value.magnitude.hi != 0u) { return false; }
+    auto limit = width == 64u ?
+                     (uint64_t{1u} << 63u) :
+                     (uint64_t{1u} << (width - 1u));
+    if (value.negative) { return value.magnitude.lo <= limit; }
+    return value.magnitude.lo <= limit - 1u;
+}
+
+[[nodiscard]] bool affine_expr_cannot_wrap(const AffineForm &expr,
+                                           uint32_t width,
+                                           bool is_signed,
+                                           int64_t outer_bound,
+                                           int64_t inner_bound) noexcept {
+    if (outer_bound <= 0 || inner_bound <= 0) { return false; }
+    auto min_value = wide_from_int64(expr.c);
+    auto max_value = wide_from_int64(expr.c);
+    if (expr.a < 0) {
+        min_value = wide_add(min_value,
+                             wide_mul_int64(expr.a, outer_bound - 1));
+    } else if (expr.a > 0) {
+        max_value = wide_add(max_value,
+                             wide_mul_int64(expr.a, outer_bound - 1));
+    }
+    if (expr.b < 0) {
+        min_value = wide_add(min_value,
+                             wide_mul_int64(expr.b, inner_bound - 1));
+    } else if (expr.b > 0) {
+        max_value = wide_add(max_value,
+                             wide_mul_int64(expr.b, inner_bound - 1));
+    }
+    return wide_fits_in_integer_type(min_value, width, is_signed) &&
+           wide_fits_in_integer_type(max_value, width, is_signed);
+}
+
 [[nodiscard]] bool checked_add64(
     int64_t x, int64_t y, int64_t &out) noexcept {
     if (y > 0 && x > std::numeric_limits<int64_t>::max() - y) {
@@ -769,6 +910,7 @@ struct AffineParser {
     BasicBlock *body{nullptr};
     const Type *type{nullptr};
     luisa::unordered_map<const Instruction *, bool> nodes;
+    luisa::vector<AffineForm> node_affines;
 
     [[nodiscard]] bool parse(Value *value, AffineForm &out,
                              uint32_t depth = 0u) noexcept {
@@ -834,7 +976,9 @@ struct AffineParser {
             }
             default: return false;
         }
-        nodes.emplace(inst, true);
+        if (nodes.emplace(inst, true).second) {
+            node_affines.emplace_back(out);
+        }
         return true;
     }
 };
@@ -849,6 +993,9 @@ struct MemoryAccessInfo {
 
 struct AffineBodyInfo {
     AffineParser parser;
+    uint32_t index_width{0u};
+    bool index_signed{false};
+    luisa::vector<AffineForm> checked_affines;
     luisa::vector<MemoryAccessInfo> accesses;
     luisa::vector<Instruction *> geps;
     luisa::vector<Instruction *> memory_insts;
@@ -891,6 +1038,8 @@ struct AffineBodyInfo {
     out.parser.inner_phi = inner_phi;
     out.parser.body = body;
     out.parser.type = type;
+    out.index_width = static_cast<uint32_t>(type->size() * 8u);
+    out.index_signed = type->is_int();
     auto *term = body->terminator();
     if (term == nullptr || !term->isa<BranchInst>()) { return false; }
     luisa::unordered_map<const Instruction *, bool> seen_geps;
@@ -1017,6 +1166,12 @@ struct AffineBodyInfo {
     for (auto &&[node, _] : out.parser.nodes) {
         out.address_nodes.emplace(node, true);
     }
+    for (auto &&form : out.parser.node_affines) {
+        out.checked_affines.emplace_back(form);
+    }
+    for (auto &&access : out.accesses) {
+        out.checked_affines.emplace_back(access.affine);
+    }
     // Validate uses of address arithmetic nodes: only address arithmetic,
     // memory index operands, or GEP indices.
     for (auto &&[node_value, _] : out.parser.nodes) {
@@ -1123,6 +1278,42 @@ struct AffineBodyInfo {
     return true;
 }
 
+[[nodiscard]] bool affine_body_cannot_wrap(
+    const AffineBodyInfo &info,
+    int64_t outer_bound, int64_t inner_bound) noexcept {
+    if (info.index_width == 0u || info.index_width > 64u) { return false; }
+    for (auto &&form : info.checked_affines) {
+        if (!affine_expr_cannot_wrap(form, info.index_width,
+                                     info.index_signed,
+                                     outer_bound, inner_bound)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool header_comparison_is_exclusive(
+    ConditionalBranchInst *branch, ArithmeticInst *comparison) noexcept {
+    if (branch == nullptr || comparison == nullptr) { return false; }
+    auto *current = branch->condition();
+    for (auto depth = 0u; depth < 8u; depth++) {
+        if (current == comparison) { return has_single_use(comparison); }
+        if (current == nullptr || !current->isa<ArithmeticInst>()) {
+            return false;
+        }
+        auto *arithmetic = static_cast<ArithmeticInst *>(current);
+        if (arithmetic->op() != ArithmeticOp::UNARY_BIT_NOT ||
+            arithmetic->operand_count() != 1u ||
+            arithmetic->type() == nullptr ||
+            !arithmetic->type()->is_bool() ||
+            !has_single_use(arithmetic)) {
+            return false;
+        }
+        current = arithmetic->operand(0u);
+    }
+    return current == comparison && has_single_use(comparison);
+}
+
 // ---------------------------------------------------------------------------
 // loop_flatten
 // ---------------------------------------------------------------------------
@@ -1139,6 +1330,24 @@ struct AffineBodyInfo {
         !decode_constant_int64(nest.inner_bound, inner_bound) ||
         outer_bound < 0 || inner_bound < 0) {
         return false;
+    }
+    {
+        auto *outer_branch = nest.outer_header->is_terminated() ?
+                                 nest.outer_header->terminator() : nullptr;
+        auto *inner_branch = nest.inner_header->is_terminated() ?
+                                 nest.inner_header->terminator() : nullptr;
+        if (outer_branch == nullptr ||
+            !outer_branch->isa<ConditionalBranchInst>() ||
+            inner_branch == nullptr ||
+            !inner_branch->isa<ConditionalBranchInst>() ||
+            !header_comparison_is_exclusive(
+                static_cast<ConditionalBranchInst *>(outer_branch),
+                nest.outer_cmp) ||
+            !header_comparison_is_exclusive(
+                static_cast<ConditionalBranchInst *>(inner_branch),
+                nest.inner_cmp)) {
+            return false;
+        }
     }
     auto width = static_cast<uint32_t>(itype->size() * 8u);
     uint64_t limit = 0u;
@@ -1351,9 +1560,30 @@ struct AffineBodyInfo {
         outer_bound <= 0 || inner_bound <= 0) {
         return false;
     }
+    {
+        auto *outer_branch = nest.outer_header->is_terminated() ?
+                                 nest.outer_header->terminator() : nullptr;
+        auto *inner_branch = nest.inner_header->is_terminated() ?
+                                 nest.inner_header->terminator() : nullptr;
+        if (outer_branch == nullptr ||
+            !outer_branch->isa<ConditionalBranchInst>() ||
+            inner_branch == nullptr ||
+            !inner_branch->isa<ConditionalBranchInst>() ||
+            !header_comparison_is_exclusive(
+                static_cast<ConditionalBranchInst *>(outer_branch),
+                nest.outer_cmp) ||
+            !header_comparison_is_exclusive(
+                static_cast<ConditionalBranchInst *>(inner_branch),
+                nest.inner_cmp)) {
+            return false;
+        }
+    }
     AffineBodyInfo body_info;
     if (!analyze_affine_body(nest, true, body_info)) { return false; }
     if (body_info.accesses.empty()) { return false; }
+    if (!affine_body_cannot_wrap(body_info, outer_bound, inner_bound)) {
+        return false;
+    }
     auto M = static_cast<uint64_t>(outer_bound);
     auto N = static_cast<uint64_t>(inner_bound);
     for (auto &&access : body_info.accesses) {
@@ -1519,6 +1749,9 @@ struct AffineBodyInfo {
     }
     AffineBodyInfo body_info;
     if (!analyze_affine_body(nest, false, body_info)) { return false; }
+    if (!affine_body_cannot_wrap(body_info, outer_bound, inner_bound)) {
+        return false;
+    }
     for (size_t u = 0u; u < body_info.accesses.size(); u++) {
         for (size_t v = u; v < body_info.accesses.size(); v++) {
             auto &&a = body_info.accesses[u];
@@ -1696,8 +1929,11 @@ struct SingleLoopInfo {
         return false;
     }
     auto *inc = static_cast<ArithmeticInst *>(inc_value);
+    auto &latch_insts = latch->instructions();
     if (!latch->is_terminated() ||
-        latch->instructions().count_size() != 2u ||
+        latch_insts.empty() ||
+        latch_insts.front() == latch_insts.back() ||
+        latch_insts.front()->next() != latch_insts.back() ||
         inc->parent_block() != latch ||
         !is_increment_by_one(inc, phi, itype)) {
         return false;
@@ -1742,6 +1978,7 @@ struct SingleLoopInfo {
     for (auto *inst : body->instructions()) {
         if (inst == nullptr) { return false; }
         if (inst == term) { continue; }
+        if (get_memory_info(inst).is_volatile) { return false; }
         switch (inst->derived_instruction_tag()) {
             case DerivedInstructionTag::ARITHMETIC:
             case DerivedInstructionTag::CAST:
@@ -2070,6 +2307,7 @@ void run_on_definition(
             "left unchanged.");
         return;
     }
+    if (!function_may_have_loops(definition)) { return; }
     for (auto iteration = 0u; iteration < 64u; iteration++) {
         auto dom_tree = compute_dom_tree(definition);
         auto loops = discover_natural_loops(definition, dom_tree);

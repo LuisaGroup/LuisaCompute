@@ -113,9 +113,13 @@ class LUISA_XIR_API FunctionDefinition : public Function {
 
 private:
     BasicBlock *_body_block{nullptr};
+    uint64_t _ir_revision{0u};
 
 public:
     using Function::Function;
+
+    [[nodiscard]] uint64_t ir_revision() const noexcept { return _ir_revision; }
+    void bump_ir_revision() noexcept { ++_ir_revision; }
 
     void set_body_block(BasicBlock *block) noexcept;
     BasicBlock *create_body_block(bool overwrite_existing = false) noexcept;

@@ -1772,6 +1772,68 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
     if (plan.trip.symbolic_count->type() != type) { return false; }
     auto *module = def->parent_module();
     if (module == nullptr) { return false; }
+    // Defensive preconditions for the runtime-unroll prologue/main rewrite:
+    // the prologue header is compared directly against `remainder`, which is
+    // only valid for a zero-based, unit-stride `<` induction loop.
+    if (plan.body_entry == nullptr) { return false; }
+    {
+        auto body_ok = false;
+        for (auto *block : plan.ordered_blocks) {
+            if (block == plan.body_entry) {
+                body_ok = true;
+                break;
+            }
+        }
+        if (!body_ok) { return false; }
+    }
+    const HeaderPhiInfo *induction_info = nullptr;
+    for (auto &hpi : plan.header_phis) {
+        if (hpi.phi == induction_phi) {
+            induction_info = &hpi;
+            break;
+        }
+    }
+    if (induction_info == nullptr) { return false; }
+    ConstantInductionInfo induction_check;
+    if (!analyze_constant_induction(*induction_info, induction_check) ||
+        induction_check.start_bits != 0u ||
+        induction_check.stride_bits != 1u) {
+        return false;
+    }
+    auto *exit_comparison = plan.trip.exit_comparison;
+    if (exit_comparison == nullptr ||
+        exit_comparison->parent_block() != plan.header ||
+        exit_comparison->operand_count() != 2u) {
+        return false;
+    }
+    Value *comparison_bound = nullptr;
+    if (exit_comparison->op() == ArithmeticOp::BINARY_LESS &&
+        exit_comparison->operand(0u) == induction_phi) {
+        comparison_bound = exit_comparison->operand(1u);
+    } else if (exit_comparison->op() == ArithmeticOp::BINARY_GREATER &&
+               exit_comparison->operand(1u) == induction_phi) {
+        comparison_bound = exit_comparison->operand(0u);
+    } else {
+        return false;
+    }
+    if (comparison_bound == nullptr || comparison_bound->type() != type) {
+        return false;
+    }
+    auto bound_is_invariant = false;
+    if (comparison_bound->isa<Constant>() ||
+        comparison_bound->isa<Argument>() ||
+        comparison_bound->isa<SpecialRegister>()) {
+        bound_is_invariant = true;
+    } else if (comparison_bound->isa<Instruction>()) {
+        auto *bound_block =
+            static_cast<Instruction *>(comparison_bound)->parent_block();
+        bound_is_invariant =
+            bound_block != nullptr && !plan.loop.contains(bound_block) &&
+            (bound_block == plan.preheader ||
+             (dom.contains(bound_block) && dom.contains(plan.preheader) &&
+              dom.dominates(bound_block, plan.preheader)));
+    }
+    if (!bound_is_invariant) { return false; }
 
     // Choose a power-of-two unroll factor (2 or 4 by default) under the
     // code-size budget including the scalar prologue copy.
@@ -1807,11 +1869,14 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
     if (!can_materialize_trip_scev(plan.trip.symbolic_count, dry_run)) {
         return false;
     }
+    auto *mask = make_integer_constant(module, type, factor - 1u);
+    if (mask == nullptr) { return false; }
 
     // Mutate: materialize the trip count and remainder in the preheader.
+    auto *preheader_term = plan.preheader->terminator();
+    auto *preheader_anchor = preheader_term->prev();
     XIRBuilder preheader_builder;
-    preheader_builder.set_insertion_point(
-        plan.preheader->terminator()->prev());
+    preheader_builder.set_insertion_point(preheader_anchor);
     TripMaterializeContext materialize_ctx{
         .module = module,
         .preheader = plan.preheader,
@@ -1819,13 +1884,28 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
         .loop = &plan.loop,
         .type = type,
         .builder = &preheader_builder};
+    auto collect_preheader_inserted = [&]() noexcept {
+        luisa::vector<Instruction *> inserted;
+        for (auto *inst = preheader_term->prev();
+             inst != nullptr && inst != preheader_anchor;
+             inst = inst->prev()) {
+            if (inst->is_sentinel()) { break; }
+            inserted.emplace_back(inst);
+        }
+        return inserted;
+    };
+    auto rollback_preheader = [&]() noexcept {
+        auto inserted = collect_preheader_inserted();
+        for (auto *inst : inserted) {
+            if (inst->is_linked()) { static_cast<void>(inst->remove_self()); }
+        }
+    };
     auto *trip_value = materialize_trip_scev(
         plan.trip.symbolic_count, materialize_ctx);
     if (trip_value == nullptr || trip_value->type() != type) {
+        rollback_preheader();
         return false;
     }
-    auto *mask = make_integer_constant(module, type, factor - 1u);
-    if (mask == nullptr) { return false; }
     auto *remainder = preheader_builder.call(
         type, ArithmeticOp::BINARY_BIT_AND, {trip_value, mask});
 
@@ -1880,6 +1960,22 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
         plan.trip.induction_phi);
     auto *prologue_body = prologue.resolve_block(plan.body_entry);
     if (prologue_induction == nullptr || prologue_body == nullptr) {
+        auto rollback_blocks = [&](auto &clone, luisa::vector<BasicBlock *> &blocks) noexcept {
+            for (auto *src : plan.ordered_blocks) {
+                if (auto *block = clone.resolve_block(src)) {
+                    blocks.emplace_back(block);
+                }
+            }
+        };
+        luisa::vector<BasicBlock *> cloned_blocks;
+        cloned_blocks.reserve(plan.ordered_blocks.size() *
+                              (main_iters.size() + 1u));
+        rollback_blocks(prologue, cloned_blocks);
+        for (auto &iteration : main_iters) {
+            rollback_blocks(iteration, cloned_blocks);
+        }
+        erase_loop_blocks(def, cloned_blocks);
+        rollback_preheader();
         return false;
     }
     XIRBuilder prologue_header_builder;
@@ -1906,7 +2002,6 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
 
     update_exit_phis_for_new_edge(
         plan, main_iters.front().header, main_iters.front());
-    auto *preheader_term = plan.preheader->terminator();
     static_cast<BranchInst *>(preheader_term)->set_target_block(
         prologue.header);
     erase_loop_blocks(def, plan.ordered_blocks);
@@ -2026,6 +2121,7 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
         contains_coro_control_flow(def)) {
         return info;
     }
+    if (!function_may_have_loops(def)) { return info; }
     luisa::unordered_set<BasicBlock *> skip_headers;
     auto max_steps = size_t{64u} + 16u * def->basic_blocks().count_size();
     for (size_t step = 0u; step < max_steps; ++step) {
@@ -2036,6 +2132,23 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
         SCEVAnalysis scev;
         auto analysis_info = scev.analyze(def);
         if (analysis_info.invalid_function_count != 0u) { break; }
+        auto eligible_loop_count = size_t{0u};
+        for (auto &loop : loops) {
+            if (loop.header == nullptr ||
+                skip_headers.contains(loop.header)) {
+                continue;
+            }
+            auto has_nested = false;
+            for (auto &other : loops) {
+                if (&other == &loop) { continue; }
+                if (other.header != loop.header &&
+                    loop.contains(other.header)) {
+                    has_nested = true;
+                    break;
+                }
+            }
+            if (!has_nested) { ++eligible_loop_count; }
+        }
         auto mutated = false;
         for (auto &loop : loops) {
             if (loop.header == nullptr ||
@@ -2061,6 +2174,10 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
             }
         }
         if (!mutated) { break; }
+        // Any loop synthesized by partial/runtime unrolling is recorded in
+        // skip_headers. If there was no other eligible loop in this epoch,
+        // no candidate remains, so avoid a redundant full rebuild.
+        if (eligible_loop_count <= 1u) { break; }
     }
     return info;
 }

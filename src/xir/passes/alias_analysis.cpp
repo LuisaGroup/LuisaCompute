@@ -213,20 +213,6 @@ static bool is_texture_sample_query(Instruction *inst) noexcept {
     }
 }
 
-// Per op.h, texture sampling is contractually unaffected by resource writes in
-// the same shader. This holds for every memory-writing instruction form.
-static bool is_memory_write_instruction(Instruction *inst) noexcept {
-    if (inst == nullptr) { return false; }
-    switch (inst->derived_instruction_tag()) {
-        case DerivedInstructionTag::STORE:
-        case DerivedInstructionTag::RESOURCE_WRITE:
-        case DerivedInstructionTag::ATOMIC:
-            return true;
-        default:
-            return get_memory_info(inst).writes_memory();
-    }
-}
-
 enum class ResourceKind : uint8_t {
     UNKNOWN,
     BUFFER,
@@ -814,19 +800,11 @@ AliasResult alias_analysis_query(Instruction *a, Instruction *b) noexcept {
         return AliasResult::NoAlias;
     }
 
-    // Per op.h, texture sampling is contractually not affected by resource
-    // writes in the same shader. This is an asymmetric read/write contract
-    // and only applies when the other instruction actually writes memory.
-    if (detail::is_texture_sample_query(a)) {
-        if (detail::is_memory_write_instruction(b)) { return AliasResult::NoAlias; }
-    } else if (detail::is_texture_sample_query(b)) {
-        if (detail::is_memory_write_instruction(a)) { return AliasResult::NoAlias; }
-    }
-
     // A call or autodiff operation can access storage through reference
     // operands. Its single summary scope is therefore not an exclusion proof
     // against LOCAL or SHARED memory. Likewise, an effectful instruction whose
-    // scope is not classified must remain conservative.
+    // scope is not classified must remain conservative. These checks must run
+    // before the texture-sample fast path.
     auto has_unknown_scope = [](Instruction *inst,
                                 InstructionMemoryInfo info) noexcept {
         switch (inst->derived_instruction_tag()) {
@@ -853,6 +831,38 @@ AliasResult alias_analysis_query(Instruction *a, Instruction *b) noexcept {
                 mem_b.scope :
                 mem_a.scope;
         return other_scope == MemoryScope::LOCAL ? AliasResult::NoAlias : AliasResult::MayAlias;
+    }
+
+    // Per op.h, texture sampling is contractually not affected by concrete
+    // same-shader resource writes. Restrict this asymmetric fast path to
+    // non-volatile concrete local/shared stores and non-volatile buffer
+    // resource writes; calls, barriers, atomics, texture writes and unknown
+    // memory writers already fell through conservatively above.
+    auto is_texture_sample_disjoint_write =
+        [](Instruction *inst, InstructionMemoryInfo info) noexcept {
+            if (inst == nullptr || info.is_volatile) { return false; }
+            if (inst->isa<StoreInst>()) {
+                return info.scope == MemoryScope::LOCAL ||
+                       info.scope == MemoryScope::SHARED;
+            }
+            if (inst->isa<ResourceWriteInst>()) {
+                auto kind = detail::resource_kind(inst);
+                return kind == detail::ResourceKind::BUFFER ||
+                       kind == detail::ResourceKind::ACCEL ||
+                       kind == detail::ResourceKind::INDIRECT_DISPATCH;
+            }
+            return false;
+        };
+    if (!mem_a.is_volatile && !mem_b.is_volatile) {
+        if (detail::is_texture_sample_query(a)) {
+            if (is_texture_sample_disjoint_write(b, mem_b)) {
+                return AliasResult::NoAlias;
+            }
+        } else if (detail::is_texture_sample_query(b)) {
+            if (is_texture_sample_disjoint_write(a, mem_a)) {
+                return AliasResult::NoAlias;
+            }
+        }
     }
 
     if (mem_a.scope != mem_b.scope) {

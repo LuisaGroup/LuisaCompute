@@ -286,27 +286,27 @@ void verify_xir_or_error(const xir::Module *module, luisa::string_view stage,
             auto i = xir::simplify_cfg_pass_run_on_module(m, &r);
             return i.changed();
         });
-        // Lightweight cleanup after CFG normalization: block merging exposes
-        // adjacent byte-buffer accesses and same-block duplicates, and select
-        // factoring gives the downstream LLVM O3 optimizer simpler value trees
-        // without duplicating its heavy scalar passes.
-        cfg.add("load-store-vectorizer", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::load_store_vectorizer_pass_run_on_module(m, {}, &r);
-            return i.changed();
-        });
-        cfg.add("fuse-consecutive-buffer-reads", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::fuse_consecutive_buffer_reads_pass_run_on_module(m, &r);
-            return i.changed();
-        });
-        cfg.add("early-cse", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::early_cse_pass_run_on_module(m, &r);
-            return i.eliminated_inst_count > 0u;
-        });
-        cfg.add("select-factor", [](xir::Module *m, xir::PassReport &r) {
-            auto i = xir::select_factor_pass_run_on_module(m, &r);
-            return i.factored_select_count > 0u;
-        });
         if (!cuda_device_detail::xir_optimization_disabled()) {
+            // Lightweight cleanup after CFG normalization: block merging exposes
+            // adjacent byte-buffer accesses and same-block duplicates, and select
+            // factoring gives the downstream LLVM O3 optimizer simpler value trees
+            // without duplicating its heavy scalar passes.
+            cfg.add("load-store-vectorizer", [](xir::Module *m, xir::PassReport &r) {
+                auto i = xir::load_store_vectorizer_pass_run_on_module(m, {}, &r);
+                return i.changed();
+            });
+            cfg.add("fuse-consecutive-buffer-reads", [](xir::Module *m, xir::PassReport &r) {
+                auto i = xir::fuse_consecutive_buffer_reads_pass_run_on_module(m, &r);
+                return i.changed();
+            });
+            cfg.add("early-cse", [](xir::Module *m, xir::PassReport &r) {
+                auto i = xir::early_cse_pass_run_on_module(m, &r);
+                return i.eliminated_inst_count > 0u;
+            });
+            cfg.add("select-factor", [](xir::Module *m, xir::PassReport &r) {
+                auto i = xir::select_factor_pass_run_on_module(m, &r);
+                return i.factored_select_count > 0u;
+            });
             cfg.add("wave-atomic-optimizer",
                     [fast_math = option.enable_fast_math](
                         xir::Module *m, xir::PassReport &r) {

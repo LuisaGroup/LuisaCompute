@@ -1847,21 +1847,12 @@ void vectorize_allocas(
 void run_on_function(
     Module *module, FunctionDefinition *def,
     const LoadStoreVectorizerOptions &options,
-    LoadStoreVectorizerInfo &info) noexcept {
+    LoadStoreVectorizerInfo &info,
+    const FunctionAttrsAnalysis *attrs_in = nullptr) noexcept {
     if (module == nullptr || def == nullptr) { return; }
     FunctionAttrsAnalysis local_attrs;
-    const FunctionAttrsAnalysis *attrs = nullptr;
-    auto has_call = false;
-    for (auto *block : def->basic_blocks()) {
-        for (auto *inst : block->instructions()) {
-            if (inst->isa<CallInst>()) {
-                has_call = true;
-                break;
-            }
-        }
-        if (has_call) { break; }
-    }
-    if (has_call) {
+    const FunctionAttrsAnalysis *attrs = attrs_in;
+    if (attrs == nullptr && function_has_any_call(def)) {
         local_attrs.analyze(module);
         attrs = &local_attrs;
     }
@@ -1908,11 +1899,17 @@ LoadStoreVectorizerInfo load_store_vectorizer_pass_run_on_module(
     PassReport *report) noexcept {
     LoadStoreVectorizerInfo info;
     if (module != nullptr) {
+        FunctionAttrsAnalysis attrs;
+        const FunctionAttrsAnalysis *attrs_ptr = nullptr;
+        if (module_has_any_call(module)) {
+            attrs.analyze(module);
+            attrs_ptr = &attrs;
+        }
         for (auto *function : module->function_list()) {
             if (function == nullptr) { continue; }
             if (auto *def = function->definition()) {
                 load_store_vectorizer_detail::run_on_function(
-                    module, def, options, info);
+                    module, def, options, info, attrs_ptr);
             }
         }
     }

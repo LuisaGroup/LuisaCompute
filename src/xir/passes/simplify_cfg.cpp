@@ -90,8 +90,10 @@ namespace detail {
 [[nodiscard]] static luisa::vector<BasicBlock *> collect_structurally_reachable_order(
     FunctionDefinition *def) noexcept;
 
-static bool fold_constant_cond_br(FunctionDefinition *def, SimplifyCFGInfo &info) noexcept {
-    auto blocks = collect_structurally_reachable_order(def);
+static bool fold_constant_cond_br(
+    FunctionDefinition *def,
+    const luisa::vector<BasicBlock *> &blocks,
+    SimplifyCFGInfo &info) noexcept {
     luisa::unordered_map<BasicBlock *, LoopInst *> loop_prepares;
     for (auto *block : blocks) {
         if (block != nullptr && block->is_terminated() &&
@@ -232,7 +234,9 @@ evaluate_constant_indexed_branch(Value *value) noexcept {
 }
 
 static bool fold_constant_indexed_branch(
-    FunctionDefinition *def, SimplifyCFGInfo &info) noexcept {
+    FunctionDefinition *def,
+    const luisa::vector<BasicBlock *> &blocks,
+    SimplifyCFGInfo &info) noexcept {
     struct Candidate {
         IndexedBranchInst *inst{nullptr};
         bool is_constant{false};
@@ -240,7 +244,7 @@ static bool fold_constant_indexed_branch(
         BasicBlock *degenerate_target{nullptr};
     };
     luisa::vector<Candidate> candidates;
-    for (auto *block : collect_structurally_reachable_order(def)) {
+    for (auto *block : blocks) {
         if (block != nullptr && block->is_terminated() &&
             block->terminator()->isa<IndexedBranchInst>()) {
             auto *indexed_branch =
@@ -440,11 +444,50 @@ static luisa::unordered_set<BasicBlock *> collect_structural_targets(
     return targets;
 }
 
-static bool thread_empty_blocks(FunctionDefinition *def, SimplifyCFGInfo &info) noexcept {
+// Per-iteration snapshot of structural block reachability and loop/CFG
+// metadata shared by simplify_cfg sub-passes until one mutates the CFG.
+struct SimplifyCFGSnapshot {
+    FunctionDefinition *def{nullptr};
+    luisa::vector<BasicBlock *> blocks;
+    luisa::unordered_set<BasicBlock *> reachable_set;
+    luisa::unordered_set<BasicBlock *> structural_targets;
+    luisa::unordered_set<BasicBlock *> loop_headers;
+    bool has_structural_targets{false};
+    bool has_loop_headers{false};
+
+    explicit SimplifyCFGSnapshot(FunctionDefinition *definition) noexcept
+        : def{definition} {
+        blocks = collect_structurally_reachable_order(definition);
+        reachable_set.reserve(blocks.size());
+        for (auto *block : blocks) { reachable_set.emplace(block); }
+    }
+
+    [[nodiscard]] const luisa::unordered_set<BasicBlock *> &
+    get_structural_targets() noexcept {
+        if (!has_structural_targets) {
+            structural_targets = collect_structural_targets(def, blocks);
+            has_structural_targets = true;
+        }
+        return structural_targets;
+    }
+
+    [[nodiscard]] const luisa::unordered_set<BasicBlock *> &
+    get_loop_headers() noexcept {
+        if (!has_loop_headers) {
+            loop_headers = collect_loop_headers(def);
+            has_loop_headers = true;
+        }
+        return loop_headers;
+    }
+};
+
+static bool thread_empty_blocks(
+    FunctionDefinition *def, SimplifyCFGSnapshot &snapshot,
+    SimplifyCFGInfo &info) noexcept {
     auto entry = def->body_block();
-    auto blocks = collect_structurally_reachable_order(def);
-    auto loop_headers = collect_loop_headers(def);
-    auto structural_targets = collect_structural_targets(def, blocks);
+    auto &blocks = snapshot.blocks;
+    auto &loop_headers = snapshot.get_loop_headers();
+    auto &structural_targets = snapshot.get_structural_targets();
     luisa::vector<BasicBlock *> candidates;
     for (auto *bb : blocks) {
         if (bb == entry) continue;
@@ -491,14 +534,18 @@ static bool thread_empty_blocks(FunctionDefinition *def, SimplifyCFGInfo &info) 
     return any;
 }
 
-static bool remove_unreachable_blocks(FunctionDefinition *def, SimplifyCFGInfo &info) noexcept {
+static bool remove_unreachable_blocks(
+    FunctionDefinition *def, SimplifyCFGSnapshot &snapshot,
+    SimplifyCFGInfo &info) noexcept {
     auto entry = def->body_block();
     if (entry == nullptr) return false;
-    auto reachable = collect_structurally_reachable_blocks(def);
+    auto &reachable = snapshot.reachable_set;
     luisa::vector<BasicBlock *> dead;
     for (auto bb : def->basic_blocks()) {
         if (bb == entry) continue;
-        if (!reachable.contains(bb)) dead.push_back(bb);
+        if (!reachable.contains(bb)) {
+            dead.push_back(bb);
+        }
     }
     if (dead.empty()) return false;
     luisa::unordered_set<BasicBlock *> dead_set{dead.begin(), dead.end()};
@@ -549,10 +596,12 @@ static bool remove_unreachable_blocks(FunctionDefinition *def, SimplifyCFGInfo &
     return sensitive;
 }
 
-static bool merge_straight_line_blocks(FunctionDefinition *def, SimplifyCFGInfo &info) noexcept {
+static bool merge_straight_line_blocks(
+    FunctionDefinition *def, SimplifyCFGSnapshot &snapshot,
+    SimplifyCFGInfo &info) noexcept {
     auto entry = def->body_block();
-    auto blocks = collect_structurally_reachable_order(def);
-    auto structural_targets = collect_structural_targets(def, blocks);
+    auto &blocks = snapshot.blocks;
+    auto &structural_targets = snapshot.get_structural_targets();
     ++info.straight_line_scan_count;
     auto changed = false;
     luisa::unordered_set<BasicBlock *> removed;
@@ -1017,8 +1066,9 @@ struct SinkPairInfo {
 }
 
 static bool fold_branch_to_common_successor(
-    FunctionDefinition *def, SimplifyCFGInfo &info) noexcept {
-    auto blocks = detail::collect_structurally_reachable_order(def);
+    FunctionDefinition *def, detail::SimplifyCFGSnapshot &snapshot,
+    SimplifyCFGInfo &info) noexcept {
+    auto &blocks = snapshot.blocks;
     auto any = false;
     for (auto *block : blocks) {
         if (block == nullptr || !block->is_terminated()) { continue; }
@@ -1107,10 +1157,11 @@ static bool fold_branch_to_common_successor(
 }
 
 static bool simplify_trivial_switch(
-    FunctionDefinition *def, SimplifyCFGInfo &info) noexcept {
-    auto blocks = detail::collect_structurally_reachable_order(def);
-    auto structural_targets = detail::collect_structural_targets(def, blocks);
-    auto loop_headers = detail::collect_loop_headers(def);
+    FunctionDefinition *def, detail::SimplifyCFGSnapshot &snapshot,
+    SimplifyCFGInfo &info) noexcept {
+    auto &blocks = snapshot.blocks;
+    auto &structural_targets = snapshot.get_structural_targets();
+    auto &loop_headers = snapshot.get_loop_headers();
     auto *entry = def->body_block();
     auto any = false;
     auto applied_two_case = false;
@@ -1336,10 +1387,11 @@ static bool simplify_trivial_switch(
 }
 
 static bool thread_same_cond_branch(
-    FunctionDefinition *def, SimplifyCFGInfo &info) noexcept {
-    auto blocks = detail::collect_structurally_reachable_order(def);
-    auto structural_targets = detail::collect_structural_targets(def, blocks);
-    auto loop_headers = detail::collect_loop_headers(def);
+    FunctionDefinition *def, detail::SimplifyCFGSnapshot &snapshot,
+    SimplifyCFGInfo &info) noexcept {
+    auto &blocks = snapshot.blocks;
+    auto &structural_targets = snapshot.get_structural_targets();
+    auto &loop_headers = snapshot.get_loop_headers();
     auto *entry = def->body_block();
     struct Candidate {
         BasicBlock *a{nullptr};
@@ -1667,10 +1719,11 @@ static bool thread_same_cond_branch(
 }
 
 static bool fold_empty_diamond_to_select(
-    FunctionDefinition *def, SimplifyCFGInfo &info) noexcept {
-    auto blocks = detail::collect_structurally_reachable_order(def);
-    auto structural_targets = detail::collect_structural_targets(def, blocks);
-    auto loop_headers = detail::collect_loop_headers(def);
+    FunctionDefinition *def, detail::SimplifyCFGSnapshot &snapshot,
+    SimplifyCFGInfo &info) noexcept {
+    auto &blocks = snapshot.blocks;
+    auto &structural_targets = snapshot.get_structural_targets();
+    auto &loop_headers = snapshot.get_loop_headers();
     for (auto *block : blocks) {
         if (try_fold_empty_diamond(
                 block, def, structural_targets, loop_headers, info)) {
@@ -1681,12 +1734,13 @@ static bool fold_empty_diamond_to_select(
 }
 
 static bool hoist_common_head_insts(
-    FunctionDefinition *def, SimplifyCFGInfo &info,
+    FunctionDefinition *def, detail::SimplifyCFGSnapshot &snapshot,
+    SimplifyCFGInfo &info,
     luisa::unordered_map<BasicBlock *, size_t> &hoisted_by_header) noexcept {
     constexpr auto max_hoisted_per_diamond = size_t{8u};
-    auto blocks = detail::collect_structurally_reachable_order(def);
-    auto structural_targets = detail::collect_structural_targets(def, blocks);
-    auto loop_headers = detail::collect_loop_headers(def);
+    auto &blocks = snapshot.blocks;
+    auto &structural_targets = snapshot.get_structural_targets();
+    auto &loop_headers = snapshot.get_loop_headers();
     auto *entry = def->body_block();
     auto any = false;
     for (auto *header : blocks) {
@@ -1864,8 +1918,8 @@ static bool hoist_common_head_insts(
             }
         }
         if (!uses_ok) { break; }
-        if (iT->use_list().count_size() != paired_phis.size() ||
-            iF->use_list().count_size() != paired_phis.size()) {
+        if (!has_exact_use_count(iT, paired_phis.size()) ||
+            !has_exact_use_count(iF, paired_phis.size())) {
             break;
         }
         PhiInst *operand_phi = nullptr;
@@ -1944,10 +1998,11 @@ static bool hoist_common_head_insts(
 }
 
 static bool sink_common_tail_insts(
-    FunctionDefinition *def, SimplifyCFGInfo &info) noexcept {
-    auto blocks = detail::collect_structurally_reachable_order(def);
-    auto structural_targets = detail::collect_structural_targets(def, blocks);
-    auto loop_headers = detail::collect_loop_headers(def);
+    FunctionDefinition *def, detail::SimplifyCFGSnapshot &snapshot,
+    SimplifyCFGInfo &info) noexcept {
+    auto &blocks = snapshot.blocks;
+    auto &structural_targets = snapshot.get_structural_targets();
+    auto &loop_headers = snapshot.get_loop_headers();
     auto any = false;
     for (auto *block : blocks) {
         if (try_sink_common_tail(
@@ -1974,50 +2029,59 @@ SimplifyCFGInfo simplify_cfg_pass_run_on_function(Function *function) noexcept {
     for (auto iteration = size_t{0u};
          changed && iteration < max_iterations; ++iteration) {
         changed = false;
+        // Build reachability once per iteration; sub-passes that run before
+        // the first successful mutation reuse this snapshot.
+        detail::SimplifyCFGSnapshot snapshot{def};
         if (plain_cfg &&
-            simplify_cfg_detail::fold_branch_to_common_successor(def, info)) {
+            simplify_cfg_detail::fold_branch_to_common_successor(
+                def, snapshot, info)) {
             changed = true;
             continue;
         }
-        if (detail::fold_constant_cond_br(def, info)) {
+        if (detail::fold_constant_cond_br(def, snapshot.blocks, info)) {
             changed = true;
             continue;
         }
-        if (detail::fold_constant_indexed_branch(def, info)) {
+        if (detail::fold_constant_indexed_branch(
+                def, snapshot.blocks, info)) {
             changed = true;
             continue;
         }
-        if (detail::thread_empty_blocks(def, info)) {
+        if (detail::thread_empty_blocks(def, snapshot, info)) {
             changed = true;
             continue;
         }
-        if (detail::merge_straight_line_blocks(def, info)) {
+        if (detail::merge_straight_line_blocks(def, snapshot, info)) {
             changed = true;
             continue;
         }
-        if (detail::remove_unreachable_blocks(def, info)) {
+        if (detail::remove_unreachable_blocks(def, snapshot, info)) {
             changed = true;
             continue;
         }
         if (plain_cfg) {
-            if (simplify_cfg_detail::simplify_trivial_switch(def, info)) {
+            if (simplify_cfg_detail::simplify_trivial_switch(
+                    def, snapshot, info)) {
                 changed = true;
                 continue;
             }
-            if (simplify_cfg_detail::thread_same_cond_branch(def, info)) {
+            if (simplify_cfg_detail::thread_same_cond_branch(
+                    def, snapshot, info)) {
                 changed = true;
                 continue;
             }
-            if (simplify_cfg_detail::fold_empty_diamond_to_select(def, info)) {
+            if (simplify_cfg_detail::fold_empty_diamond_to_select(
+                    def, snapshot, info)) {
                 changed = true;
                 continue;
             }
             if (simplify_cfg_detail::hoist_common_head_insts(
-                    def, info, hoisted_by_header)) {
+                    def, snapshot, info, hoisted_by_header)) {
                 changed = true;
                 continue;
             }
-            if (simplify_cfg_detail::sink_common_tail_insts(def, info)) {
+            if (simplify_cfg_detail::sink_common_tail_insts(
+                    def, snapshot, info)) {
                 changed = true;
                 continue;
             }

@@ -31,24 +31,32 @@ ValueArgument *Function::create_value_argument(const Type *type) noexcept {
     LUISA_ASSERT(!type->is_resource(), "Resource argument must be created with create_resource_argument.");
     LUISA_ASSERT(!type->is_custom(), "Opaque argument must be created with create_reference_argument.");
     auto argument = luisa::make_managed<ValueArgument>(this, type);
-    return static_cast<ValueArgument *>(_arguments.push_back(std::move(argument)));
+    auto *result = static_cast<ValueArgument *>(_arguments.push_back(std::move(argument)));
+    if (auto *definition = this->definition()) { definition->bump_ir_revision(); }
+    return result;
 }
 
 ReferenceArgument *Function::create_reference_argument(const Type *type) noexcept {
     LUISA_ASSERT(!type->is_resource(), "Resource argument must be created with create_resource_argument.");
     auto argument = luisa::make_managed<ReferenceArgument>(this, type);
-    return static_cast<ReferenceArgument *>(_arguments.push_back(std::move(argument)));
+    auto *result = static_cast<ReferenceArgument *>(_arguments.push_back(std::move(argument)));
+    if (auto *definition = this->definition()) { definition->bump_ir_revision(); }
+    return result;
 }
 
 ResourceArgument *Function::create_resource_argument(const Type *type) noexcept {
     LUISA_ASSERT(type->is_resource(), "Resource argument must be created with create_resource_argument.");
     auto argument = luisa::make_managed<ResourceArgument>(this, type);
-    return static_cast<ResourceArgument *>(_arguments.push_back(std::move(argument)));
+    auto *result = static_cast<ResourceArgument *>(_arguments.push_back(std::move(argument)));
+    if (auto *definition = this->definition()) { definition->bump_ir_revision(); }
+    return result;
 }
 
 BasicBlock *Function::create_basic_block() noexcept {
     auto block = luisa::make_managed<BasicBlock>(this);
-    return _basic_blocks.push_back(std::move(block));
+    auto *result = _basic_blocks.push_back(std::move(block));
+    if (auto *definition = this->definition()) { definition->bump_ir_revision(); }
+    return result;
 }
 
 SentinelFunction::SentinelFunction(Module *parent_module) noexcept
@@ -62,6 +70,7 @@ void FunctionDefinition::set_body_block(BasicBlock *block) noexcept {
     LUISA_DEBUG_ASSERT(block != nullptr, "Invalid body block.");
     block->_set_parent_function(this);
     _body_block = block;
+    bump_ir_revision();
 }
 
 BasicBlock *FunctionDefinition::create_body_block(bool overwrite_existing) noexcept {

@@ -190,9 +190,23 @@ struct UnswitchPlan {
 };
 
 namespace clone_metadata_unswitch_detail {
-template<typename T>
-void clone_metadata(const T &source, T &destination) noexcept {
+template<typename Destination>
+[[nodiscard]] bool has_metadata_tag(const Destination &destination,
+                                    DerivedMetadataTag tag) noexcept {
+    for (auto *metadata : destination.metadata_list()) {
+        if (metadata != nullptr && metadata->derived_metadata_tag() == tag) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template<typename Source, typename Destination>
+void clone_metadata(const Source &source, Destination &destination) noexcept {
     for (auto *metadata : source.metadata_list()) {
+        if (metadata == nullptr) { continue; }
+        auto tag = metadata->derived_metadata_tag();
+        if (has_metadata_tag(destination, tag)) { continue; }
         destination.metadata_list().push_front(metadata->clone());
     }
 }
@@ -410,11 +424,6 @@ void clone_metadata(const T &source, T &destination) noexcept {
         // cloned loop and selector dispatch over repeated iterations.
         return false;
     }
-    if (!guarded_dynamic_trip &&
-        !preheader_terminator->metadata_list().empty()) {
-        return false;
-    }
-
     plan = {};
     plan.loop = loop;
     plan.guarded_dynamic_trip = guarded_dynamic_trip;
@@ -1039,12 +1048,10 @@ void transform_trivial_plan(
                             condition, plan.exit_block, plan.loop.header) :
                         builder.cond_br(
                             condition, plan.loop.header, plan.exit_block);
-    for (auto *metadata : old_term->metadata_list()) {
-        hoisted->metadata_list().push_front(metadata->clone());
-    }
-    for (auto *metadata : plan.candidate->metadata_list()) {
-        hoisted->metadata_list().push_front(metadata->clone());
-    }
+    // Preserve the unswitched branch's metadata first, then merge any
+    // non-conflicting metadata kinds from the old preheader terminator.
+    clone_metadata_unswitch_detail::clone_metadata(*plan.candidate, *hoisted);
+    clone_metadata_unswitch_detail::clone_metadata(*old_term, *hoisted);
     static_cast<void>(old_term->remove_self());
 
     auto *branch_block = plan.candidate->parent_block();
@@ -1214,6 +1221,7 @@ void transform_plan(
             plan.candidate->condition(),
             true_preheader, false_preheader);
         clone_metadata_unswitch_detail::clone_metadata(*plan.candidate, *dispatch);
+        clone_metadata_unswitch_detail::clone_metadata(*old_preheader_branch, *dispatch);
         static_cast<void>(old_preheader_branch->remove_self());
     }
 
@@ -1278,9 +1286,10 @@ void transform_plan(
 void run_on_definition(
     FunctionDefinition *definition,
     const LoopUnswitchOptions &options,
-    LoopUnswitchInfo &info) noexcept {
-    if (definition == nullptr ||
-        options.max_unswitched_loop_count == 0u) {
+    LoopUnswitchInfo &info,
+    const FunctionAttrsAnalysis *module_attrs = nullptr,
+    bool has_module_attrs = false) noexcept {
+    if (definition == nullptr || definition->body_block() == nullptr) {
         return;
     }
     if (contains_structured_control_flow(definition)) {
@@ -1297,11 +1306,14 @@ void run_on_definition(
             "IR was left unchanged.");
         return;
     }
+    if (!function_may_have_loops(definition)) { return; }
     FunctionAttrsAnalysis attrs_storage;
-    const FunctionAttrsAnalysis *attrs = nullptr;
-    if (auto *module = definition->parent_module(); module != nullptr) {
-        attrs_storage.analyze(module);
-        attrs = &attrs_storage;
+    const FunctionAttrsAnalysis *attrs = module_attrs;
+    if (!has_module_attrs && function_has_any_call(definition)) {
+        if (auto *module = definition->parent_module(); module != nullptr) {
+            attrs_storage.analyze(module);
+            attrs = &attrs_storage;
+        }
     }
     auto total_unswitched = [&]() noexcept {
         return info.unswitched_loop_count +
@@ -1312,6 +1324,7 @@ void run_on_definition(
            options.max_unswitched_loop_count) {
         auto dom_tree = compute_dom_tree(definition);
         auto loops = discover_natural_loops(definition, dom_tree);
+        if (loops.empty()) { break; }
         UniformityAnalysis uniformity;
         uniformity.analyze(definition);
         auto transformed = false;
@@ -1388,12 +1401,18 @@ LoopUnswitchInfo loop_unswitch_pass_run_on_module(
     PassReport *report) noexcept {
     LoopUnswitchInfo info;
     if (detail::preflight_module(module, info) && module != nullptr) {
+        FunctionAttrsAnalysis attrs_storage;
+        const FunctionAttrsAnalysis *attrs_ptr = nullptr;
+        if (module_has_any_call(module)) {
+            attrs_storage.analyze(module);
+            attrs_ptr = &attrs_storage;
+        }
         for (auto *function : module->function_list()) {
             detail::run_on_definition(
                 function == nullptr ?
                     nullptr :
                     function->definition(),
-                options, info);
+                options, info, attrs_ptr, true);
         }
     }
     if (report != nullptr) {

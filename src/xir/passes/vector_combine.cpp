@@ -901,7 +901,7 @@ struct LaneExtractUse {
         return false;
     }
     if (!cast->metadata_list().empty() &&
-        cast->use_list().count_size() == 1u) {
+        has_single_use(cast)) {
         return false;
     }
     luisa::vector<uint64_t> mask;
@@ -954,8 +954,8 @@ struct LaneExtractUse {
         lhs->op() != ArithmeticOp::SHUFFLE ||
         rhs->op() != ArithmeticOp::SHUFFLE ||
         !lhs->metadata_list().empty() || !rhs->metadata_list().empty() ||
-        lhs->use_list().count_size() != 1u ||
-        rhs->use_list().count_size() != 1u ||
+        !has_single_use(lhs) ||
+        !has_single_use(rhs) ||
         lhs->type() != rhs->type() || lhs->type() == nullptr ||
         !lhs->type()->is_vector()) {
         return false;
@@ -1284,7 +1284,7 @@ struct DotState {
     auto *node = static_cast<ArithmeticInst *>(value);
     if (!is_root) {
         if (!node->is_linked() || !node->metadata_list().empty() ||
-            node->use_list().count_size() != 1u) {
+            !has_single_use(node)) {
             return false;
         }
     } else if (!node->is_linked()) {
@@ -1364,7 +1364,7 @@ struct HalfCastFactor {
     auto *cast = static_cast<CastInst *>(value);
     if (!cast->is_linked() || cast->op() != CastOp::STATIC_CAST ||
         !cast->metadata_list().empty() ||
-        cast->use_list().count_size() != 1u ||
+        !has_single_use(cast) ||
         cast->type() != Type::of<float>()) {
         return false;
     }
@@ -1483,7 +1483,7 @@ void restore_dot2add(
         arith->operand_count() == 2u &&
         (is_root ||
          (arith->is_linked() && arith->metadata_list().empty() &&
-          arith->use_list().count_size() == 1u))) {
+          has_single_use(arith)))) {
         auto snapshot = snapshot_dot2add(state);
         state.internal_nodes.emplace_back(arith);
         if (collect_dot2add_addends(arith->operand(0), false, state) &&
@@ -1497,7 +1497,7 @@ void restore_dot2add(
         arith->operand_count() == 3u &&
         (is_root ||
          (arith->is_linked() && arith->metadata_list().empty() &&
-          arith->use_list().count_size() == 1u))) {
+          has_single_use(arith)))) {
         auto snapshot = snapshot_dot2add(state);
         state.internal_nodes.emplace_back(arith);
         if (record_dot2add_product(arith->operand(0), arith->operand(1), state) &&
@@ -1510,7 +1510,7 @@ void restore_dot2add(
     if (arith != nullptr && arith->op() == ArithmeticOp::BINARY_MUL &&
         arith->operand_count() == 2u && arith->is_linked() &&
         arith->metadata_list().empty() &&
-        arith->use_list().count_size() == 1u) {
+        has_single_use(arith)) {
         auto snapshot = snapshot_dot2add(state);
         if (record_dot2add_product(arith->operand(0), arith->operand(1), state)) {
             state.internal_nodes.emplace_back(arith);

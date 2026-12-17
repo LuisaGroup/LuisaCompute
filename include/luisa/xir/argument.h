@@ -15,6 +15,8 @@ enum class DerivedArgumentTag {
 class LUISA_XIR_API Argument : public DerivedFunctionScopeValue<Argument, DerivedValueTag::ARGUMENT> {
 public:
     Argument(Function *parent_function, const Type *type) noexcept : Super{parent_function, type} {}
+    Argument *insert_before_self(ManagedPtr<Argument> node) noexcept override;
+    ManagedPtr<Argument> remove_self() noexcept override;
     [[nodiscard]] virtual DerivedArgumentTag derived_argument_tag() const noexcept = 0;
     [[nodiscard]] bool is_lvalue() const noexcept final { return derived_argument_tag() == DerivedArgumentTag::REFERENCE; }
     [[nodiscard]] auto is_value() const noexcept { return derived_argument_tag() == DerivedArgumentTag::VALUE; }

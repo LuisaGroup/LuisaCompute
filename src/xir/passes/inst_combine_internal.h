@@ -6,6 +6,7 @@
 #include <luisa/ast/type.h>
 #include <luisa/core/stl/vector.h>
 #include <luisa/core/stl/unordered_map.h>
+#include "../pointer_containers.h"
 #include <luisa/xir/builder.h>
 #include <luisa/xir/constant.h>
 #include <luisa/xir/function.h>
@@ -39,8 +40,8 @@ struct Context {
     XIRBuilder builder{};
     luisa::vector<ManagedPtr<Instruction>> removed_storage;
     luisa::vector<Instruction *> worklist;
-    luisa::unordered_set<Instruction *> in_worklist;
-    luisa::unordered_map<const Value *, uint32_t> def_order;
+    detail::DensePointerSet<Instruction *> in_worklist;
+    detail::DensePointerMap<const Value *, uint32_t> def_order;
     uint32_t next_def_order{1u};
     size_t worklist_head{0u};
     uint32_t steps{0u};

@@ -558,8 +558,9 @@ struct RayQueryHandlerRootUseInfo {
 // Pointer identity is already unique inside one XIR module. Hashing the bytes
 // of an address with the general content hash is unnecessary work for these
 // short-lived compiler analyses, especially when system STL is selected.
-// Deliberately omit `is_avalanching`: dense hash tables may still mix the raw
-// identity, while std::unordered_* receives the ordinary address hash.
+  // Deliberately omit `is_avalanching`: dense hash tables may still mix the raw
+  // identity, while node-based standard hash containers receive the ordinary
+  // address hash.
 struct RayQueryHandlerPointerIdentityHash {
     [[nodiscard]] size_t operator()(const void *pointer) const noexcept {
         return static_cast<size_t>(reinterpret_cast<uintptr_t>(pointer));

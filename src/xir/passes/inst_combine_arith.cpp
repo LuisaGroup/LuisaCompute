@@ -1187,12 +1187,14 @@ namespace inst_combine_arith_detail {
                 return false;
             }
             auto *inner_fma = static_cast<ArithmeticInst *>(fma_candidate);
-            if (!inner_fma->is_linked() || inner_fma->op() != ArithmeticOp::FMA ||
+            if (!inner_fma->is_linked() ||
+                inner_fma->parent_block() != inst->parent_block() ||
+                inner_fma->op() != ArithmeticOp::FMA ||
                 inner_fma->type() != type || inner_fma->operand_count() != 3u ||
-        !inner_fma->metadata_list().empty() ||
-        count_non_assume_uses(inner_fma) != 1u) {
-        return false;
-    }
+                !inner_fma->metadata_list().empty() ||
+                count_non_assume_uses(inner_fma) != 1u) {
+                return false;
+            }
             auto *c1 = inner_fma->operand(2);
             if (c1 == nullptr || !c1->isa<Constant>() ||
                 c1->type() != type) {
@@ -1282,11 +1284,13 @@ namespace inst_combine_arith_detail {
     // BINARY_SUB(FMA(a,b,c1), c2) -> FMA(a,b,c1 - c2)
     if (lhs->isa<ArithmeticInst>() && rhs->isa<Constant>()) {
         auto *inner_fma = static_cast<ArithmeticInst *>(lhs);
-        if (inner_fma->is_linked() && inner_fma->op() == ArithmeticOp::FMA &&
+        if (inner_fma->is_linked() &&
+            inner_fma->parent_block() == inst->parent_block() &&
+            inner_fma->op() == ArithmeticOp::FMA &&
             inner_fma->type() == type && inner_fma->operand_count() == 3u &&
-        inner_fma->metadata_list().empty() &&
-        count_non_assume_uses(inner_fma) == 1u &&
-        inner_fma->operand(2)->isa<Constant>() &&
+            inner_fma->metadata_list().empty() &&
+            count_non_assume_uses(inner_fma) == 1u &&
+            inner_fma->operand(2)->isa<Constant>() &&
             inner_fma->operand(2)->type() == type) {
             auto *combined = combine_float_constants(
                 ctx.module, ArithmeticOp::BINARY_SUB,

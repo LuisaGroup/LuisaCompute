@@ -219,18 +219,32 @@ struct PairRank {
     return compare_rank(a.low, b.low);
 }
 
+struct ModuleRankTable {
+    luisa::unordered_map<const Value *, uint64_t> ranks;
+};
+
 struct RankMap {
     luisa::unordered_map<const Value *, uint64_t> ranks;
-    uint64_t next_non_instruction{0u};
+    const ModuleRankTable *module_ranks{nullptr};
+    uint64_t module_rank_offset{0u};
 };
 
 [[nodiscard]] bool lookup_value_rank(
     const Value *value, const RankMap &ranks, ValueRank &out) noexcept {
     if (value == nullptr) { return false; }
     auto iter = ranks.ranks.find(value);
-    if (iter == ranks.ranks.end()) { return false; }
-    out = iter->second;
-    return true;
+    if (iter != ranks.ranks.end()) {
+        out = iter->second;
+        return true;
+    }
+    if (ranks.module_ranks != nullptr) {
+        auto module_iter = ranks.module_ranks->ranks.find(value);
+        if (module_iter != ranks.module_ranks->ranks.end()) {
+            out = ranks.module_rank_offset + module_iter->second;
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] bool make_pair_rank(const Value *a, const Value *b,
@@ -490,7 +504,7 @@ void register_expression(ArithmeticInst *inst, uint32_t epoch,
         // Case 2: B is a constant +-1 and (A + B) is single-use:
         //   (A + 1) * C -> D1 + C
         //   (A - 1) * C -> D1 - C
-        if (inner->use_list().count_size() != 1u) { continue; }
+        if (!has_single_use(inner)) { continue; }
         for (int swap = 0; swap < 2; ++swap) {
             auto *a = swap == 0 ? inner_a : inner_b;
             auto *b = swap == 0 ? inner_b : inner_a;
@@ -595,26 +609,37 @@ void assign_ranks(const DomTreeNode *node, RankMap &ranks,
     }
 }
 
-void assign_non_instruction_ranks(FunctionDefinition *definition, Module *module,
-                                  RankMap &ranks) noexcept {
+void build_module_rank_table(Module *module, ModuleRankTable &table) noexcept {
+    if (module == nullptr) { return; }
+    uint64_t next_rank = 0u;
     auto add = [&](const Value *value) noexcept {
-        if (value != nullptr && !ranks.ranks.contains(value)) {
-            ranks.ranks.emplace(value, ranks.next_non_instruction++);
+        if (value != nullptr && !table.ranks.contains(value)) {
+            table.ranks.emplace(value, next_rank++);
         }
     };
-    for (auto *argument : definition->arguments()) { add(argument); }
-    if (module != nullptr) {
-        for (auto *constant : module->constant_list()) { add(constant); }
-        for (auto *undefined : module->undefined_list()) { add(undefined); }
-        for (auto *special_register : module->special_register_list()) {
-            add(special_register);
+    for (auto *constant : module->constant_list()) { add(constant); }
+    for (auto *undefined : module->undefined_list()) { add(undefined); }
+    for (auto *special_register : module->special_register_list()) {
+        add(special_register);
+    }
+}
+
+void assign_argument_ranks(FunctionDefinition *definition,
+                           RankMap &ranks) noexcept {
+    uint64_t next_rank = 0u;
+    for (auto *argument : definition->arguments()) {
+        if (argument != nullptr && ranks.ranks.emplace(
+                                      argument, next_rank).second) {
+            ++next_rank;
         }
     }
+    ranks.module_rank_offset = next_rank;
 }
 
 void nary_reassociate_on_function(Function *function,
                                   NaryReassociateOptions options,
-                                  NaryReassociateInfo &info) noexcept {
+                                  NaryReassociateInfo &info,
+                                  const ModuleRankTable *module_ranks) noexcept {
     if (function == nullptr || !function->is_definition()) { return; }
     auto *definition = function->definition();
     if (definition == nullptr || definition->body_block() == nullptr) { return; }
@@ -622,7 +647,8 @@ void nary_reassociate_on_function(Function *function,
     if (dom.root() == nullptr) { return; }
 
     RankMap ranks;
-    assign_non_instruction_ranks(definition, definition->parent_module(), ranks);
+    ranks.module_ranks = module_ranks;
+    assign_argument_ranks(definition, ranks);
     // Instructions are ranked in dominator-tree preorder after all
     // non-instruction values so every instruction operand ranks before its
     // user and all ranks remain deterministic across runs.
@@ -652,7 +678,15 @@ void nary_reassociate_on_function(Function *function,
 NaryReassociateInfo nary_reassociate_pass_run_on_function(
     Function *function, NaryReassociateOptions options) noexcept {
     NaryReassociateInfo info;
-    nary_reassociate_detail::nary_reassociate_on_function(function, options, info);
+    nary_reassociate_detail::ModuleRankTable module_ranks;
+    if (function != nullptr && function->parent_module() != nullptr) {
+        nary_reassociate_detail::build_module_rank_table(
+            function->parent_module(), module_ranks);
+    }
+    nary_reassociate_detail::nary_reassociate_on_function(
+        function, options, info,
+        function != nullptr && function->parent_module() != nullptr ?
+            &module_ranks : nullptr);
     return info;
 }
 
@@ -665,8 +699,12 @@ NaryReassociateInfo nary_reassociate_pass_run_on_module(
     Module *module, NaryReassociateOptions options, PassReport *report) noexcept {
     NaryReassociateInfo total;
     if (module != nullptr) {
+        nary_reassociate_detail::ModuleRankTable module_ranks;
+        nary_reassociate_detail::build_module_rank_table(module, module_ranks);
         for (auto *function : module->function_list()) {
-            auto info = nary_reassociate_pass_run_on_function(function, options);
+            NaryReassociateInfo info;
+            nary_reassociate_detail::nary_reassociate_on_function(
+                function, options, info, &module_ranks);
             total.reassociated_inst_count += info.reassociated_inst_count;
         }
     }

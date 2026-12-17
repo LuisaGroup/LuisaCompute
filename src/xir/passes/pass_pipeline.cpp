@@ -943,6 +943,8 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
         // LLVM's own loop passes (CUDA/HIP LLVM 22, Metal4 AIR) handle induction
         // simplification and loop rotation better than XIR-level rewrites;
         // skipping them avoids redundant high-cost work there.
+        // Invariant: this first tail canonicalization is required because the
+        // core fixed-point and reassociate may have changed CFG/LCSSA form.
         add_loop_simplify(tail);
         add_lcssa(tail);
         add_indvar_simplify(tail);
@@ -985,6 +987,8 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
             add_const_fold(tail);
         }
         if (options.enable_loop_unroll) {
+            // Intermediate loop passes above may have broken loop-simplify or
+            // LCSSA form; unrolling requires both before cloning/rotation.
             add_loop_simplify(tail);
             add_lcssa(tail);
             add_loop_unroll(tail);
@@ -996,6 +1000,8 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
             add_dce(tail);
         }
         if (options.enable_loop_vectorization) {
+            // Loop unrolling (or earlier CFG-changing loop passes) can leave
+            // loops without canonical preheaders/LCSSA exits.
             add_loop_simplify(tail);
             add_lcssa(tail);
             add_loop_vectorization(
@@ -1008,7 +1014,11 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
                           .max_vector_factor = 4u});
         }
         if (options.enable_loop_strength_reduce) {
-            add_loop_simplify(tail);
+            // The loop_simplify above already canonicalized loops unless
+            // vectorization ran afterwards and peeled/rewrote the CFG.
+            if (options.enable_loop_vectorization) {
+                add_loop_simplify(tail);
+            }
             add_loop_strength_reduce(tail);
         }
         if (options.enable_loop_sink) {

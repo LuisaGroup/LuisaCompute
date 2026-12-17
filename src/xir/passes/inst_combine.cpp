@@ -855,10 +855,9 @@ void Context::notify_use_decreased(Value *value) noexcept {
     if (value == nullptr || !value->isa<Instruction>()) { return; }
     auto *inst = static_cast<Instruction *>(value);
     if (!inst->is_linked()) { return; }
-    auto count = inst->use_list().count_size();
-    if (count == 0u) {
+    if (inst->use_list().empty()) {
         cleanup_dead_operand(inst);
-    } else if (count == 1u) {
+    } else if (has_single_use(inst)) {
         auto *use = inst->use_list().front();
         if (use != nullptr && use->user() != nullptr &&
             use->user()->isa<Instruction>()) {
@@ -901,10 +900,9 @@ void Context::cleanup_dead_operand(Instruction *value) noexcept {
         }
         for (auto *operand : operands) {
             if (operand == nullptr || !operand->is_linked()) { continue; }
-            auto count = operand->use_list().count_size();
-            if (count == 0u) {
+            if (operand->use_list().empty()) {
                 stack.emplace_back(operand);
-            } else if (count == 1u) {
+            } else if (has_single_use(operand)) {
                 auto *use = operand->use_list().front();
                 if (use != nullptr && use->user() != nullptr &&
                     use->user()->isa<Instruction>()) {
@@ -960,26 +958,26 @@ bool Context::collapse_to_value(
         return false;
     }
     luisa::vector<Instruction *> old_users;
-    auto replacement_is_instruction = replacement->isa<Instruction>();
-    if (!replacement_is_instruction) {
-        for (auto *use : inst->use_list()) {
-            if (auto *user = use->user();
-                user != nullptr && user->isa<Instruction>()) {
-                auto *user_inst = static_cast<Instruction *>(user);
-                if (!user_inst->is_terminator()) {
-                    old_users.emplace_back(user_inst);
-                }
+    for (auto *use : inst->use_list()) {
+        if (auto *user = use->user();
+            user != nullptr && user->isa<Instruction>()) {
+            auto *user_inst = static_cast<Instruction *>(user);
+            if (!user_inst->is_terminator()) {
+                old_users.emplace_back(user_inst);
             }
         }
     }
+    auto replacement_is_instruction = replacement->isa<Instruction>();
+    auto replacement_had_multiple_uses =
+        replacement_is_instruction && !has_at_most_one_use(replacement);
     inst->replace_all_uses_with(replacement);
-    if (replacement_is_instruction) {
-        push(replacement);
-        push_users(replacement);
-    } else {
-        for (auto *user : old_users) { push(user); }
-    }
+    for (auto *user : old_users) { push(user); }
     erase_instruction(inst);
+    if (replacement_is_instruction &&
+        replacement_had_multiple_uses &&
+        has_single_use(replacement)) {
+        push(replacement);
+    }
     note_change(kind, 1u);
     return true;
 }

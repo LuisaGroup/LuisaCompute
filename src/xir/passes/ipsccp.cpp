@@ -1118,6 +1118,10 @@ struct IPSCCPSolver {
             luisa::vector<Instruction *> to_replace;
             def->traverse_instructions([&](Instruction *inst) noexcept {
                 if (inst->is_terminator()) { return; }
+                if (inst->parent_block() == nullptr ||
+                    !executable_blocks.contains(inst->parent_block())) {
+                    return;
+                }
                 if (!inst->isa<PhiInst>() &&
                     !inst->isa<ArithmeticInst>() &&
                     !inst->isa<CastInst>()) {
@@ -1287,7 +1291,9 @@ IPSCCPInfo ipsccp_pass_run_on_module(Module *module, PassReport *report) noexcep
     IPSCCPInfo info;
     if (module != nullptr) {
         FunctionAttrsAnalysis attrs;
-        attrs.analyze(module);
+        if (module_has_any_call(module)) {
+            attrs.analyze(module);
+        }
         ipsccp_detail::IPSCCPSolver solver;
         solver.module = module;
         solver.solve_module();

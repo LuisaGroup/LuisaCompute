@@ -5,6 +5,23 @@
 
 namespace luisa::compute::xir {
 
+namespace {
+void bump_instruction_parent_revision(Instruction *inst) noexcept {
+    if (inst == nullptr) { return; }
+    auto *block = inst->parent_block();
+    if (block == nullptr) { return; }
+    auto *function = block->parent_function();
+    if (function == nullptr) { return; }
+    if (auto *definition = function->definition()) {
+        definition->bump_ir_revision();
+    }
+}
+}// namespace
+
+void Instruction::_notify_ir_mutated() noexcept {
+    bump_instruction_parent_revision(this);
+}
+
 Instruction::Instruction(BasicBlock *parent_block, const Type *type) noexcept
     : Super{parent_block, type} {}
 
@@ -38,6 +55,7 @@ Instruction *Instruction::clone_with_metadata(XIRBuilder &b, InstructionCloneVal
 }
 
 ManagedPtr<Instruction> Instruction::remove_self() noexcept {
+    bump_instruction_parent_revision(this);
     _remove_self_from_operand_use_lists();
     return Super::remove_self();
 }
@@ -46,6 +64,7 @@ Instruction *Instruction::insert_before_self(ManagedPtr<Instruction> node) noexc
     auto p = Super::insert_before_self(std::move(node));
     p->_set_parent_block(this->parent_block());
     p->_add_self_to_operand_use_lists();
+    bump_instruction_parent_revision(p);
     return p;
 }
 
@@ -161,7 +180,10 @@ void ControlFlowMerge::set_merge_block(BasicBlock *block) noexcept {
     LUISA_DEBUG_ASSERT(block == nullptr ||
                            block->parent_module() == base->parent_module(),
                        "Invalid merge block allocation.");
-    _merge_block = block;
+    if (_merge_block != block) {
+        _merge_block = block;
+        bump_instruction_parent_revision(base);
+    }
 }
 
 BasicBlock *ControlFlowMerge::create_merge_block(bool overwrite_existing) noexcept {

@@ -1013,6 +1013,7 @@ struct BlockRewritePlan {
         contains_coro_control_flow(def)) {
         return info;
     }
+    if (!function_may_have_loops(def)) { return info; }
     auto dom = compute_dom_tree(def);
     if (dom.root() == nullptr) { return info; }
     auto loops = discover_natural_loops(def, dom);

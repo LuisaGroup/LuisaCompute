@@ -91,8 +91,12 @@ void IndexedBranchTerminatorInstruction::set_case_value(
     size_t index, case_value_type value) noexcept {
     LUISA_DEBUG_ASSERT(
         index < case_count(), "Indexed branch case index out of range.");
-    _case_values[index] = canonicalize_case_value(
+    auto canonical = canonicalize_case_value(
         this->value() == nullptr ? nullptr : this->value()->type(), value);
+    if (_case_values[index] != canonical) {
+        _case_values[index] = canonical;
+        _notify_ir_mutated();
+    }
 }
 
 void IndexedBranchTerminatorInstruction::set_case_block(

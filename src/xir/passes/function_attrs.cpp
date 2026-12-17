@@ -225,6 +225,7 @@ struct ArgIndexMap {
     CallInst *call,
     const FunctionEffects *callee_fx,
     const ArgIndexMap &caller_args,
+    const luisa::unordered_set<const Value *> &escaped_allocas,
     FunctionEffects &fx) noexcept {
     if (callee_fx == nullptr) {
         return merge_unknown_callee(fx);
@@ -266,7 +267,27 @@ struct ArgIndexMap {
             auto *alloca = static_cast<AllocaInst *>(root);
             if (alloca->parent_function() == caller) {
                 if (alloca->is_local()) {
-                    // Private to the caller: invisible to the caller's callers.
+                    if (!escaped_allocas.contains(alloca)) {
+                        // Private to the caller: invisible to the caller's callers.
+                        continue;
+                    }
+                    // Escaped LOCAL alloca passed to an argmemonly callee:
+                    // effects are visible through the escaped address.
+                    if (fx.reads_only_args) {
+                        fx.reads_only_args = false;
+                        changed = true;
+                    }
+                    auto effects = fx.memory_effects | effect;
+                    if (effects != fx.memory_effects) {
+                        fx.memory_effects = effects;
+                        changed = true;
+                    }
+                    auto scope = max_memory_scope(fx.memory_scope,
+                                                  MemoryScope::GLOBAL);
+                    if (scope != fx.memory_scope) {
+                        fx.memory_scope = scope;
+                        changed = true;
+                    }
                     continue;
                 }
                 if (alloca->is_shared()) {
@@ -839,8 +860,9 @@ static void scan_function_body(const ScanContext &ctx, FunctionEffects &fx) noex
                         break;
                     }
                     auto *callee_fx = find_known(*ctx.known, callee);
-                    (void)merge_callee_effects(function, call, callee_fx,
-                                               *ctx.args, fx);
+                    (void)merge_callee_effects(
+                        function, call, callee_fx, *ctx.args,
+                        *ctx.escaped_allocas, fx);
                     break;
                 }
             }
@@ -882,6 +904,36 @@ void FunctionAttrsAnalysis::analyze(const Module *module) noexcept {
         }
     }
     if (functions.empty()) { return; }
+
+    // Fast path: without any CallInst there are no interprocedural edges or
+    // recursive SCCs. Summarize each function independently without building
+    // call edges or running Tarjan SCC.
+    if (!module_has_any_call(module)) {
+        for (auto *function : functions) {
+            ArgIndexMap args;
+            args.build(function);
+            auto *def = const_cast<Function *>(function)->definition();
+            if (def == nullptr || def->body_block() == nullptr) {
+                _effects.emplace(function,
+                                 fail_closed_effects(args.arguments.size()));
+                continue;
+            }
+            luisa::unordered_set<const Value *> escaped_allocas;
+            collect_escaped_local_allocas(
+                function, _effects, nullptr, escaped_allocas);
+            ScanContext ctx{
+                .function = function,
+                .definition = def,
+                .args = &args,
+                .escaped_allocas = &escaped_allocas,
+                .known = &_effects,
+                .deferred_callees = nullptr};
+            FunctionEffects fx;
+            scan_function_body(ctx, fx);
+            _effects.emplace(function, std::move(fx));
+        }
+        return;
+    }
 
     luisa::unordered_map<const Function *, uint32_t> function_index;
     function_index.reserve(functions.size());
@@ -985,6 +1037,8 @@ void FunctionAttrsAnalysis::analyze(const Module *module) noexcept {
             }
         }
         luisa::vector<FunctionEffects> effects(scc.members.size());
+        luisa::vector<luisa::unordered_set<const Value *>> member_escaped_allocas(
+            scc.members.size());
         for (uint32_t local = 0u; local < scc.members.size(); ++local) {
             auto *function = functions[scc.members[local]];
             arg_maps[local].build(function);
@@ -996,7 +1050,7 @@ void FunctionAttrsAnalysis::analyze(const Module *module) noexcept {
             if (scc.recursive) {
                 effects[local].may_not_return = true;
             }
-            luisa::unordered_set<const Value *> escaped_allocas;
+            auto &escaped_allocas = member_escaped_allocas[local];
             luisa::unordered_set<const Function *> deferred_callees;
             if (scc.recursive) {
                 deferred_callees.reserve(scc.members.size());
@@ -1037,7 +1091,9 @@ void FunctionAttrsAnalysis::analyze(const Module *module) noexcept {
                             if (iter == member_index.end()) { continue; }
                             changed |= merge_callee_effects(
                                 function, call, &effects[iter->second],
-                                arg_maps[local], effects[local]);
+                                arg_maps[local],
+                                member_escaped_allocas[local],
+                                effects[local]);
                         }
                     }
                 }

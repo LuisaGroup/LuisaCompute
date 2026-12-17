@@ -25,6 +25,7 @@
 #include <luisa/xir/passes/scalar_evolution.h>
 #include <luisa/xir/passes/simplify_cfg.h>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 #include "natural_loop.h"
 
@@ -147,9 +148,9 @@ void clone_metadata_to(const Instruction *source, Instruction *destination) noex
 
 struct LivenessState {
     const PostDomTree *post_dom_tree{nullptr};
-    const luisa::unordered_set<BasicBlock *> *reachable{nullptr};
-    luisa::unordered_set<BasicBlock *> live_blocks;
-    luisa::unordered_set<Instruction *> live_insts;
+    const detail::DensePointerSet<BasicBlock *> *reachable{nullptr};
+    detail::DensePointerSet<BasicBlock *> live_blocks;
+    detail::DensePointerSet<Instruction *> live_insts;
     luisa::vector<Instruction *> worklist;
 
     void mark_block_live(BasicBlock *block) noexcept;
@@ -234,7 +235,7 @@ void LivenessState::mark_instruction_live(Instruction *inst) noexcept {
 
 struct AnalysisState {
     luisa::vector<BasicBlock *> reachable_order;
-    luisa::unordered_set<BasicBlock *> reachable;
+    detail::DensePointerSet<BasicBlock *> reachable;
     PostDomTree post_dom_tree;
     DomTree dom_tree;
     luisa::vector<NaturalLoop> loops;
@@ -245,7 +246,7 @@ struct AnalysisState {
 void compute_reachable_blocks(
     FunctionDefinition *def,
     luisa::vector<BasicBlock *> &order,
-    luisa::unordered_set<BasicBlock *> &reachable) noexcept {
+    detail::DensePointerSet<BasicBlock *> &reachable) noexcept {
     order.clear();
     reachable.clear();
     def->traverse_basic_blocks([&](BasicBlock *block) noexcept {
@@ -297,8 +298,8 @@ struct FiniteLoopCandidate {
 [[nodiscard]] bool collect_finite_loop_candidate(
     FunctionDefinition *def,
     const NaturalLoop &loop,
-    const luisa::unordered_set<BasicBlock *> &reachable,
-    const luisa::unordered_set<Instruction *> &live_insts,
+    const detail::DensePointerSet<BasicBlock *> &reachable,
+    const detail::DensePointerSet<Instruction *> &live_insts,
     const luisa::vector<NaturalLoop> &all_loops,
     FiniteLoopCandidate &out) noexcept {
     auto *header = loop.header;
@@ -317,7 +318,7 @@ struct FiniteLoopCandidate {
         static_cast<BranchInst *>(latch_term)->target_block() != header) {
         return false;
     }
-    luisa::unordered_set<BasicBlock *> loop_set;
+    detail::DensePointerSet<BasicBlock *> loop_set;
     loop_set.emplace(header);
     for (auto *block : loop.body_blocks) {
         if (block == nullptr || !reachable.contains(block)) { return false; }
@@ -354,7 +355,7 @@ struct FiniteLoopCandidate {
     }
     // The loop must contain no cycle other than the unique latch backedge.
     {
-        luisa::unordered_map<BasicBlock *, uint8_t> color;
+        detail::DensePointerMap<BasicBlock *, uint8_t> color;
         struct Frame {
             BasicBlock *block;
             luisa::vector<BasicBlock *> successors;
@@ -507,10 +508,13 @@ void remove_phi_incoming_for_block(BasicBlock *block, BasicBlock *pred) noexcept
     }
 }
 
-// Returns true if one dead provably-finite loop was neutralized.
-[[nodiscard]] bool try_neutralize_one_dead_finite_loop(
+// Returns true if at least one dead provably-finite loop was neutralized.
+// All pairwise-disjoint candidates are neutralized in one analysis epoch;
+// overlapping loops are deferred to the next PostDom/Dom/Liveness rebuild.
+[[nodiscard]] bool try_neutralize_dead_finite_loops(
     FunctionDefinition *def,
-    const AnalysisState &state) noexcept {
+    const AnalysisState &state,
+    size_t &removed_insts) noexcept {
     luisa::vector<FiniteLoopCandidate> candidates;
     for (const auto &loop : state.loops) {
         FiniteLoopCandidate candidate;
@@ -521,23 +525,108 @@ void remove_phi_incoming_for_block(BasicBlock *block, BasicBlock *pred) noexcept
         }
     }
     if (candidates.empty()) { return false; }
-    luisa::optional<FiniteLoopCandidate> chosen;
-    {
-        SCEVAnalysis scev;
-        scev.analyze(def);
-        for (auto &candidate : candidates) {
-            if (scev.get_trip_count(candidate.header).is_known) {
-                chosen = std::move(candidate);
+
+    struct SelectedFiniteLoop {
+        FiniteLoopCandidate candidate;
+        luisa::vector<PhiInst *> dead_exit_phis;
+        luisa::vector<Value *> dead_phi_replacements;
+    };
+    luisa::vector<SelectedFiniteLoop> selected;
+    detail::DensePointerSet<BasicBlock *> touched;
+    auto collect_touched =
+        [](const FiniteLoopCandidate &candidate,
+           luisa::vector<BasicBlock *> &blocks) noexcept {
+            auto add = [&](BasicBlock *block) noexcept {
+                if (block == nullptr) { return; }
+                if (std::find(blocks.begin(), blocks.end(), block) ==
+                    blocks.end()) {
+                    blocks.emplace_back(block);
+                }
+            };
+            add(candidate.header);
+            add(candidate.latch);
+            add(candidate.exit_block);
+            if (candidate.loop != nullptr) {
+                for (auto *block : candidate.loop->body_blocks) { add(block); }
+            }
+            for (auto *pred : candidate.outside_preds) { add(pred); }
+        };
+
+    SCEVAnalysis scev;
+    static_cast<void>(scev.analyze(def));
+    for (auto &candidate : candidates) {
+        if (!scev.get_trip_count(candidate.header).is_known) { continue; }
+        luisa::vector<BasicBlock *> blocks;
+        collect_touched(candidate, blocks);
+        auto collision = false;
+        for (auto *block : blocks) {
+            if (touched.contains(block)) {
+                collision = true;
                 break;
             }
         }
+        if (collision) { continue; }
+        // Dead PHIs in the exit block would keep incoming entries for the loop
+        // exit source, or be left with predecessor sets that no longer match
+        // the CFG once outside predecessors are retargeted directly to
+        // exit_block. Validate them now; replace dead uses with undef before
+        // retargeting.
+        luisa::vector<PhiInst *> dead_exit_phis;
+        auto valid = true;
+        for (auto *inst : candidate.exit_block->instructions()) {
+            if (!inst->isa<PhiInst>()) { break; }
+            if (state.liveness.live_insts.contains(inst)) {
+                valid = false;
+                break;
+            }
+            auto *phi = static_cast<PhiInst *>(inst);
+            for (auto &&use : phi->use_list()) {
+                auto *user = use == nullptr ? nullptr : use->user();
+                if (user == nullptr || !user->isa<Instruction>() ||
+                    state.liveness.live_insts.contains(
+                        static_cast<Instruction *>(user))) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) { break; }
+            dead_exit_phis.emplace_back(phi);
+        }
+        if (!valid) { continue; }
+        auto *module = def->parent_module();
+        if (!dead_exit_phis.empty() && module == nullptr) { continue; }
+        // Precreate replacements after validation so no IR mutation occurs if
+        // undefined creation fails.
+        SelectedFiniteLoop entry;
+        entry.candidate = std::move(candidate);
+        entry.dead_exit_phis = std::move(dead_exit_phis);
+        for (auto *phi : entry.dead_exit_phis) {
+            auto *undef = module == nullptr ? nullptr : module->create_undefined(phi->type());
+            if (undef == nullptr) {
+                valid = false;
+                break;
+            }
+            entry.dead_phi_replacements.emplace_back(undef);
+        }
+        if (!valid) { continue; }
+        for (auto *block : blocks) { touched.emplace(block); }
+        selected.emplace_back(std::move(entry));
     }
-    if (!chosen) { return false; }
-    auto &c = *chosen;
-    for (auto *pred : c.outside_preds) {
-        retarget_terminator_slots(
-            pred->terminator(), c.header, c.exit_block);
-        remove_phi_incoming_for_block(c.header, pred);
+    if (selected.empty()) { return false; }
+    for (auto &entry : selected) {
+        auto &c = entry.candidate;
+        for (size_t i = 0u; i < entry.dead_exit_phis.size(); ++i) {
+            auto *phi = entry.dead_exit_phis[i];
+            auto *undef = entry.dead_phi_replacements[i];
+            phi->replace_all_uses_with(undef);
+            static_cast<void>(phi->remove_self());
+            ++removed_insts;
+        }
+        for (auto *pred : c.outside_preds) {
+            retarget_terminator_slots(
+                pred->terminator(), c.header, c.exit_block);
+            remove_phi_incoming_for_block(c.header, pred);
+        }
     }
     return true;
 }
@@ -583,7 +672,7 @@ struct DeadBranchPlan {
 [[nodiscard]] bool compute_live_phi_value_from_edge(
     BasicBlock *from, BasicBlock *target, const luisa::vector<BasicBlock *> &successors,
     PhiInst *phi, const DomTree &dom, Value *&value_out) noexcept {
-    luisa::unordered_set<BasicBlock *> visited;
+    detail::DensePointerSet<BasicBlock *> visited;
     luisa::vector<BasicBlock *> stack;
     visited.emplace(from);
     for (auto *succ : successors) {
@@ -739,7 +828,8 @@ void run_adce_on_definition(FunctionDefinition *def, ADCEInfo &info) noexcept {
 
     for (;;) {
         auto state = analyze_function(def, owned_block_count);
-        if (try_neutralize_one_dead_finite_loop(def, state)) {
+        if (try_neutralize_dead_finite_loops(
+                def, state, function_removed_insts)) {
             continue;
         }
 
@@ -780,7 +870,7 @@ void run_adce_on_definition(FunctionDefinition *def, ADCEInfo &info) noexcept {
         // Remove non-live, non-terminator instructions in currently reachable
         // blocks. Unreachable blocks are handled by simplify_cfg below.
         luisa::vector<BasicBlock *> current_order;
-        luisa::unordered_set<BasicBlock *> current_reachable;
+        detail::DensePointerSet<BasicBlock *> current_reachable;
         compute_reachable_blocks(def, current_order, current_reachable);
         luisa::vector<Instruction *> dead_insts;
         for (auto *block : current_order) {

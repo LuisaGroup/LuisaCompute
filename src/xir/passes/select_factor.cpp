@@ -95,7 +95,7 @@ namespace detail {
 
 [[nodiscard]] static bool is_only_used_by(
     const Value *value, const User *user) noexcept {
-    return value != nullptr && value->use_list().count_size() == 1u &&
+    return has_single_use(value) &&
            value->use_list().front()->user() == user;
 }
 

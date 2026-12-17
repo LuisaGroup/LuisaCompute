@@ -16,11 +16,17 @@ void LoopInst::set_prepare_block(BasicBlock *block) noexcept {
 }
 
 void LoopInst::set_body_block(BasicBlock *block) noexcept {
-    _body_block = block;
+    if (_body_block != block) {
+        _body_block = block;
+        _notify_ir_mutated();
+    }
 }
 
 void LoopInst::set_update_block(BasicBlock *block) noexcept {
-    _update_block = block;
+    if (_update_block != block) {
+        _update_block = block;
+        _notify_ir_mutated();
+    }
 }
 
 BasicBlock *LoopInst::create_prepare_block(bool overwrite_existing) noexcept {

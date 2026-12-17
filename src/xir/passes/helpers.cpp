@@ -1,5 +1,6 @@
 #include <luisa/core/logging.h>
 #include <luisa/xir/undefined.h>
+#include <luisa/xir/basic_block.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/builder.h>
@@ -382,6 +383,77 @@ bool is_arithmetic_op_safe_to_speculate(ArithmeticOp op) noexcept {
     return false;
 }
 
+bool function_has_coro_ops(const FunctionDefinition *def) noexcept {
+    if (def == nullptr) { return false; }
+    for (auto *block : def->basic_blocks()) {
+        if (block == nullptr) { continue; }
+        for (auto *inst : block->instructions()) {
+            switch (inst->derived_instruction_tag()) {
+                case DerivedInstructionTag::CORO_SUSPEND:
+                case DerivedInstructionTag::CORO_RESUME:
+                case DerivedInstructionTag::CORO_TERMINATE: return true;
+                default: break;
+            }
+        }
+    }
+    return false;
+}
+
+bool function_has_any_call(const FunctionDefinition *def) noexcept {
+    if (def == nullptr) { return false; }
+    for (auto *block : def->basic_blocks()) {
+        if (block == nullptr) { continue; }
+        for (auto *inst : block->instructions()) {
+            if (inst != nullptr && inst->isa<CallInst>()) { return true; }
+        }
+    }
+    return false;
+}
+
+bool module_has_any_call(const Module *module) noexcept {
+    if (module == nullptr) { return false; }
+    for (auto *function : module->function_list()) {
+        if (function == nullptr) { continue; }
+        if (function_has_any_call(function->definition())) { return true; }
+    }
+    return false;
+}
+
+bool function_may_have_loops(const FunctionDefinition *def) noexcept {
+    if (def == nullptr || def->body_block() == nullptr) { return false; }
+    auto *entry = def->body_block();
+    for (auto *block : def->basic_blocks()) {
+        if (block == nullptr) { continue; }
+        if (block->is_terminated()) {
+            switch (block->terminator()->derived_instruction_tag()) {
+                case DerivedInstructionTag::LOOP:
+                case DerivedInstructionTag::SIMPLE_LOOP: return true;
+                default: break;
+            }
+        }
+        size_t non_self_predecessors = 0u;
+        auto self_edge = false;
+        block->traverse_predecessors(false, [&](const BasicBlock *pred) noexcept {
+            if (pred == nullptr) { return; }
+            if (pred == block) {
+                self_edge = true;
+                return;
+            }
+            ++non_self_predecessors;
+        });
+        if (self_edge) { return true; }
+        if (block == entry) {
+            // A back-edge into the entry block also makes it a loop header.
+            if (non_self_predecessors != 0u) { return true; }
+        } else if (non_self_predecessors >= 2u) {
+            // Any non-entry natural-loop header needs an external entry
+            // predecessor in addition to its back-edge predecessor.
+            return true;
+        }
+    }
+    return false;
+}
+
 bool contains_structured_control_flow(FunctionDefinition *function) noexcept {
     if (function == nullptr) { return false; }
     // Inspect every block owned by the function, not just blocks reachable
@@ -574,9 +646,42 @@ namespace helpers_detail {
     return get_memory_info(const_cast<Instruction *>(inst)).is_pure();
 }
 
+struct ActiveValuePath {
+    static constexpr size_t inline_capacity = 16u;
+    const Value *inline_values[inline_capacity]{};
+    size_t inline_size{0u};
+    luisa::vector<const Value *> overflow;
+
+    [[nodiscard]] bool contains(const Value *value) const noexcept {
+        for (size_t i = 0u; i < inline_size; ++i) {
+            if (inline_values[i] == value) { return true; }
+        }
+        for (auto *candidate : overflow) {
+            if (candidate == value) { return true; }
+        }
+        return false;
+    }
+
+    void push(const Value *value) noexcept {
+        if (inline_size < inline_capacity && overflow.empty()) {
+            inline_values[inline_size++] = value;
+        } else {
+            overflow.emplace_back(value);
+        }
+    }
+
+    void pop() noexcept {
+        if (!overflow.empty()) {
+            overflow.pop_back();
+        } else if (inline_size != 0u) {
+            --inline_size;
+        }
+    }
+};
+
 [[nodiscard]] static bool all_transitive_users_are_assumes(
     const Value *value, size_t remaining_depth,
-    luisa::vector<const Value *> &active, bool &has_assume_use) noexcept {
+    ActiveValuePath &active, bool &has_assume_use) noexcept {
     for (auto &&use : value->use_list()) {
         if (use == nullptr) { continue; }
         auto *user = use->user();
@@ -588,18 +693,11 @@ namespace helpers_detail {
         if (remaining_depth == 0u) { return false; }
         if (!user->isa<Instruction>()) { return false; }
         if (!is_pure_non_terminator_instruction(user)) { return false; }
-        auto on_active_path = false;
-        for (auto *active_value : active) {
-            if (active_value == user) {
-                on_active_path = true;
-                break;
-            }
-        }
-        if (on_active_path) { continue; }
-        active.emplace_back(user);
+        if (active.contains(user)) { continue; }
+        active.push(user);
         auto ok = all_transitive_users_are_assumes(
             user, remaining_depth - 1u, active, has_assume_use);
-        active.pop_back();
+        active.pop();
         if (!ok) { return false; }
     }
     return true;
@@ -609,9 +707,26 @@ namespace helpers_detail {
 
 bool is_ephemeral_value(const Value *value, size_t max_depth) noexcept {
     if (!helpers_detail::is_pure_non_terminator_instruction(value)) { return false; }
-    auto has_assume_use = false;
-    luisa::vector<const Value *> active;
-    active.emplace_back(value);
+    auto has_direct_assume = false;
+    auto has_direct_pure_user = false;
+    for (auto *use : value->use_list()) {
+        if (use == nullptr) { continue; }
+        auto *user = use->user();
+        if (user == nullptr) { continue; }
+        if (user->isa<AssumeInst>()) {
+            has_direct_assume = true;
+            continue;
+        }
+        if (max_depth == 0u || !user->isa<Instruction>() ||
+            !helpers_detail::is_pure_non_terminator_instruction(user)) {
+            return false;
+        }
+        has_direct_pure_user = true;
+    }
+    if (!has_direct_pure_user) { return has_direct_assume; }
+    auto has_assume_use = has_direct_assume;
+    helpers_detail::ActiveValuePath active;
+    active.push(value);
     auto ok = helpers_detail::all_transitive_users_are_assumes(
         value, max_depth, active, has_assume_use);
     return ok && has_assume_use;

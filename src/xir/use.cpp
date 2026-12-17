@@ -1,4 +1,7 @@
 #include <luisa/core/logging.h>
+#include <luisa/xir/basic_block.h>
+#include <luisa/xir/function.h>
+#include <luisa/xir/instruction.h>
 #include <luisa/xir/value.h>
 #include <luisa/xir/user.h>
 #include <luisa/xir/use.h>
@@ -36,7 +39,20 @@ ManagedPtr<Use> Use::remove_self() noexcept {
 
 void Use::set_value(Value *value) noexcept {
     validate_canary();
+    if (_value == value) { return; }
     _value = value;
+    if (_user != nullptr && _user->isa<Instruction>()) {
+        auto *inst = static_cast<Instruction *>(_user);
+        auto *block = inst->parent_block();
+        if (block != nullptr) {
+            auto *function = block->parent_function();
+            if (function != nullptr) {
+                if (auto *definition = function->definition()) {
+                    definition->bump_ir_revision();
+                }
+            }
+        }
+    }
 }
 
 }// namespace luisa::compute::xir

@@ -47,6 +47,9 @@
 #include <luisa/xir/user.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 
+#include "helpers.h"
+#include "../pointer_containers.h"
+
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -532,12 +535,13 @@ private:
         size_t relation_count{0u};
     };
 
-    luisa::unordered_map<const Value *, Entry> _entries;
+    detail::DensePointerMap<const Value *, Entry> _entries;
     luisa::vector<UndoRecord> _undo;
     luisa::vector<Mark> _marks;
 
 public:
     luisa::vector<Relation> relations;
+    mutable KnownBitsCache *known_bits_cache{nullptr};
 
     void begin_scope() noexcept {
         _marks.push_back(Mark{_undo.size(), relations.size()});
@@ -1534,7 +1538,9 @@ void apply_edge_facts(
         }
     }
     // Refine by KnownBits.
-    auto known = compute_known_bits(value);
+    auto known = facts != nullptr && facts->known_bits_cache != nullptr ?
+                     compute_known_bits(value, facts->known_bits_cache) :
+                     compute_known_bits(value, 6u);
     if (known.bit_width == info.bit_width && !known.has_conflict()) {
         auto mask = width_mask_for(info.bit_width);
         auto low_bits = known.one & mask;
@@ -1610,16 +1616,17 @@ void apply_edge_facts(
 // dominator-tree scoped walker
 // ---------------------------------------------------------------------------
 
-class CVPWalker {
+struct CVPWalker {
 
 private:
     Module *_module{nullptr};
     FunctionDefinition *_def{nullptr};
     const DomTree *_dom_tree{nullptr};
-    FactState _facts;
     CVPInfo *_info{nullptr};
-    luisa::unordered_map<Instruction *, bool> _erased;
+    detail::DensePointerSet<Instruction *> _erased;
     luisa::vector<Instruction *> _deferred_erasure;
+    FactState _facts;
+    KnownBitsCache _known_bits_cache;
 
 private:
     // --- replacement helpers ------------------------------------------------
@@ -1648,7 +1655,7 @@ private:
 
     void defer_erase(Instruction *inst) noexcept {
         if (inst == nullptr) { return; }
-        _erased.insert_or_assign(inst, true);
+        _erased.emplace(inst);
         if (inst->is_linked() && inst->use_list().empty() &&
             inst->metadata_list().empty()) {
             _deferred_erasure.push_back(inst);
@@ -1662,6 +1669,7 @@ private:
         }
         if (replacement->type() != inst->type()) { return; }
         inst->replace_all_uses_with(replacement);
+        _known_bits_cache.invalidate(inst);
         ++counter;
         defer_erase(inst);
     }
@@ -1695,6 +1703,7 @@ private:
             auto *replacement = replacement_for(value, origin);
             if (replacement == nullptr || replacement == value) { continue; }
             User::set_operand_use_value(use, replacement);
+            _known_bits_cache.invalidate(inst);
             _info->replaced_inst_count++;
         }
     }
@@ -1977,7 +1986,9 @@ private:
 public:
     CVPWalker(Module *module, FunctionDefinition *def,
               const DomTree *dom_tree, CVPInfo *info) noexcept
-        : _module{module}, _def{def}, _dom_tree{dom_tree}, _info{info} {}
+        : _module{module}, _def{def}, _dom_tree{dom_tree}, _info{info} {
+        _facts.known_bits_cache = &_known_bits_cache;
+    }
 
     void run() noexcept {
         if (_def == nullptr || _dom_tree == nullptr || _info == nullptr) { return; }
@@ -2095,6 +2106,7 @@ public:
 
 static void cvp_pass_on_function(FunctionDefinition *def, CVPInfo &info) noexcept {
     if (def == nullptr || !def->is_definition() || def->body_block() == nullptr) { return; }
+    if (function_has_coro_ops(def)) { return; }
     auto *module = def->parent_module();
     if (module == nullptr) { return; }
     auto dom_tree = compute_dom_tree(def);
@@ -2136,12 +2148,117 @@ struct CVPAnalysis::Impl {
     const FunctionDefinition *definition{nullptr};
     DomTree dom_tree;
     bool analyzed{false};
+    mutable detail::DensePointerMap<const BasicBlock *,
+                                   detail::cvp_detail::FactState>
+        block_full_facts;
+    mutable KnownBitsCache known_bits_cache;
 
     explicit Impl(const FunctionDefinition *def) noexcept
         : definition{def},
           dom_tree{compute_dom_tree(const_cast<FunctionDefinition *>(def))} {
         analyzed = dom_tree.root() != nullptr &&
                    dom_tree.root()->block() != nullptr;
+    }
+
+    [[nodiscard]] const detail::cvp_detail::FactState *
+    ensure_full_facts(const BasicBlock *target) const noexcept {
+        if (!analyzed || target == nullptr ||
+            !dom_tree.contains(const_cast<BasicBlock *>(target))) {
+            return nullptr;
+        }
+        auto *root = dom_tree.root() == nullptr ?
+                         nullptr :
+                         dom_tree.root()->block();
+        if (root == nullptr) { return nullptr; }
+        luisa::vector<const BasicBlock *> chain;
+        auto *cursor = target;
+        size_t guard = 0u;
+        while (cursor != nullptr && guard++ < 4096u) {
+            if (block_full_facts.contains(cursor)) { break; }
+            chain.emplace_back(cursor);
+            if (cursor == root) { break; }
+            cursor = dom_tree.immediate_dominator(
+                const_cast<BasicBlock *>(cursor));
+        }
+        if (cursor == nullptr ||
+            (!block_full_facts.contains(cursor) && cursor != root)) {
+            return nullptr;
+        }
+        for (auto iter = chain.rbegin(); iter != chain.rend(); ++iter) {
+            auto *block = *iter;
+            detail::cvp_detail::FactState facts;
+            facts.known_bits_cache = &known_bits_cache;
+            auto *idom = dom_tree.immediate_dominator(
+                const_cast<BasicBlock *>(block));
+            if (idom != nullptr) {
+                auto cached = block_full_facts.find(idom);
+                if (cached == block_full_facts.end()) { return nullptr; }
+                facts = cached->second;
+                detail::cvp_detail::apply_edge_facts(
+                    facts, dom_tree, idom,
+                    const_cast<BasicBlock *>(block));
+            } else if (block != root) {
+                return nullptr;
+            }
+            for (auto *inst : const_cast<BasicBlock *>(block)->instructions()) {
+                if (!inst->isa<AssumeInst>()) { continue; }
+                auto *assume = static_cast<AssumeInst *>(inst);
+                if (assume->condition() != nullptr) {
+                    detail::cvp_detail::record_truth_facts(
+                        facts, assume->condition(), true,
+                        const_cast<BasicBlock *>(block), 0);
+                }
+            }
+            block_full_facts.emplace(block, std::move(facts));
+        }
+        auto iter = block_full_facts.find(target);
+        return iter == block_full_facts.end() ? nullptr : &iter->second;
+    }
+
+    [[nodiscard]] bool build_facts_at(
+        const BasicBlock *target_block,
+        const Instruction *at_instruction,
+        detail::cvp_detail::FactState &facts) const noexcept {
+        if (!analyzed || target_block == nullptr ||
+            !dom_tree.contains(const_cast<BasicBlock *>(target_block))) {
+            return false;
+        }
+        if (at_instruction == nullptr) {
+            auto *full = ensure_full_facts(target_block);
+            if (full == nullptr) { return false; }
+            facts = *full;
+            facts.known_bits_cache = &known_bits_cache;
+            return true;
+        }
+        facts.known_bits_cache = &known_bits_cache;
+        auto *idom = dom_tree.immediate_dominator(
+            const_cast<BasicBlock *>(target_block));
+        if (idom != nullptr) {
+            auto *parent_full = ensure_full_facts(idom);
+            if (parent_full == nullptr) { return false; }
+            facts = *parent_full;
+            facts.known_bits_cache = &known_bits_cache;
+            detail::cvp_detail::apply_edge_facts(
+                facts, dom_tree, idom,
+                const_cast<BasicBlock *>(target_block));
+        } else {
+            auto *root = dom_tree.root() == nullptr ?
+                             nullptr :
+                             dom_tree.root()->block();
+            if (root != target_block) { return false; }
+        }
+        for (auto *inst : const_cast<BasicBlock *>(target_block)->instructions()) {
+            if (inst == at_instruction) { break; }
+            if (!inst->isa<AssumeInst>()) { continue; }
+            auto *assume = static_cast<AssumeInst *>(inst);
+            if (assume->condition() != nullptr) {
+                detail::cvp_detail::record_truth_facts(
+                    facts, assume->condition(), true,
+                    const_cast<BasicBlock *>(target_block), 0);
+            }
+        }
+        facts.known_bits_cache = &known_bits_cache;
+        return true;
     }
 };
 
@@ -2174,8 +2291,7 @@ bool CVPAnalysis::is_proven_nonzero(
         return false;
     }
     detail::cvp_detail::FactState facts;
-    if (!detail::cvp_detail::build_facts_at(
-            _impl->dom_tree, const_cast<BasicBlock *>(at), nullptr, facts)) {
+    if (!_impl->build_facts_at(at, nullptr, facts)) {
         return false;
     }
     return detail::cvp_detail::is_proven_nonzero_with_facts(facts, value);
@@ -2190,8 +2306,7 @@ bool CVPAnalysis::is_proven_nonzero(
     auto *block = const_cast<BasicBlock *>(at_instruction->parent_block());
     if (block == nullptr) { return false; }
     detail::cvp_detail::FactState facts;
-    if (!detail::cvp_detail::build_facts_at(
-            _impl->dom_tree, block, at_instruction, facts)) {
+    if (!_impl->build_facts_at(block, at_instruction, facts)) {
         return false;
     }
     return detail::cvp_detail::is_proven_nonzero_with_facts(facts, value);
@@ -2204,8 +2319,7 @@ bool CVPAnalysis::is_safe_integer_div_or_mod(
         return false;
     }
     detail::cvp_detail::FactState facts;
-    if (!detail::cvp_detail::build_facts_at(
-            _impl->dom_tree, const_cast<BasicBlock *>(at), nullptr, facts)) {
+    if (!_impl->build_facts_at(at, nullptr, facts)) {
         return false;
     }
     return detail::cvp_detail::is_safe_integer_div_or_mod_with_facts(
@@ -2222,8 +2336,7 @@ bool CVPAnalysis::is_safe_integer_div_or_mod(
     auto *block = const_cast<BasicBlock *>(at_instruction->parent_block());
     if (block == nullptr) { return false; }
     detail::cvp_detail::FactState facts;
-    if (!detail::cvp_detail::build_facts_at(
-            _impl->dom_tree, block, at_instruction, facts)) {
+    if (!_impl->build_facts_at(block, at_instruction, facts)) {
         return false;
     }
     return detail::cvp_detail::is_safe_integer_div_or_mod_with_facts(

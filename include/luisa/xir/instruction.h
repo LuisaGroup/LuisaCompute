@@ -139,6 +139,7 @@ class LUISA_XIR_API Instruction : public DerivedBlockScopeValue<Instruction, Der
 protected:
     void _remove_self_from_operand_use_lists() noexcept;
     void _add_self_to_operand_use_lists() noexcept;
+    void _notify_ir_mutated() noexcept;
     [[nodiscard]] bool _should_add_self_to_operand_use_lists() const noexcept override;
 
 public:
@@ -319,7 +320,12 @@ public:
     }
 
     [[nodiscard]] OpType op() const noexcept { return _op; }
-    void set_op(OpType op) noexcept { _op = op; }
+    void set_op(OpType op) noexcept {
+        if (_op != op) {
+            _op = op;
+            this->_notify_ir_mutated();
+        }
+    }
 };
 
 namespace detail {

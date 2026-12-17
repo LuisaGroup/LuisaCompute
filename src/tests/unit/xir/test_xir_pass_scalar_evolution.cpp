@@ -74,9 +74,17 @@ struct LoopFixture {
         auto value = static_cast<int64_t>(bits);
         return m.create_constant(type, &value);
     }
-    if (type->is_uint16()) {
-        auto value = static_cast<uint16_t>(bits);
-        return m.create_constant(type, &value);
+      if (type->is_uint8()) {
+          auto value = static_cast<uint8_t>(bits);
+          return m.create_constant(type, &value);
+      }
+      if (type->is_int8()) {
+          auto value = static_cast<int8_t>(bits);
+          return m.create_constant(type, &value);
+      }
+      if (type->is_uint16()) {
+          auto value = static_cast<uint16_t>(bits);
+          return m.create_constant(type, &value);
     }
     if (type->is_int16()) {
         auto value = static_cast<int16_t>(bits);
@@ -885,6 +893,75 @@ int main() {
             auto backedge = analysis.get_backedge_taken_count(loop.header);
             expect(!trip.is_known);
             expect(!backedge.is_known);
+        }
+    };
+
+    "scev_ir_revision_invalidates_on_direct_field_mutations"_test = [] {
+        const auto *i32 = Type::of<int32_t>();
+        // 1. ArithmeticInst::set_op must invalidate SCEV.
+        {
+            Module m;
+            auto *kernel = m.create_kernel();
+            auto loop = make_plain_header_loop(
+                m, kernel, i32, 0u, 1u,
+                make_integer_constant(m, i32, 8u),
+                ArithmeticOp::BINARY_LESS, true, true, false);
+            expect(xir_verify_module(&m).succeeded());
+            SCEVAnalysis analysis;
+            expect(analysis.analyze(loop.kernel->definition()).succeeded());
+            expect(analysis.is_current());
+            auto rev_before = loop.kernel->definition()->ir_revision();
+            loop.comparison->set_op(ArithmeticOp::BINARY_LESS_EQUAL);
+            expect(loop.kernel->definition()->ir_revision() != rev_before);
+            expect(!analysis.is_current());
+        }
+        // 2. Argument::remove_self must invalidate SCEV.
+        {
+            Module m;
+            auto *kernel = m.create_kernel();
+            auto *unused_arg = kernel->create_value_argument(i32);
+            auto *body = kernel->create_body_block();
+            XIRBuilder b;
+            b.set_insertion_point(body);
+            b.return_void();
+            expect(xir_verify_module(&m).succeeded());
+            SCEVAnalysis analysis;
+            expect(analysis.analyze(kernel->definition()).succeeded());
+            expect(analysis.is_current());
+            auto rev_before = kernel->definition()->ir_revision();
+            static_cast<void>(unused_arg->remove_self());
+            expect(kernel->definition()->ir_revision() != rev_before);
+            expect(!analysis.is_current());
+        }
+        // 3. LoopInst::set_body_block / set_update_block must invalidate SCEV.
+        {
+            Module m;
+            auto *kernel = m.create_kernel();
+            auto *cond = kernel->create_value_argument(Type::of<bool>());
+            auto *entry = kernel->create_body_block();
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            auto *loop = b.loop();
+            auto *prep = loop->create_prepare_block();
+            auto *body_bb = loop->create_body_block();
+            auto *upd = loop->create_update_block();
+            auto *merge = loop->create_merge_block();
+            b.set_insertion_point(prep);
+            b.cond_br(cond, body_bb, merge);
+            b.set_insertion_point(body_bb);
+            b.br(upd);
+            b.set_insertion_point(upd);
+            b.br(prep);
+            b.set_insertion_point(merge);
+            b.return_void();
+            expect(xir_verify_module(&m).succeeded());
+            SCEVAnalysis analysis;
+            expect(analysis.analyze(kernel->definition()).succeeded());
+            expect(analysis.is_current());
+            auto rev_before = kernel->definition()->ir_revision();
+            loop->set_body_block(upd);
+            expect(kernel->definition()->ir_revision() != rev_before);
+            expect(!analysis.is_current());
         }
     };
 

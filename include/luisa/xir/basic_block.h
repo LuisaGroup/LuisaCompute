@@ -20,6 +20,9 @@ private:
 public:
     explicit BasicBlock(Function *parent_function) noexcept;
 
+    BasicBlock *insert_before_self(ManagedPtr<BasicBlock> node) noexcept override;
+    ManagedPtr<BasicBlock> remove_self() noexcept override;
+
     [[nodiscard]] auto &instructions() noexcept { return _instructions; }
     [[nodiscard]] auto &instructions() const noexcept { return _instructions; }
 

@@ -14,6 +14,7 @@
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/instructions/assume.h>
 #include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/cast.h>
 #include <luisa/xir/instructions/gep.h>
@@ -21,6 +22,7 @@
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/resource.h>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 #include "memory_ssa_internal.h"
 #include "natural_loop.h"
@@ -192,7 +194,7 @@ namespace {
 
 void collect_loop_body_blocks(BasicBlock *body, BasicBlock *update,
                               BasicBlock *prepare, BasicBlock *merge,
-                              luisa::unordered_set<BasicBlock *> &out) noexcept {
+                              detail::DensePointerSet<BasicBlock *> &out) noexcept {
     luisa::vector<BasicBlock *> worklist;
     auto enqueue = [&](BasicBlock *bb) {
         if (bb && bb != prepare && bb != merge && out.insert(bb).second) {
@@ -212,7 +214,7 @@ void collect_loop_body_blocks(BasicBlock *body, BasicBlock *update,
 struct PreparedLoop {
     BasicBlock *prepare{nullptr};
     Instruction *prep_term{nullptr};
-    luisa::unordered_set<BasicBlock *> body_blocks;
+    detail::DensePointerSet<BasicBlock *> body_blocks;
     luisa::vector<BasicBlock *> ordered_body_blocks;
 };
 
@@ -229,7 +231,7 @@ struct PreparedLoop {
                                     bool plain_cfg,
                                     const UniformityAnalysis *uniformity) noexcept {
     if (candidates.empty()) { return false; }
-    luisa::unordered_set<Instruction *> remaining;
+    detail::DensePointerSet<Instruction *> remaining;
     remaining.reserve(candidates.size());
     for (auto *inst : candidates) { remaining.emplace(inst); }
     luisa::vector<Instruction *> to_hoist;
@@ -289,7 +291,7 @@ struct PreparedLoop {
 }
 
 void licm_on_loop(const PreparedLoop &loop,
-                  const luisa::unordered_set<BasicBlock *> &reachable_blocks,
+                  const detail::DensePointerSet<BasicBlock *> &reachable_blocks,
                   const CVPAnalysis &cvp_analysis,
                   LICMInfo &info,
                   const FunctionAttrsAnalysis *attrs) noexcept {
@@ -301,7 +303,7 @@ void licm_on_loop(const PreparedLoop &loop,
 
     // Instructions in reachable blocks outside `prepare` and `loop_body_blocks`
     // are loop-invariant without materializing an O(|function|) set per loop.
-    luisa::unordered_set<Instruction *> local_invariant;
+    detail::DensePointerSet<Instruction *> local_invariant;
     auto is_operand_invariant = [&](Value *op) noexcept -> bool {
         if (is_global_invariant_value(op)) { return true; }
         if (op != nullptr && op->isa<Instruction>()) {
@@ -417,7 +419,7 @@ struct PreparedPlainLoop {
         return false;
     }
 
-    luisa::unordered_set<BasicBlock *> loop_blocks;
+    detail::DensePointerSet<BasicBlock *> loop_blocks;
     loop_blocks.emplace(header);
     for (auto *bb : loop.body_blocks) { loop_blocks.emplace(bb); }
 
@@ -437,7 +439,7 @@ struct PreparedPlainLoop {
     // ReturnInst / UnreachableInst / RasterDiscardInst).
     luisa::vector<BasicBlock *> exit_sources;
     exit_sources.reserve(loop.exit_edges.size() + 2u);
-    luisa::unordered_set<BasicBlock *> exit_source_set;
+    detail::DensePointerSet<BasicBlock *> exit_source_set;
     for (auto &&edge : loop.exit_edges) {
         if (exit_source_set.insert(edge.first).second) {
             exit_sources.emplace_back(edge.first);
@@ -457,7 +459,7 @@ struct PreparedPlainLoop {
 
     // Track whether any block in the loop can early-exit/trap before reaching a
     // dominated block, and per-instruction prefix safety within each block.
-    luisa::unordered_set<BasicBlock *> blocks_with_early_exit;
+    detail::DensePointerSet<BasicBlock *> blocks_with_early_exit;
     for (auto *bb : prepared.ordered_blocks) {
         if (block_may_early_exit_or_trap(bb)) {
             blocks_with_early_exit.emplace(bb);
@@ -488,7 +490,29 @@ struct PreparedPlainLoop {
         return true;
     };
 
-    luisa::unordered_set<Instruction *> invariant_in_loop;
+    // Hoisting a memory read out of the loop must not move it above an
+    // AssumeInst that guards its safety (e.g. an in-bounds index assume).
+    auto memory_read_crosses_assume = [&](Instruction *inst) noexcept -> bool {
+        auto *bb = inst == nullptr ? nullptr : inst->parent_block();
+        if (bb == nullptr) { return true; }
+        for (auto *cur : bb->instructions()) {
+            if (cur == inst) { break; }
+            if (cur->isa<AssumeInst>()) { return true; }
+        }
+        for (auto *loop_bb : loop_blocks) {
+            if (loop_bb == nullptr || loop_bb == bb) { continue; }
+            if (!dom_tree.contains(loop_bb) || !dom_tree.contains(bb) ||
+                !dom_tree.dominates(loop_bb, bb)) {
+                continue;
+            }
+            for (auto *cur : loop_bb->instructions()) {
+                if (cur->isa<AssumeInst>()) { return true; }
+            }
+        }
+        return false;
+    };
+
+    detail::DensePointerSet<Instruction *> invariant_in_loop;
     auto is_operand_invariant = [&](Value *op) noexcept -> bool {
         if (is_global_invariant_value(op)) { return true; }
         if (op == nullptr || !op->isa<Instruction>()) { return false; }
@@ -551,6 +575,7 @@ struct PreparedPlainLoop {
             if (!all_operands_invariant(inst)) { return; }
             auto *bb = inst->parent_block();
             if (bb == nullptr || !loop_blocks.contains(bb)) { return; }
+            if (memory_read_crosses_assume(inst)) { return; }
             auto *access = mssa->get_access(inst, partition);
             if (access == nullptr ||
                 access->kind() != MemoryAccessKind::USE) {
@@ -615,7 +640,7 @@ void licm_structured_on_function_def(
     // LICM only hoists non-terminator instructions and never mutates the CFG,
     // so the reachable block set, stable block order, and loop bodies are
     // invariant across outer fixed-point iterations.
-    luisa::unordered_set<BasicBlock *> reachable_blocks;
+    detail::DensePointerSet<BasicBlock *> reachable_blocks;
     luisa::vector<LoopInst *> raw_loops;
     luisa::vector<SimpleLoopInst *> raw_simple_loops;
     def->traverse_basic_blocks([&](BasicBlock *bb) noexcept {
@@ -631,7 +656,7 @@ void licm_structured_on_function_def(
     });
     if (raw_loops.empty() && raw_simple_loops.empty()) { return; }
 
-    luisa::unordered_map<BasicBlock *, size_t> block_order;
+    detail::DensePointerMap<BasicBlock *, size_t> block_order;
     size_t order_idx = 0u;
     for (auto *bb : def->basic_blocks()) {
         block_order.emplace(bb, order_idx++);
@@ -727,7 +752,7 @@ static constexpr size_t kMaxPromotedScalarSlotsPerLoop = 8u;
 // when an in-loop block is unreachable from the header.
 [[nodiscard]] static bool collect_loop_rpo(
     BasicBlock *header,
-    const luisa::unordered_set<BasicBlock *> &loop_blocks,
+    const detail::DensePointerSet<BasicBlock *> &loop_blocks,
     luisa::vector<BasicBlock *> &rpo) noexcept {
     rpo.clear();
     if (header == nullptr || !loop_blocks.contains(header)) { return false; }
@@ -736,7 +761,7 @@ static constexpr size_t kMaxPromotedScalarSlotsPerLoop = 8u;
         luisa::vector<BasicBlock *> successors;
         size_t next_successor{0u};
     };
-    luisa::unordered_map<BasicBlock *, uint8_t> state;
+    detail::DensePointerMap<BasicBlock *, uint8_t> state;
     luisa::vector<Frame> stack;
     luisa::vector<BasicBlock *> postorder;
     auto push_frame = [&](BasicBlock *block) noexcept {
@@ -808,7 +833,7 @@ static constexpr size_t kMaxPromotedScalarSlotsPerLoop = 8u;
     auto exit_source = loop.exit_edges.front().first;
     auto exit_block = loop.exit_edges.front().second;
     if (exit_source == nullptr || exit_block == nullptr) { return false; }
-    luisa::unordered_set<BasicBlock *> loop_blocks;
+    detail::DensePointerSet<BasicBlock *> loop_blocks;
     loop_blocks.emplace(header);
     for (auto *bb : loop.body_blocks) { loop_blocks.emplace(bb); }
     if (!loop_blocks.contains(exit_source) || loop_blocks.contains(exit_block)) {
@@ -827,6 +852,15 @@ static constexpr size_t kMaxPromotedScalarSlotsPerLoop = 8u;
     if (block_has_coro_boundary(preheader) || block_has_coro_boundary(exit_block)) {
         return false;
     }
+    Instruction *exit_insert_before = nullptr;
+    if (!exit_block->is_terminated()) { return false; }
+    for (auto *inst : exit_block->instructions()) {
+        if (!inst->isa<PhiInst>()) {
+            exit_insert_before = inst;
+            break;
+        }
+    }
+    if (exit_insert_before == nullptr) { return false; }
     for (auto *bb : loop_blocks) {
         if (block_has_coro_boundary(bb) || !bb->is_terminated()) { return false; }
         auto *terminator = bb->terminator();
@@ -900,11 +934,11 @@ static constexpr size_t kMaxPromotedScalarSlotsPerLoop = 8u;
 
     luisa::vector<BasicBlock *> rpo;
     if (!collect_loop_rpo(header, loop_blocks, rpo)) { return false; }
-    luisa::unordered_map<BasicBlock *, size_t> rpo_index;
+    detail::DensePointerMap<BasicBlock *, size_t> rpo_index;
     for (size_t i = 0u; i < rpo.size(); ++i) { rpo_index.emplace(rpo[i], i); }
     if (!rpo_index.contains(header)) { return false; }
 
-    luisa::unordered_map<BasicBlock *, luisa::vector<BasicBlock *>> in_preds;
+    detail::DensePointerMap<BasicBlock *, luisa::vector<BasicBlock *>> in_preds;
     for (auto *bb : rpo) {
         luisa::vector<BasicBlock *> preds;
         bb->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
@@ -939,14 +973,14 @@ static constexpr size_t kMaxPromotedScalarSlotsPerLoop = 8u;
     }
 
     // Snapshot instruction order before mutation.
-    luisa::unordered_map<BasicBlock *, luisa::vector<Instruction *>> block_insts;
+    detail::DensePointerMap<BasicBlock *, luisa::vector<Instruction *>> block_insts;
     for (auto *bb : rpo) {
         auto &insts = block_insts[bb];
         for (auto *inst : bb->instructions()) { insts.emplace_back(inst); }
     }
 
     XIRBuilder builder;
-    luisa::unordered_map<BasicBlock *, PhiInst *> block_phi;
+    detail::DensePointerMap<BasicBlock *, PhiInst *> block_phi;
     for (auto *bb : rpo) {
         auto needs_phi = bb == header || in_preds.at(bb).size() > 1u;
         if (!needs_phi) { continue; }
@@ -960,8 +994,8 @@ static constexpr size_t kMaxPromotedScalarSlotsPerLoop = 8u;
     // Symbolic forward propagation: records load replacements and store
     // updates without mutating the IR first, so a validation failure can roll
     // back by only removing the freshly created phis and initial load.
-    luisa::unordered_map<BasicBlock *, Value *> exit_values;
-    luisa::unordered_map<Value *, Value *> replaced_load_value;
+    detail::DensePointerMap<BasicBlock *, Value *> exit_values;
+    detail::DensePointerMap<Value *, Value *> replaced_load_value;
     luisa::vector<std::pair<LoadInst *, Value *>> load_replacements;
     luisa::vector<Instruction *> to_remove;
     auto fail = [&]() noexcept -> bool {
@@ -1048,7 +1082,7 @@ static constexpr size_t kMaxPromotedScalarSlotsPerLoop = 8u;
     for (auto &[load, value] : load_replacements) {
         load->replace_all_uses_with(value);
     }
-    builder.set_insertion_point(exit_block->instructions().head_sentinel());
+    builder.set_insertion_point(exit_insert_before->prev());
     builder.store(alloca, exit_iter->second);
     for (auto *inst : to_remove) { inst->remove_self(); }
     ++info.promoted_scalar_count;
@@ -1062,7 +1096,7 @@ void licm_plain_cfg_on_function_def(
     auto natural_loops = discover_natural_loops(def, dom_tree);
     if (natural_loops.empty()) { return; }
 
-    luisa::unordered_map<BasicBlock *, size_t> block_order;
+    detail::DensePointerMap<BasicBlock *, size_t> block_order;
     size_t order_idx = 0u;
     for (auto *bb : def->basic_blocks()) {
         block_order.emplace(bb, order_idx++);
@@ -1134,7 +1168,7 @@ void licm_plain_cfg_on_function_def(
         }
     });
     if (local_allocas.empty()) { return; }
-    luisa::unordered_set<AllocaInst *> promoted_allocas;
+    detail::DensePointerSet<AllocaInst *> promoted_allocas;
     for (const auto &prepared : prepared_loops) {
         if (prepared.loop == nullptr) { continue; }
         size_t slots_used = 0u;
@@ -1163,6 +1197,7 @@ static void licm_pass_on_function_def(
     FunctionDefinition *def, LICMInfo &info,
     const FunctionAttrsAnalysis *attrs) noexcept {
     if (def == nullptr || def->body_block() == nullptr) { return; }
+    if (!function_may_have_loops(def)) { return; }
     if (contains_structured_control_flow(def)) {
         licm_structured_on_function_def(def, info, attrs);
     } else {

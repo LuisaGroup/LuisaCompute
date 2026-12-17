@@ -1765,7 +1765,7 @@ static void analyze_function(FunctionDefinition *def,
                             auto *mul_inst = static_cast<ArithmeticInst *>(operand);
                             if (mul_inst->op() == ArithmeticOp::BINARY_MUL &&
                                 mul_inst->parent_block() == arith->parent_block() &&
-                                mul_inst->use_list().count_size() == 1u) {
+                                has_single_use(mul_inst)) {
                                 found = true;
                                 break;
                             }

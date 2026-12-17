@@ -198,16 +198,18 @@ void process_instruction(
     }
 
     // Compute the nearest definition id reaching each reachable block along
-    // the dominator tree. Loop blocks and blocks outside the defining block's
-    // subtree carry no available definition.
+    // the defining block's dominator subtree. Blocks outside def_block's
+    // subtree are not dominated by the definition (and loop blocks reset to
+    // SIZE_MAX), so walking only the subtree preserves the exact semantics
+    // while avoiding a full-function DomTree walk per live-out instruction.
     luisa::unordered_map<BasicBlock *, size_t> block_def;
     struct Frame {
         const DomTreeNode *node;
         size_t inherited;
     };
     luisa::vector<Frame> stack;
-    if (dom.root() != nullptr) {
-        stack.emplace_back(Frame{.node = dom.root(), .inherited = SIZE_MAX});
+    if (auto *def_node = dom.node_or_null(def_block)) {
+        stack.emplace_back(Frame{.node = def_node, .inherited = SIZE_MAX});
     }
     while (!stack.empty()) {
         auto frame = stack.back();
@@ -291,7 +293,11 @@ void process_instruction(
 [[nodiscard]] LCSSAInfo run_on_definition(FunctionDefinition *def) noexcept {
     LCSSAInfo info;
     if (def == nullptr || def->body_block() == nullptr) { return info; }
-    if (contains_structured_control_flow(def)) { return info; }
+    if (contains_structured_control_flow(def) ||
+        function_has_coro_ops(def)) {
+        return info;
+    }
+    if (!function_may_have_loops(def)) { return info; }
     auto dom = compute_dom_tree(def);
     if (dom.root() == nullptr) { return info; }
     auto loops = discover_natural_loops(def, dom);
@@ -302,13 +308,15 @@ void process_instruction(
         auto before = info.inserted_phi_count + info.rewritten_use_count;
         for (auto &loop : loops) {
             if (loop.header == nullptr || loop.exit_blocks.empty()) { continue; }
-            for (auto *block : def->basic_blocks()) {
-                if (block == nullptr || !loop.contains(block)) { continue; }
+            auto process_block = [&](BasicBlock *block) noexcept {
+                if (block == nullptr) { return; }
                 for (auto *inst : block->instructions()) {
                     if (inst == nullptr) { continue; }
                     process_instruction(loop, dom, inst, info);
                 }
-            }
+            };
+            process_block(loop.header);
+            for (auto *block : loop.body_blocks) { process_block(block); }
         }
         if (info.inserted_phi_count + info.rewritten_use_count == before) {
             break;

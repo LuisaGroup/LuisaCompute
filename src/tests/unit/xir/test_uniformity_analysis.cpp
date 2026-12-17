@@ -854,10 +854,67 @@ static void reg_resource_accesses() {
         expect_uniform_both(analysis, sample_uniform, true);
         expect_uniform_both(analysis, uv_divergent, false);
         expect_uniform_both(analysis, sample_divergent, false);
-        expect_uniform_both(analysis, trace, false);
-        expect_uniform_both(analysis, ray_query, false);
-    };
-}
+          expect_uniform_both(analysis, trace, false);
+          expect_uniform_both(analysis, ray_query, false);
+      };
+
+      "uniformity_gep_atomic_and_call_clobber_resource"_test = [] {
+          // A GEP-derived atomic on the resource makes a later direct read
+          // potentially observe the write.
+          {
+              Module m;
+              auto *kernel = m.create_kernel();
+              auto *buffer = kernel->create_resource_argument(
+                  Type::buffer(Type::of<uint32_t>()));
+              auto *body = kernel->create_body_block();
+              auto *zero = uint_const(m, 0u);
+              auto *one = uint_const(m, 1u);
+              XIRBuilder b;
+              b.set_insertion_point(body);
+              auto *gep = b.gep(Type::of<uint32_t>(), buffer, {zero});
+              b.atomic_fetch_add(Type::of<uint32_t>(), gep, {}, one);
+              auto *read = b.call(Type::of<uint32_t>(),
+                                  ResourceReadOp::BUFFER_READ,
+                                  {buffer, zero});
+              b.return_void();
+              UniformityAnalysis analysis;
+              analysis.analyze(kernel);
+              expect_uniform_both(analysis, read, false);
+          }
+          // An opaque call may write the resource without taking it as an
+          // explicit argument, so surrounding reads become divergent.
+          {
+              Module m;
+              auto *callee = m.create_callable(Type::of<uint32_t>());
+              auto *callee_arg =
+                  callee->create_value_argument(Type::of<uint32_t>());
+              auto *callee_body = callee->create_body_block();
+              auto *kernel = m.create_kernel();
+              auto *buffer = kernel->create_resource_argument(
+                  Type::buffer(Type::of<uint32_t>()));
+              auto *body = kernel->create_body_block();
+              auto *zero = uint_const(m, 0u);
+              auto *one = uint_const(m, 1u);
+              XIRBuilder b;
+              b.set_insertion_point(callee_body);
+              b.return_(callee_arg);
+              b.set_insertion_point(body);
+              auto *before = b.call(Type::of<uint32_t>(),
+                                    ResourceReadOp::BUFFER_READ,
+                                    {buffer, zero});
+              auto *call = b.call(Type::of<uint32_t>(), callee, {one});
+              auto *after = b.call(Type::of<uint32_t>(),
+                                   ResourceReadOp::BUFFER_READ,
+                                   {buffer, zero});
+              b.return_void();
+              UniformityAnalysis analysis;
+              analysis.analyze(kernel);
+              expect_uniform_both(analysis, before, false);
+              expect_uniform_both(analysis, call, false);
+              expect_uniform_both(analysis, after, false);
+          }
+      };
+  }
 
 // ---------------------------------------------------------------------------
 // Interprocedural module summaries
@@ -1155,24 +1212,72 @@ static void reg_structured_fallback() {
         merge_phi->add_incoming(zero, else_block);
         b.return_void();
 
-        UniformityAnalysis analysis;
-        analysis.analyze(kernel);
-        expect_uniform_both(analysis, entry_read, true);
-        expect_uniform_both(analysis, kernel_arg, true);
-        expect_uniform_both(analysis, arm_sum, true);
-        expect_uniform_both(analysis, shared, true);
-        // Structured fallback: no MemorySSA/PHI optimism, and a divergent
-        // structured branch makes arm blocks conservatively control-divergent.
-        expect_uniform_both(analysis, arm_read, false);
-        expect_uniform_both(analysis, local_load, false);
-        expect_uniform_both(analysis, merge_phi, false);
+    UniformityAnalysis analysis;
+    analysis.analyze(kernel);
+    // The opaque call in the then-arm may write any resource (C15), so the
+    // buffer read is not provably uniform here.
+    expect_uniform_both(analysis, entry_read, false);
+    expect_uniform_both(analysis, kernel_arg, true);
+    expect_uniform_both(analysis, arm_sum, true);
+    expect_uniform_both(analysis, shared, true);
+    // Structured fallback: no MemorySSA/PHI optimism, and a divergent
+    // structured branch makes arm blocks conservatively control-divergent.
+    expect_uniform_both(analysis, arm_read, false);
+    expect_uniform_both(analysis, local_load, false);
+    expect_uniform_both(analysis, merge_phi, false);
 
-        analysis.analyze_module(&m);
-        expect_uniform_both(analysis, entry_read, true);
-        expect_uniform_both(analysis, arm_sum, true);
+    analysis.analyze_module(&m);
+    // In module mode, FunctionAttrsAnalysis proves `callee` is pure, so
+    // `entry_read` in the uniform entry block remains provably uniform.
+    expect_uniform_both(analysis, entry_read, true);
+    expect_uniform_both(analysis, arm_sum, true);
         expect_uniform_both(analysis, callee_arg, false);
         expect_uniform_both(analysis, callee_sum, false);
         expect_uniform_both(analysis, arm_call, false);
+    };
+
+    "uniformity_structured_multihop_divergent_chain"_test = [] {
+        // Regression guard for structured-CFG worklist propagation: multi-hop
+        // arithmetic chains rooted at a divergent value must all converge to
+        // divergent regardless of LIFO/reverse evaluation order.
+        Module m;
+        auto *one = uint_const(m, 1u);
+        auto *two = uint_const(m, 2u);
+        auto *kernel = m.create_kernel();
+        auto *uniform_cond = kernel->create_value_argument(Type::of<bool>());
+        auto *body = kernel->create_body_block();
+        auto *tid = m.create_dispatch_id();
+
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *tid_x = b.call(Type::of<uint32_t>(), ArithmeticOp::EXTRACT,
+                             {tid, uint_const(m, 0u)});
+        auto *hop1 = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {tid_x, one});
+        auto *hop2 = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {hop1, one});
+        auto *hop3 = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_MUL,
+                            {hop2, two});
+        auto *if_inst = b.if_(uniform_cond);
+        auto *then_block = if_inst->create_true_block();
+        auto *else_block = if_inst->create_false_block();
+        auto *merge_block = if_inst->create_merge_block();
+        b.set_insertion_point(then_block);
+        auto *in_arm = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                              {hop3, one});
+        b.br(merge_block);
+        b.set_insertion_point(else_block);
+        b.br(merge_block);
+        b.set_insertion_point(merge_block);
+        b.return_void();
+
+        UniformityAnalysis analysis;
+        analysis.analyze(kernel);
+        expect_uniform_both(analysis, tid_x, false);
+        expect_uniform_both(analysis, hop1, false);
+        expect_uniform_both(analysis, hop2, false);
+        expect_uniform_both(analysis, hop3, false);
+        expect_uniform_both(analysis, in_arm, false);
     };
 
     "uniformity_structured_uniform_if_keeps_uniform_calls"_test = [] {

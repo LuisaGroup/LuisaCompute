@@ -657,7 +657,7 @@ struct CountedLoopShape {
 [[nodiscard]] bool header_condition_chain_is_exclusive(
     ConditionalBranchInst *branch, ArithmeticInst *comparison) noexcept {
     if (branch == nullptr || comparison == nullptr) { return false; }
-    if (comparison->use_list().count_size() != 1u) { return false; }
+    if (!has_single_use(comparison)) { return false; }
     auto *root = branch->condition();
     auto *current = root;
     for (auto depth = 0u; depth < 8u; depth++) {
@@ -670,7 +670,7 @@ struct CountedLoopShape {
             arithmetic->operand_count() != 1u) {
             return false;
         }
-        if (arithmetic->use_list().count_size() != 1u) { return false; }
+        if (!has_single_use(arithmetic)) { return false; }
         current = arithmetic->operand(0u);
     }
     return current == comparison;
@@ -1267,8 +1267,30 @@ void clone_block_metadata(
             induction_type, ArithmeticOp::SELECT,
             {min_bound, zero, less_zero});
     }
-    shape.comparison->set_operand(
-        shape.comparison_bound_operand_index, main_bound);
+    if (header_condition_chain_is_exclusive(
+            shape.header_branch, shape.comparison)) {
+        shape.comparison->set_operand(
+            shape.comparison_bound_operand_index, main_bound);
+    } else {
+        // The header comparison has other users (or is shared through a
+        // non-exclusive boolean chain); keep it intact and branch on a fresh
+        // comparison against main_bound.
+        Value *operands[2] = {
+            shape.comparison->operand(0u),
+            shape.comparison->operand(1u)};
+        operands[shape.comparison_bound_operand_index] = main_bound;
+        builder.set_insertion_point(header_branch->prev());
+        auto *main_cmp = builder.call(
+            Type::of<bool>(), shape.comparison->op(),
+            {operands[0], operands[1]});
+        if (shape.condition_negated) {
+            auto *negated = builder.call(
+                Type::of<bool>(), ArithmeticOp::UNARY_BIT_NOT, {main_cmp});
+            shape.header_branch->set_condition(negated);
+        } else {
+            shape.header_branch->set_condition(main_cmp);
+        }
+    }
 
     // Retarget the original header exit edge to the main_exit block.
     if (header_branch->true_block() == exit_block) {
@@ -1554,11 +1576,66 @@ struct GuardPairInfo {
     return new_bound != nullptr;
 }
 
+[[nodiscard]] bool guard_step_addition_cannot_wrap(
+    const NaturalLoop &loop, const DomTree &dom_tree,
+    Value *iv, const Type *type, uint64_t step) noexcept {
+    if (iv == nullptr || type == nullptr ||
+        !is_supported_integer_type(type) || step == 0u) {
+        return false;
+    }
+    CountedLoopShape loop_shape;
+    if (!match_counted_loop(loop, dom_tree, loop_shape) ||
+        loop_shape.induction_phi != iv ||
+        !loop_shape.normalized_strict_less) {
+        return false;
+    }
+    // Entering the loop body guarantees `iv < loop_bound`. For step +1 that
+    // strict-less predicate directly proves iv <= max-1, so iv + 1 cannot
+    // overflow in either signed or unsigned two's-complement semantics.
+    if (step == 1u) { return true; }
+    // Larger positive steps need a constant loop bound that leaves enough room
+    // for the whole step before the type's upper limit.
+    auto *bound = loop_shape.bound;
+    if (bound == nullptr || !bound->isa<Constant>() ||
+        bound->type() != type) {
+        return false;
+    }
+    uint64_t bound_bits = 0u;
+    if (!decode_constant_bits(bound, bound_bits)) { return false; }
+    auto width = static_cast<uint32_t>(type->size() * 8u);
+    if (width == 0u || width > 64u) { return false; }
+    if (is_signed_type(type)) {
+        auto max_value = width == 64u ?
+                             std::numeric_limits<int64_t>::max() :
+                             static_cast<int64_t>(
+                                 (uint64_t{1u} << (width - 1u)) - 1u);
+        int64_t bound_signed = 0;
+        if (!decode_constant_int64(bound, bound_signed)) { return false; }
+        if (step > static_cast<uint64_t>(max_value)) { return false; }
+        if (bound_signed <= 0) {
+            // `iv < bound <= 0` implies the body only runs for negative iv;
+            // adding a positive representable step cannot overflow upward.
+            return true;
+        }
+        if (bound_signed > max_value) { return false; }
+        auto room = static_cast<uint64_t>(max_value - bound_signed) + 1u;
+        return step <= room;
+    }
+    auto max_value = width == 64u ?
+                         std::numeric_limits<uint64_t>::max() :
+                         (uint64_t{1u} << width) - 1u;
+    if (bound_bits == 0u) { return true; }
+    if (bound_bits > max_value) { return false; }
+    auto room = max_value - bound_bits + 1u;
+    return step <= room;
+}
+
 [[nodiscard]] bool try_widen_guard(
     FunctionDefinition *definition, const NaturalLoop &loop,
     const DomTree &dom_tree, const SCEVAnalysis &scev,
     const luisa::unordered_map<BasicBlock *, uint32_t> &block_depth,
     LoopPredicationInfo &info) noexcept {
+    static_cast<void>(scev);
     auto header_depth_iter = block_depth.find(loop.header);
     if (header_depth_iter == block_depth.end()) { return false; }
     auto header_depth = header_depth_iter->second;
@@ -1729,18 +1806,11 @@ struct GuardPairInfo {
                 iv->type(), limit, step, new_bound);
         auto use_scev_rewrite = false;
         if (!use_constant_rewrite) {
-            auto *scev_add =
-                scev.get(static_cast<const Value *>(add_inst));
-            if (scev_add != nullptr &&
-                scev_add->kind() == SCEV::Kind::ADD_REC) {
-                auto *add_rec =
-                    static_cast<const SCEVAddRec *>(scev_add);
-                use_scev_rewrite =
-                    (is_signed_type(iv->type()) &&
-                     add_rec->has_nsw()) ||
-                    (!is_signed_type(iv->type()) &&
-                     add_rec->has_nuw());
-            }
+            // SCEV intentionally clears nsw/nuw on recurrence expressions;
+            // prove the materialized `iv + step` cannot wrap directly from the
+            // counted-loop predicate instead.
+            use_scev_rewrite = guard_step_addition_cannot_wrap(
+                loop, dom_tree, iv, iv->type(), step);
             if (!use_scev_rewrite) { continue; }
         }
         // Rewrite the first guard.
@@ -1797,6 +1867,7 @@ struct GuardPairInfo {
 
 void run_on_definition(
     FunctionDefinition *definition,
+    const FunctionAttrsAnalysis *attrs,
     const LoopPredicationOptions &options,
     LoopPredicationInfo &info) noexcept {
     if (definition == nullptr) { return; }
@@ -1812,20 +1883,41 @@ void run_on_definition(
             "unchanged.");
         return;
     }
-    FunctionAttrsAnalysis attrs_storage;
-    const FunctionAttrsAnalysis *attrs = nullptr;
-    if (auto *module = definition->parent_module(); module != nullptr) {
-        attrs_storage.analyze(module);
-        attrs = &attrs_storage;
-    }
+    if (!function_may_have_loops(definition)) { return; }
     for (auto iteration = 0u; iteration < 128u; iteration++) {
         auto dom_tree = compute_dom_tree(definition);
         auto loops = discover_natural_loops(definition, dom_tree);
         if (loops.empty()) { break; }
         SCEVAnalysis scev;
         scev.analyze(definition);
+        // Uniformity facts are only consulted for loops containing convergent
+        // or implicit-LOD operations (see loop_convergence_requirement); avoid
+        // building the analysis for purely scalar/control loops.
+        auto may_need_uniformity = false;
+        for (auto *block : definition->basic_blocks()) {
+            if (block == nullptr) { continue; }
+            for (auto *inst : block->instructions()) {
+                if (inst == nullptr) { continue; }
+                if (inst->isa<ThreadGroupInst>() ||
+                    inst->isa<CallInst>()) {
+                    may_need_uniformity = true;
+                    break;
+                }
+                if (inst->isa<ResourceQueryInst>() &&
+                    is_implicit_lod_sample_query(
+                        static_cast<ResourceQueryInst *>(inst)->op())) {
+                    may_need_uniformity = true;
+                    break;
+                }
+            }
+            if (may_need_uniformity) { break; }
+        }
         UniformityAnalysis uniformity;
-        uniformity.analyze(definition);
+        const UniformityAnalysis *uniformity_ptr = nullptr;
+        if (may_need_uniformity) {
+            uniformity.analyze(definition);
+            uniformity_ptr = &uniformity;
+        }
         luisa::unordered_map<BasicBlock *, uint32_t> block_depth;
         for (auto *block : definition->basic_blocks()) {
             uint32_t depth = 0u;
@@ -1838,7 +1930,7 @@ void run_on_definition(
         for (auto &&loop : loops) {
             if (options.enable_break_guard_folding &&
                 try_fold_break_guard(
-                    definition, loop, dom_tree, &uniformity,
+                    definition, loop, dom_tree, uniformity_ptr,
                     attrs, info)) {
                 transformed = true;
                 break;
@@ -1846,7 +1938,7 @@ void run_on_definition(
             if (options.enable_irce &&
                 try_irce(
                     definition, loop, loops, dom_tree, scev,
-                    &uniformity, attrs, options, info)) {
+                    uniformity_ptr, attrs, options, info)) {
                 transformed = true;
                 break;
             }
@@ -1889,9 +1981,16 @@ LoopPredicationInfo loop_predication_pass_run_on_function(
     Function *function, LoopPredicationOptions options,
     PassReport *report) noexcept {
     LoopPredicationInfo info;
+    auto *def = function == nullptr ? nullptr : function->definition();
+    FunctionAttrsAnalysis local_attrs;
+    const FunctionAttrsAnalysis *attrs = nullptr;
+    if (def != nullptr && def->parent_module() != nullptr &&
+        function_has_any_call(def)) {
+        local_attrs.analyze(def->parent_module());
+        attrs = &local_attrs;
+    }
     loop_predication_detail::run_on_definition(
-        function == nullptr ? nullptr : function->definition(),
-        options, info);
+        def, attrs, options, info);
     if (report != nullptr) {
         report->set("widened_guard", info.widened_guard_count);
         report->set("folded_break_guard", info.folded_break_guard_count);
@@ -1906,10 +2005,16 @@ LoopPredicationInfo loop_predication_pass_run_on_module(
     LoopPredicationInfo info;
     if (loop_predication_detail::preflight_module(module) &&
         module != nullptr) {
+        FunctionAttrsAnalysis attrs;
+        const FunctionAttrsAnalysis *attrs_ptr = nullptr;
+        if (module_has_any_call(module)) {
+            attrs.analyze(module);
+            attrs_ptr = &attrs;
+        }
         for (auto *function : module->function_list()) {
             loop_predication_detail::run_on_definition(
                 function == nullptr ? nullptr : function->definition(),
-                options, info);
+                attrs_ptr, options, info);
         }
     }
     if (report != nullptr) {

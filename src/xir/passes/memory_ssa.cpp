@@ -21,6 +21,7 @@
 #include <luisa/xir/passes/dom_tree.h>
 #include <luisa/xir/passes/memory_ssa.h>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 #include "memory_ssa_internal.h"
 
@@ -760,12 +761,16 @@ MemoryAccessRole memory_ssa_classify_access(Instruction *inst,
         case DerivedInstructionTag::PRINT:
         case DerivedInstructionTag::DEBUG_BREAK:
         case DerivedInstructionTag::ASSERT:
-        case DerivedInstructionTag::ASSUME:
         case DerivedInstructionTag::RASTER_DISCARD:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_RESUME:
         case DerivedInstructionTag::CORO_TERMINATE:
             return MemoryAccessRole::CLOBBER_ALL_DEF;
+        case DerivedInstructionTag::ASSUME:
+            // Assumes are pure control-flow facts, not memory modifications.
+            // Passes that hoist memory reads must keep explicit AssumeInst
+            // speculation barriers (LICM / GVN hoist / MLSM).
+            return MemoryAccessRole::NONE;
         case DerivedInstructionTag::BRANCH:
         case DerivedInstructionTag::CONDITIONAL_BRANCH:
         case DerivedInstructionTag::INDEXED_BRANCH:
@@ -1048,8 +1053,8 @@ bool memory_ssa_write_covers(Instruction *overwriter,
 }
 
 struct MemorySSA::Impl {
-    luisa::unordered_map<const Instruction *,
-                         memory_ssa_call_detail::CallMemorySummary>
+    detail::DensePointerMap<const Instruction *,
+                            memory_ssa_call_detail::CallMemorySummary>
         call_summaries;
 };
 
@@ -1120,7 +1125,7 @@ void MemorySSA::build(FunctionDefinition *def, const DomTree &dom_tree,
     for (auto *block : blocks) {
         if (!dom_tree.contains(block)) { return; }
     }
-    luisa::unordered_map<BasicBlock *, size_t> block_order;
+    detail::DensePointerMap<BasicBlock *, size_t> block_order;
     block_order.reserve(blocks.size());
     for (size_t i = 0u; i < blocks.size(); ++i) {
         block_order.emplace(blocks[i], i);
@@ -1136,7 +1141,7 @@ void MemorySSA::build(FunctionDefinition *def, const DomTree &dom_tree,
                            nullptr, nullptr, false);
     }
 
-    luisa::unordered_set<BasicBlock *> defining_blocks[memory_partition_count];
+    detail::DensePointerSet<BasicBlock *> defining_blocks[memory_partition_count];
     for (auto *block : blocks) {
         for (auto *inst : block->instructions()) {
             InstAccessEntry entry;
@@ -1195,7 +1200,7 @@ void MemorySSA::build(FunctionDefinition *def, const DomTree &dom_tree,
             for (auto *block : blocks) {
                 if (defs.contains(block)) { worklist.emplace_back(block); }
             }
-            luisa::unordered_set<BasicBlock *> has_phi;
+            detail::DensePointerSet<BasicBlock *> has_phi;
             while (!worklist.empty()) {
                 auto *block = worklist.back();
                 worklist.pop_back();
@@ -1308,7 +1313,8 @@ MemoryAccess *MemorySSA::_resolve_clobber(
     const MemoryAccess *state,
     const Instruction *query_instruction,
     uint32_t &remaining_steps,
-    luisa::vector<const MemoryAccess *> &active_phis) const noexcept {
+    luisa::vector<const MemoryAccess *> &active_phis,
+    ClobberWalkMemo &memo) const noexcept {
     if (state == nullptr) { return nullptr; }
     if (state->kind() == MemoryAccessKind::LIVE_ON_ENTRY) {
         return const_cast<MemoryAccess *>(state);
@@ -1316,20 +1322,36 @@ MemoryAccess *MemorySSA::_resolve_clobber(
     for (auto *active : active_phis) {
         if (active == state) {
             // Re-entered a phi through a loop back-edge; the merged phi is
-            // the most precise summary available.
+            // the most precise summary available. Mark the walk so
+            // context-dependent cycle results are not memoized.
+            ++memo.cycle_hits;
             return const_cast<MemoryAccess *>(state);
         }
     }
-    if (remaining_steps == 0u) { return nullptr; }
+    if (auto iter = memo.memo.find(state); iter != memo.memo.end()) {
+        return const_cast<MemoryAccess *>(iter->second);
+    }
+    if (remaining_steps == 0u) {
+        memo.memo.emplace(state, nullptr);
+        return nullptr;
+    }
     --remaining_steps;
+    auto cycle_before = memo.cycle_hits;
+    auto store = [&](MemoryAccess *result) noexcept -> MemoryAccess * {
+        if (memo.cycle_hits == cycle_before) {
+            auto [iter, inserted] = memo.memo.emplace(state, result);
+            if (!inserted) { iter->second = result; }
+        }
+        return result;
+    };
     switch (state->kind()) {
         case MemoryAccessKind::DEF: {
             if (state->is_clobber_all()) {
-                return const_cast<MemoryAccess *>(state);
+                return store(const_cast<MemoryAccess *>(state));
             }
             auto *def_inst = state->instruction();
             if (query_instruction == nullptr || def_inst == nullptr) {
-                return const_cast<MemoryAccess *>(state);
+                return store(const_cast<MemoryAccess *>(state));
             }
             auto clobbers = true;
             if (def_inst->isa<CallInst>()) {
@@ -1347,16 +1369,16 @@ MemoryAccess *MemorySSA::_resolve_clobber(
                                const_cast<Instruction *>(def_inst)) != AliasResult::NoAlias;
             }
             if (clobbers) {
-                return const_cast<MemoryAccess *>(state);
+                return store(const_cast<MemoryAccess *>(state));
             }
-            return _resolve_clobber(state->defining_access(),
-                                    query_instruction,
-                                    remaining_steps, active_phis);
+            return store(_resolve_clobber(state->defining_access(),
+                                          query_instruction,
+                                          remaining_steps, active_phis, memo));
         }
         case MemoryAccessKind::USE:
-            return _resolve_clobber(state->defining_access(),
-                                    query_instruction,
-                                    remaining_steps, active_phis);
+            return store(_resolve_clobber(state->defining_access(),
+                                          query_instruction,
+                                          remaining_steps, active_phis, memo));
         case MemoryAccessKind::PHI: {
             active_phis.emplace_back(state);
             auto *merged = static_cast<MemoryAccess *>(nullptr);
@@ -1366,7 +1388,7 @@ MemoryAccess *MemorySSA::_resolve_clobber(
                 auto incoming = state->incoming(i);
                 auto *resolved = _resolve_clobber(incoming.access,
                                                   query_instruction,
-                                                  remaining_steps, active_phis);
+                                                  remaining_steps, active_phis, memo);
                 if (resolved == nullptr) {
                     failed = true;
                     break;
@@ -1385,13 +1407,13 @@ MemoryAccess *MemorySSA::_resolve_clobber(
                 }
             }
             active_phis.pop_back();
-            if (failed) { return nullptr; }
-            if (!saw_non_cycle) { return const_cast<MemoryAccess *>(state); }
-            return merged;
+            if (failed) { return store(nullptr); }
+            if (!saw_non_cycle) { return store(const_cast<MemoryAccess *>(state)); }
+            return store(merged);
         }
         case MemoryAccessKind::LIVE_ON_ENTRY:
         default:
-            return const_cast<MemoryAccess *>(state);
+            return store(const_cast<MemoryAccess *>(state));
     }
 }
 
@@ -1406,12 +1428,13 @@ MemoryAccess *MemorySSA::get_clobbering_access(
     if (it != _clobber_cache.end()) { return it->second; }
     uint32_t remaining_steps = max_steps;
     luisa::vector<const MemoryAccess *> active_phis;
+    ClobberWalkMemo memo;
     auto *result = _resolve_clobber(access->defining_access(),
                                     access->instruction(),
-                                    remaining_steps, active_phis);
-    if (result != nullptr) {
-        _clobber_cache.emplace(access, result);
-    }
+                                    remaining_steps, active_phis, memo);
+    // Cache conservative budget-exhaustion outcomes (nullptr) as well, so
+    // repeated queries do not re-run the full bounded walk.
+    _clobber_cache.emplace(access, result);
     return result;
 }
 
@@ -1421,8 +1444,9 @@ MemoryAccess *MemorySSA::resolve_clobbering_access_from(
     if (!_valid || state == nullptr) { return nullptr; }
     uint32_t remaining_steps = max_steps;
     luisa::vector<const MemoryAccess *> active_phis;
+    ClobberWalkMemo memo;
     return _resolve_clobber(state, query_instruction,
-                            remaining_steps, active_phis);
+                            remaining_steps, active_phis, memo);
 }
 
 }// namespace luisa::compute::xir

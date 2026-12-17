@@ -113,6 +113,22 @@ struct KnownBits {
     }
 };
 
+// Memoization cache for bounded-depth known-bits queries. Cached entries carry
+// the remaining recursion depth they were computed with; a cached value is
+// reused only when its remaining depth is at least the current query budget.
+struct KnownBitsCache {
+    struct Entry {
+        KnownBits bits{};
+        uint32_t remaining_depth{0u};
+    };
+    luisa::unordered_map<const Value *, Entry> entries;
+
+    void clear() noexcept { entries.clear(); }
+    void invalidate(const Value *value) noexcept {
+        if (value != nullptr) { entries.erase(value); }
+    }
+};
+
 // Computes conservative known-zero/known-one bits for `value`. Supports scalar
 // integer types (bool, i8/u8, i16/u16, i32/u32, i64/u64) and integer vector
 // types (lane intersection). Unsupported types and values outside the bounded
@@ -120,6 +136,9 @@ struct KnownBits {
 // width (or zero for non-integer types).
 [[nodiscard]] LUISA_XIR_API KnownBits
 compute_known_bits(const Value *value, uint32_t max_depth = 6u) noexcept;
+[[nodiscard]] LUISA_XIR_API KnownBits
+compute_known_bits(const Value *value, KnownBitsCache *cache,
+                   uint32_t max_depth = 6u) noexcept;
 
 // Backward bit-liveness ("demanded bits") analysis over a function definition.
 // The worklist propagates the set of output bits each instruction's users
@@ -141,7 +160,9 @@ private:
     FunctionDefinition *_definition{nullptr};
     bool _analyzed{false};
     luisa::unordered_map<const Instruction *, uint64_t> _alive_bits;
+    luisa::unordered_set<const Instruction *> _analyzed_insts;
     luisa::unordered_set<const Instruction *> _visited;
+    mutable KnownBitsCache _known_bits_cache;
     luisa::unordered_set<const Use *> _dead_uses;
 
 public:

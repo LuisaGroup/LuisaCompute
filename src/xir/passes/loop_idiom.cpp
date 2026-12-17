@@ -908,9 +908,16 @@ void apply_collapse(
     } else {
         return false;
     }
-    // Validate live-outs before mutating anything.
-    luisa::vector<Value *> replaceable{
-        static_cast<Value *>(x_phi), static_cast<Value *>(c_phi)};
+    // Validate live-outs before mutating anything. For a rotated (latch-tested)
+    // loop the exit values are the latch recurrences, not the header PHIs:
+    //   c_recur == c_init + popcount(x_init), x_recur == 0
+    // while c_phi is one less and x_phi is the highest set bit.
+    const bool is_rotated = region.exit_source == region.latch;
+    Value *count_exit_val = is_rotated ? static_cast<Value *>(c_recur) :
+                                         static_cast<Value *>(c_phi);
+    Value *x_exit_val = is_rotated ? static_cast<Value *>(x_recur) :
+                                     static_cast<Value *>(x_phi);
+    luisa::vector<Value *> replaceable{count_exit_val, x_exit_val};
     luisa::vector<ExitPhiUpdate> exit_updates;
     luisa::vector<DirectUseUpdate> direct_updates;
     if (!validate_collapse_live_outs(region, replaceable,
@@ -920,9 +927,9 @@ void apply_collapse(
     // Require the count accumulator to be live out.
     auto c_live_out = false;
     for (auto &&update : exit_updates) {
-        if (update.old_value == c_phi) { c_live_out = true; }
+        if (update.old_value == count_exit_val) { c_live_out = true; }
     }
-    for (auto *use : c_phi->use_list()) {
+    for (auto *use : count_exit_val->use_list()) {
         auto *user = use == nullptr ? nullptr : use->user();
         if (user != nullptr && user->isa<Instruction>()) {
             auto *block = static_cast<Instruction *>(user)->parent_block();
@@ -951,8 +958,8 @@ void apply_collapse(
     auto *zero_x = module->create_constant_zero(x_phi->type());
     if (zero_x == nullptr) { return false; }
     luisa::unordered_map<const Value *, Value *> replacements;
-    replacements.emplace(c_phi, c_result);
-    replacements.emplace(x_phi, zero_x);
+    replacements.emplace(count_exit_val, c_result);
+    replacements.emplace(x_exit_val, zero_x);
     apply_collapse(region, replacements, exit_updates, direct_updates);
     info.popcount_idiom_count++;
     return true;
@@ -1276,11 +1283,39 @@ struct BoolTable {
         c_result = builder.call(c_phi->type(), ArithmeticOp::BINARY_ADD,
                                 {c_init, ctz_count});
     }
-    auto *zero_x = module->create_constant_zero(x_phi->type());
-    if (zero_x == nullptr) { return false; }
+    auto x_live_out = false;
+    for (auto &&update : exit_updates) {
+        if (update.old_value == x_phi) { x_live_out = true; }
+    }
+    for (auto *use : x_phi->use_list()) {
+        auto *user = use == nullptr ? nullptr : use->user();
+        if (user != nullptr && user->isa<Instruction>()) {
+            auto *block = static_cast<Instruction *>(user)->parent_block();
+            if (block == nullptr ||
+                !region_contains_block(region, block)) {
+                x_live_out = true;
+            }
+        }
+    }
     luisa::unordered_map<const Value *, Value *> replacements;
     replacements.emplace(c_phi, c_result);
-    replacements.emplace(x_phi, zero_x);
+    if (x_live_out) {
+        auto *zero_x = module->create_constant_zero(x_phi->type());
+        if (zero_x == nullptr) { return false; }
+        auto *shift_amount = cast_integer_to(builder, ctz_u32, x_phi->type());
+        if (shift_amount == nullptr) { return false; }
+        auto *odd_part = builder.call(
+            x_phi->type(), ArithmeticOp::BINARY_SHIFT_RIGHT,
+            {x_init, shift_amount});
+        auto *x_is_zero = builder.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_EQUAL,
+            {x_init, zero_x});
+        // SELECT(false_val, true_val, cond): x_init == 0 selects zero.
+        auto *x_exit = builder.call(
+            x_phi->type(), ArithmeticOp::SELECT,
+            {odd_part, zero_x, x_is_zero});
+        replacements.emplace(x_phi, x_exit);
+    }
     apply_collapse(region, replacements, exit_updates, direct_updates);
     info.ctz_idiom_count++;
     return true;
@@ -1531,6 +1566,7 @@ void run_on_definition(
             "left unchanged.");
         return;
     }
+    if (!function_may_have_loops(definition)) { return; }
     for (auto iteration = 0u; iteration < 128u; iteration++) {
         auto dom_tree = compute_dom_tree(definition);
         auto loops = discover_natural_loops(definition, dom_tree);

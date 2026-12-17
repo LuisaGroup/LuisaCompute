@@ -31,11 +31,13 @@
 #include <luisa/xir/passes/alias_analysis.h>
 #include <luisa/xir/passes/call_graph.h>
 #include <luisa/xir/passes/dom_tree.h>
+#include <luisa/xir/passes/function_attrs.h>
 #include <luisa/xir/passes/memory_ssa.h>
 #include <luisa/xir/passes/post_dom_tree.h>
 #include <luisa/xir/special_register.h>
 #include <luisa/xir/undefined.h>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 
 namespace luisa::compute::xir {
@@ -224,7 +226,7 @@ namespace uniformity_analysis_detail {
         alloca->parent_function() != function || !alloca->is_local()) {
         return false;
     }
-    luisa::unordered_set<const Value *> visited;
+    detail::DensePointerSet<const Value *> visited;
     luisa::vector<const Value *> worklist;
     visited.emplace(alloca);
     worklist.emplace_back(alloca);
@@ -270,55 +272,6 @@ namespace uniformity_analysis_detail {
     return true;
 }
 
-// GPU threads execute concurrently without a defined inter-thread ordering at
-// arbitrary program points. A resource read is only provably uniform when the
-// accessed resource handle is never written by the analyzed code: no direct
-// resource write/atomic targeting it, no call that may receive it, and no
-// untyped device-address store anywhere. Distinct resource arguments are
-// treated as distinct bindings (matching the batch/descriptor contract used
-// by the rest of the pass pipeline).
-[[nodiscard]] static bool resource_is_never_written(
-    const Value *resource,
-    const luisa::vector<const BasicBlock *> &scan_blocks) noexcept {
-    if (resource == nullptr) { return false; }
-    for (auto *block : scan_blocks) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::RESOURCE_WRITE: {
-                    auto *write = static_cast<const ResourceWriteInst *>(inst);
-                    if (write->op() == ResourceWriteOp::DEVICE_ADDRESS_WRITE) {
-                        return false;
-                    }
-                    // A bindless heap may contain a view of any direct
-                    // resource, so any bindless write can race with any read.
-                    if (is_bindless_resource_op(write->op())) {
-                        return false;
-                    }
-                    if (write->operand_count() == 0u ||
-                        write->operand(0u) == resource) {
-                        return false;
-                    }
-                    break;
-                }
-                case DerivedInstructionTag::ATOMIC: {
-                    auto *atomic = static_cast<const AtomicInst *>(inst);
-                    if (atomic->base() == resource) { return false; }
-                    break;
-                }
-                case DerivedInstructionTag::CALL: {
-                    for (size_t i = 0u, n = inst->operand_count(); i < n; ++i) {
-                        if (inst->operand(i) == resource) { return false; }
-                    }
-                    break;
-                }
-                default: break;
-            }
-        }
-    }
-    return true;
-}
-
 struct ReachingStoreInfo {
     const StoreInst *store{nullptr};
     luisa::vector<const Value *> indices;
@@ -329,55 +282,47 @@ struct LocalLoadInfo {
     luisa::vector<ReachingStoreInfo> reaching_stores;
 };
 
-// Sound dual-scope uniformity engine for a single function.
-//
-// The engine starts every whitelisted instruction as uniform and monotonically
-// propagates divergence until fixed point (greatest fixed point inside the
-// locally-sound whitelist). Control divergence is recomputed from the current
-// uniformity of branch conditions after every scan, so loop-carried PHIs with
-// uniform trips converge to uniform while any divergent branch, PHI or
-// unsupported operation propagates divergence.
-class UniformityEngine {
-
-private:
+// Immutable per-function structural analyses shared by every scope solver and
+// every interprocedural iteration. Building this cache once removes repeated
+// PostDom/MemorySSA/local-load/resource-read construction from module mode and
+// from the WORKGROUP/SUBGROUP dual-scope runs.
+struct FunctionUniformityCache {
     const Function *_function{nullptr};
     FunctionDefinition *_definition{nullptr};
-    UniformityScope _scope{UniformityScope::WORKGROUP};
     bool _plain_cfg{false};
     bool _module_mode{false};
-
     luisa::vector<const BasicBlock *> _blocks;
-    luisa::unordered_set<const BasicBlock *> _block_set;
+    detail::DensePointerSet<const BasicBlock *> _block_set;
     const BasicBlock *_entry_block{nullptr};
-
-    const luisa::unordered_map<const Argument *, bool> *_argument_seeds{nullptr};
-    const luisa::unordered_map<const Function *, bool> *_callee_return_uniform{nullptr};
-
-    luisa::unordered_set<const Instruction *> _uniform_values;
-    luisa::unordered_set<const BasicBlock *> _control_divergent;
-
-    // Plain-CFG-only analyses.
     DomTree _dom_tree;
     PostDomTree _post_dom_tree;
     MemorySSA _memory_ssa;
-    luisa::unordered_map<const Instruction *, LocalLoadInfo> _local_loads;
+    detail::DensePointerMap<const Instruction *, LocalLoadInfo> _local_loads;
+    detail::DensePointerSet<const Instruction *> _eligible_resource_reads;
+    // Plain-CFG worklist dependency tables.
+    detail::DensePointerMap<const BasicBlock *,
+                            luisa::vector<const BasicBlock *>>
+        _control_dependents;
+    detail::DensePointerSet<const BasicBlock *> _always_divergent_blocks;
+    detail::DensePointerMap<const BasicBlock *,
+                            luisa::vector<const Instruction *>>
+        _control_dependent_insts;
+    detail::DensePointerMap<const Value *,
+                            luisa::vector<const Instruction *>>
+        _value_dependent_insts;
 
-    luisa::unordered_set<const Instruction *> _eligible_resource_reads;
-
-public:
-    UniformityEngine(const Function *function,
-                     FunctionDefinition *definition,
-                     const luisa::vector<const BasicBlock *> &blocks,
-                     UniformityScope scope,
-                     const luisa::unordered_map<const Argument *, bool> *argument_seeds,
-                     const luisa::unordered_map<const Function *, bool> *callee_return_uniform,
-                     bool module_mode) noexcept
-        : _function{function}, _definition{definition}, _scope{scope},
-          _module_mode{module_mode}, _argument_seeds{argument_seeds},
-          _callee_return_uniform{callee_return_uniform} {
-        if (_definition != nullptr) {
-            _entry_block = _definition->body_block();
-        }
+    void build(const Function *function,
+               FunctionDefinition *definition,
+               luisa::span<const BasicBlock *const> blocks,
+               bool module_mode,
+               const FunctionAttrsAnalysis *function_attrs = nullptr) noexcept {
+        _function = function;
+        _definition = definition;
+        _module_mode = module_mode;
+        _entry_block = definition == nullptr ? nullptr :
+                                                 definition->body_block();
+        _blocks.clear();
+        _block_set.clear();
         _blocks.reserve(blocks.size());
         _block_set.reserve(blocks.size());
         for (auto *block : blocks) {
@@ -388,12 +333,12 @@ public:
                 _blocks.emplace_back(block);
             }
         }
-        _plain_cfg = _definition != nullptr &&
-                     !contains_structured_control_flow(_definition);
+        _plain_cfg = definition != nullptr &&
+                     !contains_structured_control_flow(definition);
         if (_plain_cfg) {
-            luisa::unordered_set<const BasicBlock *> reachable;
-            if (_definition->body_block() != nullptr) {
-                _definition->traverse_basic_blocks(
+            detail::DensePointerSet<const BasicBlock *> reachable;
+            if (definition->body_block() != nullptr) {
+                definition->traverse_basic_blocks(
                     [&](const BasicBlock *block) noexcept {
                         if (block != nullptr) { reachable.emplace(block); }
                     });
@@ -405,7 +350,7 @@ public:
                 }
             }
         }
-        if (_plain_cfg && _function != nullptr && _definition != nullptr) {
+        if (_plain_cfg && _function != nullptr && definition != nullptr) {
             auto *mutable_function = const_cast<Function *>(_function);
             bool needs_post_dom = _module_mode;
             bool needs_memory_ssa = false;
@@ -445,47 +390,500 @@ public:
             }
             if (needs_memory_ssa) {
                 _dom_tree = compute_dom_tree(mutable_function);
-                _memory_ssa.build(_definition, _dom_tree);
+                _memory_ssa.build(definition, _dom_tree);
                 _precompute_local_loads();
             }
         }
-        _precompute_resource_reads();
+        _precompute_resource_reads(function_attrs);
+        if (_plain_cfg) { _build_dependency_tables(); }
     }
 
-    void run() noexcept {
+    [[nodiscard]] bool _collect_reaching_stores_impl(
+        const LoadInst *load, const AllocaInst *alloca,
+        const MemoryAccess *initial_state,
+        luisa::vector<ReachingStoreInfo> &result) const noexcept {
+        if (load == nullptr || alloca == nullptr || initial_state == nullptr) {
+            return false;
+        }
+        detail::DensePointerSet<const MemoryAccess *> visited;
+        luisa::vector<const MemoryAccess *> worklist;
+        worklist.emplace_back(initial_state);
+        auto budget = static_cast<uint32_t>(
+            std::min<size_t>(std::max<size_t>(4096u, _blocks.size() * 64u), 65536u));
+        while (!worklist.empty()) {
+            if (budget-- == 0u) { return false; }
+            auto *state = worklist.back();
+            worklist.pop_back();
+            if (state == nullptr) { return false; }
+            if (!visited.emplace(state).second) { continue; }
+            switch (state->kind()) {
+                case MemoryAccessKind::LIVE_ON_ENTRY:
+                    return false;
+                case MemoryAccessKind::USE: {
+                    auto *previous = state->defining_access();
+                    if (previous == nullptr) { return false; }
+                    worklist.emplace_back(previous);
+                    break;
+                }
+                case MemoryAccessKind::DEF: {
+                    if (state->is_clobber_all()) { return false; }
+                    auto *def_inst = state->instruction();
+                    if (def_inst == nullptr) { return false; }
+                    auto alias = alias_analysis_query(
+                        const_cast<Instruction *>(
+                            static_cast<const Instruction *>(load)),
+                        const_cast<Instruction *>(def_inst));
+                    if (alias == AliasResult::NoAlias) {
+                        auto *previous = state->defining_access();
+                        if (previous == nullptr) { return false; }
+                        worklist.emplace_back(previous);
+                        break;
+                    }
+                    if (!def_inst->isa<StoreInst>()) { return false; }
+                    auto *store = static_cast<const StoreInst *>(def_inst);
+                    if (store->value() == nullptr || store->variable() == nullptr) {
+                        return false;
+                    }
+                    auto *base = trace_pointer_base_value(
+                        const_cast<Value *>(store->variable()));
+                    if (base != static_cast<const Value *>(alloca)) {
+                        return false;
+                    }
+                    ReachingStoreInfo store_info;
+                    store_info.store = store;
+                    if (!flatten_gep_indices(store->variable(), alloca,
+                                             store_info.indices)) {
+                        return false;
+                    }
+                    bool must_alias = local_pointers_must_alias(
+                        alloca, load->variable(), store->variable());
+                    result.emplace_back(std::move(store_info));
+                    if (!must_alias) {
+                        auto *previous = state->defining_access();
+                        if (previous == nullptr) { return false; }
+                        worklist.emplace_back(previous);
+                    }
+                    break;
+                }
+                case MemoryAccessKind::PHI: {
+                    if (state->incoming_count() == 0u) { return false; }
+                    for (size_t i = 0u; i < state->incoming_count(); ++i) {
+                        auto incoming = state->incoming(i);
+                        if (incoming.access == nullptr) { return false; }
+                        worklist.emplace_back(incoming.access);
+                    }
+                    break;
+                }
+                default: return false;
+            }
+        }
+        return true;
+    }
+
+    void _precompute_local_loads() noexcept {
+        if (!_memory_ssa.is_valid()) { return; }
+        // Memoize the (otherwise O(uses)) escape check per AllocaInst.
+        detail::DensePointerMap<const AllocaInst *, bool> non_escaping;
         for (auto *block : _blocks) {
             for (auto *inst : block->instructions()) {
-                if (is_candidate(inst)) {
-                    _uniform_values.emplace(inst);
+                if (!inst->isa<LoadInst>()) { continue; }
+                auto *load = static_cast<const LoadInst *>(inst);
+                if (memory_info(load).is_volatile) { continue; }
+                auto *variable = const_cast<Value *>(load->variable());
+                auto *alloca = trace_pointer_base_local_alloca_inst(variable);
+                if (alloca == nullptr ||
+                    alloca->parent_function() != _function) {
+                    continue;
+                }
+                auto escaped_iter = non_escaping.find(alloca);
+                if (escaped_iter == non_escaping.end()) {
+                    auto ok = local_alloca_does_not_escape(alloca, _function);
+                    escaped_iter = non_escaping.emplace(alloca, ok).first;
+                }
+                if (!escaped_iter->second) { continue; }
+                LocalLoadInfo info;
+                if (!flatten_gep_indices(load->variable(), alloca,
+                                         info.load_indices)) {
+                    continue;
+                }
+                auto *access =
+                    _memory_ssa.get_access(load, MemoryPartition::LOCAL);
+                if (access == nullptr ||
+                    access->kind() != MemoryAccessKind::USE ||
+                    access->defining_access() == nullptr) {
+                    continue;
+                }
+                if (!_collect_reaching_stores_impl(
+                        load, alloca, access->defining_access(),
+                        info.reaching_stores)) {
+                    continue;
+                }
+                if (info.reaching_stores.empty()) { continue; }
+                _local_loads.emplace(load, std::move(info));
+            }
+        }
+    }
+
+    void _precompute_resource_reads(
+        const FunctionAttrsAnalysis *function_attrs) noexcept {
+        if (_definition == nullptr || _function == nullptr) { return; }
+        if (_module_mode && _function->isa<CallableFunction>()) { return; }
+        luisa::vector<const BasicBlock *> scan_blocks;
+        if (_plain_cfg) {
+            scan_blocks = _blocks;
+        } else {
+            for (auto *block : _definition->basic_blocks()) {
+                if (block != nullptr &&
+                    block->parent_function() == _function) {
+                    scan_blocks.emplace_back(block);
                 }
             }
         }
-        _control_divergent = _compute_control_divergent();
-        auto budget = _uniform_values.size() + _blocks.size() + 8u;
-        for (size_t iteration = 0u;; ++iteration) {
-            bool changed = false;
-            for (auto *block : _blocks) {
-                for (auto *inst : block->instructions()) {
+        // Single O(N) write summary replacing per-read O(N) rescans.
+        detail::DensePointerSet<const Value *> written_resources;
+        written_resources.reserve(8u);
+        auto has_unknown_global_write = false;
+        for (auto *block : scan_blocks) {
+            if (block == nullptr) { continue; }
+            for (auto *inst : block->instructions()) {
+                switch (inst->derived_instruction_tag()) {
+                    case DerivedInstructionTag::RESOURCE_WRITE: {
+                        auto *write = static_cast<const ResourceWriteInst *>(inst);
+                        if (write->op() == ResourceWriteOp::DEVICE_ADDRESS_WRITE ||
+                            is_bindless_resource_op(write->op()) ||
+                            write->operand_count() == 0u ||
+                            write->operand(0u) == nullptr) {
+                            has_unknown_global_write = true;
+                            break;
+                        }
+                        written_resources.emplace(write->operand(0u));
+                        break;
+                    }
+                    case DerivedInstructionTag::ATOMIC: {
+                        auto *atomic = static_cast<const AtomicInst *>(inst);
+                        auto *base = trace_pointer_base_value(
+                            const_cast<Value *>(atomic->base()));
+                        if (base == nullptr) {
+                            has_unknown_global_write = true;
+                            break;
+                        }
+                        if (base->isa<AllocaInst>()) {
+                            auto *alloca = static_cast<const AllocaInst *>(base);
+                            if (!alloca->is_local() && !alloca->is_shared()) {
+                                has_unknown_global_write = true;
+                            }
+                        } else if (base->isa<Argument>() &&
+                                   base->type() != nullptr &&
+                                   base->type()->is_resource()) {
+                            written_resources.emplace(base);
+                        } else {
+                            has_unknown_global_write = true;
+                        }
+                        break;
+                    }
+                    case DerivedInstructionTag::CALL: {
+                        // Calls may write global/bindless/device-address memory
+                        // without taking the resource as an explicit operand,
+                        // unless interprocedural FunctionAttrsAnalysis proves
+                        // the callee never writes memory.
+                        auto *call = static_cast<const CallInst *>(inst);
+                        auto *callee = call->callee();
+                        auto callee_is_readonly = false;
+                        if (function_attrs != nullptr && callee != nullptr) {
+                            if (auto *fx = function_attrs->get(callee);
+                                fx != nullptr &&
+                                (fx->is_pure() || fx->is_readonly())) {
+                                callee_is_readonly = true;
+                            }
+                        }
+                        if (!callee_is_readonly) {
+                            has_unknown_global_write = true;
+                        }
+                        break;
+                    }
+                    default: break;
+                }
+            }
+        }
+        if (has_unknown_global_write) { return; }
+        for (auto *block : _blocks) {
+            for (auto *inst : block->instructions()) {
+                if (!inst->isa<ResourceReadInst>()) { continue; }
+                auto *read = static_cast<const ResourceReadInst *>(inst);
+                if (!is_uniform_resource_read_op(read->op()) ||
+                    memory_info(read).is_volatile) {
+                    continue;
+                }
+                if (read->operand_count() == 0u) { continue; }
+                auto *resource = read->operand(0u);
+                if (resource == nullptr ||
+                    written_resources.contains(resource)) {
+                    continue;
+                }
+                _eligible_resource_reads.emplace(read);
+            }
+        }
+    }
+
+    void _build_dependency_tables() noexcept {
+        _control_dependents.clear();
+        _always_divergent_blocks.clear();
+        _control_dependent_insts.clear();
+        _value_dependent_insts.clear();
+        for (auto *block : _blocks) {
+            auto *node = _post_dom_tree.node_or_null(
+                const_cast<BasicBlock *>(block));
+            auto always_divergent = node == nullptr;
+            if (node != nullptr) {
+                for (auto *frontier : node->frontiers()) {
+                    auto *frontier_block =
+                        frontier == nullptr ? nullptr : frontier->block();
+                    if (frontier_block == nullptr ||
+                        !_block_set.contains(frontier_block)) {
+                        always_divergent = true;
+                        break;
+                    }
+                    _control_dependents[frontier_block].emplace_back(block);
+                }
+            }
+            if (always_divergent) { _always_divergent_blocks.emplace(block); }
+        }
+        auto add_control_dep = [&](const BasicBlock *block,
+                                   const Instruction *inst) noexcept {
+            if (block != nullptr && inst != nullptr) {
+                _control_dependent_insts[block].emplace_back(inst);
+            }
+        };
+        auto add_value_dep = [&](const Value *value,
+                                 const Instruction *inst) noexcept {
+            if (value != nullptr && inst != nullptr) {
+                _value_dependent_insts[value].emplace_back(inst);
+            }
+        };
+        for (auto *block : _blocks) {
+            for (auto *inst : block->instructions()) {
+                switch (inst->derived_instruction_tag()) {
+                    case DerivedInstructionTag::PHI: {
+                        auto *phi = static_cast<const PhiInst *>(inst);
+                        add_control_dep(block, inst);
+                        for (size_t i = 0u; i < phi->incoming_count(); ++i) {
+                            add_control_dep(phi->incoming(i).block, inst);
+                        }
+                        break;
+                    }
+                    case DerivedInstructionTag::LOAD: {
+                        add_control_dep(block, inst);
+                        auto iter = _local_loads.find(inst);
+                        if (iter != _local_loads.end()) {
+                            for (auto *index : iter->second.load_indices) {
+                                add_value_dep(index, inst);
+                            }
+                            for (auto &&store_info : iter->second.reaching_stores) {
+                                if (store_info.store == nullptr) { continue; }
+                                add_control_dep(store_info.store->parent_block(), inst);
+                                add_value_dep(store_info.store->value(), inst);
+                                for (auto *index : store_info.indices) {
+                                    add_value_dep(index, inst);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case DerivedInstructionTag::RESOURCE_READ:
+                        add_control_dep(block, inst);
+                        break;
+                    case DerivedInstructionTag::RESOURCE_QUERY: {
+                        auto *query = static_cast<const ResourceQueryInst *>(inst);
+                        if (is_texture_sample_query_op(query->op())) {
+                            add_control_dep(block, inst);
+                        }
+                        break;
+                    }
+                    case DerivedInstructionTag::CALL:
+                        add_control_dep(block, inst);
+                        break;
+                    default: break;
+                }
+            }
+        }
+    }
+};
+
+// Sound dual-scope uniformity engine for a single function.
+//
+// The engine starts every whitelisted instruction as uniform and monotonically
+// propagates divergence until fixed point (greatest fixed point inside the
+// locally-sound whitelist). Control divergence is updated incrementally in
+// plain CFG mode, so loop-carried PHIs with uniform trips converge to uniform
+// while any divergent branch, PHI or unsupported operation propagates
+// divergence.
+class UniformityEngine {
+
+private:
+    const FunctionUniformityCache &_cache;
+    const Function *_function{nullptr};
+    FunctionDefinition *_definition{nullptr};
+    UniformityScope _scope{UniformityScope::WORKGROUP};
+    bool _plain_cfg{false};
+    bool _module_mode{false};
+
+    const luisa::vector<const BasicBlock *> &_blocks;
+    const detail::DensePointerSet<const BasicBlock *> &_block_set;
+    const BasicBlock *_entry_block{nullptr};
+
+    const detail::DensePointerMap<const Argument *, bool> *_argument_seeds{nullptr};
+    const detail::DensePointerMap<const Function *, bool> *_callee_return_uniform{nullptr};
+
+    detail::DensePointerSet<const Instruction *> _uniform_values;
+    detail::DensePointerSet<const BasicBlock *> _control_divergent;
+
+    // Shared structural analyses owned by the function cache.
+    const DomTree &_dom_tree;
+    const PostDomTree &_post_dom_tree;
+    const MemorySSA &_memory_ssa;
+    const detail::DensePointerMap<const Instruction *, LocalLoadInfo> &_local_loads;
+    const detail::DensePointerSet<const Instruction *> &_eligible_resource_reads;
+
+public:
+    UniformityEngine(const FunctionUniformityCache &cache,
+                     UniformityScope scope,
+                     const detail::DensePointerMap<const Argument *, bool> *argument_seeds,
+                     const detail::DensePointerMap<const Function *, bool> *callee_return_uniform,
+                     bool module_mode) noexcept
+        : _cache{cache}, _function{cache._function},
+          _definition{cache._definition}, _scope{scope},
+          _plain_cfg{cache._plain_cfg}, _module_mode{module_mode},
+          _blocks{cache._blocks}, _block_set{cache._block_set},
+          _entry_block{cache._entry_block}, _argument_seeds{argument_seeds},
+          _callee_return_uniform{callee_return_uniform},
+          _dom_tree{cache._dom_tree}, _post_dom_tree{cache._post_dom_tree},
+          _memory_ssa{cache._memory_ssa}, _local_loads{cache._local_loads},
+          _eligible_resource_reads{cache._eligible_resource_reads} {}
+
+    void run() noexcept {
+        luisa::vector<const Instruction *> pending;
+        detail::DensePointerSet<const Instruction *> queued;
+        auto enqueue_inst = [&](const Instruction *inst) noexcept {
+            if (inst == nullptr || !_uniform_values.contains(inst)) { return; }
+            if (queued.emplace(inst).second) { pending.emplace_back(inst); }
+        };
+        for (auto *block : _blocks) {
+            for (auto *inst : block->instructions()) {
+                if (is_candidate(inst) &&
+                    _uniform_values.emplace(inst).second) {
+                    enqueue_inst(inst);
+                }
+            }
+        }
+        if (!_plain_cfg) {
+            _control_divergent = _compute_control_divergent();
+            auto budget = _uniform_values.size() + _blocks.size() + 8u;
+            for (size_t iteration = 0u;; ++iteration) {
+                bool changed = false;
+                while (!pending.empty()) {
+                    auto *inst = pending.back();
+                    pending.pop_back();
+                    queued.erase(inst);
                     if (!_uniform_values.contains(inst)) { continue; }
                     if (!_evaluate(inst)) {
                         _uniform_values.erase(inst);
                         changed = true;
+                        for (auto *use : inst->use_list()) {
+                            auto *user = use == nullptr ? nullptr : use->user();
+                            if (user != nullptr && user->isa<Instruction>()) {
+                                enqueue_inst(static_cast<const Instruction *>(user));
+                            }
+                        }
+                    }
+                }
+                auto next_divergent = _compute_control_divergent();
+                if (!sets_equal(next_divergent, _control_divergent)) {
+                    _control_divergent = std::move(next_divergent);
+                    changed = true;
+                    // Control divergence changed; re-evaluate every remaining
+                    // candidate conservatively in the structured fallback.
+                    for (auto *block : _blocks) {
+                        for (auto *inst : block->instructions()) {
+                            enqueue_inst(inst);
+                        }
+                    }
+                }
+                if (!changed) { break; }
+                if (iteration >= budget) {
+                    // Defense in depth: the propagation lattice is monotone and
+                    // bounded, so this should never trigger. Fail closed.
+                    _uniform_values.clear();
+                    _control_divergent = _compute_control_divergent();
+                    break;
+                }
+            }
+            return;
+        }
+
+        // Plain CFG: propagate divergence monotonically from initially
+        // uniform candidates. Blocks only become control-divergent, and
+        // candidates only leave the uniform set, so each fact changes at most
+        // once and dependency tables let us avoid full-function rescans.
+        luisa::vector<const BasicBlock *> divergent_worklist;
+        auto mark_block_divergent = [&](const BasicBlock *block) noexcept {
+            if (block == nullptr || !_block_set.contains(block)) { return; }
+            if (_control_divergent.emplace(block).second) {
+                divergent_worklist.emplace_back(block);
+            }
+        };
+        for (auto *block : _blocks) {
+            if (_cache._always_divergent_blocks.contains(block) ||
+                _block_branch_is_divergent(block)) {
+                mark_block_divergent(block);
+            }
+        }
+        auto drain_divergent_blocks = [&]() noexcept {
+            while (!divergent_worklist.empty()) {
+                auto *controller = divergent_worklist.back();
+                divergent_worklist.pop_back();
+                auto dep_iter = _cache._control_dependents.find(controller);
+                if (dep_iter != _cache._control_dependents.end()) {
+                    for (auto *dependent : dep_iter->second) {
+                        mark_block_divergent(dependent);
+                    }
+                }
+                auto inst_iter =
+                    _cache._control_dependent_insts.find(controller);
+                if (inst_iter != _cache._control_dependent_insts.end()) {
+                    for (auto *dependent : inst_iter->second) {
+                        enqueue_inst(dependent);
                     }
                 }
             }
-            auto next_divergent = _compute_control_divergent();
-            if (!sets_equal(next_divergent, _control_divergent)) {
-                _control_divergent = std::move(next_divergent);
-                changed = true;
+        };
+        drain_divergent_blocks();
+        while (!pending.empty()) {
+            auto *inst = pending.back();
+            pending.pop_back();
+            queued.erase(inst);
+            if (!_uniform_values.contains(inst)) { continue; }
+            if (_evaluate(inst)) { continue; }
+            _uniform_values.erase(inst);
+            for (auto *use : inst->use_list()) {
+                auto *user = use == nullptr ? nullptr : use->user();
+                if (user == nullptr || !user->isa<Instruction>()) { continue; }
+                auto *user_inst = static_cast<const Instruction *>(user);
+                enqueue_inst(user_inst);
+                switch (user_inst->derived_instruction_tag()) {
+                    case DerivedInstructionTag::CONDITIONAL_BRANCH:
+                    case DerivedInstructionTag::INDEXED_BRANCH:
+                        mark_block_divergent(user_inst->parent_block());
+                        break;
+                    default: break;
+                }
             }
-            if (!changed) { break; }
-            if (iteration >= budget) {
-                // Defense in depth: the propagation lattice is monotone and
-                // bounded, so this should never trigger. Fail closed.
-                _uniform_values.clear();
-                _control_divergent = _compute_control_divergent();
-                break;
+            auto value_iter = _cache._value_dependent_insts.find(inst);
+            if (value_iter != _cache._value_dependent_insts.end()) {
+                for (auto *dependent : value_iter->second) {
+                    enqueue_inst(dependent);
+                }
             }
+            drain_divergent_blocks();
         }
     }
 
@@ -524,13 +922,13 @@ public:
         return _control_divergent.contains(block);
     }
 
-    [[nodiscard]] const luisa::unordered_set<const Instruction *> &
+    [[nodiscard]] const detail::DensePointerSet<const Instruction *> &
     uniform_values() const noexcept { return _uniform_values; }
 
 private:
     [[nodiscard]] static bool sets_equal(
-        const luisa::unordered_set<const BasicBlock *> &a,
-        const luisa::unordered_set<const BasicBlock *> &b) noexcept {
+        const detail::DensePointerSet<const BasicBlock *> &a,
+        const detail::DensePointerSet<const BasicBlock *> &b) noexcept {
         if (a.size() != b.size()) { return false; }
         for (auto *block : a) {
             if (!b.contains(block)) { return false; }
@@ -580,86 +978,6 @@ private:
                 return callee != nullptr && callee->isa<CallableFunction>();
             }
             default: return false;
-        }
-    }
-
-    void _precompute_local_loads() noexcept {
-        if (!_memory_ssa.is_valid()) { return; }
-        for (auto *block : _blocks) {
-            for (auto *inst : block->instructions()) {
-                if (!inst->isa<LoadInst>()) { continue; }
-                auto *load = static_cast<const LoadInst *>(inst);
-                if (memory_info(load).is_volatile) { continue; }
-                auto *variable = const_cast<Value *>(load->variable());
-                auto *alloca = trace_pointer_base_local_alloca_inst(variable);
-                if (alloca == nullptr ||
-                    alloca->parent_function() != _function) {
-                    continue;
-                }
-                if (!local_alloca_does_not_escape(alloca, _function)) {
-                    continue;
-                }
-                LocalLoadInfo info;
-                if (!flatten_gep_indices(load->variable(), alloca,
-                                         info.load_indices)) {
-                    continue;
-                }
-                auto *access =
-                    _memory_ssa.get_access(load, MemoryPartition::LOCAL);
-                if (access == nullptr ||
-                    access->kind() != MemoryAccessKind::USE ||
-                    access->defining_access() == nullptr) {
-                    continue;
-                }
-                if (!_collect_reaching_stores_impl(
-                        load, alloca, access->defining_access(),
-                        info.reaching_stores)) {
-                    continue;
-                }
-                if (info.reaching_stores.empty()) { continue; }
-                _local_loads.emplace(load, std::move(info));
-            }
-        }
-    }
-
-    [[nodiscard]] bool _collect_reaching_stores_impl(
-        const LoadInst *load, const AllocaInst *alloca,
-        const MemoryAccess *initial_state,
-        luisa::vector<ReachingStoreInfo> &result) const noexcept;
-
-    void _precompute_resource_reads() noexcept {
-        if (_definition == nullptr || _function == nullptr) { return; }
-        // Actual resource data reads inside callables are kept conservative in
-        // module mode: a caller may write the resource before invoking the
-        // callee, which the callee-local write scan cannot observe.
-        if (_module_mode && _function->isa<CallableFunction>()) { return; }
-        luisa::vector<const BasicBlock *> scan_blocks;
-        if (_plain_cfg) {
-            scan_blocks = _blocks;
-        } else {
-            for (auto *block : _definition->basic_blocks()) {
-                if (block != nullptr &&
-                    block->parent_function() == _function) {
-                    scan_blocks.emplace_back(block);
-                }
-            }
-        }
-        for (auto *block : _blocks) {
-            for (auto *inst : block->instructions()) {
-                if (!inst->isa<ResourceReadInst>()) { continue; }
-                auto *read = static_cast<const ResourceReadInst *>(inst);
-                if (!is_uniform_resource_read_op(read->op()) ||
-                    memory_info(read).is_volatile) {
-                    continue;
-                }
-                if (read->operand_count() == 0u) { continue; }
-                auto *resource = read->operand(0u);
-                if (resource == nullptr ||
-                    !resource_is_never_written(resource, scan_blocks)) {
-                    continue;
-                }
-                _eligible_resource_reads.emplace(read);
-            }
         }
     }
 
@@ -760,13 +1078,13 @@ private:
         return false;
     }
 
-    [[nodiscard]] luisa::unordered_set<const BasicBlock *>
+    [[nodiscard]] detail::DensePointerSet<const BasicBlock *>
     _compute_control_divergent() const noexcept {
-        luisa::unordered_set<const BasicBlock *> divergent;
+        detail::DensePointerSet<const BasicBlock *> divergent;
         if (_plain_cfg) {
             luisa::vector<const BasicBlock *> worklist;
-            luisa::unordered_map<const BasicBlock *,
-                                 luisa::vector<const BasicBlock *>>
+            detail::DensePointerMap<const BasicBlock *,
+                                    luisa::vector<const BasicBlock *>>
                 dependents;
             for (auto *block : _blocks) {
                 auto *node = _post_dom_tree.node_or_null(
@@ -927,94 +1245,6 @@ private:
     }
 };
 
-// Out-of-line definitions for local-load reaching-store collection.
-[[nodiscard]] bool UniformityEngine::_collect_reaching_stores_impl(
-    const LoadInst *load, const AllocaInst *alloca,
-    const MemoryAccess *initial_state,
-    luisa::vector<ReachingStoreInfo> &result) const noexcept {
-    if (load == nullptr || alloca == nullptr || initial_state == nullptr) {
-        return false;
-    }
-    luisa::unordered_set<const MemoryAccess *> visited;
-    luisa::vector<const MemoryAccess *> worklist;
-    worklist.emplace_back(initial_state);
-    auto budget = static_cast<uint32_t>(
-        std::min<size_t>(std::max<size_t>(4096u, _blocks.size() * 64u), 65536u));
-    while (!worklist.empty()) {
-        if (budget-- == 0u) { return false; }
-        auto *state = worklist.back();
-        worklist.pop_back();
-        if (state == nullptr) { return false; }
-        if (!visited.emplace(state).second) { continue; }
-        switch (state->kind()) {
-            case MemoryAccessKind::LIVE_ON_ENTRY:
-                // A path reaches the load without any aliasing store: local
-                // memory is uninitialized and cannot be proven uniform.
-                return false;
-            case MemoryAccessKind::USE: {
-                auto *previous = state->defining_access();
-                if (previous == nullptr) { return false; }
-                worklist.emplace_back(previous);
-                break;
-            }
-            case MemoryAccessKind::DEF: {
-                if (state->is_clobber_all()) { return false; }
-                auto *def_inst = state->instruction();
-                if (def_inst == nullptr) { return false; }
-                auto alias = alias_analysis_query(
-                    const_cast<Instruction *>(
-                        static_cast<const Instruction *>(load)),
-                    const_cast<Instruction *>(def_inst));
-                if (alias == AliasResult::NoAlias) {
-                    auto *previous = state->defining_access();
-                    if (previous == nullptr) { return false; }
-                    worklist.emplace_back(previous);
-                    break;
-                }
-                if (!def_inst->isa<StoreInst>()) { return false; }
-                auto *store = static_cast<const StoreInst *>(def_inst);
-                if (store->value() == nullptr || store->variable() == nullptr) {
-                    return false;
-                }
-                auto *base = trace_pointer_base_value(
-                    const_cast<Value *>(store->variable()));
-                if (base != static_cast<const Value *>(alloca)) {
-                    return false;
-                }
-                ReachingStoreInfo store_info;
-                store_info.store = store;
-                if (!flatten_gep_indices(store->variable(), alloca,
-                                         store_info.indices)) {
-                    return false;
-                }
-                bool must_alias = local_pointers_must_alias(
-                    alloca, load->variable(), store->variable());
-                result.emplace_back(std::move(store_info));
-                if (!must_alias) {
-                    // A MayAlias store does not necessarily overwrite the
-                    // loaded location on every execution; earlier definitions
-                    // can still reach the load.
-                    auto *previous = state->defining_access();
-                    if (previous == nullptr) { return false; }
-                    worklist.emplace_back(previous);
-                }
-                break;
-            }
-            case MemoryAccessKind::PHI: {
-                if (state->incoming_count() == 0u) { return false; }
-                for (size_t i = 0u; i < state->incoming_count(); ++i) {
-                    auto incoming = state->incoming(i);
-                    if (incoming.access == nullptr) { return false; }
-                    worklist.emplace_back(incoming.access);
-                }
-                break;
-            }
-            default: return false;
-        }
-    }
-    return true;
-}
-
 }// namespace uniformity_analysis_detail
 
 void UniformityAnalysis::clear() noexcept {
@@ -1059,21 +1289,13 @@ void UniformityAnalysis::analyze(
     auto *definition = const_cast<Function *>(function)->definition();
     if (definition == nullptr) { return; }
 
-    luisa::vector<const BasicBlock *> filtered;
-    luisa::unordered_set<const BasicBlock *> seen;
-    filtered.reserve(blocks.size());
-    for (auto *block : blocks) {
-        if (block == nullptr || block->parent_function() != function) {
-            continue;
-        }
-        if (seen.emplace(block).second) { filtered.emplace_back(block); }
-    }
+    uniformity_analysis_detail::FunctionUniformityCache cache;
+    cache.build(function, definition, blocks, false);
 
     auto run_scope = [&](UniformityScope scope,
                          luisa::unordered_map<const Value *, bool> &map) noexcept {
         uniformity_analysis_detail::UniformityEngine engine{
-            function, definition, filtered, scope,
-            nullptr, nullptr, false};
+            cache, scope, nullptr, nullptr, false};
         engine.run();
         if (function->isa<KernelFunction>()) {
             for (auto *argument : function->arguments()) {
@@ -1107,7 +1329,7 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
     };
 
     luisa::vector<FunctionInfo> infos;
-    luisa::unordered_map<const Function *, size_t> index_of;
+    detail::DensePointerMap<const Function *, size_t> index_of;
     for (auto *raw : module->function_list()) {
         if (raw == nullptr) { continue; }
         const Function *function = raw;
@@ -1145,8 +1367,8 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
 
     auto *mutable_module = const_cast<Module *>(module);
     auto call_graph = compute_call_graph(mutable_module);
-    luisa::unordered_map<const Function *, luisa::vector<CallInst *>> call_sites;
-    luisa::unordered_map<const Function *, luisa::vector<const Function *>> callees;
+    detail::DensePointerMap<const Function *, luisa::vector<CallInst *>> call_sites;
+    detail::DensePointerMap<const Function *, luisa::vector<const Function *>> callees;
     for (auto &info : infos) {
         if (info.definition == nullptr) { continue; }
         for (auto *edge : call_graph.call_edges(info.definition)) {
@@ -1211,10 +1433,10 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
     }
 
     struct FunctionSummary {
-        luisa::unordered_map<const Argument *, bool> arg_uniform[2]{};
+        detail::DensePointerMap<const Argument *, bool> arg_uniform[2]{};
         bool return_uniform[2]{false, false};
     };
-    luisa::unordered_map<const Function *, FunctionSummary> summaries;
+    detail::DensePointerMap<const Function *, FunctionSummary> summaries;
     size_t summary_lattice_height = 0u;
     for (auto &info : infos) {
         if (!info.is_callable) { continue; }
@@ -1223,11 +1445,33 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
     }
     size_t max_iterations = summary_lattice_height + 2u;
 
+    // Structural analyses are function-local and immutable across scopes and
+    // interprocedural summary iterations; build them once. In module mode we
+    // also consult FunctionAttrsAnalysis (when calls exist) so calls to
+    // provably pure/readonly callables do not needlessly clobber uniform
+    // resource reads.
+    FunctionAttrsAnalysis function_attrs;
+    const FunctionAttrsAnalysis *function_attrs_ptr = nullptr;
+    if (module_has_any_call(module)) {
+        function_attrs.analyze(module);
+        function_attrs_ptr = &function_attrs;
+    }
+    luisa::vector<luisa::unique_ptr<uniformity_analysis_detail::FunctionUniformityCache>>
+        caches(infos.size());
+    for (size_t i = 0u; i < infos.size(); ++i) {
+        auto &info = infos[i];
+        if (info.definition == nullptr) { continue; }
+        caches[i] =
+            luisa::make_unique<uniformity_analysis_detail::FunctionUniformityCache>();
+        caches[i]->build(info.function, info.definition, info.blocks, true,
+                         function_attrs_ptr);
+    }
+
     auto run_scope = [&](size_t scope_index, UniformityScope scope,
                          luisa::unordered_map<const Value *, bool> &scope_map) noexcept {
         bool converged = false;
         for (size_t iteration = 0u; iteration < max_iterations; ++iteration) {
-            luisa::unordered_map<const Function *, bool> return_uniform_map;
+            detail::DensePointerMap<const Function *, bool> return_uniform_map;
             for (auto &entry : summaries) {
                 if (entry.second.return_uniform[scope_index]) {
                     return_uniform_map.emplace(entry.first, true);
@@ -1239,7 +1483,7 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
             for (size_t i = 0u; i < infos.size(); ++i) {
                 auto &info = infos[i];
                 if (info.definition == nullptr) { continue; }
-                const luisa::unordered_map<const Argument *, bool> *seed_map = nullptr;
+                const detail::DensePointerMap<const Argument *, bool> *seed_map = nullptr;
                 if (info.is_callable) {
                     auto iter = summaries.find(info.function);
                     if (iter != summaries.end()) {
@@ -1248,8 +1492,7 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
                 }
                 engines[i] =
                     luisa::make_unique<uniformity_analysis_detail::UniformityEngine>(
-                        info.function, info.definition, info.blocks, scope,
-                        seed_map, &return_uniform_map, true);
+                        *caches[i], scope, seed_map, &return_uniform_map, true);
                 engines[i]->run();
             }
 

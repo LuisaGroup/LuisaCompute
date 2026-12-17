@@ -6,8 +6,6 @@
 #include <limits>
 #include <numeric>
 #include <type_traits>
-#include <unordered_map>
-#include <unordered_set>
 
 #include <luisa/ast/type.h>
 #include <luisa/xir/argument.h>
@@ -20,6 +18,7 @@
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/special_register.h>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 
 namespace luisa::compute::xir {
@@ -29,8 +28,8 @@ class IntegerAlignmentAnalysis {
 
 private:
     size_t _maximum_alignment;
-    std::unordered_map<const Value *, size_t> _cache;
-    std::unordered_set<const Value *> _active;
+    detail::DensePointerMap<const Value *, size_t> _cache;
+    detail::DensePointerSet<const Value *> _active;
 
 private:
     template<typename T>

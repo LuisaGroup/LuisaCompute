@@ -25,6 +25,7 @@
 
 #include "helpers.h"
 #include "memory_ssa_internal.h"
+#include "../pointer_containers.h"
 
 namespace luisa::compute::xir {
 
@@ -263,6 +264,7 @@ void run_slot_forwarding(FunctionDefinition *def, MemCpyOptInfo &info) noexcept 
     def->traverse_basic_blocks([&](BasicBlock *block) noexcept {
         luisa::vector<PendingSlotForward> pending;
         luisa::unordered_map<AllocaInst *, StoreInst *> last_store;
+        detail::DensePointerMap<Value *, Value *> forwarded_from;
         for (auto *inst : block->instructions()) {
             if (inst->isa<StoreInst>()) {
                 auto *store = static_cast<StoreInst *>(inst);
@@ -291,7 +293,7 @@ void run_slot_forwarding(FunctionDefinition *def, MemCpyOptInfo &info) noexcept 
                 stored_value->type() != load->type()) {
                 continue;
             }
-            if (load->use_list().count_size() != 1u) { continue; }
+            if (!has_single_use(load)) { continue; }
             auto *use = load->use_list().front();
             if (use == nullptr) { continue; }
             auto *user = use->user();
@@ -302,24 +304,58 @@ void run_slot_forwarding(FunctionDefinition *def, MemCpyOptInfo &info) noexcept 
                 store_b->value() != load) {
                 continue;
             }
+            auto *resolved_value = stored_value;
+            auto resolved_ok = true;
+            for (auto hops = 0u; hops < 16u; ++hops) {
+                if (resolved_value == load) {
+                    resolved_ok = false;
+                    break;
+                }
+                auto iter_forwarded = forwarded_from.find(resolved_value);
+                if (iter_forwarded == forwarded_from.end()) { break; }
+                resolved_value = iter_forwarded->second;
+            }
+            if (!resolved_ok || resolved_value == nullptr ||
+                resolved_value == load || resolved_value->type() != load->type()) {
+                continue;
+            }
+            forwarded_from.emplace(load, resolved_value);
             pending.emplace_back(PendingSlotForward{
                 .load = load,
                 .store_a = store_a,
                 .store_b = store_b,
-                .value = stored_value,
+                .value = resolved_value,
                 .alloca = base,
             });
         }
-        for (auto &item : pending) {
+        // Phase A: update every forwarding store before erasing any load so a
+        // chained copy can never read a dangling scheduled-for-deletion value.
+        luisa::vector<bool> applied(pending.size(), false);
+        for (size_t i = 0u; i < pending.size(); ++i) {
+            auto &item = pending[i];
             if (!item.load->is_linked() || !item.store_b->is_linked()) { continue; }
-            if (item.load->use_list().count_size() != 1u ||
+            if (!has_single_use(item.load) ||
                 item.store_b->value() != item.load) {
                 continue;
             }
             item.store_b->set_value(item.value);
-            static_cast<void>(item.load->remove_self());
-            ++info.forwarded_slot_count;
-            ++info.eliminated_load_count;
+            applied[i] = true;
+        }
+        // Phase B: erase dead forwarding loads.
+        for (size_t i = 0u; i < pending.size(); ++i) {
+            if (!applied[i]) { continue; }
+            auto &item = pending[i];
+            if (item.load->is_linked() && item.load->use_list().empty()) {
+                static_cast<void>(item.load->remove_self());
+                ++info.forwarded_slot_count;
+                ++info.eliminated_load_count;
+            }
+        }
+        // Phase C: erase the original stores when no other load remains.
+        for (auto &item : pending) {
+            if (!item.store_a->is_linked() || !item.store_a->metadata_list().empty()) {
+                continue;
+            }
             auto has_other_load = false;
             for (auto &&use : item.alloca->use_list()) {
                 auto *user = use == nullptr ? nullptr : use->user();
@@ -328,8 +364,7 @@ void run_slot_forwarding(FunctionDefinition *def, MemCpyOptInfo &info) noexcept 
                     break;
                 }
             }
-            if (!has_other_load && item.store_a->is_linked() &&
-                item.store_a->metadata_list().empty()) {
+            if (!has_other_load) {
                 static_cast<void>(item.store_a->remove_self());
                 ++info.eliminated_store_count;
             }
@@ -369,8 +404,12 @@ struct AggregateFill {
     return false;
 }
 
-[[nodiscard]] bool collect_aggregate_fill(LoadInst *load, BasicBlock *block,
-                                          AggregateFill &out) noexcept {
+using InstructionPositionMap =
+    detail::DensePointerMap<const Instruction *, uint32_t>;
+
+[[nodiscard]] bool collect_aggregate_fill(
+    LoadInst *load, BasicBlock *block, AggregateFill &out,
+    const InstructionPositionMap *positions = nullptr) noexcept {
     if (load == nullptr || block == nullptr ||
         !load->metadata_list().empty()) {
         return false;
@@ -421,7 +460,7 @@ struct AggregateFill {
             return false;
         }
         if (slot_stores[static_cast<size_t>(index)] != nullptr) { return false; }
-        if (gep->use_list().count_size() != 1u) { return false; }
+        if (!has_single_use(gep)) { return false; }
         auto *gep_use = gep->use_list().front();
         auto *gep_user = gep_use == nullptr ? nullptr : gep_use->user();
         if (gep_user == nullptr || !gep_user->isa<StoreInst>()) { return false; }
@@ -434,8 +473,16 @@ struct AggregateFill {
             store->parent_block() != block) {
             return false;
         }
-        if (instruction_position(block, store) >=
-            instruction_position(block, load)) {
+        auto position_of = [&](const Instruction *target) noexcept -> size_t {
+            if (positions != nullptr) {
+                auto iter = positions->find(target);
+                return iter == positions->end() ?
+                           std::numeric_limits<size_t>::max() :
+                           static_cast<size_t>(iter->second);
+            }
+            return instruction_position(block, target);
+        };
+        if (position_of(store) >= position_of(load)) {
             return false;
         }
         slot_stores[static_cast<size_t>(index)] = store;
@@ -446,19 +493,31 @@ struct AggregateFill {
 
     // No intervening clobber may occur between the earliest field store and
     // the full-aggregate load in the same block.
+    auto position_of = [&](const Instruction *target) noexcept -> size_t {
+        if (positions != nullptr) {
+            auto iter = positions->find(target);
+            return iter == positions->end() ?
+                       std::numeric_limits<size_t>::max() :
+                       static_cast<size_t>(iter->second);
+        }
+        return instruction_position(block, target);
+    };
     size_t earliest = std::numeric_limits<size_t>::max();
     for (auto *store : stores) {
-        earliest = std::min(earliest, instruction_position(block, store));
+        earliest = std::min(earliest, position_of(store));
     }
-    auto load_position = instruction_position(block, load);
+    auto load_position = position_of(load);
     if (earliest == std::numeric_limits<size_t>::max() ||
+        load_position == std::numeric_limits<size_t>::max() ||
         load_position <= earliest) {
         return false;
     }
-    size_t position = 0u;
     for (auto *inst : block->instructions()) {
-        auto current = position++;
-        if (current <= earliest || current >= load_position) { continue; }
+        auto current = position_of(inst);
+        if (current == std::numeric_limits<size_t>::max() ||
+            current <= earliest || current >= load_position) {
+            continue;
+        }
         auto is_own_store = false;
         for (auto *store : stores) {
             if (store == inst) {
@@ -531,22 +590,33 @@ void apply_aggregate_fill(const AggregateFill &fill, MemCpyOptInfo &info) noexce
 
 void run_aggregate_fill_collapsing(FunctionDefinition *def,
                                    MemCpyOptInfo &info) noexcept {
-    for (size_t round = 0u; round < 1024u; ++round) {
-        AggregateFill fill;
-        auto found = false;
-        def->traverse_basic_blocks([&](BasicBlock *block) noexcept {
-            if (found) { return; }
+    luisa::vector<BasicBlock *> blocks;
+    def->traverse_basic_blocks([&](BasicBlock *block) noexcept {
+        if (block != nullptr) { blocks.emplace_back(block); }
+    });
+    for (auto *block : blocks) {
+        InstructionPositionMap positions;
+        uint32_t position = 0u;
+        for (auto *inst : block->instructions()) {
+            positions.emplace(inst, position++);
+        }
+        // Collapsing only mutates this block; earlier blocks were already
+        // driven to a local fixed point, so advance per block instead of
+        // restarting from the first block for every collapse.
+        for (size_t round = 0u; round < 1024u; ++round) {
+            AggregateFill fill;
+            auto found = false;
             for (auto *inst : block->instructions()) {
                 if (!inst->isa<LoadInst>()) { continue; }
                 if (collect_aggregate_fill(static_cast<LoadInst *>(inst),
-                                           block, fill)) {
+                                           block, fill, &positions)) {
                     found = true;
                     break;
                 }
             }
-        });
-        if (!found) { break; }
-        apply_aggregate_fill(fill, info);
+            if (!found) { break; }
+            apply_aggregate_fill(fill, info);
+        }
     }
 }
 

@@ -16,6 +16,7 @@
 #include <luisa/xir/passes/memory_ssa.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 #include "memory_ssa_internal.h"
 
@@ -165,7 +166,7 @@ struct MemoryReadKeyHash {
     if (root == nullptr || target == nullptr) { return false; }
     if (root == target) { return true; }
     luisa::vector<Value *> worklist;
-    luisa::unordered_map<Value *, uint8_t> visited;
+    detail::DensePointerMap<Value *, uint8_t> visited;
     worklist.emplace_back(root);
     auto budget = size_t{256u};
     while (!worklist.empty()) {
@@ -201,10 +202,12 @@ struct MemoryReadKeyHash {
     auto *mssa = use_memory_ssa && memory_ssa.is_valid() ? &memory_ssa : nullptr;
 
     luisa::vector<Instruction *> to_remove;
+    luisa::unordered_map<InstKey, Instruction *, InstKeyHash> seen;
+    luisa::unordered_map<MemoryReadKey, Instruction *, MemoryReadKeyHash> seen_memory;
 
     auto process_block = [&](BasicBlock *bb) noexcept {
-        luisa::unordered_map<InstKey, Instruction *, InstKeyHash> seen;
-        luisa::unordered_map<MemoryReadKey, Instruction *, MemoryReadKeyHash> seen_memory;
+        seen.clear();
+        seen_memory.clear();
         for (auto *inst : bb->instructions()) {
             if (can_eliminate_as_duplicate(inst, attrs)) {
                 auto key = make_key(inst);
@@ -244,7 +247,11 @@ struct MemoryReadKeyHash {
                 inst->metadata_list().empty()) {
                 auto *def_inst = clobber->instruction();
                 MemoryPartition write_partition{};
-                if (def_inst != nullptr &&
+                auto *def_block = def_inst == nullptr ? nullptr :
+                                                       def_inst->parent_block();
+                if (def_inst != nullptr && def_block != nullptr &&
+                    dom_tree.contains(def_block) && dom_tree.contains(bb) &&
+                    dom_tree.dominates(def_block, bb) &&
                     memory_ssa_is_forwardable_write(def_inst, write_partition) &&
                     write_partition == partition &&
                     alias_analysis_query(def_inst, inst) == AliasResult::MustAlias) {
@@ -322,11 +329,15 @@ EarlyCSEInfo early_cse_pass_run_on_module(Module *module, PassReport *report) no
     EarlyCSEInfo total{};
     if (module != nullptr) {
         FunctionAttrsAnalysis attrs;
-        attrs.analyze(module);
+        const FunctionAttrsAnalysis *attrs_ptr = nullptr;
+        if (module_has_any_call(module)) {
+            attrs.analyze(module);
+            attrs_ptr = &attrs;
+        }
         for (auto *f : module->function_list()) {
             if (f == nullptr || !f->is_definition()) { continue; }
             auto info = early_cse_on_definition(
-                static_cast<FunctionDefinition *>(f), &attrs);
+                static_cast<FunctionDefinition *>(f), attrs_ptr);
             total.eliminated_inst_count += info.eliminated_inst_count;
         }
     }

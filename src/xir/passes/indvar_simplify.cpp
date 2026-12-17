@@ -461,7 +461,6 @@ void replace_uses_within_region(
     Instruction *value, Value *replacement,
     const luisa::unordered_set<BasicBlock *> &region) noexcept {
     luisa::vector<Use *> uses;
-    uses.reserve(value->use_list().count_size());
     for (auto *use : value->use_list()) { uses.emplace_back(use); }
     for (auto *use : uses) {
         auto *user = use->user();

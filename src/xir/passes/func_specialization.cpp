@@ -35,16 +35,6 @@ namespace luisa::compute::xir {
 
 namespace func_specialization_detail {
 
-[[nodiscard]] static Argument *argument_at(Function *function, size_t index) noexcept {
-    if (function == nullptr) { return nullptr; }
-    size_t current = 0u;
-    for (auto *arg : function->arguments()) {
-        if (current == index) { return arg; }
-        ++current;
-    }
-    return nullptr;
-}
-
 [[nodiscard]] static bool constants_equal(const Constant *a, const Constant *b) noexcept {
     if (a == b) { return true; }
     if (a == nullptr || b == nullptr) { return false; }
@@ -249,43 +239,6 @@ struct SpecializationPattern {
     }
 };
 
-struct PatternHash {
-    [[nodiscard]] uint64_t operator()(const SpecializationPattern &pattern) const noexcept {
-        uint64_t hash = 0x9e3779b97f4a7c15ull;
-        for (auto &entry : pattern.args) {
-            auto *c = entry.second;
-            uint64_t const_hash = 0ull;
-            if (c != nullptr && c->type() != nullptr) {
-                const_hash = luisa::hash_combine({
-                    luisa::hash_value(reinterpret_cast<uint64_t>(c->type())),
-                    luisa::hash_value(static_cast<uint64_t>(c->type()->size())),
-                });
-                const auto *bytes = static_cast<const uint8_t *>(c->data());
-                const auto size = c->type()->size();
-                if (bytes != nullptr && size > 0u) {
-                    const_hash = luisa::hash_combine({
-                        const_hash,
-                        luisa::hash64(bytes, size, luisa::hash64_default_seed),
-                    });
-                }
-            }
-            hash = luisa::hash_combine({
-                hash,
-                luisa::hash_value(static_cast<uint64_t>(entry.first)),
-                const_hash,
-            });
-        }
-        return hash;
-    }
-};
-
-struct PatternEqual {
-    [[nodiscard]] bool operator()(const SpecializationPattern &a,
-                                  const SpecializationPattern &b) const noexcept {
-        return a.matches(b);
-    }
-};
-
 struct SpecializationGroup {
     SpecializationPattern pattern;
     luisa::vector<CallInst *> calls;
@@ -382,13 +335,14 @@ struct SpecializationGroup {
     CallableFunction *function,
     luisa::vector<CallInst *> &call_sites) noexcept {
     call_sites.clear();
+    auto argument_count = function->arguments().count_size();
     for (auto &&use : function->use_list()) {
         auto *user = use->user();
         if (user == nullptr || !user->isa<CallInst>()) { return false; }
         auto *call = static_cast<CallInst *>(user);
         if (call->callee() != function ||
             use != call->operand_use(CallInst::operand_index_callee) ||
-            call->argument_count() != function->arguments().count_size()) {
+            call->argument_count() != argument_count) {
             return false;
         }
         call_sites.emplace_back(call);
@@ -418,7 +372,7 @@ FuncSpecializationInfo func_specialization_pass_run_on_module(
             if (!def->isa<CallableFunction>()) { continue; }
             if (has_coroutine_ops(def)) { continue; }
             if (has_cycle_reaching_self(def, call_edges)) { continue; }
-            if (def->arguments().count_size() == 0u) { continue; }
+            if (def->arguments().empty()) { continue; }
             const auto inst_count = count_function_instructions(def);
             if (inst_count > options.max_specialized_function_insts) { continue; }
             candidates.emplace_back(static_cast<CallableFunction *>(def));
@@ -429,6 +383,11 @@ FuncSpecializationInfo func_specialization_pass_run_on_module(
             luisa::vector<CallInst *> call_sites;
             if (!validate_call_sites_and_collect(function, call_sites)) {
                 continue;
+            }
+            luisa::vector<Argument *> arguments;
+            arguments.reserve(function->arguments().count_size());
+            for (auto *arg : function->arguments()) {
+                arguments.emplace_back(arg);
             }
             // Determine profitable scalar formal value arguments.
             luisa::vector<size_t> profitable_args;
@@ -450,8 +409,11 @@ FuncSpecializationInfo func_specialization_pass_run_on_module(
             for (auto *call : call_sites) {
                 SpecializationPattern pattern;
                 for (auto arg_index : profitable_args) {
-                    if (arg_index >= call->argument_count()) { continue; }
-                    auto *formal = argument_at(function, arg_index);
+                    if (arg_index >= call->argument_count() ||
+                        arg_index >= arguments.size()) {
+                        continue;
+                    }
+                    auto *formal = arguments[arg_index];
                     auto *actual = call->argument(arg_index);
                     if (formal == nullptr || actual == nullptr ||
                         !actual->isa<Constant>()) {
@@ -503,7 +465,8 @@ FuncSpecializationInfo func_specialization_pass_run_on_module(
                 ++clone_index;
                 auto *cloned = clone_callable_function(module, function, clone_index, mapping);
                 for (auto &[arg_index, constant] : group.pattern.args) {
-                    auto *source_arg = argument_at(function, arg_index);
+                    if (arg_index >= arguments.size()) { continue; }
+                    auto *source_arg = arguments[arg_index];
                     if (source_arg == nullptr || constant == nullptr) { continue; }
                     auto iter = mapping.find(source_arg);
                     if (iter == mapping.end() || iter->second == nullptr) { continue; }

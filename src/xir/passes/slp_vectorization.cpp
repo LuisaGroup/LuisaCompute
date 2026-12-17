@@ -18,6 +18,7 @@
 #include <luisa/xir/passes/integer_alignment.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 
+#include "../pointer_containers.h"
 #include "helpers.h"
 #include "transform_cost.h"
 
@@ -225,7 +226,7 @@ namespace detail {
     if (stores.size() < 2u || stores.size() > 4u) { return false; }
     roots.clear();
     roots.reserve(stores.size());
-    luisa::unordered_set<Instruction *> unique_roots;
+    detail::DensePointerSet<Instruction *> unique_roots;
     for (auto *store : stores) {
         auto *value = store->value();
         if (value == nullptr || !value->isa<Instruction>()) { return false; }
@@ -344,8 +345,17 @@ namespace slp_upgrade_detail {
 
 static void clone_metadata_onto(const Instruction *from, Instruction *to) noexcept {
     if (from == nullptr || to == nullptr) { return; }
+    auto has_tag = [&](DerivedMetadataTag tag) noexcept {
+        for (auto *existing : to->metadata_list()) {
+            if (existing != nullptr &&
+                existing->derived_metadata_tag() == tag) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (auto *md : from->metadata_list()) {
-        if (md != nullptr) {
+        if (md != nullptr && !has_tag(md->derived_metadata_tag())) {
             to->metadata_list().push_front(md->clone());
         }
     }
@@ -554,8 +564,8 @@ struct PassContext {
 struct BlockSnapshot {
     BasicBlock *block{nullptr};
     luisa::vector<Instruction *> instructions;
-    luisa::unordered_map<const Instruction *, uint32_t> position;
-    luisa::unordered_map<const Instruction *, uint32_t> segment;
+    detail::DensePointerMap<const Instruction *, uint32_t> position;
+    detail::DensePointerMap<const Instruction *, uint32_t> segment;
 };
 
 [[nodiscard]] static BlockSnapshot snapshot_block(BasicBlock *block) noexcept {
@@ -1090,9 +1100,9 @@ struct MaterializeState {
 
 struct CandidateSet {
     luisa::vector<Instruction *> list;
-    luisa::unordered_set<Instruction *> set;
-    luisa::unordered_set<Instruction *> always_erase;
-    luisa::unordered_set<Instruction *> ignore_use_users;
+    detail::DensePointerSet<Instruction *> set;
+    detail::DensePointerSet<Instruction *> always_erase;
+    detail::DensePointerSet<Instruction *> ignore_use_users;
 
     void add(Instruction *inst) noexcept {
         if (inst == nullptr) { return; }
@@ -1200,7 +1210,7 @@ static void finalize_candidate_set(CandidateSet &candidates) noexcept {
 
 static void erase_candidates(
     PassContext &ctx, const CandidateSet &candidates,
-    const luisa::unordered_set<Instruction *> &metadata_safe) noexcept {
+    const detail::DensePointerSet<Instruction *> &metadata_safe) noexcept {
     bool progress = true;
     while (progress) {
         progress = false;
@@ -1339,10 +1349,15 @@ struct WriteOffset {
 static void vectorize_resource_write_run(
     PassContext &ctx, const BlockSnapshot &snapshot,
     const luisa::vector<ResourceWriteInst *> &run,
-    uint32_t vf, AlignmentAnalysis &alignment) noexcept {
+    uint32_t vf, AlignmentAnalysis &alignment,
+    bool &alignment_dirty) noexcept {
     if (run.size() < vf) { return; }
     auto *module = ctx.module;
     for (size_t start = 0u; start + vf <= run.size();) {
+        if (alignment_dirty) {
+            alignment.analyze(ctx.def, 64u);
+            alignment_dirty = false;
+        }
         luisa::vector<ResourceWriteInst *> writes;
         writes.reserve(vf);
         for (uint32_t lane = 0u; lane < vf; ++lane) {
@@ -1439,13 +1454,13 @@ static void vectorize_resource_write_run(
             auto old_total = saved + vf * ctx.cost.scalar_memory_cost(elem_type);
             auto new_total = tree_cost.new_cost +
                              ctx.cost.vector_memory_cost(elem_type, vf);
-            if (new_total >= old_total ||
-                tree_cost.extra_slots >
-                    ctx.options.target_policy.max_live_reg_increase_32b) {
-                ctx.info.rejected_candidate_count++;
-                start += vf;
-                continue;
-            }
+          if (new_total >= old_total ||
+              tree_cost.extra_slots >
+                  ctx.options.target_policy.max_live_reg_increase_32b) {
+              ctx.info.rejected_candidate_count++;
+              start += vf;
+              continue;
+          }
             // Materialize the vector value and single vector resource write at
             // the last write's position so every lane's operands dominate it.
             XIRBuilder builder;
@@ -1476,11 +1491,13 @@ static void vectorize_resource_write_run(
                     ctx.removed_storage.emplace_back(std::move(removed));
                 }
             }
-            luisa::unordered_set<Instruction *> metadata_safe;
+            detail::DensePointerSet<Instruction *> metadata_safe;
             erase_candidates(ctx, candidates, metadata_safe);
             ctx.info.vectorized_tree_count++;
             ctx.info.vectorized_inst_count += materialize.created_count;
-            alignment.analyze(ctx.def, 64u);
+            // Defer the alignment rebuild until another candidate actually
+            // needs it (avoids O(B * mutations) full-function analyses).
+            alignment_dirty = true;
             start += vf;
         }
     }
@@ -1488,12 +1505,13 @@ static void vectorize_resource_write_run(
 
 static void vectorize_resource_write_seeds(
     PassContext &ctx) noexcept {
+    AlignmentAnalysis alignment;
+    bool alignment_ready = false;
+    bool alignment_dirty = false;
     for (auto *block : ctx.def->basic_blocks()) {
         for (;;) {
             // Re-snapshot after each mutation to keep positions accurate.
             auto snapshot = snapshot_block(block);
-            AlignmentAnalysis alignment;
-            alignment.analyze(ctx.def, 64u);
             luisa::vector<ResourceWriteInst *> run;
             ResourceWriteOp run_op{ResourceWriteOp::BUFFER_WRITE};
             const Type *run_type = nullptr;
@@ -1507,9 +1525,15 @@ static void vectorize_resource_write_seeds(
                     }
                     if (vf == 3u) { vf = 2u; }
                     if (vf == 2u || vf == 4u) {
+                        if (!alignment_ready || alignment_dirty) {
+                            alignment.analyze(ctx.def, 64u);
+                            alignment_ready = true;
+                            alignment_dirty = false;
+                        }
                         auto before_tree = ctx.info.vectorized_tree_count;
                         vectorize_resource_write_run(
-                            ctx, snapshot, run, vf, alignment);
+                            ctx, snapshot, run, vf, alignment,
+                            alignment_dirty);
                         changed_in_block =
                             changed_in_block ||
                             ctx.info.vectorized_tree_count != before_tree;
@@ -1523,15 +1547,21 @@ static void vectorize_resource_write_seeds(
                 if (inst->isa<ResourceWriteInst>()) {
                     write = static_cast<ResourceWriteInst *>(inst);
                 }
-                if (write != nullptr &&
-                    (write->op() == ResourceWriteOp::BYTE_BUFFER_WRITE ||
-                     write->op() == ResourceWriteOp::DEVICE_ADDRESS_WRITE) &&
-                    write->metadata_list().empty() &&
-                    !get_memory_info(write).is_volatile &&
-                    write->operand_count() == 3u) {
-                    auto *value = write->operand(2u);
-                    auto *type = value == nullptr ? nullptr : value->type();
-                    if (type != nullptr && is_numeric_scalar_type(type)) {
+                  if (write != nullptr &&
+                      (write->op() == ResourceWriteOp::BYTE_BUFFER_WRITE ||
+                       write->op() == ResourceWriteOp::DEVICE_ADDRESS_WRITE) &&
+                      write->metadata_list().empty() &&
+                      !get_memory_info(write).is_volatile) {
+                    auto expected_ops =
+                        write->op() == ResourceWriteOp::DEVICE_ADDRESS_WRITE ?
+                            2u : 3u;
+                    if (write->operand_count() != expected_ops) {
+                        flush();
+                        continue;
+                    }
+                      auto *value = top_level_lane_value(write);
+                      auto *type = value == nullptr ? nullptr : value->type();
+                      if (type != nullptr && is_numeric_scalar_type(type)) {
                         if (!run.empty() &&
                             (write->op() != run_op || type != run_type)) {
                             flush();
@@ -1714,7 +1744,7 @@ static void vectorize_aggregate_seeds(
         if (vector_value == nullptr || vector_value->type() != root_type) {
             continue;
         }
-        luisa::unordered_set<Instruction *> metadata_safe;
+        detail::DensePointerSet<Instruction *> metadata_safe;
         metadata_safe.emplace(root);
         if (!root->metadata_list().empty()) {
             if (!vector_value->isa<Instruction>()) { continue; }
@@ -1920,7 +1950,7 @@ struct DotMatch {
 
 static void record_reduction_nodes(
     const ReductionTree &tree, ArithmeticInst *root,
-    luisa::unordered_set<Instruction *> &excluded) noexcept {
+    detail::DensePointerSet<Instruction *> &excluded) noexcept {
     excluded.emplace(root);
     for (auto *inst : tree.internal_nodes) { excluded.emplace(inst); }
     for (auto *leaf : tree.leaves) {
@@ -1932,7 +1962,7 @@ static void record_reduction_nodes(
 
 static void vectorize_reduction_seeds(
     PassContext &ctx, const BlockSnapshot &snapshot,
-    luisa::unordered_set<Instruction *> &excluded) noexcept {
+    detail::DensePointerSet<Instruction *> &excluded) noexcept {
     for (auto *inst : snapshot.instructions) {
         if (!inst->is_linked() || inst->parent_block() != snapshot.block) {
             continue;
@@ -2007,7 +2037,7 @@ static void vectorize_reduction_seeds(
                 builder.set_insertion_point(root);
                 auto *dot_inst = builder.call(
                     type, ArithmeticOp::DOT, {dot.lhs, dot.rhs});
-                luisa::unordered_set<Instruction *> metadata_safe;
+                detail::DensePointerSet<Instruction *> metadata_safe;
                 metadata_safe.emplace(root);
                 if (!root->metadata_list().empty()) {
                     clone_metadata_onto(root, dot_inst);
@@ -2075,7 +2105,7 @@ static void vectorize_reduction_seeds(
         }
         auto *reduce_inst = builder.call(
             type, reduce_op, {vector_value});
-        luisa::unordered_set<Instruction *> metadata_safe;
+        detail::DensePointerSet<Instruction *> metadata_safe;
         metadata_safe.emplace(root);
         if (!root->metadata_list().empty()) {
             clone_metadata_onto(root, reduce_inst);
@@ -2146,7 +2176,7 @@ struct AluChunkContext {
 
 [[nodiscard]] static bool packed_alu_candidate_eligible(
     Instruction *inst, BasicBlock *block,
-    const luisa::unordered_set<Instruction *> &excluded,
+    const detail::DensePointerSet<Instruction *> &excluded,
     const SLPVectorizationOptions &options) noexcept {
     if (inst == nullptr || !inst->is_linked() ||
         inst->parent_block() != block ||
@@ -2175,7 +2205,7 @@ struct AluChunkContext {
 static void try_vectorize_packed_alu_chunk(
     PassContext &ctx, const BlockSnapshot &snapshot,
     const luisa::vector<Instruction *> &roots,
-    const luisa::unordered_set<Instruction *> &excluded) noexcept {
+    const detail::DensePointerSet<Instruction *> &excluded) noexcept {
     if (roots.size() < 2u) { return; }
     auto lanes = static_cast<uint32_t>(roots.size());
     auto *first = roots.front();
@@ -2300,7 +2330,7 @@ static void try_vectorize_packed_alu_chunk(
     if (vector_value == nullptr || vector_value->type() != vec_type) {
         return;
     }
-    luisa::unordered_set<Instruction *> metadata_safe;
+    detail::DensePointerSet<Instruction *> metadata_safe;
     for (uint32_t lane = 0u; lane < lanes; ++lane) {
         uint32_t lane_index = lane;
         auto *index = ctx.module->create_constant(
@@ -2321,7 +2351,7 @@ static void try_vectorize_packed_alu_chunk(
 
 static void vectorize_packed_alu_seeds(
     PassContext &ctx, const BlockSnapshot &snapshot,
-    const luisa::unordered_set<Instruction *> &excluded) noexcept {
+    const detail::DensePointerSet<Instruction *> &excluded) noexcept {
     size_t index = 0u;
     while (index < snapshot.instructions.size()) {
         auto *first = snapshot.instructions[index];
@@ -2378,7 +2408,7 @@ namespace slp = slp_upgrade_detail;
     if (stores.empty() || stores.front() == nullptr) { return true; }
     auto *block = stores.front()->parent_block();
     if (block == nullptr) { return true; }
-    luisa::unordered_map<const Instruction *, uint32_t> segment;
+    detail::DensePointerMap<const Instruction *, uint32_t> segment;
     uint32_t current = 0u;
     for (auto *inst : block->instructions()) {
         segment.emplace(inst, current);
@@ -2422,7 +2452,7 @@ SLPVectorizationInfo slp_vectorization_pass_run_on_function(
             detail::slp::vectorize_aggregate_seeds(ctx, snapshot);
         }
     }
-    luisa::unordered_set<Instruction *> excluded_from_packed;
+    detail::DensePointerSet<Instruction *> excluded_from_packed;
     if (options.enable_reduction_seeds) {
         for (auto *block : def->basic_blocks()) {
             auto snapshot = detail::slp::snapshot_block(block);

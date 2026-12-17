@@ -4,6 +4,7 @@
 #include <luisa/xir/passes/memory_ssa.h>
 #include <luisa/xir/passes/scalar_evolution.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/stl/optional.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/constant.h>
 #include <luisa/xir/function.h>
@@ -586,10 +587,20 @@ namespace {
         return false;                                                \
     } while (false)
 
+struct LoopVectorizationSCEVCache {
+    luisa::optional<SCEVAnalysis> analysis;
+    bool invalid{false};
+    void reset() noexcept {
+        analysis = luisa::nullopt;
+        invalid = false;
+    }
+};
+
 [[nodiscard]] bool try_vectorize_loop(
     FunctionDefinition *def, const NaturalLoop &loop,
     const LoopVectorizationOptions &options,
-    LoopVectorizationInfo &info, MemorySSA *mssa) noexcept {
+    LoopVectorizationInfo &info, MemorySSA *mssa,
+    LoopVectorizationSCEVCache &scev_cache) noexcept {
     if (loop.preheader == nullptr || loop.latches.size() != 1u ||
         loop.exit_blocks.size() != 1u) {
         LUISA_VEC_REJECT("missing preheader/single latch/single exit");
@@ -635,12 +646,16 @@ namespace {
         if (!options.enable_symbolic_trip_count) {
             LUISA_VEC_REJECT("symbolic trip count disabled");
         }
-        SCEVAnalysis scev;
-        auto scev_info = scev.analyze(def);
-        if (scev_info.invalid_function_count != 0u) {
+        if (!scev_cache.analysis.has_value()) {
+            SCEVAnalysis scev;
+            auto scev_info = scev.analyze(def);
+            scev_cache.invalid = scev_info.invalid_function_count != 0u;
+            scev_cache.analysis.emplace(std::move(scev));
+        }
+        if (scev_cache.invalid) {
             LUISA_VEC_REJECT("scev analysis failed");
         }
-        auto trip = scev.get_trip_count(loop.header);
+        auto trip = scev_cache.analysis->get_trip_count(loop.header);
         if (!trip.is_known || trip.is_constant ||
             trip.symbolic_count == nullptr) {
             LUISA_VEC_REJECT("unknown trip count");
@@ -1506,10 +1521,12 @@ static void loop_vectorization_run(
             "IR was left unchanged.");
         return;
     }
+    if (!function_may_have_loops(def)) { return; }
     // Vectorization can create a peeled remainder CFG and rewrites loop
     // recurrences. Never carry NaturalLoop/DominatorTree/MemorySSA facts
     // across a successful mutation: rediscover before considering another
     // loop.
+    LoopVectorizationSCEVCache scev_cache;
     for (;;) {
         auto dom_tree = compute_dom_tree(def);
         auto loops = discover_natural_loops(def, dom_tree);
@@ -1517,12 +1534,15 @@ static void loop_vectorization_run(
         mssa.build(def, dom_tree);
         auto vectorized = false;
         for (auto &loop : loops) {
-            if (try_vectorize_loop(def, loop, options, info, &mssa)) {
+            if (try_vectorize_loop(def, loop, options, info, &mssa,
+                                   scev_cache)) {
                 vectorized = true;
                 break;
             }
         }
         if (!vectorized) { break; }
+        // Structural and SCEV facts may be stale after a rewrite.
+        scev_cache.reset();
     }
 }
 

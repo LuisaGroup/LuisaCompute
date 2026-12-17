@@ -2,6 +2,7 @@
 
 #include <luisa/ast/type.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/stl/optional.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/xir/argument.h>
 #include <luisa/xir/basic_block.h>
@@ -485,12 +486,22 @@ struct CandidateRead {
     Value *index{nullptr};
 };
 
+struct LoopVersioningLICMCache {
+    luisa::optional<SCEVAnalysis> scev;
+    luisa::optional<UniformityAnalysis> uniformity;
+    void reset() noexcept {
+        scev = luisa::nullopt;
+        uniformity = luisa::nullopt;
+    }
+};
+
 [[nodiscard]] bool try_version_loop(
     FunctionDefinition *definition, const NaturalLoop &loop,
     const luisa::vector<NaturalLoop> &all_loops,
     const DomTree &dom_tree,
     LoopVersioningLICMOptions options,
-    LoopVersioningLICMInfo &info) noexcept {
+    LoopVersioningLICMInfo &info,
+    LoopVersioningLICMCache &cache) noexcept {
     // Innermost canonical counted loop only.
     for (auto &&other : all_loops) {
         if (other.header != loop.header &&
@@ -513,9 +524,12 @@ struct CandidateRead {
     if (loop_inst_count > options.max_versioned_body_insts) {
         return false;
     }
-    SCEVAnalysis scev;
-    scev.analyze(definition);
-    if (!scev.is_current()) { return false; }
+    if (!cache.scev.has_value()) {
+        cache.scev.emplace();
+        static_cast<void>(cache.scev->analyze(definition));
+    }
+    if (!cache.scev->is_current()) { return false; }
+    auto &scev = *cache.scev;
     auto *induction = shape.induction_phi;
     auto *induction_type = induction->type();
     const SCEV *induction_scev = scev.get(
@@ -648,8 +662,11 @@ struct CandidateRead {
     // Convergence guard: requires all versioning inputs to be uniform at the
     // loop's required scope.
     if (requirement != ConvergenceRequirement::NONE) {
-        UniformityAnalysis uniformity;
-        uniformity.analyze(definition);
+        if (!cache.uniformity.has_value()) {
+            cache.uniformity.emplace();
+            cache.uniformity->analyze(definition);
+        }
+        auto &uniformity = *cache.uniformity;
         auto scope = requirement == ConvergenceRequirement::WORKGROUP ?
                          UniformityScope::WORKGROUP :
                          UniformityScope::SUBGROUP;
@@ -673,6 +690,41 @@ struct CandidateRead {
         }
     }
 
+    // Order loop blocks so that dominating blocks are cloned first using a DFS
+    // preorder from the header that skips back edges into the header. Phis are
+    // always cloned in a separate first pass, so sibling blocks never have
+    // direct non-phi SSA dependencies on each other. This validation must run
+    // before any IR mutation (creating version_preheader or hoisted reads).
+    luisa::vector<BasicBlock *> ordered_blocks;
+    {
+        luisa::vector<BasicBlock *> worklist;
+        luisa::unordered_map<BasicBlock *, bool> visited;
+        worklist.emplace_back(shape.header);
+        visited.emplace(shape.header, true);
+        while (!worklist.empty()) {
+            auto *block = worklist.back();
+            worklist.pop_back();
+            ordered_blocks.emplace_back(block);
+            luisa::vector<BasicBlock *> successors;
+            block->traverse_successors(false, [&](BasicBlock *succ) noexcept {
+                if (succ != nullptr && succ != shape.header &&
+                    loop_contains_block(loop, succ) &&
+                    visited.find(succ) == visited.end()) {
+                    successors.emplace_back(succ);
+                }
+            });
+            for (auto it = successors.rbegin(); it != successors.rend(); ++it) {
+                auto *succ = *it;
+                if (visited.emplace(succ, true).second) {
+                    worklist.emplace_back(succ);
+                }
+            }
+        }
+        if (ordered_blocks.size() != loop_blocks.size()) {
+            return false;
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Mutation
     // -----------------------------------------------------------------------
@@ -692,41 +744,6 @@ struct CandidateRead {
         LUISA_ASSERT(hoisted != nullptr,
                      "Loop versioning failed to hoist a resource read.");
         hoisted_reads.emplace(candidate.read, hoisted);
-        info.hoisted_load_count++;
-    }
-
-    // Order loop blocks so that dominating blocks are cloned first using a DFS
-    // preorder from the header that skips back edges into the header. Phis are
-    // always cloned in a separate first pass, so sibling blocks never have
-    // direct non-phi SSA dependencies on each other.
-    luisa::vector<BasicBlock *> ordered_blocks;
-    {
-        luisa::vector<BasicBlock *> worklist;
-        luisa::unordered_map<BasicBlock *, bool> visited;
-        worklist.emplace_back(header);
-        visited.emplace(header, true);
-        while (!worklist.empty()) {
-            auto *block = worklist.back();
-            worklist.pop_back();
-            ordered_blocks.emplace_back(block);
-            luisa::vector<BasicBlock *> successors;
-            block->traverse_successors(false, [&](BasicBlock *succ) noexcept {
-                if (succ != nullptr && succ != header &&
-                    loop_contains_block(loop, succ) &&
-                  visited.find(succ) == visited.end()) {
-                    successors.emplace_back(succ);
-                }
-            });
-            for (auto it = successors.rbegin(); it != successors.rend(); ++it) {
-                auto *succ = *it;
-                if (visited.emplace(succ, true).second) {
-                    worklist.emplace_back(succ);
-                }
-            }
-        }
-        if (ordered_blocks.size() != loop_blocks.size()) {
-            return false;
-        }
     }
 
     VersioningCloneResolver resolver;
@@ -887,6 +904,7 @@ struct CandidateRead {
     builder.set_insertion_point(preheader);
     static_cast<void>(builder.cond_br(use_versioned,
                                       version_preheader, header));
+    info.hoisted_load_count += candidates.size();
     info.versioned_loop_count++;
     return true;
 }
@@ -912,6 +930,8 @@ void run_on_definition(
             "left unchanged.");
         return;
     }
+    if (!function_may_have_loops(definition)) { return; }
+    LoopVersioningLICMCache cache;
     luisa::vector<BasicBlock *> attempted_headers;
     auto was_attempted = [&](BasicBlock *header) noexcept {
         for (auto *candidate : attempted_headers) {
@@ -931,12 +951,13 @@ void run_on_definition(
             }
             attempted_headers.emplace_back(loop.header);
             if (try_version_loop(definition, loop, loops, dom_tree,
-                                 options, info)) {
+                                 options, info, cache)) {
                 transformed = true;
                 break;
             }
         }
         if (!transformed) { break; }
+        cache.reset();
     }
 }
 
