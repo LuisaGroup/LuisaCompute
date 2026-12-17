@@ -140,6 +140,49 @@ public:
         return ExternalDevice{_device.Get(), _adapter.Get(), _factory.Get()};
     }
 };
+
+// Pre-flight check before constructing the Luisa DX device: this executable
+// exports D3D12SDKVersion = 722u for Agility Preview DXR 2.0, so hosts without
+// a matching redistributable (D3D12_ERROR_INVALID_REDIST / 0x887e0003) or
+// without a usable D3D12 adapter fail inside D3D12CreateDevice before
+// Device::query("dx_cluster_acceleration_structure") can be reached. Passing
+// ppDevice = nullptr queries creation viability without instantiating a device
+// or disturbing process-global D3D12EnableExperimentalFeatures state.
+[[nodiscard]] bool probe_dx_device_available(bool use_warp, HRESULT &last_hr) noexcept {
+    Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+    last_hr = CreateDXGIFactory2(0, IID_PPV_ARGS(factory.GetAddressOf()));
+    if (FAILED(last_hr)) { return false; }
+    auto can_create_on = [&](IDXGIAdapter1 *adapter) noexcept -> bool {
+        last_hr = D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_1,
+                                    __uuidof(ID3D12Device), nullptr);
+        return SUCCEEDED(last_hr);
+    };
+    if (use_warp) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> warp_adapter;
+        last_hr = factory->EnumWarpAdapter(IID_PPV_ARGS(warp_adapter.GetAddressOf()));
+        if (FAILED(last_hr)) { return false; }
+        return can_create_on(warp_adapter.Get());
+    }
+    auto found_hardware_adapter = false;
+    for (UINT i = 0u;; ++i) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        auto enum_hr = factory->EnumAdapters1(i, adapter.GetAddressOf());
+        if (enum_hr == DXGI_ERROR_NOT_FOUND) { break; }
+        if (FAILED(enum_hr)) {
+            last_hr = enum_hr;
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(adapter->GetDesc1(&desc)) ||
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+            continue;
+        }
+        found_hardware_adapter = true;
+        if (can_create_on(adapter.Get())) { return true; }
+    }
+    if (!found_hardware_adapter) { last_hr = DXGI_ERROR_NOT_FOUND; }
+    return false;
+}
 #endif
 
 //--------------------------------------------------------------- geometry ---
@@ -806,6 +849,14 @@ struct test_outcome {
         LUISA_WARNING(
             "[test_rtx_cluster] the cluster BLAS was never built, so there is no "
             "cluster to read an ID from; skipping the cluster-identity section.");
+    } else if (device.query("vk_ray_query_cluster_id") != "1") {
+        LUISA_WARNING(
+            "[test_rtx_cluster] Vulkan shader-visible cluster ID "
+            "(OpRayQueryGetIntersectionClusterIdNV) is unavailable on this build "
+            "or configuration (requires the HLSL-to-SPIR-V compatibility route "
+            "without LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV). Skipping the "
+            "cluster-identity section; the cluster geometry was still validated "
+            "by the sections above.");
     } else {
         // The probe kernel. `proceed()` publishes a candidate only for geometry the
         // instance does not declare opaque, so one kernel serves both runs: an opaque
@@ -964,6 +1015,15 @@ int main(int argc, char *argv[]) {
         auto use_warp = false;
         for (auto i = 2; i < argc; ++i) {
             use_warp |= luisa::string_view{argv[i]} == "--warp";
+        }
+        HRESULT probe_hr = S_OK;
+        if (!test_rtx_cluster_detail::probe_dx_device_available(use_warp, probe_hr)) {
+            LUISA_WARNING(
+                "SKIPPED: [test_rtx_cluster] cannot create a D3D12 device with "
+                "Agility SDK {} (hr=0x{:08x}); exiting with {} so CI records a skip "
+                "rather than a failure.",
+                D3D12SDKVersion, static_cast<uint32_t>(probe_hr), skip_exit_code);
+            return skip_exit_code;
         }
         config.extension = luisa::make_unique<test_rtx_cluster_detail::ClusterDxConfig>(use_warp);
     }
