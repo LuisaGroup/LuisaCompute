@@ -59,10 +59,13 @@ TargetArchProfile profile_from_pci_vendor_device(
 }
 
 CostTableWeights cost_table_for_profile(TargetArchProfile profile) noexcept {
+    // Every profile starts from the calibrated GenericGPU baseline and
+    // returns explicitly: no case can fall through into another profile's
+    // overrides.
     CostTableWeights w{};
     switch (profile) {
         case TargetArchProfile::GenericGPU:
-            break;
+            return w;
         case TargetArchProfile::NvidiaAda:
             w.fp64_simple = 32.0;
             w.fp64_fma = 32.0;
@@ -70,27 +73,27 @@ CostTableWeights cost_table_for_profile(TargetArchProfile profile) noexcept {
             w.sfu_fp32 = 4.0;
             w.packed_dot = 1.0;
             w.uniform_discount = 0.75;
-            break;
+            return w;
         case TargetArchProfile::NvidiaBlackwell:
             w.fp16_simple = 0.5;
             w.fp16_fma = 0.25;
             w.packed_dot = 0.5;
             w.int32_mul = 1.0;
             w.uniform_discount = 0.75;
-            break;
+            return w;
         case TargetArchProfile::AmdRdna3:
             w.int32_mul = 4.0;
             w.sfu_fp32 = 4.0;
             w.fp16_simple = 0.5;
             w.fp16_fma = 0.5;
             w.uniform_discount = 0.5;
-            break;
+            return w;
         case TargetArchProfile::IntelXe:
             w.int32_mul = 2.0;
             w.sfu_fp32 = 4.0;
             w.packed_dot = 1.0;
             w.uniform_discount = 0.85;
-            break;
+            return w;
     }
     return w;
 }
@@ -221,6 +224,7 @@ void finalize_stage_cost_model(StageCostReport &stage,
                m.dynamic_shared_stores * weights.mem_shared_store +
                m.dynamic_local_alloca_loads * weights.mem_local_load +
                m.dynamic_local_alloca_stores * weights.mem_local_store +
+               m.dynamic_uniform_loads * weights.mem_uniform_load +
                m.dynamic_texture_ops * weights.mem_texture +
                m.dynamic_atomic_ops * weights.mem_atomic +
                m.dynamic_ray_query_ops * weights.mem_ray_query;

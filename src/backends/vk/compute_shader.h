@@ -26,6 +26,9 @@ using namespace luisa;
 using namespace luisa::compute;
 class ComputeShader : public Shader {
     PipelineRef *_pipeline_ref{};
+    // Optional indirect-dispatch-capable SPIR-V variant pipeline, created on the
+    // same pipeline layout. Used only when the launch is an indirect dispatch.
+    PipelineRef *_indirect_pipeline_ref{};
     uint3 _block_size;
     VkPipelineCreateFlags _pipeline_create_flags{};
     luisa::optional<uint8_t> _required_subgroup_size;
@@ -45,7 +48,18 @@ public:
                (static_cast<uint64_t>(required_subgroup_size.value_or(0u)) << 32u);
     }
     auto pipeline() const { return _pipeline_ref ? _pipeline_ref->pipeline : VK_NULL_HANDLE; }
+    auto pipeline(bool indirect) const noexcept {
+        return indirect && _indirect_pipeline_ref != nullptr ?
+                   _indirect_pipeline_ref->pipeline :
+                   pipeline();
+    }
     PipelineRef *pipeline_ref() const noexcept override { return _pipeline_ref; }
+    PipelineRef *pipeline_ref(bool indirect) const noexcept {
+        return indirect && _indirect_pipeline_ref != nullptr ?
+                   _indirect_pipeline_ref :
+                   _pipeline_ref;
+    }
+    bool has_indirect_pipeline() const noexcept { return _indirect_pipeline_ref != nullptr; }
     [[nodiscard]] uint64_t pipeline_cache_identity() const noexcept override {
         return static_cast<uint64_t>(_pipeline_create_flags) |
                (static_cast<uint64_t>(_required_subgroup_size.value_or(0u)) << 32u);
@@ -78,7 +92,10 @@ public:
         // Cost-model Tier-2: request executable statistics capture for this
         // pipeline only (never part of cache identity).
         bool capture_pipeline_stats = false,
-        vstd::string_view label = {});
+        vstd::string_view label = {},
+        // Optional indirect-dispatch-capable module variant; when empty the
+        // primary module serves both launches.
+        vstd::span<uint const> indirect_spv_code = {});
     ~ComputeShader();
 #ifndef LC_NO_HLSL_BUILTIN
     // Legacy HLSL-to-SPIR-V compile route (compatibility builds only).

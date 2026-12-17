@@ -554,29 +554,41 @@ void SpirvCodegenEntry::_set_dispatch_metadata(spv::Id packed) noexcept {
             _dispatch_metadata.packed == spv::NoResult,
         "SPIR-V dispatch metadata was initialized more than once in one function.");
     auto uint_type = _builder.makeUintType(32u);
-    auto uint3_type = _builder.makeVectorType(uint_type, 3u);
     _dispatch_metadata.packed = packed;
-    auto x = _builder.createCompositeExtract(packed, uint_type, 0u);
-    auto y = _builder.createCompositeExtract(packed, uint_type, 1u);
-    auto z = _builder.createCompositeExtract(packed, uint_type, 2u);
-    _dispatch_metadata.dispatch_size =
-        _builder.createCompositeConstruct(uint3_type, {x, y, z});
-    _dispatch_metadata.kernel_id =
-        _builder.createCompositeExtract(packed, uint_type, 3u);
+    _dispatch_metadata.dispatch_x =
+        _builder.createCompositeExtract(packed, uint_type, 0u);
+    _dispatch_metadata.dispatch_y =
+        _builder.createCompositeExtract(packed, uint_type, 1u);
+    _dispatch_metadata.dispatch_z =
+        _builder.createCompositeExtract(packed, uint_type, 2u);
 }
 
 spv::Block *SpirvCodegenEntry::_emit_dispatch_metadata_prologue(
     spv::Function *function) noexcept {
-    LUISA_ASSERT(_allow_indirect_dispatch &&
-                     _indirect_dispatch_buffer_id != spv::NoResult &&
-                     function != nullptr &&
+    LUISA_ASSERT(function != nullptr &&
                      _builder.getBuildPoint() != nullptr &&
-                     _dispatch_metadata.packed == spv::NoResult,
+                     _dispatch_metadata.packed == spv::NoResult &&
+                     !_property_ids.empty() &&
+                     _property_ids[0] != spv::NoResult,
+                 "SPIR-V dispatch metadata prologue requires the push-constant "
+                 "binding and an empty metadata state.");
+    auto push_const = _property_ids[0];
+    if (!_allow_indirect_dispatch) {
+        // Direct-dispatch specialization: the virtual dispatch size is always
+        // the host-written push-constant payload. No indirect control load,
+        // branch, or indirect-dispatch storage access is emitted.
+        auto packed_ptr = _create_access_chain(
+            spv::StorageClass::PushConstant, push_const,
+            {_builder.makeUintConstant(0u)});
+        auto packed = _builder.createLoad(packed_ptr, spv::NoPrecision);
+        _set_dispatch_metadata(packed);
+        return _builder.getBuildPoint();
+    }
+    LUISA_ASSERT(_indirect_dispatch_buffer_id != spv::NoResult,
                  "SPIR-V indirect-dispatch metadata binding was not emitted.");
     auto uint_type = _builder.makeUintType(32u);
     auto uint4_type = _builder.makeVectorType(uint_type, 4u);
     auto bool_type = _builder.makeBoolType();
-    auto push_const = _property_ids[0];
     auto control_ptr = _create_access_chain(
         spv::StorageClass::PushConstant, push_const,
         {_builder.makeUintConstant(1u)});
@@ -679,13 +691,26 @@ spv::Id SpirvCodegenEntry::_emit_value(const xir::Value *value) noexcept {
                 // These IDs are materialized in the function prologue (or
                 // from a callable's hidden uint4 parameter), so they dominate
                 // every XIR use without creating memory access or CFG here.
+                // The uint3 dispatch size and kernel id are only materialized
+                // at the use site; a kernel that never queries them pays
+                // nothing beyond the three uint32 components used by the
+                // bounds check.
                 LUISA_ASSERT(
                     _dispatch_metadata.packed != spv::NoResult,
                     "SPIR-V dispatch metadata was requested outside a kernel "
                     "prologue or a callable with a hidden metadata parameter.");
-                id = tag == xir::DerivedSpecialRegisterTag::KERNEL_ID ?
-                         _dispatch_metadata.kernel_id :
-                         _dispatch_metadata.dispatch_size;
+                auto uint_type = _builder.makeUintType(32u);
+                if (tag == xir::DerivedSpecialRegisterTag::KERNEL_ID) {
+                    id = _builder.createCompositeExtract(
+                        _dispatch_metadata.packed, uint_type, 3u);
+                } else {
+                    auto uint3_type = _builder.makeVectorType(uint_type, 3u);
+                    id = _builder.createCompositeConstruct(
+                        uint3_type,
+                        {_dispatch_metadata.dispatch_x,
+                         _dispatch_metadata.dispatch_y,
+                         _dispatch_metadata.dispatch_z});
+                }
                 break;
             }
             if (tag == xir::DerivedSpecialRegisterTag::BLOCK_SIZE) {
@@ -716,6 +741,11 @@ spv::Id SpirvCodegenEntry::_emit_value(const xir::Value *value) noexcept {
                     target_feature::subgroup_basic,
                     _target_features.subgroup_basic);
                 _builder.addCapability(spv::Capability::GroupNonUniform);
+            }
+            if (builtin == spv::BuiltIn::GlobalInvocationId &&
+                _dispatch_metadata.dispatch_id != spv::NoResult) {
+                id = _dispatch_metadata.dispatch_id;
+                break;
             }
             spv::Id var;
             if (builtin == spv::BuiltIn::GlobalInvocationId && _global_invocation_id_var != spv::NoResult) {
@@ -1345,7 +1375,10 @@ void SpirvCodegenEntry::_emit_kernel(
         _emit_dispatch_metadata_prologue(func);
     LUISA_ASSERT(
         metadata_merge == _builder.getBuildPoint() &&
-            _dispatch_metadata.dispatch_size != spv::NoResult,
+            _dispatch_metadata.packed != spv::NoResult &&
+            _dispatch_metadata.dispatch_x != spv::NoResult &&
+            _dispatch_metadata.dispatch_y != spv::NoResult &&
+            _dispatch_metadata.dispatch_z != spv::NoResult,
         "SPIR-V kernel metadata prologue did not establish its merge state.");
 
     // Add dispatch bounds check to prevent extra threads in the last workgroup
@@ -1358,7 +1391,9 @@ void SpirvCodegenEntry::_emit_kernel(
         // Resolve either the direct push payload or the selected GPU-authored
         // logical dispatch record. Physical workgroup counts are deliberately
         // kept out of this bounds-check contract.
-        auto dsp_size_loaded = _dispatch_metadata.dispatch_size;
+        auto dsp_x = _dispatch_metadata.dispatch_x;
+        auto dsp_y = _dispatch_metadata.dispatch_y;
+        auto dsp_z = _dispatch_metadata.dispatch_z;
 
         // Load dispatch_id (GlobalInvocationId) - reuse cached builtin if available
         if (_global_invocation_id_var == spv::NoResult) {
@@ -1369,11 +1404,9 @@ void SpirvCodegenEntry::_emit_kernel(
             _register_entry_point_interface(_global_invocation_id_var);
         }
         auto dispatch_id = _builder.createLoad(_global_invocation_id_var, spv::NoPrecision);
+        _dispatch_metadata.dispatch_id = dispatch_id;
 
         // Compare all three components of dispatch_id against dispatch_size
-        auto dsp_x = _builder.createCompositeExtract(dsp_size_loaded, uint_type, 0);
-        auto dsp_y = _builder.createCompositeExtract(dsp_size_loaded, uint_type, 1);
-        auto dsp_z = _builder.createCompositeExtract(dsp_size_loaded, uint_type, 2);
         auto id_x = _builder.createCompositeExtract(dispatch_id, uint_type, 0);
         auto id_y = _builder.createCompositeExtract(dispatch_id, uint_type, 1);
         auto id_z = _builder.createCompositeExtract(dispatch_id, uint_type, 2);

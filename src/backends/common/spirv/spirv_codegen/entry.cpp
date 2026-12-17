@@ -286,7 +286,7 @@ SpirvCodegenEntry::_collect_kernel_argument_usages(Function kernel, const xir::M
 
 vstd::vector<SpirvKernelArgumentRoleMask>
 SpirvCodegenEntry::_collect_kernel_argument_roles(
-    Function kernel, const xir::Module *module) const noexcept {
+    Function kernel, const xir::Module *module) noexcept {
     const xir::KernelFunction *xir_kernel = nullptr;
     for (auto *function : module->function_list()) {
         if (function->derived_function_tag() ==
@@ -310,6 +310,18 @@ SpirvCodegenEntry::_collect_kernel_argument_roles(
         ast_arguments.size(), xir_arguments.size());
     vstd::vector<SpirvKernelArgumentRoleMask> roles(
         ast_arguments.size(), kernel_argument_role::none);
+    // The push-constant buffer-bias fast path is all-or-nothing for a kernel:
+    // at most 24 metadata slots fit in Vulkan's portable 128-byte push-constant
+    // budget after the fixed 32-byte dispatch block.
+    constexpr uint32_t max_push_constant_bias_words = 24u;
+    uint32_t metadata_slots = 0u;
+    for (auto &&argument : ast_arguments) {
+        if (argument.type()->is_buffer() || argument.type()->is_texture()) {
+            ++metadata_slots;
+        }
+    }
+    auto const push_bias_fast_path =
+        metadata_slots > 0u && metadata_slots <= max_push_constant_bias_words;
     for (auto i = 0u; i < ast_arguments.size(); ++i) {
         auto ast_argument = ast_arguments[i];
         auto *xir_argument = xir_arguments[i];
@@ -334,6 +346,11 @@ SpirvCodegenEntry::_collect_kernel_argument_roles(
                     _function_argument_usage, xir_kernel, xir_argument)) {
                 roles[i] |= kernel_argument_role::buffer_device_address;
             }
+            if (push_bias_fast_path && ast_argument.type()->is_buffer() &&
+                ast_argument.type()->element() != nullptr &&
+                !_buffer_uses_word_storage(ast_argument.type())) {
+                roles[i] |= kernel_argument_role::buffer_push_bias_elements;
+            }
         }
     }
     return roles;
@@ -342,7 +359,8 @@ SpirvCodegenEntry::_collect_kernel_argument_roles(
 SpirvResult SpirvCodegenEntry::compile_spirv(
     Function kernel, const ShaderOption &opt,
     SpirvTargetFeatures target_features,
-    bool write_stats_file) {
+    bool write_stats_file,
+    bool allow_indirect_dispatch) {
     auto profile = profile_native_spirv();
     if (profile) {
         LUISA_INFO(
@@ -364,7 +382,7 @@ SpirvResult SpirvCodegenEntry::compile_spirv(
     }
     auto result = compile_spirv_xir(
         kernel, xir_module.get(), opt, target_features,
-        /*write_stats_file=*/false);
+        /*write_stats_file=*/false, allow_indirect_dispatch);
     if (collect_stats && result.cost_report.has_value()) {
         luisa::vector<lc::cost::StageCostReport> stages;
         stages.reserve(xir_stats.stages.size() +
@@ -385,11 +403,64 @@ SpirvResult SpirvCodegenEntry::compile_spirv(
     return result;
 }
 
+SpirvCodegenEntry::SpirvDispatchVariantPair
+SpirvCodegenEntry::compile_spirv_dispatch_variants(
+    Function kernel, const ShaderOption &opt,
+    SpirvTargetFeatures target_features,
+    bool write_stats_file) {
+    auto profile = profile_native_spirv();
+    if (profile) {
+        LUISA_INFO(
+            "Vulkan native AST-to-XIR begin for kernel '{}'",
+            kernel.name());
+    }
+    const bool collect_stats = !opt.stats_file_path.empty();
+    lc::cost::KernelStatsReport xir_stats;
+    auto xir_module = luisa::compute::spirv::luisa_spirv_backend_translate_ast_to_xir(
+        kernel, opt, /*validate_handoff=*/false,
+        collect_stats ? &xir_stats : nullptr,
+        target_features.profile, &target_features);
+    if (profile) {
+        LUISA_INFO(
+            "Vulkan native AST-to-XIR finished for kernel '{}'",
+            kernel.name());
+    }
+    auto direct = compile_spirv_xir(
+        kernel, xir_module.get(), opt, target_features,
+        /*write_stats_file=*/false,
+        /*allow_indirect_dispatch=*/false);
+    if (collect_stats && direct.cost_report.has_value()) {
+        luisa::vector<lc::cost::StageCostReport> stages;
+        stages.reserve(xir_stats.stages.size() +
+                       direct.cost_report->stages.size());
+        for (auto &stage : xir_stats.stages) {
+            stages.emplace_back(std::move(stage));
+        }
+        for (auto &stage : direct.cost_report->stages) {
+            stages.emplace_back(std::move(stage));
+        }
+        direct.cost_report->stages = std::move(stages);
+        direct.cost_report->pass_trace = std::move(xir_stats.pass_trace);
+        if (write_stats_file) {
+            static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+                *direct.cost_report, opt.stats_file_path));
+        }
+    }
+    auto indirect_opt = opt;
+    indirect_opt.stats_file_path.clear();
+    auto indirect = compile_spirv_xir(
+        kernel, xir_module.get(), indirect_opt, target_features,
+        /*write_stats_file=*/false,
+        /*allow_indirect_dispatch=*/true);
+    return {.direct = std::move(direct), .indirect = std::move(indirect)};
+}
+
 SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     Function kernel, const xir::Module *xir_module,
     const ShaderOption &opt,
     SpirvTargetFeatures target_features,
-    bool write_stats_file) {
+    bool write_stats_file,
+    bool allow_indirect_dispatch) {
     const bool collect_stats = !opt.stats_file_path.empty();
     const auto cost_profile = target_features.profile;
     lc::cost::KernelStatsReport cost_report;
@@ -398,6 +469,7 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
         cost_report.kernel_hash = kernel.hash();
         cost_report.block_size = kernel.block_size();
         cost_report.backend = "spirv";
+        cost_report.route = "vk_spirv_xir";
         cost_report.target_desc = "vulkan_1_2";
         cost_report.enable_fast_math = opt.enable_fast_math;
         cost_report.enable_debug_info = opt.enable_debug_info;
@@ -438,7 +510,7 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     }
     report_phase("handoff validation");
     StringScratch scratch;
-    SpirvCodegenEntry codegen{scratch, true};
+    SpirvCodegenEntry codegen{scratch, allow_indirect_dispatch};
     codegen._enable_fast_math = opt.enable_fast_math;
     codegen._enable_debug_info = opt.enable_debug_info;
     codegen._target_features = target_features;
@@ -715,6 +787,7 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     auto use_buffer = codegen._use_buffer_bindless;
     auto constant_ubo_data = std::move(codegen._constant_ubo_data);
     auto required_target_features = codegen._required_target_features;
+    auto push_constant_size = 32u + codegen._push_constant_bias_words * 4u;
     SpirvResult result{
         .spv_bin = std::move(words),
         .properties = std::move(props),
@@ -725,7 +798,8 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
         .required_target_features = required_target_features,
         .useTex2DBindless = use_tex2d,
         .useTex3DBindless = use_tex3d,
-        .useBufferBindless = use_buffer};
+        .useBufferBindless = use_buffer,
+        .push_constant_size = push_constant_size};
     if (collect_stats) {
         result.cost_report = std::move(cost_report);
         if (write_stats_file) {

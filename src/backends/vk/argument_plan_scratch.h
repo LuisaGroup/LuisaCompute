@@ -72,6 +72,8 @@ struct DispatchArgumentBlock {
     Command const *command{nullptr};
     size_t offset{0u};
     size_t size{0u};
+    uint32_t push_bias_offset{0u};
+    uint32_t push_bias_count{0u};
 };
 
 // The plan of every command of one batch, keyed by command identity.
@@ -258,6 +260,9 @@ struct ArgumentScratch {
     // dispatch can survive into the next block.
     vstd::vector<StorageBufferMetadata> buffer_metadata;
     vstd::vector<uint32_t> validation_values;
+    // Per-layer pool of pre-divided direct-buffer bias words for the V2
+    // push-constant fast path, indexed by each DispatchArgumentBlock.
+    vstd::vector<uint32_t> push_bias_words;
     // Guards the "one execute per stream at a time" assumption the scratch makes.
     bool in_use{false};
 };

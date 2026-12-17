@@ -83,6 +83,223 @@ enum class ScalarKind : uint8_t {
     return {};
 }
 
+[[nodiscard]] bool decode_uint32_constant_bits(const xir::Value *value, uint32_t &bits) noexcept {
+    if (value == nullptr || !value->isa<xir::Constant>()) { return false; }
+    auto *constant = static_cast<const xir::Constant *>(value);
+    auto *type = constant->type();
+    if (type == nullptr) { return false; }
+    auto *element = type->is_vector() ? type->element() : type;
+    if (!element->is_int32() && !element->is_uint32()) { return false; }
+    auto *data = static_cast<const uint32_t *>(constant->data());
+    auto first = data[0u];
+    if (type->is_vector()) {
+        for (auto i = 1u; i < type->dimension(); ++i) {
+            if (data[i] != first) { return false; }
+        }
+    }
+    bits = first;
+    return true;
+}
+
+[[nodiscard]] bool uint32_scalar_upper_bound(const xir::Value *value, uint32_t &bound) noexcept {
+    if (value == nullptr) { return false; }
+    auto bits = uint32_t{0u};
+    if (decode_uint32_constant_bits(value, bits)) {
+        bound = bits;
+        return true;
+    }
+    if (!value->isa<xir::ArithmeticInst>()) { return false; }
+    auto *arith = static_cast<const xir::ArithmeticInst *>(value);
+    if (arith->operand_count() != 2u || arith->type() == nullptr ||
+        !arith->type()->is_uint32()) {
+        return false;
+    }
+    auto lhs = uint32_t{0u};
+    auto rhs = uint32_t{0u};
+    switch (arith->op()) {
+        case xir::ArithmeticOp::BINARY_BIT_AND:
+            if (decode_uint32_constant_bits(arith->operand(1u), lhs)) {
+                bound = lhs;
+                return true;
+            }
+            if (decode_uint32_constant_bits(arith->operand(0u), lhs)) {
+                bound = lhs;
+                return true;
+            }
+            return false;
+        case xir::ArithmeticOp::BINARY_MUL: {
+            if (!uint32_scalar_upper_bound(arith->operand(0u), lhs) ||
+                !uint32_scalar_upper_bound(arith->operand(1u), rhs)) {
+                return false;
+            }
+            auto product = static_cast<uint64_t>(lhs) * static_cast<uint64_t>(rhs);
+            if (product > 0xffffffffull) { return false; }
+            bound = static_cast<uint32_t>(product);
+            return true;
+        }
+        case xir::ArithmeticOp::BINARY_ADD: {
+            if (!uint32_scalar_upper_bound(arith->operand(0u), lhs) ||
+                !uint32_scalar_upper_bound(arith->operand(1u), rhs)) {
+                return false;
+            }
+            auto sum = static_cast<uint64_t>(lhs) + static_cast<uint64_t>(rhs);
+            if (sum > 0xffffffffull) { return false; }
+            bound = static_cast<uint32_t>(sum);
+            return true;
+        }
+        case xir::ArithmeticOp::BINARY_SHIFT_LEFT: {
+            if (!uint32_scalar_upper_bound(arith->operand(0u), lhs) ||
+                !decode_uint32_constant_bits(arith->operand(1u), rhs) ||
+                rhs >= 32u) {
+                return false;
+            }
+            auto shifted = static_cast<uint64_t>(lhs) << rhs;
+            if (shifted > 0xffffffffull) { return false; }
+            bound = static_cast<uint32_t>(shifted);
+            return true;
+        }
+        default: return false;
+    }
+}
+
+struct DxilBitfieldExtractPlan {
+    enum class Kind : uint8_t { SignedShift, UnsignedMask } kind{};
+    const xir::Value *base{nullptr};
+    const xir::Value *offset{nullptr};
+    uint32_t count{0u};
+    const xir::Instruction *producer{nullptr};
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return base != nullptr;
+    }
+};
+
+[[nodiscard]] DxilBitfieldExtractPlan plan_dxil_signed_shift_extract(
+    const xir::ArithmeticInst *inst) noexcept {
+    if (inst == nullptr ||
+        inst->op() != xir::ArithmeticOp::BINARY_SHIFT_RIGHT ||
+        inst->operand_count() != 2u || inst->type() == nullptr ||
+        inst->type()->is_matrix() || inst->type()->is_array() ||
+        inst->type()->is_structure()) {
+        return {};
+    }
+    auto *element = inst->type()->is_vector() ? inst->type()->element() : inst->type();
+    if (element == nullptr || element->tag() != Type::Tag::INT32) { return {}; }
+    if (inst->operand(0u) == nullptr || inst->operand(0u)->type() != inst->type()) {
+        return {};
+    }
+    auto amount = uint32_t{0u};
+    if (!decode_uint32_constant_bits(inst->operand(1u), amount) ||
+        amount == 0u || amount >= 32u) {
+        return {};
+    }
+    auto *lhs = inst->operand(0u);
+    if (!lhs->isa<xir::ArithmeticInst>()) { return {}; }
+    auto *shift_left = static_cast<const xir::ArithmeticInst *>(lhs);
+    if (shift_left->op() != xir::ArithmeticOp::BINARY_SHIFT_LEFT ||
+        shift_left->operand_count() != 2u ||
+        shift_left->type() != inst->type() ||
+        shift_left->operand(0u) == nullptr ||
+        shift_left->operand(0u)->type() != inst->type()) {
+        return {};
+    }
+    auto lhs_amount = uint32_t{0u};
+    if (!decode_uint32_constant_bits(shift_left->operand(1u), lhs_amount) ||
+        lhs_amount != amount) {
+        return {};
+    }
+    return {.kind = DxilBitfieldExtractPlan::Kind::SignedShift,
+            .base = shift_left->operand(0u),
+            .offset = nullptr,
+            .count = 32u - amount,
+            .producer = shift_left};
+}
+
+[[nodiscard]] DxilBitfieldExtractPlan plan_dxil_unsigned_shift_mask_extract(
+    const xir::ArithmeticInst *inst) noexcept {
+    if (inst == nullptr ||
+        inst->op() != xir::ArithmeticOp::BINARY_BIT_AND ||
+        inst->operand_count() != 2u || inst->type() == nullptr ||
+        !inst->type()->is_uint32()) {
+        return {};
+    }
+    auto mask = uint32_t{0u};
+    const xir::Value *shifted = nullptr;
+    auto mask_seen = false;
+    for (auto i = 0u; i < 2u; ++i) {
+        auto bits = uint32_t{0u};
+        auto *candidate = inst->operand(i);
+        if (decode_uint32_constant_bits(candidate, bits)) {
+            if (mask_seen || bits == 0u || (bits & (bits + 1u)) != 0u) {
+                return {};
+            }
+            mask_seen = true;
+            mask = bits;
+        } else {
+            if (shifted != nullptr) { return {}; }
+            shifted = candidate;
+        }
+    }
+    if (!mask_seen || shifted == nullptr || shifted->isa<xir::Constant>() ||
+        !shifted->isa<xir::ArithmeticInst>() ||
+        shifted->type() != inst->type()) {
+        return {};
+    }
+    auto *shift = static_cast<const xir::ArithmeticInst *>(shifted);
+    if (shift->op() != xir::ArithmeticOp::BINARY_SHIFT_RIGHT ||
+        shift->operand_count() != 2u || shift->type() != inst->type() ||
+        shift->operand(0u) == nullptr ||
+        shift->operand(0u)->type() != inst->type() ||
+        shift->operand(1u) == nullptr ||
+        shift->operand(1u)->type() != inst->type()) {
+        return {};
+    }
+    auto count = 0u;
+    for (auto m = mask; (m & 1u) != 0u; m >>= 1u) { ++count; }
+    if (count == 0u || count >= 32u) { return {}; }
+    auto offset_bound = uint32_t{0u};
+    if (!uint32_scalar_upper_bound(shift->operand(1u), offset_bound) ||
+        static_cast<uint64_t>(offset_bound) + count > 32u) {
+        return {};
+    }
+    return {.kind = DxilBitfieldExtractPlan::Kind::UnsignedMask,
+            .base = shift->operand(0u),
+            .offset = shift->operand(1u),
+            .count = count,
+            .producer = shift};
+}
+
+[[nodiscard]] const xir::Instruction *single_instruction_user(
+    const xir::Instruction *inst) noexcept {
+    const xir::Instruction *user = nullptr;
+    for (auto *use : inst->use_list()) {
+        auto *candidate = use->user();
+        if (candidate == nullptr || !candidate->isa<xir::Instruction>()) {
+            return nullptr;
+        }
+        auto *candidate_inst = static_cast<const xir::Instruction *>(candidate);
+        if (user != nullptr) { return nullptr; }
+        user = candidate_inst;
+    }
+    return user;
+}
+
+[[nodiscard]] bool is_dxil_folded_bitfield_producer(
+    const xir::ArithmeticInst *inst) noexcept {
+    if (inst == nullptr) { return false; }
+    auto *user = single_instruction_user(inst);
+    if (user == nullptr || !user->isa<xir::ArithmeticInst>()) { return false; }
+    auto *consumer = static_cast<const xir::ArithmeticInst *>(user);
+    if (inst->op() == xir::ArithmeticOp::BINARY_SHIFT_LEFT) {
+        auto plan = plan_dxil_signed_shift_extract(consumer);
+        return plan && plan.producer == inst;
+    }
+    if (inst->op() == xir::ArithmeticOp::BINARY_SHIFT_RIGHT) {
+        auto plan = plan_dxil_unsigned_shift_mask_extract(consumer);
+        return plan && plan.producer == inst;
+    }
+    return false;
+}
+
 }// namespace
 
 luisa::dxil::ValueId DxilCodegenContext::emit_instruction(
@@ -437,9 +654,14 @@ case xir::DerivedInstructionTag::PRINT: {
 
 luisa::dxil::ValueId DxilCodegenContext::emit_arithmetic(
     const xir::Instruction *instruction) noexcept {
-    auto *arith = static_cast<const xir::ArithmeticInst *>(instruction);
+    auto *arith = static_cast<const xir::ArithmeticInst *>(
+        instruction);
     auto op = arith->op();
-
+    if ((op == xir::ArithmeticOp::BINARY_SHIFT_LEFT ||
+         op == xir::ArithmeticOp::BINARY_SHIFT_RIGHT) &&
+        is_dxil_folded_bitfield_producer(arith)) {
+        return {};
+    }
     switch (op) {
         case xir::ArithmeticOp::AGGREGATE:
         case xir::ArithmeticOp::SHUFFLE:
@@ -753,6 +975,20 @@ luisa::dxil::ValueId DxilCodegenContext::emit_arithmetic(
                                     luisa::dxil::BinaryOp::SRem,
                                     luisa::dxil::BinaryOp::URem));
         case xir::ArithmeticOp::BINARY_BIT_AND:
+            if (auto bitfield = plan_dxil_unsigned_shift_mask_extract(arith)) {
+                auto base = emit_value(bitfield.base);
+                auto offset = emit_value(bitfield.offset);
+                if (!base || !offset) {
+                    add_error_at(instruction,
+                                 "the bitfield extract operand is not available");
+                    return {};
+                }
+                auto width = _builder.make_int_constant(32u, bitfield.count);
+                std::array<luisa::dxil::ValueId, 3u> args{width, offset, base};
+                return _builder.create_dxil_op(
+                    luisa::dxil::DxilOpCode::Ubfe, scalar_dxil_type,
+                    luisa::span<const luisa::dxil::ValueId>{args.data(), args.size()});
+            }
             return binary(luisa::dxil::BinaryOp::And, luisa::dxil::BinaryOp::And,
                           luisa::dxil::BinaryOp::And);
         case xir::ArithmeticOp::BINARY_BIT_OR:
@@ -767,6 +1003,23 @@ luisa::dxil::ValueId DxilCodegenContext::emit_arithmetic(
             return normalize(binary(luisa::dxil::BinaryOp::Shl, luisa::dxil::BinaryOp::Shl,
                                     luisa::dxil::BinaryOp::Shl));
         case xir::ArithmeticOp::BINARY_SHIFT_RIGHT:
+            if (auto bitfield = plan_dxil_signed_shift_extract(arith)) {
+                auto base = emit_value(bitfield.base);
+                if (!base) {
+                    add_error_at(instruction,
+                                 "the bitfield extract operand is not available");
+                    return {};
+                }
+                auto width = _builder.make_int_constant(32u, bitfield.count);
+                auto offset = _builder.make_int_constant(32u, 0u);
+                auto extract_lane = [&](luisa::dxil::ValueId lane) noexcept -> luisa::dxil::ValueId {
+                    std::array<luisa::dxil::ValueId, 3u> args{width, offset, lane};
+                    return _builder.create_dxil_op(
+                        luisa::dxil::DxilOpCode::Ibfe, scalar_dxil_type,
+                        luisa::span<const luisa::dxil::ValueId>{args.data(), args.size()});
+                };
+                return lane_map(extract_lane, base);
+            }
             // A sign-extended `int8_t` keeps its sign bits under `ashr`, and a
             // zero-extended `uint8_t` keeps its zeros under `lshr`, so both stay
             // canonical; the normalize is still applied for symmetry and to make a

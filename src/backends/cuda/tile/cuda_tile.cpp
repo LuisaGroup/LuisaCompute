@@ -72,6 +72,7 @@ void emit_tile_stats(const ShaderOption &option,
     report.kernel_hash = kernel_hash;
     report.block_size = block;
     report.backend = "cuda_tile_tirx";
+    report.route = "cuda_tile";
     report.target_desc = luisa::format("sm_{}", cuda_arch);
     report.enable_fast_math = option.enable_fast_math;
     report.enable_debug_info = option.enable_debug_info;

@@ -62,6 +62,7 @@ struct SpirvResult {
     // Global unbounded buffer heap only. Per-array metadata is represented by
     // SPIRVBindlessBufferMetadata properties and may exist without this heap.
     bool useBufferBindless{false};
+    uint32_t push_constant_size{32u};
     luisa::optional<lc::cost::KernelStatsReport> cost_report;
 };
 class SpirvCodegenEntry {
@@ -164,8 +165,10 @@ private:
     spv::Id _print_buffer_id{spv::NoResult};
     struct DispatchMetadataState {
         spv::Id packed{spv::NoResult};
-        spv::Id dispatch_size{spv::NoResult};
-        spv::Id kernel_id{spv::NoResult};
+        spv::Id dispatch_x{spv::NoResult};
+        spv::Id dispatch_y{spv::NoResult};
+        spv::Id dispatch_z{spv::NoResult};
+        spv::Id dispatch_id{spv::NoResult};
     } _dispatch_metadata;
     // A surviving callable that directly reads dispatch metadata, or forwards
     // it to another callable, receives one backend-private trailing uint4
@@ -174,6 +177,17 @@ private:
         _functions_requiring_dispatch_metadata;
     size_t _buffer_metadata_offset{0u};
     luisa::unordered_map<spv::Id, uint32_t> _direct_buffer_metadata_indices;
+    // Push-constant direct-buffer bias fast path (V2): the push-constant block
+    // carries one uint32 word per resource metadata slot after the fixed 32
+    // bytes. Zero disables the fast path and keeps every bias load in _Global.
+    uint32_t _push_constant_bias_words{0u};
+    luisa::unordered_set<uint32_t> _push_constant_buffer_bias_slots;
+    [[nodiscard]] bool _uses_push_constant_buffer_bias(spv::Id buffer) const noexcept {
+        if (_push_constant_bias_words == 0u || buffer == spv::NoResult) { return false; }
+        auto metadata = _direct_buffer_metadata_indices.find(buffer);
+        return metadata != _direct_buffer_metadata_indices.end() &&
+               _push_constant_buffer_bias_slots.contains(metadata->second);
+    }
     // A bound direct byte-buffer view has a compile-time logical offset. The
     // Vulkan descriptor base is at least uint32-aligned, so gcd(offset, 4)
     // also divides its runtime descriptor-relative bias. Unbound resources
@@ -449,6 +463,18 @@ public:
     static SpirvResult compile_spirv(
         Function kernel, const ShaderOption &option,
         SpirvTargetFeatures target_features = {},
+        bool write_stats_file = true,
+        bool allow_indirect_dispatch = true);
+    struct SpirvDispatchVariantPair {
+        SpirvResult direct;
+        SpirvResult indirect;
+    };
+    // Compiles the direct-only and indirect-capable SPIR-V variants from one
+    // AST-to-XIR lowering. Both variants share argument bindings except for the
+    // trailing indirect-dispatch property in the indirect variant.
+    [[nodiscard]] static SpirvDispatchVariantPair compile_spirv_dispatch_variants(
+        Function kernel, const ShaderOption &option,
+        SpirvTargetFeatures target_features = {},
         bool write_stats_file = true);
     // Direct native-XIR entry used by backend conformance tests and tools that
     // already own a legalized module. The AST function still defines the
@@ -457,13 +483,14 @@ public:
         Function kernel, const xir::Module *module,
         const ShaderOption &option,
         SpirvTargetFeatures target_features = {},
-        bool write_stats_file = true);
+        bool write_stats_file = true,
+        bool allow_indirect_dispatch = true);
 
 private:
     [[nodiscard]] vstd::vector<std::pair<Variable, Usage>>
     _collect_kernel_argument_usages(Function kernel, const xir::Module *module) const noexcept;
     [[nodiscard]] vstd::vector<SpirvKernelArgumentRoleMask>
-    _collect_kernel_argument_roles(Function kernel, const xir::Module *module) const noexcept;
+    _collect_kernel_argument_roles(Function kernel, const xir::Module *module) noexcept;
 };
 
 }// namespace lc::spirv

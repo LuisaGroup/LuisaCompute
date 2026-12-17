@@ -22,11 +22,16 @@ struct SavedArgument {
     static constexpr uint32_t invalid_buffer_metadata_index = ~0u;
     static constexpr uint32_t buffer_metadata_index_mask = 0x3fffffffu;
     static constexpr uint32_t native_buffer_role_flag = 0x80000000u;
+    // Bit 30 of the buffer resource_aux word. Bit 31 remains the legacy
+    // device-address flag, so the pair round-trips through one uint32.
+    static constexpr uint32_t native_buffer_push_bias_elements_flag = 0x40000000u;
     static constexpr uint32_t unspecified_native_resource_roles = ~0u;
     // MSVC 2022 (14.44) workaround: static constexpr initialized from
     // cross-namespace inline constexpr typedef aliases may fail.
     inline static constexpr uint32_t native_buffer_device_address =
         spirv::kernel_argument_role::buffer_device_address;
+    inline static constexpr uint32_t native_buffer_push_bias_elements =
+        spirv::kernel_argument_role::buffer_push_bias_elements;
     inline static constexpr uint32_t native_accel_role_traversal =
         spirv::kernel_argument_role::accel_traversal;
     inline static constexpr uint32_t native_accel_role_instance =
@@ -59,10 +64,10 @@ struct SavedArgument {
         if (index == invalid_buffer_metadata_index) {
             resource_aux = invalid_buffer_metadata_index;
         } else {
-            auto role = resource_aux == invalid_buffer_metadata_index ?
-                            0u :
-                            resource_aux & native_buffer_role_flag;
-            resource_aux = role | index;
+            auto roles = resource_aux == invalid_buffer_metadata_index ?
+                             0u :
+                             (resource_aux & ~buffer_metadata_index_mask);
+            resource_aux = roles | index;
         }
     }
     [[nodiscard]] uint32_t buffer_metadata_index() const noexcept {
@@ -70,15 +75,22 @@ struct SavedArgument {
     }
     void set_native_buffer_roles(uint32_t roles) noexcept {
         if (resource_aux == invalid_buffer_metadata_index) { return; }
-        resource_aux =
-            (resource_aux & buffer_metadata_index_mask) |
-            ((roles & native_buffer_device_address) != 0u ?
-                 native_buffer_role_flag :
-                 0u);
+        auto bits = (resource_aux & buffer_metadata_index_mask);
+        if ((roles & native_buffer_device_address) != 0u) {
+            bits |= native_buffer_role_flag;
+        }
+        if ((roles & native_buffer_push_bias_elements) != 0u) {
+            bits |= native_buffer_push_bias_elements_flag;
+        }
+        resource_aux = bits;
     }
     [[nodiscard]] bool native_buffer_uses_device_address() const noexcept {
         return tag == Type::Tag::BUFFER && has_buffer_metadata() &&
                (resource_aux & native_buffer_role_flag) != 0u;
+    }
+    [[nodiscard]] bool native_buffer_uses_element_bias() const noexcept {
+        return tag == Type::Tag::BUFFER && has_buffer_metadata() &&
+               (resource_aux & native_buffer_push_bias_elements_flag) != 0u;
     }
     void set_native_accel_roles(uint32_t roles) noexcept {
         resource_aux = roles;

@@ -37,6 +37,7 @@
 
 #include "cost_report_serializer.h"
 #include "opcode_cost_table.h"
+#include "oracle_scoring.h"
 #include "ptx_cost_analyzer.h"
 #include "shader_cost_types.h"
 #include "xir_cost_bridge.h"
@@ -51,6 +52,7 @@
 #ifdef LUISA_COST_TEST_HAS_SPIRV
 #include "spirv_codegen/cost_model.h"
 #include "spirv_codegen/entry.h"
+#include <SPIRV/SpvBuilder.h>
 #endif
 
 using namespace boost::ut;
@@ -186,6 +188,165 @@ void inject_dead_pure_instruction(xir::Module *module) noexcept {
     }
 }
 
+lc::cost::StageCostReport analyze_ptx_fixture(std::string_view text,
+                                              bool enable_fast_math = true) noexcept {
+    lc::cost::PtxCostAnalyzeOptions options;
+    options.profile = lc::cost::TargetArchProfile::GenericGPU;
+    options.enable_fast_math = enable_fast_math;
+    options.stage_name = "ptx";
+    return lc::cost::analyze_ptx_cost(text, options);
+}
+
+const lc::cost::LoopCostSummary *find_loop_by_body(
+    const lc::cost::StageCostReport &report, double body_cycles,
+    double eps = 1.0e-6) noexcept {
+    for (const auto &loop : report.hot_loops) {
+        if (std::abs(loop.body_alu_cycles - body_cycles) <= eps) { return &loop; }
+    }
+    return nullptr;
+}
+
+#ifdef LUISA_COST_TEST_HAS_SPIRV
+std::vector<uint32_t> make_spirv_storage_class_fixture() {
+    spv::Builder builder{spv::Spv_1_5, 0u, nullptr};
+    builder.setMemoryModel(spv::AddressingModel::Logical,
+                           spv::MemoryModel::GLSL450);
+    builder.addCapability(spv::Capability::Shader);
+    auto float_t = builder.makeFloatType(32u);
+    auto uint_t = builder.makeUintType(32u);
+    auto uint4_t = builder.makeVectorType(uint_t, 4u);
+    auto void_t = builder.makeVoidType();
+
+    // PushConstant block (one uint4 member).
+    auto pc_t = builder.makeStructType({uint4_t}, {}, "PC", false);
+    builder.addDecoration(pc_t, spv::Decoration::Block);
+    builder.addMemberDecoration(pc_t, 0u, spv::Decoration::Offset, static_cast<int>(0u));
+    auto pc_var = builder.createVariable(
+        spv::NoPrecision, spv::StorageClass::PushConstant, pc_t, "dsp_c");
+
+    // Input builtin load.
+    auto input_var = builder.createVariable(
+        spv::NoPrecision, spv::StorageClass::Input, uint_t, "input_id");
+    builder.addDecoration(input_var, spv::Decoration::BuiltIn,
+                          static_cast<int>(spv::BuiltIn::GlobalInvocationId));
+
+    // Uniform UBO block.
+    auto ubo_t = builder.makeStructType({float_t}, {}, "UBO", false);
+    builder.addDecoration(ubo_t, spv::Decoration::Block);
+    builder.addMemberDecoration(ubo_t, 0u, spv::Decoration::Offset, static_cast<int>(0u));
+    auto ubo_var = builder.createVariable(
+        spv::NoPrecision, spv::StorageClass::Uniform, ubo_t, "ubo");
+
+    // UniformConstant sampler.
+    auto sampler_t = builder.makeSamplerType("samp_t");
+    auto sampler_var = builder.createVariable(
+        spv::NoPrecision, spv::StorageClass::UniformConstant, sampler_t, "samp");
+
+    // User storage buffer: struct { float[] }.
+    auto arr_t = builder.makeRuntimeArray(float_t);
+    builder.addDecoration(arr_t, spv::Decoration::ArrayStride, 4);
+    auto sb_t = builder.makeStructType({arr_t}, {}, "SB", false);
+    builder.addDecoration(sb_t, spv::Decoration::Block);
+    builder.addMemberDecoration(sb_t, 0u, spv::Decoration::Offset, static_cast<int>(0u));
+    auto sb_var = builder.createVariable(
+        spv::NoPrecision, spv::StorageClass::StorageBuffer, sb_t, "user_buf");
+    builder.addDecoration(sb_var, spv::Decoration::Aliased);
+
+    // Backend metadata storage buffer named "_Global".
+    auto meta_arr_t = builder.makeRuntimeArray(uint_t);
+    builder.addDecoration(meta_arr_t, spv::Decoration::ArrayStride, 4);
+    auto meta_t = builder.makeStructType({meta_arr_t}, {}, "_Buffer", false);
+    builder.addDecoration(meta_t, spv::Decoration::Block);
+    builder.addMemberDecoration(meta_t, 0u, spv::Decoration::Offset, static_cast<int>(0u));
+    auto meta_var = builder.createVariable(
+        spv::NoPrecision, spv::StorageClass::StorageBuffer, meta_t, "_Global");
+
+    // Workgroup variable.
+    auto wg_var = builder.createVariable(
+        spv::NoPrecision, spv::StorageClass::Workgroup, float_t, "wg");
+
+    spv::Block *entry = nullptr;
+    auto fn = builder.makeFunctionEntry(
+        spv::NoPrecision, void_t, "main", spv::LinkageType::Max,
+        {}, {}, &entry);
+    builder.addEntryPoint(spv::ExecutionModel::GLCompute, fn, "main");
+    builder.addExecutionMode(fn, spv::ExecutionMode::LocalSize, 1u, 1u, 1u);
+    builder.enterFunction(fn);
+    builder.setBuildPoint(entry);
+
+    auto local_var = builder.createVariable(
+        spv::NoPrecision, spv::StorageClass::Function, float_t, "loc");
+    auto zero_u = builder.makeUintConstant(0u);
+    auto one_u = builder.makeUintConstant(1u);
+
+    // SpvBuilder's createAccessChain consumes the builder's current access
+    // chain description; set it up per call just like the real codegen does.
+    auto make_chain = [&](spv::StorageClass storage, spv::Id base,
+                          std::vector<spv::Id> indices) {
+        auto old = builder.getAccessChain();
+        auto chain = old;
+        chain.base = base;
+        chain.indexChain = indices;
+        chain.swizzle.clear();
+        chain.component = spv::NoResult;
+        chain.descHeapInfo.descHeapBaseTy = spv::NoResult;
+        chain.descHeapInfo.descHeapBaseOffset = spv::NoResult;
+        chain.descHeapInfo.descHeapIndexChain.clear();
+        chain.descHeapInfo.descTy = spv::NoResult;
+        chain.descHeapInfo.descStorageClass = spv::StorageClass::Max;
+        chain.descHeapInfo.descReadonly = false;
+        chain.descHeapInfo.descWriteonly = false;
+        chain.descHeapInfo.descHeapInstId.clear();
+        builder.setAccessChain(chain);
+        auto id = builder.createAccessChain(storage, base, indices);
+        builder.setAccessChain(old);
+        return id;
+    };
+    auto pc_ptr = make_chain(spv::StorageClass::PushConstant, pc_var, {zero_u});
+    auto pc_val = builder.createLoad(pc_ptr, spv::NoPrecision);
+    auto input_val = builder.createLoad(input_var, spv::NoPrecision);
+    auto ubo_ptr = make_chain(spv::StorageClass::Uniform, ubo_var, {zero_u});
+    auto ubo_val = builder.createLoad(ubo_ptr, spv::NoPrecision);
+    auto sampler_val = builder.createLoad(sampler_var, spv::NoPrecision);
+    auto user_ptr = make_chain(spv::StorageClass::StorageBuffer, sb_var, {zero_u, zero_u});
+    auto user_val = builder.createLoad(user_ptr, spv::NoPrecision);
+    auto meta_ptr = make_chain(spv::StorageClass::StorageBuffer, meta_var, {zero_u, zero_u});
+    auto meta_val = builder.createLoad(meta_ptr, spv::NoPrecision);
+    auto wg_val = builder.createLoad(wg_var, spv::NoPrecision);
+    auto local_val = builder.createLoad(local_var, spv::NoPrecision);
+    auto store_ptr = make_chain(spv::StorageClass::StorageBuffer, sb_var, {zero_u, one_u});
+    builder.createStore(user_val, store_ptr);
+
+    // Lossy roundtrip (f32 -> s32 -> f32) must NOT be reported; the exact
+    // widening roundtrip (f32 -> f64 -> f32) must be reported once.
+    auto s32_t = builder.makeIntType(32);
+    auto f64_t = builder.makeFloatType(64);
+    auto roundtrip_lossy_s = builder.createUnaryOp(spv::Op::OpConvertFToS, s32_t, ubo_val);
+    auto roundtrip_lossy_f = builder.createUnaryOp(spv::Op::OpConvertSToF, float_t, roundtrip_lossy_s);
+    auto roundtrip_exact_w = builder.createUnaryOp(spv::Op::OpFConvert, f64_t, ubo_val);
+    auto roundtrip_exact_f = builder.createUnaryOp(spv::Op::OpFConvert, float_t, roundtrip_exact_w);
+
+    // Keep the loaded values referenced in a side-effect-free ALU chain so the
+    // analyzer also sees them as used.
+    auto fz = builder.makeFloatConstant(0.0f);
+    auto sum0 = builder.createBinOp(spv::Op::OpFAdd, float_t, ubo_val, fz);
+    auto sum1 = builder.createBinOp(spv::Op::OpFAdd, float_t, sum0, wg_val);
+    auto sum2 = builder.createBinOp(spv::Op::OpFAdd, float_t, sum1, local_val);
+    static_cast<void>(pc_val);
+    static_cast<void>(input_val);
+    static_cast<void>(sampler_val);
+    static_cast<void>(meta_val);
+    static_cast<void>(sum2);
+    static_cast<void>(roundtrip_lossy_f);
+    static_cast<void>(roundtrip_exact_f);
+    builder.makeReturn(false);
+    builder.leaveFunction();
+    std::vector<uint32_t> words;
+    builder.dump(words);
+    return words;
+}
+#endif
+
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -199,6 +360,7 @@ int main(int argc, char *argv[]) {
         report.kernel_hash = 0x0123456789abcdefull;
         report.block_size = luisa::uint3{64u, 2u, 1u};
         report.backend = "test_backend";
+        report.route = "vk_spirv_xir";
         report.target_desc = "test_target";
         report.enable_fast_math = true;
         report.enable_debug_info = true;
@@ -232,7 +394,12 @@ int main(int argc, char *argv[]) {
         stage.mem_ctrl.global_stores = 1u;
         stage.mem_ctrl.shared_loads = 3u;
         stage.mem_ctrl.local_alloca_loads = 4u;
+        stage.mem_ctrl.uniform_loads = 5u;
+        stage.mem_ctrl.dynamic_uniform_loads = 2.5;
         stage.mem_ctrl.aligned_16_mem_ops = 1u;
+        stage.abi_prologue_instructions = 17u;
+        stage.abi_prologue_cycles = 6.25;
+        stage.metadata_load_count = 4u;
         stage.pressure.peak_live_regs_32b = 12u;
         stage.pressure.peak_loop_live_regs_32b = 8u;
         stage.pressure.max_loop_carried_phis_32b = 4u;
@@ -285,7 +452,7 @@ int main(int argc, char *argv[]) {
         if (doc == nullptr) { return; }
         auto *root = yyjson_doc_get_root(doc);
         expect(root != nullptr && yyjson_is_obj(root));
-        expect(json_u64(root, "schema_version") == 1u);
+        expect(json_u64(root, "schema_version") == 2u);
         expect(std::string{yyjson_get_str(json_obj(root, "kernel_name"))} ==
                std::string{report.kernel_name.data(), report.kernel_name.size()});
         expect(json_u64(root, "kernel_hash") == report.kernel_hash);
@@ -298,6 +465,8 @@ int main(int argc, char *argv[]) {
         expect(yyjson_get_uint(yyjson_arr_get(block, 2u)) == 1u);
         expect(std::string{yyjson_get_str(json_obj(root, "backend"))} ==
                "test_backend");
+        expect(std::string{yyjson_get_str(json_obj(root, "route"))} ==
+               "vk_spirv_xir");
         expect(std::string{yyjson_get_str(json_obj(root, "profile"))} ==
                "amd_rdna3");
 
@@ -321,7 +490,12 @@ int main(int argc, char *argv[]) {
             << "-0.0 must normalize to 0";
         auto *mem = json_obj(stage0, "mem_ctrl");
         expect(json_u64(mem, "global_loads") == 2u);
+        expect(json_u64(mem, "uniform_loads") == 5u);
+        expect(approx_equal(json_real(mem, "dynamic_uniform_loads"), 2.5));
         expect(json_u64(mem, "aligned_16_mem_ops") == 1u);
+        expect(json_u64(stage0, "abi_prologue_instructions") == 17u);
+        expect(approx_equal(json_real(stage0, "abi_prologue_cycles"), 6.25));
+        expect(json_u64(stage0, "metadata_load_count") == 4u);
         auto *pressure = json_obj(stage0, "pressure");
         expect(json_u64(pressure, "peak_live_regs_32b") == 12u);
         expect(json_u64(pressure, "local_alloca_bytes") == 16u);
@@ -675,6 +849,455 @@ $L__BB0_1:
         yyjson_doc_free(doc);
         std::error_code ec;
         std::filesystem::remove(stats_path, ec);
+    };
+#endif
+
+    "cost_table_profile_fields"_test = [] {
+        using P = lc::cost::TargetArchProfile;
+        auto check = [](P profile, double fp16_simple, double fp16_fma,
+                        double fp64_simple, double fp64_fma, double int32_mul,
+                        double sfu_fp32, double packed_dot, double uniform_discount) {
+            auto w = lc::cost::cost_table_for_profile(profile);
+            expect(approx_equal(w.fp32_simple, 1.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.fp32_fma, 1.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.fp32_div_fast, 4.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.fp32_div_strict, 10.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.fp16_simple, fp16_simple)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.fp16_fma, fp16_fma)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.fp16_div, 2.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.fp16_sfu, 2.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.fp64_simple, fp64_simple)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.fp64_fma, fp64_fma)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.fp64_div, 32.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.fp64_sfu, 32.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.int16_simple, 0.5)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.int16_mul, 1.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.int16_div_rem, 8.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.int32_simple, 1.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.int32_mul, int32_mul)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.int32_div_rem, 14.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.int64_simple, 2.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.int64_mul, 4.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.int64_div_rem, 32.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.sfu_fp32, sfu_fp32)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.compound_math_fp16, 6.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.compound_math_fp32, 12.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.compound_math_fp64, 64.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.packed_dot, packed_dot)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.conv_fp16, 0.5)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.conv_fp32, 1.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.conv_fp64, 4.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.conv_int32, 0.5)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.conv_int64, 1.0)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.shuffle_extract_const, 0.125)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.uniform_discount, uniform_discount)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_global_load, 80.34)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_global_store, 80.34)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_shared_load, 0.74)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_shared_store, 1.19)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_local_load, 1.27)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_local_store, 1.11)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_texture, 13.32)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_atomic, 321.37)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_ray_query, 11.59)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_barrier, 11.59)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_wave, 0.98)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_branch, 0.41)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_byte, 1.41)) << lc::cost::to_string(profile);
+            expect(approx_equal(w.mem_uniform_load, 0.0)) << lc::cost::to_string(profile);
+        };
+        // fp16_simple, fp16_fma, fp64_simple, fp64_fma, int32_mul,
+        // sfu_fp32, packed_dot, uniform_discount
+        check(P::GenericGPU, 0.5, 0.5, 16.0, 16.0, 1.5, 4.0, 1.0, 1.0);
+        check(P::NvidiaAda, 0.5, 0.5, 32.0, 32.0, 1.0, 4.0, 1.0, 0.75);
+        check(P::NvidiaBlackwell, 0.5, 0.25, 16.0, 16.0, 1.0, 4.0, 0.5, 0.75);
+        check(P::AmdRdna3, 0.5, 0.5, 16.0, 16.0, 4.0, 4.0, 1.0, 0.5);
+        check(P::IntelXe, 0.5, 0.5, 16.0, 16.0, 2.0, 4.0, 1.0, 0.85);
+        expect(lc::cost::vector_extract_op_class() ==
+               lc::cost::AluOpClass::ShuffleExtractConst);
+    };
+
+    "ptx_natural_loops_self_and_sequential"_test = [] {
+        static constexpr std::string_view self_loop = R"(
+.version 8.0
+.target sm_89
+.address_size 64
+.visible .entry self_loop()
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<4>;
+    .reg .f32 %f<4>;
+    mov.u32 %r1, 0;
+$L__loop:
+    add.f32 %f1, %f1, 0f3F800000;
+    add.s32 %r1, %r1, 1;
+    setp.lt.s32 %p1, %r1, 16;
+    @%p1 bra $L__loop;
+    ret;
+}
+)";
+        auto report = analyze_ptx_fixture(self_loop);
+        expect(report.hot_loops.size() == 1u);
+        if (!report.hot_loops.empty()) {
+            const auto &loop = report.hot_loops.front();
+            expect(loop.depth == 1u) << "self-loop must not include preheader blocks";
+            expect(loop.static_trip_count == 16u);
+            expect(approx_equal(loop.assumed_weight, 16.0));
+            expect(approx_equal(loop.body_alu_cycles, 3.0));
+        }
+        expect(approx_equal(report.alu.static_alu_cycles, 3.0));
+        expect(approx_equal(report.alu.dynamic_alu_cycles, 48.0));
+
+        static constexpr std::string_view sequential = R"(
+.version 8.0
+.target sm_89
+.address_size 64
+.visible .entry seq_loops()
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<5>;
+    .reg .f32 %f<4>;
+    mov.u32 %r1, 0;
+    mov.u32 %r2, 0;
+$L__a:
+    add.f32 %f1, %f1, 0f3F800000;
+    add.s32 %r1, %r1, 1;
+    setp.lt.s32 %p1, %r1, 8;
+    @%p1 bra $L__a;
+$L__b:
+    add.f32 %f2, %f2, 0f3F800000;
+    add.s32 %r2, %r2, 1;
+    setp.lt.s32 %p2, %r2, 8;
+    @%p2 bra $L__b;
+    ret;
+}
+)";
+        auto seq = analyze_ptx_fixture(sequential);
+        expect(seq.hot_loops.size() == 2u);
+        double weight_sum = 0.0;
+        for (const auto &loop : seq.hot_loops) {
+            expect(loop.depth == 1u);
+            expect(loop.static_trip_count == 8u);
+            expect(approx_equal(loop.assumed_weight, 8.0));
+            expect(approx_equal(loop.body_alu_cycles, 3.0));
+            weight_sum += loop.assumed_weight;
+        }
+        expect(approx_equal(weight_sum, 16.0))
+            << "sequential loops must not multiply/overlap their weights";
+        expect(approx_equal(seq.alu.static_alu_cycles, 6.0));
+        expect(approx_equal(seq.alu.dynamic_alu_cycles, 48.0));
+    };
+
+    "ptx_natural_loops_nested_and_diamond"_test = [] {
+        static constexpr std::string_view nested = R"(
+.version 8.0
+.target sm_89
+.address_size 64
+.visible .entry nested_loop()
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<5>;
+    .reg .f32 %f<4>;
+    mov.u32 %r1, 0;
+$L__outer:
+    mov.u32 %r2, 0;
+$L__inner:
+    add.f32 %f1, %f1, 0f3F800000;
+    add.s32 %r2, %r2, 1;
+    setp.lt.s32 %p1, %r2, 4;
+    @%p1 bra $L__inner;
+    add.s32 %r1, %r1, 1;
+    setp.lt.s32 %p2, %r1, 4;
+    @%p2 bra $L__outer;
+    ret;
+}
+)";
+        auto report = analyze_ptx_fixture(nested);
+        expect(report.hot_loops.size() == 2u);
+        const auto *outer = find_loop_by_body(report, 5.0);
+        const auto *inner = find_loop_by_body(report, 3.0);
+        expect(outer != nullptr && inner != nullptr);
+        if (outer != nullptr && inner != nullptr) {
+            expect(outer->depth == 1u);
+            expect(outer->static_trip_count == 4u);
+            expect(approx_equal(outer->assumed_weight, 4.0));
+            expect(inner->depth == 2u);
+            expect(inner->static_trip_count == 4u);
+            expect(approx_equal(inner->assumed_weight, 4.0));
+        }
+        expect(approx_equal(report.alu.static_alu_cycles, 5.0));
+        expect(approx_equal(report.alu.dynamic_alu_cycles, 56.0))
+            << "nested loop weight product must only multiply inner blocks";
+
+        static constexpr std::string_view diamond = R"(
+.version 8.0
+.target sm_89
+.address_size 64
+.visible .entry diamond_loop()
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<6>;
+    .reg .f32 %f<6>;
+    mov.u32 %r1, 0;
+$L__header:
+    add.f32 %f1, %f1, 0f3F800000;
+    setp.lt.s32 %p1, %r1, 2;
+    @%p1 bra $L__then;
+    bra $L__join;
+$L__then:
+    add.f32 %f2, %f2, 0f3F800000;
+    bra $L__join;
+$L__join:
+    add.s32 %r1, %r1, 1;
+    setp.lt.s32 %p2, %r1, 8;
+    @%p2 bra $L__header;
+    ret;
+}
+)";
+        auto diamond_report = analyze_ptx_fixture(diamond);
+        expect(diamond_report.hot_loops.size() == 1u);
+        if (!diamond_report.hot_loops.empty()) {
+            const auto &loop = diamond_report.hot_loops.front();
+            expect(loop.depth == 1u);
+            expect(loop.static_trip_count == 8u);
+            expect(approx_equal(loop.assumed_weight, 8.0));
+            expect(approx_equal(loop.body_alu_cycles, 5.0));
+        }
+        expect(approx_equal(diamond_report.alu.static_alu_cycles, 5.0));
+        expect(approx_equal(diamond_report.alu.dynamic_alu_cycles, 40.0));
+    };
+
+    "ptx_trip_count_and_unroll_normalization"_test = [] {
+        static constexpr std::string_view unroll_pair = R"(
+.version 8.0
+.target sm_89
+.address_size 64
+.visible .entry unroll_pair(.param .u64 p0)
+{
+    .reg .pred %p<5>;
+    .reg .b32 %r<10>;
+    .reg .f32 %f<6>;
+    ld.param.u32 %r1, [p0];
+    and.b32 %r2, %r1, 3;
+    setp.lt.u32 %p1, %r1, 4;
+    @%p1 bra $L__tail_check;
+    sub.s32 %r3, %r1, %r2;
+$L__main:
+    add.f32 %f1, %f1, 0f3F800000;
+    add.f32 %f2, %f2, 0f3F800000;
+    add.f32 %f3, %f3, 0f3F800000;
+    add.f32 %f4, %f4, 0f3F800000;
+    add.s32 %r3, %r3, -4;
+    setp.ne.s32 %p2, %r3, 0;
+    @%p2 bra $L__main;
+$L__tail_check:
+    setp.eq.s32 %p3, %r2, 0;
+    @%p3 bra $L__end;
+$L__tail:
+    add.f32 %f5, %f5, 0f3F800000;
+    add.s32 %r2, %r2, -1;
+    setp.ne.s32 %p4, %r2, 0;
+    @%p4 bra $L__tail;
+$L__end:
+    ret;
+}
+)";
+        auto report = analyze_ptx_fixture(unroll_pair);
+        expect(report.hot_loops.size() == 2u);
+        expect(approx_equal(report.alu.static_alu_cycles, 13.0));
+        expect(approx_equal(report.alu.dynamic_alu_cycles, 20.25));
+        const auto *main_loop = find_loop_by_body(report, 6.0);
+        const auto *tail_loop = find_loop_by_body(report, 3.0);
+        expect(main_loop != nullptr && tail_loop != nullptr);
+        if (main_loop != nullptr && tail_loop != nullptr) {
+            expect(main_loop->static_trip_count == 0u);
+            expect(approx_equal(main_loop->assumed_weight, 2.0))
+                << "4x unrolled unknown loop weight must be 8/4";
+            expect(approx_equal(tail_loop->assumed_weight, 1.5))
+                << "remainder loop expected weight must be (4-1)/2";
+            expect(main_loop->depth == 1u);
+            expect(tail_loop->depth == 1u);
+        }
+
+        static constexpr std::string_view warp_loop = R"(
+.version 8.0
+.target sm_89
+.address_size 64
+.visible .entry warp_loop()
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<8>;
+    .reg .f32 %f<4>;
+    mov.u32 %r3, WARP_SZ;
+    and.b32 %r4, %r3, 3;
+    setp.eq.s32 %p1, %r3, 0;
+    @%p1 bra $L__end;
+    mov.u32 %r5, 0;
+    sub.s32 %r2, %r3, %r4;
+    setp.lt.u32 %p2, %r2, 4;
+    @%p2 bra $L__tail_check;
+$L__main:
+    add.f32 %f1, %f1, 0f3F800000;
+    add.s32 %r2, %r2, -4;
+    setp.ne.s32 %p3, %r2, 0;
+    @%p3 bra $L__main;
+$L__tail_check:
+    setp.eq.s32 %p4, %r4, 0;
+    @%p4 bra $L__end;
+$L__tail:
+    add.f32 %f2, %f2, 0f3F800000;
+    add.s32 %r4, %r4, -1;
+    setp.ne.s32 %p5, %r4, 0;
+    @%p5 bra $L__tail;
+$L__end:
+    ret;
+}
+)";
+        auto warp_report = analyze_ptx_fixture(warp_loop);
+        expect(warp_report.hot_loops.size() == 2u);
+        expect(approx_equal(warp_report.alu.static_alu_cycles, 11.0));
+        expect(approx_equal(warp_report.alu.dynamic_alu_cycles, 31.5));
+        int main_loops = 0;
+        int zero_trip_loops = 0;
+        for (const auto &loop : warp_report.hot_loops) {
+            if (loop.static_trip_count == 8u && approx_equal(loop.assumed_weight, 8.0)) {
+                ++main_loops;
+            }
+            if (loop.static_trip_count == 0u && approx_equal(loop.assumed_weight, 1.0)) {
+                ++zero_trip_loops;
+            }
+        }
+        expect(main_loops == 1)
+            << "WARP_SZ bound must resolve to 8 PTX iterations (32/4)";
+        expect(zero_trip_loops == 1)
+            << "WARP_SZ & 3 remainder has a known zero trip count";
+    };
+
+    "ptx_fp_div_by_constant_fast_math_gating"_test = [] {
+        static constexpr std::string_view ptx = R"(
+.version 8.0
+.target sm_89
+.address_size 64
+.visible .entry div_const()
+{
+    .reg .b32 %r<3>;
+    .reg .f32 %f<4>;
+    div.rn.f32 %f1, %f2, 0f40400000;
+    div.approx.ftz.f32 %f3, %f2, 0f3F800000;
+    div.s32 %r1, %r2, 7;
+    ret;
+}
+)";
+        auto fast = analyze_ptx_fixture(ptx, true);
+        auto strict = analyze_ptx_fixture(ptx, false);
+        expect(fast.defects.fp_div_by_constant == 2u);
+        expect(strict.defects.fp_div_by_constant == 0u)
+            << "strict-math constant division must not be flagged";
+        expect(fast.defects.int_div_mod_by_constant == 1u);
+        expect(strict.defects.int_div_mod_by_constant == 1u);
+    };
+
+    "ptx_redundant_cast_roundtrip_lossless_only"_test = [] {
+        static constexpr std::string_view ptx = R"(
+.version 8.0
+.target sm_89
+.address_size 64
+.visible .entry cast_probe()
+{
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    .reg .f32 %f<4>;
+    .reg .f64 %fd<4>;
+    cvt.rn.f32.s32 %f1, %r1;
+    cvt.rni.s32.f32 %r2, %f1;
+    cvt.f64.f32 %fd1, %f2;
+    cvt.rn.f32.f64 %f3, %fd1;
+    ret;
+}
+)";
+        auto report = analyze_ptx_fixture(ptx);
+        // f32 -> s32 -> f32 rounds and is NOT a redundant roundtrip.
+        // f32 -> f64 -> f32 is an exact widening roundtrip.
+        expect(report.defects.redundant_cast_roundtrips == 1u);
+    };
+
+    "oracle_scoring_rules"_test = [] {
+        using namespace lc::cost;
+        // Parity: tiny ratio differences under the absolute floor are noise.
+        auto abi_only = evaluate_parity(10.0, 8.0, 1.0, false);
+        expect(!abi_only.flagged);
+        expect(approx_equal(abi_only.body_cycles, 2.0));
+        expect(abi_only.ratio > 1.5 && abi_only.abs_delta < 6.0);
+        // Equal bodies after ABI subtraction never flag.
+        expect(!evaluate_parity(30.0, 16.0, 14.0, false).flagged);
+        // Real body gap: both ratio and absolute delta exceed thresholds.
+        auto real_gap = evaluate_parity(30.0, 16.0, 5.0, false);
+        expect(real_gap.flagged);
+        expect(approx_equal(real_gap.body_cycles, 14.0));
+        expect(approx_equal(real_gap.abs_delta, 9.0));
+        // Strict-math policy case keeps the flag but marks the policy bit.
+        auto strict = evaluate_parity(164.5, 9.0, 26.0, true);
+        expect(strict.flagged && strict.policy_strict_math);
+        // Zero minimum body: needs the absolute floor to flag.
+        expect(!evaluate_parity(20.0, 15.0, 0.0, false).flagged);
+        expect(evaluate_parity(22.0, 15.0, 0.0, false).flagged);
+
+        // Metamorphic: a 3-cycle gap on a 16-cycle kernel is under the floor.
+        auto meta_noise = evaluate_metamorphic(16.0, 19.0, 16.0, 19.0);
+        expect(!meta_noise.flagged);
+        expect(approx_equal(meta_noise.static_abs_delta, 3.0));
+        expect(meta_noise.static_relative > 0.15);
+        // A >= 4-cycle semantic divergence flags.
+        auto meta_real = evaluate_metamorphic(16.0, 21.0, 16.0, 21.0);
+        expect(meta_real.flagged);
+        // Below the relative threshold does not flag even with a large delta.
+        expect(!evaluate_metamorphic(100.0, 109.0, 100.0, 109.0).flagged);
+        // Per-metric combination: dynamic real divergence flags.
+        expect(evaluate_metamorphic(20.0, 21.0, 20.0, 25.0).flagged);
+
+        // Lowering: ABI subtraction + 8-cycle absolute floor + 2x ratio.
+        expect(!evaluate_lowering(2.125, 5.0, 4.0).flagged);
+        auto tiny = evaluate_lowering(2.125, 18.875, 12.0);
+        expect(!tiny.flagged)
+            << "2.125 -> 6.875 body delta is below the 8-cycle floor";
+        expect(approx_equal(tiny.body_static, 6.875));
+        expect(approx_equal(tiny.lowering_delta, 4.75));
+        auto real_lowering = evaluate_lowering(2.125, 30.0, 12.0);
+        expect(real_lowering.flagged);
+        expect(approx_equal(real_lowering.body_static, 18.0));
+        expect(approx_equal(real_lowering.lowering_delta, 15.875));
+        expect(!evaluate_lowering(10.0, 19.0, 0.0).flagged)
+            << "ratio below 2x must not flag even above the absolute floor";
+        expect(evaluate_lowering(10.0, 26.0, 0.0).flagged);
+    };
+
+#ifdef LUISA_COST_TEST_HAS_SPIRV
+    "spirv_memory_load_storage_class_classification"_test = [] {
+        auto words = make_spirv_storage_class_fixture();
+        lc::spirv::SpirvCostAnalyzeOptions options{};
+        options.profile = lc::cost::TargetArchProfile::GenericGPU;
+        options.enable_fast_math = true;
+        options.stage_name = "spirv_test";
+        auto stage = lc::spirv::analyze_spirv_cost(
+            luisa::span<const uint32_t>{words.data(), words.size()}, options);
+        expect(stage.total_instructions > 0u)
+        << "fixture SPIR-V must parse into instructions";
+        expect(stage.mem_ctrl.global_loads == 1u);
+        expect(stage.mem_ctrl.global_stores == 1u);
+        expect(stage.mem_ctrl.shared_loads == 1u);
+        expect(stage.mem_ctrl.local_alloca_loads == 1u);
+        // PushConstant + Input + Uniform + UniformConstant + _Global metadata.
+        expect(stage.mem_ctrl.uniform_loads == 5u);
+        expect(approx_equal(stage.mem_ctrl.dynamic_uniform_loads, 5.0));
+        // PushConstant + Input + _Global metadata buffer.
+        expect(stage.metadata_load_count == 3u);
+        expect(stage.defects.redundant_cast_roundtrips == 1u)
+            << "only exact widening cast roundtrips are redundant";
+        // User global load + store (2 * 80.34 + 8 bytes * 1.41 = 171.96),
+        // shared load (0.74 + 4 * 1.41), local load (1.27 + 4 * 1.41):
+        // 185.25 total. The 5 uniform/metadata loads add zero memory cycles.
+        expect(approx_equal(stage.alu.dynamic_mem_cycles, 185.25))
+            << "uniform metadata loads must not be priced as 80-cycle globals";
     };
 #endif
 

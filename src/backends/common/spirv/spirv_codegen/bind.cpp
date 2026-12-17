@@ -732,6 +732,13 @@ void SpirvCodegenEntry::generate_binding(
                 next_reg(RegType::SRV),
                 1u},
             nullptr, "_indirect_dispatch_source");
+    } else if (_requires_printing) {
+        // The direct-only module shares its pipeline layout with the
+        // indirect-capable variant, whose indirect-dispatch descriptor is
+        // allocated before the backend-owned print descriptors. Reserve that
+        // register slot even though the direct module never binds it so the
+        // print descriptors keep identical register indices in both variants.
+        static_cast<void>(next_reg(RegType::SRV));
     }
     auto resource_argument_count = std::ranges::count_if(
         kernel.arguments(), [&](const Variable &argument) noexcept {
@@ -1016,19 +1023,63 @@ void SpirvCodegenEntry::generate_binding(
 
     // Create push constant variable first (always at _property_ids[0])
     {
+        // V2 direct-buffer metadata fast path: every kernel resource metadata
+        // slot (buffer and texture arguments in order) gets one uint32 push
+        // constant word when the kernel's resource count fits the portable
+        // Vulkan push-constant budget (128 bytes total). The host packs the
+        // descriptor bias into that word, so direct-buffer codegen reads it
+        // from the push constant block instead of `_Global` metadata storage.
+        constexpr uint32_t max_push_constant_bias_words = 24u;
+        uint32_t metadata_slots = 0u;
+        for (auto &&arg : kernel.arguments()) {
+            if (arg.type()->is_buffer() || arg.type()->is_texture()) {
+                ++metadata_slots;
+            }
+        }
+        _push_constant_bias_words =
+            metadata_slots > 0u && metadata_slots <= max_push_constant_bias_words ?
+                metadata_slots :
+                0u;
+        _push_constant_buffer_bias_slots.clear();
+        if (_push_constant_bias_words != 0u) {
+            uint32_t slot = 0u;
+            for (auto &&arg : kernel.arguments()) {
+                if (!arg.type()->is_buffer() && !arg.type()->is_texture()) { continue; }
+                if (arg.type()->is_buffer()) {
+                    _push_constant_buffer_bias_slots.emplace(slot);
+                }
+                ++slot;
+            }
+        }
         auto uint_type = _builder.makeUintType(32);
         auto uint4_type = _builder.makeVectorType(uint_type, 4);
-        auto struct_type = _builder.makeStructType(
-            {uint4_type, uint4_type}, {}, "_PushConstant", false);
-        _builder.addDecoration(struct_type, spv::Decoration::Block);
-        add_u32_member_decoration(
-            _builder, struct_type, 0u,
-            spv::Decoration::Offset, 0u);
-        add_u32_member_decoration(
-            _builder, struct_type, 1u,
-            spv::Decoration::Offset, 16u);
-        auto var = _builder.createVariable(spv::NoPrecision, spv::StorageClass::PushConstant, struct_type, "dsp_c");
-        _property_ids.emplace_back(var);
+        if (_push_constant_bias_words != 0u) {
+            auto array_size_id = _builder.makeUintConstant(_push_constant_bias_words);
+            auto bias_array_type = _builder.makeArrayType(uint_type, array_size_id, 1);
+            add_u32_decoration(
+                _builder, bias_array_type, spv::Decoration::ArrayStride, 4u);
+            auto struct_type = _builder.makeStructType(
+                {uint4_type, uint4_type, bias_array_type}, {}, "_PushConstant", false);
+            _builder.addDecoration(struct_type, spv::Decoration::Block);
+            add_u32_member_decoration(
+                _builder, struct_type, 0u, spv::Decoration::Offset, 0u);
+            add_u32_member_decoration(
+                _builder, struct_type, 1u, spv::Decoration::Offset, 16u);
+            add_u32_member_decoration(
+                _builder, struct_type, 2u, spv::Decoration::Offset, 32u);
+            auto var = _builder.createVariable(spv::NoPrecision, spv::StorageClass::PushConstant, struct_type, "dsp_c");
+            _property_ids.emplace_back(var);
+        } else {
+            auto struct_type = _builder.makeStructType(
+                {uint4_type, uint4_type}, {}, "_PushConstant", false);
+            _builder.addDecoration(struct_type, spv::Decoration::Block);
+            add_u32_member_decoration(
+                _builder, struct_type, 0u, spv::Decoration::Offset, 0u);
+            add_u32_member_decoration(
+                _builder, struct_type, 1u, spv::Decoration::Offset, 16u);
+            auto var = _builder.createVariable(spv::NoPrecision, spv::StorageClass::PushConstant, struct_type, "dsp_c");
+            _property_ids.emplace_back(var);
+        }
     }
 
     for (size_t i = 0; i < _properties.size(); ++i) {

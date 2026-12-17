@@ -1,3 +1,6 @@
+#include <array>
+#include <cmath>
+#include <cstring>
 #include <string_view>
 
 #include <luisa/core/stl/algorithm.h>
@@ -1355,6 +1358,84 @@ void CUDACodegenAST::visit(const UnaryExpr *expr) {
     _scratch << ")";
 }
 
+namespace detail {
+
+struct LiteralFloatConstant {
+    uint32_t width{0u};
+    uint32_t lanes{0u};
+    std::array<uint64_t, 4u> bits{};
+};
+
+template<typename T>
+[[nodiscard]] bool decode_float_scalar_bits(const T &value, uint32_t &width, uint64_t &bits) noexcept {
+    if constexpr (std::is_same_v<T, float>) {
+        width = 32u;
+        bits = luisa::bit_cast<uint32_t>(value);
+        return true;
+    } else if constexpr (std::is_same_v<T, double>) {
+        width = 64u;
+        bits = luisa::bit_cast<uint64_t>(value);
+        return true;
+    } else if constexpr (std::is_same_v<T, half>) {
+        width = 16u;
+        bits = luisa::bit_cast<uint16_t>(value);
+        return true;
+    } else {
+        return false;
+    }
+}
+
+template<typename T>
+struct is_luisa_vector : std::false_type {};
+
+template<typename T, size_t N>
+struct is_luisa_vector<Vector<T, N>> : std::true_type {};
+
+[[nodiscard]] bool decode_float_literal_expression(
+    const Expression *expr, LiteralFloatConstant &out) noexcept {
+    if (expr == nullptr) { return false; }
+    if (expr->tag() == Expression::Tag::UNARY) {
+        auto *unary = static_cast<const UnaryExpr *>(expr);
+        if (unary->op() != UnaryOp::MINUS) { return false; }
+        LiteralFloatConstant inner{};
+        if (!decode_float_literal_expression(unary->operand(), inner)) { return false; }
+        out = inner;
+        auto sign = out.width == 16u ? uint64_t{0x8000u} :
+                    out.width == 32u ? uint64_t{0x80000000u} :
+                                       uint64_t{0x8000000000000000ull};
+        for (auto i = 0u; i < out.lanes; ++i) { out.bits[i] ^= sign; }
+        return true;
+    }
+    if (expr->tag() != Expression::Tag::LITERAL) { return false; }
+    auto *literal = static_cast<const LiteralExpr *>(expr);
+    return luisa::visit(
+        [&](const auto &value) noexcept -> bool {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (is_luisa_vector<T>::value) {
+                constexpr auto n = T::dimension;
+                for (auto i = 0u; i < n; ++i) {
+                    uint32_t w = 0u;
+                    uint64_t b = 0u;
+                    if (!decode_float_scalar_bits(value[i], w, b)) { return false; }
+                    if (i == 0u) {
+                        out.width = w;
+                    } else if (out.width != w) {
+                        return false;
+                    }
+                    out.bits[i] = b;
+                }
+                out.lanes = static_cast<uint32_t>(n);
+                return true;
+            } else {
+                return decode_float_scalar_bits(value, out.width, out.bits[0]) &&
+                       (out.lanes = 1u, true);
+            }
+        },
+        literal->value());
+}
+
+}// namespace detail
+
 void CUDACodegenAST::visit(const BinaryExpr *expr) {
     if (expr->op() == BinaryOp::MOD &&
         expr->type()->is_float_or_float_vector()) {
@@ -1364,6 +1445,157 @@ void CUDACodegenAST::visit(const BinaryExpr *expr) {
         expr->rhs()->accept(*this);
         _scratch << ")";
         return;
+    }
+    // Restore the canonicalization that the shared XIR `inst_combine` pass
+    // performs for the DX/VK routes: `x / const` becomes `x * (1 / const)` so
+    // fast-math NVRTC never emits `div.approx.ftz` for a constant divisor that
+    // the other backends fold to a multiply, and exact identities are removed.
+    // `build_div_reciprocal_float_constant` semantics are mirrored exactly:
+    // exact powers of two fold in every math mode, other normal fp32/fp64
+    // divisors only when fast math is enabled.
+    if (expr->type()->is_float_or_float_vector()) {
+        const auto *vec_type = expr->type();
+        const auto *elem_type = vec_type->is_vector() ? vec_type->element() : vec_type;
+        if (elem_type->is_float16() || elem_type->is_float32() || elem_type->is_float64()) {
+            const auto width = elem_type->is_float16() ? 16u :
+                               elem_type->is_float32() ? 32u : 64u;
+            const auto lanes = vec_type->is_vector() ? vec_type->dimension() : 1u;
+            auto decode = [](const Expression *e, detail::LiteralFloatConstant &out) noexcept {
+                return detail::decode_float_literal_expression(e, out);
+            };
+            auto literal_is = [&](const Expression *e, auto &&predicate) noexcept {
+                detail::LiteralFloatConstant lit{};
+                if (!decode(e, lit) ||
+                    lit.width != width ||
+                    (lit.lanes != 1u && !(vec_type->is_vector() && lit.lanes == lanes))) {
+                    return false;
+                }
+                auto count = lit.lanes == 1u ? 1u : lanes;
+                for (auto i = 0u; i < count; ++i) {
+                    if (!predicate(lit.bits[i])) { return false; }
+                }
+                return true;
+            };
+            auto is_positive_zero = [](uint64_t bits) noexcept { return bits == 0u; };
+            auto is_one = [&](uint64_t bits) noexcept {
+                return width == 16u ? (bits == 0x3c00u) :
+                       width == 32u ? (bits == 0x3f800000u) :
+                                      (bits == 0x3ff0000000000000ull);
+            };
+            auto emit_identity = [&](const Expression *kept) {
+                _scratch << "(";
+                if (vec_type->is_vector() && kept->type() != vec_type) {
+                    // A scalar operand broadcast into a vector result (for
+                    // example `s / float3(1.0f)` or `s * float3(1.0f)`) must
+                    // stay a vector expression; use the single-arg splat helper
+                    // so `kept` is evaluated strictly once.
+                    _scratch << "lc_make_" << elem_type->description() << lanes << "(";
+                    kept->accept(*this);
+                    _scratch << ")";
+                } else {
+                    kept->accept(*this);
+                }
+                _scratch << ")";
+            };
+            if (expr->op() == BinaryOp::MUL) {
+                if (expr->lhs()->type() == vec_type && literal_is(expr->rhs(), is_one)) {
+                    emit_identity(expr->lhs());
+                    return;
+                }
+                if (expr->rhs()->type() == vec_type && literal_is(expr->lhs(), is_one)) {
+                    emit_identity(expr->rhs());
+                    return;
+                }
+            } else if (expr->op() == BinaryOp::SUB) {
+                if (expr->lhs()->type() == vec_type && literal_is(expr->rhs(), is_positive_zero)) {
+                    emit_identity(expr->lhs());
+                    return;
+                }
+            } else if (expr->op() == BinaryOp::DIV) {
+                detail::LiteralFloatConstant divisor{};
+                if (decode(expr->rhs(), divisor) &&
+                    divisor.width == width &&
+                    (divisor.lanes == 1u || (vec_type->is_vector() && divisor.lanes == lanes))) {
+                    auto count = divisor.lanes == 1u ? 1u : lanes;
+                    std::array<uint64_t, 4u> reciprocal{};
+                    auto ok = true;
+                    for (auto i = 0u; i < count; ++i) {
+                        auto bits = divisor.bits[i];
+                        if (width == 16u) {
+                            auto raw = static_cast<uint16_t>(bits);
+                            auto exp = (raw >> 10u) & 0x1fu;
+                            auto mant = raw & 0x03ffu;
+                            ok = ok && mant == 0u && exp >= 1u && exp <= 29u;
+                            reciprocal[i] = (raw & 0x8000u) | ((30u - exp) << 10u);
+                        } else if (width == 32u) {
+                            auto raw = static_cast<uint32_t>(bits);
+                            auto exp = (raw >> 23u) & 0xffu;
+                            auto mant = raw & 0x007fffffu;
+                            if (mant == 0u && exp >= 1u && exp <= 253u) {
+                                reciprocal[i] = (raw & 0x80000000u) | ((254u - exp) << 23u);
+                            } else if (_enable_fast_math) {
+                                auto value = luisa::bit_cast<float>(raw);
+                                auto recip = 1.0f / value;
+                                ok = ok && std::isnormal(value) && std::isnormal(recip);
+                                reciprocal[i] = luisa::bit_cast<uint32_t>(recip);
+                            } else {
+                                ok = false;
+                            }
+                        } else {
+                            auto exp = (bits >> 52u) & 0x7ffu;
+                            auto mant = bits & 0x000fffffffffffffull;
+                            if (mant == 0u && exp >= 1u && exp <= 2045u) {
+                                reciprocal[i] = (bits & 0x8000000000000000ull) |
+                                                ((2046ull - exp) << 52u);
+                            } else if (_enable_fast_math) {
+                                auto value = luisa::bit_cast<double>(bits);
+                                auto recip = 1.0 / value;
+                                ok = ok && std::isnormal(value) && std::isnormal(recip);
+                                reciprocal[i] = luisa::bit_cast<uint64_t>(recip);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if (!ok) { break; }
+                    }
+                    if (ok) {
+                        auto all_one = true;
+                        for (auto i = 0u; i < count; ++i) {
+                            all_one = all_one && is_one(reciprocal[i]);
+                        }
+                        if (all_one) {
+                            emit_identity(expr->lhs());
+                            return;
+                        }
+                        auto emit_scalar = [&](uint64_t bits) noexcept {
+                            if (width == 16u) {
+                                auto h = luisa::bit_cast<half>(static_cast<uint16_t>(bits));
+                                _scratch << luisa::format("lc_half({})", static_cast<float>(h));
+                            } else if (width == 32u) {
+                                _scratch << luisa::bit_cast<float>(static_cast<uint32_t>(bits)) << "f";
+                            } else {
+                                _scratch << luisa::bit_cast<double>(bits);
+                            }
+                        };
+                        _scratch << "(";
+                        expr->lhs()->accept(*this);
+                        _scratch << " * ";
+                        if (divisor.lanes == 1u || !vec_type->is_vector()) {
+                            emit_scalar(reciprocal[0]);
+                        } else {
+                            _scratch << "lc_make_" << elem_type->description() << lanes << "(";
+                            for (auto i = 0u; i < lanes; ++i) {
+                                if (i != 0u) { _scratch << ", "; }
+                                emit_scalar(reciprocal[i]);
+                            }
+                            _scratch << ")";
+                        }
+                        _scratch << ")";
+                        return;
+                    }
+                }
+            }
+        }
     }
     _scratch << "(";
     expr->lhs()->accept(*this);
@@ -3356,12 +3588,14 @@ void CUDACodegenAST::visit(const GpuCustomOpExpr *expr) {
 }
 
 CUDACodegenAST::CUDACodegenAST(StringScratch &scratch, bool allow_indirect,
-                               bool fallback_rtx, bool pdl_prologue) noexcept
+                               bool fallback_rtx, bool pdl_prologue,
+                               bool enable_fast_math) noexcept
     : _scratch{scratch},
       _ray_query_lowering{luisa::make_unique<RayQueryLowering>(this)},
       _allow_indirect_dispatch{allow_indirect},
       _fallback_rtx{fallback_rtx},
       _pdl_prologue{pdl_prologue},
+      _enable_fast_math{enable_fast_math},
 
       _ray_type{Type::of<Ray>()},
       _triangle_hit_type{Type::of<TriangleHit>()},

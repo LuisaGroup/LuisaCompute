@@ -26,7 +26,7 @@ namespace lc::vk::detail {
 // by individually hashed sections. The integrity digest below never hashes a
 // raw struct: padding is deliberately excluded by appending every semantic
 // field to a canonical little-endian byte sequence.
-inline constexpr uint32_t kShaderSerVersion = 10u;
+inline constexpr uint32_t kShaderSerVersion = 11u;
 inline constexpr uint32_t kXIRPipelineVersion = 4u;
 
 struct ShaderSerHeader {
@@ -53,6 +53,13 @@ struct ShaderSerHeader {
     uint8_t use_bindless_tex3d;
     uint8_t codegen_dialect;
     spirv::SpirvTargetFeatureMask required_spirv_features;
+    // Optional indirect-dispatch-capable compute module variant (size 0 means
+    // the shader has a single module used for both direct and indirect launch).
+    uint64_t indirect_spv_byte_size;
+    vstd::MD5 indirect_spv_md5;
+    // Push-constant block size including the fixed dispatch block and the
+    // optional direct-buffer bias words.
+    uint32_t push_constant_size;
     vstd::MD5 semantic_header_md5;
 };
 
@@ -136,7 +143,7 @@ public:
 
 }// namespace shader_binary_detail
 
-inline constexpr size_t shader_semantic_header_byte_size = 200u;
+inline constexpr size_t shader_semantic_header_byte_size = 228u;
 inline constexpr size_t raster_semantic_header_byte_size = 184u;
 
 [[nodiscard]] inline vstd::MD5 shader_semantic_header_md5(
@@ -170,6 +177,9 @@ inline constexpr size_t raster_semantic_header_byte_size = 184u;
     bytes.append_u8(header.use_bindless_tex3d);
     bytes.append_u8(header.codegen_dialect);
     bytes.append_u64(header.required_spirv_features);
+    bytes.append_u64(header.indirect_spv_byte_size);
+    bytes.append_md5(header.indirect_spv_md5);
+    bytes.append_u32(header.push_constant_size);
     return bytes.digest();
 }
 

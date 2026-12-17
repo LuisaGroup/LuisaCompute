@@ -28,6 +28,7 @@
 #include <luisa/core/stl/algorithm.h>
 #include "indirect_dispatch_layout.h"
 #include "spirv_codegen/entry.h"
+#include "spirv_codegen/optimizer.h"
 #include "spirv_codegen/utils.h"
 
 #include <algorithm>
@@ -613,6 +614,14 @@ public:
     return count;
 }
 
+[[nodiscard]] size_t count_spirv_fma(
+    luisa::string_view disassembly) noexcept {
+    // GLSL.std.450 Fma is the fallback form; devices exposing
+    // VK_KHR_shader_fma emit the core SPV_KHR_fma OpFmaKHR instruction.
+    return count_spirv_extended_instruction(disassembly, "Fma") +
+           count_spirv_opcode(disassembly, "FmaKHR");
+}
+
 [[nodiscard]] bool spirv_opcode_has_operand(
     luisa::string_view disassembly, luisa::string_view opcode,
     luisa::string_view operand) noexcept {
@@ -902,6 +911,8 @@ parse_spirv_text_instructions(
     auto imuls = parse_spirv_text_instructions(disassembly, "IMul");
     auto iadds = parse_spirv_text_instructions(disassembly, "IAdd");
     auto udivs = parse_spirv_text_instructions(disassembly, "UDiv");
+    auto shifts = parse_spirv_text_instructions(
+        disassembly, "ShiftRightLogical");
     auto access_chains = parse_spirv_text_instructions(
         disassembly, "AccessChain");
     auto loads = parse_spirv_text_instructions(disassembly, "Load");
@@ -910,6 +921,12 @@ parse_spirv_text_instructions(
         return std::ranges::any_of(
             instruction.operands,
             [&](auto &&operand) noexcept { return operand == id; });
+    };
+    auto is_word_index = [&](const SpirvTextInstruction &instruction,
+                             luisa::string_view id) noexcept {
+        return !instruction.result.empty() &&
+               instruction.result_type == uint64_type &&
+               has_operand(instruction, id);
     };
     for (auto &&scale : imuls) {
         if (scale.result.empty() ||
@@ -922,12 +939,7 @@ parse_spirv_text_instructions(
                 !has_operand(biased, scale.result)) {
                 continue;
             }
-            for (auto &&word_index : udivs) {
-                if (word_index.result.empty() ||
-                    word_index.result_type != uint64_type ||
-                    !has_operand(word_index, biased.result)) {
-                    continue;
-                }
+            auto reaches_load = [&](const SpirvTextInstruction &word_index) {
                 for (auto &&chain : access_chains) {
                     if (chain.result.empty() ||
                         !has_operand(chain, word_index.result)) {
@@ -939,6 +951,23 @@ parse_spirv_text_instructions(
                             })) {
                         return true;
                     }
+                }
+                return false;
+            };
+            // Word-index division by sizeof(uint32_t) is emitted as
+            // OpUDiv by 4 for unpreferred layouts and as
+            // OpShiftRightLogical by 2 once the power-of-two reduction
+            // is folded; both preserve the 64-bit bias width.
+            for (auto &&word_index : udivs) {
+                if (is_word_index(word_index, biased.result) &&
+                    reaches_load(word_index)) {
+                    return true;
+                }
+            }
+            for (auto &&word_index : shifts) {
+                if (is_word_index(word_index, biased.result) &&
+                    reaches_load(word_index)) {
+                    return true;
                 }
             }
         }
@@ -1929,6 +1958,80 @@ void run_typed_float_constant_case(Device &device, double epsilon) {
         result += static_cast<uint32_t>(lane_a * static_cast<int32_t>(lane_b));
     }
     return static_cast<int32_t>(result);
+}
+
+// Compiles the direct-only and indirect-capable SPIR-V variants for one AST
+// kernel and validates the V1 dispatch specialization and V2 push-constant
+// metadata ABI contract shared by both variants.
+void check_dispatch_variant_pair(Function kernel,
+                                 uint32_t expected_push_constant_size,
+                                 luisa::string_view context) {
+    auto variants = lc::spirv::SpirvCodegenEntry::compile_spirv_dispatch_variants(
+        kernel,
+        ShaderOption{.enable_cache = false, .enable_fast_math = false},
+        {}, /*write_stats_file=*/false);
+    expect(variants.direct.push_constant_size == expected_push_constant_size)
+        << std::string{context} << ": direct variant push_constant_size is "
+        << variants.direct.push_constant_size << ", expected "
+        << expected_push_constant_size;
+    expect(variants.indirect.push_constant_size == expected_push_constant_size)
+        << std::string{context} << ": indirect variant push_constant_size is "
+        << variants.indirect.push_constant_size << ", expected "
+        << expected_push_constant_size;
+    auto indirect_property_index = ~size_t{0u};
+    auto direct_has_indirect = false;
+    for (auto i = 0u; i < variants.direct.properties.size(); ++i) {
+        if (variants.direct.properties[i].type ==
+            lc::spirv::ShaderVariableType::SPIRVIndirectDispatch) {
+            direct_has_indirect = true;
+        }
+    }
+    for (auto i = 0u; i < variants.indirect.properties.size(); ++i) {
+        if (variants.indirect.properties[i].type ==
+            lc::spirv::ShaderVariableType::SPIRVIndirectDispatch) {
+            expect(indirect_property_index == ~size_t{0u})
+                << std::string{context}
+                << ": indirect variant must bind exactly one indirect dispatch source";
+            indirect_property_index = i;
+        }
+    }
+    expect(!direct_has_indirect)
+        << std::string{context} << ": direct variant must not bind an indirect dispatch source";
+    expect(indirect_property_index != ~size_t{0u})
+        << std::string{context} << ": indirect variant must bind an indirect dispatch source";
+    expect(variants.indirect.properties.size() ==
+           variants.direct.properties.size() + 1u)
+        << std::string{context} << ": indirect variant property table must add "
+           "exactly one indirect-dispatch property";
+    if (indirect_property_index != ~size_t{0u} &&
+        variants.indirect.properties.size() ==
+            variants.direct.properties.size() + 1u) {
+        for (auto i = 0u; i < variants.indirect.properties.size(); ++i) {
+            if (i == indirect_property_index) { continue; }
+            auto direct_index = i < indirect_property_index ? i : i - 1u;
+            auto const &a = variants.direct.properties[direct_index];
+            auto const &b = variants.indirect.properties[i];
+            expect(a.type == b.type && a.space_index == b.space_index &&
+                   a.register_index == b.register_index &&
+                   a.array_size == b.array_size)
+                << std::string{context}
+                << ": direct and indirect variants disagree on shared property "
+                << direct_index << "/" << i;
+        }
+    }
+    expect(variants.direct.spv_bin != variants.indirect.spv_bin)
+        << std::string{context} << ": direct and indirect variants must emit "
+           "distinct SPIR-V modules";
+    auto direct_validation = lc::spirv::validate_spirv(
+        variants.direct.spv_bin.data(), variants.direct.spv_bin.size());
+    expect(direct_validation.valid)
+        << std::string{context} << ": direct variant failed SPIR-V validation: "
+        << direct_validation.diagnostics;
+    auto indirect_validation = lc::spirv::validate_spirv(
+        variants.indirect.spv_bin.data(), variants.indirect.spv_bin.size());
+    expect(indirect_validation.valid)
+        << std::string{context} << ": indirect variant failed SPIR-V validation: "
+        << indirect_validation.diagnostics;
 }
 
 }// namespace
@@ -5534,7 +5637,7 @@ uint lc_typed_bindless_dxc_compatibility_marker(uint value) { return value; }
                 << "matrix scaling must remain one OpMatrixTimesScalar";
             expect(count_spirv_opcode(disassembly, "Dot") == 0u)
                 << "precise dot and length_squared must round explicit products before adding";
-            expect(count_spirv_extended_instruction(disassembly, "Fma") == 0u)
+            expect(count_spirv_fma(disassembly) == 0u)
                 << "non-fast-math SPIR-V must not contain a fused Fma instruction";
             expect(count_substring(disassembly, "NoContraction") == 13u)
                 << "all ordinary, reduction, dot-component, and matrix multiply/add results must carry NoContraction";
@@ -5594,7 +5697,7 @@ uint lc_typed_bindless_dxc_compatibility_marker(uint value) { return value; }
             << "fast-math FMA regression should emit one native SPIR-V module";
         if (dumps.size() == 1u) {
             auto disassembly = read_text_file(dumps.front());
-            expect(count_spirv_extended_instruction(disassembly, "Fma") == 1u)
+            expect(count_spirv_fma(disassembly) == 1u)
                 << "single-use fast-math multiply/add must emit one fused Fma";
             expect(count_spirv_opcode(disassembly, "FMul") == 0u)
                 << "single-use fused multiply must not leave a dead OpFMul";
@@ -5660,10 +5763,11 @@ uint lc_typed_bindless_dxc_compatibility_marker(uint value) { return value; }
             << "fast-math FMA selection regression should emit one native SPIR-V module";
         if (dumps.size() == 1u) {
             auto disassembly = read_text_file(dumps.front());
-            expect(count_spirv_extended_instruction(disassembly, "Fma") == 2u)
+            expect(count_spirv_fma(disassembly) == 2u)
                 << "both product sums must emit a fused Fma";
-            expect(count_spirv_opcode(disassembly, "FMul") == 3u)
-                << "only the selected single-use product may be deferred";
+            expect(count_spirv_opcode(disassembly, "FMul") == 2u)
+                << "each fused sum may defer one single-use product while the "
+                   "shared product remains an OpFMul";
             expect(count_spirv_opcode(disassembly, "FAdd") == 0u)
                 << "both fast-math product sums must be fused";
         }
@@ -5886,16 +5990,18 @@ uint lc_typed_bindless_dxc_compatibility_marker(uint value) { return value; }
         if (dumps.size() == 1u) {
             auto disassembly = read_text_file(dumps.front());
             // With the scalarizer disabled by default, the component-wise
-            // uint4-to-float4 cast stays a single vector Bitcast; the three
-            // scalar/vector shape-changing casts are also single
-            // instructions. (With LUISA_XIR_ENABLE_SCALARIZER=1 the lane
-            // cast scalarizes into four casts, i.e. seven Bitcasts total.)
+            // uint4-to-float4 cast stays a single vector Bitcast; the two
+            // shape-changing casts (uint4-to-ulong2 and uint2-to-ulong) are
+            // also single instructions, while the inverse ulong-to-uint2 cast
+            // is folded back to the original uint2 value by XIR legalization.
+            // (With LUISA_XIR_ENABLE_SCALARIZER=1 the lane cast scalarizes
+            // into four casts, i.e. seven Bitcasts total.)
             auto bitcast_count =
                 count_spirv_opcode(disassembly, "Bitcast");
-            expect(bitcast_count == 4u)
+            expect(bitcast_count == 3u)
                 << luisa::format(
                        "SPIR-V opt0 must preserve the vector lane cast "
-                       "and three width-preserving shape casts; found {}",
+                       "and two width-preserving shape casts; found {}",
                        bitcast_count);
         }
     };
@@ -6288,11 +6394,11 @@ uint lc_typed_bindless_dxc_compatibility_marker(uint value) { return value; }
                 << "the opt-disabled callable must survive to exercise the hidden metadata parameter";
             expect(count_spirv_opcode(disassembly, "FunctionCall") == 1u)
                 << "dispatch metadata must cross one real SPIR-V callable boundary";
-            expect(count_spirv_opcode(disassembly, "Phi") >= 1u)
-                << "the straight-line source has no Phi, so at least one "
-                   "backend-owned Phi must merge direct/indirect metadata";
+            expect(count_spirv_opcode(disassembly, "Phi") == 0u)
+                << "the direct-specialized primary module must load its "
+                   "push-constant metadata without an indirect merge Phi";
             expect(count_spirv_opcode(disassembly, "Select") == 0u)
-                << "direct/indirect metadata selection must use control flow, not eager OpSelect loads";
+                << "direct-specialized metadata must use control flow, not eager OpSelect loads";
         }
     };
 
@@ -6715,8 +6821,11 @@ uint lc_typed_bindless_dxc_compatibility_marker(uint value) { return value; }
     };
 
     "vk_user_compute_native_u64_switch_literals"_test = [&] {
-        ScopedEnvironmentVariable enable_xir_optimization{
-            "LUISA_XIR_DISABLE_OPTIMIZATION", nullptr};
+        // XIR simplify-cfg folds a two-case switch into an equivalent
+        // select chain; disable XIR optimization so this regression
+        // exercises native SPIR-V OpSwitch 64-bit literal encoding.
+        ScopedEnvironmentVariable disable_xir_optimization{
+            "LUISA_XIR_DISABLE_OPTIMIZATION", "1"};
         ScopedEnvironmentVariable disable_spirv_optimization{
             "LUISA_SPIRV_OPT_LEVEL", "0"};
         ScopedEnvironmentVariable clear_spirv_pass_override{
@@ -8233,6 +8342,226 @@ uint lc_empty_indirect_fallback_marker(uint value) { return value; }
         expect(result == std::array<uint32_t, 4u>{0u, 0u, 0u, 29u})
             << "an empty indirect host range must execute no shader and must "
                "not disturb the following direct dispatch's uniform payload";
+    };
+    "vk_user_compute_subview_push_bias_direct_and_indirect"_test = [&] {
+        ScopedEnvironmentVariable require_native{
+            "LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV", "1"};
+        ScopedTemporaryCurrentPath work_dir{
+            "luisa_vk_spirv_subview_push_bias"};
+        auto dc = luisa::test::create_device(argc, argv);
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        constexpr auto data_count = 64u;
+        constexpr auto direct_input_offset = 7u;
+        constexpr auto direct_output_offset = 3u;
+        constexpr auto indirect_input_offset = 9u;
+        constexpr auto indirect_output_offset = 17u;
+        constexpr auto view_count = 13u;
+        constexpr auto direct_bias = 0x11u;
+        constexpr auto indirect_bias = 0x22u;
+        Kernel1D kernel = [](BufferUInt input, BufferUInt output,
+                             UInt bias) noexcept {
+            set_block_size(64u);
+            auto i = dispatch_x();
+            output.write(i, input.read(i) * 3u + bias);
+        };
+        check_dispatch_variant_pair(
+            kernel.function()->function(), 32u + 2u * 4u,
+            "two-buffer subview kernel (V2 push-constant bias fast path)");
+        auto shader = device.compile(
+            kernel, ShaderOption{.enable_cache = false,
+                                 .enable_fast_math = false});
+        expect(bool(shader));
+        std::array<uint32_t, data_count> h_data{};
+        for (auto i = 0u; i < data_count; ++i) {
+            h_data[i] = 0x1000u + i * 7u;
+        }
+        auto data = device.create_buffer<uint32_t>(data_count);
+        auto output = device.create_buffer<uint32_t>(data_count);
+        auto commands = device.create_indirect_dispatch_buffer(1u);
+        std::array<uint32_t, data_count> h_output{};
+        h_output.fill(0xffffffffu);
+        Kernel1D author = [](Var<IndirectDispatchBuffer> commands) noexcept {
+            commands.set_dispatch_count(1u);
+            commands.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                make_uint3(13u, 1u, 1u), 0u);
+        };
+        auto author_shader = device.compile(
+            author, ShaderOption{.enable_cache = false});
+        stream << data.copy_from(luisa::span{h_data})
+               << output.copy_from(luisa::span{h_output})
+               << shader(data.view(direct_input_offset, view_count),
+                         output.view(direct_output_offset, view_count),
+                         direct_bias).dispatch(view_count)
+               << author_shader(commands).dispatch(1u)
+               << shader(data.view(indirect_input_offset, view_count),
+                         output.view(indirect_output_offset, view_count),
+                         indirect_bias).dispatch(commands)
+               << output.copy_to(luisa::span{h_output})
+               << synchronize();
+        std::array<uint32_t, data_count> expected{};
+        expected.fill(0xffffffffu);
+        for (auto j = 0u; j < view_count; ++j) {
+            expected[direct_output_offset + j] =
+                h_data[direct_input_offset + j] * 3u + direct_bias;
+            expected[indirect_output_offset + j] =
+                h_data[indirect_input_offset + j] * 3u + indirect_bias;
+        }
+        expect(h_output == expected)
+            << "direct and indirect subview dispatch must both apply nonzero "
+               "descriptor biases exactly";
+    };
+    "vk_user_compute_captured_subview_push_bias"_test = [&] {
+        ScopedEnvironmentVariable require_native{
+            "LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV", "1"};
+        ScopedTemporaryCurrentPath work_dir{
+            "luisa_vk_spirv_captured_subview"};
+        auto dc = luisa::test::create_device(argc, argv);
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        constexpr auto data_count = 48u;
+        constexpr auto view_offset = 11u;
+        constexpr auto view_count = 9u;
+        auto data = device.create_buffer<uint32_t>(data_count);
+        auto subview = data.view(view_offset, view_count);
+        Kernel1D kernel = [subview](BufferUInt out) noexcept {
+            set_block_size(32u);
+            auto i = dispatch_x();
+            auto view = Expr<Buffer<uint32_t>>{subview};
+            out.write(i, view.read(i) * 7u + 5u);
+        };
+        check_dispatch_variant_pair(
+            kernel.function()->function(), 32u + 2u * 4u,
+            "captured-subview kernel (V2 push-constant bias fast path)");
+        auto shader = device.compile(
+            kernel, ShaderOption{.enable_cache = false,
+                                 .enable_fast_math = false});
+        expect(bool(shader));
+        std::array<uint32_t, data_count> h_data{};
+        for (auto i = 0u; i < data_count; ++i) {
+            h_data[i] = 0x2000u + i * 5u;
+        }
+        std::array<uint32_t, view_count> h_output{};
+        h_output.fill(0xffffffffu);
+        auto out = device.create_buffer<uint32_t>(view_count);
+        stream << data.copy_from(luisa::span{h_data})
+               << out.copy_from(luisa::span{h_output})
+               << shader(out).dispatch(view_count)
+               << out.copy_to(luisa::span{h_output})
+               << synchronize();
+        for (auto j = 0u; j < view_count; ++j) {
+            expect(h_output[j] ==
+                   h_data[view_offset + j] * 7u + 5u)
+                << "captured nonzero subview must read its exact offset";
+        }
+    };
+    "vk_user_compute_many_resource_slots_fallback_to_global_metadata"_test = [&] {
+        ScopedEnvironmentVariable require_native{
+            "LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV", "1"};
+        ScopedTemporaryCurrentPath work_dir{
+            "luisa_vk_spirv_many_slots_fallback"};
+        auto dc = luisa::test::create_device(argc, argv);
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        constexpr auto slot_count = 25u;
+        constexpr auto slot_stride = 31u;
+        constexpr auto first_offset = 3u;
+        constexpr auto element_count = 8u;
+        constexpr auto backing_count = 800u;
+        Kernel1D kernel = [](BufferUInt v0, BufferUInt v1, BufferUInt v2,
+                             BufferUInt v3, BufferUInt v4, BufferUInt v5,
+                             BufferUInt v6, BufferUInt v7, BufferUInt v8,
+                             BufferUInt v9, BufferUInt v10, BufferUInt v11,
+                             BufferUInt v12, BufferUInt v13, BufferUInt v14,
+                             BufferUInt v15, BufferUInt v16, BufferUInt v17,
+                             BufferUInt v18, BufferUInt v19, BufferUInt v20,
+                             BufferUInt v21, BufferUInt v22, BufferUInt v23,
+                             BufferUInt v24, BufferUInt out) noexcept {
+            set_block_size(64u);
+            auto i = dispatch_x();
+            auto acc = v0.read(i) + v1.read(i) + v2.read(i) + v3.read(i) +
+                       v4.read(i) + v5.read(i) + v6.read(i) + v7.read(i) +
+                       v8.read(i) + v9.read(i) + v10.read(i) + v11.read(i) +
+                       v12.read(i) + v13.read(i) + v14.read(i) + v15.read(i) +
+                       v16.read(i) + v17.read(i) + v18.read(i) + v19.read(i) +
+                       v20.read(i) + v21.read(i) + v22.read(i) + v23.read(i) +
+                       v24.read(i);
+            out.write(i, acc);
+        };
+        check_dispatch_variant_pair(
+            kernel.function()->function(), 32u,
+            "25-slot kernel (V2 _Global metadata fallback)");
+        auto shader = device.compile(
+            kernel, ShaderOption{.enable_cache = false,
+                                 .enable_fast_math = false});
+        expect(bool(shader));
+        std::array<uint32_t, backing_count> h_backing{};
+        for (auto i = 0u; i < backing_count; ++i) {
+            h_backing[i] = (i * 2654435761u) ^ (i << 13u);
+        }
+        auto backing = device.create_buffer<uint32_t>(backing_count);
+        auto out_direct = device.create_buffer<uint32_t>(element_count);
+        auto out_indirect = device.create_buffer<uint32_t>(element_count);
+        auto commands = device.create_indirect_dispatch_buffer(1u);
+        std::array<uint32_t, element_count> sentinel{};
+        sentinel.fill(0xffffffffu);
+        Kernel1D author = [](Var<IndirectDispatchBuffer> commands) noexcept {
+            commands.set_dispatch_count(1u);
+            commands.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                make_uint3(element_count, 1u, 1u), 0u);
+        };
+        auto author_shader = device.compile(
+            author, ShaderOption{.enable_cache = false});
+        auto view = [&](uint32_t slot) noexcept {
+            return backing.view(first_offset + slot * slot_stride,
+                                element_count);
+        };
+        std::array<uint32_t, element_count> h_out_direct{};
+        std::array<uint32_t, element_count> h_out_indirect{};
+        stream << backing.copy_from(luisa::span{h_backing})
+               << out_direct.copy_from(luisa::span{sentinel})
+               << out_indirect.copy_from(luisa::span{sentinel})
+               << shader(view(0), view(1), view(2), view(3), view(4),
+                         view(5), view(6), view(7), view(8), view(9),
+                         view(10), view(11), view(12), view(13), view(14),
+                         view(15), view(16), view(17), view(18), view(19),
+                         view(20), view(21), view(22), view(23), view(24),
+                         out_direct).dispatch(element_count)
+               << author_shader(commands).dispatch(1u)
+               << shader(view(0), view(1), view(2), view(3), view(4),
+                         view(5), view(6), view(7), view(8), view(9),
+                         view(10), view(11), view(12), view(13), view(14),
+                         view(15), view(16), view(17), view(18), view(19),
+                         view(20), view(21), view(22), view(23), view(24),
+                         out_indirect).dispatch(commands)
+               << out_direct.copy_to(luisa::span{h_out_direct})
+               << out_indirect.copy_to(luisa::span{h_out_indirect})
+               << synchronize();
+        std::array<uint32_t, element_count> expected{};
+        for (auto j = 0u; j < element_count; ++j) {
+            uint32_t acc = 0u;
+            for (auto k = 0u; k < slot_count; ++k) {
+                acc += h_backing[first_offset + k * slot_stride + j];
+            }
+            expected[j] = acc;
+        }
+        expect(h_out_direct == expected)
+            << "the 25-buffer _Global metadata fallback must apply each "
+               "nonzero subview bias exactly (direct dispatch)";
+        expect(h_out_indirect == expected)
+            << "the 25-buffer _Global metadata fallback must apply each "
+               "nonzero subview bias exactly (indirect dispatch)";
+    };
+    "vk_user_compute_printing_dual_dispatch_variant_contract"_test = [&] {
+        Kernel1D kernel = [](BufferUInt out) noexcept {
+            set_block_size(32u);
+            auto i = dispatch_x();
+            out.write(i, i);
+            device_log("dual variant print {}", i);
+        };
+        check_dispatch_variant_pair(
+            kernel.function()->function(), 32u + 1u * 4u,
+            "printing kernel (indirect descriptor before print tail)");
     };
     return 0;
 }

@@ -72,6 +72,8 @@ struct DxilCostMetrics {
     uint64_t shared_stores{0u};
     uint64_t local_alloca_loads{0u};
     uint64_t local_alloca_stores{0u};
+    uint64_t uniform_loads{0u};
+    uint64_t metadata_load_count{0u};
     uint64_t texture_ops{0u};
     uint64_t atomic_ops{0u};
     uint64_t ray_query_ops{0u};
@@ -87,6 +89,7 @@ struct DxilCostMetrics {
     double dynamic_shared_stores{0.0};
     double dynamic_local_alloca_loads{0.0};
     double dynamic_local_alloca_stores{0.0};
+    double dynamic_uniform_loads{0.0};
     double dynamic_texture_ops{0.0};
     double dynamic_atomic_ops{0.0};
     double dynamic_ray_query_ops{0.0};
@@ -112,6 +115,12 @@ struct DxilCostMetrics {
     uint32_t max_loop_carried_phis_32b{0u};
     uint64_t local_alloca_bytes{0u};
     uint32_t dynamic_local_array_accesses{0u};
+
+    // Observational ABI prologue estimate (entry-block createHandle /
+    // cbufferLoad / threadId / bounds-check prefix before the first user
+    // memory operation).
+    uint64_t abi_prologue_instructions{0u};
+    double abi_prologue_cycles{0.0};
 
     uint32_t uncontracted_fma_candidates{0u};
     uint32_t redundant_cast_roundtrips{0u};

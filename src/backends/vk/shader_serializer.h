@@ -81,7 +81,8 @@ public:
         luisa::optional<uint8_t> required_subgroup_size = luisa::nullopt,
         SpirvArtifactFeatureRequirements required_spirv_features = {},
         detail::ShaderCodegenDialect codegen_dialect =
-            detail::ShaderCodegenDialect::HLSL_SPIRV);
+            detail::ShaderCodegenDialect::HLSL_SPIRV,
+        uint32_t push_constant_size = 32u);
     static bool require_recompile(
         vstd::string_view file_name,
         ComputeShaderArtifactLoadRequirements requirements,
@@ -120,6 +121,7 @@ public:
         vstd::vector<shader_abi::Property> properties;
         vstd::vector<SavedArgument> arguments;
         std::vector<uint32_t> spirv;
+        std::vector<uint32_t> indirect_spirv;
         vstd::vector<std::pair<luisa::string, luisa::compute::Type const *>> printers;
         luisa::vector<std::byte> constant_ubo_data;
         // Non-empty when the pre-P1.3 per-shader PSO blob for this shader must be
@@ -183,7 +185,9 @@ public:
         luisa::span<const std::byte> constant_ubo_data,
         luisa::optional<uint8_t> required_subgroup_size,
         SpirvArtifactFeatureRequirements required_spirv_features,
-        detail::ShaderCodegenDialect codegen_dialect) noexcept;
+        detail::ShaderCodegenDialect codegen_dialect,
+        vstd::span<const uint> indirect_spv_code = {},
+        uint32_t push_constant_size = 32u) noexcept;
     // Writes one already-encoded artifact through the BinaryIO.
     static void write_bytecode_artifact(
         SerdeType serde_type, BinaryIO const *bin_io,
@@ -196,7 +200,7 @@ public:
         vstd::string_view file_name,
         SerdeType serde_type,
         BinaryIO const *bin_io,
-        uint32_t push_constant_size = 32u,
+        uint32_t push_constant_size = 0u,
         bool enable_driver_optimization = true,
         vstd::string_view label = {});
     static RasterDeserResult try_deser_raster(

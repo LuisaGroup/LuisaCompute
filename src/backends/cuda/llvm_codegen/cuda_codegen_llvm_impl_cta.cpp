@@ -31,28 +31,49 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
 
     auto reduce_active = [&](llvm::Value *mask, llvm::Value *lane, llvm::Value *value, auto binary_op) noexcept -> llvm::Value * {
         LUISA_DEBUG_ASSERT(value->getType()->isIntOrIntVectorTy(32));
-        auto shuffle = [&b, mask](llvm::Value *x, auto offset) noexcept {
-            return b.CreateIntrinsic(llvm::Intrinsic::nvvm_shfl_sync_bfly_i32,
-                                     {mask, x, b.getInt32(offset), b.getInt32(31)});
+        auto shuffle_idx = [&b, mask](llvm::Value *x, llvm::Value *src_lane) noexcept {
+            return b.CreateIntrinsic(llvm::Intrinsic::nvvm_shfl_sync_idx_i32,
+                                     {mask, x, src_lane, b.getInt32(31)});
         };
-        for (auto offset = 16u; offset >= 1u; offset /= 2u) {
-            auto shuffled_value = static_cast<llvm::Value *>(nullptr);
-            if (auto vt = llvm::dyn_cast<llvm::VectorType>(value->getType())) {
+        auto shuffle_value = [&](llvm::Value *x, llvm::Value *src_lane) noexcept -> llvm::Value * {
+            if (auto vt = llvm::dyn_cast<llvm::VectorType>(x->getType())) {
                 llvm::SmallVector<llvm::Value *, 8> shuffled_values;
                 auto dim = vt->getElementCount().getFixedValue();
                 for (auto i = 0; i < dim; i++) {
-                    auto elem = b.CreateExtractElement(value, i);
-                    shuffled_values.emplace_back(shuffle(elem, offset));
+                    auto elem = b.CreateExtractElement(x, i);
+                    shuffled_values.emplace_back(shuffle_idx(elem, src_lane));
                 }
-                shuffled_value = _create_llvm_vector(b, shuffled_values);
-            } else {
-                shuffled_value = shuffle(value, offset);
+                return _create_llvm_vector(b, shuffled_values);
             }
-            auto alive_mask = b.CreateShl(b.getInt32(1), b.CreateXor(lane, offset));
-            auto is_alive = b.CreateICmpNE(b.CreateAnd(mask, alive_mask), b.getInt32(0));
-            value = b.CreateSelect(is_alive, binary_op(value, shuffled_value), value);
+            return shuffle_idx(x, src_lane);
+        };
+        // PTX `fns.b32 d, mask, base, offset`: the offset-th set bit at or above
+        // base (0xffffffff when fewer bits remain). With `lane` itself active,
+        // offset d+1 selects the active lane of dense rank `rank(lane) + d`.
+        auto fns = [this, &b](llvm::Value *m, llvm::Value *base, llvm::Value *offset) noexcept {
+            auto llvm_asm = _get_inline_asm("fns.b32 $0, $1, $2, $3;", "=r,r,r,r", false);
+            return b.CreateCall(llvm_asm, {m, base, offset});
+        };
+        auto const_32 = b.getInt32(32);
+        // Compressed up-sweep over the active lanes. The previous butterfly
+        // `lane ^ offset` / active-check sequence did not connect sparse masks
+        // (e.g. {0, 2, 5}); every active lane executes these shuffles with the
+        // full active mask, so the tree is both connected and deadlock-free.
+        for (auto d = 1u; d < 32u; d <<= 1u) {
+            auto peer = fns(mask, lane, b.getInt32(static_cast<int32_t>(d + 1u)));
+            auto has_peer = b.CreateICmpULT(peer, const_32);
+            auto src_lane = b.CreateSelect(has_peer, peer, lane);
+            auto shuffled_value = shuffle_value(value, src_lane);
+            auto combined = binary_op(value, shuffled_value);
+            if (auto vt = llvm::dyn_cast<llvm::VectorType>(value->getType())) {
+                auto cond = b.CreateVectorSplat(vt->getElementCount().getFixedValue(), has_peer);
+                value = b.CreateSelect(cond, combined, value);
+            } else {
+                value = b.CreateSelect(has_peer, combined, value);
+            }
         }
-        return value;
+        auto first_lane = b.CreateBinaryIntrinsic(llvm::Intrinsic::cttz, mask, b.getInt1(true));
+        return shuffle_value(value, first_lane);
     };
 
     // i1 luisa.warp.prefix.scan.cond(i32 lane, i32 mask, i32 offset)

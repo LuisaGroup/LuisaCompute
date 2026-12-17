@@ -56,6 +56,11 @@ struct MemoryAndControlBreakdown {
     uint64_t shared_stores{0};
     uint64_t local_alloca_loads{0};
     uint64_t local_alloca_stores{0};
+    // Cheap uniform/constant/descriptor-side loads (PushConstant, Input,
+    // Uniform, UniformConstant, backend-owned metadata buffers). They are
+    // intentionally excluded from the global-memory traffic bucket so
+    // push-constant/input/bias loads are not priced as global loads.
+    uint64_t uniform_loads{0};
     uint64_t texture_ops{0};
     uint64_t atomic_ops{0};
     uint64_t ray_query_ops{0};
@@ -72,6 +77,7 @@ struct MemoryAndControlBreakdown {
     double dynamic_shared_stores{0.0};
     double dynamic_local_alloca_loads{0.0};
     double dynamic_local_alloca_stores{0.0};
+    double dynamic_uniform_loads{0.0};
     double dynamic_texture_ops{0.0};
     double dynamic_atomic_ops{0.0};
     double dynamic_ray_query_ops{0.0};
@@ -167,14 +173,24 @@ struct StageCostReport {
     DefectSignals defects;
     luisa::vector<LoopCostSummary> hot_loops;
     luisa::string bound_regime;
+    // Observational backend ABI prologue estimate (dispatch/bounds-check/
+    // metadata/index-setup prefix before the first user operation).
+    uint64_t abi_prologue_instructions{0};
+    double abi_prologue_cycles{0.0};
+    // Number of loads classified as backend metadata / push-constant / input
+    // loads (a subset of uniform_loads, plus recognized metadata buffers).
+    uint64_t metadata_load_count{0};
 };
 
 struct KernelStatsReport {
-    uint32_t schema_version{1u};
+    uint32_t schema_version{2u};
     luisa::string kernel_name;
     uint64_t kernel_hash{0u};
     luisa::uint3 block_size{0u, 0u, 0u};
     luisa::string backend;
+    // Compilation pipeline route, e.g. cuda_nvrtc_ast, cuda_llvm_xir,
+    // vk_spirv_xir, dx_dxil_xir. Lets tools distinguish unlike pipelines.
+    luisa::string route;
     luisa::string target_desc;
     bool enable_fast_math{true};
     bool enable_debug_info{false};

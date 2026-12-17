@@ -51,6 +51,10 @@ private:
     // relaxed without the kernel calling `grid_dependency_synchronize()`. The
     // device decides this once, at creation time.
     bool _pdl_prologue{false};
+    // Mirror of `ShaderOption::enable_fast_math`. Used only by the safe
+    // constant-divisor canonicalization in `visit(BinaryExpr)` (the same fold
+    // the shared XIR `inst_combine` pass applies for the other backends).
+    bool _enable_fast_math{false};
 
 private:
     const Type *_ray_type;
@@ -132,7 +136,8 @@ private:
 
 public:
     CUDACodegenAST(StringScratch &scratch, bool allow_indirect,
-                   bool fallback_rtx, bool pdl_prologue) noexcept;
+                   bool fallback_rtx, bool pdl_prologue,
+                   bool enable_fast_math = false) noexcept;
     ~CUDACodegenAST() noexcept override;
     void emit(Function f, luisa::string_view device_lib, luisa::string_view native_include,
               luisa::string_view entry_name = {});

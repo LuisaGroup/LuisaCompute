@@ -369,22 +369,17 @@ void analyze_function(
                 if (auto *inner = llvm::dyn_cast<llvm::Instruction>(
                         inst.getOperand(0u))) {
                     bool roundtrip = false;
+                    // Only exact widening roundtrips are redundant:
+                    // widen-then-narrow (FPTrunc after FPExt, Trunc after
+                    // ZExt/SExt) preserves the value; narrow-then-widen
+                    // (FPExt after FPTrunc, ZExt/SExt after Trunc) is lossy.
                     if (llvm::isa<llvm::FPTruncInst>(inst) &&
                         llvm::isa<llvm::FPExtInst>(inner)) {
-                        roundtrip = inner->getOperand(0u)->getType() ==
-                                    inst.getType();
-                    } else if (llvm::isa<llvm::FPExtInst>(inst) &&
-                               llvm::isa<llvm::FPTruncInst>(inner)) {
                         roundtrip = inner->getOperand(0u)->getType() ==
                                     inst.getType();
                     } else if (llvm::isa<llvm::TruncInst>(inst) &&
                                (llvm::isa<llvm::ZExtInst>(inner) ||
                                 llvm::isa<llvm::SExtInst>(inner))) {
-                        roundtrip = inner->getOperand(0u)->getType() ==
-                                    inst.getType();
-                    } else if ((llvm::isa<llvm::ZExtInst>(inst) ||
-                                llvm::isa<llvm::SExtInst>(inst)) &&
-                               llvm::isa<llvm::TruncInst>(inner)) {
                         roundtrip = inner->getOperand(0u)->getType() ==
                                     inst.getType();
                     } else if (llvm::isa<llvm::IntToPtrInst>(inst) &&

@@ -78,6 +78,7 @@ struct ParsedInst {
     vector<string> mods;
     vector<string> operands;
     bool predicated{false};
+    bool predicated_negated{false};
     bool is_bra{false};
     bool bra_cond{false};
     bool is_terminal{false};
@@ -124,12 +125,21 @@ struct Block {
 
 struct FunctionInfo {
     string name;
+    bool is_entry{false};
     vector<Block> blocks;
     unordered_map<string, int> label_to_block;
     unordered_map<string, uint32_t> reg_slots;
     vector<int> loop_depth;
     // Natural-loop CFG summary derived from dominators (not layout intervals).
-    struct Loop { int header{-1}; vector<int> blocks; double weight{1.0}; };
+    struct Loop {
+        int header{-1};
+        vector<int> blocks;
+        double weight{1.0};
+        uint64_t static_trip_count{0};
+        bool trip_known{false};
+        uint32_t unroll_factor{1};
+        string iv_reg;
+    };
     vector<int> rpo;
     vector<vector<int>> predecessors;
     vector<Loop> loops;
@@ -721,12 +731,19 @@ static void build_natural_loops(FunctionInfo &fn) noexcept {
             if (!dominate(s, u)) { continue; }
             auto li = find_header_loop(s);
             auto &loop = header_loops[li];
+            // A single-block self-loop (the common NVCC/NVRTC shape for a
+            // simple for loop) contains only the header block. Never seed the
+            // worklist with the header itself: that would walk its preheader
+            // and ancestors into the loop.
+            if (u == s) { continue; }
             vector<int> work{u};
             if (!loop.in_loop[static_cast<size_t>(u)]) { loop.in_loop[static_cast<size_t>(u)] = 1; }
             while (!work.empty()) {
                 int b = work.back(); work.pop_back();
                 for (int p : fn.predecessors[static_cast<size_t>(b)]) {
                     if (p < 0 || static_cast<size_t>(p) >= n || !reachable[static_cast<size_t>(p)]) { continue; }
+                    // Never walk past the loop header into its predecessors.
+                    if (p == s) { continue; }
                     if (!loop.in_loop[static_cast<size_t>(p)]) {
                         loop.in_loop[static_cast<size_t>(p)] = 1;
                         work.emplace_back(p);
@@ -749,9 +766,10 @@ static void build_natural_loops(FunctionInfo &fn) noexcept {
 }
 
 static FunctionInfo *parse_function(const vector<string> &body_lines,
-                                    string name) noexcept {
+                                    string name, bool is_entry) noexcept {
     auto *fn = new FunctionInfo{};
     fn->name = std::move(name);
+    fn->is_entry = is_entry;
     Block current;
     bool current_has_label = false;
     bool terminated = false;
@@ -809,12 +827,16 @@ static FunctionInfo *parse_function(const vector<string> &body_lines,
             }
             // Parse predicate prefix.
             bool predicated = false;
+            bool predicated_negated = false;
             string predicate_reg;
             string statement = chunk;
             if (!statement.empty() && statement[0] == '@') {
                 predicated = true;
                 size_t e = 1u;
-                if (e < statement.size() && statement[e] == '!') { ++e; }
+                if (e < statement.size() && statement[e] == '!') {
+                    predicated_negated = true;
+                    ++e;
+                }
                 size_t rstart = e;
                 if (e < statement.size() && statement[e] == '%') {
                     ++e;
@@ -828,6 +850,7 @@ static FunctionInfo *parse_function(const vector<string> &body_lines,
                 statement = statement.substr(e);
             }
             auto inst = parse_instruction(statement, predicated, predicate_reg);
+            inst.predicated_negated = predicated_negated;
             bool terminates_block = inst.is_bra || inst.is_terminal;
             current.insts.emplace_back(std::move(inst));
             if (terminates_block) { terminated = true; }
@@ -886,6 +909,474 @@ static uint32_t reg_slots(const FunctionInfo &fn, const string &reg) noexcept {
     return reg_prefix_slots(reg);
 }
 
+static bool ptx_parse_int_literal(string_view s, int64_t &out) noexcept {
+    if (s.empty()) { return false; }
+    bool negative = false;
+    size_t i = 0;
+    if (s[0] == '+' || s[0] == '-') {
+        negative = s[0] == '-';
+        i = 1;
+    }
+    if (i >= s.size()) { return false; }
+    uint64_t value = 0;
+    if (s.size() >= i + 2u && s[i] == '0' && (s[i + 1u] == 'x' || s[i + 1u] == 'X')) {
+        for (size_t j = i + 2u; j < s.size(); ++j) {
+            char c = s[j];
+            uint64_t digit = 0;
+            if (c >= '0' && c <= '9') { digit = static_cast<uint64_t>(c - '0'); }
+            else if (c >= 'a' && c <= 'f') { digit = static_cast<uint64_t>(c - 'a' + 10); }
+            else if (c >= 'A' && c <= 'F') { digit = static_cast<uint64_t>(c - 'A' + 10); }
+            else { return false; }
+            value = (value << 4u) | digit;
+        }
+    } else {
+        for (size_t j = i; j < s.size(); ++j) {
+            if (s[j] < '0' || s[j] > '9') { return false; }
+            value = value * 10u + static_cast<uint64_t>(s[j] - '0');
+        }
+    }
+    out = negative ? -static_cast<int64_t>(value) : static_cast<int64_t>(value);
+    return true;
+}
+
+static bool ptx_is_int_scalar_type(string_view s) noexcept {
+    return s == "u8" || s == "s8" || s == "b8" ||
+           s == "u16" || s == "s16" || s == "b16" ||
+           s == "u32" || s == "s32" || s == "b32" ||
+           s == "u64" || s == "s64" || s == "b64";
+}
+
+static bool ptx_type_is_float(string_view t) noexcept {
+    return t == "f16" || t == "bf16" || t == "f32" || t == "f64";
+}
+
+static bool ptx_type_is_int(string_view t) noexcept {
+    return ptx_is_int_scalar_type(t);
+}
+
+// True when `src -> mid -> src` is an exact, information-preserving cast
+// roundtrip. Widening float->float (f16/bf16->f32->f16, f32->f64->f32) and
+// widening int->int are exact; f32->s32->f32 rounds and is NOT redundant.
+static bool ptx_cast_roundtrip_is_lossless(string_view src, string_view mid) noexcept {
+    if (src == mid) { return true; }
+    auto src_bits = type_bits_from_name(src);
+    auto mid_bits = type_bits_from_name(mid);
+    if (src_bits == 0u || mid_bits == 0u || mid_bits <= src_bits) { return false; }
+    if (ptx_type_is_float(src) && ptx_type_is_float(mid)) { return true; }
+    if (ptx_type_is_int(src) && ptx_type_is_int(mid)) { return true; }
+    return false;
+}
+
+static bool ptx_resolve_int_operand(const string &operand,
+                                    const unordered_map<string, int64_t> &constants,
+                                    int64_t &out) noexcept {
+    if (ptx_parse_int_literal(operand, out)) { return true; }
+    auto it = constants.find(operand);
+    if (it != constants.end()) { out = it->second; return true; }
+    return false;
+}
+
+// Simple loop-entry constant propagation over integer registers. Blocks
+// inside the analyzed loop are skipped so loop-carried induction variables
+// never overwrite their preheader/entry values; blocks of an enclosing loop
+// stay visible so inner-loop bounds in nested loops still resolve. Recognizes
+// `mov WARP_SZ` (32) and folds add/sub/and/or/xor/shl/shr/mul with constant
+// operands.
+static unordered_map<string, int64_t> compute_loop_entry_constants(
+    const FunctionInfo &fn, const FunctionInfo::Loop &loop) noexcept {
+    unordered_map<string, int64_t> constants;
+    const size_t n = fn.blocks.size();
+    vector<char> in_loop(n, 0);
+    for (int b : loop.blocks) {
+        if (b >= 0 && static_cast<size_t>(b) < n) { in_loop[static_cast<size_t>(b)] = 1; }
+    }
+    if (loop.header >= 0 && static_cast<size_t>(loop.header) < n) {
+        in_loop[static_cast<size_t>(loop.header)] = 1;
+    }
+    auto resolve = [&](const string &operand, int64_t &out) noexcept {
+        return ptx_resolve_int_operand(operand, constants, out);
+    };
+    for (int bi : fn.rpo) {
+        if (bi < 0 || static_cast<size_t>(bi) >= n || in_loop[static_cast<size_t>(bi)]) { continue; }
+        for (const auto &inst : fn.blocks[static_cast<size_t>(bi)].insts) {
+            if (inst.op == ".local" || inst.defs.size() != 1u) { continue; }
+            const auto &dst = inst.defs.front();
+            if (inst.base == "mov") {
+                if (inst.operands.size() < 2u) { continue; }
+                if (inst.operands[1] == "WARP_SZ") {
+                    constants[dst] = 32;
+                } else {
+                    int64_t value = 0;
+                    if (resolve(inst.operands[1], value)) { constants[dst] = value; }
+                }
+                continue;
+            }
+            if (!ptx_is_int_scalar_type(inst.scalar_type)) { continue; }
+            if (inst.operands.size() < 3u) { continue; }
+            if (inst.base != "add" && inst.base != "sub" && inst.base != "and" &&
+                inst.base != "or" && inst.base != "xor" && inst.base != "shl" &&
+                inst.base != "shr" && inst.base != "mul") {
+                continue;
+            }
+            int64_t a = 0;
+            int64_t b = 0;
+            if (!resolve(inst.operands[1], a) || !resolve(inst.operands[2], b)) { continue; }
+            int64_t r = 0;
+            if (inst.base == "add") { r = a + b; }
+            else if (inst.base == "sub") { r = a - b; }
+            else if (inst.base == "and") { r = a & b; }
+            else if (inst.base == "or") { r = a | b; }
+            else if (inst.base == "xor") { r = a ^ b; }
+            else if (inst.base == "shl") { r = (b >= 0 && b < 63) ? (a << b) : 0; }
+            else if (inst.base == "shr") { r = (b >= 0 && b < 63) ? (a >> b) : 0; }
+            else if (inst.base == "mul") { r = a * b; }
+            constants[dst] = r;
+        }
+    }
+    return constants;
+}
+
+static string ptx_swap_cmp(const string &cmp) noexcept {
+    if (cmp == "lt") { return "gt"; }
+    if (cmp == "gt") { return "lt"; }
+    if (cmp == "le") { return "ge"; }
+    if (cmp == "ge") { return "le"; }
+    return cmp;
+}
+
+static string ptx_invert_cmp(const string &cmp) noexcept {
+    if (cmp == "lt") { return "ge"; }
+    if (cmp == "ge") { return "lt"; }
+    if (cmp == "gt") { return "le"; }
+    if (cmp == "le") { return "gt"; }
+    if (cmp == "eq") { return "ne"; }
+    if (cmp == "ne") { return "eq"; }
+    return {};
+}
+
+// Counts loop iterations for a normalized continue condition
+// `tested_value <cmp> bound`. `tested_after_update` selects the latch form
+// where the comparison observes the post-update induction value.
+static bool compute_ptx_counted_trip(const string &cmp,
+                                     int64_t start,
+                                     int64_t step,
+                                     int64_t bound,
+                                     bool tested_after_update,
+                                     uint64_t &trip_out) noexcept {
+    if (step == 0 || cmp.empty()) { return false; }
+    auto ceil_div = [](int64_t a, int64_t b) noexcept -> int64_t {
+        return a <= 0 ? 0 : (a + b - 1) / b;
+    };
+    auto count_pre = [&](int64_t s, int64_t &out) noexcept -> bool {
+        if (cmp == "lt") {
+            if (step <= 0) { return false; }
+            out = s < bound ? ceil_div(bound - s, step) : 0;
+            return true;
+        }
+        if (cmp == "le") {
+            if (step <= 0) { return false; }
+            out = s <= bound ? (bound - s) / step + 1 : 0;
+            return true;
+        }
+        if (cmp == "gt") {
+            if (step >= 0) { return false; }
+            out = s > bound ? ceil_div(s - bound, -step) : 0;
+            return true;
+        }
+        if (cmp == "ge") {
+            if (step >= 0) { return false; }
+            out = s >= bound ? (s - bound) / (-step) + 1 : 0;
+            return true;
+        }
+        if (cmp == "ne") {
+            if (step > 0 && bound >= s && ((bound - s) % step) == 0) {
+                out = (bound - s) / step;
+                return true;
+            }
+            if (step < 0 && s >= bound && ((s - bound) % (-step)) == 0) {
+                out = (s - bound) / (-step);
+                return true;
+            }
+            return false;
+        }
+        if (cmp == "eq") {
+            out = (s == bound) ? 1 : 0;
+            return true;
+        }
+        return false;
+    };
+    int64_t count = 0;
+    if (tested_after_update) {
+        if (cmp == "ne") {
+            // Latch-form countdown/count-up loops compare the post-update
+            // value against the exit value; a zero start corresponds to the
+            // guarded zero-trip remainder that exits before the loop body.
+            int64_t n = 0;
+            if (step > 0) {
+                if (bound < start || ((bound - start) % step) != 0) { return false; }
+                n = (bound - start) / step;
+            } else {
+                if (start < bound || ((start - bound) % (-step)) != 0) { return false; }
+                n = (start - bound) / (-step);
+            }
+            trip_out = static_cast<uint64_t>(std::max<int64_t>(0, n));
+            return true;
+        }
+        int64_t rem = 0;
+        if (!count_pre(start + step, rem)) { return false; }
+        count = 1 + rem;
+    } else {
+        if (!count_pre(start, count)) { return false; }
+    }
+    trip_out = static_cast<uint64_t>(std::max<int64_t>(0, count));
+    return true;
+}
+
+struct LoopTripInfo {
+    bool known{false};
+    uint64_t trip{0};
+    int64_t step{0};
+    bool has_step{false};
+    string iv_reg;
+};
+
+static LoopTripInfo detect_ptx_loop_trip(const FunctionInfo &fn,
+                                         const FunctionInfo::Loop &loop,
+                                         const unordered_map<string, int64_t> &constants) noexcept {
+    LoopTripInfo info;
+    const size_t n = fn.blocks.size();
+    if (loop.header < 0 || static_cast<size_t>(loop.header) >= n) { return info; }
+    vector<char> in_loop(n, 0);
+    for (int b : loop.blocks) {
+        if (b >= 0 && static_cast<size_t>(b) < n) { in_loop[static_cast<size_t>(b)] = 1; }
+    }
+    in_loop[static_cast<size_t>(loop.header)] = 1;
+
+    struct IvUpdate {
+        string reg;
+        int64_t step;
+        int block;
+        int inst_index;
+    };
+    vector<IvUpdate> updates;
+    for (int bi : loop.blocks) {
+        if (bi < 0 || static_cast<size_t>(bi) >= n) { continue; }
+        int inst_index = 0;
+        for (const auto &inst : fn.blocks[static_cast<size_t>(bi)].insts) {
+            ++inst_index;
+            if (inst.op == ".local") { continue; }
+            if (inst.base != "add" && inst.base != "sub") { continue; }
+            if (!ptx_is_int_scalar_type(inst.scalar_type)) { continue; }
+            if (inst.defs.size() != 1u || inst.operands.size() < 3u) { continue; }
+            const auto &dst = inst.defs.front();
+            if (inst.operands[0] != dst || inst.operands[1] != dst) { continue; }
+            int64_t immediate = 0;
+            if (!ptx_parse_int_literal(inst.operands[2], immediate)) { continue; }
+            int64_t step = inst.base == "sub" ? -immediate : immediate;
+            if (step == 0) { continue; }
+            updates.push_back(IvUpdate{dst, step, bi, inst_index});
+        }
+    }
+    if (updates.empty()) { return info; }
+    auto find_update = [&](const string &reg) noexcept -> const IvUpdate * {
+        for (const auto &u : updates) {
+            if (u.reg == reg) { return &u; }
+        }
+        return nullptr;
+    };
+    struct DerivedNext {
+        string iv;
+        int64_t step;
+        int block;
+        int inst_index;
+    };
+    vector<DerivedNext> derived;
+    for (int bi : loop.blocks) {
+        if (bi < 0 || static_cast<size_t>(bi) >= n) { continue; }
+        int inst_index = 0;
+        for (const auto &inst : fn.blocks[static_cast<size_t>(bi)].insts) {
+            ++inst_index;
+            if (inst.base != "add" && inst.base != "sub") { continue; }
+            if (!ptx_is_int_scalar_type(inst.scalar_type)) { continue; }
+            if (inst.defs.size() != 1u || inst.operands.size() < 3u) { continue; }
+            const auto &dst = inst.defs.front();
+            int64_t immediate = 0;
+            if (!ptx_parse_int_literal(inst.operands[2], immediate)) { continue; }
+            if (inst.operands[0] == dst && inst.operands[1] != dst &&
+                find_update(inst.operands[1]) != nullptr) {
+                int64_t step = inst.base == "sub" ? -immediate : immediate;
+                derived.push_back(DerivedNext{inst.operands[1], step, bi, inst_index});
+            }
+        }
+    }
+    auto resolve_const = [&](const string &operand, int64_t &out) noexcept {
+        return ptx_resolve_int_operand(operand, constants, out);
+    };
+
+    // Fallback step discovery for loops whose exit bound cannot be resolved:
+    // keep the first loop-carried update so unroll-factor normalization still
+    // knows the step magnitude.
+    for (const auto &u : updates) {
+        if (!info.has_step) {
+            info.step = u.step;
+            info.has_step = true;
+            info.iv_reg = u.reg;
+        }
+    }
+
+    for (int bi : loop.blocks) {
+        if (bi < 0 || static_cast<size_t>(bi) >= n) { continue; }
+        const auto &insts = fn.blocks[static_cast<size_t>(bi)].insts;
+        int setp_index = 0;
+        for (const auto &inst : insts) {
+            ++setp_index;
+            if (inst.base != "setp" || inst.defs.size() != 1u || inst.operands.size() < 3u) { continue; }
+            const auto &pred = inst.defs.front();
+            const ParsedInst *controlling_branch = nullptr;
+            bool branch_targets_header = false;
+            for (const auto &other : insts) {
+                if (!other.is_bra || !other.predicated) { continue; }
+                bool uses_pred = false;
+                for (const auto &u : other.uses) {
+                    if (u == pred) { uses_pred = true; break; }
+                }
+                if (!uses_pred) { continue; }
+                bool target_resolved = false;
+                bool target_inside = false;
+                bool target_header = false;
+                if (!other.branch_target.empty()) {
+                    auto it = fn.label_to_block.find(other.branch_target);
+                    if (it != fn.label_to_block.end()) {
+                        target_resolved = true;
+                        target_inside = in_loop[static_cast<size_t>(it->second)] != 0;
+                        target_header = it->second == loop.header;
+                    }
+                }
+                if (!target_resolved) { continue; }
+                if (target_inside && !target_header) { continue; }
+                controlling_branch = &other;
+                branch_targets_header = target_header;
+                break;
+            }
+            if (controlling_branch == nullptr) { continue; }
+            bool continue_on_true = branch_targets_header;
+            if (controlling_branch->predicated_negated) { continue_on_true = !continue_on_true; }
+
+            const auto &lhs = inst.operands[1];
+            const auto &rhs = inst.operands[2];
+            const IvUpdate *iv_update = nullptr;
+            const DerivedNext *derived_next = nullptr;
+            bool lhs_is_test = false;
+            if ((iv_update = find_update(lhs)) != nullptr) {
+                lhs_is_test = true;
+            } else if ((iv_update = find_update(rhs)) != nullptr) {
+                lhs_is_test = false;
+            } else {
+                for (const auto &d : derived) {
+                    if (d.iv == lhs) {
+                        derived_next = &d;
+                        lhs_is_test = true;
+                        break;
+                    }
+                    if (d.iv == rhs) {
+                        derived_next = &d;
+                        lhs_is_test = false;
+                        break;
+                    }
+                }
+                if (derived_next == nullptr) { continue; }
+            }
+            if (!ptx_is_int_scalar_type(inst.scalar_type)) { continue; }
+            const string &iv_reg = iv_update != nullptr ? iv_update->reg : derived_next->iv;
+            int64_t step = iv_update != nullptr ? iv_update->step : derived_next->step;
+            bool tested_after_update = false;
+            if (iv_update != nullptr) {
+                tested_after_update = iv_update->block == bi && iv_update->inst_index < setp_index;
+            } else {
+                tested_after_update = derived_next->block == bi && derived_next->inst_index < setp_index;
+            }
+            info.has_step = true;
+            info.step = step;
+            info.iv_reg = iv_reg;
+            string cmp;
+            for (const auto &m : inst.mods) {
+                if (m == "lt" || m == "le" || m == "gt" || m == "ge" || m == "eq" || m == "ne") {
+                    cmp = m;
+                    break;
+                }
+            }
+            if (cmp.empty()) { continue; }
+            int64_t bound = 0;
+            bool have_bound = false;
+            if (lhs_is_test) {
+                have_bound = resolve_const(rhs, bound);
+            } else if (resolve_const(lhs, bound)) {
+                have_bound = true;
+                cmp = ptx_swap_cmp(cmp);
+            }
+            if (!have_bound) { continue; }
+            if (!continue_on_true) { cmp = ptx_invert_cmp(cmp); }
+            if (cmp.empty()) { continue; }
+            auto const_it = constants.find(iv_reg);
+            if (const_it == constants.end()) { continue; }
+            uint64_t trip = 0u;
+            if (compute_ptx_counted_trip(cmp, const_it->second, step, bound,
+                                         tested_after_update, trip)) {
+                info.known = true;
+                info.trip = trip;
+                return info;
+            }
+        }
+    }
+    return info;
+}
+
+static unordered_map<string, const ParsedInst *> build_preloop_def_map(const FunctionInfo &fn) noexcept {
+    unordered_map<string, const ParsedInst *> defs;
+    const size_t n = fn.blocks.size();
+    for (int bi : fn.rpo) {
+        if (bi < 0 || static_cast<size_t>(bi) >= n) { continue; }
+        if (static_cast<size_t>(bi) < fn.loop_depth.size() &&
+            fn.loop_depth[static_cast<size_t>(bi)] > 0) {
+            continue;
+        }
+        for (const auto &inst : fn.blocks[static_cast<size_t>(bi)].insts) {
+            for (const auto &d : inst.defs) {
+                if (!is_special_hw_reg(d)) { defs[d] = &inst; }
+            }
+        }
+    }
+    return defs;
+}
+
+// Recognizes the LLVM/NVRTC unrolled-loop + remainder-loop pair:
+//   rem = n & (U - 1); main = n - rem;  (main steps by U, tail steps by 1)
+static bool loops_are_unroll_pair(const FunctionInfo &fn,
+                                  const FunctionInfo::Loop &main_loop,
+                                  const FunctionInfo::Loop &remainder_loop,
+                                  const unordered_map<string, const ParsedInst *> &defs) noexcept {
+    static_cast<void>(fn);
+    if (main_loop.iv_reg.empty() || remainder_loop.iv_reg.empty()) { return false; }
+    auto main_it = defs.find(main_loop.iv_reg);
+    auto rem_it = defs.find(remainder_loop.iv_reg);
+    if (main_it == defs.end() || rem_it == defs.end()) { return false; }
+    const ParsedInst *main_def = main_it->second;
+    const ParsedInst *rem_def = rem_it->second;
+    if (main_def == nullptr || rem_def == nullptr) { return false; }
+    if (rem_def->base != "and") { return false; }
+    if (main_def->base != "add" && main_def->base != "sub") { return false; }
+    for (const auto &u : main_def->uses) {
+        if (u == remainder_loop.iv_reg) { return true; }
+        auto it = defs.find(u);
+        if (it != defs.end() && it->second != nullptr) {
+            for (const auto &v : it->second->uses) {
+                if (v == remainder_loop.iv_reg) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
 static void analyze_function(FunctionInfo &fn, const PtxCostAnalyzeOptions &options,
                              StageCostReport &report, uint32_t &next_loop_id) noexcept {
     const size_t n = fn.blocks.size();
@@ -897,9 +1388,61 @@ static void analyze_function(FunctionInfo &fn, const PtxCostAnalyzeOptions &opti
     vector<double> block_weight(fn.blocks.size(), 1.0);
     vector<double> block_loop_weight(n, 1.0);
     vector<char> is_loop_header(n, 0);
+    const auto preloop_defs = build_preloop_def_map(fn);
+    // Recognize induction variables / trip counts (including WARP_SZ bounds)
+    // and normalize unknown-bound unrolled loops by their step magnitude.
     for (auto &loop : fn.loops) {
-        loop.weight = std::min(dw.unknown_loop_trip_count, dw.max_loop_trip_count);
+        auto loop_constants = compute_loop_entry_constants(fn, loop);
+        auto trip = detect_ptx_loop_trip(fn, loop, loop_constants);
+        loop.static_trip_count = trip.known ? trip.trip : 0u;
+        loop.trip_known = trip.known;
+        loop.unroll_factor = trip.has_step ?
+                                 static_cast<uint32_t>(std::max<int64_t>(1, std::llabs(trip.step))) :
+                                 1u;
+        loop.iv_reg = trip.iv_reg;
+        if (trip.known) {
+            double w = trip.trip > 0u ? static_cast<double>(trip.trip) : 1.0;
+            loop.weight = std::min(w, dw.max_loop_trip_count);
+        } else {
+            double unroll = static_cast<double>(loop.unroll_factor);
+            double w = dw.unknown_loop_trip_count / unroll;
+            if (w < 1.0) { w = 1.0; }
+            loop.weight = std::min(w, dw.max_loop_trip_count);
+        }
         if (loop.weight < 1.0) { loop.weight = 1.0; }
+    }
+    {   // LLVM/NVRTC emits a 4x-unrolled main loop (step U) followed by a
+        // guarded remainder loop (step 1) that handles `n % U` iterations.
+        // Charge the source-level unknown trip budget to the main loop only
+        // and give the remainder its expected `(U - 1) / 2` iterations
+        // instead of a second full unknown-loop weight.
+        auto loops_overlap = [](const FunctionInfo::Loop &a,
+                                const FunctionInfo::Loop &b) noexcept {
+            auto header_in = [](int header, const FunctionInfo::Loop &target) noexcept {
+                for (int blk : target.blocks) {
+                    if (blk == header) { return true; }
+                }
+                return false;
+            };
+            return header_in(a.header, b) || header_in(b.header, a);
+        };
+        for (size_t i = 0; i < fn.loops.size(); ++i) {
+            auto &main_loop = fn.loops[i];
+            if (main_loop.trip_known || main_loop.unroll_factor <= 1u) { continue; }
+            for (size_t j = 0; j < fn.loops.size(); ++j) {
+                if (i == j) { continue; }
+                auto &other = fn.loops[j];
+                if (other.trip_known || other.unroll_factor != 1u) { continue; }
+                if (loops_overlap(main_loop, other)) { continue; }
+                if (loops_are_unroll_pair(fn, main_loop, other, preloop_defs)) {
+                    double expected = std::max(0.5, static_cast<double>(main_loop.unroll_factor - 1u) * 0.5);
+                    other.weight = std::min(expected, dw.max_loop_trip_count);
+                    break;
+                }
+            }
+        }
+    }
+    for (auto &loop : fn.loops) {
         if (loop.header >= 0 && static_cast<size_t>(loop.header) < n) {
             is_loop_header[static_cast<size_t>(loop.header)] = 1;
         }
@@ -914,6 +1457,15 @@ static void analyze_function(FunctionInfo &fn, const PtxCostAnalyzeOptions &opti
     for (int bi : fn.rpo) {
         double f = freq[static_cast<size_t>(bi)];
         if (!(f > 0.0)) { continue; }
+        // Pre-loop guard early-out branches multiply the RPO arm factor
+        // repeatedly and can push a loop header's frequency below 1.0.
+        // Normalize reachable loop headers to 1.0 so loop weights drive the
+        // loop estimate while preserving branch factors for diamonds inside
+        // the loop body.
+        if (is_loop_header[static_cast<size_t>(bi)] && f < 1.0) {
+            f = 1.0;
+            freq[static_cast<size_t>(bi)] = 1.0;
+        }
         bool has_cond = false;
         bool has_uncond = false;
         for (const auto &inst : fn.blocks[static_cast<size_t>(bi)].insts) {
@@ -1076,24 +1628,30 @@ static void analyze_function(FunctionInfo &fn, const PtxCostAnalyzeOptions &opti
                 }
             done_mul:;
             }
-            // Cast roundtrip.
+            // Cast roundtrip. Only an exact widening roundtrip (e.g.
+            // f32->f64->f32, i32->i64->i32) is redundant; a lossy
+            // f32->s32->f32 round-to-integer sequence is NOT a no-op.
             if (inst.base == "cvt" && !inst.defs.empty() && inst.operands.size() >= 2u) {
                 const auto &dst = inst.defs.front();
                 string src;
                 if (is_single_reg(inst.operands[1], src)) {
                     auto it = cast_info.find(src);
                     if (it != cast_info.end() && it->second.dst_type == inst.src_type &&
-                        inst.dst_type == it->second.src_type) {
+                        inst.dst_type == it->second.src_type &&
+                        ptx_cast_roundtrip_is_lossless(it->second.src_type, it->second.dst_type)) {
                         report.defects.redundant_cast_roundtrips += 1u;
                     }
                     cast_info[dst] = CastInfo{src, inst.src_type, inst.dst_type};
                 }
             }
             // Division by literal defects & strict math in fast-math mode.
+            // fp_div_by_constant is a fast-math strength-reduction hint and is
+            // only meaningful when fast math is enabled (matching SPIR-V and
+            // DXIL); strict-math constant divisions are intentional.
               if (inst.is_div) {
                   if (!inst.operands.empty()) {
                       const auto &divisor = inst.operands.back();
-                      if (inst.scalar_type == "f32" && is_float_literal(divisor)) {
+                      if (options.enable_fast_math && inst.scalar_type == "f32" && is_float_literal(divisor)) {
                           report.defects.fp_div_by_constant += 1u;
                       }
                       auto st = inst.scalar_type;
@@ -1241,17 +1799,37 @@ static void analyze_function(FunctionInfo &fn, const PtxCostAnalyzeOptions &opti
         report.alu.critical_path_cycles = std::max(report.alu.critical_path_cycles, chain_max * weight);
     }
 
+    // Observational ABI prologue estimate: leading instructions of the kernel
+    // entry block up to the first terminating branch (inclusive) or before the
+    // first user-visible memory/atomic/texture/wave operation. `ld.param`
+    // loads carry zero ALU/memory cost and are counted as instructions only.
+    if (fn.is_entry && !fn.blocks.empty()) {
+        uint64_t prologue_instructions = 0u;
+        double prologue_cycles = 0.0;
+        for (const auto &inst : fn.blocks[0].insts) {
+            if (inst.op == ".local") { continue; }
+            bool user_memory = inst.is_load || inst.is_store || inst.is_texture ||
+                               inst.is_atomic || inst.is_wave || inst.is_call;
+            if (user_memory) { break; }
+            ++prologue_instructions;
+            if (inst.alu) {
+                prologue_cycles += op_class_weight(weights, inst.alu_class) * inst.lanes;
+            }
+            if (inst.is_bra || inst.is_terminal) { break; }
+        }
+        report.abi_prologue_instructions += prologue_instructions;
+        report.abi_prologue_cycles += prologue_cycles;
+    }
+
     for (auto &loop : fn.loops) {
         LoopCostSummary summary;
         summary.loop_id = next_loop_id++;
-        uint32_t max_depth = 1u;
-        for (int b : loop.blocks) {
-            if (b >= 0 && static_cast<size_t>(b) < n) {
-                max_depth = std::max(max_depth, static_cast<uint32_t>(fn.loop_depth[static_cast<size_t>(b)]));
-            }
+        uint32_t depth = 1u;
+        if (loop.header >= 0 && static_cast<size_t>(loop.header) < fn.loop_depth.size()) {
+            depth = std::max<uint32_t>(1u, static_cast<uint32_t>(fn.loop_depth[static_cast<size_t>(loop.header)]));
         }
-        summary.depth = max_depth;
-        summary.static_trip_count = 0u;
+        summary.depth = depth;
+        summary.static_trip_count = loop.static_trip_count;
         summary.assumed_weight = loop.weight;
         double body = 0.0;
         uint32_t peak = 0u;
@@ -1320,9 +1898,10 @@ StageCostReport analyze_ptx_cost(luisa::string_view ptx_text,
     int brace_depth = 0;
     string function_name;
     vector<string> body_lines;
+    bool current_function_is_entry = false;
     auto finish_function = [&]() noexcept {
         if (!in_function) { return; }
-        auto *fn = parse_function(body_lines, function_name);
+        auto *fn = parse_function(body_lines, function_name, current_function_is_entry);
         report.total_basic_blocks += fn->blocks.size();
         analyze_function(*fn, options, report, next_loop_id);
         delete fn;
@@ -1330,6 +1909,7 @@ StageCostReport analyze_ptx_cost(luisa::string_view ptx_text,
         in_function = false;
         body_started = false;
         brace_depth = 0;
+        current_function_is_entry = false;
     };
     for (const auto &line : clean_lines) {
         auto l = trim(line);
@@ -1354,6 +1934,7 @@ StageCostReport analyze_ptx_cost(luisa::string_view ptx_text,
                 auto sp = name_text.find_last_of(" \t");
                 if (sp != string_view::npos) { name_text = name_text.substr(sp + 1u); }
                 function_name = string{name_text};
+                current_function_is_entry = is_entry;
                 in_function = true;
                 body_started = false;
                 brace_depth = 0;

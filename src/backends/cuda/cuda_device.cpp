@@ -1447,6 +1447,20 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
         cost_report.profile = lc::cost::profile_from_cuda_arch(cuda_arch);
         cost_report.target_desc = luisa::format("sm_{}", cuda_arch);
         cost_report.backend = use_llvm_codegen ? "cuda_ptx" : "nvrtc_ptx";
+        cost_report.route = use_llvm_codegen ? "cuda_llvm_xir" : "cuda_nvrtc_ast";
+        if (!use_llvm_codegen) {
+#ifdef LUISA_ENABLE_XIR
+            // Diagnostic-only XIR body for CUDA's default NVRTC AST route.
+            // This route bypasses the shared XIR optimization pipeline, so we
+            // report the pre-optimization XIR translation as `xir_initial`
+            // (cost-only, only when stats were requested) and never fabricate
+            // an `xir_post_opt` stage that did not run.
+            auto xir_module = xir::ast_to_xir_translate(kernel, {});
+            cost_report.stages.emplace_back(lc::cost::make_xir_stage_report(
+                "xir_initial", xir_module.get(), cost_report.profile,
+                option.enable_fast_math));
+#endif
+        }
     }
 #if defined(LUISA_ENABLE_XIR) && defined(LUISA_COMPUTE_ENABLE_LLVM)
     if (use_llvm_codegen) {
@@ -1527,7 +1541,7 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
             device_lib = fallback_device_lib;
         }
         Clock clk;
-        CUDACodegenAST codegen{scratch, !_cudadevrt_library.empty(), _use_fallback_rtx, pdl_prologue};
+        CUDACodegenAST codegen{scratch, !_cudadevrt_library.empty(), _use_fallback_rtx, pdl_prologue, option.enable_fast_math};
         codegen.emit(kernel, device_lib, option.native_include, kernel_entry_name);
         ast_requires_procedural_rq = codegen.requires_procedural_ray_query();
         ast_rq_payload_count = codegen.ray_query_payload_count();

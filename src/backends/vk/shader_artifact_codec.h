@@ -69,6 +69,8 @@ struct ComputeShaderArtifactEncodeInfo {
     vstd::MD5 type_md5{};
     std::array<uint32_t, 3u> block_size{};
     luisa::span<const uint32_t> spirv{};
+    luisa::span<const uint32_t> indirect_spirv{};
+    uint32_t push_constant_size{32u};
     luisa::span<const std::pair<luisa::string, luisa::compute::Type const *>> printers{};
     luisa::span<const std::byte> constant_ubo_data{};
     uint32_t validation_count{};
@@ -101,6 +103,7 @@ struct ComputeShaderArtifact {
     luisa::vector<shader_abi::Property> properties;
     luisa::vector<SavedArgument> arguments;
     luisa::vector<uint32_t> spirv;
+    luisa::vector<uint32_t> indirect_spirv;
     luisa::vector<std::pair<luisa::string, luisa::compute::Type const *>> printers;
     luisa::vector<std::byte> constant_ubo_data;
 };

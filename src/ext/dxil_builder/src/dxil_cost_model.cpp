@@ -139,6 +139,15 @@ uint32_t int_bits(const Type *t) noexcept {
     if (s->isIntegerTy()) { return s->getIntegerBitWidth(); }
     return 32u;
 }
+uint32_t scalar_bits(const Type *t) noexcept {
+    if (t == nullptr) { return 0u; }
+    auto *s = t->getScalarType();
+    if (s->isHalfTy()) { return 16u; }
+    if (s->isFloatTy()) { return 32u; }
+    if (s->isDoubleTy()) { return 64u; }
+    if (s->isIntegerTy()) { return s->getIntegerBitWidth(); }
+    return 0u;
+}
 bool is_int_type(const Type *t) noexcept {
     return t != nullptr && t->getScalarType()->isIntegerTy();
 }
@@ -336,7 +345,65 @@ struct FunctionCostContext {
     std::unordered_map<const BasicBlock *, double> block_static;
     std::unordered_map<const BasicBlock *, uint32_t> block_peak;
     std::unordered_map<const BasicBlock *, uint32_t> block_invariant;
+    const Function *entry_function{nullptr};
 };
+
+// Identifies the DXIL kernel entry function from the module-level
+// `dx.entryPoints` metadata (falling back to the first defined function).
+const Function *find_dxil_entry_function(const Module &M) noexcept {
+    if (auto *ep = M.getNamedMetadata("dx.entryPoints")) {
+        for (unsigned i = 0u; i < ep->getNumOperands(); ++i) {
+            auto *tuple = dyn_cast_or_null<MDNode>(ep->getOperand(i));
+            if (tuple == nullptr || tuple->getNumOperands() == 0u) { continue; }
+            if (auto *vm = dyn_cast_or_null<ValueAsMetadata>(tuple->getOperand(0))) {
+                if (auto *F = dyn_cast<Function>(vm->getValue())) { return F; }
+            }
+        }
+    }
+    for (auto &F : M) {
+        if (F.isDeclaration() || F.empty()) { continue; }
+        if (F.getName().startswith("dx.types.")) { continue; }
+        return &F;
+    }
+    return nullptr;
+}
+
+// User-visible memory/atomic/texture/wave operations. CBuffer/root-constant
+// loads are descriptor metadata, not user memory traffic.
+bool is_user_memory_inst(const Instruction *I) noexcept {
+    if (I == nullptr) { return false; }
+    if (isa<LoadInst>(I) || isa<StoreInst>(I) ||
+        isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I)) {
+        return true;
+    }
+    hlsl::OP::OpCode op{};
+    if (!is_dxil_op_call(I, op)) { return false; }
+    switch (op) {
+        case hlsl::OP::OpCode::CBufferLoad:
+        case hlsl::OP::OpCode::CBufferLoadLegacy:
+            return false;
+        case hlsl::OP::OpCode::BufferLoad:
+        case hlsl::OP::OpCode::RawBufferLoad:
+        case hlsl::OP::OpCode::BufferStore:
+        case hlsl::OP::OpCode::RawBufferStore:
+        case hlsl::OP::OpCode::AtomicBinOp:
+        case hlsl::OP::OpCode::AtomicCompareExchange:
+        case hlsl::OP::OpCode::Barrier:
+        case hlsl::OP::OpCode::BarrierByMemoryHandle:
+        case hlsl::OP::OpCode::BarrierByMemoryType:
+        case hlsl::OP::OpCode::BarrierByNodeRecordHandle:
+            return true;
+        default:
+            break;
+    }
+    auto *name = hlsl::OP::GetOpCodeName(op);
+    if (name == nullptr) { return false; }
+    std::string n{name};
+    return n.find("Texture") != std::string::npos ||
+           n.find("Sample") != std::string::npos ||
+           n.find("Wave") != std::string::npos ||
+           n.find("Atomic") != std::string::npos;
+}
 
 bool value_is_uniform(const FunctionCostContext &ctx, const Value *v) noexcept {
     if (v == nullptr) { return true; }
@@ -901,6 +968,7 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
 
     // Main instruction scan.
     std::unordered_map<const Value *, double> chain_costs;
+    std::unordered_map<const Instruction *, double> inst_static_cost;
     for (auto bi = 0u; bi < blocks.size(); ++bi) {
         auto *BB = blocks[bi];
         metrics.total_basic_blocks += 1u;
@@ -957,6 +1025,7 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
                     if (it != chain_costs.end()) { dep = std::max(dep, it->second); }
                 }
                 double self_cost = baseline_weight(cls) * l;
+                inst_static_cost[&I] = self_cost;
                 auto prev_it = chain_costs.find(&I);
                 double at = prev_it != chain_costs.end() ? (prev_it->second + self_cost) : (dep + self_cost);
                 chain_costs[&I] = at;
@@ -1079,10 +1148,20 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
                     case hlsl::OP::OpCode::LegacyF32ToF16:
                         emit_alu(kConvFp16, 1.0);
                         break;
-                    case hlsl::OP::OpCode::BufferLoad:
-                    case hlsl::OP::OpCode::RawBufferLoad:
                     case hlsl::OP::OpCode::CBufferLoad:
                     case hlsl::OP::OpCode::CBufferLoadLegacy: {
+                        // Constant/uniform descriptor reads (root constants and
+                        // cbuffers) match PTX ld.param / SPIR-V PushConstant:
+                        // tracked separately, never priced as global memory.
+                        auto bytes = type_bytes(M, ret_type);
+                        metrics.uniform_loads += 1u;
+                        metrics.metadata_load_count += 1u;
+                        metrics.dynamic_uniform_loads += weight;
+                        if (bytes >= 16u) { metrics.aligned_16_mem_ops += 1u; }
+                        break;
+                    }
+                    case hlsl::OP::OpCode::BufferLoad:
+                    case hlsl::OP::OpCode::RawBufferLoad: {
                         auto bytes = type_bytes(M, ret_type);
                         mem_load(bytes);
                         if (bytes >= 16u) { metrics.aligned_16_mem_ops += 1u; }
@@ -1345,7 +1424,21 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
                 if (auto *inner = dyn_cast<CastInst>(cast->getOperand(0))) {
                     if (inner->getType() != cast->getType() &&
                         inner->getOperand(0)->getType() == cast->getType()) {
-                        metrics.redundant_cast_roundtrips += 1u;
+                        // Only exact, information-preserving roundtrips are
+                        // redundant: same value category (float or int) with
+                        // a strictly wider intermediate. fptosi/sitofp and
+                        // fpext/fptrunc roundtrips are lossy, not redundant.
+                        auto *outer_t = cast->getType();
+                        auto *mid_t = inner->getType();
+                        bool same_category =
+                            (outer_t->isFPOrFPVectorTy() && mid_t->isFPOrFPVectorTy()) ||
+                            (outer_t->isIntOrIntVectorTy() && mid_t->isIntOrIntVectorTy());
+                        bool pointer_roundtrip =
+                            outer_t->isPointerTy() || mid_t->isPointerTy();
+                        if (pointer_roundtrip ||
+                            (same_category && scalar_bits(mid_t) > scalar_bits(outer_t))) {
+                            metrics.redundant_cast_roundtrips += 1u;
+                        }
                     }
                 }
             }
@@ -1470,6 +1563,24 @@ void analyze_llvm_function(Function &F, FunctionCostContext &ctx) noexcept {
         }
     }
 
+    // Observational ABI prologue estimate for the kernel entry function:
+    // entry-block instructions (createHandle / cbufferLoad / threadId /
+    // bounds-check) up to the first user memory operation or terminator.
+    if (ctx.entry_function == &F) {
+        const auto *entry = &F.getEntryBlock();
+        uint64_t prologue_instructions = 0u;
+        double prologue_cycles = 0.0;
+        for (const auto &I : *entry) {
+            if (is_user_memory_inst(&I)) { break; }
+            ++prologue_instructions;
+            auto it = inst_static_cost.find(&I);
+            if (it != inst_static_cost.end()) { prologue_cycles += it->second; }
+            if (I.isTerminator()) { break; }
+        }
+        metrics.abi_prologue_instructions += prologue_instructions;
+        metrics.abi_prologue_cycles += prologue_cycles;
+    }
+
     // Loop summaries.
     for (auto &rec : loop_records) {
         DxilLoopCostSummary summary;
@@ -1500,7 +1611,8 @@ DxilCostMetrics analyze_dxil_llvm_module_cost(llvm::Module &module,
         metrics.valid = true;
         uint32_t next_loop_id = 1u;
         FunctionCostContext ctx{module, options, metrics, next_loop_id,
-                                {}, {}, {}, {}, {}, {}, {}, {}};
+                                {}, {}, {}, {}, {}, {}, {}, {},
+                                find_dxil_entry_function(module)};
         for (auto &F : module) {
             analyze_llvm_function(F, ctx);
         }

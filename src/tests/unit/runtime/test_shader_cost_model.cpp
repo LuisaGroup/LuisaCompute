@@ -129,7 +129,7 @@ yyjson_doc *validate_report_file(const std::filesystem::path &path,
     if (doc == nullptr) { return nullptr; }
     auto *root = yyjson_doc_get_root(doc);
     expect(root != nullptr && yyjson_is_obj(root));
-    expect(u64_of(root, "schema_version") == 1u);
+    expect(u64_of(root, "schema_version") == 2u);
     auto *backend = obj_get(root, "backend");
     auto backend_str = backend == nullptr ? std::string{} :
                                             std::string{yyjson_get_str(backend)};
@@ -732,9 +732,138 @@ int main(int argc, char *argv[]) {
                 expect(rel <= 0.35)
                     << "metamorphic post-opt cycles diverged: base="
                     << base_cycles << " pert=" << pert_cycles;
+                auto name = lower_ascii(device.backend_name());
+                if (name.find("cuda") != std::string::npos) {
+                    expect(std::abs(base_cycles - pert_cycles) <= 1.0e-9)
+                        << "CUDA meta_base/meta_pert must have equal final "
+                           "PTX cycles after NVRTC AST canonicalization: base="
+                        << base_cycles << " pert=" << pert_cycles;
+                    auto *base_defects = obj_get(b, "defects");
+                    auto *pert_defects = obj_get(p, "defects");
+                    expect(u64_of(base_defects, "fp_div_by_constant") == 0u)
+                        << "CUDA meta_base must report zero fp_div_by_constant";
+                    expect(u64_of(pert_defects, "fp_div_by_constant") == 0u)
+                        << "CUDA meta_pert (/ 4.0f under fast-math) must "
+                           "report zero fp_div_by_constant";
+                }
             }
             if (base_doc != nullptr) { yyjson_doc_free(base_doc); }
             if (pert_doc != nullptr) { yyjson_doc_free(pert_doc); }
+        }
+
+        // -------------------------------------------------------------------
+        // 8. k_constant_divisor_identities (NVRTC AST canonicalization)
+        // -------------------------------------------------------------------
+        {
+            Kernel1D kernel = [](BufferFloat3 out_scalar_mul_ones,
+                                 BufferFloat3 out_scalar_div_ones,
+                                 BufferFloat3 out_vec_div_scalar,
+                                 BufferFloat3 out_vec_div_vector,
+                                 BufferFloat out_sub_zero,
+                                 BufferFloat in_scalar,
+                                 BufferFloat3 in_vec) noexcept {
+                set_block_size(64u);
+                auto i = dispatch_x();
+                Float s = in_scalar.read(i);
+                Float3 v = in_vec.read(i);
+                Float3 mul_ones = s * make_float3(1.0f);
+                Float3 div_ones = s / make_float3(1.0f);
+                Float3 div_scalar = v / 4.0f;
+                Float3 div_vector = v / make_float3(2.0f, 4.0f, 8.0f);
+                Float sub_zero = s - 0.0f;
+                out_scalar_mul_ones.write(i, mul_ones);
+                out_scalar_div_ones.write(i, div_ones);
+                out_vec_div_scalar.write(i, div_scalar);
+                out_vec_div_vector.write(i, div_vector);
+                out_sub_zero.write(i, sub_zero);
+            };
+            auto in_scalar = device.create_buffer<float>(element_count);
+            auto in_vec = device.create_buffer<float3>(element_count);
+            auto out_scalar_mul_ones = device.create_buffer<float3>(element_count);
+            auto out_scalar_div_ones = device.create_buffer<float3>(element_count);
+            auto out_vec_div_scalar = device.create_buffer<float3>(element_count);
+            auto out_vec_div_vector = device.create_buffer<float3>(element_count);
+            auto out_sub_zero = device.create_buffer<float>(element_count);
+            luisa::vector<float> h_in_scalar(element_count);
+            luisa::vector<float> h_out_sub_zero(element_count);
+            luisa::vector<float3> h_in_vec(element_count);
+            luisa::vector<float3> h_out_mul_ones(element_count);
+            luisa::vector<float3> h_out_div_ones(element_count);
+            luisa::vector<float3> h_out_div_scalar(element_count);
+            luisa::vector<float3> h_out_div_vector(element_count);
+            for (uint32_t i = 0u; i < element_count; ++i) {
+                h_in_scalar[i] =
+                    (static_cast<float>(i) - 37.5f) * 0.5f;
+                h_in_vec[i] = make_float3(
+                    0.25f * static_cast<float>(static_cast<int>(i % 17u) - 8),
+                    0.5f * static_cast<float>(static_cast<int>(i % 13u) - 6),
+                    static_cast<float>(static_cast<int>(i % 11u) - 5));
+            }
+            stream << in_scalar.copy_from(luisa::span{h_in_scalar.data(), element_count})
+                   << in_vec.copy_from(luisa::span{h_in_vec.data(), element_count});
+            for (auto fast_math : {false, true}) {
+                auto path = report_path(
+                    fast_math ? "const_div_fast.json" : "const_div_strict.json");
+                auto shader = device.compile(
+                    kernel, ShaderOption{.enable_cache = false,
+                                         .enable_fast_math = fast_math,
+                                         .stats_file_path = path.string().c_str()});
+                expect(bool(shader)) << "constant-divisor identity shader must compile";
+                stream << shader(out_scalar_mul_ones, out_scalar_div_ones,
+                                 out_vec_div_scalar, out_vec_div_vector,
+                                 out_sub_zero, in_scalar, in_vec)
+                              .dispatch(element_count)
+                       << out_scalar_mul_ones.copy_to(luisa::span{h_out_mul_ones.data(), element_count})
+                       << out_scalar_div_ones.copy_to(luisa::span{h_out_div_ones.data(), element_count})
+                       << out_vec_div_scalar.copy_to(luisa::span{h_out_div_scalar.data(), element_count})
+                       << out_vec_div_vector.copy_to(luisa::span{h_out_div_vector.data(), element_count})
+                       << out_sub_zero.copy_to(luisa::span{h_out_sub_zero.data(), element_count})
+                       << synchronize();
+                uint32_t mismatches = 0u;
+                auto same_float3 = [](float3 a, float3 b) noexcept {
+                    return a.x == b.x && a.y == b.y && a.z == b.z;
+                };
+                for (uint32_t i = 0u; i < element_count; ++i) {
+                    auto s = h_in_scalar[i];
+                    auto v = h_in_vec[i];
+                    auto expected_splat = make_float3(s);
+                    auto expected_div_scalar = make_float3(
+                        v.x / 4.0f, v.y / 4.0f, v.z / 4.0f);
+                    auto expected_div_vector = make_float3(
+                        v.x / 2.0f, v.y / 4.0f, v.z / 8.0f);
+                    if (!same_float3(h_out_mul_ones[i], expected_splat) ||
+                        !same_float3(h_out_div_ones[i], expected_splat) ||
+                        !same_float3(h_out_div_scalar[i], expected_div_scalar) ||
+                        !same_float3(h_out_div_vector[i], expected_div_vector) ||
+                        h_out_sub_zero[i] != s) {
+                        if (mismatches < 8u) {
+                            LUISA_WARNING(
+                                "Constant-divisor identity mismatch "
+                                "[fast_math={}, i={}]",
+                                fast_math ? 1 : 0, i);
+                        }
+                        ++mismatches;
+                    }
+                }
+                expect(mismatches == 0u)
+                    << "constant-divisor / identity fold mismatch (fast_math="
+                    << fast_math << ")";
+                auto *doc = validate_report_file(
+                    path, device, block_size,
+                    fast_math ? "k_const_div_fast" : "k_const_div_strict");
+                if (doc != nullptr) {
+                    auto name = lower_ascii(device.backend_name());
+                    if (name.find("cuda") != std::string::npos) {
+                        auto *final_stage = last_stage_of(doc);
+                        expect(u64_of(obj_get(final_stage, "defects"),
+                                      "fp_div_by_constant") == 0u)
+                            << "CUDA constant-divisor kernel must report zero "
+                               "fp_div_by_constant (fast_math="
+                            << fast_math << ")";
+                    }
+                    yyjson_doc_free(doc);
+                }
+            }
         }
 
         // -------------------------------------------------------------------

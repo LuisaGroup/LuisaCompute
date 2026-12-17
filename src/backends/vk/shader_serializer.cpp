@@ -247,7 +247,9 @@ luisa::vector<std::byte> ShaderSerializer::encode_bytecode_artifact(
     luisa::span<const std::byte> constant_ubo_data,
     luisa::optional<uint8_t> required_subgroup_size,
     SpirvArtifactFeatureRequirements required_spirv_features,
-    detail::ShaderCodegenDialect codegen_dialect) noexcept {
+    detail::ShaderCodegenDialect codegen_dialect,
+    vstd::span<const uint> indirect_spv_code,
+    uint32_t push_constant_size) noexcept {
     return detail::encode_compute_shader_artifact(
         {.properties = binds,
          .arguments = saved_args,
@@ -255,6 +257,8 @@ luisa::vector<std::byte> ShaderSerializer::encode_bytecode_artifact(
          .type_md5 = type_md5,
          .block_size = {block_size.x, block_size.y, block_size.z},
          .spirv = spv_code,
+         .indirect_spirv = indirect_spv_code,
+         .push_constant_size = push_constant_size,
          .printers = printers,
          .constant_ubo_data = constant_ubo_data,
          .validation_count = validation_count,
@@ -296,12 +300,13 @@ void ShaderSerializer::serialize_bytecode(
     bool use_tex2d_bindless,
     bool use_tex3d_bindless,
     bool use_buffer_bindless,
-    vstd::span<std::pair<vstd::string, Type const *> const> printers,
+    vstd::span<std::pair<vstd::string, luisa::compute::Type const *> const> printers,
     uint validation_count,
     luisa::span<const std::byte> constant_ubo_data,
     luisa::optional<uint8_t> required_subgroup_size,
     SpirvArtifactFeatureRequirements required_spirv_features,
-    detail::ShaderCodegenDialect codegen_dialect) {
+    detail::ShaderCodegenDialect codegen_dialect,
+    uint32_t push_constant_size) {
     // Encode and write are separate steps (plan P5.1): a batch encodes on a worker
     // thread and writes on the publishing thread, and both use these two helpers so
     // the bytes cannot drift from the serial path.
@@ -309,7 +314,8 @@ void ShaderSerializer::serialize_bytecode(
         binds, saved_args, shader_md5, type_md5, block_size, spv_code,
         use_tex2d_bindless, use_tex3d_bindless, use_buffer_bindless,
         printers, validation_count, constant_ubo_data,
-        required_subgroup_size, required_spirv_features, codegen_dialect);
+        required_subgroup_size, required_spirv_features, codegen_dialect,
+        {}, push_constant_size);
     write_bytecode_artifact(serde_type, bin_io, file_name, artifact);
 }
 auto ShaderSerializer::try_deser_raster(
@@ -444,6 +450,11 @@ bool ShaderSerializer::load_compute_artifact_from_bytes(
     if (!detail::valid_shader_constant_payload_size(
             header.constant_ubo_size,
             limits.maxUniformBufferRange) ||
+        header.push_constant_size < 32u ||
+        (header.push_constant_size & 3u) != 0u ||
+        header.push_constant_size > limits.maxPushConstantsSize ||
+        (push_constant_size != 0u &&
+         push_constant_size != header.push_constant_size) ||
         header.validation_count >
             limits.maxStorageBufferRange / sizeof(uint) ||
         header.block_size[0] > limits.maxComputeWorkGroupSize[0] ||
@@ -499,7 +510,7 @@ bool ShaderSerializer::load_compute_artifact_from_bytes(
         out.pso_seed_name = pso_md5.to_string(false) + ".vk";
     }
     out.block_size = block_size;
-    out.push_constant_size = push_constant_size;
+    out.push_constant_size = header.push_constant_size;
     out.required_subgroup_size = required_subgroup_size;
     out.validation_count = header.validation_count;
     out.type_md5 = header.type_md5;
@@ -513,6 +524,7 @@ bool ShaderSerializer::load_compute_artifact_from_bytes(
     // The codec stores `luisa::vector` (eastl when the bundled STL is on) and the
     // shader wants a `std::vector`; copy instead of moving across containers.
     out.spirv.assign(artifact.spirv.begin(), artifact.spirv.end());
+    out.indirect_spirv.assign(artifact.indirect_spirv.begin(), artifact.indirect_spirv.end());
     out.printers = std::move(artifact.printers);
     out.constant_ubo_data = std::move(artifact.constant_ubo_data);
     return true;
@@ -595,7 +607,8 @@ ShaderSerializer::DeserResult ShaderSerializer::try_deser_compute(
         enable_driver_optimization,
         /*allow_push_descriptors=*/true,
         /*capture_pipeline_stats=*/false,
-        label.empty() ? vstd::string_view{file_name.data(), file_name.size()} : label};
+        label.empty() ? vstd::string_view{file_name.data(), file_name.size()} : label,
+        vstd::span<const uint>{load.indirect_spirv.data(), load.indirect_spirv.size()}};
     return result;
 }
 vstd::vector<SavedArgument> ShaderSerializer::serialize_saved_args(Function kernel) {

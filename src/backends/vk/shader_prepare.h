@@ -73,6 +73,7 @@ struct PreparedComputeShader {
     vstd::vector<SavedArgument> saved_arguments;
     vstd::vector<luisa::compute::Argument> captured;
     std::vector<uint32_t> spirv;
+    std::vector<uint32_t> indirect_spirv;
     bool use_tex2d_bindless{false};
     bool use_tex3d_bindless{false};
     bool use_buffer_bindless{false};

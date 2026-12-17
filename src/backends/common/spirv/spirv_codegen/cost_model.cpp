@@ -462,6 +462,35 @@ static uint32_t class_for_conv(const analysis::Type *t) noexcept {
     return kConvInt32;
 }
 
+// True only when `src -> mid -> src` is an exact, information-preserving
+// roundtrip: same value category (float or int) and a strictly wider
+// intermediate width. f32->s32->f32 rounds and f64->f32->f64 loses precision;
+// neither is a redundant cast roundtrip.
+static bool is_lossless_cast_widening(const analysis::Type *src,
+                                      const analysis::Type *mid) noexcept {
+    auto *s = unwrap_type(src);
+    auto *m = unwrap_type(mid);
+    if (s == nullptr || m == nullptr) { return false; }
+    uint32_t s_bits = 0u;
+    uint32_t m_bits = 0u;
+    bool s_float = false;
+    bool m_float = false;
+    if (auto *f = s->AsFloat()) {
+        s_float = true;
+        s_bits = f->width();
+    } else if (auto *i = s->AsInteger()) {
+        s_bits = i->width();
+    }
+    if (auto *f = m->AsFloat()) {
+        m_float = true;
+        m_bits = f->width();
+    } else if (auto *i = m->AsInteger()) {
+        m_bits = i->width();
+    }
+    if (s_bits == 0u || m_bits == 0u) { return false; }
+    return s_float == m_float && m_bits > s_bits;
+}
+
 static spv::StorageClass pointer_storage_class(IRContext *context, uint32_t pointer_id) noexcept {
     auto *type = id_type(context, pointer_id);
     if (type != nullptr) {
@@ -479,6 +508,76 @@ static spv::StorageClass pointer_storage_class(IRContext *context, uint32_t poin
         return static_cast<spv::StorageClass>(def->GetSingleWordInOperand(0));
     }
     return spv::StorageClass::Max;
+}
+
+// Traces an access chain / copy chain back to its root OpVariable result id.
+static uint32_t pointer_root_variable(IRContext *context, uint32_t pointer_id) noexcept {
+    auto *def_use = context->get_def_use_mgr();
+    uint32_t id = pointer_id;
+    for (uint32_t guard = 0u; guard < 64u; ++guard) {
+        auto *def = def_use->GetDef(id);
+        if (def == nullptr) { return 0u; }
+        switch (def->opcode()) {
+            case spv::Op::OpVariable:
+                return def->result_id();
+            case spv::Op::OpAccessChain:
+            case spv::Op::OpInBoundsAccessChain:
+            case spv::Op::OpPtrAccessChain:
+            case spv::Op::OpCopyObject:
+            case spv::Op::OpBitcast:
+                if (def->NumInOperands() > 0u) {
+                    id = def->GetSingleWordInOperand(0);
+                    continue;
+                }
+                return 0u;
+            default:
+                return 0u;
+        }
+    }
+    return 0u;
+}
+
+// Module-level facts collected from the raw SPIR-V words: debug names (OpName)
+// and entry-point function ids. OpName survives the backend optimizer (the
+// `compute` preset keeps debug names), so backend-owned variables such as
+// `_Global` and `_indirect_dispatch_source` remain identifiable after
+// optimization without changing the emitted binary.
+struct SpirvModuleInfo {
+    std::unordered_map<uint32_t, std::string> debug_names;
+    std::unordered_set<uint32_t> entry_functions;
+};
+
+static SpirvModuleInfo scan_spirv_module_info(luisa::span<const uint32_t> words) noexcept {
+    SpirvModuleInfo info;
+    if (words.size() < 5u) { return info; }
+    size_t i = 5u;
+    while (i + 1u < words.size()) {
+        uint32_t first = words[i];
+        uint32_t wc = first >> 16u;
+        uint32_t op = first & 0xffffu;
+        if (wc == 0u || i + wc > words.size()) { break; }
+        if (op == static_cast<uint32_t>(spv::Op::OpName) && wc >= 3u) {
+            uint32_t id = words[i + 1u];
+            std::string name;
+            bool done = false;
+            for (uint32_t w = 2u; w < wc && !done; ++w) {
+                uint32_t word = words[i + w];
+                for (int b = 0; b < 4; ++b) {
+                    char c = static_cast<char>((word >> (b * 8)) & 0xffu);
+                    if (c == '\0') {
+                        done = true;
+                        break;
+                    }
+                    name.push_back(c);
+                }
+            }
+            info.debug_names[id] = std::move(name);
+        } else if (op == static_cast<uint32_t>(spv::Op::OpEntryPoint) && wc >= 3u) {
+            info.entry_functions.insert(words[i + 2u]);
+        }
+        i += wc;
+    }
+    return info;
 }
 
 static spv::Op swap_spv_cmp(spv::Op op) noexcept {
@@ -744,13 +843,60 @@ static bool detect_loop_trip(IRContext *context, const Loop &loop, uint64_t &tri
     return false;
 }
 
-static void analyze_function(IRContext *context, spvtools::opt::Function &fn, FunctionCtx &ctx) noexcept {
+static void analyze_function(IRContext *context, spvtools::opt::Function &fn, FunctionCtx &ctx,
+                             const SpirvModuleInfo &module_info, bool is_entry_function) noexcept {
     auto *type_mgr = context->get_type_mgr();
     auto *def_use = context->get_def_use_mgr();
     auto *dec_mgr = context->get_decoration_mgr();
     auto &report = ctx.report;
     auto &options = ctx.options;
     const auto &dw = options.dynamic_weights;
+
+    // Backend-owned metadata/descriptor buffers (argument buffer _Global,
+    // indirect dispatch record source, bindless metadata) are identified by
+    // their preserved debug name and, even when names are stripped, by the
+    // absence of the Aliased decoration (every user-visible resource buffer
+    // carries Aliased; backend-owned immutable buffers do not).
+    auto metadata_storage_variable = [&](uint32_t var_id, spv::StorageClass sc) noexcept -> bool {
+        if (var_id == 0u) { return false; }
+        if (sc != spv::StorageClass::StorageBuffer &&
+            sc != spv::StorageClass::PhysicalStorageBuffer) {
+            return false;
+        }
+        auto name_it = module_info.debug_names.find(var_id);
+        if (name_it != module_info.debug_names.end()) {
+            const auto &name = name_it->second;
+            if (name == "_Global" || name == "_indirect_dispatch_source") { return true; }
+            if (name.compare(0u, 8u, "_bdmeta_") == 0) { return true; }
+        }
+        return !dec_mgr->HasDecoration(var_id, spv::Decoration::Aliased);
+    };
+    // Cheap uniform/constant/descriptor-side load classification:
+    // PushConstant/Input/Uniform/UniformConstant and backend metadata buffers
+    // are not user global memory traffic (priced via mem_ctrl.uniform_loads,
+    // which defaults to zero cycles).
+    auto classify_uniform_load = [&](uint32_t ptr_id, spv::StorageClass sc,
+                                     bool &metadata_out) noexcept -> bool {
+        metadata_out = false;
+        switch (sc) {
+            case spv::StorageClass::PushConstant:
+            case spv::StorageClass::Input:
+                metadata_out = true;
+                return true;
+            case spv::StorageClass::Uniform:
+            case spv::StorageClass::UniformConstant:
+                return true;
+            case spv::StorageClass::StorageBuffer:
+            case spv::StorageClass::PhysicalStorageBuffer:
+                if (metadata_storage_variable(pointer_root_variable(context, ptr_id), sc)) {
+                    metadata_out = true;
+                    return true;
+                }
+                return false;
+            default:
+                return false;
+        }
+    };
 
     // Build block map and uniform variable info.
     std::vector<BasicBlock *> blocks;
@@ -1364,7 +1510,12 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
                             auto sc = pointer_storage_class(context, ptr_id);
                             auto bytes = type_size_bytes(res_type);
                             auto bd = static_cast<double>(bytes);
-                            if (sc == spv::StorageClass::Workgroup) {
+                            bool metadata = false;
+                            if (classify_uniform_load(ptr_id, sc, metadata)) {
+                                report.mem_ctrl.uniform_loads += 1u;
+                                report.mem_ctrl.dynamic_uniform_loads += weight;
+                                if (metadata) { report.metadata_load_count += 1u; }
+                            } else if (sc == spv::StorageClass::Workgroup) {
                                 report.mem_ctrl.shared_loads += 1u;
                                 report.mem_ctrl.dynamic_shared_loads += weight;
                                 report.mem_ctrl.shared_load_bytes += bytes;
@@ -1380,7 +1531,12 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
                                 report.mem_ctrl.global_load_bytes += bytes;
                                 report.mem_ctrl.dynamic_global_load_bytes += weight * bd;
                             }
-                            if (bytes >= 16u) { report.mem_ctrl.aligned_16_mem_ops += 1u; }
+                            if (bytes >= 16u && sc != spv::StorageClass::PushConstant &&
+                                sc != spv::StorageClass::Input &&
+                                sc != spv::StorageClass::Uniform &&
+                                sc != spv::StorageClass::UniformConstant) {
+                                if (!metadata) { report.mem_ctrl.aligned_16_mem_ops += 1u; }
+                            }
                         }
                         break;
                     }
@@ -1391,6 +1547,12 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
                             auto sc = pointer_storage_class(context, ptr_id);
                             auto bytes = type_size_bytes(id_type(context, obj_id));
                             auto bd = static_cast<double>(bytes);
+                            bool metadata = false;
+                            if (classify_uniform_load(ptr_id, sc, metadata)) {
+                                // A backend metadata/uniform store is not user
+                                // global memory traffic; nothing to charge.
+                                break;
+                            }
                             if (sc == spv::StorageClass::Workgroup) {
                                 report.mem_ctrl.shared_stores += 1u;
                                 report.mem_ctrl.dynamic_shared_stores += weight;
@@ -1552,9 +1714,10 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
                 if (src_def != nullptr && src_def->HasResultId() && src_def->type_id() != 0u) {
                     auto *src_out_type = type_mgr->GetType(src_def->type_id());
                     if (src_out_type != nullptr && res_type != nullptr &&
-                        src_out_type != res_type && src_def->type_id() != 0u) {
+                        src_out_type != res_type) {
                         auto *src_in_type = operand_type(context, *src_def, 0u);
-                        if (src_in_type == res_type) {
+                        if (src_in_type == res_type &&
+                            is_lossless_cast_widening(res_type, src_out_type)) {
                             report.defects.redundant_cast_roundtrips += 1u;
                         }
                     }
@@ -1677,6 +1840,72 @@ static void analyze_function(IRContext *context, spvtools::opt::Function &fn, Fu
         }
     }
 
+    // Observational ABI prologue estimate for the entry-point function:
+    // leading instructions in RPO order (dispatch-metadata selection, input/
+    // metadata loads, bounds check, argument-buffer bias loads and their index
+    // math) up to the first user-visible memory/atomic/texture/wave op or the
+    // first loop block. Purely observational; does not change any cost.
+    if (is_entry_function) {
+        auto is_user_memory_inst = [&](const Instruction &inst) noexcept -> bool {
+            auto op = inst.opcode();
+            if (op == spv::Op::OpLoad || op == spv::Op::OpStore) {
+                if (inst.NumInOperands() == 0u) { return false; }
+                auto ptr_id = inst.GetSingleWordInOperand(0);
+                auto sc = pointer_storage_class(context, ptr_id);
+                bool metadata = false;
+                if (classify_uniform_load(ptr_id, sc, metadata)) { return false; }
+                return true;
+            }
+            if (op == spv::Op::OpControlBarrier || op == spv::Op::OpMemoryBarrier) { return true; }
+            auto *name = spvOpcodeString(op);
+            if (name != nullptr) {
+                std::string_view n{name};
+                if (n.find("Atomic") != std::string_view::npos ||
+                    n.find("Image") != std::string_view::npos ||
+                    n.find("SampledImage") != std::string_view::npos ||
+                    n.find("GroupNonUniform") != std::string_view::npos ||
+                    n.find("Subgroup") != std::string_view::npos) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        uint64_t prologue_instructions = 0u;
+        double prologue_cycles = 0.0;
+        bool active = true;
+        for (auto bb_id : rpo) {
+            if (!active) { break; }
+            if (loop_desc != nullptr) {
+                auto *bb = id_to_block.count(bb_id) != 0u ? id_to_block[bb_id] : nullptr;
+                if (bb != nullptr) {
+                    if (auto *l = (*loop_desc)[bb]) {
+                        if (l->GetDepth() > 0u) { break; }
+                    }
+                }
+            }
+            auto it = id_to_block.find(bb_id);
+            if (it == id_to_block.end() || it->second == nullptr) { continue; }
+            for (auto &inst : *it->second) {
+                auto op = inst.opcode();
+                if (op == spv::Op::OpLabel || op == spv::Op::OpPhi) { continue; }
+                if (is_user_memory_inst(inst)) {
+                    active = false;
+                    break;
+                }
+                ++prologue_instructions;
+                auto id = inst.result_id();
+                if (id != 0u) {
+                    auto cost_it = inst_static_cost.find(id);
+                    if (cost_it != inst_static_cost.end()) {
+                        prologue_cycles += cost_it->second;
+                    }
+                }
+            }
+        }
+        report.abi_prologue_instructions += prologue_instructions;
+        report.abi_prologue_cycles += prologue_cycles;
+    }
+
     for (auto &rec : loops) {
         lc::cost::LoopCostSummary summary;
         summary.loop_id = rec.id;
@@ -1718,9 +1947,11 @@ lc::cost::StageCostReport analyze_spirv_cost(luisa::span<const uint32_t> spv_wor
     FunctionCtx ctx{context.get(), options, report, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 1u,
                     lc::cost::cost_table_for_profile(options.profile)};
     auto *module = context->module();
+    auto module_info = scan_spirv_module_info(spv_words);
     for (auto &fn : *module) {
         if (fn.IsDeclaration()) { continue; }
-        analyze_function(context.get(), fn, ctx);
+        bool is_entry_function = module_info.entry_functions.count(fn.result_id()) != 0u;
+        analyze_function(context.get(), fn, ctx, module_info, is_entry_function);
     }
     report.binary_bytes = spv_words.size() * sizeof(uint32_t);
     lc::cost::finalize_stage_cost_model(report, ctx.weights);

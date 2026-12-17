@@ -306,6 +306,13 @@ bool write_serial_spirv_cost_report(
     report.kernel_hash = kernel.hash();
     report.block_size = kernel.block_size();
     report.backend = luisa::string{backend};
+    if (backend == "llvm_spirv") {
+        report.route = "vk_llvm_spirv";
+    } else if (backend == "dxc_spirv" || backend == "hlsl_spirv") {
+        report.route = "vk_hlsl_spirv";
+    } else {
+        report.route = "vk_spirv_xir";
+    }
     report.target_desc = "vulkan_1_2";
     report.enable_fast_math = option.enable_fast_math;
     report.enable_debug_info = option.enable_debug_info;
@@ -5543,7 +5550,9 @@ ShaderCreationInfo Device::_create_shader_hlsl(
                 {},
                 required_subgroup_size,
                 vk_device_detail::conservative_spirv_artifact_requirements(
-                    this, requires_sampler_anisotropy));
+                    this, requires_sampler_anisotropy),
+                detail::ShaderCodegenDialect::HLSL_SPIRV,
+                push_constant_size);
         }
         if (collect_stats) {
             static_cast<void>(cost_detail::write_serial_spirv_cost_report(
@@ -5575,6 +5584,7 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             stats_report.kernel_hash = kernel.hash();
             stats_report.block_size = kernel.block_size();
             stats_report.backend = "dxc_spirv";
+            stats_report.route = "vk_hlsl_spirv";
             stats_report.target_desc = "vulkan_1_2";
             stats_report.enable_fast_math = option.enable_fast_math;
             stats_report.enable_debug_info = option.enable_debug_info;
@@ -5826,10 +5836,11 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     luisa::string shader_name = uses_user_path ? option.name : luisa::format("{}.spv", shader_md5.to_string(false));
     double codegen_ms = 0.0;
     luisa::string native_disassembly_path;
+    std::vector<uint32_t> indirect_spirv;
     auto compile_native_spirv = [&] {
         Clock codegen_clock;
-        auto result =
-            lc::spirv::SpirvCodegenEntry::compile_spirv(
+        auto variants =
+            lc::spirv::SpirvCodegenEntry::compile_spirv_dispatch_variants(
                 kernel, option, target_features,
                 /*write_stats_file=*/!collect_stats);
         codegen_ms = codegen_clock.toc();
@@ -5838,7 +5849,76 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
                 "Vulkan native AST-to-SPIR-V total: {:.3f} ms",
                 codegen_ms);
         }
-        return result;
+        auto &direct = variants.direct;
+        auto &indirect = variants.indirect;
+        auto property_types = [](auto const &properties) noexcept {
+            luisa::string text;
+            for (auto i = 0u; i < properties.size(); ++i) {
+                if (i != 0u) { text.append(","); }
+                text.append(luisa::format(
+                    "{}", static_cast<uint32_t>(properties[i].type)));
+            }
+            return text;
+        };
+        // The indirect-dispatch descriptor is appended after the kernel
+        // resource arguments, but backend-owned print descriptors (when the
+        // kernel uses device-side printing) are deliberately emitted last.
+        // Locate the single indirect descriptor instead of assuming it is the
+        // final property, then require the rest of the two property tables to
+        // match position by position.
+        auto indirect_property_index = ~size_t{0u};
+        for (auto i = 0u; i < indirect.properties.size(); ++i) {
+            if (indirect.properties[i].type ==
+                shader_abi::ShaderVariableType::SPIRVIndirectDispatch) {
+                LUISA_ASSERT(
+                    indirect_property_index == ~size_t{0u},
+                    "Vulkan native SPIR-V indirect variant emitted duplicate "
+                    "indirect-dispatch descriptors.");
+                indirect_property_index = i;
+            }
+        }
+        LUISA_ASSERT(
+            indirect.properties.size() == direct.properties.size() + 1u &&
+                indirect_property_index != ~size_t{0u} &&
+                indirect.required_target_features ==
+                    direct.required_target_features &&
+                indirect.useTex2DBindless == direct.useTex2DBindless &&
+                indirect.useTex3DBindless == direct.useTex3DBindless &&
+                indirect.useBufferBindless == direct.useBufferBindless,
+            "Vulkan native SPIR-V dispatch variants disagree on their "
+            "shared interface (properties {} [{}] vs {} [{}], "
+            "required features 0x{:016x} vs 0x{:016x}, bindless "
+            "buf/tex2d/tex3d {}/{}/{} vs {}/{}/{}).",
+            direct.properties.size(), property_types(direct.properties),
+            indirect.properties.size(), property_types(indirect.properties),
+            direct.required_target_features,
+            indirect.required_target_features,
+            direct.useBufferBindless ? 1 : 0,
+            direct.useTex2DBindless ? 1 : 0,
+            direct.useTex3DBindless ? 1 : 0,
+            indirect.useBufferBindless ? 1 : 0,
+            indirect.useTex2DBindless ? 1 : 0,
+            indirect.useTex3DBindless ? 1 : 0);
+        for (auto i = 0u; i < indirect.properties.size(); ++i) {
+            if (i == indirect_property_index) { continue; }
+            auto direct_index =
+                i < indirect_property_index ? i : i - 1u;
+            auto const &a = direct.properties[direct_index];
+            auto const &b = indirect.properties[i];
+            LUISA_ASSERT(
+                a.type == b.type && a.space_index == b.space_index &&
+                    a.register_index == b.register_index &&
+                    a.array_size == b.array_size,
+                "Vulkan native SPIR-V dispatch variants disagree on a shared "
+                "property (direct index {}, indirect index {}).",
+                direct_index, i);
+        }
+        indirect_spirv = std::move(indirect.spv_bin);
+        // The persisted/public property table includes the trailing indirect
+        // descriptor contract; the direct pipeline uses the direct-only module
+        // over the same pipeline layout.
+        direct.properties = std::move(indirect.properties);
+        return std::move(direct);
     };
     auto artifact_requirements = [&]() noexcept {
         return ComputeShaderArtifactLoadRequirements{
@@ -5867,7 +5947,7 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         ShaderSerializer::ComputeShaderArtifactLoad load;
         if (ShaderSerializer::load_compute_artifact_from_bytes(
                 this, artifact_requirements(), read_cached_artifact(),
-                shader_name, 32u, option.enable_driver_optimization, load)) {
+                shader_name, 0u, option.enable_driver_optimization, load)) {
             prepared.kind = detail::PreparedComputeShader::Kind::READY;
             prepared.from_cache = true;
             prepared.block_size = load.block_size;
@@ -5876,6 +5956,7 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
             prepared.saved_arguments = std::move(load.arguments);
             prepared.captured = shader_abi::binding_to_arg(kernel.bound_arguments());
             prepared.spirv = std::move(load.spirv);
+            prepared.indirect_spirv = std::move(load.indirect_spirv);
             prepared.use_tex2d_bindless = load.use_tex2d_bindless;
             prepared.use_tex3d_bindless = load.use_tex3d_bindless;
             prepared.use_buffer_bindless = load.use_buffer_bindless;
@@ -5941,7 +6022,9 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
                 spv_result->constant_ubo_data,
                 required_subgroup_size,
                 artifact_requirements,
-                detail::ShaderCodegenDialect::XIR_SPIRV);
+                detail::ShaderCodegenDialect::XIR_SPIRV,
+                vstd::span<const uint>{indirect_spirv.data(), indirect_spirv.size()},
+                spv_result->push_constant_size);
             prepared.write_artifact = true;
             prepared.artifact_name = shader_name;
             prepared.artifact_type = serde_type;
@@ -5955,6 +6038,7 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         prepared.saved_arguments = std::move(saved_args);
         prepared.captured = shader_abi::binding_to_arg(kernel.bound_arguments());
         prepared.spirv = std::move(spv_result->spv_bin);
+        prepared.indirect_spirv = std::move(indirect_spirv);
         prepared.use_tex2d_bindless = spv_result->useTex2DBindless;
         prepared.use_tex3d_bindless = spv_result->useTex3DBindless;
         prepared.use_buffer_bindless = spv_result->useBufferBindless;
@@ -5962,7 +6046,7 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         prepared.constant_ubo_data = std::move(spv_result->constant_ubo_data);
         prepared.validation_count = 0u;
         prepared.required_subgroup_size = required_subgroup_size;
-        prepared.push_constant_size = 32u;
+        prepared.push_constant_size = spv_result->push_constant_size;
         prepared.codegen_dialect = detail::ShaderCodegenDialect::XIR_SPIRV;
         prepared.enable_driver_optimization = option.enable_driver_optimization;
         prepared.disassembly_path = std::move(native_disassembly_path);
@@ -6216,7 +6300,9 @@ ShaderCreationInfo Device::_publish_compute_shader(
         prepared.enable_driver_optimization,
         /*allow_push_descriptors=*/true,
         /*capture_pipeline_stats=*/collect_stats,
-        vstd::string_view{profiler_label.data(), profiler_label.size()});
+        vstd::string_view{profiler_label.data(), profiler_label.size()},
+        vstd::span<uint const>{prepared.indirect_spirv.data(),
+                               prepared.indirect_spirv.size()});
     if (profile) {
         LUISA_INFO(
             "Vulkan native ComputeShader construction: {:.3f} ms",

@@ -6,6 +6,7 @@ add_library(luisa-compute-shader-cost STATIC
         cost_report_serializer.cpp
         xir_cost_bridge.h
         xir_cost_bridge.cpp
+        oracle_scoring.h
         ptx_cost_analyzer.h
         ptx_cost_analyzer.cpp)
 set_target_properties(luisa-compute-shader-cost PROPERTIES

@@ -561,10 +561,10 @@ int main(int argc, char *argv[]) {
         auto header = make_compute_semantic_header();
         expect(valid_shader_semantic_header(header));
         expect(header.semantic_header_md5.to_string(false) ==
-               "3fbd5542f264277e7e8267ca3df494fa"sv)
+               "0807ed8977928ccf7f730618f2229617"sv)
             << "the compute semantic header must retain its canonical "
                "little-endian field order";
-        expect(eq(shader_semantic_header_byte_size, 200u));
+        expect(eq(shader_semantic_header_byte_size, 228u));
 
         auto rejects = [&](luisa::string_view field, auto mutate) {
             auto tampered = header;
@@ -603,6 +603,11 @@ int main(int argc, char *argv[]) {
             h.required_spirv_features ^=
                 lc::spirv::target_feature::ray_query;
         });
+        rejects("indirect_spv_byte_size", [](auto &h) { h.indirect_spv_byte_size++; });
+        rejects("indirect_spv_md5", [](auto &h) {
+            h.indirect_spv_md5 = test_md5("tampered");
+        });
+        rejects("push_constant_size", [](auto &h) { h.push_constant_size++; });
         rejects("semantic_header_md5", [](auto &h) {
             h.semantic_header_md5 = vstd::MD5{};
         });
@@ -613,7 +618,7 @@ int main(int argc, char *argv[]) {
         auto header = make_raster_semantic_header();
         expect(valid_raster_semantic_header(header));
         expect(header.semantic_header_md5.to_string(false) ==
-               "c8de5e3ce0d230f117d768ae487cd6da"sv)
+               "6b08cd95af3f18ce54d5c819f18ac97d"sv)
             << "the raster semantic header must retain its canonical "
                "little-endian field order";
         expect(eq(raster_semantic_header_byte_size, 184u));
@@ -793,6 +798,88 @@ int main(int argc, char *argv[]) {
             lc::spirv::target_feature::sampler_anisotropy |
             lc::spirv::target_feature::shader_replicated_composites |
             lc::spirv::target_feature::shader_expect_assume));
+    };
+
+    "vk_compute_shader_artifact_dual_dispatch_variants_round_trip"_test = [] {
+        using namespace lc::vk::detail;
+        auto direct_spirv = assemble_shader_module(
+            ShaderArtifactSpirvStage::COMPUTE);
+        auto indirect_spirv = assemble_shader_module(
+            ShaderArtifactSpirvStage::COMPUTE);
+        std::array properties{
+            sampler_property(),
+            lc::shader_abi::Property{
+                lc::shader_abi::ShaderVariableType::SPIRVIndirectDispatch,
+                0u, 0u, 1u}};
+        constexpr auto push_constant_size = 48u;
+        auto shader_md5 = test_md5("codec-dual-variant-shader");
+        auto type_md5 = test_md5("codec-dual-variant-types");
+        auto bytes = encode_compute_shader_artifact(
+            {.properties = properties,
+             .shader_md5 = shader_md5,
+             .type_md5 = type_md5,
+             .block_size = {16u, 1u, 1u},
+             .spirv = direct_spirv,
+             .indirect_spirv = indirect_spirv,
+             .push_constant_size = push_constant_size,
+             .codegen_dialect = ShaderCodegenDialect::XIR_SPIRV});
+        auto header = compute_header(bytes);
+        expect(eq(header.indirect_spv_byte_size,
+                  static_cast<uint64_t>(indirect_spirv.size() *
+                                        sizeof(uint32_t))));
+        expect(eq(header.push_constant_size, push_constant_size));
+        expect(header.indirect_spv_md5 == byte_md5(luisa::span<const std::byte>{
+                  reinterpret_cast<const std::byte *>(indirect_spirv.data()),
+                  indirect_spirv.size() * sizeof(uint32_t)}))
+            << "dual-variant artifact must digest the indirect SPIR-V module";
+
+        MemoryBinaryIO io;
+        static_cast<void>(io.write_shader_cache("compute-dual.vk", bytes));
+        auto stream = io.read_shader_cache("compute-dual.vk");
+        expect(stream != nullptr);
+        auto decoded = decode_compute_shader_artifact(
+            *stream, shader_md5, type_md5,
+            ShaderCodegenDialect::XIR_SPIRV);
+        expect(static_cast<bool>(decoded))
+            << shader_artifact_codec_error_name(decoded.error);
+        expect(decoded.artifact.spirv ==
+               luisa::vector<uint32_t>{direct_spirv.begin(), direct_spirv.end()});
+        expect(decoded.artifact.indirect_spirv ==
+               luisa::vector<uint32_t>{indirect_spirv.begin(), indirect_spirv.end()});
+        expect(eq(decoded.artifact.header.push_constant_size,
+                  push_constant_size));
+        expect(eq(decoded.artifact.header.indirect_spv_byte_size,
+                  header.indirect_spv_byte_size));
+
+        // A self-consistent artifact whose *indirect* variant is invalid
+        // SPIR-V must fail validation at module index 1.
+        auto malformed = bytes;
+        auto indirect_offset =
+            sizeof(ShaderSerHeader) +
+            static_cast<size_t>(header.property_size) *
+                sizeof(lc::shader_abi::Property) +
+            static_cast<size_t>(header.kernel_arg_count) *
+                sizeof(lc::vk::SavedArgument) +
+            static_cast<size_t>(header.spv_byte_size);
+        auto invalid_id_bound = 1u;
+        std::memcpy(malformed.data() + indirect_offset + 3u * sizeof(uint32_t),
+                    &invalid_id_bound, sizeof(invalid_id_bound));
+        auto malformed_header = compute_header(malformed);
+        auto indirect_bytes = luisa::span<const std::byte>{
+            malformed.data() + indirect_offset,
+            static_cast<size_t>(malformed_header.indirect_spv_byte_size)};
+        malformed_header.indirect_spv_md5 = byte_md5(indirect_bytes);
+        malformed_header.semantic_header_md5 =
+            shader_semantic_header_md5(malformed_header);
+        replace_compute_header(malformed, malformed_header);
+        MemoryBinaryStream malformed_stream{malformed};
+        auto malformed_result = decode_compute_shader_artifact(malformed_stream);
+        expect(malformed_result.error ==
+               ShaderArtifactCodecError::INVALID_SPIRV)
+            << "a self-consistent dual-variant artifact must still validate "
+               "the indirect SPIR-V module";
+        expect(eq(malformed_result.failed_spirv_module_index, size_t{1u}))
+            << "the indirect module must be reported as module index 1";
     };
 
     "vk_native_accel_role_word_round_trips_through_artifact_codec"_test = [] {

@@ -4317,6 +4317,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
         argument_scratch.plans.clear();
         argument_scratch.buffer_metadata.clear();
         argument_scratch.validation_values.clear();
+        argument_scratch.push_bias_words.clear();
         argument_scratch.in_use = false;
         expanded_commands.clear();
     });
@@ -5246,10 +5247,73 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
         // The block the emitter will bind is recorded against the command that
         // owns it, so the encoding pass can verify it is binding this command's
         // block and not one that happens to be at the same position.
+        auto push_bias_offset = static_cast<uint32_t>(
+            argument_scratch.push_bias_words.size());
+        uint32_t push_bias_count = 0u;
+        if (!is_raster &&
+            shader->codegen_dialect() ==
+                detail::ShaderCodegenDialect::XIR_SPIRV &&
+            shader->push_constant_size() > 32u) {
+            LUISA_ASSERT(
+                (shader->push_constant_size() - 32u) % 4u == 0u,
+                "Vulkan native compute push-constant bias block size {} is "
+                "not word-aligned.",
+                shader->push_constant_size());
+            auto word_count = (shader->push_constant_size() - 32u) / 4u;
+            LUISA_ASSERT(
+                word_count <= 24u,
+                "Vulkan native compute push-constant bias block has {} "
+                "words, exceeding the portable 24-word budget.",
+                word_count);
+            LUISA_ASSERT(
+                word_count == buffer_metadata.size(),
+                "Vulkan native compute push-constant bias block has {} "
+                "words for {} resource metadata slots.",
+                word_count, buffer_metadata.size());
+            push_bias_count = word_count;
+            auto base = argument_scratch.push_bias_words.size();
+            vstd::push_back_all(
+                argument_scratch.push_bias_words, word_count, uint32_t{0u});
+            for (auto const &argument : shader->saved_arguments()) {
+                if (argument.tag != Type::Tag::BUFFER ||
+                    !argument.has_buffer_metadata()) {
+                    continue;
+                }
+                auto slot = argument.buffer_metadata_index();
+                LUISA_ASSERT(
+                    slot < word_count,
+                    "Vulkan direct-buffer push bias slot {} exceeds the "
+                    "{} word push-constant block.",
+                    slot, word_count);
+                auto bias = buffer_metadata[slot].descriptor_bias_bytes;
+                uint32_t word = 0u;
+                if (argument.native_buffer_uses_element_bias()) {
+                    LUISA_ASSERT(
+                        argument.struct_size != 0u &&
+                            bias % argument.struct_size == 0u &&
+                            bias / argument.struct_size <=
+                                std::numeric_limits<uint32_t>::max(),
+                        "Vulkan direct-buffer element bias {} is not exactly "
+                        "divisible by element stride {} (or exceeds uint32).",
+                        bias, argument.struct_size);
+                    word = static_cast<uint32_t>(
+                        bias / argument.struct_size);
+                } else {
+                    LUISA_ASSERT(
+                        bias <= std::numeric_limits<uint32_t>::max(),
+                        "Vulkan direct-buffer byte bias {} exceeds uint32.",
+                        bias);
+                    word = static_cast<uint32_t>(bias);
+                }
+                argument_scratch.push_bias_words[base + slot] = word;
+            }
+        }
         dispatch_offsets->emplace_back(detail::DispatchArgumentBlock{
             .command = identity,
             .offset = block_offset,
-            .size = emitted_layout.size()});
+            .size = emitted_layout.size(),
+            .push_bias_offset = push_bias_offset,
+            .push_bias_count = push_bias_count});
     };
     const bool tl_active = (device()->gpu_timeline() != nullptr) && (_state->timestamp_pool != VK_NULL_HANDLE);
     uint32_t tl_layer_idx = 0u;
@@ -5580,6 +5644,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
     for (auto &&lst : cmd_lists) {
         luisa::vector<TimelineCmdInfo> tl_layer_cmds;
         dispatch_offsets->clear();
+        argument_scratch.push_bias_words.clear();
         auto delay_clear = vstd::scope_exit([&]() {
             scratch_buffer_alloc->soft_clear();
         });
@@ -5869,6 +5934,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
         resource_barrier->update_states(_cmdbuffer);
 
         size_t dispatch_offset_index = 0u;
+        detail::DispatchArgumentBlock const *encoded_block = nullptr;
         auto set_dispatch_args = [&](
                                      Command const *identity,
                                      BindPropVisitor &visitor,
@@ -5883,13 +5949,14 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
             auto &block = (*dispatch_offsets)[dispatch_offset_index++];
             // The preprocessing pass filled the table in emission order, so the
             // block at this position must belong to the command being encoded.
-            // Checking the identity turns "the offsets line up" into "the layout
+            // Checking the identity turns "the offsets line up" into "the layout"
             // is this command's layout", which is what P1.4 hands over.
             LUISA_ASSERT(
                 block.command == identity,
                 "Vulkan descriptor binding is about to bind another command's "
                 "argument block: the preprocessing and encoding passes of this "
                 "layer disagree about the command order.");
+            encoded_block = &block;
             return populate_dispatch_writes(
                 visitor, shader, c, block.offset, block.size, indirect_source);
         };
@@ -6359,8 +6426,21 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                         }
                     });
                     // Keep the shader's pipeline alive until this command buffer completes.
-                    if (auto *ref = shader->pipeline_ref()) {
-                        _state->retain_pipeline(ref);
+                    PipelineRef *retained_pipeline_ref = nullptr;
+                    if (shader->shader_tag() == Shader::ShaderTag::kComputeShader) {
+                        auto cs = static_cast<ComputeShader const *>(shader);
+                        retained_pipeline_ref = cs->pipeline_ref(c->is_indirect());
+                        if (c->is_indirect()) {
+                            LUISA_ASSERT(
+                                cs->has_indirect_pipeline(),
+                                "Vulkan indirect compute dispatch requires an "
+                                "indirect-dispatch SPIR-V variant.");
+                        }
+                    } else {
+                        retained_pipeline_ref = shader->pipeline_ref();
+                    }
+                    if (retained_pipeline_ref != nullptr) {
+                        _state->retain_pipeline(retained_pipeline_ref);
                     }
                     // Counter-only: this ShaderDispatchCommand is about to be
                     // recorded. A statically empty indirect range returned above
@@ -6385,7 +6465,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                         blk = rt->block_size();
                     } else {
                         auto cs = static_cast<ComputeShader const *>(shader);
-                        vk_pipeline = cs->pipeline();
+                        vk_pipeline = cs->pipeline(c->is_indirect());
                         blk = cs->block_size();
                     }
                     // Plan P2.3: an indirect dispatch binds set 0 twice (as the prologue of
@@ -6405,6 +6485,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                             block.command == cmd && pre.identity == cmd &&
                                 pre.offset == block.offset && pre.size == block.size,
                             "Vulkan batched descriptor mismatch with preprocessing plan.");
+                        encoded_block = &block;
                         visitor.desc_set = pre.desc_set;
                         visitor.fallback_accel_bases.clear();
                         if (pre.fallback_accel_count != 0u) {
@@ -6541,6 +6622,30 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                             "exceeds device or uint32 global-ID limits.",
                             group_count.x, group_count.y, group_count.z);
                     };
+                    auto push_bias_words = [&]() {
+                        if (encoded_block == nullptr ||
+                            encoded_block->push_bias_count == 0u) {
+                            return;
+                        }
+                        auto byte_size = encoded_block->push_bias_count * 4u;
+                        LUISA_ASSERT(
+                            static_cast<size_t>(encoded_block->push_bias_offset) +
+                                    encoded_block->push_bias_count <=
+                                argument_scratch.push_bias_words.size(),
+                            "Vulkan push-constant bias words slice is out of range.");
+                        LUISA_ASSERT(
+                            detail::valid_push_constant_write(
+                                32u, byte_size, shader->push_constant_size()),
+                            "Vulkan push-constant bias write [{}, {}) exceeds "
+                            "the shader range [0, {}).",
+                            32u, 32u + byte_size,
+                            shader->push_constant_size());
+                        vkCmdPushConstants(
+                            _cmdbuffer, shader->pipeline_layout(), push_stage,
+                            32u, byte_size,
+                            argument_scratch.push_bias_words.data() +
+                                encoded_block->push_bias_offset);
+                    };
                     auto push_direct = [&](uint3 dispatch_size,
                                            uint kernel_id) {
                         if (is_rt_shader) {
@@ -6567,8 +6672,10 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                         // 32-bit word per argument, in the argument order the
                         // property table reserved the words in.
                         auto expected_base_count =
-                            shader->push_constant_size() >
-                                    fallback_accel_base_push_offset ?
+                            shader->codegen_dialect() !=
+                                        detail::ShaderCodegenDialect::XIR_SPIRV &&
+                                    shader->push_constant_size() >
+                                        fallback_accel_base_push_offset ?
                                 (shader->push_constant_size() -
                                  fallback_accel_base_push_offset) /
                                     4u :
@@ -6589,6 +6696,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                                 fallback_accel_base_push_offset + 4u * i,
                                 visitor.fallback_accel_bases[i]);
                         }
+                        push_bias_words();
                     };
                     if (c->is_indirect()) {
                         auto commands = prepare_indirect_dispatch(
@@ -6614,6 +6722,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                         _cmdbuffer,
                         VK_PIPELINE_BIND_POINT_COMPUTE,
                         vk_pipeline, shader->pipeline_layout());
+                    push_bias_words();
                     // VK_KHR_device_address_commands: the very same prepared
                     // dispatch header can be consumed through
                     // vkCmdDispatchIndirect2KHR, which addresses it by

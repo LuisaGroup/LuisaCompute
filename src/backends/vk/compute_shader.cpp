@@ -51,7 +51,8 @@ ComputeShader::ComputeShader(
     bool enable_driver_optimization,
     bool allow_push_descriptors,
     bool capture_pipeline_stats,
-    vstd::string_view label)
+    vstd::string_view label,
+    vstd::span<uint const> indirect_spv_code)
     : Shader{device, ShaderTag::kComputeShader, std::move(captured), std::move(saved_args), binds, use_tex2d_bindless, use_tex3d_bindless, use_buffer_bindless, std::move(printers), constant_ubo_data, validation_count, push_constant_size, codegen_dialect, allow_push_descriptors, label},
       _block_size(block_size),
       _pipeline_create_flags{
@@ -153,8 +154,62 @@ ComputeShader::ComputeShader(
             VK_OBJECT_TYPE_PIPELINE,
             reinterpret_cast<uint64_t>(pipeline), _label);
     }
+    if (!indirect_spv_code.empty()) {
+        auto indirect_code_words = luisa::span<const uint>{
+            indirect_spv_code.data(), indirect_spv_code.size()};
+        luisa::vector<uint32_t> indirect_denorm_stripped;
+        if (!device->denorm_preserve_float32() || !device->denorm_flush_float32()) {
+            indirect_denorm_stripped.assign(
+                indirect_spv_code.begin(), indirect_spv_code.end());
+            static_cast<void>(strip_unsupported_denorm_modes(
+                indirect_denorm_stripped, device->denorm_preserve_float32(),
+                device->denorm_flush_float32()));
+            indirect_code_words = luisa::span<const uint>{
+                indirect_denorm_stripped.data(), indirect_denorm_stripped.size()};
+        }
+        VkShaderModuleCreateInfo indirect_module_create_info{
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = indirect_code_words.size_bytes(),
+            .pCode = indirect_code_words.data()};
+        VkShaderModule indirect_shader_module;
+        VK_CHECK_RESULT(vkCreateShaderModule(
+            device->logic_device(), &indirect_module_create_info,
+            Device::alloc_callbacks(), &indirect_shader_module));
+        auto dispose_indirect_module = vstd::scope_exit([&] {
+            vkDestroyShaderModule(
+                device->logic_device(), indirect_shader_module,
+                Device::alloc_callbacks());
+        });
+        auto indirect_label = _label.empty() ?
+                                  luisa::string{} :
+                                  luisa::format("{}.indirect", _label);
+        if (!indirect_label.empty()) {
+            device->set_debug_object_name(
+                VK_OBJECT_TYPE_SHADER_MODULE,
+                reinterpret_cast<uint64_t>(indirect_shader_module), indirect_label);
+        }
+        pipe_ci.stage.module = indirect_shader_module;
+        VkPipeline indirect_pipeline;
+        {
+            auto cache = device->pipeline_cache().acquire();
+            VK_CHECK_RESULT(vkCreateComputePipelines(
+                device->logic_device(), cache.handle(), 1, &pipe_ci,
+                Device::alloc_callbacks(), &indirect_pipeline));
+        }
+        submit_profile::record_pipeline_create();
+        _indirect_pipeline_ref = PipelineRef::create(
+            device->logic_device(), indirect_pipeline, Device::alloc_callbacks());
+        if (!indirect_label.empty()) {
+            device->set_debug_object_name(
+                VK_OBJECT_TYPE_PIPELINE,
+                reinterpret_cast<uint64_t>(indirect_pipeline), indirect_label);
+        }
+    }
 }
 ComputeShader::~ComputeShader() {
+    if (_indirect_pipeline_ref) {
+        _indirect_pipeline_ref->release();
+    }
     if (_pipeline_ref) {
         _pipeline_ref->release();
     }
@@ -385,7 +440,8 @@ ComputeShader *ComputeShader::compile(
                           {},
                           required_subgroup_size,
                           artifact_requirements,
-                          codegen_dialect);
+                          codegen_dialect,
+                          push_constant_size);
                       // No per-shader PSO artifact (plan P1.3): the pipeline was
                       // created into the one device cache, which is persisted once
                       // at device teardown. Writing a per-shader blob here would

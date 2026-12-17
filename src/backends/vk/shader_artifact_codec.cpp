@@ -632,6 +632,10 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
             info.properties.size(), info.arguments.size(),
             info.printers.size(), 0u) &&
             valid_spirv_byte_size(info.spirv.size_bytes()) &&
+            (info.indirect_spirv.empty() ||
+             valid_spirv_byte_size(info.indirect_spirv.size_bytes())) &&
+            info.push_constant_size >= 32u &&
+            (info.push_constant_size & 3u) == 0u &&
             valid_shader_constant_payload_size(
                 info.constant_ubo_data.size_bytes(),
                 std::numeric_limits<uint64_t>::max()) &&
@@ -643,22 +647,29 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
               (info.required_subgroup_size &
                (info.required_subgroup_size - 1u)) == 0u)),
         "Vulkan compute shader exceeds the serialized bytecode limits "
-        "(properties={}/{}, arguments={}/{}, printers={}/{}, spirv_bytes={}, ubo_bytes={}).",
+        "(properties={}/{}, arguments={}/{}, printers={}/{}, spirv_bytes={}, "
+        "indirect_spirv_bytes={}, push_constant_size={}, ubo_bytes={}).",
         info.properties.size(), max_shader_property_count,
         info.arguments.size(), max_shader_argument_count,
         info.printers.size(), max_shader_printer_count,
-        info.spirv.size_bytes(), info.constant_ubo_data.size_bytes());
+        info.spirv.size_bytes(), info.indirect_spirv.size_bytes(),
+        info.push_constant_size, info.constant_ubo_data.size_bytes());
     if (info.arguments.size() > 64u) {
         LUISA_INFO(
             "Vulkan compute shader artifact exceeds legacy 64-arg cap: "
             "properties={} binds, arguments={} args, spirv={} words.",
             info.properties.size(), info.arguments.size(), info.spirv.size());
     }
-    std::array modules{info.spirv};
-    constexpr std::array stages{ShaderArtifactSpirvStage::COMPUTE};
+    std::array<luisa::span<const uint32_t>, 2u> modules{
+        info.spirv, info.indirect_spirv};
+    std::array<ShaderArtifactSpirvStage, 2u> stages{
+        ShaderArtifactSpirvStage::COMPUTE,
+        ShaderArtifactSpirvStage::COMPUTE};
+    auto const module_count = info.indirect_spirv.empty() ? 1u : 2u;
     auto spirv_validation = validate_spirv_artifact_modules(
         info.codegen_dialect, info.required_spirv_features,
-        modules, stages);
+        luisa::span<const luisa::span<const uint32_t>>{modules.data(), module_count},
+        luisa::span<const ShaderArtifactSpirvStage>{stages.data(), module_count});
     LUISA_ASSERT(
         spirv_validation,
         "Vulkan compute shader serialization rejected its SPIR-V artifact ({}): {}",
@@ -689,10 +700,15 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
         .use_bindless_tex2d = static_cast<uint8_t>(info.use_tex2d_bindless),
         .use_bindless_tex3d = static_cast<uint8_t>(info.use_tex3d_bindless),
         .codegen_dialect = static_cast<uint8_t>(info.codegen_dialect),
-        .required_spirv_features = info.required_spirv_features};
+        .required_spirv_features = info.required_spirv_features,
+        .indirect_spv_byte_size = info.indirect_spirv.size_bytes(),
+        .push_constant_size = info.push_constant_size};
     header.property_md5 = shader_property_md5(info.properties);
     header.argument_md5 = saved_argument_md5(info.arguments);
     header.spv_md5 = binary_md5(info.spirv);
+    header.indirect_spv_md5 = info.indirect_spirv.empty() ?
+                                  vstd::MD5{} :
+                                  binary_md5(info.indirect_spirv);
     header.printer_md5 = binary_md5(luisa::span<const std::byte>{printer_payload});
     header.constant_ubo_md5 = binary_md5(info.constant_ubo_data);
     header.semantic_header_md5 = shader_semantic_header_md5(header);
@@ -708,7 +724,8 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
     auto final_size = checked_serialized_size(
         sizeof(ShaderSerHeader),
         {property_bytes, argument_bytes, header.spv_byte_size,
-         header.printer_size_bytes, header.constant_ubo_size});
+         header.indirect_spv_byte_size, header.printer_size_bytes,
+         header.constant_ubo_size});
     luisa::vector<std::byte> artifact(final_size);
     auto *dst = artifact.data();
     auto canonical = canonical_properties(info.properties);
@@ -716,6 +733,7 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
     append_bytes(dst, luisa::span<const shader_abi::Property>{canonical});
     append_bytes(dst, info.arguments);
     append_bytes(dst, info.spirv);
+    append_bytes(dst, info.indirect_spirv);
     append_bytes(dst, luisa::span<const std::byte>{printer_payload});
     append_bytes(dst, info.constant_ubo_data);
     LUISA_ASSERT(dst == artifact.data() + artifact.size(),
@@ -847,6 +865,10 @@ ComputeShaderArtifactDecodeResult decode_compute_shader_artifact(
         !valid_shader_codegen_dialect(header.codegen_dialect) ||
         header.validation_count > max_shader_validation_count ||
         (header.required_spirv_features & ~spirv::target_feature::known_mask) != 0u ||
+        (header.indirect_spv_byte_size != 0u &&
+         !valid_spirv_byte_size(header.indirect_spv_byte_size)) ||
+        header.push_constant_size < 32u ||
+        (header.push_constant_size & 3u) != 0u ||
         header.block_size[0] == 0u || header.block_size[1] == 0u ||
         header.block_size[2] == 0u ||
         (header.required_subgroup_size != 0u &&
@@ -872,7 +894,7 @@ ComputeShaderArtifactDecodeResult decode_compute_shader_artifact(
     uint64_t property_bytes;
     uint64_t argument_bytes;
     uint64_t expected_size;
-    if (!valid_shader_table_sizes(
+        if (!valid_shader_table_sizes(
             header.property_size, header.kernel_arg_count,
             header.printer_count, header.printer_size_bytes) ||
         !valid_spirv_byte_size(header.spv_byte_size) ||
@@ -886,7 +908,8 @@ ComputeShaderArtifactDecodeResult decode_compute_shader_artifact(
         !checked_binary_total(
             sizeof(header),
             {property_bytes, argument_bytes, header.spv_byte_size,
-             header.printer_size_bytes, header.constant_ubo_size},
+             header.indirect_spv_byte_size, header.printer_size_bytes,
+             header.constant_ubo_size},
             expected_size) ||
         expected_size != stream_length) {
         return fail(ShaderArtifactCodecError::INVALID_SECTION_SIZES);
@@ -896,6 +919,8 @@ ComputeShaderArtifactDecodeResult decode_compute_shader_artifact(
     artifact.arguments.resize(static_cast<size_t>(header.kernel_arg_count));
     artifact.spirv.resize(
         static_cast<size_t>(header.spv_byte_size / sizeof(uint32_t)));
+    artifact.indirect_spirv.resize(
+        static_cast<size_t>(header.indirect_spv_byte_size / sizeof(uint32_t)));
     luisa::vector<char> printer_data(
         static_cast<size_t>(header.printer_size_bytes));
     artifact.constant_ubo_data.resize(
@@ -910,6 +935,10 @@ ComputeShaderArtifactDecodeResult decode_compute_shader_artifact(
     }
     stream.read({reinterpret_cast<std::byte *>(artifact.spirv.data()),
                  luisa::size_bytes(artifact.spirv)});
+    if (!artifact.indirect_spirv.empty()) {
+        stream.read({reinterpret_cast<std::byte *>(artifact.indirect_spirv.data()),
+                     luisa::size_bytes(artifact.indirect_spirv)});
+    }
     if (!printer_data.empty()) {
         stream.read({reinterpret_cast<std::byte *>(printer_data.data()),
                      printer_data.size()});
@@ -921,6 +950,10 @@ ComputeShaderArtifactDecodeResult decode_compute_shader_artifact(
         shader_property_md5(artifact.properties) != header.property_md5 ||
         saved_argument_md5(artifact.arguments) != header.argument_md5 ||
         binary_md5(luisa::span<const uint32_t>{artifact.spirv}) != header.spv_md5 ||
+        (artifact.indirect_spirv.empty() ?
+             (header.indirect_spv_md5 != vstd::MD5{}) :
+             (binary_md5(luisa::span<const uint32_t>{artifact.indirect_spirv}) !=
+              header.indirect_spv_md5)) ||
         binary_md5(luisa::span<const char>{printer_data}) != header.printer_md5 ||
         binary_md5(luisa::span<const std::byte>{artifact.constant_ubo_data}) != header.constant_ubo_md5) {
         return fail(ShaderArtifactCodecError::SECTION_DIGEST_MISMATCH);
@@ -944,11 +977,17 @@ ComputeShaderArtifactDecodeResult decode_compute_shader_artifact(
             printer_data, header.printer_count, artifact.printers)) {
         return fail(ShaderArtifactCodecError::INVALID_PRINTER_PAYLOAD);
     }
-    std::array modules{luisa::span<const uint32_t>{artifact.spirv}};
-    constexpr std::array stages{ShaderArtifactSpirvStage::COMPUTE};
+    std::array<luisa::span<const uint32_t>, 2u> modules{
+        luisa::span<const uint32_t>{artifact.spirv},
+        luisa::span<const uint32_t>{artifact.indirect_spirv}};
+    std::array stages{ShaderArtifactSpirvStage::COMPUTE,
+                      ShaderArtifactSpirvStage::COMPUTE};
+    auto const module_count = artifact.indirect_spirv.empty() ? 1u : 2u;
     auto spirv_validation = validate_spirv_artifact_modules(
         static_cast<ShaderCodegenDialect>(header.codegen_dialect),
-        header.required_spirv_features, modules, stages);
+        header.required_spirv_features,
+        luisa::span<const luisa::span<const uint32_t>>{modules.data(), module_count},
+        luisa::span<const ShaderArtifactSpirvStage>{stages.data(), module_count});
     if (!spirv_validation) {
         result.failed_spirv_module_index =
             spirv_validation.failed_module_index;

@@ -60,6 +60,7 @@ void write_mem_ctrl(CostReportJsonWriter &w, const MemoryAndControlBreakdown &m)
     w.key("shared_stores"); w.value(m.shared_stores);
     w.key("local_alloca_loads"); w.value(m.local_alloca_loads);
     w.key("local_alloca_stores"); w.value(m.local_alloca_stores);
+    w.key("uniform_loads"); w.value(m.uniform_loads);
     w.key("texture_ops"); w.value(m.texture_ops);
     w.key("atomic_ops"); w.value(m.atomic_ops);
     w.key("ray_query_ops"); w.value(m.ray_query_ops);
@@ -74,6 +75,7 @@ void write_mem_ctrl(CostReportJsonWriter &w, const MemoryAndControlBreakdown &m)
     w.key("dynamic_shared_stores"); w.value(m.dynamic_shared_stores);
     w.key("dynamic_local_alloca_loads"); w.value(m.dynamic_local_alloca_loads);
     w.key("dynamic_local_alloca_stores"); w.value(m.dynamic_local_alloca_stores);
+    w.key("dynamic_uniform_loads"); w.value(m.dynamic_uniform_loads);
     w.key("dynamic_texture_ops"); w.value(m.dynamic_texture_ops);
     w.key("dynamic_atomic_ops"); w.value(m.dynamic_atomic_ops);
     w.key("dynamic_ray_query_ops"); w.value(m.dynamic_ray_query_ops);
@@ -132,6 +134,9 @@ void write_stage(CostReportJsonWriter &w, const StageCostReport &s) noexcept {
     w.key("pressure"); write_pressure(w, s.pressure);
     w.key("defects"); write_defects(w, s.defects);
     w.key("bound_regime"); w.value(s.bound_regime);
+    w.key("abi_prologue_instructions"); w.value(s.abi_prologue_instructions);
+    w.key("abi_prologue_cycles"); w.value(s.abi_prologue_cycles);
+    w.key("metadata_load_count"); w.value(s.metadata_load_count);
     w.key("hot_loops");
     w.begin_array();
     for (const auto &l : s.hot_loops) {
@@ -346,6 +351,7 @@ vstd::StringBuilder serialize_kernel_stats_report(const KernelStatsReport &repor
     w.value(report.block_size.z);
     w.end_array();
     w.key("backend"); w.value(report.backend);
+    w.key("route"); w.value(report.route);
     w.key("target_desc"); w.value(report.target_desc);
     w.key("enable_fast_math"); w.value(report.enable_fast_math);
     w.key("enable_debug_info"); w.value(report.enable_debug_info);

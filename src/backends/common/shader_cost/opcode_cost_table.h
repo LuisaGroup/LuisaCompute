@@ -96,6 +96,12 @@ struct CostTableWeights {
     double mem_wave{0.98};
     double mem_branch{0.41};
     double mem_byte{1.41};
+    // Uniform/constant/metadata loads (push constants, input builtins,
+    // descriptor tables) hit the uniform/constant path and are deliberately
+    // not charged as global memory traffic (matching PTX ld.param and DXIL
+    // cbuffer classification). Kept as a field so a profile can price them
+    // differently without touching global traffic counters.
+    double mem_uniform_load{0.0};
 };
 
 [[nodiscard]] CostTableWeights cost_table_for_profile(TargetArchProfile profile) noexcept;
@@ -114,6 +120,36 @@ double record_alu_op(AluCostBreakdown &alu,
                      double lanes,
                      double block_weight,
                      bool is_uniform) noexcept;
+
+// ---------------------------------------------------------------------------
+// Shared cross-backend classification notes (PTX / SPIR-V / DXIL / XIR):
+//
+//   * Special/builtin register reads (PTX `mov` from %tid/%ctaid, SPIR-V
+//     Input-builtin loads, DXIL dx.op.threadId / GroupId) are free: they map
+//     to BitcastNoop / the uniform-load bucket and never to ALU or global
+//     memory traffic.
+//   * Vector extract/insert/shuffle operations map to
+//     AluOpClass::ShuffleExtractConst (0.125) in every backend analyzer.
+//   * Address arithmetic is charged as ordinary integer arithmetic: 32-bit
+//     index math is Int32Simple/Int32Mul, and PTX 64-bit address math is
+//     Int64Simple/Int64Mul.
+//   * Predicate/boolean operations currently map to Int32Simple (1.0) in PTX
+//     (pred-typed setp/or.pred) and SPIR-V (OpLogical*/integer compares), and
+//     to Int16Simple (0.5) for DXIL i1 compare/logical ops because LLVM i1 is
+//     a 1-bit integer. The weights are kept as calibrated; unifying i1 to
+//     Int32Simple is a recalibration follow-up (scripts/calibrate_cost_model.py)
+//     and must not be changed silently.
+//   * `cost_table_for_profile()` uses explicit per-profile returns so a
+//     profile can never fall through into another profile's overrides.
+// ---------------------------------------------------------------------------
+
+// Returns the op class used for vector extract/insert/shuffle in all analyzers.
+[[nodiscard]] constexpr AluOpClass vector_extract_op_class() noexcept {
+    return AluOpClass::ShuffleExtractConst;
+}
+
+// Total number of ALU op classes (mirrors the XIR/DXIL op-class arrays).
+static_assert(kAluOpClassCount == 33u, "AluOpClass table out of sync");
 
 // Accumulates pre-weighted lane counts (used by the XIR bridge, whose
 // per-op-class arrays already carry weights and uniform/divergent splits).

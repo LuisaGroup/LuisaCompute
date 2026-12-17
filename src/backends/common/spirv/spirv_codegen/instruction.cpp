@@ -455,6 +455,202 @@ struct FastMathFmaPlan {
               .shift = shift.shift};
   }
 
+  struct SignedShiftExtractPlan {
+      const xir::Value *base{nullptr};
+      uint32_t count{0u};
+      const xir::Instruction *shift_left{nullptr};
+      [[nodiscard]] explicit operator bool() const noexcept {
+          return base != nullptr;
+      }
+  };
+
+  // Recognises signed `(x << s) >> s` for a constant `1 <= s < 32`. The
+  // arithmetic shift right replicates the sign bit of the low `32 - s` bits,
+  // which is exactly `OpBitFieldSExtract(x, 0, 32 - s)`.
+  [[nodiscard]] SignedShiftExtractPlan plan_signed_shift_extract(
+      const xir::ArithmeticInst *inst) noexcept {
+      if (inst == nullptr ||
+          inst->op() != xir::ArithmeticOp::BINARY_SHIFT_RIGHT ||
+          inst->operand_count() != 2u ||
+          !is_int32_scalar_or_vector(inst->type()) ||
+          inst->operand(0u) == nullptr ||
+          inst->operand(0u)->type() != inst->type()) {
+          return {};
+      }
+      auto amount = uint32_t{0u};
+      if (!decode_uint32_constant_bits(inst->operand(1u), amount) ||
+          amount == 0u || amount >= 32u) {
+          return {};
+      }
+      auto *lhs = inst->operand(0u);
+      if (!lhs->isa<xir::ArithmeticInst>()) { return {}; }
+      auto *shift_left = static_cast<const xir::ArithmeticInst *>(lhs);
+      if (shift_left->op() != xir::ArithmeticOp::BINARY_SHIFT_LEFT ||
+          shift_left->operand_count() != 2u ||
+          shift_left->type() != inst->type() ||
+          shift_left->operand(0u) == nullptr ||
+          shift_left->operand(0u)->type() != inst->type()) {
+          return {};
+      }
+      auto lhs_amount = uint32_t{0u};
+      if (!decode_uint32_constant_bits(shift_left->operand(1u), lhs_amount) ||
+          lhs_amount != amount) {
+          return {};
+      }
+      return {.base = shift_left->operand(0u), .count = 32u - amount,
+              .shift_left = shift_left};
+  }
+
+  // Conservative unsigned upper bound for a 32-bit integer expression, used
+  // to prove that a dynamic bitfield extract offset keeps `offset + count`
+  // inside the 32-bit word (SPIR-V leaves out-of-range extracts undefined).
+  [[nodiscard]] bool uint32_scalar_upper_bound(
+      const xir::Value *value, uint32_t &bound) noexcept {
+      if (value == nullptr) { return false; }
+      auto bits = uint32_t{0u};
+      if (decode_uint32_constant_bits(value, bits)) {
+          bound = bits;
+          return true;
+      }
+      if (!value->isa<xir::ArithmeticInst>()) { return false; }
+      auto *arith = static_cast<const xir::ArithmeticInst *>(value);
+      if (arith->operand_count() != 2u ||
+          arith->type() == nullptr || !arith->type()->is_uint32()) {
+          return false;
+      }
+      auto lhs = uint32_t{0u};
+      auto rhs = uint32_t{0u};
+      switch (arith->op()) {
+          case xir::ArithmeticOp::BINARY_BIT_AND:
+              if (decode_uint32_constant_bits(arith->operand(1u), lhs)) {
+                  bound = lhs;
+                  return true;
+              }
+              if (decode_uint32_constant_bits(arith->operand(0u), lhs)) {
+                  bound = lhs;
+                  return true;
+              }
+              return false;
+          case xir::ArithmeticOp::BINARY_MUL: {
+              if (!uint32_scalar_upper_bound(arith->operand(0u), lhs) ||
+                  !uint32_scalar_upper_bound(arith->operand(1u), rhs)) {
+                  return false;
+              }
+              auto product = static_cast<uint64_t>(lhs) * static_cast<uint64_t>(rhs);
+              if (product > std::numeric_limits<uint32_t>::max()) { return false; }
+              bound = static_cast<uint32_t>(product);
+              return true;
+          }
+          case xir::ArithmeticOp::BINARY_ADD: {
+              if (!uint32_scalar_upper_bound(arith->operand(0u), lhs) ||
+                  !uint32_scalar_upper_bound(arith->operand(1u), rhs)) {
+                  return false;
+              }
+              auto sum = static_cast<uint64_t>(lhs) + static_cast<uint64_t>(rhs);
+              if (sum > std::numeric_limits<uint32_t>::max()) { return false; }
+              bound = static_cast<uint32_t>(sum);
+              return true;
+          }
+          case xir::ArithmeticOp::BINARY_SHIFT_LEFT: {
+              if (!uint32_scalar_upper_bound(arith->operand(0u), lhs) ||
+                  !decode_uint32_constant_bits(arith->operand(1u), rhs) ||
+                  rhs >= 32u) {
+                  return false;
+              }
+              auto shifted = static_cast<uint64_t>(lhs) << rhs;
+              if (shifted > std::numeric_limits<uint32_t>::max()) { return false; }
+              bound = static_cast<uint32_t>(shifted);
+              return true;
+          }
+          default: return false;
+      }
+  }
+
+  struct UnsignedShiftMaskExtractPlan {
+      const xir::Value *base{nullptr};
+      const xir::Value *offset{nullptr};
+      uint32_t count{0u};
+      const xir::Instruction *shift{nullptr};
+      [[nodiscard]] explicit operator bool() const noexcept {
+          return base != nullptr;
+      }
+  };
+
+  // Recognises unsigned scalar `(x >> s) & mask` where `mask` is a contiguous
+  // low-bit mask `(1 << count) - 1` and `s + count <= 32` is provable. The
+  // result is exactly `OpBitFieldUExtract(x, s, count)`.
+  [[nodiscard]] UnsignedShiftMaskExtractPlan plan_unsigned_shift_mask_extract(
+      const xir::ArithmeticInst *inst) noexcept {
+      if (inst == nullptr ||
+          inst->op() != xir::ArithmeticOp::BINARY_BIT_AND ||
+          inst->operand_count() != 2u ||
+          inst->type() == nullptr || !inst->type()->is_uint32()) {
+          return {};
+      }
+      auto mask = uint32_t{0u};
+      const xir::Value *shifted = nullptr;
+      auto mask_seen = false;
+      for (auto i = 0u; i < 2u; ++i) {
+          auto bits = uint32_t{0u};
+          auto *candidate = inst->operand(i);
+          if (decode_uint32_constant_bits(candidate, bits)) {
+              if (mask_seen || bits == 0u || (bits & (bits + 1u)) != 0u) {
+                  return {};
+              }
+              mask_seen = true;
+              mask = bits;
+          } else {
+              if (shifted != nullptr) { return {}; }
+              shifted = candidate;
+          }
+      }
+      if (!mask_seen || shifted == nullptr || shifted->isa<xir::Constant>() ||
+          !shifted->isa<xir::ArithmeticInst>() ||
+          shifted->type() != inst->type()) {
+          return {};
+      }
+      auto *shift = static_cast<const xir::ArithmeticInst *>(shifted);
+      if (shift->op() != xir::ArithmeticOp::BINARY_SHIFT_RIGHT ||
+          shift->operand_count() != 2u || shift->type() != inst->type() ||
+          shift->operand(0u) == nullptr ||
+          shift->operand(0u)->type() != inst->type() ||
+          shift->operand(1u) == nullptr ||
+          shift->operand(1u)->type() != inst->type()) {
+          return {};
+      }
+      auto count = 0u;
+      for (auto m = mask; (m & 1u) != 0u; m >>= 1u) { ++count; }
+      if (count == 0u || count >= 32u) { return {}; }
+      auto offset_bound = uint32_t{0u};
+      if (!uint32_scalar_upper_bound(shift->operand(1u), offset_bound) ||
+          static_cast<uint64_t>(offset_bound) + count > 32u) {
+          return {};
+      }
+      return {.base = shift->operand(0u), .offset = shift->operand(1u),
+              .count = count, .shift = shift};
+  }
+
+  // True when a left/right shift node is the single source of a consumer
+  // that folds into `OpBitFieldSExtract`/`OpBitFieldUExtract`; the shift has
+  // no reader left and does not need to be emitted.
+  [[nodiscard]] bool is_folded_shift_extract_node(
+      const xir::Instruction *inst) noexcept {
+      if (inst == nullptr || !inst->isa<xir::ArithmeticInst>()) { return false; }
+      auto *arith = static_cast<const xir::ArithmeticInst *>(inst);
+      auto *user = single_instruction_user(inst);
+      if (user == nullptr || !user->isa<xir::ArithmeticInst>()) { return false; }
+      auto *consumer = static_cast<const xir::ArithmeticInst *>(user);
+      if (arith->op() == xir::ArithmeticOp::BINARY_SHIFT_LEFT) {
+          auto plan = plan_signed_shift_extract(consumer);
+          return plan && plan.shift_left == inst;
+      }
+      if (arith->op() == xir::ArithmeticOp::BINARY_SHIFT_RIGHT) {
+          auto plan = plan_unsigned_shift_mask_extract(consumer);
+          return plan && plan.shift == inst;
+      }
+      return false;
+  }
+
   // True when `inst` is a node that a consumer fold rewrites away. Emission
   // skips such a node so the surplus instructions never reach the module; the
   // node still counts as defined because no other value reads it. The walk
@@ -767,8 +963,10 @@ void SpirvCodegenEntry::_emit_arithmetic_inst(const xir::ArithmeticInst *inst) n
           // renaming no-op; it replaces the four instructions of the
           // two's-complement decode idiom (OpShiftRightLogical, OpBitwiseAnd,
           // OpBitwiseXor and the OpIAdd of -half).
-          auto signed_base = _builder.createUnaryOp(
-              spv::Op::OpBitcast, type, _emit_value(plan.base));
+          auto base = _emit_value(plan.base);
+          auto signed_base = plan.base->type() == inst->type() ?
+                                 base :
+                                 _builder.createUnaryOp(spv::Op::OpBitcast, type, base);
           auto offset = _builder.makeIntConstant(
               _builder.makeUintType(32), plan.offset, false);
           auto count = _builder.makeIntConstant(
@@ -776,6 +974,15 @@ void SpirvCodegenEntry::_emit_arithmetic_inst(const xir::ArithmeticInst *inst) n
           return _builder.createTriOp(
               spv::Op::OpBitFieldSExtract, type,
               signed_base, offset, count);
+      };
+      auto emit_unsigned_shift_mask_extract =
+          [&](const UnsignedShiftMaskExtractPlan &plan) noexcept -> spv::Id {
+          auto base = _emit_value(plan.base);
+          auto offset = _emit_value(plan.offset);
+          auto count = _builder.makeIntConstant(
+              _builder.makeUintType(32), plan.count, false);
+          return _builder.createTriOp(
+              spv::Op::OpBitFieldUExtract, type, base, offset, count);
       };
       auto mark_no_contraction = [&](spv::Id arithmetic) noexcept {
         if (!_enable_fast_math) {
@@ -1657,6 +1864,8 @@ void SpirvCodegenEntry::_emit_arithmetic_inst(const xir::ArithmeticInst *inst) n
         case xir::ArithmeticOp::BINARY_BIT_AND:
             if (is_bool)
                 id = binary(spv::Op::OpLogicalAnd);
+            else if (auto bitfield = plan_unsigned_shift_mask_extract(inst))
+                id = emit_unsigned_shift_mask_extract(bitfield);
             else
                 id = binary(spv::Op::OpBitwiseAnd);
             break;
@@ -1685,10 +1894,19 @@ case xir::ArithmeticOp::BINARY_SHIFT_LEFT:
               }
               break;
         case xir::ArithmeticOp::BINARY_SHIFT_RIGHT:
-            if (is_signed_int)
-                id = binary(spv::Op::OpShiftRightArithmetic);
-            else
+            if (is_signed_int) {
+                if (auto folded = plan_signed_shift_extract(inst)) {
+                    id = emit_signed_bitfield_extract(
+                        SignedBitfieldExtractPlan{
+                            .base = folded.base,
+                            .offset = 0u,
+                            .count = folded.count});
+                } else {
+                    id = binary(spv::Op::OpShiftRightArithmetic);
+                }
+            } else {
                 id = binary(spv::Op::OpShiftRightLogical);
+            }
             break;
         case xir::ArithmeticOp::BINARY_ROTATE_LEFT: {
             auto a = operand(0);
@@ -3403,8 +3621,8 @@ void SpirvCodegenEntry::_emit_atomic_inst(const xir::AtomicInst *inst) noexcept 
                          t->description(), byte_alignment);
             byte_offset = _add_direct_buffer_bias(base, byte_offset);
             auto word_offset = _builder.createBinOp(
-                spv::Op::OpUDiv, address_type, byte_offset,
-                make_address_constant(4u));
+                spv::Op::OpShiftRightLogical, address_type, byte_offset,
+                make_address_constant(2u));
             idx_ids.push_back(word_offset);
         } else {
             auto aggregate_indices =
@@ -4175,8 +4393,8 @@ void SpirvCodegenEntry::_emit_resource_query_inst(const xir::ResourceQueryInst *
             // Native accel instance descriptors use the untyped uint32 word
             // ABI; one MeshInst record occupies 64 bytes (16 words).
             id = _builder.createBinOp(
-                spv::Op::OpUDiv, _builder.makeUintType(32u), id,
-                _builder.makeUintConstant(16u));
+                spv::Op::OpShiftRightLogical, _builder.makeUintType(32u), id,
+                _builder.makeUintConstant(4u));
             if (inst->type()->is_uint64()) {
                 id = _builder.createUnaryOp(spv::Op::OpUConvert, type, id);
             }
@@ -4191,12 +4409,25 @@ void SpirvCodegenEntry::_emit_resource_query_inst(const xir::ResourceQueryInst *
                 auto element_type = inst->operand(0)->type()->element();
                 LUISA_ASSERT(element_type != nullptr && element_type->size() != 0u,
                              "SPIR-V direct buffer size query requires a sized element type.");
-                auto stride = inst->type()->is_uint64() ?
-                                  _builder.makeUint64Constant(element_type->size()) :
-                                  _builder.makeUintConstant(
-                                      static_cast<uint32_t>(element_type->size()));
-                id = _builder.createBinOp(
-                    spv::Op::OpUDiv, type, bytes, stride);
+                auto stride_bytes = element_type->size();
+                if (stride_bytes == 1u) {
+                    id = bytes;
+                } else if ((stride_bytes & (stride_bytes - 1u)) == 0u) {
+                    uint32_t shift = 0u;
+                    for (auto s = stride_bytes; s > 1u; s >>= 1u) { ++shift; }
+                    auto shift_id = inst->type()->is_uint64() ?
+                                        _builder.makeUint64Constant(shift) :
+                                        _builder.makeUintConstant(shift);
+                    id = _builder.createBinOp(
+                        spv::Op::OpShiftRightLogical, type, bytes, shift_id);
+                } else {
+                    auto stride = inst->type()->is_uint64() ?
+                                      _builder.makeUint64Constant(stride_bytes) :
+                                      _builder.makeUintConstant(
+                                          static_cast<uint32_t>(stride_bytes));
+                    id = _builder.createBinOp(
+                        spv::Op::OpUDiv, type, bytes, stride);
+                }
                 break;
             }
             auto len = _builder.createArrayLength(buffer, 0u, 32u);
@@ -4208,12 +4439,33 @@ void SpirvCodegenEntry::_emit_resource_query_inst(const xir::ResourceQueryInst *
                 auto element_type = buffer_type->element();
                 LUISA_ASSERT(element_type != nullptr && element_type->size() != 0u,
                              "SPIR-V word-storage buffer size query requires a sized element type.");
+                auto stride_bytes = element_type->size();
+                if ((stride_bytes & (stride_bytes - 1u)) == 0u) {
+                    uint32_t stride_shift = 0u;
+                    for (auto s = stride_bytes; s > 1u; s >>= 1u) { ++stride_shift; }
+                    if (stride_shift == 2u) {
+                        id = len;
+                    } else if (stride_shift > 2u) {
+                        auto shift_id = inst->type()->is_uint64() ?
+                                            _builder.makeUint64Constant(stride_shift - 2u) :
+                                            _builder.makeUintConstant(stride_shift - 2u);
+                        id = _builder.createBinOp(
+                            spv::Op::OpShiftRightLogical, type, len, shift_id);
+                    } else {
+                        auto shift_id = inst->type()->is_uint64() ?
+                                            _builder.makeUint64Constant(2u - stride_shift) :
+                                            _builder.makeUintConstant(2u - stride_shift);
+                        id = _builder.createBinOp(
+                            spv::Op::OpShiftLeftLogical, type, len, shift_id);
+                    }
+                    break;
+                }
                 auto four = inst->type()->is_uint64() ?
                                 _builder.makeUint64Constant(4u) :
                                 _builder.makeUintConstant(4u);
                 auto stride = inst->type()->is_uint64() ?
-                                  _builder.makeUint64Constant(element_type->size()) :
-                                  _builder.makeUintConstant(static_cast<uint32_t>(element_type->size()));
+                                  _builder.makeUint64Constant(stride_bytes) :
+                                  _builder.makeUintConstant(static_cast<uint32_t>(stride_bytes));
                 len = _builder.createBinOp(spv::Op::OpIMul, type, len, four);
                 len = _builder.createBinOp(spv::Op::OpUDiv, type, len, stride);
             }
@@ -4673,6 +4925,31 @@ spv::Id SpirvCodegenEntry::_load_direct_buffer_metadata(
         }
     }
 
+    // V2 fast path: buffer descriptor bias lives in the push-constant array
+    // (member 2) when the kernel fits the push-constant budget. Texture slots
+    // and all other metadata fields stay in the shared `_Global` buffer.
+    if (field == StorageBufferMetadataField::DESCRIPTOR_BIAS_BYTES &&
+        _uses_push_constant_buffer_bias(buffer)) {
+        auto *saved_block = _builder.getBuildPoint();
+        if (_hoist_block != nullptr) {
+            _builder.setBuildPoint(_hoist_block);
+        }
+        auto ptr = _create_access_chain(
+            spv::StorageClass::PushConstant, _property_ids[0],
+            {_builder.makeUintConstant(2u),
+             _builder.makeUintConstant(metadata->second)});
+        auto raw = _builder.createLoad(ptr, spv::NoPrecision);
+        auto result = target_width == 32u ?
+                          raw :
+                          _builder.createUnaryOp(spv::Op::OpUConvert, target_type, raw);
+        if (_hoist_block != nullptr) {
+            _builder.setBuildPoint(saved_block);
+            _cached_direct_buffer_metadata.push_back(
+                {buffer, field_id, static_cast<uint32_t>(target_width), result});
+        }
+        return result;
+    }
+
     constexpr auto words_per_record =
         sizeof(StorageBufferMetadata) / sizeof(uint32_t);
     auto word = _buffer_metadata_offset / sizeof(uint32_t) +
@@ -4732,6 +5009,15 @@ spv::Id SpirvCodegenEntry::_load_direct_buffer_element_bias(
     auto bias = _load_direct_buffer_metadata(
         buffer, StorageBufferMetadataField::DESCRIPTOR_BIAS_BYTES,
         address_type);
+    // On the push-constant fast path the host already divided the bias by the
+    // element stride, so no extra shift/UDiv is needed at all.
+    if (_uses_push_constant_buffer_bias(buffer)) {
+        if (_hoist_block != nullptr) {
+            _cached_direct_buffer_element_bias.push_back(
+                {buffer, element_stride, static_cast<uint32_t>(target_width), bias});
+        }
+        return bias;
+    }
     auto *saved_block = _builder.getBuildPoint();
     if (_hoist_block != nullptr) {
         _builder.setBuildPoint(_hoist_block);
@@ -4961,9 +5247,9 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
         LUISA_ASSERT(byte_count > 0u && byte_count <= 4u,
                      "SPIR-V word window must contain between one and four bytes.");
         auto word_index = _builder.createBinOp(
-            spv::Op::OpUDiv, address_type, address, make_address_constant(4u));
+            spv::Op::OpShiftRightLogical, address_type, address, make_address_constant(2u));
         auto byte_in_word = _builder.createBinOp(
-            spv::Op::OpUMod, address_type, address, make_address_constant(4u));
+            spv::Op::OpBitwiseAnd, address_type, address, make_address_constant(3u));
         byte_in_word = _ensure_type(byte_in_word, uint_type);
         auto shift = _builder.createBinOp(
             spv::Op::OpIMul, uint_type, byte_in_word, _builder.makeUintConstant(8u));
@@ -4986,7 +5272,7 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
             auto inverse_bytes = _builder.createBinOp(
                 spv::Op::OpISub, uint_type, _builder.makeUintConstant(4u), byte_in_word);
             inverse_bytes = _builder.createBinOp(
-                spv::Op::OpUMod, uint_type, inverse_bytes, _builder.makeUintConstant(4u));
+                spv::Op::OpBitwiseAnd, uint_type, inverse_bytes, _builder.makeUintConstant(3u));
             auto inverse_shift = _builder.createBinOp(
                 spv::Op::OpIMul, uint_type, inverse_bytes, _builder.makeUintConstant(8u));
             auto second = _builder.createBinOp(
@@ -5025,7 +5311,7 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
         spv::Id raw;
         if (scalar_size == 4u && byte_alignment >= 4u) {
             auto word_index = _builder.createBinOp(
-                spv::Op::OpUDiv, address_type, byte_offset, make_address_constant(4u));
+                spv::Op::OpShiftRightLogical, address_type, byte_offset, make_address_constant(2u));
             raw = load_word(word_index, aligned_access);
         } else {
             raw = load_word_window(
@@ -5038,7 +5324,7 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
     spv::Id high_word;
     if (byte_alignment >= 4u) {
         auto word_index = _builder.createBinOp(
-            spv::Op::OpUDiv, address_type, byte_offset, make_address_constant(4u));
+            spv::Op::OpShiftRightLogical, address_type, byte_offset, make_address_constant(2u));
         low_word = load_word(word_index, aligned_access);
         // The second word starts four bytes later, so it only carries the
         // four-byte proof of the shifted address.
@@ -5303,7 +5589,7 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
 
     if (scalar_size == 4u && byte_alignment >= 4u) {
         auto word_index = _builder.createBinOp(
-            spv::Op::OpUDiv, address_type, byte_offset, make_address_constant(4u));
+            spv::Op::OpShiftRightLogical, address_type, byte_offset, make_address_constant(2u));
         store_word(word_index, scalar_word(), aligned_access);
         return;
     }
@@ -5311,7 +5597,7 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
         auto raw_type = _builder.makeVectorType(uint_type, 2);
         auto raw = _builder.createUnaryOp(spv::Op::OpBitcast, raw_type, value);
         auto word_index = _builder.createBinOp(
-            spv::Op::OpUDiv, address_type, byte_offset, make_address_constant(4u));
+            spv::Op::OpShiftRightLogical, address_type, byte_offset, make_address_constant(2u));
         store_word(word_index,
                    _builder.createCompositeExtract(raw, uint_type, 0u),
                    aligned_access);
@@ -5337,9 +5623,9 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
         LUISA_ASSERT(byte_count > 0u && byte_count <= 4u,
                      "SPIR-V masked word window must contain between one and four bytes.");
         auto word_index = _builder.createBinOp(
-            spv::Op::OpUDiv, address_type, address, make_address_constant(4u));
+            spv::Op::OpShiftRightLogical, address_type, address, make_address_constant(2u));
         auto byte_in_word = _builder.createBinOp(
-            spv::Op::OpUMod, address_type, address, make_address_constant(4u));
+            spv::Op::OpBitwiseAnd, address_type, address, make_address_constant(3u));
         byte_in_word = _ensure_type(byte_in_word, uint_type);
         auto shift = _builder.createBinOp(
             spv::Op::OpIMul, uint_type, byte_in_word, _builder.makeUintConstant(8u));
@@ -5365,7 +5651,7 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
         auto inverse_bytes = _builder.createBinOp(
             spv::Op::OpISub, uint_type, _builder.makeUintConstant(4u), byte_in_word);
         inverse_bytes = _builder.createBinOp(
-            spv::Op::OpUMod, uint_type, inverse_bytes, _builder.makeUintConstant(4u));
+            spv::Op::OpBitwiseAnd, uint_type, inverse_bytes, _builder.makeUintConstant(3u));
         auto inverse_shift = _builder.createBinOp(
             spv::Op::OpIMul, uint_type, inverse_bytes, _builder.makeUintConstant(8u));
         auto second_mask = _builder.createBinOp(
@@ -7032,6 +7318,9 @@ case xir::DerivedInstructionTag::ARITHMETIC: {
               // than materializing instructions the fold already replaced.
               if (is_bitfield_peephole_candidate(inst) &&
                   is_folded_bitfield_peephole_node(inst)) {
+                  break;
+              }
+              if (is_folded_shift_extract_node(inst)) {
                   break;
               }
               _emit_arithmetic_inst(arithmetic);

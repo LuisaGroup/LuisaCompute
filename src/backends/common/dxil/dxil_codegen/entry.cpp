@@ -150,6 +150,7 @@ find_xir_kernel(const luisa::compute::xir::Module *module) noexcept {
     stage.mem_ctrl.shared_stores = m.shared_stores;
     stage.mem_ctrl.local_alloca_loads = m.local_alloca_loads;
     stage.mem_ctrl.local_alloca_stores = m.local_alloca_stores;
+    stage.mem_ctrl.uniform_loads = m.uniform_loads;
     stage.mem_ctrl.texture_ops = m.texture_ops;
     stage.mem_ctrl.atomic_ops = m.atomic_ops;
     stage.mem_ctrl.ray_query_ops = m.ray_query_ops;
@@ -164,6 +165,7 @@ find_xir_kernel(const luisa::compute::xir::Module *module) noexcept {
     stage.mem_ctrl.dynamic_shared_stores = m.dynamic_shared_stores;
     stage.mem_ctrl.dynamic_local_alloca_loads = m.dynamic_local_alloca_loads;
     stage.mem_ctrl.dynamic_local_alloca_stores = m.dynamic_local_alloca_stores;
+    stage.mem_ctrl.dynamic_uniform_loads = m.dynamic_uniform_loads;
     stage.mem_ctrl.dynamic_texture_ops = m.dynamic_texture_ops;
     stage.mem_ctrl.dynamic_atomic_ops = m.dynamic_atomic_ops;
     stage.mem_ctrl.dynamic_ray_query_ops = m.dynamic_ray_query_ops;
@@ -198,6 +200,9 @@ find_xir_kernel(const luisa::compute::xir::Module *module) noexcept {
     stage.defects.loop_invariant_pure_ops = m.loop_invariant_pure_ops;
     stage.defects.unpromoted_scalar_allocas = m.unpromoted_scalar_allocas;
     stage.defects.unintended_libdevice_calls = m.unintended_libdevice_calls;
+    stage.abi_prologue_instructions = m.abi_prologue_instructions;
+    stage.abi_prologue_cycles = m.abi_prologue_cycles * weights.fp32_simple;
+    stage.metadata_load_count = m.metadata_load_count;
     stage.hot_loops.reserve(m.hot_loops.size());
     for (const auto &l : m.hot_loops) {
         lc::cost::LoopCostSummary summary;
@@ -520,6 +525,7 @@ if (option.enable_debug_info || module_has_direct_size_query(module) ||
         report.kernel_hash = kernel.hash();
         report.block_size = kernel.block_size();
         report.backend = "dxil";
+        report.route = "dx_dxil_xir";
         report.target_desc = shader_model_desc(shader_model);
         report.enable_fast_math = option.enable_fast_math;
         report.enable_debug_info = option.enable_debug_info;

@@ -3269,26 +3269,42 @@ LC_WARP_ALL_EQ(lc_double)// TODO
 #undef LC_WARP_ALL_EQ_VECTOR4
 #undef LC_WARP_ALL_EQ
 
+// PTX `fns.b32`: find the n-th set bit in `mask` starting at `base` (inclusive),
+// searching upward for positive `offset`; returns 0xffffffff when fewer than
+// `offset` bits are set at positions >= `base`. `offset == 1` yields `base`
+// itself when `mask[base]` is set (PTX ISA 6.0, sm_30+).
+[[nodiscard]] __device__ auto lc_fns(lc_uint mask, lc_uint base, lc_int offset) noexcept {
+    lc_uint ret;
+    asm("fns.b32 %0, %1, %2, %3;"
+        : "=r"(ret)
+        : "r"(mask), "r"(base), "r"(offset));
+    return ret;
+}
+
 template<typename T, typename F>
 [[nodiscard]] __device__ auto lc_warp_active_reduce_impl(T x, F f) noexcept {
     auto mask = LC_WARP_ACTIVE_MASK;
-    T result = x;
-    auto has_value = false;
-    // Butterfly shuffles do not form a connected reduction tree when arbitrary
-    // lanes are inactive. Walk the same sparse mask on every active lane so all
-    // participating lanes execute the same sequence of synchronization points.
-    for (auto source = 0u; source < lc_warp_size(); ++source) {
-        auto value = __shfl_sync(mask, x, source);
-        if ((mask & (1u << source)) != 0u) {
-            if (has_value) {
-                result = f(result, value);
-            } else {
-                result = value;
-                has_value = true;
-            }
-        }
+    auto lane = lc_warp_lane_id();
+    auto val = x;
+    // O(log2(32)) up-sweep over the *compacted* active lanes. Every active lane
+    // executes every shuffle with the same full active mask, so sparse masks
+    // (for example {0, 2, 5}) can never deadlock and never form a disconnected
+    // butterfly: at step `d`, the lane whose dense active rank is `r` combines
+    // its value with the lane of rank `r + d` (via fns), and after `d = 16`
+    // rank 0 (`__ffs(mask) - 1`) holds the reduction of all active lanes. The
+    // final shuffle broadcasts that result to every active lane. No identity
+    // element is needed, so the same code serves sum/product/min/max/bit ops
+    // and all scalar widths (fp16/fp32/fp64/int16/int32/int64).
+    #pragma unroll
+    for (auto d = 1u; d < 32u; d <<= 1u) {
+        auto peer = lc_fns(mask, lane, static_cast<lc_int>(d + 1u));
+        auto has_peer = peer < 32u;
+        auto peer_val = __shfl_sync(mask, val, has_peer ? peer : lane);
+        auto combined = static_cast<T>(f(val, peer_val));
+        val = has_peer ? combined : val;
     }
-    return result;
+    auto first_lane = static_cast<lc_uint>(__ffs(mask) - 1);
+    return __shfl_sync(mask, val, first_lane);
 }
 
 template<typename T>
