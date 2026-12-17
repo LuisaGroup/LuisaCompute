@@ -714,14 +714,15 @@ DxilDialectClassification classify_resource_read_op(xir::ResourceReadOp op) noex
         case xir::ResourceReadOp::DEVICE_ADDRESS_READ:
             return unsupported(k_reason_m3_texture);
         case xir::ResourceReadOp::COOPERATIVE_MUL_ADD:
-        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD:
         case xir::ResourceReadOp::COOPERATIVE_MUL:
-        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL:
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_LOAD:
-        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_VECTOR_LOAD:
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_SPLAT:
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_CAST:
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_WORKGROUP_LOAD:
+            return supported();
+        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD:
+        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL:
+        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_VECTOR_LOAD:
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_DOT:
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_ABS:
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_SIGN:
@@ -807,8 +808,9 @@ DxilDialectClassification classify_resource_write_op(xir::ResourceWriteOp op) no
         case xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE:
         case xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE:
         case xir::ResourceWriteOp::COOPERATIVE_VECTOR_STORE:
-        case xir::ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE:
         case xir::ResourceWriteOp::COOPERATIVE_VECTOR_WORKGROUP_STORE:
+            return supported();
+        case xir::ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE:
             return unsupported(k_reason_m4_coopvec);
     }
     return unknown();
@@ -1737,7 +1739,7 @@ if ((dxil_contains_bool(element) || dxil_contains_byte_scalar(element)) &&
                            member->element() != nullptr &&
                            member->element()->is_float32();
                 }
-                if (member->is_array()) {
+                if (member->is_array() || member->is_cooperative_vector()) {
                     return member->dimension() == 3u &&
                            member->element() != nullptr &&
                            member->element()->is_float32();
@@ -2652,7 +2654,7 @@ if ((dxil_contains_bool(element) || dxil_contains_byte_scalar(element)) &&
         if (auto *return_type = callable->type()) {
             if (_require_type(callable, nullptr, nullptr, return_type,
                               "the callable return value") &&
-                (return_type->is_matrix() || return_type->is_array() ||
+                (return_type->is_matrix() || return_type->is_array() || return_type->is_cooperative_vector() ||
                  return_type->is_structure())) {
                 _error(callable, nullptr, nullptr,
                        luisa::format("outlined callable returns the aggregate type "
@@ -2671,7 +2673,7 @@ if ((dxil_contains_bool(element) || dxil_contains_byte_scalar(element)) &&
                                        "the callable value parameter")) { break; }
                     // DXIL validator rule `DeclFnFlattenParam` forbids aggregate
                     // parameters on internal functions.
-                    if (type->is_matrix() || type->is_array() || type->is_structure()) {
+                    if (type->is_matrix() || type->is_array() || type->is_cooperative_vector() || type->is_structure()) {
                         _error(callable, nullptr, nullptr,
                                luisa::format("outlined callable declares the aggregate "
                                              "value parameter '{}'; DXIL cannot pass an "
@@ -2897,7 +2899,7 @@ if ((dxil_contains_bool(element) || dxil_contains_byte_scalar(element)) &&
             }
             case xir::ArithmeticOp::AGGREGATE: {
                 auto count = result_type->is_vector() || result_type->is_matrix() ||
-                                     result_type->is_array() ?
+                                     result_type->is_array() || result_type->is_cooperative_vector() ?
                                  result_type->dimension() :
                                  result_type->is_structure() ?
                                      static_cast<uint32_t>(result_type->members().size()) :
@@ -3499,7 +3501,8 @@ switch (op) {
             return;
         }
         if (source_type->is_matrix() || target_type->is_matrix() ||
-            source_type->is_array() || target_type->is_array() ||
+            source_type->is_array() || source_type->is_cooperative_vector() ||
+            target_type->is_array() || target_type->is_cooperative_vector() ||
             source_type->is_structure() || target_type->is_structure()) {
             _error(function, block, instruction,
                    luisa::format("STATIC_CAST between the aggregate types '{}' and '{}' "
@@ -3735,7 +3738,7 @@ switch (op) {
                    luisa::format("{} has no operand or result type", what));
             return;
         }
-        if (result->is_matrix() || result->is_array() || result->is_structure()) {
+        if (result->is_matrix() || result->is_array() || result->is_cooperative_vector() || result->is_structure()) {
             _error(function, block, instruction,
                    luisa::format("{} cannot produce the aggregate type '{}'",
                                  what, result->description()));

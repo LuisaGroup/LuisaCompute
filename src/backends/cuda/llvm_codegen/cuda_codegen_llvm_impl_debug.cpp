@@ -85,6 +85,7 @@ void CUDACodegenLLVMImpl::_translate_print_inst(IB &b, FunctionContext &func_ctx
                 printf_format.push_back('>');
                 break;
             }
+            case Type::Tag::COOPERATIVE_VECTOR: [[fallthrough]];
             case Type::Tag::ARRAY: {
                 auto dim = type->dimension();
                 auto elem_type = type->element();

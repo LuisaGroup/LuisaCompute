@@ -121,8 +121,8 @@ bool plan_aggregate_index(const Type *base_type,
             current = member;
             continue;
         }
-        if (current->is_array() || current->is_matrix() || current->is_vector()) {
-            auto step_kind = current->is_array() ? DxilAggregateStepKind::ArrayElement :
+        if (current->is_array() || current->is_cooperative_vector() || current->is_matrix() || current->is_vector()) {
+            auto step_kind = (current->is_array() || current->is_cooperative_vector()) ? DxilAggregateStepKind::ArrayElement :
                              current->is_matrix() ? DxilAggregateStepKind::MatrixColumn :
                                                     DxilAggregateStepKind::VectorLane;
             auto count = current->dimension();

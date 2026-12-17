@@ -38,7 +38,7 @@ static void luisa_check_llvm_type_size_and_alignment(
 }// namespace detail
 
 size_t CUDACodegenLLVMImpl::_get_type_alignment(const Type *type) noexcept {
-    if (type->is_basic() || type->is_array() || type->is_structure()) {
+    if (type->is_basic() || type->is_array() || type->is_structure() || type->is_cooperative_vector()) {
         return type->alignment();
     }
     return 16;
@@ -122,6 +122,7 @@ CUDACodegenLLVMImpl::_get_llvm_type(const Type *type) noexcept {
                 auto llvm_mem_type = llvm::ArrayType::get(llvm_col_type->mem_type, dim);
                 return make_llvm_type_info(llvm_mem_type, llvm_reg_type, type->size(), type->alignment());
             }
+            case Type::Tag::COOPERATIVE_VECTOR: [[fallthrough]];
             case Type::Tag::ARRAY: {
                 auto llvm_elem_type = _get_llvm_type(type->element());
                 auto llvm_reg_type = llvm::ArrayType::get(llvm_elem_type->reg_type, type->dimension());
@@ -186,9 +187,11 @@ CUDACodegenLLVMImpl::_get_llvm_type(const Type *type) noexcept {
                                            sizeof(CUDAAccel::Binding),
                                            alignof(CUDAAccel::Binding));
             }
-            case Type::Tag::COOPERATIVE_VECTOR: LUISA_NOT_IMPLEMENTED("Cooperative vector type");
-            case Type::Tag::COOPERATIVE_VECTOR_REF: LUISA_NOT_IMPLEMENTED("Cooperative vector ref type");
-            case Type::Tag::COOPERATIVE_MATRIX_REF: LUISA_NOT_IMPLEMENTED("Cooperative matrix ref type");
+            case Type::Tag::COOPERATIVE_VECTOR_REF: [[fallthrough]];
+            case Type::Tag::COOPERATIVE_MATRIX_REF: {
+                auto llvm_i32_type = llvm::Type::getInt32Ty(_llvm_context);
+                return make_llvm_type_info(llvm_i32_type, llvm_i32_type, sizeof(uint32_t), alignof(uint32_t));
+            }
             case Type::Tag::CUSTOM: {
                 if (type == Type::of<RayQueryAll>() || type == Type::of<RayQueryAny>()) {
                     auto llvm_type = _get_llvm_ray_query_type();
@@ -445,6 +448,7 @@ CUDACodegenLLVMImpl::_lower_access_chain_address(IB &b, FunctionContext &func_ct
                 llvm_ptr = b.CreateInBoundsGEP(llvm_col_type, llvm_ptr, {llvm_index});
                 break;
             }
+            case Type::Tag::COOPERATIVE_VECTOR: [[fallthrough]];
             case Type::Tag::ARRAY: {
                 type = type->element();
                 auto llvm_elem_type = _get_llvm_type(type)->mem_type;

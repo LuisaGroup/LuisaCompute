@@ -748,7 +748,7 @@ luisa::dxil::ValueId DxilCodegenContext::to_memory_value(const luisa::compute::T
     auto register_type = _types.register_type(type);
     if (!register_type) { return {}; }
     auto result = _builder.make_undef(register_type);
-    auto count = type->is_matrix() || type->is_array() ?
+    auto count = type->is_matrix() || type->is_array() || type->is_cooperative_vector() ?
                      type->dimension() :
                      static_cast<uint32_t>(type->members().size());
     for (auto i = 0u; i < count; ++i) {
@@ -785,7 +785,7 @@ luisa::dxil::ValueId DxilCodegenContext::to_register_value(const luisa::compute:
     auto register_type = _types.register_type(type);
     if (!register_type) { return {}; }
     auto result = _builder.make_undef(register_type);
-    auto count = type->is_matrix() || type->is_array() ?
+    auto count = type->is_matrix() || type->is_array() || type->is_cooperative_vector() ?
                      type->dimension() :
                      static_cast<uint32_t>(type->members().size());
     for (auto i = 0u; i < count; ++i) {

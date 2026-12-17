@@ -1105,7 +1105,9 @@ void SpirvCodegenEntry::generate_binding(
                     _indirect_dispatch_buffer_id = var;
                 } else if (emission.role == PropertyRole::PRINT_COUNTER) {
                     _print_counter_id = var;
-                    _builder.addDecoration(var, spv::Decoration::Coherent);
+                    if (!kernel.use_cooperative_operations()) {
+                        _builder.addDecoration(var, spv::Decoration::Coherent);
+                    }
                 } else if (emission.role == PropertyRole::PRINT_BUFFER) {
                     _print_buffer_id = var;
                 }
@@ -1157,7 +1159,7 @@ void SpirvCodegenEntry::generate_binding(
                     needs_coherent |=
                         _buffer_uses_word_storage(elem_type);
                 }
-                if (needs_coherent) {
+                if (needs_coherent && !kernel.use_cooperative_operations()) {
                     _builder.addDecoration(var, spv::Decoration::Coherent);
                 }
                 break;

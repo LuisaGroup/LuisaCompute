@@ -5467,6 +5467,26 @@ void SpirvCodegenEntry::_emit_buffer_write(spv::Id buffer, spv::Id index, spv::I
 
 namespace {
 
+[[nodiscard]] uint32_t spirv_cooperative_component_byte_size(
+    const xir::Value *interp) noexcept {
+    uint64_t raw = 0u;
+    LUISA_ASSERT(
+        interp != nullptr &&
+            xir::try_decode_constant_nonnegative_integer(interp, raw),
+        "SPIR-V cooperative-vector interpretation must be a constant.");
+    switch (static_cast<CoopRefVecType>(raw)) {
+        case CoopRefVecType::UINT8:
+        case CoopRefVecType::INT8:
+        case CoopRefVecType::FLOAT8_E4M3:
+        case CoopRefVecType::FLOAT8_E5M2: return 1u;
+        case CoopRefVecType::FLOAT16: return 2u;
+        case CoopRefVecType::UINT32:
+        case CoopRefVecType::INT32:
+        case CoopRefVecType::FLOAT32: return 4u;
+    }
+    return 2u;
+}
+
 [[nodiscard]] spv::Id spirv_cooperative_component_type_constant(
     spv::Builder &builder, const xir::Value *interp) noexcept {
     uint64_t raw = 0u;
@@ -5784,16 +5804,18 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                     true, spirv_cooperative_component_type_constant(
                               _builder, inst->operand(interp_index + 1u)));
             }
+            auto m_dim = static_cast<uint32_t>(inst->type()->dimension());
+            auto k_dim = static_cast<uint32_t>(inst->operand(input_index)->type()->dimension());
+            auto mat_elem_bytes = spirv_cooperative_component_byte_size(inst->operand(interp_index));
             operands.emplace_back(
-                true, _builder.makeIntConstant(
-                          static_cast<int32_t>(inst->type()->dimension())));// M
+                true, _builder.makeIntConstant(static_cast<int32_t>(m_dim)));// M
             operands.emplace_back(
-                true, _builder.makeIntConstant(
-                          static_cast<int32_t>(
-                              inst->operand(input_index)->type()->dimension())));// K
+                true, _builder.makeIntConstant(static_cast<int32_t>(k_dim)));// K
             operands.emplace_back(
-                true, _builder.makeIntConstant(2));// InferencingOptimalNV
+                true, _builder.makeIntConstant(0));// RowMajorNV
             operands.emplace_back(true, _builder.makeBoolConstant(false));
+            operands.emplace_back(
+                true, _builder.makeUintConstant(k_dim * mat_elem_bytes));// MatrixStride (bytes)
             id = _builder.createOp(
                 mul_add ? spv::Op::OpCooperativeVectorMatrixMulAddNV :
                           spv::Op::OpCooperativeVectorMatrixMulNV,
@@ -6069,14 +6091,17 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
             operands.emplace_back(true, offset);
             operands.emplace_back(true, a);
             operands.emplace_back(true, b);
-            // MemoryLayout follows the existing cooperative-matrix convention
-            // (InferencingOptimalNV); MatrixInterpretation is the constant
-            // appended by ast2xir from the matrix reference component type.
+            // RowMajorNV (0) with explicit byte stride = N * elem_size so weights
+            // and gradients share canonical row-major layout with Adam/CUDA/DX.
+            auto n_dim = static_cast<uint32_t>(inst->operand(3)->type()->dimension());
+            auto mat_elem_bytes = spirv_cooperative_component_byte_size(inst->operand(4));
             operands.emplace_back(
-                true, _builder.makeIntConstant(2));// InferencingOptimalNV
+                true, _builder.makeIntConstant(0));// RowMajorNV
             operands.emplace_back(
                 true, spirv_cooperative_component_type_constant(
                           _builder, inst->operand(4)));
+            operands.emplace_back(
+                true, _builder.makeUintConstant(n_dim * mat_elem_bytes));// MatrixStride (bytes)
             _builder.createNoResultOp(
                 spv::Op::OpCooperativeVectorOuterProductAccumulateNV, operands);
             break;

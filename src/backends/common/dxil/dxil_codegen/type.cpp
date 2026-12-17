@@ -149,7 +149,7 @@ luisa::string_view dxil_type_rejection_reason(const Type *type) noexcept {
         }
         return {};
     }
-    if (type->is_array()) {
+    if (type->is_array() || type->is_cooperative_vector()) {
         auto dimension = type->dimension();
         if (dimension == 0u) {
             return "a zero-length array has no addressable representation"sv;
@@ -217,7 +217,7 @@ uint32_t dxil_scalar_bit_width(const Type *type) noexcept {
 
 uint32_t dxil_lane_count(const Type *type) noexcept {
     if (type == nullptr) { return 0u; }
-    if (type->is_vector() || type->is_matrix() || type->is_array()) {
+    if (type->is_vector() || type->is_matrix() || type->is_array() || type->is_cooperative_vector()) {
         return type->dimension();
     }
     if (type->is_structure()) { return static_cast<uint32_t>(type->members().size()); }
@@ -229,7 +229,8 @@ const Type *dxil_scalar_element(const Type *type) noexcept {
     switch (type->tag()) {
         case Type::Tag::VECTOR:
         case Type::Tag::MATRIX:
-        case Type::Tag::ARRAY: return dxil_scalar_element(type->element());
+        case Type::Tag::ARRAY:
+        case Type::Tag::COOPERATIVE_VECTOR: return dxil_scalar_element(type->element());
         case Type::Tag::STRUCTURE: {
             auto members = type->members();
             return members.empty() ? nullptr : dxil_scalar_element(members.front());
@@ -243,7 +244,7 @@ bool dxil_contains_bool(const Type *type) noexcept {
     if (type->is_bool()) { return true; }
     if (type->is_vector()) { return type->element() != nullptr && type->element()->is_bool(); }
     if (type->is_matrix()) { return type->element() != nullptr && type->element()->is_bool(); }
-    if (type->is_array()) { return dxil_contains_bool(type->element()); }
+    if (type->is_array() || type->is_cooperative_vector()) { return dxil_contains_bool(type->element()); }
     if (type->is_structure()) {
         for (auto *member : type->members()) {
             if (dxil_contains_bool(member)) { return true; }
@@ -263,7 +264,7 @@ bool dxil_contains_byte_scalar(const Type *type) noexcept {
     if (type->is_vector() || type->is_matrix()) {
         return dxil_is_8bit_integer(type->element());
     }
-    if (type->is_array()) { return dxil_contains_byte_scalar(type->element()); }
+    if (type->is_array() || type->is_cooperative_vector()) { return dxil_contains_byte_scalar(type->element()); }
     if (type->is_structure()) {
         for (auto *member : type->members()) {
             if (dxil_contains_byte_scalar(member)) { return true; }
@@ -358,7 +359,7 @@ bool dxil_type_layout(const Type *type, DxilLayoutKind kind,
         layout.size = column_stride * lanes;
         return true;
     }
-    if (type->is_array()) {
+    if (type->is_array() || type->is_cooperative_vector()) {
         auto element_layout = DxilTypeLayout{};
         if (!dxil_type_layout(type->element(), kind, element_layout, diagnostic)) { return false; }
         auto dimension = static_cast<uint64_t>(type->dimension());
@@ -425,7 +426,7 @@ bool dxil_aggregate_member(const Type *type, uint32_t index, DxilLayoutKind kind
     byte_offset = 0u;
     member = nullptr;
     if (type == nullptr) { return false; }
-    if (type->is_vector() || type->is_matrix() || type->is_array()) {
+    if (type->is_vector() || type->is_matrix() || type->is_array() || type->is_cooperative_vector()) {
         auto *element = type->element();
         auto lanes = type->dimension();
         if (index >= lanes || element == nullptr) { return false; }
@@ -474,7 +475,7 @@ uint32_t dxil_aggregate_stride(const Type *type, DxilLayoutKind kind) noexcept {
         auto lanes = type->dimension();
         return align_up(column_size * lanes, vector_alignment(column_size, lanes));
     }
-    if (type->is_array()) { return layout_size(type->element(), kind); }
+    if (type->is_array() || type->is_cooperative_vector()) { return layout_size(type->element(), kind); }
     if (type->is_structure()) {
         return layout_size(type, kind);// a structure is not a repeated level
     }
@@ -552,7 +553,7 @@ luisa::dxil::TypeId DxilTypePlan::register_type(const Type *type) noexcept {
         // A matrix is an ordered column aggregate of logical vectors.
         auto column = matrix_column_type(type);
         result = _builder.make_array_type(column, type->dimension());
-    } else if (type->is_array()) {
+    } else if (type->is_array() || type->is_cooperative_vector()) {
         auto element = register_type(type->element());
         result = _builder.make_array_type(element, type->dimension());
     } else if (type->is_structure()) {
@@ -595,7 +596,7 @@ luisa::dxil::TypeId DxilTypePlan::memory_type(const Type *type) noexcept {
     } else if (type->is_matrix()) {
         auto column = memory_type(luisa::compute::Type::vector(type->element(), type->dimension()));
         result = _builder.make_array_type(column, type->dimension());
-    } else if (type->is_array()) {
+    } else if (type->is_array() || type->is_cooperative_vector()) {
         auto element = memory_type(type->element());
         result = _builder.make_array_type(element, type->dimension());
     } else if (type->is_structure()) {
@@ -776,7 +777,7 @@ luisa::dxil::ValueId DxilTypePlan::_emit_constant_at(const Type *type,
         return _builder.make_array_constant(
             array_type, luisa::span<const luisa::dxil::ValueId>{columns.data(), columns.size()});
     }
-    if (type->is_array()) {
+    if (type->is_array() || type->is_cooperative_vector()) {
         auto dimension = type->dimension();
         auto *element = type->element();
         auto stride = dxil_aggregate_stride(type, DxilLayoutKind::Physical);

@@ -782,6 +782,9 @@ void DxilCodegenContext::declare_allocas() noexcept {
     _ray_queries.clear();
     _ray_query_proceed_slots.clear();
     _ray_query_scratch_alloca = {};
+    _coop_scratch_a = {};
+    _coop_scratch_b = {};
+    _coop_scratch_dim = 0u;
     // Every LOCAL alloca of the function is materialized in the function entry
     // block, so LLVM's entry-block alloca invariant holds no matter which block
     // the XIR `alloca` instruction sits in (plan 03 §6).
@@ -960,10 +963,26 @@ _extract_scratch_allocas.emplace(instruction, address);
     // whenever any ray-tracing / instance-transform instruction needs a Ray or
     // float4x4 aggregate spill, so even O0 loops never emit a non-entry alloca.
     auto needs_ray_query_scratch = false;
+    auto max_coop_dim = uint32_t{0u};
     if (auto i32 = _builder.make_int_type(32u)) {
         for (auto *block : _emission_order) {
             for (auto *instruction : block->instructions()) {
                 switch (instruction->derived_instruction_tag()) {
+                    case xir::DerivedInstructionTag::RESOURCE_READ: {
+                        auto *read = static_cast<const xir::ResourceReadInst *>(instruction);
+                        auto op = read->op();
+                        if (op == xir::ResourceReadOp::COOPERATIVE_MUL ||
+                            op == xir::ResourceReadOp::COOPERATIVE_MUL_ADD) {
+                            auto input_idx = op == xir::ResourceReadOp::COOPERATIVE_MUL_ADD ? 4u : 2u;
+                            if (read->type() != nullptr) {
+                                max_coop_dim = std::max(max_coop_dim, static_cast<uint32_t>(read->type()->dimension()));
+                            }
+                            if (read->operand_count() > input_idx && read->operand(input_idx)->type() != nullptr) {
+                                max_coop_dim = std::max(max_coop_dim, static_cast<uint32_t>(read->operand(input_idx)->type()->dimension()));
+                            }
+                        }
+                        break;
+                    }
                     case xir::DerivedInstructionTag::RESOURCE_QUERY: {
                         auto op = static_cast<const xir::ResourceQueryInst *>(instruction)->op();
                         if (op == xir::ResourceQueryOp::RAY_TRACING_TRACE_CLOSEST ||
@@ -976,9 +995,21 @@ _extract_scratch_allocas.emplace(instruction, address);
                         break;
                     }
                     case xir::DerivedInstructionTag::RESOURCE_WRITE: {
-                        auto op = static_cast<const xir::ResourceWriteInst *>(instruction)->op();
+                        auto *write = static_cast<const xir::ResourceWriteInst *>(instruction);
+                        auto op = write->op();
                         if (op == xir::ResourceWriteOp::RAY_TRACING_SET_INSTANCE_TRANSFORM) {
                             needs_ray_query_scratch = true;
+                        } else if (op == xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE) {
+                            if (write->operand_count() > 2u && write->operand(2u)->type() != nullptr) {
+                                max_coop_dim = std::max(max_coop_dim, static_cast<uint32_t>(write->operand(2u)->type()->dimension()));
+                            }
+                            if (write->operand_count() > 3u && write->operand(3u)->type() != nullptr) {
+                                max_coop_dim = std::max(max_coop_dim, static_cast<uint32_t>(write->operand(3u)->type()->dimension()));
+                            }
+                        } else if (op == xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE) {
+                            if (write->operand_count() > 2u && write->operand(2u)->type() != nullptr) {
+                                max_coop_dim = std::max(max_coop_dim, static_cast<uint32_t>(write->operand(2u)->type()->dimension()));
+                            }
                         }
                         break;
                     }
@@ -1006,6 +1037,13 @@ _extract_scratch_allocas.emplace(instruction, address);
                 _ray_query_proceed_slots.emplace(instruction, pointer);
             }
         }
+    }
+    if (max_coop_dim > 0u) {
+        auto i32 = _builder.make_int_type(32u);
+        auto arr = _builder.make_array_type(i32, max_coop_dim);
+        _coop_scratch_a = _builder.create_alloca(arr, {}, 4u, "coop_scratch_a");
+        _coop_scratch_b = _builder.create_alloca(arr, {}, 4u, "coop_scratch_b");
+        _coop_scratch_dim = max_coop_dim;
     }
     if (needs_ray_query_scratch) {
         if (auto scratch_image = _types.image_type(kRayQueryScratchWords)) {
