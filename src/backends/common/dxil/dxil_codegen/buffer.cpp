@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <array>
+
+#include <luisa/ast/type_registry.h>
 #include <luisa/core/stl/format.h>
+#include <luisa/xir/constant.h>
 #include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/passes/integer_alignment.h>
 
@@ -723,7 +726,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_load_value(const DxilAddress &addr
         }
         return result;
     }
-    if (type->is_array()) {
+    if (type->is_array() || type->is_cooperative_vector()) {
         auto dimension = type->dimension();
         auto *element = type->element();
         auto array_type = _types.register_type(type);
@@ -847,7 +850,7 @@ void DxilCodegenContext::emit_store_value(const DxilAddress &address, const Type
         }
         return;
     }
-    if (type->is_array()) {
+    if (type->is_array() || type->is_cooperative_vector()) {
         auto dimension = type->dimension();
         auto *element = type->element();
         auto stride = dxil_aggregate_stride(type, address.layout);
@@ -1051,6 +1054,590 @@ void DxilCodegenContext::emit_buffer_write(const xir::Instruction *instruction) 
           .layout = DxilLayoutKind::Physical};
       emit_store_value(address, value_type, value, 0u);
     (void)op;
+}
+
+// ---------------------------------------------------------------------------
+// Cooperative vector operations (SM 6.6+ wave-reduced native DXIL lowering)
+// ---------------------------------------------------------------------------
+namespace {
+
+[[nodiscard]] const Type *coop_ref_element_type(const xir::Value *interp_val) noexcept {
+    uint32_t raw = static_cast<uint32_t>(CoopRefVecType::FLOAT16);
+    if (interp_val != nullptr &&
+        interp_val->derived_value_tag() == xir::DerivedValueTag::CONSTANT) {
+        auto *c = static_cast<const xir::Constant *>(interp_val);
+        if (c->type() != nullptr && c->type()->is_uint32()) {
+            raw = c->as<uint32_t>();
+        } else if (c->type() != nullptr && c->type()->is_int32()) {
+            raw = static_cast<uint32_t>(c->as<int32_t>());
+        }
+    }
+    switch (static_cast<CoopRefVecType>(raw)) {
+        case CoopRefVecType::FLOAT32: return Type::of<float>();
+        case CoopRefVecType::FLOAT16: return Type::of<half>();
+        case CoopRefVecType::INT32: return Type::of<int>();
+        case CoopRefVecType::UINT32: return Type::of<uint>();
+        case CoopRefVecType::INT8: return Type::of<int8_t>();
+        case CoopRefVecType::UINT8: return Type::of<uint8_t>();
+        default: return Type::of<half>();
+    }
+}
+
+}// namespace
+
+luisa::dxil::ValueId DxilCodegenContext::emit_cooperative_read(
+    const xir::Instruction *instruction) noexcept {
+    auto *read = static_cast<const xir::ResourceReadInst *>(instruction);
+    auto op = read->op();
+    auto *result_type = read->type();
+    if (result_type == nullptr || !result_type->is_cooperative_vector()) {
+        add_error_at(instruction, "cooperative read must produce a cooperative vector");
+        return {};
+    }
+    auto *dst_elem = result_type->element();
+    auto dst_dim = static_cast<uint32_t>(result_type->dimension());
+    auto i32 = _builder.make_int_type(32u);
+    auto f32 = _builder.make_float_type(32u);
+
+    auto cast_scalar_to = [&](luisa::dxil::ValueId val, const Type *src_t, const Type *dst_t) noexcept -> luisa::dxil::ValueId {
+        if (src_t == dst_t) { return val; }
+        auto dst_dxil = _types.register_type(dst_t);
+        if (!dst_dxil) { return {}; }
+        auto src_fp = src_t->is_float16() || src_t->is_float32() || src_t->is_float64();
+        auto dst_fp = dst_t->is_float16() || dst_t->is_float32() || dst_t->is_float64();
+        if (src_fp && dst_fp) {
+            auto cast_op = src_t->size() < dst_t->size() ? luisa::dxil::CastOp::FPExt : luisa::dxil::CastOp::FPTrunc;
+            return _builder.create_cast(cast_op, val, dst_dxil);
+        }
+        if (src_fp && !dst_fp) {
+            return _builder.create_cast(dst_t->is_int() ? luisa::dxil::CastOp::FPToSI : luisa::dxil::CastOp::FPToUI, val, dst_dxil);
+        }
+        if (!src_fp && dst_fp) {
+            return _builder.create_cast(src_t->is_int() ? luisa::dxil::CastOp::SIToFP : luisa::dxil::CastOp::UIToFP, val, dst_dxil);
+        }
+        auto src_bits = _types.register_bit_width(src_t);
+        auto dst_bits = _types.register_bit_width(dst_t);
+        if (src_bits == dst_bits) { return val; }
+        if (src_bits < dst_bits) {
+            return _builder.create_cast(src_t->is_int() ? luisa::dxil::CastOp::SExt : luisa::dxil::CastOp::ZExt, val, dst_dxil);
+        }
+        return _builder.create_cast(luisa::dxil::CastOp::Trunc, val, dst_dxil);
+    };
+
+    switch (op) {
+        case xir::ResourceReadOp::COOPERATIVE_VECTOR_SPLAT: {
+            auto scalar = emit_value(read->operand(0u));
+            auto arr_ty = _types.register_type(result_type);
+            if (!scalar || !arr_ty) { return {}; }
+            auto res = _builder.make_undef(arr_ty);
+            for (auto i = 0u; i < dst_dim; ++i) {
+                res = insert_value_at(res, scalar, i);
+            }
+            return res;
+        }
+        case xir::ResourceReadOp::COOPERATIVE_VECTOR_CAST: {
+            auto *src_op = read->operand(0u);
+            auto src_val = emit_value(src_op);
+            auto *src_elem = src_op->type()->element();
+            auto arr_ty = _types.register_type(result_type);
+            if (!src_val || !arr_ty) { return {}; }
+            auto res = _builder.make_undef(arr_ty);
+            for (auto i = 0u; i < dst_dim; ++i) {
+                auto elem = extract_value_at(src_val, i);
+                auto casted = cast_scalar_to(elem, src_elem, dst_elem);
+                res = insert_value_at(res, casted, i);
+            }
+            return res;
+        }
+        case xir::ResourceReadOp::COOPERATIVE_VECTOR_LOAD: {
+            auto it = _buffer_resources.find(read->operand(0u));
+            if (it == _buffer_resources.end()) {
+                add_error_at(instruction, "cooperative vector load operand is not a bound buffer");
+                return {};
+            }
+            auto byte_off = normalize_buffer_index(emit_value(read->operand(1u)), read->operand(1u)->type());
+            auto &resource = it->second;
+            DxilAddress address{
+                .kind = resource.stride == 0u ? DxilAddress::Kind::RawBuffer : DxilAddress::Kind::StructuredBuffer,
+                .handle = resource.handle,
+                .base = byte_off,
+                .stride = resource.stride,
+                .alignment = resource.element_alignment,
+                .layout = DxilLayoutKind::Physical};
+            return emit_load_value(address, result_type, 0u);
+        }
+        case xir::ResourceReadOp::COOPERATIVE_VECTOR_WORKGROUP_LOAD: {
+            auto addr_it = _addresses.find(read->operand(0u));
+            if (addr_it == _addresses.end()) {
+                add_error_at(instruction, "cooperative workgroup load operand has no TGSM address");
+                return {};
+            }
+            auto idx = normalize_buffer_index(emit_value(read->operand(1u)), read->operand(1u)->type());
+            auto base_addr = addr_it->second;
+            auto arr_ty = _types.register_type(result_type);
+            auto res = _builder.make_undef(arr_ty);
+            auto elem_stride = dxil_aggregate_stride(result_type, DxilLayoutKind::Memory);
+            for (auto i = 0u; i < dst_dim; ++i) {
+                auto elem_idx = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, idx, _builder.make_int_constant(32u, i));
+                auto word_idx = elem_stride == 4u ? elem_idx :
+                                                    _builder.create_bin_op(luisa::dxil::BinaryOp::Mul, elem_idx,
+                                                                           _builder.make_int_constant(32u, elem_stride / 4u));
+                auto elem_addr = base_addr;
+                elem_addr.dynamic_words = word_idx;
+                auto val = emit_load_scalar(elem_addr, dst_elem, 0u);
+                res = insert_value_at(res, val, i);
+            }
+            return res;
+        }
+        case xir::ResourceReadOp::COOPERATIVE_MUL:
+        case xir::ResourceReadOp::COOPERATIVE_MUL_ADD: {
+            auto mul_add = op == xir::ResourceReadOp::COOPERATIVE_MUL_ADD;
+            auto mat_it = _buffer_resources.find(read->operand(0u));
+            if (mat_it == _buffer_resources.end()) {
+                add_error_at(instruction, "cooperative mul matrix operand is not a bound buffer");
+                return {};
+            }
+            auto mat_off = normalize_buffer_index(emit_value(read->operand(1u)), read->operand(1u)->type());
+            auto &mat_res = mat_it->second;
+            luisa::dxil::ValueId bias_off{};
+            const DxilBufferResource *bias_res = nullptr;
+            if (mul_add) {
+                auto bias_it = _buffer_resources.find(read->operand(2u));
+                if (bias_it == _buffer_resources.end()) {
+                    add_error_at(instruction, "cooperative mul_add bias operand is not a bound buffer");
+                    return {};
+                }
+                bias_res = &bias_it->second;
+                bias_off = normalize_buffer_index(emit_value(read->operand(3u)), read->operand(3u)->type());
+            }
+            auto input_idx = mul_add ? 4u : 2u;
+            auto interp_idx = input_idx + 1u;
+            auto *in_op = read->operand(input_idx);
+            auto in_val = emit_value(in_op);
+            auto *in_elem = in_op->type()->element();
+            auto k_dim = static_cast<uint32_t>(in_op->type()->dimension());
+            auto m_dim = dst_dim;
+            auto *mat_elem_type = coop_ref_element_type(read->operand(interp_idx));
+            auto mat_elem_bytes = static_cast<uint32_t>(mat_elem_type->size());
+            const Type *bias_elem_type = mul_add ? coop_ref_element_type(read->operand(interp_idx + 1u)) : Type::of<float>();
+            auto bias_elem_bytes = static_cast<uint32_t>(bias_elem_type->size());
+            auto function = _current_scope == nullptr ? luisa::dxil::FunctionId{} : _current_scope->function_id;
+            if (!function || !_coop_scratch_a || !_coop_scratch_b || _coop_scratch_dim < std::max(m_dim, k_dim)) {
+                add_error_at(instruction, "cooperative mul scratch allocation missing");
+                return {};
+            }
+            auto scratch_ty = _builder.make_array_type(i32, _coop_scratch_dim);
+            auto zero32 = _builder.make_int_constant(32u, 0u);
+            auto one32 = _builder.make_int_constant(32u, 1u);
+            // Store input vector into _coop_scratch_a as f32 bits
+            for (auto k = 0u; k < k_dim; ++k) {
+                auto xk = cast_scalar_to(extract_value_at(in_val, k), in_elem, Type::of<float>());
+                auto xk_bits = _builder.create_cast(luisa::dxil::CastOp::BitCast, xk, i32);
+                std::array<luisa::dxil::ValueId, 2u> idxs{zero32, _builder.make_int_constant(32u, k)};
+                auto ptr = _builder.create_gep(scratch_ty, _coop_scratch_a, idxs, false);
+                _builder.create_store(xk_bits, ptr, 4u);
+            }
+            auto load_buf_as_f32 = [&](const DxilBufferResource &res, luisa::dxil::ValueId byte_addr, const Type *elem_t) noexcept {
+                DxilAddress addr{
+                    .kind = res.stride == 0u ? DxilAddress::Kind::RawBuffer : DxilAddress::Kind::StructuredBuffer,
+                    .handle = res.handle,
+                    .base = byte_addr,
+                    .stride = res.stride,
+                    .alignment = res.element_alignment,
+                    .layout = DxilLayoutKind::Physical};
+                auto raw = emit_load_scalar(addr, elem_t, 0u);
+                return cast_scalar_to(raw, elem_t, Type::of<float>());
+            };
+            // 2-level DXIL loop: for m = 0..M-1: acc = bias[m]; for k = 0..K-1: acc += W[m,k]*x[k]; scratch_b[m] = acc
+            auto pre_m = _builder.build_point();
+            auto m_hdr = _builder.make_block(function, "coop_mul_m_hdr");
+            auto k_hdr = _builder.make_block(function, "coop_mul_k_hdr");
+            auto m_latch = _builder.make_block(function, "coop_mul_m_latch");
+            auto done = _builder.make_block(function, "coop_mul_done");
+            _builder.create_branch(m_hdr);
+
+            _builder.set_build_point(m_hdr);
+            auto m_phi = _builder.create_phi(i32, 2u, "coop_m");
+            luisa::dxil::ValueId acc_init = _types.zero(Type::of<float>());
+            if (mul_add) {
+                auto b_delta = _builder.create_bin_op(luisa::dxil::BinaryOp::Mul, m_phi,
+                                                      _builder.make_int_constant(32u, bias_elem_bytes));
+                auto b_addr = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, bias_off, b_delta);
+                acc_init = load_buf_as_f32(*bias_res, b_addr, bias_elem_type);
+            }
+            auto row_base_elems = _builder.create_bin_op(luisa::dxil::BinaryOp::Mul, m_phi,
+                                                         _builder.make_int_constant(32u, k_dim));
+            auto row_base_bytes = _builder.create_bin_op(luisa::dxil::BinaryOp::Mul, row_base_elems,
+                                                         _builder.make_int_constant(32u, mat_elem_bytes));
+            auto row_addr = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, mat_off, row_base_bytes);
+            auto k_pre = _builder.build_point();
+            _builder.create_branch(k_hdr);
+
+            _builder.set_build_point(k_hdr);
+            auto k_phi = _builder.create_phi(i32, 2u, "coop_k");
+            auto acc_phi = _builder.create_phi(f32, 2u, "coop_acc");
+            std::array<luisa::dxil::ValueId, 2u> x_idxs{zero32, k_phi};
+            auto x_ptr = _builder.create_gep(scratch_ty, _coop_scratch_a, x_idxs, false);
+            auto x_val = _builder.create_cast(luisa::dxil::CastOp::BitCast, _builder.create_load(x_ptr, 4u), f32);
+            auto w_delta = _builder.create_bin_op(luisa::dxil::BinaryOp::Mul, k_phi,
+                                                  _builder.make_int_constant(32u, mat_elem_bytes));
+            auto w_addr = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, row_addr, w_delta);
+            auto w_val = load_buf_as_f32(mat_res, w_addr, mat_elem_type);
+            auto prod = _builder.create_bin_op(luisa::dxil::BinaryOp::FMul, w_val, x_val);
+            auto acc_next = _builder.create_bin_op(luisa::dxil::BinaryOp::FAdd, acc_phi, prod);
+            auto k_next = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, k_phi, one32);
+            auto k_cond = _builder.create_cmp(luisa::dxil::CmpPred::ICmpULT, k_next,
+                                              _builder.make_int_constant(32u, k_dim));
+            auto k_back = _builder.build_point();
+            _builder.create_cond_branch(k_cond, k_hdr, m_latch);
+            _builder.add_phi_incoming(k_phi, zero32, k_pre);
+            _builder.add_phi_incoming(k_phi, k_next, k_back);
+            _builder.add_phi_incoming(acc_phi, acc_init, k_pre);
+            _builder.add_phi_incoming(acc_phi, acc_next, k_back);
+
+            _builder.set_build_point(m_latch);
+            auto acc_bits = _builder.create_cast(luisa::dxil::CastOp::BitCast, acc_next, i32);
+            std::array<luisa::dxil::ValueId, 2u> out_idxs{zero32, m_phi};
+            auto out_ptr = _builder.create_gep(scratch_ty, _coop_scratch_b, out_idxs, false);
+            _builder.create_store(acc_bits, out_ptr, 4u);
+            auto m_next = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, m_phi, one32);
+            auto m_cond = _builder.create_cmp(luisa::dxil::CmpPred::ICmpULT, m_next,
+                                              _builder.make_int_constant(32u, m_dim));
+            auto m_back = _builder.build_point();
+            _builder.create_cond_branch(m_cond, m_hdr, done);
+            _builder.add_phi_incoming(m_phi, zero32, pre_m);
+            _builder.add_phi_incoming(m_phi, m_next, m_back);
+
+            _builder.set_build_point(done);
+            if (_current_xir_block != nullptr) {
+                _block_exits.insert_or_assign(_current_xir_block, done);
+            }
+            auto arr_ty = _types.register_type(result_type);
+            auto res = _builder.make_undef(arr_ty);
+            for (auto m = 0u; m < m_dim; ++m) {
+                std::array<luisa::dxil::ValueId, 2u> r_idxs{zero32, _builder.make_int_constant(32u, m)};
+                auto r_ptr = _builder.create_gep(scratch_ty, _coop_scratch_b, r_idxs, false);
+                auto rf = _builder.create_cast(luisa::dxil::CastOp::BitCast, _builder.create_load(r_ptr, 4u), f32);
+                auto elem = cast_scalar_to(rf, Type::of<float>(), dst_elem);
+                res = insert_value_at(res, elem, m);
+            }
+            return res;
+        }
+        default:
+            add_error_at(instruction, "unsupported cooperative read op");
+            return {};
+    }
+}
+
+void DxilCodegenContext::emit_cooperative_write(
+    const xir::Instruction *instruction) noexcept {
+    auto *write = static_cast<const xir::ResourceWriteInst *>(instruction);
+    auto op = write->op();
+    auto i32 = _builder.make_int_type(32u);
+    auto f32 = _builder.make_float_type(32u);
+    auto void_type = _builder.make_void_type();
+
+    auto to_f32 = [&](luisa::dxil::ValueId val, const Type *src_t) noexcept -> luisa::dxil::ValueId {
+        if (src_t->is_float32()) { return val; }
+        if (src_t->is_float16()) { return _builder.create_cast(luisa::dxil::CastOp::FPExt, val, f32); }
+        if (src_t->is_float64()) { return _builder.create_cast(luisa::dxil::CastOp::FPTrunc, val, f32); }
+        return _builder.create_cast(src_t->is_int() ? luisa::dxil::CastOp::SIToFP : luisa::dxil::CastOp::UIToFP, val, f32);
+    };
+
+    auto emit_raw_atomic_fadd = [&](luisa::dxil::FunctionId function,
+                                    const DxilBufferResource &res,
+                                    luisa::dxil::ValueId byte_addr,
+                                    luisa::dxil::ValueId delta_f32,
+                                    bool is_f16) noexcept {
+        auto zero32 = _builder.make_int_constant(32u, 0u);
+        if (!is_f16) {
+            auto loaded = _builder.create_raw_buffer_load(res.handle, byte_addr, {}, 0x1u, 4u, i32);
+            auto seed = extract_value_at(loaded, 0u);
+            auto pre = _builder.build_point();
+            auto hdr = _builder.make_block(function, "coop_cas_hdr");
+            auto retry = _builder.make_block(function, "coop_cas_retry");
+            auto done = _builder.make_block(function, "coop_cas_done");
+            _builder.create_branch(hdr);
+            _builder.set_build_point(hdr);
+            auto old_w = _builder.create_phi(i32, 2u, "coop_cas_old");
+            auto old_f = _builder.create_cast(luisa::dxil::CastOp::BitCast, old_w, f32);
+            auto sum_f = _builder.create_bin_op(luisa::dxil::BinaryOp::FAdd, old_f, delta_f32);
+            auto new_w = _builder.create_cast(luisa::dxil::CastOp::BitCast, sum_f, i32);
+            std::array<luisa::dxil::ValueId, 3u> coord{byte_addr, {}, {}};
+            auto obs = _builder.create_atomic_compare_exchange(res.handle, coord, old_w, new_w);
+            auto ok = _builder.create_cmp(luisa::dxil::CmpPred::ICmpEQ, obs, old_w);
+            _builder.create_cond_branch(ok, done, retry);
+            _builder.set_build_point(retry);
+            _builder.create_branch(hdr);
+            _builder.add_phi_incoming(old_w, seed, pre);
+            _builder.add_phi_incoming(old_w, obs, retry);
+            _builder.set_build_point(done);
+            if (_current_xir_block != nullptr) {
+                _block_exits.insert_or_assign(_current_xir_block, done);
+            }
+        } else {
+            auto i16 = _builder.make_int_type(16u);
+            auto f16 = _types.register_type(Type::of<half>());
+            auto word_addr = _builder.create_bin_op(luisa::dxil::BinaryOp::And, byte_addr,
+                                                    _builder.make_int_constant(32u, ~3u));
+            auto shift = _builder.create_bin_op(
+                luisa::dxil::BinaryOp::Shl,
+                _builder.create_bin_op(luisa::dxil::BinaryOp::And, byte_addr, _builder.make_int_constant(32u, 2u)),
+                _builder.make_int_constant(32u, 3u));
+            auto mask16 = _builder.make_int_constant(32u, 0xffffu);
+            auto shifted_mask = _builder.create_bin_op(luisa::dxil::BinaryOp::Shl, mask16, shift);
+            auto inv_mask = _builder.create_bin_op(luisa::dxil::BinaryOp::Xor, shifted_mask,
+                                                   _builder.make_int_constant(32u, 0xffffffffu));
+            auto loaded = _builder.create_raw_buffer_load(res.handle, word_addr, {}, 0x1u, 4u, i32);
+            auto seed = extract_value_at(loaded, 0u);
+            auto pre = _builder.build_point();
+            auto hdr = _builder.make_block(function, "coop_cas16_hdr");
+            auto retry = _builder.make_block(function, "coop_cas16_retry");
+            auto done = _builder.make_block(function, "coop_cas16_done");
+            _builder.create_branch(hdr);
+            _builder.set_build_point(hdr);
+            auto old_w = _builder.create_phi(i32, 2u, "coop_cas16_old");
+            auto shifted = _builder.create_bin_op(luisa::dxil::BinaryOp::LShr, old_w, shift);
+            auto old_h16 = _builder.create_cast(luisa::dxil::CastOp::Trunc, shifted, i16);
+            auto old_hf = _builder.create_cast(luisa::dxil::CastOp::BitCast, old_h16, f16);
+            auto old_f32 = _builder.create_cast(luisa::dxil::CastOp::FPExt, old_hf, f32);
+            auto sum_f32 = _builder.create_bin_op(luisa::dxil::BinaryOp::FAdd, old_f32, delta_f32);
+            auto sum_hf = _builder.create_cast(luisa::dxil::CastOp::FPTrunc, sum_f32, f16);
+            auto sum_h16 = _builder.create_cast(luisa::dxil::CastOp::BitCast, sum_hf, i16);
+            auto sum_u32 = _builder.create_cast(luisa::dxil::CastOp::ZExt, sum_h16, i32);
+            auto placed = _builder.create_bin_op(luisa::dxil::BinaryOp::Shl, sum_u32, shift);
+            auto cleared = _builder.create_bin_op(luisa::dxil::BinaryOp::And, old_w, inv_mask);
+            auto new_w = _builder.create_bin_op(luisa::dxil::BinaryOp::Or, cleared, placed);
+            std::array<luisa::dxil::ValueId, 3u> coord{word_addr, {}, {}};
+            auto obs = _builder.create_atomic_compare_exchange(res.handle, coord, old_w, new_w);
+            auto ok = _builder.create_cmp(luisa::dxil::CmpPred::ICmpEQ, obs, old_w);
+            _builder.create_cond_branch(ok, done, retry);
+            _builder.set_build_point(retry);
+            _builder.create_branch(hdr);
+            _builder.add_phi_incoming(old_w, seed, pre);
+            _builder.add_phi_incoming(old_w, obs, retry);
+            _builder.set_build_point(done);
+            if (_current_xir_block != nullptr) {
+                _block_exits.insert_or_assign(_current_xir_block, done);
+            }
+        }
+        (void)zero32;
+    };
+
+    switch (op) {
+        case xir::ResourceWriteOp::COOPERATIVE_VECTOR_STORE: {
+            auto it = _buffer_resources.find(write->operand(0u));
+            if (it == _buffer_resources.end()) {
+                add_error_at(instruction, "cooperative vector store operand is not a bound buffer");
+                return;
+            }
+            auto byte_off = normalize_buffer_index(emit_value(write->operand(1u)), write->operand(1u)->type());
+            auto val = emit_value(write->operand(2u));
+            auto &resource = it->second;
+            DxilAddress address{
+                .kind = resource.stride == 0u ? DxilAddress::Kind::RawBuffer : DxilAddress::Kind::StructuredBuffer,
+                .handle = resource.handle,
+                .base = byte_off,
+                .stride = resource.stride,
+                .alignment = resource.element_alignment,
+                .layout = DxilLayoutKind::Physical};
+            emit_store_value(address, write->operand(2u)->type(), val, 0u);
+            return;
+        }
+        case xir::ResourceWriteOp::COOPERATIVE_VECTOR_WORKGROUP_STORE: {
+            auto addr_it = _addresses.find(write->operand(0u));
+            if (addr_it == _addresses.end()) {
+                add_error_at(instruction, "cooperative workgroup store operand has no TGSM address");
+                return;
+            }
+            auto idx = normalize_buffer_index(emit_value(write->operand(1u)), write->operand(1u)->type());
+            auto val = emit_value(write->operand(2u));
+            auto *vec_type = write->operand(2u)->type();
+            auto dim = static_cast<uint32_t>(vec_type->dimension());
+            auto *elem_t = vec_type->element();
+            auto elem_stride = dxil_aggregate_stride(vec_type, DxilLayoutKind::Memory);
+            for (auto i = 0u; i < dim; ++i) {
+                auto elem_idx = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, idx, _builder.make_int_constant(32u, i));
+                auto word_idx = elem_stride == 4u ? elem_idx :
+                                                    _builder.create_bin_op(luisa::dxil::BinaryOp::Mul, elem_idx,
+                                                                           _builder.make_int_constant(32u, elem_stride / 4u));
+                auto elem_addr = addr_it->second;
+                elem_addr.dynamic_words = word_idx;
+                emit_store_scalar(elem_addr, elem_t, extract_value_at(val, i), 0u);
+            }
+            return;
+        }
+        case xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE: {
+            auto it = _buffer_resources.find(write->operand(0u));
+            if (it == _buffer_resources.end()) {
+                add_error_at(instruction, "cooperative outer product buffer is not a bound buffer");
+                return;
+            }
+            auto &mat_res = it->second;
+            auto mat_off = normalize_buffer_index(emit_value(write->operand(1u)), write->operand(1u)->type());
+            auto *v1_op = write->operand(2u);
+            auto *v2_op = write->operand(3u);
+            auto v1_val = emit_value(v1_op);
+            auto v2_val = emit_value(v2_op);
+            auto m_dim = static_cast<uint32_t>(v1_op->type()->dimension());
+            auto k_dim = static_cast<uint32_t>(v2_op->type()->dimension());
+            auto *mat_elem_t = coop_ref_element_type(write->operand(4u));
+            auto is_f16 = mat_elem_t->is_float16();
+            auto elem_bytes = is_f16 ? 2u : 4u;
+            auto function = _current_scope == nullptr ? luisa::dxil::FunctionId{} : _current_scope->function_id;
+            if (!function || !_coop_scratch_a || !_coop_scratch_b || _coop_scratch_dim < std::max(m_dim, k_dim)) {
+                add_error_at(instruction, "cooperative outer product scratch allocation missing");
+                return;
+            }
+            auto scratch_ty = _builder.make_array_type(i32, _coop_scratch_dim);
+            auto zero32 = _builder.make_int_constant(32u, 0u);
+            auto one32 = _builder.make_int_constant(32u, 1u);
+            for (auto m = 0u; m < m_dim; ++m) {
+                auto f = to_f32(extract_value_at(v1_val, m), v1_op->type()->element());
+                std::array<luisa::dxil::ValueId, 2u> idxs{zero32, _builder.make_int_constant(32u, m)};
+                _builder.create_store(_builder.create_cast(luisa::dxil::CastOp::BitCast, f, i32),
+                                      _builder.create_gep(scratch_ty, _coop_scratch_a, idxs, false), 4u);
+            }
+            for (auto k = 0u; k < k_dim; ++k) {
+                auto f = to_f32(extract_value_at(v2_val, k), v2_op->type()->element());
+                std::array<luisa::dxil::ValueId, 2u> idxs{zero32, _builder.make_int_constant(32u, k)};
+                _builder.create_store(_builder.create_cast(luisa::dxil::CastOp::BitCast, f, i32),
+                                      _builder.create_gep(scratch_ty, _coop_scratch_b, idxs, false), 4u);
+            }
+            auto pre_m = _builder.build_point();
+            auto m_hdr = _builder.make_block(function, "coop_op_m_hdr");
+            auto k_hdr = _builder.make_block(function, "coop_op_k_hdr");
+            auto atomic_bb = _builder.make_block(function, "coop_op_atomic");
+            auto k_latch = _builder.make_block(function, "coop_op_k_latch");
+            auto m_latch = _builder.make_block(function, "coop_op_m_latch");
+            auto done = _builder.make_block(function, "coop_op_done");
+            _builder.create_branch(m_hdr);
+
+            _builder.set_build_point(m_hdr);
+            auto m_phi = _builder.create_phi(i32, 2u, "coop_op_m");
+            std::array<luisa::dxil::ValueId, 2u> a_idxs{zero32, m_phi};
+            auto a_val = _builder.create_cast(luisa::dxil::CastOp::BitCast,
+                                              _builder.create_load(_builder.create_gep(scratch_ty, _coop_scratch_a, a_idxs, false), 4u), f32);
+            auto row_bytes = _builder.create_bin_op(luisa::dxil::BinaryOp::Mul, m_phi,
+                                                    _builder.make_int_constant(32u, k_dim * elem_bytes));
+            auto row_addr = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, mat_off, row_bytes);
+            auto k_pre = _builder.build_point();
+            _builder.create_branch(k_hdr);
+
+            _builder.set_build_point(k_hdr);
+            auto k_phi = _builder.create_phi(i32, 2u, "coop_op_k");
+            std::array<luisa::dxil::ValueId, 2u> b_idxs{zero32, k_phi};
+            auto b_val = _builder.create_cast(luisa::dxil::CastOp::BitCast,
+                                              _builder.create_load(_builder.create_gep(scratch_ty, _coop_scratch_b, b_idxs, false), 4u), f32);
+            auto prod = _builder.create_bin_op(luisa::dxil::BinaryOp::FMul, a_val, b_val);
+            std::array<luisa::dxil::ValueId, 3u> wave_args{
+                prod, _builder.make_int_constant(8u, 0u), _builder.make_int_constant(8u, 0u)};
+            auto wave_sum = emit_wave_scalar_op(luisa::dxil::DxilOpCode::WaveActiveOp, f32, wave_args);
+            auto is_first = emit_wave_scalar_op(luisa::dxil::DxilOpCode::WaveIsFirstLane, void_type, {});
+            _builder.create_cond_branch(is_first, atomic_bb, k_latch);
+
+            _builder.set_build_point(atomic_bb);
+            auto k_bytes = _builder.create_bin_op(luisa::dxil::BinaryOp::Mul, k_phi,
+                                                  _builder.make_int_constant(32u, elem_bytes));
+            auto elem_addr = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, row_addr, k_bytes);
+            emit_raw_atomic_fadd(function, mat_res, elem_addr, wave_sum, is_f16);
+            _builder.create_branch(k_latch);
+
+            _builder.set_build_point(k_latch);
+            auto k_next = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, k_phi, one32);
+            auto k_cond = _builder.create_cmp(luisa::dxil::CmpPred::ICmpULT, k_next,
+                                              _builder.make_int_constant(32u, k_dim));
+            auto k_back = _builder.build_point();
+            _builder.create_cond_branch(k_cond, k_hdr, m_latch);
+            _builder.add_phi_incoming(k_phi, zero32, k_pre);
+            _builder.add_phi_incoming(k_phi, k_next, k_back);
+
+            _builder.set_build_point(m_latch);
+            auto m_next = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, m_phi, one32);
+            auto m_cond = _builder.create_cmp(luisa::dxil::CmpPred::ICmpULT, m_next,
+                                              _builder.make_int_constant(32u, m_dim));
+            auto m_back = _builder.build_point();
+            _builder.create_cond_branch(m_cond, m_hdr, done);
+            _builder.add_phi_incoming(m_phi, zero32, pre_m);
+            _builder.add_phi_incoming(m_phi, m_next, m_back);
+
+            _builder.set_build_point(done);
+            if (_current_xir_block != nullptr) {
+                _block_exits.insert_or_assign(_current_xir_block, done);
+            }
+            return;
+        }
+        case xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE: {
+            auto it = _buffer_resources.find(write->operand(0u));
+            if (it == _buffer_resources.end()) {
+                add_error_at(instruction, "cooperative vector accumulate buffer is not a bound buffer");
+                return;
+            }
+            auto &vec_res = it->second;
+            auto vec_off = normalize_buffer_index(emit_value(write->operand(1u)), write->operand(1u)->type());
+            auto *v_op = write->operand(2u);
+            auto v_val = emit_value(v_op);
+            auto dim = static_cast<uint32_t>(v_op->type()->dimension());
+            auto is_f16 = v_op->type()->element()->is_float16();
+            auto elem_bytes = is_f16 ? 2u : 4u;
+            auto function = _current_scope == nullptr ? luisa::dxil::FunctionId{} : _current_scope->function_id;
+            if (!function || !_coop_scratch_a || _coop_scratch_dim < dim) {
+                add_error_at(instruction, "cooperative vector accumulate scratch allocation missing");
+                return;
+            }
+            auto scratch_ty = _builder.make_array_type(i32, _coop_scratch_dim);
+            auto zero32 = _builder.make_int_constant(32u, 0u);
+            auto one32 = _builder.make_int_constant(32u, 1u);
+            for (auto m = 0u; m < dim; ++m) {
+                auto f = to_f32(extract_value_at(v_val, m), v_op->type()->element());
+                std::array<luisa::dxil::ValueId, 2u> idxs{zero32, _builder.make_int_constant(32u, m)};
+                _builder.create_store(_builder.create_cast(luisa::dxil::CastOp::BitCast, f, i32),
+                                      _builder.create_gep(scratch_ty, _coop_scratch_a, idxs, false), 4u);
+            }
+            auto pre = _builder.build_point();
+            auto hdr = _builder.make_block(function, "coop_va_hdr");
+            auto atomic_bb = _builder.make_block(function, "coop_va_atomic");
+            auto latch = _builder.make_block(function, "coop_va_latch");
+            auto done = _builder.make_block(function, "coop_va_done");
+            _builder.create_branch(hdr);
+
+            _builder.set_build_point(hdr);
+            auto m_phi = _builder.create_phi(i32, 2u, "coop_va_m");
+            std::array<luisa::dxil::ValueId, 2u> idxs{zero32, m_phi};
+            auto val_f = _builder.create_cast(luisa::dxil::CastOp::BitCast,
+                                              _builder.create_load(_builder.create_gep(scratch_ty, _coop_scratch_a, idxs, false), 4u), f32);
+            std::array<luisa::dxil::ValueId, 3u> wave_args{
+                val_f, _builder.make_int_constant(8u, 0u), _builder.make_int_constant(8u, 0u)};
+            auto wave_sum = emit_wave_scalar_op(luisa::dxil::DxilOpCode::WaveActiveOp, f32, wave_args);
+            auto is_first = emit_wave_scalar_op(luisa::dxil::DxilOpCode::WaveIsFirstLane, void_type, {});
+            _builder.create_cond_branch(is_first, atomic_bb, latch);
+
+            _builder.set_build_point(atomic_bb);
+            auto m_bytes = _builder.create_bin_op(luisa::dxil::BinaryOp::Mul, m_phi,
+                                                  _builder.make_int_constant(32u, elem_bytes));
+            auto elem_addr = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, vec_off, m_bytes);
+            emit_raw_atomic_fadd(function, vec_res, elem_addr, wave_sum, is_f16);
+            _builder.create_branch(latch);
+
+            _builder.set_build_point(latch);
+            auto m_next = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, m_phi, one32);
+            auto m_cond = _builder.create_cmp(luisa::dxil::CmpPred::ICmpULT, m_next,
+                                              _builder.make_int_constant(32u, dim));
+            auto m_back = _builder.build_point();
+            _builder.create_cond_branch(m_cond, hdr, done);
+            _builder.add_phi_incoming(m_phi, zero32, pre);
+            _builder.add_phi_incoming(m_phi, m_next, m_back);
+
+            _builder.set_build_point(done);
+            if (_current_xir_block != nullptr) {
+                _block_exits.insert_or_assign(_current_xir_block, done);
+            }
+            return;
+        }
+        default:
+            add_error_at(instruction, "unsupported cooperative write op");
+            return;
+    }
 }
 
 // ---------------------------------------------------------------------------

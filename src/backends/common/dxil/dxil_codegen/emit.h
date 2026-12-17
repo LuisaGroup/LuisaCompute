@@ -311,6 +311,8 @@ public:
     // `buffer.cpp`
     [[nodiscard]] luisa::dxil::ValueId emit_buffer_read(const xir::Instruction *instruction) noexcept;
     void emit_buffer_write(const xir::Instruction *instruction) noexcept;
+    [[nodiscard]] luisa::dxil::ValueId emit_cooperative_read(const xir::Instruction *instruction) noexcept;
+    void emit_cooperative_write(const xir::Instruction *instruction) noexcept;
     [[nodiscard]] luisa::dxil::ValueId emit_resource_query(const xir::Instruction *instruction) noexcept;
     // Widens/truncates a buffer element index of any integer width to the `i32`
     // coordinate DXIL expects, using the *register* width of the index type (an
@@ -722,6 +724,9 @@ private:
     // initializer is emitted).
     luisa::unordered_map<const xir::Instruction *, luisa::dxil::ValueId> _ray_query_proceed_slots;
     luisa::dxil::ValueId _ray_query_scratch_alloca{};
+    luisa::dxil::ValueId _coop_scratch_a{};
+    luisa::dxil::ValueId _coop_scratch_b{};
+    uint32_t _coop_scratch_dim{0u};
     // Global bindless descriptor heaps keyed by `DxilResourceKind` (the three
     // `Bindless*Heap` enumerators).
     luisa::unordered_map<uint32_t, luisa::dxil::ResourceId> _bindless_heap_resources;

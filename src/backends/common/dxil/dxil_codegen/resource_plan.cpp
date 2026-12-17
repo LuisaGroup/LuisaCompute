@@ -75,8 +75,18 @@ struct DxilArgumentUsage {
         xir::BasicBlockTraversalOrder::REVERSE_POST_ORDER,
         [&](const xir::BasicBlock *block) noexcept {
             for (auto *instruction : block->instructions()) {
-                if (instruction->operand_count() == 0u ||
-                    instruction->operand(0u) != argument) {
+                if (instruction->operand_count() == 0u) {
+                    continue;
+                }
+                if (instruction->derived_instruction_tag() == xir::DerivedInstructionTag::RESOURCE_READ) {
+                    auto *read = static_cast<const xir::ResourceReadInst *>(instruction);
+                    if (read->op() == xir::ResourceReadOp::COOPERATIVE_MUL_ADD &&
+                        read->operand_count() > 2u &&
+                        read->operand(2u) == argument) {
+                        result.usage = usage_or(result.usage, Usage::READ);
+                    }
+                }
+                if (instruction->operand(0u) != argument) {
                     continue;
                 }
                 switch (instruction->derived_instruction_tag()) {

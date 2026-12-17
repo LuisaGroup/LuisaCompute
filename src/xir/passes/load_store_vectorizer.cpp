@@ -432,8 +432,8 @@ public:
     const AffineForm &form, const AlignmentAnalysis &alignment,
     const Instruction *context, size_t need) noexcept {
     if (need <= 1u) { return need; }
-    auto result = std::gcd(
-        form.constant_bits, static_cast<uint64_t>(need));
+    auto result = static_cast<size_t>(std::gcd(
+        form.constant_bits, static_cast<uint64_t>(need)));
     if (result == 0u || result > need) { result = need; }
     for (auto &&term : form.terms) {
         if (result <= 1u) { break; }

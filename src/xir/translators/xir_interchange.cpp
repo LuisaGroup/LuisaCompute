@@ -4632,8 +4632,17 @@ template<typename OperandSpan>
                    resource_query_operand_types_valid(query, operands);
         }
         case DerivedInstructionTag::RESOURCE_READ: {
-            if (!data_operands_valid(1u)) { return false; }
             auto read = static_cast<ResourceReadOp>(op);
+            if (read == ResourceReadOp::COOPERATIVE_MUL_ADD) {
+                if (!data_operand_valid(operands[1]) ||
+                    !resource_argument_valid(operands[2]) ||
+                    !operands[2]->type()->is_buffer() ||
+                    !data_operands_valid(3u)) {
+                    return false;
+                }
+            } else if (!data_operands_valid(1u)) {
+                return false;
+            }
             if (!bindless_access.is_default() &&
                 !is_bindless_resource_op(read)) {
                 return false;

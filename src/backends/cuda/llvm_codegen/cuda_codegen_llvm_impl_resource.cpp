@@ -12,6 +12,96 @@
 
 namespace luisa::compute::cuda {
 
+namespace {
+
+[[nodiscard]] llvm::Value *emit_ptx_lane_id(llvm::IRBuilder<> &b) noexcept {
+    auto i32_ty = b.getInt32Ty();
+    auto fn_ty = llvm::FunctionType::get(i32_ty, false);
+    auto ia = llvm::InlineAsm::get(fn_ty, "mov.u32 $0, %laneid;", "=r", false);
+    return b.CreateCall(ia);
+}
+
+[[nodiscard]] llvm::Value *emit_ptx_shfl_idx_b32(llvm::IRBuilder<> &b, llvm::Value *val, llvm::Value *src_lane) noexcept {
+    auto i32_ty = b.getInt32Ty();
+    auto fn_ty = llvm::FunctionType::get(i32_ty, {i32_ty, i32_ty}, false);
+    auto ia = llvm::InlineAsm::get(fn_ty, "shfl.sync.idx.b32 $0, $1, $2, 0x1f, 0xffffffff;", "=r,r,r", true);
+    return b.CreateCall(ia, {val, src_lane});
+}
+
+[[nodiscard]] llvm::Value *emit_ptx_shfl_bfly_b32(llvm::IRBuilder<> &b, llvm::Value *val, uint32_t lane_mask) noexcept {
+    auto i32_ty = b.getInt32Ty();
+    auto fn_ty = llvm::FunctionType::get(i32_ty, {i32_ty, i32_ty}, false);
+    auto ia = llvm::InlineAsm::get(fn_ty, "shfl.sync.bfly.b32 $0, $1, $2, 0x1f, 0xffffffff;", "=r,r,r", true);
+    return b.CreateCall(ia, {val, b.getInt32(lane_mask)});
+}
+
+[[nodiscard]] llvm::Value *pack_half2_i32(llvm::IRBuilder<> &b, llvm::Value *h0, llvm::Value *h1) noexcept {
+    auto h2_ty = llvm::FixedVectorType::get(b.getHalfTy(), 2);
+    llvm::Value *v = llvm::PoisonValue::get(h2_ty);
+    v = b.CreateInsertElement(v, h0, b.getInt32(0));
+    v = b.CreateInsertElement(v, h1, b.getInt32(1));
+    return b.CreateBitCast(v, b.getInt32Ty());
+}
+
+[[nodiscard]] std::pair<llvm::Value *, llvm::Value *> unpack_i32_half2(llvm::IRBuilder<> &b, llvm::Value *u) noexcept {
+    auto h2_ty = llvm::FixedVectorType::get(b.getHalfTy(), 2);
+    auto v = b.CreateBitCast(u, h2_ty);
+    return {b.CreateExtractElement(v, b.getInt32(0)), b.CreateExtractElement(v, b.getInt32(1))};
+}
+
+[[nodiscard]] std::pair<llvm::Value *, llvm::Value *> emit_mma_m16n8k16_f16(
+    llvm::IRBuilder<> &b,
+    llvm::Value *a0, llvm::Value *a1, llvm::Value *a2, llvm::Value *a3,
+    llvm::Value *b0, llvm::Value *b1,
+    llvm::Value *c0, llvm::Value *c1) noexcept {
+    auto i32_ty = b.getInt32Ty();
+    auto ret_ty = llvm::StructType::get(b.getContext(), {i32_ty, i32_ty});
+    auto fn_ty = llvm::FunctionType::get(ret_ty, {i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty}, false);
+    auto ia = llvm::InlineAsm::get(
+        fn_ty,
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {$0, $1}, {$2, $3, $4, $5}, {$6, $7}, {$8, $9};",
+        "=r,=r,r,r,r,r,r,r,r,r", true);
+    auto res = b.CreateCall(ia, {a0, a1, a2, a3, b0, b1, c0, c1});
+    return {b.CreateExtractValue(res, 0), b.CreateExtractValue(res, 1)};
+}
+
+[[nodiscard]] std::array<llvm::Value *, 4> emit_mma_m16n8k16_f32(
+    llvm::IRBuilder<> &b,
+    llvm::Value *a0, llvm::Value *a1, llvm::Value *a2, llvm::Value *a3,
+    llvm::Value *b0, llvm::Value *b1,
+    llvm::Value *c0, llvm::Value *c1, llvm::Value *c2, llvm::Value *c3) noexcept {
+    auto i32_ty = b.getInt32Ty();
+    auto f32_ty = b.getFloatTy();
+    auto ret_ty = llvm::StructType::get(b.getContext(), {f32_ty, f32_ty, f32_ty, f32_ty});
+    auto fn_ty = llvm::FunctionType::get(
+        ret_ty, {i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, f32_ty, f32_ty, f32_ty, f32_ty}, false);
+    auto ia = llvm::InlineAsm::get(
+        fn_ty,
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
+        "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f", true);
+    auto res = b.CreateCall(ia, {a0, a1, a2, a3, b0, b1, c0, c1, c2, c3});
+    return {b.CreateExtractValue(res, 0), b.CreateExtractValue(res, 1),
+            b.CreateExtractValue(res, 2), b.CreateExtractValue(res, 3)};
+}
+
+void emit_global_atomic_add_f16(llvm::IRBuilder<> &b, llvm::Value *ptr, llvm::Value *val_h) noexcept {
+    auto i16_ty = b.getInt16Ty();
+    auto i64_ty = b.getInt64Ty();
+    auto addr = b.CreatePtrToInt(ptr, i64_ty);
+    auto val_i16 = b.CreateBitCast(val_h, i16_ty);
+    auto fn_ty = llvm::FunctionType::get(b.getVoidTy(), {i64_ty, i16_ty}, false);
+    auto ia = llvm::InlineAsm::get(fn_ty, "red.relaxed.gpu.global.add.noftz.f16 [$0], $1;", "l,h", true);
+    b.CreateCall(ia, {addr, val_i16});
+}
+
+[[nodiscard]] CoopRefVecType decode_coop_interp(const xir::Value *v) noexcept {
+    auto c = dynamic_cast<const xir::Constant *>(v);
+    LUISA_ASSERT(c != nullptr, "Cooperative interpretation operand must be a uint32 constant.");
+    return static_cast<CoopRefVecType>(c->as<uint32_t>());
+}
+
+}// namespace
+
 llvm::Value *CUDACodegenLLVMImpl::_translate_resource_query_inst(IB &b, FunctionContext &func_ctx, const xir::ResourceQueryInst *inst) noexcept {
     switch (auto op = inst->op()) {
         case xir::ResourceQueryOp::BUFFER_SIZE: {
@@ -428,15 +518,436 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_resource_read_inst(IB &b, const Fun
             auto llvm_ptr = b.CreateIntToPtr(llvm_address, b.getPtrTy());
             return _load_llvm_value(b, llvm_ptr, inst->type());
         }
-        case xir::ResourceReadOp::COOPERATIVE_MUL_ADD:
-        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD:
-        case xir::ResourceReadOp::COOPERATIVE_MUL:
-        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL:
+        case xir::ResourceReadOp::COOPERATIVE_VECTOR_SPLAT: {
+            auto llvm_scalar = _get_llvm_value(b, func_ctx, inst->operand(0));
+            auto dim = inst->type()->dimension();
+            auto llvm_res_ty = _get_llvm_type(inst->type())->reg_type;
+            llvm::Value *res = llvm::PoisonValue::get(llvm_res_ty);
+            for (size_t i = 0u; i < dim; ++i) {
+                res = b.CreateInsertValue(res, llvm_scalar, static_cast<unsigned>(i));
+            }
+            return res;
+        }
+        case xir::ResourceReadOp::COOPERATIVE_VECTOR_CAST: {
+            auto src_val = _get_llvm_value(b, func_ctx, inst->operand(0));
+            auto src_elem_type = inst->operand(0)->type()->element();
+            auto dst_elem_type = inst->type()->element();
+            auto dim = inst->type()->dimension();
+            auto llvm_res_ty = _get_llvm_type(inst->type())->reg_type;
+            auto llvm_dst_elem = _get_llvm_type(dst_elem_type)->reg_type;
+            llvm::Value *res = llvm::PoisonValue::get(llvm_res_ty);
+            for (size_t i = 0u; i < dim; ++i) {
+                auto elem = b.CreateExtractValue(src_val, static_cast<unsigned>(i));
+                llvm::Value *casted = elem;
+                if (src_elem_type != dst_elem_type) {
+                    if (src_elem_type->is_float() && dst_elem_type->is_float()) {
+                        casted = b.CreateFPCast(elem, llvm_dst_elem);
+                    } else if (src_elem_type->is_float() && dst_elem_type->is_int()) {
+                        casted = b.CreateFPToSI(elem, llvm_dst_elem);
+                    } else if (src_elem_type->is_float() && dst_elem_type->is_uint()) {
+                        casted = b.CreateFPToUI(elem, llvm_dst_elem);
+                    } else if (src_elem_type->is_int() && dst_elem_type->is_float()) {
+                        casted = b.CreateSIToFP(elem, llvm_dst_elem);
+                    } else if (src_elem_type->is_uint() && dst_elem_type->is_float()) {
+                        casted = b.CreateUIToFP(elem, llvm_dst_elem);
+                    } else {
+                        casted = b.CreateIntCast(elem, llvm_dst_elem, src_elem_type->is_int());
+                    }
+                }
+                res = b.CreateInsertValue(res, casted, static_cast<unsigned>(i));
+            }
+            return res;
+        }
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_LOAD:
-        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_VECTOR_LOAD:
-        case xir::ResourceReadOp::COOPERATIVE_VECTOR_SPLAT:
-        case xir::ResourceReadOp::COOPERATIVE_VECTOR_CAST:
-        case xir::ResourceReadOp::COOPERATIVE_VECTOR_WORKGROUP_LOAD:
+        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_VECTOR_LOAD: {
+            auto bindless = op == xir::ResourceReadOp::BINDLESS_COOPERATIVE_VECTOR_LOAD;
+            llvm::Value *llvm_buffer = nullptr;
+            llvm::Value *llvm_offset = nullptr;
+            if (bindless) {
+                auto llvm_slot_ptr = _get_bindless_array_slot_pointer(
+                    b, _get_llvm_value(b, func_ctx, inst->operand(0)),
+                    _get_llvm_value(b, func_ctx, inst->operand(1)));
+                llvm_buffer = b.CreateLoad(_get_llvm_buffer_type(), llvm_slot_ptr);
+                llvm_offset = _get_llvm_value(b, func_ctx, inst->operand(2));
+            } else {
+                llvm_buffer = _get_llvm_value(b, func_ctx, inst->operand(0));
+                llvm_offset = _get_llvm_value(b, func_ctx, inst->operand(1));
+            }
+            auto elem_type = inst->type()->element();
+            auto dim = inst->type()->dimension();
+            auto base_ptr = _get_buffer_element_pointer(b, llvm_buffer, llvm_offset, 1, elem_type->size() * dim);
+            auto llvm_elem_ty = _get_llvm_type(elem_type)->mem_type;
+            auto llvm_res_ty = _get_llvm_type(inst->type())->reg_type;
+            llvm::Value *res = llvm::PoisonValue::get(llvm_res_ty);
+            for (size_t i = 0u; i < dim; ++i) {
+                auto ep = b.CreateConstInBoundsGEP1_64(llvm_elem_ty, base_ptr, i);
+                res = b.CreateInsertValue(res, b.CreateLoad(llvm_elem_ty, ep), static_cast<unsigned>(i));
+            }
+            return res;
+        }
+        case xir::ResourceReadOp::COOPERATIVE_VECTOR_WORKGROUP_LOAD: {
+            auto shared_ptr = _get_llvm_value(b, func_ctx, inst->operand(0));
+            auto index = b.CreateZExt(_get_llvm_value(b, func_ctx, inst->operand(1)), b.getInt64Ty());
+            auto elem_type = inst->type()->element();
+            auto dim = inst->type()->dimension();
+            auto llvm_elem_ty = _get_llvm_type(elem_type)->mem_type;
+            auto llvm_res_ty = _get_llvm_type(inst->type())->reg_type;
+            llvm::Value *res = llvm::PoisonValue::get(llvm_res_ty);
+            for (size_t i = 0u; i < dim; ++i) {
+                auto idx = b.CreateAdd(index, b.getInt64(i));
+                auto ep = b.CreateInBoundsGEP(llvm_elem_ty, shared_ptr, {idx});
+                res = b.CreateInsertValue(res, b.CreateLoad(llvm_elem_ty, ep), static_cast<unsigned>(i));
+            }
+            return res;
+        }
+        case xir::ResourceReadOp::COOPERATIVE_MUL:
+        case xir::ResourceReadOp::COOPERATIVE_MUL_ADD:
+        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL:
+        case xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD: {
+            auto bindless = op == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL ||
+                            op == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD;
+            auto mul_add = op == xir::ResourceReadOp::COOPERATIVE_MUL_ADD ||
+                           op == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD;
+            auto input_index = bindless ? (mul_add ? 5u : 3u) : (mul_add ? 4u : 2u);
+            auto interp_index = input_index + 1u;
+
+            llvm::Value *mat_buf = nullptr;
+            llvm::Value *mat_off = nullptr;
+            llvm::Value *bias_buf = nullptr;
+            llvm::Value *bias_off = nullptr;
+            if (bindless) {
+                auto bdls = _get_llvm_value(b, func_ctx, inst->operand(0));
+                auto mat_slot = _get_bindless_array_slot_pointer(b, bdls, _get_llvm_value(b, func_ctx, inst->operand(1)));
+                mat_buf = b.CreateLoad(_get_llvm_buffer_type(), mat_slot);
+                mat_off = _get_llvm_value(b, func_ctx, inst->operand(2));
+                if (mul_add) {
+                    auto bias_slot = _get_bindless_array_slot_pointer(b, bdls, _get_llvm_value(b, func_ctx, inst->operand(3)));
+                    bias_buf = b.CreateLoad(_get_llvm_buffer_type(), bias_slot);
+                    bias_off = _get_llvm_value(b, func_ctx, inst->operand(4));
+                }
+            } else {
+                mat_buf = _get_llvm_value(b, func_ctx, inst->operand(0));
+                mat_off = _get_llvm_value(b, func_ctx, inst->operand(1));
+                if (mul_add) {
+                    bias_buf = _get_llvm_value(b, func_ctx, inst->operand(2));
+                    bias_off = _get_llvm_value(b, func_ctx, inst->operand(3));
+                }
+            }
+
+            auto input_val = _get_llvm_value(b, func_ctx, inst->operand(input_index));
+            auto in_type = inst->operand(input_index)->type();
+            auto out_type = inst->type();
+            auto K = in_type->dimension();
+            auto M = out_type->dimension();
+            auto in_elem = in_type->element();
+            auto out_elem = out_type->element();
+            auto mat_interp = decode_coop_interp(inst->operand(interp_index));
+            auto bias_interp = mul_add ? decode_coop_interp(inst->operand(interp_index + 1u)) : mat_interp;
+
+            auto mat_elem_size = coop_ref_vec_type_size(mat_interp);
+            auto mat_ptr = _get_buffer_element_pointer(b, mat_buf, mat_off, 1, M * K * mat_elem_size);
+            llvm::Value *bias_ptr = nullptr;
+            if (mul_add) {
+                auto bias_elem_size = coop_ref_vec_type_size(bias_interp);
+                bias_ptr = _get_buffer_element_pointer(b, bias_buf, bias_off, 1, M * bias_elem_size);
+            }
+
+            // Hardware Tensor Core path (sm_80+, FP16 weights & input, M % 8 == 0, K % 16 == 0):
+            // Warp-cooperative 32xK * (MxK)^T -> 32xM using mma.sync.aligned.m16n8k16.row.col!
+            const bool can_tensor_core =
+                _config.cuda_arch >= 80u &&
+                mat_interp == CoopRefVecType::FLOAT16 &&
+                in_elem->is_float16() &&
+                (out_elem->is_float16() || out_elem->is_float32()) &&
+                (!mul_add || bias_interp == CoopRefVecType::FLOAT16 || bias_interp == CoopRefVecType::FLOAT32) &&
+                M >= 8u && (M % 8u == 0u) &&
+                K >= 16u && (K % 16u == 0u);
+
+            if (can_tensor_core) {
+                auto i32_ty = b.getInt32Ty();
+                auto f32_ty = b.getFloatTy();
+                auto f16_ty = b.getHalfTy();
+                const bool out_is_f32 = out_elem->is_float32();
+
+                llvm::SmallVector<llvm::Value *> in_pairs(K / 2u);
+                for (size_t k2 = 0u; k2 < K / 2u; ++k2) {
+                    auto h0 = b.CreateExtractValue(input_val, static_cast<unsigned>(k2 * 2u + 0u));
+                    auto h1 = b.CreateExtractValue(input_val, static_cast<unsigned>(k2 * 2u + 1u));
+                    in_pairs[k2] = pack_half2_i32(b, h0, h1);
+                }
+
+                llvm::SmallVector<llvm::Value *> out_pairs(out_is_f32 ? 0u : (M / 2u), b.getInt32(0));
+                llvm::SmallVector<llvm::Value *> out_f32(out_is_f32 ? M : 0u, llvm::ConstantFP::get(f32_ty, 0.0));
+
+                auto lane = emit_ptx_lane_id(b);
+                auto group = b.CreateLShr(lane, b.getInt32(2));        // 0..7
+                auto tid = b.CreateAnd(lane, b.getInt32(3));           // 0..3
+                auto my_half = b.CreateLShr(lane, b.getInt32(4));      // 0..1
+                auto my_in_half = b.CreateAnd(lane, b.getInt32(15));   // 0..15
+                auto my_group = b.CreateAnd(my_in_half, b.getInt32(7));// 0..7
+                auto is_upper = b.CreateICmpUGE(my_in_half, b.getInt32(8));
+                auto tid2 = b.CreateShl(tid, b.getInt32(1));           // 0, 2, 4, 6
+                auto group64 = b.CreateZExt(group, b.getInt64Ty());
+                auto tid2_64 = b.CreateZExt(tid2, b.getInt64Ty());
+                auto my_group4 = b.CreateShl(my_group, b.getInt32(2));
+
+                const size_t n_tiles = M / 8u;
+                const size_t k_tiles = K / 16u;
+
+                auto cur_fn = b.GetInsertBlock()->getParent();
+                auto attach_no_unroll = [&](llvm::BranchInst *br) {
+                    auto *str = llvm::MDString::get(_llvm_context, "llvm.loop.unroll.disable");
+                    auto *opt_node = llvm::MDNode::get(_llvm_context, {str});
+                    auto temp = llvm::MDNode::getTemporary(_llvm_context, {});
+                    auto *loop_id = llvm::MDNode::getDistinct(_llvm_context, {temp.get(), opt_node});
+                    loop_id->replaceOperandWith(0, loop_id);
+                    br->setMetadata(llvm::LLVMContext::MD_loop, loop_id);
+                };
+                llvm::IRBuilder<> entry_b(&cur_fn->getEntryBlock(), cur_fn->getEntryBlock().getFirstInsertionPt());
+                auto in_arr_ty = llvm::ArrayType::get(i32_ty, K / 2u);
+                auto in_alloca = entry_b.CreateAlloca(in_arr_ty, nullptr, "coop.mul.in");
+                for (size_t k2 = 0u; k2 < K / 2u; ++k2) {
+                    auto ep = b.CreateConstInBoundsGEP2_32(in_arr_ty, in_alloca, 0u, static_cast<unsigned>(k2));
+                    b.CreateStore(in_pairs[k2], ep);
+                }
+
+                auto a_arr_ty = llvm::ArrayType::get(i32_ty, 2u * k_tiles * 4u);
+                auto a_alloca = entry_b.CreateAlloca(a_arr_ty, nullptr, "coop.mul.a");
+                llvm::Type *out_elem_slot_ty = out_is_f32 ? static_cast<llvm::Type *>(f32_ty) : static_cast<llvm::Type *>(i32_ty);
+                const size_t out_slots = out_is_f32 ? M : (M / 2u);
+                auto out_arr_ty = llvm::ArrayType::get(out_elem_slot_ty, out_slots);
+                auto out_alloca = entry_b.CreateAlloca(out_arr_ty, nullptr, "coop.mul.out");
+
+                // Pre-gather A fragments into a_alloca via compact loop over (hw, kt)
+                auto gather_pre = b.GetInsertBlock();
+                auto gather_hdr = llvm::BasicBlock::Create(_llvm_context, "coop.mul.gather", cur_fn);
+                auto gather_done = llvm::BasicBlock::Create(_llvm_context, "coop.mul.gather.done", cur_fn);
+                b.CreateBr(gather_hdr);
+                b.SetInsertPoint(gather_hdr);
+                auto g_idx = b.CreatePHI(i32_ty, 2u);
+                g_idx->addIncoming(b.getInt32(0), gather_pre);
+                auto g_hw = b.CreateUDiv(g_idx, b.getInt32(static_cast<uint32_t>(k_tiles)));
+                auto g_kt = b.CreateURem(g_idx, b.getInt32(static_cast<uint32_t>(k_tiles)));
+                auto g_src0 = b.CreateAdd(group, b.CreateShl(g_hw, b.getInt32(4)));
+                auto g_src1 = b.CreateAdd(g_src0, b.getInt32(8));
+                auto g_kbase = b.CreateShl(g_kt, b.getInt32(3));
+                llvm::Value *ga0 = b.getInt32(0), *ga1 = b.getInt32(0);
+                llvm::Value *ga2 = b.getInt32(0), *ga3 = b.getInt32(0);
+                for (uint32_t kp = 0u; kp < 4u; ++kp) {
+                    auto cmp = b.CreateICmpEQ(tid, b.getInt32(kp));
+                    auto idx_lo = b.CreateAdd(g_kbase, b.getInt32(kp));
+                    auto idx_hi = b.CreateAdd(g_kbase, b.getInt32(4u + kp));
+                    auto v_lo = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(in_arr_ty, in_alloca, {b.getInt32(0), idx_lo}));
+                    auto v_hi = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(in_arr_ty, in_alloca, {b.getInt32(0), idx_hi}));
+                    ga0 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, v_lo, g_src0), ga0);
+                    ga1 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, v_lo, g_src1), ga1);
+                    ga2 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, v_hi, g_src0), ga2);
+                    ga3 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, v_hi, g_src1), ga3);
+                }
+                auto a_slot_base = b.CreateShl(g_idx, b.getInt32(2));
+                b.CreateStore(ga0, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), a_slot_base}));
+                b.CreateStore(ga1, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), b.CreateAdd(a_slot_base, b.getInt32(1))}));
+                b.CreateStore(ga2, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), b.CreateAdd(a_slot_base, b.getInt32(2))}));
+                b.CreateStore(ga3, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), b.CreateAdd(a_slot_base, b.getInt32(3))}));
+                auto g_next = b.CreateAdd(g_idx, b.getInt32(1));
+                g_idx->addIncoming(g_next, b.GetInsertBlock());
+                attach_no_unroll(b.CreateCondBr(b.CreateICmpULT(g_next, b.getInt32(static_cast<uint32_t>(2u * k_tiles))), gather_hdr, gather_done));
+                b.SetInsertPoint(gather_done);
+
+                // Looped Tensor Core GEMM over hw (0..1), nt (0..n_tiles-1), kt (0..k_tiles-1):
+                // Emits ONLY ONE mma.sync.aligned.m16n8k16 instruction per layer -> tiny PTX & instant compile!
+                for (uint32_t hw = 0u; hw < 2u; ++hw) {
+                    auto is_my_half = b.CreateICmpEQ(my_half, b.getInt32(hw));
+                    auto nt_pre = b.GetInsertBlock();
+                    auto nt_hdr = llvm::BasicBlock::Create(_llvm_context, "coop.mul.nt", cur_fn);
+                    auto kt_hdr = llvm::BasicBlock::Create(_llvm_context, "coop.mul.kt", cur_fn);
+                    auto nt_latch = llvm::BasicBlock::Create(_llvm_context, "coop.mul.nt.latch", cur_fn);
+                    auto hw_done = llvm::BasicBlock::Create(_llvm_context, "coop.mul.hw.done", cur_fn);
+                    b.CreateBr(nt_hdr);
+
+                    b.SetInsertPoint(nt_hdr);
+                    auto nt_phi = b.CreatePHI(i32_ty, 2u);
+                    nt_phi->addIncoming(b.getInt32(0), nt_pre);
+                    auto n_base64 = b.CreateShl(b.CreateZExt(nt_phi, b.getInt64Ty()), b.getInt64(3));
+                    auto row_idx = b.CreateAdd(group64, n_base64);
+                    auto row_off = b.CreateMul(row_idx, b.getInt64(K));
+
+                    if (!out_is_f32) {
+                        llvm::Value *c0_init = b.getInt32(0), *c1_init = b.getInt32(0);
+                        if (mul_add) {
+                            auto b_idx = b.CreateAdd(tid2_64, n_base64);
+                            if (bias_interp == CoopRefVecType::FLOAT16) {
+                                c0_init = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(f16_ty, bias_ptr, {b_idx}));
+                            } else {
+                                auto bh0 = b.CreateFPTrunc(b.CreateLoad(f32_ty, b.CreateInBoundsGEP(f32_ty, bias_ptr, {b_idx})), f16_ty);
+                                auto bh1 = b.CreateFPTrunc(b.CreateLoad(f32_ty, b.CreateInBoundsGEP(f32_ty, bias_ptr, {b.CreateAdd(b_idx, b.getInt64(1))})), f16_ty);
+                                c0_init = pack_half2_i32(b, bh0, bh1);
+                            }
+                            c1_init = c0_init;
+                        }
+                        auto kt_pre = b.GetInsertBlock();
+                        b.CreateBr(kt_hdr);
+                        b.SetInsertPoint(kt_hdr);
+                        auto kt_phi = b.CreatePHI(i32_ty, 2u);
+                        auto c0_phi = b.CreatePHI(i32_ty, 2u);
+                        auto c1_phi = b.CreatePHI(i32_ty, 2u);
+                        kt_phi->addIncoming(b.getInt32(0), kt_pre);
+                        c0_phi->addIncoming(c0_init, kt_pre);
+                        c1_phi->addIncoming(c1_init, kt_pre);
+
+                        auto k_base64 = b.CreateShl(b.CreateZExt(kt_phi, b.getInt64Ty()), b.getInt64(4));
+                        auto k_off0 = b.CreateAdd(row_off, b.CreateAdd(tid2_64, k_base64));
+                        auto k_off1 = b.CreateAdd(k_off0, b.getInt64(8));
+                        auto b0 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(f16_ty, mat_ptr, {k_off0}));
+                        auto b1 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(f16_ty, mat_ptr, {k_off1}));
+                        auto a_idx = b.CreateShl(b.CreateAdd(b.getInt32(static_cast<uint32_t>(hw * k_tiles)), kt_phi), b.getInt32(2));
+                        auto a0 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), a_idx}));
+                        auto a1 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), b.CreateAdd(a_idx, b.getInt32(1))}));
+                        auto a2 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), b.CreateAdd(a_idx, b.getInt32(2))}));
+                        auto a3 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), b.CreateAdd(a_idx, b.getInt32(3))}));
+                        auto [c0_n, c1_n] = emit_mma_m16n8k16_f16(b, a0, a1, a2, a3, b0, b1, c0_phi, c1_phi);
+                        auto kt_next = b.CreateAdd(kt_phi, b.getInt32(1));
+                        kt_phi->addIncoming(kt_next, b.GetInsertBlock());
+                        c0_phi->addIncoming(c0_n, b.GetInsertBlock());
+                        c1_phi->addIncoming(c1_n, b.GetInsertBlock());
+                        attach_no_unroll(b.CreateCondBr(b.CreateICmpULT(kt_next, b.getInt32(static_cast<uint32_t>(k_tiles))), kt_hdr, nt_latch));
+
+                        b.SetInsertPoint(nt_latch);
+                        auto nt4 = b.CreateShl(nt_phi, b.getInt32(2));
+                        for (uint32_t kp = 0u; kp < 4u; ++kp) {
+                            auto src_d = b.CreateAdd(my_group4, b.getInt32(kp));
+                            auto v0 = emit_ptx_shfl_idx_b32(b, c0_n, src_d);
+                            auto v1 = emit_ptx_shfl_idx_b32(b, c1_n, src_d);
+                            auto v = b.CreateSelect(is_upper, v1, v0);
+                            auto out_p = b.CreateInBoundsGEP(out_arr_ty, out_alloca, {b.getInt32(0), b.CreateAdd(nt4, b.getInt32(kp))});
+                            if (hw == 0u) {
+                                b.CreateStore(v, out_p);
+                            } else {
+                                auto prev = b.CreateLoad(i32_ty, out_p);
+                                b.CreateStore(b.CreateSelect(is_my_half, v, prev), out_p);
+                            }
+                        }
+                    } else {
+                        llvm::Value *c0_init = llvm::ConstantFP::get(f32_ty, 0.0);
+                        llvm::Value *c1_init = c0_init, *c2_init = c0_init, *c3_init = c0_init;
+                        if (mul_add) {
+                            auto b_idx = b.CreateAdd(tid2_64, n_base64);
+                            if (bias_interp == CoopRefVecType::FLOAT32) {
+                                c0_init = b.CreateLoad(f32_ty, b.CreateInBoundsGEP(f32_ty, bias_ptr, {b_idx}));
+                                c1_init = b.CreateLoad(f32_ty, b.CreateInBoundsGEP(f32_ty, bias_ptr, {b.CreateAdd(b_idx, b.getInt64(1))}));
+                            } else {
+                                auto [bh0, bh1] = unpack_i32_half2(b, b.CreateLoad(i32_ty, b.CreateInBoundsGEP(f16_ty, bias_ptr, {b_idx})));
+                                c0_init = b.CreateFPExt(bh0, f32_ty);
+                                c1_init = b.CreateFPExt(bh1, f32_ty);
+                            }
+                            c2_init = c0_init; c3_init = c1_init;
+                        }
+                        auto kt_pre = b.GetInsertBlock();
+                        b.CreateBr(kt_hdr);
+                        b.SetInsertPoint(kt_hdr);
+                        auto kt_phi = b.CreatePHI(i32_ty, 2u);
+                        auto c0_phi = b.CreatePHI(f32_ty, 2u);
+                        auto c1_phi = b.CreatePHI(f32_ty, 2u);
+                        auto c2_phi = b.CreatePHI(f32_ty, 2u);
+                        auto c3_phi = b.CreatePHI(f32_ty, 2u);
+                        kt_phi->addIncoming(b.getInt32(0), kt_pre);
+                        c0_phi->addIncoming(c0_init, kt_pre); c1_phi->addIncoming(c1_init, kt_pre);
+                        c2_phi->addIncoming(c2_init, kt_pre); c3_phi->addIncoming(c3_init, kt_pre);
+
+                        auto k_base64 = b.CreateShl(b.CreateZExt(kt_phi, b.getInt64Ty()), b.getInt64(4));
+                        auto k_off0 = b.CreateAdd(row_off, b.CreateAdd(tid2_64, k_base64));
+                        auto k_off1 = b.CreateAdd(k_off0, b.getInt64(8));
+                        auto b0 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(f16_ty, mat_ptr, {k_off0}));
+                        auto b1 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(f16_ty, mat_ptr, {k_off1}));
+                        auto a_idx = b.CreateShl(b.CreateAdd(b.getInt32(static_cast<uint32_t>(hw * k_tiles)), kt_phi), b.getInt32(2));
+                        auto a0 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), a_idx}));
+                        auto a1 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), b.CreateAdd(a_idx, b.getInt32(1))}));
+                        auto a2 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), b.CreateAdd(a_idx, b.getInt32(2))}));
+                        auto a3 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(a_arr_ty, a_alloca, {b.getInt32(0), b.CreateAdd(a_idx, b.getInt32(3))}));
+                        auto d = emit_mma_m16n8k16_f32(b, a0, a1, a2, a3, b0, b1, c0_phi, c1_phi, c2_phi, c3_phi);
+                        auto kt_next = b.CreateAdd(kt_phi, b.getInt32(1));
+                        kt_phi->addIncoming(kt_next, b.GetInsertBlock());
+                        c0_phi->addIncoming(d[0], b.GetInsertBlock()); c1_phi->addIncoming(d[1], b.GetInsertBlock());
+                        c2_phi->addIncoming(d[2], b.GetInsertBlock()); c3_phi->addIncoming(d[3], b.GetInsertBlock());
+                        attach_no_unroll(b.CreateCondBr(b.CreateICmpULT(kt_next, b.getInt32(static_cast<uint32_t>(k_tiles))), kt_hdr, nt_latch));
+
+                        b.SetInsertPoint(nt_latch);
+                        auto i0 = b.CreateBitCast(d[0], i32_ty), i1 = b.CreateBitCast(d[1], i32_ty);
+                        auto i2 = b.CreateBitCast(d[2], i32_ty), i3 = b.CreateBitCast(d[3], i32_ty);
+                        auto nt8 = b.CreateShl(nt_phi, b.getInt32(3));
+                        for (uint32_t kp = 0u; kp < 4u; ++kp) {
+                            auto src_d = b.CreateAdd(my_group4, b.getInt32(kp));
+                            auto v0a = b.CreateBitCast(emit_ptx_shfl_idx_b32(b, i0, src_d), f32_ty);
+                            auto v0b = b.CreateBitCast(emit_ptx_shfl_idx_b32(b, i1, src_d), f32_ty);
+                            auto v1a = b.CreateBitCast(emit_ptx_shfl_idx_b32(b, i2, src_d), f32_ty);
+                            auto v1b = b.CreateBitCast(emit_ptx_shfl_idx_b32(b, i3, src_d), f32_ty);
+                            auto va = b.CreateSelect(is_upper, v1a, v0a);
+                            auto vb = b.CreateSelect(is_upper, v1b, v0b);
+                            auto pA = b.CreateInBoundsGEP(out_arr_ty, out_alloca, {b.getInt32(0), b.CreateAdd(nt8, b.getInt32(kp * 2u + 0u))});
+                            auto pB = b.CreateInBoundsGEP(out_arr_ty, out_alloca, {b.getInt32(0), b.CreateAdd(nt8, b.getInt32(kp * 2u + 1u))});
+                            if (hw == 0u) {
+                                b.CreateStore(va, pA); b.CreateStore(vb, pB);
+                            } else {
+                                b.CreateStore(b.CreateSelect(is_my_half, va, b.CreateLoad(f32_ty, pA)), pA);
+                                b.CreateStore(b.CreateSelect(is_my_half, vb, b.CreateLoad(f32_ty, pB)), pB);
+                            }
+                        }
+                    }
+
+                    auto nt_next = b.CreateAdd(nt_phi, b.getInt32(1));
+                    nt_phi->addIncoming(nt_next, b.GetInsertBlock());
+                    attach_no_unroll(b.CreateCondBr(b.CreateICmpULT(nt_next, b.getInt32(static_cast<uint32_t>(n_tiles))), nt_hdr, hw_done));
+                    b.SetInsertPoint(hw_done);
+                }
+
+                auto llvm_res_ty = _get_llvm_type(out_type)->reg_type;
+                llvm::Value *res = llvm::PoisonValue::get(llvm_res_ty);
+                if (!out_is_f32) {
+                    for (size_t m2 = 0u; m2 < M / 2u; ++m2) {
+                        auto p = b.CreateLoad(i32_ty, b.CreateConstInBoundsGEP2_32(out_arr_ty, out_alloca, 0u, static_cast<unsigned>(m2)));
+                        auto [h0, h1] = unpack_i32_half2(b, p);
+                        res = b.CreateInsertValue(res, h0, static_cast<unsigned>(m2 * 2u + 0u));
+                        res = b.CreateInsertValue(res, h1, static_cast<unsigned>(m2 * 2u + 1u));
+                    }
+                } else {
+                    for (size_t m = 0u; m < M; ++m) {
+                        auto v = b.CreateLoad(f32_ty, b.CreateConstInBoundsGEP2_32(out_arr_ty, out_alloca, 0u, static_cast<unsigned>(m)));
+                        res = b.CreateInsertValue(res, v, static_cast<unsigned>(m));
+                    }
+                }
+                return res;
+            }
+
+            // General fallback for non-multiple dimensions or FP32 matrices
+            auto f32_ty = b.getFloatTy();
+            auto f16_ty = b.getHalfTy();
+            auto llvm_out_elem = _get_llvm_type(out_elem)->reg_type;
+            auto llvm_res_ty = _get_llvm_type(out_type)->reg_type;
+            auto mat_llvm_ty = (mat_interp == CoopRefVecType::FLOAT16) ? static_cast<llvm::Type *>(f16_ty) : static_cast<llvm::Type *>(f32_ty);
+            auto bias_llvm_ty = (bias_interp == CoopRefVecType::FLOAT16) ? static_cast<llvm::Type *>(f16_ty) : static_cast<llvm::Type *>(f32_ty);
+
+            llvm::SmallVector<llvm::Value *> in_f32(K);
+            for (size_t k = 0u; k < K; ++k) {
+                auto v = b.CreateExtractValue(input_val, static_cast<unsigned>(k));
+                in_f32[k] = in_elem->is_float32() ? v : b.CreateFPExt(v, f32_ty);
+            }
+            llvm::Value *res = llvm::PoisonValue::get(llvm_res_ty);
+            for (size_t m = 0u; m < M; ++m) {
+                llvm::Value *acc = llvm::ConstantFP::get(f32_ty, 0.0);
+                if (mul_add) {
+                    auto bv = b.CreateLoad(bias_llvm_ty, b.CreateConstInBoundsGEP1_64(bias_llvm_ty, bias_ptr, m));
+                    acc = (bias_interp == CoopRefVecType::FLOAT32) ? static_cast<llvm::Value *>(bv) : b.CreateFPExt(bv, f32_ty);
+                }
+                for (size_t k = 0u; k < K; ++k) {
+                    auto mv = b.CreateLoad(mat_llvm_ty, b.CreateConstInBoundsGEP1_64(mat_llvm_ty, mat_ptr, m * K + k));
+                    auto mf = (mat_interp == CoopRefVecType::FLOAT32) ? static_cast<llvm::Value *>(mv) : b.CreateFPExt(mv, f32_ty);
+                    acc = b.CreateFMA(mf, in_f32[k], acc);
+                }
+                auto out_v = out_elem->is_float32() ? acc : b.CreateFPTrunc(acc, llvm_out_elem);
+                res = b.CreateInsertValue(res, out_v, static_cast<unsigned>(m));
+            }
+            return res;
+        }
         // Future cooperative-vector element-wise operations — TODO: implement
         // in the CUDA LLVM backend.
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_DOT:
@@ -665,11 +1176,345 @@ void CUDACodegenLLVMImpl::_translate_resource_write_inst(IB &b, FunctionContext 
         }
         case xir::ResourceWriteOp::INDIRECT_DISPATCH_SET_KERNEL: break;
         case xir::ResourceWriteOp::INDIRECT_DISPATCH_SET_COUNT: break;
-        case xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE:
-        case xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE:
         case xir::ResourceWriteOp::COOPERATIVE_VECTOR_STORE:
-        case xir::ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE:
-        case xir::ResourceWriteOp::COOPERATIVE_VECTOR_WORKGROUP_STORE: break;
+        case xir::ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE: {
+            auto bindless = op == xir::ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE;
+            llvm::Value *llvm_buffer = nullptr;
+            llvm::Value *llvm_offset = nullptr;
+            const xir::Value *xir_vec = nullptr;
+            if (bindless) {
+                auto llvm_slot_ptr = _get_bindless_array_slot_pointer(
+                    b, _get_llvm_value(b, func_ctx, inst->operand(0)),
+                    _get_llvm_value(b, func_ctx, inst->operand(1)));
+                llvm_buffer = b.CreateLoad(_get_llvm_buffer_type(), llvm_slot_ptr);
+                llvm_offset = _get_llvm_value(b, func_ctx, inst->operand(2));
+                xir_vec = inst->operand(3);
+            } else {
+                llvm_buffer = _get_llvm_value(b, func_ctx, inst->operand(0));
+                llvm_offset = _get_llvm_value(b, func_ctx, inst->operand(1));
+                xir_vec = inst->operand(2);
+            }
+            auto vec_val = _get_llvm_value(b, func_ctx, xir_vec);
+            auto elem_type = xir_vec->type()->element();
+            auto dim = xir_vec->type()->dimension();
+            auto base_ptr = _get_buffer_element_pointer(b, llvm_buffer, llvm_offset, 1, elem_type->size() * dim);
+            auto llvm_elem_ty = _get_llvm_type(elem_type)->mem_type;
+            for (size_t i = 0u; i < dim; ++i) {
+                auto ep = b.CreateConstInBoundsGEP1_64(llvm_elem_ty, base_ptr, i);
+                b.CreateStore(b.CreateExtractValue(vec_val, static_cast<unsigned>(i)), ep);
+            }
+            return;
+        }
+        case xir::ResourceWriteOp::COOPERATIVE_VECTOR_WORKGROUP_STORE: {
+            auto shared_ptr = _get_llvm_value(b, func_ctx, inst->operand(0));
+            auto index = b.CreateZExt(_get_llvm_value(b, func_ctx, inst->operand(1)), b.getInt64Ty());
+            auto xir_vec = inst->operand(2);
+            auto vec_val = _get_llvm_value(b, func_ctx, xir_vec);
+            auto elem_type = xir_vec->type()->element();
+            auto dim = xir_vec->type()->dimension();
+            auto llvm_elem_ty = _get_llvm_type(elem_type)->mem_type;
+            for (size_t i = 0u; i < dim; ++i) {
+                auto idx = b.CreateAdd(index, b.getInt64(i));
+                auto ep = b.CreateInBoundsGEP(llvm_elem_ty, shared_ptr, {idx});
+                b.CreateStore(b.CreateExtractValue(vec_val, static_cast<unsigned>(i)), ep);
+            }
+            return;
+        }
+        case xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE: {
+            auto llvm_buffer = _get_llvm_value(b, func_ctx, inst->operand(0));
+            auto llvm_offset = _get_llvm_value(b, func_ctx, inst->operand(1));
+            auto xir_vec = inst->operand(2);
+            auto vec_val = _get_llvm_value(b, func_ctx, xir_vec);
+            auto elem_type = xir_vec->type()->element();
+            auto dim = xir_vec->type()->dimension();
+            auto base_ptr = _get_buffer_element_pointer(b, llvm_buffer, llvm_offset, 1, elem_type->size() * dim);
+            auto f32_ty = b.getFloatTy();
+            auto f16_ty = b.getHalfTy();
+            auto i32_ty = b.getInt32Ty();
+            auto lane = emit_ptx_lane_id(b);
+            auto is_lane0 = b.CreateICmpEQ(lane, b.getInt32(0));
+
+            auto cur_fn = b.GetInsertBlock()->getParent();
+            llvm::IRBuilder<> entry_b(&cur_fn->getEntryBlock(), cur_fn->getEntryBlock().getFirstInsertionPt());
+            auto v_arr_ty = llvm::ArrayType::get(f32_ty, dim);
+            auto v_alloca = entry_b.CreateAlloca(v_arr_ty, nullptr, "coop.va.in");
+            for (size_t i = 0u; i < dim; ++i) {
+                auto v = b.CreateExtractValue(vec_val, static_cast<unsigned>(i));
+                llvm::Value *vf = elem_type->is_float32() ? v : b.CreateFPExt(v, f32_ty);
+                b.CreateStore(vf, b.CreateConstInBoundsGEP2_32(v_arr_ty, v_alloca, 0u, static_cast<unsigned>(i)));
+            }
+            auto loop_pre = b.GetInsertBlock();
+            auto loop_hdr = llvm::BasicBlock::Create(_llvm_context, "coop_vec_acc_hdr", cur_fn);
+            auto then_bb = llvm::BasicBlock::Create(_llvm_context, "coop_vec_acc_lane0", cur_fn);
+            auto latch_bb = llvm::BasicBlock::Create(_llvm_context, "coop_vec_acc_latch", cur_fn);
+            auto merge_bb = llvm::BasicBlock::Create(_llvm_context, "coop_vec_acc_done", cur_fn);
+            b.CreateBr(loop_hdr);
+            b.SetInsertPoint(loop_hdr);
+            auto i_phi = b.CreatePHI(i32_ty, 2u);
+            i_phi->addIncoming(b.getInt32(0), loop_pre);
+            llvm::Value *acc = b.CreateLoad(f32_ty, b.CreateInBoundsGEP(v_arr_ty, v_alloca, {b.getInt32(0), i_phi}));
+            for (uint32_t mask : {16u, 8u, 4u, 2u, 1u}) {
+                auto other_i = emit_ptx_shfl_bfly_b32(b, b.CreateBitCast(acc, i32_ty), mask);
+                acc = b.CreateFAdd(acc, b.CreateBitCast(other_i, f32_ty));
+            }
+            b.CreateCondBr(is_lane0, then_bb, latch_bb);
+            b.SetInsertPoint(then_bb);
+            auto i64 = b.CreateZExt(i_phi, b.getInt64Ty());
+            if (elem_type->is_float32()) {
+                auto ep = b.CreateInBoundsGEP(f32_ty, base_ptr, {i64});
+                b.CreateAtomicRMW(llvm::AtomicRMWInst::FAdd, ep, acc, llvm::MaybeAlign(4), llvm::AtomicOrdering::Monotonic);
+            } else {
+                auto ep = b.CreateInBoundsGEP(f16_ty, base_ptr, {i64});
+                emit_global_atomic_add_f16(b, ep, b.CreateFPTrunc(acc, f16_ty));
+            }
+            b.CreateBr(latch_bb);
+            b.SetInsertPoint(latch_bb);
+            auto i_next = b.CreateAdd(i_phi, b.getInt32(1));
+            i_phi->addIncoming(i_next, latch_bb);
+            {
+                auto *str = llvm::MDString::get(_llvm_context, "llvm.loop.unroll.disable");
+                auto *opt_node = llvm::MDNode::get(_llvm_context, {str});
+                auto temp = llvm::MDNode::getTemporary(_llvm_context, {});
+                auto *loop_id = llvm::MDNode::getDistinct(_llvm_context, {temp.get(), opt_node});
+                loop_id->replaceOperandWith(0, loop_id);
+                b.CreateCondBr(b.CreateICmpULT(i_next, b.getInt32(static_cast<uint32_t>(dim))), loop_hdr, merge_bb)
+                    ->setMetadata(llvm::LLVMContext::MD_loop, loop_id);
+            }
+            b.SetInsertPoint(merge_bb);
+            return;
+        }
+        case xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE: {
+            auto llvm_buffer = _get_llvm_value(b, func_ctx, inst->operand(0));
+            auto llvm_offset = _get_llvm_value(b, func_ctx, inst->operand(1));
+            auto xir_v1 = inst->operand(2);
+            auto xir_v2 = inst->operand(3);
+            auto mat_interp = decode_coop_interp(inst->operand(4));
+            auto v1_val = _get_llvm_value(b, func_ctx, xir_v1);
+            auto v2_val = _get_llvm_value(b, func_ctx, xir_v2);
+            auto v1_elem = xir_v1->type()->element();
+            auto v2_elem = xir_v2->type()->element();
+            auto M = xir_v1->type()->dimension();
+            auto K = xir_v2->type()->dimension();
+            auto mat_elem_size = coop_ref_vec_type_size(mat_interp);
+            auto mat_ptr = _get_buffer_element_pointer(b, llvm_buffer, llvm_offset, 1, M * K * mat_elem_size);
+
+            auto i32_ty = b.getInt32Ty();
+            auto f32_ty = b.getFloatTy();
+            auto f16_ty = b.getHalfTy();
+            auto lane = emit_ptx_lane_id(b);
+
+            auto atomic_add_mat = [&](llvm::Value *elem_idx64, llvm::Value *val_f32) {
+                if (mat_interp == CoopRefVecType::FLOAT32) {
+                    auto ep = b.CreateInBoundsGEP(f32_ty, mat_ptr, {elem_idx64});
+                    b.CreateAtomicRMW(llvm::AtomicRMWInst::FAdd, ep, val_f32, llvm::MaybeAlign(4), llvm::AtomicOrdering::Monotonic);
+                } else {
+                    auto ep = b.CreateInBoundsGEP(f16_ty, mat_ptr, {elem_idx64});
+                    emit_global_atomic_add_f16(b, ep, b.CreateFPTrunc(val_f32, f16_ty));
+                }
+            };
+
+            // Hardware Tensor Core path (sm_80+, FP16 v1 & v2, M % 16 == 0, K % 8 == 0):
+            // Warp outer-product sum_{lane=0..31} v1[lane] * v2[lane]^T via mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32!
+            const bool can_tensor_core =
+                _config.cuda_arch >= 80u &&
+                v1_elem->is_float16() && v2_elem->is_float16() &&
+                (mat_interp == CoopRefVecType::FLOAT32 || mat_interp == CoopRefVecType::FLOAT16) &&
+                M >= 16u && (M % 16u == 0u) &&
+                K >= 8u && (K % 8u == 0u);
+
+            if (can_tensor_core) {
+                auto group = b.CreateLShr(lane, b.getInt32(2));         // 0..7
+                auto tid = b.CreateAnd(lane, b.getInt32(3));            // 0..3
+                auto tid2 = b.CreateShl(tid, b.getInt32(1));            // 0, 2, 4, 6
+                auto g_pair = b.CreateLShr(group, b.getInt32(1));       // 0..3
+                auto g_odd = b.CreateICmpNE(b.CreateAnd(group, b.getInt32(1)), b.getInt32(0));
+                auto group64 = b.CreateZExt(group, b.getInt64Ty());
+                auto tid2_64 = b.CreateZExt(tid2, b.getInt64Ty());
+
+                const size_t m_tiles = M / 16u;
+                const size_t k_tiles = K / 8u;
+
+                auto cur_fn = b.GetInsertBlock()->getParent();
+                auto attach_no_unroll = [&](llvm::BranchInst *br) {
+                    auto *str = llvm::MDString::get(_llvm_context, "llvm.loop.unroll.disable");
+                    auto *opt_node = llvm::MDNode::get(_llvm_context, {str});
+                    auto temp = llvm::MDNode::getTemporary(_llvm_context, {});
+                    auto *loop_id = llvm::MDNode::getDistinct(_llvm_context, {temp.get(), opt_node});
+                    loop_id->replaceOperandWith(0, loop_id);
+                    br->setMetadata(llvm::LLVMContext::MD_loop, loop_id);
+                };
+                llvm::IRBuilder<> entry_b(&cur_fn->getEntryBlock(), cur_fn->getEntryBlock().getFirstInsertionPt());
+                auto v1_arr_ty = llvm::ArrayType::get(i32_ty, m_tiles * 8u);
+                auto v1_alloca = entry_b.CreateAlloca(v1_arr_ty, nullptr, "coop.op.v1");
+                for (size_t mt = 0u; mt < m_tiles; ++mt) {
+                    for (size_t m = 0u; m < 8u; ++m) {
+                        auto h_lo = b.CreateExtractValue(v1_val, static_cast<unsigned>(mt * 16u + m));
+                        auto h_hi = b.CreateExtractValue(v1_val, static_cast<unsigned>(mt * 16u + m + 8u));
+                        b.CreateStore(pack_half2_i32(b, h_lo, h_hi),
+                                      b.CreateConstInBoundsGEP2_32(v1_arr_ty, v1_alloca, 0u, static_cast<unsigned>(mt * 8u + m)));
+                    }
+                }
+                auto v2_arr_ty = llvm::ArrayType::get(i32_ty, k_tiles * 4u);
+                auto v2_alloca = entry_b.CreateAlloca(v2_arr_ty, nullptr, "coop.op.v2");
+                for (size_t kt = 0u; kt < k_tiles; ++kt) {
+                    for (size_t kp = 0u; kp < 4u; ++kp) {
+                        auto h0 = b.CreateExtractValue(v2_val, static_cast<unsigned>(kt * 8u + kp * 2u + 0u));
+                        auto h1 = b.CreateExtractValue(v2_val, static_cast<unsigned>(kt * 8u + kp * 2u + 1u));
+                        b.CreateStore(pack_half2_i32(b, h0, h1),
+                                      b.CreateConstInBoundsGEP2_32(v2_arr_ty, v2_alloca, 0u, static_cast<unsigned>(kt * 4u + kp)));
+                    }
+                }
+
+                // Pre-gather B fragments for all k_tiles across both half-warps in a compact loop!
+                auto b_arr_ty = llvm::ArrayType::get(i32_ty, k_tiles * 4u);
+                auto b_alloca = entry_b.CreateAlloca(b_arr_ty, nullptr, "coop.op.bfrag");
+                auto bg_pre = b.GetInsertBlock();
+                auto bg_hdr = llvm::BasicBlock::Create(_llvm_context, "coop.op.bgather", cur_fn);
+                auto bg_done = llvm::BasicBlock::Create(_llvm_context, "coop.op.bgather.done", cur_fn);
+                b.CreateBr(bg_hdr);
+                b.SetInsertPoint(bg_hdr);
+                auto bg_kt = b.CreatePHI(i32_ty, 2u);
+                bg_kt->addIncoming(b.getInt32(0), bg_pre);
+                auto bg_kbase = b.CreateShl(bg_kt, b.getInt32(2));
+                for (uint32_t hw = 0u; hw < 2u; ++hw) {
+                    auto src0 = b.CreateAdd(tid2, b.getInt32(hw * 16u));
+                    auto src1 = b.CreateAdd(src0, b.getInt32(1u));
+                    auto src2 = b.CreateAdd(src0, b.getInt32(8u));
+                    auto src3 = b.CreateAdd(src2, b.getInt32(1u));
+                    llvm::Value *q0 = b.getInt32(0), *q1 = b.getInt32(0);
+                    llvm::Value *q2 = b.getInt32(0), *q3 = b.getInt32(0);
+                    for (uint32_t kp = 0u; kp < 4u; ++kp) {
+                        auto cmp = b.CreateICmpEQ(g_pair, b.getInt32(kp));
+                        auto vp = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(v2_arr_ty, v2_alloca, {b.getInt32(0), b.CreateAdd(bg_kbase, b.getInt32(kp))}));
+                        q0 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, vp, src0), q0);
+                        q1 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, vp, src1), q1);
+                        q2 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, vp, src2), q2);
+                        q3 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, vp, src3), q3);
+                    }
+                    auto [h0a, h0b] = unpack_i32_half2(b, q0);
+                    auto [h1a, h1b] = unpack_i32_half2(b, q1);
+                    auto [h2a, h2b] = unpack_i32_half2(b, q2);
+                    auto [h3a, h3b] = unpack_i32_half2(b, q3);
+                    auto b0 = pack_half2_i32(b, b.CreateSelect(g_odd, h0b, h0a), b.CreateSelect(g_odd, h1b, h1a));
+                    auto b1 = pack_half2_i32(b, b.CreateSelect(g_odd, h2b, h2a), b.CreateSelect(g_odd, h3b, h3a));
+                    b.CreateStore(b0, b.CreateInBoundsGEP(b_arr_ty, b_alloca, {b.getInt32(0), b.CreateAdd(bg_kbase, b.getInt32(hw * 2u + 0u))}));
+                    b.CreateStore(b1, b.CreateInBoundsGEP(b_arr_ty, b_alloca, {b.getInt32(0), b.CreateAdd(bg_kbase, b.getInt32(hw * 2u + 1u))}));
+                }
+                auto bg_next = b.CreateAdd(bg_kt, b.getInt32(1));
+                bg_kt->addIncoming(bg_next, b.GetInsertBlock());
+                attach_no_unroll(b.CreateCondBr(b.CreateICmpULT(bg_next, b.getInt32(static_cast<uint32_t>(k_tiles))), bg_hdr, bg_done));
+                b.SetInsertPoint(bg_done);
+
+                // 2-level looped Tensor Core outer-product: emits ONLY 2 mma.sync + 4 atomicrmw!
+                auto mt_pre = b.GetInsertBlock();
+                auto mt_hdr = llvm::BasicBlock::Create(_llvm_context, "coop.op.mt", cur_fn);
+                auto kt_hdr = llvm::BasicBlock::Create(_llvm_context, "coop.op.kt", cur_fn);
+                auto mt_latch = llvm::BasicBlock::Create(_llvm_context, "coop.op.mt.latch", cur_fn);
+                auto op_done = llvm::BasicBlock::Create(_llvm_context, "coop.op.done", cur_fn);
+                b.CreateBr(mt_hdr);
+
+                b.SetInsertPoint(mt_hdr);
+                auto mt_phi = b.CreatePHI(i32_ty, 2u);
+                mt_phi->addIncoming(b.getInt32(0), mt_pre);
+                auto mt8 = b.CreateShl(mt_phi, b.getInt32(3));
+                std::array<std::array<llvm::Value *, 4>, 2> a_frags{};
+                for (uint32_t hw = 0u; hw < 2u; ++hw) {
+                    auto src0 = b.CreateAdd(tid2, b.getInt32(hw * 16u));
+                    auto src1 = b.CreateAdd(src0, b.getInt32(1u));
+                    auto src2 = b.CreateAdd(src0, b.getInt32(8u));
+                    auto src3 = b.CreateAdd(src2, b.getInt32(1u));
+                    llvm::Value *p0 = b.getInt32(0), *p1 = b.getInt32(0);
+                    llvm::Value *p2 = b.getInt32(0), *p3 = b.getInt32(0);
+                    for (uint32_t m = 0u; m < 8u; ++m) {
+                        auto cmp = b.CreateICmpEQ(group, b.getInt32(m));
+                        auto vp = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(v1_arr_ty, v1_alloca, {b.getInt32(0), b.CreateAdd(mt8, b.getInt32(m))}));
+                        p0 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, vp, src0), p0);
+                        p1 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, vp, src1), p1);
+                        p2 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, vp, src2), p2);
+                        p3 = b.CreateSelect(cmp, emit_ptx_shfl_idx_b32(b, vp, src3), p3);
+                    }
+                    auto [l0, u0] = unpack_i32_half2(b, p0);
+                    auto [l1, u1] = unpack_i32_half2(b, p1);
+                    auto [l2, u2] = unpack_i32_half2(b, p2);
+                    auto [l3, u3] = unpack_i32_half2(b, p3);
+                    a_frags[hw] = {pack_half2_i32(b, l0, l1), pack_half2_i32(b, u0, u1),
+                                   pack_half2_i32(b, l2, l3), pack_half2_i32(b, u2, u3)};
+                }
+                auto m_base64 = b.CreateShl(b.CreateZExt(mt_phi, b.getInt64Ty()), b.getInt64(4));
+                auto row0_off = b.CreateMul(b.CreateAdd(group64, m_base64), b.getInt64(K));
+                auto row1_off = b.CreateAdd(row0_off, b.getInt64(8u * K));
+                auto kt_pre = b.GetInsertBlock();
+                b.CreateBr(kt_hdr);
+
+                b.SetInsertPoint(kt_hdr);
+                auto kt_phi = b.CreatePHI(i32_ty, 2u);
+                kt_phi->addIncoming(b.getInt32(0), kt_pre);
+                auto kt4 = b.CreateShl(kt_phi, b.getInt32(2));
+                llvm::Value *c0 = llvm::ConstantFP::get(f32_ty, 0.0);
+                llvm::Value *c1 = c0, *c2 = c0, *c3 = c0;
+                for (uint32_t hw = 0u; hw < 2u; ++hw) {
+                    auto &af = a_frags[hw];
+                    auto b0 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(b_arr_ty, b_alloca, {b.getInt32(0), b.CreateAdd(kt4, b.getInt32(hw * 2u + 0u))}));
+                    auto b1 = b.CreateLoad(i32_ty, b.CreateInBoundsGEP(b_arr_ty, b_alloca, {b.getInt32(0), b.CreateAdd(kt4, b.getInt32(hw * 2u + 1u))}));
+                    auto d = emit_mma_m16n8k16_f32(b, af[0], af[1], af[2], af[3], b0, b1, c0, c1, c2, c3);
+                    c0 = d[0]; c1 = d[1]; c2 = d[2]; c3 = d[3];
+                }
+                auto k_base64 = b.CreateShl(b.CreateZExt(kt_phi, b.getInt64Ty()), b.getInt64(3));
+                auto col0 = b.CreateAdd(tid2_64, k_base64);
+                auto col1 = b.CreateAdd(col0, b.getInt64(1));
+                atomic_add_mat(b.CreateAdd(row0_off, col0), c0);
+                atomic_add_mat(b.CreateAdd(row0_off, col1), c1);
+                atomic_add_mat(b.CreateAdd(row1_off, col0), c2);
+                atomic_add_mat(b.CreateAdd(row1_off, col1), c3);
+                auto kt_next = b.CreateAdd(kt_phi, b.getInt32(1));
+                kt_phi->addIncoming(kt_next, b.GetInsertBlock());
+                attach_no_unroll(b.CreateCondBr(b.CreateICmpULT(kt_next, b.getInt32(static_cast<uint32_t>(k_tiles))), kt_hdr, mt_latch));
+
+                b.SetInsertPoint(mt_latch);
+                auto mt_next = b.CreateAdd(mt_phi, b.getInt32(1));
+                mt_phi->addIncoming(mt_next, b.GetInsertBlock());
+                attach_no_unroll(b.CreateCondBr(b.CreateICmpULT(mt_next, b.getInt32(static_cast<uint32_t>(m_tiles))), mt_hdr, op_done));
+                b.SetInsertPoint(op_done);
+                return;
+            }
+
+            // General warp-reduced fallback for non-multiple dimensions or FP32 vectors
+            llvm::SmallVector<llvm::Value *> v1_f(M);
+            llvm::SmallVector<llvm::Value *> v2_f(K);
+            for (size_t m = 0u; m < M; ++m) {
+                auto v = b.CreateExtractValue(v1_val, static_cast<unsigned>(m));
+                v1_f[m] = v1_elem->is_float32() ? v : b.CreateFPExt(v, f32_ty);
+            }
+            for (size_t k = 0u; k < K; ++k) {
+                auto v = b.CreateExtractValue(v2_val, static_cast<unsigned>(k));
+                v2_f[k] = v2_elem->is_float32() ? v : b.CreateFPExt(v, f32_ty);
+            }
+            auto is_lane0 = b.CreateICmpEQ(lane, b.getInt32(0));
+            llvm::SmallVector<llvm::Value *> sums(M * K);
+            for (size_t m = 0u; m < M; ++m) {
+                for (size_t k = 0u; k < K; ++k) {
+                    llvm::Value *acc = b.CreateFMul(v1_f[m], v2_f[k]);
+                    for (uint32_t mask : {16u, 8u, 4u, 2u, 1u}) {
+                        auto other_i = emit_ptx_shfl_bfly_b32(b, b.CreateBitCast(acc, i32_ty), mask);
+                        acc = b.CreateFAdd(acc, b.CreateBitCast(other_i, f32_ty));
+                    }
+                    sums[m * K + k] = acc;
+                }
+            }
+            auto cur_fn = b.GetInsertBlock()->getParent();
+            auto then_bb = llvm::BasicBlock::Create(_llvm_context, "coop_op_lane0", cur_fn);
+            auto merge_bb = llvm::BasicBlock::Create(_llvm_context, "coop_op_done", cur_fn);
+            b.CreateCondBr(is_lane0, then_bb, merge_bb);
+            b.SetInsertPoint(then_bb);
+            for (size_t m = 0u; m < M; ++m) {
+                for (size_t k = 0u; k < K; ++k) {
+                    atomic_add_mat(b.getInt64(m * K + k), sums[m * K + k]);
+                }
+            }
+            b.CreateBr(merge_bb);
+            b.SetInsertPoint(merge_bb);
+            return;
+        }
     }
     LUISA_NOT_IMPLEMENTED();
 }

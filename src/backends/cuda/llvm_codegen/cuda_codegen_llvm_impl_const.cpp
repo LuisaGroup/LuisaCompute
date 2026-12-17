@@ -79,6 +79,7 @@ llvm::Value *CUDACodegenLLVMImpl::_get_llvm_literal(IB &b, const Type *type, con
             LUISA_DEBUG_ASSERT(llvm_matrix->getType() == _get_llvm_type(type)->reg_type);
             return llvm_matrix;
         }
+        case Type::Tag::COOPERATIVE_VECTOR: [[fallthrough]];
         case Type::Tag::ARRAY: {
             auto elem_type = type->element();
             // for i8/i16/i32/i64/f16/f32/f64, we can use ConstantDataArray for fast creation

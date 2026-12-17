@@ -488,7 +488,7 @@ normalize_function_definition(const xir::Function *function) noexcept {
                                            i, type->description(),
                                            dxil_type_rejection_reason(type));
                 } else if (type->is_vector() || type->is_matrix() ||
-                           type->is_array() || type->is_structure()) {
+                           type->is_array() || type->is_cooperative_vector() || type->is_structure()) {
                     // DXIL validator forbids vector and aggregate parameters on
                     // internal functions (`Instructions must be of an allowed
                     // type` / `DeclFnFlattenParam`): a vector/matrix/array/struct
@@ -512,7 +512,7 @@ normalize_function_definition(const xir::Function *function) noexcept {
                     "the callable returns type '{}', which has no DXIL register representation: {}",
                     ret_type->description(), dxil_type_rejection_reason(ret_type));
             } else if (ret_type->is_vector() || ret_type->is_matrix() ||
-                       ret_type->is_array() || ret_type->is_structure()) {
+                       ret_type->is_array() || ret_type->is_cooperative_vector() || ret_type->is_structure()) {
                 // DXIL forbids vector and aggregate return types on internal
                 // functions; inline the call into its caller so the value stays
                 // local and can be scalarized.

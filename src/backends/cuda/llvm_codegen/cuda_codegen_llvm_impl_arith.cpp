@@ -1572,6 +1572,7 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_aggregate(IB &b, const FunctionCont
             return llvm_result;
         }
         case Type::Tag::MATRIX: [[fallthrough]];
+        case Type::Tag::COOPERATIVE_VECTOR: [[fallthrough]];
         case Type::Tag::ARRAY: {
             LUISA_DEBUG_ASSERT(inst->operand_count() == inst->type()->dimension());
             auto llvm_elem_type = llvm_result_type->reg_type->getArrayElementType();

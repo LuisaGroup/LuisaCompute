@@ -1483,7 +1483,7 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
 #endif
         }
         generate_ptx = [this, &kernel, &option, code_format, &texture_sampler_masks,
-                        &cost_report, collect_stats](CUDAShaderMetadata &generated_metadata) {
+                        &kernel_entry_name, &cost_report, collect_stats](CUDAShaderMetadata &generated_metadata) {
             auto xir_module = cuda_device_detail::luisa_cuda_backend_translate_ast_to_xir(
                 kernel, option, collect_stats ? &cost_report : nullptr);
             CUDACodegenLLVMConfig config{

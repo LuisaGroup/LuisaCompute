@@ -443,7 +443,7 @@ index_value = to_gep_index(_builder, index_value, step.index_value->type(),
                     // the whole device. The check runs on the *element* index, before
                     // it is scaled to whole 32-bit words.
                     if (is_debug_oob_check_enabled(_option) &&
-                        step.level != nullptr && step.level->is_array()) {
+                        step.level != nullptr && (step.level->is_array() || step.level->is_cooperative_vector())) {
                         emit_oob_guard(
                             index_value,
                             _builder.make_int_constant(32u, step.level->dimension()),
@@ -490,6 +490,13 @@ index_value = to_gep_index(_builder, index_value, step.index_value->type(),
                 case xir::ResourceReadOp::BINDLESS_TEXTURE2D_READ_LEVEL:
                 case xir::ResourceReadOp::BINDLESS_TEXTURE3D_READ_LEVEL:
                     return emit_bindless_read(instruction);
+                case xir::ResourceReadOp::COOPERATIVE_MUL_ADD:
+                case xir::ResourceReadOp::COOPERATIVE_MUL:
+                case xir::ResourceReadOp::COOPERATIVE_VECTOR_LOAD:
+                case xir::ResourceReadOp::COOPERATIVE_VECTOR_SPLAT:
+                case xir::ResourceReadOp::COOPERATIVE_VECTOR_CAST:
+                case xir::ResourceReadOp::COOPERATIVE_VECTOR_WORKGROUP_LOAD:
+                    return emit_cooperative_read(instruction);
                 default: return emit_buffer_read(instruction);
             }
         }
@@ -512,6 +519,12 @@ case xir::ResourceWriteOp::INDIRECT_DISPATCH_SET_COUNT:
           case xir::ResourceWriteOp::RAY_TRACING_SET_INSTANCE_OPACITY:
           case xir::ResourceWriteOp::RAY_TRACING_SET_INSTANCE_USER_ID:
               emit_accel_write(instruction);
+              return {};
+          case xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE:
+          case xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE:
+          case xir::ResourceWriteOp::COOPERATIVE_VECTOR_STORE:
+          case xir::ResourceWriteOp::COOPERATIVE_VECTOR_WORKGROUP_STORE:
+              emit_cooperative_write(instruction);
               return {};
           default:
               emit_buffer_write(instruction);
@@ -683,7 +696,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_arithmetic(
     auto *type = arith->type();
     auto *element = dxil_scalar_element(type);
     if (element == nullptr || !is_dxil_value_type(type) || type->is_matrix() ||
-        type->is_array() || type->is_structure()) {
+        type->is_array() || type->is_cooperative_vector() || type->is_structure()) {
         add_error_at(instruction,
                      luisa::format("arithmetic result type '{}' is not representable: {}",
                                    type == nullptr ? "<null>" : type->description(),
@@ -1257,7 +1270,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_aggregate_op(
                                                    values.data(), values.size()});
         }
         // Matrix / array / structure: ordered insertion into an undef aggregate.
-        auto count = type->is_matrix() || type->is_array() ?
+        auto count = type->is_matrix() || type->is_array() || type->is_cooperative_vector() ?
                          type->dimension() :
                          static_cast<uint32_t>(type->members().size());
         if (arith->operand_count() != count) {
@@ -1462,7 +1475,7 @@ index_value = to_gep_index(_builder, index_value, step.index_value->type(),
           // checked before it is used (the vector-lane case is a register selection and
           // needs no guard).
           if (is_debug_oob_check_enabled(_option) &&
-              step.level != nullptr && step.level->is_array()) {
+              step.level != nullptr && (step.level->is_array() || step.level->is_cooperative_vector())) {
               emit_oob_guard(index_value,
                              _builder.make_int_constant(32u, step.level->dimension()),
                              kDxOobKindPrivateArray);
@@ -2076,7 +2089,8 @@ luisa::dxil::ValueId DxilCodegenContext::emit_cast(
         return {};
     }
     if (source_type->is_matrix() || target_type->is_matrix() ||
-        source_type->is_array() || target_type->is_array() ||
+        source_type->is_array() || source_type->is_cooperative_vector() ||
+        target_type->is_array() || target_type->is_cooperative_vector() ||
         source_type->is_structure() || target_type->is_structure()) {
         add_error_at(instruction,
                      luisa::format("STATIC_CAST between aggregate types ('{}' -> '{}') "

@@ -247,6 +247,7 @@ spv::Id SpirvCodegenEntry::_convert_type(const Type *type, Usage usage) noexcept
                                     spv::MemoryModel::Vulkan);
             _builder.addExtension(spv::E_SPV_KHR_vulkan_memory_model);
             _builder.addCapability(spv::Capability::VulkanMemoryModel);
+            _builder.addCapability(spv::Capability::VulkanMemoryModelDeviceScope);
             _builder.addExtension(spv::E_SPV_NV_cooperative_vector);
             _builder.addCapability(spv::Capability::CooperativeVectorNV);
             auto component = _convert_type(type->element(), usage);
