@@ -10,6 +10,7 @@
 #include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/instructions/loop.h>
 #include <luisa/xir/instructions/phi.h>
+#include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/verifier.h>
 #include <luisa/core/stl/vector.h>
 
@@ -64,6 +65,33 @@ void collect_leaf_names(const PassPipeline::Stats::Record &record,
     return false;
 }
 
+[[nodiscard]] const PassPipeline::Stats::Record *find_leaf_record(
+    const PassPipeline::Stats::Record &record, luisa::string_view name) {
+    if (record.children.empty()) {
+        return luisa::string_view{record.name} == name ? &record : nullptr;
+    }
+    for (auto &&child : record.children) {
+        if (auto *found = find_leaf_record(child, name)) { return found; }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] const PassPipeline::Stats::Record *find_leaf_record(
+    const PassPipeline::Stats &stats, luisa::string_view name) {
+    for (auto &&record : stats.records) {
+        if (auto *found = find_leaf_record(record, name)) { return found; }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] uint64_t report_value(const PassReport &report,
+                                    luisa::string_view key) {
+    for (auto &&entry : report.entries()) {
+        if (luisa::string_view{entry.key} == key) { return entry.value; }
+    }
+    return 0u;
+}
+
 [[nodiscard]] luisa::unique_ptr<Module> make_representative_plain_cfg_module() {
     auto module = luisa::make_unique<Module>();
     auto *kernel = module->create_kernel();
@@ -110,6 +138,42 @@ void collect_leaf_names(const PassPipeline::Stats::Record &record,
     static_cast<void>(identity);
     static_cast<void>(quotient);
     static_cast<void>(remainder);
+    return module;
+}
+
+[[nodiscard]] luisa::unique_ptr<Module> make_counted_write_loop_module(
+    uint32_t trip_count) {
+    auto module = luisa::make_unique<Module>();
+    auto *kernel = module->create_kernel();
+    auto *def = kernel->definition();
+    auto *buffer = kernel->create_resource_argument(Type::buffer(nullptr));
+    auto *entry = kernel->create_body_block();
+    auto *header = def->create_basic_block();
+    auto *body = def->create_basic_block();
+    auto *exit = def->create_basic_block();
+    auto *zero = module->create_constant_zero(Type::of<uint32_t>());
+    auto *one = module->create_constant_one(Type::of<uint32_t>());
+    uint32_t bound_value = trip_count;
+    auto *bound = module->create_constant(Type::of<uint32_t>(), &bound_value);
+    XIRBuilder builder;
+    builder.set_insertion_point(entry);
+    builder.br(header);
+    builder.set_insertion_point(header);
+    auto *iv = builder.phi(Type::of<uint32_t>());
+    auto *condition = builder.call(Type::of<bool>(),
+                                   ArithmeticOp::BINARY_LESS, {iv, bound});
+    builder.cond_br(condition, body, exit);
+    builder.set_insertion_point(body);
+    // A side-effecting buffer write keeps the loop alive through loop-deletion.
+    static_cast<void>(builder.call(ResourceWriteOp::BYTE_BUFFER_WRITE,
+                                   {buffer, iv, iv}));
+    auto *bump = builder.call(Type::of<uint32_t>(),
+                              ArithmeticOp::BINARY_ADD, {iv, one});
+    builder.br(header);
+    builder.set_insertion_point(exit);
+    builder.return_void();
+    iv->add_incoming(zero, entry);
+    iv->add_incoming(bump, body);
     return module;
 }
 
@@ -561,6 +625,213 @@ int main() {
         expect(has_leaf(downstream_stats, "fuse-consecutive-buffer-reads"));
         expect(!has_leaf(downstream_stats, "loop-rotation"));
         expect(!has_leaf(downstream_stats, "indvar-simplify"));
+    };
+
+    "factory_ssa_optimization_loop_unroll_gating"_test = [] {
+        // Default factory: loop-unroll is enabled on the plain-CFG path
+        // (partial mode only), running inside ssa-finalize after loop-rotation
+        // and loop-simplify/lcssa, immediately before the unconditional cleanup
+        // sequence.
+        Module default_module;
+        auto default_pipeline = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false});
+        auto default_stats = default_pipeline.run(&default_module);
+        expect(default_stats.succeeded());
+        expect(has_leaf(default_stats, "loop-unroll"));
+        auto check_enabled_finalize =
+            [](auto &&self,
+               const PassPipeline::Stats::Record &record) -> void {
+            if (record.name == "ssa-finalize") {
+                auto rotation_index = SIZE_MAX;
+                auto unroll_index = SIZE_MAX;
+                auto sroa_index = SIZE_MAX;
+                for (size_t i = 0u; i < record.children.size(); ++i) {
+                    auto &&name = record.children[i].name;
+                    if (name == "loop-rotation" && rotation_index == SIZE_MAX) {
+                        rotation_index = i;
+                    }
+                    if (name == "loop-unroll" && unroll_index == SIZE_MAX) {
+                        unroll_index = i;
+                    }
+                    if (name == "sroa" && sroa_index == SIZE_MAX) {
+                        sroa_index = i;
+                    }
+                }
+                expect(rotation_index != SIZE_MAX);
+                expect(unroll_index != SIZE_MAX);
+                expect(sroa_index != SIZE_MAX);
+                if (rotation_index != SIZE_MAX && unroll_index != SIZE_MAX &&
+                    sroa_index != SIZE_MAX) {
+                    expect(rotation_index < unroll_index);
+                    expect(unroll_index >= 2u);
+                    if (unroll_index >= 2u) {
+                        expect(record.children[unroll_index - 2u].name == "loop-simplify");
+                        expect(record.children[unroll_index - 1u].name == "lcssa");
+                    }
+                    expect(unroll_index + 1u == sroa_index);
+                    auto cleanup_ok = sroa_index + 5u < record.children.size();
+                    expect(cleanup_ok);
+                    if (cleanup_ok) {
+                        expect(record.children[sroa_index + 0u].name == "sroa");
+                        expect(record.children[sroa_index + 1u].name == "mem2reg");
+                        expect(record.children[sroa_index + 2u].name == "const-fold");
+                        expect(record.children[sroa_index + 3u].name == "inst-combine");
+                        expect(record.children[sroa_index + 4u].name == "sccp");
+                        expect(record.children[sroa_index + 5u].name == "dce");
+                    }
+                }
+            }
+            for (auto &&child : record.children) { self(self, child); }
+        };
+        for (auto &&record : default_stats.records) {
+            check_enabled_finalize(check_enabled_finalize, record);
+        }
+
+        // Opt-out: disabling loop-unroll omits only the unroll leaf while
+        // preserving shared loop canonicalization, the unconditional post-loop
+        // cleanup sequence, and all other default loop passes.
+        Module disabled_module;
+        auto disabled_pipeline = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false, .enable_loop_unroll = false});
+        auto disabled_stats = disabled_pipeline.run(&disabled_module);
+        expect(disabled_stats.succeeded());
+        expect(!has_leaf(disabled_stats, "loop-unroll"));
+        expect(has_leaf(disabled_stats, "loop-simplify"));
+        expect(has_leaf(disabled_stats, "lcssa"));
+        expect(has_leaf(disabled_stats, "sroa"));
+        expect(has_leaf(disabled_stats, "mem2reg"));
+        expect(has_leaf(disabled_stats, "const-fold"));
+        expect(has_leaf(disabled_stats, "inst-combine"));
+        expect(has_leaf(disabled_stats, "sccp"));
+        expect(has_leaf(disabled_stats, "dce"));
+        expect(has_leaf(disabled_stats, "indvar-simplify"));
+        expect(has_leaf(disabled_stats, "loop-idiom"));
+        expect(has_leaf(disabled_stats, "loop-predication"));
+        expect(has_leaf(disabled_stats, "loop-unswitch"));
+        expect(has_leaf(disabled_stats, "loop-nest-opts"));
+        expect(has_leaf(disabled_stats, "loop-rotation"));
+        expect(has_leaf(disabled_stats, "loop-sink"));
+        expect(has_leaf(disabled_stats, "loop-strength-reduce"));
+
+        auto check_disabled_finalize =
+            [](auto &&self,
+               const PassPipeline::Stats::Record &record) -> void {
+            if (record.name == "ssa-finalize") {
+                auto rotation_index = SIZE_MAX;
+                auto sroa_index = SIZE_MAX;
+                for (size_t i = 0u; i < record.children.size(); ++i) {
+                    auto &&name = record.children[i].name;
+                    if (name == "loop-rotation" && rotation_index == SIZE_MAX) {
+                        rotation_index = i;
+                    }
+                    if (name == "sroa" && sroa_index == SIZE_MAX) {
+                        sroa_index = i;
+                    }
+                }
+                expect(rotation_index != SIZE_MAX);
+                expect(sroa_index != SIZE_MAX);
+                if (rotation_index != SIZE_MAX && sroa_index != SIZE_MAX) {
+                    expect(rotation_index < sroa_index);
+                    expect(sroa_index >= 2u);
+                    if (sroa_index >= 2u) {
+                        expect(record.children[sroa_index - 2u].name == "loop-simplify");
+                        expect(record.children[sroa_index - 1u].name == "lcssa");
+                    }
+                    auto cleanup_ok = sroa_index + 5u < record.children.size();
+                    expect(cleanup_ok);
+                    if (cleanup_ok) {
+                        expect(record.children[sroa_index + 0u].name == "sroa");
+                        expect(record.children[sroa_index + 1u].name == "mem2reg");
+                        expect(record.children[sroa_index + 2u].name == "const-fold");
+                        expect(record.children[sroa_index + 3u].name == "inst-combine");
+                        expect(record.children[sroa_index + 4u].name == "sccp");
+                        expect(record.children[sroa_index + 5u].name == "dce");
+                    }
+                }
+            }
+            for (auto &&child : record.children) { self(self, child); }
+        };
+        for (auto &&record : disabled_stats.records) {
+            check_disabled_finalize(check_disabled_finalize, record);
+        }
+
+        // Custom loop_unroll_options are forwarded to the pass: the default
+        // options only enable partial unrolling, so a small counted loop is
+        // partially unrolled; explicitly enabling full unroll fully unrolls it,
+        // while disabling every mode via loop_unroll_options leaves it
+        // untouched.
+        auto counted_module = make_counted_write_loop_module(4u);
+        expect(xir_verify_module(counted_module.get()).succeeded());
+        auto counted_pipeline = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false});
+        auto counted_stats = counted_pipeline.run(counted_module.get());
+        expect(counted_stats.succeeded());
+        auto *unroll_record = find_leaf_record(counted_stats, "loop-unroll");
+        expect(unroll_record != nullptr);
+        if (unroll_record != nullptr) {
+            expect(unroll_record->changed);
+            expect(report_value(unroll_record->report,
+                                "fully_unrolled_loop_count") == 0u);
+            expect(report_value(unroll_record->report,
+                                "partially_unrolled_loop_count") >= 1u);
+        }
+        expect(xir_verify_module(counted_module.get()).succeeded());
+
+        auto full_module = make_counted_write_loop_module(4u);
+        expect(xir_verify_module(full_module.get()).succeeded());
+        LoopUnrollOptions full_options;
+        full_options.enable_full_unroll = true;
+        auto full_pipeline = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false,
+             .enable_loop_unroll = true,
+             .loop_unroll_options = full_options});
+        auto full_stats = full_pipeline.run(full_module.get());
+        expect(full_stats.succeeded());
+        auto *full_record = find_leaf_record(full_stats, "loop-unroll");
+        expect(full_record != nullptr);
+        if (full_record != nullptr) {
+            expect(full_record->changed);
+            expect(report_value(full_record->report,
+                                "fully_unrolled_loop_count") >= 1u);
+        }
+        expect(xir_verify_module(full_module.get()).succeeded());
+
+        auto gated_module = make_counted_write_loop_module(4u);
+        expect(xir_verify_module(gated_module.get()).succeeded());
+        LoopUnrollOptions gated_options;
+        gated_options.enable_full_unroll = false;
+        gated_options.enable_partial_unroll = false;
+        gated_options.enable_peeling = false;
+        auto gated_pipeline = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false,
+             .enable_loop_unroll = true,
+             .loop_unroll_options = gated_options});
+        auto gated_stats = gated_pipeline.run(gated_module.get());
+        expect(gated_stats.succeeded());
+        auto *gated_record = find_leaf_record(gated_stats, "loop-unroll");
+        expect(gated_record != nullptr);
+        if (gated_record != nullptr) {
+            expect(!gated_record->changed);
+            expect(report_value(gated_record->report,
+                                "fully_unrolled_loop_count") == 0u);
+            expect(report_value(gated_record->report,
+                                "partially_unrolled_loop_count") == 0u);
+            expect(report_value(gated_record->report,
+                                "peeled_loop_count") == 0u);
+            expect(report_value(gated_record->report,
+                                "runtime_unrolled_loop_count") == 0u);
+        }
+        expect(xir_verify_module(gated_module.get()).succeeded());
+
+        // Downstream-LLVM targets ignore enable_loop_unroll.
+        Module downstream_module;
+        auto downstream_pipeline = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false,
+             .enable_loop_unroll = true,
+             .target_has_downstream_llvm_opt = true});
+        auto downstream_stats = downstream_pipeline.run(&downstream_module);
+        expect(downstream_stats.succeeded());
+        expect(!has_leaf(downstream_stats, "loop-unroll"));
     };
 
     "factory_pipelines_converge_and_are_idempotent"_test = [] {

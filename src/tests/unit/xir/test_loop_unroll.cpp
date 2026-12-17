@@ -388,7 +388,9 @@ int main(int argc, char *argv[]) {
         expect_valid(m);
         expect(count_loops(loop.kernel) == 1u);
 
-        auto info = loop_unroll_pass_run_on_function(loop.kernel);
+        LoopUnrollOptions options;
+        options.enable_full_unroll = true;
+        auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
         expect(info.changed());
         expect(info.fully_unrolled_loop_count == 1u);
         expect(info.partially_unrolled_loop_count == 0u);
@@ -426,7 +428,9 @@ int main(int argc, char *argv[]) {
         expect_valid(m);
         expect(count_loops(loop.kernel) == 1u);
 
-        auto info = loop_unroll_pass_run_on_function(loop.kernel);
+        LoopUnrollOptions options;
+        options.enable_full_unroll = true;
+        auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
         expect(info.changed());
         expect(info.fully_unrolled_loop_count == 1u);
         expect_valid(m);
@@ -474,7 +478,9 @@ int main(int argc, char *argv[]) {
         expect_valid(m2);
         expect(count_loops(kernel) == 1u);
 
-        auto info = loop_unroll_pass_run_on_function(kernel);
+        LoopUnrollOptions options;
+        options.enable_full_unroll = true;
+        auto info = loop_unroll_pass_run_on_function(kernel, options);
         expect(info.changed());
         expect(info.fully_unrolled_loop_count == 1u);
         expect_valid(m2);
@@ -511,7 +517,9 @@ int main(int argc, char *argv[]) {
         expect_valid(m);
         expect(count_loops(kernel) == 1u);
 
-        auto info = loop_unroll_pass_run_on_function(kernel);
+        LoopUnrollOptions options;
+        options.enable_full_unroll = true;
+        auto info = loop_unroll_pass_run_on_function(kernel, options);
         expect(info.changed());
         expect(info.fully_unrolled_loop_count == 1u);
         expect_valid(m);
@@ -592,6 +600,131 @@ int main(int argc, char *argv[]) {
         if (loop.exit_phi->incoming_count() == 1u) {
             expect(loop.exit_phi->incoming(0u).block != loop.latch);
         }
+    };
+
+    "loop_unroll_full_mode_gate_refuses_full_but_keeps_partial"_test = [] {
+        // Default options enable partial unrolling only.
+        {
+            LoopUnrollOptions defaults;
+            expect(!defaults.enable_full_unroll);
+            expect(defaults.enable_partial_unroll);
+        }
+        // Full unroll disabled by default: the 4-trip loop falls through to
+        // partial unroll.
+        {
+            Module m;
+            auto loop = make_sum_loop(m, 4u);
+            expect_valid(m);
+            auto info = loop_unroll_pass_run_on_function(loop.kernel);
+            expect(info.changed());
+            expect(info.fully_unrolled_loop_count == 0u);
+            expect(info.partially_unrolled_loop_count == 1u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u)
+                << "full unroll gate must fall through to partial unroll";
+            expect(count_reads_everywhere(loop.kernel) == 4u);
+        }
+        // Full and partial unroll disabled: the 4-trip loop is untouched.
+        {
+            Module m;
+            auto loop = make_sum_loop(m, 4u);
+            expect_valid(m);
+            LoopUnrollOptions options;
+            options.enable_full_unroll = false;
+            options.enable_partial_unroll = false;
+            options.enable_peeling = false;
+            auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
+            expect(!info.changed());
+            expect(info.fully_unrolled_loop_count == 0u);
+            expect(info.partially_unrolled_loop_count == 0u);
+            expect(info.peeled_loop_count == 0u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u);
+        }
+        // Peeling remains independent of the full-unroll gate.
+        {
+            Module m;
+            auto loop = make_symbolic_loop(m, true, false, false);
+            expect_valid(m);
+            LoopUnrollOptions options;
+            options.enable_full_unroll = false;
+            options.enable_partial_unroll = false;
+            options.enable_peeling = true;
+            auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
+            expect(info.changed());
+            expect(info.fully_unrolled_loop_count == 0u);
+            expect(info.partially_unrolled_loop_count == 0u);
+            expect(info.peeled_loop_count == 1u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u);
+        }
+    };
+
+    "loop_unroll_partial_mode_gate_refuses_partial"_test = [] {
+        // Default limits make a 16-trip loop a partial-unroll candidate only.
+        {
+            Module m;
+            auto loop = make_sum_loop(m, 16u);
+            expect_valid(m);
+            LoopUnrollOptions options;
+            options.full_unroll_max_trip_count = 4u;
+            options.partial_unroll_factor = 4u;
+            options.enable_partial_unroll = false;
+            auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
+            expect(!info.changed());
+            expect(info.fully_unrolled_loop_count == 0u);
+            expect(info.partially_unrolled_loop_count == 0u);
+            expect(info.peeled_loop_count == 0u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u)
+                << "partial unroll gate must keep the loop";
+            expect(count_reads_everywhere(loop.kernel) == 1u);
+        }
+        // Sanity: enabling partial unroll with the same limits still works.
+        {
+            Module m;
+            auto loop = make_sum_loop(m, 16u);
+            expect_valid(m);
+            LoopUnrollOptions options;
+            options.full_unroll_max_trip_count = 4u;
+            options.partial_unroll_factor = 4u;
+            auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
+            expect(info.changed());
+            expect(info.fully_unrolled_loop_count == 0u);
+            expect(info.partially_unrolled_loop_count == 1u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u);
+        }
+        // The partial-unroll gate keeps peeling enabled on a peelable loop.
+        {
+            Module m;
+            auto loop = make_symbolic_loop(m, true, false, false);
+            expect_valid(m);
+            LoopUnrollOptions options;
+            options.enable_partial_unroll = false;
+            auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
+            expect(info.changed());
+            expect(info.partially_unrolled_loop_count == 0u);
+            expect(info.peeled_loop_count == 1u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u);
+        }
+    };
+
+    "loop_unroll_partial_is_idempotent"_test = [] {
+        Module m;
+        auto loop = make_sum_loop(m, 16u);
+        expect_valid(m);
+        LoopUnrollOptions options;
+        options.full_unroll_max_trip_count = 4u;
+        options.partial_unroll_factor = 4u;
+        auto first = loop_unroll_pass_run_on_function(loop.kernel, options);
+        expect(first.partially_unrolled_loop_count == 1u);
+        expect_valid(m);
+        auto second = loop_unroll_pass_run_on_function(loop.kernel, options);
+        expect(!second.changed())
+            << "partially unrolled loop stride must not be re-unrolled";
+        expect_valid(m);
     };
 
     "loop_unroll_runtime_signed_symbolic"_test = [] {
@@ -751,13 +884,14 @@ int main(int argc, char *argv[]) {
         expect_valid(m);
 
         // Default cap (24 live 32-bit registers) refuses the 25 live-in args.
-        auto refused = loop_unroll_pass_run_on_function(kernel);
+        LoopUnrollOptions relaxed;
+        relaxed.enable_full_unroll = true;
+        auto refused = loop_unroll_pass_run_on_function(kernel, relaxed);
         expect(!refused.changed());
         expect_valid(m);
         expect(count_loops(kernel) == 1u);
 
         // Raising the cap allows full unrolling.
-        LoopUnrollOptions relaxed;
         relaxed.max_live_in_32b_regs = 64u;
         auto allowed = loop_unroll_pass_run_on_function(kernel, relaxed);
         expect(allowed.changed());
@@ -801,6 +935,7 @@ int main(int argc, char *argv[]) {
         expect_valid(m);
 
         LoopUnrollOptions options;
+        options.enable_full_unroll = true;
         options.full_unroll_max_insts = 64u;
         options.full_unroll_max_trip_count = 16u;
         options.partial_unroll_max_body_insts = 0u;
@@ -827,7 +962,9 @@ int main(int argc, char *argv[]) {
         expect_valid(m);
         expect(count_loops(loop.kernel) == 1u);
 
-        auto info = loop_unroll_pass_run_on_function(loop.kernel);
+        LoopUnrollOptions options;
+        options.enable_full_unroll = true;
+        auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
         expect(info.changed());
         expect(info.fully_unrolled_loop_count == 1u);
         expect_valid(m);

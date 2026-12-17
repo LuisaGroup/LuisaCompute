@@ -225,6 +225,11 @@ struct LoopPlan {
     size_t body_inst_count{0u};
     uint32_t live_in_32b_regs{0u};
     bool has_convergent_ops{false};
+    // True when the matched SCEV induction stride is the unit constant (or
+    // unknown). Partial unrolling multiplies the stride by the unroll factor,
+    // so refusing non-unit strides keeps partial unrolling a one-shot
+    // transform across repeated pipeline runs.
+    bool induction_stride_is_unit{true};
     SCEVTripCount trip;
 };
 
@@ -687,6 +692,22 @@ void build_constant_overrides(
         return false;
     }
     candidate.trip = scev.get_trip_count(header);
+    if (candidate.trip.induction_phi != nullptr) {
+        if (auto *induction = scev.get(candidate.trip.induction_phi);
+            induction != nullptr &&
+            induction->kind() == SCEV::Kind::ADD_REC) {
+            auto *stride = static_cast<const SCEVAddRec *>(induction)->stride();
+            if (stride != nullptr &&
+                stride->kind() == SCEV::Kind::CONSTANT) {
+                auto *constant =
+                    static_cast<const SCEVConstant *>(stride)->constant();
+                uint64_t stride_bits = 0u;
+                if (decode_constant_bits(constant, stride_bits)) {
+                    candidate.induction_stride_is_unit = stride_bits == 1u;
+                }
+            }
+        }
+    }
     plan = std::move(candidate);
     return true;
 }
@@ -2056,13 +2077,15 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
                                     plan.body_inst_count;
             }
         }
-        if (full_fits) {
+        if (options.enable_full_unroll && full_fits) {
             unroll_full(def, plan, T, info);
             return true;
         }
 
         // Partial unroll with a constant remainder peeled before the loop.
-        if (plan.body_inst_count <= options.partial_unroll_max_body_insts &&
+        if (options.enable_partial_unroll &&
+              plan.induction_stride_is_unit &&
+              plan.body_inst_count <= options.partial_unroll_max_body_insts &&
             options.partial_unroll_factor >= 2u) {
             uint32_t factor = 0u;
             auto try_factor = [&](uint32_t candidate) noexcept {

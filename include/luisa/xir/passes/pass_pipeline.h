@@ -6,6 +6,7 @@
 #include <luisa/xir/module.h>
 #include <luisa/xir/passes/target_transform_info.h>
 #include <luisa/xir/passes/wave_atomic_optimizer.h>
+#include <luisa/xir/passes/loop_unroll.h>
 
 namespace luisa::compute::xir {
 
@@ -133,6 +134,7 @@ struct OptimizationPipelineOptions {
     bool enable_loop_unroll_and_jam{false};
     bool enable_loop_distribute{false};
     bool enable_loop_unroll{true};
+    LoopUnrollOptions loop_unroll_options{};
     bool enable_loop_strength_reduce{true};
     bool enable_speculative_execution{true};
     bool enable_if_conversion{true};

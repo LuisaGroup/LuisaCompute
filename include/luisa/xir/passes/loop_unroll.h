@@ -44,6 +44,9 @@ struct LoopUnrollOptions {
     uint32_t partial_unroll_factor{4u};
     uint32_t partial_unroll_max_body_insts{32u};
     uint32_t max_live_in_32b_regs{24u};
+    // Default to partial unrolling only; full unrolling is opt-in.
+    bool enable_full_unroll{false};
+    bool enable_partial_unroll{true};
     bool enable_runtime_unroll{false};
     bool enable_peeling{true};
     bool honor_user_unroll_hints{true};

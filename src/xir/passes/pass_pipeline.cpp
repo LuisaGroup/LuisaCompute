@@ -580,9 +580,9 @@ void add_lcssa(PassPipeline &p) noexcept {
     });
 }
 
-void add_loop_unroll(PassPipeline &p) noexcept {
-    p.add("loop-unroll", [](Module *m, PassReport &r) {
-        auto i = loop_unroll_pass_run_on_module(m, {}, &r);
+void add_loop_unroll(PassPipeline &p, LoopUnrollOptions options = {}) noexcept {
+    p.add("loop-unroll", [options](Module *m, PassReport &r) {
+        auto i = loop_unroll_pass_run_on_module(m, options, &r);
         return i.changed();
     });
 }
@@ -986,19 +986,25 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
             add_licm(tail);
             add_const_fold(tail);
         }
-        if (options.enable_loop_unroll) {
-            // Intermediate loop passes above may have broken loop-simplify or
-            // LCSSA form; unrolling requires both before cloning/rotation.
+        // Intermediate loop passes above may have broken loop-simplify or
+        // LCSSA form; unrolling, loop vectorization, and LSR all require both.
+        if (options.enable_loop_unroll ||
+            options.enable_loop_vectorization ||
+            options.enable_loop_strength_reduce) {
             add_loop_simplify(tail);
             add_lcssa(tail);
-            add_loop_unroll(tail);
-            add_sroa(tail);
-            add_mem2reg(tail);
-            add_const_fold(tail);
-            add_inst_combine(tail, inst_combine_opts);
-            add_sccp(tail);
-            add_dce(tail);
         }
+        if (options.enable_loop_unroll) {
+            add_loop_unroll(tail, options.loop_unroll_options);
+        }
+        // Loop rewrites may leave allocas and stale SSA/constant chains behind;
+        // this cleanup runs unconditionally on the plain-CFG GPU path.
+        add_sroa(tail);
+        add_mem2reg(tail);
+        add_const_fold(tail);
+        add_inst_combine(tail, inst_combine_opts);
+        add_sccp(tail);
+        add_dce(tail);
         if (options.enable_loop_vectorization) {
             // Loop unrolling (or earlier CFG-changing loop passes) can leave
             // loops without canonical preheaders/LCSSA exits.
