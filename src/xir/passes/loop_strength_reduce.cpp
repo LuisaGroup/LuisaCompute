@@ -1047,12 +1047,10 @@ struct BlockRewritePlan {
 
 }// namespace loop_strength_reduce_detail
 
-using namespace loop_strength_reduce_detail;
-
 LoopStrengthReduceInfo loop_strength_reduce_pass_run_on_function(
     Function *function, LoopStrengthReduceOptions options) noexcept {
     if (function == nullptr) { return {}; }
-    return run_on_definition(function->definition(), options);
+    return loop_strength_reduce_detail::run_on_definition(function->definition(), options);
 }
 
 LoopStrengthReduceInfo loop_strength_reduce_pass_run_on_module(

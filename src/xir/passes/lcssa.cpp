@@ -327,11 +327,9 @@ void process_instruction(
 
 }// namespace lcssa_detail
 
-using namespace lcssa_detail;
-
 LCSSAInfo lcssa_pass_run_on_function(Function *function) noexcept {
     if (function == nullptr) { return {}; }
-    return run_on_definition(function->definition());
+    return lcssa_detail::run_on_definition(function->definition());
 }
 
 LCSSAInfo lcssa_pass_run_on_module(Module *module, PassReport *report) noexcept {
@@ -374,8 +372,8 @@ bool is_function_in_lcssa_form(FunctionDefinition *def) noexcept {
                     BasicBlock *use_block = nullptr;
                     if (user_inst->isa<PhiInst>()) {
                         size_t index = 0u;
-                        if (!find_phi_use_block(static_cast<PhiInst *>(user_inst),
-                                                use, index, use_block)) {
+                        if (!lcssa_detail::find_phi_use_block(static_cast<PhiInst *>(user_inst),
+                                                              use, index, use_block)) {
                             continue;
                         }
                     } else {

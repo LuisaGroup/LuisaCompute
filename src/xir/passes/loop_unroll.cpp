@@ -2184,12 +2184,10 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
 
 }// namespace loop_unroll_detail
 
-using namespace loop_unroll_detail;
-
 LoopUnrollInfo loop_unroll_pass_run_on_function(
     Function *function, LoopUnrollOptions options) noexcept {
     if (function == nullptr) { return {}; }
-    return run_on_definition(function->definition(), options);
+    return loop_unroll_detail::run_on_definition(function->definition(), options);
 }
 
 LoopUnrollInfo loop_unroll_pass_run_on_module(

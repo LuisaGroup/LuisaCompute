@@ -389,11 +389,9 @@ void split_block_phis(BasicBlock *target_block,
 
 }// namespace loop_simplify_detail
 
-using namespace loop_simplify_detail;
-
 LoopSimplifyInfo loop_simplify_pass_run_on_function(Function *function) noexcept {
     if (function == nullptr) { return {}; }
-    return run_on_definition(function->definition());
+    return loop_simplify_detail::run_on_definition(function->definition());
 }
 
 LoopSimplifyInfo loop_simplify_pass_run_on_module(Module *module, PassReport *report) noexcept {
