@@ -290,11 +290,497 @@ struct PreparedLoop {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Register-pressure-budgeted candidate filtering
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] bool is_expensive_hoist_arithmetic_op(ArithmeticOp op) noexcept {
+    switch (op) {
+        case ArithmeticOp::BINARY_DIV:
+        case ArithmeticOp::BINARY_MOD:
+        case ArithmeticOp::SIN:
+        case ArithmeticOp::COS:
+        case ArithmeticOp::TAN:
+        case ArithmeticOp::ASIN:
+        case ArithmeticOp::ACOS:
+        case ArithmeticOp::ATAN:
+        case ArithmeticOp::ATAN2:
+        case ArithmeticOp::SINH:
+        case ArithmeticOp::COSH:
+        case ArithmeticOp::TANH:
+        case ArithmeticOp::ASINH:
+        case ArithmeticOp::ACOSH:
+        case ArithmeticOp::ATANH:
+        case ArithmeticOp::EXP:
+        case ArithmeticOp::EXP2:
+        case ArithmeticOp::EXP10:
+        case ArithmeticOp::LOG:
+        case ArithmeticOp::LOG2:
+        case ArithmeticOp::LOG10:
+        case ArithmeticOp::POW:
+        case ArithmeticOp::POW_INT:
+        case ArithmeticOp::SQRT:
+        case ArithmeticOp::RSQRT:
+        case ArithmeticOp::ERF:
+        case ArithmeticOp::ERFC:
+        case ArithmeticOp::EXPM1:
+        case ArithmeticOp::LDEXP: return true;
+        default: return false;
+    }
+}
+
+[[nodiscard]] bool is_expensive_hoist_op(Instruction *inst) noexcept {
+    if (inst == nullptr) { return false; }
+    switch (inst->derived_instruction_tag()) {
+        case DerivedInstructionTag::LOAD:
+        case DerivedInstructionTag::RESOURCE_READ:
+        case DerivedInstructionTag::CALL: return true;
+        case DerivedInstructionTag::ARITHMETIC:
+            return is_expensive_hoist_arithmetic_op(
+                static_cast<ArithmeticInst *>(inst)->op());
+        default: return false;
+    }
+}
+
+[[nodiscard]] bool is_trivial_remat_op(Instruction *inst) noexcept {
+    if (inst == nullptr) { return false; }
+    if (inst->isa<GEPInst>()) { return true; }
+    if (inst->isa<CastInst>()) {
+        auto op = static_cast<CastInst *>(inst)->op();
+        return op == CastOp::STATIC_CAST || op == CastOp::BITWISE_CAST;
+    }
+    if (!inst->isa<ArithmeticInst>()) { return false; }
+    auto *arith = static_cast<ArithmeticInst *>(inst);
+    auto op = arith->op();
+    switch (op) {
+        case ArithmeticOp::UNARY_MINUS:
+        case ArithmeticOp::UNARY_BIT_NOT: return true;
+        case ArithmeticOp::BINARY_ADD:
+        case ArithmeticOp::BINARY_SUB:
+        case ArithmeticOp::BINARY_BIT_AND:
+        case ArithmeticOp::BINARY_BIT_OR:
+        case ArithmeticOp::BINARY_BIT_XOR:
+        case ArithmeticOp::BINARY_SHIFT_LEFT:
+        case ArithmeticOp::BINARY_SHIFT_RIGHT: break;
+        default: return false;
+    }
+    for (size_t i = 0u; i < arith->operand_count(); ++i) {
+        auto *operand = arith->operand(i);
+        if (operand != nullptr && operand->isa<Constant>()) { return true; }
+    }
+    return false;
+}
+
+// Estimated 32-bit register footprint of a live-in value. Never queries
+// `Type::size()` on backend-specific types; dynamic GEPs occupy one address
+// register while constant-index GEPs fold into addressing mode.
+[[nodiscard]] uint32_t value_reg_units_32b(const Value *value) noexcept {
+    if (value == nullptr) { return 0u; }
+    switch (value->derived_value_tag()) {
+        case DerivedValueTag::CONSTANT:
+        case DerivedValueTag::UNDEFINED:
+        case DerivedValueTag::BASIC_BLOCK:
+        case DerivedValueTag::FUNCTION: return 0u;
+        case DerivedValueTag::INSTRUCTION:
+        case DerivedValueTag::ARGUMENT:
+        case DerivedValueTag::SPECIAL_REGISTER: break;
+    }
+    auto *type = value->type();
+    if (type == nullptr || type->is_resource() || type->is_custom() ||
+        type->is_cooperative_vector_ref() ||
+        type->is_cooperative_matrix_ref()) {
+        return 0u;
+    }
+    if (value->isa<GEPInst>()) {
+        auto *gep = static_cast<const GEPInst *>(value);
+        for (size_t i = 0u; i < gep->index_count(); ++i) {
+            auto *index = gep->index(i);
+            if (index != nullptr && !index->isa<Constant>()) { return 1u; }
+        }
+        return 0u;
+    }
+    auto bytes = type->size();
+    if (bytes == 0u) { return 0u; }
+    auto units = static_cast<uint32_t>((bytes + 3u) / 4u);
+    return units == 0u ? 1u : units;
+}
+
+struct LiveInRegState {
+    detail::DensePointerSet<const Value *> live_in;
+    detail::DensePointerMap<const Value *, int64_t> remaining_uses;
+    detail::DensePointerMap<const Value *, uint32_t> units;
+    int64_t live_in_regs{0};
+    int64_t net_growth{0};
+
+    void add_live_in(const Value *value, int64_t use_count) noexcept {
+        if (value == nullptr || use_count <= 0) { return; }
+        auto unit_iter = units.find(value);
+        uint32_t reg_units = 0u;
+        if (unit_iter != units.end()) {
+            reg_units = unit_iter->second;
+        } else {
+            reg_units = value_reg_units_32b(value);
+            if (reg_units == 0u) { return; }
+            units.emplace(value, reg_units);
+        }
+        if (live_in.emplace(value).second) {
+            live_in_regs += static_cast<int64_t>(reg_units);
+        }
+        auto rem_iter = remaining_uses.find(value);
+        if (rem_iter == remaining_uses.end()) {
+            remaining_uses.emplace(value, use_count);
+        } else {
+            rem_iter->second = use_count;
+        }
+    }
+
+    void add_use(const Value *value) noexcept {
+        if (value == nullptr) { return; }
+        if (live_in.contains(value)) {
+            auto rem_iter = remaining_uses.find(value);
+            if (rem_iter != remaining_uses.end()) {
+                rem_iter->second += 1;
+            } else {
+                remaining_uses.emplace(value, 1);
+            }
+            return;
+        }
+        add_live_in(value, 1);
+    }
+
+    void remove_live_in(const Value *value) noexcept {
+        if (value == nullptr) { return; }
+        if (live_in.erase(value) != 0u) {
+            auto unit_iter = units.find(value);
+            if (unit_iter != units.end()) {
+                live_in_regs -= static_cast<int64_t>(unit_iter->second);
+            }
+        }
+        remaining_uses.erase(value);
+    }
+};
+
+void filter_candidates_by_register_pressure(
+    luisa::vector<Instruction *> &candidates,
+    const luisa::vector<BasicBlock *> &ordered_loop_blocks,
+    const UniformityAnalysis *uniformity,
+    const LICMOptions &options) noexcept {
+    if (candidates.empty()) { return; }
+    if (options.max_cheap_hoist_live_in_32b == 0u) { return; }
+
+    detail::DensePointerSet<BasicBlock *> loop_blocks;
+    loop_blocks.reserve(ordered_loop_blocks.size() * 2u + 1u);
+    for (auto *block : ordered_loop_blocks) {
+        if (block != nullptr) { loop_blocks.emplace(block); }
+    }
+
+    detail::DensePointerSet<Instruction *> candidate_set;
+    candidate_set.reserve(candidates.size() * 2u + 1u);
+    for (auto *inst : candidates) {
+        if (inst != nullptr) { candidate_set.emplace(inst); }
+    }
+
+    LiveInRegState state;
+    // Loop-carried / in-loop PHIs occupy registers across the loop.
+    for (auto *block : ordered_loop_blocks) {
+        if (block == nullptr) { continue; }
+        for (auto *inst : block->instructions()) {
+            if (inst != nullptr && inst->isa<PhiInst>()) {
+                state.live_in_regs +=
+                    static_cast<int64_t>(value_reg_units_32b(inst));
+            }
+        }
+    }
+    auto value_defined_in_loop = [&](const Value *value) noexcept -> bool {
+        if (value == nullptr || !value->isa<Instruction>()) { return false; }
+        auto *inst = const_cast<Instruction *>(
+            static_cast<const Instruction *>(value));
+        auto *block = inst->parent_block();
+        return block != nullptr && loop_blocks.contains(block);
+    };
+    // Every operand use inside the loop of a value defined outside the loop
+    // contributes to the loop live-in set and remaining-use counter.
+    for (auto *block : ordered_loop_blocks) {
+        if (block == nullptr) { continue; }
+        for (auto *inst : block->instructions()) {
+            if (inst == nullptr) { continue; }
+            for (size_t i = 0u; i < inst->operand_count(); ++i) {
+                auto *operand = inst->operand(i);
+                if (operand == nullptr || value_defined_in_loop(operand)) {
+                    continue;
+                }
+                state.add_use(operand);
+            }
+        }
+    }
+
+    detail::DensePointerMap<Instruction *, size_t> non_cand_in_loop_uses;
+    detail::DensePointerSet<Instruction *> candidates_with_cand_users;
+    for (auto *inst : candidates) {
+        if (inst == nullptr) { continue; }
+        size_t non_cand_count = 0u;
+        auto has_cand_user = false;
+        for (auto *use : inst->use_list()) {
+            auto *user = use == nullptr ? nullptr : use->user();
+            if (user == nullptr || !user->isa<Instruction>()) { continue; }
+            auto *user_inst = static_cast<Instruction *>(user);
+            if (candidate_set.contains(user_inst)) {
+                has_cand_user = true;
+                continue;
+            }
+            auto *user_block = user_inst->parent_block();
+            if (user_block != nullptr && loop_blocks.contains(user_block)) {
+                ++non_cand_count;
+            }
+        }
+        non_cand_in_loop_uses.emplace(inst, non_cand_count);
+        if (has_cand_user) { candidates_with_cand_users.emplace(inst); }
+    }
+
+    auto collect_tree = [&](Instruction *root,
+                            const detail::DensePointerSet<Instruction *> &accepted,
+                            detail::DensePointerSet<Instruction *> &tree_set,
+                            luisa::vector<Instruction *> &tree_list) noexcept {
+        tree_set.clear();
+        tree_list.clear();
+        if (root == nullptr || accepted.contains(root) ||
+            !candidate_set.contains(root)) {
+            return;
+        }
+        luisa::vector<Instruction *> stack;
+        stack.emplace_back(root);
+        tree_set.emplace(root);
+        tree_list.emplace_back(root);
+        while (!stack.empty()) {
+            auto *current = stack.back();
+            stack.pop_back();
+            for (size_t i = 0u; i < current->operand_count(); ++i) {
+                auto *operand = current->operand(i);
+                if (operand == nullptr || !operand->isa<Instruction>()) {
+                    continue;
+                }
+                auto *operand_inst = static_cast<Instruction *>(operand);
+                if (!candidate_set.contains(operand_inst) ||
+                    accepted.contains(operand_inst) ||
+                    tree_set.contains(operand_inst)) {
+                    continue;
+                }
+                tree_set.emplace(operand_inst);
+                tree_list.emplace_back(operand_inst);
+                stack.emplace_back(operand_inst);
+            }
+        }
+    };
+
+    auto compute_net_delta =
+        [&](const luisa::vector<Instruction *> &tree_list,
+            const detail::DensePointerSet<Instruction *> &accepted,
+            const detail::DensePointerSet<Instruction *> &tree_set) noexcept
+        -> int64_t {
+        int64_t delta = 0;
+        for (auto *inst : tree_list) {
+            auto has_remaining_in_loop_user = false;
+            for (auto *use : inst->use_list()) {
+                auto *user = use == nullptr ? nullptr : use->user();
+                if (user == nullptr || !user->isa<Instruction>()) { continue; }
+                auto *user_inst = static_cast<Instruction *>(user);
+                auto *user_block = user_inst->parent_block();
+                if (user_block == nullptr ||
+                    !loop_blocks.contains(user_block)) {
+                    continue;
+                }
+                if (accepted.contains(user_inst) ||
+                    tree_set.contains(user_inst)) {
+                    continue;
+                }
+                has_remaining_in_loop_user = true;
+                break;
+            }
+            if (has_remaining_in_loop_user) {
+                delta += static_cast<int64_t>(value_reg_units_32b(inst));
+            }
+        }
+        detail::DensePointerMap<const Value *, int64_t> used_by_tree;
+        for (auto *inst : tree_list) {
+            for (size_t i = 0u; i < inst->operand_count(); ++i) {
+                auto *operand = inst->operand(i);
+                if (operand == nullptr) { continue; }
+                const Value *key = operand;
+                if (!state.live_in.contains(key)) { continue; }
+                auto used_iter = used_by_tree.find(key);
+                if (used_iter == used_by_tree.end()) {
+                    used_by_tree.emplace(key, 1);
+                } else {
+                    used_iter->second += 1;
+                }
+            }
+        }
+        for (auto &entry : used_by_tree) {
+            auto rem_iter = state.remaining_uses.find(entry.first);
+            if (rem_iter == state.remaining_uses.end() ||
+                rem_iter->second != entry.second) {
+                continue;
+            }
+            auto unit_iter = state.units.find(entry.first);
+            if (unit_iter != state.units.end()) {
+                delta -= static_cast<int64_t>(unit_iter->second);
+            }
+        }
+        return delta;
+    };
+
+    struct RootStep {
+        Instruction *root{nullptr};
+        int64_t initial_net_delta{0};
+        bool has_expensive{false};
+        bool is_uniform{false};
+        size_t non_cand_uses{0u};
+        size_t order{0u};
+    };
+    luisa::vector<RootStep> roots;
+    roots.reserve(candidates.size());
+    detail::DensePointerSet<Instruction *> empty_accepted;
+    for (size_t i = 0u; i < candidates.size(); ++i) {
+        auto *inst = candidates[i];
+        if (inst == nullptr) { continue; }
+        auto non_cand_iter = non_cand_in_loop_uses.find(inst);
+        auto non_cand_uses = non_cand_iter == non_cand_in_loop_uses.end() ?
+                                 size_t{0u} :
+                                 non_cand_iter->second;
+        if (non_cand_uses == 0u &&
+            candidates_with_cand_users.contains(inst)) {
+            continue;
+        }
+        detail::DensePointerSet<Instruction *> tree_set;
+        luisa::vector<Instruction *> tree_list;
+        collect_tree(inst, empty_accepted, tree_set, tree_list);
+        if (tree_list.empty()) { continue; }
+        auto has_expensive = false;
+        for (auto *member : tree_list) {
+            if (is_expensive_hoist_op(member)) {
+                has_expensive = true;
+                break;
+            }
+        }
+        RootStep step;
+        step.root = inst;
+        step.initial_net_delta =
+            compute_net_delta(tree_list, empty_accepted, tree_set);
+        step.has_expensive = has_expensive;
+        step.is_uniform = uniformity != nullptr &&
+                          uniformity->is_uniform(inst, UniformityScope::SUBGROUP);
+        step.non_cand_uses = non_cand_uses;
+        step.order = roots.size();
+        roots.emplace_back(step);
+    }
+    luisa::sort(roots.begin(), roots.end(), [](const RootStep &a, const RootStep &b) noexcept {
+        auto a_non_positive = a.initial_net_delta <= 0;
+        auto b_non_positive = b.initial_net_delta <= 0;
+        if (a_non_positive != b_non_positive) { return a_non_positive; }
+        if (a.has_expensive != b.has_expensive) { return a.has_expensive; }
+        if (a.is_uniform != b.is_uniform) { return a.is_uniform; }
+        if (a.non_cand_uses != b.non_cand_uses) {
+            return a.non_cand_uses > b.non_cand_uses;
+        }
+        return a.order < b.order;
+    });
+
+    detail::DensePointerSet<Instruction *> accepted;
+    detail::DensePointerSet<Instruction *> tree_set;
+    luisa::vector<Instruction *> tree_list;
+    for (auto &step : roots) {
+        auto *root = step.root;
+        if (root == nullptr || accepted.contains(root)) { continue; }
+        collect_tree(root, accepted, tree_set, tree_list);
+        if (tree_list.empty()) { continue; }
+        auto delta = compute_net_delta(tree_list, accepted, tree_set);
+        auto tree_has_expensive = false;
+        for (auto *inst : tree_list) {
+            if (is_expensive_hoist_op(inst)) {
+                tree_has_expensive = true;
+                break;
+            }
+        }
+        auto accept = false;
+        if (delta <= 0) {
+            accept = true;
+        } else if (tree_has_expensive) {
+            accept =
+                state.live_in_regs + delta <=
+                    static_cast<int64_t>(options.max_expensive_hoist_live_in_32b) &&
+                state.net_growth + delta <=
+                    2 * static_cast<int64_t>(options.max_net_reg_increase_per_loop_32b);
+        } else if (tree_list.size() == 1u && is_trivial_remat_op(root) &&
+                   state.live_in_regs >=
+                       static_cast<int64_t>(options.max_remat_offset_live_in_32b)) {
+            accept = false;
+        } else {
+            accept =
+                state.live_in_regs + delta <=
+                    static_cast<int64_t>(options.max_cheap_hoist_live_in_32b) &&
+                state.net_growth + delta <=
+                    static_cast<int64_t>(options.max_net_reg_increase_per_loop_32b);
+        }
+        if (!accept) { continue; }
+        for (auto *inst : tree_list) { accepted.emplace(inst); }
+        detail::DensePointerMap<const Value *, int64_t> used_by_tree;
+        for (auto *inst : tree_list) {
+            for (size_t i = 0u; i < inst->operand_count(); ++i) {
+                auto *operand = inst->operand(i);
+                if (operand == nullptr) { continue; }
+                const Value *key = operand;
+                if (!state.live_in.contains(key)) { continue; }
+                auto used_iter = used_by_tree.find(key);
+                if (used_iter == used_by_tree.end()) {
+                    used_by_tree.emplace(key, 1);
+                } else {
+                    used_iter->second += 1;
+                }
+            }
+        }
+        for (auto &entry : used_by_tree) {
+            auto rem_iter = state.remaining_uses.find(entry.first);
+            if (rem_iter == state.remaining_uses.end()) { continue; }
+            rem_iter->second -= entry.second;
+            if (rem_iter->second <= 0) {
+                state.remove_live_in(entry.first);
+            }
+        }
+        for (auto *inst : tree_list) {
+            int64_t remaining = 0;
+            for (auto *use : inst->use_list()) {
+                auto *user = use == nullptr ? nullptr : use->user();
+                if (user == nullptr || !user->isa<Instruction>()) { continue; }
+                auto *user_inst = static_cast<Instruction *>(user);
+                auto *user_block = user_inst->parent_block();
+                if (user_block == nullptr ||
+                    !loop_blocks.contains(user_block)) {
+                    continue;
+                }
+                if (accepted.contains(user_inst)) { continue; }
+                ++remaining;
+            }
+            if (remaining > 0) { state.add_live_in(inst, remaining); }
+        }
+        state.net_growth += delta;
+    }
+
+    luisa::vector<Instruction *> filtered;
+    filtered.reserve(accepted.size());
+    for (auto *inst : candidates) {
+        if (inst != nullptr && accepted.contains(inst)) {
+            filtered.emplace_back(inst);
+        }
+    }
+    candidates = std::move(filtered);
+}
+
 void licm_on_loop(const PreparedLoop &loop,
                   const detail::DensePointerSet<BasicBlock *> &reachable_blocks,
                   const CVPAnalysis &cvp_analysis,
                   LICMInfo &info,
-                  const FunctionAttrsAnalysis *attrs) noexcept {
+                  const FunctionAttrsAnalysis *attrs,
+                  const LICMOptions &options) noexcept {
     auto *prepare = loop.prepare;
     auto *prep_term = loop.prep_term;
     auto &loop_body_blocks = loop.body_blocks;
@@ -383,6 +869,8 @@ void licm_on_loop(const PreparedLoop &loop,
             }
         }
     }
+    filter_candidates_by_register_pressure(
+        candidates, ordered_body_blocks, nullptr, options);
     (void)hoist_candidates(candidates, prep_term, info, false, nullptr);
 }
 
@@ -397,7 +885,8 @@ struct PreparedPlainLoop {
                                           const UniformityAnalysis *uniformity,
                                           const CVPAnalysis &cvp_analysis,
                                           LICMInfo &info,
-                                          const FunctionAttrsAnalysis *attrs) noexcept {
+                                          const FunctionAttrsAnalysis *attrs,
+                                          const LICMOptions &options) noexcept {
     auto &loop = *prepared.loop;
     auto *header = loop.header;
     auto *preheader = loop.preheader;
@@ -630,13 +1119,16 @@ struct PreparedPlainLoop {
             }
         }
     }
+    filter_candidates_by_register_pressure(
+        candidates, prepared.ordered_blocks, uniformity, options);
     return hoist_candidates(
         candidates, preheader_terminator, info, true, uniformity);
 }
 
 void licm_structured_on_function_def(
     FunctionDefinition *def, LICMInfo &info,
-    const FunctionAttrsAnalysis *attrs) noexcept {
+    const FunctionAttrsAnalysis *attrs,
+    const LICMOptions &options) noexcept {
     // LICM only hoists non-terminator instructions and never mutates the CFG,
     // so the reachable block set, stable block order, and loop bodies are
     // invariant across outer fixed-point iterations.
@@ -726,7 +1218,7 @@ void licm_structured_on_function_def(
         changed = false;
         for (const auto &loop : prepared_loops) {
             auto before = info.hoisted_count;
-            licm_on_loop(loop, reachable_blocks, cvp_analysis, info, attrs);
+            licm_on_loop(loop, reachable_blocks, cvp_analysis, info, attrs, options);
             if (info.hoisted_count > before) { changed = true; }
         }
     }
@@ -1091,7 +1583,8 @@ static constexpr size_t kMaxPromotedScalarSlotsPerLoop = 8u;
 
 void licm_plain_cfg_on_function_def(
     FunctionDefinition *def, LICMInfo &info,
-    const FunctionAttrsAnalysis *attrs) noexcept {
+    const FunctionAttrsAnalysis *attrs,
+    const LICMOptions &options) noexcept {
     auto dom_tree = compute_dom_tree(def);
     auto natural_loops = discover_natural_loops(def, dom_tree);
     if (natural_loops.empty()) { return; }
@@ -1151,7 +1644,7 @@ void licm_plain_cfg_on_function_def(
         changed = false;
         for (const auto &loop : prepared_loops) {
             if (licm_on_plain_cfg_loop(
-                    loop, dom_tree, mssa, &uniformity, cvp_analysis, info, attrs)) {
+                    loop, dom_tree, mssa, &uniformity, cvp_analysis, info, attrs, options)) {
                 changed = true;
             }
         }
@@ -1195,13 +1688,14 @@ namespace detail {
 
 static void licm_pass_on_function_def(
     FunctionDefinition *def, LICMInfo &info,
-    const FunctionAttrsAnalysis *attrs) noexcept {
+    const FunctionAttrsAnalysis *attrs,
+    const LICMOptions &options) noexcept {
     if (def == nullptr || def->body_block() == nullptr) { return; }
     if (!function_may_have_loops(def)) { return; }
     if (contains_structured_control_flow(def)) {
-        licm_structured_on_function_def(def, info, attrs);
+        licm_structured_on_function_def(def, info, attrs, options);
     } else {
-        licm_plain_cfg_on_function_def(def, info, attrs);
+        licm_plain_cfg_on_function_def(def, info, attrs, options);
     }
 }
 
@@ -1222,6 +1716,10 @@ namespace {
 }// namespace
 
 LICMInfo licm_pass_run_on_function(FunctionDefinition *def) noexcept {
+    return licm_pass_run_on_function(def, LICMOptions{});
+}
+
+LICMInfo licm_pass_run_on_function(FunctionDefinition *def, LICMOptions options) noexcept {
     LICMInfo info;
     FunctionAttrsAnalysis local_attrs;
     const FunctionAttrsAnalysis *attrs = nullptr;
@@ -1230,18 +1728,22 @@ LICMInfo licm_pass_run_on_function(FunctionDefinition *def) noexcept {
         local_attrs.analyze(def->parent_module());
         attrs = &local_attrs;
     }
-    detail::licm_pass_on_function_def(def, info, attrs);
+    detail::licm_pass_on_function_def(def, info, attrs, options);
     return info;
 }
 
 LICMInfo licm_pass_run_on_module(Module *module, PassReport *report) noexcept {
+    return licm_pass_run_on_module(module, LICMOptions{}, report);
+}
+
+LICMInfo licm_pass_run_on_module(Module *module, LICMOptions options, PassReport *report) noexcept {
     LICMInfo info;
     if (module != nullptr) {
         FunctionAttrsAnalysis attrs;
         attrs.analyze(module);
         for (auto f : module->function_list()) {
             if (auto def = f->definition()) {
-                detail::licm_pass_on_function_def(def, info, &attrs);
+                detail::licm_pass_on_function_def(def, info, &attrs, options);
             }
         }
     }

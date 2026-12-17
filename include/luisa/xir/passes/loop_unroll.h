@@ -50,6 +50,13 @@ struct LoopUnrollOptions {
     bool enable_runtime_unroll{false};
     bool enable_peeling{true};
     bool honor_user_unroll_hints{true};
+    // Opt-in Pareto-optimal GPU profitability gate. When true, full unroll is
+    // restricted to zero/single-trip loops, loops with IV-indexed local-array
+    // GEPs (unlocking SROA/mem2reg scalarization), and tiny pure straight-line
+    // loops; partial unroll requires a large constant trip count with a tiny
+    // pure low-pressure body. Default false so standalone callers and raw
+    // mechanics tests keep the unrestricted behavior.
+    bool enable_profitability_heuristic{false};
 };
 
 struct LoopUnrollInfo {

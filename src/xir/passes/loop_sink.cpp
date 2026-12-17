@@ -347,6 +347,7 @@ void run_on_definition(
             auto is_cold_target =
                 target != loop.header && !dominates_all_latches;
             if (is_cold_target) {
+                if (!options.enable_cold_path_sinking) { continue; }
                 move_instruction_to_block_start(inst, target);
                 update_live_in_after_move(inst, loop, tracker);
                 info.sunk_cold_inst_count++;
@@ -357,6 +358,24 @@ void run_on_definition(
                 tracker.regs <= options.reg_pressure_threshold_32b ||
                 !tracker.contains(inst)) {
                 continue;
+            }
+            if (options.pressure_sink_single_use_only) {
+                if (!has_single_use(inst)) { continue; }
+                if (inst->isa<ArithmeticInst>()) {
+                    auto *arith = static_cast<ArithmeticInst *>(inst);
+                    auto is_unary =
+                        arith->op() == ArithmeticOp::UNARY_MINUS ||
+                        arith->op() == ArithmeticOp::UNARY_BIT_NOT;
+                    auto has_constant_operand = false;
+                    for (size_t i = 0u; i < arith->operand_count(); i++) {
+                        auto *operand = arith->operand(i);
+                        if (operand != nullptr && operand->isa<Constant>()) {
+                            has_constant_operand = true;
+                            break;
+                        }
+                    }
+                    if (!is_unary && !has_constant_operand) { continue; }
+                }
             }
             auto operands_already_live_in = true;
             for (auto i = size_t{0u}; i < inst->operand_count(); i++) {

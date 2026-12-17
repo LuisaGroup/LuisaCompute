@@ -31,10 +31,19 @@ class PassReport;
 struct LoopSinkOptions {
     // Enable rematerialization sinking of 1-cycle ops whose operands are
     // already live across the loop when loop live-in pressure exceeds this
-    // threshold (0 disables pressure-triggered rematerialization; cold-path
-    // sinking always runs).
+    // threshold (0 disables pressure-triggered rematerialization).
     uint32_t reg_pressure_threshold_32b{32u};
     bool enable_pressure_sinking{true};
+    // Cold-path sinking moves a preheader value into a loop-internal block
+    // that does not dominate every latch. Disable when dynamic measurements
+    // show that the extra per-iteration re-execution costs more than the
+    // register live-range reduction saves.
+    bool enable_cold_path_sinking{true};
+    // Restrict pressure-triggered sinking to single-use instructions, and for
+    // ArithmeticInst require a constant operand (or unary op), so only cheap
+    // immediate-offset / cast / GEP rematerializations are sunk and multi-use
+    // computations are never duplicated.
+    bool pressure_sink_single_use_only{false};
 };
 
 struct LoopSinkInfo {

@@ -2959,6 +2959,37 @@ int main(int argc, char *argv[]) {
         expect(!disabled.unroll());
     };
 
+    "spirv_loop_control_rejects_header_non_phi_value_used_outside_loop"_test = [] {
+        using Options = lc::spirv::ControlFlowOptimizationPlan::Options;
+        auto fixture = create_counted_loop(4u);
+        auto *prepare = fixture->loop->prepare_block();
+        auto *loop_merge = fixture->loop->merge_block();
+        auto *condition = static_cast<Instruction *>(
+            static_cast<ConditionalBranchInst *>(prepare->terminator())
+                ->condition());
+        auto *one = fixture->module.create_constant_one(Type::of<uint32_t>());
+        XIRBuilder builder;
+        builder.set_insertion_point(condition);
+        auto *header_value = builder.call(
+            Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+            {fixture->induction, one});
+        loop_merge->terminator()->remove_self();
+        builder.set_insertion_point(loop_merge);
+        static_cast<void>(builder.call(
+            Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+            {header_value, one}));
+        builder.return_void();
+        expect(xir_verify_module(&fixture->module).succeeded());
+        auto decision =
+            lc::spirv::plan_spirv_loop_control(fixture->loop, Options{});
+        expect(decision.mask == spv::LoopControlMask::MaskNone);
+        expect(!decision.unroll());
+        expect(!decision.reason.empty());
+        auto plan =
+            lc::spirv::ControlFlowOptimizationPlan::create(fixture->kernel);
+        expect(eq(plan.unrolled_loop_count(), 0u));
+    };
+
     "spirv_loop_control_rejects_every_unproved_shape"_test = [] {
         using Options = lc::spirv::ControlFlowOptimizationPlan::Options;
         auto options = Options{};
@@ -3439,6 +3470,42 @@ int main(int argc, char *argv[]) {
                 fixture->loop, Options{.enable_loop_unroll = false});
             expect(!decision.unroll());
         }
+    };
+
+    "spirv_simple_loop_control_rejects_header_non_phi_value_used_outside_loop"_test = [] {
+        using Options = lc::spirv::ControlFlowOptimizationPlan::Options;
+        auto fixture = create_simple_counted_loop(
+            SimpleLoopHeaderShape::BRANCH_CONDITIONAL,
+            ArithmeticOp::BINARY_NOT_EQUAL, 8u);
+        auto *body = fixture->body;
+        auto *merge = fixture->merge;
+        auto *condition = static_cast<Instruction *>(
+            static_cast<ConditionalBranchInst *>(body->terminator())
+                ->condition());
+        XIRBuilder builder;
+        builder.set_insertion_point(condition);
+        auto *header_value = builder.call(
+            fixture->type, ArithmeticOp::BINARY_ADD,
+            {fixture->induction, fixture->bound});
+        merge->terminator()->remove_self();
+        builder.set_insertion_point(merge);
+        static_cast<void>(builder.call(
+            fixture->type, ArithmeticOp::BINARY_ADD,
+            {header_value, fixture->bound}));
+        builder.return_void();
+        expect(xir_verify_module(
+                   &fixture->module,
+                   {.require_unique_merge_blocks = true,
+                    .require_canonical_break_continue_targets = true})
+                   .succeeded());
+        auto decision =
+            lc::spirv::plan_spirv_loop_control(fixture->loop, Options{});
+        expect(decision.mask == spv::LoopControlMask::MaskNone);
+        expect(!decision.unroll());
+        expect(!decision.reason.empty());
+        auto plan =
+            lc::spirv::ControlFlowOptimizationPlan::create(fixture->kernel);
+        expect(eq(plan.unrolled_loop_count(), 0u));
     };
 
     "spirv_loop_control_trip_count_ceiling_and_environment_override"_test = [] {

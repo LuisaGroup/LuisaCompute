@@ -240,6 +240,92 @@ struct SumLoop {
     return loop;
 }
 
+struct PureRecurrenceLoop {
+    KernelFunction *kernel{nullptr};
+    PhiInst *iv{nullptr};
+    PhiInst *acc{nullptr};
+};
+
+[[nodiscard]] PureRecurrenceLoop make_pure_recurrence_loop(
+    Module &m, uint32_t bound_value) noexcept {
+    PureRecurrenceLoop loop;
+    loop.kernel = m.create_kernel();
+    auto *def = loop.kernel->definition();
+    auto *entry = loop.kernel->create_body_block();
+    auto *header = def->create_basic_block();
+    auto *latch = def->create_basic_block();
+    auto *exit = def->create_basic_block();
+    auto *zero = make_integer_constant(m, Type::of<uint32_t>(), 0u);
+    auto *one = make_integer_constant(m, Type::of<uint32_t>(), 1u);
+    auto *bound = make_integer_constant(m, Type::of<uint32_t>(), bound_value);
+    XIRBuilder b;
+    b.set_insertion_point(entry);
+    b.br(header);
+    b.set_insertion_point(header);
+    loop.iv = b.phi(Type::of<uint32_t>());
+    loop.acc = b.phi(Type::of<uint32_t>());
+    auto *cmp = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+                       {loop.iv, bound});
+    b.cond_br(cmp, latch, exit);
+    b.set_insertion_point(latch);
+    auto *acc_next = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {loop.acc, loop.iv});
+    auto *inc = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                       {loop.iv, one});
+    b.br(header);
+    b.set_insertion_point(exit);
+    b.return_void();
+    loop.iv->add_incoming(zero, entry);
+    loop.iv->add_incoming(inc, latch);
+    loop.acc->add_incoming(zero, entry);
+    loop.acc->add_incoming(acc_next, latch);
+    return loop;
+}
+
+struct LocalArrayLoop {
+    KernelFunction *kernel{nullptr};
+    BasicBlock *entry{nullptr};
+    PhiInst *iv{nullptr};
+};
+
+[[nodiscard]] LocalArrayLoop make_iv_local_array_loop(
+    Module &m, uint32_t bound_value) noexcept {
+    LocalArrayLoop loop;
+    loop.kernel = m.create_kernel();
+    auto *def = loop.kernel->definition();
+    loop.entry = loop.kernel->create_body_block();
+    auto *header = def->create_basic_block();
+    auto *latch = def->create_basic_block();
+    auto *exit = def->create_basic_block();
+    auto *zero = make_integer_constant(m, Type::of<uint32_t>(), 0u);
+    auto *one = make_integer_constant(m, Type::of<uint32_t>(), 1u);
+    auto *bound = make_integer_constant(m, Type::of<uint32_t>(), bound_value);
+    auto *array_type = Type::array(Type::of<uint32_t>(), bound_value);
+    XIRBuilder b;
+    b.set_insertion_point(loop.entry);
+    auto *alloca = b.alloca_local(array_type);
+    b.br(header);
+    b.set_insertion_point(header);
+    loop.iv = b.phi(Type::of<uint32_t>());
+    auto *cmp = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+                       {loop.iv, bound});
+    b.cond_br(cmp, latch, exit);
+    b.set_insertion_point(latch);
+    auto *gep = b.gep(Type::of<uint32_t>(), alloca, {loop.iv});
+    auto *loaded = b.load(Type::of<uint32_t>(), gep);
+    auto *next_value = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                              {loaded, one});
+    b.store(gep, next_value);
+    auto *inc = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                       {loop.iv, one});
+    b.br(header);
+    b.set_insertion_point(exit);
+    b.return_void();
+    loop.iv->add_incoming(zero, loop.entry);
+    loop.iv->add_incoming(inc, latch);
+    return loop;
+}
+
 [[nodiscard]] size_t count_reads_everywhere(KernelFunction *kernel) noexcept {
     auto count = size_t{0u};
     for (auto *block : kernel->definition()->basic_blocks()) {
@@ -1079,6 +1165,113 @@ int main(int argc, char *argv[]) {
         auto module_info = loop_unroll_pass_run_on_module(&m);
         expect(!module_info.changed());
         expect_valid(m);
+    };
+
+    "loop_unroll_profitability_unrolls_iv_indexed_local_alloca"_test = [] {
+        Module m;
+        auto loop = make_iv_local_array_loop(m, 16u);
+        expect_valid(m);
+        expect(count_loops(loop.kernel) == 1u);
+
+        LoopUnrollOptions options;
+        options.enable_full_unroll = true;
+        options.enable_partial_unroll = true;
+        options.enable_profitability_heuristic = true;
+        auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
+        expect(info.changed());
+        expect(info.fully_unrolled_loop_count == 1u);
+        expect(info.partially_unrolled_loop_count == 0u);
+        expect_valid(m);
+        expect(count_loops(loop.kernel) == 0u)
+            << "IV-indexed local alloca must unlock profitability-gated full unroll";
+    };
+
+    "loop_unroll_profitability_skips_medium_recurrence_and_mem_partial"_test = [] {
+        {
+            Module m;
+            auto loop = make_pure_recurrence_loop(m, 16u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u);
+            LoopUnrollOptions options;
+            options.enable_full_unroll = true;
+            options.enable_partial_unroll = true;
+            options.enable_profitability_heuristic = true;
+            auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
+            expect(!info.changed());
+            expect(info.fully_unrolled_loop_count == 0u);
+            expect(info.partially_unrolled_loop_count == 0u);
+            expect(info.peeled_loop_count == 0u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u);
+
+            // Sanity: the same recurrence unrolls without the heuristic.
+            auto unrestricted = options;
+            unrestricted.enable_profitability_heuristic = false;
+            auto raw_info =
+                loop_unroll_pass_run_on_function(loop.kernel, unrestricted);
+            expect(raw_info.fully_unrolled_loop_count == 1u);
+            expect_valid(m);
+        }
+        {
+            Module m;
+            auto loop = make_sum_loop(m, 64u);
+            expect_valid(m);
+            LoopUnrollOptions options;
+            options.enable_full_unroll = true;
+            options.enable_partial_unroll = true;
+            options.enable_profitability_heuristic = true;
+            auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
+            expect(!info.changed());
+            expect(info.fully_unrolled_loop_count == 0u);
+            expect(info.partially_unrolled_loop_count == 0u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u);
+            expect(count_reads_everywhere(loop.kernel) == 1u);
+
+            // Sanity: the same memory loop partially unrolls without the heuristic.
+            auto unrestricted = options;
+            unrestricted.enable_profitability_heuristic = false;
+            auto raw_info =
+                loop_unroll_pass_run_on_function(loop.kernel, unrestricted);
+            expect(raw_info.partially_unrolled_loop_count == 1u);
+            expect(count_reads_everywhere(loop.kernel) == 4u);
+            expect_valid(m);
+        }
+    };
+
+    "loop_unroll_profitability_allows_tiny_pure_full_and_large_pure_partial"_test = [] {
+        {
+            Module m;
+            auto loop = make_pure_recurrence_loop(m, 4u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u);
+            LoopUnrollOptions options;
+            options.enable_full_unroll = true;
+            options.enable_partial_unroll = true;
+            options.enable_profitability_heuristic = true;
+            auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
+            expect(info.changed());
+            expect(info.fully_unrolled_loop_count == 1u);
+            expect(info.partially_unrolled_loop_count == 0u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 0u);
+        }
+        {
+            Module m;
+            auto loop = make_pure_recurrence_loop(m, 64u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u);
+            LoopUnrollOptions options;
+            options.enable_full_unroll = true;
+            options.enable_partial_unroll = true;
+            options.enable_profitability_heuristic = true;
+            auto info = loop_unroll_pass_run_on_function(loop.kernel, options);
+            expect(info.changed());
+            expect(info.fully_unrolled_loop_count == 0u);
+            expect(info.partially_unrolled_loop_count == 1u);
+            expect_valid(m);
+            expect(count_loops(loop.kernel) == 1u);
+        }
     };
 
     return 0;

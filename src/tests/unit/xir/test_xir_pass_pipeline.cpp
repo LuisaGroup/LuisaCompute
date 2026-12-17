@@ -177,6 +177,46 @@ void collect_leaf_names(const PassPipeline::Stats::Record &record,
     return module;
 }
 
+[[nodiscard]] luisa::unique_ptr<Module> make_iv_local_array_loop_module(
+    uint32_t trip_count) {
+    auto module = luisa::make_unique<Module>();
+    auto *kernel = module->create_kernel();
+    auto *def = kernel->definition();
+    auto *entry = kernel->create_body_block();
+    auto *header = def->create_basic_block();
+    auto *body = def->create_basic_block();
+    auto *exit = def->create_basic_block();
+    auto *zero = module->create_constant_zero(Type::of<uint32_t>());
+    auto *one = module->create_constant_one(Type::of<uint32_t>());
+    uint32_t bound_value = trip_count;
+    auto *bound = module->create_constant(Type::of<uint32_t>(), &bound_value);
+    auto *array_type = Type::array(Type::of<uint32_t>(), trip_count);
+    XIRBuilder builder;
+    builder.set_insertion_point(entry);
+    auto *alloca = builder.alloca_local(array_type);
+    builder.br(header);
+    builder.set_insertion_point(header);
+    auto *iv = builder.phi(Type::of<uint32_t>());
+    auto *condition = builder.call(Type::of<bool>(),
+                                   ArithmeticOp::BINARY_LESS, {iv, bound});
+    builder.cond_br(condition, body, exit);
+    builder.set_insertion_point(body);
+    auto *gep = builder.gep(Type::of<uint32_t>(), alloca, {iv});
+    auto *loaded = builder.load(Type::of<uint32_t>(), gep);
+    auto *next_value = builder.call(Type::of<uint32_t>(),
+                                    ArithmeticOp::BINARY_ADD,
+                                    {loaded, iv});
+    builder.store(gep, next_value);
+    auto *bump = builder.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                              {iv, one});
+    builder.br(header);
+    builder.set_insertion_point(exit);
+    builder.return_void();
+    iv->add_incoming(zero, entry);
+    iv->add_incoming(bump, body);
+    return module;
+}
+
 [[nodiscard]] luisa::unique_ptr<Module> make_representative_structured_module() {
     auto module = luisa::make_unique<Module>();
     auto *kernel = module->create_kernel();
@@ -756,49 +796,106 @@ int main() {
         }
 
         // Custom loop_unroll_options are forwarded to the pass: the default
-        // options only enable partial unrolling, so a small counted loop is
-        // partially unrolled; explicitly enabling full unroll fully unrolls it,
-        // while disabling every mode via loop_unroll_options leaves it
-        // untouched.
-        auto counted_module = make_counted_write_loop_module(4u);
-        expect(xir_verify_module(counted_module.get()).succeeded());
-        auto counted_pipeline = create_ssa_optimization_pipeline(
-            {.enable_fast_math = false});
-        auto counted_stats = counted_pipeline.run(counted_module.get());
-        expect(counted_stats.succeeded());
-        auto *unroll_record = find_leaf_record(counted_stats, "loop-unroll");
-        expect(unroll_record != nullptr);
-        if (unroll_record != nullptr) {
-            expect(unroll_record->changed);
-            expect(report_value(unroll_record->report,
-                                "fully_unrolled_loop_count") == 0u);
-            expect(report_value(unroll_record->report,
-                                "partially_unrolled_loop_count") >= 1u);
-        }
-        expect(xir_verify_module(counted_module.get()).succeeded());
+        // factory uses the Pareto-optimal profitability gate, so a counted
+        // buffer-write loop is left untouched by default, while explicitly
+        // opting out via loop_unroll_options restores the raw unroll modes.
+        OptimizationPipelineOptions default_options;
+        expect(default_options.loop_unroll_options.enable_full_unroll);
+        expect(default_options.loop_unroll_options.enable_partial_unroll);
+        expect(default_options.loop_unroll_options.enable_profitability_heuristic);
 
-        auto full_module = make_counted_write_loop_module(4u);
-        expect(xir_verify_module(full_module.get()).succeeded());
-        LoopUnrollOptions full_options;
-        full_options.enable_full_unroll = true;
-        auto full_pipeline = create_ssa_optimization_pipeline(
-            {.enable_fast_math = false,
-             .enable_loop_unroll = true,
-             .loop_unroll_options = full_options});
-        auto full_stats = full_pipeline.run(full_module.get());
-        expect(full_stats.succeeded());
-        auto *full_record = find_leaf_record(full_stats, "loop-unroll");
-        expect(full_record != nullptr);
-        if (full_record != nullptr) {
-            expect(full_record->changed);
-            expect(report_value(full_record->report,
-                                "fully_unrolled_loop_count") >= 1u);
+        for (auto trip_count : {4u, 16u}) {
+            auto write_module = make_counted_write_loop_module(trip_count);
+            expect(xir_verify_module(write_module.get()).succeeded());
+            auto write_pipeline = create_ssa_optimization_pipeline(
+                {.enable_fast_math = false});
+            auto write_stats = write_pipeline.run(write_module.get());
+            expect(write_stats.succeeded());
+            auto *unroll_record = find_leaf_record(write_stats, "loop-unroll");
+            expect(unroll_record != nullptr);
+            if (unroll_record != nullptr) {
+                expect(!unroll_record->changed)
+                    << "default pipeline must not unroll memory loops";
+                expect(report_value(unroll_record->report,
+                                    "fully_unrolled_loop_count") == 0u);
+                expect(report_value(unroll_record->report,
+                                    "partially_unrolled_loop_count") == 0u);
+            }
+            expect(xir_verify_module(write_module.get()).succeeded());
         }
-        expect(xir_verify_module(full_module.get()).succeeded());
+
+        // The default pipeline fully unrolls an IV-indexed local-array loop so
+        // SROA + mem2reg can scalarize the local array.
+        {
+            auto local_module = make_iv_local_array_loop_module(16u);
+            expect(xir_verify_module(local_module.get()).succeeded());
+            auto local_pipeline = create_ssa_optimization_pipeline(
+                {.enable_fast_math = false});
+            auto local_stats = local_pipeline.run(local_module.get());
+            expect(local_stats.succeeded());
+            auto *unroll_record = find_leaf_record(local_stats, "loop-unroll");
+            expect(unroll_record != nullptr);
+            if (unroll_record != nullptr) {
+                expect(report_value(unroll_record->report,
+                                    "fully_unrolled_loop_count") >= 1u)
+                    << "IV-indexed local alloca must full-unroll by default";
+            }
+            expect(xir_verify_module(local_module.get()).succeeded());
+        }
+
+        // Explicit override: disabling the profitability gate restores full
+        // unrolling of the 4-trip counted write loop.
+        {
+            auto full_module = make_counted_write_loop_module(4u);
+            expect(xir_verify_module(full_module.get()).succeeded());
+            LoopUnrollOptions full_options;
+            full_options.enable_profitability_heuristic = false;
+            full_options.enable_full_unroll = true;
+            auto full_pipeline = create_ssa_optimization_pipeline(
+                {.enable_fast_math = false,
+                 .enable_loop_unroll = true,
+                 .loop_unroll_options = full_options});
+            auto full_stats = full_pipeline.run(full_module.get());
+            expect(full_stats.succeeded());
+            auto *full_record = find_leaf_record(full_stats, "loop-unroll");
+            expect(full_record != nullptr);
+            if (full_record != nullptr) {
+                expect(full_record->changed);
+                expect(report_value(full_record->report,
+                                    "fully_unrolled_loop_count") >= 1u);
+            }
+            expect(xir_verify_module(full_module.get()).succeeded());
+        }
+
+        // Explicit override: disabling the profitability gate with full unroll
+        // off restores legacy partial unrolling of the 4-trip write loop.
+        {
+            auto partial_module = make_counted_write_loop_module(4u);
+            expect(xir_verify_module(partial_module.get()).succeeded());
+            LoopUnrollOptions partial_options;
+            partial_options.enable_profitability_heuristic = false;
+            partial_options.enable_full_unroll = false;
+            partial_options.enable_partial_unroll = true;
+            auto partial_pipeline = create_ssa_optimization_pipeline(
+                {.enable_fast_math = false,
+                 .enable_loop_unroll = true,
+                 .loop_unroll_options = partial_options});
+            auto partial_stats = partial_pipeline.run(partial_module.get());
+            expect(partial_stats.succeeded());
+            auto *partial_record = find_leaf_record(partial_stats, "loop-unroll");
+            expect(partial_record != nullptr);
+            if (partial_record != nullptr) {
+                expect(partial_record->changed);
+                expect(report_value(partial_record->report,
+                                    "partially_unrolled_loop_count") >= 1u);
+            }
+            expect(xir_verify_module(partial_module.get()).succeeded());
+        }
 
         auto gated_module = make_counted_write_loop_module(4u);
         expect(xir_verify_module(gated_module.get()).succeeded());
         LoopUnrollOptions gated_options;
+        gated_options.enable_profitability_heuristic = false;
         gated_options.enable_full_unroll = false;
         gated_options.enable_partial_unroll = false;
         gated_options.enable_peeling = false;

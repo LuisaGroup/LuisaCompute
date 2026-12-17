@@ -338,11 +338,25 @@ void run_on_definition(FunctionDefinition *def,
                 condition, UniformityScope::SUBGROUP)) {
             continue;
         }
+        // Never hoist instructions from outside a natural loop into a block
+        // inside that loop: moving a unique-predecessor loop-exit block's pure
+        // instructions into the loop header would execute post-loop work on
+        // every iteration (and place non-PHI header values consumed after the
+        // loop where a backend unroller cannot remap them).
+        auto hoists_into_loop = [&](BasicBlock *arm) noexcept -> bool {
+            for (auto &&loop : loops) {
+                if (loop.contains(header) && !loop.contains(arm)) {
+                    return true;
+                }
+            }
+            return false;
+        };
         // Check whether any arm has a provisional hoist candidate before
         // building CVPAnalysis.
         auto any_candidate_arm = false;
         for (auto *arm : {true_arm, false_arm}) {
             if (arm == entry || loop_headers.contains(arm)) { continue; }
+            if (hoists_into_loop(arm)) { continue; }
             if (!has_unique_predecessor(arm, header)) { continue; }
             if (block_has_phi(arm)) { continue; }
             if (!arm->is_terminated()) { continue; }
@@ -353,6 +367,7 @@ void run_on_definition(FunctionDefinition *def,
         auto header_simplified = false;
         for (auto *arm : {true_arm, false_arm}) {
             if (arm == entry || loop_headers.contains(arm)) { continue; }
+            if (hoists_into_loop(arm)) { continue; }
             if (!has_unique_predecessor(arm, header)) { continue; }
             if (block_has_phi(arm)) { continue; }
             if (!arm->is_terminated()) { continue; }

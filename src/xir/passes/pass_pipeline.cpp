@@ -339,9 +339,9 @@ void add_defer_local_aggregate_load(PassPipeline &p) noexcept {
     });
 }
 
-void add_licm(PassPipeline &p) noexcept {
-    p.add("licm", [](Module *m, PassReport &r) {
-        auto i = licm_pass_run_on_module(m, &r);
+void add_licm(PassPipeline &p, LICMOptions options = {}) noexcept {
+    p.add("licm", [options](Module *m, PassReport &r) {
+        auto i = licm_pass_run_on_module(m, options, &r);
         return i.changed();
     });
 }
@@ -1028,7 +1028,11 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
             add_loop_strength_reduce(tail);
         }
         if (options.enable_loop_sink) {
-            add_loop_sink(tail);
+            add_loop_sink(tail, LoopSinkOptions{
+                                    .reg_pressure_threshold_32b = 48u,
+                                    .enable_pressure_sinking = true,
+                                    .enable_cold_path_sinking = false,
+                                    .pressure_sink_single_use_only = true});
         }
     } else {
         add_loop_deletion(tail);

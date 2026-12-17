@@ -971,6 +971,57 @@ void reg_speculative_execution() {
             expect(add->parent_block() == then_block);
         }
     };
+
+    "speculative_execution_does_not_hoist_loop_exit_into_loop_header"_test = [] {
+        // A natural loop whose header exits to a unique-predecessor, PHI-free
+        // exit block. Hoisting the exit block's pure ALU into the loop header
+        // would run post-loop work on every iteration (anti-LICM); the pass
+        // must leave the exit block untouched.
+        Module m;
+        auto *kernel = m.create_kernel();
+        auto *entry = kernel->create_body_block();
+        auto *header = kernel->create_basic_block();
+        auto *body = kernel->create_basic_block();
+        auto *latch = kernel->create_basic_block();
+        auto *exit_block = kernel->create_basic_block();
+        auto *merge = kernel->create_basic_block();
+        auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+        auto *one = m.create_constant_one(Type::of<uint32_t>());
+        auto bound_value = uint32_t{4u};
+        auto *bound = m.create_constant(Type::of<uint32_t>(), &bound_value);
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        b.br(header);
+        b.set_insertion_point(header);
+        auto *index = b.phi(Type::of<uint32_t>());
+        auto *condition = b.call(Type::of<bool>(),
+                                 ArithmeticOp::BINARY_LESS,
+                                 {index, bound});
+        b.cond_br(condition, body, exit_block);
+        b.set_insertion_point(body);
+        b.br(latch);
+        b.set_insertion_point(latch);
+        auto *next = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {index, one});
+        b.br(header);
+        index->add_incoming(zero, entry);
+        index->add_incoming(next, latch);
+        b.set_insertion_point(exit_block);
+        auto *exit_add = b.call(Type::of<uint32_t>(),
+                                ArithmeticOp::BINARY_ADD, {index, one});
+        b.br(merge);
+        b.set_insertion_point(merge);
+        b.return_void();
+        expect(xir_verify_module(&m).succeeded());
+
+        auto info = speculative_execution_pass_run_on_function(
+            kernel, {.only_divergent_branches = false});
+        expect(info.hoisted_inst_count == 0u);
+        expect(info.simplified_branch_count == 0u);
+        expect(!info.changed());
+        expect(exit_add->parent_block() == exit_block);
+        expect(xir_verify_module(&m).succeeded());
+    };
 }
 
 void reg_uniformity_filtered_policies() {
