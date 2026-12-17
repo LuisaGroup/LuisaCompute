@@ -310,6 +310,32 @@ void reg_indvar_simplify() {
         expect(second.removed_dead_iv_count == 0u);
     };
 
+    "indvar_dead_iv_removal_runs_when_strength_reduction_disabled"_test = [] {
+        LoopFixture fix;
+        auto &m = fix.m;
+        auto &b = fix.b;
+        b.set_insertion_point(fix.prep);
+        auto *c0 = m.create_constant_zero(Type::of<int>());
+        auto *c1 = m.create_constant_one(Type::of<int>());
+        auto *iv = b.phi(Type::of<int>(), {{c0, fix.body}});
+        b.cond_br(m.create_constant_one(Type::of<bool>()), fix.lbody, fix.merge);
+        b.set_insertion_point(fix.lbody);
+        b.br(fix.upd);
+        b.set_insertion_point(fix.upd);
+        auto *inc = b.call(Type::of<int>(), ArithmeticOp::BINARY_ADD, {iv, c1});
+        iv->add_incoming(inc, fix.upd);
+        auto iv_locked = iv->lock();
+        b.cond_br(m.create_constant_one(Type::of<bool>()), fix.prep, fix.merge);
+        b.set_insertion_point(fix.merge);
+        b.return_void();
+
+        auto info = indvar_simplify_pass_run_on_module(
+            &m, IndVarSimplifyOptions{.enable_iv_strength_reduction = false});
+        expect(info.removed_dead_iv_count == 1u);
+        expect(!static_cast<Instruction *>(iv_locked.get())->is_linked());
+        expect(xir_verify_module(&m).succeeded());
+    };
+
     "indvar_module_runs_all_functions"_test = [] {
         Module m;
         constexpr size_t kFns = 2u;
@@ -748,6 +774,44 @@ void reg_indvar_strength_reduction() {
         expect(count_phis(loop.header) == 1u);
         expect_module_valid(m);
     };
+
+    "disabled_strength_reduction_keeps_cast_unification_and_scaled_read"_test = [] {
+        Module m;
+        auto loop = make_plain_counted_loop(m, 16u);
+        auto *one = m.create_constant_one(Type::of<uint>());
+        uint32_t four_value = 4u;
+        auto *four = m.create_constant(Type::of<uint>(), &four_value);
+        XIRBuilder b;
+        b.set_insertion_point(loop.latch);
+        auto *scaled = b.call(Type::of<uint>(), ArithmeticOp::BINARY_MUL,
+                              {loop.iv, four});
+        auto *read = b.call(Type::of<float>(), ResourceReadOp::BUFFER_READ,
+                            {loop.buffer, scaled});
+        static_cast<void>(read);
+        auto *wide_a = b.cast_(Type::of<uint64_t>(), CastOp::STATIC_CAST, loop.iv);
+        auto *wide_b = b.cast_(Type::of<uint64_t>(), CastOp::STATIC_CAST, loop.iv);
+        auto *read_a = b.call(Type::of<float>(), ResourceReadOp::BUFFER_READ,
+                              {loop.buffer, wide_a});
+        auto *read_b = b.call(Type::of<float>(), ResourceReadOp::BUFFER_READ,
+                              {loop.buffer, wide_b});
+        static_cast<void>(b.call(Type::of<float>(), ResourceReadOp::BUFFER_READ,
+                                 {loop.buffer, loop.iv}));
+        finish_plain_counted_loop(m, loop, b, one);
+
+        auto info = indvar_simplify_pass_run_on_function(
+            loop.kernel->definition(),
+            IndVarSimplifyOptions{.enable_iv_strength_reduction = false});
+        // The duplicate extension unification still runs; only the strength
+        // reduction accumulator generation is skipped.
+        expect(info.simplified_iv_count == 1u);
+        expect(count_phis(loop.header) == 1u);
+        expect(read->operand(1u) == scaled);
+        expect(scaled->is_linked());
+        expect(read_a->operand(1u) == read_b->operand(1u));
+        expect(read_a->operand(1u) != wide_a &&
+               read_a->operand(1u) != wide_b);
+        expect_module_valid(m);
+    };
 }
 
 
@@ -865,6 +929,25 @@ void reg_indvar_exit_normalization() {
         // idempotence
         auto second = indvar_simplify_pass_run_on_function(loop.kernel->definition());
         expect(second.simplified_iv_count == 0u);
+        expect_module_valid(m);
+    };
+
+    "indvar_exit_normalization_runs_when_strength_reduction_disabled"_test = [] {
+        Module m;
+        uint32_t eight_value = 8u;
+        auto *bound = m.create_constant(Type::of<uint>(), &eight_value);
+        auto *zero = m.create_constant_zero(Type::of<uint>());
+        auto *one = m.create_constant_one(Type::of<uint>());
+        auto loop = make_not_equal_loop(
+            m, Type::of<uint>(), zero, bound,
+            ArithmeticOp::BINARY_NOT_EQUAL, one, false);
+        auto info = indvar_simplify_pass_run_on_function(
+            loop.kernel->definition(),
+            IndVarSimplifyOptions{.enable_iv_strength_reduction = false});
+        expect(info.simplified_iv_count == 1u);
+        auto *condition = exit_compare(loop.header);
+        expect(condition != nullptr);
+        expect(condition->op() == ArithmeticOp::BINARY_LESS);
         expect_module_valid(m);
     };
 

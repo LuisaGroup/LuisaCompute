@@ -1224,24 +1224,34 @@ void strength_reduce_indvars_on_plain_cfg(FunctionDefinition *def,
 
 }// namespace
 
-IndVarSimplifyInfo indvar_simplify_pass_run_on_function(FunctionDefinition *def) noexcept {
+IndVarSimplifyInfo indvar_simplify_pass_run_on_function(
+    FunctionDefinition *def, IndVarSimplifyOptions options) noexcept {
     IndVarSimplifyInfo info;
     if (def != nullptr) {
         indvar_simplify_on_function_def(def, info);
         simplify_plain_cfg_ivs(def, info);
-        strength_reduce_indvars_on_plain_cfg(def, info);
+        if (options.enable_iv_strength_reduction) {
+            strength_reduce_indvars_on_plain_cfg(def, info);
+        }
     }
     return info;
 }
 
-IndVarSimplifyInfo indvar_simplify_pass_run_on_module(Module *module, PassReport *report) noexcept {
+IndVarSimplifyInfo indvar_simplify_pass_run_on_function(FunctionDefinition *def) noexcept {
+    return indvar_simplify_pass_run_on_function(def, IndVarSimplifyOptions{});
+}
+
+IndVarSimplifyInfo indvar_simplify_pass_run_on_module(
+    Module *module, IndVarSimplifyOptions options, PassReport *report) noexcept {
     IndVarSimplifyInfo info;
     if (module != nullptr) {
         for (auto *f : module->function_list()) {
             if (auto *def = f == nullptr ? nullptr : f->definition()) {
                 indvar_simplify_on_function_def(def, info);
                 simplify_plain_cfg_ivs(def, info);
-                strength_reduce_indvars_on_plain_cfg(def, info);
+                if (options.enable_iv_strength_reduction) {
+                    strength_reduce_indvars_on_plain_cfg(def, info);
+                }
             }
         }
     }
@@ -1250,6 +1260,10 @@ IndVarSimplifyInfo indvar_simplify_pass_run_on_module(Module *module, PassReport
         report->set("removed_dead_iv", info.removed_dead_iv_count);
     }
     return info;
+}
+
+IndVarSimplifyInfo indvar_simplify_pass_run_on_module(Module *module, PassReport *report) noexcept {
+    return indvar_simplify_pass_run_on_module(module, IndVarSimplifyOptions{}, report);
 }
 
 }// namespace luisa::compute::xir

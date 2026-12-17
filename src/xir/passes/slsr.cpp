@@ -193,6 +193,7 @@ struct CandidateMatch {
     uint64_t offset{0u};
     bool has_mul{false};
     bool simplest{false};
+    Instruction *term_inst{nullptr};
 };
 
 struct BasisEntry {
@@ -349,6 +350,7 @@ void register_basis(SLSRState &state, const CandidateKey &key,
             } else {
                 if (!candidate.has_mul) { continue; }
                 if (pos_pow) {
+                    if (!state.options.allow_shift_rewrite) { continue; }
                     auto m = static_cast<uint32_t>(std::countr_zero(delta));
                     if (m == 0u || m > 16u || m >= info.width ||
                         delta != (uint64_t{1u} << m)) {
@@ -358,6 +360,7 @@ void register_basis(SLSRState &state, const CandidateKey &key,
                     choice.shift = m;
                     choice.score = 2 + static_cast<int>(m);
                 } else if (neg_pow) {
+                    if (!state.options.allow_shift_rewrite) { continue; }
                     auto m = static_cast<uint32_t>(std::countr_zero(neg_delta));
                     if (m == 0u || m > 16u || m >= info.width ||
                         neg_delta != (uint64_t{1u} << m)) {
@@ -424,23 +427,29 @@ void register_basis(SLSRState &state, const CandidateKey &key,
 
 void add_candidate(luisa::vector<CandidateMatch> &out,
                    const CandidateKey &key, uint64_t offset,
-                   bool has_mul, bool simplest) noexcept {
+                   bool has_mul, bool simplest,
+                   Instruction *term_inst = nullptr) noexcept {
     for (auto &existing : out) {
         if (existing.key == key && existing.offset == offset) {
             existing.has_mul = existing.has_mul || has_mul;
             existing.simplest = existing.simplest && simplest;
+            if (existing.term_inst == nullptr) {
+                existing.term_inst = term_inst;
+            }
             return;
         }
     }
     out.emplace_back(CandidateMatch{.key = key,
                                     .offset = offset,
                                     .has_mul = has_mul,
-                                    .simplest = simplest});
+                                    .simplest = simplest,
+                                    .term_inst = term_inst});
 }
 
 void collect_mul_factor_candidates(
     luisa::vector<CandidateMatch> &out, Value *factor, Value *stride,
-    Value *base, const IntTypeInfo &info, uint64_t mask) noexcept {
+    Value *base, const IntTypeInfo &info, uint64_t mask,
+    Instruction *term_inst = nullptr) noexcept {
     if (factor == nullptr || stride == nullptr) { return; }
     if (factor->type() != info.type || stride->type() != info.type) { return; }
     uint64_t stride_bits = 0u;
@@ -457,7 +466,7 @@ void collect_mul_factor_candidates(
                                    .base = base,
                                    .index_base = nullptr,
                                    .stride = stride},
-                      factor_bits, true, false);
+                      factor_bits, true, false, term_inst);
         return;
     }
     Value *split_base = nullptr;
@@ -469,7 +478,7 @@ void collect_mul_factor_candidates(
                                    .base = base,
                                    .index_base = split_base,
                                    .stride = stride},
-                      constant_bits, true, false);
+                      constant_bits, true, false, term_inst);
         return;
     }
     if (is_linked_add_or_sub_with_constant(factor, info.type, false,
@@ -479,7 +488,7 @@ void collect_mul_factor_candidates(
                                    .base = base,
                                    .index_base = split_base,
                                    .stride = stride},
-                      (uint64_t{0u} - constant_bits) & mask, true, false);
+                      (uint64_t{0u} - constant_bits) & mask, true, false, term_inst);
         return;
     }
     add_candidate(out,
@@ -487,7 +496,7 @@ void collect_mul_factor_candidates(
                                .base = base,
                                .index_base = factor,
                                .stride = stride},
-                  0u, true, base == nullptr);
+                  0u, true, base == nullptr, term_inst);
 }
 
 void collect_candidates(ArithmeticInst *inst, const IntTypeInfo &info,
@@ -527,9 +536,9 @@ void collect_candidates(ArithmeticInst *inst, const IntTypeInfo &info,
                         if (top0 != nullptr && top1 != nullptr &&
                             top0->type() == type && top1->type() == type) {
                             if (term_inst->op() == ArithmeticOp::BINARY_MUL) {
-                                collect_mul_factor_candidates(out, top0, top1, base, info, mask);
+                                collect_mul_factor_candidates(out, top0, top1, base, info, mask, term_inst);
                                 if (top0 != top1) {
-                                    collect_mul_factor_candidates(out, top1, top0, base, info, mask);
+                                    collect_mul_factor_candidates(out, top1, top0, base, info, mask, term_inst);
                                 }
                                 continue;
                             }
@@ -546,7 +555,7 @@ void collect_candidates(ArithmeticInst *inst, const IntTypeInfo &info,
                                                                .base = base,
                                                                .index_base = nullptr,
                                                                .stride = top0},
-                                                  offset, false, false);
+                                                  offset, false, false, term_inst);
                                     continue;
                                 }
                             }
@@ -595,7 +604,7 @@ void collect_candidates(ArithmeticInst *inst, const IntTypeInfo &info,
                                                            .index_base = nullptr,
                                                            .stride = stride},
                                               (uint64_t{0u} - k_bits) & mask,
-                                              true, false);
+                                              true, false, term_inst);
                                 handled = true;
                             }
                         } else if (term_inst->op() == ArithmeticOp::BINARY_SHIFT_LEFT) {
@@ -609,7 +618,7 @@ void collect_candidates(ArithmeticInst *inst, const IntTypeInfo &info,
                                                            .base = base,
                                                            .index_base = nullptr,
                                                            .stride = top0},
-                                              offset, false, false);
+                                              offset, false, false, term_inst);
                                 handled = true;
                             }
                         }
@@ -834,7 +843,17 @@ void process_instruction(Instruction *inst, const BasicBlock *block,
         if (candidate.simplest) { continue; }
         auto choice = find_best_basis_for_instruction(
             state, candidate, arith, block, info, mask);
-        if (choice.valid && (!best.valid || choice.score < best.score)) {
+        if (!choice.valid) { continue; }
+        if (state.options.require_single_use_term &&
+            op != ArithmeticOp::BINARY_MUL &&
+            choice.kind != RewriteChoice::Kind::COLLAPSE) {
+            auto *term_inst = candidate.term_inst;
+            if (term_inst == nullptr ||
+                count_non_assume_uses(term_inst) != 1u) {
+                continue;
+            }
+        }
+        if (!best.valid || choice.score < best.score) {
             best = choice;
             best_candidate = &candidate;
         }

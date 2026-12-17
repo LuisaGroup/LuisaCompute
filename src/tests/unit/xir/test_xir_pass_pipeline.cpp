@@ -1208,4 +1208,29 @@ int main() {
         expect(has_leaf(downstream_stats, "constraint-elimination"));
         expect(!has_leaf(downstream_stats, "assume-simplify-strip"));
     };
+
+    "factory_ssa_optimization_wave2_defaults"_test = [] {
+        // Wave 2 reassociate options preserve a plain subtraction.
+        Module m;
+        auto *f = m.create_callable(Type::of<int>());
+        auto *a = f->create_value_argument(Type::of<int>());
+        auto *bv = f->create_value_argument(Type::of<int>());
+        auto *body = f->create_body_block();
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *sub = builder.call(Type::of<int>(),
+                                 ArithmeticOp::BINARY_SUB, {a, bv});
+        auto *ret = builder.return_(sub);
+        auto pipeline = create_ssa_optimization_pipeline(
+            {.enable_fast_math = false});
+        auto stats = pipeline.run(&m);
+        expect(stats.succeeded());
+        expect(xir_verify_module(&m).succeeded());
+        auto *value = ret->return_value();
+        expect(value != nullptr && value->isa<ArithmeticInst>());
+        if (value != nullptr && value->isa<ArithmeticInst>()) {
+            expect(static_cast<ArithmeticInst *>(value)->op() ==
+                   ArithmeticOp::BINARY_SUB);
+        }
+    };
 }

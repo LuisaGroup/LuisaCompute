@@ -1,6 +1,7 @@
 #include <luisa/xir/passes/cost_model.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -1086,12 +1087,6 @@ static bool is_tracked_value(const Value *v) noexcept {
       return slots == 0u ? 1u : slots;
   }
 
-static uint32_t slots_of_set(const luisa::unordered_set<const Value *> &set) noexcept {
-    uint32_t total = 0u;
-    for (const auto *v : set) { total += value_slots(v); }
-    return total;
-}
-
 struct LoopInfo {
     uint32_t id{0u};
     uint32_t depth{0u};
@@ -1319,17 +1314,27 @@ static void analyze_function(FunctionDefinition *def,
         block_weight[bi] = f * block_loop_weight[bi];
     }
 
-    // Def block map and per-block use/def sets for liveness.
+    // Def block map and dense bitset per-block use/def sets for liveness.
     // PHI operands are edge-specific: an incoming value is live only on the
     // edge from its predecessor block, not in the PHI's own block or other
     // predecessors. Attribute PHI uses to the predecessor edge and exclude
     // them from block-local use sets.
     luisa::unordered_map<const Value *, uint32_t> def_block;
     def_block.reserve(rpo.size() * 8u + 16u);
-    luisa::vector<luisa::unordered_set<const Value *>> use_sets(rpo.size()), def_sets(rpo.size());
-    luisa::vector<luisa::unordered_set<const Value *>> phi_edge_uses(rpo.size());
+    luisa::unordered_map<const Value *, uint32_t> value_ids;
+    value_ids.reserve(rpo.size() * 12u + 16u);
+    luisa::vector<uint32_t> id_slots;
+    auto intern_value = [&](const Value *v) noexcept -> uint32_t {
+        auto [it, inserted] = value_ids.emplace(v, static_cast<uint32_t>(id_slots.size()));
+        if (inserted) { id_slots.emplace_back(value_slots(v)); }
+        return it->second;
+    };
+    luisa::vector<luisa::vector<uint32_t>> raw_uses(rpo.size());
+    luisa::vector<luisa::vector<uint32_t>> raw_defs(rpo.size());
+    luisa::vector<luisa::vector<uint32_t>> raw_phi_uses(rpo.size());
     for (auto bi = 0u; bi < rpo.size(); ++bi) {
         auto *block = rpo[bi];
+        luisa::unordered_set<uint32_t> defined_in_block;
         for (auto *inst : block->instructions()) {
             if (inst->isa<PhiInst>()) {
                 auto *phi = static_cast<PhiInst *>(inst);
@@ -1338,52 +1343,62 @@ static void analyze_function(FunctionDefinition *def,
                     if (!is_tracked_value(incoming.value) || incoming.block == nullptr) { continue; }
                     auto pred_it = block_index.find(incoming.block);
                     if (pred_it != block_index.end()) {
-                        phi_edge_uses[pred_it->second].emplace(incoming.value);
+                        raw_phi_uses[pred_it->second].emplace_back(intern_value(incoming.value));
                     }
                 }
             } else {
                 for (auto i = 0u; i < inst->operand_count(); ++i) {
                     auto *operand = inst->operand(i);
                     if (!is_tracked_value(operand)) { continue; }
-                    if (!def_sets[bi].contains(operand)) { use_sets[bi].emplace(operand); }
+                    auto id = intern_value(operand);
+                    if (!defined_in_block.contains(id)) {
+                        raw_uses[bi].emplace_back(id);
+                    }
                 }
             }
             if (is_tracked_value(inst)) {
-                def_sets[bi].emplace(inst);
+                auto id = intern_value(inst);
+                defined_in_block.emplace(id);
+                raw_defs[bi].emplace_back(id);
                 def_block.emplace(inst, bi);
             }
         }
     }
-    auto same_value_set = [](const luisa::unordered_set<const Value *> &a,
-                             const luisa::unordered_set<const Value *> &b) noexcept -> bool {
-        if (a.size() != b.size()) { return false; }
-        for (auto *v : a) {
-            if (!b.contains(v)) { return false; }
+    const size_t num_vals = id_slots.size();
+    const size_t num_words = (num_vals + 63u) / 64u;
+    luisa::vector<uint64_t> use_bits(rpo.size() * num_words, 0ull);
+    luisa::vector<uint64_t> def_bits(rpo.size() * num_words, 0ull);
+    luisa::vector<uint64_t> phi_bits(rpo.size() * num_words, 0ull);
+    for (auto bi = 0u; bi < rpo.size(); ++bi) {
+        auto base = static_cast<size_t>(bi) * num_words;
+        for (auto id : raw_uses[bi]) { use_bits[base + (id >> 6u)] |= (uint64_t{1u} << (id & 63u)); }
+        for (auto id : raw_defs[bi]) { def_bits[base + (id >> 6u)] |= (uint64_t{1u} << (id & 63u)); }
+        for (auto id : raw_phi_uses[bi]) { phi_bits[base + (id >> 6u)] |= (uint64_t{1u} << (id & 63u)); }
+    }
+    luisa::vector<uint64_t> live_in(rpo.size() * num_words, 0ull);
+    luisa::vector<uint64_t> live_out(rpo.size() * num_words, 0ull);
+    if (num_words > 0u) {
+        for (;;) {
+            bool any_changed = false;
+            // Backward dataflow in reverse RPO for fast convergence.
+            for (size_t ri = rpo.size(); ri > 0u; --ri) {
+                auto bi = static_cast<uint32_t>(ri - 1u);
+                auto base = static_cast<size_t>(bi) * num_words;
+                for (size_t w = 0u; w < num_words; ++w) {
+                    uint64_t out_w = phi_bits[base + w];
+                    for (auto s : succs[bi]) {
+                        out_w |= live_in[static_cast<size_t>(s) * num_words + w];
+                    }
+                    uint64_t in_w = use_bits[base + w] | (out_w & ~def_bits[base + w]);
+                    if (out_w != live_out[base + w] || in_w != live_in[base + w]) {
+                        live_out[base + w] = out_w;
+                        live_in[base + w] = in_w;
+                        any_changed = true;
+                    }
+                }
+            }
+            if (!any_changed) { break; }
         }
-        return true;
-    };
-    luisa::vector<luisa::unordered_set<const Value *>> live_in(rpo.size()), live_out(rpo.size());
-    for (;;) {
-        bool any_changed = false;
-        // Backward dataflow in reverse RPO for fast convergence.
-        for (size_t ri = rpo.size(); ri > 0u; --ri) {
-            auto bi = static_cast<uint32_t>(ri - 1u);
-            luisa::unordered_set<const Value *> new_out = phi_edge_uses[bi];
-            for (auto s : succs[bi]) {
-                for (auto *v : live_in[s]) { new_out.emplace(v); }
-            }
-            luisa::unordered_set<const Value *> new_in = use_sets[bi];
-            for (auto *v : new_out) {
-                if (!def_sets[bi].contains(v)) { new_in.emplace(v); }
-            }
-            if (!same_value_set(new_out, live_out[bi]) ||
-                !same_value_set(new_in, live_in[bi])) {
-                live_out[bi] = std::move(new_out);
-                live_in[bi] = std::move(new_in);
-                any_changed = true;
-            }
-        }
-        if (!any_changed) { break; }
     }
     luisa::vector<uint32_t> block_peak(rpo.size(), 0u);
     luisa::vector<double> block_alu_cycles(rpo.size(), 0.0);
@@ -1406,22 +1421,55 @@ static void analyze_function(FunctionDefinition *def,
     // Intra-block liveness peaks. PHI definitions begin at block entry and
     // PHI incoming operands live on predecessor edges, so only erase PHI defs
     // here without re-adding their operands.
+    luisa::vector<uint64_t> live_bits(num_words, 0ull);
+    luisa::vector<Instruction *> block_insts;
     for (auto bi = 0u; bi < rpo.size(); ++bi) {
         auto *block = rpo[bi];
-        luisa::unordered_set<const Value *> live = live_out[bi];
-        auto peak = slots_of_set(live);
-        luisa::vector<Instruction *> insts;
-        for (auto *inst : block->instructions()) { insts.emplace_back(inst); }
-        for (size_t idx = insts.size(); idx > 0u; --idx) {
-            auto *inst = insts[idx - 1u];
-            if (is_tracked_value(inst)) { live.erase(inst); }
+        auto base = static_cast<size_t>(bi) * num_words;
+        uint32_t current_slots = 0u;
+        for (size_t w = 0u; w < num_words; ++w) {
+            uint64_t bits = live_out[base + w];
+            live_bits[w] = bits;
+            while (bits != 0ull) {
+                auto bit = static_cast<uint32_t>(std::countr_zero(bits));
+                current_slots += id_slots[static_cast<size_t>(w) * 64u + bit];
+                bits &= bits - 1ull;
+            }
+        }
+        auto peak = current_slots;
+        block_insts.clear();
+        for (auto *inst : block->instructions()) { block_insts.emplace_back(inst); }
+        for (size_t idx = block_insts.size(); idx > 0u; --idx) {
+            auto *inst = block_insts[idx - 1u];
+            if (is_tracked_value(inst)) {
+                auto it = value_ids.find(inst);
+                if (it != value_ids.end()) {
+                    auto id = it->second;
+                    auto &word = live_bits[id >> 6u];
+                    auto mask = uint64_t{1u} << (id & 63u);
+                    if ((word & mask) != 0ull) {
+                        word &= ~mask;
+                        current_slots -= id_slots[id];
+                    }
+                }
+            }
             if (!inst->isa<PhiInst>()) {
                 for (auto i = 0u; i < inst->operand_count(); ++i) {
                     auto *op = inst->operand(i);
-                    if (is_tracked_value(op)) { live.emplace(op); }
+                    if (!is_tracked_value(op)) { continue; }
+                    auto it = value_ids.find(op);
+                    if (it != value_ids.end()) {
+                        auto id = it->second;
+                        auto &word = live_bits[id >> 6u];
+                        auto mask = uint64_t{1u} << (id & 63u);
+                        if ((word & mask) == 0ull) {
+                            word |= mask;
+                            current_slots += id_slots[id];
+                        }
+                    }
                 }
             }
-            peak = std::max(peak, slots_of_set(live));
+            peak = std::max(peak, current_slots);
         }
         block_peak[bi] = peak;
         metrics.peak_live_regs_32b = std::max(metrics.peak_live_regs_32b, peak);

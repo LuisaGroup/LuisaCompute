@@ -25,8 +25,11 @@
 #include <luisa/xir/passes/loop_strength_reduce.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/xir/verifier.h>
+#include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/arithmetic.h>
 #include <luisa/xir/instructions/branch.h>
+#include <luisa/xir/instructions/gep.h>
+#include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/loop.h>
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/instructions/resource.h>
@@ -690,6 +693,40 @@ int main(int argc, char *argv[]) {
         }
         expect(saw_reduced);
         expect(saw_created);
+    };
+
+    "lsr_skips_local_alloca_gep_indices"_test = [] {
+        Module m;
+        auto f = make_lsr_loop(
+            m, Type::of<uint32_t>(), 8u, 0u,
+            [](LSRFixture &, XIRBuilder &) noexcept {});
+        XIRBuilder b;
+        b.set_insertion_point(f.entry->instructions().head_sentinel());
+        auto *array_type = Type::array(Type::of<float>(), 4u);
+        auto *arr = b.alloca_local(array_type);
+        expect(arr->is_local());
+        b.set_insertion_point(f.body->terminator()->prev());
+        auto *four = make_integer_constant(
+            *f.module, Type::of<uint32_t>(), 4u);
+        auto *scaled = b.call(Type::of<uint32_t>(),
+                              ArithmeticOp::BINARY_MUL,
+                              {f.iv, four});
+        auto *index = b.call(Type::of<uint32_t>(),
+                             ArithmeticOp::BINARY_ADD,
+                             {scaled, four});
+        auto *slot = b.gep(Type::of<float>(), arr, {index});
+        auto *loaded = b.load(Type::of<float>(), slot);
+        static_cast<void>(loaded);
+        expect_valid(m);
+        expect(header_phi_count(f.header) == 1u);
+
+        auto info = loop_strength_reduce_pass_run_on_function(f.kernel);
+        expect(!info.changed());
+        expect(info.created_iv_phi_count == 0u);
+        expect(info.reduced_user_count == 0u);
+        expect(header_phi_count(f.header) == 1u);
+        expect(slot->index(0u) == index);
+        expect_valid(m);
     };
 
     "lsr_structured_cfg_fails_closed"_test = [] {

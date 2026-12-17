@@ -34,6 +34,9 @@ struct SpeculativeExecutionOptions {
     // but kept opt-in because it is substantially more expensive than simple
     // ALU operations. Integer division/modulo remain ineligible.
     bool allow_float_div{false};
+    // Only hoist when every instruction in the arm can be moved and the arm
+    // becomes an empty unconditional branch (all-or-nothing speculation).
+    bool require_empty_arm{false};
 };
 
 struct SpeculativeExecutionInfo {

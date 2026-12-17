@@ -717,6 +717,17 @@ struct BlockRewritePlan {
             if (inst == nullptr || inst->isa<PhiInst>()) { continue; }
             auto order = instruction_order++;
             if (inst->is_terminator()) { continue; }
+            // Do not rewrite indices of a local-array GEP into separate IV
+            // PHIs: downstream scalarization patterns expect the original
+            // `iv * C + k` index expression to stay in place.
+            if (inst->isa<GEPInst>()) {
+                auto *gep = static_cast<GEPInst *>(inst);
+                auto *base = trace_pointer_base_value(gep);
+                if (base != nullptr && base->isa<AllocaInst>() &&
+                    static_cast<AllocaInst *>(base)->is_local()) {
+                    continue;
+                }
+            }
             luisa::vector<Use *> index_uses;
             collect_index_uses(inst, index_uses);
             for (auto *use : index_uses) {

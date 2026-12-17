@@ -1080,6 +1080,166 @@ void reg_slsr() {
         expect(count_instructions(kernel->definition()) == before);
         expect_valid(m);
     };
+
+    "slsr_options_gate_shift_and_multi_use_terms"_test = [] {
+        // Single-use ADD_STRIDE remains enabled.
+        {
+            Module m;
+            auto *function = m.create_callable(Type::of<uint32_t>());
+            auto *base = function->create_value_argument(Type::of<uint32_t>());
+            auto *y = function->create_value_argument(Type::of<uint32_t>());
+            auto *stride = function->create_value_argument(Type::of<uint32_t>());
+            auto *one = make_u32(m, 1u);
+            auto *body = function->create_body_block();
+            XIRBuilder b;
+            b.set_insertion_point(body);
+            auto *m0 = make_mul(b, y, stride, Type::of<uint32_t>());
+            auto *r0 = make_add(b, base, m0, Type::of<uint32_t>());
+            auto *y1 = make_add(b, y, one, Type::of<uint32_t>());
+            auto *term1 = make_mul(b, y1, stride, Type::of<uint32_t>());
+            auto *r1 = make_add(b, base, term1, Type::of<uint32_t>());
+            b.return_(make_add(b, r0, r1, Type::of<uint32_t>()));
+            expect_valid(m);
+
+            auto info = slsr_pass_run_on_function(
+                function, SLSROptions{.allow_shift_rewrite = false,
+                                      .require_single_use_term = true});
+            expect(info.changed());
+            expect(info.reduced_inst_count == 1u);
+            // The single-use multiply term is rewritten to `m0 + stride`.
+            expect(term1->op() == ArithmeticOp::BINARY_ADD);
+            expect(term1->operand(0u) == m0);
+            expect(term1->operand(1u) == stride);
+            expect(count_arith_op(function->definition(),
+                                  ArithmeticOp::BINARY_MUL) == 1u);
+            expect_valid(m);
+        }
+        // Power-of-two bump (ADD_SHIFT) is skipped when shift rewrites are off.
+        {
+            Module m;
+            auto *function = m.create_callable(Type::of<uint32_t>());
+            auto *y = function->create_value_argument(Type::of<uint32_t>());
+            auto *stride = function->create_value_argument(Type::of<uint32_t>());
+            auto *two = make_u32(m, 2u);
+            auto *body = function->create_body_block();
+            XIRBuilder b;
+            b.set_insertion_point(body);
+            auto *r0 = make_mul(b, y, stride, Type::of<uint32_t>());
+            auto *y2 = make_add(b, y, two, Type::of<uint32_t>());
+            auto *r2 = make_mul(b, y2, stride, Type::of<uint32_t>());
+            b.return_(make_add(b, r0, r2, Type::of<uint32_t>()));
+            expect_valid(m);
+
+            auto info = slsr_pass_run_on_function(
+                function, SLSROptions{.allow_shift_rewrite = false,
+                                      .require_single_use_term = true});
+            expect(!info.changed());
+            expect(info.reduced_inst_count == 0u);
+            expect(r2->op() == ArithmeticOp::BINARY_MUL);
+            expect(count_arith_op(function->definition(),
+                                  ArithmeticOp::BINARY_MUL) == 2u);
+            expect(count_arith_op(function->definition(),
+                                  ArithmeticOp::BINARY_SHIFT_LEFT) == 0u);
+            expect_valid(m);
+        }
+        // Multi-use term is not rewritten when single-use is required, while
+        // the single-use variant still rewrites (via ADD_STRIDE).
+        {
+            auto build = [](Module &m, bool multi_use) -> CallableFunction * {
+                auto *function = m.create_callable(Type::of<uint32_t>());
+                auto *base = function->create_value_argument(Type::of<uint32_t>());
+                auto *y = function->create_value_argument(Type::of<uint32_t>());
+                auto *zero = make_u32(m, 0u);
+                auto *body = function->create_body_block();
+                XIRBuilder b;
+                b.set_insertion_point(body);
+                auto *shl = b.call(Type::of<uint32_t>(),
+                                   ArithmeticOp::BINARY_SHIFT_LEFT,
+                                   {y, zero});
+                auto *add = make_add(b, base, shl, Type::of<uint32_t>());
+                if (multi_use) {
+                    auto *extra = make_add(b, shl, base, Type::of<uint32_t>());
+                    auto *inner = make_add(b, add, extra, Type::of<uint32_t>());
+                    b.return_(inner);
+                } else {
+                    b.return_(add);
+                }
+                return function;
+            };
+            Module multi_m;
+            auto *multi_fn = build(multi_m, true);
+            expect_valid(multi_m);
+            auto multi_info = slsr_pass_run_on_function(
+                multi_fn, SLSROptions{.allow_shift_rewrite = false,
+                                      .require_single_use_term = true});
+            expect(!multi_info.changed());
+            expect(multi_info.reduced_inst_count == 0u);
+            expect(count_arith_op(multi_fn->definition(),
+                                  ArithmeticOp::BINARY_SHIFT_LEFT) == 1u);
+            expect_valid(multi_m);
+
+            Module single_m;
+            auto *single_fn = build(single_m, false);
+            expect_valid(single_m);
+            auto single_info = slsr_pass_run_on_function(
+                single_fn, SLSROptions{.allow_shift_rewrite = false,
+                                       .require_single_use_term = true});
+            expect(single_info.changed());
+            expect(single_info.reduced_inst_count == 1u);
+            expect(count_arith_op(single_fn->definition(),
+                                  ArithmeticOp::BINARY_SHIFT_LEFT) == 0u);
+            expect_valid(single_m);
+        }
+        // Single-use constant bump (ADD_CONST) remains enabled.
+        {
+            Module m;
+            auto *function = m.create_callable(Type::of<uint32_t>());
+            auto *y = function->create_value_argument(Type::of<uint32_t>());
+            auto *two = make_u32(m, 2u);
+            auto *four = make_u32(m, 4u);
+            auto *body = function->create_body_block();
+            XIRBuilder b;
+            b.set_insertion_point(body);
+            auto *m0 = make_mul(b, y, four, Type::of<uint32_t>());
+            auto *y2 = make_add(b, y, two, Type::of<uint32_t>());
+            auto *m2 = make_mul(b, y2, four, Type::of<uint32_t>());
+            b.return_(make_add(b, m0, m2, Type::of<uint32_t>()));
+            expect_valid(m);
+
+            auto info = slsr_pass_run_on_function(
+                function, SLSROptions{.allow_shift_rewrite = false,
+                                      .require_single_use_term = true});
+            expect(info.changed());
+            expect(info.reduced_inst_count == 1u);
+            expect(m2->op() == ArithmeticOp::BINARY_ADD);
+            expect(m2->operand(0u) == m0);
+            expect(is_u32_const(m2->operand(1u), 8u));
+            expect_valid(m);
+        }
+        // COLLAPSE remains enabled even with single-use-term filtering.
+        {
+            Module m;
+            auto *function = m.create_callable(Type::of<uint32_t>());
+            auto *stride = function->create_value_argument(Type::of<uint32_t>());
+            auto *one = make_u32(m, 1u);
+            auto *body = function->create_body_block();
+            XIRBuilder b;
+            b.set_insertion_point(body);
+            auto *mul = make_mul(b, one, stride, Type::of<uint32_t>());
+            auto *ret = b.return_(mul);
+            expect_valid(m);
+
+            auto info = slsr_pass_run_on_function(
+                function, SLSROptions{.allow_shift_rewrite = false,
+                                      .require_single_use_term = true});
+            expect(info.changed());
+            expect(info.reduced_inst_count == 1u);
+            expect(ret->return_value() == stride);
+            expect(count_arith_op(function->definition(),
+                                  ArithmeticOp::BINARY_MUL) == 0u);
+            expect_valid(m);
+        }
+    };
 }
 
 void reg_nary_reassociate() {

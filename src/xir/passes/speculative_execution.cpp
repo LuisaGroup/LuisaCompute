@@ -238,6 +238,53 @@ namespace speculative_execution_detail {
     }
     if (arm_insts.empty()) { return false; }
 
+    if (options.require_empty_arm) {
+        if (!arm_term->isa<BranchInst>() ||
+            arm_insts.size() > options.max_hoist_count) {
+            return false;
+        }
+        // Dry-run validation: only mutate when every instruction in the arm
+        // can be hoisted and the total cost stays within budget.
+        luisa::unordered_set<const Value *> will_hoist;
+        uint32_t total_cost = 0u;
+        for (auto *inst : arm_insts) {
+            uint32_t inst_cost = 0u;
+            if (!is_hoistable_instruction(
+                    inst, options, cvp_analysis, header, inst_cost)) {
+                return false;
+            }
+            if (inst_cost > options.max_hoist_cost - total_cost) {
+                return false;
+            }
+            for (size_t i = 0u, n = inst->operand_count(); i < n; ++i) {
+                auto *operand = inst->operand(i);
+                if (operand == nullptr) { return false; }
+                if (operand->isa<BasicBlock>() || operand->isa<Function>()) {
+                    return false;
+                }
+                if (!operand->isa<Instruction>()) { continue; }
+                if (will_hoist.contains(operand)) { continue; }
+                auto *operand_inst = static_cast<Instruction *>(operand);
+                auto *operand_block = operand_inst->parent_block();
+                if (operand_block == nullptr ||
+                    !dom_tree.contains(operand_block) ||
+                    !dom_tree.dominates(operand_block, header)) {
+                    return false;
+                }
+            }
+            total_cost += inst_cost;
+            will_hoist.emplace(inst);
+        }
+        auto *anchor = header->terminator();
+        for (auto *inst : arm_insts) {
+            auto owned = inst->remove_self();
+            anchor->insert_before_self(std::move(owned));
+            ++info.hoisted_inst_count;
+        }
+        became_empty_branch = true;
+        return true;
+    }
+
     auto *anchor = header->terminator();
     uint32_t not_hoisted_count = 0u;
     uint32_t hoisted_cost = 0u;
