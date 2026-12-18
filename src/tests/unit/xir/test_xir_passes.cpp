@@ -3,6 +3,7 @@
 // rejection, and verifier-preserving behavior across the shared pass pipeline.
 
 #include "ut/ut.hpp"
+#include <xir/read_only_projection.h>
 #include <luisa/dsl/rtx/ray_query.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/metadata/comment.h>
@@ -10437,6 +10438,100 @@ void reg_inline() {
     // leaves undefined for a shuffle/reduction source invocation. The SPIR-V
     // route therefore enables `preserve_invocation_convergence`, because its
     // restructurer can only express such a continuation as a guarded region.
+    "inline_implicit_sampling_respects_each_entry_in_a_mixed_module"_test = [&] {
+        Module m;
+        auto *early = make_early_return_callee(m);
+        auto *sample = m.create_callable(Type::of<float4>());
+        auto *texture_type = Type::texture(Type::of<float>(), 2u);
+        auto *texture = sample->create_resource_argument(texture_type);
+        auto *uv = m.create_constant_zero(Type::of<float2>());
+        auto *selector = m.create_constant_zero(Type::of<uint>());
+        XIRBuilder b;
+        b.set_insertion_point(sample->create_body_block());
+        b.return_(b.call(Type::of<float4>(), ResourceQueryOp::TEXTURE2D_SAMPLE, {texture, uv, selector, selector}));
+        auto make_entry = [&](FunctionDefinition *entry) {
+            auto *input = entry->create_resource_argument(texture_type);
+            auto *cond = entry->create_value_argument(Type::of<bool>());
+            b.set_insertion_point(entry->create_body_block());
+            auto *site = b.call(Type::of<uint>(), early, {cond});
+            b.call(Type::of<float4>(), sample, {input});
+            b.return_void();
+            return site;
+        };
+        auto *fragment = make_entry(m.create_raster_stage(nullptr, RasterStage::FRAGMENT));
+        auto *vertex = make_entry(m.create_raster_stage(nullptr, RasterStage::VERTEX));
+        auto *kernel = make_entry(m.create_kernel());
+        for (auto *site : {fragment, vertex, kernel}) {
+            std::array<CallInst *, 1u> sites{site};
+            auto info = inline_call_sites_pass_run_on_module(
+                &m, sites, InlineOptions{.preserve_invocation_convergence = true});
+            expect(info.skipped_convergence_call_count == (site == fragment ? 1u : 0u));
+            expect(info.inlined_call_count == (site == fragment ? 0u : 1u));
+        }
+        expect(early->use_list().count_size() == 1u && fragment->callee() == early);
+    };
+    "inline_sampling_first_keeps_compute_continuation_inlineable"_test = [&] {
+        Module m;
+        auto *sample = m.create_callable(Type::of<float4>());
+        auto *early = make_early_return_callee(m);
+        auto *texture_type = Type::texture(Type::of<float>(), 2u);
+        auto *texture = sample->create_resource_argument(texture_type);
+        auto *uv = m.create_constant_zero(Type::of<float2>());
+        auto *selector = m.create_constant_zero(Type::of<uint>());
+        XIRBuilder b;
+        b.set_insertion_point(sample->create_body_block());
+        b.return_(b.call(Type::of<float4>(), ResourceQueryOp::TEXTURE2D_SAMPLE, {texture, uv, selector, selector}));
+        auto *kernel = m.create_kernel();
+        auto *input = kernel->create_resource_argument(texture_type);
+        auto *cond = kernel->create_value_argument(Type::of<bool>());
+        b.set_insertion_point(kernel->create_body_block());
+        b.call(Type::of<float4>(), sample, {input});
+        b.call(Type::of<uint>(), early, {cond});
+        b.return_void();
+        auto info = inline_all_pass_run_on_module(&m, InlineOptions{.preserve_invocation_convergence = true});
+        expect(info.skipped_convergence_call_count == 0u && info.inlined_call_count == 2u);
+        expect(xir_verify_module(&m).succeeded());
+    };
+    "raster_read_only_projection_preserves_writes_and_escapes"_test = [] {
+        enum class UseKind { load,
+                             store,
+                             escape };
+        for (auto use : {UseKind::load, UseKind::store, UseKind::escape}) {
+            Module m;
+            auto *type = Type::array(Type::of<uint>(), 16384u);
+            auto *entry = m.create_callable(Type::of<uint>());
+            auto *arg = entry->create_value_argument(type);
+            auto *index = entry->create_value_argument(Type::of<uint>());
+            XIRBuilder b;
+            b.set_insertion_point(entry->create_body_block());
+            auto *local = b.alloca_local(type);
+            b.store(local, arg);
+            auto *ptr = b.gep(Type::of<uint>(), local, {index});
+            if (use == UseKind::store) { b.store(ptr, index); }
+            if (use == UseKind::escape) {
+                auto *callee = m.create_callable(nullptr);
+                callee->create_reference_argument(Type::of<uint>());
+                XIRBuilder inner;
+                inner.set_insertion_point(callee->create_body_block());
+                inner.return_void();
+                b.call(nullptr, callee, {ptr});
+            }
+            auto *ret = b.return_(b.load(Type::of<uint>(), ptr));
+            lc::xir_codegen::promote_read_only_arguments(*entry);
+            auto *result = ret->return_value();
+            if (use == UseKind::load) {
+                expect(result->isa<ArithmeticInst>());
+                if (!result->isa<ArithmeticInst>()) { continue; }
+                auto *extract = static_cast<ArithmeticInst *>(result);
+                expect(extract->op() == ArithmeticOp::EXTRACT);
+                expect(extract->operand(0u) == arg && extract->operand(1u) == index);
+                expect(entry->body_block()->instructions().count_size() == 2u);
+            } else {
+                expect(result->isa<LoadInst>());
+                expect(arg->use_list().front()->user()->isa<StoreInst>());
+            }
+        }
+    };
     "inline_convergence_keeps_early_return_callee_before_subgroup_collective"_test = [&] {
         Module m;
         auto *callee = make_early_return_callee(m);

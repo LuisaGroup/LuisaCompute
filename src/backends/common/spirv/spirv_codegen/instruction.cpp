@@ -1,4 +1,5 @@
 #include "entry.h"
+#include "raster.h"
 #include "../../storage_buffer_metadata.h"
 #include "arithmetic_support.h"
 #include "buffer_layout.h"
@@ -3108,6 +3109,7 @@ case xir::ArithmeticOp::BINARY_SHIFT_LEFT:
             break;
         }
         case xir::ArithmeticOp::EXTRACT: {
+            if (_raster && _emit_raster_projection(inst)) { return; }
             auto base_value = inst->operand(0);
             auto base_type = base_value->type();
             auto index_plan = make_aggregate_index_plan(base_type, 1u);
@@ -3293,8 +3295,8 @@ SpirvCodegenEntry::_kernel_resource_binding(
                  "SPIR-V resource binding lookup requires a resource argument.");
     auto *function = argument->parent_function();
     LUISA_ASSERT(function != nullptr &&
-                     function->derived_function_tag() ==
-                         xir::DerivedFunctionTag::KERNEL,
+                     (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+                      (_raster && function == _raster->info.entry)),
                  "SPIR-V global resource binding lookup is only valid for "
                  "kernel arguments. Callable resource accesses requiring a "
                  "second descriptor must be specialized at the call site.");
@@ -3371,6 +3373,7 @@ spv::Id SpirvCodegenEntry::_resolve_resource_argument(
                 ++metadata_index;
             }
         }
+        if (_raster) { metadata_index = _raster->metadata_indices[metadata_index]; }
         _direct_buffer_metadata_indices.emplace(id, metadata_index);
     } else if (arg->type()->is_bindless_array() &&
                binding.bindless_buffer_metadata_property_index !=
@@ -3415,7 +3418,8 @@ spv::Id SpirvCodegenEntry::_resolve_writable_resource(
     }
     auto *function = argument->parent_function();
     if (function != nullptr &&
-        function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL) {
+        (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+         (_raster && function == _raster->info.entry))) {
         auto &binding = _kernel_resource_binding(argument);
         LUISA_ASSERT(binding.write_property_index !=
                          invalid_resource_property_index,
@@ -3474,6 +3478,8 @@ spv::Id SpirvCodegenEntry::_emit_float_atomic_cas_loop(
                  "SPIR-V CAS loop requires a same-width integer view of the "
                  "float storage it updates.");
 
+    auto *entry = _builder.getBuildPoint();
+    auto *done = _begin_raster_write();
     auto *preheader = _builder.getBuildPoint();
     LUISA_ASSERT(preheader != nullptr && !preheader->isTerminated(),
                  "SPIR-V float atomic CAS loop requires an unterminated preheader.");
@@ -3547,10 +3553,12 @@ spv::Id SpirvCodegenEntry::_emit_float_atomic_cas_loop(
     // Merge
     _set_current_tail(merge);
 
-    // On success, the compare-exchange result is bit-identical to the
-    // expected value carried by the header Phi. Return that old float value.
-    return _builder.createUnaryOp(
-        spv::Op::OpBitcast, float_type, expected_uint);
+    auto old = _builder.createUnaryOp(spv::Op::OpBitcast, float_type, expected_uint);
+    if (!done) { return old; }
+    _end_raster_write(done);
+    // Helper atomic results are undefined. Skip even the initial atomic load
+    // and return a defined value on the edge bypassing the entire loop.
+    return _builder.createOp(spv::Op::OpPhi, float_type, {_builder.makeNullConstant(float_type), entry->getId(), old, merge->getId()});
 }
 
 void SpirvCodegenEntry::_emit_atomic_inst(const xir::AtomicInst *inst) noexcept {
@@ -4446,10 +4454,18 @@ void SpirvCodegenEntry::_emit_resource_query_inst(const xir::ResourceQueryInst *
                 params.lodClamp = _emit_value(inst->operand(uv_operand + 3u));
             }
         }
-        // Compute shaders have no implicit derivatives. The plain sample form
-        // therefore uses an explicit LOD of zero, relative to the bound image view.
+        // Plain samples use implicit derivatives only in the fragment stage.
+        // Compute and vertex stages keep explicit LOD zero relative to the view.
+        auto no_implicit = !_raster || _raster->info.vertex();
+        if (!no_implicit && !info.explicit_lod && !info.gradients && (image_nonuniform || sampler.nonuniform)) {
+            // Derive coordinates in the converged quad. The selected image
+            // and sampler may differ between lanes, so supply explicit Grad.
+            auto coord_type = _builder.getTypeId(params.coords);
+            params.gradX = _builder.createUnaryOp(spv::Op::OpDPdx, coord_type, params.coords);
+            params.gradY = _builder.createUnaryOp(spv::Op::OpDPdy, coord_type, params.coords);
+        }
         return _builder.createTextureCall(
-            spv::NoPrecision, type, false, false, false, false, true,
+            spv::NoPrecision, type, false, false, false, false, no_implicit,
             params, spv::ImageOperandsMask::MaskNone);
     };
 
@@ -5501,6 +5517,7 @@ void SpirvCodegenEntry::_emit_buffer_write_word_masked(spv::Id buffer, spv::Id w
     auto semantics = _builder.makeUintConstant(static_cast<uint32_t>(spv::MemorySemanticsMask::MaskNone));
     auto expected_var = _builder.createVariable(
         spv::NoPrecision, spv::StorageClass::Function, uint_type, "masked_write_expected");
+    auto *active_merge = _begin_raster_write();
     auto initial = _builder.createOp(spv::Op::OpAtomicLoad, uint_type, {ptr, scope, semantics});
     _builder.createStore(initial, expected_var);
 
@@ -5530,6 +5547,7 @@ void SpirvCodegenEntry::_emit_buffer_write_word_masked(spv::Id buffer, spv::Id w
     _set_current_tail(continue_block);
     _builder.createBranch(false, header);
     _set_current_tail(merge);
+    _end_raster_write(active_merge);
 }
 
 void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_offset, spv::Id value, const Type *elem_type, size_t byte_alignment, spv::MemoryAccessMask memory_access) noexcept {
@@ -7708,7 +7726,9 @@ case xir::DerivedInstructionTag::CAST: {
         }
         case xir::DerivedInstructionTag::RETURN: {
             auto ret = static_cast<const xir::ReturnInst *>(inst);
-            if (ret->return_value()) {
+            if (_raster && inst->parent_block()->parent_function() == _raster->info.entry) {
+                _emit_raster_return(ret->return_value());
+            } else if (ret->return_value()) {
                 _builder.makeReturn(false, _emit_value(ret->return_value()));
             } else {
                 _builder.makeReturn(false);
@@ -7721,8 +7741,17 @@ case xir::DerivedInstructionTag::CAST: {
         case xir::DerivedInstructionTag::ATOMIC: _emit_atomic_inst(static_cast<const xir::AtomicInst *>(inst)); break;
         case xir::DerivedInstructionTag::RESOURCE_QUERY: _emit_resource_query_inst(static_cast<const xir::ResourceQueryInst *>(inst)); break;
         case xir::DerivedInstructionTag::RESOURCE_READ: _emit_resource_read_inst(static_cast<const xir::ResourceReadInst *>(inst)); break;
-        case xir::DerivedInstructionTag::RESOURCE_WRITE: _emit_resource_write_inst(static_cast<const xir::ResourceWriteInst *>(inst)); break;
-        case xir::DerivedInstructionTag::THREAD_GROUP: _emit_thread_group_inst(static_cast<const xir::ThreadGroupInst *>(inst)); break;
+        case xir::DerivedInstructionTag::RESOURCE_WRITE: {
+            _emit_resource_write_inst(static_cast<const xir::ResourceWriteInst *>(inst));
+            break;
+        }
+        case xir::DerivedInstructionTag::THREAD_GROUP:
+            if (_raster) {
+                _emit_raster_op(static_cast<const xir::ThreadGroupInst *>(inst));
+            } else {
+                _emit_thread_group_inst(static_cast<const xir::ThreadGroupInst *>(inst));
+            }
+            break;
         case xir::DerivedInstructionTag::PHI:
             _emit_phi_inst(static_cast<const xir::PhiInst *>(inst));
             break;
@@ -7737,7 +7766,11 @@ case xir::DerivedInstructionTag::CAST: {
             LUISA_ERROR_WITH_LOCATION("Instruction {} should be eliminated before SPIR-V codegen.",
                                       xir::to_string(inst->derived_instruction_tag()));
         case xir::DerivedInstructionTag::PRINT:
-            _emit_print_inst(static_cast<const xir::PrintInst *>(inst));
+            if (_raster) {
+                _emit_raster_print(static_cast<const xir::PrintInst *>(inst));
+            } else {
+                _emit_print_inst(static_cast<const xir::PrintInst *>(inst));
+            }
             break;
         case xir::DerivedInstructionTag::CLOCK: {
             _require_target_feature(
@@ -7770,9 +7803,26 @@ case xir::DerivedInstructionTag::CAST: {
                 "SPIR-V codegen received a debug assertion after dialect "
                 "validation; native Vulkan has no device-side assertion "
                 "reporting contract.");
+        case xir::DerivedInstructionTag::RASTER_DISCARD:
+            LUISA_ASSERT(_raster && !_raster->info.vertex(), "Discard is only valid in a fragment stage.");
+            if (_target_features.shader_demote_to_helper_invocation) {
+                _builder.addExtension("SPV_EXT_demote_to_helper_invocation");
+                _builder.addCapability(spv::Capability::DemoteToHelperInvocation);
+                _builder.createNoResultOp(spv::Op::OpDemoteToHelperInvocation);
+                // Demote is not a terminator. Exit without storing stage outputs.
+                // An outlined discard returns to the selection's reconvergence point.
+                auto function = inst->parent_block()->parent_function();
+                if (function != _raster->info.entry && function->type()) {
+                    _builder.createNoResultOp(spv::Op::OpUnreachable);
+                    return _reject_stage("discard", "A discard helper must return void.");
+                }
+                _builder.makeReturn(false, spv::NoResult);
+            } else {
+                _builder.createNoResultOp(spv::Op::OpKill);
+            }
+            break;
         case xir::DerivedInstructionTag::DEBUG_BREAK:
         case xir::DerivedInstructionTag::OUTLINE:
-        case xir::DerivedInstructionTag::RASTER_DISCARD:
             LUISA_NOT_IMPLEMENTED("SPIR-V codegen for instruction {}.", xir::to_string(inst->derived_instruction_tag()));
         case xir::DerivedInstructionTag::RAY_QUERY_OBJECT_READ:
             _emit_ray_query_object_read_inst(static_cast<const xir::RayQueryObjectReadInst *>(inst));

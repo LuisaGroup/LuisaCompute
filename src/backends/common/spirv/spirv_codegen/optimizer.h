@@ -29,6 +29,7 @@ struct SpirvOptimizerOptions {
     // (SPV_KHR_fma), false selects GLSL.std.450 Fma; this mirrors DXC's
     // useKhrFma argument.
     bool use_khr_fma{false};
+    bool protect_quad_operations{false};
     // Identity used by the on-error artifact dump (see dump.h). A failed stage
     // writes `spv_error_<debug_name>.<debug_hash>.<stage>.spvasm`/`.spv`, so the
     // kernel that produced a rejected module stays identifiable on disk. The
@@ -146,7 +147,8 @@ optimize_spirv(std::vector<uint32_t> &words,
 [[nodiscard]] SpirvTargetFeatureMask
 reconcile_spirv_target_features(
     const uint32_t *words, size_t word_count,
-    SpirvTargetFeatureMask emitted_requirements) noexcept;
+    SpirvTargetFeatureMask emitted_requirements,
+    SpirvRasterFeatureMask *raster_requirements = nullptr) noexcept;
 
 // Multi-stage artifacts use the union of capability-owned requirements from
 // every validated module, while emission-owned requirements are retained once
@@ -154,6 +156,7 @@ reconcile_spirv_target_features(
 [[nodiscard]] SpirvTargetFeatureMask
 reconcile_spirv_target_features(
     luisa::span<const luisa::span<const uint32_t>> modules,
-    SpirvTargetFeatureMask emitted_requirements) noexcept;
+    SpirvTargetFeatureMask emitted_requirements,
+    SpirvRasterFeatureMask *raster_requirements = nullptr) noexcept;
 
 }// namespace lc::spirv

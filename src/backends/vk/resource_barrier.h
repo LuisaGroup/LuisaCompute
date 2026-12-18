@@ -200,17 +200,20 @@ public:
     void record(
         ResourceView const &res,
         Usage usage);
+    void record_attachment(TexView view, VkPipelineStageFlags2 stages, VkAccessFlags2 access, VkImageLayout layout) {
+        _record(view, stages, access, layout, detail::TextureLayoutContract::GENERIC_USAGE);
+    }
     void record_readonly_buffers_cached(
         uint64_t cache_key,
         vstd::span<BufferView const> buffers,
         Usage read_usage);
-    // A sampled descriptor spans every mip at and after base_level, whereas a
+    // A mipmapped sampled descriptor spans every mip at and after base_level, whereas a
     // storage descriptor names only base_level. Record both access roles and
     // retain the sampled view's single-layout constraint until update_states.
     void record_texture_descriptor(
         Texture const *texture, uint32_t base_level,
         bool sampled, bool storage,
-        Usage sampled_usage, Usage storage_usage);
+        Usage sampled_usage, Usage storage_usage, bool base_only = false);
     void set_res(
         ResourceView const &res,
         VkPipelineStageFlagBits2 stage,
@@ -227,10 +230,6 @@ public:
         VkPipelineStageFlagBits2 stage,
         VkAccessFlagBits2 access,
         VkImageLayout layout);
-    // only used after render pass
-    void force_refresh_layout(
-        Resource const *res, uint level,
-        VkImageLayout before_layout);
     void remove_resource(Resource const *res) noexcept;
     void update_states(
         VkCommandBuffer cmd_buffer);

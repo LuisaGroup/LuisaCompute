@@ -1,4 +1,5 @@
 #include "dialect.h"
+#include "../../xir/raster_stage.h"
 #include "aggregate_index.h"
 #include "arithmetic_support.h"
 #include "atomic_buffer_plan.h"
@@ -997,8 +998,8 @@ private:
             if (argument == nullptr || !argument->is_reference() ||
                 !is_indirect_dispatch_type(argument->type()) ||
                 argument->parent_function() != function ||
-                function->derived_function_tag() !=
-                    xir::DerivedFunctionTag::KERNEL) {
+                (_options.raster_stage ? function != _options.raster_stage->entry :
+                                         function->derived_function_tag() != xir::DerivedFunctionTag::KERNEL)) {
                 _error(function, block, inst,
                        luisa::format(
                            "Native XIR-to-SPIR-V indirect-dispatch write '{}' "
@@ -1133,6 +1134,19 @@ private:
     void _validate_thread_group(
         const xir::Function *function, const xir::BasicBlock *block,
         const xir::ThreadGroupInst *inst) noexcept {
+        if (auto stage = _options.raster_stage; stage && !stage->vertex()) {
+            auto op = inst->op();
+            if (raster::depth_mode(op) != raster::Depth::none ||
+                op == xir::ThreadGroupOp::RASTER_QUAD_DDX || op == xir::ThreadGroupOp::RASTER_QUAD_DDY) {
+                // The paired ABI check has already validated type, arity,
+                // depth mode and dominance of all non-discard returns.
+                return;
+            }
+        }
+        if (_options.raster_stage) {
+            _error(function, block, inst, "Invalid thread-group operation in a raster stage.");
+            return;
+        }
         if (!_require_supported(function, block, inst,
                                 "thread-group operation", inst->op())) {
             return;
@@ -1303,6 +1317,15 @@ private:
         const xir::Function *function, const xir::BasicBlock *block,
         const xir::Instruction *instruction,
         const xir::SpecialRegister *reg) noexcept {
+        if (auto stage = _options.raster_stage) {
+            using Tag = xir::DerivedSpecialRegisterTag;
+            auto tag = reg->derived_special_register_tag();
+            if (tag == Tag::RASTER_OBJECT_ID || (stage->vertex() && tag == Tag::RASTER_BASE_INSTANCE) ||
+                (!stage->vertex() && (tag == Tag::RASTER_FRONT_FACING || tag == Tag::RASTER_BARYCENTRICS))) { return; }
+            if (tag == Tag::KERNEL_ID) { return; }
+            _error(function, block, instruction, "Invalid special register in a raster stage.");
+            return;
+        }
         auto info = spirv_xir_dialect_support(
             reg->derived_special_register_tag());
         if (info.accepted()) { return; }
@@ -1679,7 +1702,15 @@ private:
             inst->derived_instruction_tag() ==
                 xir::DerivedInstructionTag::ASSERT &&
             _options.release_assertions_are_no_op;
-        if (!release_assertion_no_op &&
+        if (_options.raster_stage && inst->derived_instruction_tag() == xir::DerivedInstructionTag::RASTER_DISCARD &&
+            function != _options.raster_stage->entry && function->type()) {
+            _error(function, block, inst, "A discard helper must return void.");
+            return;
+        }
+        auto raster_instruction = _options.raster_stage &&
+            (inst->derived_instruction_tag() == xir::DerivedInstructionTag::PRINT ||
+             (!_options.raster_stage->vertex() && inst->derived_instruction_tag() == xir::DerivedInstructionTag::RASTER_DISCARD));
+        if (!release_assertion_no_op && !raster_instruction &&
             !_require_supported(function, block, inst, "instruction kind",
                                 inst->derived_instruction_tag())) {
             return;
@@ -2006,46 +2037,14 @@ public:
             // propagation exactly. The call graph is callee-before-caller.
             luisa::unordered_set<const xir::Function *>
                 functions_requiring_dispatch_metadata;
-            for (auto *function : call_graph.functions_post_order) {
-                auto requires_metadata =
-                    function->derived_function_tag() ==
-                    xir::DerivedFunctionTag::KERNEL;
-                if (auto *definition = function->definition()) {
-                    traverse_spirv_codegen_structural_instructions(
-                        definition,
-                        [&](const xir::Instruction *instruction) noexcept {
-                            for (auto *operand_use :
-                                 instruction->operand_uses()) {
-                                auto *operand = operand_use->value();
-                                if (operand == nullptr ||
-                                    !operand->isa<xir::SpecialRegister>()) {
-                                    continue;
-                                }
-                                auto tag = static_cast<
-                                               const xir::SpecialRegister *>(operand)
-                                               ->derived_special_register_tag();
-                                requires_metadata |=
-                                    tag == xir::DerivedSpecialRegisterTag::DISPATCH_SIZE ||
-                                    tag == xir::DerivedSpecialRegisterTag::KERNEL_ID;
-                            }
-                            if (instruction->isa<xir::CallInst>()) {
-                                auto *callee = static_cast<
-                                                   const xir::CallInst *>(instruction)
-                                                   ->callee();
-                                requires_metadata |=
-                                    callee != nullptr &&
-                                    functions_requiring_dispatch_metadata
-                                        .contains(callee);
-                            }
-                        });
-                }
-                if (requires_metadata) {
-                    functions_requiring_dispatch_metadata.emplace(
-                        function);
-                }
-            }
+            analyze_spirv_dispatch_metadata(call_graph.functions_post_order, _options.raster_stage != nullptr,
+                                            functions_requiring_dispatch_metadata);
             for (auto *function :
                  call_graph.functions_post_order) {
+                if (function->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE &&
+                    (!_options.raster_stage || _options.raster_stage->entry != function)) {
+                    _error(function, nullptr, nullptr, "A SPIR-V raster entry requires a validated stage pair.");
+                }
                 auto function_name = function->name().value_or("<unnamed>");
                 if (function->derived_function_tag() ==
                     xir::DerivedFunctionTag::CALLABLE) {
@@ -2081,8 +2080,8 @@ public:
                         function, nullptr, nullptr, type);
                     auto indirect_dispatch = is_indirect_dispatch_type(type);
                     auto ray_query = is_ray_query_type(type);
-                    auto kernel = function->derived_function_tag() ==
-                                  xir::DerivedFunctionTag::KERNEL;
+                    auto kernel = function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+                                  function->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE;
                     auto callable = function->derived_function_tag() ==
                                     xir::DerivedFunctionTag::CALLABLE;
                     if (indirect_dispatch) {
@@ -2218,8 +2217,8 @@ public:
                         function, nullptr, nullptr, "OpFunctionCall", 4u,
                         emitted_parameter_count);
                 }
-                if (function->derived_function_tag() ==
-                    xir::DerivedFunctionTag::KERNEL) {
+                if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+                    function->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE) {
                     for (auto *argument : function->arguments()) {
                         if (!argument->is_resource() &&
                             !argument->is_reference()) {
@@ -2229,6 +2228,8 @@ public:
                                 "OpCompositeConstruct");
                         }
                     }
+                }
+                if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL) {
                     auto argument_layout =
                         plan_spirv_kernel_argument_layout(
                             static_cast<const xir::KernelFunction *>(

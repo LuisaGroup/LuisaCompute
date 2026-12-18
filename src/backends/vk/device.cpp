@@ -76,9 +76,7 @@
 #include "sparse_buffer.h"
 #include "sparse_heap.h"
 #include "pinned_memory_ext.h"
-// RasterExt owns depth-buffer resources as well as the legacy DSL shader
-// entry points. Strict builds provide those resources through the same small
-// interface while their shader entry points fail closed.
+// RasterExt owns depth-buffer resources as well as the DSL shader entry points.
 #include "vk_raster_ext.h"
 #include "vk_native_res_ext.h"
 #include "dstorage.h"
@@ -1976,6 +1974,22 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
     auto has_core_copy_commands2 = api_version >= VK_API_VERSION_1_3;
     auto has_physical_device_api_1_3 =
         api_version >= VK_API_VERSION_1_3;
+#if defined(LUISA_XIR_TO_SPIRV) && defined(LC_NO_HLSL_BUILTIN)
+    if (!external_device && supports_device_extension(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME)) {
+        enable_device_extension(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+        _conservative_raster_enabled = true;
+    }
+#endif
+    _store_op_none_enabled = has_physical_device_api_1_3;
+    if (!_store_op_none_enabled && !external_device) {
+        for (auto name : {VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME}) {
+            if (supports_device_extension(name)) {
+                enable_device_extension(name);
+                _store_op_none_enabled = true;
+                break;
+            }
+        }
+    }
     auto sync2_extension_available =
         supports_device_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
     auto copy2_extension_available =
@@ -2924,6 +2938,20 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
     }
     device_features.robustBufferAccess =
         robust_buffer_access_enabled ? VK_TRUE : VK_FALSE;
+    // Imported devices cannot attest which optional features were enabled.
+    VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures demote{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES};
+    if (!external_device && (has_physical_device_api_1_3 ||
+                             supports_device_extension(VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME))) {
+        VkPhysicalDeviceFeatures2 features2{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &demote};
+        vkGetPhysicalDeviceFeatures2(physical_device, &features2);
+        _shader_demote_enabled = demote.shaderDemoteToHelperInvocation == VK_TRUE;
+        if (_shader_demote_enabled && !has_physical_device_api_1_3) {
+            enable_device_extension(VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME);
+        }
+    }
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR supported_barycentric{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
         .pNext = nullptr};
@@ -3448,6 +3476,18 @@ if (_optional_extensions.requested(
     if (auto status = _optional_extensions.status_string(); !status.empty()) {
         LUISA_INFO("Vulkan optional device extensions:\n{}", status);
     }
+    // A caller-supplied demote node is already in the tail. Respect its
+    // enable bit, including an explicit opt-out, without editing the chain.
+    if (auto requested = custom_feature_chain_validation.demote) {
+        if (requested->shaderDemoteToHelperInvocation && !_shader_demote_enabled) {
+            LUISA_ERROR("Vulkan device_feature_settings() requested unsupported shaderDemoteToHelperInvocation.");
+        }
+        _shader_demote_enabled = requested->shaderDemoteToHelperInvocation == VK_TRUE;
+    } else if (_shader_demote_enabled) {
+        demote.pNext = feature_next;
+        feature_next = &demote;
+    }
+    _raster_barycentrics_enabled = enable_barycentric;
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR raster_bary{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
         .pNext = feature_next,
@@ -4679,6 +4719,20 @@ bool Device::print_code() {
 }
 
 luisa::string Device::query(luisa::string_view property) noexcept {
+    if (property == "dsl_raster_aot") {
+#if defined(LUISA_XIR_TO_SPIRV) || !defined(LC_NO_HLSL_BUILTIN)
+        return "true";
+#else
+        return "false";
+#endif
+    }
+    if (property == "dsl_raster_jit") {
+#if defined(LUISA_XIR_TO_SPIRV) && defined(LC_NO_HLSL_BUILTIN)
+        return "true";
+#else
+        return "false";
+#endif
+    }
     using Execution = luisa::compute::DeviceExecutionInfo;
     if (property == Execution::query_name) {
         return Execution{.model = Execution::Model::GPU,
@@ -4990,6 +5044,18 @@ if (property == "vk_descriptor_update_template_path") {
     if (property == "shader_int64") {
         return _numeric_features.shader_int64 ? "true" : "false";
     }
+    if (property == "shader_demote_to_helper_invocation") { return shader_demote_enabled() ? "true" : "false"; }
+    if (property == "raster_barycentrics") { return raster_barycentrics_enabled() ? "true" : "false"; }
+    if (property == "shader_float16") { return _numeric_features.shader_float16 ? "true" : "false"; }
+    if (property == "ray_query") { return enable_raytracing() ? "true" : "false"; }
+    if (property == "max_color_attachments") { return luisa::format("{}", properties().limits.maxColorAttachments); }
+    if (property == "conservative_raster") { return conservative_raster_enabled() ? "true" : "false"; }
+    if (property == "depth_clamp") { return enabled_features().depthClamp ? "true" : "false"; }
+    if (property == "fill_mode_non_solid") { return enabled_features().fillModeNonSolid ? "true" : "false"; }
+    if (property == "sample_rate_shading") { return enabled_features().sampleRateShading ? "true" : "false"; }
+    if (property == "geometry_shader") { return enabled_features().geometryShader ? "true" : "false"; }
+    if (property == "vertex_pipeline_stores_and_atomics") { return enabled_features().vertexPipelineStoresAndAtomics ? "true" : "false"; }
+    if (property == "fragment_stores_and_atomics") { return enabled_features().fragmentStoresAndAtomics ? "true" : "false"; }
     if (property == "shader_bfloat16") {
 #ifdef LC_NO_HLSL_BUILTIN
         // Without the bundled HLSL compiler there is no software BF16 either.
@@ -5297,7 +5363,7 @@ uint64_t Device::enabled_spirv_artifact_features() const noexcept {
 
 #ifdef LUISA_XIR_TO_SPIRV
 namespace vk_device_detail_2 {
-[[nodiscard]] static uint64_t xir_spirv_environment_hash() noexcept {
+[[nodiscard]] uint64_t xir_spirv_environment_hash() noexcept {
       auto hash_env = [](const char *name) noexcept {
           auto value = luisa::get_environment_variable(name);
           return !value ? 0ull :
@@ -5371,7 +5437,8 @@ uint64_t data[] = {
           // cooperative accesses and split barriers. v24: native printer
           // records and direct-texture base-mip metadata/gradient scaling.
           // v25: pointer-callable early-return repair and native ACCEL_SIZE.
-          luisa::hash_value("luisa-vk-xir-spv-cache-v25"sv),
+          // v26: bindless write aliasing and base-only texture views.
+          luisa::hash_value("luisa-vk-xir-spv-cache-v26"sv),
         kernel.hash(),
         kernel.body()->hash(),
         luisa::hash_value(block_size),

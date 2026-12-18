@@ -9,12 +9,56 @@
 #include <luisa/xir/basic_block.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/instruction.h>
+#include <luisa/xir/instructions/call.h>
+#include <luisa/xir/special_register.h>
 #include <luisa/xir/module.h>
 
 namespace lc::spirv {
 
 using namespace luisa;
 using namespace luisa::compute;
+
+void analyze_spirv_dispatch_metadata(
+    const luisa::vector<const xir::Function *> &functions_post_order, bool raster,
+    luisa::unordered_set<const xir::Function *> &required) noexcept {
+    // The traversal is callee-before-caller and recursion was rejected while
+    // building it. One pass therefore propagates the hidden metadata parameter
+    // transitively through every surviving callable chain.
+    for (auto *function : functions_post_order) {
+        auto requires_metadata =
+            function->isa<xir::KernelFunction>();
+        if (auto *definition = function->definition()) {
+            traverse_spirv_codegen_structural_instructions(
+                definition,
+                [&](const xir::Instruction *instruction) noexcept {
+                    for (auto *operand_use : instruction->operand_uses()) {
+                        auto *operand = operand_use->value();
+                        if (operand != nullptr &&
+                            operand->isa<xir::SpecialRegister>()) {
+                            auto tag = static_cast<const xir::SpecialRegister *>(
+                                           operand)
+                                           ->derived_special_register_tag();
+                            requires_metadata |=
+                                tag == xir::DerivedSpecialRegisterTag::DISPATCH_SIZE ||
+                                (!raster && tag == xir::DerivedSpecialRegisterTag::KERNEL_ID);
+                        }
+                    }
+                    if (instruction->isa<xir::CallInst>()) {
+                        auto *callee = static_cast<const xir::CallInst *>(
+                                           instruction)
+                                           ->callee();
+                        requires_metadata |=
+                            callee != nullptr &&
+                            required.contains(
+                                callee);
+                    }
+                });
+        }
+        if (requires_metadata) {
+            required.emplace(function);
+        }
+    }
+}
 
 SpirvReachableCallGraphValidationResult
 validate_spirv_reachable_call_graph(
@@ -156,8 +200,8 @@ validate_spirv_reachable_call_graph(
     // standalone module; the AST/XIR ABI boundary separately requires exactly
     // one kernel before production codegen.
     for (auto *function : module->function_list()) {
-        if (function->derived_function_tag() ==
-            xir::DerivedFunctionTag::KERNEL) {
+        if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+            function->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE) {
             visit(visit, function);
         }
     }

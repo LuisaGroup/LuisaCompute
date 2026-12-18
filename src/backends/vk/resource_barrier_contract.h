@@ -507,8 +507,9 @@ filter_compute_queue_stages(VkPipelineStageFlags2 stages) noexcept {
 // normalization must never rewrite oldLayout/newLayout.
 [[nodiscard]] constexpr QueueScope normalize_queue_scope(
     QueueType type, VkPipelineStageFlags2 stages,
-    VkAccessFlags2 access) noexcept {
+    VkAccessFlags2 access, VkPipelineStageFlags2 disabled_graphics_stages = 0u) noexcept {
     if (type == QueueType::GRAPHICS) {
+        stages &= ~disabled_graphics_stages;
         if (access != 0u && stages == 0u) {
             return QueueScope{
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,

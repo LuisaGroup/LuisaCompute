@@ -384,6 +384,7 @@ struct DeviceFeatureChainValidationResult {
     VkStructureType structure_type{VK_STRUCTURE_TYPE_MAX_ENUM};
     size_t node_index{};
     size_t related_node_index{};
+    const VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures *demote{};
 
     [[nodiscard]] constexpr bool succeeded() const noexcept {
         return error == DeviceFeatureChainValidationError::NONE;
@@ -408,6 +409,7 @@ validate_device_feature_settings_chain(
             return {.error = DeviceFeatureChainValidationError::CYCLE};
         }
     }
+    DeviceFeatureChainValidationResult result{};
     size_t node_index = 0u;
     for (auto *node = head; node != nullptr;
          node = node->pNext, ++node_index) {
@@ -416,6 +418,9 @@ validate_device_feature_settings_chain(
                 .error = DeviceFeatureChainValidationError::BACKEND_OWNED_STRUCTURE,
                 .structure_type = node->sType,
                 .node_index = node_index};
+        }
+        if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES) {
+            result.demote = reinterpret_cast<const VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures *>(node);
         }
         size_t previous_index = 0u;
         for (auto *previous = head; previous != node;
@@ -429,7 +434,7 @@ validate_device_feature_settings_chain(
             }
         }
     }
-    return {};
+    return result;
 }
 
 struct RequiredDeviceFeatureSupport {

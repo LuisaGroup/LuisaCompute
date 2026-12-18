@@ -93,8 +93,8 @@ public:
         uint64 dstOffset,
         uint64 byteSize);
     void copy_texture(
-        TextureBase const *source, uint sourceSlice, uint sourceMipLevel,
-        TextureBase const *dest, uint destSlice, uint destMipLevel);
+        TextureBase const *source, uint sourceMipLevel, uint3 src,
+        TextureBase const *dest, uint destMipLevel, uint3 dst, uint3 size);
     void upload(BufferView const &buffer, void const *src);
     void readback(BufferView const &buffer, void *dst);
     BufferView get_temp_buffer(size_t size, size_t align = 0);

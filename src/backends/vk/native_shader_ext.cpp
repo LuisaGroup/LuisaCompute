@@ -909,7 +909,7 @@ void encode_native_shader_dispatch(
 VkRenderPass encode_native_raster_draw(
     Device *device, CommandBufferState *state, VkCommandBuffer cmdbuffer,
     DrawRasterSceneCommand const *cmd, luisa::span<uint const> strides,
-    NativeRasterShader **shader) noexcept {
+    uint16_t general_mask, NativeRasterShader **shader) noexcept {
     auto *ext = static_cast<VkNativeShaderExt *>(
         device->extension(NativeShaderExt::name));
     if (ext == nullptr) {
@@ -932,7 +932,7 @@ VkRenderPass encode_native_raster_draw(
     if (shader != nullptr) { *shader = native_shader; }
     // Binds the pipeline and this draw's descriptor sets, and pushes the
     // application's uniform block; VK_NULL_HANDLE means "already reported".
-    return native_shader->encode_draw_state(state, cmdbuffer, cmd, strides);
+    return native_shader->encode_draw_state(state, cmdbuffer, cmd, strides, general_mask);
 }
 
 }// namespace lc::vk

@@ -1,4 +1,6 @@
 #include "entry.h"
+#include <luisa/xir/instructions/resource.h>
+#include "raster.h"
 #include "atomic_target_contract.h"
 #include "cost_model.h"
 #include "dialect.h"
@@ -15,6 +17,7 @@
 #include <luisa/core/platform.h>
 #include <luisa/core/stl/algorithm.h>
 #include <filesystem>
+#include <luisa/core/stl/unordered_map.h>
 #include <fstream>
 #include <sstream>
 #include <cstdlib>
@@ -87,10 +90,10 @@ void SpirvCodegenEntry::_require_target_feature(
     // this recorder is reached.
     if (!supported &&
         !spirv_target_feature_is_capability_owned(feature)) [[unlikely]] {
-        LUISA_ERROR(
+        return _reject_stage("target", luisa::format(
             "Vulkan XIR-to-SPIR-V codegen requires target feature '{}', "
             "but it is not enabled for this logical device.",
-            spirv_target_feature_name(feature));
+            spirv_target_feature_name(feature)));
     }
     if (!supported &&
         feature == target_feature::shader_split_barrier) [[unlikely]] {
@@ -215,39 +218,42 @@ void SpirvCodegenEntry::_require_subgroup_type(
     }
 }
 
-// Validation is a fatal boundary: the emitter/optimizer output is about to be
-// used as the final artifact, so a rejected module has to be described exactly.
-// The failing module is also written to disk when `LUISA_DUMP_SOURCE` is set
-// (`LUISA_DUMP_ON_ERROR=0` can only suppress) because the process aborts here
-// and the binary would otherwise be lost; the path is named in the fatal
-// message only when the write succeeded.
-static void luisa_spirv_validate(luisa::span<const uint32_t> words,
-                                 luisa::string_view stage,
-                                 luisa::string_view label,
-                                 uint64_t hash) {
+void SpirvCodegenEntry::_reject_stage(luisa::string_view phase, luisa::string message) noexcept {
+    // The compute API retains its existing fatal contract. A raster pair
+    // returns diagnostics to its caller and never publishes a partial module.
+    if (!_raster) { LUISA_ERROR_WITH_LOCATION("{}", message); }
+    if (!_raster->error) {
+        _raster->error = SpirvRasterDiagnostic{_raster->info.stage, luisa::string{phase}, std::move(message)};
+    }
+}
+
+bool SpirvCodegenEntry::_validate_stage(luisa::span<const uint32_t> words, luisa::string_view phase,
+                                        luisa::string_view label, uint64_t hash) noexcept {
     auto report = validate_spirv(words.data(), words.size());
     if (!report.valid) {
         auto dump_note = luisa::string{};
-        if (auto path = dump_spirv_artifact(words, label, hash, stage);
-            !path.empty()) {
+        if (auto path = dump_spirv_artifact(words, label, hash, phase); !path.empty()) {
             dump_note = luisa::format(" (failing module dumped to '{}')", path);
         }
-        LUISA_ERROR("SPIR-V validation failed at {} stage{}:\n{}",
-                    stage, dump_note, report.diagnostics);
+        _reject_stage(phase, luisa::format("SPIR-V validation failed at {} stage{}:\n{}",
+                                           phase, dump_note, report.diagnostics));
+        return false;
     }
     if (report.has_warning && !report.diagnostics.empty()) {
-        LUISA_WARNING("SPIR-V validation diagnostics at {} stage:\n{}",
-                      stage, report.diagnostics);
+        LUISA_WARNING("SPIR-V validation diagnostics at {} stage:\n{}", phase, report.diagnostics);
     }
+    return true;
 }
 
 vstd::vector<std::pair<Variable, Usage>>
 SpirvCodegenEntry::_collect_kernel_argument_usages(Function kernel, const xir::Module *module) const noexcept {
-    const xir::KernelFunction *xir_kernel = nullptr;
-    for (auto f : module->function_list()) {
-        if (f->derived_function_tag() == xir::DerivedFunctionTag::KERNEL) {
-            xir_kernel = static_cast<const xir::KernelFunction *>(f);
-            break;
+    const xir::FunctionDefinition *xir_kernel = _raster ? _raster->info.entry : nullptr;
+    if (!_raster) {
+        for (auto f : module->function_list()) {
+            if (f->isa<xir::KernelFunction>()) {
+                xir_kernel = f->definition();
+                break;
+            }
         }
     }
     auto ast_args = kernel.arguments();
@@ -287,12 +293,13 @@ SpirvCodegenEntry::_collect_kernel_argument_usages(Function kernel, const xir::M
 vstd::vector<SpirvKernelArgumentRoleMask>
 SpirvCodegenEntry::_collect_kernel_argument_roles(
     Function kernel, const xir::Module *module) noexcept {
-    const xir::KernelFunction *xir_kernel = nullptr;
-    for (auto *function : module->function_list()) {
-        if (function->derived_function_tag() ==
-            xir::DerivedFunctionTag::KERNEL) {
-            xir_kernel = static_cast<const xir::KernelFunction *>(function);
-            break;
+    const xir::FunctionDefinition *xir_kernel = _raster ? _raster->info.entry : nullptr;
+    if (!_raster) {
+        for (auto f : module->function_list()) {
+            if (f->isa<xir::KernelFunction>()) {
+                xir_kernel = f->definition();
+                break;
+            }
         }
     }
     auto ast_arguments = kernel.arguments();
@@ -321,7 +328,7 @@ SpirvCodegenEntry::_collect_kernel_argument_roles(
         }
     }
     auto const push_bias_fast_path =
-        metadata_slots > 0u && metadata_slots <= max_push_constant_bias_words;
+        !_raster && metadata_slots > 0u && metadata_slots <= max_push_constant_bias_words;
     for (auto i = 0u; i < ast_arguments.size(); ++i) {
         auto ast_argument = ast_arguments[i];
         auto *xir_argument = xir_arguments[i];
@@ -340,6 +347,18 @@ SpirvCodegenEntry::_collect_kernel_argument_roles(
                     _function_argument_usage, xir_kernel, xir_argument)) {
                 roles[i] |= kernel_argument_role::accel_instance;
             }
+        } else if (_raster && ast_argument.type()->is_texture()) {
+            // Plain texture loads name level zero of the bound view. Leave
+            // samplers and escaped arguments with the full mip chain.
+            auto base_only = true;
+            for (auto use : xir_argument->use_list()) {
+                auto user = use->user();
+                if (!user || (!user->isa<xir::ResourceReadInst>() && !user->isa<xir::ResourceWriteInst>())) {
+                    base_only = false;
+                    break;
+                }
+            }
+            if (base_only) { roles[i] |= kernel_argument_role::texture_base_only; }
         } else if (ast_argument.type()->is_buffer() ||
                    ast_argument.type()->is_bindless_array()) {
             if (spirv_function_argument_requires_buffer_device_address(
@@ -461,6 +480,160 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     SpirvTargetFeatures target_features,
     bool write_stats_file,
     bool allow_indirect_dispatch) {
+    StringScratch scratch;
+    SpirvCodegenEntry codegen{scratch, allow_indirect_dispatch};
+    SpirvResult result;
+    codegen._prepare_stage(kernel, xir_module, opt, target_features, result);
+    codegen._build_stage(kernel, xir_module, opt, result, write_stats_file);
+    return result;
+}
+
+int SpirvCodegenEntry::_compare_ubo_constants(const xir::Constant *lhs, const xir::Constant *rhs) noexcept {
+    if (auto order = lhs->type()->description().compare(rhs->type()->description())) { return order; }
+    if (lhs->hash() != rhs->hash()) { return lhs->hash() < rhs->hash() ? -1 : 1; }
+    return std::memcmp(lhs->data(), rhs->data(), lhs->type()->size());
+}
+
+void SpirvCodegenEntry::_prepare_stage(
+    Function kernel, const xir::Module *xir_module, const ShaderOption &opt,
+    SpirvTargetFeatures target_features, SpirvResult &result) {
+    auto &codegen = *this;
+    auto profile = profile_native_spirv();
+    Clock phase_clock;
+    auto report_phase = [&](const char *phase) noexcept {
+        if (profile) {
+            LUISA_INFO(
+                "Vulkan native SPIR-V phase '{}' kernel '{}': {:.3f} ms",
+                phase, kernel.name(), phase_clock.toc());
+        }
+        phase_clock.tic();
+    };
+    if (profile) {
+        LUISA_INFO("Vulkan native SPIR-V compile begin for kernel '{}'",
+                   kernel.name());
+    }
+    if (!xir_module) { return _reject_stage("input", "Cannot compile a null XIR module to SPIR-V."); }
+    if (!_raster) {
+        auto kernel_abi = validate_spirv_xir_kernel_abi(kernel, xir_module);
+        if (!kernel_abi.succeeded()) {
+            LUISA_ERROR_WITH_LOCATION(
+                "Invalid AST/XIR kernel ABI at direct SPIR-V codegen handoff: {}.",
+                kernel_abi.diagnostic);
+        }
+    }
+    auto dialect = validate_spirv_xir_codegen_dialect(
+        xir_module,
+        {.release_assertions_are_no_op =
+             !opt.enable_debug_info,
+         .raster_stage = _raster ? &_raster->info : nullptr});
+    if (!dialect.succeeded()) {
+        return _reject_stage("dialect", luisa::format(
+            "Invalid XIR at direct SPIR-V codegen handoff: {} "
+            "({} diagnostic(s) total).",
+            dialect.diagnostics.front().message,
+            dialect.diagnostics.size()));
+    }
+    report_phase("handoff validation");
+    codegen._enable_fast_math = opt.enable_fast_math;
+    codegen._enable_debug_info = opt.enable_debug_info;
+    codegen._target_features = target_features;
+    // VK_EXT_shader_replicated_composites is a pure instruction-size policy for
+    // the shader builder: with the negotiated feature it lowers an exact splat
+    // composite to a single replicated instruction, and glslang declares the
+    // capability/extension itself only when it really emits one. Without the
+    // feature every composite keeps its ordinary N-constituent form, so this is
+    // never set unconditionally in the constructor.
+    codegen._set_use_replicated_composites(
+        target_features.shader_replicated_composites);
+    codegen._analyze_module_usage(xir_module);
+    auto &analysis = codegen._usage;
+    auto atomic_buffers = plan_spirv_atomic_buffers(
+        luisa::span<const xir::Function *const>{
+            analysis.used_functions_post_order.data(),
+            analysis.used_functions_post_order.size()},
+        {.target_features = &target_features});
+    if (!atomic_buffers.succeeded()) {
+        return _reject_stage("atomic buffers", luisa::format(
+            "Invalid atomic-buffer representation at direct SPIR-V codegen "
+            "handoff: {} ({} diagnostic(s) total).",
+            atomic_buffers.diagnostics.front().message,
+            atomic_buffers.diagnostics.size()));
+    }
+    auto atomic_target = validate_spirv_atomic_target_contract(
+        luisa::span<const xir::Function *const>{
+            analysis.used_functions_post_order.data(),
+            analysis.used_functions_post_order.size()},
+        target_features);
+    if (!atomic_target.succeeded()) {
+        return _reject_stage("atomic target", luisa::format(
+            "Invalid atomic target contract at direct SPIR-V codegen "
+            "handoff: {} ({} diagnostic(s) total).",
+            atomic_target.diagnostics.front().message,
+            atomic_target.diagnostics.size()));
+    }
+    auto sampler_target =
+        validate_spirv_sampler_target_contract(
+            luisa::span<const xir::Function *const>{
+                analysis.used_functions_post_order.data(),
+                analysis.used_functions_post_order.size()},
+            target_features.sampler_anisotropy);
+    if (!sampler_target.succeeded()) {
+        return _reject_stage("sampler", luisa::format(
+            "Invalid configured sampler at direct SPIR-V target handoff: "
+            "{} ({} diagnostic(s) total).",
+            sampler_target.diagnostics.front().message,
+            sampler_target.diagnostics.size()));
+    }
+    auto runtime_target = plan_spirv_runtime_target_contract(
+        luisa::span<const xir::Function *const>{
+            analysis.used_functions_post_order.data(),
+            analysis.used_functions_post_order.size()},
+        analysis.bindless_resources, target_features);
+    if (!runtime_target.succeeded()) {
+        return _reject_stage("runtime target", luisa::format(
+            "Invalid runtime target contract at direct SPIR-V codegen "
+            "handoff: {} ({} diagnostic(s) total, missing mask "
+            "0x{:016x}).",
+            runtime_target.diagnostics.front().message,
+            runtime_target.diagnostics.size(),
+            runtime_target.missing_features));
+    }
+    codegen._install_runtime_target_plan(runtime_target.plan);
+    codegen._install_atomic_buffer_plan(atomic_buffers);
+    codegen._analyze_function_argument_usage(xir_module);
+    result.argument_usages = codegen._collect_kernel_argument_usages(
+        kernel, xir_module);
+    result.argument_roles = codegen._collect_kernel_argument_roles(
+        kernel, xir_module);
+    report_phase("module and target analysis");
+
+    for (auto c : analysis.used_constants) {
+        if (auto t = c->type();
+            t != nullptr && t->is_array() &&
+            is_constant_ubo_element_layout_supported(t->element())) {
+            codegen._ubo_array_constants.emplace_back(c);
+        }
+    }
+    luisa::sort(
+        codegen._ubo_array_constants.begin(),
+        codegen._ubo_array_constants.end(),
+        [](const xir::Constant *lhs, const xir::Constant *rhs) noexcept {
+            return _compare_ubo_constants(lhs, rhs) < 0;
+        });
+
+    if (!_raster) {
+        auto plan = _plan_bindings(kernel, result.argument_usages,
+                                   analysis.used_functions_post_order.back()->definition());
+        _emit_bindings(plan);
+        report_phase("binding planning");
+    }
+}
+
+void SpirvCodegenEntry::_build_stage(
+    Function kernel, const xir::Module *xir_module, const ShaderOption &opt,
+    SpirvResult &result, bool write_stats_file) {
+    auto &codegen = *this;
+    auto &target_features = _target_features;
     const bool collect_stats = !opt.stats_file_path.empty();
     const auto cost_profile = target_features.profile;
     lc::cost::KernelStatsReport cost_report;
@@ -485,140 +658,22 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
         }
         phase_clock.tic();
     };
-    if (profile) {
-        LUISA_INFO("Vulkan native SPIR-V compile begin for kernel '{}'",
-                   kernel.name());
-    }
-    LUISA_ASSERT(xir_module != nullptr,
-                 "Cannot compile a null XIR module to SPIR-V.");
-    auto kernel_abi = validate_spirv_xir_kernel_abi(kernel, xir_module);
-    if (!kernel_abi.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
-            "Invalid AST/XIR kernel ABI at direct SPIR-V codegen handoff: {}.",
-            kernel_abi.diagnostic);
-    }
-    auto dialect = validate_spirv_xir_codegen_dialect(
-        xir_module,
-        {.release_assertions_are_no_op =
-             !opt.enable_debug_info});
-    if (!dialect.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
-            "Invalid XIR at direct SPIR-V codegen handoff: {} "
-            "({} diagnostic(s) total).",
-            dialect.diagnostics.front().message,
-            dialect.diagnostics.size());
-    }
-    report_phase("handoff validation");
-    StringScratch scratch;
-    SpirvCodegenEntry codegen{scratch, allow_indirect_dispatch};
-    codegen._enable_fast_math = opt.enable_fast_math;
-    codegen._enable_debug_info = opt.enable_debug_info;
-    codegen._target_features = target_features;
-    // VK_EXT_shader_replicated_composites is a pure instruction-size policy for
-    // the shader builder: with the negotiated feature it lowers an exact splat
-    // composite to a single replicated instruction, and glslang declares the
-    // capability/extension itself only when it really emits one. Without the
-    // feature every composite keeps its ordinary N-constituent form, so this is
-    // never set unconditionally in the constructor.
-    codegen._set_use_replicated_composites(
-        target_features.shader_replicated_composites);
-    auto analysis = codegen._analyze_module_usage(xir_module);
-    auto atomic_buffers = plan_spirv_atomic_buffers(
-        luisa::span<const xir::Function *const>{
-            analysis.used_functions_post_order.data(),
-            analysis.used_functions_post_order.size()},
-        {.target_features = &target_features});
-    if (!atomic_buffers.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
-            "Invalid atomic-buffer representation at direct SPIR-V codegen "
-            "handoff: {} ({} diagnostic(s) total).",
-            atomic_buffers.diagnostics.front().message,
-            atomic_buffers.diagnostics.size());
-    }
-    auto atomic_target = validate_spirv_atomic_target_contract(
-        luisa::span<const xir::Function *const>{
-            analysis.used_functions_post_order.data(),
-            analysis.used_functions_post_order.size()},
-        target_features);
-    if (!atomic_target.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
-            "Invalid atomic target contract at direct SPIR-V codegen "
-            "handoff: {} ({} diagnostic(s) total).",
-            atomic_target.diagnostics.front().message,
-            atomic_target.diagnostics.size());
-    }
-    auto sampler_target =
-        validate_spirv_sampler_target_contract(
-            luisa::span<const xir::Function *const>{
-                analysis.used_functions_post_order.data(),
-                analysis.used_functions_post_order.size()},
-            target_features.sampler_anisotropy);
-    if (!sampler_target.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
-            "Invalid configured sampler at direct SPIR-V target handoff: "
-            "{} ({} diagnostic(s) total).",
-            sampler_target.diagnostics.front().message,
-            sampler_target.diagnostics.size());
-    }
-    auto runtime_target = plan_spirv_runtime_target_contract(
-        luisa::span<const xir::Function *const>{
-            analysis.used_functions_post_order.data(),
-            analysis.used_functions_post_order.size()},
-        analysis.bindless_resources, target_features);
-    if (!runtime_target.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
-            "Invalid runtime target contract at direct SPIR-V codegen "
-            "handoff: {} ({} diagnostic(s) total, missing mask "
-            "0x{:016x}).",
-            runtime_target.diagnostics.front().message,
-            runtime_target.diagnostics.size(),
-            runtime_target.missing_features);
-    }
-    codegen._install_runtime_target_plan(runtime_target.plan);
-    codegen._install_atomic_buffer_plan(atomic_buffers);
-    codegen._analyze_function_argument_usage(xir_module);
-    auto argument_usages = codegen._collect_kernel_argument_usages(
-        kernel, xir_module);
-    auto argument_roles = codegen._collect_kernel_argument_roles(
-        kernel, xir_module);
-    report_phase("module and target analysis");
-
-    for (auto c : analysis.used_constants) {
-        if (auto t = c->type();
-            t != nullptr && t->is_array() &&
-            is_constant_ubo_element_layout_supported(t->element())) {
-            codegen._ubo_array_constants.emplace_back(c);
-        }
-    }
-    luisa::sort(
-        codegen._ubo_array_constants.begin(),
-        codegen._ubo_array_constants.end(),
-        [](const xir::Constant *lhs, const xir::Constant *rhs) noexcept {
-            auto lhs_type = lhs->type();
-            auto rhs_type = rhs->type();
-            if (lhs_type->description() != rhs_type->description()) {
-                return lhs_type->description() < rhs_type->description();
-            }
-            if (lhs->hash() != rhs->hash()) {
-                return lhs->hash() < rhs->hash();
-            }
-            auto size = lhs_type->size();
-            auto order = std::memcmp(lhs->data(), rhs->data(), size);
-            return order < 0;
-        });
-
-    auto *xir_kernel = static_cast<const xir::KernelFunction *>(
-        analysis.used_functions_post_order.back());
-    codegen.generate_binding(kernel, argument_usages, xir_kernel);
-    report_phase("binding planning");
-    codegen.emit(xir_module, kernel.bound_arguments(), {}, opt.native_include);
+    codegen._emit(xir_module, kernel.bound_arguments());
+    if (_raster && _raster->error) { return; }
     report_phase("SPIR-V emission");
     std::vector<uint32_t> words;
     codegen._builder.dump(words);
+    luisa::string ext_inst_diagnostic;
+    if (!validate_spirv_no_redundant_glsl_ext_inst(words, &ext_inst_diagnostic)) {
+        return _reject_stage("dialect", luisa::format(
+            "SPIR-V dialect validation failed: {}", ext_inst_diagnostic.empty() ?
+                "unknown redundant GLSL.std.450 ExtInst" : luisa::string_view{ext_inst_diagnostic}));
+    }
     report_phase("SPIR-V serialization");
     if (luisa::compute::backend_print_code_enabled()) {
         std::ostringstream disasm;
         spv::Disassemble(disasm, words);
+        _scratch << disasm.str();
         LUISA_VERBOSE("=== PRE-VALIDATION SPIR-V for {} (size={}) ===\n{}", kernel.name(), words.size(), disasm.str());
     }
     // Keep the exact emitter output available when the mandatory validator
@@ -653,10 +708,6 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     }
     // Validation is a diagnostic boundary, not a semantic stage, so every
     // artifact is validated exactly once by the owner that produced it.
-    // spirv-val used to run three times over the same words (before
-    // optimization, inside the optimizer's transactional commit, and again
-    // here). LUISA_SPIRV_VALIDATE_ALL (or LUISA_DUMP_SPV, which wants the
-    // intermediate on disk to be known-good) opts back into every boundary.
     auto validation_requested = [](const char *name) noexcept {
         auto value = luisa::get_environment_variable(name);
         return value.has_value() && !value->empty() && *value != "0";
@@ -671,10 +722,8 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     // so these flags never override a decoration the emitter wrote.
     auto optimizer_options = spirv_optimizer_options_from_environment();
     optimizer_options.enable_fast_math = opt.enable_fast_math;
+    optimizer_options.protect_quad_operations = _raster && _raster->info.protect_quad_operations;
     optimizer_options.use_khr_fma = target_features.shader_fma_float32;
-    // On-error dumps must name the kernel that produced the rejected module, so
-    // the optimizer carries the kernel identity even though it never uses it for
-    // the transformation itself.
     optimizer_options.debug_name = luisa::string{kernel.name()};
     optimizer_options.debug_hash = kernel.hash();
     // Level 0 (and below) disables the optimizer, so the emitted words are the
@@ -682,8 +731,7 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     auto optimization_disabled = optimizer_options.level <= 0;
     auto pre_optimization_validated = validate_all || optimization_disabled;
     if (pre_optimization_validated) {
-        luisa_spirv_validate(words, "pre-optimization",
-                             kernel.name(), kernel.hash());
+        if (!_validate_stage(words, "pre-optimization", kernel.name(), kernel.hash())) { return; }
         report_phase("pre-optimization validation");
     }
     if (collect_stats) {
@@ -739,34 +787,40 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     // The optimizer validates its own candidate before committing it
     // (`output_validated`), and a disabled optimizer left the emitted words
     // validated above, so only an unvalidated artifact (a failed or rolled-back
-    // optimization) still needs this boundary. This keeps exactly one
-    // validation over the words in every configuration, and every boundary when
-    // LUISA_SPIRV_VALIDATE_ALL asked for it.
+    // optimization) still needs this boundary.
     auto post_optimization_words_validated =
         pre_optimization_validated ||
         (optimizer_report.succeeded && optimizer_report.output_validated);
     if (validate_all || !post_optimization_words_validated) {
-        luisa_spirv_validate(words, "post-optimization",
-                             kernel.name(), kernel.hash());
+        if (!_validate_stage(words, "post-optimization", kernel.name(), kernel.hash())) { return; }
         report_phase("post-optimization validation");
     }
+    // The module owns capability requirements. Side effects are a separate
+    // stage property and remain conservative after dead-code elimination.
+    if (_raster && _raster->writes) {
+        _raster->required_features |= _raster->info.vertex() ?
+                                          raster_feature::kVertexPipelineStoresAndAtomics :
+                                          raster_feature::kFragmentStoresAndAtomics;
+    }
     codegen._required_target_features = reconcile_spirv_target_features(
-        words.data(), words.size(), codegen._required_target_features);
+        words.data(), words.size(), codegen._required_target_features,
+        _raster ? &_raster->required_features : nullptr);
     auto feature_check = check_spirv_target_feature_requirements(
         codegen._required_target_features,
         target_features.enabled_mask());
-    LUISA_ASSERT(feature_check.unknown_required_bits == 0u,
-                 "SPIR-V codegen produced unknown target-feature requirements 0x{:016x}.",
-                 feature_check.unknown_required_bits);
+    if (feature_check.unknown_required_bits) {
+        return _reject_stage("target", luisa::format(
+            "SPIR-V codegen produced unknown target-feature requirements 0x{:016x}.", feature_check.unknown_required_bits));
+    }
     if (feature_check.missing_required_bits != 0u) [[unlikely]] {
         auto missing = list_spirv_target_features(
             feature_check.missing_required_bits);
         LUISA_ASSERT(missing.count != 0u,
                      "SPIR-V target-feature check reported no named missing feature.");
-        LUISA_ERROR(
+        return _reject_stage("target", luisa::format(
             "Vulkan XIR-to-SPIR-V final optimized artifact requires target "
             "feature '{}', but it is not enabled for this logical device.",
-            missing.features.front().name);
+            missing.features.front().name));
     }
     report_phase("target-feature reconciliation");
     if (profile) {
@@ -780,26 +834,15 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
         spv::Disassemble(disasm, words);
         LUISA_INFO("=== Kernel: {} (size={}) ===\n{}", kernel.name(), words.size(), disasm.str());
     }
-    auto printers = std::move(codegen).move_print_formats();
-    auto props = std::move(codegen._properties);
-    auto use_tex2d = codegen._use_tex2d_bindless;
-    auto use_tex3d = codegen._use_tex3d_bindless;
-    auto use_buffer = codegen._use_buffer_bindless;
-    auto constant_ubo_data = std::move(codegen._constant_ubo_data);
-    auto required_target_features = codegen._required_target_features;
-    auto push_constant_size = 32u + codegen._push_constant_bias_words * 4u;
-    SpirvResult result{
-        .spv_bin = std::move(words),
-        .properties = std::move(props),
-        .argument_usages = std::move(argument_usages),
-        .argument_roles = std::move(argument_roles),
-        .printers = std::move(printers),
-        .constant_ubo_data = std::move(constant_ubo_data),
-        .required_target_features = required_target_features,
-        .useTex2DBindless = use_tex2d,
-        .useTex3DBindless = use_tex3d,
-        .useBufferBindless = use_buffer,
-        .push_constant_size = push_constant_size};
+    result.spv_bin = std::move(words);
+    result.properties = std::move(_properties);
+    result.printers = std::move(*this).move_print_formats();
+    result.constant_ubo_data = std::move(_constant_ubo_data);
+    result.required_target_features = _required_target_features;
+    result.useTex2DBindless = _use_tex2d_bindless;
+    result.useTex3DBindless = _use_tex3d_bindless;
+    result.useBufferBindless = _use_buffer_bindless;
+    result.push_constant_size = _raster ? 16u : (32u + _push_constant_bias_words * 4u);
     if (collect_stats) {
         result.cost_report = std::move(cost_report);
         if (write_stats_file) {
@@ -807,6 +850,5 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
                 *result.cost_report, opt.stats_file_path));
         }
     }
-    return result;
 }
 }// namespace lc::spirv

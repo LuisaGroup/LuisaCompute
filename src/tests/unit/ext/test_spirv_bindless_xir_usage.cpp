@@ -144,10 +144,12 @@ int main(int argc, char *argv[]) {
         constexpr BindlessResourceAccess untyped{};
         constexpr std::array reads{
             ResourceReadOp::BINDLESS_BUFFER_READ,
-            ResourceReadOp::BINDLESS_BYTE_BUFFER_READ};
+            ResourceReadOp::BINDLESS_BYTE_BUFFER_READ,
+            ResourceReadOp::BINDLESS_COOPERATIVE_VECTOR_LOAD};
         constexpr std::array writes{
             ResourceWriteOp::BINDLESS_BUFFER_WRITE,
-            ResourceWriteOp::BINDLESS_BYTE_BUFFER_WRITE};
+            ResourceWriteOp::BINDLESS_BYTE_BUFFER_WRITE,
+            ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE};
         auto expect_same_descriptors =
             [](lc::spirv::SpirvBindlessResourceUsage typed_usage,
                lc::spirv::SpirvBindlessResourceUsage untyped_usage,
@@ -155,6 +157,8 @@ int main(int argc, char *argv[]) {
                 expect(typed_usage.buffer_heap) << label;
                 expect(typed_usage.buffer_metadata) << label;
                 expect(typed_usage.buffer_heap == untyped_usage.buffer_heap)
+                    << label;
+                expect(typed_usage.buffer_write == untyped_usage.buffer_write)
                     << label;
                 expect(typed_usage.buffer_metadata ==
                        untyped_usage.buffer_metadata)
@@ -164,14 +168,22 @@ int main(int argc, char *argv[]) {
                     << label;
             };
         for (auto op : reads) {
+            expect(!lc::spirv::spirv_bindless_resource_usage(op, typed).buffer_write);
             expect_same_descriptors(
                 lc::spirv::spirv_bindless_resource_usage(op, typed),
                 lc::spirv::spirv_bindless_resource_usage(op, untyped),
                 "typed and untyped reads must bind the same descriptors");
         }
         for (auto op : writes) {
+            auto usage = lc::spirv::spirv_bindless_resource_usage(op, typed);
+            expect(usage.buffer_write);
+            // A subsequent read must not restore NonWritable on aliases.
+            lc::spirv::SpirvBindlessResourceUsage merged{};
+            merged.merge(usage);
+            merged.merge(lc::spirv::spirv_bindless_resource_usage(ResourceReadOp::BINDLESS_BUFFER_READ));
+            expect(merged.buffer_write);
             expect_same_descriptors(
-                lc::spirv::spirv_bindless_resource_usage(op, typed),
+                usage,
                 lc::spirv::spirv_bindless_resource_usage(op, untyped),
                 "typed and untyped writes must bind the same descriptors");
         }

@@ -27,6 +27,20 @@ int main(int argc, char *argv[]) {
     boost::ut::detail::cfg::parse_arg_with_fallback(
         argc, const_cast<const char **>(argv));
 
+    "vk_texture_roles_preserve_the_metadata_index"_test = [] {
+        using namespace lc::vk;
+        using luisa::compute::Type;
+        auto image = saved(Type::Tag::TEXTURE, 0u, 3u);
+        image.set_native_texture_roles(lc::spirv::kernel_argument_role::texture_base_only);
+        expect(image.texture_base_only() && image.buffer_metadata_index() == 3u);
+        expect(!image.native_buffer_uses_device_address());
+        image.set_native_texture_roles(0u);
+        expect(!image.texture_base_only() && image.resource_aux == 3u);
+        auto absent = saved(Type::Tag::TEXTURE);
+        absent.set_native_texture_roles(lc::spirv::kernel_argument_role::texture_base_only);
+        expect(!absent.has_texture_metadata());
+    };
+
     "vk_saved_argument_contract_accepts_typed_and_byte_buffers"_test = [] {
         using namespace lc::vk;
         using luisa::compute::Type;

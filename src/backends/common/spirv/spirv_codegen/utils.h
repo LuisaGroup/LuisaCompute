@@ -65,12 +65,16 @@ clear_spirv_codegen_inactive_block_payloads(xir::Module *module) noexcept;
 [[nodiscard]] xir::PassPipeline
 create_spirv_codegen_post_restructure_pipeline() noexcept;
 
+// With a diagnostic sink, a rejected translation returns null and leaves
+// the first failure in the sink. The compute entry keeps its fatal policy.
 [[nodiscard]] auto luisa_spirv_backend_translate_ast_to_xir(
     Function kernel, const ShaderOption &option,
     bool validate_handoff = true,
     lc::cost::KernelStatsReport *stats_out = nullptr,
     lc::cost::TargetArchProfile profile = lc::cost::TargetArchProfile::GenericGPU,
-    const lc::spirv::SpirvTargetFeatures *target_features = nullptr) noexcept
+    const lc::spirv::SpirvTargetFeatures *target_features = nullptr,
+    luisa::optional<xir::RasterStage> stage = luisa::nullopt,
+    luisa::string *error = nullptr) noexcept
     -> luisa::unique_ptr<xir::Module>;
 
 }// namespace luisa::compute::spirv

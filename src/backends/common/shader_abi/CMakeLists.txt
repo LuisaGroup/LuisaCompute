@@ -9,6 +9,9 @@
 add_library(luisa-compute-shader-abi STATIC
         binding_to_arg.cpp
         binding_to_arg.h
+        raster_plan.cpp
+        raster_plan.h
+        raster_draw.h
         shader_property.h
         type_md5.cpp
         type_md5.h)

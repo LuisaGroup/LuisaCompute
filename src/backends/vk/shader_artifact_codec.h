@@ -11,7 +11,12 @@
 #include <luisa/vstl/md5.h>
 
 #include "shader_binary_contract.h"
+#include "raster_shader_abi.h"
 #include "shader_interface_plan.h"
+
+namespace lc::spirv {
+struct SpirvRasterResult;
+}
 
 namespace lc::vk::detail {
 
@@ -42,6 +47,7 @@ enum class ShaderArtifactCodecError : uint8_t {
 struct SpirvArtifactModuleValidationResult {
     ShaderArtifactCodecError error{ShaderArtifactCodecError::NONE};
     spirv::SpirvTargetFeatureMask reconciled_features{};
+    spirv::SpirvRasterFeatureMask reconciled_raster_features{};
     size_t failed_module_index{};
     luisa::string diagnostics;
     bool has_warning{};
@@ -60,7 +66,8 @@ validate_spirv_artifact_modules(
     ShaderCodegenDialect dialect,
     spirv::SpirvTargetFeatureMask persisted_features,
     luisa::span<const luisa::span<const uint32_t>> modules,
-    luisa::span<const ShaderArtifactSpirvStage> stages);
+    luisa::span<const ShaderArtifactSpirvStage> stages,
+    spirv::SpirvRasterFeatureMask raster_features = 0u);
 
 struct ComputeShaderArtifactEncodeInfo {
     luisa::span<const shader_abi::Property> properties{};
@@ -96,6 +103,8 @@ struct RasterShaderArtifactEncodeInfo {
     bool use_tex3d_bindless{};
     ShaderCodegenDialect codegen_dialect{ShaderCodegenDialect::HLSL_SPIRV};
     spirv::SpirvTargetFeatureMask required_spirv_features{};
+    RasterStageABI raster_abi{};
+    luisa::span<const std::byte> constant_ubo_data{};
 };
 
 struct ComputeShaderArtifact {
@@ -115,6 +124,8 @@ struct RasterShaderArtifact {
     luisa::vector<uint32_t> vertex_spirv;
     luisa::vector<uint32_t> pixel_spirv;
     luisa::vector<std::pair<luisa::string, luisa::compute::Type const *>> printers;
+    RasterStageABI raster_abi{};
+    luisa::vector<std::byte> constant_ubo_data;
 };
 
 struct ComputeShaderArtifactDecodeResult {
@@ -147,7 +158,8 @@ encode_compute_shader_artifact(
 
 [[nodiscard]] luisa::vector<std::byte>
 encode_raster_shader_artifact(
-    const RasterShaderArtifactEncodeInfo &info);
+    const RasterShaderArtifactEncodeInfo &info,
+    const spirv::SpirvRasterResult *compiler_output = nullptr);
 
 [[nodiscard]] ComputeShaderArtifactDecodeResult
 decode_compute_shader_artifact(

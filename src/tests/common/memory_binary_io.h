@@ -49,6 +49,7 @@ private:
     mutable std::unordered_map<
         std::string, std::vector<std::byte>>
         _cache;
+    mutable std::unordered_map<std::string, std::vector<std::byte>> _bytecode;
 
 public:
     mutable size_t cache_read_count{};
@@ -59,9 +60,10 @@ public:
     }
 
     [[nodiscard]] luisa::unique_ptr<BinaryStream>
-    read_shader_bytecode(
-        luisa::string_view) const noexcept override {
-        return nullptr;
+    read_shader_bytecode(luisa::string_view name) const noexcept override {
+        auto it = _bytecode.find(std::string{name});
+        if (it == _bytecode.end()) { return nullptr; }
+        return luisa::make_unique<MemoryBinaryStream>(luisa::span<const std::byte>{it->second.data(), it->second.size()});
     }
 
     [[nodiscard]] luisa::unique_ptr<BinaryStream>
@@ -83,8 +85,8 @@ public:
     }
 
     luisa::filesystem::path write_shader_bytecode(
-        luisa::string_view,
-        luisa::span<const std::byte>) const noexcept override {
+        luisa::string_view name, luisa::span<const std::byte> data) const noexcept override {
+        _bytecode[std::string{name}] = {data.begin(), data.end()};
         return {};
     }
 

@@ -1,4 +1,5 @@
 #include "emit.h"
+#include "../../xir/read_only_projection.h"
 
 #include <array>
 #include <algorithm>
@@ -62,7 +63,11 @@ bool DxilCodegenContext::create_module_frame() noexcept {
     // `_wave_size` is the effective wave size of this compile: the kernel-declared
     // `allowed_warp_size()` when the target can honour it, otherwise the device
     // default (M3b).
-    _builder.set_compute_props(_block_size, _wave_size);
+    if (!_raster) {
+        _builder.set_compute_props(_block_size, _wave_size);
+    } else if (shader_model().kind == luisa::dxil::ShaderKind::Pixel) {
+        _builder.set_pixel_props({});
+    }
     declare_resources();
     if (has_errors()) { return false; }
     emit_dispatch_metadata();
@@ -97,14 +102,18 @@ void DxilCodegenContext::declare_resources() noexcept {
     // -----------------------------------------------------------------------
     if (auto *block_entry = find_resource(_resources, DxilResourceKind::ArgumentBlock)) {
         auto stride = block_entry->struct_stride == 0u ? 4u : block_entry->struct_stride;
-        auto words = static_cast<uint64_t>(stride / 4u);
-        auto element = _builder.make_array_type(i32, words);
         luisa::dxil::SRVDesc srv;
         srv.name = luisa::string{block_entry->name};
-        srv.kind = luisa::dxil::ResourceKind::StructuredBuffer;
-        srv.comp_type = luisa::dxil::CompType::Invalid;
-        srv.struct_type_or_elem_type = element;
-        srv.struct_stride = stride;
+        if (_uniforms.raw_alignment) {
+            // Byte addressing has no structured-element stride limit.
+            srv.kind = luisa::dxil::ResourceKind::RawBuffer;
+            srv.comp_type = luisa::dxil::CompType::I32;
+        } else {
+            srv.kind = luisa::dxil::ResourceKind::StructuredBuffer;
+            srv.comp_type = luisa::dxil::CompType::Invalid;
+            srv.struct_type_or_elem_type = _builder.make_array_type(i32, stride / 4u);
+            srv.struct_stride = stride;
+        }
         srv.reg_slot = block_entry->register_index;
         srv.reg_space = block_entry->register_space;
         srv.range_size = 1u;
@@ -530,8 +539,9 @@ void DxilCodegenContext::emit_dispatch_metadata() noexcept {
                           block_entry->struct_stride;
         luisa::dxil::ResourcePropertiesDesc props{};
         props.res_class = luisa::dxil::ResourceClass::SRV;
-        props.kind = luisa::dxil::ResourceKind::StructuredBuffer;
-        props.struct_stride = stride;
+        props.kind = _uniforms.raw_alignment ? luisa::dxil::ResourceKind::RawBuffer :
+                               luisa::dxil::ResourceKind::StructuredBuffer;
+        props.struct_stride = _uniforms.raw_alignment ? 0u : stride;
         _global_handle = annotate_if_needed(raw_handle, props, "_Global");
         if (!_global_handle) { return; }
     }
@@ -722,6 +732,11 @@ resource.element_alignment = std::max(resource.element_alignment, 1u);
         add_error("codegen", "failed to load the dispatch metadata constant buffer");
         return;
     }
+    if (_raster) {
+        emit_raster_inputs(metadata);
+        if (_has_printer_resources) { materialize_printer_handles(); }
+        return;
+    }
     for (auto i = 0u; i < 3u; ++i) {
         auto indices = lane_index(i);
         _dispatch_size[i] = _builder.create_extract_value(
@@ -794,6 +809,17 @@ void DxilCodegenContext::declare_allocas() noexcept {
         return;
     }
     _builder.set_build_point(entry);
+    if (needs_discard_flag()) {
+        // Thread the same lane-private flag through outlined calls. Values
+        // defined in main cannot be used directly inside the discard helper.
+        auto &flag = _current_scope->discarded;
+        if (is_kernel) {
+            flag = _builder.create_alloca(_builder.make_int_type(32u), {}, 4u, "discarded");
+            _builder.create_store(_builder.make_int_constant(32u, 0u), flag, 4u);
+        } else {
+            flag = _builder.function_param(function_id, 0u);
+        }
+    }
     // The LOCAL allocas of *this* function, zero-initialized at the end of the
     // prologue. `_allocas` accumulates across functions (it is keyed by XIR
     // value identity), so the prologue keeps its own per-function list.
@@ -919,6 +945,10 @@ auto *alloca = static_cast<const xir::AllocaInst *>(instruction);
                     continue;
                 }
                 if (step.level == nullptr || step.level->dimension() <= 64u) { continue; }
+                if (_uniforms.raw_alignment && xir_codegen::projected_from(base_operand, [&](const xir::Value *value) {
+                        auto it = _addresses.find(value);
+                        return it != _addresses.end() && it->second.kind == DxilAddress::Kind::ArgumentBlock;
+                    })) { break; }
                 auto layout = DxilTypeLayout{};
                 auto layout_diag = luisa::string{};
                 if (!dxil_type_layout(step.level, DxilLayoutKind::Memory, layout, layout_diag) ||
@@ -1081,6 +1111,16 @@ uint64_t DxilCodegenContext::builder_byte_array_size(uint32_t size) noexcept {
     return (static_cast<uint64_t>(size) + 3ull) / 4ull * 4ull;
 }
 
+DxilAddress DxilCodegenContext::argument_block_address() noexcept {
+    auto alignment = _uniforms.raw_alignment;
+    return {.kind = alignment ? DxilAddress::Kind::ArgumentBlock : DxilAddress::Kind::StructuredBuffer,
+            .handle = _global_handle,
+            .base = _builder.make_int_constant(32u, 0u),
+            .stride = alignment ? 0u : static_cast<uint32_t>(_uniforms.total_size_bytes),
+            .alignment = alignment ? alignment : 4u,
+            .layout = DxilLayoutKind::Physical};
+}
+
 void DxilCodegenContext::emit_uniform_argument_loads() noexcept {
     luisa::vector<const xir::Argument *> xir_arguments;
     for (auto *argument : _kernel.arguments()) {
@@ -1093,17 +1133,7 @@ void DxilCodegenContext::emit_uniform_argument_loads() noexcept {
         return;
     }
     _builder.set_build_point(_body_block);
-    auto zero_index = _builder.make_int_constant(32u, 0u);
-    // `_Global` is a one-element structured buffer whose element is the whole
-    // argument block, so every load is `index = 0` plus a byte element offset.
-    DxilAddress global_address{
-        .kind = DxilAddress::Kind::StructuredBuffer,
-        .handle = _global_handle,
-        .base = zero_index,
-        .stride = static_cast<uint32_t>(_uniforms.total_size_bytes),
-        .constant_bytes = 0u,
-        .alignment = 4u,
-        .layout = DxilLayoutKind::Physical};
+    auto global_address = argument_block_address();
     for (auto &&placement : _uniforms.placements) {
         if (placement.ast_arg_index >= xir_arguments.size()) {
             add_error("codegen",
@@ -1120,6 +1150,11 @@ void DxilCodegenContext::emit_uniform_argument_loads() noexcept {
                                     type == nullptr ? "<null>" : type->description(),
                                     dxil_type_rejection_reason(type)));
             continue;
+        }
+        if (_uniforms.raw_alignment) {
+            auto address = global_address;
+            address.constant_bytes = static_cast<uint32_t>(placement.byte_offset);
+            if (defer_argument_projection(xir_arguments[placement.ast_arg_index], address)) { continue; }
         }
         auto value = emit_load_value(global_address, type,
                                      static_cast<uint32_t>(placement.byte_offset));
@@ -1211,7 +1246,11 @@ void DxilCodegenContext::declare_callable_functions() noexcept {
             arguments.emplace_back(argument);
         }
         luisa::vector<luisa::dxil::TypeId> parameter_types;
-        parameter_types.reserve(arguments.size());
+        auto hidden = needs_discard_flag() ? 1u : 0u;
+        parameter_types.reserve(arguments.size() + hidden);
+        if (hidden) {
+            parameter_types.emplace_back(_builder.make_pointer_type(_builder.make_int_type(32u), static_cast<luisa::dxil::AddressSpace>(0u)));
+        }
         auto failed = false;
         for (auto *argument : arguments) {
             luisa::dxil::TypeId type{};
@@ -1296,7 +1335,7 @@ void DxilCodegenContext::declare_callable_functions() noexcept {
         }
         auto function_id = _builder.make_function(
             function_type, luisa::format("xir_callable{}", index),
-            luisa::dxil::Linkage::Internal, false);
+            luisa::dxil::Linkage::Internal, hidden != 0u || (_raster && std::any_of(arguments.begin(), arguments.end(), [](auto arg) { return arg->is_reference(); })));
         if (!function_id) {
             add_error("codegen",
                       luisa::format("failed to declare outlined callable #{}", index));
@@ -1307,7 +1346,7 @@ void DxilCodegenContext::declare_callable_functions() noexcept {
              ++argument_index) {
             auto *argument = arguments[argument_index];
             auto parameter = _builder.function_param(
-                function_id, static_cast<uint32_t>(argument_index));
+                function_id, static_cast<uint32_t>(argument_index) + hidden);
             if (!parameter) {
                 add_error("codegen",
                           luisa::format("failed to bind parameter {} of outlined "

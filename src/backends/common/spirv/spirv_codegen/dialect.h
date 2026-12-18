@@ -10,6 +10,8 @@
 #include <luisa/xir/module.h>
 #include <luisa/xir/op.h>
 
+namespace lc::raster { struct StageInfo; }
+
 namespace lc::spirv {
 
 namespace xir = luisa::compute::xir;
@@ -87,6 +89,7 @@ struct SpirvXIRDialectValidationOptions {
     // native SPIR-V validation boundary; debug assertions remain unsupported
     // until Vulkan has a real failure-reporting contract.
     bool release_assertions_are_no_op{false};
+    const raster::StageInfo *raster_stage{};
 };
 
 enum class SpirvXIRKernelABIStatus : uint8_t {

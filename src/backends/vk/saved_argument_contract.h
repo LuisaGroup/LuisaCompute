@@ -22,6 +22,7 @@ struct SavedArgument {
     static constexpr uint32_t invalid_buffer_metadata_index = ~0u;
     static constexpr uint32_t buffer_metadata_index_mask = 0x3fffffffu;
     static constexpr uint32_t native_buffer_role_flag = 0x80000000u;
+    static constexpr uint32_t native_texture_base_only_flag = 0x80000000u;
     // Bit 30 of the buffer resource_aux word. Bit 31 remains the legacy
     // device-address flag, so the pair round-trips through one uint32.
     static constexpr uint32_t native_buffer_push_bias_elements_flag = 0x40000000u;
@@ -114,6 +115,14 @@ struct SavedArgument {
     [[nodiscard]] bool has_texture_metadata() const noexcept {
         return tag == Type::Tag::TEXTURE &&
                resource_aux != invalid_buffer_metadata_index;
+    }
+    void set_native_texture_roles(uint32_t roles) noexcept {
+        if (!has_texture_metadata()) { return; }
+        resource_aux &= ~native_texture_base_only_flag;
+        if (roles & spirv::kernel_argument_role::texture_base_only) { resource_aux |= native_texture_base_only_flag; }
+    }
+    [[nodiscard]] bool texture_base_only() const noexcept {
+        return has_texture_metadata() && (resource_aux & native_texture_base_only_flag) != 0u;
     }
     [[nodiscard]] bool has_resource_metadata() const noexcept {
         return has_buffer_metadata() || has_texture_metadata();
@@ -245,6 +254,10 @@ struct SavedArgumentContract {
             argument.tag == Type::Tag::BINDLESS_ARRAY ||
             argument.tag == Type::Tag::ACCEL) {
             contract.validation_resource_count++;
+        }
+        if (argument.has_texture_metadata() && (argument.resource_aux & SavedArgument::native_buffer_push_bias_elements_flag)) {
+            contract.status = SavedArgumentContractStatus::INVALID_METADATA;
+            return contract;
         }
         if (argument.has_resource_metadata()) {
             if (argument.buffer_metadata_index() >= arguments.size()) {

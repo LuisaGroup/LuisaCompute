@@ -3,7 +3,18 @@
 #include "device.h"
 #include "log.h"
 #include "raster_pipeline.h"
+#include "../common/shader_abi/raster_draw.h"
+#include "texture.h"
 namespace lc::vk {
+namespace {
+[[nodiscard]] VkFormat vertex_format(PixelFormat format) noexcept {
+    // R occupies the low ten bits in a packed R10G10B10A2 vertex.
+    return format == PixelFormat::R10G10B10A2UInt ?
+               VK_FORMAT_A2B10G10R10_UINT_PACK32 :
+               Texture::to_vk_format(format);
+}
+}// namespace
+
 RasterShader::RasterShader(
     Device *device,
     vstd::vector<Argument> &&captured,
@@ -15,50 +26,135 @@ RasterShader::RasterShader(
     bool use_tex3d_bindless,
     bool use_buffer_bindless,
     uint validation_count,
-    detail::ShaderCodegenDialect codegen_dialect)
-    : Shader(device, ShaderTag::kRasterShader, std::move(captured), std::move(saved_arguments), binds, use_tex2d_bindless, use_tex3d_bindless, use_buffer_bindless, {}, {}, validation_count, 32u, codegen_dialect), _vertex_spv_code(std::move(vertex_spv_code)), _pixel_spv_code(std::move(pixel_spv_code)) {
+    detail::ShaderCodegenDialect codegen_dialect,
+    RasterStageABI abi,
+    vstd::vector<std::pair<luisa::string, const Type *>> &&printers,
+    luisa::span<const std::byte> constant_ubo)
+    : Shader(device, ShaderTag::kRasterShader, std::move(captured), std::move(saved_arguments), binds,
+             use_tex2d_bindless, use_tex3d_bindless, use_buffer_bindless, std::move(printers), constant_ubo,
+             validation_count, codegen_dialect == detail::ShaderCodegenDialect::XIR_SPIRV ? 16u : 32u, codegen_dialect),
+      _abi{abi}, _vertex_spv_code(std::move(vertex_spv_code)), _pixel_spv_code(std::move(pixel_spv_code)) {}
+
+spirv::SpirvRasterFeatureMask RasterShader::enabled_raster_features(const Device &device) noexcept {
+    using namespace spirv::raster_feature;
+    auto &f = device.enabled_features();
+    return (device.raster_barycentrics_enabled() ? kFragmentShaderBarycentric : 0u) |
+           (device.shader_demote_enabled() ? kShaderDemoteToHelperInvocation : 0u) |
+           (f.geometryShader ? kGeometryShader : 0u) |
+           (f.sampleRateShading ? kSampleRateShading : 0u) |
+           (f.vertexPipelineStoresAndAtomics ? kVertexPipelineStoresAndAtomics : 0u) |
+           (f.fragmentStoresAndAtomics ? kFragmentStoresAndAtomics : 0u);
 }
-RasterShader::~RasterShader() {
-    for (auto &i : _pipelines) {
-        vkDestroyPipeline(device()->logic_device(), i.second.pipeline, Device::alloc_callbacks());
-        vkDestroyRenderPass(device()->logic_device(), i.second.render_pass, Device::alloc_callbacks());
+
+bool RasterShader::supported(const Device &device, const RasterStageABI &abi) noexcept {
+    if (!abi.layout.valid() || (abi.required_features & ~enabled_raster_features(device)) != 0u ||
+        device.properties().limits.maxColorAttachments < abi.layout.color_count) { return false; }
+    auto &limits = device.properties().limits;
+    if (limits.maxVertexOutputComponents < 4u || !limits.maxViewports ||
+        abi.layout.mesh.stream_count > limits.maxVertexInputBindings ||
+        abi.layout.mesh.attribute_count > limits.maxVertexInputAttributes ||
+        abi.layout.color_count > limits.maxFragmentOutputAttachments ||
+        limits.maxPushConstantsSize < 16u) { return false; }
+    auto components = std::min(limits.maxVertexOutputComponents - 4u, limits.maxFragmentInputComponents);
+    if (abi.layout.varying_components > components || abi.layout.varying_locations > components / 4u ||
+        uint64_t{abi.layout.fragment_storage_resources} + abi.layout.color_count > limits.maxFragmentCombinedOutputResources) { return false; }
+    // Both JIT and decoded artifacts pass here before shader creation.
+    for (auto attr : abi.layout.mesh.inputs()) {
+        if (attr.offset > limits.maxVertexInputAttributeOffset ||
+            static_cast<uint32_t>(attr.semantic) >= limits.maxVertexInputAttributes) { return false; }
+        auto format = vertex_format(attr.format());
+        if (format == VK_FORMAT_UNDEFINED) { return false; }
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(device.physical_device(), format, &properties);
+        if (!(properties.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
+            LUISA_WARNING("Vulkan format {} does not support vertex fetch.", static_cast<uint32_t>(format));
+            return false;
+        }
     }
+    return true;
+}
+
+RasterShader::~RasterShader() {
+    for (auto &i : _pipelines) { i.second.pipeline_ref->release(); }
+    for (auto &[key, pass] : _render_passes) { pass->release(); }
+    if (_vertex_module) { vkDestroyShaderModule(device()->logic_device(), _vertex_module, Device::alloc_callbacks()); }
+    if (_pixel_module) { vkDestroyShaderModule(device()->logic_device(), _pixel_module, Device::alloc_callbacks()); }
     // The pipeline cache is device-owned (plan P1.3): ~RasterShader never
     // destroys it.
 }
-auto RasterShader::_make_pipeline_key(
-    luisa::compute::MeshFormat const &mesh_format,
-    RasterState const &state,
-    luisa::span<Argument::Texture const> rtv_textures,
-    Argument::Texture dsv_texture,
-    luisa::span<uint const> strides,
-    VkPipelineVertexInputStateCreateInfo &vertex_input_create_info)
-    -> luisa::vector<std::byte> {
-    // The body lives in raster_pipeline.cpp so that the native raster shader
-    // builds its pipeline cache keys exactly like the DSL raster path.
-    return build_raster_pipeline_key(
-        mesh_format, state, rtv_textures, dsv_texture, strides,
-        vertex_input_create_info);
+size_t RasterShader::PipelineHash::operator()(const PipelineKey &key) const noexcept {
+    if (auto fixed = luisa::get_if<FixedKey>(&key)) { return fixed->hash(); }
+    auto &blob = luisa::get<luisa::vector<std::byte>>(key);
+    return luisa::hash64(blob.data(), blob.size(), luisa::hash64_default_seed);
 }
+
+bool RasterShader::FixedKey::operator==(const FixedKey &other) const noexcept {
+    return general_mask == other.general_mask && colors == other.colors && strides == other.strides && depth == other.depth &&
+           std::memcmp(&state, &other.state, sizeof(state)) == 0;
+}
+
+uint64_t RasterShader::FixedKey::hash() const noexcept {
+    auto h = luisa::hash64(colors.data(), sizeof(colors), static_cast<uint64_t>(depth) | (static_cast<uint64_t>(general_mask) << 32u));
+    h = luisa::hash64(strides.data(), sizeof(strides), h);
+    return luisa::hash64(&state, sizeof(state), h);
+}
+
 auto RasterShader::create_pipeline(
     luisa::span<Argument::Texture const> rtv_textures,
     Argument::Texture dsv_textures,
     luisa::compute::MeshFormat const &mesh_format,
     RasterState const &state,
-    luisa::span<uint const> strides) -> Pipeline {
+    luisa::span<uint const> strides, uint16_t general_mask) -> Pipeline {
+    if (native_xir()) {
+        FixedKey key{};
+        key.general_mask = general_mask;
+        key.state = raster::pipeline_state(state, _abi.layout.color_count);
+        auto format = [](Argument::Texture tex) noexcept {
+            return Texture::to_vk_format(reinterpret_cast<const Texture *>(tex.handle)->format());
+        };
+        for (auto i = 0u; i < rtv_textures.size(); ++i) { key.colors[i] = format(rtv_textures[i]); }
+        if (dsv_textures.handle != invalid_resource_handle) { key.depth = format(dsv_textures); }
+        std::copy(strides.begin(), strides.end(), key.strides.begin());
+        std::scoped_lock lock{_pipeline_mutex};
+        auto [it, inserted] = _pipelines.try_emplace(PipelineKey{key});
+        if (inserted) {
+            auto &mesh = _abi.layout.mesh;
+            luisa::fixed_vector<VkVertexInputAttributeDescription, 8> attrs;
+            luisa::fixed_vector<VkVertexInputBindingDescription, 4> streams;
+            for (auto attr : mesh.inputs()) {
+                attrs.emplace_back(VkVertexInputAttributeDescription{
+                    static_cast<uint32_t>(attr.semantic), attr.stream,
+                    vertex_format(attr.format()), attr.offset});
+            }
+            for (auto i = 0u; i < mesh.stream_count; ++i) {
+                streams.emplace_back(VkVertexInputBindingDescription{
+                    i, strides[i], VK_VERTEX_INPUT_RATE_VERTEX});
+            }
+            VkPipelineVertexInputStateCreateInfo vertex_input{
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                .vertexBindingDescriptionCount = mesh.stream_count,
+                .pVertexBindingDescriptions = streams.data(),
+                .vertexAttributeDescriptionCount = mesh.attribute_count,
+                .pVertexAttributeDescriptions = attrs.data()};
+            it->second = _compile_pipeline(rtv_textures, dsv_textures, key.state, vertex_input, general_mask, &key);
+        }
+        return it->second;
+    }
+    VkPipelineVertexInputStateCreateInfo vertex_input;
+    auto blob = build_raster_pipeline_key(mesh_format, state, rtv_textures, dsv_textures, strides, vertex_input, general_mask);
+    std::scoped_lock lock{_pipeline_mutex};
+    auto [it, inserted] = _pipelines.try_emplace(PipelineKey{std::move(blob)});
+    if (inserted) { it->second = _compile_pipeline(rtv_textures, dsv_textures, state, vertex_input, general_mask); }
+    return it->second;
+}
+
+auto RasterShader::_compile_pipeline(
+    luisa::span<Argument::Texture const> rtv_textures, Argument::Texture dsv_textures,
+    const RasterState &state, const VkPipelineVertexInputStateCreateInfo &vertex_input,
+    uint16_t general_mask, const FixedKey *fixed) -> Pipeline {
+    Pipeline v{};
     VkPrimitiveTopology topo;
     VkCullModeFlags cull_mode;
-    VkPipelineVertexInputStateCreateInfo vertex_input;
-    auto binary_blob = _make_pipeline_key(
-        mesh_format,
-        state,
-        rtv_textures,
-        dsv_textures,
-        strides,
-        vertex_input);
-    auto iter = _pipelines.try_emplace(std::move(binary_blob));
-    auto &v = iter.first.value();
-    if (!iter.second) return v;
     switch (state.cull_mode) {
         case CullMode::None:
             cull_mode = VK_CULL_MODE_NONE;
@@ -91,8 +187,17 @@ auto RasterShader::create_pipeline(
     // so this path and the native raster path cannot disagree. With both
     // extensions disabled the plan reproduces the previous values exactly.
     auto extension_plan = plan_raster_pipeline_extensions(device(), state);
+    if (native_xir() && state.stencil_state.enable_stencil) {
+        extension_plan.dynamic_states.emplace_back(VK_DYNAMIC_STATE_STENCIL_REFERENCE);
+    }
+    LUISA_ASSERT(native_xir() || !state.conservative, "Conservative rasterization requires native XIR raster shaders.");
+    VkPipelineRasterizationConservativeStateCreateInfoEXT conservative{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT,
+        .conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT,
+        .extraPrimitiveOverestimationSize = 0.f};
     VkPipelineRasterizationStateCreateInfo raster_info{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .pNext = state.conservative ? &conservative : nullptr,
         // RasterState::depth_clip follows the D3D12 DepthClipEnable
         // semantics: enabled clips primitives outside [0, 1], which is the
         // Vulkan default (depth clamp off); disabled requests clamping,
@@ -173,6 +278,7 @@ auto RasterShader::create_pipeline(
         }
     };
 
+    validate_raster_blend(device(), state, rtv_textures);
     VkPipelineColorBlendAttachmentState blend_attachment{
         .blendEnable = state.blend_state.enable_blend,
         .srcColorBlendFactor = get_blend_factor(state.blend_state.prim_op),
@@ -180,7 +286,7 @@ auto RasterShader::create_pipeline(
         .colorBlendOp = get_blend_op(state.blend_state.op),
         .srcAlphaBlendFactor = get_alpha_blend_factor(state.blend_state.prim_op),
         .dstAlphaBlendFactor = get_alpha_blend_factor(state.blend_state.img_op),
-        .alphaBlendOp = VK_BLEND_OP_ADD,
+        .alphaBlendOp = native_xir() ? get_blend_op(state.blend_state.op) : VK_BLEND_OP_ADD,
         .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
     luisa::vector<VkPipelineColorBlendAttachmentState> blend_attachments(rtv_textures.size(), blend_attachment);
     VkPipelineColorBlendStateCreateInfo blend_info{
@@ -266,23 +372,30 @@ auto RasterShader::create_pipeline(
         .dynamicStateCount = static_cast<uint32_t>(
             extension_plan.dynamic_states.size()),
         .pDynamicStates = extension_plan.dynamic_states.data()};
-    VkShaderModule vertex_shader_module;
-    VkShaderModule pixel_shader_module;
-    {
+    auto vertex_shader_module = _vertex_module;
+    auto pixel_shader_module = _pixel_module;
+    if (!vertex_shader_module) {
         VkShaderModuleCreateInfo module_create_info{
             .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             .codeSize = luisa::size_bytes(_vertex_spv_code),
             .pCode = _vertex_spv_code.data()};
         VK_CHECK_RESULT(vkCreateShaderModule(device()->logic_device(), &module_create_info, Device::alloc_callbacks(), &vertex_shader_module));
     }
-    {
+    if (!pixel_shader_module) {
         VkShaderModuleCreateInfo module_create_info{
             .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             .codeSize = luisa::size_bytes(_pixel_spv_code),
             .pCode = _pixel_spv_code.data()};
         VK_CHECK_RESULT(vkCreateShaderModule(device()->logic_device(), &module_create_info, Device::alloc_callbacks(), &pixel_shader_module));
     }
+    if (native_xir() && !_vertex_module) {
+        _vertex_module = vertex_shader_module;
+        _pixel_module = pixel_shader_module;
+        _vertex_spv_code = {};
+        _pixel_spv_code = {};
+    }
     auto dispose_module = vstd::scope_exit([&] {
+        if (native_xir()) { return; }
         vkDestroyShaderModule(device()->logic_device(), vertex_shader_module, Device::alloc_callbacks());
         vkDestroyShaderModule(device()->logic_device(), pixel_shader_module, Device::alloc_callbacks());
     });
@@ -299,7 +412,24 @@ auto RasterShader::create_pipeline(
             .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
             .module = pixel_shader_module,
             .pName = "main"}};
-    v.render_pass = create_render_pass(device(), state, rtv_textures, dsv_textures);
+    // The shader fixes the color count. XIR always preserves attachment
+    // contents. Bindless tracking can change layouts for the same formats.
+    // The caller holds _pipeline_mutex across both cache insertions.
+    if (fixed) {
+        RenderPassKey key{fixed->colors, fixed->depth,
+                          fixed->depth != VK_FORMAT_UNDEFINED && device()->store_op_none_enabled() && raster::read_only_depth(state),
+                          general_mask};
+        auto [it, inserted] = _render_passes.try_emplace(key);
+        if (inserted) {
+            it->second = PipelineRef::create(device()->logic_device(), VK_NULL_HANDLE, Device::alloc_callbacks());
+            it->second->render_pass = create_raster_render_pass(device(), state, rtv_textures, dsv_textures, true, general_mask);
+        }
+        v.pass_ref = it->second;
+        v.render_pass = it->second->render_pass;
+    } else {
+        // Non-XIR passes have state-dependent color load operations.
+        v.render_pass = create_raster_render_pass(device(), state, rtv_textures, dsv_textures, false, general_mask);
+    }
     VkGraphicsPipelineCreateInfo graphics_pipeline_create_info{
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .stageCount = vstd::array_count(shader_stages),
@@ -327,6 +457,8 @@ auto RasterShader::create_pipeline(
             &graphics_pipeline_create_info, Device::alloc_callbacks(),
             &v.pipeline));
     }
+    v.pipeline_ref = PipelineRef::create(device()->logic_device(), v.pipeline, Device::alloc_callbacks());
+    if (!fixed) { v.pipeline_ref->render_pass = v.render_pass; }
     submit_profile::record_pipeline_create();
     if (extension_plan.uses_depth_clamp_zero_one) {
         // VK_KHR_depth_clamp_zero_one is device-wide: every raster pipeline

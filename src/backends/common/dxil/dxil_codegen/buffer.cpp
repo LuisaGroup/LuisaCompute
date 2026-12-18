@@ -1,3 +1,4 @@
+#include "raster.h"
 #include "emit.h"
 
 #include <algorithm>
@@ -342,6 +343,15 @@ void DxilCodegenContext::emit_buffer_byte_store(const DxilAddress &address,
         return;
     }
     auto zero = _builder.make_int_constant(32u, 0u);
+    auto merge = _builder.make_block(function, "byte_store_merge");
+    if (!merge || !zero) { add_error("codegen", "invalid byte store continuation"); return; }
+    if (_shader_model.kind == luisa::dxil::ShaderKind::Pixel && !(_raster && _raster->info.discard)) {
+        auto active = _builder.make_block(function, "byte_store_active");
+        auto helper = emit_is_pixel_helper_lane();
+        if (!active || !helper) { add_error("codegen", "failed to guard byte store"); return; }
+        _builder.create_cond_branch(helper, merge, active);
+        _builder.set_build_point(active);
+    }
     // A compare-exchange against zero reports the current word.
     auto peek = _builder.create_atomic_compare_exchange(address.handle, coord, zero, zero);
     if (!peek) {
@@ -351,8 +361,7 @@ void DxilCodegenContext::emit_buffer_byte_store(const DxilAddress &address,
     auto condition_block = _builder.build_point();
     auto header = _builder.make_block(function, "byte_store_header");
     auto body = _builder.make_block(function, "byte_store_body");
-    auto merge = _builder.make_block(function, "byte_store_merge");
-    if (!header || !body || !merge) {
+    if (!header || !body || !condition_block) {
         add_error("codegen", "failed to create the one-byte store loop blocks");
         return;
     }
@@ -1679,14 +1688,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_resource_query(
         add_error_at(instruction, "the _Global argument buffer is not available");
         return {};
     }
-    auto zero = _builder.make_int_constant(32u, 0u);
-    DxilAddress global_address{
-        .kind = DxilAddress::Kind::StructuredBuffer,
-        .handle = _global_handle,
-        .base = zero,
-        .stride = static_cast<uint32_t>(_uniforms.total_size_bytes),
-        .alignment = 4u,
-        .layout = DxilLayoutKind::Physical};
+    auto global_address = argument_block_address();
     auto word = emit_load_word(global_address,
                                static_cast<uint32_t>(entry->trailer_byte_offset));
     if (!word) {

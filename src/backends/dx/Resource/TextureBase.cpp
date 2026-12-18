@@ -1,5 +1,6 @@
 #include <Resource/TextureBase.h>
 #include <Resource/DescriptorHeap.h>
+#include "../../common/texture_transfer.h"
 #include <luisa/core/logging.h>
 
 namespace lc::dx {
@@ -35,11 +36,22 @@ TextureBase::TextureBase(
         case TextureDimension::Cubemap:
             this->depth = 6;
             break;
+        case TextureDimension::Tex2DArray:
+            break;
         default:
             LUISA_ASSUME(dimension == TextureDimension::Tex3D);
             break;
     }
     //layouts = vstd::create_unique(vengine_new_array<std::atomic<D3D12_BARRIER_LAYOUT>>(mip, D3D12_BARRIER_LAYOUT_COMMON));
+}
+uint3 TextureBase::mip_extent(uint level) const noexcept {
+    auto extent = transfer::mip_extent(luisa::make_uint3(width, height, depth), level);
+    if (is_array()) { extent.z = depth; }
+    return extent;
+}
+bool TextureBase::is_full_mip(uint level, uint3 offset, uint3 size) const noexcept {
+    // A 3D subresource spans the mip's depth. An array copy addresses one layer.
+    return (!is_array() || depth == 1u) && all(offset == 0u) && all(size == mip_extent(level));
 }
 D3D12_SHADER_RESOURCE_VIEW_DESC TextureBase::GetColorSrvDescBase(uint mipOffset) const {
     D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;

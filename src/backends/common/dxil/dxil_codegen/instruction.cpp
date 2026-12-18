@@ -1,4 +1,6 @@
+#include "raster.h"
 #include "emit.h"
+#include "../../xir/read_only_projection.h"
 
 #include <array>
 #include <algorithm>
@@ -302,7 +304,55 @@ struct DxilBitfieldExtractPlan {
 
 }// namespace
 
-luisa::dxil::ValueId DxilCodegenContext::emit_instruction(
+luisa::dxil::ValueId DxilCodegenContext::emit_instruction(const xir::Instruction *instruction) noexcept {
+    using Tag = xir::DerivedInstructionTag;
+    if (!instruction || !_current_scope || !_builder.build_point() || _builder.is_current_block_terminated()) {
+        add_error("codegen", "invalid instruction or terminated insertion block");
+        return {};
+    }
+    auto tag = instruction->derived_instruction_tag();
+    if (_shader_model.kind != luisa::dxil::ShaderKind::Pixel || (tag != Tag::RESOURCE_WRITE && tag != Tag::ATOMIC)) {
+        return emit_instruction_body(instruction);
+    }
+    // Guard the entire cooperative expansion once, including every f16/f32 CAS loop.
+    auto guard = _raster && _raster->info.discard;
+    if (tag == Tag::RESOURCE_WRITE) {
+        auto op = static_cast<const xir::ResourceWriteInst *>(instruction)->op();
+        guard |= op == xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE ||
+                 op == xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE;
+    }
+    if (!guard) { return emit_instruction_body(instruction); }
+    auto function = _current_scope->function_id;
+    auto before = _builder.build_point();
+    auto helper = emit_is_pixel_helper_lane();
+    if (!function || !helper) { add_error_at(instruction, "failed to check pixel helper lane"); return {}; }
+    auto active = _builder.make_block(function, "uav_active");
+    auto done = _builder.make_block(function, "uav_done");
+    if (!active || !done) { add_error_at(instruction, "failed to create pixel write blocks"); return {}; }
+    _builder.create_cond_branch(helper, done, active);
+    _builder.set_build_point(active);
+    auto result = emit_instruction_body(instruction);
+    auto tail = _builder.build_point();
+    if (has_errors()) { return {}; }
+    if (!tail || _builder.is_current_block_terminated()) {
+        add_error_at(instruction, "invalid pixel write continuation");
+        return {};
+    }
+    _builder.create_branch(done);
+    _builder.set_build_point(done);
+    if (_current_xir_block) { _block_exits.insert_or_assign(_current_xir_block, done); }
+    if (!result) { return {}; }
+    auto type = instruction->type();
+    if (!type) { add_error_at(instruction, "pixel write result has no type"); return {}; }
+    auto phi = _builder.create_phi(_types.register_type(type), 2u, "active_result");
+    auto zero = _types.zero(type);
+    if (!phi || !zero) { add_error_at(instruction, "invalid pixel write result"); return {}; }
+    _builder.add_phi_incoming(phi, zero, before);
+    _builder.add_phi_incoming(phi, result, tail);
+    return phi;
+}
+
+luisa::dxil::ValueId DxilCodegenContext::emit_instruction_body(
     const xir::Instruction *instruction) noexcept {
     switch (instruction->derived_instruction_tag()) {
         case xir::DerivedInstructionTag::ALLOCA: {
@@ -610,6 +660,9 @@ case xir::ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER:
             _builder.create_cond_branch(condition, true_block, false_block);
             return {};
         }
+        case xir::DerivedInstructionTag::RASTER_DISCARD:
+            emit_raster_discard();
+            return {};
         case xir::DerivedInstructionTag::RETURN:
             emit_return(instruction);
             return {};
@@ -634,7 +687,7 @@ case xir::ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER:
         case xir::DerivedInstructionTag::ATOMIC:
             return emit_atomic(instruction);
         case xir::DerivedInstructionTag::THREAD_GROUP:
-            return emit_thread_group_op(instruction);
+            return _raster ? emit_raster_op(instruction) : emit_thread_group_op(instruction);
         case xir::DerivedInstructionTag::CLOCK:
             return emit_clock(instruction);
 case xir::DerivedInstructionTag::ASSERT: {
@@ -1231,6 +1284,15 @@ namespace {
 
 }// namespace
 
+// Keep extraction-only arguments in the immutable byte-addressed
+// root. Loading an entire array here would expand thousands of unused loads
+// and force a private per-invocation copy for a dynamic subscript.
+bool DxilCodegenContext::defer_argument_projection(const xir::Value *value, DxilAddress address) noexcept {
+    if (!xir_codegen::extraction_only(value)) { return false; }
+    _addresses.emplace(value, address);
+    return true;
+}
+
 luisa::dxil::ValueId DxilCodegenContext::emit_aggregate_op(
     const xir::Instruction *instruction) noexcept {
     auto *arith = static_cast<const xir::ArithmeticInst *>(instruction);
@@ -1347,6 +1409,43 @@ luisa::dxil::ValueId DxilCodegenContext::emit_aggregate_op(
         if (arith->operand_count() < 2u) {
             add_error_at(instruction, "EXTRACT needs a base and one index");
             return {};
+        }
+        if (_uniforms.raw_alignment) {
+            auto it = _addresses.find(arith->operand(0u));
+            if (it != _addresses.end() && it->second.kind == DxilAddress::Kind::ArgumentBlock) {
+                auto address = it->second;
+                luisa::fixed_vector<const xir::Value *, 4u> indices;
+                for (auto i = 1u; i < arith->operand_count(); ++i) { indices.emplace_back(arith->operand(i)); }
+                DxilAggregateWalk walk;
+                luisa::string diagnostic;
+                if (!plan_aggregate_index(arith->operand(0u)->type(), indices, type, address.layout, walk, diagnostic)) {
+                    add_error_at(instruction, diagnostic);
+                    return {};
+                }
+                address.constant_bytes += walk.constant_byte_offset;
+                for (auto &&step : walk.steps) {
+                    if (!step.dynamic) { continue; }
+                    // Constant offsets are folded at the load. A variable
+                    // index only preserves the factors shared by its stride.
+                    address.alignment = std::min(address.alignment, step.stride & (0u - step.stride));
+                    if (!step.index_value || !step.index_value->type()) {
+                        add_error_at(instruction, "missing dynamic projection index");
+                        return {};
+                    }
+                    auto t = step.index_value->type();
+                    auto index = to_gep_index(_builder, emit_value(step.index_value), t, _types.register_bit_width(t));
+                    if (!index) { add_error_at(instruction, "invalid dynamic projection index"); return {}; }
+                    if (is_debug_oob_check_enabled(_option) && step.level &&
+                        (step.level->is_array() || step.level->is_cooperative_vector())) {
+                        emit_oob_guard(index, _builder.make_int_constant(32u, step.level->dimension()), kDxOobKindPrivateArray);
+                    }
+                    auto offset = _builder.create_bin_op(luisa::dxil::BinaryOp::Mul, index,
+                                                         _builder.make_int_constant(32u, step.stride));
+                    address.base = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, address.base, offset);
+                }
+                if (defer_argument_projection(instruction, address)) { return {}; }
+                return emit_load_value(address, type, address.constant_bytes);
+            }
         }
         auto base = operand(0u);
         if (!base) {
@@ -2347,7 +2446,8 @@ luisa::dxil::ValueId DxilCodegenContext::emit_call(
         return {};
     }
     luisa::vector<luisa::dxil::ValueId> arguments;
-    arguments.reserve(formals.size());
+    arguments.reserve(formals.size() + 1u);
+    if (auto flag = _current_scope->discarded) { arguments.emplace_back(flag); }
     for (auto i = size_t{0u}; i < formals.size(); ++i) {
         auto *actual = call->argument(i);
         if (actual == nullptr) {
@@ -2400,6 +2500,10 @@ luisa::dxil::ValueId DxilCodegenContext::emit_call(
 void DxilCodegenContext::emit_return(const xir::Instruction *instruction) noexcept {
     auto *ret = static_cast<const xir::ReturnInst *>(instruction);
     if (_current_scope != nullptr && _current_scope->is_kernel) {
+        if (_raster) {
+            emit_raster_return(ret->return_value());
+            return;
+        }
         if (ret->return_value() != nullptr) {
             add_error_at(instruction, "a kernel return cannot carry a value");
             return;

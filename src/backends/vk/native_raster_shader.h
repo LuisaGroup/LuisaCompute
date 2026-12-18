@@ -56,15 +56,9 @@ struct CommandBufferState;
 // recording command buffer is recycled.
 //
 // Lifetime, and why it matters here more than for the compute route: a
-// `NativeRasterShader` is typically a short-lived RAII object, but its pipeline,
-// render passes, pipeline layout, descriptor set layouts and modules must outlive
-// every command buffer that has recorded a draw of it. A draw is submitted when
-// it is enqueued, so the rule is: synchronize (or otherwise retire) the draws
-// before destroying the shader - the same rule the compute `NativeShader`
-// documents. A shader destroyed too early is undefined behaviour, and the
-// deferred descriptor-set release that keeps the shader's pool alive does not
-// extend to the set layouts (`NativeShader::~NativeShader` has the same
-// ordering).
+// The public shader lifetime extends through stream synchronization.
+// Recorded draws also retain the pipeline, render pass and descriptor pool
+// until their command buffers retire.
 //
 // Errors during encoding are fatal (`LUISA_ERROR`, which aborts), like every
 // other encoding error in this backend: `encode_draw_state`'s
@@ -140,7 +134,7 @@ public:
         luisa::compute::Argument::Texture dsv_texture,
         luisa::compute::MeshFormat const &mesh_format,
         luisa::compute::RasterState const &state,
-        luisa::span<uint const> strides) noexcept;
+        luisa::span<uint const> strides, uint16_t general_mask) noexcept;
 
     // Pushes one mesh's object id into the reserved slot. Only valid when
     // `object_id_bytes() == 4`.
@@ -157,7 +151,7 @@ public:
     [[nodiscard]] VkRenderPass encode_draw_state(
         CommandBufferState *state, VkCommandBuffer cmdbuffer,
         luisa::compute::DrawRasterSceneCommand const *cmd,
-        luisa::span<uint const> strides) noexcept;
+        luisa::span<uint const> strides, uint16_t general_mask) noexcept;
 };
 
 }// namespace lc::vk

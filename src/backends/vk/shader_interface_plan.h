@@ -224,14 +224,13 @@ struct TextureDescriptorRoles {
         !is_native && request.fallback_rtx &&
         !table_declares_hardware_accel_roles;
 
-    if (dialect != ShaderCodegenDialect::HLSL_SPIRV &&
+    auto native_raster = is_native && request.stage_mask == DescriptorInterfaceStageMask::RASTER;
+    if (dialect != ShaderCodegenDialect::HLSL_SPIRV && !native_raster &&
         request.stage_mask != DescriptorInterfaceStageMask::COMPUTE) {
         return fail(ShaderInterfaceError::DIALECT_STAGE_MISMATCH);
     }
-    // Raster dispatch currently has no printer descriptor/copyback path. Do
-    // not accept an artifact merely because its two tail bindings are
-    // structurally valid.
-    if (request.stage_mask == DescriptorInterfaceStageMask::RASTER &&
+    // Only the native stage pair has a graphics printer copyback path.
+    if (!native_raster && request.stage_mask == DescriptorInterfaceStageMask::RASTER &&
         request.printer_count != 0u) {
         return fail(ShaderInterfaceError::PRINTER_TAIL_MISMATCH);
     }
@@ -376,8 +375,8 @@ struct TextureDescriptorRoles {
         plan.descriptor_interface.indirect_dispatch_binding_count;
     plan.printer_binding_count = request.printer_count == 0u ? 0u : 2u;
 
-    if ((is_native && plan.indirect_binding_count != 1u) ||
-        (!is_native && plan.indirect_binding_count != 0u)) {
+    auto indirect = is_native && request.stage_mask == DescriptorInterfaceStageMask::COMPUTE;
+    if (plan.indirect_binding_count != static_cast<uint32_t>(indirect)) {
         return fail(ShaderInterfaceError::INDIRECT_BINDING_MISMATCH);
     }
 

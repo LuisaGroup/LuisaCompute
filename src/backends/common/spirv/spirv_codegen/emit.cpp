@@ -1,4 +1,5 @@
 #include "entry.h"
+#include "raster.h"
 #include "call_graph_validation.h"
 #include "dialect.h"
 #include "ray_query_lifetime.h"
@@ -213,6 +214,8 @@ spirv_codegen_canonicalized_structure_index_operands(
                     type;
             return element != nullptr && element->is_float();
         }
+        case xir::DerivedInstructionTag::THREAD_GROUP:
+            return raster::depth_mode(static_cast<const xir::ThreadGroupInst *>(instruction)->op()) != raster::Depth::none;
         case xir::DerivedInstructionTag::ATOMIC:
         case xir::DerivedInstructionTag::RESOURCE_QUERY:
         case xir::DerivedInstructionTag::RESOURCE_WRITE:
@@ -686,6 +689,7 @@ spv::Id SpirvCodegenEntry::_emit_value(const xir::Value *value) noexcept {
         case xir::DerivedValueTag::SPECIAL_REGISTER: {
             auto reg = static_cast<const xir::SpecialRegister *>(value);
             auto tag = reg->derived_special_register_tag();
+            if (_raster) { return _emit_raster_register(tag); }
             if (tag == xir::DerivedSpecialRegisterTag::DISPATCH_SIZE ||
                 tag == xir::DerivedSpecialRegisterTag::KERNEL_ID) {
                 // These IDs are materialized in the function prologue (or
@@ -1282,95 +1286,7 @@ void SpirvCodegenEntry::_emit_function_blocks(const xir::FunctionDefinition *def
     _finalize_phis();
 }
 
-void SpirvCodegenEntry::_emit_kernel(
-    const xir::KernelFunction *kernel,
-    const SpirvKernelArgumentLayoutPlan &argument_layout) noexcept {
-    _reset_function_codegen_state();
-    auto uniformity_blocks =
-        collect_spirv_codegen_structural_closure(kernel);
-    _uniformity.analyze(
-        kernel, luisa::span<const xir::BasicBlock *const>{
-                    uniformity_blocks.data(), uniformity_blocks.size()});
-    auto ret_type = _builder.makeVoidType();
-    LUISA_ASSERT(
-        argument_layout.succeeded(),
-        "SPIR-V kernel emission requires the validated module-wide argument "
-        "layout plan.");
-    LUISA_ASSERT(
-        _buffer_metadata_offset ==
-            argument_layout.buffer_metadata_offset,
-        "SPIR-V kernel emission observed a direct-buffer metadata offset "
-        "different from the layout frozen before callable emission.");
-    spv::Block *entry = nullptr;
-    // Entry point must have no parameters in SPIR-V
-    auto func = _builder.makeFunctionEntry(spv::NoPrecision, ret_type, "main",
-                                           spv::LinkageType::Max, {}, {}, &entry);
-    _value_map.emplace(kernel, func->getId());
-    _function_map.emplace(kernel, func);
-    _register_physical_block(entry, true);
-
-    // Load non-resource arguments from the frozen, dialect-validated host ABI
-    // plan. Direct buffer-view metadata begins at the plan's final aligned
-    // offset; emission never recalculates that boundary independently.
-    if (!argument_layout.value_arguments.empty()) {
-        LUISA_ASSERT(
-            _has_argument_buffer &&
-                _argument_buffer_id != spv::NoResult,
-            "SPIR-V kernel value arguments require a generated argument "
-            "buffer at the AST/XIR ABI handoff.");
-        for (auto &&placement :
-             argument_layout.value_arguments) {
-            auto *arg = placement.argument;
-            auto align = arg->type()->alignment();
-            auto byte_offset = _builder.makeUintConstant(
-                placement.byte_offset);
-            auto loaded = _emit_buffer_read_impl(
-                _argument_buffer_id, byte_offset, arg->type(), align);
-            _value_map.emplace(arg, loaded);
-        }
-    }
-    _entry_point_inst = _builder.addEntryPoint(spv::ExecutionModel::GLCompute, func, "main");
-    for (auto id : _property_ids) {
-        _register_entry_point_interface(id);
-    }
-    for (auto id : _deferred_entry_point_interface_ids) {
-        _register_entry_point_interface(id);
-    }
-    _deferred_entry_point_interface_ids.clear();
-    auto bs = kernel->block_size();
-    _builder.addExecutionMode(func, spv::ExecutionMode::LocalSize,
-                              static_cast<int32_t>(bs.x),
-                              static_cast<int32_t>(bs.y),
-                              static_cast<int32_t>(bs.z));
-    // 32-bit floating-point denormal behaviour. Without an execution mode the
-    // behaviour is the driver's default, which on some drivers (NVIDIA) flushes
-    // denormals to zero - silently changing *precise* arithmetic on denormal
-    // inputs and results (`1.0e-45f * 2.0f` came back as 0). Declare the
-    // behaviour when the device reports the matching float-controls property
-    // (VUID-VkShaderModuleCreateInfo-pCode-08740): precise shaders preserve
-    // denormals, fast-math shaders flush them. Only width 32 is declared; half
-    // and double keep the driver default because the backend's fast-math policy
-    // never touched them.
-    if (_enable_fast_math ? _target_features.denorm_flush_float32 :
-                            _target_features.denorm_preserve_float32) {
-        if (_enable_fast_math) {
-            _builder.addCapability(spv::Capability::DenormFlushToZero);
-        } else {
-            _builder.addCapability(spv::Capability::DenormPreserve);
-        }
-        _builder.addExecutionMode(
-            func,
-            _enable_fast_math ? spv::ExecutionMode::DenormFlushToZero :
-                                spv::ExecutionMode::DenormPreserve,
-            32);
-        _require_target_feature(
-            _enable_fast_math ? target_feature::denorm_flush_float32 :
-                                target_feature::denorm_preserve_float32,
-            true);
-    }
-
-    _builder.enterFunction(func);
-    _builder.setBuildPoint(entry);
+void SpirvCodegenEntry::_emit_compute_prologue(const xir::KernelFunction *kernel, spv::Function *func) noexcept {
     auto *metadata_merge =
         _emit_dispatch_metadata_prologue(func);
     LUISA_ASSERT(
@@ -1464,6 +1380,109 @@ void SpirvCodegenEntry::_emit_kernel(
         auto [_, inserted] = _block_map.emplace(kernel->body_block(), body_block);
         LUISA_ASSERT(inserted, "SPIR-V kernel body entry was bound more than once.");
     }
+}
+
+void SpirvCodegenEntry::_emit_kernel(
+    const xir::FunctionDefinition *kernel,
+    const SpirvKernelArgumentLayoutPlan &argument_layout) noexcept {
+    _reset_function_codegen_state();
+    auto uniformity_blocks =
+        collect_spirv_codegen_structural_closure(kernel);
+    _uniformity.analyze(
+        kernel, luisa::span<const xir::BasicBlock *const>{
+                    uniformity_blocks.data(), uniformity_blocks.size()});
+    auto ret_type = _builder.makeVoidType();
+    LUISA_ASSERT(
+        argument_layout.succeeded(),
+        "SPIR-V kernel emission requires the validated module-wide argument "
+        "layout plan.");
+    LUISA_ASSERT(
+        _buffer_metadata_offset ==
+            argument_layout.buffer_metadata_offset,
+        "SPIR-V kernel emission observed a direct-buffer metadata offset "
+        "different from the layout frozen before callable emission.");
+    spv::Block *entry = nullptr;
+    // Entry point must have no parameters in SPIR-V
+    auto func = _builder.makeFunctionEntry(spv::NoPrecision, ret_type, "main",
+                                           spv::LinkageType::Max, {}, {}, &entry);
+    _value_map.emplace(kernel, func->getId());
+    _function_map.emplace(kernel, func);
+    _register_physical_block(entry, true);
+
+    // Load non-resource arguments from the frozen, dialect-validated host ABI
+    // plan. Direct buffer-view metadata begins at the plan's final aligned
+    // offset; emission never recalculates that boundary independently.
+    if (!argument_layout.value_arguments.empty()) {
+        LUISA_ASSERT(
+            _has_argument_buffer &&
+                _argument_buffer_id != spv::NoResult,
+            "SPIR-V kernel value arguments require a generated argument "
+            "buffer at the AST/XIR ABI handoff.");
+        for (auto &&placement :
+             argument_layout.value_arguments) {
+            auto *arg = placement.argument;
+            auto align = arg->type()->alignment();
+            auto byte_offset = _builder.makeUintConstant(
+                placement.byte_offset);
+            if (_raster && _defer_raster_projection(arg, byte_offset)) { continue; }
+            auto loaded = _emit_buffer_read_impl(
+                _argument_buffer_id, byte_offset, arg->type(), align);
+            _value_map.emplace(arg, loaded);
+        }
+    }
+    auto model = !_raster ? spv::ExecutionModel::GLCompute :
+                 _raster->info.vertex() ? spv::ExecutionModel::Vertex : spv::ExecutionModel::Fragment;
+    _entry_point_inst = _builder.addEntryPoint(model, func, "main");
+    for (auto id : _property_ids) {
+        _register_entry_point_interface(id);
+    }
+    for (auto id : _deferred_entry_point_interface_ids) {
+        _register_entry_point_interface(id);
+    }
+    _deferred_entry_point_interface_ids.clear();
+    if (!_raster) {
+        auto bs = _kernel_block_size;
+        _builder.addExecutionMode(func, spv::ExecutionMode::LocalSize,
+                                  static_cast<int32_t>(bs.x), static_cast<int32_t>(bs.y), static_cast<int32_t>(bs.z));
+    }
+    // 32-bit floating-point denormal behaviour. Without an execution mode the
+    // behaviour is the driver's default, which on some drivers (NVIDIA) flushes
+    // denormals to zero - silently changing *precise* arithmetic on denormal
+    // inputs and results (`1.0e-45f * 2.0f` came back as 0). Declare the
+    // behaviour when the device reports the matching float-controls property
+    // (VUID-VkShaderModuleCreateInfo-pCode-08740): precise shaders preserve
+    // denormals, fast-math shaders flush them. Only width 32 is declared; half
+    // and double keep the driver default because the backend's fast-math policy
+    // never touched them.
+    if (_enable_fast_math ? _target_features.denorm_flush_float32 :
+                            _target_features.denorm_preserve_float32) {
+        if (_enable_fast_math) {
+            _builder.addCapability(spv::Capability::DenormFlushToZero);
+        } else {
+            _builder.addCapability(spv::Capability::DenormPreserve);
+        }
+        _builder.addExecutionMode(
+            func,
+            _enable_fast_math ? spv::ExecutionMode::DenormFlushToZero :
+                                spv::ExecutionMode::DenormPreserve,
+            32);
+        _require_target_feature(
+            _enable_fast_math ? target_feature::denorm_flush_float32 :
+                                target_feature::denorm_preserve_float32,
+            true);
+    }
+
+    _builder.enterFunction(func);
+    _builder.setBuildPoint(entry);
+    if (_raster) {
+        _emit_raster_interface(func);
+        _hoist_block = entry;
+        auto body = _create_physical_block(func);
+        _block_map.emplace(kernel->body_block(), body);
+        _builder.setBuildPoint(body);
+    } else {
+        _emit_compute_prologue(static_cast<const xir::KernelFunction *>(kernel), func);
+    }
 
     _prepare_control_flow_plan(kernel);
     _validate_ray_query_lifetimes(kernel);
@@ -1492,7 +1511,8 @@ void SpirvCodegenEntry::_emit_kernel(
 Usage SpirvCodegenEntry::_resource_argument_binding_usage(const xir::Argument *argument) const noexcept {
     if (!_is_kernel_resource_argument(argument)) { return Usage::NONE; }
     auto func = argument->parent_function();
-    if (func == nullptr || func->derived_function_tag() != xir::DerivedFunctionTag::KERNEL) { return Usage::NONE; }
+    if (func == nullptr || (func->derived_function_tag() != xir::DerivedFunctionTag::KERNEL &&
+                            (!_raster || func != _raster->info.entry))) { return Usage::NONE; }
     // The first usage analysis runs before descriptor planning so its result
     // can drive that planning. The second run folds the resulting binding
     // contract back into the final function-argument classification.
@@ -1689,13 +1709,8 @@ void SpirvCodegenEntry::_emit_callable(const xir::CallableFunction *callable, co
     _builder.leaveFunction();
 }
 
-void SpirvCodegenEntry::emit(const xir::Module *module,
-                             luisa::span<const Function::Binding> bindings,
-                             luisa::string_view device_lib,
-                             luisa::string_view native_include) noexcept {
-    _print_info.clear();
-    _print_formats.clear();
-    _requires_printing = false;
+void SpirvCodegenEntry::_emit(const xir::Module *module,
+                              luisa::span<const Function::Binding> bindings) noexcept {
     _direct_buffer_metadata_indices.clear();
     _bound_direct_buffer_bias_alignments.clear();
     _bindless_buffer_metadata_ids.clear();
@@ -1707,17 +1722,17 @@ void SpirvCodegenEntry::emit(const xir::Module *module,
         _runtime_target_plan_installed,
         "SPIR-V emission requires a validated runtime target plan before "
         "any descriptor or opaque type is converted.");
-    auto analysis = _analyze_module_usage(module);
-    _analyze_dispatch_metadata_requirements(analysis);
-    _analyze_function_argument_usage(module);
+    auto &analysis = _usage;
+    analyze_spirv_dispatch_metadata(analysis.used_functions_post_order, _raster != nullptr,
+                                    _functions_requiring_dispatch_metadata);
     _unique_resource_origins =
         analyze_spirv_unique_resource_origins(
             module, _function_argument_usage);
     LUISA_ASSERT(!analysis.used_functions_post_order.empty() &&
-                     analysis.used_functions_post_order.back()->isa<xir::KernelFunction>(),
+                     (_raster ? analysis.used_functions_post_order.back() == _raster->info.entry :
+                                analysis.used_functions_post_order.back()->isa<xir::KernelFunction>()),
                  "SPIR-V module plan requires the kernel to be last in callable post-order.");
-    auto *kernel = static_cast<const xir::KernelFunction *>(
-        analysis.used_functions_post_order.back());
+    auto *kernel = analysis.used_functions_post_order.back()->definition();
     {
         luisa::vector<const xir::Argument *> xir_arguments;
         for (auto *argument : kernel->arguments()) {
@@ -1752,8 +1767,9 @@ void SpirvCodegenEntry::emit(const xir::Module *module,
                 bindings[i]);
         }
     }
-    auto argument_layout =
-        plan_spirv_kernel_argument_layout(kernel);
+    auto compute_kernel = _raster ? nullptr : static_cast<const xir::KernelFunction *>(kernel);
+    auto compute_layout = compute_kernel ? plan_spirv_kernel_argument_layout(compute_kernel) : SpirvKernelArgumentLayoutPlan{};
+    auto &argument_layout = _raster ? _raster->layout : compute_layout;
     LUISA_ASSERT(
         argument_layout.succeeded(),
         "SPIR-V dialect validation failed to reject an invalid kernel "
@@ -1765,7 +1781,7 @@ void SpirvCodegenEntry::emit(const xir::Module *module,
     // kernel ABI must be frozen before the first function is emitted.
     _buffer_metadata_offset =
         argument_layout.buffer_metadata_offset;
-    _kernel_block_size = kernel->block_size();
+    if (compute_kernel) { _kernel_block_size = compute_kernel->block_size(); }
 
     // Storage capabilities must be fixed before function emission. Buffer
     // resources are StorageBuffer-backed; non-resource kernel arguments use the
@@ -1864,6 +1880,7 @@ void SpirvCodegenEntry::emit(const xir::Module *module,
     for (auto f : analysis.used_functions_post_order) {
         if (auto def = f->definition()) {
             switch (f->derived_function_tag()) {
+                case xir::DerivedFunctionTag::RASTER_STAGE:
                 case xir::DerivedFunctionTag::KERNEL:
                     LUISA_ASSERT(
                         f == kernel,
@@ -1881,24 +1898,11 @@ void SpirvCodegenEntry::emit(const xir::Module *module,
         }
     }
 
+    if (_raster && _raster->error) { return; }
     _builder.postProcess(false);
-
-    std::vector<uint32_t> spirv;
-    _builder.dump(spirv);
-    luisa::string ext_inst_diagnostic;
-    LUISA_ASSERT(
-        validate_spirv_no_redundant_glsl_ext_inst(spirv, &ext_inst_diagnostic),
-        "SPIR-V dialect validation failed: {}",
-        ext_inst_diagnostic.empty() ? "unknown redundant GLSL.std.450 ExtInst" :
-                                      luisa::string_view{ext_inst_diagnostic});
-    if (luisa::compute::backend_print_code_enabled()) {
-        std::ostringstream oss;
-        spv::Disassemble(oss, spirv);
-        _scratch << oss.str();
-    }
 }
 
-SpirvCodegenEntry::InstructionUsageAnalysis SpirvCodegenEntry::_analyze_module_usage(const xir::Module *module) noexcept {
+void SpirvCodegenEntry::_analyze_module_usage(const xir::Module *module) noexcept {
     auto call_graph = validate_spirv_reachable_call_graph(module);
     LUISA_ASSERT(
         call_graph.succeeded(),
@@ -1907,7 +1911,8 @@ SpirvCodegenEntry::InstructionUsageAnalysis SpirvCodegenEntry::_analyze_module_u
             luisa::string_view{"<missing diagnostic>"} :
             luisa::string_view{call_graph.diagnostics.front().message},
         call_graph.diagnostics.size());
-    auto kernel = [module] {
+    auto kernel = [this, module]() -> const xir::FunctionDefinition * {
+        if (_raster) { return _raster->info.entry; }
         const xir::KernelFunction *k = nullptr;
         for (auto f : module->function_list()) {
             if (f->isa<xir::KernelFunction>()) {
@@ -1919,7 +1924,7 @@ SpirvCodegenEntry::InstructionUsageAnalysis SpirvCodegenEntry::_analyze_module_u
         LUISA_ASSERT(k != nullptr, "SPIR-V codegen: kernel function not found in module.");
         return k;
     }();
-    InstructionUsageAnalysis analysis;
+    auto &analysis = _usage;
     analysis.used_types.reserve(Type::count());
     analysis.used_constants.reserve(64u);
     analysis.used_functions_post_order =
@@ -1930,49 +1935,6 @@ SpirvCodegenEntry::InstructionUsageAnalysis SpirvCodegenEntry::_analyze_module_u
     LUISA_ASSERT(!analysis.used_functions_post_order.empty() &&
                      analysis.used_functions_post_order.back() == kernel,
                  "SPIR-V codegen: kernel function not found in post-order traversal.");
-    return analysis;
-}
-
-void SpirvCodegenEntry::_analyze_dispatch_metadata_requirements(
-    const InstructionUsageAnalysis &analysis) noexcept {
-    _functions_requiring_dispatch_metadata.clear();
-    // The traversal is callee-before-caller and recursion was rejected while
-    // building it. One pass therefore propagates the hidden metadata parameter
-    // transitively through every surviving callable chain.
-    for (auto *function : analysis.used_functions_post_order) {
-        auto requires_metadata =
-            function->isa<xir::KernelFunction>();
-        if (auto *definition = function->definition()) {
-            traverse_spirv_codegen_structural_instructions(
-                definition,
-                [&](const xir::Instruction *instruction) noexcept {
-                    for (auto *operand_use : instruction->operand_uses()) {
-                        auto *operand = operand_use->value();
-                        if (operand != nullptr &&
-                            operand->isa<xir::SpecialRegister>()) {
-                            auto tag = static_cast<const xir::SpecialRegister *>(
-                                           operand)
-                                           ->derived_special_register_tag();
-                            requires_metadata |=
-                                tag == xir::DerivedSpecialRegisterTag::DISPATCH_SIZE ||
-                                tag == xir::DerivedSpecialRegisterTag::KERNEL_ID;
-                        }
-                    }
-                    if (instruction->isa<xir::CallInst>()) {
-                        auto *callee = static_cast<const xir::CallInst *>(
-                                           instruction)
-                                           ->callee();
-                        requires_metadata |=
-                            callee != nullptr &&
-                            _functions_requiring_dispatch_metadata.contains(
-                                callee);
-                    }
-                });
-        }
-        if (requires_metadata) {
-            _functions_requiring_dispatch_metadata.emplace(function);
-        }
-    }
 }
 
 void SpirvCodegenEntry::_install_atomic_buffer_plan(

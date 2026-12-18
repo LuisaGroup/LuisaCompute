@@ -1,4 +1,5 @@
 #include "dialect.h"
+#include "../../xir/raster_stage.h"
 
 #include <luisa/ast/type_registry.h>
 
@@ -1057,6 +1058,7 @@ class DialectValidator {
 private:
     const DxilTarget &_target;
     bool _release_assertions_are_no_op;
+    const raster::StageInfo *_raster;
     DxilDialectValidationResult _result;
     // Set while the walker is inside an outlined callable definition, so the
     // pointer/call rules can distinguish the kernel entry point from a callable
@@ -1598,18 +1600,18 @@ if ((dxil_contains_bool(element) || dxil_contains_byte_scalar(element)) &&
                                                                 base_type->description()));
                     return;
                 }
-                // The dispatch-record SSBO is specialized into the kernel entry
+                // The dispatch-record buffer is specialized into the entry
                 // point: XIR models the handle as a reference argument, and a
                 // callable that took one is inlined by the normalizer, so the base
-                // must be the kernel's own reference argument.
+                // must be the entry point's own reference argument.
                 auto *base_argument =
                     base->isa<xir::Argument>() ?
                         static_cast<const xir::Argument *>(base) :
                         nullptr;
                 if (base_argument == nullptr || !base_argument->is_reference() ||
                     base_argument->parent_function() != function ||
-                    function->derived_function_tag() !=
-                        xir::DerivedFunctionTag::KERNEL) {
+                    (_raster ? function != _raster->entry :
+                               function->derived_function_tag() != xir::DerivedFunctionTag::KERNEL)) {
                     _error(function, block, write,
                            luisa::format("'{}' requires the specialized "
                                          "LC_IndirectDispatchBuffer reference "
@@ -2733,7 +2735,7 @@ if ((dxil_contains_bool(element) || dxil_contains_byte_scalar(element)) &&
     // Freezes the callable graph reachable from the kernel and rejects recursion:
     // DXIL has no recursive or indirect function call ABI, so a cycle in the
     // reachable call graph is a hard error rather than an emitter surprise.
-    void _collect_callable_graph(const xir::KernelFunction *kernel) noexcept {
+    void _collect_callable_graph(const xir::FunctionDefinition *kernel) noexcept {
         struct Frame {
             const xir::FunctionDefinition *definition{nullptr};
             luisa::vector<const xir::CallableFunction *> callees;
@@ -4072,6 +4074,20 @@ void _validate_assert(const xir::Function *function,
                                const xir::BasicBlock *block,
                                const xir::Instruction *instruction) noexcept {
         auto tag = instruction->derived_instruction_tag();
+        // analyze_stage already checked operand/result types, stage legality
+        // and the all-paths depth rule for these operations.
+        if (_raster && (tag == xir::DerivedInstructionTag::RASTER_DISCARD ||
+                        tag == xir::DerivedInstructionTag::THREAD_GROUP)) {
+            if (_inside_outlined_callable) {
+                if (tag == xir::DerivedInstructionTag::RASTER_DISCARD && function->type()) {
+                    _error(function, block, instruction, "A discard helper must return void.");
+                } else if (tag == xir::DerivedInstructionTag::THREAD_GROUP &&
+                           raster::depth_mode(static_cast<const xir::ThreadGroupInst *>(instruction)->op()) != raster::Depth::none) {
+                    _error(function, block, instruction, "A depth write cannot remain in an outlined callable.");
+                }
+            }
+            return;
+        }
         auto info = classify_instruction_tag(tag);
         if (!info.known()) {
             _error(function, block, instruction,
@@ -4392,9 +4408,10 @@ auto *constant = static_cast<const xir::Constant *>(operand);
     }
 
 public:
-    DialectValidator(const DxilTarget &target, bool release_assertions_are_no_op) noexcept
+    DialectValidator(const DxilTarget &target, bool release_assertions_are_no_op,
+                     const raster::StageInfo *raster_stage) noexcept
         : _target{target},
-          _release_assertions_are_no_op{release_assertions_are_no_op} {}
+          _release_assertions_are_no_op{release_assertions_are_no_op}, _raster{raster_stage} {}
 
     [[nodiscard]] DxilDialectValidationResult validate(const xir::Module *module) noexcept {
         if (module == nullptr) {
@@ -4435,10 +4452,11 @@ public:
         // From here on only the kernel-reachable contract is validated, so valid
         // but unused definitions (and true orphan blocks) create neither a
         // descriptor nor a dialect error (plan 06 §2).
-        const xir::KernelFunction *kernel = nullptr;
+        const xir::FunctionDefinition *kernel = nullptr;
         for (auto *function : module->function_list()) {
-            if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL) {
-                kernel = static_cast<const xir::KernelFunction *>(function);
+            if (_raster ? function == _raster->entry :
+                          function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL) {
+                kernel = function->definition();
                 break;
             }
         }
@@ -4566,6 +4584,7 @@ case xir::DerivedArgumentTag::RESOURCE: {
             for (auto *instruction : block->instructions()) {
                 _validate_instruction(kernel, block, instruction);
                 _validate_constants(kernel, block, instruction);
+                if (_raster) { continue; }// analyze_stage checks every register use
                 for (auto i = 0u; i < instruction->operand_count(); ++i) {
                     _validate_special_registers(kernel, block, instruction->operand(i));
                 }
@@ -4606,8 +4625,9 @@ case xir::DerivedArgumentTag::RESOURCE: {
 DxilDialectValidationResult
 validate_dxil_xir_dialect(const xir::Module *module,
                          const DxilTarget &target,
-                         bool release_assertions_are_no_op) noexcept {
-    return DialectValidator{target, release_assertions_are_no_op}.validate(module);
+                         bool release_assertions_are_no_op,
+                         const raster::StageInfo *raster_stage) noexcept {
+    return DialectValidator{target, release_assertions_are_no_op, raster_stage}.validate(module);
 }
 
 }// namespace lc::dxil

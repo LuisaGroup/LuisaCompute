@@ -34,6 +34,7 @@ class Device;
 struct PipelineRef {
 
     VkPipeline pipeline{VK_NULL_HANDLE};
+    VkRenderPass render_pass{VK_NULL_HANDLE};
     VkDevice device{};
     VkAllocationCallbacks const *alloc_callbacks{};
     std::atomic<uint32_t> ref_count{1u};
@@ -69,6 +70,9 @@ private:
         if (pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(device, pipeline, alloc_callbacks);
             pipeline = VK_NULL_HANDLE;
+        }
+        if (render_pass != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(device, render_pass, alloc_callbacks);
         }
         // No vkDestroyPipelineCache here: see the note at the top of this file.
     }

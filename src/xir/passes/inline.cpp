@@ -6,6 +6,7 @@
 #include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/return.h>
 #include <luisa/xir/instructions/thread_group.h>
+#include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/constant.h>
 #include <luisa/xir/argument.h>
@@ -337,61 +338,93 @@ requires_invocation_convergence(ThreadGroupOp op) noexcept {
     return false;
 }
 
-[[nodiscard]] static bool contains_invocation_convergent_operation_impl(
+// Plain samples require quad convergence only in fragment shaders. This
+// check is reached exclusively by the opt-in early-return guard. A callable
+// may contain the sample on behalf of its caller.
+[[nodiscard]] static bool uses_quad_derivatives(ResourceQueryOp op) noexcept {
+    switch (op) {
+        case ResourceQueryOp::TEXTURE2D_SAMPLE:
+        case ResourceQueryOp::TEXTURE3D_SAMPLE:
+        case ResourceQueryOp::BINDLESS_TEXTURE2D_SAMPLE:
+        case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE:
+        case ResourceQueryOp::BINDLESS_TEXTURE2D_SAMPLE_SAMPLER:
+        case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_SAMPLER: return true;
+        default: return false;
+    }
+}
+
+// Cache a stage-independent summary. A shared callee can be sampled from
+// both a vertex and a fragment entry in the same module.
+enum class Convergence : uint8_t {
+    none,
+    fragment,
+    always,
+};
+
+[[nodiscard]] static bool needs_convergence(Function *caller, Convergence requirement) noexcept {
+    if (requirement != Convergence::fragment) { return requirement == Convergence::always; }
+    luisa::unordered_set<Function *> visited;
+    luisa::vector<Function *> work{caller};
+    while (!work.empty()) {
+        auto *f = work.back();
+        work.pop_back();
+        if (!f || !visited.emplace(f).second) { continue; }
+        if (f->isa<RasterStageFunction>()) {
+            if (static_cast<RasterStageFunction *>(f)->stage() == RasterStage::FRAGMENT) { return true; }
+        } else if (f->isa<CallableFunction>()) {
+            for (auto *call : collect_call_sites(f)) { work.emplace_back(call->parent_function()); }
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] static Convergence convergence_requirement(
     Function *function,
-    luisa::unordered_map<Function *, bool> &cache,
+    luisa::unordered_map<Function *, Convergence> &cache,
     luisa::unordered_set<Function *> &visiting,
     bool &hit_active_cycle) noexcept {
-    if (function == nullptr) { return false; }
+    if (function == nullptr) { return Convergence::none; }
     if (auto iter = cache.find(function); iter != cache.end()) {
         return iter->second;
     }
     auto *def = function->definition();
-    if (def == nullptr) { return false; }
+    if (def == nullptr) { return Convergence::none; }
     if (!visiting.emplace(function).second) {
         hit_active_cycle = true;
-        return false;
+        return Convergence::none;
     }
-    // Check direct instructions before following callees so local convergent ops
-    // short-circuit immediately even on cyclic call graphs.
-    auto found = false;
+    auto found = Convergence::none;
     for (auto *block : def->basic_blocks()) {
         for (auto *inst : block->instructions()) {
-            if (inst->derived_instruction_tag() ==
-                    DerivedInstructionTag::THREAD_GROUP &&
-                requires_invocation_convergence(
-                    static_cast<const ThreadGroupInst *>(inst)->op())) {
-                found = true;
+            if (inst->isa<ThreadGroupInst>() &&
+                requires_invocation_convergence(static_cast<const ThreadGroupInst *>(inst)->op())) {
+                found = Convergence::always;
                 break;
             }
+            if (inst->isa<ResourceQueryInst>() &&
+                uses_quad_derivatives(static_cast<const ResourceQueryInst *>(inst)->op())) {
+                found = Convergence::fragment;
+            }
         }
-        if (found) { break; }
+        if (found == Convergence::always) { break; }
     }
     auto local_hit_cycle = false;
-    if (!found) {
+    if (found != Convergence::always) {
         for (auto *block : def->basic_blocks()) {
             for (auto *inst : block->instructions()) {
-                if (inst->derived_instruction_tag() !=
-                    DerivedInstructionTag::CALL) {
-                    continue;
-                }
-                auto *callee = static_cast<const CallInst *>(inst)->callee();
-                if (callee == nullptr) { continue; }
-                if (contains_invocation_convergent_operation_impl(
-                        const_cast<Function *>(callee),
-                        cache, visiting, local_hit_cycle)) {
-                    found = true;
-                    break;
-                }
+                if (!inst->isa<CallInst>()) { continue; }
+                auto *callee = static_cast<CallInst *>(inst)->callee();
+                auto nested = convergence_requirement(callee, cache, visiting, local_hit_cycle);
+                found = std::max(found, nested);
+                if (found == Convergence::always) { break; }
             }
-            if (found) { break; }
+            if (found == Convergence::always) { break; }
         }
     }
     visiting.erase(function);
     hit_active_cycle |= local_hit_cycle;
-    // Always cache true; cache false only when no active cycle edge truncated
-    // exploration, otherwise a cycle peer might not yet have reached its own ops.
-    if (found || !local_hit_cycle) {
+    // An active cycle can hide a stronger requirement in a peer.
+    if (found == Convergence::always || !local_hit_cycle) {
         cache.emplace(function, found);
     }
     return found;
@@ -401,11 +434,10 @@ requires_invocation_convergence(ThreadGroupOp op) noexcept {
 // an operation that is only defined in convergent control flow.
 [[nodiscard]] static bool contains_invocation_convergent_operation(
     Function *function) noexcept {
-    luisa::unordered_map<Function *, bool> cache;
+    luisa::unordered_map<Function *, Convergence> cache;
     luisa::unordered_set<Function *> visiting;
     auto hit_cycle = false;
-    return contains_invocation_convergent_operation_impl(
-        function, cache, visiting, hit_cycle);
+    return needs_convergence(function, convergence_requirement(function, cache, visiting, hit_cycle));
 }
 
 // A callee "can exit early" when its control flow reaches the exit from more
@@ -419,6 +451,7 @@ requires_invocation_convergence(ThreadGroupOp op) noexcept {
     BasicBlock *exit_block = nullptr;
     for (auto *block : def->basic_blocks()) {
         if (block == nullptr || !block->is_terminated()) { continue; }
+        if (block->terminator()->derived_instruction_tag() == DerivedInstructionTag::RASTER_DISCARD) { return true; }
         if (block->terminator()->isa<ReturnInst>()) {
             ++return_count;
             exit_block = block;
@@ -471,7 +504,7 @@ struct InlineFunctionSummary {
     bool contains_barrier_disallow_autodiff{false};
     bool contains_barrier_allow_autodiff{false};
     bool can_exit_early{false};
-    bool has_convergent_operation{false};
+    Convergence convergence{Convergence::none};
     size_t block_count{0u};
     size_t instruction_count{0u};
     size_t local_value_count{0u};
@@ -535,8 +568,12 @@ struct InlineFunctionSummary {
                     DerivedInstructionTag::THREAD_GROUP &&
                 requires_invocation_convergence(
                     static_cast<const ThreadGroupInst *>(inst)->op())) {
-                summary.has_convergent_operation = true;
+                summary.convergence = Convergence::always;
             }
+            if (inst->isa<ResourceQueryInst>() && uses_quad_derivatives(static_cast<const ResourceQueryInst *>(inst)->op())) {
+                summary.convergence = std::max(summary.convergence, Convergence::fragment);
+            }
+            if (inst->derived_instruction_tag() == DerivedInstructionTag::RASTER_DISCARD) { summary.can_exit_early = true; }
             if (!inst->isa<ReturnInst>()) { continue; }
             auto *return_inst = static_cast<ReturnInst *>(inst);
             auto *return_value = return_inst->return_value();
@@ -560,7 +597,7 @@ struct InlineFunctionSummary {
         size_t predecessor_count = 0u;
         last_return_block->traverse_predecessors(
             false, [&](BasicBlock *) noexcept { ++predecessor_count; });
-        summary.can_exit_early = predecessor_count > 1u;
+        summary.can_exit_early |= predecessor_count > 1u;
     }
     summary.block_count = block_count;
     summary.local_value_count =
@@ -693,7 +730,7 @@ class InlineCallerBarrierCache {
     luisa::unordered_map<Function *, InlineBarrierFlags> _flags;
     // Keep convergent op cache separate from barrier _flags so telemetry
     // counters on barrier scans stay unchanged.
-    luisa::unordered_map<Function *, bool> _convergent_cache;
+    luisa::unordered_map<Function *, Convergence> _convergent_cache;
     InlineInfo *_info;
 
 public:
@@ -704,17 +741,22 @@ public:
         _convergent_cache.reserve(expected_function_count);
     }
 
-    [[nodiscard]] bool contains_convergent(Function *function) noexcept {
+    [[nodiscard]] Convergence requirement(Function *function) noexcept {
         luisa::unordered_set<Function *> visiting;
         auto hit_cycle = false;
-        return contains_invocation_convergent_operation_impl(
-            function, _convergent_cache, visiting, hit_cycle);
+        return convergence_requirement(function, _convergent_cache, visiting, hit_cycle);
     }
 
-    void note_inlined_convergent(Function *caller,
-                                 bool callee_convergent) noexcept {
-        if (caller != nullptr && callee_convergent) {
-            _convergent_cache.insert_or_assign(caller, true);
+    [[nodiscard]] bool contains_convergent(Function *function) noexcept {
+        return needs_convergence(function, requirement(function));
+    }
+
+    void note_inlined_convergent(Function *caller, Convergence callee) noexcept {
+        if (caller && callee != Convergence::none) {
+            // A cache miss requires a full scan, including the caller's other callees.
+            if (auto it = _convergent_cache.find(caller); it != _convergent_cache.end()) {
+                it->second = std::max(it->second, callee);
+            }
         }
     }
 
@@ -1248,11 +1290,7 @@ public:
     }
     auto note_convergent_on_success = [&](bool succeeded) noexcept {
         if (!succeeded || caller_barriers == nullptr) { return succeeded; }
-        auto callee_convergent =
-            callee_summary != nullptr ?
-                callee_summary->has_convergent_operation :
-                caller_barriers->contains_convergent(callee);
-        caller_barriers->note_inlined_convergent(caller, callee_convergent);
+        caller_barriers->note_inlined_convergent(caller, callee_summary ? callee_summary->convergence : caller_barriers->requirement(callee));
         return succeeded;
     };
     auto single_block = callee_summary == nullptr ?
@@ -1919,7 +1957,7 @@ InlineInfo inline_call_sites_pass_run_on_module(
                                 &info.call_site_dense_resolver_fallback_count);
             if (succeeded) {
                 caller_barriers.note_inlined_convergent(
-                    caller, summary_of(callee).has_convergent_operation);
+                    caller, summary_of(callee).convergence);
             }
         }
         if (!succeeded) {

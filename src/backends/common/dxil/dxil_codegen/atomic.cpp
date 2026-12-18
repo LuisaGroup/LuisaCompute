@@ -1,3 +1,4 @@
+#include "raster.h"
 #include "emit.h"
 
 #include <algorithm>
@@ -622,6 +623,17 @@ value = _builder.create_cast(
             return {};
         }
         auto word_type = is_word64(width) ? i64 : i32;
+        auto entry = _builder.build_point();
+        auto done = _builder.make_block(function, "atomic_done");
+        if (!entry || !done) { add_error_at(instruction, "invalid atomic loop entry"); return {}; }
+        auto pixel = _shader_model.kind == luisa::dxil::ShaderKind::Pixel && !(_raster && _raster->info.discard);
+        if (pixel) {
+            auto active = _builder.make_block(function, "atomic_active");
+            auto helper = emit_is_pixel_helper_lane();
+            if (!active || !helper) { add_error_at(instruction, "failed to guard atomic loop"); return {}; }
+            _builder.create_cond_branch(helper, done, active);
+            _builder.set_build_point(active);
+        }
         auto seed = load_slot(_builder, slot, width);
         if (!seed) {
             add_error_at(instruction, "failed to load the atomic word");
@@ -630,8 +642,7 @@ value = _builder.create_cast(
         auto pre_block = _builder.build_point();
         auto header = _builder.make_block(function, "atomic_header");
         auto retry = _builder.make_block(function, "atomic_retry");
-        auto done = _builder.make_block(function, "atomic_done");
-        if (!header || !retry || !done) {
+        if (!header || !retry || !pre_block) {
             add_error_at(instruction, "failed to create the atomic loop blocks");
             return {};
         }
@@ -662,6 +673,12 @@ value = _builder.create_cast(
         _builder.set_build_point(done);
         if (_current_xir_block != nullptr) {
             _block_exits.insert_or_assign(_current_xir_block, done);
+        }
+        if (pixel) {
+            auto result = _builder.create_phi(word_type, 2u, "atomic_result");
+            _builder.add_phi_incoming(result, _builder.make_int_constant(is_word64(width) ? 64u : 32u, 0u), entry);
+            _builder.add_phi_incoming(result, old_word, header);
+            return result;
         }
         return old_word;
     };

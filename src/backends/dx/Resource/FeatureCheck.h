@@ -24,6 +24,7 @@ public:
         // Enhanced barriers support (D3D12_OPTIONS12)
         bool enhanced_barriers_supported : 1;
         bool unrestricted_texture_copy : 1;
+        bool barycentrics_supported : 1;
         // Mesh shader support (D3D12_OPTIONS7)
         bool mesh_shader_supported : 1;
         // Work graph support (D3D12_OPTIONS21)
@@ -52,6 +53,7 @@ private:
     uint _wave_lane_count_min{0};
     uint _wave_lane_count_max{0};
     D3D12_RAYTRACING_TIER _raytracing_tier{D3D12_RAYTRACING_TIER_NOT_SUPPORTED};
+    D3D12_CONSERVATIVE_RASTERIZATION_TIER _conservative_raster_tier{D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED};
     D3D12_WORK_GRAPHS_TIER _work_graphs_tier{D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED};
     D3D_SHADER_MODEL _highest_shader_model{D3D_SHADER_MODEL_6_5};
     // Raw capability bits, resolved against the probed shader model at the end of
@@ -89,6 +91,8 @@ public:
     [[nodiscard]] bool wave_operation_supported() const noexcept {
         return _flags.wave_operation_supported;
     }
+
+    [[nodiscard]] bool barycentrics_supported() const noexcept { return _flags.barycentrics_supported; }
 
     /// Check if enhanced barriers are supported
     [[nodiscard]] bool enhanced_barriers_supported() const noexcept {
@@ -175,6 +179,10 @@ public:
     /// Get maximum wave lane count
     [[nodiscard]] uint wave_lane_count_max() const noexcept {
         return _wave_lane_count_max;
+    }
+
+    [[nodiscard]] bool conservative_raster_supported() const noexcept {
+        return _conservative_raster_tier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
     }
 
     /// Get ray-tracing tier level

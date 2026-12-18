@@ -19,13 +19,24 @@ using namespace luisa;
 using namespace luisa::compute;
 
 class Device;
+class ResourceBarrier;
 
-// A graphics pipeline and the render pass it was built for. Both are owned by
-// the raster shader that created them (they are destroyed with it), so a cached
-// hit simply hands the same pair out again.
+// Bits 0..7 are the bound colors, bit 8 is depth.
+[[nodiscard]] uint16_t raster_general_layout_mask(
+    ResourceBarrier &barrier, luisa::span<const Argument::Texture> colors, Argument::Texture depth);
+void validate_raster_blend(
+    Device *device, const RasterState &state, luisa::span<const Argument::Texture> colors);
+
+// Persistent bindless descriptors use GENERAL. Direct depth SRVs and
+// read-only attachment references must declare the same layout.
+inline constexpr auto kReadOnlyDepthLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+// The cache and recorded draws share ownership of the pipeline and pass.
+struct PipelineRef;
 struct RasterPipelineHandle {
     VkPipeline pipeline{};
     VkRenderPass render_pass{};
+    PipelineRef *pipeline_ref{};
 };
 
 // Creates the render pass of one raster draw: one attachment per render-target
@@ -39,7 +50,8 @@ struct RasterPipelineHandle {
     Device *device,
     luisa::compute::RasterState const &state,
     luisa::span<luisa::compute::Argument::Texture const> rtv_textures,
-    luisa::compute::Argument::Texture dsv_texture);
+    luisa::compute::Argument::Texture dsv_texture,
+    bool preserve_attachments = false, uint16_t general_mask = 0u);
 
 // Builds the byte blob that identifies everything about a raster draw that is
 // baked into the graphics pipeline (Vulkan has no equivalent of D3D12's dynamic
@@ -63,7 +75,7 @@ struct RasterPipelineHandle {
     luisa::span<luisa::compute::Argument::Texture const> rtv_textures,
     luisa::compute::Argument::Texture dsv_texture,
     luisa::span<uint const> strides,
-    VkPipelineVertexInputStateCreateInfo &vertex_input_create_info);
+    VkPipelineVertexInputStateCreateInfo &vertex_input_create_info, uint16_t general_mask);
 
 // The graphics-pipeline state that the optional raster extensions change,
 // resolved once per draw so the DSL raster path (`RasterShader`) and the native

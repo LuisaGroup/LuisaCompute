@@ -16,7 +16,8 @@ public:
         return allocHandle.resource.Get();
     }
     D3D12_RESOURCE_STATES GetInitState() const override {
-        return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        // Enhanced barriers restore texture layouts to COMMON between lists.
+        return initState.load(std::memory_order_relaxed);
     }
     Tag get_tag() const override { return Tag::DepthBuffer; }
     D3D12_DEPTH_STENCIL_VIEW_DESC GetDepthDesc() const override;
