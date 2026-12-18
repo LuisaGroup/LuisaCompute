@@ -467,6 +467,50 @@ void test_negative_surface_barycentric_hit_type(Device &device) {
                host_results[0].z, host_results[0].w);
 }
 
+void test_procedural_bounds_subviews(Device &device) {
+    auto stream = device.create_stream();
+    constexpr auto count = 8u;
+    std::array<AABB, count> boxes{};
+    auto bounds = device.create_buffer<AABB>(count);
+    luisa::vector<ProceduralPrimitive> primitives;
+    auto accel = device.create_accel();
+    for (auto i = 0u; i < count; ++i) {
+        // X is encoded in the selected AABB. Y comes from the instance.
+        // Each ray must find its own primitive at local index zero.
+        const auto x = 2.0f * static_cast<float>(i);
+        boxes[i] = AABB{.packed_min = {x - 0.25f, -0.25f, -0.25f},
+                        .packed_max = {x + 0.25f, 0.25f, 0.25f}};
+        primitives.emplace_back(device.create_procedural_primitive(bounds.view(i, 1u)));
+        accel.emplace_back(primitives.back(), translation(make_float3(0.0f, x, 0.0f)), 0xffu);
+    }
+
+    Kernel1D trace = [](AccelVar scene, BufferUInt4 results) noexcept {
+        auto i = dispatch_x();
+        auto x = 2.0f * cast<float>(i);
+        auto ray = make_ray(make_float3(x, x, 1.0f), make_float3(0.0f, 0.0f, -1.0f));
+        auto hit = scene.traverse(ray, {})
+                       .on_surface_candidate([](SurfaceCandidate &) noexcept {})
+                       .on_procedural_candidate([&](ProceduralCandidate &candidate) noexcept {
+                           $if (candidate.hit()->inst == i) { candidate.commit(1.0f); };
+                       })
+                       .trace();
+        results.write(i, make_uint4(hit->hit_type, hit->inst, hit->prim, 0u));
+    };
+    auto shader = device.compile(trace);
+    auto results = device.create_buffer<uint4>(count);
+    std::array<uint4, count> host{};
+    stream << bounds.copy_from(luisa::span{boxes});
+    for (auto &primitive : primitives) { stream << primitive.build(); }
+    stream << accel.build() << shader(accel, results).dispatch(count)
+           << results.copy_to(luisa::span{host}) << synchronize();
+    for (auto i = 0u; i < count; ++i) {
+        expect(host[i].x == static_cast<uint>(HitType::Procedural) &&
+               host[i].y == i && host[i].z == 0u)
+            << luisa::format("procedural bounds subview {}: got ({}, {}, {})",
+                             i, host[i].x, host[i].y, host[i].z);
+    }
+}
+
 void test_procedural_ray_query_world_ray(Device &device) {
     auto stream = device.create_stream();
 
@@ -1197,6 +1241,7 @@ int main(int argc, char *argv[]) {
     test_stateful_inline_ray_query_dsl(dc->device);
     test_negative_surface_barycentric_hit_type(dc->device);
     test_procedural_ray_query_world_ray(dc->device);
+    test_procedural_bounds_subviews(dc->device);
     test_ray_query_world_ray_opaque_and_non_opaque(dc->device);
     test_stateful_inline_ray_query_corner_cases(dc->device);
 }
