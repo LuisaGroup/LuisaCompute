@@ -63,11 +63,11 @@ struct RoundtripResult {
 
 using UIntBufferWrites = std::vector<std::pair<uint32_t, uint32_t>>;
 
-// Execute only the scalar subset used by the continue regression. Undefined
+// Execute only the scalar subset used by the loop regressions. Undefined
 // stores are permitted until overwritten; reading one, encountering an unknown
 // operation, or failing to return within the bound rejects the execution.
-[[nodiscard]] luisa::optional<UIntBufferWrites> execute_uint_continue_kernel(
-    FunctionDefinition *definition, uint32_t limit, uint32_t skip) {
+[[nodiscard]] luisa::optional<UIntBufferWrites> execute_uint_loop_kernel(
+    FunctionDefinition *definition, uint32_t first_value, uint32_t second_value) {
     std::unordered_map<const Value *, uint32_t> values;
     std::unordered_map<const Value *, luisa::optional<uint32_t>> memory;
     Value *buffer = nullptr;
@@ -79,7 +79,7 @@ using UIntBufferWrites = std::vector<std::pair<uint32_t, uint32_t>>;
         } else {
             if (argument->derived_argument_tag() != DerivedArgumentTag::VALUE ||
                 argument->type() != Type::of<uint32_t>() || argument_index >= 2u) { return luisa::nullopt; }
-            values.emplace(argument, argument_index++ == 0u ? limit : skip);
+            values.emplace(argument, argument_index++ == 0u ? first_value : second_value);
         }
     }
     if (buffer == nullptr || argument_index != 2u) { return luisa::nullopt; }
@@ -247,19 +247,32 @@ int main(int argc, char *argv[]) {
     };
 
     "xir_to_ast_roundtrip_for_loop"_test = [] {
-        Kernel1D kernel = [](BufferFloat buffer) noexcept {
-            auto idx = dispatch_id().x;
-            Float sum = 0.0f;
-            $for (i, 4u) {
-                sum += cast<float>(i);
+        // A fixed four-trip loop can be fully unrolled by normalization.
+        // Keep the bound dynamic so this test exercises loop reconstruction.
+        Kernel1D kernel = [](BufferUInt buffer, UInt limit, UInt index) noexcept {
+            UInt sum = 0u;
+            $for (i, 0u, limit) {
+                sum += i;
             };
-            buffer->write(idx, sum);
+            buffer->write(index, sum);
         };
         auto result = roundtrip(kernel.function()->function());
-        auto &text = result.text;
-        expect(text.find("simple_loop") != string::npos);
-        expect(count_occurrences(text, "arithmetic binary_add") >= 2u);
-        expect(text.find("resource_write buffer_write") != string::npos);
+        expect(result.module != nullptr);
+        if (result.module == nullptr) { return; }
+        auto *definition = first_kernel_definition(result.module.get());
+        expect(definition != nullptr);
+        if (definition == nullptr) { return; }
+        auto has_loop = false;
+        definition->traverse_instructions([&](Instruction *inst) noexcept {
+            has_loop |= inst->isa<SimpleLoopInst>() || inst->isa<LoopInst>();
+        });
+        expect(has_loop);
+        for (auto limit : {0u, 1u, 4u, 9u, 16u}) {
+            uint32_t sum = 0u;
+            for (auto i = 0u; i < limit; i++) { sum += i; }
+            auto writes = execute_uint_loop_kernel(definition, limit, 7u);
+            expect(writes.has_value() && *writes == UIntBufferWrites{{7u, sum}});
+        }
     };
 
     "xir_to_ast_roundtrip_nested_continue_runs_update"_test = [] {
@@ -294,7 +307,7 @@ int main(int argc, char *argv[]) {
                     if (i != skip) { sum += i; }
                 }
                 expected.emplace_back(0u, sum);
-                auto actual = execute_uint_continue_kernel(kernel_definition, limit, skip);
+                auto actual = execute_uint_loop_kernel(kernel_definition, limit, skip);
                 expect(actual.has_value()) << "limit=" << limit << " skip=" << skip;
                 if (actual.has_value()) {
                     auto equal = static_cast<bool>(*actual == expected);
