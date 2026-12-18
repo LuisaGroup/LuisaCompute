@@ -200,6 +200,10 @@ struct FastMathFmaPlan {
           bit_and->type() != shift->type()) {
           return {};
       }
+      // Only bypass a mask that this shift removes. A shared mask can
+      // lower to OpBitFieldUExtract, consuming its input shift. Other
+      // users must then read the extracted field, not the elided shift.
+      if (single_instruction_user(bit_and) != shift) { return {}; }
       auto expected_mask = ~0u << shift_bits;
       const xir::Value *base = nullptr;
       auto mask_seen = false;
@@ -432,9 +436,19 @@ struct FastMathFmaPlan {
               offset = planned_shift.amount;
               shift = planned_shift;
           } else {
-              // `x & mask` alone: the field starts at bit zero. A masked value
-              // that hides a non-shift producer keeps the generic path.
-              offset = 0u;
+              // Stop peeling at a shared mask. It can already be an unsigned
+              // extract with a dynamic offset and no separate shift result.
+              // A shared xor or cast also keeps its mask live.
+              if (single_instruction_user(cast) != inst ||
+                  single_instruction_user(bit_xor) != cast ||
+                  single_instruction_user(bit_and) != bit_xor) {
+                  masked = bit_and;
+                  bit_and = nested_mask = nullptr;
+              } else if (nested_mask != nullptr &&
+                         single_instruction_user(nested_mask) != bit_and) {
+                  masked = nested_mask;
+                  nested_mask = nullptr;
+              }
               shift = {.base = masked};
           }
       } else {

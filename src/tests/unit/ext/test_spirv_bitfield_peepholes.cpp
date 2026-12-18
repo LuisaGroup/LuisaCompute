@@ -127,6 +127,7 @@ struct BitfieldExtractRecord {
 
 struct ModuleFacts {
     std::vector<BitfieldExtractRecord> extracts;
+    std::vector<BitfieldExtractRecord> unsigned_extracts;
     std::vector<BinaryRecord> binaries;
     // id -> raw 32-bit constant bits
     std::unordered_map<uint32_t, uint32_t> constants;
@@ -182,8 +183,11 @@ struct ModuleFacts {
             facts.constants.emplace(words[offset + 2u], words[offset + 3u]);
         } else if (opcode == spv::Op::OpBitcast && word_count == 4u) {
             facts.bitcast_operand.emplace(words[offset + 2u], words[offset + 3u]);
-        } else if (opcode == spv::Op::OpBitFieldSExtract && word_count == 6u) {
-            facts.extracts.emplace_back(BitfieldExtractRecord{
+        } else if ((opcode == spv::Op::OpBitFieldSExtract ||
+                    opcode == spv::Op::OpBitFieldUExtract) && word_count == 6u) {
+            auto &extracts = opcode == spv::Op::OpBitFieldSExtract ?
+                                 facts.extracts : facts.unsigned_extracts;
+            extracts.emplace_back(BitfieldExtractRecord{
                 .result_id = words[offset + 2u],
                 .result_type = words[offset + 1u],
                 .base_id = words[offset + 3u],
@@ -822,6 +826,116 @@ int main(int argc, char *argv[]) {
         expect(eq(count_vector_shift_left(facts, 4u), size_t{1u}))
             << "the vector `<< 16` must survive its folded mask:\n"
             << disassemble(words);
+    };
+
+    "spirv_shared_unsigned_extract_feeds_multiple_outer_folds"_test = [] {
+        for (auto opt_level : {0u, 2u}) {
+            Module module;
+            auto *uint_type = Type::of<uint32_t>();
+            auto *int_type = Type::of<int32_t>();
+            auto *kernel = module.create_kernel();
+            auto *packed = kernel->create_resource_argument(Type::buffer(uint_type));
+            auto *fields = kernel->create_resource_argument(Type::buffer(uint_type));
+            auto *output = kernel->create_resource_argument(Type::buffer(int_type));
+            auto *body = kernel->create_body_block();
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            auto read = [&](uint32_t index) noexcept {
+                return builder.call(
+                    uint_type, ResourceReadOp::BUFFER_READ,
+                    {packed, make_constant(module, index)});
+            };
+            auto binary = [&](const Type *type, ArithmeticOp op,
+                              Value *lhs, Value *rhs) noexcept {
+                std::array<Value *, 2u> operands{lhs, rhs};
+                return builder.call(
+                    type, op, luisa::span<Value *const>{operands.data(), operands.size()});
+            };
+
+            // The same extracted field feeds two shifts. Only the second
+            // shift would make the mask redundant in isolation.
+            auto *field = binary(
+                uint_type, ArithmeticOp::BINARY_BIT_AND,
+                binary(uint_type, ArithmeticOp::BINARY_SHIFT_RIGHT,
+                       read(0u), make_constant(module, 1u)),
+                make_constant(module, 127u));
+            for (auto amount : {21u, 28u}) {
+                auto *bits = binary(uint_type, ArithmeticOp::BINARY_SHIFT_LEFT,
+                                    field, make_constant(module, amount));
+                builder.call(ResourceWriteOp::BUFFER_WRITE,
+                             {fields, make_constant(module, amount), bits});
+            }
+
+            // A dynamic offset prevents a direct signed extract from the
+            // input. Its shared mask may also feed a duplicate inner mask.
+            auto *offset = binary(uint_type, ArithmeticOp::BINARY_BIT_AND,
+                                  read(1u), make_constant(module, 7u));
+            auto *masked = binary(
+                uint_type, ArithmeticOp::BINARY_BIT_AND,
+                binary(uint_type, ArithmeticOp::BINARY_SHIFT_RIGHT,
+                       read(2u), offset),
+                make_constant(module, 255u));
+            builder.call(ResourceWriteOp::BUFFER_WRITE,
+                         {fields, make_constant(module, 0u), masked});
+            for (auto i : {0u, 1u}) {
+                Value *bits = masked;
+                if (i == 1u) {
+                    bits = binary(uint_type, ArithmeticOp::BINARY_BIT_AND,
+                                  masked, make_constant(module, 255u));
+                }
+                auto *xored = binary(uint_type, ArithmeticOp::BINARY_BIT_XOR,
+                                     bits, make_constant(module, 128u));
+                auto *decoded = binary(int_type, ArithmeticOp::BINARY_SUB,
+                                       builder.static_cast_(int_type, xored),
+                                       make_constant(module, int32_t{128}));
+                builder.call(ResourceWriteOp::BUFFER_WRITE,
+                             {output, make_constant(module, i), decoded});
+            }
+            builder.return_void();
+
+            expect(xir_verify_module(&module).succeeded());
+            auto dialect = lc::spirv::validate_spirv_xir_codegen_dialect(&module);
+            expect(dialect.succeeded())
+                << (dialect.diagnostics.empty() ?
+                        "SPIR-V handoff dialect validation failed" :
+                        dialect.diagnostics.front().message.c_str());
+            Kernel1D ast_kernel = [](BufferUInt, BufferUInt, BufferInt) noexcept {};
+            kernel->set_block_size(ast_kernel.function()->function().block_size());
+            auto level = std::to_string(opt_level);
+            ScopedEnvironmentVariable optimization_level{"LUISA_SPIRV_OPT_LEVEL", level.c_str()};
+            ScopedEnvironmentVariable pass_override{"LUISA_SPIRV_OPT_PASSES", nullptr};
+            auto compiled = lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+                ast_kernel.function()->function(), &module,
+                ShaderOption{.enable_cache = false},
+                lc::spirv::SpirvTargetFeatures{});
+            auto words = compiled.spv_bin;
+            expect(validates(words));
+            if (opt_level != 0u) { continue; }
+
+            auto facts = inspect(words);
+            expect(eq(facts.unsigned_extracts.size(), size_t{2u}));
+            expect(eq(facts.extracts.size(), size_t{2u}));
+            expect(eq(facts.shift_left_count, size_t{2u}));
+            expect(eq(count_opcode(facts, spv::Op::OpShiftRightLogical), size_t{0u}));
+            if (facts.unsigned_extracts.size() != 2u) { continue; }
+            const auto &field_bits = facts.unsigned_extracts[0u];
+            expect(eq(field_bits.offset, 1u));
+            expect(eq(field_bits.count, 7u));
+            for (const auto &op : facts.binaries) {
+                if (op.opcode == spv::Op::OpShiftLeftLogical) {
+                    expect(eq(op.lhs_id, field_bits.result_id));
+                }
+            }
+            for (const auto &op : facts.extracts) {
+                expect(eq(op.offset, 0u));
+                expect(eq(op.count, 8u));
+                auto it = facts.bitcast_operand.find(op.base_id);
+                expect(it != facts.bitcast_operand.end());
+                if (it != facts.bitcast_operand.end()) {
+                    expect(eq(it->second, facts.unsigned_extracts[1u].result_id));
+                }
+            }
+        }
     };
 
     "spirv_dynamic_shift_survives_an_outer_signed_decode_fold"_test = [] {
