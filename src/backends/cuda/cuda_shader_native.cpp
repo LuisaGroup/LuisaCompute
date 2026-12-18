@@ -29,36 +29,135 @@ namespace cuda_shader_native_detail {
                                             uint3 grid_size, uint3 block_size,
                                             unsigned int shared_memory_bytes,
                                             CUstream stream, void **arguments,
-                                            bool relax_stream_serialization) noexcept {
-#if CUDA_VERSION >= 12000
+                                            bool relax_stream_serialization,
+                                            const CUDAShaderLaunchAttributes &launch_attributes,
+                                            uint32_t driver_version) noexcept {
+    // Multi-attribute assembly. At most four attributes are emitted:
+    //   1. PDL stream serialization (CUDA >= 12.0, existing behaviour)
+    //   2. Cluster dimension (sm_90+, CUDA >= 12.0)
+    //   3. Portable cluster size mode (CUDA >= 13.5 + driver >= 13.5)
+    //   4. Shared memory mode (CUDA >= 13.5 + driver >= 13.5)
+    // Requesting an attribute the toolkit/driver/device cannot honour fails
+    // closed with a named error instead of silently dropping it.
+    CUlaunchAttribute attrs[4]{};
+    auto num_attrs = 0u;
+    auto append = [&](CUlaunchAttributeID id) noexcept -> CUlaunchAttribute & {
+        LUISA_ASSERT(num_attrs < 4u, "Too many CUDA launch attributes.");
+        auto &attribute = attrs[num_attrs++];
+        attribute = CUlaunchAttribute{};
+        attribute.id = id;
+        return attribute;
+    };
+
     if (relax_stream_serialization) {
-        // Zero-initialise the whole aggregate: the attribute carries internal
-        // padding that must not be left undefined.
-        CUlaunchAttribute attribute{};
-        attribute.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
-        attribute.value.programmaticStreamSerializationAllowed = 1;
-        CUlaunchConfig config{};
-        config.gridDimX = grid_size.x;
-        config.gridDimY = grid_size.y;
-        config.gridDimZ = grid_size.z;
-        config.blockDimX = block_size.x;
-        config.blockDimY = block_size.y;
-        config.blockDimZ = block_size.z;
-        config.sharedMemBytes = shared_memory_bytes;
-        config.hStream = stream;
-        config.attrs = &attribute;
-        config.numAttrs = 1u;
-        return cuLaunchKernelEx(&config, function, arguments, nullptr);
-    }
+#if CUDA_VERSION >= 12000
+        append(CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION)
+            .value.programmaticStreamSerializationAllowed = 1;
 #else
-    static_cast<void>(relax_stream_serialization);// the attribute needs CUDA >= 12.0
+        LUISA_ERROR_WITH_LOCATION(
+            "CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION requires "
+            "CUDA >= 12.0 (toolkit is {}).", CUDA_VERSION);
 #endif
-    // The unchanged classic launch (numAttrs = 0, attrs = nullptr).
-    return cuLaunchKernel(
-        function,
-        grid_size.x, grid_size.y, grid_size.z,
-        block_size.x, block_size.y, block_size.z,
-        shared_memory_bytes, stream, arguments, nullptr);
+    }
+
+    if (launch_attributes.has_cluster()) {
+#if CUDA_VERSION >= 12000
+        if (driver_version < 12000u) {
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption::cluster_dim requires a CUDA driver >= 12.0 "
+                "(driver is {}); the cluster launch was refused.", driver_version);
+        }
+        auto &attribute = append(CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION);
+        attribute.value.clusterDim.x = launch_attributes.cluster_dim.x;
+        attribute.value.clusterDim.y = launch_attributes.cluster_dim.y;
+        attribute.value.clusterDim.z = launch_attributes.cluster_dim.z;
+#else
+        LUISA_ERROR_WITH_LOCATION(
+            "ShaderOption::cluster_dim requires CUDA >= 12.0 headers "
+            "(toolkit is {}).", CUDA_VERSION);
+#endif
+    }
+
+    if (launch_attributes.has_portable_cluster_size_mode()) {
+#if CUDA_VERSION >= 13050
+        if (driver_version < 13050u) {
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption::portable_cluster_size_mode is CUDA-only and requires "
+                "CUDA 13.5 headers plus driver >= 13.5 (driver is {}); the launch "
+                "was refused.", driver_version);
+        }
+        auto mode = launch_attributes.portable_cluster_size_mode;
+        auto cuda_mode = mode == 1u ? CU_LAUNCH_PORTABLE_CLUSTER_MODE_REQUIRE_PORTABLE :
+                          mode == 2u ? CU_LAUNCH_PORTABLE_CLUSTER_MODE_ALLOW_NON_PORTABLE :
+                                       CU_LAUNCH_PORTABLE_CLUSTER_MODE_DEFAULT;
+        if (cuda_mode == CU_LAUNCH_PORTABLE_CLUSTER_MODE_DEFAULT) {
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption::portable_cluster_size_mode has invalid value {} "
+                "(expected 0, 1 = portable, or 2 = non-portable).",
+                static_cast<uint32_t>(mode));
+        }
+        append(CU_LAUNCH_ATTRIBUTE_PORTABLE_CLUSTER_SIZE_MODE)
+            .value.portableClusterSizeMode = cuda_mode;
+#else
+        LUISA_ERROR_WITH_LOCATION(
+            "ShaderOption::portable_cluster_size_mode is CUDA-only and requires "
+            "CUDA >= 13.5 headers (toolkit is {}).", CUDA_VERSION);
+#endif
+    }
+
+    if (launch_attributes.has_shared_memory_mode()) {
+#if CUDA_VERSION >= 13050
+        if (driver_version < 13050u) {
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption::shared_memory_mode is CUDA-only and requires "
+                "CUDA 13.5 headers plus driver >= 13.5 (driver is {}); the launch "
+                "was refused.", driver_version);
+        }
+        auto mode = launch_attributes.shared_memory_mode;
+        auto cuda_mode = mode == 1u ? CU_SHARED_MEMORY_MODE_REQUIRE_PORTABLE :
+                          mode == 2u ? CU_SHARED_MEMORY_MODE_PREFER_OVERSIZED_SHARED_MEMORY :
+                                       CU_SHARED_MEMORY_MODE_DEFAULT;
+        if (cuda_mode == CU_SHARED_MEMORY_MODE_DEFAULT) {
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption::shared_memory_mode has invalid value {} "
+                "(expected 0, 1 = default/normal, or 2 = oversized/prefer-shared).",
+                static_cast<uint32_t>(mode));
+        }
+        append(CU_LAUNCH_ATTRIBUTE_SHARED_MEMORY_MODE)
+            .value.sharedMemoryMode = cuda_mode;
+#else
+        LUISA_ERROR_WITH_LOCATION(
+            "ShaderOption::shared_memory_mode is CUDA-only and requires "
+            "CUDA >= 13.5 headers (toolkit is {}).", CUDA_VERSION);
+#endif
+    }
+
+    if (num_attrs == 0u) {
+        // The unchanged classic launch (numAttrs = 0, attrs = nullptr).
+        return cuLaunchKernel(
+            function,
+            grid_size.x, grid_size.y, grid_size.z,
+            block_size.x, block_size.y, block_size.z,
+            shared_memory_bytes, stream, arguments, nullptr);
+    }
+#if CUDA_VERSION >= 12000
+    CUlaunchConfig config{};
+    config.gridDimX = grid_size.x;
+    config.gridDimY = grid_size.y;
+    config.gridDimZ = grid_size.z;
+    config.blockDimX = block_size.x;
+    config.blockDimY = block_size.y;
+    config.blockDimZ = block_size.z;
+    config.sharedMemBytes = shared_memory_bytes;
+    config.hStream = stream;
+    config.attrs = attrs;
+    config.numAttrs = num_attrs;
+    return cuLaunchKernelEx(&config, function, arguments, nullptr);
+#else
+    LUISA_ERROR_WITH_LOCATION(
+        "CUDA launch attributes require CUDA >= 12.0 headers (toolkit is {}).",
+        CUDA_VERSION);
+#endif
 }
 
 #if LUISA_CUDA_RELOCATABLE_PTX
@@ -128,7 +227,8 @@ namespace cuda_shader_native_detail {
 CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> ptx,
                                    const char *entry, const CUDAShaderMetadata &metadata,
                                    luisa::vector<ShaderDispatchCommand::Argument> bound_arguments,
-                                   bool enable_cache) noexcept
+                                   bool enable_cache,
+                                   CUDAShaderLaunchAttributes launch_attributes) noexcept
     : CUDAShader{CUDAShaderPrinter::create(metadata.format_types),
                  metadata.argument_usages,
                  metadata.texture_sampler_masks},
@@ -136,6 +236,7 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
       _block_size{metadata.block_size.x,
                   metadata.block_size.y,
                   metadata.block_size.z},
+      _launch_attributes{launch_attributes},
       _bound_arguments{std::move(bound_arguments)},
       _uses_grid_dependency_synchronize{metadata.requires_grid_dependency_synchronize} {
 
@@ -285,6 +386,80 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
         // Plain-PTX load path (no cudadevrt link): retain the loaded (and
         // possibly version-patched) PTX text for cross-backend import.
         _module_image = std::move(ptx);
+    }
+
+    // Apply the function-level half of the CUDA-only launch attributes. The
+    // launch-time half is assembled per dispatch in launch_kernel().
+    if (_launch_attributes.portable_cluster_size_mode == 2u) {
+        // Non-portable cluster sizes are opt-in at the function level too, so a
+        // launch of this function remains valid even when the per-launch
+        // portable-cluster attribute is not supplied by another caller.
+        auto error = cuFuncSetAttribute(
+            _function, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1);
+        if (error != CUDA_SUCCESS) {
+            const char *error_name = nullptr;
+            cuGetErrorName(error, &error_name);
+            LUISA_ERROR_WITH_LOCATION(
+                "Failed to enable CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED "
+                "for ShaderOption::portable_cluster_size_mode = 2: {}.",
+                error_name == nullptr ? "unknown error" : error_name);
+        }
+    }
+    if (_launch_attributes.dynamic_shared_memory_bytes != 0u) {
+        auto bytes = std::min<uint64_t>(
+            _launch_attributes.dynamic_shared_memory_bytes, INT32_MAX);
+        auto error = cuFuncSetAttribute(
+            _function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            static_cast<int>(bytes));
+        if (error != CUDA_SUCCESS) {
+            const char *error_name = nullptr;
+            cuGetErrorName(error, &error_name);
+            LUISA_ERROR_WITH_LOCATION(
+                "Failed to set CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = {} "
+                "for ShaderOption::dynamic_shared_memory_bytes: {}.",
+                bytes, error_name == nullptr ? "unknown error" : error_name);
+        }
+    }
+    if (_launch_attributes.has_shared_memory_mode()) {
+#if CUDA_VERSION >= 13050
+        auto driver_version = static_cast<uint32_t>(device->handle().driver_version());
+        if (driver_version < 13050u) {
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption::shared_memory_mode is CUDA-only and requires a "
+                "CUDA driver >= 13.5 (driver is {}); the shader was refused.",
+                driver_version);
+        }
+        auto mode = _launch_attributes.shared_memory_mode;
+        auto cuda_mode = mode == 1u ? CU_SHARED_MEMORY_MODE_REQUIRE_PORTABLE :
+                          mode == 2u ? CU_SHARED_MEMORY_MODE_PREFER_OVERSIZED_SHARED_MEMORY :
+                                       CU_SHARED_MEMORY_MODE_DEFAULT;
+        if (cuda_mode == CU_SHARED_MEMORY_MODE_DEFAULT) {
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption::shared_memory_mode has invalid value {} "
+                "(expected 0, 1 = default/normal, or 2 = oversized/prefer-shared).",
+                static_cast<uint32_t>(mode));
+        }
+        if (mode == 2u) {
+            LUISA_WARNING_WITH_LOCATION(
+                "ShaderOption::shared_memory_mode = 2 requests oversized shared "
+                "memory; the L1 cache is limited to 8 KiB in this mode.");
+        }
+        auto error = cuFuncSetAttribute(_function, CU_FUNC_ATTRIBUTE_SHARED_MEMORY_MODE,
+                                        static_cast<int>(cuda_mode));
+        if (error != CUDA_SUCCESS) {
+            const char *error_name = nullptr;
+            cuGetErrorName(error, &error_name);
+            LUISA_ERROR_WITH_LOCATION(
+                "Failed to set CU_FUNC_ATTRIBUTE_SHARED_MEMORY_MODE = {} for "
+                "ShaderOption::shared_memory_mode: {}.",
+                static_cast<int>(cuda_mode),
+                error_name == nullptr ? "unknown error" : error_name);
+        }
+#else
+        LUISA_ERROR_WITH_LOCATION(
+            "ShaderOption::shared_memory_mode is CUDA-only and requires CUDA >= 13.5 "
+            "headers (toolkit is {}).", CUDA_VERSION);
+#endif
     }
 }
 
@@ -440,11 +615,19 @@ void CUDAShaderNative::_launch(CUDACommandEncoder &encoder, ShaderDispatchComman
         // it does not become a usable predecessor either: a child grid launched
         // from the device may still be running when the launcher retires, so
         // `note_pdl_grid_launched()` is deliberately not called here.
+        if (_launch_attributes.has_cluster() ||
+            _launch_attributes.has_portable_cluster_size_mode() ||
+            _launch_attributes.has_shared_memory_mode()) {
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption launch attributes (cluster_dim / "
+                "portable_cluster_size_mode / shared_memory_mode) are not supported "
+                "for indirect CUDA dispatches.");
+        }
         LUISA_CHECK_CUDA(cuLaunchKernel(
             _indirect_function,
             block_count, 1u, 1u,
             block_size, 1u, 1u,
-            0u, cuda_stream, arguments, nullptr));
+            _launch_attributes.dynamic_shared_memory_bytes, cuda_stream, arguments, nullptr));
         device->note_pdl_launch(false);
     } else {
         // the last argument is the launch size
@@ -486,9 +669,27 @@ void CUDAShaderNative::_launch(CUDACommandEncoder &encoder, ShaderDispatchComman
                 });
             auto launch = [&](bool relax) noexcept {
                 return cuda_shader_native_detail::launch_kernel(
-                    _function, blocks, block_size, 0u, cuda_stream, arguments, relax);
+                    _function, blocks, block_size,
+                    _launch_attributes.dynamic_shared_memory_bytes,
+                    cuda_stream, arguments, relax,
+                    _launch_attributes,
+                    static_cast<uint32_t>(device_handle.driver_version()));
             };
             auto error = launch(relax_stream_serialization);
+            if (error != CUDA_SUCCESS && _launch_attributes.has_required_launch_attributes()) {
+                const char *error_name = nullptr;
+                cuGetErrorName(error, &error_name);
+                LUISA_ERROR_WITH_LOCATION(
+                    "CUDA kernel launch with ShaderOption launch attributes failed: "
+                    "{} (cluster_dim=({}, {}, {}), portable_cluster_size_mode={}, "
+                    "shared_memory_mode={}, dynamic_shared_memory_bytes={}).",
+                    error_name == nullptr ? "unknown error" : error_name,
+                    _launch_attributes.cluster_dim.x, _launch_attributes.cluster_dim.y,
+                    _launch_attributes.cluster_dim.z,
+                    static_cast<uint32_t>(_launch_attributes.portable_cluster_size_mode),
+                    static_cast<uint32_t>(_launch_attributes.shared_memory_mode),
+                    _launch_attributes.dynamic_shared_memory_bytes);
+            }
             // The launch the driver actually accepted. A refused attribute is
             // re-issued through the classic entry point, so it must be counted (and
             // reported) as a strict launch even though the predicate said relax.

@@ -113,17 +113,31 @@ struct SmLimits {
 };
 
 SmLimits sm_limits(uint32_t arch) noexcept {
-    if (arch >= 90u) {
-        // Hopper / Blackwell class SM resources.
-        return {65536u, 64u, 32u, 228u * 1024u};
+    // Explicit per-architecture SM resource table. CUDA 13.5 adds sm_107
+    // (Rubin) and sm_121 (Blackwell); both use the Blackwell-class SM
+    // resources (64 warps, 32 blocks, 228 KiB shared memory, 64K registers).
+    switch (arch) {
+        case 107u:// Rubin (sm_107)
+        case 121u:// Blackwell (sm_121)
+        case 120u:// Blackwell (sm_120)
+        case 110u:
+        case 103u:
+        case 100u:
+        case 90u:// Hopper
+            return {65536u, 64u, 32u, 228u * 1024u};
+        case 89u:// Ada (sm_89)
+        case 87u:// Orin (sm_87)
+        case 86u:// Ampere GA10x (sm_86)
+            // Ada / Ampere GA10x: 48 resident warps and 100 KiB shared memory.
+            return {65536u, 48u, 24u, 100u * 1024u};
+        case 80u:// Ampere GA100 (sm_80)
+            return {65536u, 64u, 32u, 163u * 1024u};
+        default: break;
     }
-    if (arch >= 86u) {
-        // Ampere GA10x / Ada: 48 resident warps and 100 KiB shared memory.
-        return {65536u, 48u, 24u, 100u * 1024u};
-    }
-    if (arch >= 80u) {
-        return {65536u, 64u, 32u, 163u * 1024u};
-    }
+    // Unknown / future SM numbers: keep the nearest family bucket.
+    if (arch >= 90u) { return {65536u, 64u, 32u, 228u * 1024u}; }
+    if (arch >= 86u) { return {65536u, 48u, 24u, 100u * 1024u}; }
+    if (arch >= 80u) { return {65536u, 64u, 32u, 163u * 1024u}; }
     return {65536u, 64u, 32u, 64u * 1024u};
 }
 

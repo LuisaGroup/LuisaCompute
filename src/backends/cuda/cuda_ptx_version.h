@@ -13,6 +13,7 @@
 
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 #include <luisa/core/logging.h>
@@ -21,6 +22,87 @@
 #include <luisa/core/stl/vector.h>
 
 namespace luisa::compute::cuda {
+
+// Known CUDA SM targets of the backend. CUDA 13.5 adds sm_107 (Rubin) and
+// sm_121 (Blackwell); the cost-model profiles (profile_from_cuda_arch /
+// sm_limits) and the arch warnings in cuda_device.cpp use this table instead of
+// hard-coded ranges so a new target is a single-line change here plus its
+// profile entry.
+enum struct CudaArchFamily : uint8_t {
+    PreAmpere,
+    Ampere,
+    Ada,
+    Hopper,
+    Blackwell,
+    Rubin,
+};
+
+[[nodiscard]] inline constexpr bool is_known_cuda_arch(uint32_t arch) noexcept {
+    switch (arch) {
+        case 50u:
+        case 52u:
+        case 53u:
+        case 60u:
+        case 61u:
+        case 62u:
+        case 70u:
+        case 72u:
+        case 75u:
+        case 80u:
+        case 86u:
+        case 87u:
+        case 88u:
+        case 89u:
+        case 90u:
+        case 100u:
+        case 103u:
+        case 107u:// Rubin
+        case 110u:
+        case 120u:// Blackwell
+        case 121u:// Blackwell
+            return true;
+        default: return false;
+    }
+}
+
+[[nodiscard]] inline constexpr CudaArchFamily cuda_arch_family(uint32_t arch) noexcept {
+    switch (arch) {
+        case 50u:
+        case 52u:
+        case 53u:
+        case 60u:
+        case 61u:
+        case 62u:
+        case 70u:
+        case 72u:
+        case 75u: return CudaArchFamily::PreAmpere;
+        case 80u:
+        case 86u:
+        case 87u:
+        case 88u: return CudaArchFamily::Ampere;
+        case 89u: return CudaArchFamily::Ada;
+        case 90u: return CudaArchFamily::Hopper;
+        case 107u: return CudaArchFamily::Rubin;
+        default:
+            // sm_100 / sm_103 / sm_110 / sm_120 / sm_121 are Blackwell; future
+            // numbers inherit the nearest family bucket.
+            if (arch >= 100u) { return CudaArchFamily::Blackwell; }
+            if (arch >= 80u) { return CudaArchFamily::Ampere; }
+            return CudaArchFamily::PreAmpere;
+    }
+}
+
+[[nodiscard]] inline constexpr const char *cuda_arch_family_name(CudaArchFamily family) noexcept {
+    switch (family) {
+        case CudaArchFamily::PreAmpere: return "pre-ampere";
+        case CudaArchFamily::Ampere: return "ampere";
+        case CudaArchFamily::Ada: return "ada";
+        case CudaArchFamily::Hopper: return "hopper";
+        case CudaArchFamily::Blackwell: return "blackwell";
+        case CudaArchFamily::Rubin: return "rubin";
+    }
+    return "unknown";
+}
 
 // Rewrites the version of the first `.version` directive in PTX text in
 // place. Missing or malformed directives leave the text unchanged (with a

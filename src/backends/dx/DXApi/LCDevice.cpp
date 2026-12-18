@@ -1,4 +1,5 @@
 #include <luisa/runtime/rhi/device_execution_info.h>
+#include <luisa/runtime/rhi/cuda_capabilities.h>
 #include <DXApi/LCDevice.h>
 #include <DXRuntime/Device.h>
 #include <Resource/DefaultBuffer.h>
@@ -519,6 +520,11 @@ namespace {
 
 #ifndef LUISA_ENABLE_XIR
 ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
+    if (auto attribute = cuda_only_shader_option_attribute(option)) {
+        LUISA_ERROR_WITH_LOCATION(
+            "ShaderOption::{} is CUDA-only and is not supported on the DirectX backend.",
+            attribute);
+    }
     LUISA_ASSERT(Device::compiler(), "Shader compiler not loaded.");
     if (kernel.requires_autodiff()) {
 #ifdef LUISA_ENABLE_XIR
@@ -1284,6 +1290,10 @@ LUISA_EXPORT_API void destroy(DeviceInterface *device) {
 
 luisa::string LCDevice::query(luisa::string_view property) noexcept {
     using Execution = luisa::compute::DeviceExecutionInfo;
+    // The CUDA capability schema is answered only by the CUDA backend. A non-CUDA
+    // device returns an empty reply (decode -> nullopt = conservative), without
+    // warning about an unknown property.
+    if (property == cuda_capabilities_query_name) { return {}; }
     if (property == Execution::query_name) {
         return Execution{.model = Execution::Model::GPU,
                          .independent_procedural_bounds = hardware_raytracing_available() && !use_fallback_rtx(),

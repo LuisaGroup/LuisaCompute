@@ -173,6 +173,14 @@ lc::dxil::DxilTarget native_dxil_target(Device *device) noexcept {
 }// namespace detail
 
 ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
+    // CUDA-only launch attributes (cluster dimensions, portable cluster size
+    // mode, shared-memory mode, dynamic shared memory) have no DirectX lowering;
+    // fail closed with the attribute name instead of silently dropping them.
+    if (auto attribute = cuda_only_shader_option_attribute(option)) {
+        LUISA_ERROR_WITH_LOCATION(
+            "ShaderOption::{} is CUDA-only and is not supported on the DirectX backend.",
+            attribute);
+    }
     // `native_include` is HLSL source injection: it has no meaning on a route that
     // never emits source text, and silently ignoring it would change the shader's
     // semantics. Reject it explicitly.

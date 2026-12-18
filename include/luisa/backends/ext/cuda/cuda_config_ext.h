@@ -53,6 +53,26 @@ public:
     // `CUDAPdlStreamExt::set_pdl_stream_enabled()` (runtime) or
     // `LUISA_DISABLE_PDL_STREAM=1` (whole process, both halves) to switch it off.
     [[nodiscard]] virtual bool enable_programmatic_stream_serialization() const noexcept { return false; }
+
+    // -- Plan 1B (#11): green contexts / locality-domain allocation ----------
+    //
+    // Optional device-creation preferences. All three default to the
+    // conservative "disabled" answer so existing DeviceConfigExt subclasses
+    // keep compiling and keep using the default CUDA primary context.
+    //
+    // When `prefer_green_context()` is true the CUDA backend probes green
+    // context creation (cuDeviceGetDevResource / cuDevSmResourceSplitByCount /
+    // cuDevResourceGenerateDesc / cuGreenCtxCreate) using `green_context_sm_count()`
+    // SMs (0 = one SM / driver minimum). An unsupported device, an older driver
+    // (< 12.4) or a failed partition logs a warning and gracefully falls back to
+    // the default context; device creation never fails because of the probe.
+    [[nodiscard]] virtual bool prefer_green_context() const noexcept { return false; }
+    /// Number of SMs to request for the green-context probe (0 = driver default/minimum).
+    [[nodiscard]] virtual uint32_t green_context_sm_count() const noexcept { return 0u; }
+    /// Request that allocations prefer the device locality domain described by
+    /// `CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT` (CUDA 13.5+). Falls back to
+    /// the default device-wide allocation when unsupported.
+    [[nodiscard]] virtual bool prefer_locality_domain() const noexcept { return false; }
 };
 
 }// namespace luisa::compute

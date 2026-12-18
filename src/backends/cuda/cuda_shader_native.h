@@ -10,6 +10,35 @@ namespace luisa::compute::cuda {
 
 class CUDADevice;
 
+/// CUDA-only launch attributes carried by `ShaderOption` and stored on the
+/// compiled shader so every dispatch launches with the requested cluster /
+/// shared-memory configuration.
+struct CUDAShaderLaunchAttributes {
+    uint3 cluster_dim{0u, 0u, 0u};
+    /// 0 = unset, 1 = portable (require portable), 2 = non-portable.
+    uint8_t portable_cluster_size_mode{0u};
+    /// 0 = unset, 1 = normal/portable, 2 = oversized/prefer-shared.
+    uint8_t shared_memory_mode{0u};
+    /// Dynamic shared memory per thread block in bytes (0 = none).
+    uint32_t dynamic_shared_memory_bytes{0u};
+
+    [[nodiscard]] bool has_cluster() const noexcept {
+        return cluster_dim.x != 0u || cluster_dim.y != 0u || cluster_dim.z != 0u;
+    }
+    [[nodiscard]] bool has_portable_cluster_size_mode() const noexcept {
+        return portable_cluster_size_mode != 0u;
+    }
+    [[nodiscard]] bool has_shared_memory_mode() const noexcept {
+        return shared_memory_mode != 0u;
+    }
+    /// Attributes other than the PDL stream-serialization flag: the launch may
+    /// not silently fall back to the classic entry point when one is requested.
+    [[nodiscard]] bool has_required_launch_attributes() const noexcept {
+        return has_cluster() || has_portable_cluster_size_mode() || has_shared_memory_mode() ||
+               dynamic_shared_memory_bytes != 0u;
+    }
+};
+
 class CUDAShaderNative final : public CUDAShader {
 
 private:
@@ -18,6 +47,7 @@ private:
     CUfunction _indirect_function{};
     luisa::string _entry;
     uint _block_size[3];
+    CUDAShaderLaunchAttributes _launch_attributes{};
     luisa::vector<ShaderDispatchCommand::Argument> _bound_arguments;
     // The image this shader's module was loaded from: the (possibly
     // version-patched) PTX text, or the cudadevrt-linked cubin when the PTX
@@ -39,7 +69,8 @@ public:
     CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> ptx,
                      const char *entry, const CUDAShaderMetadata &metadata,
                      luisa::vector<ShaderDispatchCommand::Argument> bound_arguments = {},
-                     bool enable_cache = true) noexcept;
+                     bool enable_cache = true,
+                     CUDAShaderLaunchAttributes launch_attributes = {}) noexcept;
     ~CUDAShaderNative() noexcept override;
           [[nodiscard]] bool is_graph_compatible() const noexcept override { return true; }
       [[nodiscard]] bool is_native() const noexcept override { return true; }

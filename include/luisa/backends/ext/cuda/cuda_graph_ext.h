@@ -214,6 +214,9 @@ public:
         bool graph_memory = false;            ///< CUDA >= 11.4 pool support (G5)
         bool node_priority = false;           ///< CUDA >= 12.8 (G7)
         bool switch_conditional = false;      ///< CUDA >= 12.8 (G1)
+        bool recapture = false;               ///< CUDA >= 13.5: cuStreamBeginRecaptureToGraph
+        bool node_params = false;             ///< CUDA >= 13.5: cuGraphNodeGetParams / SetParams_v2 / AddNode_v3
+        bool host_func_sync_mode = false;     ///< CUDA >= 13.5: cuLaunchHostFunc_v2 (spinwait)
     };
 
     [[nodiscard]] virtual Capabilities capabilities() const noexcept = 0;
@@ -384,6 +387,61 @@ public:
     /// (cuDeviceGetGraphMemAttribute/cuDeviceSetGraphMemAttribute) and
     /// per-alloc-node poolProps (location/allocation type). Pools therefore
     /// stay per-device; use the default-pool mem nodes above.
+
+    // -- CUDA 13.5 driver additions -----------------------------------------
+
+    enum struct HostFuncSyncMode : uint32_t {
+        BLOCKING = 0u, ///< CU_HOST_TASK_BLOCKING
+        SPINWAIT = 1u, ///< CU_HOST_TASK_SPINWAIT (requires capabilities().host_func_sync_mode)
+    };
+
+    /// Enqueue a host callback on a CUDA stream. Uses `cuLaunchHostFunc_v2`
+    /// when the driver provides it; `SPINWAIT` is refused without
+    /// `capabilities().host_func_sync_mode`.
+    [[nodiscard]] virtual bool launch_host_func(uint64_t stream_handle,
+                                                HostNodeCallback callback,
+                                                void *user_data,
+                                                HostFuncSyncMode sync_mode) noexcept = 0;
+
+    /// Size in bytes of the opaque `CUgraphNodeParams` blob used by the
+    /// node-parameter APIs below; 0 when `capabilities().node_params` is false.
+    [[nodiscard]] virtual size_t node_params_size() const noexcept = 0;
+
+    /// Copy the template node's driver parameters into `out_params`, which
+    /// must be `node_params_size()` bytes (`cuGraphNodeGetParams`). CUDA 13.5+.
+    [[nodiscard]] virtual bool get_node_params(GraphHandle graph, size_t node_index,
+                                               void *out_params, size_t params_bytes) noexcept = 0;
+
+    /// Replace the template node's parameters from an opaque blob of
+    /// `node_params_size()` bytes (`cuGraphNodeSetParams_v2`). CUDA 13.5+.
+    [[nodiscard]] virtual bool set_node_params(GraphHandle graph, size_t node_index,
+                                               const void *params, size_t params_bytes) noexcept = 0;
+
+    /// Add an arbitrary node described by an opaque `CUgraphNodeParams` blob
+    /// with explicit dependency node indices (`cuGraphAddNode_v3`). CUDA 13.5+.
+    /// Node types with dedicated bookkeeping APIs (mem-alloc, mem-free,
+    /// conditional) are refused; use the dedicated add_* methods for those.
+    [[nodiscard]] virtual bool add_node_from_params(GraphHandle graph, const void *params,
+                                                    size_t params_bytes,
+                                                    luisa::span<const size_t> dependencies,
+                                                    size_t *node_index) noexcept = 0;
+
+    /// Callback invoked on node parameter mismatches during recapture. Return
+    /// 0 (CUDA_SUCCESS) to accept the mismatch; any other value aborts the
+    /// recapture.
+    using RecaptureCallback = uint32_t (*)(void *user_data, uint64_t node,
+                                           const void *original_params,
+                                           const void *recapture_params,
+                                           uint32_t status) noexcept;
+
+    /// Begin recapturing `stream_handle` into an existing graph template
+    /// (`cuStreamBeginRecaptureToGraph`). CUDA 13.5+.
+    [[nodiscard]] virtual bool begin_recapture(GraphHandle graph, uint64_t stream_handle,
+                                               RecaptureCallback callback, void *user_data) noexcept = 0;
+
+    /// End a stream capture started with `begin_recapture` (or a plain
+    /// capture), returning the resulting graph handle (`cuStreamEndCapture`).
+    [[nodiscard]] virtual bool end_capture(uint64_t stream_handle, GraphHandle *out_graph) noexcept = 0;
 
 protected:
     ~CudaGraphExt() noexcept = default;
