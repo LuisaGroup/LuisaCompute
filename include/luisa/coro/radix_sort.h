@@ -4,6 +4,7 @@
 #include <cstdlib>
 
 #include <luisa/core/stl.h>
+#include <luisa/coro/coro_scheduler.h>
 #include <luisa/dsl/local.h>
 #include <luisa/dsl/sugar.h>
 #include <luisa/runtime/command_list.h>
@@ -96,7 +97,8 @@ public:
              uint mode = 0u, uint digit_count = 128u,
              uint low_bit = 0u, uint high_bit = 31u,
              luisa::string_view profile_label = {},
-             bool emit_final_keys = true) noexcept
+             bool emit_final_keys = true,
+             const ShaderOption &shader_option = {}) noexcept
         : _digit{std::max(digit_count, 1u)},
           _low_bit{low_bit},
           _high_bit{high_bit},
@@ -347,28 +349,46 @@ public:
             $if (x < bin_n) { bin_buf.write(x, 0u); };
         };
 
-        _hist_shader = device.compile(hist_kernel);
-        _accum_shader = device.compile(accum_kernel);
+        const auto label_prefix = profile_label.empty() ?
+                                      luisa::string_view{"radix_sort"} :
+                                      profile_label;
+        auto compile_stage = [&]<typename Shader, typename Kernel>(
+                                 Shader &slot, Kernel &&kernel,
+                                 luisa::string_view sub_stage) {
+            auto stage = luisa::format("{}_{}", label_prefix, sub_stage);
+            if (kernel.function()->name().empty()) {
+                kernel.function()->set_name(stage);
+            }
+            slot = device.compile(
+                std::forward<Kernel>(kernel),
+                detail::coro_scheduler_shader_option(shader_option, stage));
+        };
+
+        compile_stage(_hist_shader, hist_kernel, "histogram");
+        compile_stage(_accum_shader, accum_kernel, "histogram_accumulate");
         if (_bucket_mode) {
-            _copy_shader = device.compile(copy_kernel);
-            _bucket_scatter_shader = device.compile(bucket_scatter_kernel);
+            compile_stage(_copy_shader, copy_kernel, "copy");
+            compile_stage(_bucket_scatter_shader, bucket_scatter_kernel, "bucket_scatter");
         } else {
-            _onesweep_first_shader = device.compile(
-                make_onesweep_kernel(true, _hist_group > 1u || emit_final_keys));
+            compile_stage(_onesweep_first_shader,
+                          make_onesweep_kernel(true, _hist_group > 1u || emit_final_keys),
+                          "onesweep_first");
             if (_hist_group > 1u) {
                 if (emit_final_keys || _hist_group > 2u) {
-                    _onesweep_shader = device.compile(
-                        make_onesweep_kernel(false, true));
+                    compile_stage(_onesweep_shader,
+                                  make_onesweep_kernel(false, true),
+                                  "onesweep");
                 }
                 if (!emit_final_keys) {
-                    _onesweep_last_shader = device.compile(
-                        make_onesweep_kernel(false, false));
+                    compile_stage(_onesweep_last_shader,
+                                  make_onesweep_kernel(false, false),
+                                  "onesweep_last");
                 }
-                _clear_pass_shader = device.compile(clear_pass_kernel);
+                compile_stage(_clear_pass_shader, clear_pass_kernel, "clear_pass");
             }
-            _clear_all_shader = device.compile(clear_all_kernel);
+            compile_stage(_clear_all_shader, clear_all_kernel, "clear_all");
         }
-        _clear_shader = device.compile(clear_kernel);
+        compile_stage(_clear_shader, clear_kernel, "clear");
 
         if (!profile_label.empty() &&
             std::getenv("LUISA_CORO_SHADER_MAP") != nullptr) {

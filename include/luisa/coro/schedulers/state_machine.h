@@ -53,6 +53,9 @@ private:
                 std::move(dispatch).default_([] {});
             };
         };
+        if (kernel.function()->name().empty()) {
+            kernel.function()->set_name("state_machine");
+        }
         _shader = detail::coro_scheduler_label_shader(
             device.compile(
                 kernel,

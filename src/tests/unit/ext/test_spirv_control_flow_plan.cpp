@@ -3168,6 +3168,122 @@ int main(int argc, char *argv[]) {
         expect(eq(decision.trip_count, 4u));
     };
 
+    "spirv_loop_control_rejects_non_induction_header_phi"_test = [] {
+        using Options = lc::spirv::ControlFlowOptimizationPlan::Options;
+        auto options = Options{};
+        // SPIRV-Tools' LoopUnroller documents single-induction LCSAA headers as
+        // a precondition but does not enforce it: unrolling a loop whose header
+        // also carries an accumulator Phi drops the loop-carried updates.
+        // LoopInst: `for (i = 0, acc = 1; i < 4; ++i, acc += i)`.
+        {
+            auto fixture = create_counted_loop(4u);
+            auto *update = fixture->loop->update_block();
+            auto *preheader = fixture->induction->incoming(0u).block;
+            auto *initial_acc =
+                fixture->module.create_constant_one(Type::of<uint32_t>());
+            XIRBuilder b;
+            // Insert right after the induction Phi so every header Phi still
+            // precedes the loop condition and terminator.
+            b.set_insertion_point(fixture->induction);
+            auto *acc = b.phi(Type::of<uint32_t>(), {});
+            b.set_insertion_point(update->terminator());
+            auto *next_acc = b.call(
+                Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                {acc, fixture->induction});
+            acc->add_incoming(initial_acc, preheader);
+            acc->add_incoming(next_acc, update);
+            expect(xir_verify_module(
+                       &fixture->module,
+                       {.require_unique_merge_blocks = true})
+                       .succeeded());
+            auto decision = lc::spirv::plan_spirv_loop_control(
+                fixture->loop, options);
+            expect(!decision.unroll()) << decision.reason;
+            expect(!decision.reason.empty());
+
+            Kernel1D ast_kernel = [](UInt) noexcept {};
+            fixture->kernel->set_block_size(
+                ast_kernel.function()->function().block_size());
+            auto compiled = compile_exact_xir(
+                ast_kernel.function()->function(), &fixture->module);
+            expect(validates(luisa::span{compiled.spv_bin}));
+            expect(count_opcode(luisa::span{compiled.spv_bin},
+                                spv::Op::OpPhi) >= 2u);
+            auto controls =
+                loop_merge_controls(luisa::span{compiled.spv_bin});
+            expect(eq(controls.size(), 1u));
+            if (!controls.empty()) {
+                expect(eq(controls.front(),
+                          static_cast<uint32_t>(
+                              spv::LoopControlMask::MaskNone)));
+            }
+            auto words = compiled.spv_bin;
+            lc::spirv::SpirvOptimizerOptions optimizer_options;
+            optimizer_options.level = 2;
+            auto report = lc::spirv::optimize_spirv(
+                words, optimizer_options);
+            expect(report.succeeded) << report.diagnostics;
+            expect(!report.loop_unroll_registered)
+                << "a non-induction header Phi must keep the unroll pass unregistered";
+            expect(validates(luisa::span{words}));
+        }
+        // SimpleLoopInst: the same accumulator Phi in the single-exit header
+        // (`body_block()`), updated from the latch block.
+        {
+            auto fixture = create_simple_counted_loop(
+                SimpleLoopHeaderShape::BRANCH_CONDITIONAL,
+                ArithmeticOp::BINARY_LESS, 4u);
+            auto *preheader = fixture->induction->incoming(0u).block;
+            auto *latch = fixture->induction->incoming(1u).block;
+            auto *initial_acc =
+                fixture->module.create_constant_one(Type::of<uint32_t>());
+            XIRBuilder b;
+            b.set_insertion_point(fixture->induction);
+            auto *acc = b.phi(Type::of<uint32_t>(), {});
+            b.set_insertion_point(latch->terminator());
+            auto *next_acc = b.call(
+                Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                {acc, fixture->induction});
+            acc->add_incoming(initial_acc, preheader);
+            acc->add_incoming(next_acc, latch);
+            expect(xir_verify_module(
+                       &fixture->module,
+                       {.require_unique_merge_blocks = true,
+                        .require_canonical_break_continue_targets = true})
+                       .succeeded());
+            auto decision = lc::spirv::plan_spirv_loop_control(
+                fixture->loop, options);
+            expect(!decision.unroll()) << decision.reason;
+            expect(!decision.reason.empty());
+
+            Kernel1D ast_kernel = [](UInt) noexcept {};
+            fixture->kernel->set_block_size(
+                ast_kernel.function()->function().block_size());
+            auto compiled = compile_exact_xir(
+                ast_kernel.function()->function(), &fixture->module);
+            expect(validates(luisa::span{compiled.spv_bin}));
+            expect(count_opcode(luisa::span{compiled.spv_bin},
+                                spv::Op::OpPhi) >= 2u);
+            auto controls =
+                loop_merge_controls(luisa::span{compiled.spv_bin});
+            expect(eq(controls.size(), 1u));
+            if (!controls.empty()) {
+                expect(eq(controls.front(),
+                          static_cast<uint32_t>(
+                              spv::LoopControlMask::MaskNone)));
+            }
+            auto words = compiled.spv_bin;
+            lc::spirv::SpirvOptimizerOptions optimizer_options;
+            optimizer_options.level = 2;
+            auto report = lc::spirv::optimize_spirv(
+                words, optimizer_options);
+            expect(report.succeeded) << report.diagnostics;
+            expect(!report.loop_unroll_registered)
+                << "a non-induction simple-loop header Phi must keep the unroll pass unregistered";
+            expect(validates(luisa::span{words}));
+        }
+    };
+
     // ---- Wave 2b / B13: `!=` trip-count proofs and `SimpleLoopInst` -------
     //
     // `i != bound` exits exactly on the bound, so the proof has to show that the

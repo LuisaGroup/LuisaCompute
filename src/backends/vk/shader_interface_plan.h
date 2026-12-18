@@ -195,13 +195,22 @@ struct TextureDescriptorRoles {
         return fail(ShaderInterfaceError::INVALID_SAVED_ARGUMENT_INTERFACE);
     }
 
-    // A software (fallback) `accel` argument is the one a fallback device
-    // declares: its two views are plain storage buffers, whereas a hardware
-    // argument declares the `SPIRVAccel*` roles the property loop below counts.
-    // The shape of the table therefore decides which of the two rules applies -
-    // a plain compute shader of a fallback device has no accel argument at all,
-    // and a hardware artifact keeps its own rule even when the codec asks for
-    // the fallback shape (shader_artifact_codec.cpp).
+    auto dialect = request.dialect;
+    auto is_native = dialect == ShaderCodegenDialect::XIR_SPIRV;
+    auto is_builtin = dialect == ShaderCodegenDialect::VULKAN_BUILTIN;
+
+    // A software (fallback) `accel` argument is the one a legacy HLSL/LLVM
+    // fallback artifact declares: its two views are plain storage buffers,
+    // whereas a hardware argument declares the `SPIRVAccel*` roles the
+    // property loop below counts. The shape of the table therefore decides
+    // which of the two legacy rules applies - a plain compute shader of a
+    // fallback device has no accel argument at all, and a legacy hardware
+    // artifact keeps its own rule even when the codec asks for the fallback
+    // shape (shader_artifact_codec.cpp). Native XIR shaders never use the
+    // fallback RTX ABI: every native `accel` argument persists an explicit
+    // role mask (including zero when optimized XIR proved it unused), so its
+    // descriptors are always counted from the `SPIRVAccel*` properties below,
+    // even when no accel argument in the shader has a live hardware role.
     auto table_declares_hardware_accel_roles = false;
     for (auto property : request.properties) {
         if (property.type == shader_abi::ShaderVariableType::SPIRVAccel ||
@@ -212,11 +221,8 @@ struct TextureDescriptorRoles {
         }
     }
     auto fallback_accel_arguments =
-        request.fallback_rtx && !table_declares_hardware_accel_roles;
-
-    auto dialect = request.dialect;
-    auto is_native = dialect == ShaderCodegenDialect::XIR_SPIRV;
-    auto is_builtin = dialect == ShaderCodegenDialect::VULKAN_BUILTIN;
+        !is_native && request.fallback_rtx &&
+        !table_declares_hardware_accel_roles;
 
     if (dialect != ShaderCodegenDialect::HLSL_SPIRV &&
         request.stage_mask != DescriptorInterfaceStageMask::COMPUTE) {
@@ -331,7 +337,9 @@ struct TextureDescriptorRoles {
                 // read-only instance-buffer operation, and LLVM artifacts may
                 // expose only the traversal descriptor. Count the persisted
                 // role descriptors below, then validate their per-argument
-                // order against the dialect.
+                // order against the dialect. An unused native accel
+                // (Usage::NONE with an explicit zero role mask) owns no
+                // descriptors and must never take the legacy fallback branch.
 
                 // A software (fallback) `accel` argument declares plain storage buffers,
                 // which the property loop below does not count (it counts the

@@ -795,6 +795,9 @@ private:
     [[nodiscard]] auto _compile_shader(
         Device &device, const Kernel &kernel,
         ShaderOption option, luisa::string stage) noexcept {
+        if (kernel.function()->name().empty()) {
+            kernel.function()->set_name(stage);
+        }
         auto structural_hash = kernel.function()->function().hash();
         _shader_structure_hashes.emplace_back(structural_hash);
         _shader_infos.emplace_back(WavefrontCoroShaderInfo{
@@ -1299,7 +1302,7 @@ private:
                 device, _config.thread_count, _sort_temp_storage,
                 &get_scheduler_token, &identity_index, &get_scheduler_token,
                 1u, _total_token_count, 0u, 31u,
-                "wavefront_token_sort"};
+                "wavefront_token_sort", true, _config.shader_option};
         }
         if (_has_hint_sort) {
             Callable<uint(uint, Buffer<uint>, ByteBuffer, uint, uint, uint)>
@@ -1333,7 +1336,7 @@ private:
                     device, _config.thread_count, _sort_temp_storage,
                     &get_coro_hint, &keep_index, &get_coro_hint,
                     1u, hint_digit, 0u, 31u,
-                    "wavefront_hint_sort"};
+                    "wavefront_hint_sort", true, _config.shader_option};
             } else {
                 auto high_bit = 0u;
                 while ((_hint_key_range >> high_bit) != 1u) { high_bit++; }
@@ -1342,7 +1345,7 @@ private:
                     device, _config.thread_count, _sort_temp_storage,
                     &get_coro_hint, &keep_index, &get_coro_hint,
                     0u, radix_sort::hist_block_size, 0u, high_bit,
-                    "wavefront_hint_sort"};
+                    "wavefront_hint_sort", true, _config.shader_option};
             }
         }
 
@@ -1409,6 +1412,9 @@ private:
         auto enqueue_compile = [&]<typename ShaderT, typename KernelT>(
                                    ShaderT &slot, KernelT &&kernel,
                                    ShaderOption option, luisa::string stage) {
+            if (kernel.function()->name().empty()) {
+                kernel.function()->set_name(stage);
+            }
             if (_config.shader_compile_threads <= 1u) {
                 slot = _compile_shader(
                     device, kernel, std::move(option), std::move(stage));
@@ -2248,8 +2254,8 @@ private:
                 enqueue_compile(
                     _gather_selected_shader, std::move(gather_selected_kernel),
                     detail::coro_scheduler_shader_option(
-                        _config.shader_option, "wavefront_gather_selected"),
-                    "wavefront_gather_selected");
+                        _config.shader_option, "wavefront_gather_selected_simple"),
+                    "wavefront_gather_selected_simple");
             }
         }
 

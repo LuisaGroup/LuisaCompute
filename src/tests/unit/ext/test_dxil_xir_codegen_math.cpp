@@ -360,6 +360,120 @@ Kernel1D integer_bits_kernel = [](BufferUInt out, BufferUInt in) noexcept {
 };
 
 // ---------------------------------------------------------------------------
+// 4b - rotate complement width: `(W - r) & (W - 1)`, never `(W - 1) - r`
+// ---------------------------------------------------------------------------
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_rotate_module() noexcept {
+    auto module = make_module(Type::of<uint32_t>());
+    auto *kernel = kernel_of(*module);
+    auto *input = kernel->create_resource_argument(Type::buffer(Type::of<uint32_t>()));
+    auto *wide_output = kernel->create_resource_argument(Type::buffer(Type::of<ulong>()));
+    auto *wide_input = kernel->create_resource_argument(Type::buffer(Type::of<ulong>()));
+    auto *byte_output = kernel->create_resource_argument(Type::buffer(Type::of<ubyte>()));
+    auto *byte_input = kernel->create_resource_argument(Type::buffer(Type::of<ubyte>()));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto u32_const = [&](uint32_t value) noexcept {
+        return module->create_constant(Type::of<uint32_t>(), &value);
+    };
+    auto u64_const = [&](ulong value) noexcept {
+        return module->create_constant(Type::of<ulong>(), &value);
+    };
+    auto u8_const = [&](ubyte value) noexcept {
+        return module->create_constant(Type::of<ubyte>(), &value);
+    };
+
+    auto *value32 = builder.call(Type::of<uint32_t>(), xir::ResourceReadOp::BUFFER_READ,
+                                 {input, index});
+    auto *rotl32 = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_ROTATE_LEFT,
+                                {value32, u32_const(25u)});
+    auto *rotr32 = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_ROTATE_RIGHT,
+                                {value32, u32_const(7u)});
+    auto *rotl32_dynamic = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_ROTATE_LEFT,
+                                        {value32, value32});
+    auto *rotl32_zero = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_ROTATE_LEFT,
+                                     {value32, u32_const(0u)});
+    auto *sum32 = builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_ADD,
+                               {builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_ADD,
+                                             {rotl32, rotr32}),
+                                builder.call(Type::of<uint32_t>(), xir::ArithmeticOp::BINARY_ADD,
+                                             {rotl32_dynamic, rotl32_zero})});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE, {output_argument(*module), index, sum32});
+
+    auto *value64 = builder.call(Type::of<ulong>(), xir::ResourceReadOp::BUFFER_READ,
+                                 {wide_input, index});
+    auto *rotl64 = builder.call(Type::of<ulong>(), xir::ArithmeticOp::BINARY_ROTATE_LEFT,
+                                {value64, u64_const(17u)});
+    auto *rotr64 = builder.call(Type::of<ulong>(), xir::ArithmeticOp::BINARY_ROTATE_RIGHT,
+                                {value64, u64_const(17u)});
+    auto *rotl64_zero = builder.call(Type::of<ulong>(), xir::ArithmeticOp::BINARY_ROTATE_LEFT,
+                                     {value64, u64_const(0u)});
+    auto *sum64 = builder.call(Type::of<ulong>(), xir::ArithmeticOp::BINARY_ADD,
+                               {builder.call(Type::of<ulong>(), xir::ArithmeticOp::BINARY_ADD,
+                                             {rotl64, rotr64}),
+                                rotl64_zero});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE, {wide_output, index, sum64});
+
+    auto *value8 = builder.call(Type::of<ubyte>(), xir::ResourceReadOp::BUFFER_READ,
+                                {byte_input, index});
+    auto *rotl8 = builder.call(Type::of<ubyte>(), xir::ArithmeticOp::BINARY_ROTATE_LEFT,
+                               {value8, u8_const(ubyte{3u})});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE, {byte_output, index, rotl8});
+    builder.return_void();
+    return module;
+}
+
+Kernel1D rotate_kernel = [](BufferUInt out32, BufferUInt in32,
+                            BufferULong out64, BufferULong in64,
+                            BufferVar<ubyte> out8, BufferVar<ubyte> in8) noexcept {
+    auto i = dispatch_x();
+    out32.write(i, in32.read(i));
+    out64.write(i, in64.read(i));
+    out8.write(i, in8.read(i));
+};
+
+// The shift/or idiom that XIR `inst_combine` folds into `BINARY_ROTATE_LEFT` /
+// `BINARY_ROTATE_RIGHT` when optimization is enabled (the `hash_final` pattern).
+Kernel1D rotate_idiom_kernel = [](BufferUInt out, BufferUInt in) noexcept {
+    auto i = dispatch_x();
+    auto v = in.read(i);
+    auto r1 = (v << 25u) | (v >> 7u);
+    auto r2 = (v << 16u) | (v >> 16u);
+    auto r3 = (v << 4u) | (v >> 28u);
+    auto r4 = (v >> 14u) | (v << 18u);
+    auto r5 = (v << 24u) | (v >> 8u);
+    out.write(i, r1 ^ r2 ^ r3 ^ r4 ^ r5);
+};
+
+[[nodiscard]] bool has_shift_line(luisa::string_view text, luisa::string_view op,
+                                  luisa::string_view type, luisa::string_view amount) noexcept {
+    auto needle = luisa::format(" = {} {} ", op, type);
+    size_t pos = 0u;
+    while (pos < text.size()) {
+        auto end = text.find('\n', pos);
+        if (end == luisa::string_view::npos) { end = text.size(); }
+        auto line = text.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') { line.remove_suffix(1u); }
+        auto found = line.find(needle);
+        if (found != luisa::string_view::npos) {
+            auto comma = line.rfind(", ");
+            if (comma != luisa::string_view::npos && comma > found &&
+                line.substr(comma + 2u) == amount) {
+                return true;
+            }
+        }
+        pos = end + 1u;
+    }
+    return false;
+}
+
+[[nodiscard]] bool has_sub_constant_line(luisa::string_view text, luisa::string_view type,
+                                         luisa::string_view constant) noexcept {
+    auto needle = luisa::format(" = sub {} {}, %", type, constant);
+    return text.find(needle) != luisa::string_view::npos;
+}
+
+// ---------------------------------------------------------------------------
 // 5 - vector geometry and reductions
 // ---------------------------------------------------------------------------
 [[nodiscard]] luisa::unique_ptr<xir::Module> make_vector_geometry_module() noexcept {
@@ -665,6 +779,73 @@ int main(int argc, char *argv[]) {
                 << "REVERSE must use `dx.op.bfrev` (opcode 30)";
             expect(view.find("dx.op.unaryBits.i32(i32 31") != luisa::string_view::npos)
                 << "POPCOUNT must use `dx.op.countbits` (opcode 31)";
+        }
+    };
+
+    "dxil_codegen_math_rotate_complement_width"_test = [] {
+        // Direct XIR -> DXIL at O0: `rotl(x, r)` is `(x << r) | (x >> ((W - r) & (W - 1)))`.
+        // An off-by-one complement (`(W - 1) - r`) drops the top bit of the rotated word.
+        {
+            OptLevelGuard guard{"0"};
+            auto text = expect_compile_and_validate(
+                make_rotate_module(), rotate_kernel.function()->function(), 5u,
+                false, "shl i32", {});
+            auto view = luisa::string_view{text};
+            expect(has_shift_line(view, "shl", "i32", "25"));
+            expect(has_shift_line(view, "lshr", "i32", "7"));
+            expect(!has_shift_line(view, "lshr", "i32", "6"))
+                << "rotl32(x, 25) must shift right by 32 - 25 = 7, not 31 - 25 = 6";
+            expect(!has_shift_line(view, "shl", "i32", "24"))
+                << "rotr32(x, 7) must shift left by 32 - 7 = 25, not 31 - 7 = 24";
+            // Dynamic amount: `r = s & 31`, `complement = (32 - r) & 31`.
+            expect(view.find(" = sub i32 32, %") != luisa::string_view::npos)
+                << "a dynamic 32-bit rotate must subtract the masked amount from 32";
+            expect(view.find(" = sub i32 31, %") == luisa::string_view::npos)
+                << "a dynamic 32-bit rotate must not subtract from 31";
+            // Zero shift: both shifts by 0 (identity), never a full-width shift by 32.
+            expect(has_shift_line(view, "shl", "i32", "0"));
+            expect(has_shift_line(view, "lshr", "i32", "0"));
+            expect(!has_shift_line(view, "lshr", "i32", "32"));
+            expect(!has_shift_line(view, "shl", "i32", "32"));
+            // 64-bit rotates.
+            expect(has_shift_line(view, "shl", "i64", "17"));
+            expect(has_shift_line(view, "lshr", "i64", "47"));
+            expect(!has_shift_line(view, "lshr", "i64", "46"));
+            expect(has_shift_line(view, "shl", "i64", "0"));
+            expect(has_shift_line(view, "lshr", "i64", "0"));
+            expect(!has_shift_line(view, "lshr", "i64", "64"));
+            // 8-bit rotate in its 32-bit working register: `rotl8(x, 3)` shifts right by 5.
+            expect(has_shift_line(view, "shl", "i32", "3"));
+            expect(has_shift_line(view, "lshr", "i32", "5"));
+            expect(!has_shift_line(view, "lshr", "i32", "4"));
+        }
+        // End-to-end AST -> XIR (`inst_combine` forms `BINARY_ROTATE_*`) -> DXIL at O3,
+        // in both strict and fast math modes.
+        OptLevelGuard guard{"3"};
+        for (auto fast_math : {false, true}) {
+            auto target = make_default_test_target(5u);
+            auto option = ShaderOption{.enable_cache = false};
+            option.enable_fast_math = fast_math;
+            auto result = compile_dxil(rotate_idiom_kernel.function()->function(), option, target);
+            expect(result.succeeded()) << result.format_diagnostics().c_str();
+            if (!result.succeeded()) { continue; }
+            auto error = luisa::string{};
+            auto text = disassemble_dxil_container(
+                luisa::span<const std::byte>{result.dxil_container.data(),
+                                             result.dxil_container.size()},
+                &error);
+            expect(!text.empty()) << error;
+            auto view = luisa::string_view{text};
+            expect(has_shift_line(view, "lshr", "i32", "7"));
+            expect(has_shift_line(view, "lshr", "i32", "16"));
+            expect(has_shift_line(view, "lshr", "i32", "28"));
+            expect(has_shift_line(view, "shl", "i32", "18"));
+            expect(has_shift_line(view, "lshr", "i32", "8"));
+            expect(!has_shift_line(view, "lshr", "i32", "6"))
+                << (fast_math ? "fast" : "strict")
+                << " O3: rotate idiom must not use a (W - 1 - r) complement";
+            expect(!has_shift_line(view, "lshr", "i32", "15"));
+            expect(!has_shift_line(view, "lshr", "i32", "27"));
         }
     };
 

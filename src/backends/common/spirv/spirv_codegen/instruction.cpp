@@ -165,6 +165,16 @@ struct FastMathFmaPlan {
       return user;
   }
 
+  // Once an intermediate decode node has been materialized into _value_map,
+  // its single-use producer may already have been skipped as dead. A later
+  // consumer must reuse the emitted ID rather than folding through it to
+  // reach operands that no longer exist in the emitted module.
+  [[nodiscard]] bool spirv_already_emitted(
+      const luisa::unordered_map<const xir::Value *, spv::Id> *emitted,
+      const xir::Value *value) noexcept {
+      return emitted != nullptr && emitted->find(value) != emitted->end();
+  }
+
   struct MaskedShiftLeftPlan {
       const xir::Value *base{nullptr};
       const xir::Instruction *bit_and{nullptr};
@@ -178,7 +188,8 @@ struct FastMathFmaPlan {
   // exactly the bits that the shift leaves inside the word. Both sides then
   // equal `x[0 .. 32-k)` and every higher bit is zero in either form.
   [[nodiscard]] MaskedShiftLeftPlan plan_masked_shift_left(
-      const xir::ArithmeticInst *shift) noexcept {
+      const xir::ArithmeticInst *shift,
+      const luisa::unordered_map<const xir::Value *, spv::Id> *emitted = nullptr) noexcept {
       if (shift == nullptr ||
           shift->op() != xir::ArithmeticOp::BINARY_SHIFT_LEFT ||
           shift->operand_count() != 2u ||
@@ -216,7 +227,8 @@ struct FastMathFmaPlan {
           }
       }
       if (!mask_seen || base == nullptr || base->isa<xir::Constant>() ||
-          base->type() != shift->type()) {
+          base->type() != shift->type() ||
+          spirv_already_emitted(emitted, bit_and)) {
           return {};
       }
       return {.base = base, .bit_and = bit_and};
@@ -280,7 +292,8 @@ struct FastMathFmaPlan {
   // `k + count == 32`: the logical shift must already leave exactly `count`
   // bits, otherwise the XOR would not be looking at the field's sign bit.
   [[nodiscard]] SignedBitfieldExtractPlan plan_signed_bitfield_extract(
-      const xir::ArithmeticInst *inst) noexcept {
+      const xir::ArithmeticInst *inst,
+      const luisa::unordered_map<const xir::Value *, spv::Id> *emitted = nullptr) noexcept {
       if (inst == nullptr || inst->operand_count() != 2u ||
           !is_int32_scalar_or_vector(inst->type())) {
           return {};
@@ -333,7 +346,8 @@ struct FastMathFmaPlan {
           return {};
       }
       auto *cast = static_cast<const xir::CastInst *>(cast_value);
-      if (cast->op() != xir::CastOp::STATIC_CAST ||
+      if (spirv_already_emitted(emitted, cast) ||
+          cast->op() != xir::CastOp::STATIC_CAST ||
           cast->type() != inst->type() ||
           !is_uint32_scalar_or_vector(cast->value()->type()) ||
           !has_same_shape(cast->type(), cast->value()->type())) {
@@ -468,7 +482,8 @@ struct FastMathFmaPlan {
   // arithmetic shift right replicates the sign bit of the low `32 - s` bits,
   // which is exactly `OpBitFieldSExtract(x, 0, 32 - s)`.
   [[nodiscard]] SignedShiftExtractPlan plan_signed_shift_extract(
-      const xir::ArithmeticInst *inst) noexcept {
+      const xir::ArithmeticInst *inst,
+      const luisa::unordered_map<const xir::Value *, spv::Id> *emitted = nullptr) noexcept {
       if (inst == nullptr ||
           inst->op() != xir::ArithmeticOp::BINARY_SHIFT_RIGHT ||
           inst->operand_count() != 2u ||
@@ -485,7 +500,8 @@ struct FastMathFmaPlan {
       auto *lhs = inst->operand(0u);
       if (!lhs->isa<xir::ArithmeticInst>()) { return {}; }
       auto *shift_left = static_cast<const xir::ArithmeticInst *>(lhs);
-      if (shift_left->op() != xir::ArithmeticOp::BINARY_SHIFT_LEFT ||
+      if (spirv_already_emitted(emitted, shift_left) ||
+          shift_left->op() != xir::ArithmeticOp::BINARY_SHIFT_LEFT ||
           shift_left->operand_count() != 2u ||
           shift_left->type() != inst->type() ||
           shift_left->operand(0u) == nullptr ||
@@ -580,7 +596,8 @@ struct FastMathFmaPlan {
   // low-bit mask `(1 << count) - 1` and `s + count <= 32` is provable. The
   // result is exactly `OpBitFieldUExtract(x, s, count)`.
   [[nodiscard]] UnsignedShiftMaskExtractPlan plan_unsigned_shift_mask_extract(
-      const xir::ArithmeticInst *inst) noexcept {
+      const xir::ArithmeticInst *inst,
+      const luisa::unordered_map<const xir::Value *, spv::Id> *emitted = nullptr) noexcept {
       if (inst == nullptr ||
           inst->op() != xir::ArithmeticOp::BINARY_BIT_AND ||
           inst->operand_count() != 2u ||
@@ -610,7 +627,8 @@ struct FastMathFmaPlan {
           return {};
       }
       auto *shift = static_cast<const xir::ArithmeticInst *>(shifted);
-      if (shift->op() != xir::ArithmeticOp::BINARY_SHIFT_RIGHT ||
+      if (spirv_already_emitted(emitted, shift) ||
+          shift->op() != xir::ArithmeticOp::BINARY_SHIFT_RIGHT ||
           shift->operand_count() != 2u || shift->type() != inst->type() ||
           shift->operand(0u) == nullptr ||
           shift->operand(0u)->type() != inst->type() ||
@@ -631,13 +649,15 @@ struct FastMathFmaPlan {
   }
 
   [[nodiscard]] bool is_folded_bitfield_peephole_node(
-      const xir::Instruction *inst) noexcept;
+      const xir::Instruction *inst,
+      const luisa::unordered_map<const xir::Value *, spv::Id> *emitted = nullptr) noexcept;
 
   // True when a left/right shift node is the single source of a consumer
   // that folds into `OpBitFieldSExtract`/`OpBitFieldUExtract`; the shift has
   // no reader left and does not need to be emitted.
   [[nodiscard]] bool is_folded_shift_extract_node(
-      const xir::Instruction *inst) noexcept {
+      const xir::Instruction *inst,
+      const luisa::unordered_map<const xir::Value *, spv::Id> *emitted = nullptr) noexcept {
       if (inst == nullptr || !inst->isa<xir::ArithmeticInst>()) { return false; }
       auto *arith = static_cast<const xir::ArithmeticInst *>(inst);
       auto *user = single_instruction_user(inst);
@@ -647,13 +667,13 @@ struct FastMathFmaPlan {
       // consumer as well. Their replacement can still use this shift as its
       // base (notably a dynamic shift feeding a signed field decode), so only
       // defer the shift when its direct consumer will actually be emitted.
-      if (is_folded_bitfield_peephole_node(consumer)) { return false; }
+      if (is_folded_bitfield_peephole_node(consumer, emitted)) { return false; }
       if (arith->op() == xir::ArithmeticOp::BINARY_SHIFT_LEFT) {
-          auto plan = plan_signed_shift_extract(consumer);
+          auto plan = plan_signed_shift_extract(consumer, emitted);
           return plan && plan.shift_left == inst;
       }
       if (arith->op() == xir::ArithmeticOp::BINARY_SHIFT_RIGHT) {
-          auto plan = plan_unsigned_shift_mask_extract(consumer);
+          auto plan = plan_unsigned_shift_mask_extract(consumer, emitted);
           return plan && plan.shift == inst;
       }
       return false;
@@ -682,28 +702,53 @@ struct FastMathFmaPlan {
   }
 
   [[nodiscard]] bool is_folded_bitfield_peephole_node(
-      const xir::Instruction *inst) noexcept {
+      const xir::Instruction *inst,
+      const luisa::unordered_map<const xir::Value *, spv::Id> *emitted) noexcept {
       auto *current = inst;
       for (auto depth = 0u; depth < 5u; ++depth) {
           auto *user = single_instruction_user(current);
           if (user == nullptr) { return false; }
-          if (user->isa<xir::ArithmeticInst>()) {
-              auto *consumer =
-                  static_cast<const xir::ArithmeticInst *>(user);
-              if (consumer->op() == xir::ArithmeticOp::BINARY_SHIFT_LEFT) {
-                  auto plan = plan_masked_shift_left(consumer);
-                  if (plan && plan.bit_and == inst) { return true; }
-              } else if (consumer->op() == xir::ArithmeticOp::BINARY_SUB ||
-                         consumer->op() == xir::ArithmeticOp::BINARY_ADD) {
-                  auto plan = plan_signed_bitfield_extract(consumer);
-                  if (plan && (plan.cast == inst || plan.bit_xor == inst ||
-                               plan.bit_and == inst || plan.nested_mask == inst ||
-                               plan.shift == inst)) {
-                      return true;
+          if (user->isa<xir::CastInst>()) {
+              current = user;
+              continue;
+          }
+          if (!user->isa<xir::ArithmeticInst>()) { return false; }
+          auto *consumer = static_cast<const xir::ArithmeticInst *>(user);
+          if (consumer->op() == xir::ArithmeticOp::BINARY_SHIFT_LEFT) {
+              // `(x & mask) << k` only eliminates the `bit_and` itself; its
+              // replacement still reads the mask's base, so any node upstream
+              // of that `bit_and` remains live.
+              auto plan = plan_masked_shift_left(consumer, emitted);
+              return plan && plan.bit_and == inst;
+          }
+          if (consumer->op() == xir::ArithmeticOp::BINARY_SUB ||
+              consumer->op() == xir::ArithmeticOp::BINARY_ADD) {
+              auto plan = plan_signed_bitfield_extract(consumer, emitted);
+              if (!plan || plan.cast != current) { return false; }
+              // The signed decode replaces the exact single-use chain
+              // `shift -> mask -> nested_mask -> xor -> cast` with
+              // `OpBitFieldSExtract(base, ...)`. Only nodes on that chain are
+              // dead; `plan.base` itself stays live.
+              for (auto *node = current; node != nullptr;) {
+                  if (node == inst) { return true; }
+                  if (node == plan.cast) {
+                      node = plan.bit_xor;
+                  } else if (node == plan.bit_xor) {
+                      node = plan.bit_and != nullptr ? plan.bit_and : plan.shift;
+                  } else if (node == plan.bit_and) {
+                      node = plan.nested_mask != nullptr ? plan.nested_mask :
+                                                           plan.shift;
+                  } else if (node == plan.nested_mask) {
+                      node = plan.shift;
+                  } else {
+                      break;
                   }
               }
+              return false;
           }
-          current = user;
+          // Any other arithmetic consumer (including an unfolded add/sub) is
+          // emitted normally and still reads `current`.
+          return false;
       }
       return false;
   }
@@ -1782,7 +1827,7 @@ void SpirvCodegenEntry::_emit_arithmetic_inst(const xir::ArithmeticInst *inst) n
 } else {
                       id = binary(spv::Op::OpFAdd);
                   }
-              } else if (auto bitfield = plan_signed_bitfield_extract(inst)) {
+              } else if (auto bitfield = plan_signed_bitfield_extract(inst, &_value_map)) {
                   id = emit_signed_bitfield_extract(bitfield);
               } else {
                   id = binary(is_float ?
@@ -1794,7 +1839,7 @@ void SpirvCodegenEntry::_emit_arithmetic_inst(const xir::ArithmeticInst *inst) n
           case xir::ArithmeticOp::BINARY_SUB:
               if (is_float)
                   id = binary(spv::Op::OpFSub);
-              else if (auto bitfield = plan_signed_bitfield_extract(inst))
+              else if (auto bitfield = plan_signed_bitfield_extract(inst, &_value_map))
                   id = emit_signed_bitfield_extract(bitfield);
               else
                   id = binary(spv::Op::OpISub);
@@ -1872,7 +1917,7 @@ void SpirvCodegenEntry::_emit_arithmetic_inst(const xir::ArithmeticInst *inst) n
         case xir::ArithmeticOp::BINARY_BIT_AND:
             if (is_bool)
                 id = binary(spv::Op::OpLogicalAnd);
-            else if (auto bitfield = plan_unsigned_shift_mask_extract(inst))
+            else if (auto bitfield = plan_unsigned_shift_mask_extract(inst, &_value_map))
                 id = emit_unsigned_shift_mask_extract(bitfield);
             else
                 id = binary(spv::Op::OpBitwiseAnd);
@@ -1890,7 +1935,7 @@ void SpirvCodegenEntry::_emit_arithmetic_inst(const xir::ArithmeticInst *inst) n
                 id = binary(spv::Op::OpBitwiseXor);
             break;
 case xir::ArithmeticOp::BINARY_SHIFT_LEFT:
-              if (auto masked = plan_masked_shift_left(inst)) {
+              if (auto masked = plan_masked_shift_left(inst, &_value_map)) {
                   // `(x & mask) << k` with a mask that keeps exactly the bits
                   // the shift keeps: the mask is redundant, so shift the source
                   // directly instead of materializing a dead OpBitwiseAnd.
@@ -1903,7 +1948,7 @@ case xir::ArithmeticOp::BINARY_SHIFT_LEFT:
               break;
         case xir::ArithmeticOp::BINARY_SHIFT_RIGHT:
             if (is_signed_int) {
-                if (auto folded = plan_signed_shift_extract(inst)) {
+                if (auto folded = plan_signed_shift_extract(inst, &_value_map)) {
                     id = emit_signed_bitfield_extract(
                         SignedBitfieldExtractPlan{
                             .base = folded.base,
@@ -7350,10 +7395,10 @@ case xir::DerivedInstructionTag::ARITHMETIC: {
               // redundant-mask shift has no reader left; emit nothing rather
               // than materializing instructions the fold already replaced.
               if (is_bitfield_peephole_candidate(inst) &&
-                  is_folded_bitfield_peephole_node(inst)) {
+                  is_folded_bitfield_peephole_node(inst, &_value_map)) {
                   break;
               }
-              if (is_folded_shift_extract_node(inst)) {
+              if (is_folded_shift_extract_node(inst, &_value_map)) {
                   break;
               }
               _emit_arithmetic_inst(arithmetic);
@@ -7457,11 +7502,11 @@ case xir::DerivedInstructionTag::CAST: {
               auto cast = static_cast<const xir::CastInst *>(inst);
               // The uint32-to-int32 reinterpreting cast of a folded signed
               // bitfield decode is consumed by the OpBitFieldSExtract itself.
-              if (is_bitfield_peephole_candidate(inst) &&
-                  is_folded_bitfield_peephole_node(inst)) {
-                  break;
-              }
-              auto val = _emit_value(cast->value());
+            if (is_bitfield_peephole_candidate(inst) &&
+                is_folded_bitfield_peephole_node(inst, &_value_map)) {
+                break;
+            }
+            auto val = _emit_value(cast->value());
             auto from = cast->value()->type();
             auto to = cast->type();
             auto spv_to = _convert_type(to, Usage::READ);

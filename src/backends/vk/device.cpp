@@ -119,8 +119,107 @@ using namespace std::string_literals;
 
 namespace cost_detail {
 
+#ifdef LUISA_VK_COST_MODEL_ENABLED
+struct VkOccupancyLimits {
+    uint32_t registers_per_sm;
+    uint32_t max_warps_per_sm;
+    uint32_t max_blocks_per_sm;
+    uint32_t max_shared_per_sm;
+    uint32_t warp_size;
+};
+
+[[nodiscard]] VkOccupancyLimits vk_occupancy_limits(
+    const Device *device, lc::cost::TargetArchProfile profile) noexcept {
+    auto const &props = device->properties();
+    auto const &capabilities = device->capability_status();
+    auto warp_size = uint32_t{32u};
+    if (capabilities.subgroup_size_control_available &&
+        capabilities.min_subgroup_size != 0u &&
+        capabilities.min_subgroup_size == capabilities.max_subgroup_size) {
+        warp_size = capabilities.min_subgroup_size;
+    } else if (device->prefers_default_wave32()) {
+        warp_size = 32u;
+    }
+    // Generic baseline: 64K 32-bit registers per SM, 64 resident warps, 32
+    // resident workgroups, and at least 64 KiB (or the device's per-workgroup
+    // shared-memory limit) of shared memory per SM.
+    auto shared_per_sm = std::max(
+        64u * 1024u, props.limits.maxComputeSharedMemorySize);
+    VkOccupancyLimits limits{
+        65536u, 64u, 32u, shared_per_sm, warp_size};
+    switch (profile) {
+        case lc::cost::TargetArchProfile::NvidiaAda:
+            // Ada / Ampere GA10x: 48 resident warps and 100 KiB shared memory.
+            limits.max_warps_per_sm = 48u;
+            limits.max_blocks_per_sm = 24u;
+            limits.max_shared_per_sm = 100u * 1024u;
+            break;
+        case lc::cost::TargetArchProfile::NvidiaBlackwell:
+            limits.max_warps_per_sm = 64u;
+            limits.max_blocks_per_sm = 32u;
+            limits.max_shared_per_sm = 228u * 1024u;
+            break;
+        case lc::cost::TargetArchProfile::AmdRdna3:
+            // RDNA3 WGP: four SIMD32 units (512 KiB VGPRs), 64 wave32 slots,
+            // and 64 KiB LDS.
+            limits.registers_per_sm = 131072u;
+            limits.max_shared_per_sm = shared_per_sm;
+            break;
+        case lc::cost::TargetArchProfile::IntelXe:
+        case lc::cost::TargetArchProfile::GenericGPU:
+            break;
+    }
+    if (limits.warp_size > 32u) {
+        limits.max_warps_per_sm = std::max(
+            1u, (limits.max_warps_per_sm * 32u) / limits.warp_size);
+    }
+    return limits;
+}
+
+// Mirrors the CUDA occupancy estimator when VK_EXT_pipeline_executable_properties
+// omits "Theoretical occupancy" (as NVIDIA's Vulkan driver does on Ada).
+[[nodiscard]] double compute_vk_theoretical_occupancy(
+    const Device *device, uint32_t registers_per_thread,
+    uint32_t shared_bytes, luisa::uint3 block_size) noexcept {
+    if (device == nullptr || registers_per_thread == 0u) { return 0.0; }
+    auto const &props = device->properties();
+    auto limits = vk_occupancy_limits(
+        device, lc::cost::profile_from_pci_vendor_device(
+                    props.vendorID, props.deviceID, props.deviceName));
+    auto threads = static_cast<uint64_t>(block_size.x) *
+                   static_cast<uint64_t>(block_size.y) *
+                   static_cast<uint64_t>(block_size.z);
+    if (threads == 0u) { threads = 256u; }
+    auto warp_size = static_cast<uint64_t>(std::max(1u, limits.warp_size));
+    auto warps_per_block = (threads + warp_size - 1u) / warp_size;
+    auto regs_per_warp =
+        ((static_cast<uint64_t>(registers_per_thread) * warp_size + 255u) /
+         256u) * 256u;
+    uint64_t max_warps_by_regs = limits.max_warps_per_sm;
+    if (regs_per_warp != 0u) {
+        max_warps_by_regs = std::min<uint64_t>(
+            max_warps_by_regs, limits.registers_per_sm / regs_per_warp);
+    }
+    auto max_blocks_by_regs = max_warps_by_regs / warps_per_block;
+    uint64_t max_blocks_by_shared = limits.max_blocks_per_sm;
+    if (shared_bytes != 0u) {
+        max_blocks_by_shared = std::min<uint64_t>(
+            max_blocks_by_shared, limits.max_shared_per_sm / shared_bytes);
+    }
+    auto max_blocks_by_threads =
+        (static_cast<uint64_t>(limits.max_warps_per_sm) * warp_size) / threads;
+    auto active_blocks = std::min(
+        {static_cast<uint64_t>(limits.max_blocks_per_sm),
+         max_blocks_by_regs, max_blocks_by_shared, max_blocks_by_threads});
+    if (active_blocks == 0u) { return 0.0; }
+    auto occupancy = static_cast<double>(active_blocks * warps_per_block) /
+                     static_cast<double>(limits.max_warps_per_sm);
+    return std::min(1.0, occupancy);
+}
+#endif
+
 void query_vk_pipeline_executable_stats(
-    Device *device, VkPipeline pipeline,
+    Device *device, VkPipeline pipeline, luisa::uint3 block_size,
     lc::cost::HardwareIsaStats &out) noexcept {
 #ifdef LUISA_VK_COST_MODEL_ENABLED
     if (device == nullptr || pipeline == VK_NULL_HANDLE ||
@@ -287,6 +386,19 @@ void query_vk_pipeline_executable_stats(
         out.available = true;
         out.source = "vk_exec_props";
     }
+    // Some drivers (e.g. NVIDIA Vulkan on Ada) report valid register/shared
+    // statistics but leave "Theoretical occupancy" at zero. Derive it from the
+    // reported resource usage and the shader's workgroup size in that case.
+    if (out.available && out.theoretical_occupancy <= 0.0 &&
+        out.physical_vgprs > 0u) {
+        out.theoretical_occupancy = compute_vk_theoretical_occupancy(
+            device, out.physical_vgprs, out.static_shared_bytes, block_size);
+    }
+#else
+    static_cast<void>(device);
+    static_cast<void>(pipeline);
+    static_cast<void>(block_size);
+    static_cast<void>(out);
 #endif
 }
 
@@ -329,7 +441,8 @@ bool write_serial_spirv_cost_report(
     report.stages.emplace_back(
         lc::spirv::analyze_spirv_cost(spv_words, analyze_options));
     if (device != nullptr && pipeline != VK_NULL_HANDLE) {
-        query_vk_pipeline_executable_stats(device, pipeline, report.hw_isa);
+        query_vk_pipeline_executable_stats(
+            device, pipeline, kernel.block_size(), report.hw_isa);
     }
     return lc::cost::write_kernel_stats_report_to_file(
         report, option.stats_file_path);
@@ -5629,7 +5742,8 @@ ShaderCreationInfo Device::_create_shader_hlsl(
         if (collect_stats && shader != nullptr &&
             !stats_report.stages.empty()) {
             cost_detail::query_vk_pipeline_executable_stats(
-                this, shader->pipeline(), stats_report.hw_isa);
+                this, shader->pipeline(), kernel.block_size(),
+                stats_report.hw_isa);
             static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
                 stats_report, option.stats_file_path));
         }
@@ -6310,7 +6424,8 @@ ShaderCreationInfo Device::_publish_compute_shader(
     }
     if (collect_stats) {
         cost_detail::query_vk_pipeline_executable_stats(
-            this, shader->pipeline(), prepared.cost_report->hw_isa);
+            this, shader->pipeline(), kernel.block_size(),
+            prepared.cost_report->hw_isa);
         static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
             *prepared.cost_report, option.stats_file_path));
     }

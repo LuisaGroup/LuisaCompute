@@ -263,6 +263,9 @@ private:
     [[nodiscard]] auto _compile(
         Device &device, const Kernel &kernel,
         luisa::string_view stage) noexcept {
+        if (kernel.function()->name().empty()) {
+            kernel.function()->set_name(stage);
+        }
         _shader_structure_hashes.emplace_back(
             kernel.function()->function().hash());
         return detail::coro_scheduler_label_shader(
@@ -1438,7 +1441,8 @@ public:
                     Buffer<uint>, ByteBuffer, uint, uint, uint>{
                     device, _config.thread_count, _sort_temp_storage,
                     &get_hint, &keep_index, &get_hint, 1u, hint_digit,
-                    0u, 31u, "graph_wavefront_hint_sort"};
+                    0u, 31u, "graph_wavefront_hint_sort", true,
+                    _config.shader_option};
             } else {
                 auto high_bit = 0u;
                 while ((_hint_key_range >> high_bit) != 1u) {
@@ -1449,7 +1453,8 @@ public:
                     device, _config.thread_count, _sort_temp_storage,
                     &get_hint, &keep_index, &get_hint, 0u,
                     radix_sort::hist_block_size, 0u, high_bit,
-                    "graph_wavefront_hint_sort"};
+                    "graph_wavefront_hint_sort", true,
+                    _config.shader_option};
             }
         }
         _queue_indices = device.create_buffer<uint>(queue_element_count);

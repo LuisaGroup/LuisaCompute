@@ -795,11 +795,14 @@ Value MathEmitter::emit_rotate(bool left) noexcept {
                     } else if (shift_shape.valid() && shift_shape.work_bits() > width) {
                         shift = e.cast(CastOp::Trunc, shift, shape.value_type);
                     }
-                    // `(x << r) | (x >> ((W - r) & (W - 1)))` with `r = s & (W - 1)`,
-                    // so a zero shift never becomes a full-width shift.
-                    auto amount = e.bin(BinaryOp::And, shift, mask);
-                    auto complement = e.bin(BinaryOp::And,
-                                            e.bin(BinaryOp::Sub, mask, amount), mask);
+        // `(x << r) | (x >> ((W - r) & (W - 1)))` with `r = s & (W - 1)` and
+        // `W = rotate_bits` (8/16/32/64), so a zero shift never becomes a
+        // full-width shift. Subtracting `r` from `mask` (`W - 1`) would be off
+        // by one and shift the wrong bit into the result.
+        auto amount = e.bin(BinaryOp::And, shift, mask);
+        auto rotate_width = e.iconst(width, rotate_bits);
+        auto complement = e.bin(BinaryOp::And,
+                                e.bin(BinaryOp::Sub, rotate_width, amount), mask);
                     auto forward = left ? e.bin(BinaryOp::Shl, widened, amount) :
                                           e.bin(BinaryOp::LShr, widened, amount);
                     auto backward = left ? e.bin(BinaryOp::LShr, widened, complement) :

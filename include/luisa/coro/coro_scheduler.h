@@ -21,6 +21,23 @@ class CoroScheduler;
 
 namespace detail {
 
+// Sanitize a stage label for use in file paths: keep [A-Za-z0-9_-] and
+// replace every other character (including '.' and '/') with '_'.
+[[nodiscard]] inline luisa::string coro_scheduler_sanitize_stage(
+    luisa::string_view stage) noexcept {
+    auto result = luisa::string{stage};
+    for (auto &c : result) {
+        auto uc = static_cast<unsigned char>(c);
+        if (!((uc >= 'A' && uc <= 'Z') ||
+              (uc >= 'a' && uc <= 'z') ||
+              (uc >= '0' && uc <= '9') ||
+              c == '_' || c == '-')) {
+            c = '_';
+        }
+    }
+    return result;
+}
+
 // A scheduler expands one logical coroutine into several physical shaders.
 // Every generated shader must inherit the caller's compilation semantics
 // (fast-math, debug information, register limits, driver optimization, ...).
@@ -32,6 +49,30 @@ namespace detail {
     auto result = base;
     if (!result.name.empty()) {
         result.name = luisa::format("{}_{}", result.name, stage);
+    }
+    if (!result.stats_file_path.empty()) {
+        auto sanitized_stage = coro_scheduler_sanitize_stage(stage);
+        auto &path = result.stats_file_path;
+        if (path.size() >= 5u) {
+            auto ext = path.substr(path.size() - 5u);
+            for (auto &c : ext) {
+                auto uc = static_cast<unsigned char>(c);
+                if (uc >= 'A' && uc <= 'Z') {
+                    c = static_cast<char>(uc - 'A' + 'a');
+                }
+            }
+            if (ext == ".json") {
+                path.insert(path.size() - 5u,
+                            luisa::format("_{}", sanitized_stage));
+                return result;
+            }
+        }
+        auto last = path.back();
+        if (last == '/' || last == '\\') {
+            path.append(luisa::format("{}.json", sanitized_stage));
+        } else {
+            path.append(luisa::format("_{}.json", sanitized_stage));
+        }
     }
     return result;
 }

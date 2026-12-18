@@ -728,6 +728,9 @@ private:
             device.create_byte_buffer(
                 _global_frame_layout.size_bytes);
         _static_shared_memory_size_bytes = shared_memory_size;
+        if (main_kernel.function()->name().empty()) {
+            main_kernel.function()->set_name("persistent_main");
+        }
         _main_shader_structure_hash =
             main_kernel.function()->function().hash();
         auto main_shader_option =
@@ -737,12 +740,17 @@ private:
             device.compile(main_kernel, main_shader_option),
             "persistent_main");
 
+        Kernel1D clear_kernel = [](BufferUInt g) noexcept {
+            g.write(dispatch_x(), 0u);
+        };
+        if (clear_kernel.function()->name().empty()) {
+            clear_kernel.function()->set_name("persistent_clear");
+        }
         _clear_shader = detail::coro_scheduler_label_shader(
-            device.compile<1>([](BufferUInt g) {
-                g.write(dispatch_x(), 0u);
-            },
-                              detail::coro_scheduler_shader_option(
-                                  _config.shader_option, "persistent_clear")),
+            device.compile(
+                clear_kernel,
+                detail::coro_scheduler_shader_option(
+                    _config.shader_option, "persistent_clear")),
             "persistent_clear");
     }
 

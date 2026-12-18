@@ -922,6 +922,191 @@ int main(int argc, char *argv[]) {
                     .native_accel_uses_traversal());
     };
 
+    "vk_native_unused_accel_owns_no_fallback_descriptors"_test = [] {
+        using namespace lc::vk;
+        using namespace lc::vk::detail;
+        using lc::shader_abi::Property;
+        using lc::shader_abi::ShaderVariableType;
+        using luisa::compute::Type;
+        using luisa::compute::Usage;
+
+        auto unused_accel = SavedArgument{};
+        unused_accel.tag = Type::Tag::ACCEL;
+        unused_accel.var_usage = Usage::NONE;
+        unused_accel.set_native_accel_roles(
+            lc::spirv::kernel_argument_role::none);
+
+        // A native shader whose only accel argument was proven unused by
+        // optimized XIR has no SPIRVAccel* property at all. Even when the
+        // caller requests the fallback-RTX shape (as the artifact codec
+        // always does), that zero-role native accel owns zero descriptors.
+        std::array<SavedArgument, 1u> only_unused_accel{unused_accel};
+        constexpr std::array minimal_properties{
+            Property{ShaderVariableType::SPIRVIndirectDispatch, 0u, 0u, 1u},
+            sampler_property()};
+        for (bool fallback_rtx : {false, true}) {
+            auto plan = plan_shader_interface(
+                {.properties = minimal_properties,
+                 .arguments = only_unused_accel,
+                 .stage_mask = DescriptorInterfaceStageMask::COMPUTE,
+                 .dialect = ShaderCodegenDialect::XIR_SPIRV,
+                 .fallback_rtx = fallback_rtx});
+            expect(static_cast<bool>(plan))
+                << shader_interface_error_name(plan.error);
+            expect(eq(plan.argument_buffer_binding_count, 0u));
+            expect(eq(plan.resource_binding_count, 0u));
+            expect(eq(plan.indirect_binding_count, 1u));
+            expect(eq(plan.local_binding_count, 1u));
+        }
+
+        // Mixed used and unused native accels count only the persisted
+        // hardware role properties of the used arguments.
+        std::array<SavedArgument, 3u> mixed_accels{};
+        mixed_accels[0u].tag = Type::Tag::ACCEL;
+        mixed_accels[0u].var_usage = Usage::READ;
+        mixed_accels[0u].set_native_accel_roles(
+            SavedArgument::native_accel_role_traversal);
+        mixed_accels[1u] = unused_accel;
+        mixed_accels[2u].tag = Type::Tag::ACCEL;
+        mixed_accels[2u].var_usage = Usage::READ;
+        mixed_accels[2u].set_native_accel_roles(
+            SavedArgument::native_accel_role_instance);
+        constexpr std::array mixed_properties{
+            Property{ShaderVariableType::SPIRVAccel, 0u, 0u, 1u},
+            Property{ShaderVariableType::SPIRVAccelInstance, 0u, 1u, 1u},
+            Property{ShaderVariableType::SPIRVIndirectDispatch, 0u, 2u, 1u},
+            sampler_property()};
+        auto mixed = plan_shader_interface(
+            {.properties = mixed_properties,
+             .arguments = mixed_accels,
+             .stage_mask = DescriptorInterfaceStageMask::COMPUTE,
+             .dialect = ShaderCodegenDialect::XIR_SPIRV,
+             .fallback_rtx = true});
+        expect(static_cast<bool>(mixed))
+            << shader_interface_error_name(mixed.error);
+        expect(eq(mixed.resource_binding_count, 2u));
+        expect(eq(mixed.local_binding_count, 3u));
+
+        // A stray hardware descriptor for a zero-role native accel is not a
+        // valid interface either.
+        constexpr std::array stray_properties{
+            Property{ShaderVariableType::SPIRVAccel, 0u, 0u, 1u},
+            Property{ShaderVariableType::SPIRVIndirectDispatch, 0u, 1u, 1u},
+            sampler_property()};
+        auto stray = plan_shader_interface(
+            {.properties = stray_properties,
+             .arguments = only_unused_accel,
+             .stage_mask = DescriptorInterfaceStageMask::COMPUTE,
+             .dialect = ShaderCodegenDialect::XIR_SPIRV,
+             .fallback_rtx = true});
+        expect(!static_cast<bool>(stray));
+
+        // Legacy HLSL fallback artifacts still declare plain storage-buffer
+        // views per accel argument (two unless write-only).
+        std::array<SavedArgument, 2u> legacy_accels{};
+        legacy_accels[0u].tag = Type::Tag::ACCEL;
+        legacy_accels[0u].var_usage = Usage::READ;
+        legacy_accels[1u].tag = Type::Tag::ACCEL;
+        legacy_accels[1u].var_usage = Usage::WRITE;
+        constexpr std::array legacy_properties{
+            Property{ShaderVariableType::StructuredBuffer, 0u, 0u, 1u},
+            Property{ShaderVariableType::StructuredBuffer, 0u, 1u, 1u},
+            Property{ShaderVariableType::RWStructuredBuffer, 0u, 2u, 1u},
+            Property{ShaderVariableType::ConstantValue, 0u, 0u, 1u},
+            Property{ShaderVariableType::ConstantValue, 0u, 0u, 1u},
+            sampler_property()};
+        auto legacy = plan_shader_interface(
+            {.properties = legacy_properties,
+             .arguments = legacy_accels,
+             .stage_mask = DescriptorInterfaceStageMask::COMPUTE,
+             .dialect = ShaderCodegenDialect::HLSL_SPIRV,
+             .fallback_rtx = true});
+        expect(static_cast<bool>(legacy))
+            << shader_interface_error_name(legacy.error);
+        expect(eq(legacy.resource_binding_count, 3u));
+        expect(eq(legacy.local_binding_count, 3u));
+    };
+
+    "vk_native_unused_accel_round_trips_through_artifact_codec"_test = [] {
+        using namespace lc::vk;
+        using namespace lc::vk::detail;
+        using lc::shader_abi::Property;
+        using lc::shader_abi::ShaderVariableType;
+        using luisa::compute::Type;
+        using luisa::compute::Usage;
+        auto spirv = assemble_shader_module(
+            ShaderArtifactSpirvStage::COMPUTE);
+
+        // Mirrors a staged wavefront continuation whose SVM buffers, read/write
+        // texture, and scalar uniforms are live while both captured accel
+        // arguments were eliminated by XIR optimization.
+        std::array<SavedArgument, 6u> arguments{};
+        arguments[0u].tag = Type::Tag::BUFFER;
+        arguments[0u].var_usage = Usage::READ_WRITE;
+        arguments[0u].struct_size = 16u;
+        arguments[0u].set_buffer_metadata_index(0u);
+        arguments[1u].tag = Type::Tag::TEXTURE;
+        arguments[1u].var_usage = Usage::READ_WRITE;
+        arguments[1u].set_buffer_metadata_index(1u);
+        for (size_t i = 2u; i < 4u; ++i) {
+            arguments[i].tag = Type::Tag::ACCEL;
+            arguments[i].var_usage = Usage::NONE;
+            arguments[i].set_native_accel_roles(
+                lc::spirv::kernel_argument_role::none);
+        }
+        arguments[4u] = uniform_int_argument();
+        arguments[5u].tag = Type::Tag::BUFFER;
+        arguments[5u].var_usage = Usage::NONE;
+        arguments[5u].struct_size = 4u;
+        arguments[5u].set_buffer_metadata_index(2u);
+
+        constexpr std::array properties{
+            Property{ShaderVariableType::StructuredBuffer, 0u, 0u, 1u},
+            Property{ShaderVariableType::RWStructuredBuffer, 0u, 1u, 1u},
+            Property{ShaderVariableType::SRVTextureHeap, 0u, 2u, 1u},
+            Property{ShaderVariableType::UAVTextureHeap, 0u, 3u, 1u},
+            Property{ShaderVariableType::StructuredBuffer, 0u, 4u, 1u},
+            Property{ShaderVariableType::SPIRVIndirectDispatch, 0u, 5u, 1u},
+            sampler_property()};
+        auto plan = plan_shader_interface(
+            {.properties = properties,
+             .arguments = arguments,
+             .stage_mask = DescriptorInterfaceStageMask::COMPUTE,
+             .dialect = ShaderCodegenDialect::XIR_SPIRV,
+             .fallback_rtx = true});
+        expect(static_cast<bool>(plan))
+            << shader_interface_error_name(plan.error);
+        expect(eq(plan.argument_buffer_binding_count, 1u));
+        expect(eq(plan.resource_binding_count, 4u));
+        expect(eq(plan.indirect_binding_count, 1u));
+        expect(eq(plan.local_binding_count, 6u));
+
+        auto shader_md5 = test_md5("codec-native-unused-accel");
+        auto type_md5 = test_md5("codec-native-unused-accel-types");
+        auto bytes = encode_compute_shader_artifact(
+            {.properties = properties,
+             .arguments = arguments,
+             .shader_md5 = shader_md5,
+             .type_md5 = type_md5,
+             .block_size = {32u, 1u, 1u},
+             .spirv = spirv,
+             .codegen_dialect = ShaderCodegenDialect::XIR_SPIRV});
+        MemoryBinaryStream stream{bytes};
+        auto decoded = decode_compute_shader_artifact(
+            stream, shader_md5, type_md5,
+            ShaderCodegenDialect::XIR_SPIRV);
+        expect(static_cast<bool>(decoded))
+            << shader_artifact_codec_error_name(decoded.error);
+        expect(eq(decoded.artifact.arguments.size(), arguments.size()));
+        expect(eq(decoded.artifact.properties.size(), properties.size()));
+        for (size_t i = 2u; i < 4u; ++i) {
+            expect(decoded.artifact.arguments[i].tag == Type::Tag::ACCEL);
+            expect(decoded.artifact.arguments[i].var_usage == Usage::NONE);
+            expect(decoded.artifact.arguments[i].has_explicit_native_accel_roles());
+            expect(eq(decoded.artifact.arguments[i].native_accel_roles(), 0u));
+        }
+    };
+
     "vk_compute_shader_artifact_expanded_argument_limit_round_trips_through_cache"_test = [] {
         using namespace lc::vk;
         using namespace lc::vk::detail;

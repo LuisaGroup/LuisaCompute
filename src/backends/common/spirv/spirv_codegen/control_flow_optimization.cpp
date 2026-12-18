@@ -228,8 +228,6 @@ struct IntegralTypeBounds {
         case xir::DerivedInstructionTag::CONDITIONAL_BRANCH:
         case xir::DerivedInstructionTag::IF:
         case xir::DerivedInstructionTag::SWITCH:
-        case xir::DerivedInstructionTag::LOOP:
-        case xir::DerivedInstructionTag::SIMPLE_LOOP:
         case xir::DerivedInstructionTag::BREAK:
         case xir::DerivedInstructionTag::CONTINUE:
         case xir::DerivedInstructionTag::GEP:
@@ -238,13 +236,13 @@ struct IntegralTypeBounds {
         case xir::DerivedInstructionTag::RESOURCE_QUERY:
         case xir::DerivedInstructionTag::RESOURCE_READ:
         case xir::DerivedInstructionTag::RESOURCE_WRITE:
-        case xir::DerivedInstructionTag::RAY_QUERY_OBJECT_READ:
-        case xir::DerivedInstructionTag::RAY_QUERY_OBJECT_WRITE:
             return true;
         default:
-            // ALLOCA, ATOMIC, THREAD_GROUP (barrier, subgroup, split barrier),
-            // CALL, OUTLINE, PRINT, CLOCK, ASSERT, RETURN, UNREACHABLE stay
-            // rejected.
+            // Nested loops (LOOP, SIMPLE_LOOP), ray-query state, ALLOCA,
+            // ATOMIC, THREAD_GROUP, CALL, OUTLINE, PRINT, CLOCK, ASSERT,
+            // RETURN, UNREACHABLE stay rejected. spirv-opt's LoopUnroller
+            // requires child loops to be unrolled first (bottom-up), which a
+            // single pre-emission Unroll hint on an outer loop cannot prove.
             return false;
     }
 }
@@ -256,6 +254,24 @@ struct IntegralTypeBounds {
     for (auto *instruction : block->instructions()) {
         if (instruction == expected_terminator) { continue; }
         if (!payload_is_duplicable(instruction)) { return false; }
+    }
+    return true;
+}
+
+// SPIRV-Tools' LoopUnroller::CanPerformUnroll documents that only the loop
+// induction Phi may live in the header until the module is in LCSAA form, but
+// its implementation does not enforce that check: fully unrolling a loop whose
+// header carries non-induction Phis fed by an internal selection merge drops
+// the loop-carried accumulator updates. Only hint Unroll when the induction
+// variable is the sole header Phi.
+[[nodiscard]] bool header_has_only_induction_phi(
+    const xir::BasicBlock *header,
+    const xir::PhiInst *induction) noexcept {
+    if (header == nullptr || induction == nullptr) { return false; }
+    for (auto *instruction : header->instructions()) {
+        if (instruction->isa<xir::PhiInst>() && instruction != induction) {
+            return false;
+        }
     }
     return true;
 }
@@ -953,6 +969,9 @@ SpirvLoopControlDecision plan_spirv_loop_control(
     if (induction->parent_block() != prepare) {
         return reject("induction Phi is not owned by the loop prepare block");
     }
+    if (!header_has_only_induction_phi(prepare, induction)) {
+        return reject("loop header carries non-induction phis");
+    }
     auto proof = prove_loop_trip_count(
         induction, bound_value, relation, update,
         [](const xir::BasicBlock *) noexcept { return true; },
@@ -1169,6 +1188,9 @@ SpirvLoopControlDecision plan_spirv_loop_control(
     }
     if (induction->parent_block() != body) {
         return reject("induction Phi is not owned by the simple loop header");
+    }
+    if (!header_has_only_induction_phi(body, induction)) {
+        return reject("simple loop header carries non-induction phis");
     }
 
     luisa::vector<const xir::BasicBlock *> body_blocks;
