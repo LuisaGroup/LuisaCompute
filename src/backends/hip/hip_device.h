@@ -40,6 +40,11 @@ private:
     luisa::unique_ptr<HIPAccelBuilder> _accel_builder{nullptr};
     mutable std::mutex _motion_mesh_builtin_mutex;
     mutable luisa::unique_ptr<HIPMotionMeshBuiltin> _motion_mesh_builtin{nullptr};
+    std::once_flag _texture_copy_once;
+    hipModule_t _texture_copy_module{};
+    hipFunction_t _texture_copy_byte4{};
+    hipFunction_t _texture_copy_block8{};
+    hipFunction_t _texture_copy_block16{};
     std::mutex _shader_module_retirement_mutex;
     luisa::vector<hipModule_t> _retired_shader_modules;
     bool _hiprt_build_completed{false};
@@ -59,6 +64,7 @@ public:
     [[nodiscard]] hiprtContext hiprt_context() const noexcept;
     [[nodiscard]] hiprtGlobalStackBuffer hiprt_global_stack_buffer() const noexcept;
     [[nodiscard]] HIPMotionMeshBuiltin &motion_mesh_builtin() const noexcept;
+    [[nodiscard]] hipFunction_t texture_copy_kernel(uint32_t unit_bytes) noexcept;
     void retire_shader_module(hipModule_t module) noexcept;
     void notify_hiprt_build_completed() noexcept;
     [[nodiscard]] hipUUID_t device_uuid() const noexcept;

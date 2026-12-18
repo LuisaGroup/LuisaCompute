@@ -23,6 +23,7 @@ public:
         bool wave_operation_supported : 1;
         // Enhanced barriers support (D3D12_OPTIONS12)
         bool enhanced_barriers_supported : 1;
+        bool unrestricted_texture_copy : 1;
         // Mesh shader support (D3D12_OPTIONS7)
         bool mesh_shader_supported : 1;
         // Work graph support (D3D12_OPTIONS21)
@@ -64,6 +65,10 @@ public:
 
     /// Default constructor - all features marked as unsupported
     FeatureCheck() = default;
+
+    [[nodiscard]] bool unrestricted_texture_copy() const noexcept {
+        return _flags.unrestricted_texture_copy;
+    }
 
     /// Check if bindless binding is supported (Resource Binding Tier 3)
     [[nodiscard]] bool bindless_binding_supported() const noexcept {

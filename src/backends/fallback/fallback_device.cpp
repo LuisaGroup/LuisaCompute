@@ -35,37 +35,9 @@
 // extensions
 #include "fallback_tex_compress.h"
 #include "../common/embree_accel_archive.h"
-#include <luisa/backends/ext/pinned_memory_ext.hpp>
+#include "../common/host_pinned_memory.h"
 
 namespace luisa::compute::fallback {
-
-namespace {
-
-class FallbackPinnedMemoryExt final : public PinnedMemoryExt {
-private:
-    FallbackDevice *_device;
-
-public:
-    explicit FallbackPinnedMemoryExt(FallbackDevice *device) noexcept
-        : _device{device} {}
-    [[nodiscard]] DeviceInterface *device() const noexcept override { return _device; }
-
-protected:
-    [[nodiscard]] BufferCreationInfo _pin_host_memory(
-        const Type *elem_type, size_t elem_count,
-        void *host_ptr, const PinnedMemoryOption &) noexcept override {
-        // Every fallback buffer already aliases CPU-accessible memory, so no
-        // additional registration or mapping is required.
-        return _device->create_buffer(elem_type, elem_count, host_ptr);
-    }
-    [[nodiscard]] BufferCreationInfo _allocate_pinned_memory(
-        const Type *elem_type, size_t elem_count,
-        const PinnedMemoryOption &) noexcept override {
-        return _device->create_buffer(elem_type, elem_count, nullptr);
-    }
-};
-
-}// namespace
 
 FallbackDevice::FallbackDevice(Context &&ctx, const DeviceConfig *config) noexcept
     : DeviceInterface{std::move(ctx)} {
@@ -389,7 +361,9 @@ ResourceCreationInfo FallbackDevice::create_accel(const AccelOption &option) noe
 string FallbackDevice::query(luisa::string_view property) noexcept {
     using Execution = luisa::compute::DeviceExecutionInfo;
     if (property == Execution::query_name) {
-        return Execution{.model = Execution::Model::SCALAR_CPU}.encode();
+        return Execution{.model = Execution::Model::SCALAR_CPU,
+                         .batch_copy_cmd = true,
+                         .stream_signal_event_cmd = true}.encode();
     }
     return DeviceInterface::query(property);
 }
@@ -398,7 +372,7 @@ DeviceExtension *FallbackDevice::extension(luisa::string_view name) noexcept {
     if (name == PinnedMemoryExt::name) {
         std::scoped_lock lock{_ext_mutex};
         if (_pinned_memory_ext == nullptr) {
-            _pinned_memory_ext = luisa::make_unique<FallbackPinnedMemoryExt>(this);
+            _pinned_memory_ext = luisa::make_unique<HostPinnedMemoryExt>(this);
         }
         return _pinned_memory_ext.get();
     }

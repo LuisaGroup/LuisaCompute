@@ -23,6 +23,7 @@
 #include "hip_command_encoder.h"
 #include "hip_stream.h"
 #include "../common/host_transfer_range.h"
+#include "../common/texture_transfer.h"
 
 namespace luisa::compute::hip {
 
@@ -486,6 +487,7 @@ void HIPStream::dispatch(CommandList &&command_list) noexcept {
     HIPCommandEncoder encoder{this};
     {
         auto commands = command_list.steal_commands();
+        auto signals = transfer::take_signals(commands);
         auto callbacks = command_list.steal_callbacks();
         std::scoped_lock lock{_dispatch_mutex};
 
@@ -570,6 +572,14 @@ void HIPStream::dispatch(CommandList &&command_list) noexcept {
         }
 
         encoder.commit(std::move(callbacks));
+        // Already holding _dispatch_mutex. Match signal()'s deferred readback
+        // ordering without recursively acquiring the lock.
+        if (!signals.empty() && !_deferred_downloads.empty()) {
+            flush_deferred_downloads_inline_locked(take_deferred_downloads_locked());
+        }
+        for (auto [handle, value] : signals) {
+            reinterpret_cast<HIPEvent *>(handle)->signal(_stream, value);
+        }
     }
 }
 

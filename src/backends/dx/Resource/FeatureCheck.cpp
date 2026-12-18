@@ -11,6 +11,13 @@ void FeatureCheck::check(Device const *device) {
 
     auto d3d_device = device->device.Get();
 
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS13 caps{};
+        _flags.unrestricted_texture_copy =
+            SUCCEEDED(d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &caps, sizeof(caps))) &&
+            caps.UnrestrictedBufferTextureCopyPitchSupported;
+    }
+
     // Check Resource Binding Tier for bindless support (Tier 3 required for full bindless)
     {
         D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};

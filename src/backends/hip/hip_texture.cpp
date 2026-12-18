@@ -2,6 +2,7 @@
 // Created by mike on 1/10/26.
 //
 
+#include <atomic>
 #include "hip_check.h"
 #include "hip_texture.h"
 #include <luisa/core/stl/memory.h>
@@ -26,6 +27,25 @@ hipArray_t HIPTexture::level(uint32_t i) const noexcept {
                  i, _levels);
     return _mip_arrays[i];
 }
+
+hipSurfaceObject_t HIPTexture::upload_surface(uint32_t level) noexcept {
+    LUISA_ASSERT(level < _levels, "Invalid upload mip level {}.", level);
+    if (!is_block_compressed(format())) { return _mip_surfaces[level]; }
+    // BC textures store unsigned integer blocks. Keep their sampling
+    // descriptors separate and only create a raw surface on first use.
+    std::atomic_ref slot{_mip_surfaces[level]};
+    if (auto surface = slot.load(std::memory_order_acquire)) { return surface; }
+    hipResourceDesc desc{};
+    desc.resType = hipResourceTypeArray;
+    desc.res.array.array = _mip_arrays[level];
+    hipSurfaceObject_t surface{};
+    if (hipCreateSurfaceObject(&surface, &desc) != hipSuccess) { return {}; }
+    hipSurfaceObject_t expected{};
+    if (slot.compare_exchange_strong(expected, surface, std::memory_order_acq_rel)) { return surface; }
+    LUISA_CHECK_HIP(hipDestroySurfaceObject(surface));
+    return expected;
+}
+
 
 HIPSurface HIPTexture::surface(uint32_t level) const noexcept {
     LUISA_ASSERT(level < _levels,
@@ -59,12 +79,14 @@ HIPSurface HIPTexture::binding(uint32_t level) const noexcept {
                  "HIP direct texture descriptor address 0x{:016x} is not {}-byte aligned.",
                  descriptor, 1u << direct_descriptor_mip_tag_bits);
     descriptor |= static_cast<uint64_t>(level);
-    auto surface_handle = _mip_surfaces[level];
+    hipSurfaceObject_t surface_handle{};
     if (is_bc) {
         surface_handle = reinterpret_cast<hipSurfaceObject_t>(
             reinterpret_cast<std::byte *>(_direct_descriptor) +
             offsetof(HIPDirectTextureDescriptor, images) +
             static_cast<size_t>(level) * sizeof(HIPImageDescriptor));
+    } else {
+        surface_handle = _mip_surfaces[level];
     }
     return HIPSurface{surface_handle, descriptor};
 }

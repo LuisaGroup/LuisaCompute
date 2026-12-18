@@ -112,45 +112,9 @@ class DStorageFileControl;
     return (tight + 255u) & ~size_t{255u};
 }
 
-/// Block size of `storage` in texels: `{1, 1}` for uncompressed formats,
-/// `{4, 4}` for BC1..BC7 and ASTC_4x4, and the block dimensions for the
-/// remaining ASTC formats.
-///
-/// NOTE: this must be an explicit `switch`.  `PixelStorage` is *not* ordered by
-/// block size -- `BYTE4_SRGB` sits numerically between `BC7_SRGB` and
-/// `ASTC_4x4` -- so a numeric range check would misclassify it (and everything
-/// after it) as a BC/ASTC format.
+/// Compatibility spelling for direct-storage clients.
 [[nodiscard]] constexpr uint2 dstorage_texture_block_size(PixelStorage storage) noexcept {
-    switch (storage) {
-        case PixelStorage::BC1:
-        case PixelStorage::BC2:
-        case PixelStorage::BC3:
-        case PixelStorage::BC4:
-        case PixelStorage::BC5:
-        case PixelStorage::BC6:
-        case PixelStorage::BC7:
-        case PixelStorage::BC7_SRGB:
-        case PixelStorage::ASTC_4x4:
-        case PixelStorage::ASTC_4x4_SRGB:
-            return uint2{4u, 4u};
-        case PixelStorage::ASTC_5x5:
-        case PixelStorage::ASTC_5x5_SRGB:
-            return uint2{5u, 5u};
-        case PixelStorage::ASTC_6x6:
-        case PixelStorage::ASTC_6x6_SRGB:
-            return uint2{6u, 6u};
-        case PixelStorage::ASTC_8x8:
-        case PixelStorage::ASTC_8x8_SRGB:
-            return uint2{8u, 8u};
-        case PixelStorage::ASTC_10x10:
-        case PixelStorage::ASTC_10x10_SRGB:
-            return uint2{10u, 10u};
-        case PixelStorage::ASTC_12x12:
-        case PixelStorage::ASTC_12x12_SRGB:
-            return uint2{12u, 12u};
-        default:
-            return uint2{1u, 1u};
-    }
+    return pixel_storage_block_size(storage);
 }
 
 /// Number of *source* rows a direct-storage texture source needs for a region

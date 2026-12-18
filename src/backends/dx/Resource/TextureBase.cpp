@@ -262,6 +262,7 @@ PixelFormat TextureBase::ToPixelFormat(GFXFormat format) {
         case GFXFormat_R8G8B8A8_SInt: return PixelFormat::RGBA8SInt;
         case GFXFormat_R8G8B8A8_UInt: return PixelFormat::RGBA8UInt;
         case GFXFormat_R8G8B8A8_UNorm: return PixelFormat::RGBA8UNorm;
+        case GFXFormat_R8G8B8A8_UNorm_SRGB: return PixelFormat::RGBA8SRGB;
         case GFXFormat_R16_SInt: return PixelFormat::R16SInt;
         case GFXFormat_R16_UInt: return PixelFormat::R16UInt;
         case GFXFormat_R16_UNorm: return PixelFormat::R16UNorm;
@@ -285,6 +286,7 @@ PixelFormat TextureBase::ToPixelFormat(GFXFormat format) {
         case GFXFormat_R32G32B32A32_Float: return PixelFormat::RGBA32F;
         case GFXFormat_BC6H_UF16: return PixelFormat::BC6HUF16;
         case GFXFormat_BC7_UNorm: return PixelFormat::BC7UNorm;
+        case GFXFormat_BC7_UNorm_SRGB: return PixelFormat::BC7SRGB;
         case GFXFormat_BC5_UNorm: return PixelFormat::BC5UNorm;
         case GFXFormat_BC4_UNorm: return PixelFormat::BC4UNorm;
         case GFXFormat_BC1_UNorm: return PixelFormat::BC1UNorm;

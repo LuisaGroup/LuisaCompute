@@ -4573,7 +4573,8 @@ luisa::string Device::query(luisa::string_view property) noexcept {
                          .instance_update_stride = use_fallback_rtx() ? 0u : 64u,
                          .driver_pipeline_optimization = true,
                          .timeline_active = _gpu_timeline != nullptr,
-                         .batch_copy_cmd = true}.encode();
+                         .batch_copy_cmd = true,
+                         .stream_signal_event_cmd = true}.encode();
     }
     if (property == luisa::compute::DeviceMemoryInfo::query_name) {
         luisa::compute::DeviceMemoryInfo info;

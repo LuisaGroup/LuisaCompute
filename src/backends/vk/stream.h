@@ -606,6 +606,8 @@ private:
     void _wait_host_retired_fence(uint64_t target) noexcept;
     [[nodiscard]] uint64_t _dispatch_chunk(
         vstd::span<const luisa::unique_ptr<Command>> cmds,
+        bool has_gpu_cmds,
+        vstd::span<const EventSignalEntry> extra_signals,
         luisa::vector<luisa::move_only_function<void()>> &&callbacks,
         vstd::span<const SwapchainPresent> presents,
         bool inqueue_limit);

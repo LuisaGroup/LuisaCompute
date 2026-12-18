@@ -162,14 +162,54 @@ enum struct PixelFormat : uint32_t {
 constexpr auto pixel_storage_count = to_underlying(PixelStorage::ASTC_12x12_SRGB) + 1u;
 constexpr auto pixel_format_count = to_underlying(PixelFormat::ASTC_12x12_SRGB) + 1u;
 
+/// Block size of `storage` in texels: `{1, 1}` for uncompressed formats,
+/// `{4, 4}` for BC1..BC7 and ASTC_4x4, and the block dimensions for the
+/// remaining ASTC formats.
+///
+/// NOTE: this must be an explicit `switch`.  `PixelStorage` is *not* ordered by
+/// block size -- `BYTE4_SRGB` sits numerically between `BC7_SRGB` and
+/// `ASTC_4x4` -- so a numeric range check would misclassify it (and everything
+/// after it) as a BC/ASTC format.
+[[nodiscard]] constexpr uint2 pixel_storage_block_size(PixelStorage storage) noexcept {
+    switch (storage) {
+        case PixelStorage::BC1:
+        case PixelStorage::BC2:
+        case PixelStorage::BC3:
+        case PixelStorage::BC4:
+        case PixelStorage::BC5:
+        case PixelStorage::BC6:
+        case PixelStorage::BC7:
+        case PixelStorage::BC7_SRGB:
+        case PixelStorage::ASTC_4x4:
+        case PixelStorage::ASTC_4x4_SRGB:
+            return uint2{4u, 4u};
+        case PixelStorage::ASTC_5x5:
+        case PixelStorage::ASTC_5x5_SRGB:
+            return uint2{5u, 5u};
+        case PixelStorage::ASTC_6x6:
+        case PixelStorage::ASTC_6x6_SRGB:
+            return uint2{6u, 6u};
+        case PixelStorage::ASTC_8x8:
+        case PixelStorage::ASTC_8x8_SRGB:
+            return uint2{8u, 8u};
+        case PixelStorage::ASTC_10x10:
+        case PixelStorage::ASTC_10x10_SRGB:
+            return uint2{10u, 10u};
+        case PixelStorage::ASTC_12x12:
+        case PixelStorage::ASTC_12x12_SRGB:
+            return uint2{12u, 12u};
+        default:
+            return uint2{1u, 1u};
+    }
+}
+
 [[nodiscard]] constexpr auto is_block_compressed(PixelStorage s) noexcept {
-    return luisa::to_underlying(s) >= luisa::to_underlying(PixelStorage::BC1) &&
-           luisa::to_underlying(s) <= luisa::to_underlying(PixelStorage::ASTC_12x12_SRGB);
+    return pixel_storage_block_size(s).x != 1u;
 }
 
 [[nodiscard]] constexpr auto is_block_compressed(PixelFormat f) noexcept {
-    return luisa::to_underlying(f) >= luisa::to_underlying(PixelFormat::BC1UNorm) &&
-           luisa::to_underlying(f) <= luisa::to_underlying(PixelFormat::ASTC_12x12_SRGB);
+    return (f >= PixelFormat::BC1UNorm && f <= PixelFormat::BC7SRGB) ||
+           (f >= PixelFormat::ASTC_4x4 && f <= PixelFormat::ASTC_12x12_SRGB);
 }
 
 [[nodiscard]] constexpr auto pixel_format_to_storage(PixelFormat format) noexcept {
@@ -398,10 +438,6 @@ checked_pixel_storage_size(PixelStorage storage, uint3 size) noexcept {
     };
 
     size_t unit_size = 0u;
-    auto block_compressed = false;
-    // ASTC block dimensions differ per format; BC is always 4x4.
-    auto block_width = 4u;
-    auto block_height = 4u;
     switch (storage) {
         case PixelStorage::BYTE1:
             unit_size = sizeof(std::byte);
@@ -450,7 +486,6 @@ checked_pixel_storage_size(PixelStorage storage, uint3 size) noexcept {
         case PixelStorage::BC1:
         case PixelStorage::BC4:
             unit_size = 8u;
-            block_compressed = true;
             break;
         case PixelStorage::BC2:
         case PixelStorage::BC3:
@@ -458,50 +493,19 @@ checked_pixel_storage_size(PixelStorage storage, uint3 size) noexcept {
         case PixelStorage::BC6:
         case PixelStorage::BC7:
         case PixelStorage::BC7_SRGB:
-            unit_size = 16u;
-            block_compressed = true;
-            break;
         case PixelStorage::ASTC_4x4:
         case PixelStorage::ASTC_4x4_SRGB:
-            unit_size = 16u;
-            block_compressed = true;
-            block_width = 4u;
-            block_height = 4u;
-            break;
         case PixelStorage::ASTC_5x5:
         case PixelStorage::ASTC_5x5_SRGB:
-            unit_size = 16u;
-            block_compressed = true;
-            block_width = 5u;
-            block_height = 5u;
-            break;
         case PixelStorage::ASTC_6x6:
         case PixelStorage::ASTC_6x6_SRGB:
-            unit_size = 16u;
-            block_compressed = true;
-            block_width = 6u;
-            block_height = 6u;
-            break;
         case PixelStorage::ASTC_8x8:
         case PixelStorage::ASTC_8x8_SRGB:
-            unit_size = 16u;
-            block_compressed = true;
-            block_width = 8u;
-            block_height = 8u;
-            break;
         case PixelStorage::ASTC_10x10:
         case PixelStorage::ASTC_10x10_SRGB:
-            unit_size = 16u;
-            block_compressed = true;
-            block_width = 10u;
-            block_height = 10u;
-            break;
         case PixelStorage::ASTC_12x12:
         case PixelStorage::ASTC_12x12_SRGB:
             unit_size = 16u;
-            block_compressed = true;
-            block_width = 12u;
-            block_height = 12u;
             break;
         default:
             return {PixelStorageSizeStatus::INVALID_STORAGE, 0u};
@@ -510,12 +514,13 @@ checked_pixel_storage_size(PixelStorage storage, uint3 size) noexcept {
     auto width = static_cast<size_t>(size.x);
     auto height = static_cast<size_t>(size.y);
     auto depth = static_cast<size_t>(size.z);
-    if (block_compressed) {
+    const auto block = pixel_storage_block_size(storage);
+    if (block.x != 1u) {
         // Avoid `(extent + 3) / 4`: the addition itself wraps for UINT32_MAX.
-        width = width / block_width +
-                static_cast<size_t>(width % block_width != 0u);
-        height = height / block_height +
-                 static_cast<size_t>(height % block_height != 0u);
+        width = width / block.x +
+                static_cast<size_t>(width % block.x != 0u);
+        height = height / block.y +
+                 static_cast<size_t>(height % block.y != 0u);
         depth = std::max<size_t>(depth, 1u);
     }
     size_t element_count = 0u;

@@ -3004,8 +3004,37 @@ void Stream::dispatch(
             }
         }
     };
+    // A host download immediately reused for an upload can split this
+    // list. A list-end signal belongs to the last submission regardless
+    // of the position of its marker. Scan each command just once here.
+    luisa::fixed_vector<EventSignalEntry, 4> list_signals;
+    auto submit = [&](vstd::span<const luisa::unique_ptr<Command>> chunk, bool is_last) {
+        bool has_gpu_cmds = false;
+        for (auto const &c : chunk) {
+            if (c->tag() == Command::Tag::ECustomCommand) {
+                auto *custom_cmd = static_cast<CustomCommand const *>(c.get());
+                if (custom_cmd->custom_cmd_uuid() ==
+                    luisa::to_underlying(CustomCommandUUID::STREAM_SIGNAL_EVENT)) {
+                    auto *sc = static_cast<StreamSignalEventCommand const *>(custom_cmd);
+                    if (sc->event_handle() != 0ull) {
+                        list_signals.emplace_back(EventSignalEntry{
+                            reinterpret_cast<Event *>(sc->event_handle()),
+                            sc->fence_value()});
+                    }
+                    continue;
+                }
+            }
+            has_gpu_cmds = true;
+        }
+        return _dispatch_chunk(
+            chunk, has_gpu_cmds,
+            {list_signals.data(), is_last ? list_signals.size() : 0u},
+            is_last ? std::move(callbacks) : Callbacks{},
+            is_last ? presents : vstd::span<const SwapchainPresent>{},
+            inqueue_limit);
+    };
     if (cmds.empty()) {
-        static_cast<void>(_dispatch_chunk(cmds, std::move(callbacks), presents, inqueue_limit));
+        static_cast<void>(submit(cmds, true));
         return;
     }
     size_t cursor = 0u;
@@ -3013,13 +3042,8 @@ void Stream::dispatch(
         auto const next = find_next_host_transfer_split(
             luisa::span{cmds.data(), cmds.size()}, cursor);
         auto chunk = cmds.subspan(cursor, next - cursor);
-        bool const is_last = (next == cmds.size());
         wait_if_upload_overlaps(chunk);
-        auto submitted = _dispatch_chunk(
-            chunk,
-            is_last ? std::move(callbacks) : Callbacks{},
-            is_last ? presents : vstd::span<const SwapchainPresent>{},
-            inqueue_limit);
+        auto submitted = submit(chunk, next == cmds.size());
         record_downloads(chunk, submitted);
         cursor = next;
     }
@@ -3027,30 +3051,14 @@ void Stream::dispatch(
 
 uint64_t Stream::_dispatch_chunk(
     vstd::span<const luisa::unique_ptr<Command>> cmds,
+    bool has_gpu_cmds,
+    vstd::span<const EventSignalEntry> extra_signals,
     luisa::vector<luisa::move_only_function<void()>> &&callbacks,
     vstd::span<const SwapchainPresent> presents,
     bool inqueue_limit) {
     PresentCommand present_cmd;
     luisa::fixed_vector<VkSwapchainKHR, 1> vk_swapchains;
     _temp_desc.clear();
-    luisa::fixed_vector<EventSignalEntry, 4> extra_signals;
-    bool has_gpu_cmds = false;
-    for (auto const &c : cmds) {
-        if (c->tag() == Command::Tag::ECustomCommand) {
-            auto *custom_cmd = static_cast<CustomCommand const *>(c.get());
-            if (custom_cmd->custom_cmd_uuid() ==
-                luisa::to_underlying(CustomCommandUUID::STREAM_SIGNAL_EVENT)) {
-                auto *sc = static_cast<StreamSignalEventCommand const *>(custom_cmd);
-                if (sc->event_handle() != 0ull) {
-                    extra_signals.emplace_back(EventSignalEntry{
-                        reinterpret_cast<Event *>(sc->event_handle()),
-                        sc->fence_value()});
-                }
-                continue;
-            }
-        }
-        has_gpu_cmds = true;
-    }
     if (!has_gpu_cmds && extra_signals.empty() && callbacks.empty() && presents.empty()) {
         return 0u;
     }
