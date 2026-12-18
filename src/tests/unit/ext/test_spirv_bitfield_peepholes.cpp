@@ -15,6 +15,7 @@
 // Every compiled module is validated with SPIRV-Tools.
 #include "ut/ut.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -821,5 +822,103 @@ int main(int argc, char *argv[]) {
         expect(eq(count_vector_shift_left(facts, 4u), size_t{1u}))
             << "the vector `<< 16` must survive its folded mask:\n"
             << disassemble(words);
+    };
+
+    "spirv_dynamic_shift_survives_an_outer_signed_decode_fold"_test = [] {
+        for (auto opt_level : {0u, 2u}) {
+            Module module;
+            auto *uint_type = Type::of<uint32_t>();
+            auto *int_type = Type::of<int32_t>();
+            auto *kernel = module.create_kernel();
+            auto *packed = kernel->create_resource_argument(Type::buffer(uint_type));
+            auto *output = kernel->create_resource_argument(Type::buffer(int_type));
+            auto *body = kernel->create_body_block();
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            auto read = [&](uint32_t index) noexcept {
+                return builder.call(
+                    uint_type, ResourceReadOp::BUFFER_READ,
+                    {packed, make_constant(module, index)});
+            };
+            auto binary = [&](const Type *type, ArithmeticOp op,
+                              Value *lhs, Value *rhs) noexcept {
+                std::array<Value *, 2u> operands{lhs, rhs};
+                return builder.call(
+                    type, op, luisa::span<Value *const>{operands.data(), operands.size()});
+            };
+
+            // The inner unsigned fold accepts this provably bounded dynamic
+            // offset. The older signed fold consumes the mask/xor/cast chain,
+            // but (unlike a constant shift) retains the shifted value as its
+            // base. Suppressing both layers therefore used to request the
+            // shift after its emission had been skipped.
+            auto *offset = binary(uint_type, ArithmeticOp::BINARY_BIT_AND,
+                                  read(1u), make_constant(module, 7u));
+            auto *shift = binary(uint_type, ArithmeticOp::BINARY_SHIFT_RIGHT,
+                                 read(0u), offset);
+            auto *masked = binary(uint_type, ArithmeticOp::BINARY_BIT_AND,
+                                  shift, make_constant(module, 0xFFu));
+            auto *xored = binary(uint_type, ArithmeticOp::BINARY_BIT_XOR,
+                                 masked, make_constant(module, 0x80u));
+            auto *decoded = binary(
+                int_type, ArithmeticOp::BINARY_SUB,
+                builder.static_cast_(int_type, xored),
+                make_constant(module, int32_t{128}));
+            builder.call(ResourceWriteOp::BUFFER_WRITE,
+                         {output, make_constant(module, 0u), decoded});
+            builder.return_void();
+
+            expect(xir_verify_module(&module).succeeded());
+            auto dialect = lc::spirv::validate_spirv_xir_codegen_dialect(&module);
+            expect(dialect.succeeded())
+                << (dialect.diagnostics.empty() ?
+                        "SPIR-V handoff dialect validation failed" :
+                        dialect.diagnostics.front().message.c_str());
+            Kernel1D ast_kernel = [](BufferUInt, BufferInt) noexcept {};
+            kernel->set_block_size(ast_kernel.function()->function().block_size());
+            auto level = std::to_string(opt_level);
+            ScopedEnvironmentVariable optimization_level{"LUISA_SPIRV_OPT_LEVEL", level.c_str()};
+            ScopedEnvironmentVariable pass_override{"LUISA_SPIRV_OPT_PASSES", nullptr};
+            auto compiled = lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+                ast_kernel.function()->function(), &module,
+                ShaderOption{.enable_cache = false},
+                lc::spirv::SpirvTargetFeatures{});
+            auto words = compiled.spv_bin;
+            expect(validates(words));
+            if (opt_level != 0u) { continue; }
+
+            auto facts = inspect(words);
+            expect(eq(facts.extracts.size(), size_t{1u}))
+                << "the outer signed decode must remain folded:\n"
+                << disassemble(words);
+            expect(eq(count_opcode(facts, spv::Op::OpBitwiseXor), size_t{0u}))
+                << "the signed decode XOR must remain folded:\n"
+                << disassemble(words);
+            expect(eq(count_opcode(facts, spv::Op::OpISub), size_t{0u}))
+                << "the signed decode subtraction must remain folded:\n"
+                << disassemble(words);
+            expect(eq(facts.bitwise_and_count, size_t{1u}))
+                << "only the dynamic-offset bound mask may survive:\n"
+                << disassemble(words);
+            if (facts.extracts.size() != 1u) { continue; }
+            const auto &extract = facts.extracts.front();
+            expect(eq(extract.offset, 0u));
+            expect(eq(extract.count, 8u));
+            auto base = facts.bitcast_operand.find(extract.base_id);
+            expect(base != facts.bitcast_operand.end())
+                << "the signed extract must bitcast its unsigned shift base:\n"
+                << disassemble(words);
+            if (base == facts.bitcast_operand.end()) { continue; }
+            auto defining_shift = std::find_if(
+                facts.binaries.begin(), facts.binaries.end(),
+                [&](const BinaryRecord &record) {
+                    return record.opcode == spv::Op::OpShiftRightLogical &&
+                           record.result_id == base->second;
+                });
+            expect(defining_shift != facts.binaries.end())
+                << "the signed extract base must be an emitted dynamic shift, "
+                   "not a skipped XIR value:\n"
+                << disassemble(words);
+        }
     };
 }

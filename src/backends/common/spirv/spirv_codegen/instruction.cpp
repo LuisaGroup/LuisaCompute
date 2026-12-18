@@ -630,6 +630,9 @@ struct FastMathFmaPlan {
               .count = count, .shift = shift};
   }
 
+  [[nodiscard]] bool is_folded_bitfield_peephole_node(
+      const xir::Instruction *inst) noexcept;
+
   // True when a left/right shift node is the single source of a consumer
   // that folds into `OpBitFieldSExtract`/`OpBitFieldUExtract`; the shift has
   // no reader left and does not need to be emitted.
@@ -640,6 +643,11 @@ struct FastMathFmaPlan {
       auto *user = single_instruction_user(inst);
       if (user == nullptr || !user->isa<xir::ArithmeticInst>()) { return false; }
       auto *consumer = static_cast<const xir::ArithmeticInst *>(user);
+      // The older signed-decode and redundant-mask folds may suppress the
+      // consumer as well. Their replacement can still use this shift as its
+      // base (notably a dynamic shift feeding a signed field decode), so only
+      // defer the shift when its direct consumer will actually be emitted.
+      if (is_folded_bitfield_peephole_node(consumer)) { return false; }
       if (arith->op() == xir::ArithmeticOp::BINARY_SHIFT_LEFT) {
           auto plan = plan_signed_shift_extract(consumer);
           return plan && plan.shift_left == inst;

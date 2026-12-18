@@ -115,6 +115,71 @@ def parse_spirv_disassembly(text: str) -> Dict[str, Any]:
     }
 
 
+def parse_amd_isa_text(text: str) -> Dict[str, Any]:
+    """Parse RGA/RGP AMD ISA text (RDNA/GCN) into opcode and register facts.
+
+    RGA emits ``<tab>v_add_lshl_u32 v0, ... // 000000000024: D6470000`` with no
+    ``/*addr*/`` prefix, so the NVIDIA SASS parser sees nothing.  Encodings
+    follow ``//``, labels end with ``:`` and operands are comma separated.
+    """
+    histogram: Counter = Counter()
+    instructions = 0
+    branches = 0
+    spills = 0
+    max_vgpr: Optional[int] = None
+    max_sgpr: Optional[int] = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(";"):
+            continue
+        # Drop the ``// <address>: <encoding>`` column and trailing comments.
+        line = line.split("//", 1)[0].strip()
+        if not line or line.endswith(":") or line.startswith(("AMD Kernel Code",
+                                                             "Disassembly for")):
+            continue
+        tokens = line.split()
+        if not tokens:
+            continue
+        opcode = tokens[0].strip().upper()
+        # Skip directives (e.g. ``@kernel``, ``s_code_end`` padding is real ISA).
+        if not opcode or opcode.startswith("@") or opcode.startswith("."):
+            continue
+        if not re.match(r"^[VS]?[A-Z][A-Z0-9_]*$", opcode) and \
+                not opcode.startswith(("V_", "S_", "DS_", "BUFFER_", "IMAGE_",
+                                       "FLAT_", "GLOBAL_", "SCRATCH_", "EXP",
+                                       "SMEM", "LDS", "MUBUF", "MTBUF")):
+            continue
+        if opcode == "S_CODE_END":
+            # Kernel-body padding emitted to align the code object; it is not
+            # executed work and would swamp the histogram.
+            continue
+        instructions += 1
+        histogram[opcode] += 1
+        if opcode.startswith(("S_BRANCH", "S_CBRANCH", "S_SETPC",
+                              "S_SWAPPC", "S_CALL", "S_RETURN")):
+            branches += 1
+        lowered = opcode.lower()
+        if "scratch_" in lowered or "spill" in lowered:
+            spills += 1
+        # Operand register pressure: s[4:5] / v0 / v[16:19] / s[0] ranges.
+        for match in re.finditer(r"\b([sv])\[?(\d+)(?::(\d+))?\]?", line):
+            kind, lo, hi = match.group(1), int(match.group(2)), match.group(3)
+            top = int(hi) if hi is not None else lo
+            if kind == "v":
+                max_vgpr = top if max_vgpr is None else max(max_vgpr, top)
+            else:
+                max_sgpr = top if max_sgpr is None else max(max_sgpr, top)
+    return {
+        "instructions": instructions,
+        "opcode_histogram": dict(histogram.most_common()),
+        "branches": branches,
+        "spills": spills,
+        "registers_per_thread": None,
+        "vgpr_count": (max_vgpr + 1) if max_vgpr is not None else None,
+        "sgpr_count": (max_sgpr + 1) if max_sgpr is not None else None,
+    }
+
+
 def parse_dxil_disassembly(text: str) -> Dict[str, Any]:
     """Parse DXIL/LLVM disassembly text into an opcode histogram."""
     histogram: Counter = Counter()
@@ -490,16 +555,100 @@ def _dump_dx(
     return _emit_report(report, output_json, run_dir, kernel)
 
 
+_RGA_ISA_SUFFIXES = (".isa", ".amdisa", ".txt", ".sass", ".asm")
+
+
+def _looks_like_amd_isa(text: str) -> bool:
+    return "Disassembly for" in text or "@kernel" in text or \
+        "AMD Kernel Code for" in text
+
+
+def _rga_isa_outputs(out_dir: Path) -> List[Path]:
+    """RGA output files next to the ``--isa`` stem.
+
+    RGA appends ``<asic>_<isa-name>_<stage>`` and picks the extension by source
+    kind: ``.isa`` for dx12, ``.amdisa`` for vk-spv-offline, ``.txt`` when
+    ``--isa`` already carries ``.txt``.  Extension matching is therefore only a
+    fast path; files are accepted when their content looks like AMD ISA so a
+    new suffix in a later release cannot hide real output.
+    """
+    found: List[Path] = []
+    for path in sorted(out_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() in _RGA_ISA_SUFFIXES:
+            found.append(path)
+            continue
+        try:
+            head = path.read_text(encoding="utf-8", errors="replace")[:4096]
+        except OSError:
+            continue
+        if _looks_like_amd_isa(head):
+            found.append(path)
+    return found
+
+
+def _rga_commands(
+    rga: Path, source: Path, artifact_format: str, target: str,
+    isa_stem: Path, entry: str,
+) -> List[List[str]]:
+    """Candidate RGA command lines, newest CLI first.
+
+    RGA 2.15 (RDTS 2026-10-02) replaced the old ``--offline/--api/--profile/
+    --source/--output`` switches with ``-s <source-kind> -c <asic> --<stage>
+    <file> --isa <out>``.  Both documented offline source kinds are tried, and
+    the legacy syntax is kept as a last resort for older installs.
+    """
+    src = str(source.resolve())
+    isa = str(isa_stem)
+    fmt = (artifact_format or "").lower()
+    if fmt == "spv":
+        # RGA 2.15 rejects a positional SPIR-V file ("no valid input file
+        # provided for any pipeline stage"); the stage switch is required.
+        return [
+            [str(rga), "-s", "vk-spv-offline", "-c", target, "--comp", src,
+             "--isa", isa],
+            [str(rga), "-s", "vk-offline", "-c", target, "--comp", src,
+             "--isa", isa],
+        ]
+    if fmt == "dxil":
+        return [
+            [str(rga), "-s", "dx12", "-c", target, "--cs", src,
+             "--cs-model", "cs_6_0", "--cs-entry", entry, "--isa", isa],
+        ]
+    # HLSL/GLSL compute source: DX12 needs an explicit entry + shader model,
+    # Vulkan offline accepts GLSL directly.
+    if fmt in ("hlsl", "dxil-src", "hlsl-src"):
+        cmds = [
+            [str(rga), "-s", "dx12", "-c", target, "--cs", src,
+             "--cs-model", "cs_6_0", "--cs-entry", entry, "--isa", isa],
+        ]
+        if source.suffix.lower() in (".glsl", ".comp"):
+            cmds.append([str(rga), "-s", "vk-offline", "-c", target,
+                         "--comp", src, "--isa", isa])
+        return cmds
+    return [
+        [str(rga), "-s", "vk-offline", "-c", target, "--comp", src,
+         "--isa", isa],
+        [str(rga), "-s", "dx12", "-c", target, "--cs", src,
+         "--cs-model", "cs_6_0", "--cs-entry", entry, "--isa", isa],
+        [str(rga), "--offline", "--api", "auto", "--profile", target,
+         "--source", src, "--output", str(isa_stem) + "-legacy"],
+    ]
+
+
 def _dump_rga(
     *, kernel: str, backend: str, artifact_format: str, artifact: Path,
     raw_dir: Path, run_dir: Optional[Path], output_json: Optional[Path],
     timeout: float, log_path: Optional[Path], arch: str, gpu: str,
 ) -> Tuple[int, Dict[str, Any]]:
-    """Best-effort AMD RGA offline compile hook.
+    """AMD RGA offline compile.
 
-    RGA's command-line flags vary between releases; when only the GUI/offline
-    analyzer is installed we return an explicit "not scriptable" failure rather
-    than pretending the ISA was produced.
+    Emits real RDNA ISA text via ``rga -s <source-kind> --isa <name>``.  RGA
+    writes its own ``<asic>_<isa-name>_<stage>.txt`` next to the requested
+    stem, so the output directory is scanned rather than assuming one path.
+    The old ``--offline/--api/--profile`` switches (removed in RGA 2.15) are
+    kept as a last-resort fallback for older installs.
     """
     rga = common.find_tool("rga") or common.find_tool("RadeonGPUAnalyzer")
     if rga is None:
@@ -513,38 +662,62 @@ def _dump_rga(
             "error": "RGA offline compile needs an AMD target architecture (--arch gfx1100 or --gpu Radeon...)",
             "rga_path": str(rga),
         }
-    # Try the commonly documented offline syntax; succeed only when it really
-    # emits ISA text.
     out_dir = raw_dir / f"rga_{common.safe_slug(kernel)}"
     common.ensure_dir(out_dir)
-    cmd = [str(rga), "--offline", "--api", "auto", "--profile", target,
-           "--source", str(artifact), "--output", str(out_dir)]
-    result = common.run_logged(cmd, timeout=timeout, log_path=log_path)
-    if not result.ok:
+    isa_stem = out_dir / "isa"
+    source = Path(artifact)
+    if not source.is_absolute():
+        source = source.resolve()
+
+    attempts: List[str] = []
+    text = ""
+    used_cmd: Optional[List[str]] = None
+    for cmd in _rga_commands(rga, source, artifact_format, target, isa_stem,
+                             "main"):
+        for stale in _rga_isa_outputs(out_dir):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        result = common.run_logged(cmd, timeout=timeout, log_path=log_path)
+        attempts.append(" ".join(cmd))
+        # Prefer a file that really holds a disassembly; analysis/statistics
+        # files can share the output directory with the ISA listing.
+        candidates = _rga_isa_outputs(out_dir)
+        isa_candidates = [p for p in candidates
+                          if _looks_like_amd_isa(
+                              p.read_text(encoding="utf-8", errors="replace")[:4096])]
+        for candidate in isa_candidates + candidates:
+            candidate_text = candidate.read_text(encoding="utf-8", errors="replace")
+            if candidate_text.strip():
+                text = candidate_text
+                break
+        if text.strip():
+                used_cmd = cmd
+                break
+        if not result.ok:
+            continue
+    if not text.strip():
         return common.EXIT_CAPTURE_FAILED, {
             "error": "RGA offline compile failed or its CLI syntax differs on this install",
             "rga_path": str(rga),
             "rga_version": version,
-            "output_tail": result.last_lines(25),
+            "attempted_commands": attempts,
         }
-    candidates = sorted(out_dir.rglob("*.sass")) + sorted(out_dir.rglob("*.txt")) + \
-        sorted(out_dir.rglob("*.asm"))
-    if not candidates:
-        return common.EXIT_CAPTURE_FAILED, {
-            "error": "RGA produced no textual ISA output",
-            "rga_path": str(rga),
-            "output_tail": result.last_lines(25),
-        }
-    text = candidates[0].read_text(encoding="utf-8", errors="replace")
     raw_path = raw_dir / f"isa_{common.safe_slug(kernel)}.rga.txt"
     raw_rel = _write_raw_text(raw_path, text, run_dir)
-    parsed = parse_sass_text(text)
+    parsed = parse_amd_isa_text(text)
     report = _build_report(
         kernel=kernel, backend=backend or "amd", artifact_format=artifact_format,
-        tool="rga", artifact_path=artifact, raw_text_path=raw_rel, parsed=parsed,
+        tool="rga", artifact_path=source, raw_text_path=raw_rel, parsed=parsed,
         arch=target,
-        extra={"rga_path": str(rga), "rga_version": version},
+        extra={"rga_path": str(rga), "rga_version": version,
+               "rga_command": " ".join(used_cmd or [])},
     )
+    # AMD register pressure is reported as VGPR/SGPR usage, not per-thread SASS
+    # registers; keep the SASS field null and expose the AMD-specific numbers.
+    report["registers"]["vgpr"] = parsed.get("vgpr_count")
+    report["registers"]["sgpr"] = parsed.get("sgpr_count")
     return _emit_report(report, output_json, run_dir, kernel)
 
 
