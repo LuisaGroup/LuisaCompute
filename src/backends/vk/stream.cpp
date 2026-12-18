@@ -6427,15 +6427,15 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                     });
                     // Keep the shader's pipeline alive until this command buffer completes.
                     PipelineRef *retained_pipeline_ref = nullptr;
-                    if (shader->shader_tag() == Shader::ShaderTag::kComputeShader) {
+                    if (c->is_indirect()) {
+                        // Target validation above has already ruled out non-compute
+                        // pipelines. Do not build anything for empty indirect plans.
                         auto cs = static_cast<ComputeShader const *>(shader);
-                        retained_pipeline_ref = cs->pipeline_ref(c->is_indirect());
-                        if (c->is_indirect()) {
-                            LUISA_ASSERT(
-                                cs->has_indirect_pipeline(),
-                                "Vulkan indirect compute dispatch requires an "
-                                "indirect-dispatch SPIR-V variant.");
-                        }
+                        retained_pipeline_ref = cs->indirect_pipeline_ref(device());
+                        LUISA_ASSERT(
+                            retained_pipeline_ref != nullptr,
+                            "Vulkan indirect compute dispatch requires an "
+                            "indirect-dispatch SPIR-V variant.");
                     } else {
                         retained_pipeline_ref = shader->pipeline_ref();
                     }
@@ -6465,7 +6465,9 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                         blk = rt->block_size();
                     } else {
                         auto cs = static_cast<ComputeShader const *>(shader);
-                        vk_pipeline = cs->pipeline(c->is_indirect());
+                        vk_pipeline = retained_pipeline_ref != nullptr ?
+                                          retained_pipeline_ref->pipeline :
+                                          VK_NULL_HANDLE;
                         blk = cs->block_size();
                     }
                     // Plan P2.3: an indirect dispatch binds set 0 twice (as the prologue of

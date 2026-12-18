@@ -29,8 +29,28 @@
 #include "../common/hlsl/shader_compiler.h"
 #endif
 #include <cstdlib>
+#include <mutex>
 
 namespace lc::vk {
+
+struct ComputeShader::IndirectVariant {
+    std::once_flag create_once;
+    luisa::vector<uint32_t> code;
+    luisa::string label;
+    bool capture_pipeline_stats;
+    PipelineRef *pipeline{nullptr};
+
+    IndirectVariant(vstd::span<const uint32_t> words,
+                    vstd::string_view shader_label, bool capture_stats)
+        : code{words.begin(), words.end()},
+          label{shader_label.empty() ? luisa::string{} :
+                                       luisa::format("{}.indirect", shader_label)},
+          capture_pipeline_stats{capture_stats} {}
+
+    ~IndirectVariant() noexcept {
+        if (pipeline != nullptr) { pipeline->release(); }
+    }
+};
 
 ComputeShader::ComputeShader(
     Device *device,
@@ -58,6 +78,19 @@ ComputeShader::ComputeShader(
       _pipeline_create_flags{
           pipeline_create_flags(enable_driver_optimization)},
       _required_subgroup_size{required_subgroup_size} {
+    if (!indirect_spv_code.empty()) {
+        _indirect_variant = std::make_unique<IndirectVariant>(
+            indirect_spv_code, _label, capture_pipeline_stats);
+    }
+    _pipeline_ref = _create_pipeline(
+        device, {spv_code.data(), spv_code.size()}, capture_pipeline_stats,
+        _label, false);
+}
+
+PipelineRef *ComputeShader::_create_pipeline(
+    Device *device, luisa::span<const uint32_t> code,
+    bool capture_pipeline_stats, vstd::string_view label,
+    bool indirect) const noexcept {
     auto profile =
         luisa::compute::detail::env_flag("LUISA_VULKAN_PROFILE_COMPILATION");
     Clock phase_clock;
@@ -69,9 +102,9 @@ ComputeShader::ComputeShader(
     // strict one regardless, and builtin/AOT modules are frozen blobs. Stripping
     // is a no-op when nothing unsupported is declared.
     auto denorm_stripped_code = luisa::vector<uint32_t>{};
-    auto code_words = luisa::span<const uint>{spv_code.data(), spv_code.size()};
+    auto code_words = code;
     if (!device->denorm_preserve_float32() || !device->denorm_flush_float32()) {
-        denorm_stripped_code.assign(spv_code.begin(), spv_code.end());
+        denorm_stripped_code.assign(code.begin(), code.end());
         static_cast<void>(strip_unsupported_denorm_modes(
             denorm_stripped_code, device->denorm_preserve_float32(),
             device->denorm_flush_float32()));
@@ -86,27 +119,27 @@ ComputeShader::ComputeShader(
     VK_CHECK_RESULT(vkCreateShaderModule(device->logic_device(), &module_create_info, Device::alloc_callbacks(), &shader_module));
     if (profile) {
         LUISA_INFO(
-            "Vulkan compute shader-module creation: {:.3f} ms",
-            phase_clock.toc());
+            "Vulkan compute {}shader-module creation: {:.3f} ms",
+            indirect ? "indirect " : "", phase_clock.toc());
     }
     phase_clock.tic();
     auto dispose_module = vstd::scope_exit([&] {
         vkDestroyShaderModule(device->logic_device(), shader_module, Device::alloc_callbacks());
     });
-    if (!_label.empty()) {
+    if (!label.empty()) {
         device->set_debug_object_name(
             VK_OBJECT_TYPE_SHADER_MODULE,
-            reinterpret_cast<uint64_t>(shader_module), _label);
+            reinterpret_cast<uint64_t>(shader_module), label);
     }
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_subgroup_size_info{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
     void *stage_next = nullptr;
-    if (required_subgroup_size) {
+    if (_required_subgroup_size) {
         if (!device->subgroup_size_control_enabled) {
-            LUISA_ERROR("Shader requested subgroup size {}, but Vulkan subgroup size control is not enabled.", *required_subgroup_size);
+            LUISA_ERROR("Shader requested subgroup size {}, but Vulkan subgroup size control is not enabled.", *_required_subgroup_size);
         }
         auto &props = device->subgroup_size_control_properties();
-        auto size = static_cast<uint32_t>(*required_subgroup_size);
+        auto size = static_cast<uint32_t>(*_required_subgroup_size);
         if ((props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0u ||
             size < props.minSubgroupSize ||
             size > props.maxSubgroupSize) {
@@ -116,15 +149,15 @@ ComputeShader::ComputeShader(
         required_subgroup_size_info.requiredSubgroupSize = size;
         stage_next = &required_subgroup_size_info;
     }
-      auto pipe_create_flags = _pipeline_create_flags;
-      if (capture_pipeline_stats &&
-          device->pipeline_executable_properties_enabled) {
-          pipe_create_flags |=
-              VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
-      }
-      VkComputePipelineCreateInfo pipe_ci{
-          .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-          .flags = pipe_create_flags,
+    auto pipe_create_flags = _pipeline_create_flags;
+    if (capture_pipeline_stats &&
+        device->pipeline_executable_properties_enabled) {
+        pipe_create_flags |=
+            VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+    }
+    VkComputePipelineCreateInfo pipe_ci{
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .flags = pipe_create_flags,
         .stage = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .pNext = stage_next,
@@ -145,71 +178,33 @@ ComputeShader::ComputeShader(
     submit_profile::record_pipeline_create();
     if (profile) {
         LUISA_INFO(
-            "Vulkan compute pipeline creation: {:.3f} ms",
-            phase_clock.toc());
+            "Vulkan compute {}pipeline creation: {:.3f} ms",
+            indirect ? "indirect " : "", phase_clock.toc());
     }
-    _pipeline_ref = PipelineRef::create(device->logic_device(), pipeline, Device::alloc_callbacks());
-    if (!_label.empty()) {
+    if (!label.empty()) {
         device->set_debug_object_name(
             VK_OBJECT_TYPE_PIPELINE,
-            reinterpret_cast<uint64_t>(pipeline), _label);
+            reinterpret_cast<uint64_t>(pipeline), label);
     }
-    if (!indirect_spv_code.empty()) {
-        auto indirect_code_words = luisa::span<const uint>{
-            indirect_spv_code.data(), indirect_spv_code.size()};
-        luisa::vector<uint32_t> indirect_denorm_stripped;
-        if (!device->denorm_preserve_float32() || !device->denorm_flush_float32()) {
-            indirect_denorm_stripped.assign(
-                indirect_spv_code.begin(), indirect_spv_code.end());
-            static_cast<void>(strip_unsupported_denorm_modes(
-                indirect_denorm_stripped, device->denorm_preserve_float32(),
-                device->denorm_flush_float32()));
-            indirect_code_words = luisa::span<const uint>{
-                indirect_denorm_stripped.data(), indirect_denorm_stripped.size()};
-        }
-        VkShaderModuleCreateInfo indirect_module_create_info{
-            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            .codeSize = indirect_code_words.size_bytes(),
-            .pCode = indirect_code_words.data()};
-        VkShaderModule indirect_shader_module;
-        VK_CHECK_RESULT(vkCreateShaderModule(
-            device->logic_device(), &indirect_module_create_info,
-            Device::alloc_callbacks(), &indirect_shader_module));
-        auto dispose_indirect_module = vstd::scope_exit([&] {
-            vkDestroyShaderModule(
-                device->logic_device(), indirect_shader_module,
-                Device::alloc_callbacks());
-        });
-        auto indirect_label = _label.empty() ?
-                                  luisa::string{} :
-                                  luisa::format("{}.indirect", _label);
-        if (!indirect_label.empty()) {
-            device->set_debug_object_name(
-                VK_OBJECT_TYPE_SHADER_MODULE,
-                reinterpret_cast<uint64_t>(indirect_shader_module), indirect_label);
-        }
-        pipe_ci.stage.module = indirect_shader_module;
-        VkPipeline indirect_pipeline;
-        {
-            auto cache = device->pipeline_cache().acquire();
-            VK_CHECK_RESULT(vkCreateComputePipelines(
-                device->logic_device(), cache.handle(), 1, &pipe_ci,
-                Device::alloc_callbacks(), &indirect_pipeline));
-        }
-        submit_profile::record_pipeline_create();
-        _indirect_pipeline_ref = PipelineRef::create(
-            device->logic_device(), indirect_pipeline, Device::alloc_callbacks());
-        if (!indirect_label.empty()) {
-            device->set_debug_object_name(
-                VK_OBJECT_TYPE_PIPELINE,
-                reinterpret_cast<uint64_t>(indirect_pipeline), indirect_label);
-        }
-    }
+    return PipelineRef::create(device->logic_device(), pipeline, Device::alloc_callbacks());
 }
+
+PipelineRef *ComputeShader::indirect_pipeline_ref(Device *device) const noexcept {
+    auto *variant = _indirect_variant.get();
+    if (variant == nullptr) { return nullptr; }
+    // Command encoding already requires the shader and device to be alive.
+    // Compile synchronously within that window; concurrent first submissions
+    // share one creation, and no background job can outlive the resources.
+    std::call_once(variant->create_once, [this, device, variant] {
+        variant->pipeline = _create_pipeline(
+            device, variant->code, variant->capture_pipeline_stats,
+            {variant->label.data(), variant->label.size()}, true);
+        luisa::vector<uint32_t>{}.swap(variant->code);
+    });
+    return variant->pipeline;
+}
+
 ComputeShader::~ComputeShader() {
-    if (_indirect_pipeline_ref) {
-        _indirect_pipeline_ref->release();
-    }
     if (_pipeline_ref) {
         _pipeline_ref->release();
     }
