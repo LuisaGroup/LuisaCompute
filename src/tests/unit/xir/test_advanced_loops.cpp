@@ -2176,6 +2176,88 @@ void reg_loop_versioning_licm() {
                                      "multiple hoisted loads restructure");
       };
 
+    "loop_versioning_licm_preserves_conditional_read"_test = [] {
+        for (auto with_unconditional_read : {false, true}) {
+            Module module;
+            auto *u32 = Type::of<uint32_t>();
+            auto *fn = module.create_callable(nullptr);
+            auto *buffer = fn->create_resource_argument(Type::buffer(u32));
+            auto *n = fn->create_value_argument(u32);
+            auto *k = fn->create_value_argument(u32);
+            auto *m = fn->create_value_argument(u32);
+            auto *zero = module.create_constant_zero(u32);
+            auto *one = module.create_constant_one(u32);
+            auto *preheader = fn->create_body_block();
+            auto *header = fn->create_basic_block();
+            auto *body = fn->create_basic_block();
+            auto *guard = fn->create_basic_block();
+            auto *read_block = fn->create_basic_block();
+            auto *latch = fn->create_basic_block();
+            auto *exit = fn->create_basic_block();
+            XIRBuilder b;
+            b.set_insertion_point(preheader);
+            b.br(header);
+            b.set_insertion_point(header);
+            auto *i = b.phi(u32);
+            auto *in_loop = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {i, n});
+            b.cond_br(in_loop, body, exit);
+            b.set_insertion_point(body);
+            b.br(guard);
+            b.set_insertion_point(guard);
+            Value *otherwise = zero;
+            if (with_unconditional_read) {
+                otherwise = b.call(u32, ResourceReadOp::BUFFER_READ, {buffer, m});
+            }
+            // The buffer may have only n elements. The disjointness check
+            // must not bypass this guard when k is out of bounds.
+            auto *in_bounds = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {k, n});
+            b.cond_br(in_bounds, read_block, latch);
+            b.set_insertion_point(read_block);
+            auto *read = b.call(u32, ResourceReadOp::BUFFER_READ, {buffer, k});
+            b.br(latch);
+            b.set_insertion_point(latch);
+            auto *value = b.phi(u32, {{otherwise, guard}, {read, read_block}});
+            b.call(ResourceWriteOp::BUFFER_WRITE, {buffer, i, value});
+            auto *next = b.call(u32, ArithmeticOp::BINARY_ADD, {i, one});
+            b.br(header);
+            i->add_incoming(zero, preheader);
+            i->add_incoming(next, latch);
+            b.set_insertion_point(exit);
+            b.return_void();
+            expect_module_valid(module, "guarded read versioning input");
+
+            auto info = loop_versioning_licm_pass_run_on_function(fn);
+            auto expected_hoists = with_unconditional_read ? 1u : 0u;
+            expect(info.versioned_loop_count == expected_hoists);
+            expect(info.hoisted_load_count == expected_hoists);
+            auto guarded_read_count = 0u;
+            fn->definition()->traverse_instructions([&](Instruction *inst) noexcept {
+                if (inst->isa<ResourceReadInst>() && inst->operand(1u) == k) {
+                    guarded_read_count++;
+                    // Both the original and any clone must keep the bounds
+                    // check, not merely a conditional predecessor.
+                    auto *block = inst->parent_block();
+                    auto guarded = false;
+                    block->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
+                        auto *term = pred->terminator();
+                        if (term->isa<ConditionalBranchInst>()) {
+                            auto *branch = static_cast<ConditionalBranchInst *>(term);
+                            auto *cond = branch->condition();
+                            if (branch->true_block() == block && cond->isa<ArithmeticInst>()) {
+                                auto *cmp = static_cast<ArithmeticInst *>(cond);
+                                guarded |= cmp->op() == ArithmeticOp::BINARY_LESS &&
+                                           cmp->operand(0u) == k && cmp->operand(1u) == n;
+                            }
+                        }
+                    });
+                    expect(guarded);
+                }
+            });
+            expect(guarded_read_count == 1u + expected_hoists);
+            expect_module_valid(module, "guarded read versioning output");
+        }
+    };
+
       "loop_versioning_licm_refuses_barrier_divergent_index"_test = [] {
         Module module;
         auto *fn = module.create_callable(nullptr);

@@ -122,6 +122,18 @@ using UIntBufferWrites = std::vector<std::pair<uint32_t, uint32_t>>;
                 }
             } else if (inst->isa<ArithmeticInst>()) {
                 auto *arithmetic = static_cast<ArithmeticInst *>(inst);
+                // CFG normalization can if-convert a scalar diamond into a select.
+                if (arithmetic->op() == ArithmeticOp::SELECT) {
+                    if (arithmetic->operand_count() != 3u ||
+                        arithmetic->operand(2u)->type() != Type::of<bool>()) { return luisa::nullopt; }
+                    auto condition = read(arithmetic->operand(2u));
+                    if (!condition.has_value()) { return luisa::nullopt; }
+                    // XIR select operands are (false_value, true_value, condition).
+                    auto selected = read(arithmetic->operand(*condition ? 1u : 0u));
+                    if (!selected.has_value()) { return luisa::nullopt; }
+                    values[inst] = *selected;
+                    continue;
+                }
                 if (arithmetic->operand_count() != 1u && arithmetic->operand_count() != 2u) { return luisa::nullopt; }
                 auto x = read(arithmetic->operand(0u));
                 if (!x.has_value()) { return luisa::nullopt; }
@@ -135,6 +147,8 @@ using UIntBufferWrites = std::vector<std::pair<uint32_t, uint32_t>>;
                         case ArithmeticOp::BINARY_ADD: values[inst] = *x + *y; break;
                         case ArithmeticOp::BINARY_LESS: values[inst] = *x < *y; break;
                         case ArithmeticOp::BINARY_EQUAL: values[inst] = *x == *y; break;
+                        // InstCombine can replace !equal with a direct inequality.
+                        case ArithmeticOp::BINARY_NOT_EQUAL: values[inst] = *x != *y; break;
                         default: return luisa::nullopt;
                     }
                 }

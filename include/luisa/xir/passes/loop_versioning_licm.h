@@ -17,7 +17,8 @@ class PassReport;
 // `for (i = start; i < end; ++i)` when every memory-writing instruction in the
 // loop is a same-buffer `BUFFER_WRITE(A, i)` (or an SCEV-addrec proven
 // no-wrap equivalent of the induction variable) and at least one
-// loop-invariant `BUFFER_READ(A, k)` of the same integer index type exists.
+// loop-invariant `BUFFER_READ(A, k)` of the same integer index type must
+// execute on the first iteration. Reads behind a body branch are not hoisted.
 //
 // The runtime index-disjointness check
 //   no_alias = (k < start) | (k >= end)
