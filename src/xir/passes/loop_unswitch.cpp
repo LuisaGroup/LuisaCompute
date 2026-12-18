@@ -93,6 +93,12 @@ enum class ConvergenceRequirement : uint8_t {
                     case ThreadGroupOp::SPLIT_BARRIER_WAIT:
                         raise(ConvergenceRequirement::WORKGROUP);
                         break;
+                    // setmaxnreg operates on a warpgroup; prefetch_l2 needs no convergence.
+                    case ThreadGroupOp::SET_MAX_NREG:
+                        raise(ConvergenceRequirement::WORKGROUP);
+                        break;
+                    case ThreadGroupOp::PREFETCH_L2:
+                        break;
                     case ThreadGroupOp::RASTER_QUAD_DDX:
                     case ThreadGroupOp::RASTER_QUAD_DDY:
                     case ThreadGroupOp::SHADER_EXECUTION_REORDER:

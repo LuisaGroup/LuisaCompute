@@ -46,6 +46,11 @@ private:
     // opaque CUDA_ERROR_INVALID_PTX when the module is loaded; the device
     // compares this against its own capability and reports the requirement.
     luisa::string_view _cluster_feature;
+    // First CUDA 13.5-only device intrinsic operation emitted for this kernel
+    // (CUDA_SIN_2PI/CUDA_COS_2PI/CUDA_SINCOS_2PI). The host rejects the kernel
+    // when the standalone NVRTC compiler is older than 13.5 instead of letting
+    // NVRTC fail with an undefined identifier.
+    luisa::string_view _cuda135_feature;
     // Emit the automatic PDL wait-at-entry prologue (see cuda_pdl_launch.h): the
     // wait becomes the first statement of `kernel_main`, so a launch may be
     // relaxed without the kernel calling `grid_dependency_synchronize()`. The
@@ -147,6 +152,9 @@ public:
     /// Name of the first cluster/mbarrier operation the kernel used, or an
     /// empty view. See `_cluster_feature`.
     [[nodiscard]] auto cluster_feature() const noexcept { return _cluster_feature; }
+    /// Name of the first CUDA 13.5-only device intrinsic operation the kernel
+    /// used, or an empty view. See `_cuda135_feature`.
+    [[nodiscard]] auto cuda135_feature() const noexcept { return _cuda135_feature; }
     [[nodiscard]] bool requires_procedural_ray_query() const noexcept;
     [[nodiscard]] uint32_t ray_query_payload_count() const noexcept;
     [[nodiscard]] uint32_t ray_query_payload_rw_mask() const noexcept;

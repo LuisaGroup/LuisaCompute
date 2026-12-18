@@ -313,7 +313,14 @@ static void classify_arithmetic(const ArithmeticInst *inst, bool fast_math, Emit
         case ArithmeticOp::ERFC:
         case ArithmeticOp::EXPM1:
         case ArithmeticOp::LDEXP:
+        // CUDA-only cyclic trig: same compound transcendent tier as sin/cos.
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
             compound(lanes);
+            break;
+        case ArithmeticOp::SINCOS_2PI:
+            // Produces two result lanes (sin and cos) from one scalar input.
+            compound(result_lanes);
             break;
         case ArithmeticOp::EXP2:
         case ArithmeticOp::LOG2:

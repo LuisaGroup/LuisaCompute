@@ -456,6 +456,11 @@ namespace detail {
         case xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE: [[fallthrough]];
         case xir::ThreadGroupOp::SPLIT_BARRIER_WAIT:
             return reject("split workgroup barriers are a Vulkan-only shader feature; AIR provides no arrive/wait emulation");
+        // CUDA-only thread-group hardware hints (inline PTX on the CUDA
+        // backend): fail closed with a named CUDA-only rejection.
+        case xir::ThreadGroupOp::PREFETCH_L2: [[fallthrough]];
+        case xir::ThreadGroupOp::SET_MAX_NREG:
+            return reject("CUDA-only operation; the Metal AIR backend does not implement this thread-group hint");
     }
     return reject("unknown operation");
 }
@@ -630,7 +635,13 @@ enum class AIRPipelineHandlerRole : uint8_t {
         case xir::DerivedInstructionTag::ARITHMETIC: {
             auto arithmetic = static_cast<const xir::ArithmeticInst *>(instruction);
             if (supported_arithmetic(arithmetic->op())) { break; }
-            reason = "unsupported arithmetic operation '" + luisa::string{xir::to_string(arithmetic->op())} + "'";
+            reason = "unsupported arithmetic operation '" +
+                     luisa::string{xir::to_string(arithmetic->op())} + "'" +
+                     (arithmetic->op() == xir::ArithmeticOp::SIN_2PI ||
+                              arithmetic->op() == xir::ArithmeticOp::COS_2PI ||
+                              arithmetic->op() == xir::ArithmeticOp::SINCOS_2PI ?
+                          " (CUDA-only: no Metal AIR lowering)" :
+                          "");
             return false;
         }
         case xir::DerivedInstructionTag::CALL: {

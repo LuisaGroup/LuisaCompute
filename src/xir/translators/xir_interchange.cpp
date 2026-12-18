@@ -14,6 +14,7 @@
 #include <luisa/core/stl/memory.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/xir/builder.h>
+#include <luisa/xir/constant.h>
 #include <luisa/xir/metadata/comment.h>
 #include <luisa/xir/metadata/curve_basis.h>
 #include <luisa/xir/metadata/location.h>
@@ -1224,7 +1225,12 @@ constexpr std::array arithmetic_wire_ops{
     wire_op(ArithmeticOp::DOT2ADD, "dot2add"sv),
     wire_op(ArithmeticOp::DOT4X8, "dot4x8"sv),
     wire_op(ArithmeticOp::DOT4X8_U, "dot4x8_u"sv),
-    wire_op(ArithmeticOp::DOT4X8_SU, "dot4x8_su"sv)};
+    wire_op(ArithmeticOp::DOT4X8_SU, "dot4x8_su"sv),
+    // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics); the wire table
+    // must stay index-identical to the ArithmeticOp enum.
+    wire_op(ArithmeticOp::SIN_2PI, "sin_2pi"sv),
+    wire_op(ArithmeticOp::COS_2PI, "cos_2pi"sv),
+    wire_op(ArithmeticOp::SINCOS_2PI, "sincos_2pi"sv)};
 
 constexpr std::array atomic_wire_ops{
     wire_op(AtomicOp::EXCHANGE, "exchange"sv),
@@ -1450,7 +1456,11 @@ constexpr std::array thread_group_wire_ops{
     wire_op(ThreadGroupOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION, "trigger_programmatic_launch_completion"sv),
     // Appended split workgroup barrier ops; existing wire values stay stable.
     wire_op(ThreadGroupOp::SPLIT_BARRIER_ARRIVE, "split_barrier_arrive"sv),
-    wire_op(ThreadGroupOp::SPLIT_BARRIER_WAIT, "split_barrier_wait"sv)};
+    wire_op(ThreadGroupOp::SPLIT_BARRIER_WAIT, "split_barrier_wait"sv),
+    // Appended CUDA-only thread-group hardware hints; existing wire values
+    // stay stable and the table stays index-identical to the enum.
+    wire_op(ThreadGroupOp::PREFETCH_L2, "prefetch_l2"sv),
+    wire_op(ThreadGroupOp::SET_MAX_NREG, "set_max_nreg"sv)};
 
 template<typename Op, size_t N>
 [[nodiscard]] luisa::optional<int64_t>
@@ -3346,6 +3356,10 @@ public:
         case ArithmeticOp::MATRIX_DETERMINANT:
         case ArithmeticOp::MATRIX_TRANSPOSE:
         case ArithmeticOp::MATRIX_INVERSE: return count == 1u;
+        // CUDA-only cyclic trig (CUDA 13.5+); unary shapes are checked below.
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
+        case ArithmeticOp::SINCOS_2PI: return count == 1u;
 
         case ArithmeticOp::BINARY_ADD:
         case ArithmeticOp::BINARY_SUB:
@@ -3561,6 +3575,9 @@ public:
         // Split workgroup barrier (compute-only; see ThreadGroupOp).
         case ThreadGroupOp::SPLIT_BARRIER_ARRIVE: return count == 0u;
         case ThreadGroupOp::SPLIT_BARRIER_WAIT: return count == 0u;
+        // CUDA-only thread-group hardware hints (see ThreadGroupOp).
+        case ThreadGroupOp::PREFETCH_L2: return count == 1u;
+        case ThreadGroupOp::SET_MAX_NREG: return count == 2u;
     }
     return false;
 }
@@ -3926,6 +3943,15 @@ template<typename OperandSpan>
                    operands[0]->type() == Type::of<uint>() &&
                    operands[1]->type() == Type::of<uint>() &&
                    operands[2]->type() == Type::of<uint>();
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
+            // CUDA-only cyclic trig: (floatN) -> floatN, float32 only.
+            return operands[0]->type() == result &&
+                   (result->is_float32() || result->is_float32_vector());
+        case ArithmeticOp::SINCOS_2PI:
+            // CUDA-only cyclic trig: (float) -> float2.
+            return result == Type::of<float2>() &&
+                   operands[0]->type() == Type::of<float>();
         case ArithmeticOp::LENGTH:
         case ArithmeticOp::LENGTH_SQUARED:
             return operands[0]->type()->is_float_vector() &&
@@ -4820,6 +4846,24 @@ template<typename OperandSpan>
                 case ThreadGroupOp::SPLIT_BARRIER_ARRIVE:
                 case ThreadGroupOp::SPLIT_BARRIER_WAIT:
                     return type == nullptr;
+                // CUDA-only L2 prefetch hint: (uint64 device address) -> void.
+                case ThreadGroupOp::PREFETCH_L2:
+                    return type == nullptr && operands[0]->type()->is_uint64();
+                // CUDA-only warpgroup register reallocation: (constant uint
+                // count, constant bool increase) -> void. The PTX instruction
+                // requires immediates, so both operands must be constants and
+                // the count must be a multiple of 8 in [24, 256].
+                case ThreadGroupOp::SET_MAX_NREG: {
+                    if (type != nullptr ||
+                        !operands[0]->type()->is_uint32() ||
+                        !operands[1]->type()->is_bool() ||
+                        !operands[0]->isa<Constant>() ||
+                        !operands[1]->isa<Constant>()) {
+                        return false;
+                    }
+                    auto count = static_cast<const Constant *>(operands[0])->as<uint32_t>();
+                    return count >= 24u && count <= 256u && count % 8u == 0u;
+                }
             }
             return false;
         }

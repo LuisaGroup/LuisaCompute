@@ -567,6 +567,10 @@ private:
         reject(CallOp::GRAPH_NODE_SET_ENABLED, "device-side CUDA graph host-node mutation");
         reject(CallOp::GRID_DEPENDENCY_SYNCHRONIZE, "programmatic grid dependency");
         reject(CallOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION, "programmatic grid dependency");
+        // CUDA-only hardware hints: the debug transform cannot instrument or
+        // duplicate them without changing their semantics.
+        reject(CallOp::CUDA_PREFETCH_L2, "CUDA-only L2 prefetch hint");
+        reject(CallOp::CUDA_SET_MAX_NREG, "CUDA-only warpgroup register reallocation");
         if (f.use_cooperative_operations()) {
             LUISA_ERROR(
                 "The debug function generator does not support function "

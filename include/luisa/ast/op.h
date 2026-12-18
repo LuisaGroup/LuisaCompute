@@ -708,10 +708,22 @@ enum struct CallOp : uint32_t {
     DOT4X8,   // (uint a, uint b, int acc): int
     DOT4X8_U, // (uint a, uint b, uint acc): uint
     DOT4X8_SU,// (uint a, uint b, int acc): int
+    // Appended to preserve the numeric values of all existing public ops.
+    // CUDA-only device operations (CUDA 13.5+ device intrinsics / PTX).
+    // The CUDA AST backend lowers them to the device library (or inline PTX);
+    // the CUDA XIR-to-LLVM path rejects them explicitly, and every other
+    // backend/dialect rejects them as CUDA-only (fail closed, never degrade).
+    // Naming rule (see the CUDA-only block above): an operation that only the
+    // CUDA backend can lower must be named `CUDA_<NAME>`.
+    CUDA_SIN_2PI,      // (floatN x) -> floatN ; sin(2*pi*x), CUDA 13.5+ __sin2pif
+    CUDA_COS_2PI,      // (floatN x) -> floatN ; cos(2*pi*x), CUDA 13.5+ __cos2pif
+    CUDA_SINCOS_2PI,   // (float x) -> float2 ; {sin(2*pi*x), cos(2*pi*x)}, CUDA 13.5+ __sincos2pif
+    CUDA_PREFETCH_L2,  // (uint64 device_addr) -> void ; inline PTX prefetch.global.L2
+    CUDA_SET_MAX_NREG, // (uint count_imm, bool increase_imm) -> void ; sm_90+ setmaxnreg.inc/dec, count multiple of 8 in [24, 256]
 };
 
 static constexpr size_t call_op_count =
-    to_underlying(CallOp::DOT4X8_SU) + 1u;
+    to_underlying(CallOp::CUDA_SET_MAX_NREG) + 1u;
 
 [[nodiscard]] constexpr auto is_builtin_operation(CallOp op) noexcept {
     return op != CallOp::CUSTOM && op != CallOp::EXTERNAL;
@@ -1039,6 +1051,6 @@ public:
 
   };// namespace luisa::compute
 
-  LUISA_MAGIC_ENUM_RANGE(luisa::compute::CallOp, CUSTOM, DOT4X8_SU)
+  LUISA_MAGIC_ENUM_RANGE(luisa::compute::CallOp, CUSTOM, CUDA_SET_MAX_NREG)
 
 #endif// LUISA_AST_OP_H

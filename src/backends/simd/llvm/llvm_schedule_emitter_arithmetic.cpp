@@ -1902,6 +1902,15 @@ namespace luisa::compute::simd::detail {
                     _builder.CreateFMul(a[k], b[j]));
             });
         }
+        // CUDA-only operations: the SIMD backend fails closed with a named
+        // rejection instead of emitting portable approximation code.
+        case xir::ArithmeticOp::SIN_2PI:
+        case xir::ArithmeticOp::COS_2PI:
+        case xir::ArithmeticOp::SINCOS_2PI:
+            _fail("Arithmetic operation '" +
+                  std::string{xir::to_string(op)} +
+                  "' is CUDA-only and is not supported by the SIMD backend");
+            return nullptr;
         default:
             _fail("LLVM packet codegen does not implement arithmetic operation '" +
                   std::string{xir::to_string(op)} + "' yet");

@@ -1654,6 +1654,15 @@ void MetalCodegenAST::visit(const CallExpr *expr) noexcept {
             LUISA_METAL_BINDLESS_VARIANTS(TEXTURE3D_SAMPLE_GRAD_SAMPLER): _scratch << "bindless_texture_sample3d_grad_sample"; break;
             LUISA_METAL_BINDLESS_VARIANTS(TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER): _scratch << "bindless_texture_sample3d_grad_level_sample"; break;
 #undef LUISA_METAL_BINDLESS_VARIANTS
+        // CUDA-only operations: fail closed in the Metal AST codegen.
+        case CallOp::CUDA_SIN_2PI:
+        case CallOp::CUDA_COS_2PI:
+        case CallOp::CUDA_SINCOS_2PI:
+        case CallOp::CUDA_PREFETCH_L2:
+        case CallOp::CUDA_SET_MAX_NREG:
+            LUISA_ERROR_WITH_LOCATION(
+                "Operation '{}' is CUDA-only and is not supported by the Metal AST backend.",
+                luisa::to_string(expr->op()));
         default:
             LUISA_ERROR_WITH_LOCATION(
                 "Unsupported call operation '{}' in Metal AST codegen.",

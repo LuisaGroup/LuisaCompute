@@ -320,6 +320,8 @@ requires_invocation_convergence(ThreadGroupOp op) noexcept {
         case ThreadGroupOp::SYNCHRONIZE_BLOCK:
         case ThreadGroupOp::SPLIT_BARRIER_ARRIVE:
         case ThreadGroupOp::SPLIT_BARRIER_WAIT:
+        // setmaxnreg.sync.aligned requires the whole warpgroup active.
+        case ThreadGroupOp::SET_MAX_NREG:
             return true;
         case ThreadGroupOp::RASTER_SET_Z_DEPTH:
         case ThreadGroupOp::RASTER_SET_Z_DEPTH_GREATER_EQUAL:
@@ -332,6 +334,7 @@ requires_invocation_convergence(ThreadGroupOp op) noexcept {
         case ThreadGroupOp::GRAPH_NODE_SET_ENABLED:
         case ThreadGroupOp::GRID_DEPENDENCY_SYNCHRONIZE:
         case ThreadGroupOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION:
+        case ThreadGroupOp::PREFETCH_L2:
             return false;
     }
     return false;

@@ -324,6 +324,9 @@ struct PreparedLoop {
         case ArithmeticOp::ERF:
         case ArithmeticOp::ERFC:
         case ArithmeticOp::EXPM1:
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
+        case ArithmeticOp::SINCOS_2PI:
         case ArithmeticOp::LDEXP: return true;
         default: return false;
     }

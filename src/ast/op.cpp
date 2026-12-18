@@ -707,6 +707,69 @@ LUISA_AST_API void check_builtin_call_valid(CallOp op, const Type *return_type, 
             }
             break;
         }
+        case CallOp::CUDA_SIN_2PI:
+        case CallOp::CUDA_COS_2PI: {
+            // CUDA-only cyclic trig: sin/cos(2*pi*x) on float32 scalar/vector.
+            auto *arg_type = args.size() == 1u ? args[0]->type() : nullptr;
+            if (!(arg_type != nullptr &&
+                  (arg_type->is_float32() || arg_type->is_float32_vector()) &&
+                  return_type == arg_type)) [[unlikely]] {
+                LUISA_ERROR(
+                    "CUDA_SIN_2PI/CUDA_COS_2PI expect one float32 scalar or float2/3/4 "
+                    "argument and return the same type.");
+            }
+            break;
+        }
+        case CallOp::CUDA_SINCOS_2PI: {
+            // CUDA-only cyclic trig: returns {sin(2*pi*x), cos(2*pi*x)}.
+            if (!(return_type == Type::of<float2>() &&
+                  args.size() == 1u &&
+                  args[0]->type() == Type::of<float>())) [[unlikely]] {
+                LUISA_ERROR("CUDA_SINCOS_2PI expects (float x) and returns float2.");
+            }
+            break;
+        }
+        case CallOp::CUDA_PREFETCH_L2: {
+            // CUDA-only L2 prefetch hint on a 64-bit device address.
+            if (!(return_type == Type::of<void>() &&
+                  args.size() == 1u &&
+                  args[0]->type()->is_uint64())) [[unlikely]] {
+                LUISA_ERROR("CUDA_PREFETCH_L2 expects (uint64 address) and returns void.");
+            }
+            break;
+        }
+        case CallOp::CUDA_SET_MAX_NREG: {
+            // CUDA-only sm_90+ warpgroup register reallocation. Both operands
+            // must be compile-time literal constants: the PTX instruction takes
+            // an immediate register count, so a runtime value cannot be lowered.
+            auto *count_type = args.size() == 2u ? args[0]->type() : nullptr;
+            auto *increase_type = args.size() == 2u ? args[1]->type() : nullptr;
+            if (!(return_type == Type::of<void>() &&
+                  args.size() == 2u &&
+                  count_type != nullptr && count_type->is_uint32() &&
+                  increase_type != nullptr && increase_type->is_bool() &&
+                  args[0]->tag() == Expression::Tag::LITERAL &&
+                  args[1]->tag() == Expression::Tag::LITERAL)) [[unlikely]] {
+                LUISA_ERROR(
+                    "CUDA_SET_MAX_NREG expects (literal uint count, literal bool increase) "
+                    "and returns void.");
+            }
+            auto count = static_cast<const LiteralExpr *>(args[0])->value();
+            auto increase = static_cast<const LiteralExpr *>(args[1])->value();
+            if (!(luisa::holds_alternative<uint>(count) &&
+                  luisa::holds_alternative<bool>(increase))) [[unlikely]] {
+                LUISA_ERROR(
+                    "CUDA_SET_MAX_NREG expects a uint count and a bool increase literal.");
+            }
+            auto count_value = luisa::get<uint>(count);
+            if (count_value < 24u || count_value > 256u || count_value % 8u != 0u) [[unlikely]] {
+                LUISA_ERROR(
+                    "CUDA_SET_MAX_NREG register count {} is invalid: it must be a "
+                    "multiple of 8 in [24, 256].",
+                    count_value);
+            }
+            break;
+        }
         default: break;
     }
 }

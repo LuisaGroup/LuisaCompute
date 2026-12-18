@@ -2090,6 +2090,70 @@ void reg_xir_verifier() {
             }
         }
     };
+    "xir_verifier_cuda_hardware_ops_shapes"_test = [] {
+        auto float_type = Type::of<float>();
+        auto float2_type = Type::of<float2>();
+        auto float4_type = Type::of<float4>();
+        auto int_type = Type::of<int32_t>();
+        auto uint_type = Type::of<uint32_t>();
+        auto uint64_type = Type::of<uint64_t>();
+        auto bool_type = Type::of<bool>();
+        // Valid shapes: unary cyclic trig + prefetch + constant setmaxnreg.
+        {
+            Module module;
+            auto *kernel = module.create_kernel();
+            auto *x = kernel->create_value_argument(float_type);
+            auto *v4 = kernel->create_value_argument(float4_type);
+            auto *addr = kernel->create_value_argument(uint64_type);
+            uint32_t count = 64u;
+            bool increase = true;
+            auto *count_const = module.create_constant(uint_type, &count);
+            auto *inc_const = module.create_constant(bool_type, &increase);
+            auto *body = kernel->create_body_block();
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            auto *sin_scalar = builder.call(float_type, ArithmeticOp::SIN_2PI, {x});
+            auto *cos_vector = builder.call(float4_type, ArithmeticOp::COS_2PI, {v4});
+            auto *sincos = builder.call(float2_type, ArithmeticOp::SINCOS_2PI, {x});
+            auto *prefetch = builder.call(nullptr, ThreadGroupOp::PREFETCH_L2, {addr});
+            auto *setmaxnreg = builder.call(nullptr, ThreadGroupOp::SET_MAX_NREG, {count_const, inc_const});
+            builder.return_void();
+            expect(sin_scalar != nullptr && cos_vector != nullptr && sincos != nullptr);
+            expect(prefetch != nullptr && setmaxnreg != nullptr);
+            expect(xir_verify_module(&module).succeeded());
+        }
+        // Invalid shapes must be rejected by the generic verifier.
+        {
+            Module module;
+            auto *kernel = module.create_kernel();
+            auto *x = kernel->create_value_argument(float_type);
+            auto *i = kernel->create_value_argument(int_type);
+            auto *count_arg = kernel->create_value_argument(uint_type);
+            auto *inc_arg = kernel->create_value_argument(bool_type);
+            uint32_t bad_count = 7u;
+            bool increase = true;
+            auto *bad_count_const = module.create_constant(uint_type, &bad_count);
+            auto *inc_const = module.create_constant(bool_type, &increase);
+            auto *body = kernel->create_body_block();
+            XIRBuilder builder;
+            builder.set_insertion_point(body);
+            auto *bad_sin = builder.call(float_type, ArithmeticOp::SIN_2PI, {i});
+            auto *bad_sincos = builder.call(float_type, ArithmeticOp::SINCOS_2PI, {x});
+            auto *bad_prefetch = builder.call(nullptr, ThreadGroupOp::PREFETCH_L2, {x});
+            auto *bad_prefetch_count = builder.call(nullptr, ThreadGroupOp::PREFETCH_L2, {});
+            auto *bad_nonconst = builder.call(nullptr, ThreadGroupOp::SET_MAX_NREG, {count_arg, inc_arg});
+            auto *bad_range = builder.call(nullptr, ThreadGroupOp::SET_MAX_NREG, {bad_count_const, inc_const});
+            builder.return_void();
+            auto result = xir_verify_module(&module);
+            expect(!result.succeeded());
+            expect(has_verification_error(result, body, bad_sin, "Arithmetic operands or result type are invalid."));
+            expect(has_verification_error(result, body, bad_sincos, "Arithmetic operands or result type are invalid."));
+            expect(has_verification_error(result, body, bad_prefetch, "Instruction operands or result type are invalid."));
+            expect(has_verification_error(result, body, bad_prefetch_count, "Instruction operand count is invalid."));
+            expect(has_verification_error(result, body, bad_nonconst, "Instruction operands or result type are invalid."));
+            expect(has_verification_error(result, body, bad_range, "Instruction operands or result type are invalid."));
+        }
+    };
 }
 
 int main(int argc, char *argv[]) {

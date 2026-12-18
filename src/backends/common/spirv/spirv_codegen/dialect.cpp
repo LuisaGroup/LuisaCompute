@@ -1289,6 +1289,12 @@ private:
             // ops before validation. Kept explicit so the switch stays
             // exhaustive under -Wswitch.
             break;
+        case xir::ThreadGroupOp::PREFETCH_L2:
+        case xir::ThreadGroupOp::SET_MAX_NREG:
+            // Unreachable: the support query above rejects these CUDA-only
+            // ops before validation. Kept explicit so the switch stays
+            // exhaustive under -Wswitch.
+            break;
     }
         if (!valid) {
             _error(
@@ -2610,6 +2616,14 @@ spirv_xir_dialect_support(xir::ArithmeticOp op) noexcept {
         case xir::ArithmeticOp::DOT4X8:
         case xir::ArithmeticOp::DOT4X8_U:
         case xir::ArithmeticOp::DOT4X8_SU: return supported();
+        // CUDA-only cyclic trig (sin_2pi/cos_2pi/sincos_2pi): no SPIR-V
+        // equivalent in this code generator; fail closed with a named reason.
+        case xir::ArithmeticOp::SIN_2PI:
+            return unsupported("arithmetic operation 'sin_2pi' is CUDA-only and has no SPIR-V equivalent in this code generator");
+        case xir::ArithmeticOp::COS_2PI:
+            return unsupported("arithmetic operation 'cos_2pi' is CUDA-only and has no SPIR-V equivalent in this code generator");
+        case xir::ArithmeticOp::SINCOS_2PI:
+            return unsupported("arithmetic operation 'sincos_2pi' is CUDA-only and has no SPIR-V equivalent in this code generator");
         case xir::ArithmeticOp::ERF:
         case xir::ArithmeticOp::ERFC:
         case xir::ArithmeticOp::EXPM1:
@@ -2882,6 +2896,11 @@ spirv_xir_dialect_support(xir::ThreadGroupOp op) noexcept {
             return unsupported(
                 "device-side CUDA graph control operations are CUDA-only and "
                 "have no SPIR-V equivalent in this code generator");
+        // CUDA-only thread-group hardware hints: no SPIR-V equivalent.
+        case xir::ThreadGroupOp::PREFETCH_L2:
+            return unsupported("thread-group operation 'prefetch_l2' is CUDA-only and has no SPIR-V equivalent in this code generator");
+        case xir::ThreadGroupOp::SET_MAX_NREG:
+            return unsupported("thread-group operation 'set_max_nreg' is CUDA-only and has no SPIR-V equivalent in this code generator");
     }
     return unknown();
 }

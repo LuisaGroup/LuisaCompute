@@ -960,6 +960,16 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_arithmetic_inst(IB &b, FunctionCont
             }
             return result;
         }
+        // CUDA-only cyclic trig (CUDA 13.5+ NVRTC device intrinsics): this LLVM
+        // codegen does not implement them; fail closed instead of emitting a
+        // host-computed sin/cos approximation.
+        case xir::ArithmeticOp::SIN_2PI:
+        case xir::ArithmeticOp::COS_2PI:
+        case xir::ArithmeticOp::SINCOS_2PI:
+            LUISA_NOT_IMPLEMENTED(
+                "CUDA XIR-to-LLVM codegen does not implement the CUDA-only cyclic "
+                "trig operation '{}'; compile the kernel for the CUDA AST/NVRTC backend.",
+                xir::to_string(inst->op()));
     }
     LUISA_NOT_IMPLEMENTED();
 }

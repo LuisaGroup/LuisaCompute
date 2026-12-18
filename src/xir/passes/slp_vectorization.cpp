@@ -179,6 +179,8 @@ namespace detail {
         case ArithmeticOp::RINT:
         case ArithmeticOp::ERF:
         case ArithmeticOp::ERFC:
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
         case ArithmeticOp::EXPM1: return 1u;
         case ArithmeticOp::BINARY_ADD:
         case ArithmeticOp::BINARY_SUB:

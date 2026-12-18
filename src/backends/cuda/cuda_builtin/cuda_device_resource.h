@@ -3197,11 +3197,31 @@ __device__ void lc_byte_buffer_volatile_write(LCBuffer<lc_ubyte> buffer, lc_ulon
 #define LC_WARP_ACTIVE_MASK __activemask()
 
 [[nodiscard]] __device__ auto lc_warp_first_active_lane() noexcept {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // elect.sync elects the lowest-numbered active lane and writes its lane
+    // id to the destination register; p is true only for the elected lane.
+    lc_uint lane;
+    asm volatile("{\n\t.reg .pred p;\n\telect.sync %0|p, %1;\n\t}"
+                 : "=r"(lane)
+                 : "r"(LC_WARP_ACTIVE_MASK));
+    return lane;
+#else
     return __ffs(LC_WARP_ACTIVE_MASK) - 1u;
+#endif
 }
 
 [[nodiscard]] __device__ auto lc_warp_is_first_active_lane() noexcept {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // The predicate of elect.sync is true only for the elected (first active)
+    // lane; materialize it as a 0/1 register with selp.
+    lc_uint is_first;
+    asm volatile("{\n\t.reg .pred p;\n\telect.sync _|p, %1;\n\tselp.u32 %0, 1, 0, p;\n\t}"
+                 : "=r"(is_first)
+                 : "r"(LC_WARP_ACTIVE_MASK));
+    return is_first != 0u;
+#else
     return lc_warp_first_active_lane() == lc_warp_lane_id();
+#endif
 }
 
 #if __CUDA_ARCH__ >= 700

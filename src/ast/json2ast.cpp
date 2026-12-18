@@ -1178,6 +1178,14 @@ private:
             op == CallOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION) {
             return require(0u, true);
         }
+        // CUDA-only device operations.
+        if (op == CallOp::CUDA_SIN_2PI || op == CallOp::CUDA_COS_2PI ||
+            op == CallOp::CUDA_SINCOS_2PI || op == CallOp::CUDA_PREFETCH_L2) {
+            return require(1u, true);
+        }
+        if (op == CallOp::CUDA_SET_MAX_NREG) {
+            return require(2u, true);
+        }
         switch (op) {
             case CallOp::BUFFER_VOLATILE_WRITE:
             case CallOp::BUFFER_WRITE:

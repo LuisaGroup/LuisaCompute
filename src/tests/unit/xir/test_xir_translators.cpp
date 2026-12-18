@@ -835,6 +835,50 @@ void reg_ast2xir() {
         expect(text.find("attribute \"range\"") !=
                luisa::string::npos);
     };
+
+    "ast_to_xir_translates_cuda_135_hardware_ops"_test = [] {
+        Kernel1D kernel = [](BufferUInt buf) {
+            auto x = cast<float>(dispatch_id().x);
+            auto s = sin_2pi(x);
+            auto c = cos_2pi(x);
+            auto sc = sincos_2pi(x);
+            auto v = make_float4(x, x, x, x);
+            auto s4 = sin_2pi(v);
+            auto c4 = cos_2pi(v);
+            prefetch_l2(buf.device_address());
+            setmaxnreg_inc(64u);
+            setmaxnreg_dec(24u);
+            buf.write(dispatch_id().x,
+                      as<uint>(s) ^ as<uint>(c) ^ as<uint>(sc.x) ^
+                          as<uint>(s4.x) ^ as<uint>(c4.x));
+        };
+        auto module = ast_to_xir_translate(kernel.function()->function(), {});
+        expect(module != nullptr);
+        if (module == nullptr) { return; }
+        expect(xir_verify_module(module.get()).succeeded());
+        auto *definition = find_kernel_definition(module.get());
+        expect(definition != nullptr);
+        if (definition == nullptr) { return; }
+        auto sin2pi = 0u, cos2pi = 0u, sincos2pi = 0u;
+        auto prefetch = 0u, setmaxnreg = 0u;
+        definition->traverse_instructions([&](const Instruction *inst) noexcept {
+            if (inst->isa<ArithmeticInst>()) {
+                auto op = static_cast<const ArithmeticInst *>(inst)->op();
+                sin2pi += op == ArithmeticOp::SIN_2PI;
+                cos2pi += op == ArithmeticOp::COS_2PI;
+                sincos2pi += op == ArithmeticOp::SINCOS_2PI;
+            } else if (inst->isa<ThreadGroupInst>()) {
+                auto op = static_cast<const ThreadGroupInst *>(inst)->op();
+                prefetch += op == ThreadGroupOp::PREFETCH_L2;
+                setmaxnreg += op == ThreadGroupOp::SET_MAX_NREG;
+            }
+        });
+        expect(sin2pi == 2u);
+        expect(cos2pi == 2u);
+        expect(sincos2pi == 1u);
+        expect(prefetch == 1u);
+        expect(setmaxnreg == 2u);
+    };
 }
 
 void reg_xir2text() {

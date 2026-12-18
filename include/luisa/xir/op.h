@@ -195,6 +195,20 @@ enum class ArithmeticOp {
     DOT4X8,   // (uint, uint, int) -> int
     DOT4X8_U, // (uint, uint, uint) -> uint
     DOT4X8_SU,// (uint, uint, int) -> int
+    // Appended to preserve every existing public ArithmeticOp value.
+    // CUDA-only cyclic trig (sin_2pi/cos_2pi/sincos_2pi, CUDA 13.5+ device
+    // intrinsics __sin2pif/__cos2pif/__sincos2pif). Pure, total arithmetic with
+    // no side effects and no memory access, but target-dependent approximate
+    // numerics: the const-fold passes must not evaluate them with host libm.
+    //   SIN_2PI    : (floatN) -> floatN   sin(2*pi*x)
+    //   COS_2PI    : (floatN) -> floatN   cos(2*pi*x)
+    //   SINCOS_2PI : (float)  -> float2   {sin(2*pi*x), cos(2*pi*x)}
+    // Every non-CUDA dialect rejects these operations as CUDA-only; the CUDA
+    // XIR-to-LLVM path also fails closed (the CUDA AST/NVRTC backend lowers
+    // the AST call directly to the device intrinsic).
+    SIN_2PI,    // (floatN) -> floatN
+    COS_2PI,    // (floatN) -> floatN
+    SINCOS_2PI, // (float) -> float2
 };
 
 enum class AtomicOp {
@@ -569,6 +583,19 @@ enum class ThreadGroupOp {
     // uniform control flow are the caller's responsibility.
     SPLIT_BARRIER_ARRIVE,// (): void
     SPLIT_BARRIER_WAIT,  // (): void
+    
+    // Appended to preserve every existing public ThreadGroupOp value.
+    // CUDA-only thread-group hardware hints, lowered by the CUDA AST backend
+    // to inline PTX. Both are side-effecting operations (not removable, not
+    // hoistable across barriers): every other backend/dialect rejects them as
+    // CUDA-only and the CUDA XIR-to-LLVM path fails closed.
+    //   PREFETCH_L2  : (uint64 device_addr) -> void   prefetch.global.L2
+    //   SET_MAX_NREG : (uint count_imm, bool increase_imm) -> void
+    //                  setmaxnreg.inc/dec.sync.aligned.u32 (sm_90+); the count
+    //                  is a verifier-checked literal multiple of 8 in [24, 256]
+    //                  and the bool selects inc (true) or dec (false).
+    PREFETCH_L2,  // (uint64 addr): void
+    SET_MAX_NREG, // (uint count, bool increase): void
 };
 
 #include <luisa/xir/op_to_string.inl.h>

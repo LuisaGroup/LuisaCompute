@@ -420,6 +420,14 @@ llvm::Value *MetalCodegenLLVMImpl::_translate_thread_group(
             call->setConvergent();
             return nullptr;
         }
+        case xir::ThreadGroupOp::PREFETCH_L2: [[fallthrough]];
+        case xir::ThreadGroupOp::SET_MAX_NREG:
+            // CUDA-only inline-PTX hardware hints; preflight rejects them
+            // before translation and no AIR emulation is provided.
+            LUISA_ERROR_WITH_LOCATION(
+                "Thread-group operation '{}' is CUDA-only and not supported by "
+                "the Metal AIR backend.",
+                xir::to_string(inst->op()));
         case xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE: [[fallthrough]];
         case xir::ThreadGroupOp::SPLIT_BARRIER_WAIT:
             // Vulkan-only split workgroup barrier; preflight rejects it before

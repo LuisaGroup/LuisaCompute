@@ -234,7 +234,14 @@ int main(int argc, char *argv[]) {
 
     "spirv_xir_dialect_matrix_is_complete_and_fails_closed"_test = [] {
         expect_complete_matrix(AllocaOp::SHARED, 0u);
-        expect_complete_matrix(ArithmeticOp::DOT4X8_SU, 3u);
+        expect_complete_matrix(ArithmeticOp::SINCOS_2PI, 6u);
+        // CUDA-only cyclic trig (CUDA 13.5+): each op must be rejected with a
+        // reason naming the operation and the CUDA-only capability boundary.
+        for (auto op : {ArithmeticOp::SIN_2PI, ArithmeticOp::COS_2PI,
+                        ArithmeticOp::SINCOS_2PI}) {
+            expect_unsupported(op, xir::to_string(op));
+            expect_unsupported(op, "CUDA-only");
+        }
         // The three unary special functions have no GLSL.std.450 instruction, so the
         // native route must fail closed with a reason that names the boundary; the
         // count above alone would also accept e.g. "ERF supported, EXTRACT not".
@@ -276,7 +283,13 @@ int main(int argc, char *argv[]) {
             ResourceReadOp::COOPERATIVE_VECTOR_NOT_EQUAL, 44u);
         expect_complete_matrix(
             ResourceWriteOp::COOPERATIVE_VECTOR_WORKGROUP_STORE, 3u);
-        expect_complete_matrix(ThreadGroupOp::SPLIT_BARRIER_WAIT, 13u, 1u);
+        expect_complete_matrix(ThreadGroupOp::SET_MAX_NREG, 15u, 1u);
+        // CUDA-only thread-group hardware hints (prefetch.global.L2 /
+        // setmaxnreg): fail closed with the op name and CUDA-only.
+        for (auto op : {ThreadGroupOp::PREFETCH_L2, ThreadGroupOp::SET_MAX_NREG}) {
+            expect_unsupported(op, xir::to_string(op));
+            expect_unsupported(op, "CUDA-only");
+        }
         // Split barriers are compute-kernel-only ops (callables inherit the
         // restriction through the kernel-reachable call graph); the op-level
         // matrix must classify them as supported, with the target-feature
@@ -2657,4 +2670,3 @@ int main(int argc, char *argv[]) {
               << small_words << " words, large=" << large_words << " words";
       };
 }
-

@@ -1884,9 +1884,77 @@ void reg_xir2ast_ast_roundtrip() {
     };
 }
 
+void reg_cuda_hardware_ops_roundtrip() {
+    "xir_to_ast_roundtrips_cuda_135_hardware_ops"_test = [] {
+        Module module;
+        auto *kernel = module.create_kernel();
+        auto *buffer = kernel->create_resource_argument(Type::buffer(Type::of<float>()));
+        auto *x = kernel->create_value_argument(Type::of<float>());
+        auto *addr = kernel->create_value_argument(Type::of<uint64_t>());
+        uint32_t count = 64u;
+        bool increase = true;
+        uint32_t zero_index = 0u;
+        uint32_t one_index = 1u;
+        uint32_t two_index = 2u;
+        auto *count_const = module.create_constant(Type::of<uint32_t>(), &count);
+        auto *increase_const = module.create_constant(Type::of<bool>(), &increase);
+        auto *zero_const = module.create_constant(Type::of<uint32_t>(), &zero_index);
+        auto *one_const = module.create_constant(Type::of<uint32_t>(), &one_index);
+        auto *two_const = module.create_constant(Type::of<uint32_t>(), &two_index);
+        auto *body = kernel->create_body_block();
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *sin_value = b.call(Type::of<float>(), ArithmeticOp::SIN_2PI, {x});
+        auto *cos_value = b.call(Type::of<float>(), ArithmeticOp::COS_2PI, {x});
+        auto *sincos_value = b.call(Type::of<float2>(), ArithmeticOp::SINCOS_2PI, {x});
+        auto *sincos_sin = b.call(Type::of<float>(), ArithmeticOp::EXTRACT, {sincos_value, zero_const});
+        // Keep the arithmetic results observable so XIR normalization in
+        // xir_to_ast_translate cannot DCE them.
+        b.call(ResourceWriteOp::BUFFER_WRITE, {buffer, zero_const, sin_value});
+        b.call(ResourceWriteOp::BUFFER_WRITE, {buffer, one_const, cos_value});
+        b.call(ResourceWriteOp::BUFFER_WRITE, {buffer, two_const, sincos_sin});
+        b.call(nullptr, ThreadGroupOp::PREFETCH_L2, {addr});
+        b.call(nullptr, ThreadGroupOp::SET_MAX_NREG, {count_const, increase_const});
+        b.return_void();
+        expect(xir_verify_module(&module).succeeded());
+        auto ast = xir_to_ast_translate(*kernel, {});
+        expect(ast != nullptr);
+        if (ast == nullptr) { return; }
+        auto roundtrip = ast_to_xir_translate(ast->function(), {});
+        expect(roundtrip != nullptr);
+        if (roundtrip == nullptr) { return; }
+        expect(xir_verify_module(roundtrip.get()).succeeded());
+        auto *roundtrip_kernel = first_kernel_definition(roundtrip.get());
+        expect(roundtrip_kernel != nullptr);
+        if (roundtrip_kernel == nullptr) { return; }
+        auto sin_count = 0u, cos_count = 0u, sincos_count = 0u;
+        auto prefetch_count = 0u, setmaxnreg_count = 0u;
+        for (auto *block : roundtrip_kernel->basic_blocks()) {
+            for (auto *inst : block->instructions()) {
+                if (inst->isa<ArithmeticInst>()) {
+                    auto op = static_cast<ArithmeticInst *>(inst)->op();
+                    sin_count += op == ArithmeticOp::SIN_2PI;
+                    cos_count += op == ArithmeticOp::COS_2PI;
+                    sincos_count += op == ArithmeticOp::SINCOS_2PI;
+                } else if (inst->isa<ThreadGroupInst>()) {
+                    auto op = static_cast<ThreadGroupInst *>(inst)->op();
+                    prefetch_count += op == ThreadGroupOp::PREFETCH_L2;
+                    setmaxnreg_count += op == ThreadGroupOp::SET_MAX_NREG;
+                }
+            }
+        }
+        expect(sin_count == 1u);
+        expect(cos_count == 1u);
+        expect(sincos_count == 1u);
+        expect(prefetch_count == 1u);
+        expect(setmaxnreg_count == 1u);
+    };
+}
+
 int main(int argc, char *argv[]) {
     boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));
     reg_xir2ast_direct();
     reg_xir2ast_ast_roundtrip();
+    reg_cuda_hardware_ops_roundtrip();
     return 0;
 }

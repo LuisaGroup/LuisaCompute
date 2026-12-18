@@ -4093,6 +4093,13 @@ private:
             case xir::ArithmeticOp::SHUFFLE: return _translate_shuffle(current, b, inst);
             case xir::ArithmeticOp::INSERT: return _translate_insert(current, b, inst);
             case xir::ArithmeticOp::EXTRACT: return _translate_extract(current, b, inst);
+            // CUDA-only operations: fail closed, never degrade.
+            case xir::ArithmeticOp::SIN_2PI:
+            case xir::ArithmeticOp::COS_2PI:
+            case xir::ArithmeticOp::SINCOS_2PI:
+                LUISA_ERROR_WITH_LOCATION(
+                    "Arithmetic operation '{}' is CUDA-only and is not supported by the fallback backend.",
+                    xir::to_string(inst->op()));
         }
         LUISA_ERROR_WITH_LOCATION("Unexpected arithmetic operation: {}.", xir::to_string(inst->op()));
     }
@@ -4537,6 +4544,12 @@ private:
 
     [[nodiscard]] llvm::Value *_translate_thread_group_inst(CurrentFunction &current, IRBuilder &b,
                                                             const xir::ThreadGroupInst *inst) noexcept {
+        if (inst->op() == xir::ThreadGroupOp::PREFETCH_L2 ||
+            inst->op() == xir::ThreadGroupOp::SET_MAX_NREG) {
+            LUISA_ERROR_WITH_LOCATION(
+                "Thread-group operation '{}' is CUDA-only and is not supported by the fallback backend.",
+                xir::to_string(inst->op()));
+        }
         // SER translates to no-op
         if (inst->op() == xir::ThreadGroupOp::SHADER_EXECUTION_REORDER) {
             return nullptr;
