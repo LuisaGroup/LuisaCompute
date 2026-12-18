@@ -9,6 +9,7 @@
 
 namespace luisa::compute {
 class EmbreeAccelArchiveExt;
+class PinnedMemoryExt;
 }
 
 namespace luisa::compute::simd {
@@ -29,6 +30,7 @@ private:
     std::unique_ptr<SIMDThreadPool> _thread_pool;
     mutable luisa::spin_mutex _ext_mutex;
     luisa::unique_ptr<EmbreeAccelArchiveExt> _accel_archive_ext;
+    luisa::unique_ptr<PinnedMemoryExt> _pinned_memory_ext;
 
 public:
     explicit SIMDDevice(Context &&context, const DeviceConfig *config) noexcept;

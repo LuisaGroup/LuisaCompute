@@ -10,6 +10,8 @@
 #include "fallback_proc_prim.h"
 #include "fallback_motion_instance.h"
 #include "fallback_texture.h"
+#include "fallback_event.h"
+#include "../common/host_texture_transfer.h"
 #include "fallback_shader.h"
 #include "fallback_buffer.h"
 
@@ -89,9 +91,9 @@ void FallbackStream::_enqueue(luisa::unique_ptr<BufferCopyCommand> cmd) noexcept
 void FallbackStream::_enqueue(luisa::unique_ptr<BufferToTextureCopyCommand> cmd) noexcept {
     auto buffer = reinterpret_cast<FallbackBuffer *>(cmd->buffer());
     auto texture = reinterpret_cast<FallbackTexture *>(cmd->texture());
-    auto src = buffer->view_with_offset(cmd->buffer_offset());
-    auto dst = texture->view(cmd->level());
-    queue()->enqueue([src, dst] { dst.copy_from(src.ptr); });
+    queue()->enqueue([buffer, texture, cmd = std::move(cmd)] {
+        transfer::copy_to_host_texture(*cmd, buffer->data(), buffer->size_bytes(), *texture);
+    });
 }
 
 void FallbackStream::_enqueue(luisa::unique_ptr<ShaderDispatchCommand> cmd) noexcept {
@@ -177,7 +179,17 @@ void FallbackStream::_enqueue(luisa::unique_ptr<BindlessArrayUpdateCommand> cmd)
 }
 
 void FallbackStream::_enqueue(luisa::unique_ptr<CustomCommand> cmd) noexcept {
-    LUISA_NOT_IMPLEMENTED();
+    if (cmd->custom_cmd_uuid() != to_underlying(CustomCommandUUID::BATCH_BUFFER_TO_TEXTURE_COPY)) {
+        LUISA_NOT_IMPLEMENTED();
+    }
+    auto batch = static_cast<const BatchBufferToTextureCopyCommand *>(cmd.get());
+    if (batch->regions().empty()) { return; }
+    queue()->enqueue([cmd = std::move(cmd)] {
+        const auto &copy = *static_cast<const BatchBufferToTextureCopyCommand *>(cmd.get());
+        auto src = reinterpret_cast<FallbackBuffer *>(copy.buffer());
+        auto dst = reinterpret_cast<FallbackTexture *>(copy.texture());
+        transfer::copy_to_host_texture(copy, src->data(), src->size_bytes(), *dst);
+    });
 }
 
 void FallbackStream::dispatch(CommandList &&cmd_list) noexcept {
@@ -191,6 +203,7 @@ void FallbackStream::dispatch(CommandList &&cmd_list) noexcept {
         return false;
     }();
     auto cmds = cmd_list.steal_commands();
+    auto signals = transfer::take_signals(cmds);
     for (auto &&cmd : cmds) {
 #define LUISA_FALLBACK_STREAM_CAST_AND_ENQUEUE_COMMAND_CASE(COMMAND_TYPE) \
     case Command::Tag::E##COMMAND_TYPE: {                                 \
@@ -203,6 +216,11 @@ void FallbackStream::dispatch(CommandList &&cmd_list) noexcept {
                       LUISA_COMPUTE_RUNTIME_COMMANDS)
         }
 #undef LUISA_FALLBACK_STREAM_CAST_AND_ENQUEUE_COMMAND_CASE
+    }
+    for (auto [handle, value] : signals) {
+        queue()->enqueue([event = reinterpret_cast<FallbackEvent *>(handle), value] {
+            event->signal(value);
+        });
     }
     auto callbacks = cmd_list.steal_callbacks();
     if (orig_stream_mode || !callbacks.empty()) {

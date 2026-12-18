@@ -1,5 +1,6 @@
 #include <luisa/runtime/rhi/device_execution_info.h>
 #include "simd_device.h"
+#include "../../common/host_pinned_memory.h"
 
 #include <algorithm>
 #include <charconv>
@@ -233,7 +234,9 @@ void *SIMDDevice::native_handle() const noexcept {
 luisa::string SIMDDevice::query(luisa::string_view property) noexcept {
     using Execution = luisa::compute::DeviceExecutionInfo;
     if (property == Execution::query_name) {
-        return Execution{.model = Execution::Model::VECTOR_CPU}.encode();
+        return Execution{.model = Execution::Model::VECTOR_CPU,
+                         .batch_copy_cmd = true,
+                         .stream_signal_event_cmd = true}.encode();
     }
     return DeviceInterface::query(property);
 }
@@ -556,6 +559,13 @@ void SIMDDevice::destroy_accel(uint64_t handle) noexcept {
 }
 
 DeviceExtension *SIMDDevice::extension(luisa::string_view name) noexcept {
+    if (name == PinnedMemoryExt::name) {
+        std::scoped_lock lock{_ext_mutex};
+        if (_pinned_memory_ext == nullptr) {
+            _pinned_memory_ext = luisa::make_unique<HostPinnedMemoryExt>(this);
+        }
+        return _pinned_memory_ext.get();
+    }
     if (name == AccelArchiveExt::name) {
         std::scoped_lock lock{_ext_mutex};
         if (_accel_archive_ext == nullptr) {

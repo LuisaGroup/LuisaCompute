@@ -134,7 +134,10 @@ struct OptimizationPipelineOptions {
     bool enable_loop_unroll_and_jam{false};
     bool enable_loop_distribute{false};
     bool enable_loop_unroll{true};
-    LoopUnrollOptions loop_unroll_options{};
+    LoopUnrollOptions loop_unroll_options{
+        .enable_full_unroll = true,
+        .enable_partial_unroll = true,
+        .enable_profitability_heuristic = true};
     bool enable_loop_strength_reduce{true};
     bool enable_speculative_execution{true};
     bool enable_if_conversion{true};

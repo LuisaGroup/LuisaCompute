@@ -557,6 +557,66 @@ LoopSinkPressureFixture make_loop_sink_pressure_fixture(Module &module) {
     return fx;
 }
 
+struct LoopSinkPressureOptionsFixture {
+    CallableFunction *function{nullptr};
+    BasicBlock *preheader{nullptr};
+    BasicBlock *body{nullptr};
+    Instruction *candidate{nullptr};
+};
+
+LoopSinkPressureOptionsFixture make_loop_sink_pressure_options_fixture(
+    Module &module, bool multi_use, bool const_offset) {
+    LoopSinkPressureOptionsFixture fx;
+    fx.function = module.create_callable(nullptr);
+    auto *input = fx.function->create_value_argument(Type::of<uint32_t>());
+    auto *extra = fx.function->create_value_argument(Type::of<uint32_t>());
+    auto *preheader = fx.function->create_body_block();
+    auto *header = fx.function->create_basic_block();
+    auto *body = fx.function->create_basic_block();
+    auto *exit = fx.function->create_basic_block();
+    fx.preheader = preheader;
+    fx.body = body;
+    auto *zero = module.create_constant_zero(Type::of<uint32_t>());
+    auto *one = module.create_constant_one(Type::of<uint32_t>());
+    auto *four = make_int_constant(module, Type::of<uint32_t>(), 4);
+    XIRBuilder b;
+    b.set_insertion_point(preheader);
+    Instruction *candidate = nullptr;
+    if (const_offset) {
+        candidate = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                           {input, one});
+    } else {
+        candidate = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                           {input, extra});
+    }
+    fx.candidate = candidate;
+    b.br(header);
+    b.set_insertion_point(header);
+    auto *i = b.phi(Type::of<uint32_t>());
+    auto *cmp = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {i, four});
+    b.cond_br(cmp, body, exit);
+    b.set_insertion_point(body);
+    auto *sum = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                       {input, i});
+    auto *drain = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                         {extra, i});
+    static_cast<void>(b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                             {sum, candidate}));
+    if (multi_use) {
+        static_cast<void>(b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                                 {drain, candidate}));
+    }
+    static_cast<void>(drain);
+    auto *next_i = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                          {i, one});
+    b.br(header);
+    i->add_incoming(zero, preheader);
+    i->add_incoming(next_i, body);
+    b.set_insertion_point(exit);
+    b.return_void();
+    return fx;
+}
+
 struct LoopSinkNestedFixture {
     CallableFunction *function{nullptr};
     BasicBlock *preheader{nullptr};
@@ -1165,6 +1225,85 @@ void reg_loop_sink() {
             expect(has_report_key(report, "sunk_cold_inst", 0u));
             expect_module_restructures(module, fx.function,
                                        "loop sink pressure restructure");
+        }
+    };
+    "loop_sink_respects_cold_path_and_single_use_options"_test = [] {
+        // Disabling cold-path sinking leaves both cold-chain values in the
+        // preheader.
+        {
+            Module module;
+            auto fx = make_loop_sink_cold_fixture(module, true);
+            expect_module_valid(module, "loop sink cold options fixture");
+            auto info = loop_sink_pass_run_on_function(
+                fx.function, {.enable_cold_path_sinking = false});
+            expect(!info.changed());
+            expect(info.sunk_cold_inst_count == 0u);
+            expect(fx.a->parent_block() == fx.preheader);
+            expect(fx.b->parent_block() == fx.preheader);
+            expect_module_valid(module, "loop sink cold disabled");
+        }
+        // Single-use constant-offset arithmetic sinks under high pressure.
+        {
+            Module module;
+            auto fx = make_loop_sink_pressure_options_fixture(
+                module, false, true);
+            expect_module_valid(module, "loop sink single-use const fixture");
+            PassReport report;
+            auto info = loop_sink_pass_run_on_function(
+                fx.function,
+                {.reg_pressure_threshold_32b = 1u,
+                 .enable_cold_path_sinking = true,
+                 .pressure_sink_single_use_only = true},
+                &report);
+            expect(info.changed());
+            expect(info.sunk_pressure_inst_count == 1u);
+            expect(fx.candidate->parent_block() == fx.body);
+            expect(has_report_key(report, "sunk_pressure_inst", 1u));
+            expect_module_valid(module, "loop sink single-use const sunk");
+        }
+        // Multi-use arithmetic is skipped when single-use-only is enabled, but
+        // still sinks when the option is off.
+        {
+            Module module;
+            auto fx = make_loop_sink_pressure_options_fixture(
+                module, true, true);
+            expect_module_valid(module, "loop sink multi-use fixture");
+            auto gated = loop_sink_pass_run_on_function(
+                fx.function,
+                {.reg_pressure_threshold_32b = 1u,
+                 .pressure_sink_single_use_only = true});
+            expect(!gated.changed());
+            expect(fx.candidate->parent_block() == fx.preheader);
+            auto ungated = loop_sink_pass_run_on_function(
+                fx.function,
+                {.reg_pressure_threshold_32b = 1u,
+                 .pressure_sink_single_use_only = false});
+            expect(ungated.changed());
+            expect(ungated.sunk_pressure_inst_count == 1u);
+            expect(fx.candidate->parent_block() == fx.body);
+            expect_module_valid(module, "loop sink multi-use ungated");
+        }
+        // Non-constant arithmetic is skipped when single-use-only is enabled,
+        // even with a single use and live-in operands.
+        {
+            Module module;
+            auto fx = make_loop_sink_pressure_options_fixture(
+                module, false, false);
+            expect_module_valid(module, "loop sink non-const fixture");
+            auto gated = loop_sink_pass_run_on_function(
+                fx.function,
+                {.reg_pressure_threshold_32b = 1u,
+                 .pressure_sink_single_use_only = true});
+            expect(!gated.changed());
+            expect(fx.candidate->parent_block() == fx.preheader);
+            auto ungated = loop_sink_pass_run_on_function(
+                fx.function,
+                {.reg_pressure_threshold_32b = 1u,
+                 .pressure_sink_single_use_only = false});
+            expect(ungated.changed());
+            expect(ungated.sunk_pressure_inst_count == 1u);
+            expect(fx.candidate->parent_block() == fx.body);
+            expect_module_valid(module, "loop sink non-const ungated");
         }
     };
 }
@@ -2036,6 +2175,88 @@ void reg_loop_versioning_licm() {
           expect_module_restructures(module, fn,
                                      "multiple hoisted loads restructure");
       };
+
+    "loop_versioning_licm_preserves_conditional_read"_test = [] {
+        for (auto with_unconditional_read : {false, true}) {
+            Module module;
+            auto *u32 = Type::of<uint32_t>();
+            auto *fn = module.create_callable(nullptr);
+            auto *buffer = fn->create_resource_argument(Type::buffer(u32));
+            auto *n = fn->create_value_argument(u32);
+            auto *k = fn->create_value_argument(u32);
+            auto *m = fn->create_value_argument(u32);
+            auto *zero = module.create_constant_zero(u32);
+            auto *one = module.create_constant_one(u32);
+            auto *preheader = fn->create_body_block();
+            auto *header = fn->create_basic_block();
+            auto *body = fn->create_basic_block();
+            auto *guard = fn->create_basic_block();
+            auto *read_block = fn->create_basic_block();
+            auto *latch = fn->create_basic_block();
+            auto *exit = fn->create_basic_block();
+            XIRBuilder b;
+            b.set_insertion_point(preheader);
+            b.br(header);
+            b.set_insertion_point(header);
+            auto *i = b.phi(u32);
+            auto *in_loop = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {i, n});
+            b.cond_br(in_loop, body, exit);
+            b.set_insertion_point(body);
+            b.br(guard);
+            b.set_insertion_point(guard);
+            Value *otherwise = zero;
+            if (with_unconditional_read) {
+                otherwise = b.call(u32, ResourceReadOp::BUFFER_READ, {buffer, m});
+            }
+            // The buffer may have only n elements. The disjointness check
+            // must not bypass this guard when k is out of bounds.
+            auto *in_bounds = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {k, n});
+            b.cond_br(in_bounds, read_block, latch);
+            b.set_insertion_point(read_block);
+            auto *read = b.call(u32, ResourceReadOp::BUFFER_READ, {buffer, k});
+            b.br(latch);
+            b.set_insertion_point(latch);
+            auto *value = b.phi(u32, {{otherwise, guard}, {read, read_block}});
+            b.call(ResourceWriteOp::BUFFER_WRITE, {buffer, i, value});
+            auto *next = b.call(u32, ArithmeticOp::BINARY_ADD, {i, one});
+            b.br(header);
+            i->add_incoming(zero, preheader);
+            i->add_incoming(next, latch);
+            b.set_insertion_point(exit);
+            b.return_void();
+            expect_module_valid(module, "guarded read versioning input");
+
+            auto info = loop_versioning_licm_pass_run_on_function(fn);
+            auto expected_hoists = with_unconditional_read ? 1u : 0u;
+            expect(info.versioned_loop_count == expected_hoists);
+            expect(info.hoisted_load_count == expected_hoists);
+            auto guarded_read_count = 0u;
+            fn->definition()->traverse_instructions([&](Instruction *inst) noexcept {
+                if (inst->isa<ResourceReadInst>() && inst->operand(1u) == k) {
+                    guarded_read_count++;
+                    // Both the original and any clone must keep the bounds
+                    // check, not merely a conditional predecessor.
+                    auto *block = inst->parent_block();
+                    auto guarded = false;
+                    block->traverse_predecessors(false, [&](BasicBlock *pred) noexcept {
+                        auto *term = pred->terminator();
+                        if (term->isa<ConditionalBranchInst>()) {
+                            auto *branch = static_cast<ConditionalBranchInst *>(term);
+                            auto *cond = branch->condition();
+                            if (branch->true_block() == block && cond->isa<ArithmeticInst>()) {
+                                auto *cmp = static_cast<ArithmeticInst *>(cond);
+                                guarded |= cmp->op() == ArithmeticOp::BINARY_LESS &&
+                                           cmp->operand(0u) == k && cmp->operand(1u) == n;
+                            }
+                        }
+                    });
+                    expect(guarded);
+                }
+            });
+            expect(guarded_read_count == 1u + expected_hoists);
+            expect_module_valid(module, "guarded read versioning output");
+        }
+    };
 
       "loop_versioning_licm_refuses_barrier_divergent_index"_test = [] {
         Module module;

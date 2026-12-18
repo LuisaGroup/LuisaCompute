@@ -1350,6 +1350,80 @@ void reg_bind_elimination_state_reset(Device &device) {
     };
 }
 
+void reg_lazy_indirect_pipeline(Device &device) {
+    if (!native_spirv_route(device)) { return; }
+    "vk_lazy_indirect_pipeline"_test = [&device] {
+        constexpr auto block_size = 64u;
+        Kernel1D author_kernel = [](Var<IndirectDispatchBuffer> commands) noexcept {
+            commands.set_dispatch_count(1u);
+            commands.set_kernel(0u, make_uint3(block_size, 1u, 1u),
+                                make_uint3(3u, 1u, 1u), 1u);
+        };
+        Kernel1D target_kernel = [](BufferUInt out) noexcept {
+            set_block_size(block_size, 1u, 1u);
+            $if (dispatch_id().x == 0u) {
+                out.write(kernel_id(), dispatch_size().x);
+            };
+        };
+        auto author = device.compile(author_kernel);
+        auto before_compile = read_counters(device);
+        auto warmup = device.compile(target_kernel);
+        auto target = device.compile(target_kernel);
+        auto after_compile = read_counters(device);
+        expect(value(difference(before_compile, after_compile),
+                     Counter::pipeline_creates) == 2u)
+            << "compile (including an artifact cache hit) creates only one direct pipeline per shader";
+
+        auto commands = device.create_indirect_dispatch_buffer(1u);
+        auto out = device.create_buffer<uint>(2u);
+        std::array<uint, 2u> result{};
+        auto stream = device.create_stream();
+        stream << out.copy_from(luisa::span{result})
+               << author(commands).dispatch(1u)
+               << synchronize();
+
+        auto before_direct = read_counters(device);
+        stream << target(out).dispatch(7u)
+               << target(out).dispatch(commands, 0u, 0u)
+               << out.copy_to(luisa::span{result})
+               << synchronize();
+        auto after_direct = read_counters(device);
+        expect(value(difference(before_direct, after_direct),
+                     Counter::pipeline_creates) == 0u)
+            << "direct and statically empty indirect commands create no pipeline";
+        expect(result[0] == 7u && result[1] == 0u);
+
+        // Warm up the device's lazily created indirect preparation kernel
+        // without touching the target shader instance being measured.
+        stream << warmup(out).dispatch(commands) << synchronize();
+        result = {};
+        stream << out.copy_from(luisa::span{result}) << synchronize();
+
+        auto before_indirect = read_counters(device);
+        stream << target(out).dispatch(commands)
+               << target(out).dispatch(11u)
+               << target(out).dispatch(commands)
+               << out.copy_to(luisa::span{result})
+               << synchronize();
+        auto after_indirect = read_counters(device);
+        expect(value(difference(before_indirect, after_indirect),
+                     Counter::pipeline_creates) == 1u)
+            << "the first indirect dispatch creates exactly one variant";
+        expect(result[0] == 11u && result[1] == 3u)
+            << "direct and indirect dispatches use the correct metadata ABI";
+
+        result = {};
+        stream << out.copy_from(luisa::span{result})
+               << target(out).dispatch(commands)
+               << out.copy_to(luisa::span{result})
+               << synchronize();
+        expect(value(difference(after_indirect, read_counters(device)),
+                     Counter::pipeline_creates) == 0u)
+            << "the next submission reuses that variant";
+        expect(result[0] == 0u && result[1] == 3u);
+    };
+}
+
 void reg_bind_elimination_indirect(Device &device) {
     if (!native_spirv_route(device)) {
         LUISA_INFO(
@@ -3230,6 +3304,7 @@ int main(int argc, char *argv[]) {
   reg_push_descriptor_alternating(device);
     reg_bind_elimination_alternating(device);
     reg_bind_elimination_state_reset(device);
+    reg_lazy_indirect_pipeline(device);
     reg_bind_elimination_indirect(device);
     reg_bind_elimination_internal_and_raw(device);
     reg_descriptor_update_path(device);

@@ -27,6 +27,7 @@
 #include "hip_curve.h"
 #include "hip_motion_instance.h"
 #include "hip_motion_mesh_builtin.h"
+#include "hip_texture_copy_builtin_embedded.h"
 #include "hip_procedural_primitive.h"
 #include "hip_accel.h"
 #include "hip_pinned_memory.h"
@@ -774,13 +775,16 @@ HIPDevice::HIPDevice(Context &&ctx, const DeviceConfig *config) noexcept
 HIPDevice::~HIPDevice() noexcept {
     {
         std::scoped_lock lock{_motion_mesh_builtin_mutex};
-        if (_motion_mesh_builtin != nullptr) {
+        if (_motion_mesh_builtin != nullptr || _texture_copy_module != nullptr) {
             with_device([&] {
                 // Module unloading is not stream-ordered. All streams should
                 // already have been destroyed by the runtime, but drain the
                 // context defensively before releasing the embedded module.
                 LUISA_CHECK_HIP(hipDeviceSynchronize());
                 _motion_mesh_builtin.reset();
+                if (_texture_copy_module != nullptr) {
+                    LUISA_CHECK_HIP(hipModuleUnload(_texture_copy_module));
+                }
             });
         }
     }
@@ -855,6 +859,38 @@ void HIPDevice::notify_hiprt_build_completed() noexcept {
         }
     });
 }
+
+hipFunction_t HIPDevice::texture_copy_kernel(uint32_t unit_bytes) noexcept {
+    std::call_once(_texture_copy_once, [this] {
+        with_device([this] {
+            // Deployment may provide a narrower set of offload targets than
+            // the driver supports. A missing optional kernel leaves copies native.
+            auto result = hipModuleLoadData(&_texture_copy_module, luisa_compute_hip_texture_copy_builtin);
+            if (result != hipSuccess) {
+                _texture_copy_module = nullptr;
+                LUISA_WARNING("HIP texture upload kernel unavailable ({}). Using async copies.",
+                              hipGetErrorString(result));
+                return;
+            }
+            auto lookup = [this](const char *name) noexcept -> hipFunction_t {
+                // Targets without image support do not export these symbols.
+                hipFunction_t kernel{};
+                return hipModuleGetFunction(&kernel, _texture_copy_module, name) == hipSuccess ?
+                           kernel : nullptr;
+            };
+            _texture_copy_byte4 = lookup("copy_byte4");
+            _texture_copy_block8 = lookup("copy_block8");
+            _texture_copy_block16 = lookup("copy_block16");
+        });
+    });
+    switch (unit_bytes) {
+        case 4u: return _texture_copy_byte4;
+        case 8u: return _texture_copy_block8;
+        case 16u: return _texture_copy_block16;
+        default: return nullptr;
+    }
+}
+
 
 HIPMotionMeshBuiltin &HIPDevice::motion_mesh_builtin() const noexcept {
     std::scoped_lock lock{_motion_mesh_builtin_mutex};
@@ -961,7 +997,9 @@ luisa::string HIPDevice::query(luisa::string_view property) noexcept {
     using Execution = luisa::compute::DeviceExecutionInfo;
     if (property == Execution::query_name) {
         return Execution{.model = Execution::Model::GPU,
-                         .independent_procedural_bounds = true}.encode();
+                         .independent_procedural_bounds = true,
+                         .batch_copy_cmd = true,
+                         .stream_signal_event_cmd = true}.encode();
     }
     if (property == "amdgpu_arch") {
         return _amdgpu_arch;

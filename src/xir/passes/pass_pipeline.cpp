@@ -339,9 +339,9 @@ void add_defer_local_aggregate_load(PassPipeline &p) noexcept {
     });
 }
 
-void add_licm(PassPipeline &p) noexcept {
-    p.add("licm", [](Module *m, PassReport &r) {
-        auto i = licm_pass_run_on_module(m, &r);
+void add_licm(PassPipeline &p, LICMOptions options = {}) noexcept {
+    p.add("licm", [options](Module *m, PassReport &r) {
+        auto i = licm_pass_run_on_module(m, options, &r);
         return i.changed();
     });
 }
@@ -523,9 +523,10 @@ void add_div_rem_pairs(PassPipeline &p) noexcept {
     });
 }
 
-void add_reassociate(PassPipeline &p) noexcept {
-    p.add("reassociate", [](Module *m, PassReport &r) {
-        auto i = reassociate_pass_run_on_module(m, &r);
+void add_reassociate(PassPipeline &p,
+                     ReassociateOptions options = {}) noexcept {
+    p.add("reassociate", [options](Module *m, PassReport &r) {
+        auto i = reassociate_pass_run_on_module(m, options, &r);
         return i.reassociated_inst_count > 0u;
     });
 }
@@ -537,9 +538,10 @@ void add_separate_const_offset_from_gep(PassPipeline &p) noexcept {
     });
 }
 
-void add_slsr(PassPipeline &p) noexcept {
-    p.add("slsr", [](Module *m, PassReport &r) {
-        auto i = slsr_pass_run_on_module(m, &r);
+void add_slsr(PassPipeline &p,
+              SLSROptions options = {}) noexcept {
+    p.add("slsr", [options](Module *m, PassReport &r) {
+        auto i = slsr_pass_run_on_module(m, options, &r);
         return i.changed();
     });
 }
@@ -552,9 +554,10 @@ void add_nary_reassociate(PassPipeline &p,
     });
 }
 
-void add_indvar_simplify(PassPipeline &p) noexcept {
-    p.add("indvar-simplify", [](Module *m, PassReport &r) {
-        auto i = indvar_simplify_pass_run_on_module(m, &r);
+void add_indvar_simplify(PassPipeline &p,
+                         IndVarSimplifyOptions options = {}) noexcept {
+    p.add("indvar-simplify", [options](Module *m, PassReport &r) {
+        auto i = indvar_simplify_pass_run_on_module(m, options, &r);
         return i.changed();
     });
 }
@@ -665,9 +668,11 @@ void add_if_conversion(PassPipeline &p,
     });
 }
 
-void add_speculative_execution(PassPipeline &p) noexcept {
-    p.add("speculative-execution", [](Module *m, PassReport &r) {
-        auto i = speculative_execution_pass_run_on_module(m, &r);
+void add_speculative_execution(
+    PassPipeline &p,
+    SpeculativeExecutionOptions options = {}) noexcept {
+    p.add("speculative-execution", [options](Module *m, PassReport &r) {
+        auto i = speculative_execution_pass_run_on_module(m, options, &r);
         return i.changed();
     });
 }
@@ -938,7 +943,9 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     // preserves the documented order: reassociate -> loop passes -> GVN ->
     // if-conversion -> PHI/CFG cleanup -> vector fusion -> memory cleanup.
     PassPipeline tail;
-    add_reassociate(tail);
+    add_reassociate(tail, ReassociateOptions{
+                              .enable_sub_to_add_neg = false,
+                              .require_simplification_opportunity = true});
     if (!options.target_has_downstream_llvm_opt) {
         // LLVM's own loop passes (CUDA/HIP LLVM 22, Metal4 AIR) handle induction
         // simplification and loop rotation better than XIR-level rewrites;
@@ -947,7 +954,8 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
         // core fixed-point and reassociate may have changed CFG/LCSSA form.
         add_loop_simplify(tail);
         add_lcssa(tail);
-        add_indvar_simplify(tail);
+        add_indvar_simplify(tail, IndVarSimplifyOptions{
+                                      .enable_iv_strength_reduction = false});
         if (options.enable_loop_idiom) {
             add_loop_idiom(tail, LoopIdiomOptions{
                                       .enable_fast_math =
@@ -1028,7 +1036,11 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
             add_loop_strength_reduce(tail);
         }
         if (options.enable_loop_sink) {
-            add_loop_sink(tail);
+            add_loop_sink(tail, LoopSinkOptions{
+                                    .reg_pressure_threshold_32b = 48u,
+                                    .enable_pressure_sinking = true,
+                                    .enable_cold_path_sinking = false,
+                                    .pressure_sink_single_use_only = true});
         }
     } else {
         add_loop_deletion(tail);
@@ -1039,7 +1051,8 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     // GVN and load-store-vectorizer (which runs later in the tail).
     add_separate_const_offset_from_gep(tail);
     add_early_cse(tail);
-    add_slsr(tail);
+    add_slsr(tail, SLSROptions{.allow_shift_rewrite = false,
+                               .require_single_use_term = true});
     add_nary_reassociate(tail, NaryReassociateOptions{
                                    .enable_fast_math = options.enable_fast_math});
     if (options.enable_gvn_hoist) {
@@ -1054,11 +1067,24 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
     add_gvn(tail);
     add_memcpy_opt(tail);
     if (options.enable_speculative_execution) {
-        add_speculative_execution(tail);
+        add_speculative_execution(
+            tail, SpeculativeExecutionOptions{
+                      .only_divergent_branches = true,
+                      .max_not_hoisted = 5u,
+                      .max_hoist_cost = 2u,
+                      .max_hoist_count = 2u,
+                      .allow_float_div = false,
+                      .require_empty_arm = true});
     }
     if (options.enable_if_conversion) {
         add_if_conversion(
-            tail, IfConversionOptions{.enable_uniformity_filter = true});
+            tail, IfConversionOptions{
+                      .max_arm_instruction_count = 4u,
+                      .max_total_instruction_count = 6u,
+                      .max_live_out_register_units = 4u,
+                      .max_speculation_cost = 6u,
+                      .enable_uniformity_filter = true,
+                      .max_uniform_total_instruction_count = 0u});
     }
     add_phi_cleanup(tail);
     // Plan 04 order: dead-store-elimination feeds gvn-sink / sink right before

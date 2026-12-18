@@ -14,11 +14,14 @@
 #include "simd_procedural_primitive.h"
 #include "simd_shader.h"
 #include "simd_texture.h"
+#include "simd_event.h"
+#include "../../common/host_texture_transfer.h"
 
 namespace luisa::compute::simd {
 
 void SIMDStream::dispatch(CommandList &&list) noexcept {
     auto commands = list.steal_commands();
+    auto signals = transfer::take_signals(commands);
     for (auto &&command : commands) {
         switch (command->tag()) {
             case Command::Tag::EBufferUploadCommand: {
@@ -66,16 +69,9 @@ void SIMDStream::dispatch(CommandList &&list) noexcept {
             case Command::Tag::EBufferToTextureCopyCommand: {
                 auto *copy = static_cast<BufferToTextureCopyCommand *>(
                     command.get());
-                auto source = reinterpret_cast<SIMDBuffer *>(copy->buffer())
-                                  ->view_with_offset(copy->buffer_offset());
-                auto destination =
-                    reinterpret_cast<SIMDTexture *>(copy->texture())
-                        ->view(copy->level());
-                LUISA_ASSERT(
-                    all(copy->texture_offset() == 0u) &&
-                        all(copy->size() == destination.size3d()),
-                    "SIMD texture copies currently require a full mip view.");
-                destination.copy_from(source.data);
+                auto src = reinterpret_cast<SIMDBuffer *>(copy->buffer());
+                auto dst = reinterpret_cast<SIMDTexture *>(copy->texture());
+                transfer::copy_to_host_texture(*copy, src->data(), src->size(), *dst);
                 break;
             }
             case Command::Tag::ETextureUploadCommand: {
@@ -190,11 +186,22 @@ void SIMDStream::dispatch(CommandList &&list) noexcept {
                 array->update(*update);
                 break;
             }
-            case Command::Tag::ECustomCommand:
-                LUISA_ERROR_WITH_LOCATION(
-                    "Custom commands are not implemented by the SIMD runtime "
-                    "checkpoint yet.");
+            case Command::Tag::ECustomCommand: {
+                auto custom = static_cast<const CustomCommand *>(command.get());
+                if (custom->custom_cmd_uuid() != to_underlying(CustomCommandUUID::BATCH_BUFFER_TO_TEXTURE_COPY)) {
+                    LUISA_ERROR_WITH_LOCATION("Unsupported SIMD custom command {}.", custom->custom_cmd_uuid());
+                }
+                const auto &copy = *static_cast<const BatchBufferToTextureCopyCommand *>(custom);
+                if (copy.regions().empty()) { break; }
+                auto src = reinterpret_cast<SIMDBuffer *>(copy.buffer());
+                auto dst = reinterpret_cast<SIMDTexture *>(copy.texture());
+                transfer::copy_to_host_texture(copy, src->data(), src->size(), *dst);
+                break;
+            }
         }
+    }
+    for (auto [handle, value] : signals) {
+        reinterpret_cast<SIMDEvent *>(handle)->signal(value);
     }
     for (auto &&callback : list.steal_callbacks()) { callback(); }
 }

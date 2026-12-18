@@ -971,6 +971,152 @@ void reg_speculative_execution() {
             expect(add->parent_block() == then_block);
         }
     };
+
+    "speculative_execution_does_not_hoist_loop_exit_into_loop_header"_test = [] {
+        // A natural loop whose header exits to a unique-predecessor, PHI-free
+        // exit block. Hoisting the exit block's pure ALU into the loop header
+        // would run post-loop work on every iteration (anti-LICM); the pass
+        // must leave the exit block untouched.
+        Module m;
+        auto *kernel = m.create_kernel();
+        auto *entry = kernel->create_body_block();
+        auto *header = kernel->create_basic_block();
+        auto *body = kernel->create_basic_block();
+        auto *latch = kernel->create_basic_block();
+        auto *exit_block = kernel->create_basic_block();
+        auto *merge = kernel->create_basic_block();
+        auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+        auto *one = m.create_constant_one(Type::of<uint32_t>());
+        auto bound_value = uint32_t{4u};
+        auto *bound = m.create_constant(Type::of<uint32_t>(), &bound_value);
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        b.br(header);
+        b.set_insertion_point(header);
+        auto *index = b.phi(Type::of<uint32_t>());
+        auto *condition = b.call(Type::of<bool>(),
+                                 ArithmeticOp::BINARY_LESS,
+                                 {index, bound});
+        b.cond_br(condition, body, exit_block);
+        b.set_insertion_point(body);
+        b.br(latch);
+        b.set_insertion_point(latch);
+        auto *next = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {index, one});
+        b.br(header);
+        index->add_incoming(zero, entry);
+        index->add_incoming(next, latch);
+        b.set_insertion_point(exit_block);
+        auto *exit_add = b.call(Type::of<uint32_t>(),
+                                ArithmeticOp::BINARY_ADD, {index, one});
+        b.br(merge);
+        b.set_insertion_point(merge);
+        b.return_void();
+        expect(xir_verify_module(&m).succeeded());
+
+        auto info = speculative_execution_pass_run_on_function(
+            kernel, {.only_divergent_branches = false});
+        expect(info.hoisted_inst_count == 0u);
+        expect(info.simplified_branch_count == 0u);
+        expect(!info.changed());
+        expect(exit_add->parent_block() == exit_block);
+        expect(xir_verify_module(&m).succeeded());
+    };
+
+    "speculative_execution_require_empty_arm_is_all_or_nothing"_test = [] {
+        auto options = SpeculativeExecutionOptions{
+            .only_divergent_branches = true,
+            .max_not_hoisted = 5u,
+            .max_hoist_cost = 2u,
+            .max_hoist_count = 2u,
+            .allow_float_div = false,
+            .require_empty_arm = true};
+        // A non-hoistable instruction remains in the arm: move nothing.
+        {
+            Module m;
+            Instruction *safe_add = nullptr;
+            Instruction *unsafe_div = nullptr;
+            auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+            auto *one = m.create_constant_one(Type::of<uint32_t>());
+            auto run = build_and_run_triangle(
+                m, nullptr,
+                [&](Module &, KernelFunction *kernel,
+                    XIRBuilder &b) -> Value * {
+                    auto *dividend =
+                        kernel->create_value_argument(Type::of<int>());
+                    auto *divisor =
+                        kernel->create_value_argument(Type::of<int>());
+                    safe_add = b.call(Type::of<uint32_t>(),
+                                      ArithmeticOp::BINARY_ADD,
+                                      {zero, one});
+                    unsafe_div = b.call(Type::of<int>(),
+                                        ArithmeticOp::BINARY_DIV,
+                                        {dividend, divisor});
+                    return nullptr;
+                },
+                options);
+            expect(!run.info.changed());
+            expect(run.info.hoisted_inst_count == 0u);
+            expect(run.info.simplified_branch_count == 0u);
+            expect(safe_add != nullptr &&
+                   safe_add->parent_block() == run.then_block);
+            expect(unsafe_div != nullptr &&
+                   unsafe_div->parent_block() == run.then_block);
+            expect(xir_verify_module(&m).succeeded());
+        }
+        // Every instruction is hoistable: the whole arm becomes empty.
+        {
+            Module m;
+            Instruction *first = nullptr;
+            Instruction *second = nullptr;
+            auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+            auto *one = m.create_constant_one(Type::of<uint32_t>());
+            auto run = build_and_run_triangle(
+                m, Type::of<uint32_t>(),
+                [&](Module &, KernelFunction *, XIRBuilder &b) -> Value * {
+                    first = b.call(Type::of<uint32_t>(),
+                                   ArithmeticOp::BINARY_ADD,
+                                   {zero, one});
+                    second = b.call(Type::of<uint32_t>(),
+                                    ArithmeticOp::BINARY_ADD,
+                                    {first, one});
+                    return second;
+                },
+                options);
+            expect(run.info.changed());
+            expect(run.info.hoisted_inst_count == 2u);
+            expect(run.info.simplified_branch_count == 1u);
+            expect(first != nullptr && first->parent_block() == run.entry);
+            expect(second != nullptr && second->parent_block() == run.entry);
+            expect(instruction_count(run.then_block) == 1u);
+            expect(xir_verify_module(&m).succeeded());
+        }
+        // Whole-arm cost over budget: still move nothing.
+        {
+            Module m;
+            Instruction *first = nullptr;
+            auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+            auto *one = m.create_constant_one(Type::of<uint32_t>());
+            auto budget_options = options;
+            budget_options.max_hoist_cost = 1u;
+            auto run = build_and_run_triangle(
+                m, Type::of<uint32_t>(),
+                [&](Module &, KernelFunction *, XIRBuilder &b) -> Value * {
+                    first = b.call(Type::of<uint32_t>(),
+                                   ArithmeticOp::BINARY_ADD,
+                                   {zero, one});
+                    auto *second = b.call(Type::of<uint32_t>(),
+                                          ArithmeticOp::BINARY_ADD,
+                                          {first, one});
+                    return second;
+                },
+                budget_options);
+            expect(!run.info.changed());
+            expect(run.info.hoisted_inst_count == 0u);
+            expect(first != nullptr && first->parent_block() == run.then_block);
+            expect(xir_verify_module(&m).succeeded());
+        }
+    };
 }
 
 void reg_uniformity_filtered_policies() {
@@ -1043,6 +1189,34 @@ void reg_uniformity_filtered_policies() {
             auto info_default =
                 if_conversion_pass_run_on_function(fx.kernel);
             expect(info_default.converted_diamond_count == 1u);
+            expect(xir_verify_module(&m).succeeded());
+        }
+        // max_uniform_total_instruction_count == 0 still allows an empty
+        // uniform diamond (pure select of existing values) but keeps any
+        // uniform diamond with arm instructions as a scalar branch.
+        {
+            Module m;
+            DiamondFixture fx;
+            build_if_conversion_diamond(m, fx, false, false, 0u);
+            expect(xir_verify_module(&m).succeeded());
+            auto info = if_conversion_pass_run_on_function(
+                fx.kernel,
+                {.enable_uniformity_filter = true,
+                 .max_uniform_total_instruction_count = 0u});
+            expect(info.converted_diamond_count == 1u);
+            expect(xir_verify_module(&m).succeeded());
+        }
+        {
+            Module m;
+            DiamondFixture fx;
+            build_if_conversion_diamond(m, fx, false, false, 1u);
+            expect(xir_verify_module(&m).succeeded());
+            auto info = if_conversion_pass_run_on_function(
+                fx.kernel,
+                {.enable_uniformity_filter = true,
+                 .max_uniform_total_instruction_count = 0u});
+            expect(!info.changed());
+            expect(fx.entry->terminator()->isa<ConditionalBranchInst>());
             expect(xir_verify_module(&m).succeeded());
         }
     };

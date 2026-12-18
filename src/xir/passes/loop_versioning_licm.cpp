@@ -637,6 +637,19 @@ struct LoopVersioningLICMCache {
         }
     }
     if (!saw_write || buffer_handle == nullptr) { return false; }
+    // A nonempty loop enters its body once, but it need not take any
+    // particular branch inside that body. Only hoist reads encountered before
+    // the first conditional branch (the header itself is always executed).
+    // The version check below also requires start < end, so zero-trip loops
+    // never execute a hoisted read.
+    luisa::unordered_set<const BasicBlock *> must_execute;
+    must_execute.emplace(shape.header);
+    for (auto *block = shape.body_entry;
+         loop_contains_block(loop, block) && must_execute.emplace(block).second;) {
+        auto *term = block->terminator();
+        if (!term->isa<BranchInst>()) { break; }
+        block = static_cast<BranchInst *>(term)->target_block();
+    }
     // Filter candidate reads: same buffer, loop-invariant index, same integer
     // index type as the induction variable.
     luisa::vector<CandidateRead> candidates;
@@ -644,6 +657,7 @@ struct LoopVersioningLICMCache {
         auto *read = candidate.read;
         auto *index = candidate.index;
         if (read == nullptr || index == nullptr ||
+            !must_execute.contains(read->parent_block()) ||
             read->operand(0u) != buffer_handle ||
             index->type() != induction_type ||
             !is_supported_integer_type(index->type())) {

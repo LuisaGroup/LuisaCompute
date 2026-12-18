@@ -6,7 +6,10 @@
 #include <luisa/core/pool.h>
 
 #include "hip_check.h"
+#include "../common/texture_transfer.h"
 #include "hip_buffer.h"
+#include "hip_device.h"
+#include "hip_texture_copy_types.h"
 #include "hip_texture.h"
 #include "hip_bindless_array.h"
 #include "hip_command_encoder.h"
@@ -159,22 +162,90 @@ void HIPCommandEncoder::visit(BufferCopyCommand *command) noexcept {
 
 namespace {
 
-void memcpy_buffer_to_texture(HIPBuffer::Binding buffer,
-                              hipArray_t array, PixelStorage array_storage,
-                              uint3 array_size, hipStream_t stream) noexcept {
+// A uniform list of small rectangles can share one grid. Keep the native
+// path for isolated copies, mixed mips/layouts, volumes and other formats.
+[[nodiscard]] bool try_scatter_upload(HIPCommandEncoder &encoder,
+                                      const BatchBufferToTextureCopyCommand &cmd) noexcept {
+    const auto regions = cmd.regions();
+    constexpr size_t min_regions = 16u;
+    if (regions.size() < min_regions || regions.size() > 65535u ||
+        cmd.min_mip_level() != cmd.max_mip_level()) { return false; }
+    auto texture = reinterpret_cast<HIPTexture *>(cmd.texture());
+    auto source = reinterpret_cast<const HIPBuffer *>(cmd.buffer());
+    if (texture->dimension() != 2u) { return false; }
+    const auto format = texture->format();
+    if (!is_block_compressed(format) && format != PixelFormat::RGBA8UInt &&
+        format != PixelFormat::RGBA8UNorm) { return false; }
+    transfer::validate_batch(cmd, source->size_bytes(), texture->levels(), texture->storage());
+    const auto size = texture->size();
+    const auto &first = regions.front();
+    const auto shape = transfer::layout(cmd, first, size);
+    const auto unit = static_cast<uint32_t>(pixel_storage_size(cmd.storage(), make_uint3(1u)));
+    if (reinterpret_cast<uintptr_t>(source->handle()) % unit != 0u) { return false; }
+    for (auto const &r : regions) {
+        if (any(r.texture_extent != first.texture_extent) ||
+            r.buffer_row_length != first.buffer_row_length) { return false; }
+    }
+
+    auto stream = encoder.stream();
+    auto kernel = stream->device()->texture_copy_kernel(unit);
+    if (!kernel) { return false; }
+    auto surface = texture->upload_surface(first.mip_level);
+    if (!surface) { return false; }
+
+    // The stream's existing pinned staging pool keeps the descriptor array
+    // alive until this dispatch completes. Never allocate or wait on a miss.
+    auto pool = stream->upload_pool();
+    void *mapped{};
+    if (hipHostGetDevicePointer(&mapped, pool->memory(), 0u) != hipSuccess) { return false; }
+    auto upload = pool->allocate(sizeof(TextureCopyTile) * regions.size(), false);
+    if (!upload) { return false; }
+    auto host = reinterpret_cast<TextureCopyTile *>(upload->address());
+    auto device = static_cast<std::byte *>(mapped) + (upload->address() - pool->memory());
+    for (auto const &r : regions) {
+        const auto copy = transfer::layout(cmd, r, size);
+        auto p = source->binding(r.buffer_offset, copy.span_bytes).ptr;
+        *host++ = TextureCopyTile{static_cast<const unsigned char *>(p),
+                                  static_cast<uint32_t>(copy.dst_x_bytes / unit),
+                                  static_cast<uint32_t>(copy.dst_y)};
+    }
+
+    auto width = static_cast<uint32_t>(shape.row_bytes / unit);
+    auto height = static_cast<uint32_t>(shape.rows);
+    auto pitch = shape.row_pitch;
+    constexpr uint32_t threads = 256u;
+    auto groups = (width * height - 1u) / threads + 1u;
+    void *args[]{&device, &surface, &pitch, &width, &height};
+    LUISA_CHECK_HIP(hipModuleLaunchKernel(kernel, groups, static_cast<unsigned>(regions.size()), 1u,
+                                         threads, 1u, 1u, 0u, stream->handle(), args, nullptr));
+    encoder.add_callback(upload);
+    return true;
+}
+
+
+template<typename Command>
+void memcpy_buffer_to_texture(const Command &cmd, hipStream_t stream) noexcept {
+    auto src = reinterpret_cast<const HIPBuffer *>(cmd.buffer());
+    auto dst = reinterpret_cast<const HIPTexture *>(cmd.texture());
+    // BC arrays contain one element per block. Queue every region on the
+    // same stream, with no host waits or intermediate copies.
     HIP_MEMCPY3D copy{};
-    auto pitch = pixel_storage_size(array_storage, make_uint3(array_size.x, 1u, 1u));
-    auto height = pixel_storage_size(array_storage, make_uint3(array_size.xy(), 1u)) / pitch;
     copy.srcMemoryType = hipMemoryTypeDevice;
-    copy.srcDevice = buffer.ptr;
-    copy.srcPitch = pitch;
-    copy.srcHeight = height;
     copy.dstMemoryType = hipMemoryTypeArray;
-    copy.dstArray = array;
-    copy.WidthInBytes = pitch;
-    copy.Height = height;
-    copy.Depth = array_size.z;
-    LUISA_CHECK_HIP(hipDrvMemcpy3DAsync(&copy, stream));
+    transfer::visit_upload(cmd, src->size_bytes(), dst->levels(), dst->storage(), dst->size(),
+                           [&](const BufferToTextureCopyRegion &r, const transfer::CopyLayout &l) noexcept {
+        copy.srcDevice = src->binding(r.buffer_offset, l.span_bytes).ptr;
+        copy.srcPitch = l.row_pitch;
+        copy.srcHeight = l.image_rows;
+        copy.dstArray = dst->level(r.mip_level);
+        copy.dstXInBytes = l.dst_x_bytes;
+        copy.dstY = l.dst_y;
+        copy.dstZ = r.texture_offset.z;
+        copy.WidthInBytes = l.row_bytes;
+        copy.Height = l.rows;
+        copy.Depth = r.texture_extent.z;
+        LUISA_CHECK_HIP(hipDrvMemcpy3DAsync(&copy, stream));
+    });
 }
 
 }// namespace
@@ -183,13 +254,7 @@ void HIPCommandEncoder::visit(BufferToTextureCopyCommand *command) noexcept {
     _flush_pending_mesh_builds();
     LUISA_ASSERT(command->texture() != invalid_resource_handle);
     LUISA_ASSERT(command->buffer() != invalid_resource_handle);
-    auto texture = reinterpret_cast<HIPTexture *>(command->texture());
-    auto buffer = reinterpret_cast<const HIPBuffer *>(command->buffer());
-    auto copy_size_bytes = pixel_storage_size(command->storage(), command->size());
-    auto buffer_binding = buffer->binding(command->buffer_offset(), copy_size_bytes);
-    auto array = texture->level(command->level());
-    memcpy_buffer_to_texture(buffer_binding, array, command->storage(),
-                             command->size(), _stream->handle());
+    memcpy_buffer_to_texture(*command, _stream->handle());
 }
 
 void HIPCommandEncoder::visit(ShaderDispatchCommand *command) noexcept {
@@ -355,8 +420,15 @@ void HIPCommandEncoder::visit(BindlessArrayUpdateCommand *command) noexcept {
     array->update(*this, command);
 }
 
-void HIPCommandEncoder::visit(CustomCommand *) noexcept {
+void HIPCommandEncoder::visit(CustomCommand *command) noexcept {
     _flush_pending_mesh_builds();
+    if (command->custom_cmd_uuid() == to_underlying(CustomCommandUUID::BATCH_BUFFER_TO_TEXTURE_COPY)) {
+        const auto &cmd = *static_cast<const BatchBufferToTextureCopyCommand *>(command);
+        if (cmd.regions().empty()) { return; }
+        if (!try_scatter_upload(*this, cmd)) {
+            memcpy_buffer_to_texture(cmd, _stream->handle());
+        }
+    }
 }
 
 }// namespace luisa::compute::hip

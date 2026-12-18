@@ -9,6 +9,7 @@
 #include <DXApi/LCSwapChain.h>
 #include "../../common/command_reorder_visitor.h"
 #include "../../common/profile_markers.h"
+#include "../../common/texture_transfer.h"
 #ifndef LUISA_ENABLE_XIR
 #include <Shader/RasterShader.h>
 #endif// LUISA_ENABLE_XIR
@@ -427,6 +428,28 @@ public:
             LUISA_ASSERT(dstBf->get_tag() == Resource::Tag::ReadbackBuffer, "Only non write-combined-buffer allowed as copy destination.");
         }
     }
+    void visit(const BatchBufferToTextureCopyCommand *cmd) noexcept {
+        if (cmd->regions().empty()) { return; }
+        auto rt = reinterpret_cast<TextureBase *>(cmd->texture());
+        auto bf = reinterpret_cast<Buffer *>(cmd->buffer());
+        luisa::compute::transfer::validate_batch(*cmd, bf->GetByteSize(), rt->Mip(),
+            pixel_format_to_storage(TextureBase::ToPixelFormat(rt->Format())));
+        uint32_t visited = 0u;
+        for (auto const &r : cmd->regions()) {
+            auto bit = 1u << r.mip_level;
+            if (visited & bit) { continue; }
+            visited |= bit;
+            state_tracker->Record(EnhancedBarrierTracker::TexView(rt, r.mip_level),
+                                  EnhancedBarrierTracker::Usage::CopyDest);
+        }
+        if (is_device_buffer(bf)) {
+            state_tracker->Record(BufferView(bf, cmd->buffer_range_offset(), cmd->buffer_range_size()),
+                                  EnhancedBarrierTracker::Usage::CopySource);
+        } else {
+            LUISA_ASSERT(bf->get_tag() == Resource::Tag::UploadBuffer, "Expected upload buffer.");
+        }
+    }
+
     void visit(const BufferToTextureCopyCommand *cmd) noexcept override {
         auto rt = reinterpret_cast<TextureBase *>(cmd->texture());
         auto bf = reinterpret_cast<Buffer *>(cmd->buffer());
@@ -666,6 +689,9 @@ public:
 
     void visit(const CustomCommand *cmd) noexcept override {
         switch (cmd->custom_cmd_uuid()) {
+            case to_underlying(CustomCommandUUID::BATCH_BUFFER_TO_TEXTURE_COPY):
+                visit(static_cast<BatchBufferToTextureCopyCommand const *>(cmd));
+                break;
             case to_underlying(CustomCommandUUID::RASTER_CLEAR_DEPTH):
                 visit(static_cast<ClearDepthCommand const *>(cmd));
                 break;
@@ -968,6 +994,73 @@ public:
             cmd->dst_offset(),
             cmd->size());
     }
+    template<typename Upload>
+    void copy_to_texture(const Upload *cmd) noexcept {
+        auto rt = reinterpret_cast<TextureBase *>(cmd->texture());
+        auto bf = reinterpret_cast<Buffer *>(cmd->buffer());
+        auto size = luisa::make_uint3(rt->Width(), rt->Height(), rt->Depth());
+        auto list = bd->get_cb()->cmd_list();
+        const bool unrestricted = device->feature_check.unrestricted_texture_copy();
+        const auto mask = is_block_compressed(cmd->storage()) ? 3u : 0u;
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = rt->GetResource();
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        auto &placed = src.PlacedFootprint;
+        BufferView scratch;
+        const auto storage = pixel_format_to_storage(TextureBase::ToPixelFormat(rt->Format()));
+        luisa::compute::transfer::visit_upload(
+            *cmd, bf->GetByteSize(), rt->Mip(), storage, size,
+            [&](auto const &r, auto const &l) noexcept {
+                const auto p = r.texture_offset;
+                const auto e = r.texture_extent;
+                dst.SubresourceIndex = r.mip_level;
+                // A placed footprint has no independent slice stride. Combine
+                // contiguous slices, otherwise place or repack one slice at a time.
+                for (uint32_t z = 0u; z < e.z;) {
+                    uint32_t depth = 1u;
+                    const auto offset = r.buffer_offset + z * l.image_rows * l.row_pitch;
+                    auto pitch = l.row_pitch;
+                    const bool aligned = !(pitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) &&
+                                         !(offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+                    if ((unrestricted || aligned) && pitch <= UINT32_MAX) {
+                        if (l.image_rows == l.rows) { depth = e.z - z; }
+                        src.pResource = bf->GetResource();
+                        placed.Offset = offset;
+                    } else {
+                        // Legacy adapters need a 256-byte pitch and 512-byte
+                        // offset. Repack only live bytes, entirely on the queue.
+                        pitch = CalcAlign(l.row_bytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+                        if (scratch.byteSize < pitch * l.rows) {
+                            scratch = bd->get_temp_buffer(pitch * l.rows, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+                        }
+                        GraphicsCmdlistBarrierCallback barriers(*bd);
+                        state_tracker->Record(scratch, EnhancedBarrierTracker::Usage::CopyDest);
+                        state_tracker->UpdateState(&barriers);
+                        for (uint64_t y = 0u; y < l.rows; ++y) {
+                            bd->copy_buffer(bf, scratch.buffer, offset + y * l.row_pitch,
+                                            scratch.offset + y * pitch, l.row_bytes);
+                        }
+                        state_tracker->Record(scratch, EnhancedBarrierTracker::Usage::CopySource);
+                        state_tracker->UpdateState(&barriers);
+                        src.pResource = scratch.buffer->GetResource();
+                        placed.Offset = scratch.offset;
+                    }
+                    placed.Footprint = {static_cast<DXGI_FORMAT>(rt->Format()),
+                                        (e.x + mask) & ~mask, (e.y + mask) & ~mask, depth,
+                                        static_cast<UINT>(pitch)};
+                    list->CopyTextureRegion(&dst, p.x, p.y, p.z + z, &src, nullptr);
+                    z += depth;
+                }
+            });
+    }
+
+    void visit(const BatchBufferToTextureCopyCommand *cmd) noexcept {
+        if (cmd->regions().empty()) { return; }
+        copy_to_texture(cmd);
+    }
+
     void visit(const BufferToTextureCopyCommand *cmd) noexcept override {
         flush_all_pending();
 #ifdef LCDX_ENABLE_WINPIX
@@ -976,16 +1069,7 @@ public:
             PIXEndEvent(bd->get_cb()->cmd_list());
         });
 #endif
-        auto rt = reinterpret_cast<TextureBase *>(cmd->texture());
-        auto bf = reinterpret_cast<Buffer *>(cmd->buffer());
-        bd->copy_buffer_texture(
-            BufferView{bf, cmd->buffer_offset()},
-            rt,
-            cmd->texture_offset(),
-            cmd->size(),
-            cmd->level(),
-            CommandBufferBuilder::BufferTextureCopy::BufferToTexture,
-            true);
+        copy_to_texture(cmd);
     }
 
     void visit(const MotionInstanceBuildCommand *) noexcept override {
@@ -1554,6 +1638,9 @@ public:
     void visit(const CustomCommand *cmd) noexcept override {
         flush_all_pending();
         switch (cmd->custom_cmd_uuid()) {
+            case to_underlying(CustomCommandUUID::BATCH_BUFFER_TO_TEXTURE_COPY):
+                visit(static_cast<BatchBufferToTextureCopyCommand const *>(cmd));
+                break;
             case to_underlying(CustomCommandUUID::RASTER_CLEAR_DEPTH):
                 visit(static_cast<ClearDepthCommand const *>(cmd));
                 break;

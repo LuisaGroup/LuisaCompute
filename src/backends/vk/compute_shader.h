@@ -6,6 +6,7 @@
 #include <luisa/vstl/functional.h>
 #include <luisa/ast/function.h>
 #include "serde_type.h"
+#include <memory>
 
 namespace luisa {
 class BinaryIO;
@@ -26,12 +27,17 @@ using namespace luisa;
 using namespace luisa::compute;
 class ComputeShader : public Shader {
     PipelineRef *_pipeline_ref{};
-    // Optional indirect-dispatch-capable SPIR-V variant pipeline, created on the
-    // same pipeline layout. Used only when the launch is an indirect dispatch.
-    PipelineRef *_indirect_pipeline_ref{};
+    struct IndirectVariant;
+    std::unique_ptr<IndirectVariant> _indirect_variant;
     uint3 _block_size;
     VkPipelineCreateFlags _pipeline_create_flags{};
     luisa::optional<uint8_t> _required_subgroup_size;
+
+    [[nodiscard]] PipelineRef *_create_pipeline(
+        Device *device, luisa::span<const uint32_t> code,
+        bool capture_pipeline_stats, vstd::string_view label,
+        bool indirect) const noexcept;
+
 public:
     [[nodiscard]] static constexpr VkPipelineCreateFlags
     pipeline_create_flags(bool enable_driver_optimization) noexcept {
@@ -48,18 +54,10 @@ public:
                (static_cast<uint64_t>(required_subgroup_size.value_or(0u)) << 32u);
     }
     auto pipeline() const { return _pipeline_ref ? _pipeline_ref->pipeline : VK_NULL_HANDLE; }
-    auto pipeline(bool indirect) const noexcept {
-        return indirect && _indirect_pipeline_ref != nullptr ?
-                   _indirect_pipeline_ref->pipeline :
-                   pipeline();
-    }
     PipelineRef *pipeline_ref() const noexcept override { return _pipeline_ref; }
-    PipelineRef *pipeline_ref(bool indirect) const noexcept {
-        return indirect && _indirect_pipeline_ref != nullptr ?
-                   _indirect_pipeline_ref :
-                   _pipeline_ref;
-    }
-    bool has_indirect_pipeline() const noexcept { return _indirect_pipeline_ref != nullptr; }
+    // Called only for a validated, nonempty indirect dispatch. Returns null
+    // when the shader artifact does not carry the indirect variant.
+    [[nodiscard]] PipelineRef *indirect_pipeline_ref(Device *device) const noexcept;
     [[nodiscard]] uint64_t pipeline_cache_identity() const noexcept override {
         return static_cast<uint64_t>(_pipeline_create_flags) |
                (static_cast<uint64_t>(_required_subgroup_size.value_or(0u)) << 32u);
@@ -93,8 +91,8 @@ public:
         // pipeline only (never part of cache identity).
         bool capture_pipeline_stats = false,
         vstd::string_view label = {},
-        // Optional indirect-dispatch-capable module variant; when empty the
-        // primary module serves both launches.
+        // Optional indirect-dispatch-capable module variant. Copy the words
+        // for deferred driver compilation; an empty span means direct only.
         vstd::span<uint const> indirect_spv_code = {});
     ~ComputeShader();
 #ifndef LC_NO_HLSL_BUILTIN

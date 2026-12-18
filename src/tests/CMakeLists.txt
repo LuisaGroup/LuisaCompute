@@ -1578,6 +1578,16 @@ if (TARGET luisa-compute-backend-cuda)
 endif ()
 luisa_compute_add_test(test_pbrt_curve_parser  unit/runtime/test_pbrt_curve_parser.cpp LABELS "unit;unit_runtime")
 luisa_compute_add_test(test_texture_io          unit/runtime/test_texture_io.cpp)
+luisa_compute_add_test(test_batch_texture_copy  unit/runtime/test_batch_texture_copy.cpp
+        LABELS "unit;unit_runtime")
+foreach (_copy_backend IN ITEMS vk dx hip fallback simd)
+    if (TARGET luisa-compute-backend-${_copy_backend})
+        add_test(NAME ${_copy_backend}_test_batch_texture_copy
+                COMMAND $<TARGET_FILE:test_batch_texture_copy> ${_copy_backend})
+        set_tests_properties(${_copy_backend}_test_batch_texture_copy PROPERTIES
+                LABELS "integration;integration_${_copy_backend}" TIMEOUT 120)
+    endif ()
+endforeach ()
 if (TARGET luisa-compute-backend-metal4)
     luisa_compute_add_test(test_timeline_event unit/runtime/test_timeline_event.cpp
             LABELS "unit;unit_runtime;integration;integration_metal4"

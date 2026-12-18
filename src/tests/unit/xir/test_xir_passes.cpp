@@ -5187,6 +5187,149 @@ void reg_reassociate() {
         expect(annotated->find_metadata<LocationMD>() != nullptr);
         expect(xir_verify_module(&m).succeeded());
     };
+
+    "reassociate_wave2_options_preserve_plain_subtractions"_test = [] {
+        ReassociateOptions options{.enable_sub_to_add_neg = false,
+                                   .require_simplification_opportunity = true};
+        // Plain a - b must stay a subtraction.
+        {
+            Module m;
+            auto *f = m.create_callable(Type::of<int>());
+            auto *a = f->create_value_argument(Type::of<int>());
+            auto *bv = f->create_value_argument(Type::of<int>());
+            auto *body = f->create_body_block();
+            XIRBuilder b;
+            b.set_insertion_point(body);
+            auto *sub = b.call(Type::of<int>(), ArithmeticOp::BINARY_SUB, {a, bv});
+            auto *ret = b.return_(sub);
+            auto before = xir_to_text_translate(&m, true);
+            auto info = reassociate_pass_run_on_function(f, options);
+            expect(info.reassociated_inst_count == 0u);
+            expect(ret->return_value() == sub);
+            expect(sub->op() == ArithmeticOp::BINARY_SUB);
+            expect(xir_to_text_translate(&m, true) == before);
+            expect(xir_verify_module(&m).succeeded());
+        }
+        // An add chain with no constant fold or cancellation is preserved.
+        {
+            Module m;
+            auto *f = m.create_callable(Type::of<int>());
+            auto *a = f->create_value_argument(Type::of<int>());
+            auto *bv = f->create_value_argument(Type::of<int>());
+            auto *c = f->create_value_argument(Type::of<int>());
+            auto *body = f->create_body_block();
+            XIRBuilder b;
+            b.set_insertion_point(body);
+            auto *ab = b.call(Type::of<int>(), ArithmeticOp::BINARY_ADD, {a, bv});
+            auto *sub = b.call(Type::of<int>(), ArithmeticOp::BINARY_SUB, {ab, c});
+            auto *ret = b.return_(sub);
+            auto info = reassociate_pass_run_on_function(f, options);
+            expect(info.reassociated_inst_count == 0u);
+            expect(ret->return_value() == sub);
+            expect(sub->op() == ArithmeticOp::BINARY_SUB);
+            expect(xir_verify_module(&m).succeeded());
+        }
+        // Cancellation `(a + b) - a` is a real simplification opportunity.
+        {
+            Module m;
+            auto *f = m.create_callable(Type::of<int>());
+            auto *a = f->create_value_argument(Type::of<int>());
+            auto *bv = f->create_value_argument(Type::of<int>());
+            auto *body = f->create_body_block();
+            XIRBuilder b;
+            b.set_insertion_point(body);
+            auto *ab = b.call(Type::of<int>(), ArithmeticOp::BINARY_ADD, {a, bv});
+            auto *sub = b.call(Type::of<int>(), ArithmeticOp::BINARY_SUB, {ab, a});
+            auto *ret = b.return_(sub);
+            auto info = reassociate_pass_run_on_function(f, options);
+            expect(info.reassociated_inst_count == 1u);
+            expect(ret->return_value() != sub);
+            expect(xir_verify_module(&m).succeeded());
+        }
+    };
+
+    "reassociate_wave2_opportunity_gate_and_constant_fold_cleanup"_test = [] {
+        ReassociateOptions options{.enable_sub_to_add_neg = false,
+                                   .require_simplification_opportunity = true};
+        // Reassociation of `a + (b + c)` without constants or duplicates is
+        // suppressed under require_simplification_opportunity.
+        {
+            auto build = [](Module &m) -> CallableFunction * {
+                auto *f = m.create_callable(Type::of<uint32_t>());
+                auto *a = f->create_value_argument(Type::of<uint32_t>());
+                auto *bv = f->create_value_argument(Type::of<uint32_t>());
+                auto *c = f->create_value_argument(Type::of<uint32_t>());
+                auto *body = f->create_body_block();
+                XIRBuilder b;
+                b.set_insertion_point(body);
+                auto *inner = b.call(Type::of<uint32_t>(),
+                                     ArithmeticOp::BINARY_ADD, {bv, c});
+                auto *root = b.call(Type::of<uint32_t>(),
+                                    ArithmeticOp::BINARY_ADD, {a, inner});
+                b.return_(root);
+                return f;
+            };
+            Module strict_m;
+            auto *strict_fn = build(strict_m);
+            auto strict_info = reassociate_pass_run_on_function(strict_fn, options);
+            expect(strict_info.reassociated_inst_count == 0u);
+            expect(xir_verify_module(&strict_m).succeeded());
+
+            Module default_m;
+            auto *default_fn = build(default_m);
+            auto default_info = reassociate_pass_run_on_function(default_fn);
+            expect(default_info.reassociated_inst_count == 1u);
+            expect(xir_verify_module(&default_m).succeeded());
+        }
+        // `(a + 3) - 1`: constants create an opportunity; the flattened add
+        // node is cleaned up, and with constant folding the expression folds.
+        {
+            Module m;
+            auto *f = m.create_callable(Type::of<int>());
+            auto *a = f->create_value_argument(Type::of<int>());
+            int32_t three_v = 3;
+            int32_t one_v = 1;
+            auto *three = m.create_constant(Type::of<int>(), &three_v);
+            auto *one = m.create_constant(Type::of<int>(), &one_v);
+            auto *body = f->create_body_block();
+            XIRBuilder b;
+            b.set_insertion_point(body);
+            auto *sum = b.call(Type::of<int>(), ArithmeticOp::BINARY_ADD,
+                               {a, three});
+            auto *diff = b.call(Type::of<int>(), ArithmeticOp::BINARY_SUB,
+                                {sum, one});
+            auto *ret = b.return_(diff);
+            auto sum_locked = sum->lock();
+
+            auto info = reassociate_pass_run_on_function(f, options);
+            expect(info.reassociated_inst_count == 1u);
+            expect(ret->return_value() != diff);
+            expect(!static_cast<Instruction *>(sum_locked.get())->is_linked());
+            expect(sum_locked->use_list().empty());
+            expect(xir_verify_module(&m).succeeded());
+
+            // Constant-fold the negated constant and reassociate again to
+            // materialize the folded `a + 2` form.
+            auto folded = const_fold_pass_run_on_function(f);
+            expect(folded.folded_inst_count >= 1u);
+            static_cast<void>(reassociate_pass_run_on_function(f, options));
+            static_cast<void>(const_fold_pass_run_on_function(f));
+            auto *result = ret->return_value();
+            expect(result != nullptr && result->isa<ArithmeticInst>());
+            if (result != nullptr && result->isa<ArithmeticInst>()) {
+                auto *arith = static_cast<ArithmeticInst *>(result);
+                expect(arith->op() == ArithmeticOp::BINARY_ADD);
+                auto *lhs = arith->operand(0u);
+                auto *rhs = arith->operand(1u);
+                auto is_two = [](const Value *v) noexcept {
+                    if (v == nullptr || !v->isa<Constant>()) { return false; }
+                    return static_cast<const Constant *>(v)->as<int32_t>() == 2;
+                };
+                expect((is_two(lhs) && rhs == a) || (is_two(rhs) && lhs == a));
+            }
+            expect(xir_verify_module(&m).succeeded());
+        }
+    };
 }
 
 // ---- cvp ----

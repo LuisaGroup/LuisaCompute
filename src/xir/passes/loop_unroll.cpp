@@ -98,6 +98,41 @@ namespace loop_unroll_detail {
     }
 }
 
+[[nodiscard]] bool is_expensive_arithmetic_op(ArithmeticOp op) noexcept {
+    switch (op) {
+        case ArithmeticOp::BINARY_DIV:
+        case ArithmeticOp::BINARY_MOD:
+        case ArithmeticOp::SIN:
+        case ArithmeticOp::COS:
+        case ArithmeticOp::TAN:
+        case ArithmeticOp::ASIN:
+        case ArithmeticOp::ACOS:
+        case ArithmeticOp::ATAN:
+        case ArithmeticOp::ATAN2:
+        case ArithmeticOp::SINH:
+        case ArithmeticOp::COSH:
+        case ArithmeticOp::TANH:
+        case ArithmeticOp::ASINH:
+        case ArithmeticOp::ACOSH:
+        case ArithmeticOp::ATANH:
+        case ArithmeticOp::EXP:
+        case ArithmeticOp::EXP2:
+        case ArithmeticOp::EXP10:
+        case ArithmeticOp::LOG:
+        case ArithmeticOp::LOG2:
+        case ArithmeticOp::LOG10:
+        case ArithmeticOp::POW:
+        case ArithmeticOp::POW_INT:
+        case ArithmeticOp::SQRT:
+        case ArithmeticOp::RSQRT:
+        case ArithmeticOp::ERF:
+        case ArithmeticOp::ERFC:
+        case ArithmeticOp::EXPM1:
+        case ArithmeticOp::LDEXP: return true;
+        default: return false;
+    }
+}
+
 [[nodiscard]] uint32_t register_slot_count(const Type *type) noexcept {
     if (type == nullptr) { return 1u; }
     if (type->is_resource() || type->is_custom() ||
@@ -225,6 +260,14 @@ struct LoopPlan {
     size_t body_inst_count{0u};
     uint32_t live_in_32b_regs{0u};
     bool has_convergent_ops{false};
+    // True when an in-loop GEP roots at a LOCAL alloca and its dynamic index
+    // transitively depends on a constant induction PHI. Fully unrolling such a
+    // loop turns dynamic local-array indexing into constant indexing, letting
+    // SROA + mem2reg scalarize the array completely.
+    bool has_iv_indexed_local_alloca{false};
+    // True when the loop contains a memory/resource operation, a convergent
+    // operation, or an expensive arithmetic op (div/mod/SFU/transcendental).
+    bool has_mem_or_heavy_ops{false};
     // True when the matched SCEV induction stride is the unit constant (or
     // unknown). Partial unrolling multiplies the stride by the unroll factor,
     // so refusing non-unit strides keeps partial unrolling a one-shot
@@ -438,6 +481,38 @@ void build_constant_overrides(
     return false;
 }
 
+[[nodiscard]] bool operand_depends_on_constant_induction(
+    const Value *start, const LoopPlan &plan,
+    const NaturalLoop &loop) noexcept {
+    if (start == nullptr || start->isa<Constant>()) { return false; }
+    luisa::vector<std::pair<const Value *, uint32_t>> queue;
+    luisa::unordered_set<const Value *> visited;
+    queue.emplace_back(start, 1u);
+    for (size_t head = 0u; head < queue.size(); ++head) {
+        auto [value, depth] = queue[head];
+        if (value == nullptr || depth > 6u) { continue; }
+        if (!visited.emplace(value).second) { continue; }
+        for (size_t i = 0u; i < plan.header_phis.size(); ++i) {
+            if (plan.constant_inductions[i].valid &&
+                value == plan.header_phis[i].phi) {
+                return true;
+            }
+        }
+        if (!value->isa<Instruction>()) { continue; }
+        auto *inst = const_cast<Instruction *>(
+            static_cast<const Instruction *>(value));
+        auto *block = inst->parent_block();
+        if (block == nullptr || !loop.contains(block)) { continue; }
+        for (size_t i = 0u; i < inst->operand_count(); ++i) {
+            auto *operand = inst->operand(i);
+            if (operand != nullptr && !operand->isa<Constant>()) {
+                queue.emplace_back(operand, depth + 1u);
+            }
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] bool build_loop_plan(FunctionDefinition *def, const NaturalLoop &loop,
                                    const DomTree &dom, SCEVAnalysis &scev,
                                    LoopPlan &plan) noexcept {
@@ -591,25 +666,66 @@ void build_constant_overrides(
         for (auto *inst : block->instructions()) {
             auto tag = inst->derived_instruction_tag();
             if (is_forbidden_instruction_tag(tag)) { return false; }
-        if (inst->is_terminator()) {
-            if (!inst->isa<BranchInst>() &&
-                !inst->isa<ConditionalBranchInst>()) {
-                return false;
+            if (inst->is_terminator()) {
+                if (!inst->isa<BranchInst>() &&
+                    !inst->isa<ConditionalBranchInst>()) {
+                    return false;
+                }
             }
-        }
-        // Assumes and the pure values feeding only assumes are optimization
-        // hints: they must not inflate the loop body size or live-in
-        // register-pressure estimates.
-        if (tag == DerivedInstructionTag::ASSUME ||
-            is_ephemeral_value(inst)) {
-            continue;
-        }
-        if (tag == DerivedInstructionTag::THREAD_GROUP) {
+            // Assumes and the pure values feeding only assumes are optimization
+            // hints: they must not inflate the loop body size or live-in
+            // register-pressure estimates.
+            if (tag == DerivedInstructionTag::ASSUME ||
+                is_ephemeral_value(inst)) {
+                continue;
+            }
+            if (tag == DerivedInstructionTag::THREAD_GROUP) {
                 candidate.has_convergent_ops = true;
             } else if (tag == DerivedInstructionTag::RESOURCE_QUERY) {
                 auto *query = static_cast<ResourceQueryInst *>(inst);
                 if (is_implicit_lod_sample_op(query->op())) {
                     candidate.has_convergent_ops = true;
+                }
+            }
+            // Track memory/resource ops, convergent ops, and expensive
+            // arithmetic for the unroll profitability heuristic. Terminators
+            // are validated branches above and carry no memory effect.
+            if (!candidate.has_mem_or_heavy_ops && !inst->is_terminator()) {
+                if (inst->isa<LoadInst>() || inst->isa<StoreInst>() ||
+                    inst->isa<ResourceReadInst>() ||
+                    inst->isa<ResourceWriteInst>() ||
+                    inst->isa<AtomicInst>() ||
+                    inst->isa<ResourceQueryInst>() ||
+                    inst->isa<ClockInst>() ||
+                    !get_memory_info(inst).is_pure()) {
+                    candidate.has_mem_or_heavy_ops = true;
+                } else if (inst->isa<ArithmeticInst>() &&
+                           is_expensive_arithmetic_op(
+                               static_cast<ArithmeticInst *>(inst)->op())) {
+                    candidate.has_mem_or_heavy_ops = true;
+                }
+            }
+            // Detect local-array GEPs indexed by a constant induction PHI:
+            // full unrolling lets SROA + mem2reg scalarize the local array.
+            if (!candidate.has_iv_indexed_local_alloca &&
+                inst->isa<GEPInst>()) {
+                auto *gep = static_cast<GEPInst *>(inst);
+                auto *base = trace_pointer_base_value(gep->base());
+                auto *alloca = base != nullptr && base->isa<AllocaInst>() ?
+                                   static_cast<AllocaInst *>(base) :
+                                   nullptr;
+                if (alloca != nullptr && alloca->is_local()) {
+                    for (size_t i = 0u; i < gep->index_count(); ++i) {
+                        auto *index = gep->index(i);
+                        if (index == nullptr || index->isa<Constant>()) {
+                            continue;
+                        }
+                        if (operand_depends_on_constant_induction(
+                                index, candidate, loop)) {
+                            candidate.has_iv_indexed_local_alloca = true;
+                            break;
+                        }
+                    }
                 }
             }
             if (!inst->isa<PhiInst>() && !inst->isa<BranchInst>()) {
@@ -653,6 +769,8 @@ void build_constant_overrides(
             }
         }
     }
+    candidate.has_mem_or_heavy_ops =
+        candidate.has_mem_or_heavy_ops || candidate.has_convergent_ops;
 
     // LCSSA precondition: every loop-defined value used outside the loop may
     // only be consumed by a PHI in the dedicated exit block as the incoming
@@ -2078,24 +2196,47 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
             }
         }
         if (options.enable_full_unroll && full_fits) {
-            unroll_full(def, plan, T, info);
-            return true;
+            auto allow_full = true;
+            if (options.enable_profitability_heuristic) {
+                allow_full =
+                    T <= 1u ||
+                    plan.has_iv_indexed_local_alloca ||
+                    (T <= 4u &&
+                     T * static_cast<uint64_t>(plan.body_inst_count) <= 24u &&
+                     plan.ordered_blocks.size() <= 2u &&
+                     !plan.has_mem_or_heavy_ops);
+            }
+            if (allow_full) {
+                unroll_full(def, plan, T, info);
+                return true;
+            }
         }
 
         // Partial unroll with a constant remainder peeled before the loop.
         if (options.enable_partial_unroll &&
-              plan.induction_stride_is_unit &&
-              plan.body_inst_count <= options.partial_unroll_max_body_insts &&
+            plan.induction_stride_is_unit &&
+            plan.body_inst_count <= options.partial_unroll_max_body_insts &&
             options.partial_unroll_factor >= 2u) {
+            auto allow_partial = true;
+            if (options.enable_profitability_heuristic) {
+                allow_partial =
+                    T >= 32u &&
+                    plan.body_inst_count <= 8u &&
+                    plan.ordered_blocks.size() <= 2u &&
+                    plan.live_in_32b_regs <= 12u &&
+                    !plan.has_mem_or_heavy_ops &&
+                    !plan.has_iv_indexed_local_alloca;
+            }
             uint32_t factor = 0u;
-            auto try_factor = [&](uint32_t candidate) noexcept {
-                if (factor != 0u || candidate < 2u || candidate > T) {
+            auto try_factor = [&](uint32_t candidate_factor) noexcept {
+                if (!allow_partial || factor != 0u ||
+                    candidate_factor < 2u || candidate_factor > T) {
                     return;
                 }
                 auto needed = static_cast<uint64_t>(plan.body_inst_count) *
-                              static_cast<uint64_t>(candidate);
+                              static_cast<uint64_t>(candidate_factor);
                 if (needed <= options.full_unroll_max_insts) {
-                    factor = candidate;
+                    factor = candidate_factor;
                 }
             };
             try_factor(options.partial_unroll_factor);

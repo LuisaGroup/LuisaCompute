@@ -60,109 +60,46 @@ if (hip_FOUND)
     set(HIPRT_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../ext/HIPRT")
     include("${CMAKE_CURRENT_LIST_DIR}/../../ext/hiprt_from_source.cmake")
 
-    # Compile the motion-mesh preprocessing kernels once for the configured
-    # HIPRT offload architectures and embed the resulting fat binary in the
-    # backend. Keep floating-point contraction/optimization at the HIP default;
-    # finite-value validation and swept bounds must not use fast-math.
-    set(_hip_motion_mesh_builtin_source
-            "${CMAKE_CURRENT_LIST_DIR}/hip_motion_mesh_builtin.hip")
-    set(_hip_motion_mesh_builtin_fatbin
-            "${CMAKE_CURRENT_BINARY_DIR}/hip_motion_mesh_builtin.hipfb")
-    set(_hip_motion_mesh_builtin_embedded_cpp
-            "${CMAKE_CURRENT_BINARY_DIR}/hip_motion_mesh_builtin_embedded.cpp")
-    set(_hip_motion_mesh_builtin_embedded_h
-            "${CMAKE_CURRENT_BINARY_DIR}/hip_motion_mesh_builtin_embedded.h")
-    add_custom_command(
-            OUTPUT "${_hip_motion_mesh_builtin_fatbin}"
-            COMMAND "${hip_HIPCC_EXECUTABLE}"
-            -x hip "${_hip_motion_mesh_builtin_source}"
-            -O3 -std=c++17 -fno-fast-math
-            ${_hiprt_offload_args}
-            --genco
-            -o "${_hip_motion_mesh_builtin_fatbin}"
-            DEPENDS "${_hip_motion_mesh_builtin_source}"
-                    "${hip_HIPCC_EXECUTABLE}"
-                    "${CMAKE_CURRENT_LIST_FILE}"
-            COMMENT "[HIP] Compiling motion-mesh preprocessing kernels for ${_hiprt_gpu_archs}..."
-            VERBATIM)
-    add_custom_command(
-            OUTPUT "${_hip_motion_mesh_builtin_embedded_cpp}"
-                   "${_hip_motion_mesh_builtin_embedded_h}"
-            COMMAND $<TARGET_FILE:luisa_embed_device_lib>
-            "${_hip_motion_mesh_builtin_fatbin}"
-            --unsigned --prefix luisa_compute_
-            -o "${_hip_motion_mesh_builtin_embedded_cpp}"
-            -h "${_hip_motion_mesh_builtin_embedded_h}"
-            COMMAND ${CMAKE_COMMAND} -E touch
-                    "${_hip_motion_mesh_builtin_embedded_cpp}"
-                    "${_hip_motion_mesh_builtin_embedded_h}"
-            DEPENDS luisa_embed_device_lib
-                    "${_hip_motion_mesh_builtin_fatbin}"
-            COMMENT "[HIP] Embedding motion-mesh preprocessing kernels..."
-            VERBATIM)
-    add_custom_target(luisa-compute-backend-hip-embed-motion-mesh-builtin
-            DEPENDS "${_hip_motion_mesh_builtin_fatbin}"
-                    "${_hip_motion_mesh_builtin_embedded_cpp}"
-                    "${_hip_motion_mesh_builtin_embedded_h}")
-    add_dependencies(luisa-compute-backend-hip
-            luisa-compute-backend-hip-embed-motion-mesh-builtin)
-    set_source_files_properties(
-            "${_hip_motion_mesh_builtin_embedded_cpp}"
-            "${_hip_motion_mesh_builtin_embedded_h}"
-            PROPERTIES GENERATED TRUE SKIP_UNITY_BUILD_INCLUSION TRUE)
-    target_sources(luisa-compute-backend-hip PRIVATE
-            "${_hip_motion_mesh_builtin_embedded_cpp}"
-            "${_hip_motion_mesh_builtin_embedded_h}")
+    # Each built-in uses the same offload targets as HIPRT. Loading is lazy.
+    function(luisa_hip_embed_builtin name)
+        cmake_parse_arguments(BUILTIN "" "" "OPTIONS;HEADERS" ${ARGN})
+        set(source "${CMAKE_CURRENT_LIST_DIR}/hip_${name}_builtin.hip")
+        set(fatbin "${CMAKE_CURRENT_BINARY_DIR}/hip_${name}_builtin.hipfb")
+        set(cpp "${CMAKE_CURRENT_BINARY_DIR}/hip_${name}_builtin_embedded.cpp")
+        set(header "${CMAKE_CURRENT_BINARY_DIR}/hip_${name}_builtin_embedded.h")
+        string(REPLACE "_" "-" label "${name}")
+        set(target luisa-compute-backend-hip-embed-${label}-builtin)
+        add_custom_command(
+                OUTPUT "${fatbin}"
+                COMMAND "${hip_HIPCC_EXECUTABLE}"
+                -x hip "${source}" -O3 -std=c++17 ${BUILTIN_OPTIONS}
+                ${_hiprt_offload_args} --genco -o "${fatbin}"
+                DEPENDS "${source}" "${hip_HIPCC_EXECUTABLE}" "${CMAKE_CURRENT_LIST_FILE}"
+                        ${BUILTIN_HEADERS}
+                COMMENT "[HIP] Compiling ${label} kernels for ${_hiprt_gpu_archs}..."
+                VERBATIM)
+        add_custom_command(
+                OUTPUT "${cpp}" "${header}"
+                COMMAND $<TARGET_FILE:luisa_embed_device_lib>
+                "${fatbin}" --unsigned --prefix luisa_compute_
+                -o "${cpp}" -h "${header}"
+                COMMAND ${CMAKE_COMMAND} -E touch "${cpp}" "${header}"
+                DEPENDS luisa_embed_device_lib "${fatbin}"
+                COMMENT "[HIP] Embedding ${label} kernels..."
+                VERBATIM)
+        add_custom_target(${target} DEPENDS "${fatbin}" "${cpp}" "${header}")
+        add_dependencies(luisa-compute-backend-hip ${target})
+        set_source_files_properties("${cpp}" "${header}"
+                PROPERTIES GENERATED TRUE SKIP_UNITY_BUILD_INCLUSION TRUE)
+        target_sources(luisa-compute-backend-hip PRIVATE "${cpp}" "${header}")
+    endfunction()
 
-    set(_hip_accel_archive_builtin_source
-            "${CMAKE_CURRENT_LIST_DIR}/hip_accel_archive_builtin.hip")
-    set(_hip_accel_archive_builtin_fatbin
-            "${CMAKE_CURRENT_BINARY_DIR}/hip_accel_archive_builtin.hipfb")
-    set(_hip_accel_archive_builtin_embedded_cpp
-            "${CMAKE_CURRENT_BINARY_DIR}/hip_accel_archive_builtin_embedded.cpp")
-    set(_hip_accel_archive_builtin_embedded_h
-            "${CMAKE_CURRENT_BINARY_DIR}/hip_accel_archive_builtin_embedded.h")
-    add_custom_command(
-            OUTPUT "${_hip_accel_archive_builtin_fatbin}"
-            COMMAND "${hip_HIPCC_EXECUTABLE}"
-            -x hip "${_hip_accel_archive_builtin_source}"
-            -O3 -std=c++17
-            ${_hiprt_offload_args}
-            --genco
-            -o "${_hip_accel_archive_builtin_fatbin}"
-            DEPENDS "${_hip_accel_archive_builtin_source}"
-                    "${hip_HIPCC_EXECUTABLE}"
-                    "${CMAKE_CURRENT_LIST_FILE}"
-            COMMENT "[HIP] Compiling accel-archive verification kernel for ${_hiprt_gpu_archs}..."
-            VERBATIM)
-    add_custom_command(
-            OUTPUT "${_hip_accel_archive_builtin_embedded_cpp}"
-                   "${_hip_accel_archive_builtin_embedded_h}"
-            COMMAND $<TARGET_FILE:luisa_embed_device_lib>
-            "${_hip_accel_archive_builtin_fatbin}"
-            --unsigned --prefix luisa_compute_
-            -o "${_hip_accel_archive_builtin_embedded_cpp}"
-            -h "${_hip_accel_archive_builtin_embedded_h}"
-            COMMAND ${CMAKE_COMMAND} -E touch
-                    "${_hip_accel_archive_builtin_embedded_cpp}"
-                    "${_hip_accel_archive_builtin_embedded_h}"
-            DEPENDS luisa_embed_device_lib
-                    "${_hip_accel_archive_builtin_fatbin}"
-            COMMENT "[HIP] Embedding accel-archive verification kernel..."
-            VERBATIM)
-    add_custom_target(luisa-compute-backend-hip-embed-accel-archive-builtin
-            DEPENDS "${_hip_accel_archive_builtin_fatbin}"
-                    "${_hip_accel_archive_builtin_embedded_cpp}"
-                    "${_hip_accel_archive_builtin_embedded_h}")
-    add_dependencies(luisa-compute-backend-hip
-            luisa-compute-backend-hip-embed-accel-archive-builtin)
-    set_source_files_properties(
-            "${_hip_accel_archive_builtin_embedded_cpp}"
-            "${_hip_accel_archive_builtin_embedded_h}"
-            PROPERTIES GENERATED TRUE SKIP_UNITY_BUILD_INCLUSION TRUE)
-    target_sources(luisa-compute-backend-hip PRIVATE
-            "${_hip_accel_archive_builtin_embedded_cpp}"
-            "${_hip_accel_archive_builtin_embedded_h}")
+    # Finite-value validation and swept bounds must not use fast-math.
+    luisa_hip_embed_builtin(motion_mesh OPTIONS -fno-fast-math)
+    luisa_hip_embed_builtin(accel_archive)
+    luisa_hip_embed_builtin(texture_copy HEADERS
+            "${CMAKE_CURRENT_LIST_DIR}/hip_texture_copy_types.h")
+
     target_include_directories(luisa-compute-backend-hip PRIVATE
             "${CMAKE_CURRENT_BINARY_DIR}")
 

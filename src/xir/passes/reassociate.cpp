@@ -23,7 +23,8 @@ namespace detail {
 }
 
 static void linearize_add_mul_operands(Value *value, ArithmeticOp op,
-                                       luisa::vector<Value *> &operands) noexcept {
+                                       luisa::vector<Value *> &operands,
+                                       luisa::vector<ArithmeticInst *> &internal_nodes) noexcept {
     if (value->isa<ArithmeticInst>()) {
         auto inst = static_cast<ArithmeticInst *>(value);
         // Flattening removes the expression-tree identity of this internal
@@ -32,12 +33,25 @@ static void linearize_add_mul_operands(Value *value, ArithmeticOp op,
         // instruction-local metadata.
         if (inst->op() == op && inst->operand_count() == 2 &&
             has_single_non_assume_use(inst) && inst->metadata_list().empty()) {
-            linearize_add_mul_operands(inst->operand(0), op, operands);
-            linearize_add_mul_operands(inst->operand(1), op, operands);
+            linearize_add_mul_operands(inst->operand(0), op, operands, internal_nodes);
+            linearize_add_mul_operands(inst->operand(1), op, operands, internal_nodes);
+            // Post-order so reverse cleanup removes the outer node before its
+            // flattened children lose their remaining uses.
+            internal_nodes.emplace_back(inst);
             return;
         }
     }
     operands.push_back(value);
+}
+
+static void cleanup_flattened_nodes(luisa::vector<ArithmeticInst *> &internal_nodes) noexcept {
+    for (auto it = internal_nodes.rbegin(); it != internal_nodes.rend(); ++it) {
+        auto *node = *it;
+        if (node != nullptr && node->is_linked() &&
+            node->use_list().empty() && node->metadata_list().empty()) {
+            node->remove_self();
+        }
+    }
 }
 
 static Value *rebuild_left_associative(const Type *type, ArithmeticOp op,
@@ -87,12 +101,14 @@ static void clone_replacement_metadata(
 
 static void process_add_or_mul(ArithmeticInst *inst, ArithmeticOp op,
                                const luisa::unordered_map<const Value *, size_t> &inst_ranks,
+                               const ReassociateOptions &options,
                                XIRBuilder &builder,
                                ReassociateInfo &info) noexcept {
     // Phase 1: Linearize operands
     luisa::vector<Value *> operands;
-    linearize_add_mul_operands(inst->operand(0), op, operands);
-    linearize_add_mul_operands(inst->operand(1), op, operands);
+    luisa::vector<ArithmeticInst *> internal_nodes;
+    linearize_add_mul_operands(inst->operand(0), op, operands, internal_nodes);
+    linearize_add_mul_operands(inst->operand(1), op, operands, internal_nodes);
 
     // Preserve the pass's existing scope: a standalone binary operation does
     // not need reassociation. Only an actually flattened chain is canonicalized.
@@ -107,6 +123,18 @@ static void process_add_or_mul(ArithmeticInst *inst, ArithmeticOp op,
                          return get_operand_rank(a, inst_ranks) < get_operand_rank(b, inst_ranks);
                      });
 
+    if (options.require_simplification_opportunity) {
+        size_t constant_count = 0u;
+        auto has_duplicate = false;
+        for (size_t i = 0u; i < operands.size(); ++i) {
+            if (operands[i]->isa<Constant>()) { ++constant_count; }
+            if (i > 0u && operands[i] == operands[i - 1u]) {
+                has_duplicate = true;
+            }
+        }
+        if (constant_count < 2u && !has_duplicate) { return; }
+    }
+
     // Rebuilding an already canonical tree used to report a change forever
     // and continuously grow dead arithmetic chains. The canonical form is a
     // left-associated tree over the stable rank-sorted leaf sequence.
@@ -120,19 +148,41 @@ static void process_add_or_mul(ArithmeticInst *inst, ArithmeticOp op,
     clone_replacement_metadata(inst, replacement);
     inst->replace_all_uses_with(replacement);
     inst->remove_self();
+    cleanup_flattened_nodes(internal_nodes);
     info.reassociated_inst_count++;
 }
 
 static void process_sub(ArithmeticInst *inst,
                         const luisa::unordered_map<const Value *, size_t> &inst_ranks,
+                        const ReassociateOptions &options,
                         XIRBuilder &builder,
                         ReassociateInfo &info) noexcept {
-    builder.set_insertion_point(inst);
-    auto neg_rhs = builder.call(inst->type(), ArithmeticOp::UNARY_MINUS, {inst->operand(1)});
-
     // Linearize: lhs (flatten if single-use BINARY_ADD) + neg_rhs
     luisa::vector<Value *> operands;
-    linearize_add_mul_operands(inst->operand(0), ArithmeticOp::BINARY_ADD, operands);
+    luisa::vector<ArithmeticInst *> internal_nodes;
+    linearize_add_mul_operands(inst->operand(0), ArithmeticOp::BINARY_ADD, operands, internal_nodes);
+
+    if (!options.enable_sub_to_add_neg) {
+        // Never turn a plain `a - b` into `a + (-b)`: only rewrite an add
+        // chain when constants can fold or the rhs cancels an lhs term.
+        if (operands.size() < 2u) { return; }
+        auto *rhs = inst->operand(1);
+        auto rhs_is_constant = rhs->isa<Constant>();
+        auto has_constant_on_lhs = false;
+        auto has_cancellation = false;
+        for (auto *operand : operands) {
+            if (rhs_is_constant && operand->isa<Constant>()) {
+                has_constant_on_lhs = true;
+            }
+            if (operand == rhs) {
+                has_cancellation = true;
+            }
+        }
+        if (!has_constant_on_lhs && !has_cancellation) { return; }
+    }
+
+    builder.set_insertion_point(inst);
+    auto neg_rhs = builder.call(inst->type(), ArithmeticOp::UNARY_MINUS, {inst->operand(1)});
     operands.push_back(neg_rhs);
 
     std::stable_sort(operands.begin(), operands.end(),
@@ -147,10 +197,13 @@ static void process_sub(ArithmeticInst *inst,
     clone_replacement_metadata(inst, replacement);
     inst->replace_all_uses_with(replacement);
     inst->remove_self();
+    cleanup_flattened_nodes(internal_nodes);
     info.reassociated_inst_count++;
 }
 
-static void reassociate_on_function(FunctionDefinition *def, ReassociateInfo &info) noexcept {
+static void reassociate_on_function(FunctionDefinition *def,
+                                    const ReassociateOptions &options,
+                                    ReassociateInfo &info) noexcept {
     if (def == nullptr || def->body_block() == nullptr) { return; }
     XIRBuilder builder;
 
@@ -184,29 +237,36 @@ static void reassociate_on_function(FunctionDefinition *def, ReassociateInfo &in
 
     // Process each instruction
     for (auto inst : worklist) {
+        if (!inst->is_linked()) { continue; }
         auto op = inst->op();
         if (op == ArithmeticOp::BINARY_ADD || op == ArithmeticOp::BINARY_MUL) {
-            process_add_or_mul(inst, op, inst_ranks, builder, info);
+            process_add_or_mul(inst, op, inst_ranks, options, builder, info);
         } else if (op == ArithmeticOp::BINARY_SUB) {
-            process_sub(inst, inst_ranks, builder, info);
+            process_sub(inst, inst_ranks, options, builder, info);
         }
     }
 }
 
 }// namespace detail
 
-ReassociateInfo reassociate_pass_run_on_function(FunctionDefinition *def) noexcept {
+ReassociateInfo reassociate_pass_run_on_function(
+    FunctionDefinition *def, ReassociateOptions options) noexcept {
     ReassociateInfo info;
-    detail::reassociate_on_function(def, info);
+    detail::reassociate_on_function(def, options, info);
     return info;
 }
 
-ReassociateInfo reassociate_pass_run_on_module(Module *module, PassReport *report) noexcept {
+ReassociateInfo reassociate_pass_run_on_function(FunctionDefinition *def) noexcept {
+    return reassociate_pass_run_on_function(def, ReassociateOptions{});
+}
+
+ReassociateInfo reassociate_pass_run_on_module(
+    Module *module, ReassociateOptions options, PassReport *report) noexcept {
     ReassociateInfo info;
     if (module != nullptr) {
         for (auto f : module->function_list()) {
             if (auto def = f->definition()) {
-                detail::reassociate_on_function(def, info);
+                detail::reassociate_on_function(def, options, info);
             }
         }
     }
@@ -214,6 +274,10 @@ ReassociateInfo reassociate_pass_run_on_module(Module *module, PassReport *repor
         report->set("reassociated_inst", info.reassociated_inst_count);
     }
     return info;
+}
+
+ReassociateInfo reassociate_pass_run_on_module(Module *module, PassReport *report) noexcept {
+    return reassociate_pass_run_on_module(module, ReassociateOptions{}, report);
 }
 
 }// namespace luisa::compute::xir

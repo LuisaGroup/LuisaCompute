@@ -10,6 +10,8 @@ class PassReport;
 
 struct SLSROptions {
     bool allow_cross_block_same_loop{true};
+    bool allow_shift_rewrite{true};
+    bool require_single_use_term{false};
 };
 
 struct SLSRInfo {

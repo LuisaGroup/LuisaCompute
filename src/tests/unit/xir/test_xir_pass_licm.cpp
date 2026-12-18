@@ -40,6 +40,87 @@ namespace {
     return n;
 }
 
+struct LICMPressureFixture {
+    KernelFunction *kernel{nullptr};
+    BasicBlock *entry{nullptr};
+    BasicBlock *header{nullptr};
+    BasicBlock *body{nullptr};
+    BasicBlock *exit{nullptr};
+    ArithmeticInst *invariant_tree_root{nullptr};
+    ArithmeticInst *expensive_op{nullptr};
+    luisa::vector<ArithmeticInst *> offsets;
+};
+
+[[nodiscard]] LICMPressureFixture make_licm_pressure_fixture(
+    Module &m, size_t pressure_arg_count, size_t offset_count) noexcept {
+    LICMPressureFixture fx;
+    fx.kernel = m.create_kernel();
+    auto *def = fx.kernel->definition();
+    auto *cond = fx.kernel->create_value_argument(Type::of<bool>());
+    auto *base = fx.kernel->create_value_argument(Type::of<uint32_t>());
+    auto *x = fx.kernel->create_value_argument(Type::of<uint32_t>());
+    auto *y = fx.kernel->create_value_argument(Type::of<uint32_t>());
+    auto *sin_arg = fx.kernel->create_value_argument(Type::of<float>());
+    luisa::vector<Value *> pressure_args;
+    pressure_args.reserve(pressure_arg_count);
+    for (size_t i = 0; i < pressure_arg_count; ++i) {
+        pressure_args.emplace_back(
+            fx.kernel->create_value_argument(Type::of<uint32_t>()));
+    }
+    fx.entry = fx.kernel->create_body_block();
+    fx.header = def->create_basic_block();
+    fx.body = def->create_basic_block();
+    fx.exit = def->create_basic_block();
+    auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+    auto *one = m.create_constant_one(Type::of<uint32_t>());
+    XIRBuilder b;
+    b.set_insertion_point(fx.entry);
+    b.br(fx.header);
+    b.set_insertion_point(fx.header);
+    auto *iv = b.phi(Type::of<uint32_t>());
+    b.cond_br(cond, fx.body, fx.exit);
+    b.set_insertion_point(fx.body);
+    // net_delta <= 0 tree: hoisting t = x + y removes x and y from live-in
+    // and only adds t.
+    fx.invariant_tree_root =
+        b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD, {x, y});
+    static_cast<void>(b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                             {fx.invariant_tree_root, iv}));
+    // Expensive invariant op with a loop-variant consumer; sin_arg keeps a
+    // second loop-variant use so hoisting SIN adds +1 live-in register.
+    fx.expensive_op = b.call(Type::of<float>(), ArithmeticOp::SIN, {sin_arg});
+    auto *iv_f = b.cast_(Type::of<float>(), CastOp::STATIC_CAST, iv);
+    static_cast<void>(b.call(Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                             {fx.expensive_op, iv_f}));
+    static_cast<void>(b.call(Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                             {sin_arg, iv_f}));
+    // Keep `base` and the pressure arguments live-in across the loop.
+    static_cast<void>(b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                             {base, iv}));
+    for (auto *arg : pressure_args) {
+        static_cast<void>(b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                                 {arg, iv}));
+    }
+    fx.offsets.reserve(offset_count);
+    for (size_t i = 0; i < offset_count; ++i) {
+        auto v = static_cast<uint32_t>(i + 1u);
+        auto *k = m.create_constant(Type::of<uint32_t>(), &v);
+        auto *offset = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                              {base, k});
+        fx.offsets.emplace_back(offset);
+        static_cast<void>(b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                                 {offset, iv}));
+    }
+    auto *next = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                        {iv, one});
+    b.br(fx.header);
+    b.set_insertion_point(fx.exit);
+    b.return_void();
+    iv->add_incoming(zero, fx.entry);
+    iv->add_incoming(next, fx.body);
+    return fx;
+}
+
 [[nodiscard]] bool appears_before(BasicBlock *block,
                                   Instruction *first,
                                   Instruction *second) noexcept {
@@ -816,6 +897,63 @@ void reg_licm() {
         expect(info.hoisted_count == 0u);
         expect(division->parent_block() == body);
         expect(xir_verify_module(&m).succeeded());
+    };
+
+    "licm_respects_register_pressure_cap_on_cheap_offsets"_test = [] {
+        // Baseline live-in: cond(1) + base(1) + x(1) + y(1) + sin_arg(1) +
+        // iv phi(1) + 14 pressure args = 20. The invariant tree `x + y` has
+        // net_delta -1, SIN has net_delta +1, and each `base + k` offset has
+        // net_delta +1.
+        {
+            Module m;
+            auto fx = make_licm_pressure_fixture(m, 14u, 32u);
+            expect(xir_verify_module(&m).succeeded());
+            auto options = LICMOptions{};
+            // Isolate the live-in cap from the single-op remat threshold.
+            options.max_remat_offset_live_in_32b = 100u;
+            auto info = licm_pass_run_on_function(fx.kernel, options);
+            expect(fx.invariant_tree_root->parent_block() == fx.entry)
+                << "net_delta <= 0 tree must always hoist";
+            expect(fx.expensive_op->parent_block() == fx.entry)
+                << "expensive invariant op must hoist under the expensive cap";
+            size_t hoisted_offsets = 0u;
+            for (auto *offset : fx.offsets) {
+                if (offset->parent_block() == fx.entry) { ++hoisted_offsets; }
+            }
+            // 20 baseline -> 19 after the -1 tree -> 20 after SIN; the 24-cap
+            // admits only four more cheap offsets.
+            expect(hoisted_offsets == 4u)
+                << "cheap live-in register cap must bound offset hoisting";
+            expect(info.hoisted_plain_cfg_count == 6u);
+            expect(xir_verify_module(&m).succeeded());
+        }
+        // Expensive hoist cap boundary: live-in is 5 after the -1 tree.
+        {
+            Module m;
+            auto fx = make_licm_pressure_fixture(m, 0u, 0u);
+            expect(xir_verify_module(&m).succeeded());
+            LICMOptions options;
+            options.max_cheap_hoist_live_in_32b = 1u;
+            options.max_expensive_hoist_live_in_32b = 6u;
+            auto info = licm_pass_run_on_function(fx.kernel, options);
+            expect(fx.invariant_tree_root->parent_block() == fx.entry);
+            expect(fx.expensive_op->parent_block() == fx.entry);
+            expect(info.hoisted_count == 2u);
+            expect(xir_verify_module(&m).succeeded());
+        }
+        {
+            Module m;
+            auto fx = make_licm_pressure_fixture(m, 0u, 0u);
+            expect(xir_verify_module(&m).succeeded());
+            LICMOptions options;
+            options.max_cheap_hoist_live_in_32b = 1u;
+            options.max_expensive_hoist_live_in_32b = 5u;
+            auto info = licm_pass_run_on_function(fx.kernel, options);
+            expect(fx.invariant_tree_root->parent_block() == fx.entry);
+            expect(fx.expensive_op->parent_block() == fx.body);
+            expect(info.hoisted_count == 1u);
+            expect(xir_verify_module(&m).succeeded());
+        }
     };
 
     "licm_plain_cfg_hoists_guaranteed_int_division"_test = [] {

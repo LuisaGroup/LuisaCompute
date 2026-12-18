@@ -6,12 +6,17 @@
 #include <luisa/ast/usage.h>
 #include <luisa/backends/ext/registry.h>
 #include <luisa/core/basic_types.h>
+#include <luisa/core/logging.h>
 #include <luisa/core/stl/vector.h>
 #include <luisa/runtime/rhi/command.h>
 #include <luisa/runtime/rhi/pixel.h>
 
 namespace luisa::compute {
 
+// Offsets into the source buffer are absolute bytes, not relative to the
+// command's tracked range. Row length and image height are in texels. Zero
+// means tightly packed. A compressed region starts on a block boundary and
+// may end on a partial block only at a mip edge.
 struct BufferToTextureCopyRegion {
     uint64_t buffer_offset{0ull};
     uint32_t buffer_row_length{0u};
@@ -21,8 +26,9 @@ struct BufferToTextureCopyRegion {
     uint3 texture_extent{0u, 0u, 1u};
 };
 
-// Batched buffer-to-texture transfer issued as one multi-region native copy per
-// target mip level. Supports concurrent/copy-queue execution and subresource tracking.
+// One command for non-overlapping regions of one texture, possibly spanning
+// multiple mips. The backend may lower it to one or more native operations
+// on the same stream. An empty region list is a no-op.
 class BatchBufferToTextureCopyCommand final : public CustomDispatchCommand,
                                             public vstd::IOperatorNewBase {
 
@@ -51,9 +57,13 @@ public:
           _storage{storage},
           _regions{std::move(regions)} {
         if (!_regions.empty()) {
+            LUISA_ASSERT(buffer_range_size <= UINT64_MAX - buffer_range_offset,
+                         "Batch texture copy buffer range overflow.");
             _min_mip_level = _regions.front().mip_level;
             _max_mip_level = _regions.front().mip_level;
             for (auto const &r : _regions) {
+                // Bound the mip traversal before reorder/validation visits it.
+                LUISA_ASSERT(r.mip_level < 32u, "Invalid texture copy mip level {}.", r.mip_level);
                 if (r.mip_level < _min_mip_level) { _min_mip_level = r.mip_level; }
                 if (r.mip_level > _max_mip_level) { _max_mip_level = r.mip_level; }
             }
@@ -102,8 +112,8 @@ public:
     }
 };
 
-// Signals an Event timeline fence atomically at the end of the CommandList's
-// native queue submission, avoiding a separate empty vkQueueSubmit round-trip.
+// Signals an Event timeline fence after all commands in this CommandList.
+// The backend may fold the signal into the native submission.
 class StreamSignalEventCommand final : public CustomDispatchCommand,
                                       public vstd::IOperatorNewBase {
 

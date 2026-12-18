@@ -96,6 +96,8 @@ public:
     [[nodiscard]] auto storage() const noexcept { return pixel_format_to_storage(format()); }
     [[nodiscard]] auto levels() const noexcept { return static_cast<size_t>(_levels); }
     [[nodiscard]] hipArray_t level(uint32_t i) const noexcept;
+    // Internal transfers may address the raw integer blocks of a BC image.
+    [[nodiscard]] hipSurfaceObject_t upload_surface(uint32_t level) noexcept;
     [[nodiscard]] HIPSurface surface(uint32_t level) const noexcept;
     [[nodiscard]] auto size() const noexcept { return make_uint3(_size[0], _size[1], _size[2]); }
     [[nodiscard]] auto dimension() const noexcept { return static_cast<uint>(_dimension); }

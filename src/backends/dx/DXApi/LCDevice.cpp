@@ -10,6 +10,7 @@
 #include <Shader/RasterShader.h>
 #endif
 #include <DXApi/LCCmdBuffer.h>
+#include "../../common/texture_transfer.h"
 #include <DXApi/LCEvent.h>
 #include <luisa/vstl/md5.h>
 #include <Shader/ShaderSerializer.h>
@@ -440,13 +441,17 @@ void LCDevice::synchronize_stream(uint64 stream_handle) noexcept {
 void LCDevice::dispatch(uint64 stream_handle, CommandList &&list) noexcept {
     auto queue = reinterpret_cast<CmdQueueBase *>(stream_handle);
     switch (queue->tag()) {
-        case CmdQueueTag::MainCmd:
-            reinterpret_cast<LCCmdBuffer *>(stream_handle)
-                ->Execute(
-                    list.commands(), list.steal_callbacks(), list.presents(),
-                    native_device.max_allocator_count);
+        case CmdQueueTag::MainCmd: {
+            auto commands = list.steal_commands();
+            auto signals = luisa::compute::transfer::take_signals(commands);
+            auto stream = reinterpret_cast<LCCmdBuffer *>(stream_handle);
+            stream->Execute(luisa::span{commands}, list.steal_callbacks(), list.presents(),
+                            native_device.max_allocator_count);
+            for (auto [handle, value] : signals) {
+                reinterpret_cast<LCEvent *>(handle)->signal(&stream->queue, value);
+            }
             break;
-            break;
+        }
     }
 }
 void LCDevice::set_stream_log_callback(uint64_t stream_handle,
@@ -1281,7 +1286,9 @@ luisa::string LCDevice::query(luisa::string_view property) noexcept {
     using Execution = luisa::compute::DeviceExecutionInfo;
     if (property == Execution::query_name) {
         return Execution{.model = Execution::Model::GPU,
-                         .independent_procedural_bounds = hardware_raytracing_available() && !use_fallback_rtx()}.encode();
+                         .independent_procedural_bounds = hardware_raytracing_available() && !use_fallback_rtx(),
+                         .batch_copy_cmd = true,
+                         .stream_signal_event_cmd = true}.encode();
     }
     if (property == "device_name") {
         return "dx";

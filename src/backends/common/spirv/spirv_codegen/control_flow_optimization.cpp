@@ -561,6 +561,33 @@ struct IntegralTypeBounds {
     return decision;
 }
 
+// `SPIRV-Tools`' `LoopUnroller` only remaps external uses of loop-header PHIs
+// to the final unrolled iteration. A non-PHI value defined in the loop header
+// and consumed outside the loop would keep pointing at iteration 0, so any
+// such loop must stay unmarked.
+[[nodiscard]] bool header_has_non_phi_external_use(
+    const xir::BasicBlock *header,
+    const luisa::unordered_set<const xir::BasicBlock *> &loop_blocks) noexcept {
+    if (header == nullptr) { return false; }
+    for (auto *inst : header->instructions()) {
+        if (inst == nullptr || inst->isa<xir::PhiInst>() ||
+            inst->is_terminator()) {
+            continue;
+        }
+        for (auto *use : inst->use_list()) {
+            auto *user = use->user();
+            if (user == nullptr) { continue; }
+            if (!user->isa<xir::Instruction>()) { return true; }
+            auto *user_block =
+                static_cast<const xir::Instruction *>(user)->parent_block();
+            if (user_block == nullptr || !loop_blocks.contains(user_block)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 struct TripCountProof {
     bool succeeded{false};
     uint64_t trip_count{0u};
@@ -928,6 +955,16 @@ SpirvLoopControlDecision plan_spirv_loop_control(
     if (!collect_loop_body_blocks(loop, body_blocks)) {
         return reject("loop body has an early exit or unsupported control flow");
     }
+    {
+        luisa::unordered_set<const xir::BasicBlock *> loop_blocks;
+        loop_blocks.emplace(prepare);
+        loop_blocks.emplace(update);
+        for (auto *bb : body_blocks) { loop_blocks.emplace(bb); }
+        if (header_has_non_phi_external_use(prepare, loop_blocks)) {
+            return reject("loop header defines a non-PHI value used outside "
+                          "the loop");
+        }
+    }
     auto *update_terminator = update->terminator();
     if (update_terminator == nullptr ||
         update_terminator->derived_instruction_tag() !=
@@ -1200,6 +1237,21 @@ SpirvLoopControlDecision plan_spirv_loop_control(
             body_blocks, latch_block)) {
         return reject("simple loop body has an early exit, a secondary exit, "
                       "or an unsupported control flow");
+    }
+    {
+        luisa::unordered_set<const xir::BasicBlock *> loop_blocks;
+        loop_blocks.emplace(body);
+        if (header.exit_stub != nullptr) {
+            loop_blocks.emplace(header.exit_stub);
+        }
+        if (header.passthrough_arm != nullptr) {
+            loop_blocks.emplace(header.passthrough_arm);
+        }
+        for (auto *bb : body_blocks) { loop_blocks.emplace(bb); }
+        if (header_has_non_phi_external_use(body, loop_blocks)) {
+            return reject("loop header defines a non-PHI value used outside "
+                          "the loop");
+        }
     }
 
     auto is_entry_incoming = [&](const xir::BasicBlock *block) noexcept {

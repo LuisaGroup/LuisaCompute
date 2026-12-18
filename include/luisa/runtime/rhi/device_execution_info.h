@@ -24,6 +24,9 @@ struct DeviceExecutionInfo {
     // Timeline labels/markers and batched copy commands are optional.
     bool timeline_active{};
     bool batch_copy_cmd{};
+    // Separate capability: accepting a list-end timeline signal is independent
+    // of the way a backend submits buffer-to-texture regions.
+    bool stream_signal_event_cmd{};
 
 private:
     struct Flag {
@@ -34,7 +37,8 @@ private:
         {"independent_procedural_bounds", &DeviceExecutionInfo::independent_procedural_bounds},
         {"driver_pipeline_optimization", &DeviceExecutionInfo::driver_pipeline_optimization},
         {"timeline_active", &DeviceExecutionInfo::timeline_active},
-        {"batch_copy_cmd", &DeviceExecutionInfo::batch_copy_cmd}};
+        {"batch_copy_cmd", &DeviceExecutionInfo::batch_copy_cmd},
+        {"stream_signal_event_cmd", &DeviceExecutionInfo::stream_signal_event_cmd}};
 
 public:
     [[nodiscard]] luisa::string encode() const noexcept {

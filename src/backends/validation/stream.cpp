@@ -24,6 +24,7 @@
 // state every `DStorageFile` wrapper shares.
 #include <luisa/runtime/dstorage.h>
 #include <luisa/backends/ext/batch_copy_cmd.h>
+#include "../common/texture_transfer.h"
 
 namespace lc::validation {
 
@@ -436,7 +437,21 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
             c->traverse_arguments(visitor);
         } break;
         case to_underlying(CustomCommandUUID::BATCH_BUFFER_TO_TEXTURE_COPY): {
-            auto c = static_cast<CustomDispatchCommand *>(cmd);
+            auto c = static_cast<BatchBufferToTextureCopyCommand *>(cmd);
+            if (c->regions().empty()) { break; }
+            const auto buffer = RWResource::get<Buffer>(c->buffer());
+            const auto texture = RWResource::get<Texture>(c->texture());
+            // Imported resources may not have a tracked size. Always check
+            // storage, the declared source range and block alignment.
+            luisa::compute::transfer::validate_batch(
+                *c, buffer->size_bytes() ? buffer->size_bytes() : SIZE_MAX,
+                texture->mip_levels() ? texture->mip_levels() : 32u,
+                pixel_format_to_storage(texture->format()));
+            if (texture->size().x != 0u) {
+                for (auto const &r : c->regions()) {
+                    static_cast<void>(luisa::compute::transfer::layout(*c, r, texture->size()));
+                }
+            }
             CustomDispatchArgumentVisitor visitor{this};
             c->traverse_arguments(visitor);
         } break;

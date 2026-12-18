@@ -15,6 +15,7 @@
 #include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/raster_discard.h>
 #include <luisa/xir/instructions/resource.h>
+#include <luisa/xir/instructions/return.h>
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/passes/alias_analysis.h>
 #include <luisa/xir/passes/dead_store_elimination.h>
@@ -235,9 +236,25 @@ struct DSEWriteCandidate {
     BasicBlock *block;
     MemoryPartition partition;
     size_t position;
+    Value *base;
 };
 
-[[nodiscard]] static bool pointer_is_non_escaping_local(AllocaInst *alloca) noexcept {
+[[nodiscard]] static Value *write_base_object(Instruction *inst) noexcept {
+    if (inst == nullptr) { return nullptr; }
+    if (inst->isa<StoreInst>()) {
+        return trace_pointer_base_value(
+            static_cast<StoreInst *>(inst)->variable());
+    }
+    if (inst->isa<ResourceWriteInst>()) {
+        auto *write = static_cast<ResourceWriteInst *>(inst);
+        return write->operand_count() > 0u ? write->operand(0u) : nullptr;
+    }
+    return nullptr;
+}
+
+[[nodiscard]] static bool pointer_is_non_escaping_local(
+    AllocaInst *alloca, bool &has_read_or_atomic) noexcept {
+    has_read_or_atomic = false;
     if (alloca == nullptr || !alloca->is_local()) { return false; }
     luisa::vector<Value *> worklist;
     worklist.emplace_back(alloca);
@@ -251,6 +268,7 @@ struct DSEWriteCandidate {
             if (user == nullptr || !user->isa<Instruction>()) { return false; }
             auto *inst = static_cast<Instruction *>(user);
             if (inst->isa<LoadInst>()) {
+                has_read_or_atomic = true;
                 auto *load = static_cast<LoadInst *>(inst);
                 if (load->variable() != ptr) { return false; }
             } else if (inst->isa<StoreInst>()) {
@@ -267,6 +285,7 @@ struct DSEWriteCandidate {
                 }
                 worklist.emplace_back(gep);
             } else if (inst->isa<AtomicInst>()) {
+                has_read_or_atomic = true;
                 auto *atomic = static_cast<AtomicInst *>(inst);
                 if (atomic->base() != ptr || use != atomic->base_use()) {
                     return false;
@@ -415,7 +434,8 @@ static size_t run_memory_ssa_dse(
             for (auto *inst : block->instructions()) {
                 MemoryPartition partition{};
                 if (memory_ssa_is_forwardable_write(inst, partition)) {
-                    writes.emplace_back(DSEWriteCandidate{inst, block, partition, position});
+                    writes.emplace_back(DSEWriteCandidate{
+                        inst, block, partition, position, write_base_object(inst)});
                 }
                 ++position;
             }
@@ -425,11 +445,26 @@ static size_t run_memory_ssa_dse(
     auto mark_dead = [&](Instruction *inst) noexcept {
         if (dead_set.emplace(inst).second) { dead.emplace_back(inst); }
     };
+    // Bucket write candidates by (partition, base object) so overwrite
+    // searches stay local to objects that can actually MustAlias. Candidates
+    // without a known base object remain in a per-partition unknown bucket.
+    luisa::vector<luisa::vector<size_t>> writes_by_partition(memory_partition_count);
+    luisa::vector<DensePointerMap<Value *, luisa::vector<size_t>>> writes_by_base(memory_partition_count);
+    luisa::vector<luisa::vector<size_t>> writes_with_unknown_base(memory_partition_count);
     for (size_t i = 0u; i < writes.size(); ++i) {
+        auto partition_index = static_cast<size_t>(writes[i].partition);
+        if (partition_index >= memory_partition_count) { continue; }
+        writes_by_partition[partition_index].emplace_back(i);
+        if (writes[i].base != nullptr) {
+            writes_by_base[partition_index][writes[i].base].emplace_back(i);
+        } else {
+            writes_with_unknown_base[partition_index].emplace_back(i);
+        }
+    }
+    auto try_eliminate_overwritten = [&](size_t i,
+                                         const luisa::vector<size_t> &indices) noexcept -> bool {
         auto &s1 = writes[i];
-        if (!s1.inst->metadata_list().empty()) { continue; }
-        if (!post_dom_tree.contains(s1.block)) { continue; }
-        for (size_t j = 0u; j < writes.size(); ++j) {
+        for (auto j : indices) {
             if (i == j) { continue; }
             auto &s2 = writes[j];
             if (s2.partition != s1.partition) { continue; }
@@ -444,7 +479,25 @@ static size_t run_memory_ssa_dse(
                 continue;
             }
             mark_dead(s1.inst);
-            break;
+            return true;
+        }
+        return false;
+    };
+    for (size_t i = 0u; i < writes.size(); ++i) {
+        auto &s1 = writes[i];
+        if (!s1.inst->metadata_list().empty()) { continue; }
+        if (!post_dom_tree.contains(s1.block)) { continue; }
+        auto partition_index = static_cast<size_t>(s1.partition);
+        if (partition_index >= memory_partition_count) { continue; }
+        if (s1.base == nullptr) {
+            try_eliminate_overwritten(i, writes_by_partition[partition_index]);
+        } else {
+            auto base_iter = writes_by_base[partition_index].find(s1.base);
+            if (base_iter != writes_by_base[partition_index].end() &&
+                try_eliminate_overwritten(i, base_iter->second)) {
+                continue;
+            }
+            try_eliminate_overwritten(i, writes_with_unknown_base[partition_index]);
         }
     }
     for (auto *inst : dead) {
@@ -476,8 +529,20 @@ static size_t run_memory_ssa_dse(
     });
     luisa::vector<Instruction *> dead_local;
     DensePointerSet<Instruction *> dead_local_set;
+    // Functions without any explicit exit block keep the conservative
+    // cycle-aware path analysis: an unobserved store inside a cycle is only
+    // proven dead when the CFG reaches a real function exit.
+    auto function_has_exit = false;
+    for (auto *block : def->basic_blocks()) {
+        if (block != nullptr && block->is_terminated() &&
+            block->terminator()->isa<ReturnInst>()) {
+            function_has_exit = true;
+            break;
+        }
+    }
     for (auto *alloca : local_allocas) {
-        if (!pointer_is_non_escaping_local(alloca)) { continue; }
+        auto has_read_or_atomic = false;
+        if (!pointer_is_non_escaping_local(alloca, has_read_or_atomic)) { continue; }
         auto stores_iter = stores_by_alloca.find(alloca);
         if (stores_iter == stores_by_alloca.end()) { continue; }
         for (auto *store : stores_iter->second) {
@@ -487,7 +552,8 @@ static size_t run_memory_ssa_dse(
                 partition != MemoryPartition::LOCAL) {
                 continue;
             }
-            if (local_store_is_dead_at_exit(store, attrs) &&
+            if ((!has_read_or_atomic && function_has_exit ||
+                 local_store_is_dead_at_exit(store, attrs)) &&
                 dead_local_set.emplace(store).second) {
                 dead_local.emplace_back(store);
             }
