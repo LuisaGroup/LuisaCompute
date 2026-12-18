@@ -642,7 +642,8 @@ struct LoopVersioningLICMCache {
     // the first conditional branch (the header itself is always executed).
     // The version check below also requires start < end, so zero-trip loops
     // never execute a hoisted read.
-    luisa::unordered_set<const BasicBlock *> must_execute{shape.header};
+    luisa::unordered_set<const BasicBlock *> must_execute;
+    must_execute.emplace(shape.header);
     for (auto *block = shape.body_entry;
          loop_contains_block(loop, block) && must_execute.emplace(block).second;) {
         auto *term = block->terminator();
