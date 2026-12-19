@@ -50,6 +50,72 @@ LUISA_STRUCT(MultipleTargets, first, second, ids, signed_ids, narrow, scalar, co
 
 namespace {
 
+void run_compute_lines_reversed_z(Device &device, luisa::string_view backend) {
+    constexpr auto line_count = 4u;
+    auto ext = device.extension<RasterExt>();
+    auto stream = device.create_stream(StreamTag::GRAPHICS);
+    auto mesh = position_mesh();
+    auto front = device.create_buffer<float4>(3u);
+    auto lines = device.create_buffer<float4>(2u * line_count);
+    auto depth_readback = device.create_buffer<float>(pixels);
+    auto target = device.create_image<float>(PixelStorage::FLOAT4, extent, extent, 1u, false, true);
+    auto depth = device.create_depth_buffer(DepthFormat::D32, make_uint2(extent));
+    auto produce = device.compile(Kernel1D{[](BufferFloat4 vertices, Float flip) noexcept {
+        auto n = dispatch_id().x;
+        auto row = cast<float>((n / 2u) * 12u + 8u);
+        auto y = flip * (1.f - (2.f * row + 1.f) / static_cast<float>(extent));
+        vertices.write(n, make_float4(select(-1.25f, 1.25f, (n & 1u) != 0u), y, .5f, 1.f));
+    }});
+    auto read = device.compile(Kernel2D{[](ImageFloat src, BufferFloat dst) noexcept {
+        auto p = dispatch_id().xy();
+        dst.write(p.y * extent + p.x, src.read(p).x);
+    }});
+    RasterStageKernel vs = [](Var<AppData> p) noexcept { return make_float4(p.position, 1.f); };
+    RasterStageKernel fs = [](Float4, Float4 color) noexcept { return color; };
+    auto shader = device.compile(RasterKernel<decltype(vs), decltype(fs)>{vs, fs}, mesh);
+    auto front_points = screen_triangle(backend);
+    for (auto &p : front_points) { p.z = .8f; }
+    stream << front.copy_from(luisa::span{front_points});
+    auto clear = make_float4(.125f, .25f, .5f, 1.f);
+    auto occluder = make_float4(.75f, .25f, .125f, 1.f);
+    auto source = make_float4(.5f, 1.f, .25f, .25f);
+    auto blended = source * source.w + clear * (1.f - source.w);
+    auto front_state = depth_state();
+    front_state.depth_state.comparison = Comparison::Greater;
+    auto line_state = front_state;
+    line_state.topology = TopologyType::Line;
+    line_state.depth_state.write = false;
+    line_state.blend_state = {true, BlendOp::Add, BlendWeight::PrimAlpha, BlendWeight::OneMinusPrimAlpha};
+    Colors wire{};
+    for (auto fill : {FillMode::WireFrame, FillMode::Solid}) {
+        line_state.fill_mode = fill;
+        luisa::vector<RasterMesh> scene;
+        scene.emplace_back(std::array{VertexBufferView{lines}}, 2u * line_count, 1u, object_id);
+        CommandList commands;
+        commands << depth.clear(0.f) << ext->clear_render_target(target.view(), clear)
+                 << shader(occluder).draw(triangle(front), mesh, {0u, 0u, extent / 2u, extent}, front_state, &depth, target)
+                 << produce(lines, backend == "vk" ? -1.f : 1.f).dispatch(2u * line_count)
+                 << shader(source).draw(std::move(scene), mesh, {0u, 0u, extent, extent}, line_state, &depth, target)
+                 << read(depth.to_img(), depth_readback).dispatch(extent, extent);
+        Colors color{};
+        Depths z{};
+        stream << commands.commit() << target.copy_to(luisa::span{color}) << depth_readback.copy_to(luisa::span{z}) << synchronize();
+        auto errors = 0u;
+        for (auto i = 0u; i < pixels; ++i) {
+            auto left = i % extent < extent / 2u;
+            auto row = i / extent;
+            auto on_line = row >= 8u && (row - 8u) % 12u == 0u && (row - 8u) / 12u < line_count;
+            auto expected = left ? occluder : on_line ? blended : clear;
+            if ((!all(color[i] == expected) || z[i] != (left ? .8f : 0.f)) && errors++ == 0u) {
+                LUISA_WARNING("Line pixel ({}, {}) color {} expected {} depth {}", i % extent, row, color[i], expected, z[i]);
+            }
+        }
+        expect(errors == 0u) << errors;
+        if (fill == FillMode::WireFrame) { wire = color; }
+        else { expect(std::memcmp(wire.data(), color.data(), sizeof(color)) == 0); }
+    }
+}
+
 void run_bindless_attachments(Device &device) {
     auto stream = device.create_stream(StreamTag::GRAPHICS);
     auto mesh = position_mesh();
@@ -494,12 +560,17 @@ void run_pipeline_states(Device &device, luisa::string_view backend) {
     expect(std::count_if(image.begin(), image.end(), [&](auto c) { return all(abs(c - color) < .00001f); }) == 1);
     state.topology = TopologyType::Line;
     draw(2u);
+    auto solid_line = image;
+    state.fill_mode = FillMode::WireFrame;
+    draw(2u);
+    expect(std::memcmp(solid_line.data(), image.data(), sizeof(image)) == 0);
     auto line = true;
     for (auto y = 9u; y < 55u; ++y) {
         line = line && filled(8u, y) && !filled(7u, y) && !filled(9u, y);
     }
     expect(line);
     state.topology = TopologyType::Triangle;
+    state.fill_mode = FillMode::Solid;
     draw(3u);
     expect(filled(18u, 40u));
     if (!supported(device, "fill_mode_non_solid")) { return; }
@@ -778,5 +849,6 @@ int main(int argc, char **argv) {
         if (supported(device, "sample_rate_shading") && supported(device, "shader_float16")) { run_interpolation(device); }
     };
     "sampled_read_only_depth"_test = [&] { run_sampled_depth(device); };
+    "compute_lines_reversed_z"_test = [&] { run_compute_lines_reversed_z(device, *backend); };
     "depth_stencil"_test = [&] { run_depth_stencil(device, *backend); };
 }

@@ -66,11 +66,13 @@ XIRRasterShader::XIRRasterShader(Device *device, RasterArtifactDXIL &&a, ComPtr<
 }
 
 bool XIRRasterShader::PipelineKey::operator==(const PipelineKey &other) const noexcept {
-    return colors == other.colors && depth == other.depth && std::memcmp(&state, &other.state, sizeof(state)) == 0;
+    return colors == other.colors && depth == other.depth && mesh == other.mesh &&
+           std::memcmp(&state, &other.state, sizeof(state)) == 0;
 }
 
 uint64_t XIRRasterShader::PipelineKey::hash() const noexcept {
     auto h = luisa::hash64(colors.data(), sizeof(colors), static_cast<uint64_t>(depth));
+    h = luisa::hash64(&mesh, sizeof(mesh), h);
     return luisa::hash64(&state, sizeof(state), h);
 }
 
@@ -100,7 +102,8 @@ ComPtr<ID3D12PipelineState> XIRRasterShader::_create_pipeline(const PipelineKey 
     auto &state = key.state;
     std::array<D3D12_INPUT_ELEMENT_DESC, kVertexAttributeCount> inputs{};
     auto location = 0u;
-    for (auto a : _layout.mesh.inputs()) {
+    for (auto a : key.mesh.inputs()) {
+        if (!_layout.mesh.consumes(a.semantic)) { continue; }
         auto format = static_cast<DXGI_FORMAT>(TextureBase::ToGFXFormat(a.format()));
         inputs[location++] = {"ATTR", static_cast<UINT>(a.semantic), format, a.stream,
                               a.offset, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u};

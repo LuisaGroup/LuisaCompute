@@ -950,8 +950,9 @@ public:
             // Bindless reads may not have a direct texture argument.
             if (read_only && visitor.has_bindless) { state_tracker->Record(view, Access::RasterRead); }
         }
+        auto draw_layout = raster::draw_mesh_layout(shader->layout().mesh, cmd->mesh_format());
         for (auto &mesh : cmd->scene()) {
-            raster::validate_mesh(shader->layout().mesh, mesh, [](uint64_t handle) noexcept {
+            raster::validate_mesh(draw_layout, mesh, [](uint64_t handle) noexcept {
                 return reinterpret_cast<const Buffer *>(handle)->GetByteSize();
             });
             for (auto &view : mesh.vertex_buffers()) {
@@ -1905,6 +1906,7 @@ public:
             attachments.depth = DepthBuffer::GFXFormatToDepth(rt->Format());
         }
         attachments.validate(layout, *cmd);
+        key.mesh = raster::draw_mesh_layout(layout.mesh, cmd->mesh_format());
         LUISA_ASSERT(!state.conservative || device->feature_check.conservative_raster_supported(),
                      "Conservative rasterization is unavailable on this DX12 adapter.");
         auto meshes = cmd->scene();
@@ -1972,7 +1974,7 @@ public:
                     changed = true;
                 }
             }
-            if (changed) { list->IASetVertexBuffers(0u, layout.mesh.stream_count, vertex_views.data()); }
+            if (changed) { list->IASetVertexBuffers(0u, key.mesh.stream_count, vertex_views.data()); }
             auto range = raster::draw_range(mesh);
             if (range.indexed() && range.count) {
                 auto address = reinterpret_cast<const Buffer *>(range.handle)->GetAddress() + range.offset;

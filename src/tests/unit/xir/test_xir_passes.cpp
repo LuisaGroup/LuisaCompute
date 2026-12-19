@@ -385,6 +385,100 @@ void reg_pass_entry_totality() {
         }
     };
 
+    "early_return_repairs_first_instruction_gep_consumers"_test = [] {
+        auto build_guarded_gep = [](Module &module, uint mode) {
+            auto u = Type::of<uint>();
+            auto vec = Type::of<uint4>();
+            auto item = Type::structure(16u, {u, vec});
+            auto c = [&](uint n) { return module.create_constant(u, &n); };
+            XIRBuilder b;
+            auto modify = module.create_callable(nullptr);
+            auto ref = modify->create_reference_argument(u);
+            b.set_insertion_point(modify->create_body_block());
+            b.store(ref, b.call(u, ArithmeticOp::BINARY_ADD, {b.load(u, ref), c(19u)}));
+            b.return_void();
+
+            auto fn = module.create_callable(u);
+            auto x = fn->create_value_argument(u);
+            b.set_insertion_point(fn->create_body_block());
+            auto early_bit = b.call(u, ArithmeticOp::BINARY_BIT_AND, {x, c(4u)});
+            auto early = b.call(Type::of<bool>(), ArithmeticOp::BINARY_NOT_EQUAL, {early_bit, c(0u)});
+            auto first = b.if_(early);
+            auto first_merge = first->create_merge_block();
+            b.set_insertion_point(first->create_true_block());
+            b.return_(c(900u + mode));
+            b.set_insertion_point(first->create_false_block());
+            b.br(first_merge);
+            b.set_insertion_point(first_merge);
+            auto array = b.alloca_local(Type::array(item, 8u));
+            auto clipped = b.call(u, ArithmeticOp::BINARY_BIT_AND, {x, c(3u)});
+            auto twice = b.call(u, ArithmeticOp::BINARY_MUL, {clipped, c(2u)});
+            auto dynamic = b.call(u, ArithmeticOp::BINARY_ADD, {twice, c(1u)});
+            auto element = b.gep(item, array, {dynamic});
+            auto lane = b.gep(u, element, {c(1u), c(2u)});
+            auto replacement = b.call(u, ArithmeticOp::BINARY_MUL, {x, c(13u)});
+            auto parity = b.call(u, ArithmeticOp::BINARY_BIT_AND, {x, c(1u)});
+            auto cond = b.call(Type::of<bool>(), ArithmeticOp::BINARY_EQUAL, {parity, c(0u)});
+            auto second = b.if_(cond);
+            auto merge = second->create_merge_block();
+            b.set_insertion_point(second->create_true_block());
+            b.store(lane, b.call(u, ArithmeticOp::BINARY_ADD, {x, c(58u)}));
+            b.br(merge);
+            b.set_insertion_point(second->create_false_block());
+            b.store(lane, b.call(u, ArithmeticOp::BINARY_ADD, {x, c(62u)}));
+            b.br(merge);
+            b.set_insertion_point(merge);
+            if (mode == 0u) { b.store(lane, replacement); }
+            if (mode == 1u) { b.call(nullptr, modify, {lane}); }
+            b.return_(b.load(u, lane));
+            return fn;
+        };
+
+        for (auto mode = 0u; mode < 3u; ++mode) {
+            Module module;
+            auto fn = build_guarded_gep(module, mode);
+            expect(xir_verify_function(fn).succeeded());
+            expect(early_return_elimination_pass_run_on_function(fn).removed_return_count == 1u);
+            expect(xir_verify_function(fn).succeeded());
+            expect(destructure_cfg_pass_run_on_function(fn).succeeded());
+            expect(xir_verify_function(fn).succeeded());
+        }
+    };
+
+    "early_return_rebuilds_a_derived_address_across_guarded_merges"_test = [] {
+        Module module;
+        XIRBuilder b;
+        auto f = module.create_callable(Type::of<int>());
+        auto array = f->create_reference_argument(Type::array(Type::of<int>(), 4u));
+        auto condition = f->create_value_argument(Type::of<bool>());
+        auto index = f->create_value_argument(Type::of<uint>());
+        b.set_insertion_point(f->create_body_block());
+        auto entry_if = b.if_(condition);
+        auto first_merge = entry_if->create_merge_block();
+        b.set_insertion_point(entry_if->create_true_block());
+        b.return_(module.create_constant_zero(Type::of<int>()));
+        b.set_insertion_point(entry_if->create_false_block());
+        b.br(first_merge);
+
+        b.set_insertion_point(first_merge);
+        auto next_index = b.call(Type::of<uint>(), ArithmeticOp::BINARY_ADD,
+                                 {index, module.create_constant_one(Type::of<uint>())});
+        auto element = b.gep(Type::of<int>(), array, {next_index});
+        auto second_if = b.if_(condition);
+        auto final_merge = second_if->create_merge_block();
+        b.set_insertion_point(second_if->create_true_block());
+        b.br(final_merge);
+        b.set_insertion_point(second_if->create_false_block());
+        b.br(final_merge);
+        b.set_insertion_point(final_merge);
+        b.return_(b.load(Type::of<int>(), element));
+
+        expect(xir_verify_function(f).succeeded());
+        expect(early_return_elimination_pass_run_on_function(f).removed_return_count == 1u);
+        expect(xir_verify_function(f).succeeded());
+        expect(destructure_cfg_pass_run_on_function(f).succeeded());
+    };
+
     "xir_pass_bodyless_callable_entry_points_are_total_noops"_test = [] {
         Module module;
         auto *declaration =

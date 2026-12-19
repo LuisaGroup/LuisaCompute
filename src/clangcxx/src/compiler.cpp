@@ -65,6 +65,11 @@ luisa::vector<luisa::string> Compiler::compile_args(
         "-D__SHADER_LANG__",
         // swizzle uses reference member in union
         "-fms-extensions",
+#ifdef _WIN32
+        // A Windows toolchain otherwise selects a modern MSVC compatibility
+        // version, which Clang uses to reject reference members in unions.
+        "-fms-compatibility-version=18.00",
+#endif
         "-Wno-microsoft-union-member-reference"};
     for (auto i : include_paths) {
         for (auto &c : i) {

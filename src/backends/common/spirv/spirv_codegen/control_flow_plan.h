@@ -125,6 +125,7 @@ public:
         SWITCH_DISPATCH,
         SWITCH_CONTINUE,
         EDGE_TRAMPOLINE,
+        DEAD_SELECTION_MERGE,
     };
 
     struct Target {
@@ -318,6 +319,7 @@ private:
 
     luisa::unordered_map<const luisa::compute::xir::BasicBlock *, const luisa::compute::xir::Instruction *> _merge_owners;
     luisa::unordered_map<const luisa::compute::xir::BasicBlock *, Target> _merge_targets;
+    luisa::unordered_set<const luisa::compute::xir::BasicBlock *> _detached_selection_merges;
     luisa::unordered_map<const luisa::compute::xir::BasicBlock *, size_t> _block_dom_preorder;
     luisa::unordered_map<const luisa::compute::xir::BasicBlock *, MergeScope> _merge_scopes;
     luisa::unordered_map<const luisa::compute::xir::Instruction *, Target> _edge_targets;

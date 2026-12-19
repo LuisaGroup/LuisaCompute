@@ -745,6 +745,19 @@ luisa::dxil::ValueId DxilCodegenContext::emit_arithmetic(
         arith->type() != nullptr && arith->type()->is_matrix()) {
         return emit_matrix_select(instruction);
     }
+    if (op == xir::ArithmeticOp::SELECT && arith->type() != nullptr &&
+        (arith->type()->is_structure() || arith->type()->is_array())) {
+        auto when_false = emit_value(arith->operand(0u));
+        auto when_true = emit_value(arith->operand(1u));
+        auto condition = emit_value(arith->operand(2u));
+        if (when_false && when_true && condition) {
+            // The low-level pipeline projects aggregate selects and phis to
+            // the requested scalar components before DXIL validation.
+            return _builder.create_select(condition, when_true, when_false);
+        }
+        add_error_at(instruction, "the aggregate select operand is not available");
+        return {};
+    }
     if (is_math_arithmetic_op(op)) { return emit_math_arithmetic(instruction); }
     auto *type = arith->type();
     auto *element = dxil_scalar_element(type);

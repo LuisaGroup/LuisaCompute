@@ -32,6 +32,208 @@ using namespace boost::ut::literals;
 
 namespace {
 
+using AstBuilder = compute::detail::FunctionBuilder;
+using AstValue = const Expression *;
+
+template<typename T, typename Record>
+[[nodiscard]] auto output_kernel(Record &&record) {
+    auto function = AstBuilder::define_kernel([&] {
+        auto b = AstBuilder::current();
+        b->set_block_size(make_uint3(32u, 1u, 1u));
+        auto out = b->buffer(Type::of<Buffer<T>>());
+        auto index = dispatch_id().x.expression();
+        record(b, index, [&](AstValue offset, AstValue value) {
+            b->call(CallOp::BUFFER_WRITE, {out, offset, value});
+        });
+    });
+    return luisa::compute::Kernel<1u, Buffer<T>>{static_cast<luisa::shared_ptr<const AstBuilder>>(function)};
+}
+
+[[nodiscard]] auto empty_closure_callable() {
+    return AstBuilder::define_callable([] {
+        auto b = AstBuilder::current();
+        auto empty = Type::structure(4u, {});
+        auto u = Type::of<uint>();
+        static_cast<void>(b->reference(empty));
+        auto acc = b->reference(u);
+        static_cast<void>(b->argument(empty));
+        auto delta = b->argument(u);
+        b->assign(acc, b->binary(u, BinaryOp::ADD, acc, delta));
+    });
+}
+
+[[nodiscard]] AstValue call_empty_closure(const AstBuilder *callable, AstValue x) {
+    auto b = AstBuilder::current();
+    auto empty = Type::structure(4u, {});
+    auto u = Type::of<uint>();
+    auto self = b->local(empty);
+    auto by_value = b->local(empty);
+    auto acc = b->local(u);
+    b->assign(acc, x);
+    auto odd = b->binary(u, BinaryOp::BIT_AND, x, b->literal(u, 1u));
+    auto cond = b->binary(Type::of<bool>(), BinaryOp::NOT_EQUAL, odd, b->literal(u, 0u));
+    auto call = [&](AstValue delta) { b->call(callable->function(), {self, acc, by_value, delta}); };
+    auto branch = b->if_(cond);
+    b->with(branch->true_branch(), [&] { call(b->literal(u, 17u)); });
+    b->with(branch->false_branch(), [&] { call(b->literal(u, 5u)); });
+    call(b->binary(u, BinaryOp::ADD, x, b->literal(u, 3u)));
+    return acc;
+}
+
+[[nodiscard]] auto empty_closure_kernel() {
+    auto closure = empty_closure_callable();
+    return output_kernel<uint>([&](auto, auto x, auto write) { write(x, call_empty_closure(closure.get(), x)); });
+}
+
+[[nodiscard]] auto mixed_arithmetic_kernel() {
+    return output_kernel<float4>([](auto b, auto raw_x, auto write) {
+        auto x = Expr<uint>{raw_x};
+        auto f = Type::of<float>();
+        auto f3 = Type::of<float3>();
+        auto i = Type::of<int>();
+        auto n = cast<int>(x);
+        auto predicate = (x & 1u) != 0u;
+        auto lanes = make_bool3(predicate, !predicate, predicate);
+        auto v = make_float3(1.f, 5.f, -2.f) + cast<float>(x);
+        auto narrowed = b->binary(i, BinaryOp::MUL, n.expression(), b->literal(f, 1.5f));
+        auto scalar_select = b->call(f3, CallOp::SELECT, {n.expression(), v.expression(), predicate.expression()});
+        auto vector_select = b->call(f3, CallOp::SELECT, {v.expression(), b->literal(f, 7.f), lanes.expression()});
+        auto clamped = b->call(f3, CallOp::CLAMP, {v.expression(), b->literal(i, 1), b->literal(f3, make_float3(3.f, 4.f, 5.f))});
+        auto base = n + 2;
+        auto exp = select(0.f, 1.f, predicate);
+        auto binary_base = 2 << n;
+        auto power = b->call(f, CallOp::POW, {binary_base.expression(), exp.expression()});
+        auto ps = b->call(f, CallOp::POW, {base.expression(), b->literal(i, 2)});
+        auto pu = b->call(f, CallOp::POW, {base.expression(), b->literal(Type::of<uint>(), 3u)});
+        write((4u * x).expression(), make_float4(Expr<float3>{scalar_select}, cast<float>(Expr<int>{narrowed})).expression());
+        write((4u * x + 1u).expression(), make_float4(Expr<float3>{vector_select}, Expr<float>{power}).expression());
+        write((4u * x + 2u).expression(), make_float4(Expr<float3>{clamped}, Expr<float>{ps}).expression());
+        write((4u * x + 3u).expression(), make_float4(Expr<float>{pu}).expression());
+    });
+}
+
+[[nodiscard]] auto swizzle_reference_kernel() {
+    auto mutate = AstBuilder::define_callable([] {
+        auto b = AstBuilder::current();
+        auto p = Expr<float2>{b->reference(Type::of<float2>())};
+        auto first = def(p.x);
+        auto sum = def(first + p.y * 10.f);
+        b->assign(p.x.expression(), (p.y + 5.f).expression());
+        b->assign(p.y.expression(), (first + 9.f).expression());
+        b->return_(sum.expression());
+    });
+    auto read = AstBuilder::define_callable([] {
+        auto b = AstBuilder::current();
+        auto p = Expr<float2>{b->reference(Type::of<float2>())};
+        auto scale = Expr<float>{b->argument(Type::of<float>())};
+        b->return_(cast<int>(p.x + scale * p.y).expression());
+    });
+    return output_kernel<float4>([&](auto b, auto raw_x, auto write) {
+        auto x = Expr<uint>{raw_x};
+        auto f = Type::of<float>();
+        auto f2 = Type::of<float2>();
+        Float4 v = make_float4(1.f, 2.f, 3.f, 4.f) + cast<float>(x);
+        Float4 u = v;
+        auto f4 = Type::of<float4>();
+        auto reversed = b->swizzle(f4, v.expression(), 4u, 0x0123u);
+        auto nested = b->swizzle(f2, reversed, 2u, 0x20u);
+        auto call = [&](AstValue p) { return b->call(f, mutate->function(), {p}); };
+        auto old = def(Expr<float>{call(nested)});
+        u.z = Expr<float>{call(b->swizzle(f2, u.expression(), 2u, 0x12u))};
+        ArrayFloat4<2u> array;
+        array[0u] = make_float4(10.f, 20.f, 30.f, 40.f);
+        array[1u] = make_float4(11.f, 21.f, 31.f, 41.f);
+        auto index = x & 1u;
+        auto element = b->access(f4, array.expression(), index.expression());
+        auto arr_old = def(Expr<float>{call(b->swizzle(f2, element, 2u, 0x01u))});
+        auto sum = b->binary(f4, BinaryOp::ADD, v.expression(), u.expression());
+        auto rvalue = b->swizzle(f2, sum, 2u, 0x32u);
+        auto converted = b->call(f, read->function(), {rvalue, b->literal(Type::of<int>(), 2)});
+        auto temporary = b->call(f2, CallOp::MAKE_FLOAT2, {cast<float>(x).expression(), b->literal(f, 6.f)});
+        auto read_temporary = b->call(f, read->function(), {temporary, b->literal(Type::of<int>(), 2)});
+        write((5u * x).expression(), v.expression());
+        write((5u * x + 1u).expression(), u.expression());
+        write((5u * x + 2u).expression(), array[0u].expression());
+        write((5u * x + 3u).expression(), array[1u].expression());
+        write((5u * x + 4u).expression(), make_float4(old, arr_old, Expr<float>{converted}, Expr<float>{read_temporary}).expression());
+    });
+}
+
+[[nodiscard]] auto matrices_and_indices_kernel() {
+    auto choose = AstBuilder::define_callable([] {
+        auto b = AstBuilder::current();
+        auto u = Type::of<uint>();
+        auto x = Expr<uint>{b->argument(u)};
+        auto scratch = b->local(u);
+        b->assign(scratch, x.expression());
+        b->call(CallOp::FLATTEN, {});
+        auto condition = (x & 1u) != 0u;
+        auto branch = b->if_(condition.expression());
+        b->with(branch->true_branch(), [&] { b->return_((x + 13u).expression()); });
+        b->with(branch->false_branch(), [&] { b->return_((x + 29u).expression()); });
+        b->assign(scratch, (Expr<uint>{scratch} + 99u).expression());
+        b->return_(scratch);
+    });
+    return output_kernel<float4>([&](auto b, auto raw_x, auto write) {
+        auto x = Expr<uint>{raw_x};
+        auto f = Type::of<float>();
+        auto u = Type::of<uint>();
+        auto f3 = Type::of<float3>();
+        auto m2 = Type::of<float2x2>();
+        auto m3 = Type::of<float3x3>();
+        auto m4 = Type::of<float4x4>();
+        std::array<AstValue, 16u> elements{};
+        for (auto i = 0u; i < elements.size(); ++i) {
+            elements[i] = (cast<float>(x) + static_cast<float>(i + 1u)).expression();
+        }
+        auto a = b->call(m2, CallOp::MAKE_FLOAT2X2, luisa::span{elements}.first(4u));
+        auto c = b->call(m3, CallOp::MAKE_FLOAT3X3, luisa::span{elements}.first(9u));
+        auto e = b->call(m4, CallOp::MAKE_FLOAT4X4, luisa::span{elements});
+        auto grow3 = b->call(m3, CallOp::MAKE_FLOAT3X3, {a});
+        auto grow4 = b->call(m4, CallOp::MAKE_FLOAT4X4, {grow3});
+        auto shrink3 = b->call(m3, CallOp::MAKE_FLOAT3X3, {e});
+        auto shrink2 = b->call(m2, CallOp::MAKE_FLOAT2X2, {shrink3});
+        auto emit = [&](uint position, const auto &value) { write((17u * x + position).expression(), value.expression()); };
+        emit(0u, make_float4(Expr<float2x2>{a} * make_float2(1.f, 10.f), 0.f, 0.f));
+        emit(1u, make_float4(Expr<float3x3>{c} * make_float3(1.f, 10.f, 100.f), 0.f));
+        emit(2u, Expr<float4x4>{e} * make_float4(1.f, 10.f, 100.f, 1000.f));
+        for (auto i = 0u; i < 4u; ++i) { emit(3u + i, Expr<float4x4>{grow4}[i]); }
+        for (auto i = 0u; i < 3u; ++i) { emit(7u + i, make_float4(Expr<float3x3>{shrink3}[i], 0.f)); }
+        for (auto i = 0u; i < 2u; ++i) { emit(10u + i, make_float4(Expr<float2x2>{shrink2}[i], 0.f, 0.f)); }
+        auto type = Type::structure(16u, {f3, u});
+        auto array = b->local(Type::array(type, 3u));
+        auto scalar = b->local(Type::array(f, 3u));
+        for (auto i = 0u; i < 3u; ++i) {
+            b->assign(b->access(f, scalar, b->literal(u, i)), elements[i]);
+            auto element = b->access(type, array, b->literal(u, i));
+            b->assign(b->member(f3, element, 0u), b->literal(f3, make_float3(static_cast<float>(i + 11u))));
+        }
+        auto index = cast<uint64_t>(x % 3u);
+        auto element = b->access(type, array, index.expression());
+        auto field = b->member(f3, element, 0u);
+        auto selected = b->access(f, scalar, index.expression());
+        b->call(CallOp::BRANCH, {});
+        auto branch = b->if_((x < 3u).expression());
+        b->with(branch->true_branch(), [&] { b->assign(selected, (Expr<float>{selected} + 7.f).expression()); });
+        b->with(branch->false_branch(), [&] { b->assign(selected, (Expr<float>{selected} - 3.f).expression()); });
+        b->assign(field, make_float3(Expr<float>{selected} + 21.f).expression());
+        b->call(CallOp::FORCE_CASE, {});
+        auto sw = b->switch_((x % 3u).expression());
+        b->with(sw->body(), [&] {
+            b->with(b->case_(b->literal(u, 1u))->body(), [&] {
+                b->assign(selected, (Expr<float>{selected} + 11.f).expression());
+                b->break_();
+            });
+            b->with(b->default_()->body(), [&] { b->break_(); });
+        });
+        auto vector = b->call(f3, CallOp::MAKE_FLOAT3, {scalar});
+        auto result = b->call(u, choose->function(), {raw_x});
+        emit(12u, make_float4(Expr<float3>{vector}, cast<float>(Expr<uint>{result})));
+        emit(13u, make_float4(Expr<float3>{b->member(f3, b->access(type, array, index.expression()), 0u)}, Expr<float>{selected}));
+        for (auto i = 0u; i < 3u; ++i) { emit(14u + i, make_float4(Expr<float3x3>{grow3}[i], 0.f)); }
+    });
+}
+
 struct StatementCounter final : StmtVisitor {
     uint stores = 0u;
     uint returns = 0u;
@@ -116,6 +318,51 @@ template<typename F>
 }// namespace
 
 void reg_xir2ast_direct() {
+
+    "clangcxx_precise_ast_regressions_verify"_test = [] {
+        for (auto ast : {mixed_arithmetic_kernel(), swizzle_reference_kernel(), matrices_and_indices_kernel()}) {
+            auto module = ast_to_xir_translate(ast.function()->function(), {});
+            expect(module && xir_verify_module(module.get()).succeeded());
+        }
+        auto ast = empty_closure_kernel();
+        auto module = ast_to_xir_translate(ast.function()->function(), {});
+        expect(module && xir_verify_module(module.get()).succeeded());
+    };
+
+    "clangcxx_ast_constructs_verify_after_xir_translation"_test = [] {
+        using FB = compute::detail::FunctionBuilder;
+        const auto f32 = Type::of<float>();
+        const auto f2 = Type::of<float2>();
+        const auto f4 = Type::of<float4>();
+        const auto u64 = Type::of<uint64_t>();
+        auto read = FB::define_callable([&] {
+            auto b = FB::current();
+            auto v = b->reference(f2);
+            auto index = b->argument(u64);
+            b->return_(b->access(f32, v, index));
+        });
+        auto callable = FB::define_callable([&] {
+            auto b = FB::current();
+            auto condition = b->argument(Type::of<bool>());
+            auto values = b->argument(Type::array(f32, 2u));
+            auto one = b->literal(f32, 1.f);
+            auto zero = b->literal(f32, 0.f);
+            auto m2 = b->call(Type::of<float2x2>(), CallOp::MAKE_FLOAT2X2, {one, zero, zero, one});
+            auto m3 = b->local(Type::of<float3x3>());
+            b->assign(m3, b->call(m3->type(), CallOp::MAKE_FLOAT3X3, {m2}));
+            auto vector = b->call(f2, CallOp::MAKE_FLOAT2, {values});
+            auto wide = b->call(f4, CallOp::MAKE_FLOAT4, {one});
+            auto swizzle = b->swizzle(f2, wide, 2u, 0x10u);
+            auto index = b->literal(Type::of<uint>(), 1u);
+            b->call(CallOp::FLATTEN, {});
+            auto branch = b->if_(condition);
+            b->with(branch->true_branch(), [&] { b->return_(b->call(f32, read->function(), {vector, index})); });
+            b->with(branch->false_branch(), [&] { b->return_(b->call(f32, read->function(), {swizzle, index})); });
+        });
+        auto module = ast_to_xir_translate(callable->function(), {});
+        expect(module != nullptr);
+        expect(xir_verify_module(module.get()).succeeded());
+    };
 
     "xir_to_ast_roundtrip_preserves_undefined_aggregate"_test = [] {
         using Bank = std::array<float4, 3u>;

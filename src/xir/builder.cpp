@@ -183,7 +183,8 @@ LoadInst *XIRBuilder::load(const Type *type, Value *variable) noexcept {
 StoreInst *XIRBuilder::store(Value *variable, Value *value) noexcept {
     LUISA_ASSERT(variable->is_lvalue(), "Store destination must be an lvalue.");
     LUISA_ASSERT(!value->is_lvalue(), "Store source cannot be an lvalue.");
-    LUISA_ASSERT(variable->type() == value->type(), "Type mismatch in Store");
+    LUISA_ASSERT(variable->type() == value->type(), "Store type mismatch: cannot store '{}' into '{}'.",
+                 value->type()->description(), variable->type()->description());
     return _create_and_append_instruction<StoreInst>(_insertion_point->parent_block(), variable, value);
 }
 

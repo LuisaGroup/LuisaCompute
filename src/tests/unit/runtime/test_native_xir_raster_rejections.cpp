@@ -18,7 +18,48 @@ LUISA_STRUCT(MixedBlendTargets, color, id) {};
 
 namespace {
 
+int probe_deferred_mesh(Device &device, bool wrong_class) {
+    using luisa::compute::detail::FunctionBuilder;
+    auto f4 = Type::of<float4>();
+    auto input_type = Type::structure(16u, {f4, f4},
+                                      std::array{Attribute{"position", ""}, Attribute{"color", ""}});
+    auto payload = Type::structure(16u, {f4, f4}, std::array{Attribute{"position", ""}, Attribute{}});
+    auto vertex = FunctionBuilder::define_raster_stage([&] {
+        auto b = FunctionBuilder::current();
+        auto input = b->argument(input_type);
+        auto out = b->local(payload);
+        for (auto i = 0u; i < 2u; ++i) { b->assign(b->member(f4, out, i), b->member(f4, input, i)); }
+        b->return_(out);
+    });
+    auto fragment = FunctionBuilder::define_raster_stage([&] {
+        auto b = FunctionBuilder::current();
+        b->return_(b->member(f4, b->argument(payload), 1u));
+    });
+    auto ext = device.extension<RasterExt>();
+    auto shader = ext->create_raster_shader({}, vertex->function(), fragment->function(), {.enable_cache = false});
+    if (!shader.valid()) { return 1; }
+    auto mesh = position_mesh();
+    if (wrong_class) {
+        mesh = MeshFormat{};
+        mesh.emplace_vertex_stream(std::array{VertexAttribute{VertexAttributeType::Position, PixelFormat::RGBA32F},
+                                               VertexAttribute{VertexAttributeType::Color, PixelFormat::RGBA8UInt}});
+    }
+    auto vertices = device.create_buffer<std::array<float4, 2u>>(3u);
+    auto stream = device.create_stream(StreamTag::GRAPHICS);
+    auto target = device.create_image<float>(PixelStorage::FLOAT4, 8u, 8u, 1u, false, true);
+    luisa::vector<RasterMesh> scene;
+    scene.emplace_back(std::array{VertexBufferView{vertices}}, 3u, 1u, 0u);
+    stream << luisa::compute::detail::RasterShaderInvoke{0u, 0u, shader.handle, {}}
+                  .draw(std::move(scene), mesh, Viewport{0u, 0u, 8u, 8u}, RasterState{}, nullptr, target)
+           << synchronize();
+    ext->destroy_raster_shader(shader.handle);
+    return 0;
+}
+
 int probe(Device &device, luisa::string_view test) {
+    if (test == "deferred_missing_semantic" || test == "deferred_wrong_numeric_class") {
+        return probe_deferred_mesh(device, test == "deferred_wrong_numeric_class");
+    }
     auto mesh = position_mesh();
     RasterStageKernel vertex = [](Var<AppData> v) noexcept { return make_float4(v.position, 1.f); };
     RasterStageKernel fragment = [](Float4 p) noexcept { return p; };
@@ -51,7 +92,7 @@ int probe(Device &device, luisa::string_view test) {
     }
     RasterState state{};
     if (test == "wire") {
-        state.topology = TopologyType::Line;
+        state.topology = TopologyType::Point;
         state.fill_mode = FillMode::WireFrame;
     }
     state.conservative = test == "conservative" || test == "conservative_wire" || test == "conservative_line";
@@ -133,7 +174,7 @@ int main(int argc, char **argv) {
     reject("depth_write", validation_enabled() ? "can not be written by a raster shader." : "Texture not allowed for Unordered-Access.");
     reject("integer_blend", "Raster color target 0 does not support blending");
     reject("mixed_blend", "Raster color target 1 does not support blending");
-    reject("wire", "Wireframe fill requires triangle topology");
+    reject("wire", "Wireframe fill requires triangle or line topology");
     reject("conservative_wire", "Conservative rasterization requires solid triangles");
     reject("conservative_line", "Conservative rasterization requires solid triangles");
     {
@@ -146,6 +187,8 @@ int main(int argc, char **argv) {
     reject("no_depth", "Depth testing requires a depth attachment");
     reject("stencil", "Stencil testing requires a stencil-bearing depth attachment");
     reject("mismatch", "Draw-time MeshFormat does not match the raster shader");
+    reject("deferred_missing_semantic", "Draw-time MeshFormat is missing a required semantic or its numeric class differs");
+    reject("deferred_wrong_numeric_class", "Draw-time MeshFormat is missing a required semantic or its numeric class differs");
     reject("color_class", "numeric class does not match");
     reject("duplicate_mrt", "Duplicate raster color subresource");
     reject("targets", "Raster shader returns 1 color targets, draw binds 2");

@@ -75,12 +75,14 @@ void XIRRasterDraw::preprocess(CommandBuffer &cmd, const RasterShader &shader,
                  "Vulkan raster framebuffer or viewport exceeds device limits.");
     LUISA_ASSERT(!draw.raster_state().conservative || device.conservative_raster_enabled(),
                  "Conservative rasterization is unavailable without VK_EXT_conservative_rasterization.");
-    LUISA_ASSERT(draw.raster_state().fill_mode == FillMode::Solid || device.enabled_features().fillModeNonSolid,
+    LUISA_ASSERT(draw.raster_state().topology != TopologyType::Triangle ||
+                     draw.raster_state().fill_mode == FillMode::Solid || device.enabled_features().fillModeNonSolid,
                  "Vulkan wireframe requires fillModeNonSolid.");
     LUISA_ASSERT(draw.raster_state().depth_clip || device.enabled_features().depthClamp,
                  "Disabling Vulkan depth clipping requires depthClamp.");
+    auto draw_layout = raster::draw_mesh_layout(layout.mesh, draw.mesh_format());
     for (auto &mesh : draw.scene()) {
-        raster::validate_mesh(layout.mesh, mesh, [](uint64_t handle) noexcept {
+        raster::validate_mesh(draw_layout, mesh, [](uint64_t handle) noexcept {
             return reinterpret_cast<const Buffer *>(handle)->byte_size();
         });
         for (auto &v : mesh.vertex_buffers()) {
@@ -150,7 +152,8 @@ void XIRRasterDraw::encode(CommandBuffer &cmd, RasterShader &shader,
     auto markers = cmd.device()->profile_markers_enabled();
     auto label_open = false;
     auto &state = draw.raster_state();
-    auto stream_count = shader.abi().layout.mesh.stream_count;
+    auto draw_layout = raster::draw_mesh_layout(shader.abi().layout.mesh, draw.mesh_format());
+    auto stream_count = draw_layout.stream_count;
     auto layout = shader.pipeline_layout();
     bool first = true;
     auto vp = draw.viewport();
@@ -176,7 +179,8 @@ void XIRRasterDraw::encode(CommandBuffer &cmd, RasterShader &shader,
         if (change_pipeline) {
             auto pipe = shader.create_pipeline(draw.rtv_texs(), draw.dsv_tex(), draw.mesh_format(), state,
                                                {_strides.data(), stream_count},
-                                               raster_general_layout_mask(*cmd.resource_barrier, draw.rtv_texs(), draw.dsv_tex()));
+                                               raster_general_layout_mask(*cmd.resource_barrier, draw.rtv_texs(), draw.dsv_tex()),
+                                               &draw_layout);
             cmd.states()->retain_pipeline(pipe.pipeline_ref);
             cmd.states()->retain_pipeline(pipe.pass_ref);
             detail::cmd_bind_pipeline(cmd.states()->bind_state, buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -207,7 +211,7 @@ void XIRRasterDraw::encode(CommandBuffer &cmd, RasterShader &shader,
         if (first && state.stencil_state.enable_stencil) {
             vkCmdSetStencilReference(buffer, VK_STENCIL_FACE_FRONT_AND_BACK, state.stencil_state.reference);
         }
-        if (bind_vertices) {
+        if (bind_vertices && stream_count) {
             vkCmdBindVertexBuffers(buffer, 0u, stream_count, _buffers.data(), _offsets.data());
         }
         if (first || _object != mesh.object_id() || _base_instance != mesh.base_instance()) {

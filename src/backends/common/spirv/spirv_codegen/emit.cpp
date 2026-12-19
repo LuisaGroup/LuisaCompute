@@ -1138,6 +1138,11 @@ void SpirvCodegenEntry::_prepare_control_flow_plan(const xir::FunctionDefinition
     _predeclare_phis();
     auto *saved_build_point = _builder.getBuildPoint();
     for (auto &&synthetic : _control_flow_plan->synthetic_blocks()) {
+        if (synthetic.kind == ControlFlowPlan::SyntheticBlockKind::DEAD_SELECTION_MERGE) {
+            _builder.setBuildPoint(_synthetic_blocks.at(synthetic.ordinal));
+            _builder.createNoResultOp(spv::Op::OpUnreachable);
+            continue;
+        }
         if (synthetic.kind !=
                 ControlFlowPlan::SyntheticBlockKind::EDGE_TRAMPOLINE &&
             synthetic.kind !=

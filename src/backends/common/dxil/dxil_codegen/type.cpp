@@ -167,9 +167,6 @@ luisa::string_view dxil_type_rejection_reason(const Type *type) noexcept {
     }
     if (type->is_structure()) {
         auto members = type->members();
-        if (members.empty()) {
-            return "an empty structure has no addressable representation"sv;
-        }
         for (auto *member : members) {
             if (!is_dxil_value_type(member)) {
                 return "a structure member type is not supported"sv;
@@ -416,7 +413,9 @@ bool dxil_type_layout(const Type *type, DxilLayoutKind kind,
         // bytes, so a member's memory alignment can exceed the physical alignment
         // recorded on the Luisa type (e.g. `struct<4, array<vector<half,2>, 2>>`).
         layout.alignment = std::max({declared_alignment, max_member_alignment, 4u});
-        layout.size = align_up(offset, layout.alignment);
+        // An empty C++ closure still needs an address when it is passed by
+        // reference. Give that zero-payload object a word-aligned slot.
+        layout.size = align_up(type->members().empty() ? 4u : offset, layout.alignment);
     }
     return true;
 }

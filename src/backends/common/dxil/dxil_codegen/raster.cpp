@@ -93,7 +93,7 @@ void DxilCodegenContext::emit_raster_inputs(luisa::dxil::ValueId draw) noexcept 
         std::array<ValueId, 4u> coords{};
         for (auto a : plan.mesh.inputs()) {
             auto semantic = static_cast<uint32_t>(a.semantic);
-            if (mapping.positional) {
+            if (mapping.explicit_fields) {
                 auto field = mapping.fields[semantic];
                 if (field == UINT32_MAX) { continue; }
                 auto target = type->members()[field];
@@ -122,7 +122,7 @@ void DxilCodegenContext::emit_raster_inputs(luisa::dxil::ValueId draw) noexcept 
             (semantic < 4u ? fields[semantic] : coords[semantic - 4u]) =
                 assemble_lanes(target, luisa::span{lanes}.first(count));
         }
-        if (!mapping.positional) {
+        if (!mapping.explicit_fields) {
             // Initialize every AppData field, including absent texture coordinates.
             auto uv = _builder.make_undef(_types.register_type(type->members()[4u]));
             auto zero_uv = _builder.make_null_constant(_types.register_type(type->members()[4u]->element()));

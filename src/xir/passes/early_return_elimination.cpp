@@ -7,12 +7,14 @@
 #include <luisa/xir/module.h>
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/branch.h>
+#include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/if.h>
 #include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/instructions/return.h>
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/builder.h>
+#include <luisa/xir/passes/dom_tree.h>
 #include <luisa/xir/passes/reg2mem.h>
 #include <luisa/xir/passes/early_return_elimination.h>
 #include <luisa/xir/passes/pass_pipeline.h>
@@ -295,6 +297,56 @@ static void eliminate_early_return(ReturnInst *return_inst, AllocaInst *not_retu
     return_inst->remove_self();
 }
 
+static void repair_cross_block_addresses(FunctionDefinition *def) noexcept {
+    auto dom = compute_dom_tree(def, {.compute_dominance_frontiers = false});
+    luisa::vector<std::pair<GEPInst *, Use *>> repairs;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (!inst->isa<GEPInst>()) { return; }
+        for (auto use : inst->use_list()) {
+            auto user = use->user();
+            if (user == nullptr || !user->isa<Instruction>()) { continue; }
+            auto block = static_cast<Instruction *>(user)->parent_block();
+            if (dom.contains(block) && !dom.dominates(inst->parent_block(), block)) {
+                repairs.emplace_back(static_cast<GEPInst *>(inst), use);
+            }
+        }
+    });
+    // Pointers are not register values and cannot be spilled. Recompute the
+    // address at the use and let the ordinary repair handle any moved indices.
+    XIRBuilder b;
+    auto rematerialize = [&](auto &&self, GEPInst *gep, BasicBlock *block) noexcept -> Value * {
+        if (dom.dominates(gep->parent_block(), block)) { return gep; }
+        auto base = gep->base();
+        if (base->isa<GEPInst>()) { base = self(self, static_cast<GEPInst *>(base), block); }
+        luisa::vector<Value *> indices;
+        indices.reserve(gep->index_count());
+        for (auto i = 0u; i < gep->index_count(); ++i) { indices.emplace_back(gep->index(i)); }
+        return b.gep(gep->type(), base, indices);
+    };
+    for (auto [gep, use] : repairs) {
+        auto user = static_cast<Instruction *>(use->user());
+        b.set_insertion_point(user->prev());
+        User::set_operand_use_value(use, rematerialize(rematerialize, gep, user->parent_block()));
+    }
+    // Rematerialization can expose a new direct use of a conditionally
+    // allocated base. Move only the storage, leaving stores under their guard.
+    luisa::vector<AllocaInst *> hoist;
+    def->traverse_instructions([&](Instruction *inst) noexcept {
+        if (!inst->isa<AllocaInst>()) { return; }
+        for (auto use : inst->use_list()) {
+            auto user = use->user();
+            if (user == nullptr || !user->isa<Instruction>()) { continue; }
+            auto block = static_cast<Instruction *>(user)->parent_block();
+            if (dom.contains(block) && !dom.dominates(inst->parent_block(), block)) {
+                hoist.emplace_back(static_cast<AllocaInst *>(inst));
+                break;
+            }
+        }
+    });
+    auto entry = def->body_block()->instructions().front();
+    for (auto alloca : hoist) { entry->insert_before_self(alloca->remove_self()); }
+}
+
 static void eliminate_early_return_in_function(Function *function, EarlyReturnEliminationInfo &info) noexcept {
     if (auto def = function == nullptr ? nullptr : function->definition()) {
         if (def->body_block() == nullptr) { return; }
@@ -387,6 +439,7 @@ static void eliminate_early_return_in_function(Function *function, EarlyReturnEl
             // Any rvalue consumed below that split no longer has a dominating
             // definition. Repair those uses immediately, while the CFG is still
             // structured, instead of handing invalid SSA to destructure_cfg.
+            repair_cross_block_addresses(def);
             static_cast<void>(
                 reg2mem_pass_repair_cross_block_rvalue_uses_on_function(function));
         }

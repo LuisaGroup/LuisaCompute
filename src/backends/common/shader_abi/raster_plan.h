@@ -40,6 +40,10 @@ struct AttributeLayout {
 };
 
 struct MeshLayout {
+    // An AOT signature uses the same on-disk record as a fixed layout. The
+    // reserved stream count denotes a list of semantic/numeric-class pairs
+    // with no physical offsets or strides.
+    static constexpr uint8_t kDeferredStreams = UINT8_MAX;
     std::array<AttributeLayout, kVertexAttributeCount> attributes{};
     std::array<uint8_t, 4u> strides{};
     uint8_t stream_count{};
@@ -47,20 +51,28 @@ struct MeshLayout {
     [[nodiscard]] bool operator==(const MeshLayout &) const noexcept = default;
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] bool matches(const MeshFormat &mesh) const noexcept;
+    [[nodiscard]] bool deferred() const noexcept { return stream_count == kDeferredStreams; }
+    [[nodiscard]] bool accepts(const MeshLayout &draw) const noexcept;
+    [[nodiscard]] bool consumes(VertexAttributeType semantic) const noexcept;
     [[nodiscard]] auto inputs() const noexcept {
         return luisa::span{attributes}.first(attribute_count);
     }
 };
 static_assert(sizeof(MeshLayout) == 38u);
 
+// Build a packed, physical layout. Empty formats describe draws with no
+// vertex buffers and are legal only when the deferred signature requires none.
+[[nodiscard]] luisa::string make_mesh_layout(const MeshFormat &mesh, MeshLayout &layout) noexcept;
+
 // Compile-time mapping only. The runtime pipeline and the serialized mesh
 // layout retain their original semantic locations and packed stream offsets.
 struct VertexInputs {
-    bool positional{};
+    bool explicit_fields{};
     std::array<uint32_t, kVertexAttributeCount> fields{};
     uint32_t vertex_id{5u};
     uint32_t instance_id{6u};
     [[nodiscard]] luisa::string_view map(const MeshLayout &mesh, const Type *type) noexcept;
+    [[nodiscard]] MeshLayout deferred_layout(const Type *type) const noexcept;
 };
 
 enum class ColorClass : uint8_t { floating,

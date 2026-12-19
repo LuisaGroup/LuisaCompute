@@ -390,6 +390,33 @@ int main(int argc, char **argv) {
             expect(!plan.mesh.valid());
         }
     };
+    "raster_deferred_vertex_contract"_test = [] {
+        using lc::raster::MeshLayout;
+        auto type = Type::structure(16u, {Type::of<uint>(), Type::of<float3>(), Type::of<int2>()},
+                                    std::array{Attribute{"vertex_id", ""}, Attribute{"position", ""}, Attribute{"uv3", ""}});
+        lc::raster::VertexInputs mapping;
+        expect(mapping.map(MeshLayout{.stream_count = MeshLayout::kDeferredStreams}, type).empty());
+        expect(mapping.vertex_id == 0u && mapping.instance_id == UINT32_MAX);
+        auto signature = mapping.deferred_layout(type);
+        expect(signature.valid() && signature.deferred());
+        expect(signature.attribute_count == 2u);
+        auto accepts = [&](PixelFormat uv, bool with_position) {
+            MeshFormat format;
+            format.emplace_vertex_stream(std::array{
+                VertexAttribute{VertexAttributeType::UV3, uv},
+                VertexAttribute{VertexAttributeType::Color, PixelFormat::RGBA8UNorm}});
+            if (with_position) {
+                format.emplace_vertex_stream(std::array{
+                    VertexAttribute{VertexAttributeType::Position, PixelFormat::RGBA32F}});
+            }
+            MeshLayout layout;
+            expect(lc::raster::make_mesh_layout(format, layout).empty());
+            return signature.accepts(layout);
+        };
+        expect(accepts(PixelFormat::RG16SInt, true));
+        expect(!accepts(PixelFormat::RG16SInt, false));
+        expect(!accepts(PixelFormat::RG16UInt, true));
+    };
     "raster_attachment_and_mesh_boundaries"_test = [] {
         MeshFormat mesh;
         mesh.emplace_vertex_stream(std::array{VertexAttribute{VertexAttributeType::Position, PixelFormat::RGBA32F}});

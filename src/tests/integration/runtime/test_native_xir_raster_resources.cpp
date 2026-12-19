@@ -12,7 +12,86 @@ struct RasterParams {
 };
 LUISA_STRUCT(RasterParams, enabled, bias, offset, scale) {};
 
+struct QuadVaryings {
+    float4 position;
+    float3 world;
+    float2 uv;
+    LUISA_RASTER_VARYING_INTERPOLATION(CENTER_NO_PERSPECTIVE, CENTER_NO_PERSPECTIVE)
+};
+LUISA_STRUCT(QuadVaryings, position, world, uv) {};
+
+struct QuadOutputs {
+    float4 mip;
+    float4 normal;
+};
+LUISA_STRUCT(QuadOutputs, mip, normal) {};
+
 namespace {
+
+void run_checkerboard_discard_quads(Device &device, luisa::string_view backend) {
+    auto mesh = position_mesh();
+    auto stream = device.create_stream(StreamTag::GRAPHICS);
+    auto ext = device.extension<RasterExt>();
+    auto vertices = device.create_buffer<float4>(3u);
+    auto source = device.create_image<float>(PixelStorage::FLOAT4, extent, extent, 3u, false, true);
+    auto mip_target = device.create_image<float>(PixelStorage::FLOAT4, extent, extent, 1u, false, true);
+    auto normal_target = device.create_image<float>(PixelStorage::FLOAT4, extent, extent, 1u, false, true);
+    auto heap = device.create_bindless_array(1u);
+    auto flip = backend == "vk" ? -1.f : 1.f;
+    RasterStageKernel vs = [flip](Var<AppData> v) noexcept {
+        Var<QuadVaryings> p;
+        p.position = make_float4(v.position.xy(), 0.f, 1.f);
+        auto s = (v.position.x + 1.f) * .5f;
+        auto t = (1.f - flip * v.position.y) * .5f;
+        p.world = make_float3(2.f * s + t, 3.f * t - s, 4.f * s + 5.f * t);
+        p.uv = make_float2(2.f * s, .75f * t);
+        return p;
+    };
+    RasterStageKernel fs = [](Var<QuadVaryings> p, BindlessVar textures, Bool discard_odd) noexcept {
+        $for (i, 2u) {
+            $if (i == 0u) { $continue; };
+            $if (discard_odd & (((cast<uint>(p.position.x) + cast<uint>(p.position.y)) & 1u) != 0u)) {
+                raster_discard();
+            } $else {
+                $break;
+            };
+        };
+        Var<QuadOutputs> out;
+        out.mip = textures.tex2d(0u).sample(p.uv);
+        out.normal = make_float4(normalize(cross(ddy(p.world), ddx(p.world))), 1.f);
+        return out;
+    };
+    auto shader = device.compile(RasterKernel<decltype(vs), decltype(fs)>{vs, fs}, mesh,
+                                 {.enable_cache = false, .enable_driver_optimization = false});
+    auto points = screen_triangle(backend);
+    auto clear = make_float4(-2.f, -3.f, -4.f, -5.f);
+    constexpr std::array levels{make_float4(1.f, 0.f, 0.f, 1.f), make_float4(0.f, 1.f, 0.f, 1.f), make_float4(0.f, 0.f, 1.f, 1.f)};
+    stream << vertices.copy_from(luisa::span{points});
+    for (auto level = 0u; level < levels.size(); ++level) {
+        stream << ext->clear_render_target(source.view(level), levels[level]);
+    }
+    stream << heap.emplace_on_update(0u, source, Sampler::linear_point_repeat()).update();
+    // The UV gradient spans two level-zero texels along x, so implicit LOD is 1.
+    auto normal = make_float4(normalize(make_float3(17.f, 6.f, -7.f)), 1.f);
+    for (auto discard_odd : {false, true}) {
+        Colors mips{}, normals{};
+        stream << ext->clear_render_target(mip_target.view(), clear)
+               << ext->clear_render_target(normal_target.view(), clear)
+               << shader(heap, discard_odd).draw(triangle(vertices), mesh, {0u, 0u, extent, extent},
+                                               RasterState{.cull_mode = CullMode::None}, nullptr, mip_target, normal_target)
+               << mip_target.copy_to(luisa::span{mips}) << normal_target.copy_to(luisa::span{normals}) << synchronize();
+        auto errors = 0u;
+        for (auto i = 0u; i < pixels; ++i) {
+            auto dead = discard_odd && (((i / extent + i % extent) & 1u) != 0u);
+            auto valid = all(mips[i] == (dead ? clear : levels[1u])) &&
+                         (dead ? all(normals[i] == clear) : all(abs(normals[i] - normal) < 0.00002f));
+            if (!valid && errors++ == 0u) {
+                LUISA_WARNING("Quad pixel ({}, {}) mip {} normal {}", i % extent, i / extent, mips[i], normals[i]);
+            }
+        }
+        expect(errors == 0u) << discard_odd << errors;
+    }
+}
 
 void run_placed_uploads(Device &device) {
     constexpr auto storage = PixelStorage::FLOAT4;
@@ -1017,6 +1096,7 @@ int main(int argc, char **argv) {
         if (supported(device, "geometry_shader") && supported(device, "fragment_stores_and_atomics")) { run_fragment_dispatch_records(device); }
     };
     "texture_derivatives"_test = [&] { run_texture_derivatives(device, *backend); };
+    "checkerboard_discard_quads"_test = [&] { run_checkerboard_discard_quads(device, *backend); };
     "surface_trace"_test = [&] {
         if (supported(device, "ray_query")) { run_surface_trace(device); }
     };

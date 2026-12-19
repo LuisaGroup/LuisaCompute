@@ -13,6 +13,26 @@ namespace {
                VK_FORMAT_A2B10G10R10_UINT_PACK32 :
                Texture::to_vk_format(format);
 }
+
+[[nodiscard]] bool supports_vertex_input(const Device &device, const raster::MeshLayout &mesh,
+                                         const raster::MeshLayout &signature) noexcept {
+    auto &limits = device.properties().limits;
+    if (!mesh.deferred() && mesh.stream_count > limits.maxVertexInputBindings) { return false; }
+    for (auto attr : mesh.inputs()) {
+        if (!signature.consumes(attr.semantic)) { continue; }
+        if (attr.offset > limits.maxVertexInputAttributeOffset ||
+            static_cast<uint32_t>(attr.semantic) >= limits.maxVertexInputAttributes) { return false; }
+        auto format = vertex_format(attr.format());
+        if (format == VK_FORMAT_UNDEFINED) { return false; }
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(device.physical_device(), format, &properties);
+        if (!(properties.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
+            LUISA_WARNING("Vulkan format {} does not support vertex fetch.", static_cast<uint32_t>(format));
+            return false;
+        }
+    }
+    return true;
+}
 }// namespace
 
 RasterShader::RasterShader(
@@ -51,27 +71,12 @@ bool RasterShader::supported(const Device &device, const RasterStageABI &abi) no
         device.properties().limits.maxColorAttachments < abi.layout.color_count) { return false; }
     auto &limits = device.properties().limits;
     if (limits.maxVertexOutputComponents < 4u || !limits.maxViewports ||
-        abi.layout.mesh.stream_count > limits.maxVertexInputBindings ||
-        abi.layout.mesh.attribute_count > limits.maxVertexInputAttributes ||
         abi.layout.color_count > limits.maxFragmentOutputAttachments ||
         limits.maxPushConstantsSize < 16u) { return false; }
     auto components = std::min(limits.maxVertexOutputComponents - 4u, limits.maxFragmentInputComponents);
     if (abi.layout.varying_components > components || abi.layout.varying_locations > components / 4u ||
         uint64_t{abi.layout.fragment_storage_resources} + abi.layout.color_count > limits.maxFragmentCombinedOutputResources) { return false; }
-    // Both JIT and decoded artifacts pass here before shader creation.
-    for (auto attr : abi.layout.mesh.inputs()) {
-        if (attr.offset > limits.maxVertexInputAttributeOffset ||
-            static_cast<uint32_t>(attr.semantic) >= limits.maxVertexInputAttributes) { return false; }
-        auto format = vertex_format(attr.format());
-        if (format == VK_FORMAT_UNDEFINED) { return false; }
-        VkFormatProperties properties{};
-        vkGetPhysicalDeviceFormatProperties(device.physical_device(), format, &properties);
-        if (!(properties.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
-            LUISA_WARNING("Vulkan format {} does not support vertex fetch.", static_cast<uint32_t>(format));
-            return false;
-        }
-    }
-    return true;
+    return supports_vertex_input(device, abi.layout.mesh, abi.layout.mesh);
 }
 
 RasterShader::~RasterShader() {
@@ -89,13 +94,15 @@ size_t RasterShader::PipelineHash::operator()(const PipelineKey &key) const noex
 }
 
 bool RasterShader::FixedKey::operator==(const FixedKey &other) const noexcept {
-    return general_mask == other.general_mask && colors == other.colors && strides == other.strides && depth == other.depth &&
+    return general_mask == other.general_mask && colors == other.colors && strides == other.strides &&
+           mesh == other.mesh && depth == other.depth &&
            std::memcmp(&state, &other.state, sizeof(state)) == 0;
 }
 
 uint64_t RasterShader::FixedKey::hash() const noexcept {
     auto h = luisa::hash64(colors.data(), sizeof(colors), static_cast<uint64_t>(depth) | (static_cast<uint64_t>(general_mask) << 32u));
     h = luisa::hash64(strides.data(), sizeof(strides), h);
+    h = luisa::hash64(&mesh, sizeof(mesh), h);
     return luisa::hash64(&state, sizeof(state), h);
 }
 
@@ -104,9 +111,11 @@ auto RasterShader::create_pipeline(
     Argument::Texture dsv_textures,
     luisa::compute::MeshFormat const &mesh_format,
     RasterState const &state,
-    luisa::span<uint const> strides, uint16_t general_mask) -> Pipeline {
+    luisa::span<uint const> strides, uint16_t general_mask, const raster::MeshLayout *native_mesh) -> Pipeline {
     if (native_xir()) {
+        LUISA_ASSERT(native_mesh != nullptr, "Expected a validated Vulkan vertex layout.");
         FixedKey key{};
+        key.mesh = *native_mesh;
         key.general_mask = general_mask;
         key.state = raster::pipeline_state(state, _abi.layout.color_count);
         auto format = [](Argument::Texture tex) noexcept {
@@ -118,10 +127,14 @@ auto RasterShader::create_pipeline(
         std::scoped_lock lock{_pipeline_mutex};
         auto [it, inserted] = _pipelines.try_emplace(PipelineKey{key});
         if (inserted) {
-            auto &mesh = _abi.layout.mesh;
+            auto &mesh = key.mesh;
+            auto &signature = _abi.layout.mesh;
+            LUISA_ASSERT(!signature.deferred() || supports_vertex_input(*device(), mesh, signature),
+                         "Draw-time vertex inputs exceed Vulkan device limits.");
             luisa::fixed_vector<VkVertexInputAttributeDescription, 8> attrs;
             luisa::fixed_vector<VkVertexInputBindingDescription, 4> streams;
             for (auto attr : mesh.inputs()) {
+                if (!signature.consumes(attr.semantic)) { continue; }
                 attrs.emplace_back(VkVertexInputAttributeDescription{
                     static_cast<uint32_t>(attr.semantic), attr.stream,
                     vertex_format(attr.format()), attr.offset});
@@ -134,7 +147,7 @@ auto RasterShader::create_pipeline(
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
                 .vertexBindingDescriptionCount = mesh.stream_count,
                 .pVertexBindingDescriptions = streams.data(),
-                .vertexAttributeDescriptionCount = mesh.attribute_count,
+                .vertexAttributeDescriptionCount = static_cast<uint32_t>(attrs.size()),
                 .pVertexAttributeDescriptions = attrs.data()};
             it->second = _compile_pipeline(rtv_textures, dsv_textures, key.state, vertex_input, general_mask, &key);
         }
@@ -207,7 +220,8 @@ auto RasterShader::_compile_pipeline(
         // the range D3D12 uses (`uses_depth_clamp_zero_one`).
         .depthClampEnable = extension_plan.depth_clamp_enable,
         .rasterizerDiscardEnable = false,
-        .polygonMode = state.fill_mode == FillMode::Solid ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE,
+        .polygonMode = state.fill_mode == FillMode::Solid || state.topology == TopologyType::Line ?
+                           VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE,
         .cullMode = cull_mode,
         .frontFace = state.front_counter_clockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE,
         .depthBiasEnable = VK_FALSE,

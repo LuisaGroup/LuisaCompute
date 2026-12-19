@@ -15,6 +15,7 @@ public:
         std::array<DXGI_FORMAT, 8u> colors{};
         DXGI_FORMAT depth{};
         RasterState state{};
+        raster::MeshLayout mesh{};
         [[nodiscard]] bool operator==(const PipelineKey &other) const noexcept;
         [[nodiscard]] uint64_t hash() const noexcept;
     };

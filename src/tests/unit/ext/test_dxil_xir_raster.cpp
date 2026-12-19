@@ -33,6 +33,158 @@ LUISA_STRUCT(UniformTable, bias, values) {};
 
 namespace {
 
+using AstBuilder = compute::detail::FunctionBuilder;
+using AstValue = const Expression *;
+
+template<typename T, typename Record>
+[[nodiscard]] auto output_kernel(Record &&record) {
+    auto function = AstBuilder::define_kernel([&] {
+        auto b = AstBuilder::current();
+        b->set_block_size(make_uint3(32u, 1u, 1u));
+        auto out = b->buffer(Type::of<Buffer<T>>());
+        auto index = dispatch_id().x.expression();
+        record(b, index, [&](AstValue offset, AstValue value) {
+            b->call(CallOp::BUFFER_WRITE, {out, offset, value});
+        });
+    });
+    return Kernel<1u, Buffer<T>>{static_cast<luisa::shared_ptr<const AstBuilder>>(function)};
+}
+
+constexpr auto switch_inputs = 41u;
+constexpr std::array small_cases{0u, 2u, 3u, 5u, 6u};
+constexpr std::array medium_cases{0u, 1u, 3u, 4u, 6u, 7u, 9u, 10u, 11u, 13u, 14u};
+constexpr std::array wide_cases{0u, 1u, 2u, 4u, 5u, 6u, 7u, 9u, 10u, 11u, 12u, 14u,
+                                       15u, 16u, 18u, 19u, 20u, 22u, 23u, 24u, 25u, 27u, 28u, 30u};
+const std::array<luisa::span<const uint>, 3u> switch_cases{small_cases, medium_cases, wide_cases};
+
+[[nodiscard]] uint switch_value(uint x) { return (x * 13u + 3u) & 31u; }
+
+[[nodiscard]] auto dense_switch_kernel() {
+    return output_kernel<uint>([](auto b, auto x, auto write) {
+        auto u = Type::of<uint>();
+        auto boolean = Type::of<bool>();
+        for (auto table = 0u; table < switch_cases.size(); ++table) {
+            // The DXIL target only converts lookup tables that fit in a register.
+            // Distinct tuples of i1 values retain separate case results and fit
+            // in-register even for the 31-entry table.
+            std::array<AstValue, 7u> bits{};
+            for (auto &bit : bits) { bit = b->local(boolean); }
+            auto stmt = b->switch_(x);
+            b->with(stmt->body(), [&] {
+                for (auto key : switch_cases[table]) {
+                    b->with(b->case_(b->literal(u, key))->body(), [&] {
+                        for (auto bit = 0u; bit < bits.size(); ++bit) {
+                            b->assign(bits[bit], b->literal(boolean, ((switch_value(key) >> bit) & 1u) != 0u));
+                        }
+                        b->break_();
+                    });
+                }
+                b->with(b->default_()->body(), [&] {
+                    // A nonconstant default forces SimplifyCFG to guard the holes.
+                    for (auto bit = 0u; bit < bits.size() - 1u; ++bit) {
+                        auto masked = b->binary(u, BinaryOp::BIT_AND, x, b->literal(u, 1u << bit));
+                        b->assign(bits[bit], b->binary(boolean, BinaryOp::NOT_EQUAL, masked, b->literal(u, 0u)));
+                    }
+                    b->assign(bits.back(), b->literal(boolean, true));
+                    b->break_();
+                });
+            });
+            auto offset = b->binary(u, BinaryOp::ADD, x, b->literal(u, switch_inputs * table));
+            AstValue result = b->literal(u, 0u);
+            for (auto bit = 0u; bit < bits.size(); ++bit) {
+                auto shift = bit == bits.size() - 1u ? 10u : bit;
+                auto part = b->binary(u, BinaryOp::SHL, b->cast(u, CastOp::STATIC, bits[bit]), b->literal(u, shift));
+                result = b->binary(u, BinaryOp::BIT_OR, result, part);
+            }
+            write(offset, result);
+        }
+    });
+}
+
+[[nodiscard]] auto empty_closure_callable() {
+    return AstBuilder::define_callable([] {
+        auto b = AstBuilder::current();
+        auto empty = Type::structure(4u, {});
+        auto u = Type::of<uint>();
+        static_cast<void>(b->reference(empty));
+        auto acc = b->reference(u);
+        static_cast<void>(b->argument(empty));
+        auto delta = b->argument(u);
+        b->assign(acc, b->binary(u, BinaryOp::ADD, acc, delta));
+    });
+}
+
+[[nodiscard]] AstValue call_empty_closure(const AstBuilder *callable, AstValue x) {
+    auto b = AstBuilder::current();
+    auto empty = Type::structure(4u, {});
+    auto u = Type::of<uint>();
+    auto self = b->local(empty);
+    auto by_value = b->local(empty);
+    auto acc = b->local(u);
+    b->assign(acc, x);
+    auto odd = b->binary(u, BinaryOp::BIT_AND, x, b->literal(u, 1u));
+    auto cond = b->binary(Type::of<bool>(), BinaryOp::NOT_EQUAL, odd, b->literal(u, 0u));
+    auto call = [&](AstValue delta) { b->call(callable->function(), {self, acc, by_value, delta}); };
+    auto branch = b->if_(cond);
+    b->with(branch->true_branch(), [&] { call(b->literal(u, 17u)); });
+    b->with(branch->false_branch(), [&] { call(b->literal(u, 5u)); });
+    call(b->binary(u, BinaryOp::ADD, x, b->literal(u, 3u)));
+    return acc;
+}
+
+[[nodiscard]] auto empty_closure_kernel() {
+    auto closure = empty_closure_callable();
+    return output_kernel<uint>([&](auto, auto x, auto write) { write(x, call_empty_closure(closure.get(), x)); });
+}
+
+[[nodiscard]] auto aggregate_loop_kernel() {
+    return output_kernel<uint>([](auto b, auto x, auto write) {
+        auto u = Type::of<uint>();
+        auto f = Type::of<float>();
+        auto v = Type::of<float3>();
+        auto inner = Type::structure(16u, {v, u});
+        auto outer = Type::structure(16u, {inner, inner, u});
+        auto state = b->local(outer);
+        auto left_y = [&](AstValue s) { return b->swizzle(f, b->member(v, b->member(inner, s, 0u), 0u), 1u, 1u); };
+        auto right_step = [&](AstValue s) { return b->member(u, b->member(inner, s, 1u), 1u); };
+        auto tag = [&](AstValue s) { return b->member(u, s, 2u); };
+        auto uint_value = [](AstValue e) { return Expr<uint>{e}; };
+        auto float_value = [](AstValue e) { return Expr<float>{e}; };
+        auto make_state = [&](AstValue y, AstValue step, AstValue t) {
+            auto s = b->local(outer);
+            b->assign(left_y(s), y);
+            b->assign(right_step(s), step);
+            b->assign(tag(s), t);
+            return s;
+        };
+        b->assign(state, make_state((cast<float>(uint_value(x)) + 1.f).expression(),
+                                    (uint_value(x) + 2u).expression(), b->literal(u, 3u)));
+        UInt sum = 0u;
+        $for (i, 16u) {
+            auto y = def(float_value(left_y(state)));
+            auto step = def(uint_value(right_step(state)));
+            auto t = def(uint_value(tag(state)));
+            $if (((i + uint_value(x)) & 2u) != 0u) {
+                auto a = make_state((y + 3.f).expression(), (step + i + 1u).expression(), (t + 5u).expression());
+                auto c = make_state((y + 7.f).expression(), (step + 2u).expression(), (t + i).expression());
+                auto pred = (step & 1u) != 0u;
+                auto next = b->call(outer, CallOp::SELECT, {a, c, pred.expression()});
+                auto hold = ((i + step) & 3u) == 0u;
+                b->assign(state, b->call(outer, CallOp::SELECT, {next, state, hold.expression()}));
+            } $else {
+                auto a = make_state((y + 2.f).expression(), (step + 3u).expression(), (t + 1u).expression());
+                auto c = make_state((y + 5.f).expression(), (step + i).expression(), (t + 9u).expression());
+                auto pred = ((t + i) & 1u) != 0u;
+                b->assign(state, b->call(outer, CallOp::SELECT, {a, c, pred.expression()}));
+            };
+            sum += cast<uint>(float_value(left_y(state))) * 3u + uint_value(right_step(state));
+            $if ((i & 1u) == 0u) { sum += uint_value(right_step(state)) + cast<uint>(float_value(left_y(state))); };
+        };
+        write(x, (sum + 7u * cast<uint>(float_value(left_y(state))) +
+                  11u * uint_value(right_step(state)) + uint_value(tag(state))).expression());
+    });
+}
+
 void check_uniform_alignment(const DxilResult &stage, bool vector_load) {
     auto text = disassemble_dxil_container(stage.dxil_container);
     auto lines = luisa::string_view{text};
@@ -86,6 +238,36 @@ void check_pair(const DxilRasterResult &result, bool empty_fragment = false) {
 
 int main(int argc, char **argv) {
     boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char **>(argv));
+    "dxil_dense_switch_hole_masks"_test = [] {
+        auto ast = dense_switch_kernel();
+        auto result = compile_dxil(ast.function()->function(), {.enable_driver_optimization = true}, make_default_test_target());
+        expect(result.succeeded()) << result.format_diagnostics();
+        if (!result) { return; }
+        luisa::string error;
+        expect(validate_dxil_container(result.dxil_container, &error)) << error;
+        if (resolve_dxil_opt_level(true) != luisa::dxil::OptLevel::O0) {
+            auto text = disassemble_dxil_container(result.dxil_container);
+            for (auto cases : switch_cases) {
+                auto mask = 0u;
+                for (auto key : cases) { mask |= 1u << key; }
+                expect(text.find(luisa::format("lshr i32 {},", mask)) != luisa::string::npos)
+                    << "missing 32-bit switch hole mask" << mask;
+            }
+            expect(text.find("lshr i8 ") == luisa::string::npos);
+            expect(text.find("lshr i16 ") == luisa::string::npos);
+        }
+    };
+    "dxil_nested_aggregate_loop_and_empty_closure"_test = [] {
+        for (auto ast : {aggregate_loop_kernel(), empty_closure_kernel()}) {
+            for (auto optimize : {false, true}) {
+                auto result = compile_dxil(ast.function()->function(), {.enable_driver_optimization = optimize}, make_default_test_target());
+                expect(result.succeeded()) << result.format_diagnostics();
+                if (!result) { continue; }
+                luisa::string error;
+                expect(validate_dxil_container(result.dxil_container, &error)) << error;
+            }
+        }
+    };
     "dxil_raster_control_flow_and_exact_xir"_test = [] {
         luisa::test::check_raster_control_flow([](const lc::raster::Plan &plan) {
             auto target = make_default_test_target();

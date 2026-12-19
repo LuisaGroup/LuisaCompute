@@ -296,7 +296,7 @@ ControlFlowPlan::Target ControlFlowPlan::_resolve_ordinary_target(
                  "SPIR-V control-flow plan: null ordinary edge endpoint.");
     if (auto merge_iter = _merge_targets.find(target);
         merge_iter != _merge_targets.end()) {
-        if (_in_merge_scope(target, source)) {
+        if (!_detached_selection_merges.contains(target) && _in_merge_scope(target, source)) {
             return merge_iter->second;
         }
     }
@@ -1317,6 +1317,26 @@ ControlFlowPlan ControlFlowPlan::_create(
             }
         }
         auto target = continuation;
+        if (owner->isa<xir::IfInst>() || owner->isa<xir::SwitchInst>()) {
+            // A selection can exit only via the enclosing loop's break and
+            // continue paths. In that case its logical merge is reached by
+            // post-loop code and cannot declare an inner SPIR-V merge role.
+            for (auto &loop : plan._loop_regions) {
+                if (loop.merge == merge || !plan._in_merge_scope(loop.merge, owner->parent_block()) ||
+                    !dom.dominates(const_cast<xir::BasicBlock *>(loop.merge),
+                                   const_cast<xir::BasicBlock *>(merge))) {
+                    continue;
+                }
+                auto &merge_preds = predecessors[plan._block_indices.at(merge)];
+                if (std::any_of(merge_preds.begin(), merge_preds.end(), [&](size_t pred) noexcept {
+                        return plan._in_merge_scope(loop.merge, plan._blocks[pred].block);
+                    })) { continue; }
+                target = Target::synthetic(plan._add_synthetic(SyntheticBlockKind::DEAD_SELECTION_MERGE, owner, {}));
+                plan._detached_selection_merges.emplace(merge);
+                plan._merge_targets.emplace(merge, target);
+                return target;
+            }
+        }
         auto has_bypass_predecessor = false;
         for (auto pred_index : predecessors[plan._block_indices.at(merge)]) {
             if (!plan._in_merge_scope(merge, plan._blocks[pred_index].block)) {
@@ -1986,6 +2006,7 @@ ControlFlowPlan ControlFlowPlan::_create(
          synthetic_index < plan._synthetic_blocks.size();
          ++synthetic_index) {
         auto &synthetic = plan._synthetic_blocks[synthetic_index];
+        if (synthetic.kind == SyntheticBlockKind::DEAD_SELECTION_MERGE) { continue; }
         if (synthetic.kind == SyntheticBlockKind::SWITCH_DISPATCH) {
             LUISA_ASSERT(synthetic.owner != nullptr &&
                              synthetic.owner->isa<xir::SwitchInst>(),

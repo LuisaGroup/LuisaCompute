@@ -507,6 +507,22 @@ make_post_restructure_pipeline(TranslationDiagnostic diagnostic) noexcept {
         auto i = xir::mem2reg_pass_run_on_module(m, &r);
         return i.changed();
     });
+    pipeline.add("recover-aggregate-spills", [diagnostic](xir::Module *m, xir::PassReport &r) {
+        if (diagnostic.failed()) { return false; }
+        // Earlier optimizations may turn a reload and extract into a GEP and
+        // a field load. SROA splits one aggregate layer per run, so a GEP
+        // into a vector member can need another split before promotion.
+        xir::PassReport iteration;
+        auto changed = false;
+        while (!xir::audit_reg2mem_spills_on_module(m).succeeded()) {
+            if (!xir::sroa_pass_run_on_module(m, {.decompose_vectors = true}).changed()) { break; }
+            changed = true;
+            static_cast<void>(xir::mem2reg_pass_run_on_module(m, &iteration));
+            r.merge_sum(iteration);
+            iteration.clear();
+        }
+        return changed;
+    });
     pipeline.add("audit-reg2mem-spills", [diagnostic](xir::Module *m, xir::PassReport &r) {
         if (diagnostic.failed()) { return false; }
         auto i = xir::audit_reg2mem_spills_on_module(m, &r);

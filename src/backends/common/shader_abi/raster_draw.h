@@ -67,6 +67,18 @@ struct DrawRange {
     return false;
 }
 
+[[nodiscard]] inline MeshLayout draw_mesh_layout(const MeshLayout &shader, const MeshFormat &format) noexcept {
+    if (!shader.deferred()) {
+        LUISA_ASSERT(shader.matches(format), "Draw-time MeshFormat does not match the raster shader.");
+        return shader;
+    }
+    MeshLayout mesh{};
+    auto error = make_mesh_layout(format, mesh);
+    LUISA_ASSERT(error.empty(), "Invalid draw-time MeshFormat: {}", error);
+    LUISA_ASSERT(shader.accepts(mesh), "Draw-time MeshFormat is missing a required semantic or its numeric class differs.");
+    return mesh;
+}
+
 struct Attachments {
     uint32_t width{};
     uint32_t height{};
@@ -91,7 +103,6 @@ struct Attachments {
     }
     void validate(const Interface &layout, const DrawRasterSceneCommand &draw) const noexcept {
         LUISA_ASSERT(!draw.is_native_shader(), "Expected an XIR raster draw.");
-        LUISA_ASSERT(layout.mesh.matches(draw.mesh_format()), "Draw-time MeshFormat does not match the raster shader.");
         LUISA_ASSERT(draw.rtv_texs().size() == layout.color_count,
                      "Raster shader returns {} color targets, draw binds {}.",
                      layout.color_count, draw.rtv_texs().size());
@@ -99,8 +110,8 @@ struct Attachments {
                      "A raster draw without color outputs requires a depth/stencil attachment.");
         auto &state = draw.raster_state();
         auto triangles = state.topology == TopologyType::Triangle;
-        LUISA_ASSERT(triangles || state.fill_mode == FillMode::Solid,
-                     "Wireframe fill requires triangle topology.");
+        LUISA_ASSERT(state.topology != TopologyType::Point || state.fill_mode == FillMode::Solid,
+                     "Wireframe fill requires triangle or line topology.");
         LUISA_ASSERT(!state.conservative || (triangles && state.fill_mode == FillMode::Solid),
                      "Conservative rasterization requires solid triangles.");
         LUISA_ASSERT(!state.depth_state.enable_depth || depth != DepthFormat::None,

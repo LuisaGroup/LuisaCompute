@@ -110,6 +110,9 @@ namespace {
     if (auto error = inputs.map(plan.mesh, plan.vertex.arguments().front().type()); !error.empty()) {
         return {Stage::vertex, luisa::string{error}};
     }
+    if (plan.mesh.deferred() && plan.mesh != inputs.deferred_layout(plan.vertex.arguments().front().type())) {
+        return {Stage::vertex, "Raster deferred vertex signature does not match the vertex declaration."};
+    }
     auto payload = plan.vertex.return_type();
     if (payload != plan.fragment.arguments().front().type()) {
         return {Stage::fragment, "Raster vertex output and fragment input must match exactly."};
@@ -211,54 +214,87 @@ namespace {
 
 luisa::string_view VertexInputs::map(const MeshLayout &mesh, const Type *type) noexcept {
     *this = {};
-    if (validate_app_data(type).empty()) { return {}; }
-    if (!type || !type->is_structure() || !type->member_attributes().empty()) {
-        return "Raster vertex input must be AppData or a positional vertex structure.";
+    if (!type || !type->is_structure()) {
+        return "Raster vertex input must be AppData or a vertex structure.";
     }
     if (!mesh.valid()) { return "Invalid raster mesh layout."; }
+    auto attributes = type->member_attributes();
+    if (attributes.empty() && validate_app_data(type).empty()) {
+        return mesh.deferred() ? "Raster meshes require 1 to 4 vertex streams for fixed AppData." : luisa::string_view{};
+    }
     auto members = type->members();
-    if (members.empty() || members.size() > 7u) {
+    if (members.empty() || (attributes.empty() ? members.size() > 7u :
+                                                 members.size() > kVertexAttributeCount + 2u || attributes.size() != members.size())) {
         return "Invalid raster vertex input field count.";
     }
-    // Legacy unannotated fields follow HLSL defaultAppKeys, independent of stream order.
-    positional = true;
+    explicit_fields = true;
     fields.fill(UINT32_MAX);
     vertex_id = instance_id = UINT32_MAX;
     auto inputs = mesh.inputs();
+    auto store_id = [&](uint32_t &id, uint32_t field) noexcept -> luisa::string_view {
+        if (!members[field]->is_uint32()) { return "Raster system IDs must be uint fields."; }
+        if (id != UINT32_MAX) { return "Duplicate raster system ID."; }
+        id = field;
+        return {};
+    };
     for (auto i = 0u; i < members.size(); ++i) {
         auto member = members[i];
-        if (i == 5u || i == 6u) {
-            if (!member->is_uint32()) { return "Raster system IDs must be uint fields."; }
-            auto &id = i == 5u ? vertex_id : instance_id;
-            if (id != UINT32_MAX) { return "Duplicate raster system ID."; }
-            id = i;
-            continue;
+        auto semantic = i;
+        if (!attributes.empty()) {
+            auto &attribute = attributes[i];
+            if (!attribute.value.empty()) { return "Raster vertex semantic annotations cannot have a value."; }
+            if (attribute.key == "vertex_id" || attribute.key == "instance_id") {
+                auto &id = attribute.key == "vertex_id" ? vertex_id : instance_id;
+                if (auto error = store_id(id, i); !error.empty()) { return error; }
+                continue;
+            }
+            constexpr std::array<luisa::string_view, kVertexAttributeCount> names{
+                "position", "normal", "tangent", "color", "uv0", "uv1", "uv2", "uv3"};
+            auto name = std::find(names.begin(), names.end(), attribute.key);
+            if (name == names.end()) { return "Unknown raster vertex semantic."; }
+            semantic = static_cast<uint32_t>(name - names.begin());
+        } else {
+            // Legacy unannotated fields follow HLSL defaultAppKeys.
+            if (i == 5u || i == 6u) {
+                if (auto error = store_id(i == 5u ? vertex_id : instance_id, i); !error.empty()) { return error; }
+                continue;
+            }
         }
         auto input = std::find_if(inputs.begin(), inputs.end(), [&](auto a) noexcept {
-            return static_cast<uint32_t>(a.semantic) == i;
+            return static_cast<uint32_t>(a.semantic) == semantic;
         });
-        if (input == inputs.end()) {
-            // Legacy HLSL used instance then vertex for compact uint fields,
-            // the opposite of slots 5 and 6 in the full AppData layout.
-            // An actual mesh attribute always keeps its declared numeric type.
-            if (!member->is_uint32()) { return "Raster vertex semantic is absent from MeshFormat."; }
-            if (instance_id == UINT32_MAX) {
-                instance_id = i;
-            } else if (vertex_id == UINT32_MAX) {
-                vertex_id = i;
-            } else {
-                return "Too many implicit raster system IDs.";
-            }
+        if (attributes.empty() && (mesh.deferred() || input == inputs.end()) && member->is_uint32()) {
+            if (auto error = store_id(instance_id == UINT32_MAX ? instance_id : vertex_id, i); !error.empty()) { return error; }
             continue;
         }
+        if (!is_stage_value(member)) { return "Unsupported raster vertex input type."; }
         auto element = member->is_vector() ? member->element() : member;
+        if (element->is_float16()) { return "Raster vertex input fields require 32-bit components."; }
         auto width = member->is_vector() ? member->dimension() : 1u;
-        if (element != input->element() || width != input->channels()) {
-            return "Raster vertex input field does not match the format's numeric type and channel count.";
+        if (!mesh.deferred()) {
+            if (input == inputs.end()) { return "Raster vertex semantic is absent from MeshFormat."; }
+            if (element != input->element() || (attributes.empty() && width != input->channels())) {
+                return "Raster vertex input field does not match the format's numeric type and channel count.";
+            }
         }
-        fields[i] = i;
+        if (fields[semantic] != UINT32_MAX) { return "Duplicate raster vertex semantic."; }
+        fields[semantic] = i;
     }
     return {};
+}
+
+MeshLayout VertexInputs::deferred_layout(const Type *type) const noexcept {
+    MeshLayout layout{.stream_count = MeshLayout::kDeferredStreams};
+    for (auto i = 0u; i < fields.size(); ++i) {
+        if (fields[i] == UINT32_MAX) { continue; }
+        auto member = type->members()[fields[i]];
+        auto element = member->is_vector() ? member->element() : member;
+        auto storage = element->is_uint32() ? PixelFormat::R32UInt :
+                       element->is_int32()  ? PixelFormat::R32SInt :
+                                              PixelFormat::R32F;
+        layout.attributes[layout.attribute_count++] = {static_cast<VertexAttributeType>(i), static_cast<uint8_t>(storage), 0u, 0u};
+    }
+    return layout;
 }
 
 const Type *AttributeLayout::element() const noexcept { return format_element(format()); }
@@ -289,6 +325,17 @@ const Type *format_element(PixelFormat format) noexcept {
 }
 
 bool MeshLayout::valid() const noexcept {
+    if (deferred()) {
+        if (attribute_count > attributes.size() || strides != decltype(strides){}) { return false; }
+        uint32_t next = 0u;
+        for (auto a : inputs()) {
+            auto semantic = static_cast<uint32_t>(a.semantic);
+            if (semantic < next || semantic >= attributes.size() || a.stream || a.offset ||
+                (a.format() != PixelFormat::R32F && a.format() != PixelFormat::R32SInt && a.format() != PixelFormat::R32UInt)) { return false; }
+            next = semantic + 1u;
+        }
+        return std::ranges::all_of(luisa::span{attributes}.subspan(attribute_count), [](auto a) noexcept { return a == AttributeLayout{}; });
+    }
     if (!stream_count || stream_count > strides.size() || attribute_count > attributes.size()) { return false; }
     std::array<uint8_t, 4u> sizes{};
     uint32_t mask = 0u;
@@ -309,6 +356,19 @@ bool MeshLayout::valid() const noexcept {
         if (attributes[i] != AttributeLayout{}) { return false; }
     }
     return sizes == strides;
+}
+
+bool MeshLayout::accepts(const MeshLayout &draw) const noexcept {
+    if (!deferred()) { return *this == draw; }
+    return std::ranges::all_of(inputs(), [&](auto required) noexcept {
+        return std::ranges::any_of(draw.inputs(), [&](auto provided) noexcept {
+            return required.semantic == provided.semantic && required.element() == provided.element();
+        });
+    });
+}
+
+bool MeshLayout::consumes(VertexAttributeType semantic) const noexcept {
+    return !deferred() || std::ranges::any_of(inputs(), [&](auto a) noexcept { return a.semantic == semantic; });
 }
 
 bool MeshLayout::matches(const MeshFormat &mesh) const noexcept {
@@ -392,12 +452,10 @@ PlanDiagnostic Plan::validate(const ShaderOption &option) const noexcept {
     return {};
 }
 
-namespace {
-
-[[nodiscard]] luisa::string plan_interface(Plan &plan, const MeshFormat &mesh, const ShaderOption &option) noexcept {
-    if (auto error = invalid_options(option); !error.empty()) { return luisa::string{error}; }
-    auto &layout = plan.mesh;
-    if (!mesh.vertex_stream_count() || mesh.vertex_stream_count() > layout.strides.size()) {
+luisa::string make_mesh_layout(const MeshFormat &mesh, MeshLayout &layout) noexcept {
+    layout = {};
+    if (!mesh.vertex_stream_count()) { return {}; }
+    if (mesh.vertex_stream_count() > layout.strides.size()) {
         return "Raster meshes require 1 to 4 vertex streams.";
     }
     for (auto &&stream : mesh) {
@@ -418,6 +476,21 @@ namespace {
         ++layout.stream_count;
     }
     if (!layout.valid()) { return "Invalid or duplicated raster vertex attribute semantic."; }
+    return {};
+}
+
+namespace {
+
+[[nodiscard]] luisa::string plan_interface(Plan &plan, const MeshFormat &mesh, const ShaderOption &option) noexcept {
+    if (auto error = invalid_options(option); !error.empty()) { return luisa::string{error}; }
+    if (auto error = make_mesh_layout(mesh, plan.mesh); !error.empty()) { return error; }
+    if (!mesh.vertex_stream_count() && valid_stage(plan.vertex)) {
+        auto type = plan.vertex.arguments().front().type();
+        plan.mesh.stream_count = MeshLayout::kDeferredStreams;
+        VertexInputs inputs;
+        if (auto error = inputs.map(plan.mesh, type); !error.empty()) { return luisa::string{error}; }
+        plan.mesh = inputs.deferred_layout(type);
+    }
     if (auto error = validate_functions(plan); !error.message.empty()) {
         plan.diagnostic_stage = error.stage;
         return std::move(error.message);

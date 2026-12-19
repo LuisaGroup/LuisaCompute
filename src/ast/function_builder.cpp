@@ -742,7 +742,7 @@ void FunctionBuilder::call(CallOp call_op, std::initializer_list<const Expressio
 }
 
 void FunctionBuilder::call(Function custom, std::initializer_list<const Expression *> args) noexcept {
-    static_cast<void>(call(nullptr, custom, args));
+    call(custom, luisa::span<const Expression *const>{args.begin(), args.size()});
 }
 
 bool FunctionBuilder::operator==(const FunctionBuilder &rhs) const noexcept {

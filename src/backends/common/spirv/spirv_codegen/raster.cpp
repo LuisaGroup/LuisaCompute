@@ -105,7 +105,7 @@ void SpirvCodegenEntry::_emit_raster_interface(spv::Function *function) noexcept
         std::vector<spv::Id> uv(4u);
         for (auto input : plan.mesh.inputs()) {
             auto index = static_cast<uint32_t>(input.semantic);
-            if (mapping.positional) {
+            if (mapping.explicit_fields) {
                 auto field = mapping.fields[index];
                 if (field == UINT32_MAX) { continue; }
                 auto type = _convert_type(payload->members()[field], Usage::READ);
@@ -131,7 +131,7 @@ void SpirvCodegenEntry::_emit_raster_interface(spv::Function *function) noexcept
             }
             (index < 4u ? fields[index] : uv[index - 4u]) = value;
         }
-        if (!mapping.positional) {
+        if (!mapping.explicit_fields) {
             for (auto i = 0u; i < 4u; ++i) {
                 if (!fields[i]) { fields[i] = _builder.makeNullConstant(_convert_type(payload->members()[i], Usage::READ)); }
                 if (!uv[i]) { uv[i] = _builder.makeNullConstant(_builder.makeVectorType(f32, 2)); }
