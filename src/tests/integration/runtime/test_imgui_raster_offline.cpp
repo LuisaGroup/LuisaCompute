@@ -104,12 +104,18 @@ int main(int argc, char *argv[]) {
     };
     RasterKernel<decltype(vert), decltype(pixel)> kernel{vert, pixel};
     auto shader = [&] {
+#ifdef LUISA_ENABLE_XIR
+        // Native XIR gives Vulkan a JIT raster path as well (XIR->SPIR-V), so
+        // every raster-capable backend compiles in memory without AOT.
+        return device.compile(kernel, mf);
+#else
         if (is_vk) {
             device.compile_to(kernel, mf, "imgui_raster_offline");
             return device.load_raster_shader<float2, float, BindlessArray>("imgui_raster_offline");
         } else {
             return device.compile(kernel, mf);
         }
+#endif
     }();
     expect(static_cast<bool>(shader)) << "raster shader compiled";
 
