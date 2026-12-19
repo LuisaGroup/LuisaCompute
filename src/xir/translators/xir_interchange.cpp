@@ -4857,8 +4857,8 @@ template<typename OperandSpan>
                     if (type != nullptr ||
                         !operands[0]->type()->is_uint32() ||
                         !operands[1]->type()->is_bool() ||
-                        !operands[0]->isa<Constant>() ||
-                        !operands[1]->isa<Constant>()) {
+                        !operands[0]->template isa<Constant>() ||
+                        !operands[1]->template isa<Constant>()) {
                         return false;
                     }
                     auto count = static_cast<const Constant *>(operands[0])->as<uint32_t>();
