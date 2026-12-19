@@ -2332,10 +2332,10 @@ case xir::ArithmeticOp::BINARY_SHIFT_LEFT:
             auto angle = mark_no_contraction(
                 _builder.createBinOp(spv::Op::OpFMul, float_type,
                                      operand(0), two_pi));
-            auto sine = _builder.createBuiltinCall(
-                float_type, _glsl450, GLSLstd450Sin, {angle});
-            auto cosine = _builder.createBuiltinCall(
-                float_type, _glsl450, GLSLstd450Cos, {angle});
+auto sine = make_glsl_call(
+GLSLstd450Sin, float_type, {angle});
+auto cosine = make_glsl_call(
+GLSLstd450Cos, float_type, {angle});
             id = _builder.createCompositeConstruct(type, {sine, cosine});
             break;
         }

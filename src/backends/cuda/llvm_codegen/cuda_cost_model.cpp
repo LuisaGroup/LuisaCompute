@@ -21,6 +21,7 @@
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Analysis/UniformityAnalysis.h>
+#include <llvm/Config/llvm-config.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
@@ -499,7 +500,14 @@ void analyze_function(
                 auto *inst_loop = loop;
                 bool uniform = true;
                 if (analyses.uniformity != nullptr) {
+                    // LLVM renamed isUniform() to isUniformAtDef() together with the
+                    // divergent-at-use queries; isUniformAtDef(I) is the same def-point
+                    // query isUniform(I) performed, so the cost model answer is unchanged.
+                    #if LLVM_VERSION_MAJOR >= 22
+                    uniform = ui.isUniformAtDef(&inst);
+                    #else
                     uniform = ui.isUniform(&inst);
+                    #endif
                 }
                 auto weight = block_weight.lookup(&block);
                 if (weight <= 0.0) { weight = 1.0; }
