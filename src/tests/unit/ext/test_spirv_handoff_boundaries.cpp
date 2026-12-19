@@ -1167,5 +1167,61 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "spirv_cyclic_trig_lowers_to_the_portable_2pi_sequence"_test = [] {
+        ScopedEnvironmentVariable disable_spirv_optimization{
+            "LUISA_SPIRV_OPT_LEVEL", "0"};
+        ScopedEnvironmentVariable clear_spirv_pass_override{
+            "LUISA_SPIRV_OPT_PASSES", nullptr};
+        Module module;
+        auto *kernel = module.create_kernel();
+        auto *value = kernel->create_value_argument(Type::of<float>());
+        XIRBuilder builder;
+        builder.set_insertion_point(kernel->create_body_block());
+        auto *sin_2pi = builder.call(
+            Type::of<float>(), ArithmeticOp::SIN_2PI, {value});
+        auto *cos_2pi = builder.call(
+            Type::of<float>(), ArithmeticOp::COS_2PI, {value});
+        auto *sincos_2pi = builder.call(
+            Type::of<float2>(), ArithmeticOp::SINCOS_2PI, {value});
+        auto *sum = builder.call(
+            Type::of<float>(), ArithmeticOp::BINARY_ADD,
+            {sin_2pi, cos_2pi});
+        auto *extracted = builder.call(
+            Type::of<float>(), ArithmeticOp::EXTRACT,
+            {sincos_2pi, module.create_constant_zero(Type::of<uint32_t>())});
+        builder.call(Type::of<float>(), ArithmeticOp::BINARY_ADD,
+                     {sum, extracted});
+        builder.return_void();
+
+        expect(xir_verify_module(&module).succeeded());
+        expect(lc::spirv::validate_spirv_xir_codegen_dialect(&module)
+                   .succeeded())
+            << "the cyclic trig ops are portable and must pass the dialect "
+               "handoff on every target";
+        Kernel1D ast_kernel = [](Var<float>) noexcept {};
+        kernel->set_block_size(
+            ast_kernel.function()->function().block_size());
+        auto compiled = lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+            ast_kernel.function()->function(), &module,
+            ShaderOption{.enable_cache = false}, {});
+        spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+        std::string diagnostics;
+        tools.SetMessageConsumer(
+            [&diagnostics](spv_message_level_t, const char *,
+                           const spv_position_t &,
+                           const char *message) {
+                if (!diagnostics.empty()) {
+                    diagnostics.push_back('\n');
+                }
+                diagnostics.append(message);
+            });
+        expect(tools.Validate(compiled.spv_bin.data(),
+                              compiled.spv_bin.size()))
+            << "cyclic trig output failed Vulkan 1.2 validation: "
+            << diagnostics;
+        expect(has_spirv_opcode(compiled.spv_bin, spv::Op::OpCompositeConstruct))
+            << "sincos_2pi must assemble a float2 {sin, cos}";
+    };
+
     return 0;
 }

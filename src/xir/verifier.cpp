@@ -280,7 +280,7 @@ template<typename IndexAt>
         case ArithmeticOp::MATRIX_DETERMINANT:
         case ArithmeticOp::MATRIX_TRANSPOSE:
         case ArithmeticOp::MATRIX_INVERSE: return count == 1u;
-        // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics).
+        // Cyclic trig (sin/cos of an angle measured in turns).
         case ArithmeticOp::SIN_2PI:
         case ArithmeticOp::COS_2PI:
         case ArithmeticOp::SINCOS_2PI: return count == 1u;
@@ -1077,11 +1077,11 @@ template<typename OperandSpan>
                    operands[2]->type() == Type::of<uint>();
         case ArithmeticOp::SIN_2PI:
         case ArithmeticOp::COS_2PI:
-            // CUDA-only cyclic trig: (floatN) -> floatN, float32 only.
+            // Cyclic trig: (floatN) -> floatN, float32 only.
             return operands[0]->type() == result &&
                    (result->is_float32() || result->is_float32_vector());
         case ArithmeticOp::SINCOS_2PI:
-            // CUDA-only cyclic trig: (float) -> float2.
+            // Cyclic trig: (float) -> float2.
             return result == Type::of<float2>() &&
                    operands[0]->type() == Type::of<float>();
         case ArithmeticOp::LENGTH:

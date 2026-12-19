@@ -886,16 +886,15 @@ int main(int argc, char *argv[]) {
                    static_cast<xir::ArithmeticOp>(
                        static_cast<uint32_t>(xir::ArithmeticOp::SINCOS_2PI) + 1u))
                    .support == DxilDialectSupport::UNKNOWN);
-        // CUDA-only cyclic trig: classify as UNSUPPORTED with a reason that
-        // names the operation and the CUDA-only boundary.
+        // Cyclic trig (sin/cos of an angle in turns) is portable: DXIL has no 2pi
+        // unary form, so every target lowers the same `sin/cos(2*pi*x)` sequence
+        // and the dialect must classify all three as supported.
         for (auto op : {xir::ArithmeticOp::SIN_2PI,
                         xir::ArithmeticOp::COS_2PI,
                         xir::ArithmeticOp::SINCOS_2PI}) {
             auto info = classify_arithmetic_op(op);
-            expect(info.support == DxilDialectSupport::UNSUPPORTED);
-            expect(!info.accepted());
-            expect(info.reason.find(xir::to_string(op)) != luisa::string_view::npos);
-            expect(info.reason.find("CUDA-only") != luisa::string_view::npos);
+            expect(info.support == DxilDialectSupport::SUPPORTED);
+            expect(info.accepted());
         }
     };
 

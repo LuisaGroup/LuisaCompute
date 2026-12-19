@@ -2308,6 +2308,37 @@ case xir::ArithmeticOp::BINARY_SHIFT_LEFT:
         case xir::ArithmeticOp::SIN:
             id = glsl(GLSLstd450Sin, operand(0));
             break;
+        case xir::ArithmeticOp::SIN_2PI:
+        case xir::ArithmeticOp::COS_2PI: {
+            // Cyclic trig: sin/cos of an angle measured in turns. GLSL.std.450 has
+            // no 2pi form, so the portable lowering scales the turn count by 2*pi
+            // and evaluates the ordinary sine/cosine on it. The scale is marked
+            // NoContraction so that a strict compile cannot fuse the multiply into
+            // a later add and silently change the rounding the user wrote.
+            auto is_cosine = inst->op() == xir::ArithmeticOp::COS_2PI;
+            auto two_pi = strict_float32_constant(6.28318530717958647692);
+            auto angle = strict_float32_mul(operand(0), two_pi);
+            id = glsl(is_cosine ? GLSLstd450Cos : GLSLstd450Sin, angle);
+            break;
+        }
+        case xir::ArithmeticOp::SINCOS_2PI: {
+            // The scalar (float) -> float2 form. The result type is a composite, so
+            // the 2*pi scale and the GLSL.std.450 calls are built in the scalar
+            // element type: GLSL.std.450 requires every operand to match the result
+            // type, and using the composite `type` here produces an invalid module.
+            auto float_type = _builder.makeFloatType(32u);
+            auto two_pi = make_float_scalar_constant(Type::of<float>(),
+                                                     6.28318530717958647692);
+            auto angle = mark_no_contraction(
+                _builder.createBinOp(spv::Op::OpFMul, float_type,
+                                     operand(0), two_pi));
+            auto sine = _builder.createBuiltinCall(
+                float_type, _glsl450, GLSLstd450Sin, {angle});
+            auto cosine = _builder.createBuiltinCall(
+                float_type, _glsl450, GLSLstd450Cos, {angle});
+            id = _builder.createCompositeConstruct(type, {sine, cosine});
+            break;
+        }
         case xir::ArithmeticOp::SINH:
             id = glsl(GLSLstd450Sinh, operand(0));
             break;

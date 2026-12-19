@@ -351,7 +351,7 @@ bool is_arithmetic_op_safe_to_speculate(ArithmeticOp op) noexcept {
         case ArithmeticOp::DOT:
         // DOT2ADD is a total value computation on its exact
         // (half2, half2, float) -> float shape: no traps, no memory.
-        // CUDA-only cyclic trig: total approximate value computations
+        // Cyclic trig: total value computations
         // (NaN/Inf inputs produce NaN, no traps, no memory).
         case ArithmeticOp::SIN_2PI:
         case ArithmeticOp::COS_2PI:

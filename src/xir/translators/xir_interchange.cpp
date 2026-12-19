@@ -1226,7 +1226,7 @@ constexpr std::array arithmetic_wire_ops{
     wire_op(ArithmeticOp::DOT4X8, "dot4x8"sv),
     wire_op(ArithmeticOp::DOT4X8_U, "dot4x8_u"sv),
     wire_op(ArithmeticOp::DOT4X8_SU, "dot4x8_su"sv),
-    // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics); the wire table
+    // Cyclic trig (sin/cos of an angle measured in turns); the wire table
     // must stay index-identical to the ArithmeticOp enum.
     wire_op(ArithmeticOp::SIN_2PI, "sin_2pi"sv),
     wire_op(ArithmeticOp::COS_2PI, "cos_2pi"sv),
@@ -3356,7 +3356,7 @@ public:
         case ArithmeticOp::MATRIX_DETERMINANT:
         case ArithmeticOp::MATRIX_TRANSPOSE:
         case ArithmeticOp::MATRIX_INVERSE: return count == 1u;
-        // CUDA-only cyclic trig (CUDA 13.5+); unary shapes are checked below.
+        // Cyclic trig; unary shapes are checked below.
         case ArithmeticOp::SIN_2PI:
         case ArithmeticOp::COS_2PI:
         case ArithmeticOp::SINCOS_2PI: return count == 1u;
@@ -3945,11 +3945,11 @@ template<typename OperandSpan>
                    operands[2]->type() == Type::of<uint>();
         case ArithmeticOp::SIN_2PI:
         case ArithmeticOp::COS_2PI:
-            // CUDA-only cyclic trig: (floatN) -> floatN, float32 only.
+            // Cyclic trig: (floatN) -> floatN, float32 only.
             return operands[0]->type() == result &&
                    (result->is_float32() || result->is_float32_vector());
         case ArithmeticOp::SINCOS_2PI:
-            // CUDA-only cyclic trig: (float) -> float2.
+            // Cyclic trig: (float) -> float2.
             return result == Type::of<float2>() &&
                    operands[0]->type() == Type::of<float>();
         case ArithmeticOp::LENGTH:

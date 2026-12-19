@@ -2310,42 +2310,50 @@ inline void trigger_programmatic_launch_completion() noexcept {
         CallOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION, {});
 }
 
-// CUDA-only cyclic trig, L2 prefetch and warpgroup register reallocation
+// Cyclic trig, L2 prefetch and warpgroup register reallocation
 //
-// These wrappers are CUDA-only: the CUDA AST backend lowers them to the
-// CUDA 13.5 device intrinsics (__sin2pif/__cos2pif/__sincos2pif) or inline
-// PTX (prefetch.global.L2 / setmaxnreg). Every other backend, and the CUDA
-// XIR-to-LLVM path, rejects these operations as CUDA-only instead of silently
-// degrading them; a non-CUDA device must never record them.
+// sin_2pi/cos_2pi/sincos_2pi are portable: they compute
+// sin(2*pi*x)/cos(2*pi*x)/{sin,cos}(2*pi*x) with the angle measured in turns
+// (cycles of 2*pi), so a backend never has to reconstruct the angle by
+// multiplying by 2*pi. A target with a native 2pi form uses it (the CUDA AST
+// backend lowers the AST call to the CUDA 13.5
+// __sin2pif/__cos2pif/__sincos2pif intrinsics when NVRTC provides them); every
+// other backend lowers the portable sin/cos(2*pi*x) sequence. The wrappers may
+// therefore be recorded on any device.
 //
-// sin_2pi/cos_2pi compute sin(2*pi*x)/cos(2*pi*x) directly in cycles of 2*pi,
-// avoiding the range reduction of sin/cos(2*pi*x); sincos_2pi returns
-// {sin(2*pi*x), cos(2*pi*x)} from one hardware range reduction.
-/// CUDA-only: sin(2*pi*x) for float or float2/3/4 (CUDA 13.5+).
+// prefetch_l2/setmaxnreg_* are CUDA-only: the CUDA AST backend lowers them to
+// inline PTX (prefetch.global.L2 / setmaxnreg), the CUDA XIR-to-LLVM path
+// rejects them explicitly, and every other backend rejects them as CUDA-only
+// instead of silently degrading them; a non-CUDA device must never record
+// them.
+//
+// sincos_2pi returns {sin(2*pi*x), cos(2*pi*x)} from one range reduction on
+// targets that fuse the two (CUDA 13.5+, and `sincos` in the LLVM backends).
+/// sin(2*pi*x) for float or float2/3/4.
 template<typename T>
     requires is_dsl_v<T> && (is_same_expr_v<T, float> || is_same_expr_v<T, float2> ||
                              is_same_expr_v<T, float3> || is_same_expr_v<T, float4>)
 [[nodiscard]] inline auto sin_2pi(T &&x) noexcept {
     return detail::make_vector_call<float>(
-        CallOp::CUDA_SIN_2PI, std::forward<T>(x));
+        CallOp::SIN_2PI, std::forward<T>(x));
 }
 
-/// CUDA-only: cos(2*pi*x) for float or float2/3/4 (CUDA 13.5+).
+/// cos(2*pi*x) for float or float2/3/4.
 template<typename T>
     requires is_dsl_v<T> && (is_same_expr_v<T, float> || is_same_expr_v<T, float2> ||
                              is_same_expr_v<T, float3> || is_same_expr_v<T, float4>)
 [[nodiscard]] inline auto cos_2pi(T &&x) noexcept {
     return detail::make_vector_call<float>(
-        CallOp::CUDA_COS_2PI, std::forward<T>(x));
+        CallOp::COS_2PI, std::forward<T>(x));
 }
 
-/// CUDA-only: {sin(2*pi*x), cos(2*pi*x)} for float (CUDA 13.5+).
+/// {sin(2*pi*x), cos(2*pi*x)} for float.
 template<typename T>
     requires is_dsl_v<T> && is_same_expr_v<T, float>
 [[nodiscard]] inline auto sincos_2pi(T &&x) noexcept {
     return def<float2>(
         detail::FunctionBuilder::current()->call(
-            Type::of<float2>(), CallOp::CUDA_SINCOS_2PI,
+            Type::of<float2>(), CallOp::SINCOS_2PI,
             {LUISA_EXPR(x)}));
 }
 

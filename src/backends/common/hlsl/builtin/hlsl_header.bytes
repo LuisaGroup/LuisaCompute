@@ -208,6 +208,11 @@ return result;
 template<typename T>
 T _exp10(T v){return pow(10,v);};
 template<typename T>
+T _sin_2pi(T v){return sin(v*(T)6.28318530717958647692);}
+template<typename T>
+T _cos_2pi(T v){return cos(v*(T)6.28318530717958647692);}
+float2 _sincos_2pi(float v){float a=v*6.28318530717958647692;return float2(sin(a),cos(a));}
+template<typename T>
 float _length_sqr(T x){return dot(x,x);}
 template<typename T>
 T _fma(T a,T b,T c){

@@ -1178,9 +1178,9 @@ private:
             op == CallOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION) {
             return require(0u, true);
         }
-        // CUDA-only device operations.
-        if (op == CallOp::CUDA_SIN_2PI || op == CallOp::CUDA_COS_2PI ||
-            op == CallOp::CUDA_SINCOS_2PI || op == CallOp::CUDA_PREFETCH_L2) {
+        // Cyclic trig and the CUDA-only L2 prefetch hint: one operand each.
+        if (op == CallOp::SIN_2PI || op == CallOp::COS_2PI ||
+            op == CallOp::SINCOS_2PI || op == CallOp::CUDA_PREFETCH_L2) {
             return require(1u, true);
         }
         if (op == CallOp::CUDA_SET_MAX_NREG) {

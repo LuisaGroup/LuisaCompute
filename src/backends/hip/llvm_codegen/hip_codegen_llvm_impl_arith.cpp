@@ -899,14 +899,37 @@ llvm::Value *HIPCodegenLLVMImpl::_translate_arithmetic_inst(IB &b, FunctionConte
             LUISA_ERROR_WITH_LOCATION(
                 "{} is not supported by the HIP XIR-to-LLVM backend.",
                 xir::to_string(inst->op()));
-        // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics): fail closed.
+        // Cyclic trig: sin/cos of an angle measured in turns. AMDGPU has no 2pi
+        // form, so the portable lowering scales the turn count by an exactly typed
+        // 2*pi and evaluates the ordinary sine/cosine on it, the same sequence the
+        // DXIL, SPIR-V, HLSL and CUDA XIR-to-LLVM routes emit.
         case xir::ArithmeticOp::SIN_2PI:
-        case xir::ArithmeticOp::COS_2PI:
-        case xir::ArithmeticOp::SINCOS_2PI:
-            LUISA_ERROR_WITH_LOCATION(
-                "Arithmetic operation '{}' is CUDA-only and is not supported by "
-                "the HIP XIR-to-LLVM backend.",
-                xir::to_string(inst->op()));
+        case xir::ArithmeticOp::COS_2PI: return translate_unary([&](auto v) noexcept {
+            LUISA_DEBUG_ASSERT(inst->type()->is_float32() ||
+                               (inst->type()->is_vector() &&
+                                inst->type()->element()->is_float32()));
+            auto angle = b.CreateFMul(v, llvm::ConstantFP::get(v->getType(), 6.28318530717958647692));
+            return call_unary_fp_intrinsic(
+                angle, inst->op() == xir::ArithmeticOp::COS_2PI ?
+                           llvm::Intrinsic::cos :
+                           llvm::Intrinsic::sin);
+        });
+        case xir::ArithmeticOp::SINCOS_2PI: {
+            // The scalar (float) -> float2 form: one angle, two results, assembled
+            // in the declared {sin, cos} order.
+            LUISA_DEBUG_ASSERT(inst->operand_count() == 1 &&
+                               inst->operand(0)->type() == Type::of<float>() &&
+                               inst->type() == Type::of<float2>());
+            auto value = _get_llvm_value(b, func_ctx, inst->operand(0));
+            auto angle = b.CreateFMul(value, llvm::ConstantFP::get(value->getType(), 6.28318530717958647692));
+            auto sine = call_unary_fp_intrinsic(angle, llvm::Intrinsic::sin);
+            auto cosine = call_unary_fp_intrinsic(angle, llvm::Intrinsic::cos);
+            auto float_type = llvm::Type::getFloatTy(b.getContext());
+            auto vector_type = llvm::FixedVectorType::get(float_type, 2u);
+            auto result = static_cast<llvm::Value *>(llvm::PoisonValue::get(vector_type));
+            result = b.CreateInsertElement(result, sine, b.getInt32(0));
+            return b.CreateInsertElement(result, cosine, b.getInt32(1));
+        }
     }
     LUISA_NOT_IMPLEMENTED();
 }

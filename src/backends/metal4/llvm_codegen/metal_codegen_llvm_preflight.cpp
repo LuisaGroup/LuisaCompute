@@ -317,6 +317,9 @@ namespace detail {
         case xir::ArithmeticOp::ERFC: [[fallthrough]];
         case xir::ArithmeticOp::EXPM1: [[fallthrough]];
         case xir::ArithmeticOp::LDEXP: [[fallthrough]];
+        case xir::ArithmeticOp::SIN_2PI: [[fallthrough]];
+        case xir::ArithmeticOp::COS_2PI: [[fallthrough]];
+        case xir::ArithmeticOp::SINCOS_2PI: [[fallthrough]];
         case xir::ArithmeticOp::EXTRACT: return true;
         default: return false;
     }
@@ -636,12 +639,7 @@ enum class AIRPipelineHandlerRole : uint8_t {
             auto arithmetic = static_cast<const xir::ArithmeticInst *>(instruction);
             if (supported_arithmetic(arithmetic->op())) { break; }
             reason = "unsupported arithmetic operation '" +
-                     luisa::string{xir::to_string(arithmetic->op())} + "'" +
-                     (arithmetic->op() == xir::ArithmeticOp::SIN_2PI ||
-                              arithmetic->op() == xir::ArithmeticOp::COS_2PI ||
-                              arithmetic->op() == xir::ArithmeticOp::SINCOS_2PI ?
-                          " (CUDA-only: no Metal AIR lowering)" :
-                          "");
+                     luisa::string{xir::to_string(arithmetic->op())} + "'";
             return false;
         }
         case xir::DerivedInstructionTag::CALL: {

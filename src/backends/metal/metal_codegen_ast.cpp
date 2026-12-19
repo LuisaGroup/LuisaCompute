@@ -1361,6 +1361,9 @@ void MetalCodegenAST::visit(const CallExpr *expr) noexcept {
         case CallOp::COS: _scratch << "cos"; break;
         case CallOp::COSH: _scratch << "cosh"; break;
         case CallOp::SIN: _scratch << "sin"; break;
+        case CallOp::SIN_2PI: _scratch << "lc_sin_2pi"; break;
+        case CallOp::COS_2PI: _scratch << "lc_cos_2pi"; break;
+        case CallOp::SINCOS_2PI: _scratch << "lc_sincos_2pi"; break;
         case CallOp::SINH: _scratch << "sinh"; break;
         case CallOp::TAN: _scratch << "tan"; break;
         case CallOp::TANH: _scratch << "tanh"; break;
@@ -1655,9 +1658,6 @@ void MetalCodegenAST::visit(const CallExpr *expr) noexcept {
             LUISA_METAL_BINDLESS_VARIANTS(TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER): _scratch << "bindless_texture_sample3d_grad_level_sample"; break;
 #undef LUISA_METAL_BINDLESS_VARIANTS
         // CUDA-only operations: fail closed in the Metal AST codegen.
-        case CallOp::CUDA_SIN_2PI:
-        case CallOp::CUDA_COS_2PI:
-        case CallOp::CUDA_SINCOS_2PI:
         case CallOp::CUDA_PREFETCH_L2:
         case CallOp::CUDA_SET_MAX_NREG:
             LUISA_ERROR_WITH_LOCATION(

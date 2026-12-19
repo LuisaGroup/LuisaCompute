@@ -680,6 +680,41 @@ private:
                                "(uint a, uint b, int acc) -> int"));
             }
         }
+        // Cyclic trig has exactly two legal shapes: the unary float32 -> float32
+        // form (scalar or float2/3/4, same type in and out) and the scalar
+        // SINCOS_2PI form returning both values as a float2. The generic verifier
+        // enforces the same contract; the native handoff fails closed on its own
+        // for exact-XIR input because the emitter derives its 2*pi scaling and its
+        // composite assembly from that shape alone.
+        auto cyclic_trig_value = [inst](uint32_t index) noexcept -> const Type * {
+            auto *operand = inst->operand(index);
+            return operand == nullptr ? nullptr : operand->type();
+        };
+        auto is_float32_shape = [](const Type *type) noexcept {
+            return type != nullptr &&
+                   (type->is_float32() || type->is_float32_vector());
+        };
+        if (inst->op() == xir::ArithmeticOp::SIN_2PI ||
+            inst->op() == xir::ArithmeticOp::COS_2PI) {
+            if (inst->operand_count() != 1u ||
+                cyclic_trig_value(0u) != inst->type() ||
+                !is_float32_shape(inst->type())) {
+                _error(function, block, inst,
+                       luisa::format(
+                           "Native XIR-to-SPIR-V '{}' requires the exact shape "
+                           "(float32 x) -> float32 with matching scalar/vector "
+                           "shapes.",
+                           xir::to_string(inst->op())));
+            }
+        } else if (inst->op() == xir::ArithmeticOp::SINCOS_2PI) {
+            if (inst->operand_count() != 1u ||
+                inst->type() != Type::of<float2>() ||
+                cyclic_trig_value(0u) != Type::of<float>()) {
+                _error(function, block, inst,
+                       "Native XIR-to-SPIR-V 'sincos_2pi' requires the exact shape "
+                       "(float x) -> float2.");
+            }
+        }
         if (inst->op() == xir::ArithmeticOp::EXTRACT &&
             inst->operand_count() >= 2u && inst->operand(0) != nullptr) {
             _validate_aggregate_indices(
@@ -2616,14 +2651,14 @@ spirv_xir_dialect_support(xir::ArithmeticOp op) noexcept {
         case xir::ArithmeticOp::DOT4X8:
         case xir::ArithmeticOp::DOT4X8_U:
         case xir::ArithmeticOp::DOT4X8_SU: return supported();
-        // CUDA-only cyclic trig (sin_2pi/cos_2pi/sincos_2pi): no SPIR-V
-        // equivalent in this code generator; fail closed with a named reason.
+        // Cyclic trig (sin/cos of an angle in turns). GLSL.std.450 has no 2pi
+        // instruction, so the emitter lowers *every* target to the portable
+        // `sin/cos(2*pi*x)` sequence; the op is therefore supported everywhere
+        // and only the emitted instruction sequence differs. The exact operand
+        // and result shapes are checked per instruction below.
         case xir::ArithmeticOp::SIN_2PI:
-            return unsupported("arithmetic operation 'sin_2pi' is CUDA-only and has no SPIR-V equivalent in this code generator");
         case xir::ArithmeticOp::COS_2PI:
-            return unsupported("arithmetic operation 'cos_2pi' is CUDA-only and has no SPIR-V equivalent in this code generator");
-        case xir::ArithmeticOp::SINCOS_2PI:
-            return unsupported("arithmetic operation 'sincos_2pi' is CUDA-only and has no SPIR-V equivalent in this code generator");
+        case xir::ArithmeticOp::SINCOS_2PI: return supported();
         case xir::ArithmeticOp::ERF:
         case xir::ArithmeticOp::ERFC:
         case xir::ArithmeticOp::EXPM1:

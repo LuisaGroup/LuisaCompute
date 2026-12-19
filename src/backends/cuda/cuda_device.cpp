@@ -1730,21 +1730,6 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
         ast_rq_payload_count = codegen.ray_query_payload_count();
         ast_rq_payload_rw_mask = codegen.ray_query_payload_rw_mask();
         LUISA_VERBOSE("Generated CUDA source in {} ms.", clk.toc());
-        // CUDA 13.5+ cyclic trig intrinsics (__sin2pif/__cos2pif/
-        // __sincos2pif) are only declared by the CUDA 13.5 NVRTC headers.
-        // Reject an older compiler with a named requirement instead of an
-        // undefined-identifier compile error.
-        if (auto feature = codegen.cuda135_feature();
-            !feature.empty() && _compiler->nvrtc_version() < 130500) {
-            auto name = kernel.name();
-            if (name.empty()) { name = "<unnamed>"; }
-            LUISA_ERROR_WITH_LOCATION(
-                "'{}' (kernel '{}') requires the CUDA 13.5+ device intrinsics "
-                "(__sin2pif/__cos2pif/__sincos2pif). The active NVRTC compiler "
-                "version is {}.",
-                feature, name, _compiler->nvrtc_version());
-        }
-        // Cluster launch control, shared-memory mbarriers, proxy fences and
         // cluster barriers expand to SM 90+ PTX, and warpgroup register
         // reallocation (setmaxnreg) is likewise an SM 90+ instruction. NVRTC
         // happily emits PTX for an older target, and the driver then fails

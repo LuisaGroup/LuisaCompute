@@ -97,9 +97,9 @@ void export_op(py::module &m) {
         .value("DOT4X8", CallOp::DOT4X8)
         .value("DOT4X8_U", CallOp::DOT4X8_U)
         .value("DOT4X8_SU", CallOp::DOT4X8_SU)
-        .value("CUDA_SIN_2PI", CallOp::CUDA_SIN_2PI)
-        .value("CUDA_COS_2PI", CallOp::CUDA_COS_2PI)
-        .value("CUDA_SINCOS_2PI", CallOp::CUDA_SINCOS_2PI)
+        .value("SIN_2PI", CallOp::SIN_2PI)
+        .value("COS_2PI", CallOp::COS_2PI)
+        .value("SINCOS_2PI", CallOp::SINCOS_2PI)
         .value("CUDA_PREFETCH_L2", CallOp::CUDA_PREFETCH_L2)
         .value("CUDA_SET_MAX_NREG", CallOp::CUDA_SET_MAX_NREG)
 

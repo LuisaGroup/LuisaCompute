@@ -168,7 +168,10 @@ struct OptLevelGuard {
                     xir::ArithmeticOp::ACOSH, xir::ArithmeticOp::ATANH,
                     xir::ArithmeticOp::ERF, xir::ArithmeticOp::ERFC,
                     xir::ArithmeticOp::EXPM1, xir::ArithmeticOp::SATURATE,
-                    xir::ArithmeticOp::ABS}) {
+                    xir::ArithmeticOp::ABS,
+                    // Cyclic trig: DXIL has no 2pi unary form, so these must
+                    // lower to the portable sin/cos(2*pi*x) sequence.
+                    xir::ArithmeticOp::SIN_2PI, xir::ArithmeticOp::COS_2PI}) {
         accumulate(builder.call(Type::of<float>(), op, {value}));
     }
     for (auto op : {xir::ArithmeticOp::ISNAN, xir::ArithmeticOp::ISINF}) {
@@ -822,6 +825,13 @@ int main(int argc, char *argv[]) {
                 << "ISNAN/ISINF must use `dx.op.isSpecialFloat`";
             expect(view.find("dx.op.tertiary.f32(i32 46") != luisa::string_view::npos)
                 << "FMA must use the native half/float `dx.op.fmad` (opcode 46)";
+            // Cyclic trig has no 2pi DXIL form, so SIN_2PI/COS_2PI must lower to
+            // the portable `sin/cos(x * 2*pi)` sequence: a float multiply followed
+            // by `dx.op.unary` Sin (13) / Cos (12).
+            expect(view.find("dx.op.unary.f32(i32 13") != luisa::string_view::npos)
+                << "SIN_2PI must lower to `dx.op.unary` Sin on the scaled angle";
+            expect(view.find("dx.op.unary.f32(i32 12") != luisa::string_view::npos)
+                << "COS_2PI must lower to `dx.op.unary` Cos on the scaled angle";
         }
     };
 

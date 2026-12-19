@@ -585,13 +585,14 @@ DxilDialectClassification classify_arithmetic_op(xir::ArithmeticOp op) noexcept 
         case xir::ArithmeticOp::SHUFFLE:
         case xir::ArithmeticOp::INSERT:
         case xir::ArithmeticOp::EXTRACT: return supported();
-        // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics): no DXIL contract.
+        // Cyclic trig (sin/cos of an angle in turns). DXIL has no 2pi unary form,
+        // so every target lowers the portable `sin/cos(2*pi*x)` sequence: the op
+        // is supported, only the emitted instruction count differs. The exact
+        // operand/result shapes are checked per instruction in the element
+        // validator.
         case xir::ArithmeticOp::SIN_2PI:
-            return unsupported("arithmetic operation 'sin_2pi' is CUDA-only and has no DXIL contract");
         case xir::ArithmeticOp::COS_2PI:
-            return unsupported("arithmetic operation 'cos_2pi' is CUDA-only and has no DXIL contract");
-        case xir::ArithmeticOp::SINCOS_2PI:
-            return unsupported("arithmetic operation 'sincos_2pi' is CUDA-only and has no DXIL contract");
+        case xir::ArithmeticOp::SINCOS_2PI: return supported();
     }
     return unknown();
 }
@@ -3297,6 +3298,37 @@ switch (op) {
             error_shape(luisa::format("arithmetic op '{}' needs a binary16/binary32 "
                                      "value and an integer exponent of the same shape",
                                      xir::to_string(op)));
+        }
+        break;
+    }
+    case xir::ArithmeticOp::SIN_2PI:
+    case xir::ArithmeticOp::COS_2PI: {
+        // Cyclic trig is a binary32-only operation in its exact unary shape:
+        // the operand and the result are the same float32 scalar or float2/3/4
+        // vector. The emitter scales the turn count by an exactly typed 2*pi
+        // binary32 constant and evaluates `dx.op.unary` Sin/Cos on it, which is
+        // where the half/float-only overload restriction comes from.
+        auto *value_type = require_operand(0u);
+        auto *element = element_of(result_type);
+        if (value_type != result_type ||
+            element == nullptr || !element->is_float32()) {
+            error_shape(luisa::format(
+                "arithmetic op '{}' needs one binary32 scalar/vector operand "
+                "and produces the same type, not '{}'",
+                xir::to_string(op), result_type->description()));
+            break;
+        }
+        break;
+    }
+    case xir::ArithmeticOp::SINCOS_2PI: {
+        // The scalar (float) -> float2 form: one binary32 angle, two results.
+        auto *value_type = require_operand(0u);
+        if (result_type != Type::of<float2>() ||
+            value_type != Type::of<float>()) {
+            error_shape(luisa::format(
+                "arithmetic op '{}' needs the exact (float x) -> float2 shape, "
+                "not '{}'",
+                xir::to_string(op), result_type->description()));
         }
         break;
     }
