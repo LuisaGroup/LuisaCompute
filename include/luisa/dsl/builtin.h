@@ -2310,6 +2310,75 @@ inline void trigger_programmatic_launch_completion() noexcept {
         CallOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION, {});
 }
 
+// CUDA-only cyclic trig, L2 prefetch and warpgroup register reallocation
+//
+// These wrappers are CUDA-only: the CUDA AST backend lowers them to the
+// CUDA 13.5 device intrinsics (__sin2pif/__cos2pif/__sincos2pif) or inline
+// PTX (prefetch.global.L2 / setmaxnreg). Every other backend, and the CUDA
+// XIR-to-LLVM path, rejects these operations as CUDA-only instead of silently
+// degrading them; a non-CUDA device must never record them.
+//
+// sin_2pi/cos_2pi compute sin(2*pi*x)/cos(2*pi*x) directly in cycles of 2*pi,
+// avoiding the range reduction of sin/cos(2*pi*x); sincos_2pi returns
+// {sin(2*pi*x), cos(2*pi*x)} from one hardware range reduction.
+/// CUDA-only: sin(2*pi*x) for float or float2/3/4 (CUDA 13.5+).
+template<typename T>
+    requires is_dsl_v<T> && (is_same_expr_v<T, float> || is_same_expr_v<T, float2> ||
+                             is_same_expr_v<T, float3> || is_same_expr_v<T, float4>)
+[[nodiscard]] inline auto sin_2pi(T &&x) noexcept {
+    return detail::make_vector_call<float>(
+        CallOp::CUDA_SIN_2PI, std::forward<T>(x));
+}
+
+/// CUDA-only: cos(2*pi*x) for float or float2/3/4 (CUDA 13.5+).
+template<typename T>
+    requires is_dsl_v<T> && (is_same_expr_v<T, float> || is_same_expr_v<T, float2> ||
+                             is_same_expr_v<T, float3> || is_same_expr_v<T, float4>)
+[[nodiscard]] inline auto cos_2pi(T &&x) noexcept {
+    return detail::make_vector_call<float>(
+        CallOp::CUDA_COS_2PI, std::forward<T>(x));
+}
+
+/// CUDA-only: {sin(2*pi*x), cos(2*pi*x)} for float (CUDA 13.5+).
+template<typename T>
+    requires is_dsl_v<T> && is_same_expr_v<T, float>
+[[nodiscard]] inline auto sincos_2pi(T &&x) noexcept {
+    return def<float2>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<float2>(), CallOp::CUDA_SINCOS_2PI,
+            {LUISA_EXPR(x)}));
+}
+
+/// CUDA-only: prefetch the cache line at a 64-bit device address into L2.
+/// `addr` is a raw device address (for example `buffer.device_address() +
+/// byte_offset`). Lowered to inline PTX `prefetch.global.L2` on every arch.
+inline void prefetch_l2(Expr<uint64_t> addr) noexcept {
+    detail::FunctionBuilder::current()->call(
+        CallOp::CUDA_PREFETCH_L2, {addr.expression()});
+}
+
+/// CUDA-only: increase the per-warpgroup register allocation to `count`
+/// registers per thread (sm_90+, `setmaxnreg.inc.sync.aligned.u32`).
+/// `count` must be a multiple of 8 in [24, 256] and is embedded as an
+/// instruction immediate, so it must be a compile-time constant at the call
+/// site; the argument is validated when the AST is recorded and lowered.
+inline void setmaxnreg_inc(uint32_t count) noexcept {
+    auto fb = detail::FunctionBuilder::current();
+    fb->call(CallOp::CUDA_SET_MAX_NREG,
+             {fb->literal(Type::of<uint32_t>(), count),
+              fb->literal(Type::of<bool>(), true)});
+}
+
+/// CUDA-only: decrease the per-warpgroup register allocation to `count`
+/// registers per thread (sm_90+, `setmaxnreg.dec.sync.aligned.u32`).
+/// `count` has the same compile-time constant contract as setmaxnreg_inc().
+inline void setmaxnreg_dec(uint32_t count) noexcept {
+    auto fb = detail::FunctionBuilder::current();
+    fb->call(CallOp::CUDA_SET_MAX_NREG,
+             {fb->literal(Type::of<uint32_t>(), count),
+              fb->literal(Type::of<bool>(), false)});
+}
+
 // async copy (CUDA cp.async, CC 8.0+)
 
 /// Initiate an async copy from global to shared memory (CUDA: cp.async).
@@ -2487,6 +2556,9 @@ inline void cluster_barrier_wait_acquire() noexcept {
 }
 
 // warp intrinsics
+/// True only for the lowest-numbered active lane of the warp.
+/// The CUDA backend uses `elect.sync` on sm_90+ and
+/// `__ffs(__activemask()) - 1` on older targets.
 [[nodiscard]] inline auto warp_is_first_active_lane() noexcept {
     return def<bool>(
         detail::FunctionBuilder::current()->call(

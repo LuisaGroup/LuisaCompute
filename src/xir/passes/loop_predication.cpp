@@ -410,6 +410,12 @@ struct LoopConvergenceInfo {
                     case ThreadGroupOp::SPLIT_BARRIER_WAIT:
                         raise(Requirement::WORKGROUP);
                         break;
+                    // setmaxnreg operates on a warpgroup; prefetch_l2 needs no convergence.
+                    case ThreadGroupOp::SET_MAX_NREG:
+                        raise(Requirement::WORKGROUP);
+                        break;
+                    case ThreadGroupOp::PREFETCH_L2:
+                        break;
                     case ThreadGroupOp::RASTER_QUAD_DDX:
                     case ThreadGroupOp::RASTER_QUAD_DDY:
                     case ThreadGroupOp::SHADER_EXECUTION_REORDER:

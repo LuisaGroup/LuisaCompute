@@ -793,7 +793,7 @@ int main(int argc, char *argv[]) {
 
     "dxil_dialect_classifies_every_arithmetic_op"_test = [] {
         expect_contiguous_enum_coverage(xir::ArithmeticOp::UNARY_MINUS,
-                                        xir::ArithmeticOp::DOT4X8_SU,
+                                        xir::ArithmeticOp::SINCOS_2PI,
                                         &classify_arithmetic_op, "ArithmeticOp");
         // M2c completes the arithmetic surface: every declared enumerator is now
         // owned by the native profile. The op-level classification is a *support*
@@ -884,8 +884,19 @@ int main(int argc, char *argv[]) {
         // An out-of-range enumerator must never inherit a support decision.
         expect(classify_arithmetic_op(
                    static_cast<xir::ArithmeticOp>(
-                       static_cast<uint32_t>(xir::ArithmeticOp::DOT4X8_SU) + 1u))
+                       static_cast<uint32_t>(xir::ArithmeticOp::SINCOS_2PI) + 1u))
                    .support == DxilDialectSupport::UNKNOWN);
+        // CUDA-only cyclic trig: classify as UNSUPPORTED with a reason that
+        // names the operation and the CUDA-only boundary.
+        for (auto op : {xir::ArithmeticOp::SIN_2PI,
+                        xir::ArithmeticOp::COS_2PI,
+                        xir::ArithmeticOp::SINCOS_2PI}) {
+            auto info = classify_arithmetic_op(op);
+            expect(info.support == DxilDialectSupport::UNSUPPORTED);
+            expect(!info.accepted());
+            expect(info.reason.find(xir::to_string(op)) != luisa::string_view::npos);
+            expect(info.reason.find("CUDA-only") != luisa::string_view::npos);
+        }
     };
 
     "dxil_dialect_classifies_every_atomic_op"_test = [] {
@@ -915,7 +926,7 @@ int main(int argc, char *argv[]) {
 
     "dxil_dialect_classifies_every_resource_query_op"_test = [] {
         expect_contiguous_enum_coverage(xir::ResourceQueryOp::BUFFER_SIZE,
-                                        xir::ResourceQueryOp::ACCEL_SIZE,
+                                        xir::ResourceQueryOp::LOCAL_DEVICE_ADDRESS,
                                         &classify_resource_query_op, "ResourceQueryOp");
     };
 
@@ -975,8 +986,18 @@ int main(int argc, char *argv[]) {
 
     "dxil_dialect_classifies_every_thread_group_op"_test = [] {
         expect_contiguous_enum_coverage(xir::ThreadGroupOp::SHADER_EXECUTION_REORDER,
-                                        xir::ThreadGroupOp::SPLIT_BARRIER_WAIT,
+                                        xir::ThreadGroupOp::SET_MAX_NREG,
                                         &classify_thread_group_op, "ThreadGroupOp");
+        // CUDA-only thread-group hardware hints: classify as UNSUPPORTED with a
+        // reason naming the op and the CUDA-only boundary.
+        for (auto op : {xir::ThreadGroupOp::PREFETCH_L2,
+                        xir::ThreadGroupOp::SET_MAX_NREG}) {
+            auto info = classify_thread_group_op(op);
+            expect(info.support == DxilDialectSupport::UNSUPPORTED);
+            expect(!info.accepted());
+            expect(info.reason.find(xir::to_string(op)) != luisa::string_view::npos);
+            expect(info.reason.find("CUDA-only") != luisa::string_view::npos);
+        }
     };
 
     "dxil_dialect_classifies_every_ray_query_object_read_op"_test = [] {

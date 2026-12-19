@@ -161,7 +161,9 @@ struct CFGEdgeHash {
             // would defer the failure to packet emission and misstate their
             // block-wide semantics; reject them at the lowering boundary.
             return op != xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE &&
-                   op != xir::ThreadGroupOp::SPLIT_BARRIER_WAIT;
+                   op != xir::ThreadGroupOp::SPLIT_BARRIER_WAIT &&
+                   op != xir::ThreadGroupOp::PREFETCH_L2 &&
+                   op != xir::ThreadGroupOp::SET_MAX_NREG;
         }
         default: return false;
     }
@@ -297,7 +299,9 @@ struct CFGEdgeHash {
 
 [[nodiscard]] bool is_collective(xir::ThreadGroupOp op) noexcept {
     return op != xir::ThreadGroupOp::SHADER_EXECUTION_REORDER &&
-           op != xir::ThreadGroupOp::SYNCHRONIZE_BLOCK;
+           op != xir::ThreadGroupOp::SYNCHRONIZE_BLOCK &&
+           op != xir::ThreadGroupOp::PREFETCH_L2 &&
+           op != xir::ThreadGroupOp::SET_MAX_NREG;
 }
 
 [[nodiscard]] bool is_block_barrier(
@@ -537,11 +541,18 @@ private:
                 } else if (tag == xir::DerivedInstructionTag::THREAD_GROUP) {
                     auto group_op =
                         static_cast<const xir::ThreadGroupInst *>(instruction)->op();
-                    message +=
-                        group_op == xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE ||
-                                group_op == xir::ThreadGroupOp::SPLIT_BARRIER_WAIT ?
-                            "; split workgroup barriers are a Vulkan-only shader feature with no CPU emulation" :
-                            "; block barriers require cooperative-block scheduling";
+                    if (group_op == xir::ThreadGroupOp::PREFETCH_L2 ||
+                        group_op == xir::ThreadGroupOp::SET_MAX_NREG) {
+                        message += ": operation '";
+                        message += copy_string(xir::to_string(group_op));
+                        message += "' is CUDA-only and is not supported by the SIMD backend";
+                    } else {
+                        message +=
+                            group_op == xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE ||
+                                    group_op == xir::ThreadGroupOp::SPLIT_BARRIER_WAIT ?
+                                "; split workgroup barriers are a Vulkan-only shader feature with no CPU emulation" :
+                                "; block barriers require cooperative-block scheduling";
+                    }
                 } else if (is_structured_control(tag)) {
                     message += "; run destructure_cfg first";
                 }

@@ -68,6 +68,10 @@ namespace {
         case ArithmeticOp::EXP:
         case ArithmeticOp::EXP2:
         case ArithmeticOp::LOG:
+        // CUDA-only cyclic trig: unary lane-wise; SINCOS_2PI has a scalar ->
+        // float2 result shape and is deliberately not elementwise-vectorizable.
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
         case ArithmeticOp::LOG2: return operand_count == 1u;
         case ArithmeticOp::BINARY_ADD:
         case ArithmeticOp::BINARY_SUB:

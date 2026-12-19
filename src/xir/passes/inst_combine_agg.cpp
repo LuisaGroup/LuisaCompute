@@ -80,6 +80,8 @@ namespace inst_combine_agg_detail {
         case ArithmeticOp::EXPM1:
         case ArithmeticOp::LDEXP:
         case ArithmeticOp::FMA:
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
         case ArithmeticOp::COPYSIGN: return true;
         default: return false;
     }

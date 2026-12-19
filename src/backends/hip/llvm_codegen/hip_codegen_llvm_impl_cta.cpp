@@ -389,6 +389,13 @@ llvm::Value *HIPCodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCon
             b.CreateFence(llvm::AtomicOrdering::Acquire, workgroup_scope);
             return barrier;
         }
+        // CUDA-only thread-group hardware hints: fail closed.
+        case xir::ThreadGroupOp::PREFETCH_L2:
+        case xir::ThreadGroupOp::SET_MAX_NREG:
+            LUISA_ERROR_WITH_LOCATION(
+                "Thread-group operation '{}' is CUDA-only and is not supported by "
+                "the HIP XIR-to-LLVM backend.",
+                xir::to_string(inst->op()));
         case xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE:
         case xir::ThreadGroupOp::SPLIT_BARRIER_WAIT:
             // Split workgroup barriers are a Vulkan-only shader feature

@@ -131,6 +131,9 @@ luisa::string_view to_string(ArithmeticOp op) noexcept {
         case ArithmeticOp::DOT4X8: return "dot4x8"sv;
         case ArithmeticOp::DOT4X8_U: return "dot4x8_u"sv;
         case ArithmeticOp::DOT4X8_SU: return "dot4x8_su"sv;
+        case ArithmeticOp::SIN_2PI: return "sin_2pi"sv;
+        case ArithmeticOp::COS_2PI: return "cos_2pi"sv;
+        case ArithmeticOp::SINCOS_2PI: return "sincos_2pi"sv;
     }
     LUISA_ERROR_WITH_LOCATION("Unknown arithmetic operation (code = {}).", static_cast<uint32_t>(op));
 }
@@ -239,6 +242,9 @@ ArithmeticOp arithmetic_op_from_string(luisa::string_view name) noexcept {
         {"dot4x8"sv, ArithmeticOp::DOT4X8},
         {"dot4x8_u"sv, ArithmeticOp::DOT4X8_U},
         {"dot4x8_su"sv, ArithmeticOp::DOT4X8_SU},
+        {"sin_2pi"sv, ArithmeticOp::SIN_2PI},
+        {"cos_2pi"sv, ArithmeticOp::COS_2PI},
+        {"sincos_2pi"sv, ArithmeticOp::SINCOS_2PI},
     };
     auto iter = m.find(name);
     LUISA_ASSERT(iter != m.end(), "Unknown arithmetic operation: {}.", name);
@@ -426,7 +432,6 @@ luisa::string_view to_string(ResourceQueryOp op) noexcept {
         case ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER: return "bindless_texture3d_sample_grad_level_sampler"sv;
         case ResourceQueryOp::BUFFER_DEVICE_ADDRESS: return "buffer_device_address"sv;
         case ResourceQueryOp::BINDLESS_BUFFER_DEVICE_ADDRESS: return "bindless_buffer_device_address"sv;
-        case ResourceQueryOp::LOCAL_DEVICE_ADDRESS: return "local_device_address"sv;
         case ResourceQueryOp::RAY_TRACING_INSTANCE_TRANSFORM: return "ray_tracing_instance_transform"sv;
         case ResourceQueryOp::RAY_TRACING_INSTANCE_USER_ID: return "ray_tracing_instance_user_id"sv;
         case ResourceQueryOp::RAY_TRACING_INSTANCE_VISIBILITY_MASK: return "ray_tracing_instance_visibility_mask"sv;
@@ -441,6 +446,7 @@ luisa::string_view to_string(ResourceQueryOp op) noexcept {
         case ResourceQueryOp::RAY_TRACING_QUERY_ALL_MOTION_BLUR: return "ray_tracing_query_all_motion_blur"sv;
         case ResourceQueryOp::RAY_TRACING_QUERY_ANY_MOTION_BLUR: return "ray_tracing_query_any_motion_blur"sv;
         case ResourceQueryOp::ACCEL_SIZE: return "accel_size"sv;
+        case ResourceQueryOp::LOCAL_DEVICE_ADDRESS: return "local_device_address"sv;
     }
     LUISA_ERROR_WITH_LOCATION("Unknown resource_query operation (code = {}).", static_cast<uint32_t>(op));
 }
@@ -484,7 +490,6 @@ ResourceQueryOp resource_query_op_from_string(luisa::string_view name) noexcept 
         {"bindless_texture3d_sample_grad_level_sampler"sv, ResourceQueryOp::BINDLESS_TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER},
         {"buffer_device_address"sv, ResourceQueryOp::BUFFER_DEVICE_ADDRESS},
         {"bindless_buffer_device_address"sv, ResourceQueryOp::BINDLESS_BUFFER_DEVICE_ADDRESS},
-        {"local_device_address"sv, ResourceQueryOp::LOCAL_DEVICE_ADDRESS},
         {"ray_tracing_instance_transform"sv, ResourceQueryOp::RAY_TRACING_INSTANCE_TRANSFORM},
         {"ray_tracing_instance_user_id"sv, ResourceQueryOp::RAY_TRACING_INSTANCE_USER_ID},
         {"ray_tracing_instance_visibility_mask"sv, ResourceQueryOp::RAY_TRACING_INSTANCE_VISIBILITY_MASK},
@@ -499,6 +504,7 @@ ResourceQueryOp resource_query_op_from_string(luisa::string_view name) noexcept 
         {"ray_tracing_query_all_motion_blur"sv, ResourceQueryOp::RAY_TRACING_QUERY_ALL_MOTION_BLUR},
         {"ray_tracing_query_any_motion_blur"sv, ResourceQueryOp::RAY_TRACING_QUERY_ANY_MOTION_BLUR},
         {"accel_size"sv, ResourceQueryOp::ACCEL_SIZE},
+        {"local_device_address"sv, ResourceQueryOp::LOCAL_DEVICE_ADDRESS},
     };
     auto iter = m.find(name);
     LUISA_ASSERT(iter != m.end(), "Unknown resource_query operation: {}.", name);
@@ -750,6 +756,8 @@ luisa::string_view to_string(ThreadGroupOp op) noexcept {
         case ThreadGroupOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION: return "trigger_programmatic_launch_completion"sv;
         case ThreadGroupOp::SPLIT_BARRIER_ARRIVE: return "split_barrier_arrive"sv;
         case ThreadGroupOp::SPLIT_BARRIER_WAIT: return "split_barrier_wait"sv;
+        case ThreadGroupOp::PREFETCH_L2: return "prefetch_l2"sv;
+        case ThreadGroupOp::SET_MAX_NREG: return "set_max_nreg"sv;
     }
     LUISA_ERROR_WITH_LOCATION("Unknown thread_group operation (code = {}).", static_cast<uint32_t>(op));
 }
@@ -793,6 +801,8 @@ ThreadGroupOp thread_group_op_from_string(luisa::string_view name) noexcept {
         {"trigger_programmatic_launch_completion"sv, ThreadGroupOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION},
         {"split_barrier_arrive"sv, ThreadGroupOp::SPLIT_BARRIER_ARRIVE},
         {"split_barrier_wait"sv, ThreadGroupOp::SPLIT_BARRIER_WAIT},
+        {"prefetch_l2"sv, ThreadGroupOp::PREFETCH_L2},
+        {"set_max_nreg"sv, ThreadGroupOp::SET_MAX_NREG},
     };
     auto iter = m.find(name);
     LUISA_ASSERT(iter != m.end(), "Unknown thread_group operation: {}.", name);

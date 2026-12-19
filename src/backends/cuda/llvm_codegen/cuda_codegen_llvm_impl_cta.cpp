@@ -505,6 +505,15 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
             LUISA_ERROR_WITH_LOCATION(
                 "Split workgroup barriers (SPLIT_BARRIER_ARRIVE/WAIT) are not "
                 "supported by the CUDA XIR-to-LLVM backend.");
+        // CUDA-only thread-group hardware hints (inline PTX in the CUDA AST
+        // backend); this LLVM codegen fails closed instead of dropping them.
+        case xir::ThreadGroupOp::PREFETCH_L2:
+        case xir::ThreadGroupOp::SET_MAX_NREG:
+            LUISA_ERROR_WITH_LOCATION(
+                "Thread-group operation '{}' is CUDA-only (inline PTX hardware hint) "
+                "and is not supported by the CUDA XIR-to-LLVM backend. Compile the "
+                "kernel for the CUDA AST/NVRTC backend.",
+                xir::to_string(op));
     }
     LUISA_NOT_IMPLEMENTED();
 }

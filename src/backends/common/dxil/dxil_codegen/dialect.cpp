@@ -234,6 +234,9 @@ function_definition(const xir::Function *function) noexcept {
         case xir::ArithmeticOp::ERF:
         case xir::ArithmeticOp::ERFC:
         case xir::ArithmeticOp::EXPM1: return 1u;
+        case xir::ArithmeticOp::SIN_2PI:
+        case xir::ArithmeticOp::COS_2PI:
+        case xir::ArithmeticOp::SINCOS_2PI: return 1u;
         case xir::ArithmeticOp::BINARY_ADD:
         case xir::ArithmeticOp::BINARY_SUB:
         case xir::ArithmeticOp::BINARY_MUL:
@@ -583,6 +586,13 @@ DxilDialectClassification classify_arithmetic_op(xir::ArithmeticOp op) noexcept 
         case xir::ArithmeticOp::SHUFFLE:
         case xir::ArithmeticOp::INSERT:
         case xir::ArithmeticOp::EXTRACT: return supported();
+        // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics): no DXIL contract.
+        case xir::ArithmeticOp::SIN_2PI:
+            return unsupported("arithmetic operation 'sin_2pi' is CUDA-only and has no DXIL contract");
+        case xir::ArithmeticOp::COS_2PI:
+            return unsupported("arithmetic operation 'cos_2pi' is CUDA-only and has no DXIL contract");
+        case xir::ArithmeticOp::SINCOS_2PI:
+            return unsupported("arithmetic operation 'sincos_2pi' is CUDA-only and has no DXIL contract");
     }
     return unknown();
 }
@@ -877,6 +887,11 @@ DxilDialectClassification classify_thread_group_op(xir::ThreadGroupOp op) noexce
         case xir::ThreadGroupOp::GRID_DEPENDENCY_SYNCHRONIZE:
         case xir::ThreadGroupOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION:
             return unsupported("device-side graph control has no DXIL contract");
+        // CUDA-only thread-group hardware hints: no DXIL contract.
+        case xir::ThreadGroupOp::PREFETCH_L2:
+            return unsupported("thread-group operation 'prefetch_l2' is CUDA-only and has no DXIL contract");
+        case xir::ThreadGroupOp::SET_MAX_NREG:
+            return unsupported("thread-group operation 'set_max_nreg' is CUDA-only and has no DXIL contract");
     }
     return unknown();
 }
@@ -3723,6 +3738,8 @@ switch (op) {
             case xir::ThreadGroupOp::GRID_DEPENDENCY_SYNCHRONIZE:
             case xir::ThreadGroupOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION:
             case xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE:
+            case xir::ThreadGroupOp::PREFETCH_L2:
+            case xir::ThreadGroupOp::SET_MAX_NREG:
             case xir::ThreadGroupOp::SPLIT_BARRIER_WAIT: return false;
             default: return true;
         }
@@ -3830,6 +3847,10 @@ switch (op) {
                 break;
             }
             case xir::ThreadGroupOp::SYNCHRONIZE_BLOCK: break;
+            case xir::ThreadGroupOp::PREFETCH_L2:
+            case xir::ThreadGroupOp::SET_MAX_NREG:
+                // Rejected by classify_thread_group_op above; unreachable.
+                break;
             case xir::ThreadGroupOp::RASTER_QUAD_DDX:
             case xir::ThreadGroupOp::RASTER_QUAD_DDY: {
                 auto *type = operand(0u);

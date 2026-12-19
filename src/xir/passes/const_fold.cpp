@@ -129,6 +129,11 @@ template<typename T>
         case ArithmeticOp::ERF:
         case ArithmeticOp::ERFC:
         case ArithmeticOp::EXPM1:
+        // CUDA-only cyclic trig: approximate device intrinsics with
+        // target-dependent numerics; never evaluate with host libm.
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
+        case ArithmeticOp::SINCOS_2PI:
         case ArithmeticOp::LDEXP:
             return true;
         default: return false;
@@ -1298,6 +1303,11 @@ namespace detail {
         case ArithmeticOp::DOT4X8:
         case ArithmeticOp::DOT4X8_U:
         case ArithmeticOp::DOT4X8_SU:
+        // CUDA-only cyclic trig: target-dependent approximate semantics;
+        // keep the opcode in the IR for the target to lower.
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
+        case ArithmeticOp::SINCOS_2PI:
         case ArithmeticOp::LENGTH:
         case ArithmeticOp::LENGTH_SQUARED:
         case ArithmeticOp::NORMALIZE:

@@ -7,6 +7,7 @@ luisa::string_view to_string(TargetArchProfile profile) noexcept {
         case TargetArchProfile::GenericGPU: return "generic_gpu";
         case TargetArchProfile::NvidiaAda: return "nvidia_ada";
         case TargetArchProfile::NvidiaBlackwell: return "nvidia_blackwell";
+        case TargetArchProfile::NvidiaRubin: return "nvidia_rubin";
         case TargetArchProfile::AmdRdna3: return "amd_rdna3";
         case TargetArchProfile::IntelXe: return "intel_xe";
     }
@@ -14,6 +15,9 @@ luisa::string_view to_string(TargetArchProfile profile) noexcept {
 }
 
 TargetArchProfile profile_from_cuda_arch(uint32_t sm) noexcept {
+    // CUDA 13.5 SM families: sm_107 is Rubin; sm_100/103/110/120/121 are
+    // Blackwell. Check 107 before the >= 100 range because 107 < 120.
+    if (sm == 107u) { return TargetArchProfile::NvidiaRubin; }
     if (sm >= 100u) { return TargetArchProfile::NvidiaBlackwell; }
     if (sm >= 89u) { return TargetArchProfile::NvidiaAda; }
     return TargetArchProfile::GenericGPU;
@@ -75,6 +79,16 @@ CostTableWeights cost_table_for_profile(TargetArchProfile profile) noexcept {
             w.uniform_discount = 0.75;
             return w;
         case TargetArchProfile::NvidiaBlackwell:
+            w.fp16_simple = 0.5;
+            w.fp16_fma = 0.25;
+            w.packed_dot = 0.5;
+            w.int32_mul = 1.0;
+            w.uniform_discount = 0.75;
+            return w;
+        case TargetArchProfile::NvidiaRubin:
+            // sm_107 (Rubin): Blackwell-class FP16/packed throughput, no
+            // distinct measured coefficients yet; starts from the Blackwell
+            // profile until calibrated on hardware.
             w.fp16_simple = 0.5;
             w.fp16_fma = 0.25;
             w.packed_dot = 0.5;

@@ -141,6 +141,10 @@ void clone_metadata(const Instruction *from, Instruction *to) noexcept {
         case ArithmeticOp::ERF:
         case ArithmeticOp::ERFC:
         case ArithmeticOp::EXPM1:
+        // CUDA-only cyclic trig: pure, total, lane-wise (SINCOS_2PI excluded:
+        // its scalar -> float2 result shape is not lane-wise).
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
         case ArithmeticOp::LDEXP:
         case ArithmeticOp::FMA:
         case ArithmeticOp::COPYSIGN:

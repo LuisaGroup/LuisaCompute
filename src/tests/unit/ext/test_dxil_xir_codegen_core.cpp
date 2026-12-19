@@ -1041,5 +1041,53 @@ int main(int argc, char *argv[]) {
         remove_dump_directory(directory);
     };
 
+    "dxil_dynamic_local_array_skips_bulk_zero_init"_test = [] {
+        Kernel1D ast = [](BufferUInt out, BufferUInt idx_in, BufferUInt val_in) noexcept {
+            auto tid = dispatch_x();
+            Local<uint4> pool{40u};
+            auto w = idx_in.read(tid) % 40u;
+            auto r = (w + 1u) % 40u;
+            auto v = val_in.read(tid);
+            pool.write(w, make_uint4(v, v + 1u, v + 2u, v + 3u));
+            pool.write(r, make_uint4(v + 4u, v + 5u, v + 6u, v + 7u));
+            auto loaded = pool.read(r);
+            out.write(tid, loaded.x + loaded.y + loaded.z + loaded.w);
+        };
+        auto target = make_default_test_target(5u);
+        auto result = compile_dxil(ast.function()->function(),
+                                   ShaderOption{.enable_cache = false}, target);
+        expect(result.succeeded()) << result.format_diagnostics().c_str();
+        if (!result.succeeded()) { return; }
+        // Count `store i32 0,` in disassembled DXIL: must NOT contain the 160-word
+        // bulk zero-fill prologue or `store(alloca, Undefined)` zero-fill.
+        auto dis = disassemble(result);
+        expect(!dis.empty());
+        size_t zero_stores = 0u;
+        for (size_t pos = 0u;
+             (pos = dis.find("store i32 0,", pos)) != luisa::string::npos;
+             pos += 12u) {
+            ++zero_stores;
+        }
+        expect(zero_stores < 8u)
+            << "expected no bulk zero-init stores for dynamically-indexed Local<uint4>(40), got "
+            << zero_stores;
+    };
+
+    "dxil_dynamic_local_array_conditional_write_validates"_test = [] {
+        Kernel1D ast = [](BufferFloat out, BufferUInt idx_in, BufferUInt cond_in) noexcept {
+            auto tid = dispatch_x();
+            Local<float> arr{16u};
+            auto i = idx_in.read(tid) & 15u;
+            $if (cond_in.read(tid) != 0u) {
+                arr.write(i, 1.5f);
+            };
+            out.write(tid, arr.read(i));
+        };
+        auto target = make_default_test_target(5u);
+        auto result = compile_dxil(ast.function()->function(),
+                                   ShaderOption{.enable_cache = false}, target);
+        expect(result.succeeded()) << result.format_diagnostics().c_str();
+    };
+
     return 0;
 }

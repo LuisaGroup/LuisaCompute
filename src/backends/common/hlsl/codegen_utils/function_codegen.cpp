@@ -2877,6 +2877,16 @@ void CodegenUtility::GetFunctionName(CallExpr const *expr, vstd::StringBuilder &
             str << ')';
         }
             return;
+        // CUDA-only operations: fail closed in the HLSL/DXIL/SPIR-V codegen.
+        case CallOp::CUDA_SIN_2PI:
+        case CallOp::CUDA_COS_2PI:
+        case CallOp::CUDA_SINCOS_2PI:
+        case CallOp::CUDA_PREFETCH_L2:
+        case CallOp::CUDA_SET_MAX_NREG:
+            LUISA_ERROR(
+                "Operation '{}' is CUDA-only and is not supported by the HLSL/DXIL/SPIR-V codegen.",
+                luisa::to_string(expr->op()));
+            break;
         default:
             LUISA_ERROR("Bad op. {}", luisa::to_string(expr->op()));
             break;

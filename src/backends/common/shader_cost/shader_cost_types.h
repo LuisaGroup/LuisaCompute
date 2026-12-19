@@ -12,6 +12,8 @@ enum class TargetArchProfile : uint8_t {
     GenericGPU,
     NvidiaAda,
     NvidiaBlackwell,
+    /// NVIDIA Rubin (sm_107, CUDA 13.5 toolchain family).
+    NvidiaRubin,
     AmdRdna3,
     IntelXe,
 };

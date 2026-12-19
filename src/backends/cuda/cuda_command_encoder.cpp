@@ -1,6 +1,8 @@
 #include <luisa/core/magic_enum.h>
 #include <luisa/runtime/command_list.h>
 #include <luisa/backends/ext/cuda/lcub/cuda_lcub_command.h>
+#include <luisa/backends/ext/cuda_stream_mem_op_cmd.h>
+#include <luisa/backends/ext/cuda_memcpy_attrs_cmd.h>
 
 #include "cuda_error.h"
 #include "cuda_buffer.h"
@@ -471,6 +473,265 @@ void CUDACommandEncoder::encode_dstorage(const DStorageCommand &command) noexcep
         mutable_command);
 }
 
+namespace {
+
+[[nodiscard]] constexpr size_t cuda_stream_mem_op_access_bytes(CUDAStreamMemOpCommand::Op op) noexcept {
+    switch (op) {
+        case CUDAStreamMemOpCommand::Op::WRITE_VALUE_64:
+        case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_ADD_64:
+        case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_OR_64:
+        case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_AND_64: return 8u;
+        default: return 4u;
+    }
+}
+
+}// namespace
+
+void CUDACommandEncoder::encode_cuda_stream_mem_op(CUDAStreamMemOpCommand *command) noexcept {
+    auto entries = command->entries();
+    if (entries.empty()) { return; }
+    auto *device = _stream->device();
+    auto driver_version = device->handle().driver_version();
+    if (driver_version < 11070u) {
+        LUISA_ERROR_WITH_LOCATION(
+            "CUDAStreamMemOpCommand requires CUDA driver >= 11.7 "
+            "(cuStreamBatchMemOp_v2); the active driver is {}.",
+            driver_version);
+    }
+    auto needs_atomic_reduction = false;
+    for (auto &&entry : entries) {
+        switch (entry.op) {
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_ADD_32:
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_OR_32:
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_AND_32:
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_ADD_64:
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_OR_64:
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_AND_64:
+                needs_atomic_reduction = true;
+                break;
+            default: break;
+        }
+    }
+    if (needs_atomic_reduction) {
+#if CUDA_VERSION >= 13050
+        if (driver_version < 13050u) {
+            LUISA_ERROR_WITH_LOCATION(
+                "CUDAStreamMemOpCommand atomic reduction ops require CUDA 13.5 "
+                "headers plus driver >= 13.5 (the active driver is {}).",
+                driver_version);
+        }
+        int supported = 0;
+        if (cuDeviceGetAttribute(&supported,
+                                 CU_DEVICE_ATTRIBUTE_ATOMIC_REDUCTION_SUPPORTED,
+                                 device->handle().device()) != CUDA_SUCCESS ||
+            supported == 0) {
+            LUISA_ERROR_WITH_LOCATION(
+                "CUDAStreamMemOpCommand atomic reduction ops are not supported by "
+                "this device (CU_DEVICE_ATTRIBUTE_ATOMIC_REDUCTION_SUPPORTED is false).");
+        }
+#else
+        LUISA_ERROR_WITH_LOCATION(
+            "CUDAStreamMemOpCommand atomic reduction ops require CUDA >= 13.5 headers "
+            "(toolkit is {}).", CUDA_VERSION);
+#endif
+    }
+    luisa::vector<CUstreamBatchMemOpParams> params;
+    params.resize(entries.size());
+    auto resolve_address = [&](const CUDAStreamMemOpCommand::Entry &entry, size_t index) noexcept -> CUdeviceptr {
+        if (entry.buffer_handle == invalid_resource_handle || entry.buffer_handle == 0u) {
+            LUISA_ERROR_WITH_LOCATION(
+                "CUDAStreamMemOpCommand entry {} names no target buffer.", index);
+        }
+        auto buffer = reinterpret_cast<const CUDABuffer *>(entry.buffer_handle);
+        auto access_bytes = cuda_stream_mem_op_access_bytes(entry.op);
+        if (entry.byte_offset > buffer->size_bytes() ||
+            buffer->size_bytes() - entry.byte_offset < access_bytes) {
+            LUISA_ERROR_WITH_LOCATION(
+                "CUDAStreamMemOpCommand entry {} range [{}, {}) exceeds the "
+                "target buffer size {}.",
+                index, entry.byte_offset, entry.byte_offset + access_bytes,
+                buffer->size_bytes());
+        }
+        return buffer->device_address() + entry.byte_offset;
+    };
+    for (auto i = size_t{0u}; i < entries.size(); i++) {
+        auto &&entry = entries[i];
+        auto &param = params[i];
+        param = CUstreamBatchMemOpParams{};
+        switch (entry.op) {
+            case CUDAStreamMemOpCommand::Op::WRITE_VALUE_32: {
+                param.operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
+                param.writeValue.address = resolve_address(entry, i);
+                param.writeValue.value = static_cast<cuuint32_t>(entry.value);
+                param.writeValue.flags = entry.flags;
+                break;
+            }
+            case CUDAStreamMemOpCommand::Op::WRITE_VALUE_64: {
+                param.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
+                param.writeValue.address = resolve_address(entry, i);
+                param.writeValue.value64 = static_cast<cuuint64_t>(entry.value);
+                param.writeValue.flags = entry.flags;
+                break;
+            }
+            case CUDAStreamMemOpCommand::Op::WAIT_VALUE_32_GEQ: {
+                param.operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+                param.waitValue.address = resolve_address(entry, i);
+                param.waitValue.value = static_cast<cuuint32_t>(entry.value);
+                param.waitValue.flags = static_cast<unsigned int>(CU_STREAM_WAIT_VALUE_GEQ) | entry.flags;
+                break;
+            }
+            case CUDAStreamMemOpCommand::Op::WAIT_VALUE_32_EQ: {
+                param.operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+                param.waitValue.address = resolve_address(entry, i);
+                param.waitValue.value = static_cast<cuuint32_t>(entry.value);
+                param.waitValue.flags = static_cast<unsigned int>(CU_STREAM_WAIT_VALUE_EQ) | entry.flags;
+                break;
+            }
+            case CUDAStreamMemOpCommand::Op::FLUSH_REMOTE_WRITES: {
+                param.operation = CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES;
+                param.flushRemoteWrites.flags = entry.flags;
+                break;
+            }
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_ADD_32:
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_OR_32:
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_AND_32:
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_ADD_64:
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_OR_64:
+            case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_AND_64: {
+#if CUDA_VERSION >= 13050
+                param.operation = CU_STREAM_MEM_OP_ATOMIC_REDUCTION;
+                param.atomicReduction.flags = entry.flags;
+                switch (entry.op) {
+                    case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_ADD_32:
+                    case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_ADD_64:
+                        param.atomicReduction.reductionOp = CU_STREAM_ATOMIC_REDUCTION_OP_ADD;
+                        break;
+                    case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_OR_32:
+                    case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_OR_64:
+                        param.atomicReduction.reductionOp = CU_STREAM_ATOMIC_REDUCTION_OP_OR;
+                        break;
+                    case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_AND_32:
+                    case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_AND_64:
+                        param.atomicReduction.reductionOp = CU_STREAM_ATOMIC_REDUCTION_OP_AND;
+                        break;
+                    default: break;
+                }
+                switch (entry.op) {
+                    case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_ADD_64:
+                    case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_OR_64:
+                    case CUDAStreamMemOpCommand::Op::ATOMIC_REDUCTION_AND_64:
+                        param.atomicReduction.dataType = CU_STREAM_ATOMIC_REDUCTION_UNSIGNED_64;
+                        break;
+                    default:
+                        param.atomicReduction.dataType = CU_STREAM_ATOMIC_REDUCTION_UNSIGNED_32;
+                        break;
+                }
+                param.atomicReduction.address = resolve_address(entry, i);
+                param.atomicReduction.value = static_cast<cuuint64_t>(entry.value);
+                break;
+#else
+                static_cast<void>(entry);
+                LUISA_ERROR_WITH_LOCATION(
+                    "CUDAStreamMemOpCommand atomic reduction ops require CUDA >= 13.5 "
+                    "headers (toolkit is {}).", CUDA_VERSION);
+#endif
+            }
+        }
+    }
+    auto result = cuStreamBatchMemOp(
+        _stream->handle(), static_cast<unsigned int>(params.size()),
+        params.data(), 0u);
+    if (result != CUDA_SUCCESS) {
+        const char *error_name = nullptr;
+        cuGetErrorName(result, &error_name);
+        LUISA_ERROR_WITH_LOCATION(
+            "cuStreamBatchMemOp failed for CUDAStreamMemOpCommand: {}.",
+            error_name == nullptr ? "unknown error" : error_name);
+    }
+}
+
+void CUDACommandEncoder::encode_cuda_memcpy_with_attrs(CUDAMemcpyWithAttrsCommand *command) noexcept {
+#if CUDA_VERSION >= 13050
+    auto *device = _stream->device();
+    auto driver_version = device->handle().driver_version();
+    if (driver_version < 13050u) {
+        LUISA_ERROR_WITH_LOCATION(
+            "CUDAMemcpyWithAttrsCommand (cuMemcpyWithAttributesAsync) is CUDA-only "
+            "and requires CUDA 13.5 headers plus driver >= 13.5 (the active driver is {}).",
+            driver_version);
+    }
+    auto size = command->size();
+    if (size == 0u) { return; }
+    auto resolve_buffer = [&](uint64_t handle, size_t offset, const char *what) noexcept -> CUdeviceptr {
+        if (handle == invalid_resource_handle || handle == 0u) {
+            LUISA_ERROR_WITH_LOCATION(
+                "CUDAMemcpyWithAttrsCommand: {} buffer handle is invalid.", what);
+        }
+        auto buffer = reinterpret_cast<const CUDABuffer *>(handle);
+        if (offset > buffer->size_bytes() || buffer->size_bytes() - offset < size) {
+            LUISA_ERROR_WITH_LOCATION(
+                "CUDAMemcpyWithAttrsCommand: {} range [{}, {}) exceeds the "
+                "buffer size {}.",
+                what, offset, offset + size, buffer->size_bytes());
+        }
+        return buffer->device_address() + offset;
+    };
+    auto host_address = [&](void *pointer, const char *what) noexcept -> CUdeviceptr {
+        if (pointer == nullptr) {
+            LUISA_ERROR_WITH_LOCATION(
+                "CUDAMemcpyWithAttrsCommand: {} host pointer is null.", what);
+        }
+        return static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(pointer));
+    };
+    CUdeviceptr dst{};
+    CUdeviceptr src{};
+    switch (command->direction()) {
+        case CUDAMemcpyWithAttrsCommand::Direction::HOST_TO_BUFFER:
+            dst = resolve_buffer(command->dst_buffer(), command->dst_offset(), "destination");
+            src = host_address(const_cast<void *>(command->src_host()), "source");
+            break;
+        case CUDAMemcpyWithAttrsCommand::Direction::BUFFER_TO_HOST:
+            src = resolve_buffer(command->src_buffer(), command->src_offset(), "source");
+            dst = host_address(command->dst_host(), "destination");
+            break;
+        case CUDAMemcpyWithAttrsCommand::Direction::BUFFER_TO_BUFFER:
+            dst = resolve_buffer(command->dst_buffer(), command->dst_offset(), "destination");
+            src = resolve_buffer(command->src_buffer(), command->src_offset(), "source");
+            break;
+    }
+    CUmemcpyAttributes attributes{};
+    switch (command->src_access_order()) {
+        case CUDAMemcpyWithAttrsCommand::SrcAccessOrder::DEFAULT:
+        case CUDAMemcpyWithAttrsCommand::SrcAccessOrder::STREAM:
+            attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+            break;
+        case CUDAMemcpyWithAttrsCommand::SrcAccessOrder::DURING_API_CALL:
+            attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL;
+            break;
+        case CUDAMemcpyWithAttrsCommand::SrcAccessOrder::ANY:
+            attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_ANY;
+            break;
+    }
+    attributes.flags = command->prefer_overlap_with_compute() ?
+                           CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE :
+                           CU_MEMCPY_FLAG_DEFAULT;
+    auto result = cuMemcpyWithAttributesAsync(
+        dst, src, size, &attributes, _stream->handle());
+    if (result != CUDA_SUCCESS) {
+        const char *error_name = nullptr;
+        cuGetErrorName(result, &error_name);
+        LUISA_ERROR_WITH_LOCATION(
+            "cuMemcpyWithAttributesAsync failed for CUDAMemcpyWithAttrsCommand: {}.",
+            error_name == nullptr ? "unknown error" : error_name);
+    }
+#else
+    static_cast<void>(command);
+    LUISA_ERROR_WITH_LOCATION(
+        "CUDAMemcpyWithAttrsCommand requires CUDA >= 13.5 headers "
+        "(toolkit is {}).", CUDA_VERSION);
+#endif
+}
+
 void CUDACommandEncoder::visit(CustomCommand *command) noexcept {
     // Direct-storage requests never reach this visitor (`encode_dstorage` is
     // their only entry point), so every remaining custom command observes the
@@ -490,6 +751,16 @@ void CUDACommandEncoder::visit(CustomCommand *command) noexcept {
             encode_native_shader_dispatch(
                 _stream->device(), this,
                 static_cast<NativeShaderDispatchCommand *>(command));
+            break;
+        }
+        case to_underlying(CustomCommandUUID::CUDA_STREAM_MEM_OP): {
+            encode_cuda_stream_mem_op(
+                static_cast<CUDAStreamMemOpCommand *>(command));
+            break;
+        }
+        case to_underlying(CustomCommandUUID::CUDA_MEMCPY_WITH_ATTRS): {
+            encode_cuda_memcpy_with_attrs(
+                static_cast<CUDAMemcpyWithAttrsCommand *>(command));
             break;
         }
         default:

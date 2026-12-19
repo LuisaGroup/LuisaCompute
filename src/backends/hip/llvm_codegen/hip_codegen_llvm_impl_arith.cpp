@@ -899,6 +899,14 @@ llvm::Value *HIPCodegenLLVMImpl::_translate_arithmetic_inst(IB &b, FunctionConte
             LUISA_ERROR_WITH_LOCATION(
                 "{} is not supported by the HIP XIR-to-LLVM backend.",
                 xir::to_string(inst->op()));
+        // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics): fail closed.
+        case xir::ArithmeticOp::SIN_2PI:
+        case xir::ArithmeticOp::COS_2PI:
+        case xir::ArithmeticOp::SINCOS_2PI:
+            LUISA_ERROR_WITH_LOCATION(
+                "Arithmetic operation '{}' is CUDA-only and is not supported by "
+                "the HIP XIR-to-LLVM backend.",
+                xir::to_string(inst->op()));
     }
     LUISA_NOT_IMPLEMENTED();
 }

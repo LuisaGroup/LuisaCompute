@@ -612,6 +612,13 @@ struct LoopVersioningLICMCache {
                                 requirement,
                                 ConvergenceRequirement::WORKGROUP);
                             break;
+                        case ThreadGroupOp::SET_MAX_NREG:
+                            raise_requirement(
+                                requirement,
+                                ConvergenceRequirement::WORKGROUP);
+                            break;
+                        case ThreadGroupOp::PREFETCH_L2:
+                            break;
                         case ThreadGroupOp::RASTER_QUAD_DDX:
                         case ThreadGroupOp::RASTER_QUAD_DDY:
                         case ThreadGroupOp::SHADER_EXECUTION_REORDER:

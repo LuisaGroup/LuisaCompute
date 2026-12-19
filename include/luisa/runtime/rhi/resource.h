@@ -259,7 +259,46 @@ struct ShaderOption {
     ///   strictly observational: it never alters optimization passes, codegen choices,
     ///   or emitted shader binaries, and is excluded from ShaderOption hashing/cache keys.
     luisa::string stats_file_path;
+    /// @brief Cluster launch dimensions in thread blocks (CUDA-only, sm_90+).
+    /// @details `{0, 0, 0}` means no cluster launch. Any component must be either
+    ///   all zero or all positive; the grid dimensions must be divisible by the
+    ///   cluster dimensions (CUDA rejects the launch otherwise). Requests fail
+    ///   closed with an error on non-CUDA backends and on devices/drivers below
+    ///   the cluster-launch tier.
+    uint3 cluster_dim{0u, 0u, 0u};
+    /// @brief Portable cluster-size policy for cluster launches (CUDA-only).
+    /// @details 0 = default/unset (driver/function default),
+    ///   1 = portable (require a portable cluster size),
+    ///   2 = non-portable (allow a non-portable cluster size).
+    ///   Requires sm_90+ and CUDA 13.5 headers plus driver >= 13.5; fails closed
+    ///   below that and on non-CUDA backends.
+    uint8_t portable_cluster_size_mode{0u};
+    /// @brief Shared-memory mode for the launch (CUDA-only, CUDA 13.5+).
+    /// @details 0 = default/unset, 1 = default/normal (portable shared memory),
+    ///   2 = oversized/prefer-shared (may fall back to an 8 KiB L1 cache).
+    ///   Requires CUDA 13.5 headers plus driver >= 13.5; fails closed below that
+    ///   and on non-CUDA backends.
+    uint8_t shared_memory_mode{0u};
+    /// @brief Dynamic shared-memory bytes per thread block (CUDA-only).
+    /// @details Passed to the launch's `sharedMemBytes`. A non-zero value also
+    ///   raises `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` on the loaded
+    ///   function. Fails closed on non-CUDA backends.
+    uint32_t dynamic_shared_memory_bytes{0u};
 };
+
+/// \brief Returns the name of the first CUDA-only ShaderOption launch attribute
+///   that is set in `option`, or `nullptr` when none is set.
+/// \details Non-CUDA backends call this at shader creation to fail closed with a
+///   named error instead of silently dropping a launch attribute.
+[[nodiscard]] inline const char *cuda_only_shader_option_attribute(const ShaderOption &option) noexcept {
+    if (option.cluster_dim.x != 0u || option.cluster_dim.y != 0u || option.cluster_dim.z != 0u) {
+        return "cluster_dim";
+    }
+    if (option.portable_cluster_size_mode != 0u) { return "portable_cluster_size_mode"; }
+    if (option.shared_memory_mode != 0u) { return "shared_memory_mode"; }
+    if (option.dynamic_shared_memory_bytes != 0u) { return "dynamic_shared_memory_bytes"; }
+    return nullptr;
+}
 
 class Resource;
 
@@ -481,8 +520,22 @@ struct hash<compute::ShaderOption> {
         auto name_hash = hash_value(option.name, seed);
         auto native_include_hash = hash_value(option.native_include, seed);
         auto max_registers_hash = hash_value(option.max_registers, seed);
+        // CUDA-only launch attributes are part of the shader's cache identity:
+        // a cached module is loaded with the same function attributes and
+        // launched with the same cluster/shared-memory configuration.
+        auto cluster_dim_hash = hash_combine(
+            {hash_value(option.cluster_dim.x, seed),
+             hash_value(option.cluster_dim.y, seed),
+             hash_value(option.cluster_dim.z, seed)},
+            seed);
+        auto launch_attributes_hash = hash_value(
+            (static_cast<uint64_t>(option.portable_cluster_size_mode) << 0u) |
+                (static_cast<uint64_t>(option.shared_memory_mode) << 8u) |
+                (static_cast<uint64_t>(option.dynamic_shared_memory_bytes) << 16u),
+            seed);
         return hash_combine(
-            {opt_hash, name_hash, native_include_hash, max_registers_hash},
+            {opt_hash, name_hash, native_include_hash, max_registers_hash,
+             cluster_dim_hash, launch_attributes_hash},
             seed);
     }
 };

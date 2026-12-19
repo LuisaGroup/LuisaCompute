@@ -1779,8 +1779,21 @@ void CUDACodegenAST::visit(const CallExpr *expr) {
     // barriers all expand to SM 90+ PTX helpers (see the CallOp arms below).
     // Record the first one so the device can reject the kernel with a named
     // requirement instead of an opaque CUDA_ERROR_INVALID_PTX at module load.
-    if (_cluster_feature.empty() && uses_cluster_launch_control(expr->op())) {
+    // Warpgroup register reallocation (setmaxnreg) is likewise an SM 90+ PTX
+    // instruction and shares the same capability gate.
+    if (_cluster_feature.empty() &&
+        (uses_cluster_launch_control(expr->op()) ||
+         expr->op() == CallOp::CUDA_SET_MAX_NREG)) {
         _cluster_feature = luisa::to_string(expr->op());
+    }
+    // CUDA 13.5+ cyclic trig intrinsics (__sin2pif/__cos2pif/__sincos2pif).
+    // Record the first use so the host can reject an older NVRTC with a named
+    // requirement instead of an undefined-identifier compile error.
+    if (_cuda135_feature.empty() &&
+        (expr->op() == CallOp::CUDA_SIN_2PI ||
+         expr->op() == CallOp::CUDA_COS_2PI ||
+         expr->op() == CallOp::CUDA_SINCOS_2PI)) {
+        _cuda135_feature = luisa::to_string(expr->op());
     }
     auto args = expr->arguments();
     auto to_coopvec_elemtype = [&]<typename T>(T type) {
@@ -1875,6 +1888,10 @@ void CUDACodegenAST::visit(const CallExpr *expr) {
         case CallOp::COSH: _scratch << "lc_cosh"; break;
         case CallOp::SIN: _scratch << "lc_sin"; break;
         case CallOp::SINH: _scratch << "lc_sinh"; break;
+        // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics).
+        case CallOp::CUDA_SIN_2PI: _scratch << "lc_sin2pif"; break;
+        case CallOp::CUDA_COS_2PI: _scratch << "lc_cos2pif"; break;
+        case CallOp::CUDA_SINCOS_2PI: _scratch << "lc_sincos2pif"; break;
         case CallOp::TAN: _scratch << "lc_tan"; break;
         case CallOp::TANH: _scratch << "lc_tanh"; break;
         case CallOp::EXP: _scratch << "lc_exp"; break;
@@ -1945,6 +1962,24 @@ void CUDACodegenAST::visit(const CallExpr *expr) {
         case CallOp::GRAPH_NODE_SET_ENABLED: _scratch << "lc_cuda_graph_node_set_enabled"; break;
         case CallOp::GRID_DEPENDENCY_SYNCHRONIZE: _scratch << "lc_cuda_grid_dependency_synchronize"; break;
         case CallOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION: _scratch << "lc_cuda_trigger_programmatic_launch_completion"; break;
+        // CUDA-only L2 prefetch hint (inline PTX prefetch.global.L2).
+        case CallOp::CUDA_PREFETCH_L2: _scratch << "lc_prefetch_l2"; break;
+        // CUDA-only sm_90+ warpgroup register reallocation. The AST
+        // validator (check_builtin_call_valid) has already verified both
+        // operands are literals, the count is a multiple of 8 in [24, 256]
+        // and the bool selects inc/dec; PTX requires the register count as an
+        // immediate, so emit the inline asm statement directly. The SM 90+
+        // capability gate is enforced by the device via `_cluster_feature`.
+        case CallOp::CUDA_SET_MAX_NREG: {
+            auto count = luisa::get<uint>(
+                static_cast<const LiteralExpr *>(args[0])->value());
+            auto increase = luisa::get<bool>(
+                static_cast<const LiteralExpr *>(args[1])->value());
+            _scratch << luisa::format(
+                "asm volatile(\"setmaxnreg.{}.sync.aligned.u32 {};\" ::: \"memory\")",
+                increase ? "inc" : "dec", count);
+            return;
+        }
         case CallOp::ADDRESS_OF: _scratch << "lc_address_of"; break;
         case CallOp::ATOMIC_EXCHANGE: _scratch << "lc_atomic_exchange"; break;
         case CallOp::ATOMIC_COMPARE_EXCHANGE: _scratch << "lc_atomic_compare_exchange"; break;

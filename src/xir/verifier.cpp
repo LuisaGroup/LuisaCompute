@@ -280,6 +280,10 @@ template<typename IndexAt>
         case ArithmeticOp::MATRIX_DETERMINANT:
         case ArithmeticOp::MATRIX_TRANSPOSE:
         case ArithmeticOp::MATRIX_INVERSE: return count == 1u;
+        // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics).
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
+        case ArithmeticOp::SINCOS_2PI: return count == 1u;
 
         case ArithmeticOp::BINARY_ADD:
         case ArithmeticOp::BINARY_SUB:
@@ -538,6 +542,9 @@ case ResourceQueryOp::LOCAL_DEVICE_ADDRESS: return count == 1u;
         // Split workgroup barrier (compute-only; see ThreadGroupOp).
         case ThreadGroupOp::SPLIT_BARRIER_ARRIVE: return count == 0u;
         case ThreadGroupOp::SPLIT_BARRIER_WAIT: return count == 0u;
+        // CUDA-only thread-group hardware hints (see ThreadGroupOp).
+        case ThreadGroupOp::PREFETCH_L2: return count == 1u;
+        case ThreadGroupOp::SET_MAX_NREG: return count == 2u;
     }
     return false;
 }
@@ -589,12 +596,12 @@ template<typename Enum>
         case DerivedInstructionTag::ARITHMETIC:
             return enum_value_between(
                 static_cast<const ArithmeticInst *>(instruction)->op(),
-                ArithmeticOp::UNARY_MINUS, ArithmeticOp::DOT4X8_SU);
+                ArithmeticOp::UNARY_MINUS, ArithmeticOp::SINCOS_2PI);
         case DerivedInstructionTag::THREAD_GROUP:
             return enum_value_between(
                 static_cast<const ThreadGroupInst *>(instruction)->op(),
                 ThreadGroupOp::SHADER_EXECUTION_REORDER,
-                ThreadGroupOp::SPLIT_BARRIER_WAIT);
+                ThreadGroupOp::SET_MAX_NREG);
         case DerivedInstructionTag::RESOURCE_QUERY:
             return enum_value_between(
                 static_cast<const ResourceQueryInst *>(instruction)->op(),
@@ -1068,6 +1075,15 @@ template<typename OperandSpan>
                    operands[0]->type() == Type::of<uint>() &&
                    operands[1]->type() == Type::of<uint>() &&
                    operands[2]->type() == Type::of<uint>();
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
+            // CUDA-only cyclic trig: (floatN) -> floatN, float32 only.
+            return operands[0]->type() == result &&
+                   (result->is_float32() || result->is_float32_vector());
+        case ArithmeticOp::SINCOS_2PI:
+            // CUDA-only cyclic trig: (float) -> float2.
+            return result == Type::of<float2>() &&
+                   operands[0]->type() == Type::of<float>();
         case ArithmeticOp::LENGTH:
         case ArithmeticOp::LENGTH_SQUARED:
             return operands[0]->type()->is_float_vector() &&

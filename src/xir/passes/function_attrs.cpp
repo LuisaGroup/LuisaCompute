@@ -120,6 +120,9 @@ namespace function_attrs_detail {
         case ThreadGroupOp::SYNCHRONIZE_BLOCK:
         case ThreadGroupOp::SPLIT_BARRIER_ARRIVE:
         case ThreadGroupOp::SPLIT_BARRIER_WAIT:
+        // CUDA-only warpgroup register reallocation: sync.aligned requires
+        // uniform warpgroup execution, so it is a convergent operation.
+        case ThreadGroupOp::SET_MAX_NREG:
             return true;
         default:
             return false;
@@ -142,6 +145,10 @@ namespace function_attrs_detail {
         case ThreadGroupOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION:
         case ThreadGroupOp::SPLIT_BARRIER_ARRIVE:
         case ThreadGroupOp::SPLIT_BARRIER_WAIT:
+        // CUDA-only hardware hints / warpgroup register reallocation are
+        // side-effecting: never removed and never reordered across barriers.
+        case ThreadGroupOp::PREFETCH_L2:
+        case ThreadGroupOp::SET_MAX_NREG:
             return true;
         default:
             return false;

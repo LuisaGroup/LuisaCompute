@@ -27,6 +27,12 @@ enum struct CustomCommandUUID : uint32_t {
 
     CUDA_CUSTOM_COMMAND_BEGIN = 0x0400u,
     CUDA_LCUB_COMMAND = CUDA_CUSTOM_COMMAND_BEGIN,
+    /// A `CUDAStreamMemOpCommand` (0x0401u): batched stream memory ops
+    /// (write/wait/flush and CUDA 13.5 atomic reductions).
+    CUDA_STREAM_MEM_OP,
+    /// A `CUDAMemcpyWithAttrsCommand` (0x0402u): attributed async memcpy
+    /// (overlap hint / source access order).
+    CUDA_MEMCPY_WITH_ATTRS,
 
     VK_CUDA_CUSTOM_COMMAND_BEGIN = 0x0500u,
     VK_CUDA_LAUNCH_KERNEL = VK_CUDA_CUSTOM_COMMAND_BEGIN,
@@ -54,6 +60,8 @@ namespace luisa {
         case compute::CustomCommandUUID::RASTER_CLEAR_DEPTH: return "RASTER_CLEAR_DEPTH";
         case compute::CustomCommandUUID::DENOISER_DENOISE: return "DENOISER_DENOISE";
         case compute::CustomCommandUUID::CUDA_LCUB_COMMAND: return "CUDA_LCUB_COMMAND";
+        case compute::CustomCommandUUID::CUDA_STREAM_MEM_OP: return "CUDA_STREAM_MEM_OP";
+        case compute::CustomCommandUUID::CUDA_MEMCPY_WITH_ATTRS: return "CUDA_MEMCPY_WITH_ATTRS";
         case compute::CustomCommandUUID::VK_CUDA_LAUNCH_KERNEL: return "VK_CUDA_LAUNCH_KERNEL";
         case compute::CustomCommandUUID::NATIVE_SHADER_DISPATCH: return "NATIVE_SHADER_DISPATCH";
         case compute::CustomCommandUUID::BATCH_BUFFER_TO_TEXTURE_COPY: return "BATCH_BUFFER_TO_TEXTURE_COPY";

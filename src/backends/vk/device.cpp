@@ -1,4 +1,5 @@
 #include <luisa/runtime/rhi/device_execution_info.h>
+#include <luisa/runtime/rhi/cuda_capabilities.h>
 #include "device.h"
 #include "device_feature_plan.h"
 #include "float_atomic_policy.h"
@@ -153,6 +154,7 @@ struct VkOccupancyLimits {
             limits.max_shared_per_sm = 100u * 1024u;
             break;
         case lc::cost::TargetArchProfile::NvidiaBlackwell:
+        case lc::cost::TargetArchProfile::NvidiaRubin:
             limits.max_warps_per_sm = 64u;
             limits.max_blocks_per_sm = 32u;
             limits.max_shared_per_sm = 228u * 1024u;
@@ -4734,6 +4736,10 @@ luisa::string Device::query(luisa::string_view property) noexcept {
 #endif
     }
     using Execution = luisa::compute::DeviceExecutionInfo;
+    // The CUDA capability schema is answered only by the CUDA backend. A non-CUDA
+    // device returns an empty reply (decode -> nullopt = conservative), without
+    // warning about an unknown property.
+    if (property == cuda_capabilities_query_name) { return {}; }
     if (property == Execution::query_name) {
         return Execution{.model = Execution::Model::GPU,
                          .independent_procedural_bounds = !use_fallback_rtx(),
@@ -6506,6 +6512,14 @@ ShaderCreationInfo Device::_publish_compute_shader(
 }
 
 ShaderCreationInfo Device::create_shader(const ShaderOption &option, Function kernel) noexcept {
+    // CUDA-only launch attributes (cluster dimensions, portable cluster size
+    // mode, shared-memory mode, dynamic shared memory) have no Vulkan lowering;
+    // fail closed with the attribute name instead of silently dropping them.
+    if (auto attribute = cuda_only_shader_option_attribute(option)) {
+        LUISA_ERROR_WITH_LOCATION(
+            "ShaderOption::{} is CUDA-only and is not supported on the Vulkan backend.",
+            attribute);
+    }
     // A serial compile is the two phases back to back on the calling thread: no
     // pool, no ticket, no behaviour change.
     auto prepared = _prepare_compute_shader(option, kernel, nullptr);

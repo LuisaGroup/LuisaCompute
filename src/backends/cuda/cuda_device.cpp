@@ -1,4 +1,7 @@
 #include <luisa/runtime/rhi/device_execution_info.h>
+#include <luisa/runtime/rhi/cuda_capabilities.h>
+#include "cuda_ptx_version.h"
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -679,6 +682,104 @@ CUDADevice::CUDADevice(Context &&ctx, size_t device_id,
     if (_use_fallback_rtx) {
         LUISA_INFO("CUDA ray tracing uses the software fallback "
                    "(OptiX is not initialised).");
+    }
+    // Plan 1B (#11): optional green-context / locality-domain preference. The
+    // probe is best effort: an unsupported device, an older driver (< 12.4) or a
+    // failed SM partition warns and falls back to the default primary context.
+    if (_device_config_ext != nullptr) {
+        auto *config = static_cast<CUDADeviceConfigExt *>(_device_config_ext.get());
+        auto prefer_green = config->prefer_green_context();
+        auto prefer_locality = config->prefer_locality_domain();
+        if (prefer_green || prefer_locality) {
+            auto requested_sm_count = config->green_context_sm_count();
+            auto driver_version = _handle.driver_version();
+            with_handle([&] {
+                auto device = _handle.device();
+#if CUDA_VERSION >= 12040
+                if (driver_version < 12040u) {
+                    LUISA_WARNING_WITH_LOCATION(
+                        "CUDA green context / locality domain requested by "
+                        "CUDADeviceConfigExt but requires driver >= 12.4 (driver is {}); "
+                        "falling back to the default CUDA context.",
+                        driver_version);
+                    return;
+                }
+                CUdevResource sm_resource{};
+                if (cuDeviceGetDevResource(device, &sm_resource, CU_DEV_RESOURCE_TYPE_SM) != CUDA_SUCCESS ||
+                    sm_resource.type != CU_DEV_RESOURCE_TYPE_SM) {
+                    LUISA_WARNING_WITH_LOCATION(
+                        "CUDA green context / locality domain requested by "
+                        "CUDADeviceConfigExt but cuDeviceGetDevResource failed; "
+                        "falling back to the default CUDA context.");
+                    return;
+                }
+                if (prefer_locality) {
+                    int locality_domains = 0;
+#if CUDA_VERSION >= 13050
+                    if (driver_version >= 13050u &&
+                        cuDeviceGetAttribute(&locality_domains,
+                                             CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT,
+                                             device) == CUDA_SUCCESS &&
+                        locality_domains > 0) {
+                        LUISA_INFO("CUDA locality domains available: {} (device reports {} SMs).",
+                                   locality_domains, sm_resource.sm.smCount);
+                    } else
+#endif
+                    {
+                        LUISA_WARNING_WITH_LOCATION(
+                            "CUDA locality-domain allocation requested by CUDADeviceConfigExt "
+                            "but the device/driver does not report locality domains; "
+                            "falling back to the default device-wide allocation.");
+                    }
+                }
+                if (prefer_green) {
+                    auto available = sm_resource.sm.smCount;
+                    auto min_count = requested_sm_count == 0u ? 1u :
+                                     std::min(requested_sm_count, available);
+                    CUdevResource group{};
+                    CUdevResource remainder{};
+                    unsigned int nb_groups = 1u;
+                    auto split_ok =
+                        cuDevSmResourceSplitByCount(&group, &nb_groups, &sm_resource,
+                                                    &remainder, 0u, min_count) == CUDA_SUCCESS &&
+                        nb_groups == 1u && group.type == CU_DEV_RESOURCE_TYPE_SM;
+                    CUdevResourceDesc desc{};
+                    if (split_ok) {
+                        split_ok = cuDevResourceGenerateDesc(&desc, &group, 1u) == CUDA_SUCCESS;
+                    }
+                    CUgreenCtx green_ctx{};
+                    if (split_ok) {
+                        split_ok = cuGreenCtxCreate(&green_ctx, desc, device,
+                                                    CU_GREEN_CTX_DEFAULT_STREAM) == CUDA_SUCCESS &&
+                                  green_ctx != nullptr;
+                    }
+                    if (!split_ok) {
+                        LUISA_WARNING_WITH_LOCATION(
+                            "CUDA green context requested by CUDADeviceConfigExt "
+                            "(sm_count={}) could not be created; "
+                            "falling back to the default CUDA context.",
+                            requested_sm_count);
+                        return;
+                    }
+                    // The probe succeeded. Release the probe context and keep
+                    // the default primary context; the caller's streams still
+                    // run on it, so device creation cannot be broken by a
+                    // platform that exposes the APIs but cannot schedule work
+                    // on the partition.
+                    LUISA_INFO("CUDA green context probe succeeded (requested_sm_count={}, "
+                               "available_sm_count={}); using the default primary context.",
+                               requested_sm_count, available);
+                    static_cast<void>(cuGreenCtxDestroy(green_ctx));
+                }
+#else
+                static_cast<void>(device);
+                LUISA_WARNING_WITH_LOCATION(
+                    "CUDA green context / locality domain requires CUDA >= 12.4 headers "
+                    "(toolkit is {}); falling back to the default CUDA context.",
+                    CUDA_VERSION);
+#endif
+            });
+        }
     }
     // provide a default binary IO
     if (_io == nullptr) {
@@ -1372,12 +1473,18 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
                 handle().optix_context(), std::move(ptx),
                 "__raygen__main", expected_metadata, std::move(bound_arguments));
         }
+        CUDAShaderLaunchAttributes launch_attributes{
+            .cluster_dim = option.cluster_dim,
+            .portable_cluster_size_mode = option.portable_cluster_size_mode,
+            .shared_memory_mode = option.shared_memory_mode,
+            .dynamic_shared_memory_bytes = option.dynamic_shared_memory_bytes};
         return new_with_allocator<CUDAShaderNative>(
             this, std::move(ptx),
             expected_metadata.entry_name.empty() ? "kernel_main" :
                                                    expected_metadata.entry_name.c_str(),
             expected_metadata, std::move(bound_arguments),
-            option.enable_cache || uses_user_path);
+            option.enable_cache || uses_user_path,
+            launch_attributes);
     });
     if (collect_stats) {
         if (p != nullptr && p->is_native()) {
@@ -1402,6 +1509,82 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
 ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
     if (kernel.allowed_warp_size().value_or(32) != 32) [[unlikely]] {
         LUISA_ERROR("CUDA backend only support warp size 32.");
+    }
+    // CUDA-only launch attributes: validate the device/driver tier before any
+    // codegen or cache lookup so an unsupported request fails closed early and
+    // loudly (a cached module would otherwise be launched with dropped
+    // attributes).
+    {
+        auto cc = _handle.compute_capability();
+        auto driver_version = _handle.driver_version();
+        auto has_cluster = option.cluster_dim.x != 0u ||
+                           option.cluster_dim.y != 0u ||
+                           option.cluster_dim.z != 0u;
+        if (has_cluster) {
+            if (option.cluster_dim.x == 0u || option.cluster_dim.y == 0u ||
+                option.cluster_dim.z == 0u) {
+                LUISA_ERROR_WITH_LOCATION(
+                    "ShaderOption::cluster_dim ({}, {}, {}) is invalid: all components "
+                    "must be positive, or all zero to disable cluster launch.",
+                    option.cluster_dim.x, option.cluster_dim.y, option.cluster_dim.z);
+            }
+            if (cc < 90u) {
+                LUISA_ERROR_WITH_LOCATION(
+                    "ShaderOption::cluster_dim is CUDA-only and requires compute "
+                    "capability 9.0+ (this device reports sm_{}).", cc);
+            }
+            if (driver_version < 12000u) {
+                LUISA_ERROR_WITH_LOCATION(
+                    "ShaderOption::cluster_dim requires a CUDA driver >= 12.0 "
+                    "(driver is {}).", driver_version);
+            }
+        }
+        if (option.portable_cluster_size_mode > 2u) {
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption::portable_cluster_size_mode has invalid value {} "
+                "(expected 0, 1 = portable, or 2 = non-portable).",
+                static_cast<uint32_t>(option.portable_cluster_size_mode));
+        }
+        if (option.portable_cluster_size_mode != 0u) {
+            if (cc < 90u) {
+                LUISA_ERROR_WITH_LOCATION(
+                    "ShaderOption::portable_cluster_size_mode is CUDA-only and requires "
+                    "compute capability 9.0+ (this device reports sm_{}).", cc);
+            }
+            if (driver_version < 13050u) {
+                LUISA_ERROR_WITH_LOCATION(
+                    "ShaderOption::portable_cluster_size_mode is CUDA-only and requires "
+                    "a CUDA driver >= 13.5 (driver is {}).", driver_version);
+            }
+#if CUDA_VERSION < 13050
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption::portable_cluster_size_mode requires CUDA >= 13.5 headers "
+                "(toolkit is {}).", CUDA_VERSION);
+#endif
+        }
+        if (option.shared_memory_mode > 2u) {
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption::shared_memory_mode has invalid value {} "
+                "(expected 0, 1 = default/normal, or 2 = oversized/prefer-shared).",
+                static_cast<uint32_t>(option.shared_memory_mode));
+        }
+        if (option.shared_memory_mode != 0u) {
+            if (driver_version < 13050u) {
+                LUISA_ERROR_WITH_LOCATION(
+                    "ShaderOption::shared_memory_mode is CUDA-only and requires a "
+                    "CUDA driver >= 13.5 (driver is {}).", driver_version);
+            }
+#if CUDA_VERSION < 13050
+            LUISA_ERROR_WITH_LOCATION(
+                "ShaderOption::shared_memory_mode requires CUDA >= 13.5 headers "
+                "(toolkit is {}).", CUDA_VERSION);
+#endif
+            if (option.shared_memory_mode == 2u) {
+                LUISA_WARNING_WITH_LOCATION(
+                    "ShaderOption::shared_memory_mode = 2 requests oversized shared "
+                    "memory; the L1 cache is limited to 8 KiB in this mode.");
+            }
+        }
     }
     // Unique entry symbol for compute kernels so ncu/nsys/NVTX can identify
     // kernels inside one process (see cuda_kernel_entry.h).
@@ -1547,17 +1730,34 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
         ast_rq_payload_count = codegen.ray_query_payload_count();
         ast_rq_payload_rw_mask = codegen.ray_query_payload_rw_mask();
         LUISA_VERBOSE("Generated CUDA source in {} ms.", clk.toc());
+        // CUDA 13.5+ cyclic trig intrinsics (__sin2pif/__cos2pif/
+        // __sincos2pif) are only declared by the CUDA 13.5 NVRTC headers.
+        // Reject an older compiler with a named requirement instead of an
+        // undefined-identifier compile error.
+        if (auto feature = codegen.cuda135_feature();
+            !feature.empty() && _compiler->nvrtc_version() < 130500) {
+            auto name = kernel.name();
+            if (name.empty()) { name = "<unnamed>"; }
+            LUISA_ERROR_WITH_LOCATION(
+                "'{}' (kernel '{}') requires the CUDA 13.5+ device intrinsics "
+                "(__sin2pif/__cos2pif/__sincos2pif). The active NVRTC compiler "
+                "version is {}.",
+                feature, name, _compiler->nvrtc_version());
+        }
         // Cluster launch control, shared-memory mbarriers, proxy fences and
-        // cluster barriers expand to SM 90+ PTX. NVRTC happily emits PTX for an
-        // older target, and the driver then fails the module load with an
-        // opaque CUDA_ERROR_INVALID_PTX; name the requirement here instead.
+        // cluster barriers expand to SM 90+ PTX, and warpgroup register
+        // reallocation (setmaxnreg) is likewise an SM 90+ instruction. NVRTC
+        // happily emits PTX for an older target, and the driver then fails
+        // the module load with an opaque CUDA_ERROR_INVALID_PTX; name the
+        // requirement here instead.
         if (auto feature = codegen.cluster_feature();
             !feature.empty() && _handle.compute_capability() < 90u) {
             auto name = kernel.name();
             if (name.empty()) { name = "<unnamed>"; }
             LUISA_ERROR_WITH_LOCATION(
                 "'{}' (kernel '{}') lowers to SM 90+ PTX: cluster launch "
-                "control, shared-memory mbarriers and cluster barriers are "
+                "control, shared-memory mbarriers, cluster barriers and "
+                "warpgroup register reallocation (setmaxnreg) are "
                 "Hopper/Blackwell instructions. The device reports compute "
                 "capability {}.{}.",
                 feature, name,
@@ -2005,6 +2205,67 @@ string CUDADevice::query(luisa::string_view property) noexcept {
     if (property == "compute_capability") {
         return luisa::format("{}", _handle.compute_capability());
     }
+    if (property == cuda_capabilities_query_name) {
+        // Everything below is runtime-probed; the compile-time toolkit version
+        // enters only through `cuda_version`, which `derive_cuda_capabilities`
+        // min()s against the driver version.
+        CudaCapabilityProbeInputs inputs{};
+        inputs.compute_capability = _handle.compute_capability();
+        inputs.driver_version = static_cast<int32_t>(_handle.driver_version());
+        inputs.nvrtc_version = _compiler != nullptr ?
+                                   static_cast<int32_t>(_compiler->nvrtc_version()) :
+                                   int32_t{0};
+        inputs.cuda_version = static_cast<int32_t>(CUDA_VERSION);
+        auto driver_u = static_cast<uint32_t>(std::max(inputs.driver_version, 0));
+        with_handle([&] {
+            auto device = _handle.device();
+            int value = 0;
+#if CUDA_VERSION >= 13050
+            if (driver_u >= 13050u) {
+                if (cuDeviceGetAttribute(
+                        &value, CU_DEVICE_ATTRIBUTE_ATOMIC_REDUCTION_SUPPORTED,
+                        device) == CUDA_SUCCESS && value != 0) {
+                    inputs.atomic_reduction_supported = true;
+                }
+                value = 0;
+                if (cuDeviceGetAttribute(
+                        &value, CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT,
+                        device) == CUDA_SUCCESS && value > 0) {
+                    inputs.locality_domain_count = static_cast<uint32_t>(value);
+                }
+                value = 0;
+                if (cuDeviceGetAttribute(
+                        &value, CU_DEVICE_ATTRIBUTE_MAX_OVERSIZED_SHARED_MEMORY_PER_BLOCK,
+                        device) == CUDA_SUCCESS && value > 0) {
+                    inputs.max_oversized_shared_memory_per_block =
+                        static_cast<uint32_t>(value);
+                }
+                value = 0;
+                if (cuDeviceGetAttribute(
+                        &value, CU_DEVICE_ATTRIBUTE_D3D12_CIG_STREAMS_SUPPORTED,
+                        device) == CUDA_SUCCESS && value != 0) {
+                    inputs.cig_d3d12_supported = true;
+                }
+                value = 0;
+                if (cuDeviceGetAttribute(
+                        &value, CU_DEVICE_ATTRIBUTE_VULKAN_CIG_STREAMS_SUPPORTED,
+                        device) == CUDA_SUCCESS && value != 0) {
+                    inputs.cig_vulkan_supported = true;
+                }
+            }
+#endif
+#if CUDA_VERSION >= 12040
+            if (driver_u >= 12040u) {
+                CUdevResource resource{};
+                if (cuDeviceGetDevResource(device, &resource, CU_DEV_RESOURCE_TYPE_SM) == CUDA_SUCCESS &&
+                    resource.type == CU_DEV_RESOURCE_TYPE_SM) {
+                    inputs.green_context_available = true;
+                }
+            }
+#endif
+        });
+        return encode_cuda_capabilities(derive_cuda_capabilities(inputs));
+    }
     if (property == "multi_processor_count") {
         // Execution-unit count of the device this DeviceInterface is bound to
         // (CUDA: streaming multiprocessors). It is the ONE quantity that turns a
@@ -2160,6 +2421,13 @@ CUDADevice::Handle::Handle(size_t index) noexcept {
                compute_cap_major, compute_cap_minor,
                format_uuid(_uuid));
     _compute_capability = 10u * compute_cap_major + compute_cap_minor;
+    if (!is_known_cuda_arch(_compute_capability)) {
+        LUISA_WARNING_WITH_LOCATION(
+            "Unknown CUDA compute capability sm_{}; the cost model and "
+            "capability queries use the nearest architecture bucket ({}).",
+            _compute_capability,
+            cuda_arch_family_name(cuda_arch_family(_compute_capability)));
+    }
     LUISA_CHECK_CUDA(cuDevicePrimaryCtxRetain(&_context, _device));
 }
 

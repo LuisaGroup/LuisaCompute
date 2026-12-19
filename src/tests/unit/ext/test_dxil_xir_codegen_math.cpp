@@ -695,6 +695,97 @@ Kernel1D denorm_kernel = [](BufferFloat out, BufferFloat in) noexcept {
     out.write(dispatch_x(), in.read(dispatch_x()) * in.read(dispatch_x()));
 };
 
+// ---------------------------------------------------------------------------
+// 8 - fast-math POW lowering and the compact exact-remainder loop
+// ---------------------------------------------------------------------------
+// A chain of `POW`s amplifies the per-call strict/fast size difference over the
+// shared module framing: the strict IEEE-754 lowering is ~45 instructions while
+// fast math is `exp2(log2(x) * y)` plus the `y == 0` guard (5 instructions).
+constexpr auto k_pow_chain = uint32_t{16u};
+
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_pow_module() noexcept {
+    auto module = make_module(Type::of<float>());
+    auto *kernel = kernel_of(*module);
+    auto *input = kernel->create_resource_argument(Type::buffer(Type::of<float>()));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto *x = builder.call(Type::of<float>(), xir::ResourceReadOp::BUFFER_READ,
+                           {input, index});
+    // `power = pow(power, power)` keeps both operands data dependent on the
+    // previous step, so the strict scaffold cannot be hoisted or CSE'd across
+    // the chain by the optimizer.
+    xir::Value *power = x;
+    for (auto i = uint32_t{0u}; i < k_pow_chain; ++i) {
+        power = builder.call(Type::of<float>(), xir::ArithmeticOp::POW, {power, power});
+    }
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_argument(*module), index, power});
+    builder.return_void();
+    return module;
+}
+
+Kernel1D pow_kernel = [](BufferFloat out, BufferFloat in) noexcept {
+    out.write(dispatch_x(), 1.0f);
+    static_cast<void>(in);
+};
+
+// The same two-buffer ABI and dispatch prologue without any POW: subtracting its
+// disassembly size isolates the per-POW body from the shared module framing and
+// metadata, so the strict/fast size ratio is not diluted by fixed text.
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_copy_module() noexcept {
+    auto module = make_module(Type::of<float>());
+    auto *kernel = kernel_of(*module);
+    auto *input = kernel->create_resource_argument(Type::buffer(Type::of<float>()));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto *value = builder.call(Type::of<float>(), xir::ResourceReadOp::BUFFER_READ,
+                               {input, index});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_argument(*module), index, value});
+    builder.return_void();
+    return module;
+}
+
+// `fmod(x, x * x)`: the divisor is data dependent, so it cannot be folded to a
+// constant or simplified to zero at any optimization level.
+[[nodiscard]] luisa::unique_ptr<xir::Module> make_remainder_module(const Type *type) noexcept {
+    auto module = make_module(type);
+    auto *kernel = kernel_of(*module);
+    auto *input = kernel->create_resource_argument(Type::buffer(type));
+    auto *body = kernel->create_body_block();
+    xir::XIRBuilder builder;
+    auto *index = dispatch_index(*module, builder, body);
+    auto *lhs = builder.call(type, xir::ResourceReadOp::BUFFER_READ, {input, index});
+    auto *rhs = builder.call(type, xir::ArithmeticOp::BINARY_MUL, {lhs, lhs});
+    auto *remainder = builder.call(type, xir::ArithmeticOp::BINARY_MOD, {lhs, rhs});
+    builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                 {output_argument(*module), index, remainder});
+    builder.return_void();
+    return module;
+}
+
+Kernel1D remainder_scalar_kernel = [](BufferFloat out, BufferFloat in) noexcept {
+    out.write(dispatch_x(), 0.0f);
+    static_cast<void>(in);
+};
+
+Kernel1D remainder_vector_kernel = [](BufferFloat3 out, BufferFloat3 in) noexcept {
+    out.write(dispatch_x(), make_float3(0.0f));
+    static_cast<void>(in);
+};
+
+[[nodiscard]] size_t count_occurrences(luisa::string_view text,
+                                       luisa::string_view needle) noexcept {
+    auto count = size_t{0u};
+    for (auto at = text.find(needle); at != luisa::string_view::npos;
+         at = text.find(needle, at + needle.size())) {
+        ++count;
+    }
+    return count;
+}
+
 // The `fp32-denorm-mode` function attribute value carried by `text`, or an empty
 // view when the module does not spell the attribute out at all (DXIL's default
 // float32 denorm mode is `any`).
@@ -927,6 +1018,71 @@ int main(int argc, char *argv[]) {
                     << luisa::string{mode}.c_str() << "'";
             }
         }
+    };
+
+    "dxil_codegen_math_pow_fast_math_lowering"_test = [] {
+        for (auto level : {"0", "1", "2", "3"}) {
+            OptLevelGuard guard{level};
+            auto baseline = expect_compile_and_validate(
+                make_copy_module(), pow_kernel.function()->function(), 5u, false, {}, {});
+            auto strict = expect_compile_and_validate(
+                make_pow_module(), pow_kernel.function()->function(), 5u, false,
+                "dx.op.unary.f32(i32 23", "frem");
+            auto fast = expect_compile_and_validate(
+                make_pow_module(), pow_kernel.function()->function(), 5u, true,
+                "dx.op.unary.f32(i32 23", "frem");
+            auto fast_view = luisa::string_view{fast};
+            expect(fast_view.find("dx.op.unary.f32(i32 21") != luisa::string_view::npos)
+                << "O" << level << ": a fast-math POW must fold to `dx.op.unary(Exp)` (2^x)";
+            // The odd-integer half-integer test and the absolute-value handling of
+            // the strict lowering use Round_z (29), Round_ni (27) and FAbs (6).
+            expect(fast_view.find("dx.op.unary.f32(i32 29") == luisa::string_view::npos)
+                << "O" << level << ": fast-math POW must not emit the strict Round_z scaffold";
+            expect(fast_view.find("dx.op.unary.f32(i32 27") == luisa::string_view::npos)
+                << "O" << level << ": fast-math POW must not emit the strict Round_ni scaffold";
+            expect(fast_view.find("dx.op.unary.f32(i32 6,") == luisa::string_view::npos)
+                << "O" << level << ": fast-math POW must not emit the strict FAbs scaffold";
+            auto strict_view = luisa::string_view{strict};
+            expect(strict_view.find("dx.op.unary.f32(i32 29") != luisa::string_view::npos)
+                << "O" << level << ": the strict POW must keep its odd-integer scaffold";
+            auto fast_unary = count_occurrences(fast_view, "dx.op.unary.f32");
+            auto strict_unary = count_occurrences(strict_view, "dx.op.unary.f32");
+            expect(fast_unary * 2u < strict_unary)
+                << "O" << level << ": fast-math POW must emit far fewer SFU/rounding ops ("
+                << fast_unary << " vs " << strict_unary << ")";
+            auto strict_extra = strict.size() > baseline.size() ?
+                                    strict.size() - baseline.size() :
+                                    size_t{0u};
+            auto fast_extra = fast.size() > baseline.size() ?
+                                  fast.size() - baseline.size() :
+                                  size_t{0u};
+            expect(fast_extra * 2u < strict_extra)
+                << "O" << level << ": fast-math POW body must be at least 2x smaller than "
+                << "strict (" << fast_extra << " vs " << strict_extra << " bytes)";
+        }
+    };
+
+    "dxil_codegen_math_remainder_compact_loop"_test = [] {
+        auto check = [](const Type *type, Function ast_kernel, uint32_t lanes) noexcept {
+            for (auto level : {"0", "1", "2", "3"}) {
+                OptLevelGuard guard{level};
+                for (auto fast_math : {false, true}) {
+                    auto text = expect_compile_and_validate(
+                        make_remainder_module(type), ast_kernel, 5u, fast_math, {}, "frem");
+                    auto urem = count_occurrences(luisa::string_view{text}, "urem");
+                    expect(urem >= lanes)
+                        << "O" << level << (fast_math ? " fast: " : " strict: ")
+                        << "every fmod lane must still reduce with `urem`";
+                    expect(urem < lanes * 10u)
+                        << "O" << level << (fast_math ? " fast: " : " strict: ")
+                        << "a float fmod must be a compact chunk loop per lane, not a "
+                        << "32-step unroll (found " << urem << " `urem` for " << lanes
+                        << " lanes)";
+                }
+            }
+        };
+        check(Type::of<float>(), remainder_scalar_kernel.function()->function(), 1u);
+        check(Type::of<float3>(), remainder_vector_kernel.function()->function(), 3u);
     };
 
     "dxil_codegen_math_4x4_inverse_compiles"_test = [] {

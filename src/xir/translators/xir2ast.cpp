@@ -177,10 +177,14 @@ namespace detail {
         case ArithmeticOp::COPYSIGN: return CallOp::COPYSIGN;
         case ArithmeticOp::CROSS: return CallOp::CROSS;
         case ArithmeticOp::DOT: return CallOp::DOT;
-    case ArithmeticOp::DOT2ADD: return CallOp::DOT2ADD;
+        case ArithmeticOp::DOT2ADD: return CallOp::DOT2ADD;
         case ArithmeticOp::DOT4X8: return CallOp::DOT4X8;
         case ArithmeticOp::DOT4X8_U: return CallOp::DOT4X8_U;
         case ArithmeticOp::DOT4X8_SU: return CallOp::DOT4X8_SU;
+        // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics).
+        case ArithmeticOp::SIN_2PI: return CallOp::CUDA_SIN_2PI;
+        case ArithmeticOp::COS_2PI: return CallOp::CUDA_COS_2PI;
+        case ArithmeticOp::SINCOS_2PI: return CallOp::CUDA_SINCOS_2PI;
         case ArithmeticOp::LENGTH: return CallOp::LENGTH;
         case ArithmeticOp::LENGTH_SQUARED: return CallOp::LENGTH_SQUARED;
         case ArithmeticOp::NORMALIZE: return CallOp::NORMALIZE;
@@ -419,6 +423,9 @@ namespace detail {
         case ThreadGroupOp::GRAPH_NODE_SET_ENABLED: return CallOp::GRAPH_NODE_SET_ENABLED;
         case ThreadGroupOp::GRID_DEPENDENCY_SYNCHRONIZE: return CallOp::GRID_DEPENDENCY_SYNCHRONIZE;
         case ThreadGroupOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION: return CallOp::TRIGGER_PROGRAMMATIC_LAUNCH_COMPLETION;
+        // CUDA-only thread-group hardware hints (inline PTX on CUDA).
+        case ThreadGroupOp::PREFETCH_L2: return CallOp::CUDA_PREFETCH_L2;
+        case ThreadGroupOp::SET_MAX_NREG: return CallOp::CUDA_SET_MAX_NREG;
     }
     LUISA_ERROR_WITH_LOCATION("Unsupported thread-group operation {}.", xir::to_string(op));
 }

@@ -25,6 +25,13 @@ namespace detail {
 // "carried through to the CUDA AST backend and rejected by every other
 // backend/host path", so these ops must be reported as a capability boundary
 // rather than as a missing XIR feature.
+// Note: the CUDA 13.5 hardware operations (CUDA_SIN_2PI/COS_2PI/SINCOS_2PI,
+// CUDA_PREFETCH_L2, CUDA_SET_MAX_NREG) are deliberately *not* listed here:
+// unlike the graph control block they have dedicated XIR instructions
+// (ArithmeticOp::SIN_2PI/COS_2PI/SINCOS_2PI, ThreadGroupOp::PREFETCH_L2/
+// SET_MAX_NREG), so AST->XIR translates them and the per-backend dialect
+// support matrix is the capability boundary that rejects them as CUDA-only
+// outside the CUDA backend.
 [[nodiscard]] constexpr auto is_cuda_graph_control_call(CallOp op) noexcept {
     switch (op) {
         case CallOp::GRAPH_SET_CONDITIONAL:
@@ -833,6 +840,15 @@ private:
         case CallOp::DOT4X8: return alu_call(ArithmeticOp::DOT4X8);
         case CallOp::DOT4X8_U: return alu_call(ArithmeticOp::DOT4X8_U);
         case CallOp::DOT4X8_SU: return alu_call(ArithmeticOp::DOT4X8_SU);
+        // CUDA-only cyclic trig (CUDA 13.5+ __sin2pif/__cos2pif/__sincos2pif).
+        // These have dedicated XIR arithmetic instructions (pure, total,
+        // target-dependent numerics) so the XIR pipeline keeps them visible
+        // and the per-backend dialect support matrix rejects them as
+        // CUDA-only outside the CUDA backend. The AST shapes are already
+        // enforced by check_builtin_call_valid, so every call maps 1:1.
+        case CallOp::CUDA_SIN_2PI: return alu_call(ArithmeticOp::SIN_2PI);
+        case CallOp::CUDA_COS_2PI: return alu_call(ArithmeticOp::COS_2PI);
+        case CallOp::CUDA_SINCOS_2PI: return alu_call(ArithmeticOp::SINCOS_2PI);
             case CallOp::LENGTH: return alu_call(ArithmeticOp::LENGTH);
             case CallOp::LENGTH_SQUARED: return alu_call(ArithmeticOp::LENGTH_SQUARED);
             case CallOp::NORMALIZE: return alu_call(ArithmeticOp::NORMALIZE);
@@ -1203,6 +1219,12 @@ private:
             case CallOp::SYNCHRONIZE_BLOCK: return cta_call(ThreadGroupOp::SYNCHRONIZE_BLOCK);
             case CallOp::SPLIT_BARRIER_ARRIVE: return cta_call(ThreadGroupOp::SPLIT_BARRIER_ARRIVE);
             case CallOp::SPLIT_BARRIER_WAIT: return cta_call(ThreadGroupOp::SPLIT_BARRIER_WAIT);
+            // CUDA-only thread-group operations (inline PTX in the CUDA AST
+            // backend). They have dedicated XIR ThreadGroupOps so the XIR
+            // dialect support matrix rejects them outside CUDA; see the
+            // CUDA-only capability boundary note above.
+            case CallOp::CUDA_PREFETCH_L2: return cta_call(ThreadGroupOp::PREFETCH_L2);
+            case CallOp::CUDA_SET_MAX_NREG: return cta_call(ThreadGroupOp::SET_MAX_NREG);
             case CallOp::WARP_IS_FIRST_ACTIVE_LANE: return cta_call(ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE);
             case CallOp::WARP_FIRST_ACTIVE_LANE: return cta_call(ThreadGroupOp::WARP_FIRST_ACTIVE_LANE);
             case CallOp::WARP_ACTIVE_ALL_EQUAL: return cta_call(ThreadGroupOp::WARP_ACTIVE_ALL_EQUAL);

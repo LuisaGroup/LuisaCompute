@@ -206,6 +206,17 @@ namespace luisa::compute::simd::detail {
                         _builder, value, participants)
                         .values;
                 }));
+        // CUDA-only thread-group hardware hints: fail closed with a named
+        // rejection instead of treating them as warp collectives.
+        case xir::ThreadGroupOp::PREFETCH_L2:
+        case xir::ThreadGroupOp::SET_MAX_NREG: {
+            std::string message = "Thread-group operation '";
+            auto name = xir::to_string(op);
+            message.append(name.data(), name.size());
+            message += "' is CUDA-only and is not supported by the SIMD backend";
+            _fail(std::move(message));
+            return nullptr;
+        }
         default:
             _fail("Phase-2 LLVM packet codegen encountered a non-warp thread-group operation");
             return nullptr;

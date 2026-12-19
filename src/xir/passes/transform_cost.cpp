@@ -67,6 +67,9 @@ constexpr uint32_t kScalarMemoryCost = 4u;
         case ArithmeticOp::ATANH:
         case ArithmeticOp::ERF:
         case ArithmeticOp::ERFC:
+        case ArithmeticOp::SIN_2PI:
+        case ArithmeticOp::COS_2PI:
+        case ArithmeticOp::SINCOS_2PI:
         case ArithmeticOp::EXPM1:
             return 4u;
 

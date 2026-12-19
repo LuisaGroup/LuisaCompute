@@ -7,9 +7,11 @@
 
 #include <luisa/core/stl/format.h>
 #include <luisa/xir/argument.h>
+#include <luisa/xir/constant.h>
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/arithmetic.h>
 #include <luisa/xir/instructions/call.h>
+#include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/instructions/ray_query.h>
 #include <luisa/xir/instructions/resource.h>
@@ -821,9 +823,10 @@ void DxilCodegenContext::declare_allocas() noexcept {
         }
     }
     // The LOCAL allocas of *this* function, zero-initialized at the end of the
-    // prologue. `_allocas` accumulates across functions (it is keyed by XIR
-    // value identity), so the prologue keeps its own per-function list.
-    luisa::vector<DxilAddress> local_allocas;
+    // prologue when statically indexed. `_allocas` accumulates across functions
+    // (it is keyed by XIR value identity), so the prologue keeps its own
+    // per-function list.
+    luisa::vector<std::pair<const xir::Instruction *, DxilAddress>> local_allocas;
     for (auto *block : _emission_order) {
         for (auto *instruction : block->instructions()) {
             if (instruction->derived_instruction_tag() !=
@@ -911,7 +914,7 @@ auto *alloca = static_cast<const xir::AllocaInst *>(instruction);
             _values.emplace(instruction, pointer);
             _addresses.emplace(instruction, address);
             _allocas.emplace(instruction, address);
-            local_allocas.emplace_back(address);
+            local_allocas.emplace_back(instruction, address);
         }
         // Predeclare entry-block scratch allocas for large (>64-element) dynamic
         // aggregate EXTRACT instructions so emit_aggregate_op never has to append
@@ -1089,14 +1092,45 @@ _extract_scratch_allocas.emplace(instruction, address);
     if (is_kernel) {
         _builder.set_build_point(_body_block);
     }
-    // Zero-initialize every LOCAL alloca word so partially-written aggregates
-    // (e.g. float3 padding slots) and conditionally-initialized DSL locals
-    // never promote to LLVM `undef` and trigger DXIL uninitialized-read or
-    // undefined-UAV-store validation failures. Overwritten words are removed
-    // by SROA/DSE at O1+.
+    // Zero-initialize statically-indexed LOCAL alloca words so partially-written
+    // aggregates (e.g. float3 padding slots) and conditionally-initialized DSL
+    // locals never promote to LLVM `undef` and trigger DXIL uninitialized-read
+    // or undefined-UAV-store validation failures. Overwritten words on
+    // statically-indexed allocas are removed by SROA/DSE at O1+.
+    // Dynamically-indexed LOCAL arrays cannot be promoted by SROA/DSE, so
+    // emitting O(words) scalar zero stores in the prologue would survive into
+    // final DXIL and stall every thread invocation; like SPIR-V/CUDA, `Local<T>`
+    // arrays are uninitialized on declaration.
     if (!local_allocas.empty()) {
+        luisa::unordered_set<const xir::Value *> dynamically_indexed_allocas;
+        for (auto *block : _emission_order) {
+            for (auto *instruction : block->instructions()) {
+                if (instruction->derived_instruction_tag() !=
+                    xir::DerivedInstructionTag::GEP) {
+                    continue;
+                }
+                auto *gep = static_cast<const xir::GEPInst *>(instruction);
+                auto has_dynamic_index = false;
+                for (auto i = size_t{0u}; i < gep->index_count(); ++i) {
+                    auto *idx = gep->index(i);
+                    if (idx != nullptr && !idx->isa<xir::Constant>()) {
+                        has_dynamic_index = true;
+                        break;
+                    }
+                }
+                if (!has_dynamic_index) { continue; }
+                const xir::Value *root = gep->base();
+                while (root != nullptr && root->isa<xir::GEPInst>()) {
+                    root = static_cast<const xir::GEPInst *>(root)->base();
+                }
+                if (root != nullptr) {
+                    dynamically_indexed_allocas.emplace(root);
+                }
+            }
+        }
         auto zero = _builder.make_int_constant(32u, 0u);
-        for (auto &&addr : local_allocas) {
+        for (auto &&[inst, addr] : local_allocas) {
+            if (dynamically_indexed_allocas.contains(inst)) { continue; }
             for (uint32_t w = 0u; w < addr.object_words; ++w) {
                 emit_store_word(addr, w * 4u, zero);
             }

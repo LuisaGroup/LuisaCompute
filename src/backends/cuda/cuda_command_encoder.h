@@ -10,6 +10,11 @@
 #include <luisa/core/blob.h>
 #include "cuda_stream.h"
 
+namespace luisa::compute {
+class CUDAStreamMemOpCommand;
+class CUDAMemcpyWithAttrsCommand;
+}// namespace luisa::compute
+
 namespace luisa::compute::cuda {
 
 class CUDADevice;
@@ -103,6 +108,10 @@ private:
                                      const DStorageReadCommand::Request &request,
                                      uint64_t cancellation_tag = 0u) noexcept;
     void _flush_dstorage_copies() noexcept;
+    /// Plan 1B (#7): CUDA-only batched stream memory ops.
+    void encode_cuda_stream_mem_op(CUDAStreamMemOpCommand *command) noexcept;
+    /// Plan 1B (#8): CUDA-only attributed async memcpy.
+    void encode_cuda_memcpy_with_attrs(CUDAMemcpyWithAttrsCommand *command) noexcept;
 
 public:
     explicit CUDACommandEncoder(CUDAStream *stream) noexcept

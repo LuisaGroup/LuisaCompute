@@ -55,6 +55,9 @@ public:
         MEM_ALLOC_NODE,
         /// G5 (SA-6): a graph memory free node (cuGraphAddMemFreeNode).
         MEM_FREE_NODE,
+        /// CUDA 13.5: a node added from opaque CUgraphNodeParams whose type
+        /// has no dedicated GraphNodeKind (e.g. empty, batch mem-op, ext-sem).
+        GENERIC,
     };
 
     /// One primary node of a graph, in creation order. Later phases (SA-2
@@ -70,6 +73,14 @@ public:
         /// Once set it can never be cleared (CUDA requirement), which is why
         /// `mark_node_device_updatable` also latches `has_device_updatable`.
         bool device_updatable{false};
+    };
+
+    /// State owned by one active recapture started with `begin_recapture`. The
+    /// pointer is handed to the driver as the recapture callback's `userData`,
+    /// so it must stay alive until `end_capture` removes the map entry.
+    struct RecaptureState {
+        CudaGraphExt::RecaptureCallback callback{nullptr};
+        void *user_data{nullptr};
     };
 
 private:
@@ -186,6 +197,7 @@ private:
     mutable spin_mutex _mutex;
     luisa::unordered_map<uint64_t, GraphData> _graph_data;
     luisa::unordered_map<uint64_t, ExecData> _exec_data;// exec_handle -> executable data
+    luisa::unordered_map<uint64_t, luisa::unique_ptr<RecaptureState>> _recapture_states;// stream_handle -> active recapture
 
     [[nodiscard]] CUgraphNode _get_node(GraphExecHandle exec, size_t node_index) const noexcept;
 
@@ -298,6 +310,21 @@ public:
                                      uint64_t *device_address) noexcept override;
     bool get_mem_alloc_node_address(GraphExecHandle exec, size_t node_index,
                                     uint64_t *device_address) noexcept override;
+
+    // -- CUDA 13.5 additions --
+    bool launch_host_func(uint64_t stream_handle, HostNodeCallback callback,
+                          void *user_data, HostFuncSyncMode sync_mode) noexcept override;
+    size_t node_params_size() const noexcept override;
+    bool get_node_params(GraphHandle graph, size_t node_index,
+                         void *out_params, size_t params_bytes) noexcept override;
+    bool set_node_params(GraphHandle graph, size_t node_index,
+                         const void *params, size_t params_bytes) noexcept override;
+    bool add_node_from_params(GraphHandle graph, const void *params, size_t params_bytes,
+                              luisa::span<const size_t> dependencies,
+                              size_t *node_index) noexcept override;
+    bool begin_recapture(GraphHandle graph, uint64_t stream_handle,
+                         RecaptureCallback callback, void *user_data) noexcept override;
+    bool end_capture(uint64_t stream_handle, GraphHandle *out_graph) noexcept override;
 };
 
 }// namespace luisa::compute::cuda

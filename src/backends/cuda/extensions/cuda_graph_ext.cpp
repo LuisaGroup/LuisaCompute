@@ -1378,6 +1378,13 @@ CudaGraphExt::Capabilities CudaGraphExtImpl::capabilities() const noexcept {
     caps.graph_memory = runtime_version >= 11040u;
     caps.node_priority = runtime_version >= 12080u;
     caps.switch_conditional = runtime_version >= 12080u;
+    // CUDA 13.5 driver additions: recapture-to-graph, unified node-parameter
+    // APIs (cuGraphNodeGetParams / cuGraphNodeSetParams_v2 / cuGraphAddNode_v3)
+    // and host-task sync mode (cuLaunchHostFunc_v2). Each needs both 13.5
+    // headers and a 13.5 driver, which the min() already encodes.
+    caps.recapture = runtime_version >= 13050u;
+    caps.node_params = runtime_version >= 13050u;
+    caps.host_func_sync_mode = runtime_version >= 13050u;
     return caps;
 }
 
@@ -3039,4 +3046,394 @@ bool CudaGraphExtImpl::get_mem_alloc_node_address(GraphExecHandle exec, size_t n
     return get_graph_mem_alloc_address(graph_handle, node_index, device_address);
 }
 
-}// namespace luisa::compute::cuda
+  // -----------------------------------------------------------------------
+  // CUDA 13.5 driver additions
+  // -----------------------------------------------------------------------
+
+  namespace {
+
+#if CUDA_VERSION >= 13050
+  /// Trampoline from the driver's CUgraphRecaptureCallback to the extension's
+  /// RecaptureCallback, which speaks plain uint32/uint64 handles and opaque
+  /// parameter pointers so the public header stays free of CUDA types.
+  CUresult CUDA_CB cuda_graph_recapture_trampoline(
+      void *data, CUgraphNode node,
+      const CUgraphNodeParams *original_params,
+      const CUgraphNodeParams *recapture_params,
+      CUgraphRecaptureStatus status) noexcept {
+      auto *state = static_cast<CudaGraphExtImpl::RecaptureState *>(data);
+      if (state == nullptr || state->callback == nullptr) { return CUDA_SUCCESS; }
+      auto result = state->callback(
+          state->user_data,
+          reinterpret_cast<uint64_t>(node),
+          original_params,
+          recapture_params,
+          static_cast<uint32_t>(status));
+      return static_cast<CUresult>(static_cast<int>(result));
+  }
+#endif
+
+  [[nodiscard]] uint32_t cuda_graph_runtime_version(const CUDADevice *device) noexcept {
+      return std::min(static_cast<uint32_t>(CUDA_VERSION),
+                      device->handle().driver_version());
+  }
+
+  [[nodiscard]] CudaGraphExtImpl::GraphNodeKind
+  graph_node_kind_from_cuda_type(CUgraphNodeType type) noexcept {
+      using Kind = CudaGraphExtImpl::GraphNodeKind;
+      switch (type) {
+          case CU_GRAPH_NODE_TYPE_KERNEL: return Kind::KERNEL;
+          case CU_GRAPH_NODE_TYPE_MEMCPY: return Kind::MEMCPY;
+          case CU_GRAPH_NODE_TYPE_MEMSET: return Kind::MEMSET;
+          case CU_GRAPH_NODE_TYPE_HOST: return Kind::HOST;
+          case CU_GRAPH_NODE_TYPE_GRAPH: return Kind::CHILD_GRAPH;
+          case CU_GRAPH_NODE_TYPE_WAIT_EVENT: return Kind::EVENT_WAIT;
+          case CU_GRAPH_NODE_TYPE_EVENT_RECORD: return Kind::EVENT_RECORD;
+          case CU_GRAPH_NODE_TYPE_MEM_ALLOC: return Kind::MEM_ALLOC_NODE;
+          case CU_GRAPH_NODE_TYPE_MEM_FREE: return Kind::MEM_FREE_NODE;
+          case CU_GRAPH_NODE_TYPE_CONDITIONAL: return Kind::CONDITIONAL;
+          default: return Kind::GENERIC;
+      }
+  }
+
+  }// namespace
+
+  bool CudaGraphExtImpl::launch_host_func(uint64_t stream_handle,
+                                          HostNodeCallback callback,
+                                          void *user_data,
+                                          HostFuncSyncMode sync_mode) noexcept {
+      if (stream_handle == 0u || callback == nullptr) {
+          LUISA_WARNING_WITH_LOCATION(
+              "CudaGraphExt: launch_host_func needs a valid stream and a non-null "
+              "callback; no host function was enqueued.");
+          return false;
+      }
+      if (sync_mode != HostFuncSyncMode::BLOCKING &&
+          sync_mode != HostFuncSyncMode::SPINWAIT) {
+          LUISA_WARNING_WITH_LOCATION(
+              "CudaGraphExt: launch_host_func was given the unknown sync mode {}; "
+              "no host function was enqueued.",
+              static_cast<uint32_t>(sync_mode));
+          return false;
+      }
+      return _device->with_handle([&] {
+          auto stream = cuda_graph_ext_detail::to_cu_stream(stream_handle);
+#if CUDA_VERSION >= 13050
+          if (cuda_graph_runtime_version(_device) >= 13050u) {
+              auto mode = sync_mode == HostFuncSyncMode::SPINWAIT ?
+                              CU_HOST_TASK_SPINWAIT :
+                              CU_HOST_TASK_BLOCKING;
+              auto v2_error = cuLaunchHostFunc_v2(
+                  stream, reinterpret_cast<CUhostFn>(callback), user_data,
+                  static_cast<unsigned int>(mode));
+              if (v2_error == CUDA_SUCCESS) { return true; }
+              if (sync_mode == HostFuncSyncMode::SPINWAIT) {
+                  const char *err_name = nullptr;
+                  cuGetErrorName(v2_error, &err_name);
+                  LUISA_WARNING_WITH_LOCATION(
+                      "CudaGraphExt: cuLaunchHostFunc_v2(SPINWAIT) failed: {}",
+                      err_name ? err_name : "unknown");
+                  return false;
+              }
+          } else if (sync_mode == HostFuncSyncMode::SPINWAIT) {
+              LUISA_WARNING_WITH_LOCATION(
+                  "CudaGraphExt: HostFuncSyncMode::SPINWAIT requires CUDA 13.5 "
+                  "headers plus driver >= 13.5; no host function was enqueued.");
+              return false;
+          }
+#else
+          if (sync_mode == HostFuncSyncMode::SPINWAIT) {
+              LUISA_WARNING_WITH_LOCATION(
+                  "CudaGraphExt: HostFuncSyncMode::SPINWAIT requires CUDA >= 13.5 "
+                  "headers (toolkit is {}); no host function was enqueued.",
+                  CUDA_VERSION);
+              return false;
+          }
+#endif
+          // Classic blocking host function (also the fallback for BLOCKING when
+          // cuLaunchHostFunc_v2 is unavailable).
+          if (auto err = cuLaunchHostFunc(
+                  stream, reinterpret_cast<CUhostFn>(callback), user_data);
+              err != CUDA_SUCCESS) {
+              const char *err_name = nullptr;
+              cuGetErrorName(err, &err_name);
+              LUISA_WARNING_WITH_LOCATION(
+                  "CudaGraphExt: cuLaunchHostFunc failed: {}",
+                  err_name ? err_name : "unknown");
+              return false;
+          }
+          return true;
+      });
+  }
+
+  size_t CudaGraphExtImpl::node_params_size() const noexcept {
+#if CUDA_VERSION >= 13050
+      return sizeof(CUgraphNodeParams);
+#else
+      return 0u;
+#endif
+  }
+
+  bool CudaGraphExtImpl::get_node_params(GraphHandle graph, size_t node_index,
+                                         void *out_params, size_t params_bytes) noexcept {
+#if CUDA_VERSION >= 13050
+      if (cuda_graph_runtime_version(_device) < 13050u) {
+          LUISA_WARNING_WITH_LOCATION(
+              "CudaGraphExt: get_node_params requires CUDA 13.5 headers plus "
+              "driver >= 13.5; no parameters were read.");
+          return false;
+      }
+      if (graph == invalid_handle || out_params == nullptr ||
+          params_bytes != sizeof(CUgraphNodeParams)) {
+          LUISA_WARNING_WITH_LOCATION(
+              "CudaGraphExt: get_node_params needs a valid graph, a non-null output "
+              "buffer and exactly {} bytes; no parameters were read.",
+              sizeof(CUgraphNodeParams));
+          return false;
+      }
+      return _device->with_handle([&] {
+          std::scoped_lock lock{_mutex};
+          auto graph_it = _graph_data.find(graph);
+          if (graph_it == _graph_data.end() ||
+              node_index >= graph_it->second.nodes.size()) {
+              LUISA_WARNING_WITH_LOCATION(
+                  "CudaGraphExt: get_node_params node index {} is out of range.",
+                  node_index);
+              return false;
+          }
+          auto *params = static_cast<CUgraphNodeParams *>(out_params);
+          std::memset(params, 0, sizeof(*params));
+          if (auto err = cuGraphNodeGetParams(
+                  graph_it->second.nodes[node_index].node, params);
+              err != CUDA_SUCCESS) {
+              cuda_graph_ext_detail::cuda_graph_dag_fail("cuGraphNodeGetParams", err);
+              return false;
+          }
+          return true;
+      });
+#else
+      static_cast<void>(graph);
+      static_cast<void>(node_index);
+      static_cast<void>(out_params);
+      static_cast<void>(params_bytes);
+      LUISA_WARNING_WITH_LOCATION(
+          "CudaGraphExt: get_node_params requires CUDA >= 13.5 headers "
+          "(toolkit is {}); no parameters were read.", CUDA_VERSION);
+      return false;
+#endif
+  }
+
+  bool CudaGraphExtImpl::set_node_params(GraphHandle graph, size_t node_index,
+                                         const void *params, size_t params_bytes) noexcept {
+#if CUDA_VERSION >= 13050
+      if (cuda_graph_runtime_version(_device) < 13050u) {
+          LUISA_WARNING_WITH_LOCATION(
+              "CudaGraphExt: set_node_params requires CUDA 13.5 headers plus "
+              "driver >= 13.5; the parameters were not updated.");
+          return false;
+      }
+      if (graph == invalid_handle || params == nullptr ||
+          params_bytes != sizeof(CUgraphNodeParams)) {
+          LUISA_WARNING_WITH_LOCATION(
+              "CudaGraphExt: set_node_params needs a valid graph, a non-null input "
+              "buffer and exactly {} bytes; the parameters were not updated.",
+              sizeof(CUgraphNodeParams));
+          return false;
+      }
+      return _device->with_handle([&] {
+          std::scoped_lock lock{_mutex};
+          auto graph_it = _graph_data.find(graph);
+          if (graph_it == _graph_data.end() ||
+              node_index >= graph_it->second.nodes.size()) {
+              LUISA_WARNING_WITH_LOCATION(
+                  "CudaGraphExt: set_node_params node index {} is out of range.",
+                  node_index);
+              return false;
+          }
+          CUgraphNodeParams local{};
+          std::memcpy(&local, params, sizeof(local));
+          if (local.type == CU_GRAPH_NODE_TYPE_MEM_ALLOC ||
+              local.type == CU_GRAPH_NODE_TYPE_MEM_FREE) {
+              LUISA_WARNING_WITH_LOCATION(
+                  "CudaGraphExt: set_node_params cannot modify mem-alloc/mem-free "
+                  "nodes; the parameters were not updated.");
+              return false;
+          }
+          if (auto err = cuGraphNodeSetParams_v2(
+                  graph_it->second.nodes[node_index].node, &local);
+              err != CUDA_SUCCESS) {
+              cuda_graph_ext_detail::cuda_graph_dag_fail("cuGraphNodeSetParams_v2", err);
+              return false;
+          }
+          return true;
+      });
+#else
+      static_cast<void>(graph);
+      static_cast<void>(node_index);
+      static_cast<void>(params);
+      static_cast<void>(params_bytes);
+      LUISA_WARNING_WITH_LOCATION(
+          "CudaGraphExt: set_node_params requires CUDA >= 13.5 headers "
+          "(toolkit is {}); the parameters were not updated.", CUDA_VERSION);
+      return false;
+#endif
+  }
+
+  bool CudaGraphExtImpl::add_node_from_params(GraphHandle graph, const void *params,
+                                              size_t params_bytes,
+                                              luisa::span<const size_t> dependencies,
+                                              size_t *node_index) noexcept {
+#if CUDA_VERSION >= 13050
+      if (cuda_graph_runtime_version(_device) < 13050u) {
+          LUISA_WARNING_WITH_LOCATION(
+              "CudaGraphExt: add_node_from_params requires CUDA 13.5 headers plus "
+              "driver >= 13.5; no node was added.");
+          return false;
+      }
+      if (graph == invalid_handle || params == nullptr ||
+          params_bytes != sizeof(CUgraphNodeParams)) {
+          LUISA_WARNING_WITH_LOCATION(
+              "CudaGraphExt: add_node_from_params needs a valid graph, non-null "
+              "parameters and exactly {} bytes; no node was added.",
+              sizeof(CUgraphNodeParams));
+          return false;
+      }
+      return _device->with_handle([&] {
+          std::scoped_lock lock{_mutex};
+          auto graph_it = _graph_data.find(graph);
+          if (graph_it == _graph_data.end()) {
+              LUISA_WARNING_WITH_LOCATION(
+                  "CudaGraphExt: add_node_from_params on an unknown graph; "
+                  "no node was added.");
+              return false;
+          }
+          CUgraphNodeParams node_params{};
+          std::memcpy(&node_params, params, sizeof(node_params));
+          if (node_params.type == CU_GRAPH_NODE_TYPE_MEM_ALLOC ||
+              node_params.type == CU_GRAPH_NODE_TYPE_MEM_FREE ||
+              node_params.type == CU_GRAPH_NODE_TYPE_CONDITIONAL) {
+              LUISA_WARNING_WITH_LOCATION(
+                  "CudaGraphExt: add_node_from_params refuses node type {} "
+                  "because it requires dedicated extension bookkeeping; use the "
+                  "dedicated add_* API instead.",
+                  static_cast<int>(node_params.type));
+              return false;
+          }
+          luisa::vector<CUgraphNode> dep_nodes;
+          dep_nodes.reserve(dependencies.size());
+          for (auto dep : dependencies) {
+              if (dep >= graph_it->second.nodes.size()) {
+                  LUISA_WARNING_WITH_LOCATION(
+                      "CudaGraphExt: add_node_from_params dependency index {} is "
+                      "out of range of {} nodes; no node was added.",
+                      dep, graph_it->second.nodes.size());
+                  return false;
+              }
+              dep_nodes.push_back(graph_it->second.nodes[dep].node);
+          }
+          CUgraphNode node = nullptr;
+          if (auto err = cuGraphAddNode_v3(
+                  &node, reinterpret_cast<CUgraph>(graph),
+                  dep_nodes.data(), nullptr, dep_nodes.size(), &node_params);
+              err != CUDA_SUCCESS) {
+              cuda_graph_ext_detail::cuda_graph_dag_fail("cuGraphAddNode_v3", err);
+              return false;
+          }
+          auto index = graph_it->second.nodes.size();
+          graph_it->second.nodes.push_back(GraphNodeRecord{
+              .node = node,
+              .kind = graph_node_kind_from_cuda_type(node_params.type)});
+          if (node_index != nullptr) { *node_index = index; }
+          return true;
+      });
+#else
+      static_cast<void>(graph);
+      static_cast<void>(params);
+      static_cast<void>(params_bytes);
+      static_cast<void>(dependencies);
+      static_cast<void>(node_index);
+      LUISA_WARNING_WITH_LOCATION(
+          "CudaGraphExt: add_node_from_params requires CUDA >= 13.5 headers "
+          "(toolkit is {}); no node was added.", CUDA_VERSION);
+      return false;
+#endif
+  }
+
+  bool CudaGraphExtImpl::begin_recapture(GraphHandle graph, uint64_t stream_handle,
+                                         RecaptureCallback callback, void *user_data) noexcept {
+#if CUDA_VERSION >= 13050
+      if (cuda_graph_runtime_version(_device) < 13050u) {
+          LUISA_WARNING_WITH_LOCATION(
+              "CudaGraphExt: begin_recapture requires CUDA 13.5 headers plus "
+              "driver >= 13.5; recapture was not started.");
+          return false;
+      }
+      if (graph == invalid_handle || stream_handle == 0u) {
+          LUISA_WARNING_WITH_LOCATION(
+              "CudaGraphExt: begin_recapture needs a valid graph and stream; "
+              "recapture was not started.");
+          return false;
+      }
+      return _device->with_handle([&] {
+          std::scoped_lock lock{_mutex};
+          if (_graph_data.find(graph) == _graph_data.end()) {
+              LUISA_WARNING_WITH_LOCATION(
+                  "CudaGraphExt: begin_recapture on an unknown graph handle; "
+                  "recapture was not started.");
+              return false;
+          }
+          auto state = luisa::make_unique<RecaptureState>();
+          state->callback = callback;
+          state->user_data = user_data;
+          auto *state_ptr = state.get();
+          auto stream = cuda_graph_ext_detail::to_cu_stream(stream_handle);
+          auto err = cuStreamBeginRecaptureToGraph(
+              stream, CU_STREAM_CAPTURE_MODE_GLOBAL,
+              reinterpret_cast<CUgraph>(graph),
+              callback == nullptr ? nullptr : cuda_graph_recapture_trampoline,
+              callback == nullptr ? nullptr : static_cast<void *>(state_ptr));
+          if (err != CUDA_SUCCESS) {
+              cuda_graph_ext_detail::cuda_graph_dag_fail("cuStreamBeginRecaptureToGraph", err);
+              return false;
+          }
+          // Remember the callback state until end_capture()/the caller ends the
+          // recapture, then keep it alive for the driver callback's lifetime.
+          _recapture_states[stream_handle] = std::move(state);
+          return true;
+      });
+#else
+      static_cast<void>(graph);
+      static_cast<void>(stream_handle);
+      static_cast<void>(callback);
+      static_cast<void>(user_data);
+      LUISA_WARNING_WITH_LOCATION(
+          "CudaGraphExt: begin_recapture requires CUDA >= 13.5 headers "
+          "(toolkit is {}); recapture was not started.", CUDA_VERSION);
+      return false;
+#endif
+  }
+
+  bool CudaGraphExtImpl::end_capture(uint64_t stream_handle, GraphHandle *out_graph) noexcept {
+      if (stream_handle == 0u) {
+          LUISA_WARNING_WITH_LOCATION(
+              "CudaGraphExt: end_capture needs a valid stream; no capture was ended.");
+          return false;
+      }
+      return _device->with_handle([&] {
+          std::scoped_lock lock{_mutex};
+          CUgraph graph = nullptr;
+          auto err = cuStreamEndCapture(
+              cuda_graph_ext_detail::to_cu_stream(stream_handle), &graph);
+          _recapture_states.erase(stream_handle);
+          if (err != CUDA_SUCCESS) {
+              cuda_graph_ext_detail::cuda_graph_dag_fail("cuStreamEndCapture", err);
+              return false;
+          }
+          if (out_graph != nullptr) {
+              *out_graph = reinterpret_cast<GraphHandle>(graph);
+          }
+          return true;
+      });
+  }
+
+  }// namespace luisa::compute::cuda

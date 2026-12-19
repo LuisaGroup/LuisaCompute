@@ -762,6 +762,76 @@ void reg_vulkan_priority_instruction_validation() {
     };
 }
 
+void reg_cuda_hardware_ops_round_trip() {
+    "xir_interchange_cuda_hardware_ops_round_trip"_test = [] {
+        Module module;
+        auto *kernel = module.create_kernel();
+        kernel->set_block_size(luisa::make_uint3(32u, 1u, 1u));
+        auto *x = kernel->create_value_argument(Type::of<float>());
+        auto *addr = kernel->create_value_argument(Type::of<uint64_t>());
+        uint32_t count = 64u;
+        bool increase = true;
+        auto *count_value = module.create_constant(Type::of<uint32_t>(), &count);
+        auto *increase_value = module.create_constant(Type::of<bool>(), &increase);
+        auto *body = kernel->create_body_block();
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        builder.call(Type::of<float>(), ArithmeticOp::SIN_2PI, {x});
+        builder.call(Type::of<float2>(), ArithmeticOp::SINCOS_2PI, {x});
+        builder.call(Type::of<float>(), ArithmeticOp::COS_2PI, {x});
+        builder.call(nullptr, ThreadGroupOp::PREFETCH_L2, {addr});
+        builder.call(nullptr, ThreadGroupOp::SET_MAX_NREG, {count_value, increase_value});
+        builder.return_void();
+        expect(xir_verify_module(&module).succeeded());
+        auto encoded = xir_to_interchange_text(&module);
+        expect(encoded.succeeded());
+        if (!encoded.succeeded()) { return; }
+        expect(encoded.text.find("arithmetic \"float\" sin_2pi") != luisa::string::npos);
+        expect(encoded.text.find("sincos_2pi") != luisa::string::npos);
+        expect(encoded.text.find("arithmetic \"float\" cos_2pi") != luisa::string::npos);
+        expect(encoded.text.find("thread_group \"void\" prefetch_l2") != luisa::string::npos);
+        expect(encoded.text.find("thread_group \"void\" set_max_nreg") != luisa::string::npos);
+        auto decoded = xir_from_interchange_text(encoded.text);
+        expect(decoded.succeeded());
+        if (!decoded.succeeded()) { return; }
+        expect(xir_verify_module(decoded.module.get()).succeeded());
+        auto sin_count = 0u, cos_count = 0u, sincos_count = 0u;
+        auto prefetch_count = 0u, setmaxnreg_count = 0u;
+        for (auto *function : decoded.module->function_list()) {
+            for (auto *block : function->basic_blocks()) {
+                for (auto *instruction : block->instructions()) {
+                    if (instruction->isa<ArithmeticInst>()) {
+                        auto op = static_cast<ArithmeticInst *>(instruction)->op();
+                        sin_count += op == ArithmeticOp::SIN_2PI;
+                        cos_count += op == ArithmeticOp::COS_2PI;
+                        sincos_count += op == ArithmeticOp::SINCOS_2PI;
+                    } else if (instruction->isa<ThreadGroupInst>()) {
+                        auto op = static_cast<ThreadGroupInst *>(instruction)->op();
+                        prefetch_count += op == ThreadGroupOp::PREFETCH_L2;
+                        setmaxnreg_count += op == ThreadGroupOp::SET_MAX_NREG;
+                    }
+                }
+            }
+        }
+        expect(sin_count == 1u);
+        expect(cos_count == 1u);
+        expect(sincos_count == 1u);
+        expect(prefetch_count == 1u);
+        expect(setmaxnreg_count == 1u);
+        auto canonical_again = xir_to_interchange_text(decoded.module.get());
+        expect(canonical_again.succeeded());
+        expect(canonical_again.text == encoded.text);
+        auto bitcode = xir_to_bitcode(&module);
+        expect(bitcode.succeeded());
+        auto decoded_bitcode = xir_from_bitcode(bitcode.bitcode);
+        expect(decoded_bitcode.succeeded());
+        if (!decoded_bitcode.succeeded()) { return; }
+        auto bitcode_text = xir_to_interchange_text(decoded_bitcode.module.get());
+        expect(bitcode_text.succeeded());
+        expect(bitcode_text.text == encoded.text);
+    };
+}
+
 void reg_split_barrier_round_trip() {
     "xir_interchange_split_barrier_round_trip"_test = [] {
         Module module;
@@ -3155,6 +3225,7 @@ int main(int argc, char *argv[]) {
     reg_vulkan_priority_instruction_round_trip();
     reg_vulkan_priority_instruction_validation();
     reg_split_barrier_round_trip();
+    reg_cuda_hardware_ops_round_trip();
     reg_strict_atomic_validation();
     reg_strict_operand_and_resource_validation();
     reg_interchange_safety_validation();
