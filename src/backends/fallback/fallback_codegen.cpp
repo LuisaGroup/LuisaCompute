@@ -5828,10 +5828,15 @@ private:
 
             // coro.suspend:
             coro_builder.SetInsertPoint(current.coro_suspend_block);
-            //   %unused = call i1 @llvm.coro.end(ptr %hdl, i1 false, token none)
-            auto llvm_coro_end = coro_builder.CreateIntrinsic(
-                llvm_i1_type, llvm::Intrinsic::coro_end,
-                {current.coro_handle, llvm_i1_false, llvm_token_none});
+            // Let LLVM select the return type and any pointer address-space overload.
+            constexpr auto coro_end = llvm::Intrinsic::coro_end;
+            if (llvm::Intrinsic::isOverloaded(coro_end)) {
+                coro_builder.CreateIntrinsic(coro_end, {current.coro_handle->getType()},
+                                             {current.coro_handle, llvm_i1_false, llvm_token_none});
+            } else {
+                coro_builder.CreateIntrinsic(coro_end, {},
+                                             {current.coro_handle, llvm_i1_false, llvm_token_none});
+            }
             // ret ptr %hdl
             coro_builder.CreateRet(current.coro_handle);
 
