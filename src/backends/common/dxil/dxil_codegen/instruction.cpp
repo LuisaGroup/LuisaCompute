@@ -374,6 +374,14 @@ case xir::DerivedInstructionTag::STORE: {
                 return {};
             }
             auto &address = it->second;
+            if (store->value()->derived_value_tag() ==
+                    xir::DerivedValueTag::UNDEFINED &&
+                address.kind == DxilAddress::Kind::Private) {
+                // `Local<T>` declarations emit `store(alloca, Undefined)` as an
+                // XIR lifetime marker (not a zero fill); skipping it avoids
+                // emitting O(words) bulk zero-stores at every declaration site.
+                return {};
+            }
             emit_store_value(address, store->value()->type(), center->second,
                              address.constant_bytes);
             return {};

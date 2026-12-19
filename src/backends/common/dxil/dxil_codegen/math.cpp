@@ -292,9 +292,10 @@ struct MathEmit {
 //   scale_v = max(e_v - 1, 0). If |x| >= |y|, the exact remainder is therefore
 //       (sig_x * 2^(scale_x - scale_y) mod sig_y) * 2^(scale_y - K),
 //   i.e. a modular exponentiation of one integer significand. The shift is applied
-//   in chunks that cannot overflow the working integer, and the chunk count is a
-//   compile-time constant per width, so the reduction is unrolled and no control
-//   flow is created inside an otherwise straight-line XIR block.
+//   in chunks that cannot overflow the working integer, driven by one compact
+//   raw-CFG loop per lane (header/body/done) instead of a 32/187-step unroll: one
+//   `fmod` call site stays a handful of instructions, which keeps the shader's
+//   I-cache footprint bounded when it is inlined into several call sites.
 //
 //   The residual is re-encoded with integer bit operations only, which keeps
 //   subnormal results exact and never rounds.
@@ -303,7 +304,6 @@ struct MathRemainderFormat {
     uint32_t bits{0u};
     uint32_t mantissa_bits{0u};
     uint32_t chunk{0u};
-    uint32_t chunk_count{0u};
     uint64_t exponent_mask{0u};
     uint64_t fraction_mask{0u};
     uint64_t magnitude_mask{0u};
@@ -319,9 +319,8 @@ struct MathRemainderFormat {
     if (bits == 32u) {
         format.mantissa_bits = 23u;
         // A 24-bit significand stays below 2^24, so a chunk of 8 bits keeps
-        // `rem << 8` below 2^32; the widest exponent delta is 254, i.e. 32 chunks.
+        // `rem << 8` below 2^32; the widest exponent delta is 254.
         format.chunk = 8u;
-        format.chunk_count = 32u;
         format.exponent_mask = 0xffu;
         format.fraction_mask = 0x007fffffu;
         format.magnitude_mask = 0x7fffffffu;
@@ -332,10 +331,8 @@ struct MathRemainderFormat {
     } else {
         format.mantissa_bits = 52u;
         // A 53-bit significand stays below 2^53, so a chunk of 11 bits keeps
-        // `rem << 11` below 2^64; the widest exponent delta is 2046, i.e. 186
-        // chunks (plus one spare).
+        // `rem << 11` below 2^64; the widest exponent delta is 2046.
         format.chunk = 11u;
-        format.chunk_count = 187u;
         format.exponent_mask = 0x7ffu;
         format.fraction_mask = 0x000fffffffffffffull;
         format.magnitude_mask = 0x7fffffffffffffffull;
@@ -429,14 +426,55 @@ struct MathRemainderFormat {
                                      one, y_significand);
     auto remainder = e.bin(BinaryOp::URem, x_significand, safe_significand);
     auto delta = e.select(compute, exponent_delta, zero);
-    for (auto chunk = uint32_t{0u}; chunk < format.chunk_count; ++chunk) {
-        // `step == 0` makes this step the identity: `(rem << 0) % sig_y == rem`
-        // because the residual always stays below the divisor significand.
-        auto step = e.binary(OpCode::UMin, int_type, delta, mask(format.chunk));
-        remainder = e.bin(BinaryOp::URem,
-                          e.bin(BinaryOp::Shl, remainder, step), safe_significand);
-        delta = e.bin(BinaryOp::Sub, delta, step);
-    }
+    // Compact chunk-reduction loop (one raw-CFG loop per scalar lane):
+    //
+    //   pre:    br header
+    //   header: rem = phi [remainder, pre], [rem_next, body]
+    //           delta = phi [delta, pre], [delta_next, body]
+    //           br delta != 0 ? body : done
+    //   body:   step = min(delta, chunk)
+    //           rem_next = (rem << step) % sig_y
+    //           delta_next = delta - step
+    //           br header
+    //   done:   (the re-encoding below continues here)
+    //
+    // A zero exponent delta skips the body entirely; every iteration removes up
+    // to `chunk` bits and the residual always stays below the divisor
+    // significand, so `(rem << step) % sig_y` can never overflow the working
+    // integer and the loop terminates after at most 254/8 (binary32) or
+    // 2046/11 (binary64) iterations.
+    auto function = e.context != nullptr && e.context->current_scope() != nullptr ?
+                        e.context->current_scope()->function_id :
+                        luisa::dxil::FunctionId{};
+    if (!function) { return {}; }
+    auto pre_block = e.b.build_point();
+    auto fmod_header = e.b.make_block(function, "fmod_header");
+    auto fmod_body = e.b.make_block(function, "fmod_body");
+    auto fmod_done = e.b.make_block(function, "fmod_done");
+    if (!pre_block || !fmod_header || !fmod_body || !fmod_done) { return {}; }
+    e.b.create_branch(fmod_header);
+    e.b.set_build_point(fmod_header);
+    auto rem_phi = e.b.create_phi(int_type, 2u, "fmod_rem");
+    auto delta_phi = e.b.create_phi(int_type, 2u, "fmod_delta");
+    if (!rem_phi || !delta_phi) { return {}; }
+    auto has_more = e.cmp(CmpPred::ICmpNE, delta_phi, zero);
+    if (!has_more) { return {}; }
+    e.b.create_cond_branch(has_more, fmod_body, fmod_done);
+    e.b.set_build_point(fmod_body);
+    auto step = e.binary(OpCode::UMin, int_type, delta_phi, mask(format.chunk));
+    auto rem_next = e.bin(BinaryOp::URem,
+                          e.bin(BinaryOp::Shl, rem_phi, step), safe_significand);
+    auto delta_next = e.bin(BinaryOp::Sub, delta_phi, step);
+    if (!step || !rem_next || !delta_next) { return {}; }
+    e.b.create_branch(fmod_header);
+    e.b.add_phi_incoming(rem_phi, remainder, pre_block);
+    e.b.add_phi_incoming(rem_phi, rem_next, fmod_body);
+    e.b.add_phi_incoming(delta_phi, delta, pre_block);
+    e.b.add_phi_incoming(delta_phi, delta_next, fmod_body);
+    e.b.set_build_point(fmod_done);
+    // Every read of the residual below is the loop result, which the header
+    // strictly dominates.
+    remainder = rem_phi;
     // Re-encode `remainder * 2^(scale_y - K)` without a floating-point operation.
     auto remainder_is_zero = e.cmp(CmpPred::ICmpEQ, remainder, zero);
     auto msb = math_highest_set_bit(e, format, remainder);
@@ -1415,6 +1453,21 @@ Value MathEmitter::emit_pow() noexcept {
     auto overload = shape.value_type;
     auto zero = e.fconst(bits, 0.0);
     auto one = e.fconst(bits, 1.0);
+    if (!_context.strict_math()) {
+        // Fast math: lower to the `GLSLstd450Pow` sequence of the native SPIR-V
+        // backend, `exp2(log2(x) * y)` (two SFU instructions and one multiply),
+        // instead of the full IEEE-754 edge-case scaffold below. `pow(x, 0)`
+        // still has to be exactly 1 (`log2(0) * 0` would be a NaN); for
+        // `x == 0, y > 0` the intrinsic definition already yields 0
+        // (`log2(0) = -inf`, `-inf * y = -inf`, `exp2(-inf) = 0`).
+        return map2(operand(0u), operand(1u), operand_type(0u), operand_type(1u),
+                    [&](Value x, Value y) noexcept -> Value {
+                        auto logarithm = e.unary(OpCode::Log, overload, x);
+                        auto product = e.bin(BinaryOp::FMul, logarithm, y);
+                        auto power = e.unary(OpCode::Exp, overload, product);
+                        return e.select(e.cmp(CmpPred::FCmpOEQ, y, zero), one, power);
+                    });
+    }
     auto minus_one = e.fconst(bits, -1.0);
     auto half = e.fconst(bits, 0.5);
     auto infinity = e.fconst(bits, std::numeric_limits<double>::infinity());
@@ -2259,13 +2312,24 @@ luisa::dxil::ValueId DxilCodegenContext::emit_float_remainder(
                               _builder.make_float_type(32u) :
                               _builder.make_vector_type(_builder.make_float_type(32u), lanes)) :
                          _types.register_type(type);
+    // Every scalar lane's remainder is emitted as a raw-CFG loop (header/body/
+    // done) spliced into the XIR block being emitted. Record the final lane's
+    // `done` continuation as the block exit so downstream XIR PHIs name the real
+    // post-loop block.
+    auto record_block_exit = [&]() noexcept {
+        if (_current_xir_block != nullptr) {
+            _block_exits.insert_or_assign(_current_xir_block, _builder.build_point());
+        }
+    };
     if (lanes <= 1u) {
         auto result = emit_scalar(lhs, rhs);
         if (!result) {
             add_error_at(instruction, "failed to emit the exact floating-point remainder");
             return {};
         }
-        return bf16_result ? emit_f32_to_bf16(result, type) : result;
+        auto final_result = bf16_result ? emit_f32_to_bf16(result, type) : result;
+        record_block_exit();
+        return final_result;
     }
     luisa::vector<Value> assembled;
     assembled.reserve(lanes);
@@ -2283,7 +2347,9 @@ luisa::dxil::ValueId DxilCodegenContext::emit_float_remainder(
     auto result = assemble_lanes(work_type,
                                  luisa::span<const Value>{assembled.data(), assembled.size()});
     if (!result) { return {}; }
-    return bf16_result ? emit_f32_to_bf16(result, type) : result;
+    auto final_result = bf16_result ? emit_f32_to_bf16(result, type) : result;
+    record_block_exit();
+    return final_result;
 }
 
 }// namespace lc::dxil
