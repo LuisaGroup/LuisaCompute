@@ -151,7 +151,7 @@ void test_prefetch_l2(Device &device) {
     Kernel1D kernel = [](BufferFloat in, BufferFloat out) noexcept {
         set_block_size(256u, 1u, 1u);
         auto idx = dispatch_id().x;
-        prefetch_l2(in.device_address() + cast<ulong>(idx * 4u));
+        prefetch_l2(in.device_address() + cast<uint64_t>(idx * 4u));
         out.write(idx, in.read(idx));
     };
     auto stream = device.create_stream();
