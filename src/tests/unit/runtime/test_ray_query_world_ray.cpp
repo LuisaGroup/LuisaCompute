@@ -467,6 +467,50 @@ void test_negative_surface_barycentric_hit_type(Device &device) {
                host_results[0].z, host_results[0].w);
 }
 
+void test_procedural_bounds_subviews(Device &device) {
+    auto stream = device.create_stream();
+    constexpr auto count = 8u;
+    std::array<AABB, count> boxes{};
+    auto bounds = device.create_buffer<AABB>(count);
+    luisa::vector<ProceduralPrimitive> primitives;
+    auto accel = device.create_accel();
+    for (auto i = 0u; i < count; ++i) {
+        // X is encoded in the selected AABB. Y comes from the instance.
+        // Each ray must find its own primitive at local index zero.
+        const auto x = 2.0f * static_cast<float>(i);
+        boxes[i] = AABB{.packed_min = {x - 0.25f, -0.25f, -0.25f},
+                        .packed_max = {x + 0.25f, 0.25f, 0.25f}};
+        primitives.emplace_back(device.create_procedural_primitive(bounds.view(i, 1u)));
+        accel.emplace_back(primitives.back(), translation(make_float3(0.0f, x, 0.0f)), 0xffu);
+    }
+
+    Kernel1D trace = [](AccelVar scene, BufferUInt4 results) noexcept {
+        auto i = dispatch_x();
+        auto x = 2.0f * cast<float>(i);
+        auto ray = make_ray(make_float3(x, x, 1.0f), make_float3(0.0f, 0.0f, -1.0f));
+        auto hit = scene.traverse(ray, {})
+                       .on_surface_candidate([](SurfaceCandidate &) noexcept {})
+                       .on_procedural_candidate([&](ProceduralCandidate &candidate) noexcept {
+                           $if (candidate.hit()->inst == i) { candidate.commit(1.0f); };
+                       })
+                       .trace();
+        results.write(i, make_uint4(hit->hit_type, hit->inst, hit->prim, 0u));
+    };
+    auto shader = device.compile(trace);
+    auto results = device.create_buffer<uint4>(count);
+    std::array<uint4, count> host{};
+    stream << bounds.copy_from(luisa::span{boxes});
+    for (auto &primitive : primitives) { stream << primitive.build(); }
+    stream << accel.build() << shader(accel, results).dispatch(count)
+           << results.copy_to(luisa::span{host}) << synchronize();
+    for (auto i = 0u; i < count; ++i) {
+        expect(host[i].x == static_cast<uint>(HitType::Procedural) &&
+               host[i].y == i && host[i].z == 0u)
+            << luisa::format("procedural bounds subview {}: got ({}, {}, {})",
+                             i, host[i].x, host[i].y, host[i].z);
+    }
+}
+
 void test_procedural_ray_query_world_ray(Device &device) {
     auto stream = device.create_stream();
 
@@ -868,7 +912,7 @@ void test_stateful_inline_ray_query_corner_cases(Device &device) {
     auto mesh = device.create_mesh(vertex_buffer, triangle_buffer);
     auto procedural = device.create_procedural_primitive(bounds_buffer);
 
-    // Non-opaque surface at z=0.0 (t=1.0 from z=1.0), opaque surface at z=-1.0 (t=2.0),
+    // Non-opaque surfaces at z=0.0 (t=1.0 from z=1.0) and z=-1.0 (t=2.0),
     // procedural at z=-2.0 (t=3.0).
     auto mixed_accel = device.create_accel();
     mixed_accel.emplace_back(mesh, make_float4x4(1.0f), 0xffu, false);
@@ -1003,16 +1047,22 @@ void test_stateful_inline_ray_query_corner_cases(Device &device) {
         };
         auto c_hit = complex_q.committed_hit();
 
-        // C. query_any termination check.
+        // C. query_any terminates at the first accepted candidate. Traversal
+        // need not visit the nearest surface before the procedural box.
         auto any_q = mixed.query_any(ray, {});
         UInt any_calls = 0u;
+        UInt accepted_instance = ~0u;
         $while (any_q.proceed()) {
             any_calls += 1u;
             $if (any_q.is_surface_candidate()) {
-                any_q.surface_candidate().commit();
+                auto candidate = any_q.surface_candidate();
+                accepted_instance = candidate.hit()->inst;
+                candidate.commit();
             }
             $else {
-                any_q.procedural_candidate().commit(3.0f);
+                auto candidate = any_q.procedural_candidate();
+                accepted_instance = candidate.hit()->inst;
+                candidate.commit(3.0f);
             };
         };
 
@@ -1021,6 +1071,9 @@ void test_stateful_inline_ray_query_corner_cases(Device &device) {
         out_u.write(idx * 4u + 1u, make_uint4(c_hit->hit_type, c_hit->inst, sw_acc, big_arr[idx + 5u]));
         out_u.write(idx * 4u + 2u, make_uint4(buf_val, inside_commit_type,
                                               any_q.committed_hit()->hit_type, any_calls));
+        auto accepted = any_q.committed_hit();
+        out_u.write(idx * 4u + 3u, make_uint4(accepted_instance, accepted->inst,
+                                              accepted->prim, as<uint>(accepted->distance())));
         out_f.write(idx * 2u + 0u, tex_val);
         out_f.write(idx * 2u + 1u, make_float4(pre_w_tmax, post_w_tmax, post_o_tmax, c_hit->distance()));
     };
@@ -1088,6 +1141,7 @@ void test_stateful_inline_ray_query_corner_cases(Device &device) {
         auto u0 = host_u[i * 4u + 0u];
         auto u1 = host_u[i * 4u + 1u];
         auto u2 = host_u[i * 4u + 2u];
+        auto u3 = host_u[i * 4u + 3u];
         auto f0 = host_f[i * 2u + 0u];
         auto f1 = host_f[i * 2u + 1u];
         auto m = host_motion[i];
@@ -1114,10 +1168,14 @@ void test_stateful_inline_ray_query_corner_cases(Device &device) {
             expect_near(f1.z, 2.0f, "stateful corner odd post object t_max");
             expect_near(f1.w, 2.0f, "stateful corner odd committed t");
         }
-        expect(u2.x == extra_init[i] &&
-               u2.z == static_cast<uint>(HitType::Surface) && u2.w == 1u)
-            << luisa::format("stateful corner capture/any mismatch lane {}: ({},{},{},{})",
-                             i, u2.x, u2.y, u2.z, u2.w);
+        const auto type = u3.x == 2u ? HitType::Procedural : HitType::Surface;
+        expect(u2.x == extra_init[i] && u2.w == 1u && u3.x < 3u &&
+               u3.x == u3.y && u3.z == 0u && u2.z == static_cast<uint>(type))
+            << luisa::format("stateful corner capture/any mismatch lane {}: "
+                             "value={}, calls={}, accepted={}, hit=({},{},{})",
+                             i, u2.x, u2.w, u3.x, u2.z, u3.y, u3.z);
+        expect_near(std::bit_cast<float>(u3.w), static_cast<float>(u3.x) + 1.0f,
+                    "stateful corner query_any accepted distance");
         expect(f1.x >= 1.0f - tolerance && f1.x <= 8.0f + tolerance)
             << luisa::format("stateful corner pre t_max invalid lane {}: {}", i, f1.x);
         expect_near(f0.x, img_init[i].x, "stateful corner image capture x");
@@ -1183,6 +1241,7 @@ int main(int argc, char *argv[]) {
     test_stateful_inline_ray_query_dsl(dc->device);
     test_negative_surface_barycentric_hit_type(dc->device);
     test_procedural_ray_query_world_ray(dc->device);
+    test_procedural_bounds_subviews(dc->device);
     test_ray_query_world_ray_opaque_and_non_opaque(dc->device);
     test_stateful_inline_ray_query_corner_cases(dc->device);
 }

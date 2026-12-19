@@ -10,10 +10,16 @@ FallbackProceduralPrim::FallbackProceduralPrim(RTCDevice device, const AccelOpti
     : FallbackPrim{device, RTC_GEOMETRY_TYPE_USER, option} {}
 
 void FallbackProceduralPrim::build(luisa::unique_ptr<ProceduralPrimitiveBuildCommand> cmd) noexcept {
-    auto aabb_buffer = reinterpret_cast<FallbackBuffer *>(cmd->aabb_buffer())->data();
-    LUISA_DEBUG_ASSERT(cmd->aabb_buffer_size() % sizeof(AABB) == 0u, "Invalid AABB buffer size.");
+    auto buffer = reinterpret_cast<FallbackBuffer *>(cmd->aabb_buffer());
+    auto offset = cmd->aabb_buffer_offset();
+    auto size = cmd->aabb_buffer_size();
+    LUISA_ASSERT(offset <= buffer->size_bytes() &&
+                     size <= buffer->size_bytes() - offset &&
+                     size % sizeof(AABB) == 0u,
+                 "Invalid AABB buffer range.");
+    auto aabb_buffer = buffer->view(offset, size).ptr;
     auto n = [&] {
-        auto aabb_count = cmd->aabb_buffer_size() / sizeof(AABB);
+        auto aabb_count = size / sizeof(AABB);
         if (auto m = motion()) {
             LUISA_DEBUG_ASSERT(aabb_count % m.keyframe_count == 0u, "AABB count must be multiple of motion keyframe count.");
             auto aabb_count_per_keyframe = aabb_count / m.keyframe_count;
