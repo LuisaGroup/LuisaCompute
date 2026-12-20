@@ -1199,9 +1199,7 @@ if not has_config("lc_dx_backend") and has_config("lc_vk_backend") then
     test_proj("test_imgui_raster_offline", "integration/runtime/test_imgui_raster_offline.cpp")
 end
 if native_raster then
-    test_proj("test_native_xir_raster", "integration/runtime/test_native_xir_raster.cpp", false, function()
-        add_deps("lc-xir")
-    end)
+    test_proj("test_native_xir_raster", "integration/runtime/test_native_xir_raster.cpp")
     test_proj("test_native_xir_raster_resources", "integration/runtime/test_native_xir_raster_resources.cpp")
     test_proj("test_native_xir_raster_states", "integration/runtime/test_native_xir_raster_states.cpp", false, function()
         if has_config("lc_vk_backend") then
