@@ -1769,6 +1769,17 @@ private:
         }
         _current.break_continue_target = old_break_continue_target;
         b.set_insertion_point(merge_block);
+        auto reaches_merge = false;
+        for (auto &&use : merge_block->use_list()) {
+            if (use->user() != inst) {
+                reaches_merge = true;
+                break;
+            }
+        }
+        if (!reaches_merge) {
+            b.unreachable_();
+            return;
+        }
         _translate_statements(b, cdr);
     }
 
@@ -1883,6 +1894,17 @@ private:
         // merge block
         _current.break_continue_target = old_break_continue_target;
         b.set_insertion_point(merge_block);
+        auto reaches_merge = false;
+        for (auto &&use : merge_block->use_list()) {
+            if (use->user() != inst) {
+                reaches_merge = true;
+                break;
+            }
+        }
+        if (!reaches_merge) {
+            b.unreachable_();
+            return;
+        }
         _translate_statements(b, cdr);
     }
 
