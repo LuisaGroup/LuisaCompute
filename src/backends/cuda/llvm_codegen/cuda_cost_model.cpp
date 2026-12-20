@@ -503,7 +503,7 @@ void analyze_function(
                     // LLVM renamed isUniform() to isUniformAtDef() together with the
                     // divergent-at-use queries; isUniformAtDef(I) is the same def-point
                     // query isUniform(I) performed, so the cost model answer is unchanged.
-                    #if LLVM_VERSION_MAJOR >= 22
+                    #if LLVM_VERSION_MAJOR >= 23
                     uniform = ui.isUniformAtDef(&inst);
                     #else
                     uniform = ui.isUniform(&inst);
