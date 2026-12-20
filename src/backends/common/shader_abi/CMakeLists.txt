@@ -22,5 +22,4 @@ target_include_directories(luisa-compute-shader-abi PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
 target_link_libraries(luisa-compute-shader-abi PUBLIC
         luisa-compute-runtime
-        luisa-compute-core
-        luisa-compute-vstl)
+        luisa-compute-core)
