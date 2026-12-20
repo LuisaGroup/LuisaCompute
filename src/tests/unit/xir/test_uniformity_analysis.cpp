@@ -22,6 +22,7 @@
 #include <array>
 #include <cstdint>
 #include <initializer_list>
+#include <tuple>
 
 #include <luisa/core/basic_types.h>
 #include <luisa/ast/type_registry.h>
@@ -72,6 +73,110 @@ void expect_uniform_both(const UniformityAnalysis &analysis,
 // ---------------------------------------------------------------------------
 
 static void reg_seeds() {
+    "uniformity_kernel_id_in_callable_without_direct_use"_test = [] {
+        Module m;
+        auto id = m.create_special_register(DerivedSpecialRegisterTag::KERNEL_ID);
+        auto f = m.create_callable(nullptr);
+        XIRBuilder b;
+        b.set_insertion_point(f->create_body_block());
+        b.return_void();
+        b.set_insertion_point(m.create_kernel()->create_body_block());
+        b.call(nullptr, f, {});
+        b.return_void();
+        UniformityAnalysis analysis;
+        analysis.analyze(f);
+        expect_uniform_both(analysis, id, true);
+        analysis.analyze_module(&m);
+        expect(analysis.is_uniform_in(f, id));
+    };
+    "uniformity_address_taken_callback_does_not_seed_entry_summaries"_test = [] {
+        Module m;
+        XIRBuilder b;
+        auto *type = Type::of<uint32_t>();
+        auto *query_type = Type::custom("LC_RayQueryAll");
+        auto *id = m.create_special_register(DerivedSpecialRegisterTag::KERNEL_ID);
+        auto *child = m.create_callable(nullptr);
+        auto *arg = child->create_value_argument(type);
+        b.set_insertion_point(child->create_body_block());
+        b.return_void();
+        auto handler = [&] {
+            auto *callback = m.create_callable(nullptr);
+            callback->create_reference_argument(query_type);
+            b.set_insertion_point(callback->create_body_block());
+            b.call(nullptr, child, {uint_const(m, 1u)});
+            b.return_void();
+            return callback;
+        };
+        auto *surface = handler();
+        auto *procedural = handler();
+        auto *entry = m.create_raster_stage(nullptr, RasterStage::FRAGMENT);
+        auto *query = entry->create_reference_argument(query_type);
+        b.set_insertion_point(entry->create_body_block());
+        b.ray_query_pipeline(query, surface, procedural);
+        b.return_void();
+        UniformityAnalysis analysis;
+        analysis.analyze_module(&m);
+        expect(!analysis.is_uniform_in(child, id));
+        expect_uniform_both(analysis, arg, false);
+    };
+    "uniformity_kernel_id_depends_on_entry_stage"_test = [] {
+        Module m;
+        auto type = Type::of<uint32_t>();
+        auto *id = m.create_special_register(DerivedSpecialRegisterTag::KERNEL_ID);
+        auto *one = uint_const(m, 1u);
+        XIRBuilder b;
+        auto helper = [&] {
+            auto *f = m.create_callable(type);
+            auto *arg = f->create_value_argument(type);
+            b.set_insertion_point(f->create_body_block());
+            auto *local = b.call(type, ArithmeticOp::BINARY_ADD, {id, one});
+            b.return_(b.call(type, ArithmeticOp::BINARY_ADD, {local, arg}));
+            return std::tuple{f, arg, local};
+        };
+        auto [compute_fn, compute_arg, compute_id] = helper();
+        auto [pixel_fn, pixel_arg, pixel_id] = helper();
+        auto *kernel = m.create_kernel();
+        auto *vertex = m.create_raster_stage(nullptr, RasterStage::VERTEX);
+        auto *fragment = m.create_raster_stage(nullptr, RasterStage::FRAGMENT);
+        auto *payload = fragment->create_value_argument(type);
+        auto *uniform = fragment->create_value_argument(type);
+        auto *resource = fragment->create_resource_argument(Type::buffer(type));
+        auto entry = [&](FunctionDefinition *f, CallableFunction *callee) {
+            b.set_insertion_point(f->create_body_block());
+            auto *derived = b.call(type, ArithmeticOp::BINARY_ADD, {id, one});
+            auto *result = b.call(type, callee, {derived});
+            b.return_void();
+            return std::pair{derived, result};
+        };
+        auto [compute_value, compute_call] = entry(kernel, compute_fn);
+        auto [vertex_value, vertex_call] = entry(vertex, compute_fn);
+        auto [pixel_value, pixel_call] = entry(fragment, pixel_fn);
+        UniformityAnalysis analysis;
+        for (auto *f : std::array<const Function *, 5>{kernel, vertex, compute_fn, fragment, pixel_fn}) {
+            analysis.analyze(f);
+            expect_uniform_both(analysis, id, f != fragment && f != pixel_fn);
+        }
+        analysis.analyze(fragment);
+        expect_uniform_both(analysis, payload, false);
+        expect_uniform_both(analysis, uniform, true);
+        expect_uniform_both(analysis, resource, true);
+        analysis.analyze_module(&m);
+        expect(analysis.is_uniform_in(kernel, id));
+        expect(analysis.is_uniform_in(vertex, id));
+        expect(!analysis.is_uniform_in(fragment, id));
+        expect(!analysis.is_uniform_in(pixel_fn, id));
+        expect_uniform_both(analysis, payload, false);
+        expect_uniform_both(analysis, uniform, true);
+        expect_uniform_both(analysis, resource, true);
+        for (auto *value : std::array<const Value *, 6>{compute_value, compute_call, vertex_value, vertex_call, compute_arg, compute_id}) {
+            expect_uniform_both(analysis, value, true);
+        }
+        for (auto *value : std::array<const Value *, 5>{pixel_value, pixel_call, pixel_arg, pixel_id, id}) {
+            expect_uniform_both(analysis, value, false);
+        }
+        analysis.clear();
+        expect_uniform_both(analysis, id, true);
+    };
     "uniformity_workgroup_and_subgroup_seeds"_test = [] {
         Module m;
         auto *kernel = m.create_kernel();

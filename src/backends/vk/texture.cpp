@@ -194,7 +194,8 @@ Texture::Texture(
         _size(size),
         _mip(mip),
         _dimension(dimension),
-        _simultaneous_access(simultaneous_access) {
+        _simultaneous_access(simultaneous_access),
+        _allow_raster_target{allow_raster_target} {
       auto vk_format = to_vk_format(device, format, dimension);
       if (vk_format == VK_FORMAT_UNDEFINED) [[unlikely]] {
           LUISA_ERROR_WITH_LOCATION(

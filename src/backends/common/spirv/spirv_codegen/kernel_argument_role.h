@@ -24,8 +24,9 @@ inline constexpr SpirvKernelArgumentRoleMask buffer_known_mask =
     buffer_device_address | buffer_push_bias_elements;
 inline constexpr SpirvKernelArgumentRoleMask bindless_known_mask =
     buffer_device_address;
+inline constexpr SpirvKernelArgumentRoleMask texture_base_only = 1u << 4u;
 inline constexpr SpirvKernelArgumentRoleMask known_mask =
-    accel_known_mask | buffer_known_mask | bindless_known_mask;
+    accel_known_mask | buffer_known_mask | bindless_known_mask | texture_base_only;
 }// namespace kernel_argument_role
 
 }// namespace lc::spirv

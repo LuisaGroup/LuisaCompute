@@ -1,4 +1,5 @@
 #include "emit.h"
+#include "raster.h"
 
 #include <luisa/ast/type_registry.h>
 
@@ -122,11 +123,12 @@ void collect_reachable_definitions(const xir::FunctionDefinition *definition,
     }
 }
 
-[[nodiscard]] const xir::KernelFunction *find_print_debug_kernel(const xir::Module *module) noexcept {
+[[nodiscard]] const xir::FunctionDefinition *find_print_debug_kernel(const xir::Module *module) noexcept {
     if (module == nullptr) { return nullptr; }
     for (auto *function : module->function_list()) {
-        if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL) {
-            return static_cast<const xir::KernelFunction *>(function);
+        if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+            function->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE) {
+            return function->definition();
         }
     }
     return nullptr;
@@ -162,7 +164,7 @@ template<typename Visit>
 
 // AST argument index of one XIR kernel argument, or `~size_t{0}` when `value` is
 // not an argument of `kernel`.
-[[nodiscard]] size_t argument_index(const xir::KernelFunction *kernel,
+[[nodiscard]] size_t argument_index(const xir::FunctionDefinition *kernel,
                                     const xir::Value *value) noexcept {
     if (kernel == nullptr || value == nullptr ||
         value->derived_value_tag() != xir::DerivedValueTag::ARGUMENT) {
@@ -182,6 +184,7 @@ template<typename Visit>
 [[nodiscard]] bool argument_has_bound(luisa::compute::Function ast_kernel,
                                       size_t index) noexcept {
     if (index == ~size_t{0u}) { return false; }
+    if (ast_kernel.tag() == luisa::compute::Function::Tag::RASTER_STAGE) { return true; }
     auto bound_count = ast_kernel.bound_arguments().size();
     if (index < bound_count) {
         // Only a captured *buffer* carries an element count; a captured texture or
@@ -268,7 +271,8 @@ bool module_has_oob_checkable_access(luisa::compute::Function kernel,
         // A captured `BindlessArrayBinding` carries no capacity, so only an unbound
         // array (which owns a `_Global` trailer word holding the slot count) can be
         // range-checked.
-        return index >= kernel.bound_arguments().size();
+        return kernel.tag() == luisa::compute::Function::Tag::RASTER_STAGE ||
+               index >= kernel.bound_arguments().size();
     };
     return any_reachable_instruction(module, [&](const xir::Instruction *instruction) noexcept {
         switch (instruction->derived_instruction_tag()) {
@@ -405,7 +409,7 @@ uint32_t DxilCodegenContext::register_printer(luisa::string_view format,
     // entry its header word names, so two identical print statements must still be
     // two entries (they may be on different code paths).
     _printers.emplace_back(vstd::string{format}, struct_type);
-    return static_cast<uint32_t>(_printers.size() - 1u);
+    return static_cast<uint32_t>(_printers.size() - 1u) + (_raster ? _raster->printer_offset : 0u);
 }
 
 uint32_t DxilCodegenContext::ensure_oob_printer_index() noexcept {
@@ -477,14 +481,7 @@ DxilCodegenContext::emit_resource_oob_bound(const xir::Value *resource_value) no
         !_has_global_resource || !_global_handle) {
         return {};
     }
-    auto zero = _builder.make_int_constant(32u, 0u);
-    DxilAddress global_address{
-        .kind = DxilAddress::Kind::StructuredBuffer,
-        .handle = _global_handle,
-        .base = zero,
-        .stride = static_cast<uint32_t>(_uniforms.total_size_bytes),
-        .alignment = 4u,
-        .layout = DxilLayoutKind::Physical};
+    auto global_address = argument_block_address();
     return emit_load_word(global_address,
                           static_cast<uint32_t>(entry->trailer_byte_offset));
 }
@@ -519,48 +516,70 @@ void DxilCodegenContext::emit_print_record(
     //   align  = max(struct_alignment, 4)
     //   record = align16(align + struct_size)
     auto align = std::max<uint32_t>(4u, static_cast<uint32_t>(struct_type->alignment()));
-    auto payload_bytes = static_cast<uint32_t>(struct_type->size());
-    auto record_bytes = (align + payload_bytes + 15u) & ~15u;
-    if (record_bytes == 0u || record_bytes > kDxPrintBufferCapacityBytes) {
-        add_error("codegen",
-                  luisa::format("one print record needs {} byte(s), which exceeds the "
-                                "{} byte printer payload capacity",
-                                record_bytes, kDxPrintBufferCapacityBytes));
+    auto payload_bytes = struct_type->size();
+    if (payload_bytes > kDxPrintBufferCapacityBytes || align > kDxPrintBufferCapacityBytes - payload_bytes) {
+        add_error("codegen", "print record exceeds the printer payload capacity");
         return;
     }
+    auto record_bytes = (align + static_cast<uint32_t>(payload_bytes) + 15u) & ~15u;
     auto zero = _builder.make_int_constant(32u, 0u);
-    // 1. Reserve `record_bytes` with one atomic bump of the counter UAV. The
-    // returned value is the *previous* counter value, i.e. this record's offset.
-    std::array<luisa::dxil::ValueId, 3u> counter_coord{zero, zero,
-                                                       luisa::dxil::ValueId{}};
-    auto offset = _builder.create_atomic_bin_op(_print_counter_handle,
-                                                luisa::dxil::AtomicOp::Add,
-                                                counter_coord,
-                                                _builder.make_int_constant(32u, record_bytes));
-    if (!offset) {
-        add_error("codegen", "failed to reserve the print record");
-        return;
-    }
-    // 2. Capacity check: a reservation past the 1 MiB payload is dropped (the
-    // counter keeps counting), so the host always sees a valid prefix of records.
-    auto max_offset = kDxPrintBufferCapacityBytes - record_bytes;
-    auto in_bounds = _builder.create_cmp(luisa::dxil::CmpPred::ICmpULE, offset,
-                                         _builder.make_int_constant(32u, max_offset));
-    if (!in_bounds) {
-        add_error("codegen", "failed to build the print capacity check");
-        return;
-    }
-    auto write_block = _builder.make_block(function,
-                                           luisa::format("{}_write", block_prefix));
-    auto merge_block = _builder.make_block(function,
-                                           luisa::format("{}_merge", block_prefix));
+    std::array<luisa::dxil::ValueId, 3u> counter_coord{zero, zero, luisa::dxil::ValueId{}};
+    auto write_block = _builder.make_block(function, luisa::format("{}_write", block_prefix));
+    auto merge_block = _builder.make_block(function, luisa::format("{}_merge", block_prefix));
     if (!write_block || !merge_block) {
         add_error("codegen", "failed to create the print record blocks");
         return;
     }
-    _builder.create_cond_branch(in_bounds, write_block, merge_block);
+    auto bytes = _builder.make_int_constant(32u, record_bytes);
+    auto limit = _builder.make_int_constant(32u, kDxPrintBufferCapacityBytes - record_bytes);
+    luisa::dxil::ValueId offset;
+    if (_raster) {
+        // Exclude helpers before the first CAS attempt.
+        auto before = _builder.build_point();
+        auto check = _builder.make_block(function, luisa::format("{}_check", block_prefix));
+        auto reserve = _builder.make_block(function, luisa::format("{}_reserve", block_prefix));
+        if (!check || !reserve) {
+            add_error("codegen", "failed to create the print reservation loop");
+            return;
+        }
+        if (_shader_model.kind == luisa::dxil::ShaderKind::Pixel) {
+            auto helper = emit_is_pixel_helper_lane();
+            if (!helper) {
+                add_error("codegen", "failed to identify pixel helper lanes");
+                return;
+            }
+            _builder.create_cond_branch(helper, merge_block, check);
+        } else {
+            _builder.create_branch(check);
+        }
+        // Start optimistically at zero. Every failed exchange supplies the
+        // next expected offset. Check before adding so the counter never wraps.
+        _builder.set_build_point(check);
+        offset = _builder.create_phi(i32, 2u, "print_offset");
+        auto fits = _builder.create_cmp(luisa::dxil::CmpPred::ICmpULE, offset, limit);
+        _builder.create_cond_branch(fits, reserve, merge_block);
+        _builder.set_build_point(reserve);
+        auto next = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, offset, bytes);
+        auto previous = _builder.create_atomic_compare_exchange(_print_counter_handle, counter_coord, offset, next);
+        if (!previous) {
+            add_error("codegen", "failed to reserve the raster print record");
+            return;
+        }
+        _builder.add_phi_incoming(offset, zero, before);
+        _builder.add_phi_incoming(offset, previous, reserve);
+        auto acquired = _builder.create_cmp(luisa::dxil::CmpPred::ICmpEQ, previous, offset);
+        _builder.create_cond_branch(acquired, write_block, check);
+    } else {
+        offset = _builder.create_atomic_bin_op(_print_counter_handle, luisa::dxil::AtomicOp::Add, counter_coord, bytes);
+        if (!offset) {
+            add_error("codegen", "failed to reserve the print record");
+            return;
+        }
+        auto fits = _builder.create_cmp(luisa::dxil::CmpPred::ICmpULE, offset, limit);
+        _builder.create_cond_branch(fits, write_block, merge_block);
+    }
     _builder.set_build_point(write_block);
-    // 3. Zero the whole record in 16-byte chunks, so the padding the host's layout
+    // Zero the whole record in 16-byte chunks, so the padding the host's layout
     // walk skips (a `vec3` tail, an over-aligned member) is deterministic.
     for (auto chunk = uint32_t{0u}; chunk < record_bytes; chunk += 16u) {
         auto chunk_offset = chunk == 0u ?
@@ -576,7 +595,7 @@ void DxilCodegenContext::emit_print_record(
         _builder.create_raw_buffer_store(_print_buffer_handle, chunk_offset, {}, zeros,
                                          0xfu, 16u, i32);
     }
-    // 4. The header word: the host looks the format up with exactly this index. The
+    // The header word: the host looks the format up with exactly this index. The
     // store is four bytes wide, so its alignment operand is 4 (the record offset is
     // 16-byte aligned, so the promise holds).
     std::array<luisa::dxil::ValueId, 4u> header{
@@ -584,7 +603,7 @@ void DxilCodegenContext::emit_print_record(
         luisa::dxil::ValueId{}, luisa::dxil::ValueId{}, luisa::dxil::ValueId{}};
     _builder.create_raw_buffer_store(_print_buffer_handle, offset, {}, header,
                                      0x1u, 4u, i32);
-    // 5. The payload, at the exact offsets the host's Luisa layout walk expects.
+    // The payload, at the exact offsets the host's Luisa layout walk expects.
     DxilAddress print_address{
         .kind = DxilAddress::Kind::RawBuffer,
         .handle = _print_buffer_handle,
@@ -685,6 +704,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_assert(
         add_error_at(instruction, "failed to create the assertion blocks");
         return {};
     }
+    if (_shader_model.kind == luisa::dxil::ShaderKind::Pixel) { condition = _builder.create_bin_op(luisa::dxil::BinaryOp::Or, condition, emit_is_pixel_helper_lane()); }
     _builder.create_cond_branch(condition, assert_ok, assert_fail);
     _builder.set_build_point(assert_fail);
     // The message is a *format string*: a literal brace must be escaped, otherwise
@@ -773,6 +793,7 @@ void DxilCodegenContext::emit_oob_guard(luisa::dxil::ValueId index,
         add_error("codegen", "failed to create the out-of-range blocks");
         return;
     }
+    if (_shader_model.kind == luisa::dxil::ShaderKind::Pixel) { is_oob = _builder.create_select(emit_is_pixel_helper_lane(), _builder.make_int_constant(1u, 0u), is_oob); }
     _builder.create_cond_branch(is_oob, oob_trap, oob_ok);
     _builder.set_build_point(oob_trap);
     auto members = report_members();
@@ -834,6 +855,7 @@ void DxilCodegenContext::emit_oob_guard_range(luisa::dxil::ValueId byte_offset,
         add_error("codegen", "failed to create the byte-range blocks");
         return;
     }
+    if (_shader_model.kind == luisa::dxil::ShaderKind::Pixel) { is_oob = _builder.create_select(emit_is_pixel_helper_lane(), _builder.make_int_constant(1u, 0u), is_oob); }
     _builder.create_cond_branch(is_oob, oob_trap, oob_ok);
     _builder.set_build_point(oob_trap);
     auto members = report_members();

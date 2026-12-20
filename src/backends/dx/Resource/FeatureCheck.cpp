@@ -10,6 +10,9 @@ void FeatureCheck::check(Device const *device) {
     }
 
     auto d3d_device = device->device.Get();
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 options3{};
+    _flags.barycentrics_supported = SUCCEEDED(d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options3, sizeof(options3))) &&
+                                    options3.BarycentricsSupported;
 
     {
         D3D12_FEATURE_DATA_D3D12_OPTIONS13 caps{};
@@ -22,6 +25,8 @@ void FeatureCheck::check(Device const *device) {
     {
         D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
         HRESULT hr = d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
+        _conservative_raster_tier = SUCCEEDED(hr) ? options.ConservativeRasterizationTier :
+                                                   D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
         if (SUCCEEDED(hr)) {
             _flags.bindless_binding_supported = (options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3);
             // M4d-1: hardware double precision, which is exactly what a `Float64`

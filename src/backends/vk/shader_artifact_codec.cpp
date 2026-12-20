@@ -1,4 +1,7 @@
 #include "shader_artifact_codec.h"
+#ifdef LUISA_XIR_TO_SPIRV
+#include "../common/spirv/spirv_codegen/raster.h"
+#endif
 
 #include <cstring>
 #include <initializer_list>
@@ -13,6 +16,25 @@
 
 namespace lc::vk::detail {
 namespace {
+
+// Only XIR stage pairs carry this extension. Preserve the existing raster
+// header and its canonical digest. Bind both digests together so neither
+// the physical interface nor the UBO may be transplanted from another pair.
+struct RasterXIRSection {
+    RasterStageABI abi{};
+    uint32_t version{kRasterCodegenRevision};
+    uint32_t constant_size{};
+    vstd::MD5 constant_md5{};
+    vstd::MD5 header_md5{};
+    vstd::MD5 digest{};
+
+    [[nodiscard]] vstd::MD5 checksum() const noexcept {
+        return vstd::MD5{vstd::span<const uint8_t>{
+            reinterpret_cast<const uint8_t *>(this), offsetof(RasterXIRSection, digest)}};
+    }
+};
+static_assert(std::has_unique_object_representations_v<RasterXIRSection>);
+static_assert(sizeof(RasterXIRSection) == 120u && std::is_trivially_copyable_v<RasterXIRSection>);
 
 constexpr size_t max_shader_printer_type_description_size = 16u * 1024u;
 constexpr size_t max_shader_printer_type_depth = 64u;
@@ -528,9 +550,16 @@ SpirvArtifactModuleValidationResult validate_spirv_artifact_modules(
     ShaderCodegenDialect dialect,
     spirv::SpirvTargetFeatureMask persisted_features,
     luisa::span<const luisa::span<const uint32_t>> modules,
-    luisa::span<const ShaderArtifactSpirvStage> stages) {
+    luisa::span<const ShaderArtifactSpirvStage> stages,
+    spirv::SpirvRasterFeatureMask raster_features) {
     auto result = SpirvArtifactModuleValidationResult{
-        .reconciled_features = persisted_features};
+        .reconciled_features = persisted_features,
+        .reconciled_raster_features = raster_features};
+    if ((raster_features & ~spirv::raster_feature::kKnownMask) != 0u) {
+        result.error = ShaderArtifactCodecError::INVALID_HEADER;
+        result.diagnostics = "Unknown raster target requirements.";
+        return result;
+    }
     if ((persisted_features & ~spirv::target_feature::known_mask) != 0u) {
         result.error = ShaderArtifactCodecError::INVALID_HEADER;
         result.diagnostics = luisa::format(
@@ -578,8 +607,13 @@ SpirvArtifactModuleValidationResult validate_spirv_artifact_modules(
     }
 #if defined(LUISA_XIR_TO_SPIRV) || defined(LUISA_AST_LLVM_TO_SPIRV)
     result.reconciled_features = spirv::reconcile_spirv_target_features(
-        modules, persisted_features);
-    if (result.reconciled_features != persisted_features) {
+        modules, persisted_features, stages.front() == ShaderArtifactSpirvStage::COMPUTE ?
+                                         nullptr : &result.reconciled_raster_features);
+    if (result.reconciled_raster_features != raster_features) {
+        result.error = ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH;
+        result.diagnostics = luisa::format("Persisted raster features 0x{:x} differ from the SPIR-V requirements 0x{:x}.",
+                                           raster_features, result.reconciled_raster_features);
+    } else if (result.reconciled_features != persisted_features) {
         result.error = ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH;
         result.diagnostics = luisa::format(
             "Persisted native SPIR-V feature mask 0x{:016x} does not match "
@@ -597,6 +631,35 @@ SpirvArtifactModuleValidationResult validate_spirv_artifact_modules(
 #endif
     return result;
 }
+
+namespace {
+[[nodiscard]] SpirvArtifactModuleValidationResult validate_raster_programs(
+    ShaderCodegenDialect dialect, spirv::SpirvTargetFeatureMask features,
+    luisa::span<const uint32_t> vertex, luisa::span<const uint32_t> fragment,
+    spirv::SpirvRasterFeatureMask raster_features,
+    const spirv::SpirvRasterResult *compiler_output = nullptr) {
+    std::array modules{vertex, fragment};
+    constexpr std::array stages{ShaderArtifactSpirvStage::VERTEX, ShaderArtifactSpirvStage::FRAGMENT};
+#ifdef LUISA_XIR_TO_SPIRV
+    // Only the immutable modules owned by this very compile have already
+    // passed SPIRV-Tools and capability reconciliation. Copies, foreign
+    // modules and all reads from disk take the full stateless path below.
+    if (compiler_output && compiler_output->succeeded() && dialect == ShaderCodegenDialect::XIR_SPIRV) {
+        auto &vs = compiler_output->vertex();
+        auto &ps = compiler_output->fragment();
+        if (features == vs.required_target_features &&
+            raster_features == compiler_output->required_raster_features() &&
+            vertex.data() == vs.spv_bin.data() && vertex.size() == vs.spv_bin.size() &&
+            fragment.data() == ps.spv_bin.data() && fragment.size() == ps.spv_bin.size() &&
+            valid_spirv_header(vertex) && spirv_has_entry_point(vertex, stages[0]) &&
+            valid_spirv_header(fragment) && spirv_has_entry_point(fragment, stages[1])) {
+            return {.reconciled_features = features, .reconciled_raster_features = raster_features};
+        }
+    }
+#endif
+    return validate_spirv_artifact_modules(dialect, features, modules, stages, raster_features);
+}
+}// namespace
 
 luisa::vector<std::byte> encode_compute_shader_artifact(
     const ComputeShaderArtifactEncodeInfo &info) {
@@ -742,7 +805,12 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
 }
 
 luisa::vector<std::byte> encode_raster_shader_artifact(
-    const RasterShaderArtifactEncodeInfo &info) {
+    const RasterShaderArtifactEncodeInfo &info, const spirv::SpirvRasterResult *compiler_output) {
+    auto native = info.codegen_dialect == ShaderCodegenDialect::XIR_SPIRV;
+    LUISA_ASSERT(native ? info.raster_abi.valid(info.arguments.size()) &&
+                              valid_shader_constant_payload_size(info.constant_ubo_data.size(), max_shader_constant_payload_size) :
+                          info.constant_ubo_data.empty(),
+                 "Invalid Vulkan raster stage ABI.");
     auto interface_plan = plan_shader_interface(
         {.properties = info.properties,
          .arguments = info.arguments,
@@ -753,6 +821,7 @@ luisa::vector<std::byte> encode_raster_shader_artifact(
          .use_buffer_bindless = info.use_buffer_bindless,
          .use_tex2d_bindless = info.use_tex2d_bindless,
          .use_tex3d_bindless = info.use_tex3d_bindless,
+         .has_constant_ubo_payload = !info.constant_ubo_data.empty(),
          .fallback_rtx = true});
     LUISA_ASSERT(
         interface_plan,
@@ -770,13 +839,9 @@ luisa::vector<std::byte> encode_raster_shader_artifact(
             valid_spirv_byte_size(info.pixel_spirv.size_bytes()) &&
             info.validation_count <= max_shader_validation_count,
         "Vulkan raster shader exceeds the serialized bytecode limits.");
-    std::array modules{info.vertex_spirv, info.pixel_spirv};
-    constexpr std::array stages{
-        ShaderArtifactSpirvStage::VERTEX,
-        ShaderArtifactSpirvStage::FRAGMENT};
-    auto spirv_validation = validate_spirv_artifact_modules(
+    auto spirv_validation = validate_raster_programs(
         info.codegen_dialect, info.required_spirv_features,
-        modules, stages);
+        info.vertex_spirv, info.pixel_spirv, info.raster_abi.required_features, compiler_output);
     LUISA_ASSERT(
         spirv_validation,
         "Vulkan raster shader serialization rejected its SPIR-V artifact ({}): {}",
@@ -823,17 +888,26 @@ luisa::vector<std::byte> encode_raster_shader_artifact(
         "Vulkan raster shader table size overflow during serialization.");
     auto final_size = checked_serialized_size(
         sizeof(RasterSerHeader),
-        {property_bytes, argument_bytes, header.vert_spv_byte_size,
-         header.pixel_spv_byte_size, header.printer_size_bytes});
+        {native ? sizeof(RasterXIRSection) : 0u, property_bytes, argument_bytes, header.vert_spv_byte_size,
+         header.pixel_spv_byte_size, header.printer_size_bytes, info.constant_ubo_data.size()});
     luisa::vector<std::byte> artifact(final_size);
     auto *dst = artifact.data();
     auto canonical = canonical_properties(info.properties);
     append_value(dst, header);
+    if (native) {
+        RasterXIRSection section{.abi = info.raster_abi,
+                                 .constant_size = static_cast<uint32_t>(info.constant_ubo_data.size()),
+                                 .constant_md5 = binary_md5(info.constant_ubo_data),
+                                 .header_md5 = header.semantic_header_md5};
+        section.digest = section.checksum();
+        append_value(dst, section);
+    }
     append_bytes(dst, luisa::span<const shader_abi::Property>{canonical});
     append_bytes(dst, info.arguments);
     append_bytes(dst, info.vertex_spirv);
     append_bytes(dst, info.pixel_spirv);
     append_bytes(dst, luisa::span<const std::byte>{printer_payload});
+    append_bytes(dst, info.constant_ubo_data);
     LUISA_ASSERT(dst == artifact.data() + artifact.size(),
                  "Vulkan raster shader serializer size contract drifted.");
     return artifact;
@@ -1036,6 +1110,18 @@ RasterShaderArtifactDecodeResult decode_raster_shader_artifact(
             header.codegen_dialect) {
         return fail(ShaderArtifactCodecError::CODEGEN_DIALECT_MISMATCH);
     }
+    auto native = static_cast<ShaderCodegenDialect>(header.codegen_dialect) == ShaderCodegenDialect::XIR_SPIRV;
+    RasterXIRSection section{};
+    if (native) {
+        if (stream_length < sizeof(header) + sizeof(section)) { return fail(ShaderArtifactCodecError::TRUNCATED_HEADER); }
+        stream.read({reinterpret_cast<std::byte *>(&section), sizeof(section)});
+        if (section.version != kRasterCodegenRevision || section.header_md5 != header.semantic_header_md5 ||
+            section.digest != section.checksum() || !section.abi.valid(header.kernel_arg_count) ||
+            !valid_shader_constant_payload_size(section.constant_size, max_shader_constant_payload_size)) {
+            return fail(ShaderArtifactCodecError::INVALID_HEADER);
+        }
+        artifact.raster_abi = section.abi;
+    }
     uint64_t property_bytes;
     uint64_t argument_bytes;
     uint64_t expected_size;
@@ -1050,8 +1136,8 @@ RasterShaderArtifactDecodeResult decode_raster_shader_artifact(
             header.kernel_arg_count, sizeof(SavedArgument), argument_bytes) ||
         !checked_binary_total(
             sizeof(header),
-            {property_bytes, argument_bytes, header.vert_spv_byte_size,
-             header.pixel_spv_byte_size, header.printer_size_bytes},
+            {native ? sizeof(section) : 0u, property_bytes, argument_bytes, header.vert_spv_byte_size,
+             header.pixel_spv_byte_size, header.printer_size_bytes, section.constant_size},
             expected_size) ||
         expected_size != stream_length) {
         return fail(ShaderArtifactCodecError::INVALID_SECTION_SIZES);
@@ -1081,6 +1167,13 @@ RasterShaderArtifactDecodeResult decode_raster_shader_artifact(
         stream.read({reinterpret_cast<std::byte *>(printer_data.data()),
                      printer_data.size()});
     }
+    if (native) {
+        artifact.constant_ubo_data.resize(section.constant_size);
+        if (section.constant_size) { stream.read(artifact.constant_ubo_data); }
+        if (binary_md5(luisa::span<const std::byte>{artifact.constant_ubo_data}) != section.constant_md5) {
+            return fail(ShaderArtifactCodecError::SECTION_DIGEST_MISMATCH);
+        }
+    }
     if (stream.pos() != stream_length ||
         shader_property_md5(artifact.properties) != header.property_md5 ||
         saved_argument_md5(artifact.arguments) != header.argument_md5 ||
@@ -1099,6 +1192,7 @@ RasterShaderArtifactDecodeResult decode_raster_shader_artifact(
          .use_buffer_bindless = header.use_bindless_buffer != 0u,
          .use_tex2d_bindless = header.use_bindless_tex2d != 0u,
          .use_tex3d_bindless = header.use_bindless_tex3d != 0u,
+         .has_constant_ubo_payload = !artifact.constant_ubo_data.empty(),
          .fallback_rtx = true});
     if (!interface_plan) {
         return fail(ShaderArtifactCodecError::INVALID_SHADER_INTERFACE);
@@ -1107,15 +1201,10 @@ RasterShaderArtifactDecodeResult decode_raster_shader_artifact(
             printer_data, header.printer_count, artifact.printers)) {
         return fail(ShaderArtifactCodecError::INVALID_PRINTER_PAYLOAD);
     }
-    std::array modules{
-        luisa::span<const uint32_t>{artifact.vertex_spirv},
-        luisa::span<const uint32_t>{artifact.pixel_spirv}};
-    constexpr std::array stages{
-        ShaderArtifactSpirvStage::VERTEX,
-        ShaderArtifactSpirvStage::FRAGMENT};
-    auto spirv_validation = validate_spirv_artifact_modules(
+    auto spirv_validation = validate_raster_programs(
         static_cast<ShaderCodegenDialect>(header.codegen_dialect),
-        header.required_spirv_features, modules, stages);
+        header.required_spirv_features, artifact.vertex_spirv, artifact.pixel_spirv,
+        artifact.raster_abi.required_features);
     if (!spirv_validation) {
         result.failed_spirv_module_index =
             spirv_validation.failed_module_index;

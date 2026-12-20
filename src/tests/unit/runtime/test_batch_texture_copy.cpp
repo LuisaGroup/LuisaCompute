@@ -136,15 +136,20 @@ void check_single_region(Device &device, StreamTag tag, PixelStorage storage) {
     luisa::vector<uint8_t> expected(pitch * 4u * rows, 0xa7u);
     luisa::vector<uint8_t> source(expected.size() + offset, 0x5bu);
     luisa::vector<uint8_t> actual(expected.size());
+    luisa::vector<uint8_t> restored(expected.size());
     auto buffer = device.create_buffer<uint>(source.size() / sizeof(uint));
     for (auto i = 0u; i < rows * pitch; ++i) {
         source[offset + i] = static_cast<uint8_t>(17u * i + (i >> 8u));
     }
+    // Alternate writes and reads on the same mip without a submission
+    // boundary. The first read must see the patch and the second its removal.
     stream << image.copy_from(expected.data()) << buffer.copy_from(source.data())
            << luisa::make_unique<BufferToTextureCopyCommand>(
                   buffer.handle(), offset, image.handle(), storage, 0u,
                   make_uint3(64u, 64u, 1u), make_uint3(64u, 64u, 0u))
-           << image.copy_to(actual.data()) << synchronize();
+           << image.copy_to(actual.data())
+           << image.copy_from(expected.data()) << image.copy_to(restored.data()) << synchronize();
+    LUISA_ASSERT(restored == expected, "Texture readback did not observe the replacement upload.");
     for (auto y = 0u; y < rows; ++y) {
         std::memcpy(expected.data() + ((rows + y) * 2u + 1u) * pitch,
                     source.data() + offset + y * pitch, pitch);

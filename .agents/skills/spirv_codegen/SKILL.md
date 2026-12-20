@@ -49,7 +49,7 @@ AST -> LLVM -> SPIR-V implementation in `spirv_llvm/`.
 | `target_feature_mask.h` | Persisted required-feature bit contract |
 | `target_features.h` | Logical-device feature snapshot and pure lowering decisions |
 | `runtime_target_plan.h/.cpp` | Pre-binding descriptor, ray-query, subgroup, and bindless runtime contract |
-| `kernel_argument_role.h` | Stable per-argument native runtime role bits (accel traversal/instance, buffer/bindless device-address) |
+| `kernel_argument_role.h` | Stable per-argument native runtime role bits (accel traversal/instance, buffer/bindless device-address, texture base mip only) |
 | `src/backends/vk/shader_artifact_codec.h/.cpp` | Canonical Vulkan shader-artifact writer/parser, integrity checks, SPIR-V validation and feature reconciliation |
 | `property.h` | `hlsl::ShaderVariableType`/`hlsl::Property` aliases used by the descriptor ABI |
 | `bind.cpp` | Descriptor properties, argument buffer, bindless heaps, constant UBO |
@@ -644,9 +644,9 @@ validate loaded modules before pipeline creation.
 Cache consumers also state their required shader identity explicitly. Compute
 cache reads require shader MD5, type MD5, and the selected codegen dialect on
 both preflight and actual deserialization; native JIT uses `XIR_SPIRV`, while
-HLSL compilation states its own dialect. Raster AOT loading requires the
-expected type MD5 and `HLSL_SPIRV` dialect during codec decoding, before any
-Vulkan pipeline is constructed. Generic AOT loading leaves a dimension
+HLSL compilation states its own dialect. Raster AOT decoding checks the
+expected type MD5 and the selected dialect (`XIR_SPIRV` for native raster,
+`HLSL_SPIRV` for compatibility) before pipeline creation. Generic AOT loading leaves a dimension
 unconstrained only through an explicit load-requirements field. This prevents
 a matching filename or shader hash from crossing a codegen-dialect or
 argument-type boundary.
@@ -865,6 +865,35 @@ fast-math emission contracts without a device, while `test_device_math` and
   between `q` and `q + 1` residuals; the structured loop stops early once all
   invocations are finished or bounded at 41 chunks.
 
+## Native XIR raster
+
+`vk_raster_ext_xir.cpp` is selected by `LUISA_XIR_TO_SPIRV` together with
+`LC_NO_HLSL_BUILTIN`. It calls `SpirvCodegenEntry::compile_raster` on a
+shared `raster::Plan`. Legalize each entry with its own identity, inline
+user discard callables, freeze shared descriptor numbers and validate both
+modules. Preserve stage-local write facts. Reconcile vertex and fragment
+stores/atomics from the validated binary, including StorageBuffer variables
+and UniformConstant storage images (Sampled = 2) behind arrays and pointers.
+A variable with NonWritable or a block with every member NonWritable is
+read-only. A partially decorated block can still require stores/atomics.
+
+Discard plus quad derivatives or implicit sampling requires
+`kShaderDemoteToHelperInvocation`. Reject unsupported targets. Carry helper
+lanes to their nearest structured continuation. For divergent bindless
+fragment sampling, retain NonUniformEXT on the descriptor path and use
+explicit Grad from coordinate derivatives. Share dispatch-metadata analysis
+with the dialect validator. Fragment PrimitiveID uses KERNEL_ID and may vary. RASTER_OBJECT_ID uses the draw object ID.
+Stats requests bypass cache hits and write both stage reports together.
+
+`shader_artifact_codec.cpp` stores `RasterXIRSection` only for `XIR_SPIRV`.
+Check its `kRasterCodegenRevision`, semantic header digest, interface
+(including color classes and varying counts), feature mask, captures,
+descriptor roles, lengths and both SPIR-V modules before creating a shader.
+Bump the revision for every raster archive layout change. The compatibility
+`HLSL_SPIRV` route has its own binding contract and no XIR section.
+Always pass the expected dialect to the decoder. Reject mismatches for
+both named bytecode and cache hits, and never fall back across dialects.
+
 ## Testing expectations
 
 Planner-only tests are appropriate for arithmetic limits and malformed input,
@@ -874,6 +903,7 @@ compile test so SPIRV-Tools validates the emitted module.
 Important targets under `src/tests/unit/ext/`:
 
 - `test_spirv_xir_dialect`
+- `test_spirv_xir_raster` (including O0), `test_raster_abi_plan` and `test_vk_shader_binary_contract`
 - `test_spirv_pointer_legalization`
 - `test_spirv_control_flow_plan`
 - `test_spirv_instruction_layout`

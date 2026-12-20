@@ -28,15 +28,17 @@ namespace {
 
 DxilCodegenContext::DxilCodegenContext(luisa::compute::Function ast_kernel,
                                        const xir::Module *module,
-                                       const xir::KernelFunction &kernel,
+                                       const xir::FunctionDefinition &kernel,
                                        const luisa::compute::ShaderOption &option,
                                        const DxilTarget &target,
                                        luisa::dxil::ShaderModel shader_model,
                                        const DxilUniformPlan &uniforms,
-                                       const DxilResourcePlan &resources) noexcept
+                                       const DxilResourcePlan &resources,
+                                       DxilRasterStage *raster_stage) noexcept
     : _ast_kernel{ast_kernel},
       _module{module},
       _kernel{kernel},
+      _raster{raster_stage},
       _option{option},
       _target{target},
       _shader_model{shader_model},
@@ -44,7 +46,7 @@ DxilCodegenContext::DxilCodegenContext(luisa::compute::Function ast_kernel,
       _resources{resources},
       _builder{shader_model, "luisa_dxil"},
       _types{_builder, target.emulate_8bit, &_required_features},
-      _block_size{kernel.block_size()} {
+      _block_size{raster_stage ? make_uint3(1u) : static_cast<const xir::KernelFunction &>(kernel).block_size()} {
     // A native 8-bit module is a DXIL 1.9 module: the `i8` value type only exists from
     // DXIL 1.9 on, so the container must declare the matching validator version even
     // when the target snapshot carries the older 1.7 default.
@@ -93,6 +95,7 @@ DxilCodegenContext::DxilCodegenContext(luisa::compute::Function ast_kernel,
     // already carries the device default, so the remaining work is to let the
     // kernel win and to record that the emitted module depends on wave-size
     // control.
+    if (_raster) { return; }
     _wave_size = target.default_wave_size;
     if (auto allowed = ast_kernel.allowed_warp_size()) {
         auto lanes = static_cast<uint32_t>(*allowed);
@@ -266,9 +269,18 @@ bool DxilCodegenContext::emit_function_body(FunctionScope &scope) noexcept {
         declare_phi_nodes();
         // The alloca prologue must run before the bounds guard terminates the
         // entry block: LLVM requires every alloca of a function in its entry block.
+        if (_uniforms.raw_alignment) { emit_uniform_argument_loads(); }
         declare_allocas();
-        emit_dispatch_bounds_guard();
-        emit_uniform_argument_loads();
+        if (_raster) {
+            _builder.set_build_point(_entry_block);
+            _builder.create_branch(_body_block);
+            _builder.set_build_point(_exit_block);
+            _builder.create_return();
+            _builder.set_build_point(_body_block);
+        } else {
+            emit_dispatch_bounds_guard();
+        }
+        if (!_uniforms.raw_alignment) { emit_uniform_argument_loads(); }
     } else {
         declare_phi_nodes();
         // A callable materializes its constants, undef values and special

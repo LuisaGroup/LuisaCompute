@@ -1,4 +1,6 @@
 #include "utils.h"
+#include "../../xir/read_only_projection.h"
+#include "../../xir/raster_stage.h"
 #include "dialect.h"
 #include "pointer_legalization.h"
 #include "structural_closure.h"
@@ -12,6 +14,7 @@
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/platform.h>
+#include <luisa/core/stl/format.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/stl/vector.h>
 #include <luisa/xir/builder.h>
@@ -66,10 +69,21 @@
 #include <luisa/xir/verifier.h>
 
 namespace luisa::compute::spirv {
+namespace {
+
+struct TranslationDiagnostic {
+    luisa::string *message{};
+
+    [[nodiscard]] bool failed() const noexcept { return message && !message->empty(); }
+    void reject(luisa::string reason) const noexcept {
+        if (!message) { LUISA_ERROR_WITH_LOCATION("{}", reason); }
+        if (message->empty()) { *message = std::move(reason); }
+    }
+};
 
 SpirvOneShotLoopCanonicalizationInfo
 canonicalize_spirv_codegen_one_shot_loops(
-    xir::Module *module) noexcept {
+    xir::Module *module, TranslationDiagnostic diagnostic) noexcept {
     LUISA_ASSERT(module != nullptr,
                  "SPIR-V one-shot loop canonicalization requires a module.");
     SpirvOneShotLoopCanonicalizationInfo info;
@@ -318,15 +332,22 @@ canonicalize_spirv_codegen_one_shot_loops(
     auto restructure =
         xir::restructure_cfg_pass_run_on_module(module);
     if (!restructure.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
+        diagnostic.reject(luisa::format(
             "SPIR-V one-shot loop canonicalization could not restore "
             "structured control flow ({} raw branch(es), {} invalid "
             "construct(s), {} irreducible region(s)).",
             restructure.unstructured_branch_count,
             restructure.invalid_construct_count,
-            restructure.irreducible_region_count);
+            restructure.irreducible_region_count));
     }
     return info;
+}
+
+}// namespace
+
+SpirvOneShotLoopCanonicalizationInfo
+canonicalize_spirv_codegen_one_shot_loops(xir::Module *module) noexcept {
+    return canonicalize_spirv_codegen_one_shot_loops(module, {});
 }
 
 SpirvInactivePayloadCleanupInfo
@@ -446,21 +467,21 @@ clear_spirv_codegen_inactive_block_payloads(xir::Module *module) noexcept {
     return info;
 }
 
+namespace {
+
 xir::PassPipeline
-create_spirv_codegen_post_restructure_pipeline() noexcept {
+make_post_restructure_pipeline(TranslationDiagnostic diagnostic) noexcept {
     xir::PassPipeline pipeline;
-    pipeline.add("canonicalize-spirv-one-shot-loops", [](
-                                                            xir::Module *m,
-                                                            xir::PassReport &r) {
-        auto i = canonicalize_spirv_codegen_one_shot_loops(m);
+    pipeline.add("canonicalize-spirv-one-shot-loops", [diagnostic](xir::Module *m, xir::PassReport &r) {
+        auto i = canonicalize_spirv_codegen_one_shot_loops(m, diagnostic);
         r.set("lowered_loop", i.lowered_loop_count);
         r.set("lowered_simple_loop", i.lowered_simple_loop_count);
         r.set("rewritten_break", i.rewritten_break_count);
         r.set("rewritten_continue", i.rewritten_continue_count);
         return i.changed();
     });
-    pipeline.add("clear-spirv-inactive-payloads", [](xir::Module *m,
-                                                     xir::PassReport &r) {
+    pipeline.add("clear-spirv-inactive-payloads", [diagnostic](xir::Module *m, xir::PassReport &r) {
+        if (diagnostic.failed()) { return false; }
         auto i = clear_spirv_codegen_inactive_block_payloads(m);
         r.set("cleared_inactive_block", i.cleared_block_count);
         r.set("cleared_true_orphan_block",
@@ -474,33 +495,46 @@ create_spirv_codegen_post_restructure_pipeline() noexcept {
     });
     // Wave 3b (A09): clearing an inactive payload can delete the only use of a
     // callable argument, and interprocedural SCCP can fold a forwarded argument
-    // to a constant at every call site. In both cases the callee signature is
-    // now strictly larger than the exact call ABI the emitter plans, so the
-    // dead arguments must be dropped before SPIR-V parameter emission. This is
-    // deliberately placed before `mem2reg-post-restructure`: an argument that
-    // is still unused afterwards keeps a register-allocated aggregate alive.
-    pipeline.add("dead-arg-elim-post-restructure", [](xir::Module *m,
-                                                      xir::PassReport &r) {
+    // to a constant at every call site.
+    pipeline.add("dead-arg-elim-post-restructure", [diagnostic](xir::Module *m,
+                                                                xir::PassReport &r) {
+        if (diagnostic.failed()) { return false; }
         auto i = xir::dead_arg_elim_pass_run_on_module(m, &r);
         return i.removed_arg_count > 0u;
     });
-    pipeline.add("mem2reg-post-restructure", [](xir::Module *m,
-                                                xir::PassReport &r) {
+    pipeline.add("mem2reg-post-restructure", [diagnostic](xir::Module *m, xir::PassReport &r) {
+        if (diagnostic.failed()) { return false; }
         auto i = xir::mem2reg_pass_run_on_module(m, &r);
         return i.changed();
     });
-    pipeline.add("audit-reg2mem-spills", [](xir::Module *m,
-                                            xir::PassReport &r) {
+    pipeline.add("recover-aggregate-spills", [diagnostic](xir::Module *m, xir::PassReport &r) {
+        if (diagnostic.failed()) { return false; }
+        // Earlier optimizations may turn a reload and extract into a GEP and
+        // a field load. SROA splits one aggregate layer per run, so a GEP
+        // into a vector member can need another split before promotion.
+        xir::PassReport iteration;
+        auto changed = false;
+        while (!xir::audit_reg2mem_spills_on_module(m).succeeded()) {
+            if (!xir::sroa_pass_run_on_module(m, {.decompose_vectors = true}).changed()) { break; }
+            changed = true;
+            static_cast<void>(xir::mem2reg_pass_run_on_module(m, &iteration));
+            r.merge_sum(iteration);
+            iteration.clear();
+        }
+        return changed;
+    });
+    pipeline.add("audit-reg2mem-spills", [diagnostic](xir::Module *m, xir::PassReport &r) {
+        if (diagnostic.failed()) { return false; }
         auto i = xir::audit_reg2mem_spills_on_module(m, &r);
         if (!i.succeeded()) {
-            LUISA_ERROR_WITH_LOCATION(
+            diagnostic.reject(luisa::format(
                 "SPIR-V post-restructure SSA recovery left {} reg2mem spill "
                 "marker(s): {} PHI alloca(s), {} cross-block alloca(s), and "
                 "{} invalid placement(s) or kind(s).",
                 i.remaining_spill_count(),
                 i.remaining_phi_spill_count,
                 i.remaining_cross_block_spill_count,
-                i.remaining_invalid_spill_count);
+                i.remaining_invalid_spill_count));
         }
         return false;
     });
@@ -518,8 +552,6 @@ create_spirv_codegen_post_restructure_pipeline() noexcept {
     });
     return pipeline;
 }
-
-namespace {
 
 [[nodiscard]] bool optional_optimization_enabled() noexcept {
     if (auto env = luisa::get_environment_variable("LUISA_XIR_DISABLE_OPTIMIZATION")) {
@@ -574,16 +606,18 @@ void dump_xir_stage(const xir::Module *module, uint64_t kernel_hash,
     }
 }
 
-void verify_xir_or_error(
-    const xir::Module *module, luisa::string_view stage,
+[[nodiscard]] bool verify_xir(
+    const xir::Module *module, luisa::string_view stage, TranslationDiagnostic diagnostic,
     const xir::XIRVerificationOptions &options = {}) noexcept {
     auto verification = xir::xir_verify_module(module, options);
     if (!verification.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
+        diagnostic.reject(luisa::format(
             "Invalid XIR at SPIR-V {}: {} ({} error(s) total).",
             stage, verification.errors.front().message,
-            verification.errors.size());
+            verification.errors.size()));
+        return false;
     }
+    return true;
 }
 
 [[nodiscard]] xir::PassPipeline make_structured_optimization_pipeline(
@@ -691,37 +725,65 @@ void verify_xir_or_error(
     return pipeline;
 }
 
-void add_lower_ray_query_to_loop(xir::PassPipeline &pipeline) noexcept {
-    pipeline.add("reconstruct-ray-query-loop", [](xir::Module *m,
-                                                  xir::PassReport &r) {
+void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
+                  luisa::string_view name,
+                  const xir::PassPipeline::Observer *observer = nullptr) noexcept {
+    auto stats = pipeline.run(module, observer);
+    LUISA_VERBOSE("{} done in {} ms.", name, stats.total_ms);
+    stats.log(name);
+}
+
+// PassPipeline's callback result reports mutation, not success. Only the
+// recoverable path needs to stop between dependent groups. In particular,
+// a failed in-place CFG transformation must never reach the next pass.
+struct Legalization {
+    xir::Module *module;
+    luisa::string_view name;
+    TranslationDiagnostic diagnostic;
+    const xir::PassPipeline::Observer *observer{nullptr};
+
+    [[nodiscard]] bool checkpoint(xir::PassPipeline &passes) const noexcept {
+        if (!diagnostic.message) { return true; }
+        run_pipeline(module, passes, name, observer);
+        passes = {};
+        return !diagnostic.failed();
+    }
+    [[nodiscard]] bool finish(const xir::PassPipeline &passes) const noexcept {
+        run_pipeline(module, passes, name, observer);
+        return !diagnostic.failed();
+    }
+};
+
+void add_lower_ray_query_to_loop(xir::PassPipeline &pipeline, TranslationDiagnostic diagnostic) noexcept {
+    pipeline.add("reconstruct-ray-query-loop", [diagnostic](xir::Module *m, xir::PassReport &r) {
         auto i = xir::reconstruct_ray_query_loop_pass_run_on_module(m, &r);
         if (!i.succeeded()) {
-            LUISA_ERROR_WITH_LOCATION(
+            diagnostic.reject(luisa::format(
                 "SPIR-V XIR legalization rejected {} malformed explicit "
                 "ray-query loop(s).",
-                i.error_count);
+                i.error_count));
         }
         return i.changed();
     });
-    pipeline.add("lower-ray-query-to-loop", [](xir::Module *m,
-                                               xir::PassReport &r) {
+    pipeline.add("lower-ray-query-to-loop", [diagnostic](xir::Module *m, xir::PassReport &r) {
+        if (diagnostic.failed()) { return false; }
         auto i = xir::lower_ray_query_to_loop_pass_run_on_module(m, &r);
         if (!i.succeeded()) {
-            LUISA_ERROR_WITH_LOCATION(
+            diagnostic.reject(luisa::format(
                 "SPIR-V XIR legalization rejected {} ray-query loop(s).",
-                i.error_count);
+                i.error_count));
         }
         return i.lowered_ray_query_loop_count > 0u;
     });
 }
 
-void add_destructure_cfg(xir::PassPipeline &pipeline) noexcept {
-    pipeline.add("destructure-cfg", [](xir::Module *m, xir::PassReport &r) {
+void add_destructure_cfg(xir::PassPipeline &pipeline, TranslationDiagnostic diagnostic) noexcept {
+    pipeline.add("destructure-cfg", [diagnostic](xir::Module *m, xir::PassReport &r) {
         auto i = xir::destructure_cfg_pass_run_on_module(m, &r);
         if (!i.succeeded()) {
-            LUISA_ERROR_WITH_LOCATION(
+            diagnostic.reject(luisa::format(
                 "SPIR-V XIR destructuring failed (errors={}, leaked_blocks={}).",
-                i.error_count, i.leaked_block_count);
+                i.error_count, i.leaked_block_count));
         }
         return i.changed();
     });
@@ -735,10 +797,11 @@ void add_promote_readonly_ref_args(xir::PassPipeline &pipeline) noexcept {
                  });
 }
 
-void add_inline_spirv_pointer_args(xir::PassPipeline &pipeline) noexcept {
+void add_inline_spirv_pointer_args(xir::PassPipeline &pipeline, bool raster,
+                                   TranslationDiagnostic diagnostic) noexcept {
     pipeline.add("inline-spirv-pointer-args",
-                 [](xir::Module *m, xir::PassReport &r) {
-                     auto i = lc::spirv::legalize_spirv_pointer_arguments(m);
+                 [raster, diagnostic](xir::Module *m, xir::PassReport &r) {
+                     auto i = lc::spirv::legalize_spirv_pointer_arguments(m, raster);
                      r.set("planned_pointer_call",
                            i.planned_pointer_call_count);
                      r.set("blocking_function",
@@ -757,6 +820,8 @@ void add_inline_spirv_pointer_args(xir::PassPipeline &pipeline) noexcept {
                              .consumed_call_site_diagnostic_metadata_count);
                      r.set("skipped_structured_call",
                            i.inline_info.skipped_structured_call_count);
+                     r.set("skipped_convergence_call",
+                           i.inline_info.skipped_convergence_call_count);
                      r.set("skipped_constrained_call",
                            i.inline_info.skipped_constrained_call_count);
                      r.set("skipped_noinline_call",
@@ -870,9 +935,9 @@ void add_inline_spirv_pointer_args(xir::PassPipeline &pipeline) noexcept {
                          i.inline_info
                              .recursion_analysis_edge_visit_count);
                      if (!i.succeeded()) {
-                         LUISA_ERROR_WITH_LOCATION(
+                         diagnostic.reject(luisa::format(
                              "SPIR-V reference-argument legalization failed: {}",
-                             i.diagnostic);
+                             i.diagnostic));
                      }
                      return i.inline_info.changed() ||
                             i.destructured_switch_count > 0u;
@@ -886,8 +951,8 @@ void add_reg2mem(xir::PassPipeline &pipeline, luisa::string name) noexcept {
     });
 }
 
-void add_restructure_cfg(xir::PassPipeline &pipeline) noexcept {
-    pipeline.add("restructure-cfg", [](xir::Module *m, xir::PassReport &r) {
+void add_restructure_cfg(xir::PassPipeline &pipeline, TranslationDiagnostic diagnostic) noexcept {
+    pipeline.add("restructure-cfg", [diagnostic](xir::Module *m, xir::PassReport &r) {
         // AST-to-XIR produces a fresh, exclusively owned legalization module.
         // A failed pass terminates code generation below, so the module is
         // discarded and does not need transactional shadow/replay. Successful
@@ -898,36 +963,37 @@ void add_restructure_cfg(xir::PassPipeline &pipeline) noexcept {
                  xir::RestructureCFGMutationMode::
                      IN_PLACE_DISCARDABLE});
         if (!i.succeeded()) {
-            LUISA_ERROR_WITH_LOCATION(
+            diagnostic.reject(luisa::format(
                 "SPIR-V XIR restructuring failed (irreducible={}, "
                 "unstructured={}, invalid={}, iteration_limit={}).",
                 i.irreducible_region_count, i.unstructured_branch_count,
-                i.invalid_construct_count, i.iteration_limit_count);
+                i.invalid_construct_count, i.iteration_limit_count));
         }
         return i.changed();
     });
 }
 
-void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
-    pipeline.add("fix-self-referential", [](xir::Module *m,
-                                            xir::PassReport &r) {
+void add_fix_self_referential(xir::PassPipeline &pipeline, TranslationDiagnostic diagnostic) noexcept {
+    pipeline.add("fix-self-referential", [diagnostic](xir::Module *m, xir::PassReport &r) {
         auto i = xir::fix_self_referential_pass_run_on_module(m, &r);
         if (!i.succeeded()) {
-            LUISA_ERROR_WITH_LOCATION(
+            diagnostic.reject(luisa::format(
                 "SPIR-V XIR legalization left {} unresolved self-reference(s).",
-                i.unresolved_count);
+                i.unresolved_count));
         }
         return i.fixed_count > 0u;
     });
 }
 
-[[nodiscard]] xir::PassPipeline make_pre_autodiff_legalization_pipeline(
-    bool optimize, const ShaderOption &option) noexcept {
+[[nodiscard]] bool run_pre_autodiff_legalization(
+    Legalization context, bool optimize, const ShaderOption &option) noexcept {
     auto optimization_options = xir::OptimizationPipelineOptions{
         .enable_fast_math = option.enable_fast_math};
     xir::PassPipeline pipeline;
-    add_lower_ray_query_to_loop(pipeline);
-    add_destructure_cfg(pipeline);
+    add_lower_ray_query_to_loop(pipeline, context.diagnostic);
+    if (!context.checkpoint(pipeline)) { return false; }
+    add_destructure_cfg(pipeline, context.diagnostic);
+    if (!context.checkpoint(pipeline)) { return false; }
 
     // Autodiff requires a whole-program body. Multi-block callables are only
     // safe to inline after structured control flow has been destructured.
@@ -950,13 +1016,14 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
         });
     }
     add_reg2mem(pipeline, "reg2mem-pre-restructure");
-    add_restructure_cfg(pipeline);
+    add_restructure_cfg(pipeline, context.diagnostic);
+    if (!context.checkpoint(pipeline)) { return false; }
     // Autodiff consumes Phi-free structured XIR, so this boundary deliberately
     // stays in typed spill-memory form instead of immediately running mem2reg.
     // The markers must survive autodiff and SROA until final legalization.
     add_reg2mem(pipeline, "reg2mem-post-restructure");
-    add_fix_self_referential(pipeline);
-    return pipeline;
+    add_fix_self_referential(pipeline, context.diagnostic);
+    return context.finish(pipeline);
 }
 
 [[nodiscard]] xir::PassPipeline make_autodiff_lowering_pipeline() noexcept {
@@ -987,13 +1054,14 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
     return pipeline;
 }
 
-[[nodiscard]] xir::PassPipeline make_spirv_legalization_pipeline(
-    bool optimize, const ShaderOption &option,
+[[nodiscard]] bool run_spirv_legalization(
+    Legalization context, bool optimize, const ShaderOption &option,
+    bool raster, bool protect_quad_operations, const xir::Function *discard_helper,
     const lc::spirv::SpirvTargetFeatures *target_features) noexcept {
     auto optimization_options = xir::OptimizationPipelineOptions{
         .enable_fast_math = option.enable_fast_math,
         .preserve_convergence = true};
-    if (target_features != nullptr &&
+    if (!raster && target_features != nullptr &&
         target_features->subgroup_basic &&
         target_features->subgroup_arithmetic &&
         target_features->subgroup_ballot) {
@@ -1003,29 +1071,28 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
         optimization_options.wave_atomic_options.allow_int64_atomics =
             target_features->subgroup_extended_types;
     }
+    if (protect_quad_operations) {
+        optimization_options.enable_speculative_execution = false;
+        optimization_options.enable_if_conversion = false;
+        optimization_options.enable_jump_threading = false;
+        optimization_options.enable_loop_unswitch = false;
+        optimization_options.enable_loop_sink = false;
+        optimization_options.enable_loop_predication = false;
+        optimization_options.enable_gvn_hoist = false;
+    }
     xir::PassPipeline pipeline;
 
     // Everything outside the `optimize` blocks is part of the SPIR-V input
     // language contract and therefore cannot be disabled for debugging.
-    add_lower_ray_query_to_loop(pipeline);
+    add_lower_ray_query_to_loop(pipeline, context.diagnostic);
+    if (!context.checkpoint(pipeline)) { return false; }
     add_promote_readonly_ref_args(pipeline);
-    if (optimize) {
+    if (optimize && !protect_quad_operations) {
         pipeline.add("licm", [](xir::Module *m, xir::PassReport &r) {
             auto i = xir::licm_pass_run_on_module(m, &r);
             return i.hoisted_count > 0u;
         });
     }
-    // `inline-spirv-pointer-args` below force-inlines every callable that takes
-    // a pointer-like argument (resource, reference, or indirect-dispatch buffer)
-    // after destructure_cfg, whether or not the caller contains WARP_* or
-    // SYNCHRONIZE_BLOCK operations. A callable that can return early from inside
-    // a structured region would carry that structured exit into the caller's
-    // physical CFG, so the continuation after the call site gains predecessors
-    // inside the callee's former CFG and restructure_cfg can only rebuild it as a
-    // per-invocation guarded region. Eliminating the early returns while the
-    // callable is still structured guarantees a single reconverged exit before
-    // destructure_cfg, which keeps caller subgroup collectives and block barriers
-    // out of per-invocation controlled continuations.
     pipeline.add(
         "eliminate-pointer-callable-early-returns",
         [](xir::Module *m, xir::PassReport &r) {
@@ -1045,9 +1112,6 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
                 for (auto *argument : callable->arguments()) {
                     if (argument == nullptr) { continue; }
                     auto *argument_type = argument->type();
-                    // Exactly the argument shapes that force inlining in
-                    // `legalize_spirv_pointer_arguments`: resources, references,
-                    // and the custom indirect-dispatch buffer.
                     if (argument->is_resource() || argument->is_reference() ||
                         (argument_type != nullptr &&
                          argument_type->is_custom() &&
@@ -1066,20 +1130,63 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
             r.set("removed_return", removed_return_count);
             return removed_return_count > 0u;
         });
-    add_destructure_cfg(pipeline);
-    add_inline_spirv_pointer_args(pipeline);
+    add_destructure_cfg(pipeline, context.diagnostic);
+    if (!context.checkpoint(pipeline)) { return false; }
+    if (raster) {
+        // A user discard terminates the invocation, even across a call.
+        // Clone those call sites after destructuring, propagating the effect
+        // up the call graph. Only the generated reconvergence helper returns.
+        pipeline.add("inline-raster-discard", [discard_helper, diagnostic = context.diagnostic](xir::Module *module, xir::PassReport &) {
+            auto changed = false;
+            for (;;) {
+                luisa::vector<xir::CallInst *> sites;
+                for (auto f : module->function_list()) {
+                    if (f == discard_helper || !f->isa<xir::CallableFunction>() || !f->definition()) { continue; }
+                    bool discards = false;
+                    f->definition()->traverse_instructions([&](xir::Instruction *inst) noexcept {
+                        discards |= inst->derived_instruction_tag() == xir::DerivedInstructionTag::RASTER_DISCARD;
+                    });
+                    if (!discards) { continue; }
+                    for (auto use : f->use_list()) {
+                        if (auto user = use->user(); user && user->isa<xir::CallInst>()) { sites.emplace_back(static_cast<xir::CallInst *>(user)); }
+                    }
+                }
+                if (sites.empty()) { break; }
+                luisa::unordered_set<xir::Function *> blockers;
+                for (auto site : sites) {
+                    for (auto f : {site->parent_function(), site->callee()}) {
+                        f->definition()->traverse_instructions([&](xir::Instruction *inst) noexcept {
+                            if (inst->isa<xir::SwitchInst>()) { blockers.emplace(f); }
+                        });
+                    }
+                }
+                for (auto f : blockers) {
+                    if (!xir::destructure_cfg_pass_preflight_function(f).succeeded()) {
+                        diagnostic.reject("Invalid switch before raster discard inlining.");
+                        return changed;
+                    }
+                }
+                for (auto f : blockers) {
+                    if (!xir::destructure_cfg_pass_run_on_function(f).succeeded()) {
+                        diagnostic.reject("Cannot destructure switch before raster discard inlining.");
+                        return changed;
+                    }
+                }
+                auto info = xir::inline_call_sites_pass_run_on_module(module, luisa::span{sites}, {.consume_call_site_diagnostic_metadata = true, .override_noinline = true});
+                if (!info.inlined_call_count) {
+                    diagnostic.reject("Cannot inline a raster callable containing discard.");
+                    break;
+                }
+                changed = true;
+            }
+            return changed;
+        });
+        if (!context.checkpoint(pipeline)) { return false; }
+    }
+    add_inline_spirv_pointer_args(pipeline, raster, context.diagnostic);
+    if (!context.checkpoint(pipeline)) { return false; }
 
     if (optimize) {
-        // This ordering is intentional: inlining structured multi-block
-        // callables before destructure_cfg changes their control ownership.
-        // The module is already destructured here, so cloning a callee that can
-        // exit early turns every statement after the call site into per-invocation
-        // control flow: the continuation gains predecessors inside the callee's
-        // former CFG and restructure_cfg can only rebuild it as a guarded region.
-        // Subgroup collectives and block barriers inside that region would then run
-        // with a partially active scope, which SPIR-V leaves undefined, so such
-        // calls are kept as calls (a call reconverges every invocation that
-        // reaches it).
         pipeline.add("inline", [](xir::Module *m, xir::PassReport &r) {
             auto options = xir::InlineOptions{};
             options.preserve_invocation_convergence = true;
@@ -1101,14 +1208,6 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
             auto i = xir::hoist_constant_array_pass_run_on_module(m, &r);
             return i.changed();
         });
-        // The shared plain-CFG SSA pipeline replaces the former ad-hoc pass
-        // order. `preserve_convergence` documents the SPIR-V contract: the
-        // inliner above keeps convergence-sensitive calls intact, and every
-        // pass in the shared pipeline only speculates pure, non-convergent
-        // operations. loop-rotation and if-conversion run before
-        // reg2mem/restructure_cfg and preserve reducibility (rotation is limited
-        // to innermost single-entry natural loops with a canonical header exit,
-        // if-conversion only folds diamonds into selects).
         pipeline.add_sequence(
             "ssa-optimization",
             xir::create_ssa_optimization_pipeline(optimization_options));
@@ -1126,47 +1225,58 @@ void add_fix_self_referential(xir::PassPipeline &pipeline) noexcept {
     // restructure_cfg currently accepts phi-free CFG. This reg2mem is a
     // temporary boundary adapter, not the codegen representation.
     add_reg2mem(pipeline, "reg2mem-pre-restructure");
-    add_restructure_cfg(pipeline);
+    add_restructure_cfg(pipeline, context.diagnostic);
+    if (!context.checkpoint(pipeline)) { return false; }
 
-    // Restructuring may leave true orphans and disconnected raw role blocks
-    // behind. In this final ordinary legalization (after any deliberate
-    // Phi-free autodiff interval), clear only their proven-inactive payloads,
-    // retain every block identity, then recover SSA and audit immediately.
-    // This boundary is deliberately independent of the optimization toggle
-    // and contains no generic DCE/CFG simplification: those passes can change
-    // the prepare form or erase one of a structured construct's role arms.
-    // Native OpPhi emission, rather than spirv-opt, owns SSA reconstruction.
     pipeline.add_sequence(
         "post-restructure-boundary",
-        create_spirv_codegen_post_restructure_pipeline());
+        make_post_restructure_pipeline(context.diagnostic));
+    if (!context.checkpoint(pipeline)) { return false; }
 
-    add_fix_self_referential(pipeline);
-    return pipeline;
-}
-
-void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
-                  luisa::string_view name,
-                  const xir::PassPipeline::Observer *observer = nullptr) noexcept {
-    auto stats = pipeline.run(module, observer);
-    LUISA_VERBOSE("{} done in {} ms.", name, stats.total_ms);
-    stats.log(name);
+    add_fix_self_referential(pipeline, context.diagnostic);
+    return context.finish(pipeline);
 }
 
 }// namespace
+
+xir::PassPipeline create_spirv_codegen_post_restructure_pipeline() noexcept {
+    return make_post_restructure_pipeline({});
+}
 
 [[nodiscard]] auto luisa_spirv_backend_translate_ast_to_xir(
     Function kernel, const ShaderOption &option,
     bool validate_handoff,
     lc::cost::KernelStatsReport *stats_out,
     lc::cost::TargetArchProfile profile,
-    const lc::spirv::SpirvTargetFeatures *target_features) noexcept
+    const lc::spirv::SpirvTargetFeatures *target_features,
+    luisa::optional<xir::RasterStage> stage,
+    luisa::string *error) noexcept
     -> luisa::unique_ptr<xir::Module> {
+    if (error) { error->clear(); }
+    TranslationDiagnostic diagnostic{error};
     Clock translate_clock;
-    auto xir_module = xir::ast_to_xir_translate(kernel, {});
+    auto xir_module = xir::ast_to_xir_translate(kernel, {.raster_stage = stage});
+    if (!xir_module) {
+        diagnostic.reject("SPIR-V AST translation produced no XIR module.");
+        return nullptr;
+    }
     xir_module->set_name(luisa::format("kernel_{:016x}", kernel.hash()));
     if (!option.name.empty()) { xir_module->set_location(option.name); }
-    verify_xir_or_error(xir_module.get(), "AST translation");
+    if (!verify_xir(xir_module.get(), "AST translation", diagnostic)) { return nullptr; }
     dump_xir_stage(xir_module.get(), kernel.hash(), {});
+    // StageInfo is computed after legalization. During legalization protect
+    // every fragment module containing derivatives, including in callables.
+    auto quads = stage == xir::RasterStage::FRAGMENT ? lc::raster::prepare_fragment_quads(*xir_module) : lc::raster::FragmentQuads{};
+    if (quads.invalid_discard) {
+        diagnostic.reject("Fragment discard has no continuation in a non-void callable requiring quad operations.");
+        return nullptr;
+    }
+    if (stage) {
+        for (auto f : xir_module->function_list()) {
+            if (f->isa<xir::RasterStageFunction>()) { lc::xir_codegen::promote_read_only_arguments(*f->definition()); }
+        }
+        if (!verify_xir(xir_module.get(), "raster argument projection", diagnostic)) { return nullptr; }
+    }
     LUISA_VERBOSE("XIR translation done in {} ms.", translate_clock.toc());
 
     const auto cost_profile = profile;
@@ -1190,41 +1300,54 @@ void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
         auto pipeline = make_structured_optimization_pipeline(option);
         run_pipeline(xir_module.get(), pipeline,
                      "SPIR-V structured optimization", observer);
-        verify_xir_or_error(xir_module.get(), "structured optimization");
+        if (!verify_xir(xir_module.get(), "structured optimization", diagnostic)) { return nullptr; }
         dump_xir_stage(xir_module.get(), kernel.hash(), "structured_opt");
     }
 
     if (has_autodiff_scope(xir_module.get())) {
-        auto pre_autodiff =
-            make_pre_autodiff_legalization_pipeline(optimize, option);
-        run_pipeline(xir_module.get(), pre_autodiff,
-                     "SPIR-V pre-autodiff legalization", observer);
-        verify_xir_or_error(
-            xir_module.get(), "pre-autodiff legalization",
-            {.require_unique_merge_blocks = true,
-             .require_canonical_break_continue_targets = true});
+        Legalization pre_autodiff{xir_module.get(), "SPIR-V pre-autodiff legalization", diagnostic, observer};
+        if (!run_pre_autodiff_legalization(pre_autodiff, optimize, option) ||
+            !verify_xir(xir_module.get(), "pre-autodiff legalization", diagnostic,
+                        {.require_unique_merge_blocks = true,
+                         .require_canonical_break_continue_targets = true})) {
+            return nullptr;
+        }
         dump_xir_stage(xir_module.get(), kernel.hash(), "pre_ad");
 
         auto autodiff = make_autodiff_lowering_pipeline();
         run_pipeline(xir_module.get(), autodiff,
                      "SPIR-V autodiff lowering", observer);
-        verify_xir_or_error(xir_module.get(), "autodiff lowering");
+        if (!verify_xir(xir_module.get(), "autodiff lowering", diagnostic)) { return nullptr; }
         dump_xir_stage(xir_module.get(), kernel.hash(), "ad");
     }
 
-    auto legalization = make_spirv_legalization_pipeline(
-        optimize, option, target_features);
-    run_pipeline(xir_module.get(), legalization, "SPIR-V XIR legalization",
-                 observer);
+    Legalization legalization{xir_module.get(), "SPIR-V XIR legalization", diagnostic, observer};
+    if (!run_spirv_legalization(legalization, optimize, option, stage.has_value(), quads.protect, quads.discard, target_features)) {
+        return nullptr;
+    }
     // Preserve the exact handoff IR when source dumping is enabled, including
     // invalid modules. This makes a fail-closed dialect diagnostic actionable
     // without changing the validation or emission boundary.
     dump_xir_stage(xir_module.get(), kernel.hash(), "norm");
     if (validate_handoff) {
+        lc::raster::StageInfo info{};
+        if (stage) {
+            info.stage = *stage == xir::RasterStage::VERTEX ? lc::raster::Stage::vertex : lc::raster::Stage::fragment;
+            for (auto f : xir_module->function_list()) {
+                if (!f->isa<xir::RasterStageFunction>()) { continue; }
+                auto entry = static_cast<const xir::RasterStageFunction *>(f);
+                if (info.entry || entry->stage() != *stage) {
+                    diagnostic.reject("Invalid SPIR-V raster stage identity.");
+                    return nullptr;
+                }
+                info.entry = entry;
+            }
+            if (!info.entry) { diagnostic.reject("Missing SPIR-V raster entry."); return nullptr; }
+        }
         auto dialect = lc::spirv::validate_spirv_xir_codegen_dialect(
             xir_module.get(),
-            {.release_assertions_are_no_op =
-                 !option.enable_debug_info});
+            {.release_assertions_are_no_op = !option.enable_debug_info,
+             .raster_stage = stage ? &info : nullptr});
         if (!dialect.succeeded()) {
             for (auto &&diagnostic : dialect.diagnostics) {
                 auto function_index = size_t{0u};
@@ -1257,11 +1380,12 @@ void run_pipeline(xir::Module *module, const xir::PassPipeline &pipeline,
                     static_cast<const void *>(diagnostic.block),
                     diagnostic.message);
             }
-            LUISA_ERROR_WITH_LOCATION(
+            diagnostic.reject(luisa::format(
                 "Invalid XIR at SPIR-V codegen handoff: {} "
                 "({} diagnostic(s) total).",
                 dialect.diagnostics.front().message,
-                dialect.diagnostics.size());
+                dialect.diagnostics.size()));
+            return nullptr;
         }
     }
     if (collect_stats) {

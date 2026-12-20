@@ -208,10 +208,11 @@ public:
         // invalid md5 for AOT
         vstd::optional<vstd::MD5> shader_md5,
         luisa::optional<vstd::MD5> expected_type_md5,
-        vstd::vector<Argument> &&captured,
+        vstd::vector<Argument> *captured,
         vstd::string_view file_name,
         SerdeType serde_type,
-        BinaryIO const *bin_io);
+        BinaryIO const *bin_io,
+        detail::ShaderCodegenDialect dialect = detail::ShaderCodegenDialect::HLSL_SPIRV);
     static vstd::vector<SavedArgument> serialize_saved_args(Function kernel);
     static vstd::vector<SavedArgument> serialize_saved_args(
         luisa::span<const std::pair<Variable, Usage>> arguments,

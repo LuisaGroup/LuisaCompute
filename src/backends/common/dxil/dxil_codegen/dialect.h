@@ -19,6 +19,7 @@
 // on every currently declared XIR enumerator and returns `UNKNOWN` for an
 // out-of-range value, so a forged enum can never inherit a support decision
 // (plans 05 §2, 06 §2).
+namespace lc::raster { struct StageInfo; }
 namespace lc::dxil {
 
 namespace xir = luisa::compute::xir;
@@ -141,6 +142,7 @@ struct DxilDialectValidationResult {
 [[nodiscard]] DxilDialectValidationResult
 validate_dxil_xir_dialect(const xir::Module *module,
                          const DxilTarget &target,
-                         bool release_assertions_are_no_op = false) noexcept;
+                         bool release_assertions_are_no_op = false,
+                         const raster::StageInfo *raster_stage = nullptr) noexcept;
 
 }// namespace lc::dxil

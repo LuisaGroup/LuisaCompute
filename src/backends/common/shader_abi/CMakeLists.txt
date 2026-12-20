@@ -9,6 +9,9 @@
 add_library(luisa-compute-shader-abi STATIC
         binding_to_arg.cpp
         binding_to_arg.h
+        raster_plan.cpp
+        raster_plan.h
+        raster_draw.h
         shader_property.h
         type_md5.cpp
         type_md5.h)
@@ -19,5 +22,4 @@ target_include_directories(luisa-compute-shader-abi PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
 target_link_libraries(luisa-compute-shader-abi PUBLIC
         luisa-compute-runtime
-        luisa-compute-core
-        luisa-compute-vstl)
+        luisa-compute-core)

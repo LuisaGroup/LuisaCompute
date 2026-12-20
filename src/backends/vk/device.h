@@ -421,6 +421,9 @@ public:
     [[nodiscard]] bool optional_extension_enabled(detail::OptionalExtension ext) const noexcept {
         return _optional_extensions.enabled(ext);
     }
+    [[nodiscard]] bool conservative_raster_enabled() const noexcept {
+        return _conservative_raster_enabled;
+    }
     [[nodiscard]] bool optional_extension_active(detail::OptionalExtension ext) const noexcept {
         return (_active_optional_extensions.load(std::memory_order_relaxed) &
                 (uint64_t{1u} << static_cast<uint32_t>(ext))) != 0u;
@@ -584,6 +587,10 @@ public:
     // owned logical devices only — imported devices cannot be queried).
     bool cuda_kernel_launch_enabled : 1 {false};
     bool motion_blur_enabled : 1 {false};
+    bool _raster_barycentrics_enabled : 1 {false};
+    bool _conservative_raster_enabled : 1 {false};
+    bool _store_op_none_enabled : 1 {false};
+    bool _shader_demote_enabled : 1 {false};
     // VK_NV_cluster_acceleration_structure (RTX Mega Geometry). Decided once in
     // _init_device from the physical-device extension + feature bit, the
     // ray-query decision it depends on and the software-fallback choice; forced
@@ -878,6 +885,9 @@ public:
     // deliberately fail-closed for enable-chain features that Vulkan cannot
     // query after creation.
     [[nodiscard]] uint64_t enabled_spirv_artifact_features() const noexcept;
+    [[nodiscard]] bool raster_barycentrics_enabled() const noexcept { return _raster_barycentrics_enabled; }
+    [[nodiscard]] bool store_op_none_enabled() const noexcept { return _store_op_none_enabled; }
+    [[nodiscard]] bool shader_demote_enabled() const noexcept { return _shader_demote_enabled; }
     [[nodiscard]] float max_sampler_anisotropy() const noexcept {
         return _max_sampler_anisotropy;
     }

@@ -31,6 +31,10 @@ struct v2p {
     float4 color;
 };
 LUISA_STRUCT(v2p, pos, uv, color) {};
+struct RasterFixtureVertex {
+    float4 position;
+};
+LUISA_STRUCT(RasterFixtureVertex, position) {};
 struct Vertex {
     float3 pos;
     float3 normal;
@@ -68,6 +72,22 @@ void test_raster(Device &device) {
     static constexpr uint width = 1024;
     static constexpr uint height = 1024;
     auto shader = device.load_raster_shader<float, float>(luisa::format("test_{}.bin", argv[1]));
+#ifdef LUISA_ENABLE_XIR
+    if (!shader) {
+        // Keep the offline test runnable without an external clangcxx fixture.
+        RasterStageKernel vertex = [](Var<RasterFixtureVertex> input, Float time) noexcept {
+            auto p = input.position;
+            return make_float4(p.x, p.y + sin(time) * 0.1f, p.z, 1.f);
+        };
+        RasterStageKernel fragment = [](Float4, Float) noexcept {
+            return make_float4(0.7f, 0.6f, 0.3f, 1.f);
+        };
+        auto name = luisa::format("test_raster_generated_{}.bin", argv[1]);
+        device.compile_to(RasterKernel<decltype(vertex), decltype(fragment)>{vertex, fragment}, MeshFormat{}, name);
+        shader = device.load_raster_shader<float, float>(name);
+    }
+#endif
+    LUISA_ASSERT(shader, "Could not load the raster test shader.");
 
     DepthBuffer depth_buffer = device.create_depth_buffer(DepthFormat::D32, uint2(width, height));
     auto clear_shader = device.compile(clear_kernel);

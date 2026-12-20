@@ -1,3 +1,5 @@
+#if defined(LC_NO_HLSL_BUILTIN) && !defined(LUISA_XIR_TO_SPIRV)
+
 #include "vk_raster_ext.h"
 
 #include <luisa/core/logging.h>
@@ -8,8 +10,8 @@ namespace {
 
 [[noreturn]] void unsupported_dsl_raster() noexcept {
     LUISA_ERROR(
-        "Vulkan DSL raster shaders are unavailable in the native "
-        "XIR-to-SPIR-V profile; use NativeShaderExt raster shaders.");
+        "Vulkan DSL raster shaders are unavailable in this profile; "
+        "use NativeShaderExt raster shaders.");
 }
 
 }// namespace
@@ -29,3 +31,5 @@ void VkRasterExt::destroy_raster_shader(uint64_t handle) noexcept {
 }
 
 }// namespace lc::vk
+
+#endif

@@ -38,10 +38,13 @@
 #include <luisa/core/stl/hash.h>
 #include <luisa/core/stl/string.h>
 #include <luisa/dsl/sugar.h>
+#include <luisa/dsl/raster/raster_kernel.h>
 
 // Must come after the LUISA headers: it pulls in <Windows.h>/<d3dx12.h>, whose
 // `min`/`max` macros would otherwise break the STL headers above.
 #include "Shader/ShaderSerializer.h"
+#include "Shader/NativeRasterArtifact.h"
+#include "dxil_codegen/raster.h"
 
 #include "dxil_codegen/entry.h"
 #include "dxil_codegen/target.h"
@@ -250,6 +253,63 @@ int main(int argc, char *argv[]) {
     boost::ut::detail::cfg::parse_arg_with_fallback(
         argc, const_cast<const char **>(argv));
 
+    "native_raster_artifact_checks_stage_pair_and_layout_after_rehash"_test = [] {
+        MeshFormat mesh;
+        mesh.emplace_vertex_stream(std::array{VertexAttribute{VertexAttributeType::Position, PixelFormat::RGBA32F}});
+        RasterStageKernel vertex = [](Var<AppData> a) noexcept { return make_float4(a.position, 1.f); };
+        RasterStageKernel pixel = [](Float4 p, Float scale) noexcept { return p * scale; };
+        RasterKernel<decltype(vertex), decltype(pixel)> kernel{vertex, pixel};
+        auto plan = lc::raster::make_plan(mesh, kernel.vert(), kernel.pixel(), {});
+        auto pair = compile_dxil_raster(plan, {}, make_default_test_target());
+        expect(pair.succeeded()) << pair.vertex.format_diagnostics() << pair.fragment.format_diagnostics();
+        if (!pair.succeeded()) { return; }
+        auto root = dummy_root_signature();
+        lc::dx::RasterArtifactDXIL artifact{};
+        artifact.header.layout = {plan.mesh, 1u, lc::raster::Depth::none};
+        artifact.header.key = 123u;
+        artifact.header.abi = kDxilCodegenAbiVersion;
+        artifact.header.shader_model = 0x65u;
+        artifact.header.types = plan.type_hash;
+        artifact.properties = std::move(pair.vertex.properties);
+        for (auto &[variable, usage] : pair.vertex.argument_usages) {
+            artifact.arguments.emplace_back(usage, variable);
+        }
+        artifact.root = view(root);
+        artifact.vertex = std::move(pair.vertex.dxil_container);
+        artifact.fragment = std::move(pair.fragment.dxil_container);
+        auto bytes = lc::dx::encode_raster_dxil(artifact);
+        lc::dx::RasterArtifactDXIL decoded{};
+        auto decode = [&](const auto &blob, uint64_t key = 123u) {
+            return lc::dx::decode_raster_dxil(view(blob), std::array{Type::of<float>()}, 0u,
+                                              key, 0x65u, 0u, decoded);
+        };
+        expect(decode(bytes));
+        expect(decoded.header.layout.mesh == plan.mesh && decoded.arguments.size() == 1u);
+        expect(std::ranges::equal(decoded.vertex, artifact.vertex));
+        expect(std::ranges::equal(decoded.fragment, artifact.fragment));
+        expect(decoded.root.size() == root.size());
+        expect(!decode(bytes, 124u));
+        auto broken = bytes;
+        broken.back() ^= std::byte{1u};
+        expect(!decode(broken));
+        // Re-encoding computes the real checksum over each malformed payload.
+        --artifact.header.revision;
+        expect(!decode(lc::dx::encode_raster_dxil(artifact)));
+        ++artifact.header.revision;
+        --artifact.header.abi;
+        expect(!decode(lc::dx::encode_raster_dxil(artifact)));
+        ++artifact.header.abi;
+        std::swap(artifact.vertex, artifact.fragment);
+        expect(!decode(lc::dx::encode_raster_dxil(artifact)));
+        std::swap(artifact.vertex, artifact.fragment);
+        artifact.header.layout.mesh.strides[0] = 15u;
+        expect(!decode(lc::dx::encode_raster_dxil(artifact)));
+        artifact.header.layout.mesh = plan.mesh;
+        artifact.properties[0].space_index = 0u;
+        expect(!decode(lc::dx::encode_raster_dxil(artifact)));
+        expect(decode(bytes));
+    };
+
     // -----------------------------------------------------------------------
     // 1. Valid round trip
     // -----------------------------------------------------------------------
@@ -385,7 +445,7 @@ int main(int argc, char *argv[]) {
         };
         auto fixture = make_fixture(kernel.function()->function());
         auto header = read_header(fixture.bytes);
-        header.codegenAbiVersion = kDxilCodegenAbiVersion + 1u;
+        header.codegenAbiVersion = kDxilCodegenAbiVersion - 1u;
         write_header(fixture.bytes, header);
         expect_rejected(fixture.bytes, "codegen ABI version");
         header.codegenAbiVersion = 0u;

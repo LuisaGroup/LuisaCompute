@@ -3854,12 +3854,9 @@ SwitchLookupTable::SwitchLookupTable(
   // If the type is integer and the table fits in a register, build a bitmap.
   if (WouldFitInRegister(DL, TableSize, ValueType)) {
     IntegerType *IT = cast<IntegerType>(ValueType);
-    // HLSL Change Begin: Round bitmap width up to size supported by DXIL (i16
-    // or i32)
-    uint64_t RawBitMapWidth = TableSize * IT->getBitWidth();
-    uint64_t BitMapWidth =
-        NextPowerOf2(std::max(UINT64_C(15), RawBitMapWidth - 1));
-    APInt TableInt(BitMapWidth, 0);
+    // HLSL Change Begin: Keep lookup shifts in i32 without requiring native
+    // low precision. WouldFitInRegister caps the packed table at 32 bits.
+    APInt TableInt(32, 0);
     // HLSL Change End
     for (uint64_t I = TableSize; I > 0; --I) {
       TableInt <<= IT->getBitWidth();
@@ -4236,9 +4233,9 @@ static bool SwitchToLookupTable(SwitchInst *SI, IRBuilder<> &Builder,
                                   CommonDest->getParent(),
                                   CommonDest);
 
-    // Make the mask's bitwidth at least 8bit and a power-of-2 to avoid
-    // unnecessary illegal types.
-    uint64_t TableSizePowOf2 = NextPowerOf2(std::max(7ULL, TableSize - 1ULL));
+    // DXIL validation rejects i8 arithmetic. Keep the switch mask in at
+    // least a 32-bit register even when all cases fit into a byte.
+    uint64_t TableSizePowOf2 = NextPowerOf2(std::max(31ULL, TableSize - 1ULL));
     APInt MaskInt(TableSizePowOf2, 0);
     APInt One(TableSizePowOf2, 1);
     // Build bitmask; fill in a 1 bit for every case.

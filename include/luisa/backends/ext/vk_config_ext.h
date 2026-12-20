@@ -548,7 +548,10 @@ public:
     // Return a valid VkPhysicalDeviceXXXFeatures pNext chain containing only
     // feature structures not owned by the Vulkan backend. The backend rejects
     // repeated sTypes and backend-owned/promoted-alias collisions before
-    // creating the logical device.
+    // creating the logical device. A standalone
+    // VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures node overrides
+    // automatic demote enablement. VkPhysicalDeviceVulkan13Features remains
+    // reserved because the backend chains individual Vulkan 1.3 features.
     virtual void *device_feature_settings() noexcept { return nullptr; }
 };
 }// namespace luisa::compute

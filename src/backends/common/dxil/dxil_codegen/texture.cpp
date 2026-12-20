@@ -318,16 +318,8 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_sample(
                         "direct gradient sampling needs the texture base-mip word in _Global");
                     return {};
                 }
-                auto zero = _builder.make_int_constant(32u, 0u);
-                DxilAddress global_address{
-                    .kind = DxilAddress::Kind::StructuredBuffer,
-                    .handle = _global_handle,
-                    .base = zero,
-                    .stride = static_cast<uint32_t>(_uniforms.total_size_bytes),
-                    .alignment = 4u,
-                    .layout = DxilLayoutKind::Physical};
                 auto base_word = emit_load_word(
-                    global_address,
+                    argument_block_address(),
                     static_cast<uint32_t>(resource->trailer_byte_offset));
                 base_float = _builder.create_cast(
                     luisa::dxil::CastOp::UIToFP, base_word, f32);
@@ -395,18 +387,22 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_sample(
     operands.emplace_back(sampler_handle);
     for (auto &&value : coord) { operands.emplace_back(value); }
     for (auto i = 0u; i < 3u; ++i) { operands.emplace_back(undef_i32); }
+    // Only pixel stages have implicit screen-space gradients. Keep the
+    // existing explicit level-zero contract in other stages.
+    auto implicit_lod = !shape.gradients && !shape.explicit_lod && _shader_model.kind == luisa::dxil::ShaderKind::Pixel;
     auto op = shape.gradients ? luisa::dxil::DxilOpCode::SampleGrad :
+              implicit_lod    ? luisa::dxil::DxilOpCode::Sample :
                                 luisa::dxil::DxilOpCode::SampleLevel;
     if (shape.gradients) {
         for (auto &&value : ddx) { operands.emplace_back(value); }
         for (auto &&value : ddy) { operands.emplace_back(value); }
         operands.emplace_back(clamp);
     } else {
-        operands.emplace_back(lod);
+        operands.emplace_back(implicit_lod ? clamp : lod);
     }
     auto sampled = _builder.create_dxil_op(
         op, f32, luisa::span<const luisa::dxil::ValueId>{operands.data(), operands.size()},
-        shape.gradients ? "dx.op.sampleGrad" : "dx.op.sampleLevel");
+        shape.gradients ? "dx.op.sampleGrad" : implicit_lod ? "dx.op.sample" : "dx.op.sampleLevel");
     if (!sampled) {
         add_error_at(instruction, "failed to sample the texture");
         return {};
@@ -450,12 +446,14 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_read(const xir::Instructio
         add_error_at(instruction, "the texture read operand is not a bound kernel argument");
         return {};
     }
-    auto handle_it = _texture_handles.find(it->second);
-    if (handle_it == _texture_handles.end()) {
+    auto uav = _raster ? _resources.find(it->second, DxilResourceKind::TextureUAV) : nullptr;
+    auto &handles = uav ? _texture_uav_handles : _texture_handles;
+    auto handle_it = handles.find(it->second);
+    if (handle_it == handles.end()) {
         add_error_at(instruction, "the texture read operand has no DXIL handle");
         return {};
     }
-    auto *entry = _resources.find(it->second);
+    auto *entry = uav ? uav : _resources.find(it->second);
     if (entry == nullptr) {
         add_error_at(instruction, "the texture read operand has no resource entry");
         return {};
@@ -611,7 +609,9 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_query(const xir::Instructi
         }
         auto handle_it = _texture_handles.find(it->second);
         if (handle_it == _texture_handles.end()) {
-            add_error_at(instruction, "the sampling operand has no DXIL handle");
+            add_error_at(instruction, _texture_uav_handles.contains(it->second) ?
+                                          "a texture cannot be both sampled and written through a UAV" :
+                                          "the sampling operand has no DXIL handle");
             return {};
         }
         auto *entry = _resources.find(it->second);
@@ -637,12 +637,14 @@ luisa::dxil::ValueId DxilCodegenContext::emit_texture_query(const xir::Instructi
         add_error_at(instruction, "the texture size query operand is not a bound kernel argument");
         return {};
     }
-    auto handle_it = _texture_handles.find(it->second);
-    if (handle_it == _texture_handles.end()) {
+    auto uav = _raster ? _resources.find(it->second, DxilResourceKind::TextureUAV) : nullptr;
+    auto &handles = uav ? _texture_uav_handles : _texture_handles;
+    auto handle_it = handles.find(it->second);
+    if (handle_it == handles.end()) {
         add_error_at(instruction, "the texture size query operand has no DXIL handle");
         return {};
     }
-    auto *entry = _resources.find(it->second);
+    auto *entry = uav ? uav : _resources.find(it->second);
     if (entry == nullptr) {
         add_error_at(instruction, "the texture size query operand has no resource entry");
         return {};

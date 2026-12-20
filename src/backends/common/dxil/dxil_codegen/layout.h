@@ -51,6 +51,9 @@ struct DxilUniformPlan {
     luisa::vector<DxilTrailerWordPlacement> trailer_words;
     // Total size of `_Global` in bytes; zero when there is nothing to upload.
     size_t total_size_bytes{0u};
+    // Nonzero for an immutable byte-addressed upload. Zero selects the
+    // existing single structured element ABI.
+    uint32_t raw_alignment{0u};
     // Number of trailing resource-validation words.
     size_t validation_word_count{0u};
     // Byte offset of the first trailer word inside `_Global`.

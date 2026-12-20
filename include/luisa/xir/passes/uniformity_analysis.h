@@ -63,12 +63,17 @@ public:
         UniformityScope scope = UniformityScope::WORKGROUP) const noexcept {
         return !is_uniform(value, scope);
     }
+    // Special registers are shared between entry points. Supply the use site
+    // to distinguish draw-uniform IDs from fragment PrimitiveID.
+    [[nodiscard]] bool is_uniform_in(const Function *function, const Value *value, UniformityScope scope = UniformityScope::WORKGROUP) const noexcept;
     void clear() noexcept;
 
 private:
     luisa::unordered_map<const Value *, bool> _workgroup_uniform;
     luisa::unordered_map<const Value *, bool> _subgroup_uniform;
     const Function *_function{nullptr};
+    luisa::unordered_map<const Function *, bool> _kernel_id_by_function;
+    bool _kernel_id_uniform{true};
 };
 
 }// namespace luisa::compute::xir

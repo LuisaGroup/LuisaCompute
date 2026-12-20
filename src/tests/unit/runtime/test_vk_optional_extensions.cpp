@@ -311,4 +311,22 @@ int main(int argc, char *argv[]) {
         run_backend_workload(device);
         check_status_consistency(device, false);
     };
+
+    "vk_user_demote_feature"_test = [&] {
+        struct DemoteConfig final : VulkanDeviceConfigExt {
+            VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures feature{
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES};
+            void *device_feature_settings() noexcept override { return &feature; }
+        };
+        auto context = Context{argv[0]};
+        constexpr auto property = "shader_demote_to_helper_invocation";
+        if (context.create_device("vk").query(property) != "true") { return; }
+        for (bool enabled : {true, false}) {
+            auto ext = luisa::make_unique<DemoteConfig>();
+            ext->feature.shaderDemoteToHelperInvocation = enabled ? VK_TRUE : VK_FALSE;
+            DeviceConfig config{.extension = std::move(ext)};
+            auto device = context.create_device("vk", &config);
+            expect(device.query(property) == (enabled ? "true" : "false"));
+        }
+    };
 }

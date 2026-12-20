@@ -284,6 +284,8 @@ void accumulate_inline_info(
         increment.skipped_recursive_callable_count;
     total.skipped_structured_call_count +=
         increment.skipped_structured_call_count;
+    total.skipped_convergence_call_count +=
+        increment.skipped_convergence_call_count;
     total.skipped_constrained_call_count +=
         increment.skipped_constrained_call_count;
     total.skipped_noinline_call_count +=
@@ -384,7 +386,7 @@ validate_spirv_callable_reference_actual(
 }
 
 SpirvPointerLegalizationInfo
-legalize_spirv_pointer_arguments(xir::Module *module) noexcept {
+legalize_spirv_pointer_arguments(xir::Module *module, bool preserve_invocation_convergence) noexcept {
     SpirvPointerLegalizationInfo result;
     if (module == nullptr) {
         result.status =
@@ -552,10 +554,12 @@ legalize_spirv_pointer_arguments(xir::Module *module) noexcept {
         auto inline_info = xir::inline_call_sites_pass_run_on_module(
             module, luisa::span{call_sites},
             {.consume_call_site_diagnostic_metadata = true,
-             .override_noinline = true});
+             .override_noinline = true,
+             .preserve_invocation_convergence = preserve_invocation_convergence});
         accumulate_inline_info(result.inline_info, inline_info);
         if (inline_info.inlined_call_count == 0u ||
             inline_info.skipped_structured_call_count != 0u ||
+            inline_info.skipped_convergence_call_count != 0u ||
             inline_info.skipped_constrained_call_count != 0u ||
             inline_info.skipped_noinline_call_count != 0u ||
             inline_info.skipped_metadata_call_count != 0u ||
@@ -571,6 +575,14 @@ legalize_spirv_pointer_arguments(xir::Module *module) noexcept {
                     .size();
             result.status =
                 SpirvPointerLegalizationStatus::INLINE_RETRY_FAILED;
+            if (inline_info.skipped_convergence_call_count != 0u) {
+                result.diagnostic = luisa::format(
+                    "Inlining {} pointer call(s) with early exits would break "
+                    "invocation convergence. Pass a direct local reference or "
+                    "use a single resource origin per callable.",
+                    inline_info.skipped_convergence_call_count);
+                return result;
+            }
             result.diagnostic = luisa::format(
                 "SPIR-V pointer-argument inline retry failed "
                 "(remaining={}, structured={}, malformed={}, recursive={}, "

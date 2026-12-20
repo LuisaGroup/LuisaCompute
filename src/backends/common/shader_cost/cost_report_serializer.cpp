@@ -374,10 +374,8 @@ vstd::StringBuilder serialize_kernel_stats_report(const KernelStatsReport &repor
     return std::move(w).take();
 }
 
-bool write_kernel_stats_report_to_file(const KernelStatsReport &report,
-                                       luisa::string_view stats_file_path) noexcept {
+static bool write_report(const vstd::StringBuilder &sb, luisa::string_view stats_file_path) noexcept {
     if (stats_file_path.empty()) { return false; }
-    auto sb = serialize_kernel_stats_report(report);
     std::string path_text{stats_file_path.data(), stats_file_path.size()};
     std::filesystem::path p{path_text};
     if (p.has_parent_path() && !p.parent_path().empty()) {
@@ -410,4 +408,19 @@ bool write_kernel_stats_report_to_file(const KernelStatsReport &report,
     return true;
 }
 
+bool write_kernel_stats_report_to_file(const KernelStatsReport &report, luisa::string_view path) noexcept {
+    if (path.empty()) { return false; }
+    return write_report(serialize_kernel_stats_report(report), path);
+}
+
+bool write_raster_stats_report_to_file(const KernelStatsReport &vertex, const KernelStatsReport &fragment, luisa::string_view path) noexcept {
+    if (path.empty()) { return false; }
+    vstd::StringBuilder sb;
+    sb.append(R"({"vertex":)");
+    sb.append(serialize_kernel_stats_report(vertex).view());
+    sb.append(R"(,"fragment":)");
+    sb.append(serialize_kernel_stats_report(fragment).view());
+    sb.append('}');
+    return write_report(sb, path);
+}
 }// namespace lc::cost

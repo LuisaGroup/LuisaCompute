@@ -227,6 +227,7 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
         [](DeviceExtension *ext) {
             delete static_cast<DxNativeShaderExt *>(ext);
         });
+#endif// !LUISA_ENABLE_XIR
 
     exts.try_emplace(
 #ifdef LUISA_USE_SYSTEM_STL
@@ -240,7 +241,6 @@ LCDevice::LCDevice(Context &&ctx, DeviceConfig const *settings)
         [](DeviceExtension *ext) {
             delete static_cast<DxRasterExt *>(ext);
         });
-#endif// !LUISA_ENABLE_XIR
 
     // `AccelArchiveExt` is available in both profiles. Its only shader is the
     // archive-content checksum kernel, which the strict native profile produces
@@ -1289,6 +1289,13 @@ LUISA_EXPORT_API void destroy(DeviceInterface *device) {
 }
 
 luisa::string LCDevice::query(luisa::string_view property) noexcept {
+    if (property == "dsl_raster_jit") {
+#ifdef LUISA_ENABLE_XIR
+        return "true";
+#else
+        return "false";
+#endif
+    }
     using Execution = luisa::compute::DeviceExecutionInfo;
     // The CUDA capability schema is answered only by the CUDA backend. A non-CUDA
     // device returns an empty reply (decode -> nullopt = conservative), without
@@ -1331,6 +1338,16 @@ luisa::string LCDevice::query(luisa::string_view property) noexcept {
     if (property == "buffer_device_address") {
         return "true";
     }
+    if (property == "raster_barycentrics") {
+        return native_device.feature_check.barycentrics_supported() ? "true" : "false";
+    }
+    if (property == "shader_float16") { return native_device.feature_check.native_16bit_supported() ? "true" : "false"; }
+    if (property == "ray_query") { return !_use_fallback_rtx && hardware_raytracing_available() ? "true" : "false"; }
+    if (property == "max_color_attachments") { return luisa::format("{}", D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT); }
+    if (property == "conservative_raster") { return native_device.feature_check.conservative_raster_supported() ? "true" : "false"; }
+    if (property == "depth_clamp" || property == "fill_mode_non_solid" || property == "sample_rate_shading" ||
+        property == "geometry_shader" || property == "vertex_pipeline_stores_and_atomics" ||
+        property == "fragment_stores_and_atomics") { return "true"; }
     if (property == "shader_bfloat16") {
         // M4d-2: the native XIR-to-DXIL compiler serves BF16 in software on top of
         // the 16-bit register the payload already uses (`i16`, widened to binary32 for

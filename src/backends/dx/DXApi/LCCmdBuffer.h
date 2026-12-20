@@ -12,6 +12,9 @@
 #include "../../common/host_transfer_range.h"
 #include <Resource/BindlessArray.h>
 #include <Shader/ComputeShader.h>
+#ifdef LUISA_ENABLE_XIR
+#include <Shader/XIRRasterShader.h>
+#endif
 #include <Resource/BottomAccel.h>
 #include <luisa/runtime/buffer.h>
 #include <DXApi/CmdQueueBase.h>
@@ -144,9 +147,12 @@ struct ReorderFuncTable {
     luisa::span<const Argument> shader_bindings(uint64_t handle) const noexcept {
         return reinterpret_cast<ComputeShader const *>(handle)->arg_bindings();
     }
-    luisa::span<const Argument> raster_shader_bindings(uint64_t) const noexcept {
-        // The DirectX raster shader ABI currently has no captured-binding list.
+    luisa::span<const Argument> raster_shader_bindings(uint64_t handle) const noexcept {
+#ifdef LUISA_ENABLE_XIR
+        return reinterpret_cast<const XIRRasterShader *>(handle)->bindings();
+#else
         return {};
+#endif
     }
     template<typename Func>
     void traverse_arguments(
