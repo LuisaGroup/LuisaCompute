@@ -291,11 +291,7 @@ bool SpirvCodegenEntry::_emit_raster_projection(const xir::ArithmeticInst *inst)
             if (step.is_constant) {
                 constant += stride * static_cast<uint32_t>(step.constant_index);
             } else {
-                auto index = _emit_value(step.index);
-                if (_builder.getTypeId(index) != u32) {
-                    auto op = step.index->type()->size() == 4u ? Op::OpBitcast : Op::OpUConvert;
-                    index = _builder.createUnaryOp(op, u32, index);
-                }
+                auto index = _ensure_type(_emit_value(step.index), u32);
                 auto delta = _builder.createBinOp(Op::OpIMul, u32, index, _builder.makeUintConstant(stride));
                 address = _builder.createBinOp(Op::OpIAdd, u32, address, delta);
             }

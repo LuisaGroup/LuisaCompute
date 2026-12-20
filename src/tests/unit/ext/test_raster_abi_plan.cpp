@@ -454,4 +454,23 @@ int main(int argc, char **argv) {
         attachments.validate(layout, draw);
         expect(lc::raster::has_primitives(draw));
     };
+    "raster_control_flow_hint_callops_accepted"_test = [] {
+        using luisa::compute::detail::FunctionBuilder;
+        MeshFormat mesh;
+        mesh.emplace_vertex_stream(std::array{VertexAttribute{VertexAttributeType::Position, PixelFormat::RGBA32F}});
+        RasterStageKernel vs = [](Var<AppData> a) noexcept {
+            auto b = FunctionBuilder::current();
+            b->call(CallOp::FLATTEN, {});
+            b->call(CallOp::BRANCH, {});
+            return make_float4(a.position, 1.f);
+        };
+        RasterStageKernel ps = [](Float4 p) noexcept {
+            auto b = FunctionBuilder::current();
+            b->call(CallOp::FORCE_CASE, {});
+            return p;
+        };
+        RasterKernel<decltype(vs), decltype(ps)> kernel{vs, ps};
+        auto plan = lc::raster::make_plan(mesh, kernel.vert(), kernel.pixel(), {});
+        expect(plan.diagnostic.empty() && plan.validate({}).message.empty()) << plan.diagnostic;
+    };
 }

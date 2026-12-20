@@ -774,23 +774,23 @@ check(mismatches == 0u)
             device.compile_to(raster, mesh, name);
             auto path = scratch.path / name.c_str();
             auto file = std::fopen(path.string().c_str(), "rb");
-            check(file != nullptr);
+            check(file != nullptr) << "Compiled native raster bytecode file must exist";
             if (file) {
                 std::array<uint64_t, 7u> header{};
-                check(std::fread(header.data(), sizeof(header), 1u, file) == 1u);
-                check(std::memcmp(&header[1], "LCXRDX01", 8u) == 0);
+                check(std::fread(header.data(), sizeof(header), 1u, file) == 1u) << "Native raster bytecode header must be readable";
+                check(std::memcmp(&header[1], "LCXRDX01", 8u) == 0) << "Native raster bytecode must carry LCXRDX01 magic";
                 auto vertex_size = header[5];
                 auto pixel_size = header[6];
                 auto bytes = std::filesystem::file_size(path);
                 auto valid = vertex_size >= 32u && pixel_size >= 32u &&
                              vertex_size <= bytes && pixel_size <= bytes - vertex_size;
-                check(valid);
+                check(valid) << "Native raster bytecode stage sizes must fit within the file";
                 if (valid) {
                     for (auto offset : {bytes - pixel_size - vertex_size, bytes - pixel_size}) {
                         char magic[4]{};
-                        check(std::fseek(file, static_cast<long>(offset), SEEK_SET) == 0);
-                        check(std::fread(magic, sizeof(magic), 1u, file) == 1u);
-                        check(std::memcmp(magic, "DXBC", 4u) == 0);
+                        check(std::fseek(file, static_cast<long>(offset), SEEK_SET) == 0) << "Seeking to DXBC stage container must succeed";
+                        check(std::fread(magic, sizeof(magic), 1u, file) == 1u) << "Reading DXBC stage magic must succeed";
+                        check(std::memcmp(magic, "DXBC", 4u) == 0) << "Each raster stage payload must start with DXBC";
                     }
                 }
                 std::fclose(file);

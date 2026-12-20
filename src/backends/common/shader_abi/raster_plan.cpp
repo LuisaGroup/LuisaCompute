@@ -40,9 +40,6 @@ namespace {
         case CallOp::PIPELINE_COMMIT:
         case CallOp::PIPELINE_WAIT_PRIOR:
         case CallOp::RAY_QUERY_CLUSTER_ID:
-        case CallOp::FLATTEN:
-        case CallOp::BRANCH:
-        case CallOp::FORCE_CASE:
         case CallOp::GRAPH_SET_CONDITIONAL:
         case CallOp::GRAPH_LAUNCH:
         case CallOp::GET_CURRENT_GRAPH_EXEC:

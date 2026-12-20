@@ -1360,7 +1360,10 @@ public:
             state_tracker->UpdateState(&barrier_callback);
             bd->copy_buffer(count_buffer.buffer, readback_count_buffer.buffer, count_buffer.offset, readback_count_buffer.offset, sizeof(uint));
             bd->copy_buffer(data_buffer.buffer, readback_buffer.buffer, data_buffer.offset, readback_buffer.offset, data_buffer.byteSize);
-            alloc->execute_after_complete([logger = this->logger, shader, readback_count_buffer, readback_buffer]() {
+            auto shader_printers = shader->printers();
+            vstd::vector<std::pair<luisa::string, Type const *>> printers{
+                shader_printers.begin(), shader_printers.end()};
+            alloc->execute_after_complete([logger = this->logger, printers = std::move(printers), readback_count_buffer, readback_buffer]() {
                 uint size{0};
                 static_cast<ReadbackBuffer const *>(readback_count_buffer.buffer)
                     ->CopyData(
@@ -1373,7 +1376,6 @@ public:
                     ->CopyData(
                         readback_buffer.offset,
                         {reinterpret_cast<uint8_t *>(data.data()), data.size()});
-                auto printers = shader->printers();
                 size_t offset = 0;
                 const auto ptr = data.data();
                 const auto end = data.size();
