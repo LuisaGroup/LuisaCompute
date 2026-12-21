@@ -700,21 +700,21 @@ static void UpdateCallGraphAfterInlining(CallSite CS,
     if (VMI == VMap.end() || VMI->second == nullptr)
       continue;
     
-    // If the call was inlined, but then constant folded, there is no edge to
-    // add.  Check for this case.
-    Instruction *NewCall = dyn_cast<Instruction>(VMI->second);
+    // Cloning may simplify a call to a constant or another instruction,
+    // e.g. dx.op.tertiary.f32 FMad(0, x, y) becomes y. Neither belongs in
+    // the call graph or the inliner's worklist unless it is still a call.
+    CallSite NewCall(VMI->second);
     if (!NewCall)
       continue;
 
     // We do not treat intrinsic calls like real function calls because we
     // expect them to become inline code; do not add an edge for an intrinsic.
-    CallSite CS = CallSite(NewCall);
-    if (CS && CS.getCalledFunction() && CS.getCalledFunction()->isIntrinsic())
+    if (NewCall.getCalledFunction() && NewCall.getCalledFunction()->isIntrinsic())
       continue;
     
     // Remember that this call site got inlined for the client of
     // InlineFunction.
-    IFI.InlinedCalls.push_back(NewCall);
+    IFI.InlinedCalls.push_back(NewCall.getInstruction());
 
     // It's possible that inlining the callsite will cause it to go from an
     // indirect to a direct call by resolving a function pointer.  If this
@@ -722,14 +722,14 @@ static void UpdateCallGraphAfterInlining(CallSite CS,
     // destination.  This can also happen if the call graph node of the caller
     // was just unnecessarily imprecise.
     if (!I->second->getFunction())
-      if (Function *F = CallSite(NewCall).getCalledFunction()) {
+      if (Function *F = NewCall.getCalledFunction()) {
         // Indirect call site resolved to direct call.
-        CallerNode->addCalledFunction(CallSite(NewCall), CG[F]);
+        CallerNode->addCalledFunction(NewCall, CG[F]);
 
         continue;
       }
 
-    CallerNode->addCalledFunction(CallSite(NewCall), I->second);
+    CallerNode->addCalledFunction(NewCall, I->second);
   }
   
   // Update the call graph by deleting the edge from Callee to Caller.  We must
