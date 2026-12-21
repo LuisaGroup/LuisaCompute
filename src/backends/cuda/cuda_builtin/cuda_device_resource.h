@@ -3197,7 +3197,8 @@ __device__ void lc_byte_buffer_volatile_write(LCBuffer<lc_ubyte> buffer, lc_ulon
 #define LC_WARP_ACTIVE_MASK __activemask()
 
 [[nodiscard]] __device__ auto lc_warp_first_active_lane() noexcept {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+// OptiX's Blackwell PTX backend does not implement optix.ptx.elect.sync.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(LUISA_ENABLE_OPTIX)
     // elect.sync elects the lowest-numbered active lane and writes its lane
     // id to the destination register; p is true only for the elected lane.
     lc_uint lane;
@@ -3211,7 +3212,8 @@ __device__ void lc_byte_buffer_volatile_write(LCBuffer<lc_ubyte> buffer, lc_ulon
 }
 
 [[nodiscard]] __device__ auto lc_warp_is_first_active_lane() noexcept {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+// OptiX's Blackwell PTX backend does not implement optix.ptx.elect.sync.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(LUISA_ENABLE_OPTIX)
     // The predicate of elect.sync is true only for the elected (first active)
     // lane; materialize it as a 0/1 register with selp.
     lc_uint is_first;
