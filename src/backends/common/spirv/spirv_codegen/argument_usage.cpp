@@ -558,8 +558,8 @@ analyze_spirv_function_argument_usage(
         luisa::vector<const xir::Function *> function_worklist;
         for (auto *function : module->function_list()) {
             if (function != nullptr &&
-                function->derived_function_tag() ==
-                    xir::DerivedFunctionTag::KERNEL) {
+                (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+                 function->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE)) {
                 function_worklist.emplace_back(function);
             }
         }
@@ -779,8 +779,8 @@ analyze_spirv_unique_resource_origins_from_call_sites(
                 auto *owner = actual->parent_function();
                 const xir::Argument *actual_origin = nullptr;
                 if (owner != nullptr &&
-                    owner->derived_function_tag() ==
-                        xir::DerivedFunctionTag::KERNEL &&
+                    (owner->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+                     owner->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE) &&
                     actual->is_resource()) {
                     actual_origin = actual;
                 } else {

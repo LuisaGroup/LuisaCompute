@@ -33,6 +33,7 @@
 #include "dxc/HLSL/DxilAggressiveOptimize.h"
 #include "dxc/HLSL/DxilGenerationPass.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Triple.h"
@@ -47,6 +48,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/PassRegistry.h"
 #include "llvm/Support/raw_ostream.h"
@@ -80,6 +82,12 @@ std::atomic_bool g_thread_malloc_ready{false};
 // through aggregate `select`/`phi` without touching arithmetic or control flow.
 void legalize_ssa_aggregates(llvm::Module &module) {
     const llvm::DataLayout &dl = module.getDataLayout();
+    struct Projection {
+        llvm::WeakVH aggregate;
+        luisa::vector<unsigned> indices;
+        llvm::WeakTrackingVH value;
+    };
+    llvm::DenseMap<llvm::Value *, luisa::vector<Projection>> projections;
     // Each iteration pushes an `extractvalue` at most one aggregate level down,
     // so the bound must exceed the deepest select/phi chain we may generate.
     for (unsigned iteration = 0u; iteration < 1024u; ++iteration) {
@@ -99,13 +107,32 @@ void legalize_ssa_aggregates(llvm::Module &module) {
                         changed = true;
                         continue;
                     }
+                    auto indices = ev->getIndices();
+                    auto memo = projections.find(agg);
+                    llvm::Value *cached = nullptr;
+                    if (memo != projections.end()) {
+                        for (auto &entry : memo->second) {
+                            if (entry.aggregate == agg && entry.value &&
+                                llvm::ArrayRef<unsigned>{entry.indices.data(), entry.indices.size()} == indices) {
+                                cached = entry.value;
+                                break;
+                            }
+                        }
+                    }
+                    if (cached) {
+                        ev->replaceAllUsesWith(cached);
+                        ev->eraseFromParent();
+                        changed = true;
+                        continue;
+                    }
                     if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(agg)) {
                         auto *t_ev = llvm::ExtractValueInst::Create(
-                            sel->getTrueValue(), ev->getIndices(), "", ev);
+                            sel->getTrueValue(), indices, "", sel);
                         auto *f_ev = llvm::ExtractValueInst::Create(
-                            sel->getFalseValue(), ev->getIndices(), "", ev);
+                            sel->getFalseValue(), indices, "", sel);
                         auto *new_sel = llvm::SelectInst::Create(
-                            sel->getCondition(), t_ev, f_ev, "", ev);
+                            sel->getCondition(), t_ev, f_ev, "", sel);
+                        projections[agg].push_back({agg, {indices.begin(), indices.end()}, new_sel});
                         ev->replaceAllUsesWith(new_sel);
                         ev->eraseFromParent();
                         changed = true;
@@ -114,6 +141,9 @@ void legalize_ssa_aggregates(llvm::Module &module) {
                     if (auto *phi = llvm::dyn_cast<llvm::PHINode>(agg)) {
                         auto *new_phi = llvm::PHINode::Create(
                             ev->getType(), phi->getNumIncomingValues(), "", phi);
+                        // Reuse the same projection when another PHI in a
+                        // loop feeds back into this aggregate's component.
+                        projections[agg].push_back({agg, {indices.begin(), indices.end()}, new_phi});
                         for (unsigned i = 0u, n = phi->getNumIncomingValues(); i < n; ++i) {
                             auto *pred = phi->getIncomingBlock(i);
                             auto *val = phi->getIncomingValue(i);

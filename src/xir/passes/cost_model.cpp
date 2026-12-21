@@ -313,7 +313,7 @@ static void classify_arithmetic(const ArithmeticInst *inst, bool fast_math, Emit
         case ArithmeticOp::ERFC:
         case ArithmeticOp::EXPM1:
         case ArithmeticOp::LDEXP:
-        // CUDA-only cyclic trig: same compound transcendent tier as sin/cos.
+        // Cyclic trig: same compound transcendent tier as sin/cos.
         case ArithmeticOp::SIN_2PI:
         case ArithmeticOp::COS_2PI:
             compound(lanes);
@@ -490,8 +490,7 @@ static void collect_successors(BasicBlock *block, luisa::vector<BasicBlock *> &o
         }
         case DerivedInstructionTag::BRANCH:
         case DerivedInstructionTag::BREAK:
-        case DerivedInstructionTag::CONTINUE:
-        case DerivedInstructionTag::RASTER_DISCARD: {
+        case DerivedInstructionTag::CONTINUE: {
             auto *br = static_cast<BranchTerminatorInstruction *>(term);
             add(br->target_block());
             break;
@@ -515,6 +514,7 @@ static void collect_successors(BasicBlock *block, luisa::vector<BasicBlock *> &o
         }
         case DerivedInstructionTag::RETURN:
         case DerivedInstructionTag::UNREACHABLE:
+        case DerivedInstructionTag::RASTER_DISCARD:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_TERMINATE:
             break;
@@ -550,8 +550,7 @@ static void collect_edges(BasicBlock *block, const UniformityAnalysis &uniformit
         }
         case DerivedInstructionTag::BRANCH:
         case DerivedInstructionTag::BREAK:
-        case DerivedInstructionTag::CONTINUE:
-        case DerivedInstructionTag::RASTER_DISCARD: {
+        case DerivedInstructionTag::CONTINUE: {
             auto *br = static_cast<BranchTerminatorInstruction *>(term);
             add(br->target_block(), 1.0);
             break;
@@ -581,6 +580,7 @@ static void collect_edges(BasicBlock *block, const UniformityAnalysis &uniformit
         }
         case DerivedInstructionTag::RETURN:
         case DerivedInstructionTag::UNREACHABLE:
+        case DerivedInstructionTag::RASTER_DISCARD:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_TERMINATE:
             break;

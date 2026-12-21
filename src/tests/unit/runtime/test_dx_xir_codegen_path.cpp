@@ -15,9 +15,8 @@
 //  5  native AOT: `ShaderOption{.compile_only = true}` writes a v8 `XIR_DXIL`
 //     artifact, and `device.load_shader()` instantiates it into a fresh buffer that
 //     executes with the exact same values;
-//  6  the HLSL-only extensions (`RasterExt`, `NativeShaderExt`) are absent from the
-// device, while `TexCompressExt` is present and its native BC6H/BC7 encoder
-// kernels compile;
+//  6  `RasterExt` round-trips two native DXIL programs, `TexCompressExt` is present
+//     with native BC6H/BC7 encoder kernels, and HLSL-only `NativeShaderExt` is absent;
 //  7  `ShaderOption::native_include` fails closed in a child process (verified by
 //     exit status, because the rejection is a `LUISA_ERROR` abort);
 //  8  the process never loads `dxcompiler.dll`/`dxil.dll`.
@@ -42,7 +41,8 @@
 
 #include <luisa/backends/ext/accel_archive_ext_interface.h>
 #include <luisa/backends/ext/native_shader_ext.h>
-#include <luisa/backends/ext/raster_ext_interface.h>
+#include <luisa/backends/ext/raster_ext.hpp>
+#include <luisa/dsl/raster/raster_kernel.h>
 #include <luisa/backends/ext/tex_compress_ext.h>
 #include <luisa/core/binary_io.h>
 #include <luisa/core/logging.h>
@@ -762,6 +762,43 @@ check(mismatches == 0u)
         check(std::filesystem::is_regular_file(artifact_path))
             << "the AOT artifact was not written beside the scratch directory";
 
+        // Distinguish the native graphics pair from an extension that merely
+        // registers itself or hands off a source program to another compiler.
+        {
+            MeshFormat mesh;
+            mesh.emplace_vertex_stream(std::array{VertexAttribute{VertexAttributeType::Position, PixelFormat::RG32F}});
+            RasterStageKernel vs = [](Var<AppData> app) noexcept { return make_float4(app.position, 1.f); };
+            RasterStageKernel ps = [](Float4 pos) noexcept { return pos; };
+            RasterKernel<decltype(vs), decltype(ps)> raster{vs, ps};
+            auto name = luisa::string{"native_graphics.dxil"};
+            device.compile_to(raster, mesh, name);
+            auto path = scratch.path / name.c_str();
+            auto file = std::fopen(path.string().c_str(), "rb");
+            check(file != nullptr) << "Compiled native raster bytecode file must exist";
+            if (file) {
+                std::array<uint64_t, 7u> header{};
+                check(std::fread(header.data(), sizeof(header), 1u, file) == 1u) << "Native raster bytecode header must be readable";
+                check(std::memcmp(&header[1], "LCXRDX01", 8u) == 0) << "Native raster bytecode must carry LCXRDX01 magic";
+                auto vertex_size = header[5];
+                auto pixel_size = header[6];
+                auto bytes = std::filesystem::file_size(path);
+                auto valid = vertex_size >= 32u && pixel_size >= 32u &&
+                             vertex_size <= bytes && pixel_size <= bytes - vertex_size;
+                check(valid) << "Native raster bytecode stage sizes must fit within the file";
+                if (valid) {
+                    for (auto offset : {bytes - pixel_size - vertex_size, bytes - pixel_size}) {
+                        char magic[4]{};
+                        check(std::fseek(file, static_cast<long>(offset), SEEK_SET) == 0) << "Seeking to DXBC stage container must succeed";
+                        check(std::fread(magic, sizeof(magic), 1u, file) == 1u) << "Reading DXBC stage magic must succeed";
+                        check(std::memcmp(magic, "DXBC", 4u) == 0) << "Each raster stage payload must start with DXBC";
+                    }
+                }
+                std::fclose(file);
+            }
+            auto loaded = device.load_raster_shader<>(name);
+            check(static_cast<bool>(loaded)) << "Both native raster stages must validate and reload";
+        }
+
         // The artifact must start with the v8 native header and declare the XIR
         // dialect; a v7 HLSL artifact would be rejected by the reader below.
         {
@@ -1290,11 +1327,11 @@ check(mismatches == 0u)
      // dataflow a parity-gated exit produces, so one kernel covers CFG, PHI and
      // the loop-exit path. `iteration` bounds the trip count, which keeps the
      // host oracle exact and the dispatch finite.
- Kernel1D parity_exit = [](BufferUInt2 in, BufferUInt2 out) noexcept {
- auto i = dispatch_x();
- auto values = in.read(i);
- auto x = values.x & 31u;
- auto y = values.y;
+     Kernel1D parity_exit = [](BufferUInt2 in, BufferUInt2 out) noexcept {
+         auto i = dispatch_x();
+         auto values = in.read(i);
+         auto x = values.x & 31u;
+         auto y = values.y;
          auto iteration = def(0u);
          $while ((((x & ~1u) | (y & 1u)) < 32u) & (iteration < 16u)) {
              auto masked = (x & ~1u) | (y & 1u);
@@ -1368,28 +1405,22 @@ check(mismatches == 0u)
          << luisa::format("{} parity-gated loop-exit values are wrong", parity_mismatches);
  };
 
-auto case_dx_xir_hlsl_extensions_are_absent = [] {
-            auto &device = shared_device().device;
-            check(device.extension<RasterExt>() == nullptr)
-                << "RasterExt belongs to the HLSL raster path and must be absent";
-            // `TexCompressExt` stays available in the strict native profile: its
-            // BC6H/BC7 encoders are native XIR -> DXIL kernels, so the extension
-            // must be registered *and* its builtins must compile.
-            auto *tex_compress = device.extension<TexCompressExt>();
-            check(tex_compress != nullptr)
-                << "TexCompressExt must be registered in the native XIR profile";
-            if (tex_compress != nullptr) {
-                check(tex_compress->check_builtin_shader() == TexCompressExt::Result::Success)
-                    << "the native BC6H/BC7 encoders must compile";
-            }
-            check(device.extension<NativeShaderExt>() == nullptr)
-                << "NativeShaderExt compiles HLSL and must be absent";
-            // `AccelArchiveExt` stays available in the strict native profile: its only
-            // shader (the archive content checksum) is produced by the native
-            // XIR -> DXIL builtin `build_native_builtin_accel_archive_checksum`.
-            check(device.extension<AccelArchiveExt>() != nullptr)
-                << "AccelArchiveExt must stay registered in the native XIR profile";
-        };
+ auto case_dx_xir_hlsl_extensions_are_absent = [] {
+     auto &device = shared_device().device;
+     check(device.extension<RasterExt>() != nullptr)
+         << "The native XIR raster extension must be available";
+     auto *tex_compress = device.extension<TexCompressExt>();
+     check(tex_compress != nullptr)
+         << "TexCompressExt must be registered in the native XIR profile";
+     if (tex_compress != nullptr) {
+         check(tex_compress->check_builtin_shader() == TexCompressExt::Result::Success)
+             << "the native BC6H/BC7 encoders must compile";
+     }
+     check(device.extension<NativeShaderExt>() == nullptr)
+         << "NativeShaderExt compiles HLSL and must be absent";
+     check(device.extension<AccelArchiveExt>() != nullptr)
+         << "AccelArchiveExt must stay registered in the native XIR profile";
+ };
 
 // -----------------------------------------------------------------------
       // M2b-1. Nested structure, padded vectors/matrices and 16/64-bit scalars.

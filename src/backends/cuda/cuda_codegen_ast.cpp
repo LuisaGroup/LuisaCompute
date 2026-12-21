@@ -1786,15 +1786,10 @@ void CUDACodegenAST::visit(const CallExpr *expr) {
          expr->op() == CallOp::CUDA_SET_MAX_NREG)) {
         _cluster_feature = luisa::to_string(expr->op());
     }
-    // CUDA 13.5+ cyclic trig intrinsics (__sin2pif/__cos2pif/__sincos2pif).
-    // Record the first use so the host can reject an older NVRTC with a named
-    // requirement instead of an undefined-identifier compile error.
-    if (_cuda135_feature.empty() &&
-        (expr->op() == CallOp::CUDA_SIN_2PI ||
-         expr->op() == CallOp::CUDA_COS_2PI ||
-         expr->op() == CallOp::CUDA_SINCOS_2PI)) {
-        _cuda135_feature = luisa::to_string(expr->op());
-    }
+    // Cyclic trig lowers to the CUDA 13.5 device intrinsics when the active
+    // NVRTC provides them and to the portable sin/cos(2*pi*x) fallback
+    // otherwise (cuda_device_math.h), so no capability requirement is
+    // recorded here: the same kernel compiles on every supported toolkit.
     auto args = expr->arguments();
     auto to_coopvec_elemtype = [&]<typename T>(T type) {
         if constexpr (std::is_same_v<T, CoopRefVecType>) {
@@ -1888,10 +1883,10 @@ void CUDACodegenAST::visit(const CallExpr *expr) {
         case CallOp::COSH: _scratch << "lc_cosh"; break;
         case CallOp::SIN: _scratch << "lc_sin"; break;
         case CallOp::SINH: _scratch << "lc_sinh"; break;
-        // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics).
-        case CallOp::CUDA_SIN_2PI: _scratch << "lc_sin2pif"; break;
-        case CallOp::CUDA_COS_2PI: _scratch << "lc_cos2pif"; break;
-        case CallOp::CUDA_SINCOS_2PI: _scratch << "lc_sincos2pif"; break;
+        // Cyclic trig: native 2pi intrinsics on CUDA 13.5+, exact fallback below.
+        case CallOp::SIN_2PI: _scratch << "lc_sin2pif"; break;
+        case CallOp::COS_2PI: _scratch << "lc_cos2pif"; break;
+        case CallOp::SINCOS_2PI: _scratch << "lc_sincos2pif"; break;
         case CallOp::TAN: _scratch << "lc_tan"; break;
         case CallOp::TANH: _scratch << "lc_tanh"; break;
         case CallOp::EXP: _scratch << "lc_exp"; break;

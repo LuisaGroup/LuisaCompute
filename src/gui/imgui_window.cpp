@@ -531,15 +531,21 @@ private:
     /// Whether this backend can host the JIT raster pipeline that `_raster_shader`
     /// needs. Two conditions must hold: the device must expose the raster
     /// extension at all (CUDA, HIP and the fallback backend expose none), and the
-    /// extension must be JIT-capable (Vulkan exposes one, but its
-    /// `create_raster_shader` is AOT-only -- VkRasterExt asserts `compile_only`).
+    /// extension must be JIT-capable. Without native XIR, Vulkan exposes an
+    /// AOT-only extension (`create_raster_shader` asserts `compile_only`); with
+    /// `LUISA_ENABLE_XIR`, VkRasterExt supports JIT rasterization through the
+    /// pure XIR->SPIR-V pipeline.
     /// Backends failing this test use the tiled compute rasterizer and never
     /// touch a raster resource.
     [[nodiscard]] static bool _rasterization_possible(Device &device) noexcept {
         if (device.extension<RasterExt>() == nullptr) { return false; }
         auto backend = device.backend_name();
+#ifdef LUISA_ENABLE_XIR
+        return backend != luisa::string_view{"cpu"};
+#else
         return backend != luisa::string_view{"vk"} &&
                backend != luisa::string_view{"cpu"};
+#endif
     }
 
     void _rebuild_swapchain_if_changed(GLFWwindow *window, Swapchain &sc, Image<float> &fb) noexcept {
@@ -651,6 +657,11 @@ public:
             _render_mode = RenderMode::COMPUTE_RASTER;
         }
         if (_render_mode == RenderMode::HARDWARE_RASTER) {
+            // Backend default for the rasterizer NDC-Y convention (see
+            // _raster_y_flip): Vulkan clip-space +Y points down, so ImGui's
+            // top-left origin needs -1 there; DX uses +1. The environment
+            // override below still wins when set.
+            _raster_y_flip = (_device.backend_name() == luisa::string_view{"vk"}) ? -1.0f : 1.0f;
             // rasterizer NDC-Y convention override for the hardware rasterizer
             // (see _raster_y_flip); only meaningful while hardware raster mode is active.
             if (auto env = std::getenv("LUISA_GUI_RASTER_FLIP"); env != nullptr && *env != '\0') {

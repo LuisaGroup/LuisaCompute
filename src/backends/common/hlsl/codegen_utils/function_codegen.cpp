@@ -695,6 +695,19 @@ void CodegenUtility::GetFunctionName(CallExpr const *expr, vstd::StringBuilder &
         case CallOp::COSH:
             str << "cosh"sv;
             break;
+        case CallOp::SIN_2PI:
+            // Cyclic trig: the device header declares the portable
+            // `_sin_2pi/_cos_2pi/_sincos_2pi` helpers, so both the DX and the
+            // vk-HLSL route emit the same source and DXC lowers `sin`/`cos` on the
+            // 2*pi-scaled angle.
+            str << "_sin_2pi"sv;
+            break;
+        case CallOp::COS_2PI:
+            str << "_cos_2pi"sv;
+            break;
+        case CallOp::SINCOS_2PI:
+            str << "_sincos_2pi"sv;
+            break;
         case CallOp::SIN:
             str << "sin"sv;
             break;
@@ -2878,9 +2891,6 @@ void CodegenUtility::GetFunctionName(CallExpr const *expr, vstd::StringBuilder &
         }
             return;
         // CUDA-only operations: fail closed in the HLSL/DXIL/SPIR-V codegen.
-        case CallOp::CUDA_SIN_2PI:
-        case CallOp::CUDA_COS_2PI:
-        case CallOp::CUDA_SINCOS_2PI:
         case CallOp::CUDA_PREFETCH_L2:
         case CallOp::CUDA_SET_MAX_NREG:
             LUISA_ERROR(

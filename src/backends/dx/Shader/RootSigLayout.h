@@ -166,6 +166,12 @@ namespace detail {
                     return ~size_t{0};
                 }
                 ++prop_idx;
+                // Native raster READ_WRITE textures occupy consecutive SRV and UAV slots.
+                if (arg.var_usage == Usage::READ_WRITE && t == shader_abi::ShaderVariableType::SRVTextureHeap) {
+                    if (prop_idx >= n || properties[prop_idx++].type != shader_abi::ShaderVariableType::UAVTextureHeap) {
+                        return ~size_t{0};
+                    }
+                }
             } break;
             case Type::Tag::BINDLESS_ARRAY: {
                 if (prop_idx >= n) { return ~size_t{0}; }

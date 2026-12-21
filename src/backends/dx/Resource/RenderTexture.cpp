@@ -15,7 +15,9 @@ RenderTexture::RenderTexture(
     GpuAllocator *allocator,
     bool shared_adaptor)
     : TextureBase(device, width, height, format, dimension, depth, mip, GetInitState(), allowUav),
-      allocHandle(allocator),
+      // The placed-resource activation mask tracks one subresource per mip.
+      // Array slices are independent subresources, so use committed RTVs there.
+      allocHandle(allowRaster && is_array() && Depth() > 1u ? nullptr : allocator),
       allowSimul(allowSimul) {
     if (format == GFXFormat_BC7_UNorm_SRGB || format == GFXFormat_R8G8B8A8_UNorm_SRGB) {
         allowUav = false;
@@ -25,6 +27,9 @@ RenderTexture::RenderTexture(
     D3D12_CLEAR_VALUE optimizedClear{};
     D3D12_CLEAR_VALUE *clearPtr = nullptr;
     if (allowRaster) {
+#ifdef LUISA_ENABLE_XIR
+        if (allocHandle.allocator) { _pending_raster_mips.store(UINT16_MAX, std::memory_order_relaxed); }
+#endif
         optimizedClear.Format = static_cast<DXGI_FORMAT>(format);
         optimizedClear.Color[0] = 0.f;
         optimizedClear.Color[1] = 0.f;
@@ -33,7 +38,7 @@ RenderTexture::RenderTexture(
         clearPtr = &optimizedClear;
     }
 
-    if (!allocator) {
+    if (!allocHandle.allocator) {
         auto prop = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
         D3D12_HEAP_PROPERTIES const *propPtr = &prop;
         ThrowIfFailed(device->device->CreateCommittedResource(
@@ -49,7 +54,7 @@ RenderTexture::RenderTexture(
         auto allocateInfo = device->device->GetResourceAllocationInfo(
             0, 1, &texDesc);
         auto byteSize = allocateInfo.SizeInBytes;
-        allocHandle.allocateHandle = allocator->AllocateTextureHeap(
+        allocHandle.allocateHandle = allocHandle.allocator->AllocateTextureHeap(
             device,
             "render texture",
             byteSize,

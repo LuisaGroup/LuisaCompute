@@ -323,20 +323,24 @@ auto ShaderSerializer::try_deser_raster(
     // invalid md5 for AOT
     vstd::optional<vstd::MD5> shader_md5,
     luisa::optional<vstd::MD5> expected_type_md5,
-    vstd::vector<Argument> &&captured,
+    vstd::vector<Argument> *captured,
     vstd::string_view file_name,
     SerdeType serde_type,
-    BinaryIO const *bin_io) -> RasterDeserResult {
+    BinaryIO const *bin_io, detail::ShaderCodegenDialect dialect) -> RasterDeserResult {
     RasterDeserResult result{
         .shader = nullptr};
     using namespace detail;
-    auto read_stream = read_binary_io(serde_type, bin_io, file_name);
-    if (!read_stream) return result;
+    luisa::vector<std::byte> bytes;
+    {
+        // Keep driver work and both module validators outside the I/O lock.
+        std::lock_guard lock{device->shader_cache_mutex()};
+        bytes = read_shader_artifact(serde_type, bin_io, file_name);
+    }
+    if (bytes.empty()) { return result; }
+    StringViewBinaryStream stream{{reinterpret_cast<const char *>(bytes.data()), bytes.size()}};
     auto decoded = decode_raster_shader_artifact(
-        *read_stream,
-        shader_md5 ? luisa::optional<vstd::MD5>{*shader_md5} : luisa::nullopt,
-        expected_type_md5,
-        detail::ShaderCodegenDialect::HLSL_SPIRV);
+        stream, shader_md5 ? luisa::optional<vstd::MD5>{*shader_md5} : luisa::nullopt,
+        expected_type_md5, dialect);
     if (!decoded) {
         if (decoded.error == ShaderArtifactCodecError::CODEGEN_DIALECT_MISMATCH ||
             decoded.error == ShaderArtifactCodecError::INVALID_SPIRV ||
@@ -357,11 +361,13 @@ auto ShaderSerializer::try_deser_raster(
     auto artifact = std::move(decoded.artifact);
     auto header = artifact.header;
     auto &limits = device->properties().limits;
-    if (header.validation_count >
-            limits.maxStorageBufferRange / sizeof(uint) ||
+    if ((dialect == ShaderCodegenDialect::XIR_SPIRV &&
+         (artifact.raster_abi.captures != (captured ? captured->size() : 0u) || !RasterShader::supported(*device, artifact.raster_abi))) ||
+        !valid_shader_constant_payload_size(artifact.constant_ubo_data.size(), limits.maxUniformBufferRange) ||
+        header.validation_count > limits.maxStorageBufferRange / sizeof(uint) ||
         !valid_shader_properties(
             device, artifact.properties,
-            DescriptorInterfaceStageMask::RASTER, false,
+            DescriptorInterfaceStageMask::RASTER, !artifact.constant_ubo_data.empty(),
             header.use_bindless_buffer != 0u,
             header.use_bindless_tex2d != 0u,
             header.use_bindless_tex3d != 0u) ||
@@ -373,7 +379,7 @@ auto ShaderSerializer::try_deser_raster(
     result.type_md5 = header.type_md5;
     result.shader = new RasterShader(
         device,
-        std::move(captured),
+        captured ? std::move(*captured) : vstd::vector<Argument>{},
         std::move(artifact.arguments),
         artifact.properties,
         std::move(artifact.vertex_spirv),
@@ -382,8 +388,7 @@ auto ShaderSerializer::try_deser_raster(
         header.use_bindless_tex3d != 0u,
         header.use_bindless_buffer != 0u,
         header.validation_count,
-        static_cast<detail::ShaderCodegenDialect>(
-            header.codegen_dialect));
+        dialect, artifact.raster_abi, std::move(artifact.printers), artifact.constant_ubo_data);
     return result;
 }
 
@@ -664,6 +669,9 @@ vstd::vector<SavedArgument> ShaderSerializer::serialize_saved_args(
                     "0x{:08x}.",
                     index, roles);
                 saved.set_native_buffer_roles(roles);
+            } else if (argument.first.type()->is_texture()) {
+                LUISA_ASSERT(!(roles & ~spirv::kernel_argument_role::texture_base_only), "Invalid texture role.");
+                saved.set_native_texture_roles(roles);
             } else if (argument.first.type()->is_bindless_array()) {
                 LUISA_ASSERT(
                     (roles &

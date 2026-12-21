@@ -695,6 +695,27 @@ LC_ATOMIC_OP2_ALL(fetch_max)
     return bool4(lc_isinf(v.x), lc_isinf(v.y), lc_isinf(v.z), lc_isinf(v.w));
 }
 
+// Cyclic trig: sin/cos of an angle measured in turns. Metal has no native
+// 2pi form, so the portable lowering scales the turn count by 2*pi and
+// evaluates the ordinary MSL sine/cosine on it. The double 2*pi constant
+// rounds once to the element type, which keeps the sequence identical to
+// the DXIL/SPIR-V/HLSL fallbacks.
+template<typename T>
+[[nodiscard]] inline auto lc_sin_2pi(T v) {
+    return sin(v * static_cast<T>(6.28318530717958647692));
+}
+
+template<typename T>
+[[nodiscard]] inline auto lc_cos_2pi(T v) {
+    return cos(v * static_cast<T>(6.28318530717958647692));
+}
+
+// {sin(2*pi*x), cos(2*pi*x)} with one angle computation.
+[[nodiscard]] inline auto lc_sincos_2pi(float v) {
+    auto angle = v * 6.28318530717958647692f;
+    return float2(sin(angle), cos(angle));
+}
+
 template<typename T>
 [[nodiscard]] inline auto lc_select(T f, T t, bool b) {
     return b ? t : f;

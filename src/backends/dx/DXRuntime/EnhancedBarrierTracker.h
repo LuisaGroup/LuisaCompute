@@ -101,6 +101,7 @@ public:
         bool level_inited{false};
         bool level_require_update{false};
         bool first_time{true};// used for backup
+        uint8_t plane_count{1u};
         D3D12_BARRIER_SYNC before_sync;
         D3D12_BARRIER_SYNC after_sync;
         D3D12_BARRIER_ACCESS before_access;

@@ -451,6 +451,37 @@ llvm::Value *MetalCodegenLLVMImpl::_translate_arithmetic(IB &builder, FunctionCo
         case xir::ArithmeticOp::COS: return unary([&](auto value) { return _air_unary(builder, "cos", value); });
         case xir::ArithmeticOp::COSH: return unary([&](auto value) { return _air_unary(builder, "cosh", value); });
         case xir::ArithmeticOp::SIN: return unary([&](auto value) { return _air_unary(builder, "sin", value); });
+        // Cyclic trig: sin/cos of an angle measured in turns. AIR has no 2pi
+        // form, so the portable lowering scales the turn count by an exactly
+        // typed 2*pi and calls the ordinary `sin`/`cos` AIR intrinsic on it.
+        case xir::ArithmeticOp::SIN_2PI: return unary([&](auto value) {
+            auto angle = builder.CreateFMul(
+                value, llvm::ConstantFP::get(value->getType(), 6.28318530717958647692));
+            return _air_unary(builder, "sin", angle);
+        });
+        case xir::ArithmeticOp::COS_2PI: return unary([&](auto value) {
+            auto angle = builder.CreateFMul(
+                value, llvm::ConstantFP::get(value->getType(), 6.28318530717958647692));
+            return _air_unary(builder, "cos", angle);
+        });
+        case xir::ArithmeticOp::SINCOS_2PI: {
+            // The scalar (float) -> float2 form: one angle, two results, assembled
+            // in the declared {sin, cos} order.
+            LUISA_ASSERT(inst->operand_count() == 1u &&
+                             inst->operand(0u)->type() == Type::of<float>() &&
+                             inst->type() == Type::of<float2>(),
+                         "Invalid XIR sincos_2pi shape.");
+            auto value = _value(builder, function, inst->operand(0u));
+            auto angle = builder.CreateFMul(
+                value, llvm::ConstantFP::get(value->getType(), 6.28318530717958647692));
+            auto sine = _air_unary(builder, "sin", angle);
+            auto cosine = _air_unary(builder, "cos", angle);
+            auto float_type = llvm::Type::getFloatTy(builder.getContext());
+            auto vector_type = llvm::FixedVectorType::get(float_type, 2u);
+            auto result = static_cast<llvm::Value *>(llvm::PoisonValue::get(vector_type));
+            result = builder.CreateInsertElement(result, sine, builder.getInt32(0));
+            return builder.CreateInsertElement(result, cosine, builder.getInt32(1));
+        }
         case xir::ArithmeticOp::SINH: return unary([&](auto value) { return _air_unary(builder, "sinh", value); });
         case xir::ArithmeticOp::TAN: return unary([&](auto value) { return _air_unary(builder, "tan", value); });
         case xir::ArithmeticOp::TANH: return unary([&](auto value) { return _air_unary(builder, "tanh", value); });

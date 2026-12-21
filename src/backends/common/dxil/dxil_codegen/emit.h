@@ -43,6 +43,8 @@
 // buffer chunking and the trailer-backed direct buffer sizes.
 namespace lc::dxil {
 
+struct DxilRasterStage;
+
 namespace xir = luisa::compute::xir;
 
 // M4a: report kinds of the debug `LC OOB access` printer record
@@ -99,6 +101,8 @@ struct DxilAddress {
         StructuredBuffer,
         // A raw/byte-address SRV/UAV: `base` is the byte address.
         RawBuffer,
+        // Byte addressed, immutable and aligned by the upload allocator.
+        ArgumentBlock,
     };
 
     Kind kind{Kind::None};
@@ -127,7 +131,7 @@ struct DxilAddress {
 
     [[nodiscard]] bool valid() const noexcept { return kind != Kind::None; }
     [[nodiscard]] bool is_buffer() const noexcept {
-        return kind == Kind::StructuredBuffer || kind == Kind::RawBuffer;
+        return kind == Kind::StructuredBuffer || kind == Kind::RawBuffer || kind == Kind::ArgumentBlock;
     }
     [[nodiscard]] bool is_memory() const noexcept {
         return kind == Kind::Private || kind == Kind::GroupShared;
@@ -154,17 +158,19 @@ public:
         const xir::FunctionDefinition *definition{nullptr};
         luisa::dxil::FunctionId function_id{};
         bool is_kernel{false};
+        luisa::dxil::ValueId discarded{};
         luisa::vector<const xir::BasicBlock *> emission_order;
     };
 
     DxilCodegenContext(luisa::compute::Function ast_kernel,
                        const xir::Module *module,
-                       const xir::KernelFunction &kernel,
+                       const xir::FunctionDefinition &kernel,
                        const luisa::compute::ShaderOption &option,
                        const DxilTarget &target,
                        luisa::dxil::ShaderModel shader_model,
                        const DxilUniformPlan &uniforms,
-                       const DxilResourcePlan &resources) noexcept;
+                       const DxilResourcePlan &resources,
+                       DxilRasterStage *raster_stage = nullptr) noexcept;
 
     // Runs the complete emission. Returns false when any phase failed; the
     // collected diagnostics then explain why.
@@ -189,7 +195,15 @@ public:
     void declare_resources() noexcept;
     void emit_dispatch_metadata() noexcept;
     void emit_dispatch_bounds_guard() noexcept;
+    [[nodiscard]] DxilAddress argument_block_address() noexcept;
+    [[nodiscard]] bool defer_argument_projection(const xir::Value *value, DxilAddress address) noexcept;
     void emit_uniform_argument_loads() noexcept;
+    void emit_raster_inputs(luisa::dxil::ValueId draw) noexcept;
+    void emit_raster_return(const xir::Value *value) noexcept;
+    [[nodiscard]] bool needs_discard_flag() const noexcept;
+    [[nodiscard]] luisa::dxil::ValueId emit_is_pixel_helper_lane() noexcept;
+    void emit_raster_discard() noexcept;
+    [[nodiscard]] luisa::dxil::ValueId emit_raster_op(const xir::Instruction *inst) noexcept;
     // Declares every LOCAL alloca of the current function in its entry block and
     // every SHARED alloca as a zero-initialized address-space-3 global.
     void declare_allocas() noexcept;
@@ -224,6 +238,7 @@ public:
                                                        luisa::string_view name) noexcept;
 
     // `instruction.cpp`: returns the produced value (empty for statements).
+    [[nodiscard]] luisa::dxil::ValueId emit_instruction_body(const xir::Instruction *instruction) noexcept;
     [[nodiscard]] luisa::dxil::ValueId emit_instruction(const xir::Instruction *instruction) noexcept;
     [[nodiscard]] luisa::dxil::ValueId emit_arithmetic(const xir::Instruction *instruction) noexcept;
     // `math.cpp` (M2c): rounding, transcendental and special math, bit
@@ -656,7 +671,8 @@ private:
     // The module the emitted kernel belongs to: the debug policy helpers walk it to
     // decide whether any printer resource is needed at all.
     const xir::Module *_module{nullptr};
-    const xir::KernelFunction &_kernel;
+    const xir::FunctionDefinition &_kernel;
+    DxilRasterStage *_raster;
     const luisa::compute::ShaderOption &_option;
     const DxilTarget &_target;
     // Minimum shader model the reachable XIR really requires (plan 00 §3.1).

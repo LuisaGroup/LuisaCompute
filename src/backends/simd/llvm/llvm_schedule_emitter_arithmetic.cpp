@@ -1902,15 +1902,62 @@ namespace luisa::compute::simd::detail {
                     _builder.CreateFMul(a[k], b[j]));
             });
         }
-        // CUDA-only operations: the SIMD backend fails closed with a named
-        // rejection instead of emitting portable approximation code.
+        // Cyclic trig: sin/cos of an angle measured in turns. The SIMD backend
+        // has no native 2pi math, so the portable lowering scales the turn count
+        // by an exactly typed 2*pi and evaluates the ordinary sine/cosine, the
+        // same sequence every GPU codegen emits.
         case xir::ArithmeticOp::SIN_2PI:
-        case xir::ArithmeticOp::COS_2PI:
-        case xir::ArithmeticOp::SINCOS_2PI:
-            _fail("Arithmetic operation '" +
-                  std::string{xir::to_string(op)} +
-                  "' is CUDA-only and is not supported by the SIMD backend");
-            return nullptr;
+        case xir::ArithmeticOp::COS_2PI: {
+            auto is_cosine = op == xir::ArithmeticOp::COS_2PI;
+            return unary([&](::llvm::Value *value, const Type *type)
+                             -> ::llvm::Value * {
+                auto *angle = _builder.CreateFMul(
+                    value, ::llvm::ConstantFP::get(
+                               value->getType(), 6.28318530717958647692));
+                auto *safe = angle;
+                if (varying && type->is_float32()) {
+                    // Native math may contain float-to-int conversions and table
+                    // gathers; neutralize the inactive lanes first.
+                    safe = _builder.CreateSelect(
+                        _active_mask, angle,
+                        float_constant_like(angle, 0.0));
+                }
+                if (varying && type->is_float32()) {
+                    auto *native = is_cosine ?
+                                       cpu::LLVMNativeMath::emit_cos_f32(
+                                           _module, _builder, safe, native_math_mode) :
+                                       cpu::LLVMNativeMath::emit_sin_f32(
+                                           _module, _builder, safe, native_math_mode);
+                    if (native == nullptr) {
+                        _fail("native SIMD cyclic trig requires fixed f32 vectors");
+                        return nullptr;
+                    }
+                    return native;
+                }
+                return intrinsic(is_cosine ? ::llvm::Intrinsic::cos :
+                                            ::llvm::Intrinsic::sin,
+                                 {safe});
+            });
+        }
+        case xir::ArithmeticOp::SINCOS_2PI: {
+            // The scalar (float) -> float2 form: one angle, two results, assembled
+            // in the declared {sin, cos} order.
+            if (!require(1u)) { return nullptr; }
+            auto *angle = _builder.CreateFMul(
+                operands[0u], ::llvm::ConstantFP::get(
+                                  operands[0u]->getType(), 6.28318530717958647692));
+            auto *sine = intrinsic(::llvm::Intrinsic::sin, {angle});
+            auto *cosine = intrinsic(::llvm::Intrinsic::cos, {angle});
+            auto *float_type = ::llvm::Type::getFloatTy(_builder.getContext());
+            auto *vector_type = static_cast<::llvm::Type *>(
+                ::llvm::FixedVectorType::get(float_type, 2u));
+            auto *result_value = static_cast<::llvm::Value *>(
+                ::llvm::PoisonValue::get(vector_type));
+            result_value = _builder.CreateInsertElement(
+                result_value, sine, _builder.getInt32(0));
+            return _builder.CreateInsertElement(
+                result_value, cosine, _builder.getInt32(1));
+        }
         default:
             _fail("LLVM packet codegen does not implement arithmetic operation '" +
                   std::string{xir::to_string(op)} + "' yet");

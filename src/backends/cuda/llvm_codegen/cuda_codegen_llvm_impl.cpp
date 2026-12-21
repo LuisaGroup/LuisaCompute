@@ -399,17 +399,17 @@ void CUDACodegenLLVMImpl::_run_optimization_passes(LLVMModulePassManagerCallback
         }
     };
 
-    // Never emit NoInline for PTX_Device functions on CUDA: single-call-site
-    // internal callables inline immediately during pass 1 so large struct/pointer
-    // arguments scalarize cleanly into registers, and any remaining PTX_Device
-    // callables inline unconditionally during pass 2 after pass 1 optimizes their bodies.
+    // Respect explicit NoInline on non-RT PTX_Device functions (e.g. shared
+    // demand-texture helpers called from hundreds of material sites). Other
+    // single-call-site internal callables inline immediately during pass 1 so
+    // large struct/pointer arguments scalarize cleanly into registers, and any
+    // remaining non-NoInline PTX_Device callables inline during pass 2.
     auto strip_noinline_and_inline_single_callsite = [this]() noexcept {
         for (auto &f : *_llvm_module) {
             if (f.isDeclaration() || f.getCallingConv() != llvm::CallingConv::PTX_Device ||
-                !f.hasLocalLinkage()) {
+                !f.hasLocalLinkage() || f.hasFnAttribute(llvm::Attribute::NoInline)) {
                 continue;
             }
-            f.removeFnAttr(llvm::Attribute::NoInline);
             size_t call_sites = 0u;
             bool all_direct_nonrecursive = true;
             for (auto *user : f.users()) {
@@ -430,7 +430,7 @@ void CUDACodegenLLVMImpl::_run_optimization_passes(LLVMModulePassManagerCallback
     strip_noinline_and_inline_single_callsite();
     do_optimize("primary optimization");
 
-    // run a second pass to inline every remaining PTX_Device callable
+    // run a second pass to inline every remaining non-NoInline PTX_Device callable
     {
         llvm::SmallVector<llvm::Function *, 16> dead_internal_device_funcs;
         for (auto &f : *_llvm_module) {
@@ -444,10 +444,10 @@ void CUDACodegenLLVMImpl::_run_optimization_passes(LLVMModulePassManagerCallback
         }
         bool any_not_inlined = false;
         for (auto &f : *_llvm_module) {
-            if (f.isDeclaration() || f.getCallingConv() != llvm::CallingConv::PTX_Device) {
+            if (f.isDeclaration() || f.getCallingConv() != llvm::CallingConv::PTX_Device ||
+                f.hasFnAttribute(llvm::Attribute::NoInline)) {
                 continue;
             }
-            f.removeFnAttr(llvm::Attribute::NoInline);
             size_t call_sites = 0u;
             bool can_inline = true;
             for (auto *user : f.users()) {

@@ -25,13 +25,15 @@ namespace detail {
 // "carried through to the CUDA AST backend and rejected by every other
 // backend/host path", so these ops must be reported as a capability boundary
 // rather than as a missing XIR feature.
-// Note: the CUDA 13.5 hardware operations (CUDA_SIN_2PI/COS_2PI/SINCOS_2PI,
+// Note: the CUDA 13.5 hardware operations (SIN_2PI/COS_2PI/SINCOS_2PI,
 // CUDA_PREFETCH_L2, CUDA_SET_MAX_NREG) are deliberately *not* listed here:
 // unlike the graph control block they have dedicated XIR instructions
 // (ArithmeticOp::SIN_2PI/COS_2PI/SINCOS_2PI, ThreadGroupOp::PREFETCH_L2/
-// SET_MAX_NREG), so AST->XIR translates them and the per-backend dialect
-// support matrix is the capability boundary that rejects them as CUDA-only
-// outside the CUDA backend.
+// SET_MAX_NREG), so AST->XIR translates them and every backend lowers them
+// on its own: the cyclic trig ops are portable (each dialect emits the
+// sin/cos(2*pi*x) sequence when the target has no 2pi form), while the L2
+// prefetch and register-reallocation hints stay CUDA-only and are rejected
+// by the per-backend dialect support matrix.
 [[nodiscard]] constexpr auto is_cuda_graph_control_call(CallOp op) noexcept {
     switch (op) {
         case CallOp::GRAPH_SET_CONDITIONAL:
@@ -203,8 +205,9 @@ private:
         if (value->type()->is_scalar() && type->is_scalar()) {
             return b.static_cast_(type, value);
         }
-        // vector to vector cast
-        if (value->type()->is_vector() && type->is_vector()) {
+        // clangcxx also constructs shader vectors from scalars packed in arrays.
+        if (type->is_vector() && (value->type()->is_vector() ||
+                                 (value->type()->is_array() && value->type()->element()->is_scalar()))) {
             LUISA_ASSERT(value->type()->dimension() >= type->dimension(), "Vector cast dimension mismatch.");
             auto value_elem_type = value->type()->element();
             luisa::fixed_vector<Value *, 4u> elements;
@@ -274,8 +277,8 @@ private:
             lhs = _type_cast_if_necessary(b, type_promotion.lhs, lhs);
             rhs = _type_cast_if_necessary(b, type_promotion.rhs, rhs);
         }
-        auto result = b.call(expr->type(), op, {lhs, rhs});
-        return _type_cast_if_necessary(b, type_promotion.result, result);
+        auto result = b.call(type_promotion.result, op, {lhs, rhs});
+        return _type_cast_if_necessary(b, expr->type(), result);
     }
 
     [[nodiscard]] Value *_translate_constant_access_index(uint32_t i) noexcept {
@@ -295,6 +298,11 @@ private:
             case Expression::Tag::ACCESS: {
                 auto access_expr = static_cast<const AccessExpr *>(expr);
                 auto index = _translate_expression(b, access_expr->index(), true);
+                // XIR aggregate indices use 32-bit integers. C++ containers
+                // also use size_t for in-range element indices.
+                if (!index->type()->is_int() && !index->type()->is_uint()) {
+                    index = b.static_cast_if_necessary(Type::of<uint32_t>(), index);
+                }
                 rev_indices.emplace_back(index);
                 return _collect_access_indices(b, access_expr->range(), rev_indices);
             }
@@ -446,7 +454,8 @@ private:
         if (expr->is_custom()) {
             auto ast = expr->custom();
             auto f = add_function(ast);
-            LUISA_ASSERT(f->type() == expr->type(), "Function return type mismatch.");
+            LUISA_ASSERT((f->type() == nullptr) == (expr->type() == nullptr),
+                         "Call to '{}' has an invalid void return type.", ast.debug_name());
             auto ast_args = expr->arguments();
             LUISA_ASSERT(ast_args.size() == f->arguments().count_size(),
                          "Custom function argument count mismatch.");
@@ -487,10 +496,9 @@ private:
                         self = parent->self();
                     }
                     auto base = _translate_expression(b, self, false);
-                    LUISA_ASSERT(base->is_lvalue(), "Callable swizzle reference requires an lvalue base.");
                     luisa::fixed_vector<Value *, 4u> indices;
                     luisa::fixed_vector<Value *, 5u> gather;
-                    gather.emplace_back(b.load(base->type(), base));
+                    gather.emplace_back(base->is_lvalue() ? b.load(base->type(), base) : base);
                     for (auto index : component_indices) {
                         auto value = _translate_constant_access_index(index);
                         indices.emplace_back(value);
@@ -499,11 +507,23 @@ private:
                     arg = b.alloca_local(ast_arg->type());
                     b.store(arg, b.call(ast_arg->type(), ArithmeticOp::SHUFFLE, gather));
                     auto usage = ast.variable_usage(ast.arguments()[argument_index].uid());
-                    if ((to_underlying(usage) & to_underlying(Usage::WRITE)) != 0u) {
+                    if (base->is_lvalue() && (to_underlying(usage) & to_underlying(Usage::WRITE)) != 0u) {
                         writebacks.emplace_back(SwizzleReference{base, arg, std::move(indices)});
                     }
                 } else {
                     arg = _translate_expression(b, ast_arg, !(*formal)->is_reference());
+                    if ((*formal)->is_value()) {
+                        arg = _type_cast_if_necessary(b, (*formal)->type(), arg);
+                    }
+                    // clangcxx can bind an implicit object or a const reference
+                    // to a temporary. Give the value addressable storage for
+                    // the duration of the call.
+                    if ((*formal)->is_reference() && !arg->is_lvalue() &&
+                        arg->type() == (*formal)->type() && !arg->type()->is_resource()) {
+                        auto temporary = b.alloca_local(arg->type());
+                        b.store(temporary, arg);
+                        arg = temporary;
+                    }
                 }
                 args.emplace_back(arg);
                 ++formal;
@@ -521,6 +541,12 @@ private:
             }
             // Complete copy-out before the caller consumes the result, e.g.
             // an assignment to a component overlapping the swizzle argument.
+            if (expr->type() != nullptr && result->type() != expr->type()) {
+                auto converted = _type_cast_if_necessary(b, expr->type(), result);
+                LUISA_ASSERT(converted->type() == expr->type(), "Call to '{}' returns '{}' but expects '{}'.",
+                             ast.debug_name(), result->type()->description(), expr->type()->description());
+                return converted;
+            }
             return result;
         }
         auto ast_op = expr->op();
@@ -534,12 +560,13 @@ private:
                                       CallOp::BINDLESS_TEXTURE2D_SAMPLE) &&
             canonical_op_value <= luisa::to_underlying(
                                       CallOp::BINDLESS_BUFFER_ADDRESS);
-        auto alu_call = [&](ArithmeticOp target_op) noexcept {
+        auto alu_call = [&](ArithmeticOp target_op, size_t convert_operands = 0u) noexcept {
             luisa::fixed_vector<Value *, 16u> args;
             args.reserve(expr->arguments().size());
             for (auto ast_arg : expr->arguments()) {
                 auto arg = _translate_expression(b, ast_arg, true);
-                args.emplace_back(arg);
+                args.emplace_back(args.size() < convert_operands ?
+                                      _type_cast_if_necessary(b, expr->type(), arg) : arg);
             }
             return b.call(expr->type(), target_op, args);
         };
@@ -687,19 +714,52 @@ private:
             LUISA_ASSERT(args.size() == dim, "Vector call requires {} arguments.", dim);
             return b.call(expr->type(), ArithmeticOp::AGGREGATE, args);
         };
-        auto make_matrix_call = [&](const Type *elem_type, int dim) noexcept {
+        auto make_matrix_call = [&](const Type *elem_type, uint32_t dim) noexcept -> Value * {
             LUISA_ASSERT(elem_type == Type::of<float>(), "Matrix call only supports float element type.");
             LUISA_ASSERT(dim == 2 || dim == 3 || dim == 4, "Matrix call only supports 2x2, 3x3 or 4x4 matrix.");
             auto ast_args = expr->arguments();
-            LUISA_ASSERT(ast_args.size() == dim, "Matrix call requires {} arguments.", dim);
-            luisa::fixed_vector<Value *, 4u> args;
             auto col_type = Type::vector(elem_type, dim);
-            for (auto ast_arg : ast_args) {
-                LUISA_ASSERT(ast_arg->type() == col_type, "Matrix call argument type mismatch.");
-                auto arg = _translate_expression(b, ast_arg, true);
-                args.emplace_back(arg);
+            luisa::fixed_vector<Value *, 4u> columns;
+            if (ast_args.size() == dim) {
+                for (auto arg : ast_args) {
+                    LUISA_ASSERT(arg->type() == col_type, "Matrix column has an invalid type.");
+                    columns.emplace_back(_translate_expression(b, arg, true));
+                }
+            } else if (ast_args.size() == dim * dim) {
+                for (auto col = 0u; col < dim; ++col) {
+                    luisa::fixed_vector<Value *, 4u> elements;
+                    for (auto row = 0u; row < dim; ++row) {
+                        auto arg = _translate_expression(b, ast_args[col * dim + row], true);
+                        elements.emplace_back(_type_cast_if_necessary(b, elem_type, arg));
+                    }
+                    columns.emplace_back(b.call(col_type, ArithmeticOp::AGGREGATE, elements));
+                }
+            } else {
+                LUISA_ASSERT(ast_args.size() == 1u && ast_args.front()->type()->is_matrix(),
+                             "Matrix construction expects columns, scalar elements, or a source matrix.");
+                auto matrix = _translate_expression(b, ast_args.front(), true);
+                if (matrix->type() == expr->type()) { return matrix; }
+                auto src_dim = matrix->type()->dimension();
+                auto src_col_type = Type::vector(elem_type, src_dim);
+                for (auto col = 0u; col < dim; ++col) {
+                    Value *source = nullptr;
+                    if (col < src_dim) {
+                        source = b.call(src_col_type, ArithmeticOp::EXTRACT,
+                                        {matrix, _translate_constant_access_index(col)});
+                    }
+                    luisa::fixed_vector<Value *, 4u> elements;
+                    for (auto row = 0u; row < dim; ++row) {
+                        Value *element = _module->create_constant_zero(elem_type);
+                        if (source && row < src_dim) {
+                            element = b.call(elem_type, ArithmeticOp::EXTRACT,
+                                             {source, _translate_constant_access_index(row)});
+                        }
+                        elements.emplace_back(element);
+                    }
+                    columns.emplace_back(b.call(col_type, ArithmeticOp::AGGREGATE, elements));
+                }
             }
-            return b.call(expr->type(), ArithmeticOp::AGGREGATE, args);
+            return b.call(expr->type(), ArithmeticOp::AGGREGATE, columns);
         };
         auto curve_bases_marked = [&](xir::Instruction *inst) noexcept {
             inst->metadata_list().push_front(
@@ -712,8 +772,8 @@ private:
             case CallOp::EXTERNAL: LUISA_ERROR_WITH_LOCATION("Unexpected external call operation.");
             case CallOp::ALL: return alu_call(ArithmeticOp::ALL);
             case CallOp::ANY: return alu_call(ArithmeticOp::ANY);
-            case CallOp::SELECT: return alu_call(ArithmeticOp::SELECT);
-            case CallOp::CLAMP: return alu_call(ArithmeticOp::CLAMP);
+            case CallOp::SELECT: return alu_call(ArithmeticOp::SELECT, 2u);
+            case CallOp::CLAMP: return alu_call(ArithmeticOp::CLAMP, 3u);
             case CallOp::SATURATE: return alu_call(ArithmeticOp::SATURATE);
             case CallOp::LERP: return alu_call(ArithmeticOp::LERP);
             case CallOp::SMOOTHSTEP: return alu_call(ArithmeticOp::SMOOTHSTEP);
@@ -754,7 +814,7 @@ private:
                                   exponent_type->is_uint_or_uint_vector() ?
                               ArithmeticOp::POW_INT :
                               ArithmeticOp::POW;
-                return alu_call(op);
+                return alu_call(op, op == ArithmeticOp::POW_INT ? 1u : 2u);
             }
             case CallOp::SQRT: return alu_call(ArithmeticOp::SQRT);
             case CallOp::RSQRT: return alu_call(ArithmeticOp::RSQRT);
@@ -782,15 +842,16 @@ private:
         case CallOp::DOT4X8: return alu_call(ArithmeticOp::DOT4X8);
         case CallOp::DOT4X8_U: return alu_call(ArithmeticOp::DOT4X8_U);
         case CallOp::DOT4X8_SU: return alu_call(ArithmeticOp::DOT4X8_SU);
-        // CUDA-only cyclic trig (CUDA 13.5+ __sin2pif/__cos2pif/__sincos2pif).
-        // These have dedicated XIR arithmetic instructions (pure, total,
-        // target-dependent numerics) so the XIR pipeline keeps them visible
-        // and the per-backend dialect support matrix rejects them as
-        // CUDA-only outside the CUDA backend. The AST shapes are already
-        // enforced by check_builtin_call_valid, so every call maps 1:1.
-        case CallOp::CUDA_SIN_2PI: return alu_call(ArithmeticOp::SIN_2PI);
-        case CallOp::CUDA_COS_2PI: return alu_call(ArithmeticOp::COS_2PI);
-        case CallOp::CUDA_SINCOS_2PI: return alu_call(ArithmeticOp::SINCOS_2PI);
+        // Cyclic trig: sin/cos of an angle measured in turns. These have
+        // dedicated XIR arithmetic instructions (pure, total) so the XIR pipeline
+        // keeps them visible and every backend lowers them: the native 2pi
+        // intrinsic where the target has one (CUDA 13.5+
+        // __sin2pif/__cos2pif/__sincos2pif), the portable sin/cos(2*pi*x)
+        // sequence otherwise. The AST shapes are already enforced by
+        // check_builtin_call_valid, so every call maps 1:1.
+        case CallOp::SIN_2PI: return alu_call(ArithmeticOp::SIN_2PI);
+        case CallOp::COS_2PI: return alu_call(ArithmeticOp::COS_2PI);
+        case CallOp::SINCOS_2PI: return alu_call(ArithmeticOp::SINCOS_2PI);
             case CallOp::LENGTH: return alu_call(ArithmeticOp::LENGTH);
             case CallOp::LENGTH_SQUARED: return alu_call(ArithmeticOp::LENGTH_SQUARED);
             case CallOp::NORMALIZE: return alu_call(ArithmeticOp::NORMALIZE);
@@ -1263,6 +1324,11 @@ private:
             case CallOp::COOPERATIVE_VECTOR_EQUAL:
             case CallOp::COOPERATIVE_VECTOR_NOT_EQUAL:
                 return _translate_cooperative_call(b, expr);
+            // Source-codegen hints do not affect shader values. XIR already
+            // preserves structured branches and switches.
+            case CallOp::BRANCH:
+            case CallOp::FLATTEN:
+            case CallOp::FORCE_CASE: return nullptr;
             case CallOp::ASYNC_COPY:
                 LUISA_NOT_IMPLEMENTED(
                     "AST ASYNC_COPY cannot be represented faithfully in XIR: the AST API models "
@@ -1614,6 +1680,7 @@ private:
 
     template<typename T>
     auto _commented(T inst) noexcept {
+        if (inst == nullptr) { return inst; }
         for (auto comment : _current.comments) {
             inst->add_comment(comment->comment());
         }
@@ -1702,6 +1769,17 @@ private:
         }
         _current.break_continue_target = old_break_continue_target;
         b.set_insertion_point(merge_block);
+        auto reaches_merge = false;
+        for (auto &&use : merge_block->use_list()) {
+            if (use->user() != inst) {
+                reaches_merge = true;
+                break;
+            }
+        }
+        if (!reaches_merge) {
+            b.unreachable_();
+            return;
+        }
         _translate_statements(b, cdr);
     }
 
@@ -1710,20 +1788,31 @@ private:
         cond = b.static_cast_if_necessary(Type::of<bool>(), cond);
         auto inst = _commented(b.if_(cond));
         auto merge_block = inst->create_merge_block();
+        auto reaches_merge = false;
         // true branch
         {
             b.set_insertion_point(inst->create_true_block());
             _translate_statements(b, ast_if->true_branch()->statements());
-            if (!b.is_insertion_point_terminator()) { b.br(merge_block); }
+            if (!b.is_insertion_point_terminator()) {
+                b.br(merge_block);
+                reaches_merge = true;
+            }
         }
         // false branch
         {
             b.set_insertion_point(inst->create_false_block());
             _translate_statements(b, ast_if->false_branch()->statements());
-            if (!b.is_insertion_point_terminator()) { b.br(merge_block); }
+            if (!b.is_insertion_point_terminator()) {
+                b.br(merge_block);
+                reaches_merge = true;
+            }
         }
         // merge block
         b.set_insertion_point(merge_block);
+        if (!reaches_merge) {
+            b.unreachable_();
+            return;
+        }
         _translate_statements(b, cdr);
     }
 
@@ -1805,6 +1894,17 @@ private:
         // merge block
         _current.break_continue_target = old_break_continue_target;
         b.set_insertion_point(merge_block);
+        auto reaches_merge = false;
+        for (auto &&use : merge_block->use_list()) {
+            if (use->user() != inst) {
+                reaches_merge = true;
+                break;
+            }
+        }
+        if (!reaches_merge) {
+            b.unreachable_();
+            return;
+        }
         _translate_statements(b, cdr);
     }
 

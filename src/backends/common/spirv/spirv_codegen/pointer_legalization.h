@@ -66,6 +66,6 @@ validate_spirv_callable_reference_actual(
 
 [[nodiscard]] SpirvPointerLegalizationInfo
 legalize_spirv_pointer_arguments(
-    luisa::compute::xir::Module *module) noexcept;
+    luisa::compute::xir::Module *module, bool preserve_invocation_convergence = false) noexcept;
 
 }// namespace lc::spirv

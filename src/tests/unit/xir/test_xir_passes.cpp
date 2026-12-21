@@ -3,6 +3,7 @@
 // rejection, and verifier-preserving behavior across the shared pass pipeline.
 
 #include "ut/ut.hpp"
+#include <xir/read_only_projection.h>
 #include <luisa/dsl/rtx/ray_query.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/metadata/comment.h>
@@ -382,6 +383,100 @@ void reg_pass_entry_totality() {
             expect(!info.succeeded());
             expect_null_analysis_report(report, 3u);
         }
+    };
+
+    "early_return_repairs_first_instruction_gep_consumers"_test = [] {
+        auto build_guarded_gep = [](Module &module, uint mode) {
+            auto u = Type::of<uint>();
+            auto vec = Type::of<uint4>();
+            auto item = Type::structure(16u, {u, vec});
+            auto c = [&](uint n) { return module.create_constant(u, &n); };
+            XIRBuilder b;
+            auto modify = module.create_callable(nullptr);
+            auto ref = modify->create_reference_argument(u);
+            b.set_insertion_point(modify->create_body_block());
+            b.store(ref, b.call(u, ArithmeticOp::BINARY_ADD, {b.load(u, ref), c(19u)}));
+            b.return_void();
+
+            auto fn = module.create_callable(u);
+            auto x = fn->create_value_argument(u);
+            b.set_insertion_point(fn->create_body_block());
+            auto early_bit = b.call(u, ArithmeticOp::BINARY_BIT_AND, {x, c(4u)});
+            auto early = b.call(Type::of<bool>(), ArithmeticOp::BINARY_NOT_EQUAL, {early_bit, c(0u)});
+            auto first = b.if_(early);
+            auto first_merge = first->create_merge_block();
+            b.set_insertion_point(first->create_true_block());
+            b.return_(c(900u + mode));
+            b.set_insertion_point(first->create_false_block());
+            b.br(first_merge);
+            b.set_insertion_point(first_merge);
+            auto array = b.alloca_local(Type::array(item, 8u));
+            auto clipped = b.call(u, ArithmeticOp::BINARY_BIT_AND, {x, c(3u)});
+            auto twice = b.call(u, ArithmeticOp::BINARY_MUL, {clipped, c(2u)});
+            auto dynamic = b.call(u, ArithmeticOp::BINARY_ADD, {twice, c(1u)});
+            auto element = b.gep(item, array, {dynamic});
+            auto lane = b.gep(u, element, {c(1u), c(2u)});
+            auto replacement = b.call(u, ArithmeticOp::BINARY_MUL, {x, c(13u)});
+            auto parity = b.call(u, ArithmeticOp::BINARY_BIT_AND, {x, c(1u)});
+            auto cond = b.call(Type::of<bool>(), ArithmeticOp::BINARY_EQUAL, {parity, c(0u)});
+            auto second = b.if_(cond);
+            auto merge = second->create_merge_block();
+            b.set_insertion_point(second->create_true_block());
+            b.store(lane, b.call(u, ArithmeticOp::BINARY_ADD, {x, c(58u)}));
+            b.br(merge);
+            b.set_insertion_point(second->create_false_block());
+            b.store(lane, b.call(u, ArithmeticOp::BINARY_ADD, {x, c(62u)}));
+            b.br(merge);
+            b.set_insertion_point(merge);
+            if (mode == 0u) { b.store(lane, replacement); }
+            if (mode == 1u) { b.call(nullptr, modify, {lane}); }
+            b.return_(b.load(u, lane));
+            return fn;
+        };
+
+        for (auto mode = 0u; mode < 3u; ++mode) {
+            Module module;
+            auto fn = build_guarded_gep(module, mode);
+            expect(xir_verify_function(fn).succeeded());
+            expect(early_return_elimination_pass_run_on_function(fn).removed_return_count == 1u);
+            expect(xir_verify_function(fn).succeeded());
+            expect(destructure_cfg_pass_run_on_function(fn).succeeded());
+            expect(xir_verify_function(fn).succeeded());
+        }
+    };
+
+    "early_return_rebuilds_a_derived_address_across_guarded_merges"_test = [] {
+        Module module;
+        XIRBuilder b;
+        auto f = module.create_callable(Type::of<int>());
+        auto array = f->create_reference_argument(Type::array(Type::of<int>(), 4u));
+        auto condition = f->create_value_argument(Type::of<bool>());
+        auto index = f->create_value_argument(Type::of<uint>());
+        b.set_insertion_point(f->create_body_block());
+        auto entry_if = b.if_(condition);
+        auto first_merge = entry_if->create_merge_block();
+        b.set_insertion_point(entry_if->create_true_block());
+        b.return_(module.create_constant_zero(Type::of<int>()));
+        b.set_insertion_point(entry_if->create_false_block());
+        b.br(first_merge);
+
+        b.set_insertion_point(first_merge);
+        auto next_index = b.call(Type::of<uint>(), ArithmeticOp::BINARY_ADD,
+                                 {index, module.create_constant_one(Type::of<uint>())});
+        auto element = b.gep(Type::of<int>(), array, {next_index});
+        auto second_if = b.if_(condition);
+        auto final_merge = second_if->create_merge_block();
+        b.set_insertion_point(second_if->create_true_block());
+        b.br(final_merge);
+        b.set_insertion_point(second_if->create_false_block());
+        b.br(final_merge);
+        b.set_insertion_point(final_merge);
+        b.return_(b.load(Type::of<int>(), element));
+
+        expect(xir_verify_function(f).succeeded());
+        expect(early_return_elimination_pass_run_on_function(f).removed_return_count == 1u);
+        expect(xir_verify_function(f).succeeded());
+        expect(destructure_cfg_pass_run_on_function(f).succeeded());
     };
 
     "xir_pass_bodyless_callable_entry_points_are_total_noops"_test = [] {
@@ -10437,6 +10532,100 @@ void reg_inline() {
     // leaves undefined for a shuffle/reduction source invocation. The SPIR-V
     // route therefore enables `preserve_invocation_convergence`, because its
     // restructurer can only express such a continuation as a guarded region.
+    "inline_implicit_sampling_respects_each_entry_in_a_mixed_module"_test = [&] {
+        Module m;
+        auto *early = make_early_return_callee(m);
+        auto *sample = m.create_callable(Type::of<float4>());
+        auto *texture_type = Type::texture(Type::of<float>(), 2u);
+        auto *texture = sample->create_resource_argument(texture_type);
+        auto *uv = m.create_constant_zero(Type::of<float2>());
+        auto *selector = m.create_constant_zero(Type::of<uint>());
+        XIRBuilder b;
+        b.set_insertion_point(sample->create_body_block());
+        b.return_(b.call(Type::of<float4>(), ResourceQueryOp::TEXTURE2D_SAMPLE, {texture, uv, selector, selector}));
+        auto make_entry = [&](FunctionDefinition *entry) {
+            auto *input = entry->create_resource_argument(texture_type);
+            auto *cond = entry->create_value_argument(Type::of<bool>());
+            b.set_insertion_point(entry->create_body_block());
+            auto *site = b.call(Type::of<uint>(), early, {cond});
+            b.call(Type::of<float4>(), sample, {input});
+            b.return_void();
+            return site;
+        };
+        auto *fragment = make_entry(m.create_raster_stage(nullptr, RasterStage::FRAGMENT));
+        auto *vertex = make_entry(m.create_raster_stage(nullptr, RasterStage::VERTEX));
+        auto *kernel = make_entry(m.create_kernel());
+        for (auto *site : {fragment, vertex, kernel}) {
+            std::array<CallInst *, 1u> sites{site};
+            auto info = inline_call_sites_pass_run_on_module(
+                &m, sites, InlineOptions{.preserve_invocation_convergence = true});
+            expect(info.skipped_convergence_call_count == (site == fragment ? 1u : 0u));
+            expect(info.inlined_call_count == (site == fragment ? 0u : 1u));
+        }
+        expect(early->use_list().count_size() == 1u && fragment->callee() == early);
+    };
+    "inline_sampling_first_keeps_compute_continuation_inlineable"_test = [&] {
+        Module m;
+        auto *sample = m.create_callable(Type::of<float4>());
+        auto *early = make_early_return_callee(m);
+        auto *texture_type = Type::texture(Type::of<float>(), 2u);
+        auto *texture = sample->create_resource_argument(texture_type);
+        auto *uv = m.create_constant_zero(Type::of<float2>());
+        auto *selector = m.create_constant_zero(Type::of<uint>());
+        XIRBuilder b;
+        b.set_insertion_point(sample->create_body_block());
+        b.return_(b.call(Type::of<float4>(), ResourceQueryOp::TEXTURE2D_SAMPLE, {texture, uv, selector, selector}));
+        auto *kernel = m.create_kernel();
+        auto *input = kernel->create_resource_argument(texture_type);
+        auto *cond = kernel->create_value_argument(Type::of<bool>());
+        b.set_insertion_point(kernel->create_body_block());
+        b.call(Type::of<float4>(), sample, {input});
+        b.call(Type::of<uint>(), early, {cond});
+        b.return_void();
+        auto info = inline_all_pass_run_on_module(&m, InlineOptions{.preserve_invocation_convergence = true});
+        expect(info.skipped_convergence_call_count == 0u && info.inlined_call_count == 2u);
+        expect(xir_verify_module(&m).succeeded());
+    };
+    "raster_read_only_projection_preserves_writes_and_escapes"_test = [] {
+        enum class UseKind { load,
+                             store,
+                             escape };
+        for (auto use : {UseKind::load, UseKind::store, UseKind::escape}) {
+            Module m;
+            auto *type = Type::array(Type::of<uint>(), 16384u);
+            auto *entry = m.create_callable(Type::of<uint>());
+            auto *arg = entry->create_value_argument(type);
+            auto *index = entry->create_value_argument(Type::of<uint>());
+            XIRBuilder b;
+            b.set_insertion_point(entry->create_body_block());
+            auto *local = b.alloca_local(type);
+            b.store(local, arg);
+            auto *ptr = b.gep(Type::of<uint>(), local, {index});
+            if (use == UseKind::store) { b.store(ptr, index); }
+            if (use == UseKind::escape) {
+                auto *callee = m.create_callable(nullptr);
+                callee->create_reference_argument(Type::of<uint>());
+                XIRBuilder inner;
+                inner.set_insertion_point(callee->create_body_block());
+                inner.return_void();
+                b.call(nullptr, callee, {ptr});
+            }
+            auto *ret = b.return_(b.load(Type::of<uint>(), ptr));
+            lc::xir_codegen::promote_read_only_arguments(*entry);
+            auto *result = ret->return_value();
+            if (use == UseKind::load) {
+                expect(result->isa<ArithmeticInst>());
+                if (!result->isa<ArithmeticInst>()) { continue; }
+                auto *extract = static_cast<ArithmeticInst *>(result);
+                expect(extract->op() == ArithmeticOp::EXTRACT);
+                expect(extract->operand(0u) == arg && extract->operand(1u) == index);
+                expect(entry->body_block()->instructions().count_size() == 2u);
+            } else {
+                expect(result->isa<LoadInst>());
+                expect(arg->use_list().front()->user()->isa<StoreInst>());
+            }
+        }
+    };
     "inline_convergence_keeps_early_return_callee_before_subgroup_collective"_test = [&] {
         Module m;
         auto *callee = make_early_return_callee(m);

@@ -17,6 +17,7 @@
 
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/platform.h>
 #include <luisa/core/stl/format.h>
 
@@ -847,8 +848,13 @@ SpirvOptimizerReport optimize_spirv(
     // auto-unroll of `LoopControl None`, and with loop-unroll gated exactly as
     // in `compute`). Unknown names fall back to `compute`.
     auto post_fma_eligible = false;
-    if (report.effective_preset == "full" ||
-        report.effective_preset == "compute") {
+    if (options.protect_quad_operations) {
+        // All nonzero presets, including stock -O, use this subset. Keep
+        // local cleanup and DCE, but no return merging, inlining, loop
+        // motion, simplification, redundancy elimination or if-conversion.
+        report.effective_preset = "raster-quad";
+    } else if (report.effective_preset == "full" ||
+               report.effective_preset == "compute") {
         post_fma_eligible = true;
     } else if (report.effective_preset != "lightweight") {
         report.diagnostics.append(luisa::format(
@@ -865,7 +871,11 @@ SpirvOptimizerReport optimize_spirv(
     const auto sroa_limit = spirv_opt_sroa_limit_from_environment();
     luisa::string custom_pass_flags;
     if (auto env = luisa::get_environment_variable("LUISA_SPIRV_OPT_PASS_FLAGS")) {
-        custom_pass_flags = *env;
+        if (!env->empty() && options.protect_quad_operations) {
+            report.diagnostics.append("Skipping custom SPIR-V passes to preserve fragment quad convergence.\n");
+        } else {
+            custom_pass_flags = *env;
+        }
     }
 
     // PassManager::Run consumes and clears its pass instances. Rebuild the
@@ -874,7 +884,14 @@ SpirvOptimizerReport optimize_spirv(
     // Only the first registration contributes to the public pass inventory.
     auto register_pipeline = [&](spvtools::Optimizer &optimizer,
                                  SpirvOptimizerReport &registration_report) {
-        if (report.effective_preset == "lightweight") {
+        if (report.effective_preset == "raster-quad") {
+            register_pass(optimizer, registration_report, "local-single-block-load-store-elim",
+                          spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+            register_pass(optimizer, registration_report, "dead-branch-elim", spvtools::CreateDeadBranchElimPass());
+            register_pass(optimizer, registration_report, "adce", spvtools::CreateAggressiveDCEPass());
+            register_pass(optimizer, registration_report, "block-merge", spvtools::CreateBlockMergePass());
+            register_pass(optimizer, registration_report, "compact-ids", spvtools::CreateCompactIdsPass());
+        } else if (report.effective_preset == "lightweight") {
             register_pass(optimizer, registration_report, "adce",
                           spvtools::CreateAggressiveDCEPass());
             register_pass(optimizer, registration_report, "block-merge",
@@ -1142,11 +1159,18 @@ bool spirv_target_feature_is_capability_owned(
 
 SpirvTargetFeatureMask reconcile_spirv_target_features(
     const uint32_t *words, size_t word_count,
-    SpirvTargetFeatureMask emitted_requirements) noexcept {
+    SpirvTargetFeatureMask emitted_requirements,
+    SpirvRasterFeatureMask *raster_requirements) noexcept {
     constexpr auto header_word_count = 5u;
     LUISA_ASSERT(words != nullptr && word_count >= header_word_count,
                  "Validated SPIR-V module has no complete header.");
     SpirvTargetFeatureMask declared_capability_features{};
+    // Types precede their uses in validated modules. Follow storage images
+    // through descriptor arrays and pointers even when the store was elided.
+    luisa::unordered_set<uint32_t> read_only, storage_images;
+    luisa::unordered_map<uint32_t, luisa::unordered_set<uint32_t>> readonly_members;
+    SpirvRasterFeatureMask stores{};
+    if (raster_requirements) { *raster_requirements &= ~raster_feature::kCapabilityMask; }
     for (size_t offset = header_word_count; offset < word_count;) {
         auto instruction = words[offset];
         auto instruction_word_count =
@@ -1161,8 +1185,49 @@ SpirvTargetFeatureMask reconcile_spirv_target_features(
             LUISA_ASSERT(
                 instruction_word_count == 2u,
                 "Malformed OpCapability at SPIR-V word {}.", offset);
-            declared_capability_features |= target_feature_from_capability(
-                static_cast<spv::Capability>(words[offset + 1u]));
+            auto capability = static_cast<spv::Capability>(words[offset + 1u]);
+            declared_capability_features |= target_feature_from_capability(capability);
+            if (raster_requirements) {
+                switch (capability) {
+                    case spv::Capability::DemoteToHelperInvocation:
+                        *raster_requirements |= raster_feature::kShaderDemoteToHelperInvocation;
+                        break;
+                    case spv::Capability::SampleRateShading:
+                        *raster_requirements |= raster_feature::kSampleRateShading;
+                        break;
+                    case spv::Capability::Geometry:
+                        *raster_requirements |= raster_feature::kGeometryShader;
+                        break;
+                    case spv::Capability::FragmentBarycentricKHR:
+                        *raster_requirements |= raster_feature::kFragmentShaderBarycentric;
+                        break;
+                    default: break;
+                }
+            }
+        }
+        if (raster_requirements) {
+            auto w = words + offset;
+            if (opcode == spv::Op::OpEntryPoint) {
+                if (w[1] == static_cast<uint32_t>(spv::ExecutionModel::Vertex)) { stores |= raster_feature::kVertexPipelineStoresAndAtomics; }
+                if (w[1] == static_cast<uint32_t>(spv::ExecutionModel::Fragment)) { stores |= raster_feature::kFragmentStoresAndAtomics; }
+            } else if (opcode == spv::Op::OpDecorate && w[2] == static_cast<uint32_t>(spv::Decoration::NonWritable)) {
+                read_only.emplace(w[1]);
+            } else if (opcode == spv::Op::OpMemberDecorate && w[3] == static_cast<uint32_t>(spv::Decoration::NonWritable)) {
+                readonly_members[w[1]].emplace(w[2]);
+            } else if (opcode == spv::Op::OpTypeStruct) {
+                if (auto it = readonly_members.find(w[1]); it != readonly_members.end() &&
+                    it->second.size() == instruction_word_count - 2u) { read_only.emplace(w[1]); }
+            } else if (opcode == spv::Op::OpTypeImage && w[7] == 2u) {
+                storage_images.emplace(w[1]);
+            } else if (opcode == spv::Op::OpTypeArray || opcode == spv::Op::OpTypeRuntimeArray || opcode == spv::Op::OpTypePointer) {
+                auto element = opcode == spv::Op::OpTypePointer ? w[3] : w[2];
+                if (storage_images.contains(element)) { storage_images.emplace(w[1]); }
+                if (read_only.contains(element)) { read_only.emplace(w[1]); }
+            } else if (opcode == spv::Op::OpVariable && !read_only.contains(w[2]) && !read_only.contains(w[1]) &&
+                       (w[3] == static_cast<uint32_t>(spv::StorageClass::StorageBuffer) ||
+                        (w[3] == static_cast<uint32_t>(spv::StorageClass::UniformConstant) && storage_images.contains(w[1])))) {
+                *raster_requirements |= stores;
+            }
         }
         offset += instruction_word_count;
     }
@@ -1173,12 +1238,16 @@ SpirvTargetFeatureMask reconcile_spirv_target_features(
 
 SpirvTargetFeatureMask reconcile_spirv_target_features(
     luisa::span<const luisa::span<const uint32_t>> modules,
-    SpirvTargetFeatureMask emitted_requirements) noexcept {
+    SpirvTargetFeatureMask emitted_requirements,
+    SpirvRasterFeatureMask *raster_requirements) noexcept {
     auto reconciled = emitted_requirements &
                       ~capability_owned_target_features;
+    if (raster_requirements) { *raster_requirements &= ~raster_feature::kCapabilityMask; }
     for (auto module : modules) {
+        SpirvRasterFeatureMask stage{};
         reconciled |= reconcile_spirv_target_features(
-            module.data(), module.size(), 0u);
+            module.data(), module.size(), 0u, raster_requirements ? &stage : nullptr);
+        if (raster_requirements) { *raster_requirements |= stage; }
     }
     return reconciled;
 }

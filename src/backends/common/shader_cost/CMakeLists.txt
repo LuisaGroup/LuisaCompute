@@ -16,8 +16,7 @@ target_include_directories(luisa-compute-shader-cost PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
 target_link_libraries(luisa-compute-shader-cost PUBLIC
         luisa-compute-runtime
-        luisa-compute-core
-        luisa-compute-vstl)
+        luisa-compute-core)
 if (TARGET luisa-compute-xir)
     target_link_libraries(luisa-compute-shader-cost PUBLIC luisa-compute-xir)
 endif ()

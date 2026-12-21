@@ -239,7 +239,7 @@ namespace detail {
         case ArithmeticOp::ERF:
         case ArithmeticOp::ERFC:
         case ArithmeticOp::EXPM1:
-        // CUDA-only cyclic trig: same transcendental tier as sin/cos.
+        // Cyclic trig: same transcendental tier as sin/cos.
         case ArithmeticOp::SIN_2PI:
         case ArithmeticOp::COS_2PI:
         case ArithmeticOp::SINCOS_2PI:

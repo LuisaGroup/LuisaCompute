@@ -651,7 +651,7 @@ void reg_xir_verifier() {
         expect(!result.succeeded());
         expect(has_verification_error(
             result, body, use,
-            "Instruction operand does not dominate its use."));
+            "Instruction operand does not dominate its use:"));
     };
 
     "xir_verifier_enforces_structured_control_flow"_test = [] {
@@ -1723,7 +1723,7 @@ void reg_xir_verifier() {
         for (auto *call : {bad_value, bad_reference, bad_resource}) {
             expect(has_verification_error(
                 result, body, call,
-                "Call argument type or value category is invalid."));
+                "has invalid type or value category:"));
         }
     };
 
@@ -1778,7 +1778,7 @@ void reg_xir_verifier() {
             builder.return_void();
             auto result = xir_verify_module(&module);
             expect(!result.succeeded());
-            expect(has_verification_error(result, body, gep, "GEP is invalid."));
+            expect(has_verification_error(result, body, gep, "GEP is invalid:"));
         }
         {
             Module module;
@@ -1793,7 +1793,7 @@ void reg_xir_verifier() {
             builder.return_void();
             auto result = xir_verify_module(&module);
             expect(!result.succeeded());
-            expect(has_verification_error(result, body, gep, "GEP is invalid."));
+            expect(has_verification_error(result, body, gep, "GEP is invalid:"));
         }
         {
             Module module;
@@ -1808,7 +1808,7 @@ void reg_xir_verifier() {
             builder.return_void();
             auto result = xir_verify_module(&module);
             expect(!result.succeeded());
-            expect(has_verification_error(result, body, gep, "GEP is invalid."));
+            expect(has_verification_error(result, body, gep, "GEP is invalid:"));
         }
         {
             Module module;
@@ -1823,7 +1823,7 @@ void reg_xir_verifier() {
             builder.return_void();
             auto result = xir_verify_module(&module);
             expect(!result.succeeded());
-            expect(has_verification_error(result, body, gep, "GEP is invalid."));
+            expect(has_verification_error(result, body, gep, "GEP is invalid:"));
         }
     };
 

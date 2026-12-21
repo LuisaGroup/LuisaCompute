@@ -106,6 +106,6 @@ void encode_native_shader_dispatch(
 [[nodiscard]] VkRenderPass encode_native_raster_draw(
     Device *device, CommandBufferState *state, VkCommandBuffer cmdbuffer,
     DrawRasterSceneCommand const *cmd, luisa::span<uint const> strides,
-    NativeRasterShader **shader = nullptr) noexcept;
+    uint16_t general_mask, NativeRasterShader **shader = nullptr) noexcept;
 
 }// namespace lc::vk

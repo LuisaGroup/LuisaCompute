@@ -9,6 +9,7 @@
 #include <luisa/vstl/common.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/function.h>
+#include <luisa/xir/special_register.h>
 #include <luisa/core/string_scratch.h>
 #include <SPIRV/SpvBuilder.h>
 #include <luisa/runtime/rhi/resource.h>
@@ -25,6 +26,11 @@
 #include "kernel_argument_role.h"
 #include "runtime_target_plan.h"
 #include "target_features.h"
+
+namespace lc::raster {
+struct Plan;
+struct StageModules;
+}// namespace lc::raster
 
 namespace lc::spirv {
 using namespace luisa;
@@ -44,6 +50,8 @@ template<typename T>
 }
 
 struct SpirvKernelArgumentLayoutPlan;
+struct SpirvRasterStage;
+struct SpirvRasterResult;
 
 struct SpirvResult {
     using Properties = vstd::vector<Property>;
@@ -76,6 +84,7 @@ public:
 
 private:
     StringScratch &_scratch;
+    SpirvRasterStage *_raster{};
     luisa::unique_ptr<spv::Builder> _builder_ptr;
     spv::SpvBuildLogger _logger;
     spv::Builder &_builder;// reference to *_builder_ptr
@@ -301,7 +310,10 @@ private:
     void _analyze_instruction_usage(
         const xir::Function *function,
         InstructionUsageAnalysis &analysis) noexcept;
-    [[nodiscard]] InstructionUsageAnalysis _analyze_module_usage(const xir::Module *module) noexcept;
+    // Frozen by _prepare_stage and reused by descriptor planning and emission.
+    InstructionUsageAnalysis _usage;
+    void _analyze_module_usage(const xir::Module *module) noexcept;
+    void _emit(const xir::Module *module, luisa::span<const Function::Binding> bindings) noexcept;
     void _install_atomic_buffer_plan(
         const SpirvAtomicBufferModulePlan &plan) noexcept;
     void _install_runtime_target_plan(
@@ -319,16 +331,52 @@ private:
     [[nodiscard]] spv::Block *_emit_dispatch_metadata_prologue(
         spv::Function *function) noexcept;
     void _set_dispatch_metadata(spv::Id packed) noexcept;
-    void _analyze_dispatch_metadata_requirements(
-        const InstructionUsageAnalysis &analysis) noexcept;
     [[nodiscard]] static bool _is_indirect_dispatch_type(
         const Type *type) noexcept;
     [[nodiscard]] static bool _is_kernel_resource_argument(
         const xir::Argument *argument) noexcept;
-    void generate_binding(
+    enum class PropertyRole : uint8_t {
+        ORDINARY,
+        ARGUMENT_BUFFER,
+        BINDLESS_ARRAY,
+        BINDLESS_TEXTURE_2D_HEAP,
+        BINDLESS_TEXTURE_3D_HEAP,
+        PRINT_COUNTER,
+        PRINT_BUFFER,
+    };
+    struct PropertyEmission {
+        const Type *element_type;
+        luisa::string name;
+        PropertyRole role;
+        bool xir_written{true};
+    };
+    struct BindingPlan {
+        vstd::vector<PropertyEmission> emissions;
+        bool may_alias_writes{};
+        bool use_cooperative_operations{};
+    };
+    void _emit_bindings(const BindingPlan &plan);
+    [[nodiscard]] static int _compare_ubo_constants(const xir::Constant *lhs, const xir::Constant *rhs) noexcept;
+    void _reject_stage(luisa::string_view phase, luisa::string message) noexcept;
+    [[nodiscard]] bool _validate_stage(luisa::span<const uint32_t> words, luisa::string_view phase,
+                                       luisa::string_view label, uint64_t hash) noexcept;
+    void _prepare_stage(Function kernel, const xir::Module *module, const ShaderOption &option,
+                        SpirvTargetFeatures target, SpirvResult &result);
+    void _build_stage(Function kernel, const xir::Module *module, const ShaderOption &option,
+                      SpirvResult &result, bool write_stats_file = true);
+    void _emit_raster_interface(spv::Function *function) noexcept;
+    [[nodiscard]] spv::Id _raster_helper() noexcept;
+    [[nodiscard]] spv::Block *_begin_raster_write() noexcept;
+    void _end_raster_write(spv::Block *merge) noexcept;
+    void _emit_raster_return(const xir::Value *value) noexcept;
+    void _emit_raster_print(const xir::PrintInst *inst) noexcept;
+    void _emit_raster_op(const xir::ThreadGroupInst *inst) noexcept;
+    [[nodiscard]] bool _defer_raster_projection(const xir::Value *value, spv::Id offset) noexcept;
+    [[nodiscard]] bool _emit_raster_projection(const xir::ArithmeticInst *inst) noexcept;
+    [[nodiscard]] BindingPlan _plan_bindings(
         Function kernel,
         luisa::span<const std::pair<Variable, Usage>> argument_usages,
-        const xir::KernelFunction *xir_kernel);
+        const xir::FunctionDefinition *xir_kernel);
     [[nodiscard]] spv::Block *_xir_block_entry(const xir::BasicBlock *bb) const noexcept;
     [[nodiscard]] spv::Block *_physical_block(ControlFlowPlan::Target target) const noexcept;
     [[nodiscard]] spv::Block *_create_physical_block(spv::Function *function = nullptr) noexcept;
@@ -358,8 +406,10 @@ private:
     void _finalize_phis() noexcept;
     void _emit_phi_inst(const xir::PhiInst *instruction) noexcept;
     void _prepare_control_flow_plan(const xir::FunctionDefinition *def) noexcept;
+    void _emit_compute_prologue(const xir::KernelFunction *kernel, spv::Function *function) noexcept;
+    [[nodiscard]] spv::Id _emit_raster_register(xir::DerivedSpecialRegisterTag tag) noexcept;
     void _emit_kernel(
-        const xir::KernelFunction *kernel,
+        const xir::FunctionDefinition *kernel,
         const SpirvKernelArgumentLayoutPlan &argument_layout) noexcept;
     void _emit_callable(const xir::CallableFunction *callable, const xir::Module *module) noexcept;
     void _reset_function_codegen_state() noexcept;
@@ -457,9 +507,10 @@ private:
 public:
     SpirvCodegenEntry(StringScratch &scratch, bool allow_indirect) noexcept;
     ~SpirvCodegenEntry() noexcept;
-    void emit(const xir::Module *module, luisa::span<const Function::Binding> bindings,
-              luisa::string_view device_lib, luisa::string_view native_include) noexcept;
     [[nodiscard]] auto move_print_formats() && noexcept { return std::move(_print_formats); }
+    [[nodiscard]] static SpirvRasterResult compile_raster(
+        const raster::Plan &plan, const ShaderOption &option,
+        SpirvTargetFeatures target_features = {}, const raster::StageModules *modules = nullptr) noexcept;
     static SpirvResult compile_spirv(
         Function kernel, const ShaderOption &option,
         SpirvTargetFeatures target_features = {},

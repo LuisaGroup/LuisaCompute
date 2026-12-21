@@ -3850,14 +3850,14 @@ template<typename T>
 [[nodiscard]] __device__ inline lc_double3 lc_sin(lc_double3 x) noexcept { return lc_make_double3(sin(x.x), sin(x.y), sin(x.z)); }
 [[nodiscard]] __device__ inline lc_double4 lc_sin(lc_double4 x) noexcept { return lc_make_double4(sin(x.x), sin(x.y), sin(x.z), sin(x.w)); }
 
-// CUDA-only cyclic trig: sin(2*pi*x) / cos(2*pi*x) directly in cycles of
-// 2*pi, plus the fused sincos form returning {sin, cos}. The intrinsics
-// __sin2pif / __cos2pif / __sincos2pif are declared by the CUDA 13.5 NVRTC
-// headers (crt/device_functions.h) and lower to sin.approx.2pi.f32 /
-// cos.approx.2pi.f32. On older NVRTC versions they are intentionally left
-// undefined: the host-side CUDA AST codegen rejects a kernel that records
-// CUDA_SIN_2PI/CUDA_COS_2PI/CUDA_SINCOS_2PI with a named requirement before
-// NVRTC runs (never a silent fallback to sin/cos(2*pi*x)).
+// Cyclic trig: sin(2*pi*x) / cos(2*pi*x) directly in cycles of 2*pi, plus
+// the fused sincos form returning {sin, cos}. CUDA 13.5 declares the
+// __sin2pif / __cos2pif / __sincos2pif device intrinsics
+// (crt/device_functions.h), which lower to sin.approx.2pi.f32 /
+// cos.approx.2pi.f32. Every other NVRTC version gets the portable fallback
+// below instead: scale the turn count by an exactly typed 2*pi float and
+// evaluate the ordinary device sine/cosine, which is the same sequence the
+// DXIL, SPIR-V, HLSL, Metal and host backends emit.
 #if LC_NVRTC_VERSION >= 130500
 [[nodiscard]] __device__ inline lc_float lc_sin2pif(lc_float x) noexcept { return __sin2pif(x); }
 [[nodiscard]] __device__ inline lc_float2 lc_sin2pif(lc_float2 x) noexcept { return lc_make_float2(__sin2pif(x.x), __sin2pif(x.y)); }
@@ -3871,6 +3871,19 @@ template<typename T>
     lc_float s, c;
     __sincos2pif(x, &s, &c);
     return lc_make_float2(s, c);
+}
+#else
+[[nodiscard]] __device__ inline lc_float lc_sin2pif(lc_float x) noexcept { return sinf(x * 6.28318530717958647692f); }
+[[nodiscard]] __device__ inline lc_float2 lc_sin2pif(lc_float2 x) noexcept { return lc_make_float2(lc_sin2pif(x.x), lc_sin2pif(x.y)); }
+[[nodiscard]] __device__ inline lc_float3 lc_sin2pif(lc_float3 x) noexcept { return lc_make_float3(lc_sin2pif(x.x), lc_sin2pif(x.y), lc_sin2pif(x.z)); }
+[[nodiscard]] __device__ inline lc_float4 lc_sin2pif(lc_float4 x) noexcept { return lc_make_float4(lc_sin2pif(x.x), lc_sin2pif(x.y), lc_sin2pif(x.z), lc_sin2pif(x.w)); }
+[[nodiscard]] __device__ inline lc_float lc_cos2pif(lc_float x) noexcept { return cosf(x * 6.28318530717958647692f); }
+[[nodiscard]] __device__ inline lc_float2 lc_cos2pif(lc_float2 x) noexcept { return lc_make_float2(lc_cos2pif(x.x), lc_cos2pif(x.y)); }
+[[nodiscard]] __device__ inline lc_float3 lc_cos2pif(lc_float3 x) noexcept { return lc_make_float3(lc_cos2pif(x.x), lc_cos2pif(x.y), lc_cos2pif(x.z)); }
+[[nodiscard]] __device__ inline lc_float4 lc_cos2pif(lc_float4 x) noexcept { return lc_make_float4(lc_cos2pif(x.x), lc_cos2pif(x.y), lc_cos2pif(x.z), lc_cos2pif(x.w)); }
+[[nodiscard]] __device__ inline lc_float2 lc_sincos2pif(lc_float x) noexcept {
+    lc_float angle = x * 6.28318530717958647692f;
+    return lc_make_float2(sinf(angle), cosf(angle));
 }
 #endif// LC_NVRTC_VERSION >= 130500
 // CUDA-only L2 prefetch hint: prefetch the cache line at a 64-bit global

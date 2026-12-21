@@ -109,9 +109,15 @@ void ScheduleEmitter::_begin_cooperative_coroutine() {
     cleanup_builder.CreateBr(_coroutine_suspend);
 
     ::llvm::IRBuilder<> suspend_builder{_coroutine_suspend};
-    static_cast<void>(suspend_builder.CreateIntrinsic(
-        suspend_builder.getInt1Ty(), ::llvm::Intrinsic::coro_end,
-        {_coroutine_handle, suspend_builder.getInt1(false), none}));
+    // Let LLVM select the return type and any pointer address-space overload.
+    constexpr auto coro_end = ::llvm::Intrinsic::coro_end;
+    if (::llvm::Intrinsic::isOverloaded(coro_end)) {
+        suspend_builder.CreateIntrinsic(coro_end, {_coroutine_handle->getType()},
+                                        {_coroutine_handle, suspend_builder.getInt1(false), none});
+    } else {
+        suspend_builder.CreateIntrinsic(coro_end, {},
+                                        {_coroutine_handle, suspend_builder.getInt1(false), none});
+    }
     suspend_builder.CreateRet(_coroutine_handle);
 
     _builder.SetInsertPoint(begin_block);

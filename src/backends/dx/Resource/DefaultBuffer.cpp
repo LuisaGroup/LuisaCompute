@@ -11,41 +11,39 @@ DefaultBuffer::DefaultBuffer(
       allocHandle(allocator),
       byteSize(byteSize),
       initState(initState) {
-    auto flag = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if (initState == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE && device->feature_check.enhanced_barriers_supported()) {
-        flag |= D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
-    }
+    auto heap_flags = shared_adaptor ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE;
+    ID3D12Heap *heap = nullptr;
+    uint64 offset = 0u;
     if (allocator) {
-        ID3D12Heap *heap;
-        uint64 offset;
         allocHandle.allocateHandle = allocHandle.allocator->AllocateBufferHeap(
-            device, name ? name : "default buffer", byteSize, D3D12_HEAP_TYPE_DEFAULT, &heap, &offset,
-            shared_adaptor ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE);
-        auto buffer = CD3DX12_RESOURCE_DESC::Buffer(byteSize, flag);
-        auto func = [&]() {
-            return device->device->CreatePlacedResource(
-                heap, offset,
-                &buffer,
-                initState,
-                nullptr,
-                IID_PPV_ARGS(&allocHandle.resource));
-        };
-        ThrowIfFailed(func());
+            device, name ? name : "default buffer", byteSize, D3D12_HEAP_TYPE_DEFAULT, &heap, &offset, heap_flags);
         _is_heap_resource = true;
+    }
+    auto prop = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+    constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (initState == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE && device->feature_check.enhanced_barriers_supported()) {
+        // The legacy creation APIs strip the AS flag required by enhanced barriers.
+        DxPtr<ID3D12Device10> device10;
+        ThrowIfFailed(device->device->QueryInterface(IID_PPV_ARGS(device10.GetAddressOf())));
+        auto desc = CD3DX12_RESOURCE_DESC1::Buffer(byteSize, uav | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE);
+        if (allocator) {
+            ThrowIfFailed(device10->CreatePlacedResource2(
+                heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0u, nullptr,
+                IID_PPV_ARGS(&allocHandle.resource)));
+        } else {
+            ThrowIfFailed(device10->CreateCommittedResource3(
+                &prop, heap_flags, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0u, nullptr,
+                IID_PPV_ARGS(&allocHandle.resource)));
+        }
     } else {
-        auto prop = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-        auto buffer = CD3DX12_RESOURCE_DESC::Buffer(byteSize, flag);
-        auto func = [&]() {
-            return device->device->CreateCommittedResource(
-                &prop,
-                shared_adaptor ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE,
-                &buffer,
-                initState,
-                nullptr,
-                IID_PPV_ARGS(&allocHandle.resource));
-        };
-        ThrowIfFailed(func());
-        _is_heap_resource = false;
+        auto desc = CD3DX12_RESOURCE_DESC::Buffer(byteSize, uav);
+        if (allocator) {
+            ThrowIfFailed(device->device->CreatePlacedResource(
+                heap, offset, &desc, initState, nullptr, IID_PPV_ARGS(&allocHandle.resource)));
+        } else {
+            ThrowIfFailed(device->device->CreateCommittedResource(
+                &prop, heap_flags, &desc, initState, nullptr, IID_PPV_ARGS(&allocHandle.resource)));
+        }
     }
 }
 DefaultBuffer::DefaultBuffer(

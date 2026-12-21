@@ -92,13 +92,7 @@ void DxilCodegenContext::emit_indirect_dispatch_write(
                          "dispatch-buffer capacity word");
             return;
         }
-        DxilAddress global_address{
-            .kind = DxilAddress::Kind::StructuredBuffer,
-            .handle = _global_handle,
-            .base = word(0u),
-            .stride = static_cast<uint32_t>(_uniforms.total_size_bytes),
-            .alignment = 4u,
-            .layout = DxilLayoutKind::Physical};
+        auto global_address = argument_block_address();
         capacity = emit_load_word(global_address,
                                   static_cast<uint32_t>(entry->trailer_byte_offset));
         if (!capacity) {

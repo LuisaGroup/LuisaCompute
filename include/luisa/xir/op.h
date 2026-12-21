@@ -196,18 +196,16 @@ enum class ArithmeticOp {
     DOT4X8_U, // (uint, uint, uint) -> uint
     DOT4X8_SU,// (uint, uint, int) -> int
     // Appended to preserve every existing public ArithmeticOp value.
-    // CUDA-only cyclic trig (sin_2pi/cos_2pi/sincos_2pi, CUDA 13.5+ device
-    // intrinsics __sin2pif/__cos2pif/__sincos2pif). Pure, total arithmetic with
-    // no side effects and no memory access, but target-dependent approximate
-    // numerics: the const-fold passes must not evaluate them with host libm.
-    //   SIN_2PI    : (floatN) -> floatN   sin(2*pi*x)
-    //   COS_2PI    : (floatN) -> floatN   cos(2*pi*x)
-    //   SINCOS_2PI : (float)  -> float2   {sin(2*pi*x), cos(2*pi*x)}
-    // Every non-CUDA dialect rejects these operations as CUDA-only; the CUDA
-    // XIR-to-LLVM path also fails closed (the CUDA AST/NVRTC backend lowers
-    // the AST call directly to the device intrinsic).
-    SIN_2PI,    // (floatN) -> floatN
-    COS_2PI,    // (floatN) -> floatN
+    // Cyclic trig, i.e. sine/cosine of an angle measured in turns (cycles of
+    // 2*pi). Pure, total arithmetic with no side effects and no memory access.
+    // SIN_2PI : (floatN) -> floatN sin(2*pi*x)
+    // COS_2PI : (floatN) -> floatN cos(2*pi*x)
+    // SINCOS_2PI : (float)  -> float2 {sin(2*pi*x), cos(2*pi*x)}
+    // The value is target-dependent (a native 2pi instruction or an explicit
+    // sin/cos(2*pi*x)), so the const-fold passes must not evaluate these with
+    // host libm; only the quarter turns (x = k/4) are exact in every form.
+    SIN_2PI, // (floatN) -> floatN
+    COS_2PI, // (floatN) -> floatN
     SINCOS_2PI, // (float) -> float2
 };
 

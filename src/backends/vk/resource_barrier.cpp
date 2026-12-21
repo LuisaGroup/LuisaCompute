@@ -43,13 +43,13 @@ static constexpr VkAccessFlagBits2 kBarrierAccessMap[] = {
     VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,                           // kCopyAccelSrc
     VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,                          // kCopyAccelDst
     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,                             //kDepthRead
-    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,                            //kDepthWrite
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, //kDepthWrite
     VK_ACCESS_2_TRANSFER_WRITE_BIT,                                            //kDepthClear
     VK_ACCESS_2_TRANSFER_WRITE_BIT,                                            //kRenderTargetClear
     VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,                                     // kIndirectArgs
     VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,                                     //kVertexRead,
     VK_ACCESS_2_INDEX_READ_BIT,                                                //  kIndexRead,
-    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,                                    //kRenderTarget
+    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, //kRenderTarget
     VK_ACCESS_2_SHADER_READ_BIT,                                               //kAccelInstanceBuffer
     VK_ACCESS_2_SHADER_READ_BIT,                                               // kRasterRead
     VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,                           // kRasterAccelRead,
@@ -71,7 +71,7 @@ static constexpr VkImageLayout kBarrierLayoutMap[] = {
     VK_IMAGE_LAYOUT_GENERAL,                         // kIndirectArgs
     VK_IMAGE_LAYOUT_GENERAL,                         //kVertexRead,
     VK_IMAGE_LAYOUT_GENERAL,                         //  kIndexRead,
-    VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,              //kRenderTarget
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,        //kRenderTarget
     VK_IMAGE_LAYOUT_GENERAL,                         //kAccelInstanceBuffer
     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,        // kRasterRead
     VK_IMAGE_LAYOUT_GENERAL,                         // kRasterAccelRead,
@@ -156,6 +156,7 @@ void ResourceBarrier::_mark_non_pure_compute_read(
     }
 }
 
+static VkPipelineStageFlags2 disabled_graphics_stages(const Device *device) noexcept;
 void ResourceBarrier::record_readonly_buffers_cached(
     uint64_t cache_key,
     vstd::span<BufferView const> buffers,
@@ -165,7 +166,7 @@ void ResourceBarrier::record_readonly_buffers_cached(
     auto const access = detail::kBarrierAccessMap[luisa::to_underlying(read_usage)];
     uint32_t const vendor_id =
         device != nullptr ? device->properties().vendorID : 0u;
-    auto const norm = detail::normalize_queue_scope(queue_type, stage, access);
+    auto const norm = detail::normalize_queue_scope(queue_type, stage, access, disabled_graphics_stages(device));
     bool const allow_cache =
         _saved_buffer_restore_states.empty() &&
         !detail::needs_nvidia_transfer_read_widening(vendor_id, access) &&
@@ -197,7 +198,7 @@ void ResourceBarrier::record_readonly_buffers_cached(
 void ResourceBarrier::record_texture_descriptor(
     Texture const *texture, uint32_t base_level,
     bool sampled, bool storage,
-    Usage sampled_usage, Usage storage_usage) {
+    Usage sampled_usage, Usage storage_usage, bool base_only) {
     LUISA_ASSERT(texture != nullptr,
                  "Vulkan texture descriptor barrier received a null texture.");
     LUISA_ASSERT(base_level < texture->mip(),
@@ -206,8 +207,8 @@ void ResourceBarrier::record_texture_descriptor(
     LUISA_ASSERT(sampled || storage,
                  "Vulkan texture descriptor has no sampled or storage role.");
     if (sampled) {
-        auto level_count = texture->mip() - base_level;
-        for (auto level = base_level; level < texture->mip(); ++level) {
+        auto level_count = base_only ? 1u : texture->mip() - base_level;
+        for (auto level = base_level; level < base_level + level_count; ++level) {
             record(TexView{texture, level}, sampled_usage);
         }
         auto identity = detail::native_image_identity(texture->vk_image());
@@ -294,7 +295,7 @@ void ResourceBarrier::record(
     detail::QueueType queue_type,
     uint32_t vendor_id,
     VkPipelineStageFlagBits2 stage,
-    VkAccessFlagBits2 access) noexcept {
+    VkAccessFlagBits2 access, const Device *device) noexcept {
     if (state.require_update || state.before_state_supplied ||
         state.range.before_stage == VK_PIPELINE_STAGE_2_NONE) {
         return false;
@@ -302,7 +303,7 @@ void ResourceBarrier::record(
     if (detail::needs_nvidia_transfer_read_widening(vendor_id, access)) {
         return false;
     }
-    auto const norm = detail::normalize_queue_scope(queue_type, stage, access);
+    auto const norm = detail::normalize_queue_scope(queue_type, stage, access, disabled_graphics_stages(device));
     if (detail::has_write_access(norm.access) ||
         detail::has_write_access(state.range.before_access)) {
         return false;
@@ -326,7 +327,7 @@ ResourceBarrier::BufferStates *ResourceBarrier::_record_buffer(
         uint32_t const vendor_id =
             device != nullptr ? device->properties().vendorID : 0u;
         if (can_skip_readonly_buffer_record(
-                state, queue_type, vendor_id, stage, access)) {
+                state, queue_type, vendor_id, stage, access, device)) {
             return &state;
         }
     }
@@ -392,6 +393,12 @@ void ResourceBarrier::_record(
     // after this decision and are identical on both paths; only the layout
     // changes. Native contracts (`EXPLICIT_NATIVE`) and attachment writes keep
     // the exact VkImageLayout they published.
+    if (layout_contract == detail::TextureLayoutContract::GENERIC_USAGE &&
+        layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && (tex->get_aspect() & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+        // Depth may simultaneously be a read-only attachment or be
+        // sampled through the persistent bindless image descriptor.
+        layout = VK_IMAGE_LAYOUT_GENERAL;
+    }
     auto resolved_layout = detail::resolve_texture_barrier_layout(
         layout_policy, access, layout, layout_contract);
     if (layout_contract == detail::TextureLayoutContract::GENERIC_USAGE &&
@@ -417,20 +424,6 @@ void ResourceBarrier::_record(
         {access, resolved_layout});
     tex_range.after_access = result.access;
     tex_range.after_layout = result.layout;
-}
-
-void ResourceBarrier::force_refresh_layout(
-    Resource const *res, uint level,
-    VkImageLayout before_layout) {
-    LUISA_ASSERT(res != nullptr && res->tag() == Resource::Tag::kTexture,
-                 "Vulkan image-layout refresh requires a texture.");
-    auto texture = static_cast<Texture const *>(res);
-    auto identity = detail::native_image_identity(texture->vk_image());
-    auto iter = _texture_frame_states.find(identity);
-    if (!iter) return;
-    auto &ranges = iter.value().ranges;
-    LUISA_ASSERT(ranges.size() > level);
-    ranges[level].before_layout = before_layout;
 }
 
 void ResourceBarrier::remove_resource(Resource const *res) noexcept {
@@ -912,7 +905,7 @@ void ResourceBarrier::_flush_layer_bindless_accesses() {
         uint32_t const vendor_id =
             device != nullptr ? device->properties().vendorID : 0u;
         auto const buf_norm =
-            detail::normalize_queue_scope(queue_type, buf_stage, buf_access);
+            detail::normalize_queue_scope(queue_type, buf_stage, buf_access, disabled_graphics_stages(device));
         bool const pure_compute_read_bindless =
             !detail::needs_nvidia_transfer_read_widening(vendor_id, buf_access) &&
             !detail::has_write_access(buf_norm.access) &&
@@ -935,7 +928,7 @@ void ResourceBarrier::_flush_layer_bindless_accesses() {
                         }
                         if (can_skip_readonly_buffer_record(
                                 *entry.second, queue_type, vendor_id,
-                                buf_stage, buf_access)) {
+                                buf_stage, buf_access, device)) {
                             continue;
                         }
                         if (bdls_arr->contains_encoded_canonical_buffer(entry.first)) {
@@ -946,7 +939,7 @@ void ResourceBarrier::_flush_layer_bindless_accesses() {
                     for (auto &entry : _buffer_frame_states) {
                         if (can_skip_readonly_buffer_record(
                                 entry.second, queue_type, vendor_id,
-                                buf_stage, buf_access)) {
+                                buf_stage, buf_access, device)) {
                             continue;
                         }
                         if (bdls_arr->contains_encoded_canonical_buffer(entry.first)) {
@@ -1224,13 +1217,13 @@ void ResourceBarrier::update_states(VkCommandBuffer cmd_buffer) {
                 _bindless_memory_state.before_access = barrier.dstAccessMask;
             } else {
                 auto dst = detail::normalize_queue_scope(
-                    queue_type, after_stage, after_access);
+                    queue_type, after_stage, after_access, disabled_graphics_stages(device));
                 _bindless_memory_state.before_stage |= dst.stages;
                 _bindless_memory_state.before_access |= dst.access;
             }
         } else {
             auto dst = detail::normalize_queue_scope(
-                queue_type, after_stage, after_access);
+                queue_type, after_stage, after_access, disabled_graphics_stages(device));
             _bindless_memory_state.before_stage = dst.stages;
             _bindless_memory_state.before_access = dst.access;
         }
@@ -1448,11 +1441,17 @@ void ResourceBarrier::restore_states(VkCommandBuffer cmd_buffer) {
     submit_profile::record_restore_state(tracked_buffers, tracked_texture_mips);
     submit_profile::timing_end_restore(profile_begin);
 }
+static VkPipelineStageFlags2 disabled_graphics_stages(const Device *device) noexcept {
+    if (!device) return 0u;
+    auto &features = device->enabled_features();
+    return (features.geometryShader ? 0u : VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT) |
+           (features.tessellationShader ? 0u : VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT);
+}
 void ResourceBarrier::barrier_filter(VkMemoryBarrier2 &barrier) const {
     auto src = detail::normalize_queue_scope(
-        queue_type, barrier.srcStageMask, barrier.srcAccessMask);
+        queue_type, barrier.srcStageMask, barrier.srcAccessMask, disabled_graphics_stages(device));
     auto dst = detail::normalize_queue_scope(
-        queue_type, barrier.dstStageMask, barrier.dstAccessMask);
+        queue_type, barrier.dstStageMask, barrier.dstAccessMask, disabled_graphics_stages(device));
     barrier.srcStageMask = src.stages;
     barrier.srcAccessMask = src.access;
     barrier.dstStageMask = dst.stages;
@@ -1462,9 +1461,9 @@ void ResourceBarrier::barrier_filter(VkMemoryBarrier2 &barrier) const {
 }
 void ResourceBarrier::barrier_filter(VkBufferMemoryBarrier2 &barrier) const {
     auto src = detail::normalize_queue_scope(
-        queue_type, barrier.srcStageMask, barrier.srcAccessMask);
+        queue_type, barrier.srcStageMask, barrier.srcAccessMask, disabled_graphics_stages(device));
     auto dst = detail::normalize_queue_scope(
-        queue_type, barrier.dstStageMask, barrier.dstAccessMask);
+        queue_type, barrier.dstStageMask, barrier.dstAccessMask, disabled_graphics_stages(device));
     barrier.srcStageMask = src.stages;
     barrier.srcAccessMask = src.access;
     barrier.dstStageMask = dst.stages;
@@ -1476,9 +1475,9 @@ void ResourceBarrier::barrier_filter(VkBufferMemoryBarrier2 &barrier) const {
 }
 void ResourceBarrier::barrier_filter(VkImageMemoryBarrier2 &barrier) const {
     auto src = detail::normalize_queue_scope(
-        queue_type, barrier.srcStageMask, barrier.srcAccessMask);
+        queue_type, barrier.srcStageMask, barrier.srcAccessMask, disabled_graphics_stages(device));
     auto dst = detail::normalize_queue_scope(
-        queue_type, barrier.dstStageMask, barrier.dstAccessMask);
+        queue_type, barrier.dstStageMask, barrier.dstAccessMask, disabled_graphics_stages(device));
     barrier.srcStageMask = src.stages;
     barrier.srcAccessMask = src.access;
     barrier.dstStageMask = dst.stages;

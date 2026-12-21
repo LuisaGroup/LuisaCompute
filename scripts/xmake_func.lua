@@ -688,11 +688,36 @@ on_load(function(target, opt)
         target:add("includedirs", clang_src_include)
     end
 
-    -- Collect all LLVM libraries (excluding LLVM-C)
-    for __, filepath in ipairs(os.files(path.join(llvm_build_dir, "lib/*.lib"))) do
-        local basename = path.basename(filepath)
-        if basename:match("LLVM") ~= nil and basename ~= "LLVM-C" then
-            table.insert(libs, basename)
+    -- Collect the LLVM libraries (excluding LLVM-C).
+    -- Windows ships one library per component. A Linux or macOS tree is
+    -- normally built with LLVM_LINK_LLVM_DYLIB=ON, where the single
+    -- libLLVM.so/.dylib is the supported link input and the per-component
+    -- archives are only the fallback. The old bare "lib/*.lib" glob matched
+    -- nothing there, so the target linked no LLVM at all and every LLVM
+    -- symbol it referenced stayed undefined.
+    local llvm_libdir = path.join(llvm_build_dir, "lib")
+    local llvm_dylib = false
+    for _, name in ipairs({"libLLVM.so", "libLLVM.dylib"}) do
+        if os.isfile(path.join(llvm_libdir, name)) then
+            llvm_dylib = true
+            break
+        end
+    end
+    if llvm_dylib then
+        table.insert(libs, "LLVM")
+    elseif is_plat("windows") then
+        for __, filepath in ipairs(os.files(path.join(llvm_libdir, "*.lib"))) do
+            local basename = path.basename(filepath)
+            if basename:match("LLVM") ~= nil and basename ~= "LLVM-C" then
+                table.insert(libs, basename)
+            end
+        end
+    else
+        for __, filepath in ipairs(os.files(path.join(llvm_libdir, "libLLVM*.a"))) do
+            local name = path.filename(filepath)
+            if not name:match("LLVM%-C%.") then
+                table.insert(libs, (name:gsub("%.a$", "")):sub(4))
+            end
         end
     end
     target:add("links", libs)

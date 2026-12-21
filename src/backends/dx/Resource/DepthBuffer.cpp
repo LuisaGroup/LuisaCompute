@@ -1,4 +1,5 @@
 #include <Resource/DepthBuffer.h>
+#include <luisa/core/logging.h>
 #include <Resource/DescriptorHeap.h>
 namespace lc::dx {
 DepthFormat DepthBuffer::GFXFormatToDepth(GFXFormat f) {
@@ -41,7 +42,8 @@ DepthBuffer::DepthBuffer(
           device, width, height,
           GetDepthFormat(format),
           TextureDimension::Tex2D, 1, 1,
-          GetInitState(), false),
+          D3D12_RESOURCE_STATE_COMMON,
+          false),
       allocHandle(alloc) {
     D3D12_RESOURCE_DESC texDesc{};
     texDesc.Alignment = 0;
@@ -49,7 +51,15 @@ DepthBuffer::DepthBuffer(
     texDesc.Height = this->height;
     texDesc.DepthOrArraySize = depth;
     texDesc.MipLevels = mip;
-    texDesc.Format = (DXGI_FORMAT)this->format;
+    // The same allocation must support the typed depth attachment and
+    // the read-only color SRV returned by DepthBuffer::to_img().
+    switch (format) {
+        case DepthFormat::D16: texDesc.Format = DXGI_FORMAT_R16_TYPELESS; break;
+        case DepthFormat::D24S8: texDesc.Format = DXGI_FORMAT_R24G8_TYPELESS; break;
+        case DepthFormat::D32: texDesc.Format = DXGI_FORMAT_R32_TYPELESS; break;
+        case DepthFormat::D32S8A24: texDesc.Format = DXGI_FORMAT_R32G8X24_TYPELESS; break;
+        default: LUISA_ERROR("Invalid DX raster depth format.");
+    }
     texDesc.SampleDesc.Count = 1;
     texDesc.SampleDesc.Quality = 0;
     texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -72,6 +82,9 @@ DepthBuffer::DepthBuffer(
             &optimizedClear,
             IID_PPV_ARGS(&allocHandle.resource)));
     } else {
+#ifdef LUISA_ENABLE_XIR
+        _pending_raster_mips.store(1u, std::memory_order_relaxed);
+#endif
         ID3D12Heap *heap;
         uint64 offset;
         auto allocateInfo = device->device->GetResourceAllocationInfo(

@@ -15,11 +15,13 @@
 
 #include <spirv-tools/libspirv.hpp>
 
+#include <luisa/luisa-compute.h>
 #include <luisa/ast/type_registry.h>
 #include <luisa/dsl/dispatch_indirect.h>
 #include <luisa/dsl/sugar.h>
 #include <luisa/xir/argument.h>
 #include <luisa/xir/builder.h>
+#include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/branch.h>
 #include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/gep.h>
@@ -32,9 +34,11 @@
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/switch.h>
 #include <luisa/xir/instructions/unreachable.h>
+#include <luisa/xir/metadata/reg2mem_spill.h>
 #include <luisa/xir/metadata/signature_constraint.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/passes/mem2reg.h>
+#include <luisa/xir/passes/reg2mem.h>
 #include <luisa/xir/verifier.h>
 #include <luisa/core/stl/optional.h>
 
@@ -55,6 +59,173 @@ using namespace luisa::compute;
 using namespace luisa::compute::xir;
 
 namespace {
+
+using AstBuilder = compute::detail::FunctionBuilder;
+using AstValue = const Expression *;
+
+template<typename T, typename Record>
+[[nodiscard]] auto output_kernel(Record &&record) {
+    auto function = AstBuilder::define_kernel([&] {
+        auto b = AstBuilder::current();
+        b->set_block_size(make_uint3(32u, 1u, 1u));
+        auto out = b->buffer(Type::of<Buffer<T>>());
+        auto index = dispatch_id().x.expression();
+        record(b, index, [&](AstValue offset, AstValue value) {
+            b->call(CallOp::BUFFER_WRITE, {out, offset, value});
+        });
+    });
+    return Kernel<1u, Buffer<T>>{static_cast<luisa::shared_ptr<const AstBuilder>>(function)};
+}
+
+[[nodiscard]] auto empty_closure_callable() {
+    return AstBuilder::define_callable([] {
+        auto b = AstBuilder::current();
+        auto empty = Type::structure(4u, {});
+        auto u = Type::of<uint>();
+        static_cast<void>(b->reference(empty));
+        auto acc = b->reference(u);
+        static_cast<void>(b->argument(empty));
+        auto delta = b->argument(u);
+        b->assign(acc, b->binary(u, BinaryOp::ADD, acc, delta));
+    });
+}
+
+[[nodiscard]] AstValue call_empty_closure(const AstBuilder *callable, AstValue x) {
+    auto b = AstBuilder::current();
+    auto empty = Type::structure(4u, {});
+    auto u = Type::of<uint>();
+    auto self = b->local(empty);
+    auto by_value = b->local(empty);
+    auto acc = b->local(u);
+    b->assign(acc, x);
+    auto odd = b->binary(u, BinaryOp::BIT_AND, x, b->literal(u, 1u));
+    auto cond = b->binary(Type::of<bool>(), BinaryOp::NOT_EQUAL, odd, b->literal(u, 0u));
+    auto call = [&](AstValue delta) { b->call(callable->function(), {self, acc, by_value, delta}); };
+    auto branch = b->if_(cond);
+    b->with(branch->true_branch(), [&] { call(b->literal(u, 17u)); });
+    b->with(branch->false_branch(), [&] { call(b->literal(u, 5u)); });
+    call(b->binary(u, BinaryOp::ADD, x, b->literal(u, 3u)));
+    return acc;
+}
+
+[[nodiscard]] auto empty_closure_kernel() {
+    auto closure = empty_closure_callable();
+    return output_kernel<uint>([&](auto, auto x, auto write) { write(x, call_empty_closure(closure.get(), x)); });
+}
+
+[[nodiscard]] auto aggregate_loop_kernel() {
+    return output_kernel<uint>([](auto b, auto x, auto write) {
+        auto u = Type::of<uint>();
+        auto f = Type::of<float>();
+        auto v = Type::of<float3>();
+        auto inner = Type::structure(16u, {v, u});
+        auto outer = Type::structure(16u, {inner, inner, u});
+        auto state = b->local(outer);
+        auto left_y = [&](AstValue s) { return b->swizzle(f, b->member(v, b->member(inner, s, 0u), 0u), 1u, 1u); };
+        auto right_step = [&](AstValue s) { return b->member(u, b->member(inner, s, 1u), 1u); };
+        auto tag = [&](AstValue s) { return b->member(u, s, 2u); };
+        auto uint_value = [](AstValue e) { return Expr<uint>{e}; };
+        auto float_value = [](AstValue e) { return Expr<float>{e}; };
+        auto make_state = [&](AstValue y, AstValue step, AstValue t) {
+            auto s = b->local(outer);
+            b->assign(left_y(s), y);
+            b->assign(right_step(s), step);
+            b->assign(tag(s), t);
+            return s;
+        };
+        b->assign(state, make_state((cast<float>(uint_value(x)) + 1.f).expression(),
+                                    (uint_value(x) + 2u).expression(), b->literal(u, 3u)));
+        UInt sum = 0u;
+        $for (i, 16u) {
+            auto y = def(float_value(left_y(state)));
+            auto step = def(uint_value(right_step(state)));
+            auto t = def(uint_value(tag(state)));
+            $if (((i + uint_value(x)) & 2u) != 0u) {
+                auto a = make_state((y + 3.f).expression(), (step + i + 1u).expression(), (t + 5u).expression());
+                auto c = make_state((y + 7.f).expression(), (step + 2u).expression(), (t + i).expression());
+                auto pred = (step & 1u) != 0u;
+                auto next = b->call(outer, CallOp::SELECT, {a, c, pred.expression()});
+                auto hold = ((i + step) & 3u) == 0u;
+                b->assign(state, b->call(outer, CallOp::SELECT, {next, state, hold.expression()}));
+            } $else {
+                auto a = make_state((y + 2.f).expression(), (step + 3u).expression(), (t + 1u).expression());
+                auto c = make_state((y + 5.f).expression(), (step + i).expression(), (t + 9u).expression());
+                auto pred = ((t + i) & 1u) != 0u;
+                b->assign(state, b->call(outer, CallOp::SELECT, {a, c, pred.expression()}));
+            };
+            sum += cast<uint>(float_value(left_y(state))) * 3u + uint_value(right_step(state));
+            $if ((i & 1u) == 0u) { sum += uint_value(right_step(state)) + cast<uint>(float_value(left_y(state))); };
+        };
+        write(x, (sum + 7u * cast<uint>(float_value(left_y(state))) +
+                  11u * uint_value(right_step(state)) + uint_value(tag(state))).expression());
+    });
+}
+
+[[nodiscard]] auto loop_exits_kernel() {
+    return Kernel1D{[](BufferUInt out) noexcept {
+        auto x = dispatch_id().x;
+        UInt sum = 0u;
+        $for (i, 8u) {
+            $if (i < (x & 7u)) { sum += i + 1u; $continue; }
+            $else { sum += 2u * i; $break; };
+        };
+        out.write(2u * x, sum * 7u + x);
+        $for (outer, 4u) {
+            $for (inner, 5u) {
+                $switch ((x + outer + inner) % 3u) {
+                    $case (0u) { sum += inner + 1u; $continue; };
+                    $case (1u) { sum += 2u * outer + inner; $continue; };
+                    $default { $break; };
+                };
+                // A switch break exits the selection. Continue arms skip this loop break.
+                $break;
+            };
+            sum += outer + 3u;
+        };
+        out.write(2u * x + 1u, sum);
+    }};
+}
+
+[[nodiscard]] KernelFunction *build_aggregate_spill(Module &module) {
+    auto kernel = module.create_kernel();
+    kernel->set_block_size(make_uint3(32u, 1u, 1u));
+    auto f = Type::of<float>();
+    auto v = Type::of<float4>();
+    auto u = Type::of<uint>();
+    auto aggregate = Type::structure(16u, {v, u});
+    auto out = kernel->create_resource_argument(Type::of<Buffer<float>>());
+    auto zero = module.create_constant_zero(u);
+    auto one = module.create_constant_one(u);
+    auto constant_uint = [&](uint n) { return module.create_constant(u, &n); };
+    XIRBuilder b;
+    b.set_insertion_point(kernel->create_body_block());
+    auto x = b.call(u, ArithmeticOp::EXTRACT, {module.create_dispatch_id(), zero});
+    auto parity = b.call(u, ArithmeticOp::BINARY_BIT_AND, {x, one});
+    auto condition = b.call(Type::of<bool>(), ArithmeticOp::BINARY_EQUAL, {parity, zero});
+    auto slot = b.alloca_local(aggregate);
+    slot->create_metadata<Reg2MemSpillMD>()->set_kind(Reg2MemSpillKind::PHI);
+    auto branch = b.if_(condition);
+    auto merge = branch->create_merge_block();
+    for (auto even : {true, false}) {
+        b.set_insertion_point(even ? branch->create_true_block() : branch->create_false_block());
+        auto elements = make_float4(1.f, 2.f, even ? 16.f : 32.f, 4.f);
+        auto xf = b.static_cast_(f, x);
+        auto splat = b.call(v, ArithmeticOp::AGGREGATE, {xf, xf, xf, xf});
+        auto vec = b.call(v, ArithmeticOp::BINARY_ADD, {splat, module.create_constant(v, &elements)});
+        auto tag = b.call(u, ArithmeticOp::BINARY_ADD, {x, constant_uint(even ? 3u : 7u)});
+        b.store(slot, b.call(aggregate, ArithmeticOp::AGGREGATE, {vec, tag}));
+        b.br(merge);
+    }
+    b.set_insertion_point(merge);
+    auto vector_address = b.gep(v, slot, {zero});
+    auto lane_address = b.gep(f, vector_address, {constant_uint(2u)});
+    auto lane = b.load(f, lane_address);
+    auto tag = b.load(u, b.gep(u, slot, {one}));
+    auto sum = b.call(f, ArithmeticOp::BINARY_ADD, {lane, b.static_cast_(f, tag)});
+    b.call(ResourceWriteOp::BUFFER_WRITE, {out, x, sum});
+    b.return_void();
+    return kernel;
+}
 
 void set_environment_variable(const char *name,
                               const char *value) noexcept {
@@ -1178,6 +1349,193 @@ int main(int argc, char *argv[]) {
         }
         expect(!lc::spirv::validate_spirv_xir_codegen_dialect(&module)
                     .succeeded());
+    };
+
+    "spirv_recovers_aggregate_spill_with_nested_geps"_test = [] {
+        Module module;
+        static_cast<void>(build_aggregate_spill(module));
+        expect(xir_verify_module(&module).succeeded());
+        expect(audit_reg2mem_spills_on_module(&module).remaining_phi_spill_count == 1u);
+        auto pipeline = spirv::create_spirv_codegen_post_restructure_pipeline();
+        auto stats = pipeline.run(&module);
+        auto recovery = std::ranges::find_if(stats.records, [](auto &record) { return record.name == "recover-aggregate-spills"; });
+        expect(recovery != stats.records.end() && recovery->changed);
+        expect(audit_reg2mem_spills_on_module(&module).succeeded());
+        expect(xir_verify_module(&module).succeeded());
+        Kernel1D ast = [](BufferFloat) noexcept { set_block_size(32u); };
+        auto compiled = compile_exact_xir(ast.function()->function(), &module);
+        expect(validates(luisa::span{compiled.spv_bin}));
+        expect(count_opcode(compiled.spv_bin, spv::Op::OpPhi) >= 1u);
+    };
+
+    "spirv_if_uses_dead_merge_and_preserves_live_successor"_test = [] {
+        using Plan = lc::spirv::ControlFlowPlan;
+        Module module;
+        auto kernel = module.create_kernel();
+        auto u = Type::of<uint>();
+        auto out = kernel->create_resource_argument(Type::of<Buffer<uint>>());
+        auto cond = kernel->create_value_argument(Type::of<bool>());
+        auto input = kernel->create_value_argument(u);
+        XIRBuilder b;
+        b.set_insertion_point(kernel->create_body_block());
+        auto loop = b.loop();
+        auto prepare = loop->create_prepare_block();
+        auto body = loop->create_body_block();
+        auto update = loop->create_update_block();
+        auto loop_merge = loop->create_merge_block();
+        b.set_insertion_point(prepare);
+        b.br(body);
+        b.set_insertion_point(update);
+        b.br(prepare);
+        b.set_insertion_point(body);
+        auto branch = b.if_(cond);
+        auto live = branch->create_merge_block();
+        b.set_insertion_point(branch->create_true_block());
+        b.continue_(update);
+        b.set_insertion_point(branch->create_false_block());
+        b.break_(loop_merge);
+        b.set_insertion_point(loop_merge);
+        auto exit = b.br(live);
+        b.set_insertion_point(live);
+        auto scale = 7u;
+        auto result = b.call(u, ArithmeticOp::BINARY_MUL, {input, module.create_constant(u, &scale)});
+        b.call(ResourceWriteOp::BUFFER_WRITE, {out, module.create_constant_zero(u), result});
+        b.return_void();
+        expect(xir_verify_module(&module).succeeded());
+        auto plan = Plan::create(kernel);
+        auto merge = plan.if_region(branch).merge_target;
+        expect(merge.kind == Plan::Target::Kind::SYNTHETIC_BLOCK);
+        if (merge.kind == Plan::Target::Kind::SYNTHETIC_BLOCK) {
+            expect(plan.synthetic_blocks()[merge.synthetic_index].kind == Plan::SyntheticBlockKind::DEAD_SELECTION_MERGE);
+        }
+        expect(plan.edge_target(exit) == Plan::Target::xir(live));
+        Kernel1D ast = [](BufferUInt, Bool, UInt) noexcept {};
+        kernel->set_block_size(ast.function()->function().block_size());
+        auto compiled = compile_exact_xir(ast.function()->function(), &module);
+        expect(validates(luisa::span{compiled.spv_bin}));
+        expect(count_opcode(compiled.spv_bin, spv::Op::OpIMul) >= 1u);
+        expect(count_opcode(compiled.spv_bin, spv::Op::OpStore) >= 1u);
+    };
+
+    "spirv_aggregate_loop_closure_and_nested_exits"_test = [] {
+        auto validate = [](const auto &ast) {
+            for (auto optimize : {false, true}) {
+                ScopedEnvironmentVariable level{"LUISA_SPIRV_OPT_LEVEL", optimize ? "2" : "0"};
+                ScopedEnvironmentVariable preset{"LUISA_SPIRV_OPT_PASSES", nullptr};
+                auto result = lc::spirv::SpirvCodegenEntry::compile_spirv(
+                    ast.function()->function(), ShaderOption{.enable_cache = false, .enable_driver_optimization = optimize});
+                expect(validates(luisa::span{result.spv_bin}));
+            }
+        };
+        validate(aggregate_loop_kernel());
+        validate(empty_closure_kernel());
+        validate(loop_exits_kernel());
+    };
+
+    "spirv_switch_uses_dead_merge_when_its_logical_merge_follows_the_loop"_test = [] {
+        using Plan = lc::spirv::ControlFlowPlan;
+        Module module;
+        auto kernel = module.create_kernel();
+        auto selector = kernel->create_value_argument(Type::of<uint>());
+        XIRBuilder b;
+        b.set_insertion_point(kernel->create_body_block());
+        auto loop = b.loop();
+        auto body = loop->create_body_block();
+        auto update = loop->create_update_block();
+        auto loop_merge = loop->create_merge_block();
+        b.set_insertion_point(loop->create_prepare_block());
+        b.br(body);
+        b.set_insertion_point(update);
+        b.br(loop->prepare_block());
+        b.set_insertion_point(body);
+        auto selection = b.switch_(selector);
+        auto selection_merge = selection->create_merge_block();
+        auto continue_case = kernel->create_basic_block();
+        selection->add_case(1u, continue_case);
+        b.set_insertion_point(continue_case);
+        b.continue_(update);
+        b.set_insertion_point(selection->create_default_block());
+        b.br(loop_merge);
+        b.set_insertion_point(loop_merge);
+        auto exit = b.br(selection_merge);
+        b.set_insertion_point(selection_merge);
+        b.return_void();
+
+        expect(xir_verify_module(&module).succeeded());
+        auto plan = Plan::create(kernel);
+        auto merge_target = plan.switch_region(selection).merge_target;
+        expect(merge_target.kind == Plan::Target::Kind::SYNTHETIC_BLOCK);
+        expect(plan.synthetic_blocks()[merge_target.synthetic_index].kind == Plan::SyntheticBlockKind::DEAD_SELECTION_MERGE);
+        expect(plan.edge_target(exit) == Plan::Target::xir(selection_merge));
+
+        Kernel1D ast_kernel = [](UInt) noexcept {};
+        kernel->set_block_size(ast_kernel.function()->function().block_size());
+        auto compiled = compile_exact_xir(ast_kernel.function()->function(), &module);
+        expect(validates(luisa::span{compiled.spv_bin}));
+    };
+
+    "spirv_nested_switch_exits_preserve_outer_continuation"_test = [] {
+        using Plan = lc::spirv::ControlFlowPlan;
+        Module module;
+        auto kernel = module.create_kernel();
+        auto u = Type::of<uint>();
+        auto out = kernel->create_resource_argument(Type::of<Buffer<uint>>());
+        auto selector = kernel->create_value_argument(u);
+        auto zero = module.create_constant_zero(u);
+        auto one = module.create_constant_one(u);
+        XIRBuilder b;
+        b.set_insertion_point(kernel->create_body_block());
+        auto outer = b.loop();
+        auto outer_body = outer->create_body_block();
+        auto outer_update = outer->create_update_block();
+        auto outer_merge = outer->create_merge_block();
+        auto outer_prepare = outer->create_prepare_block();
+        b.set_insertion_point(outer_prepare);
+        b.br(outer_body);
+        b.set_insertion_point(outer_update);
+        b.br(outer_prepare);
+        b.set_insertion_point(outer_body);
+        auto inner = b.loop();
+        auto inner_body = inner->create_body_block();
+        auto inner_update = inner->create_update_block();
+        auto inner_merge = inner->create_merge_block();
+        auto inner_prepare = inner->create_prepare_block();
+        b.set_insertion_point(inner_prepare);
+        b.br(inner_body);
+        b.set_insertion_point(inner_update);
+        b.br(inner_prepare);
+        b.set_insertion_point(inner_body);
+        auto sw = b.switch_(selector);
+        auto next_outer = sw->create_merge_block();
+        auto again = kernel->create_basic_block();
+        sw->add_case(1u, again);
+        b.set_insertion_point(again);
+        b.continue_(inner_update);
+        b.set_insertion_point(sw->create_default_block());
+        // A BreakInst here names the nearest selection, not the inner loop.
+        b.br(inner_merge);
+        b.set_insertion_point(inner_merge);
+        auto exit = b.br(next_outer);
+        b.set_insertion_point(next_outer);
+        b.call(ResourceWriteOp::BUFFER_WRITE, {out, zero, b.call(u, ArithmeticOp::BINARY_ADD, {selector, one})});
+        auto repeat = b.call(Type::of<bool>(), ArithmeticOp::BINARY_EQUAL, {selector, zero});
+        b.cond_br(repeat, outer_update, outer_merge);
+        b.set_insertion_point(outer_merge);
+        b.return_void();
+
+        expect(xir_verify_module(&module).succeeded());
+        auto plan = Plan::create(kernel);
+        auto merge = plan.switch_region(sw).merge_target;
+        expect(merge.kind == Plan::Target::Kind::SYNTHETIC_BLOCK);
+        if (merge.kind == Plan::Target::Kind::SYNTHETIC_BLOCK) {
+            expect(plan.synthetic_blocks()[merge.synthetic_index].kind == Plan::SyntheticBlockKind::DEAD_SELECTION_MERGE);
+        }
+        expect(plan.edge_target(exit) == Plan::Target::xir(next_outer));
+        Kernel1D ast = [](BufferUInt, UInt) noexcept {};
+        kernel->set_block_size(ast.function()->function().block_size());
+        auto compiled = compile_exact_xir(ast.function()->function(), &module);
+        expect(validates(luisa::span{compiled.spv_bin}));
+        expect(count_opcode(compiled.spv_bin, spv::Op::OpLoopMerge) == 2u);
     };
 
     "spirv_plan_separates_selection_merge_from_loop_update"_test = [] {
@@ -3217,7 +3575,7 @@ int main(int argc, char *argv[]) {
             // precedes the loop condition and terminator.
             b.set_insertion_point(fixture->induction);
             auto *acc = b.phi(Type::of<uint32_t>(), {});
-            b.set_insertion_point(update->terminator());
+            b.set_insertion_point(update->terminator()->prev());
             auto *next_acc = b.call(
                 Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
                 {acc, fixture->induction});
@@ -3271,7 +3629,7 @@ int main(int argc, char *argv[]) {
             XIRBuilder b;
             b.set_insertion_point(fixture->induction);
             auto *acc = b.phi(Type::of<uint32_t>(), {});
-            b.set_insertion_point(latch->terminator());
+            b.set_insertion_point(latch->terminator()->prev());
             auto *next_acc = b.call(
                 Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
                 {acc, fixture->induction});

@@ -33,11 +33,12 @@ using luisa::compute::Usage;
     return (static_cast<uint32_t>(usage) & static_cast<uint32_t>(Usage::WRITE)) != 0u;
 }
 
-[[nodiscard]] const xir::KernelFunction *find_kernel(const xir::Module *module) noexcept {
+[[nodiscard]] const xir::FunctionDefinition *find_kernel(const xir::Module *module) noexcept {
     if (module == nullptr) { return nullptr; }
     for (auto *function : module->function_list()) {
-        if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL) {
-            return static_cast<const xir::KernelFunction *>(function);
+        if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+            function->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE) {
+            return function->definition();
         }
     }
     return nullptr;
@@ -67,7 +68,7 @@ struct DxilArgumentUsage {
     bool accel_traced{false};
 };
 
-[[nodiscard]] DxilArgumentUsage scan_argument_usage(const xir::KernelFunction *kernel,
+[[nodiscard]] DxilArgumentUsage scan_argument_usage(const xir::FunctionDefinition *kernel,
                                                     const xir::Argument *argument) noexcept {
     DxilArgumentUsage result;
     if (kernel == nullptr || argument == nullptr) { return result; }
@@ -428,7 +429,7 @@ DxilResourcePlan plan_resources(Function kernel,
             if (auto *word = uniforms.trailer_word(i)) {
                 entry.trailer_byte_offset = word->byte_offset;
             }
-            if (i < kernel.bound_arguments().size()) {
+            if (kernel.tag() == Function::Tag::KERNEL && i < kernel.bound_arguments().size()) {
                 auto &&binding = kernel.bound_arguments()[i];
                 if (auto *buffer_binding =
                         luisa::get_if<Function::BufferBinding>(&binding)) {
@@ -479,7 +480,7 @@ DxilResourcePlan plan_resources(Function kernel,
                 return plan;
             }
             luisa::optional<uint32_t> fixed_base_level;
-            if (i < kernel.bound_arguments().size()) {
+            if (kernel.tag() == Function::Tag::KERNEL && i < kernel.bound_arguments().size()) {
                 if (auto binding = luisa::get_if<Function::TextureBinding>(
                         &kernel.bound_arguments()[i])) {
                     fixed_base_level = binding->level;
@@ -720,7 +721,7 @@ DxilResourcePlan plan_resources(Function kernel,
         if (auto *word = uniforms.trailer_word(i)) {
             entry.trailer_byte_offset = word->byte_offset;
         }
-        if (i < kernel.bound_arguments().size()) {
+        if (kernel.tag() == Function::Tag::KERNEL && i < kernel.bound_arguments().size()) {
             // M4a: a captured buffer carries its element count at compile time, so a
             // debug out-of-range check needs no trailer word for it. The value is
             // exactly what `LCCmdBuffer` would push into the trailer
@@ -873,6 +874,38 @@ void collect_model_definitions(const xir::FunctionDefinition *definition,
     return found;
 }
 
+// Only operations lowered to retry loops need helper-lane detection.
+[[nodiscard]] bool definition_has_cas_loop(const xir::FunctionDefinition *definition) noexcept {
+    if (!definition) { return false; }
+    bool found = false;
+    definition->traverse_basic_blocks(
+        xir::BasicBlockTraversalOrder::REVERSE_POST_ORDER,
+        [&](const xir::BasicBlock *block) noexcept {
+            for (auto *inst : block->instructions()) {
+                if (found) { return; }
+                if (inst->derived_instruction_tag() == xir::DerivedInstructionTag::RESOURCE_WRITE) {
+                    auto op = static_cast<const xir::ResourceWriteInst *>(inst)->op();
+                    if (op == xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE ||
+                        op == xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE) {
+                        found = true;
+                        return;
+                    }
+                    if (inst->operand_count() < 3u || !inst->operand(0u) || !inst->operand(0u)->type() ||
+                        !inst->operand(0u)->type()->is_buffer() || !inst->operand(2u)) { continue; }
+                    auto type = inst->operand(2u)->type();
+                    found = type && (dxil_contains_bool(type) || dxil_contains_byte_scalar(type));
+                } else if (inst->derived_instruction_tag() == xir::DerivedInstructionTag::ATOMIC) {
+                    auto type = inst->type();
+                    if (!type) { continue; }
+                    auto op = static_cast<const xir::AtomicInst *>(inst)->op();
+                    found = dxil_scalar_bit_width(type) < 32u ||
+                            (type->is_float() && op != xir::AtomicOp::EXCHANGE && op != xir::AtomicOp::COMPARE_EXCHANGE);
+                }
+            }
+        });
+    return found;
+}
+
 // True when one reachable definition contains a 64-bit atomic, i.e. one of the SM
 // 6.6 `Int64Atomics` forms.
 [[nodiscard]] bool definition_has_int64_atomic(const xir::FunctionDefinition *definition) noexcept {
@@ -922,8 +955,24 @@ bool select_required_shader_model(luisa::compute::Function kernel,
     collect_model_definitions(xir_kernel, visited, definitions);
     auto uses_8bit = false;
     auto uses_int64_atomic = false;
+    auto pixel = xir_kernel->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE &&
+                 static_cast<const xir::RasterStageFunction *>(xir_kernel)->stage() == xir::RasterStage::FRAGMENT;
+    auto needs_helper = resources.has_printers;
+    auto discard = false;
+    auto side_effect = false;
     for (auto *definition : definitions) {
         uses_8bit = uses_8bit || definition_mentions_8bit(definition);
+        if (pixel && !needs_helper) {
+            needs_helper = definition_has_cas_loop(definition);
+            if (!needs_helper) {
+                definition->traverse_instructions([&](const xir::Instruction *inst) noexcept {
+                    auto tag = inst->derived_instruction_tag();
+                    discard |= tag == xir::DerivedInstructionTag::RASTER_DISCARD;
+                    side_effect |= tag == xir::DerivedInstructionTag::RESOURCE_WRITE || tag == xir::DerivedInstructionTag::ATOMIC;
+                });
+                needs_helper = discard && side_effect;
+            }
+        }
         uses_int64_atomic = uses_int64_atomic || definition_has_int64_atomic(definition);
     }
     // A stride-1 structured buffer is the SM 6.9 one-byte resource form
@@ -939,26 +988,28 @@ bool select_required_shader_model(luisa::compute::Function kernel,
     // Wave-size metadata only exists from Shader Model 6.6 on, so a target that
     // cannot provide 6.6 keeps its floor and never emits the metadata (exactly what
     // `DxilCodegenContext` decides when it resolves `_wave_size`).
-    auto can_use_wave_size_metadata = target.max_shader_model.at_least(6u, 6u);
-    auto wave_size_requested = target.default_wave_size.has_value() ||
-                               (kernel && kernel.allowed_warp_size().has_value());
+    auto supports_6_6 = target.max_shader_model.at_least(6u, 6u);
+    auto wave_size_requested = xir_kernel->derived_function_tag() == xir::DerivedFunctionTag::KERNEL &&
+                               (target.default_wave_size.has_value() ||
+                                (kernel && kernel.allowed_warp_size().has_value()));
     auto needs_6_6 = uses_int64_atomic ||
-                     (wave_size_requested && can_use_wave_size_metadata);
+                     ((wave_size_requested || (pixel && needs_helper)) && supports_6_6);
     auto needs_6_9 = uses_stride1 || (uses_8bit && !target.emulate_8bit);
     if (needs_6_9) {
         model = luisa::dxil::ShaderModel::cs(6u, 9u);
-    } else if (needs_6_6) {
+    } else if (needs_6_6 && !model.at_least(6u, 6u)) {
         model = luisa::dxil::ShaderModel::cs(6u, 6u);
     }
     if (!target.max_shader_model.at_least(model.major, model.minor)) {
+        auto prefix = pixel ? "ps" : xir_kernel->isa<xir::RasterStageFunction>() ? "vs" : "cs";
         diagnostic = luisa::format(
-            "the reachable shader requires cs_{}_{} ({}), but the selected target "
-            "provides at most cs_{}_{}",
-            model.major, model.minor,
+            "the reachable shader requires {}_{}_{} ({}), but the selected target "
+            "provides at most {}_{}_{}",
+            prefix, model.major, model.minor,
             needs_6_9 ? (uses_stride1 ? luisa::string_view{"stride-1 structured buffer"} :
                                         luisa::string_view{"native 8-bit integers"}) :
                         luisa::string_view{"SM 6.6 64-bit atomics or wave-size metadata"},
-            target.max_shader_model.major, target.max_shader_model.minor);
+            prefix, target.max_shader_model.major, target.max_shader_model.minor);
         return false;
     }
     return true;

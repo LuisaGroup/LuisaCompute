@@ -129,6 +129,12 @@ struct SpirvTargetFeatures {
     // (or CooperativeMatrixNV) and use the OpTypeCooperativeMatrix*/
     // OpCooperativeMatrix* instructions.
     bool cooperative_matrix{false};
+    bool fragment_shader_barycentric{false};
+    bool geometry_shader{false};
+    bool sample_rate_shading{false};
+    bool vertex_pipeline_stores_and_atomics{false};
+    bool fragment_stores_and_atomics{false};
+    bool shader_demote_to_helper_invocation{false};
     SpirvBufferFloat32AtomicRmwPolicy buffer_float32_atomic_rmw_policy{
         SpirvBufferFloat32AtomicRmwPolicy::NATIVE_IF_SUPPORTED};
     // Default to the contract-preserving portable sequence; see SpirvRoundPolicy.
@@ -251,8 +257,17 @@ struct SpirvTargetFeatures {
         return mask;
     }
 
+    [[nodiscard]] constexpr SpirvRasterFeatureMask enabled_raster_mask() const noexcept {
+        return (fragment_shader_barycentric ? raster_feature::kFragmentShaderBarycentric : 0u) |
+               (geometry_shader ? raster_feature::kGeometryShader : 0u) |
+               (sample_rate_shading ? raster_feature::kSampleRateShading : 0u) |
+               (vertex_pipeline_stores_and_atomics ? raster_feature::kVertexPipelineStoresAndAtomics : 0u) |
+               (fragment_stores_and_atomics ? raster_feature::kFragmentStoresAndAtomics : 0u) |
+               (shader_demote_to_helper_invocation ? raster_feature::kShaderDemoteToHelperInvocation : 0u);
+    }
+
     [[nodiscard]] static constexpr SpirvTargetFeatures from_enabled_mask(
-        SpirvTargetFeatureMask mask) noexcept {
+        SpirvTargetFeatureMask mask, SpirvRasterFeatureMask raster = 0u) noexcept {
         auto has = [mask](SpirvTargetFeatureMask bit) noexcept {
             return (mask & bit) != 0u;
         };
@@ -364,8 +379,13 @@ struct SpirvTargetFeatures {
                   has(target_feature::denorm_flush_float32),
               .shader_integer_dot_product =
                   has(target_feature::shader_integer_dot_product),
-              .cooperative_matrix =
-                  has(target_feature::cooperative_matrix)};
+            .cooperative_matrix = has(target_feature::cooperative_matrix),
+            .fragment_shader_barycentric = (raster & raster_feature::kFragmentShaderBarycentric) != 0u,
+            .geometry_shader = (raster & raster_feature::kGeometryShader) != 0u,
+            .sample_rate_shading = (raster & raster_feature::kSampleRateShading) != 0u,
+            .vertex_pipeline_stores_and_atomics = (raster & raster_feature::kVertexPipelineStoresAndAtomics) != 0u,
+            .fragment_stores_and_atomics = (raster & raster_feature::kFragmentStoresAndAtomics) != 0u,
+            .shader_demote_to_helper_invocation = (raster & raster_feature::kShaderDemoteToHelperInvocation) != 0u};
     }
 };
 

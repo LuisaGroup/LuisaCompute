@@ -1298,7 +1298,7 @@ Constant *try_fold_arithmetic_for_sccp(Module *module, ArithmeticOp op,
         case ArithmeticOp::DOT4X8:
         case ArithmeticOp::DOT4X8_U:
         case ArithmeticOp::DOT4X8_SU:
-        // CUDA-only cyclic trig: target-dependent approximate semantics;
+        // Cyclic trig: target-dependent semantics (native 2pi form or the
         // never fold them with host numerics.
         case ArithmeticOp::SIN_2PI:
         case ArithmeticOp::COS_2PI:

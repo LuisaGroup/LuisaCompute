@@ -1,4 +1,5 @@
 #include "entry.h"
+#include "raster.h"
 #include "constant_ubo_layout.h"
 #include "texture_sampling.h"
 #include <algorithm>
@@ -104,10 +105,10 @@ struct ConstantUBOElementLayout {
 
 }// namespace
 
-void SpirvCodegenEntry::generate_binding(
+SpirvCodegenEntry::BindingPlan SpirvCodegenEntry::_plan_bindings(
     Function kernel,
     luisa::span<const std::pair<Variable, Usage>> argument_usages,
-    const xir::KernelFunction *xir_kernel) {
+    const xir::FunctionDefinition *xir_kernel) {
     LUISA_ASSERT(
         _runtime_target_plan_installed,
         "SPIR-V descriptor binding requires a validated runtime target plan.");
@@ -267,8 +268,8 @@ void SpirvCodegenEntry::generate_binding(
                 break;
         }
     }
-    _has_argument_buffer = cbuffer_non_empty || has_direct_buffer ||
-                           has_direct_texture;
+    _has_argument_buffer = _raster ? _raster->layout.final_size != 0u :
+                                     (cbuffer_non_empty || has_direct_buffer || has_direct_texture);
 
     // Consume the exact frozen decision produced before any descriptor or
     // type is emitted. Do not rediscover AST/XIR usage in this layer.
@@ -296,27 +297,8 @@ void SpirvCodegenEntry::generate_binding(
     uint32_t reg_count = _has_argument_buffer ? 1u : 0u;
     auto next_reg = [&](RegType) -> uint32_t { return reg_count++; };
 
-    enum class PropertyRole : uint8_t {
-        ORDINARY,
-        ARGUMENT_BUFFER,
-        BINDLESS_ARRAY,
-        BINDLESS_TEXTURE_2D_HEAP,
-        BINDLESS_TEXTURE_3D_HEAP,
-        PRINT_COUNTER,
-        PRINT_BUFFER,
-    };
-    struct PropertyEmission {
-        const Type *element_type;
-        luisa::string name;
-        PropertyRole role;
-        // Exact-XIR write fact for a typed user storage buffer. It starts
-        // conservative ("assume this declaration may be written") and is only
-        // cleared when the optimized XIR proves the argument is never written.
-        // Non-buffer properties keep the conservative value and never reach the
-        // typed storage-buffer decoration site.
-        bool xir_written{true};
-    };
-    vstd::vector<PropertyEmission> property_emissions;
+    BindingPlan plan;
+    auto &property_emissions = plan.emissions;
     auto add_property = [&](Property property, const Type *element_type,
                             luisa::string name,
                             PropertyRole role = PropertyRole::ORDINARY) noexcept {
@@ -576,6 +558,7 @@ void SpirvCodegenEntry::generate_binding(
 
     // Kernel arguments — use RegType matching HLSL's register type selection
     for (auto &&arg : kernel.arguments()) {
+        auto begin = _properties.size();
         switch (arg.type()->tag()) {
             case Type::Tag::TEXTURE: {
                 auto &binding = add_resource_binding(arg);
@@ -723,6 +706,7 @@ void SpirvCodegenEntry::generate_binding(
             default:
                 break;
         }
+        if (_raster) { _raster->resources.emplace_back(SpirvRasterStage::Range{begin, _properties.size()}); }
     }
     if (_allow_indirect_dispatch) {
         add_property(
@@ -952,6 +936,41 @@ void SpirvCodegenEntry::generate_binding(
             i);
     }
 
+    // V2 direct-buffer metadata fast path: every kernel resource metadata
+    // slot (buffer and texture arguments in order) gets one uint32 push
+    // constant word when the kernel's resource count fits the portable
+    // Vulkan push-constant budget (128 bytes total).
+    constexpr uint32_t max_push_constant_bias_words = 24u;
+    uint32_t metadata_slots = 0u;
+    for (auto &&arg : kernel.arguments()) {
+        if (arg.type()->is_buffer() || arg.type()->is_texture()) {
+            ++metadata_slots;
+        }
+    }
+    _push_constant_bias_words =
+        !_raster && metadata_slots > 0u && metadata_slots <= max_push_constant_bias_words ?
+            metadata_slots :
+            0u;
+    _push_constant_buffer_bias_slots.clear();
+    if (_push_constant_bias_words != 0u) {
+        uint32_t slot = 0u;
+        for (auto &&arg : kernel.arguments()) {
+            if (!arg.type()->is_buffer() && !arg.type()->is_texture()) { continue; }
+            if (arg.type()->is_buffer()) {
+                _push_constant_buffer_bias_slots.emplace(slot);
+            }
+            ++slot;
+        }
+    }
+
+    plan.may_alias_writes = xir_may_alias_writable_user_resource || _runtime_target_plan.bindless_resources.buffer_write;
+    plan.use_cooperative_operations = kernel.use_cooperative_operations();
+    return plan;
+}
+
+void SpirvCodegenEntry::_emit_bindings(const BindingPlan &plan) {
+    auto &property_emissions = plan.emissions;
+    auto xir_may_alias_writable_user_resource = plan.may_alias_writes;
     // Create SPIR-V global variables and add OpDecorate for property bindings
     _property_ids.clear();
     _property_ids.reserve(_properties.size());
@@ -1023,37 +1042,15 @@ void SpirvCodegenEntry::generate_binding(
 
     // Create push constant variable first (always at _property_ids[0])
     {
-        // V2 direct-buffer metadata fast path: every kernel resource metadata
-        // slot (buffer and texture arguments in order) gets one uint32 push
-        // constant word when the kernel's resource count fits the portable
-        // Vulkan push-constant budget (128 bytes total). The host packs the
-        // descriptor bias into that word, so direct-buffer codegen reads it
-        // from the push constant block instead of `_Global` metadata storage.
-        constexpr uint32_t max_push_constant_bias_words = 24u;
-        uint32_t metadata_slots = 0u;
-        for (auto &&arg : kernel.arguments()) {
-            if (arg.type()->is_buffer() || arg.type()->is_texture()) {
-                ++metadata_slots;
-            }
-        }
-        _push_constant_bias_words =
-            metadata_slots > 0u && metadata_slots <= max_push_constant_bias_words ?
-                metadata_slots :
-                0u;
-        _push_constant_buffer_bias_slots.clear();
-        if (_push_constant_bias_words != 0u) {
-            uint32_t slot = 0u;
-            for (auto &&arg : kernel.arguments()) {
-                if (!arg.type()->is_buffer() && !arg.type()->is_texture()) { continue; }
-                if (arg.type()->is_buffer()) {
-                    _push_constant_buffer_bias_slots.emplace(slot);
-                }
-                ++slot;
-            }
-        }
         auto uint_type = _builder.makeUintType(32);
         auto uint4_type = _builder.makeVectorType(uint_type, 4);
-        if (_push_constant_bias_words != 0u) {
+        if (_raster) {
+            auto struct_type = _builder.makeStructType({uint4_type}, {}, "_PushConstant", false);
+            _builder.addDecoration(struct_type, spv::Decoration::Block);
+            add_u32_member_decoration(_builder, struct_type, 0u, spv::Decoration::Offset, 0u);
+            auto var = _builder.createVariable(spv::NoPrecision, spv::StorageClass::PushConstant, struct_type, "dsp_c");
+            _property_ids.emplace_back(var);
+        } else if (_push_constant_bias_words != 0u) {
             auto array_size_id = _builder.makeUintConstant(_push_constant_bias_words);
             auto bias_array_type = _builder.makeArrayType(uint_type, array_size_id, 1);
             add_u32_decoration(
@@ -1156,7 +1153,7 @@ void SpirvCodegenEntry::generate_binding(
                     _indirect_dispatch_buffer_id = var;
                 } else if (emission.role == PropertyRole::PRINT_COUNTER) {
                     _print_counter_id = var;
-                    if (!kernel.use_cooperative_operations()) {
+                    if (!plan.use_cooperative_operations) {
                         _builder.addDecoration(var, spv::Decoration::Coherent);
                     }
                 } else if (emission.role == PropertyRole::PRINT_BUFFER) {
@@ -1190,10 +1187,8 @@ void SpirvCodegenEntry::generate_binding(
                 // write fact. Aliasing is handled separately: every
                 // non-backend-owned buffer keeps `Aliased`, so the driver still
                 // assumes this declaration may share memory with another one.
-                if (elem_type != nullptr && !emission.xir_written &&
-                    !xir_may_alias_writable_user_resource) {
-                    // Typed read-only buffer: add NonWritable so the Vulkan driver
-                    // can optimize a genuinely immutable user-buffer access.
+                if (backend_owned_immutable || (!emission.xir_written && !xir_may_alias_writable_user_resource &&
+                                               (elem_type != nullptr || prop.type == ShaderVariableType::SPIRVAccelInstance))) {
                     _builder.addDecoration(var, spv::Decoration::NonWritable);
                 }
                 auto needs_coherent = std::ranges::any_of(
@@ -1210,7 +1205,7 @@ void SpirvCodegenEntry::generate_binding(
                     needs_coherent |=
                         _buffer_uses_word_storage(elem_type);
                 }
-                if (needs_coherent && !kernel.use_cooperative_operations()) {
+                if (needs_coherent && !plan.use_cooperative_operations) {
                     _builder.addDecoration(var, spv::Decoration::Coherent);
                 }
                 break;
@@ -1333,6 +1328,7 @@ void SpirvCodegenEntry::generate_binding(
                                    spv::Decoration::Binding,
                                    prop.register_index);
                 _builder.addDecoration(var, spv::Decoration::Aliased);
+                if (!writable && !xir_may_alias_writable_user_resource) { _builder.addDecoration(var, spv::Decoration::NonWritable); }
                 _buffer_heap_id = var;
                 break;
             }

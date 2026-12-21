@@ -1,5 +1,6 @@
 #include "EnhancedBarrierTrackerBackup.h"
 #include "CommandBuffer.h"
+#include <luisa/core/logging.h>
 namespace lc::dx {
 D3D12_RESOURCE_STATES EnhancedBarrierTrackerBackup::ToStates(
     D3D12_BARRIER_SYNC sync,
@@ -21,10 +22,12 @@ D3D12_RESOURCE_STATES EnhancedBarrierTrackerBackup::ToStates(
                     D3D12_BARRIER_SYNC_ALL_SHADING)) {
             st |= D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
         } else {
-            if ((sync & D3D12_BARRIER_SYNC_PIXEL_SHADING) == 0) {
-                st |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            } else {
+            if (sync & D3D12_BARRIER_SYNC_PIXEL_SHADING) {
                 st |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            }
+            if (sync & (D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING) ||
+                st == D3D12_RESOURCE_STATE_COMMON) {
+                st |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             }
         }
         state |= st;
@@ -193,17 +196,26 @@ void EnhancedBarrierTrackerBackup::UpdateResourceState(Resource const *resPtr, R
         for (auto idx : vstd::range(vec.size())) {
             (void)idx;
             auto &i = vec[idx];
-            if (!i.level_require_update) continue;
+            if (!i.level_require_update) {
+                is_write |= (i.before_access & detail::write_access) != 0;
+                continue;
+            }
             i.level_require_update = false;
             D3D12_RESOURCE_BARRIER barrier{};
             auto before_state = i.first_time ? resPtr->GetInitState() : ToStates(i.before_sync, i.before_access, i.before_layout);
             auto after_state = ToStates(i.after_sync, i.after_access, i.after_layout);
+            // CopyTextureRegion on a copy queue promotes textures from COMMON.
+            // When changing direction, finish the previous access before the
+            // next promotion. Skipping this barrier can read back stale blocks.
+            if (listType == D3D12_COMMAND_LIST_TYPE_COPY && before_state != after_state) {
+                after_state = D3D12_RESOURCE_STATE_COMMON;
+            }
             bool emplace = true;
             if ((before_state & D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) != 0 || (after_state & D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) != 0 || (before_state == after_state && (before_state & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) != 0)) {
                 barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 barrier.UAV.pResource = resPtr->GetResource();
             } else if (before_state != after_state) {
-                barrier.Transition.Subresource = idx;
+                barrier.Transition.Subresource = i.plane_count > 1u ? D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES : idx;
                 barrier.Transition.pResource = resPtr->GetResource();
                 barrier.Transition.StateBefore = before_state;
                 barrier.Transition.StateAfter = after_state;
@@ -243,9 +255,10 @@ void EnhancedBarrierTrackerBackup::RestoreState(BarrierCallback *cmdBuffer) {
         ResourceStates &state = i.second;
         if (state.layer_states.index() == 0) {
             auto &bf = state.layer_states.get<0>();
-            if (bf.before_access == D3D12_BARRIER_ACCESS_COMMON || bf.first_time) continue;
+            if (bf.first_time) continue;
             auto before_state = ToStates(bf.before_sync, bf.before_access, D3D12_BARRIER_LAYOUT_UNDEFINED);
-            auto after_state = resPtr->GetInitState();
+            auto iter = restoreStates.find(i.first);
+            auto after_state = iter ? ToStates(iter.value().sync, iter.value().access, iter.value().layout) : resPtr->GetInitState();
             if (before_state == after_state) continue;
             if (before_state != after_state) {
                 if (0 != (after_state & D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) || 0 != (before_state & D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)) {
@@ -259,19 +272,19 @@ void EnhancedBarrierTrackerBackup::RestoreState(BarrierCallback *cmdBuffer) {
             barrier.Transition.Subresource = UINT32_MAX;
             barrier.Transition.StateBefore = before_state;
             barrier.Transition.StateAfter = after_state;
-            auto iter = restoreStates.find(i.first);
-            if (iter) {
-                auto &v = iter.value();
-                barrier.Transition.StateAfter = ToStates(v.sync, v.access, v.layout);
-            }
         } else {
+            // Implicit copy promotions decay at ExecuteCommandLists completion.
+            if (listType == D3D12_COMMAND_LIST_TYPE_COPY) { continue; }
             auto &vec = state.layer_states.get<1>();
             auto iter = restoreStates.find(i.first);
             for (auto idx : vstd::range(vec.size())) {
                 auto &i = vec[idx];
                 if (!i.level_inited || i.first_time) continue;
                 auto before_state = ToStates(i.before_sync, i.before_access, i.before_layout);
-                auto after_state = resPtr->GetInitState();
+                auto after_state = iter ? ToStates(iter.value().sync, iter.value().access, iter.value().layout) : resPtr->GetInitState();
+                LUISA_ASSERT(listType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                                 !(after_state & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ)),
+                             "A non-graphics queue cannot restore a depth attachment state.");
                 if (before_state == after_state) continue;
                 D3D12_RESOURCE_BARRIER &barrier = barriers.emplace_back();
                 barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -280,10 +293,7 @@ void EnhancedBarrierTrackerBackup::RestoreState(BarrierCallback *cmdBuffer) {
                 barrier.Transition.Subresource = idx;
                 barrier.Transition.StateBefore = before_state;
                 barrier.Transition.StateAfter = after_state;
-                if (iter) {
-                    auto &v = iter.value();
-                    barrier.Transition.StateAfter = ToStates(v.sync, v.access, v.layout);
-                }
+                if (i.plane_count > 1u) { barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; }
             }
         }
     }

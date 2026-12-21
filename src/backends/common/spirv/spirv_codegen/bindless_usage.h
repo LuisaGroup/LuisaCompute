@@ -14,12 +14,14 @@ struct SpirvBindlessResourceUsage {
     // metadata plus the global heap, and every size/address query consumes
     // metadata.
     bool buffer_heap{false};
+    bool buffer_write{false};
     bool buffer_metadata{false};
     bool texture_2d{false};
     bool texture_3d{false};
 
     constexpr void merge(SpirvBindlessResourceUsage other) noexcept {
         buffer_heap |= other.buffer_heap;
+        buffer_write |= other.buffer_write;
         buffer_metadata |= other.buffer_metadata;
         texture_2d |= other.texture_2d;
         texture_3d |= other.texture_3d;

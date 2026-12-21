@@ -3561,6 +3561,18 @@ private:
             }
             for (size_t q = 1u; q < nq; ++q) {
                 if (tail_queue_used[q] == 0u) { continue; }
+                // Tail unroll dispatches _resume_kernels[cont] directly without
+                // running extension handlers. Exclude extension queues with a
+                // before-resume chain/handler so any active frame in such a
+                // queue exits tail unroll via all_active_queues_in_tail and lets
+                // the normal scheduler invoke the extension handler.
+                if (q >= nc) {
+                    const auto &ext_stage = _extension_stages[q - nc];
+                    if (!ext_stage.before_resume_chain.empty() || ext_stage.handler != nullptr) {
+                        tail_queue_used[q] = 0u;
+                        continue;
+                    }
+                }
                 const size_t cont = _queue_continuation[q];
                 if (cont == 0u || cont >= nc || !_resume_kernels[cont]) {
                     tail_unroll_graph_eligible = false;

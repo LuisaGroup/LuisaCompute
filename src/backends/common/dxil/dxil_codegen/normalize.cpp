@@ -1,4 +1,6 @@
 #include "normalize.h"
+#include "../../xir/read_only_projection.h"
+#include "../../xir/raster_stage.h"
 
 #include <utility>
 
@@ -352,11 +354,9 @@ normalize_function_definition(const xir::Function *function) noexcept {
     return found;
 }
 
-// True when any reachable instruction of `definition` is a `PRINT` or an `ASSERT`.
-// Both report through the printer ABIs *and* change control flow (an assertion aborts
-// the invocation), so a callable that contains one is always specialized into its
-// call site (M4a).
-[[nodiscard]] bool contains_print_or_assert(const xir::FunctionDefinition *definition) noexcept {
+// These effects belong to the entry's reporting, termination or output ABI.
+// Ordinary arithmetic and quad derivatives can stay inside an outlined call.
+[[nodiscard]] bool contains_entry_effect(const xir::FunctionDefinition *definition) noexcept {
     if (definition == nullptr) { return false; }
     auto found = false;
     definition->traverse_basic_blocks(
@@ -366,7 +366,10 @@ normalize_function_definition(const xir::Function *function) noexcept {
             for (auto *instruction : block->instructions()) {
                 auto tag = instruction->derived_instruction_tag();
                 if (tag == xir::DerivedInstructionTag::PRINT ||
-                    tag == xir::DerivedInstructionTag::ASSERT) {
+                    tag == xir::DerivedInstructionTag::ASSERT ||
+                    tag == xir::DerivedInstructionTag::RASTER_DISCARD ||
+                    (tag == xir::DerivedInstructionTag::THREAD_GROUP &&
+                     raster::depth_mode(static_cast<const xir::ThreadGroupInst *>(instruction)->op()) != raster::Depth::none)) {
                     found = true;
                     return;
                 }
@@ -535,10 +538,9 @@ normalize_function_definition(const xir::Function *function) noexcept {
                  "assertion and every debug out-of-range check must run in the kernel "
                  "entry point and abort the whole invocation";
     }
-    if (!must_inline && contains_print_or_assert(definition)) {
+    if (!must_inline && contains_entry_effect(definition)) {
         must_inline = true;
-        reason = "the callable contains a PRINT or ASSERT instruction, whose reporting "
-                 "and abort contract belongs to the kernel entry point";
+        reason = "the callable reports, terminates the invocation or writes an entry output";
     }
     if (!must_inline && contains_ray_query_object_op(definition)) {
         must_inline = true;
@@ -555,12 +557,14 @@ normalize_function_definition(const xir::Function *function) noexcept {
 [[nodiscard]] bool collect_required_inline_sites(DxilNormalizeResult &result,
                                                  xir::Module *module,
                                                  luisa::vector<xir::CallInst *> &sites,
-                                                 bool force_inline_for_debug) noexcept {
+                                                 bool force_inline_for_debug,
+                                                 const xir::CallableFunction *discard_helper) noexcept {
     luisa::unordered_set<const xir::Function *> visited;
     luisa::vector<const xir::FunctionDefinition *> definitions;
     for (auto *function : module->function_list()) {
-        if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL) {
-            collect_reachable_functions(static_cast<const xir::KernelFunction *>(function),
+        if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+            function->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE) {
+            collect_reachable_functions(function->definition(),
                                         visited, definitions);
             break;
         }
@@ -585,7 +589,9 @@ normalize_function_definition(const xir::Function *function) noexcept {
                                                      reason));
                         continue;
                     }
-                    if (must_inline) {
+                    // Keep the generated void discard helper separate. Inlining
+                    // its terminator would drop the edge to the quad merge.
+                    if (must_inline && call->callee() != discard_helper) {
                         sites.emplace_back(call);
                     }
                 }
@@ -603,10 +609,11 @@ normalize_function_definition(const xir::Function *function) noexcept {
         luisa::vector<const xir::CallableFunction *> callees;
         size_t next{0u};
     };
-    const xir::KernelFunction *kernel = nullptr;
+    const xir::FunctionDefinition *kernel = nullptr;
     for (auto *function : module->function_list()) {
-        if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL) {
-            kernel = static_cast<const xir::KernelFunction *>(function);
+        if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+            function->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE) {
+            kernel = function->definition();
             break;
         }
     }
@@ -671,8 +678,9 @@ normalize_function_definition(const xir::Function *function) noexcept {
     luisa::unordered_set<const xir::Function *> visited;
     luisa::vector<const xir::FunctionDefinition *> definitions;
     for (auto *function : module->function_list()) {
-        if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL) {
-            collect_reachable_functions(static_cast<const xir::KernelFunction *>(function),
+        if (function->derived_function_tag() == xir::DerivedFunctionTag::KERNEL ||
+            function->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE) {
+            collect_reachable_functions(function->definition(),
                                         visited, definitions);
             break;
         }
@@ -707,7 +715,8 @@ normalize_function_definition(const xir::Function *function) noexcept {
                                          xir::Module *module,
                                          bool optimize,
                                          const xir::OptimizationPipelineOptions &pipeline_options,
-                                         lc::cost::TargetArchProfile cost_profile) noexcept {
+                                         lc::cost::TargetArchProfile cost_profile,
+                                         const xir::CallableFunction *discard_helper) noexcept {
     // 1. Autodiff needs one whole-program body and inlining cannot remove a
     //    cycle, so recursion is rejected before the first mutation.
     if (!reject_recursive_calls(result, module)) { return false; }
@@ -730,10 +739,29 @@ normalize_function_definition(const xir::Function *function) noexcept {
     // 3. Inline every callable into the kernel. A call that survives hides its
     //    differentiated code from the scope, which is a silently wrong gradient
     //    rather than a smaller shader, so every skipped-call counter is fatal.
-    auto inline_info = xir::inline_all_pass_run_on_module(
-        module, xir::InlineOptions{.allow_autodiff_scope_in_caller = true,
-                                   .consume_call_site_diagnostic_metadata = true,
-                                   .override_noinline = true});
+    auto options = xir::InlineOptions{.allow_autodiff_scope_in_caller = true,
+                                      .consume_call_site_diagnostic_metadata = true,
+                                      .override_noinline = true};
+    auto inline_info = [&] {
+        if (!discard_helper) { return xir::inline_all_pass_run_on_module(module, options); }
+        // A generated discard has no differentiated body. Its call boundary
+        // lets the demoted lane rejoin the quad at the source merge.
+        for (;;) {
+            luisa::vector<xir::CallInst *> sites;
+            for (auto f : module->function_list()) {
+                if (!f->definition()) { continue; }
+                f->definition()->traverse_instructions([&](xir::Instruction *inst) {
+                    if (inst->isa<xir::CallInst>()) {
+                        auto call = static_cast<xir::CallInst *>(inst);
+                        if (call->callee() != discard_helper) { sites.emplace_back(call); }
+                    }
+                });
+            }
+            if (sites.empty()) { return xir::InlineInfo{}; }
+            auto info = xir::inline_call_sites_pass_run_on_module(module, luisa::span{sites}, options);
+            if (!info.inlined_call_count) { return info; }
+        }
+    }();
     auto skipped_call_count =
         inline_info.rejected_malformed_call_count +
         inline_info.skipped_recursive_callable_count +
@@ -886,7 +914,8 @@ normalize_function_definition(const xir::Function *function) noexcept {
 
 DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
                                              const luisa::compute::ShaderOption &option,
-                                             const DxilTarget &target) noexcept {
+                                             const DxilTarget &target,
+                                             luisa::optional<xir::RasterStage> stage) noexcept {
     DxilNormalizeResult result;
     if (!kernel) {
         normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
@@ -910,7 +939,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
                     !is_xir_optimization_disabled();
     xir::OptimizationPipelineOptions pipeline_options{
         .enable_fast_math = option.enable_fast_math};
-    pipeline_options.enable_wave_atomic_optimizer = target.enable_wave_ops;
+    pipeline_options.enable_wave_atomic_optimizer = !stage.has_value() && target.enable_wave_ops;
     pipeline_options.wave_atomic_options.enable_fast_math =
         option.enable_fast_math;
     pipeline_options.wave_atomic_options.allow_float_atomic_add =
@@ -923,7 +952,8 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
 
     // -----------------------------------------------------------------------
     // 1. AST -> XIR
-    xir::AST2XIRConfig config;
+    // -----------------------------------------------------------------------
+    xir::AST2XIRConfig config{.raster_stage = stage};
     auto module = xir::ast_to_xir_translate(kernel, config);
     if (!module) {
         normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
@@ -945,6 +975,30 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     // 2. Reject constructs that must be lowered by a later milestone
     // -----------------------------------------------------------------------
     if (!reject_unlowered_constructs(result, module.get())) { return result; }
+    auto quads = stage == xir::RasterStage::FRAGMENT ?
+                     raster::prepare_fragment_quads(*module) :
+                     raster::FragmentQuads{};
+    if (quads.invalid_discard) {
+        normalize_add_diagnostic(result, DxilDiagnosticSeverity::Error, "normalize",
+                                 "Fragment discard has no continuation in a non-void callable requiring quad operations.");
+        return result;
+    }
+    auto discard_helper = quads.discard;
+    if (quads.protect) {
+        pipeline_options.preserve_convergence = true;
+        pipeline_options.enable_speculative_execution = false;
+        pipeline_options.enable_if_conversion = false;
+        pipeline_options.enable_jump_threading = false;
+        pipeline_options.enable_loop_unswitch = false;
+        pipeline_options.enable_loop_sink = false;
+        pipeline_options.enable_loop_predication = false;
+        pipeline_options.enable_gvn_hoist = false;
+    }
+    if (stage) {
+        for (auto f : module->function_list()) {
+            if (f->isa<xir::RasterStageFunction>()) { lc::xir_codegen::promote_read_only_arguments(*f->definition()); }
+        }
+    }
 
     // -----------------------------------------------------------------------
     // 2b. Ray-query loop lowering (M4c)
@@ -993,7 +1047,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     // argument promotion, destructuring, callable legalization, mem2reg)
     // continues unchanged.
     if (module_has_autodiff_construct(module.get())) {
-        if (!lower_autodiff_in_xir(result, module.get(), optimize, pipeline_options, cost_profile)) {
+        if (!lower_autodiff_in_xir(result, module.get(), optimize, pipeline_options, cost_profile, discard_helper)) {
             return result;
         }
     }
@@ -1038,7 +1092,7 @@ DxilNormalizeResult normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
     for (auto round = size_t{0u}; round < k_max_legalization_rounds; ++round) {
         luisa::vector<xir::CallInst *> required_sites;
         if (!collect_required_inline_sites(result, module.get(), required_sites,
-                                           option.enable_debug_info)) {
+                                           option.enable_debug_info, discard_helper)) {
             return result;
         }
         if (required_sites.empty()) {

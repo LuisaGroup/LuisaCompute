@@ -710,6 +710,7 @@ private:
     [[nodiscard]] Value emit_exp_family() noexcept;
     [[nodiscard]] Value emit_log_family() noexcept;
     [[nodiscard]] Value emit_trig() noexcept;
+    [[nodiscard]] Value emit_cyclic_trig() noexcept;
     [[nodiscard]] Value emit_hyperbolic() noexcept;
     [[nodiscard]] Value emit_inverse_hyperbolic() noexcept;
     [[nodiscard]] Value emit_atan2() noexcept;
@@ -1296,6 +1297,47 @@ Value MathEmitter::emit_trig() noexcept {
     });
 }
 
+// --- SIN_2PI / COS_2PI / SINCOS_2PI ---------------------------------------
+Value MathEmitter::emit_cyclic_trig() noexcept {
+    // Cyclic trig: `sin`/`cos` of an angle measured in turns. DXIL exposes no
+    // 2pi unary form, so the portable lowering scales the turn count by an
+    // exactly typed binary32 2*pi and evaluates the ordinary `Sin`/`Cos` on
+    // it. The scale is emitted through `strict()` so a strict compile pins it
+    // with `precise` metadata and the optimizer cannot contract `x * 2*pi`
+    // into a later FMA, which would change the rounding the source asked for.
+    auto shape = make_math_float_shape(_context.builder(), _element);
+    if (!shape.valid() || !shape.has_native_float_op()) {
+        return reject("DXIL `Sin`/`Cos` are half/float only; narrow the value "
+                      "to binary32 first");
+    }
+    auto e = helper();
+    auto bits = shape.bits;
+    auto overload = shape.value_type;
+    if (_op == xir::ArithmeticOp::SINCOS_2PI) {
+        // The scalar (float) -> float2 form: one angle, two results, emitted in
+        // the declared {sin, cos} order. The operand is a scalar, so no lane
+        // mapping applies: the composite is assembled from the two scalars.
+        auto x = operand(0u);
+        if (!x) { return {}; }
+        auto angle = _context.strict(
+            e.bin(BinaryOp::FMul, x, e.fconst(bits, 6.28318530717958647692)));
+        auto sine = _context.strict(e.unary(OpCode::Sin, overload, angle));
+        auto cosine = _context.strict(e.unary(OpCode::Cos, overload, angle));
+        if (!angle || !sine || !cosine) {
+            return reject("failed to emit the fused sin/cos sequence");
+        }
+        std::array<Value, 2u> lanes{sine, cosine};
+        return _context.assemble_lanes(
+            _result_dxil_type,
+            math_span_of(lanes.data(), lanes.size()));
+    }
+    auto op = _op == xir::ArithmeticOp::COS_2PI ? OpCode::Cos : OpCode::Sin;
+    return map1(operand(0u), _result_type, [&](Value x) noexcept -> Value {
+        auto angle = _context.strict(
+            e.bin(BinaryOp::FMul, x, e.fconst(bits, 6.28318530717958647692)));
+        return _context.strict(e.unary(op, overload, angle));
+    });
+}
 // --- SINH / COSH / TANH ---------------------------------------------------
 Value MathEmitter::emit_hyperbolic() noexcept {
     auto shape = make_math_float_shape(_context.builder(), _element);
@@ -2124,6 +2166,9 @@ Value MathEmitter::emit() noexcept {
         case xir::ArithmeticOp::ASIN:
         case xir::ArithmeticOp::ACOS:
         case xir::ArithmeticOp::ATAN: return emit_trig();
+        case xir::ArithmeticOp::SIN_2PI:
+        case xir::ArithmeticOp::COS_2PI:
+        case xir::ArithmeticOp::SINCOS_2PI: return emit_cyclic_trig();
         case xir::ArithmeticOp::SINH:
         case xir::ArithmeticOp::COSH:
         case xir::ArithmeticOp::TANH: return emit_hyperbolic();
@@ -2227,6 +2272,10 @@ bool DxilCodegenContext::is_math_arithmetic_op(xir::ArithmeticOp op) noexcept {
         case xir::ArithmeticOp::DOT4X8:
         case xir::ArithmeticOp::DOT4X8_U:
         case xir::ArithmeticOp::DOT4X8_SU: return true;
+        // Cyclic trig: sin/cos of an angle measured in turns.
+        case xir::ArithmeticOp::SIN_2PI:
+        case xir::ArithmeticOp::COS_2PI:
+        case xir::ArithmeticOp::SINCOS_2PI: return true;
         default: return false;
     }
 }

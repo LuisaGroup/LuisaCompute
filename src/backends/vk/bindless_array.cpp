@@ -871,7 +871,9 @@ void BindlessArray::_emplace_tex(
                         VK_IMAGE_VIEW_TYPE_2D :
                         VK_IMAGE_VIEW_TYPE_3D,
         .format = Texture::to_vk_format(tex->format()),
-        .subresourceRange = VkImageSubresourceRange{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .baseMipLevel = 0, .levelCount = tex->mip(), .baseArrayLayer = 0, .layerCount = 1}};
+        .subresourceRange = VkImageSubresourceRange{
+            .aspectMask = tex->get_aspect() & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : tex->get_aspect(),
+            .baseMipLevel = 0, .levelCount = tex->mip(), .baseArrayLayer = 0, .layerCount = 1}};
     VK_CHECK_RESULT(vkCreateImageView(device()->logic_device(), &img_view_create_info, Device::alloc_callbacks(), &img_view));
 
     *image_info = VkDescriptorImageInfo{

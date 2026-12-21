@@ -6,6 +6,7 @@
 #ifdef LUISA_ENABLE_XIR
 
 #include <Shader/ShaderSerializer.h>
+#include <Shader/NativeRasterArtifact.h>
 #include <dxil_codegen/target.h>
 #include <luisa/ast/type.h>
 #include <luisa/core/logging.h>
@@ -585,6 +586,135 @@ bool ShaderSerializer::CheckNativeMD5(
         all_features,
         parsed,
         nullptr);
+}
+
+namespace {
+
+// The DXIL program header encodes ShaderKind in the high half of its
+// first word and the major/minor shader model in the low half.
+[[nodiscard]] bool raster_program(vstd::span<const std::byte> code, luisa::dxil::ShaderKind kind,
+                                  uint32_t model) noexcept {
+    luisa::string reason;
+    if (!validate_dxbc_container(code, reason)) { return false; }
+    auto count = read_u32_le(code.data() + 28u);
+    auto found = false;
+    for (auto i = 0u; i < count; ++i) {
+        auto part = code.data() + read_u32_le(code.data() + 32u + i * sizeof(uint32_t));
+        if (std::memcmp(part, "DXIL", 4u) != 0) { continue; }
+        auto size = read_u32_le(part + 4u);
+        if (found || size < 24u || std::memcmp(part + 16u, "DXIL", 4u) != 0) { return false; }
+        auto program = read_u32_le(part + 8u);
+        if ((program >> 16u) != static_cast<uint32_t>(kind) ||
+            (program & 0xffffu) < 0x65u || (program & 0xffffu) > model ||
+            read_u32_le(part + 12u) != size / sizeof(uint32_t)) { return false; }
+        found = true;
+    }
+    return found;
+}
+
+[[nodiscard]] bool valid_raster_bindings(const RasterArtifactDXIL &a,
+                                         luisa::span<const Type *const> types) noexcept {
+    using Kind = shader_abi::ShaderVariableType;
+    auto &h = a.header;
+    auto &p = a.properties;
+    if (p.size() < 2u || p[0].type != Kind::ConstantValue || p[0].space_index != 4u ||
+        p[0].register_index != 0u || p[1].type != Kind::SamplerHeap || p[1].array_size != 16u ||
+        p[1].space_index != 1u || p[1].register_index != 0u) { return false; }
+    auto uniform = h.validation != 0u;
+    auto words = 0u;
+    for (auto i = 0u; i < types.size(); ++i) {
+        auto type = types[i];
+        auto expected = SavedArgument{type};
+        auto &arg = a.arguments[i];
+        if (arg.tag != expected.tag || arg.struct_size != expected.struct_size ||
+            arg.is_raw_byte_buffer != expected.is_raw_byte_buffer ||
+            arg.has_texture_base_level != (type->is_texture() && h.validation != 0u) ||
+            luisa::to_underlying(arg.var_usage) > luisa::to_underlying(Usage::READ_WRITE)) { return false; }
+        if (type->is_resource() || type->is_custom()) {
+            ++words;
+        } else {
+            uniform = true;
+        }
+    }
+    if (h.validation && h.validation != words) { return false; }
+    auto prefix = 2u + static_cast<uint32_t>(uniform);
+    if (p.size() < prefix + h.bindless || (uniform && !detail::is_uniform_arg_buffer_prop(p[2]))) { return false; }
+    for (auto i = 0u; i < h.bindless; ++i) {
+        auto &heap = p[prefix + i];
+        if ((heap.type != Kind::SRVBufferHeap && heap.type != Kind::SRVTextureHeap) ||
+            heap.space_index != i + 1u || heap.register_index != 0u || heap.array_size != ~0u) { return false; }
+    }
+    auto start = prefix + h.bindless;
+    if (detail::map_kernel_arg_properties(p, start, a.arguments, !a.printers.empty()) != p.size()) { return false; }
+    auto srv = static_cast<uint32_t>(uniform);
+    auto uav = static_cast<uint32_t>(h.layout.color_count);
+    for (auto i = start; i < p.size(); ++i) {
+        auto &prop = p[i];
+        auto write = prop.type == Kind::RWStructuredBuffer || prop.type == Kind::UAVTextureHeap;
+        if (prop.space_index || prop.array_size != 1u || prop.register_index != (write ? uav++ : srv++)) { return false; }
+    }
+    return true;
+}
+
+}// namespace
+
+vstd::vector<std::byte> encode_raster_dxil(const RasterArtifactDXIL &a) noexcept {
+    auto h = a.header;
+    h.properties = static_cast<uint32_t>(a.properties.size());
+    h.arguments = static_cast<uint32_t>(a.arguments.size());
+    h.printers = static_cast<uint32_t>(a.printers.size());
+    h.root_bytes = a.root.size();
+    h.vertex_bytes = a.vertex.size();
+    h.fragment_bytes = a.fragment.size();
+    vstd::vector<std::byte> bytes;
+    bytes.reserve(sizeof(h) + luisa::size_bytes(a.properties) + luisa::size_bytes(a.arguments) +
+                  h.root_bytes + h.vertex_bytes + h.fragment_bytes);
+    luisa::enlarge_by(bytes, sizeof(h));
+    append_field_wise<shader_abi::Property>(bytes, a.properties, &write_property);
+    append_field_wise<SavedArgument>(bytes, a.arguments, &write_saved_argument);
+    vstd::push_back_all(bytes, a.root);
+    vstd::push_back_all(bytes, vstd::span<const std::byte>{a.vertex});
+    vstd::push_back_all(bytes, vstd::span<const std::byte>{a.fragment});
+    for (auto &printer : a.printers) { ser_printer_entry(printer, bytes); }
+    std::memcpy(bytes.data(), &h, sizeof(h));
+    auto digest = payload_checksum_of(vstd::span<const std::byte>{bytes}.subspan(sizeof(h.checksum)));
+    std::memcpy(bytes.data(), &digest, sizeof(digest));
+    return bytes;
+}
+
+bool decode_raster_dxil(vstd::span<const std::byte> bytes, luisa::span<const Type *const> types,
+                        size_t captures, luisa::optional<uint64_t> key, uint32_t model, uint64_t features,
+                        RasterArtifactDXIL &out) noexcept {
+    RasterArtifactDXIL a{};
+    auto &h = a.header;
+    if (bytes.size() < sizeof(h)) { return false; }
+    std::memcpy(&h, bytes.data(), sizeof(h));
+    if (h.magic != kRasterDxilMagic || h.abi != dxil::kDxilCodegenAbiVersion ||
+        h.revision != kRasterCodegenRevision || h.shader_model < 0x65u || h.shader_model > model || (h.features & ~features) ||
+        h.arguments != types.size() || h.captures != captures || h.captures > h.arguments ||
+        h.barycentrics > 1u || h.bindless > 3u || !h.root_bytes || !h.layout.valid() ||
+        (key && h.key != *key) || h.checksum != payload_checksum_of(bytes.subspan(sizeof(h.checksum))) ||
+        h.types != raster::type_hash(types)) { return false; }
+    ArtifactCursor cursor{bytes, sizeof(h)};
+    vstd::span<const std::byte> props, args, vs, ps;
+    if (!cursor.take(h.properties, sizeof(shader_abi::Property), "properties", props) ||
+        !cursor.take(h.arguments, sizeof(SavedArgument), "arguments", args) ||
+        !cursor.take_bytes(h.root_bytes, "root signature", a.root) ||
+        !cursor.take_bytes(h.vertex_bytes, "vertex DXIL", vs) ||
+        !cursor.take_bytes(h.fragment_bytes, "pixel DXIL", ps) ||
+        !raster_program(vs, luisa::dxil::ShaderKind::Vertex, h.shader_model) ||
+        !raster_program(ps, luisa::dxil::ShaderKind::Pixel, h.shader_model) ||
+        h.printers > cursor.remaining() / (2u * sizeof(size_t)) ||
+        !parse_printers(cursor, h.printers, a.printers) || cursor.remaining() != 0u) { return false; }
+    luisa::enlarge_by(a.properties, h.properties);
+    luisa::enlarge_by(a.arguments, h.arguments);
+    if (!props.empty()) { std::memcpy(a.properties.data(), props.data(), props.size()); }
+    if (!args.empty()) { std::memcpy(a.arguments.data(), args.data(), args.size()); }
+    if (!valid_raster_bindings(a, types)) { return false; }
+    a.vertex.assign(vs.begin(), vs.end());
+    a.fragment.assign(ps.begin(), ps.end());
+    out = std::move(a);
+    return true;
 }
 
 }// namespace lc::dx

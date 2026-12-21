@@ -1,6 +1,7 @@
 #pragma once
 
 #include <luisa/core/stl/string.h>
+#include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/stl/vector.h>
 
 namespace luisa::compute::xir {
@@ -47,5 +48,9 @@ struct SpirvReachableCallGraphValidationResult {
 [[nodiscard]] SpirvReachableCallGraphValidationResult
 validate_spirv_reachable_call_graph(
     const luisa::compute::xir::Module *module) noexcept;
+
+void analyze_spirv_dispatch_metadata(
+    const luisa::vector<const luisa::compute::xir::Function *> &functions_post_order, bool raster,
+    luisa::unordered_set<const luisa::compute::xir::Function *> &required) noexcept;
 
 }// namespace lc::spirv

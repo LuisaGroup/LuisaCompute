@@ -130,7 +130,7 @@ public:
 
 [[nodiscard]] std::vector<uint32_t> assemble_shader_module(
     lc::vk::detail::ShaderArtifactSpirvStage stage,
-    luisa::string_view extra_capabilities = {}) {
+    luisa::string_view extra_capabilities = {}, luisa::string_view globals = {}) {
 #if defined(LUISA_XIR_TO_SPIRV) || defined(LUISA_AST_LLVM_TO_SPIRV)
     auto execution_model = luisa::string_view{};
     auto execution_modes = std::string{};
@@ -153,6 +153,7 @@ public:
     assembly.append(execution_model);
     assembly.append(" %main \"main\"\n");
     assembly.append(execution_modes);
+    assembly.append(globals);
     assembly.append(
         "%void = OpTypeVoid\n"
         "%fn = OpTypeFunction %void\n"
@@ -168,6 +169,7 @@ public:
 #else
     static_cast<void>(stage);
     static_cast<void>(extra_capabilities);
+    static_cast<void>(globals);
     return {};
 #endif
 }
@@ -1195,6 +1197,67 @@ int main(int argc, char *argv[]) {
         expect(!static_cast<bool>(oversized));
     };
 
+#ifdef LUISA_XIR_TO_SPIRV
+    "vk_xir_raster_codec_checks_rehashed_stage_and_layout"_test = [] {
+        using namespace lc::vk::detail;
+        auto vertex = assemble_shader_module(ShaderArtifactSpirvStage::VERTEX);
+        auto fragment = assemble_shader_module(ShaderArtifactSpirvStage::FRAGMENT);
+        std::array properties{sampler_property()};
+        auto key = test_md5("xir-raster");
+        auto types = test_md5("xir-types");
+        lc::vk::RasterStageABI abi{};
+        abi.layout.color_count = 1u;
+        auto &mesh = abi.layout.mesh;
+        mesh.stream_count = mesh.attribute_count = 1u;
+        mesh.attributes[0] = {compute::VertexAttributeType::Position, static_cast<uint8_t>(compute::PixelFormat::RGBA32F), 0u, 0u};
+        mesh.strides[0] = 16u;
+        auto bytes = encode_raster_shader_artifact(
+            {.properties = properties, .shader_md5 = key, .type_md5 = types, .vertex_spirv = vertex, .pixel_spirv = fragment, .codegen_dialect = ShaderCodegenDialect::XIR_SPIRV, .raster_abi = abi});
+        auto decode = [&](const auto &data) {
+            MemoryBinaryStream stream{data};
+            return decode_raster_shader_artifact(stream, key, types, ShaderCodegenDialect::XIR_SPIRV);
+        };
+        auto result = decode(bytes);
+        expect(static_cast<bool>(result)) << shader_artifact_codec_error_name(result.error);
+        if (!result) { return; }
+        expect(result.artifact.raster_abi.layout.mesh == mesh);
+        expect(result.artifact.vertex_spirv == luisa::vector<uint32_t>{vertex.begin(), vertex.end()});
+        expect(result.artifact.pixel_spirv == luisa::vector<uint32_t>{fragment.begin(), fragment.end()});
+        // The extension ends with the semantic header digest and its own
+        // digest. Recompute both so rejection must come from inner validation.
+        auto payload = bytes.size() - sizeof(properties) - (vertex.size() + fragment.size()) * sizeof(uint32_t);
+        auto digest = payload - sizeof(vstd::MD5);
+        auto rehash = [&](auto &blob) {
+            auto checksum = byte_md5(luisa::span<const std::byte>{blob}.subspan(sizeof(RasterSerHeader), digest - sizeof(RasterSerHeader)));
+            std::memcpy(blob.data() + digest, &checksum, sizeof(checksum));
+        };
+        auto bad = bytes;
+        auto previous = lc::vk::kRasterCodegenRevision - 1u;
+        std::memcpy(bad.data() + sizeof(RasterSerHeader) + sizeof(abi), &previous, sizeof(previous));
+        rehash(bad);
+        expect(decode(bad).error == ShaderArtifactCodecError::INVALID_HEADER);
+        bad = bytes;
+        abi.captures = 1u;
+        std::memcpy(bad.data() + sizeof(RasterSerHeader), &abi, sizeof(abi));
+        rehash(bad);
+        expect(decode(bad).error == ShaderArtifactCodecError::INVALID_HEADER);
+        bad = bytes;
+        RasterSerHeader header{};
+        std::memcpy(&header, bad.data(), sizeof(header));
+        auto start = payload + sizeof(properties);
+        std::memcpy(bad.data() + start, fragment.data(), header.pixel_spv_byte_size);
+        std::memcpy(bad.data() + start + header.pixel_spv_byte_size, vertex.data(), header.vert_spv_byte_size);
+        std::swap(header.vert_spv_byte_size, header.pixel_spv_byte_size);
+        std::swap(header.vert_spv_md5, header.pixel_spv_md5);
+        header.semantic_header_md5 = raster_semantic_header_md5(header);
+        std::memcpy(bad.data(), &header, sizeof(header));
+        std::memcpy(bad.data() + digest - sizeof(vstd::MD5), &header.semantic_header_md5, sizeof(vstd::MD5));
+        rehash(bad);
+        auto swapped = decode(bad);
+        expect(swapped.error == ShaderArtifactCodecError::INVALID_SPIRV) << shader_artifact_codec_error_name(swapped.error);
+    };
+#endif
+
     "vk_raster_shader_artifact_codec_round_trips_through_binary_io"_test = [] {
         using namespace lc::vk::detail;
         auto vertex = assemble_shader_module(
@@ -1409,6 +1472,77 @@ int main(int argc, char *argv[]) {
             << "Vulkan validation alone does not prove that an artifact's "
                "entry point matches its pipeline stage";
         expect(eq(validation.failed_module_index, 0u));
+    };
+
+    "vk_native_raster_artifact_reconciles_graphics_capabilities"_test = [] {
+        using namespace lc::vk::detail;
+        using namespace lc::spirv::raster_feature;
+        using Stage = ShaderArtifactSpirvStage;
+        auto vertex = assemble_shader_module(Stage::VERTEX, "OpCapability SampleRateShading\n");
+        auto fragment = assemble_shader_module(
+            Stage::FRAGMENT, "OpCapability Geometry\n"
+                             "OpCapability FragmentBarycentricKHR\n"
+                             "OpCapability DemoteToHelperInvocationEXT\n"
+                             "OpExtension \"SPV_EXT_demote_to_helper_invocation\"\n"
+                             "OpExtension \"SPV_KHR_fragment_shader_barycentric\"\n");
+        std::array modules{luisa::span<const uint32_t>{vertex}, luisa::span<const uint32_t>{fragment}};
+        constexpr std::array stages{Stage::VERTEX, Stage::FRAGMENT};
+        auto check = [&](uint32_t features) {
+            return validate_spirv_artifact_modules(ShaderCodegenDialect::XIR_SPIRV, 0u, modules, stages, features);
+        };
+        auto exact = check(kCapabilityMask);
+        expect(static_cast<bool>(exact)) << exact.diagnostics;
+        expect(eq(exact.reconciled_raster_features, kCapabilityMask));
+        for (auto bit : {kFragmentShaderBarycentric, kGeometryShader, kSampleRateShading,
+                         kShaderDemoteToHelperInvocation}) {
+            auto omitted = check(kCapabilityMask & ~bit);
+            expect(omitted.error == ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH);
+            expect(eq(omitted.reconciled_raster_features, kCapabilityMask));
+        }
+        auto ordinary = assemble_shader_module(Stage::FRAGMENT);
+        modules[1] = ordinary;
+        auto stale = check(kCapabilityMask);
+        expect(stale.error == ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH);
+        expect(eq(stale.reconciled_raster_features, kSampleRateShading));
+        // No OpImageWrite remains, but the storage image still needs the
+        // pipeline store feature unless the variable itself is NonWritable.
+        constexpr auto image =
+            "OpDecorate %uav DescriptorSet 0\n"
+            "OpDecorate %uav Binding 0\n"
+            "%f = OpTypeFloat 32\n"
+            "%img = OpTypeImage %f 2D 0 0 0 2 Rgba32f\n"
+            "%ptr = OpTypePointer UniformConstant %img\n"
+            "%uav = OpVariable %ptr UniformConstant\n";
+        auto vs = assemble_shader_module(Stage::VERTEX, {}, image);
+        auto ps = assemble_shader_module(Stage::FRAGMENT, {}, image);
+        modules = {luisa::span<const uint32_t>{vs}, luisa::span<const uint32_t>{ps}};
+        constexpr auto stores = kVertexPipelineStoresAndAtomics | kFragmentStoresAndAtomics;
+        auto missing = check(0u);
+        expect(missing.error == ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH) << missing.diagnostics;
+        expect(eq(missing.reconciled_raster_features, stores));
+        expect(static_cast<bool>(check(stores)));
+        auto readonly = assemble_shader_module(Stage::FRAGMENT, {}, std::string{"OpDecorate %uav NonWritable\n"} + image);
+        modules[1] = readonly;
+        expect(static_cast<bool>(check(kVertexPipelineStoresAndAtomics)));
+        constexpr auto block =
+            "OpDecorate %buf DescriptorSet 0\n"
+            "OpDecorate %buf Binding 0\n"
+            "OpDecorate %block Block\n"
+            "OpMemberDecorate %block 0 Offset 0\n"
+            "OpMemberDecorate %block 1 Offset 4\n"
+            "OpMemberDecorate %block 0 NonWritable\n"
+            "%f = OpTypeFloat 32\n"
+            "%block = OpTypeStruct %f %f\n"
+            "%ptr = OpTypePointer StorageBuffer %block\n"
+            "%buf = OpVariable %ptr StorageBuffer\n";
+        auto partial = assemble_shader_module(Stage::FRAGMENT, {}, block);
+        modules[1] = partial;
+        expect(static_cast<bool>(check(stores)));
+        auto immutable = assemble_shader_module(Stage::FRAGMENT, {}, std::string{"OpMemberDecorate %block 1 NonWritable\n"} + block);
+        modules[1] = immutable;
+        expect(static_cast<bool>(check(kVertexPipelineStoresAndAtomics)));
+        auto unknown = check(1u << 31u);
+        expect(unknown.error == ShaderArtifactCodecError::INVALID_HEADER);
     };
 
     "vk_native_shader_artifact_codec_reconciles_exact_and_union_masks"_test = [] {

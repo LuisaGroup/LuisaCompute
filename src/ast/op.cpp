@@ -707,25 +707,25 @@ LUISA_AST_API void check_builtin_call_valid(CallOp op, const Type *return_type, 
             }
             break;
         }
-        case CallOp::CUDA_SIN_2PI:
-        case CallOp::CUDA_COS_2PI: {
-            // CUDA-only cyclic trig: sin/cos(2*pi*x) on float32 scalar/vector.
+        case CallOp::SIN_2PI:
+        case CallOp::COS_2PI: {
+            // Cyclic trig: sin/cos(2*pi*x) on float32 scalar/vector.
             auto *arg_type = args.size() == 1u ? args[0]->type() : nullptr;
             if (!(arg_type != nullptr &&
                   (arg_type->is_float32() || arg_type->is_float32_vector()) &&
                   return_type == arg_type)) [[unlikely]] {
                 LUISA_ERROR(
-                    "CUDA_SIN_2PI/CUDA_COS_2PI expect one float32 scalar or float2/3/4 "
+                    "SIN_2PI/COS_2PI expect one float32 scalar or float2/3/4 "
                     "argument and return the same type.");
             }
             break;
         }
-        case CallOp::CUDA_SINCOS_2PI: {
-            // CUDA-only cyclic trig: returns {sin(2*pi*x), cos(2*pi*x)}.
+        case CallOp::SINCOS_2PI: {
+            // Cyclic trig: returns {sin(2*pi*x), cos(2*pi*x)}.
             if (!(return_type == Type::of<float2>() &&
                   args.size() == 1u &&
                   args[0]->type() == Type::of<float>())) [[unlikely]] {
-                LUISA_ERROR("CUDA_SINCOS_2PI expects (float x) and returns float2.");
+                LUISA_ERROR("SINCOS_2PI expects (float x) and returns float2.");
             }
             break;
         }

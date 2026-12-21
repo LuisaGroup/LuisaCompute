@@ -280,7 +280,7 @@ template<typename IndexAt>
         case ArithmeticOp::MATRIX_DETERMINANT:
         case ArithmeticOp::MATRIX_TRANSPOSE:
         case ArithmeticOp::MATRIX_INVERSE: return count == 1u;
-        // CUDA-only cyclic trig (CUDA 13.5+ device intrinsics).
+        // Cyclic trig (sin/cos of an angle measured in turns).
         case ArithmeticOp::SIN_2PI:
         case ArithmeticOp::COS_2PI:
         case ArithmeticOp::SINCOS_2PI: return count == 1u;
@@ -1077,11 +1077,11 @@ template<typename OperandSpan>
                    operands[2]->type() == Type::of<uint>();
         case ArithmeticOp::SIN_2PI:
         case ArithmeticOp::COS_2PI:
-            // CUDA-only cyclic trig: (floatN) -> floatN, float32 only.
+            // Cyclic trig: (floatN) -> floatN, float32 only.
             return operands[0]->type() == result &&
                    (result->is_float32() || result->is_float32_vector());
         case ArithmeticOp::SINCOS_2PI:
-            // CUDA-only cyclic trig: (float) -> float2.
+            // Cyclic trig: (float) -> float2.
             return result == Type::of<float2>() &&
                    operands[0]->type() == Type::of<float>();
         case ArithmeticOp::LENGTH:
@@ -2078,7 +2078,10 @@ public:
                                     }
                                 } else if (!block_dominates(definition_block, block)) {
                                     _error(function, block, instruction,
-                                           "Instruction operand does not dominate its use.");
+                                           luisa::format("Instruction operand does not dominate its use: '{}' used by '{}' in '{}'.",
+                                                         to_string(definition_instruction->derived_instruction_tag()),
+                                                         to_string(instruction->derived_instruction_tag()),
+                                                         function->name().value_or("<anonymous>")));
                                 }
                                 break;
                             }
@@ -2190,11 +2193,16 @@ public:
                     }
                 } else if (tag == DerivedInstructionTag::GEP) {
                     auto *gep = static_cast<const GEPInst *>(instruction);
+                    auto *indexed_type = gep_indexed_type(gep);
                     if (!typed_value_operand_valid(gep->base()) ||
                         !gep->base()->is_lvalue() ||
                         gep->type() == nullptr || gep->index_count() == 0u ||
-                        gep_indexed_type(gep) != gep->type()) {
-                        _error(function, block, instruction, "GEP is invalid.");
+                        indexed_type != gep->type()) {
+                        _error(function, block, instruction, luisa::format(
+                            "GEP is invalid: base '{}', indexed type '{}', result '{}'.",
+                            gep->base() && gep->base()->type() ? gep->base()->type()->description() : "<untyped>",
+                            indexed_type ? indexed_type->description() : "<invalid>",
+                            gep->type() ? gep->type()->description() : "<untyped>"));
                     }
                 } else if (tag == DerivedInstructionTag::CAST) {
                     auto *cast = static_cast<const CastInst *>(instruction);
@@ -2226,11 +2234,17 @@ public:
                     } else {
                         size_t index = 0u;
                         for (auto *argument : callee->arguments()) {
-                            auto *value = call->argument(index++);
+                            auto *value = call->argument(index);
                             if (!argument_matches(argument, value)) {
-                                _error(function, block, instruction,
-                                       "Call argument type or value category is invalid.");
+                                _error(function, block, instruction, luisa::format(
+                                    "Call to '{}' argument {} has invalid type or value category: expected {}'{}', got {}'{}'.",
+                                    callee->name().value_or("<anonymous>"), index,
+                                    argument->is_reference() ? "reference to " : "",
+                                    argument->type()->description(),
+                                    value && value->is_lvalue() ? "reference to " : "",
+                                    value && value->type() ? value->type()->description() : "<untyped>"));
                             }
+                            ++index;
                         }
                     }
                 } else if (tag == DerivedInstructionTag::RETURN) {

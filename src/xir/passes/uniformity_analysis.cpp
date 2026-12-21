@@ -44,15 +44,54 @@ namespace luisa::compute::xir {
 
 namespace uniformity_analysis_detail {
 
+[[nodiscard]] static bool is_fragment(const Function *function) noexcept {
+    return function->isa<RasterStageFunction>() &&
+           static_cast<const RasterStageFunction *>(function)->stage() == RasterStage::FRAGMENT;
+}
+
+[[nodiscard]] static bool uniform_root(const Argument *arg) noexcept {
+    if (!arg || !(arg->is_resource() || arg->is_value())) { return false; }
+    auto f = arg->parent_function();
+    return f && (f->isa<KernelFunction>() || (f->isa<RasterStageFunction>() && f->arguments().front() != arg));
+}
+
+// KERNEL_ID denotes PrimitiveID in a fragment shader. Follow callers for
+// isolated callable analysis, including shared helpers and recursive cycles.
+[[nodiscard]] static bool called_from_fragment(const Function *function) noexcept {
+    if (!function->isa<CallableFunction>()) { return is_fragment(function); }
+    detail::DensePointerSet<const Function *> seen;
+    luisa::vector<const Function *> pending{function};
+    while (!pending.empty()) {
+        auto *callee = pending.back();
+        pending.pop_back();
+        if (!seen.emplace(callee).second) { continue; }
+        for (auto *use : const_cast<Function *>(callee)->use_list()) {
+            auto *user = use->user();
+            auto *call = user && user->isa<CallInst>() ? static_cast<CallInst *>(user) : nullptr;
+            auto *caller = call ? call->parent_function() : nullptr;
+            if (!caller || call->callee() != callee || use != call->operand_use(CallInst::operand_index_callee)) {
+                if (!function->parent_module()) { return true; }
+                for (auto *root : function->parent_module()->function_list()) {
+                    if (is_fragment(root)) { return true; }
+                }
+                continue;
+            }
+            if (is_fragment(caller)) { return true; }
+            if (caller->isa<CallableFunction>()) { pending.emplace_back(caller); }
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] static bool is_uniform_special_register(
-    DerivedSpecialRegisterTag tag) noexcept {
+    DerivedSpecialRegisterTag tag, bool kernel_id_uniform) noexcept {
     using T = DerivedSpecialRegisterTag;
     switch (tag) {
         case T::BLOCK_ID:
         case T::BLOCK_SIZE:
         case T::DISPATCH_SIZE:
-        case T::KERNEL_ID:
         case T::WARP_SIZE: return true;
+        case T::KERNEL_ID: return kernel_id_uniform;
         default: return false;
     }
 }
@@ -726,6 +765,7 @@ private:
     UniformityScope _scope{UniformityScope::WORKGROUP};
     bool _plain_cfg{false};
     bool _module_mode{false};
+    bool _kernel_id_uniform;
 
     const luisa::vector<const BasicBlock *> &_blocks;
     const detail::DensePointerSet<const BasicBlock *> &_block_set;
@@ -749,10 +789,10 @@ public:
                      UniformityScope scope,
                      const detail::DensePointerMap<const Argument *, bool> *argument_seeds,
                      const detail::DensePointerMap<const Function *, bool> *callee_return_uniform,
-                     bool module_mode) noexcept
+                     bool module_mode, bool kernel_id_uniform) noexcept
         : _cache{cache}, _function{cache._function},
           _definition{cache._definition}, _scope{scope},
-          _plain_cfg{cache._plain_cfg}, _module_mode{module_mode},
+          _plain_cfg{cache._plain_cfg}, _module_mode{module_mode}, _kernel_id_uniform{kernel_id_uniform},
           _blocks{cache._blocks}, _block_set{cache._block_set},
           _entry_block{cache._entry_block}, _argument_seeds{argument_seeds},
           _callee_return_uniform{callee_return_uniform},
@@ -894,13 +934,13 @@ public:
             case DerivedValueTag::SPECIAL_REGISTER: {
                 auto *reg = static_cast<const SpecialRegister *>(value);
                 return is_uniform_special_register(
-                    reg->derived_special_register_tag());
+                    reg->derived_special_register_tag(), _kernel_id_uniform);
             }
             case DerivedValueTag::ARGUMENT: {
                 auto *arg = static_cast<const Argument *>(value);
                 if (arg->parent_function() != _function) { return false; }
                 if (!arg->is_value() && !arg->is_resource()) { return false; }
-                if (_function != nullptr && _function->isa<KernelFunction>()) {
+                if (uniform_root(arg)) {
                     return true;
                 }
                 if (_argument_seeds != nullptr) {
@@ -1251,6 +1291,8 @@ void UniformityAnalysis::clear() noexcept {
     _workgroup_uniform.clear();
     _subgroup_uniform.clear();
     _function = nullptr;
+    _kernel_id_uniform = true;
+    _kernel_id_by_function.clear();
 }
 
 void UniformityAnalysis::analyze(const Function *function) noexcept {
@@ -1289,18 +1331,18 @@ void UniformityAnalysis::analyze(
     auto *definition = const_cast<Function *>(function)->definition();
     if (definition == nullptr) { return; }
 
+    _kernel_id_uniform = !uniformity_analysis_detail::called_from_fragment(function);
     uniformity_analysis_detail::FunctionUniformityCache cache;
     cache.build(function, definition, blocks, false);
 
     auto run_scope = [&](UniformityScope scope,
                          luisa::unordered_map<const Value *, bool> &map) noexcept {
         uniformity_analysis_detail::UniformityEngine engine{
-            cache, scope, nullptr, nullptr, false};
+            cache, scope, nullptr, nullptr, false, _kernel_id_uniform};
         engine.run();
-        if (function->isa<KernelFunction>()) {
+        if (function->isa<KernelFunction>() || function->isa<RasterStageFunction>()) {
             for (auto *argument : function->arguments()) {
-                if (argument != nullptr &&
-                    (argument->is_value() || argument->is_resource())) {
+                if (uniformity_analysis_detail::uniform_root(argument)) {
                     map.emplace(static_cast<const Value *>(argument), true);
                 }
             }
@@ -1324,6 +1366,7 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
         bool is_callable{false};
         bool address_taken{false};
         bool reachable_from_entry{false};
+        bool reachable_from_fragment{false};
         luisa::vector<const Argument *> arguments;
         luisa::vector<const BasicBlock *> blocks;
     };
@@ -1413,20 +1456,33 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
     for (auto &info : infos) {
         if (info.is_entry_root && info.definition != nullptr) {
             info.reachable_from_entry = true;
+            info.reachable_from_fragment = uniformity_analysis_detail::is_fragment(info.function);
+            if (info.reachable_from_fragment) { _kernel_id_uniform = false; }
             reach_queue.emplace_back(info.function);
+        }
+    }
+    if (!_kernel_id_uniform) {
+        for (auto &info : infos) {
+            if (info.address_taken && !info.reachable_from_fragment) {
+                info.reachable_from_fragment = true;
+                reach_queue.emplace_back(info.function);
+            }
         }
     }
     while (!reach_queue.empty()) {
         auto *caller = reach_queue.back();
         reach_queue.pop_back();
+        auto from_entry = infos[index_of.find(caller)->second].reachable_from_entry;
+        auto fragment = infos[index_of.find(caller)->second].reachable_from_fragment;
         auto iter = callees.find(caller);
         if (iter == callees.end()) { continue; }
         for (auto *callee : iter->second) {
             auto idx_iter = index_of.find(callee);
             if (idx_iter == index_of.end()) { continue; }
             auto &callee_info = infos[idx_iter->second];
-            if (!callee_info.reachable_from_entry) {
-                callee_info.reachable_from_entry = true;
+            if ((from_entry && !callee_info.reachable_from_entry) || (fragment && !callee_info.reachable_from_fragment)) {
+                callee_info.reachable_from_fragment |= fragment;
+                callee_info.reachable_from_entry |= from_entry;
                 reach_queue.emplace_back(callee);
             }
         }
@@ -1467,6 +1523,9 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
                          function_attrs_ptr);
     }
 
+    for (auto &info : infos) {
+        _kernel_id_by_function.emplace(info.function, !info.reachable_from_fragment);
+    }
     auto run_scope = [&](size_t scope_index, UniformityScope scope,
                          luisa::unordered_map<const Value *, bool> &scope_map) noexcept {
         bool converged = false;
@@ -1492,7 +1551,8 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
                 }
                 engines[i] =
                     luisa::make_unique<uniformity_analysis_detail::UniformityEngine>(
-                        *caches[i], scope, seed_map, &return_uniform_map, true);
+                        *caches[i], scope, seed_map, &return_uniform_map, true,
+                        !info.reachable_from_fragment);
                 engines[i]->run();
             }
 
@@ -1614,12 +1674,9 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
                 converged = true;
                 // Publish final per-function value facts and summary arguments.
                 for (auto &info : infos) {
-                    if (info.is_entry_root && info.function != nullptr &&
-                        info.function->isa<KernelFunction>()) {
+                    if (info.is_entry_root) {
                         for (auto *argument : info.arguments) {
-                            if (argument != nullptr &&
-                                (argument->is_value() ||
-                                 argument->is_resource())) {
+                            if (uniformity_analysis_detail::uniform_root(argument)) {
                                 scope_map.emplace(
                                     static_cast<const Value *>(argument), true);
                             }
@@ -1663,12 +1720,9 @@ void UniformityAnalysis::analyze_module(const Module *module) noexcept {
             // Fail closed if the summary iteration budget is ever exhausted.
             scope_map.clear();
             for (auto &info : infos) {
-                if (info.is_entry_root && info.function != nullptr &&
-                    info.function->isa<KernelFunction>()) {
+                if (info.is_entry_root) {
                     for (auto *argument : info.arguments) {
-                        if (argument != nullptr &&
-                            (argument->is_value() ||
-                             argument->is_resource())) {
+                        if (uniformity_analysis_detail::uniform_root(argument)) {
                             scope_map.emplace(
                                 static_cast<const Value *>(argument), true);
                         }
@@ -1688,13 +1742,20 @@ bool UniformityAnalysis::is_uniform(const Value *value) const noexcept {
 
 bool UniformityAnalysis::is_uniform(const Value *value,
                                     UniformityScope scope) const noexcept {
+    return is_uniform_in(_function, value, scope);
+}
+bool UniformityAnalysis::is_uniform_in(const Function *function, const Value *value, UniformityScope scope) const noexcept {
     if (value == nullptr) { return false; }
     switch (value->derived_value_tag()) {
         case DerivedValueTag::CONSTANT: return true;
         case DerivedValueTag::SPECIAL_REGISTER: {
             auto *reg = static_cast<const SpecialRegister *>(value);
-            return uniformity_analysis_detail::is_uniform_special_register(
-                reg->derived_special_register_tag());
+            auto uniform = _kernel_id_uniform;
+            if (function && function != _function) {
+                auto it = _kernel_id_by_function.find(function);
+                uniform = it != _kernel_id_by_function.end() && it->second;
+            }
+            return uniformity_analysis_detail::is_uniform_special_register(reg->derived_special_register_tag(), uniform);
         }
         case DerivedValueTag::ARGUMENT: {
             auto &map = scope == UniformityScope::WORKGROUP ?
@@ -1707,9 +1768,7 @@ bool UniformityAnalysis::is_uniform(const Value *value,
             // without a recorded analysis entry.
             auto *argument = static_cast<const Argument *>(value);
             return _function != nullptr &&
-                   _function->isa<KernelFunction>() &&
-                   argument->parent_function() == _function &&
-                   (argument->is_value() || argument->is_resource());
+                   argument->parent_function() == _function && uniformity_analysis_detail::uniform_root(argument);
         }
         case DerivedValueTag::INSTRUCTION: {
             auto &map = scope == UniformityScope::WORKGROUP ?

@@ -61,6 +61,7 @@ class Texture : public Resource {
     bool _contained : 1 {true};
     bool _simultaneous_access : 1 {false};
     bool _external_allocation : 1 {false};
+    bool _allow_raster_target : 1 {false};
     luisa::shared_ptr<NativeImageState> _native_state;
     VkMemoryRequirements _memory_requirements{};
     VkSparseImageMemoryRequirements _sparse_memory_requirements{};
@@ -69,6 +70,8 @@ class Texture : public Resource {
 public:
     VkDeviceMemory external_device_memory() const { return _allocated_memory; }
     bool is_external_allocation() const { return _external_allocation; }
+    // The external owner supplies the image usage contract for imported images.
+    [[nodiscard]] bool allows_raster_target() const noexcept { return _allow_raster_target || !_contained; }
     static VkImageAspectFlags get_aspect_from_format(VkFormat format);
     auto simultaneous_access() const { return _simultaneous_access; }
     auto dimension() const { return _dimension; }

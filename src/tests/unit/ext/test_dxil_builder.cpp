@@ -1132,6 +1132,55 @@ void register_worked_example() {
 
 void register_opt_levels() {
 
+    "inlining_fmad_folded_to_arithmetic"_test = [] {
+        // Cloning helper(0, x*x) simplifies mad(0, 0, x*x) to an instruction
+        // that is neither a constant nor a call. It must not enter the call graph.
+        for (auto level : {OptLevel::O0, OptLevel::O3}) {
+            Builder b{ShaderModel::cs(6u, 0u), "inline_fmad"};
+            b.set_default_fast_math_flags(FastMathFlags::fast());
+            auto f32 = b.make_float_type(32u);
+            std::array params{f32, f32};
+            auto fn_type = b.make_function_type(f32, span_of(params));
+            auto helper = b.make_function(fn_type, "helper", Linkage::Internal, true);
+            b.set_build_point(b.make_block(helper, "entry"));
+            auto a = b.function_param(helper, 0u);
+            auto c = b.function_param(helper, 1u);
+            std::array args{a, a, c};
+            b.create_return(b.create_dxil_op(DxilOpCode::FMad, f32, span_of(args)));
+
+            BlockId entry{};
+            auto main_fn = add_entry_function(b, "main", entry);
+            auto tid = b.create_thread_id(0u);
+            auto x = b.create_cast(CastOp::UIToFP, tid, f32);
+            auto square = b.create_bin_op(BinaryOp::FMul, x, x);
+            std::array operands{b.make_float_constant(0.0f), square};
+            auto value = b.create_call(helper, span_of(operands));
+            auto uav = b.create_resource_handle(add_raw_uav(b, "out", 0u));
+            auto i32 = b.make_int_type(32u);
+            auto offset = b.create_bin_op(BinaryOp::Mul, tid, b.make_int_constant(32u, 4u));
+            auto bits = b.create_cast(CastOp::BitCast, value, i32);
+            b.create_raw_buffer_store(uav, offset, ValueId{},
+                                      {bits, ValueId{}, ValueId{}, ValueId{}}, 0x1u, 4u, i32);
+            b.create_return();
+            b.set_entry_function(main_fn, "main");
+            b.set_compute_props(64u, 1u, 1u);
+
+            BuildOptions options{};
+            options.opt_level = level;
+            auto result = b.build(options);
+            expect(result.ok()) << result.diagnostics.format_all().c_str();
+            if (!result.ok()) { continue; }
+            auto validation = Builder::validate(result.container_bytes);
+            expect(validation.ok()) << validation.diagnostics.format_all().c_str();
+            auto decoded = Builder::disassemble(result.container_bytes);
+            expect(decoded.ok()) << decoded.diagnostics.format_all().c_str();
+            if (!decoded.ok()) { continue; }
+            auto text = text_of(decoded);
+            expect(contains(text, "fmul"));
+            expect(!contains(text, "call float @helper("));
+        }
+    };
+
     "opt_levels_o0_to_o3_parity"_test = [] {
         std::array<BuildResult, 4u> results{};
         constexpr std::array<OptLevel, 4u> levels{OptLevel::O0, OptLevel::O1,

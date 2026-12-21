@@ -62,6 +62,7 @@ SpirvBindlessResourceUsage spirv_bindless_resource_usage(
  case xir::ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE:
  return {
  .buffer_heap = true,
+ .buffer_write = true,
  .buffer_metadata = true};
         default: return {};
     }

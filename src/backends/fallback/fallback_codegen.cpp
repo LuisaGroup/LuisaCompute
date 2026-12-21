@@ -3637,6 +3637,35 @@ private:
             }
             case xir::ArithmeticOp::ISINF: return _translate_isinf_isnan(current, b, inst->op(), inst->operand(0u));
             case xir::ArithmeticOp::ISNAN: return _translate_isinf_isnan(current, b, inst->op(), inst->operand(0u));
+            case xir::ArithmeticOp::SIN_2PI:
+            case xir::ArithmeticOp::COS_2PI: {
+                // Cyclic trig: sin/cos of an angle measured in turns. The host has no
+                // 2pi libm entry point, so the portable lowering scales the turn count
+                // by an exactly typed 2*pi and evaluates the ordinary sine/cosine, which
+                // is the same sequence every GPU codegen emits.
+                auto llvm_x = _lookup_value(current, b, inst->operand(0u));
+                auto llvm_angle = b.CreateFMul(
+                    llvm_x, llvm::ConstantFP::get(llvm_x->getType(), 6.28318530717958647692));
+                auto intrinsic = inst->op() == xir::ArithmeticOp::COS_2PI ?
+                                     llvm::Intrinsic::cos :
+                                     llvm::Intrinsic::sin;
+                return b.CreateUnaryIntrinsic(intrinsic, llvm_angle);
+            }
+            case xir::ArithmeticOp::SINCOS_2PI: {
+                // The scalar (float) -> float2 form: one angle, two results, assembled
+                // in the declared {sin, cos} order.
+                auto llvm_x = _lookup_value(current, b, inst->operand(0u));
+                auto llvm_angle = b.CreateFMul(
+                    llvm_x, llvm::ConstantFP::get(llvm_x->getType(), 6.28318530717958647692));
+                auto *llvm_sine = b.CreateUnaryIntrinsic(llvm::Intrinsic::sin, llvm_angle);
+                auto *llvm_cosine = b.CreateUnaryIntrinsic(llvm::Intrinsic::cos, llvm_angle);
+                auto *float_type = llvm::Type::getFloatTy(b.getContext());
+                auto *vector_type = static_cast<llvm::Type *>(
+                    llvm::FixedVectorType::get(float_type, 2u));
+                auto *result = static_cast<llvm::Value *>(llvm::PoisonValue::get(vector_type));
+                result = b.CreateInsertElement(result, llvm_sine, b.getInt32(0));
+                return b.CreateInsertElement(result, llvm_cosine, b.getInt32(1));
+            }
             case xir::ArithmeticOp::ACOS: {
 #if LLVM_VERSION_MAJOR >= 19
                 return _translate_unary_fp_math_operation(current, b, inst->operand(0u), llvm::Intrinsic::acos);
@@ -4093,13 +4122,6 @@ private:
             case xir::ArithmeticOp::SHUFFLE: return _translate_shuffle(current, b, inst);
             case xir::ArithmeticOp::INSERT: return _translate_insert(current, b, inst);
             case xir::ArithmeticOp::EXTRACT: return _translate_extract(current, b, inst);
-            // CUDA-only operations: fail closed, never degrade.
-            case xir::ArithmeticOp::SIN_2PI:
-            case xir::ArithmeticOp::COS_2PI:
-            case xir::ArithmeticOp::SINCOS_2PI:
-                LUISA_ERROR_WITH_LOCATION(
-                    "Arithmetic operation '{}' is CUDA-only and is not supported by the fallback backend.",
-                    xir::to_string(inst->op()));
         }
         LUISA_ERROR_WITH_LOCATION("Unexpected arithmetic operation: {}.", xir::to_string(inst->op()));
     }
@@ -5806,10 +5828,15 @@ private:
 
             // coro.suspend:
             coro_builder.SetInsertPoint(current.coro_suspend_block);
-            //   %unused = call i1 @llvm.coro.end(ptr %hdl, i1 false, token none)
-            auto llvm_coro_end = coro_builder.CreateIntrinsic(
-                llvm_i1_type, llvm::Intrinsic::coro_end,
-                {current.coro_handle, llvm_i1_false, llvm_token_none});
+            // Let LLVM select the return type and any pointer address-space overload.
+            constexpr auto coro_end = llvm::Intrinsic::coro_end;
+            if (llvm::Intrinsic::isOverloaded(coro_end)) {
+                coro_builder.CreateIntrinsic(coro_end, {current.coro_handle->getType()},
+                                             {current.coro_handle, llvm_i1_false, llvm_token_none});
+            } else {
+                coro_builder.CreateIntrinsic(coro_end, {},
+                                             {current.coro_handle, llvm_i1_false, llvm_token_none});
+            }
             // ret ptr %hdl
             coro_builder.CreateRet(current.coro_handle);
 

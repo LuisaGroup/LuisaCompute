@@ -1,4 +1,5 @@
 #include "native_raster_shader.h"
+#include "pipeline_ref.h"
 #include "submit_profile.h"
 
 #include "device.h"
@@ -320,17 +321,7 @@ NativeRasterShader::NativeRasterShader(
 NativeRasterShader::~NativeRasterShader() noexcept {
     auto logic_device = device()->logic_device();
     auto callbacks = Device::alloc_callbacks();
-    // Pipelines and their render passes are owned by this shader and must go
-    // first: every pipeline references the render pass it was built for and the
-    // pipeline layout destroyed below.
-    for (auto &&i : _pipelines) {
-        if (i.second.pipeline != VK_NULL_HANDLE) {
-            vkDestroyPipeline(logic_device, i.second.pipeline, callbacks);
-        }
-        if (i.second.render_pass != VK_NULL_HANDLE) {
-            vkDestroyRenderPass(logic_device, i.second.render_pass, callbacks);
-        }
-    }
+    for (auto &&i : _pipelines) { i.second.pipeline_ref->release(); }
     // The descriptor pool is released by the shared holder, once no recorded
     // draw still references its sets (see NativeShaderDescriptorPool).
     _descriptor_pool = nullptr;
@@ -358,7 +349,7 @@ RasterPipelineHandle NativeRasterShader::create_pipeline(
     Argument::Texture dsv_texture,
     MeshFormat const &mesh_format,
     RasterState const &state,
-    luisa::span<uint const> strides) noexcept {
+    luisa::span<uint const> strides, uint16_t general_mask) noexcept {
     using namespace native_raster_shader_detail;
     auto logic_device = device()->logic_device();
     // The key blob owns the vertex-input descriptions the create-info points at,
@@ -366,7 +357,7 @@ RasterPipelineHandle NativeRasterShader::create_pipeline(
     // buffer (luisa::vector move), which keeps those pointers valid.
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     auto key = build_raster_pipeline_key(
-        mesh_format, state, rtv_textures, dsv_texture, strides, vertex_input);
+        mesh_format, state, rtv_textures, dsv_texture, strides, vertex_input, general_mask);
     auto iter = _pipelines.try_emplace(std::move(key));
     auto &pipe = iter.first.value();
     if (!iter.second) { return pipe; }// cache hit
@@ -476,7 +467,7 @@ RasterPipelineHandle NativeRasterShader::create_pipeline(
             .module = _pixel_module,
             .pName = _pixel_entry_point.c_str()}};
     auto render_pass = create_raster_render_pass(
-        device(), state, rtv_textures, dsv_texture);
+        device(), state, rtv_textures, dsv_texture, false, general_mask);
     pipe.render_pass = render_pass;
     VkGraphicsPipelineCreateInfo graphics_pipeline_create_info{
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -522,8 +513,9 @@ RasterPipelineHandle NativeRasterShader::create_pipeline(
         device()->mark_optional_extension_active(
             detail::OptionalExtension::DEPTH_CLAMP_ZERO_ONE);
     }
-    return RasterPipelineHandle{.pipeline = pipe.pipeline,
-                                .render_pass = render_pass};
+    pipe.pipeline_ref = PipelineRef::create(logic_device, pipe.pipeline, Device::alloc_callbacks());
+    pipe.pipeline_ref->render_pass = render_pass;
+    return pipe;
 }
 
 void NativeRasterShader::push_object_id(
@@ -541,13 +533,14 @@ void NativeRasterShader::push_object_id(
 VkRenderPass NativeRasterShader::encode_draw_state(
     CommandBufferState *state, VkCommandBuffer cmdbuffer,
     DrawRasterSceneCommand const *cmd,
-    luisa::span<uint const> strides) noexcept {
+    luisa::span<uint const> strides, uint16_t general_mask) noexcept {
     using namespace native_raster_shader_detail;
     // ---- pipeline --------------------------------------------------------
     auto pipe = create_pipeline(
         cmd->rtv_texs(), cmd->dsv_tex(), cmd->mesh_format(),
-        cmd->raster_state(), strides);
+        cmd->raster_state(), strides, general_mask);
     if (pipe.pipeline == VK_NULL_HANDLE) { return VK_NULL_HANDLE; }// already reported
+    state->retain_pipeline(pipe.pipeline_ref);
     auto logic_device = device()->logic_device();
     auto arguments = cmd->arguments();
     // ---- descriptor sets -------------------------------------------------

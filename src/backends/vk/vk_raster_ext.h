@@ -2,6 +2,9 @@
 #include <luisa/backends/ext/raster_ext_interface.h>
 namespace lc::vk {
 class Device;
+namespace vk_device_detail_2 {
+[[nodiscard]] uint64_t xir_spirv_environment_hash() noexcept;
+}
 using namespace luisa;
 using namespace luisa::compute;
 class VkRasterExt : public RasterExt {

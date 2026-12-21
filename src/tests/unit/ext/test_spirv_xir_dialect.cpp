@@ -234,13 +234,17 @@ int main(int argc, char *argv[]) {
 
     "spirv_xir_dialect_matrix_is_complete_and_fails_closed"_test = [] {
         expect_complete_matrix(AllocaOp::SHARED, 0u);
-        expect_complete_matrix(ArithmeticOp::SINCOS_2PI, 6u);
-        // CUDA-only cyclic trig (CUDA 13.5+): each op must be rejected with a
-        // reason naming the operation and the CUDA-only capability boundary.
+        expect_complete_matrix(ArithmeticOp::SINCOS_2PI, 3u);
+        // Cyclic trig (sin/cos of an angle in turns) is portable: GLSL.std.450
+        // has no 2pi instruction, so every target lowers the same
+        // `sin/cos(2*pi*x)` sequence and the dialect must classify all three as
+        // supported instead of promising a CUDA-only rejection.
         for (auto op : {ArithmeticOp::SIN_2PI, ArithmeticOp::COS_2PI,
                         ArithmeticOp::SINCOS_2PI}) {
-            expect_unsupported(op, xir::to_string(op));
-            expect_unsupported(op, "CUDA-only");
+            auto info = lc::spirv::spirv_xir_dialect_support(op);
+            expect(info.support == lc::spirv::SpirvXIRDialectSupport::SUPPORTED)
+                << "cyclic trig must lower to the portable 2*pi sequence";
+            expect(info.accepted());
         }
         // The three unary special functions have no GLSL.std.450 instruction, so the
         // native route must fail closed with a reason that names the boundary; the

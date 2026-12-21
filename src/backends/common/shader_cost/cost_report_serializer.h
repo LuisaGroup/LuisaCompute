@@ -48,6 +48,8 @@ public:
 [[nodiscard]] vstd::StringBuilder serialize_kernel_stats_report(
     const KernelStatsReport &report) noexcept;
 
+[[nodiscard]] bool write_raster_stats_report_to_file(const KernelStatsReport &vertex, const KernelStatsReport &fragment, luisa::string_view path) noexcept;
+
 [[nodiscard]] bool write_kernel_stats_report_to_file(
     const KernelStatsReport &report,
     luisa::string_view stats_file_path) noexcept;

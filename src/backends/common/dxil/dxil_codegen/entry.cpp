@@ -20,6 +20,7 @@
 #include "layout.h"
 #include "normalize.h"
 #include "resource_plan.h"
+#include "raster.h"
 #include "target.h"
 
 namespace lc::dxil {
@@ -237,6 +238,206 @@ find_xir_kernel(const luisa::compute::xir::Module *module) noexcept {
     return count;
 }
 
+void emit_dxil(DxilResult &result, luisa::compute::Function kernel,
+               const xir::Module *module, const xir::FunctionDefinition *xir_kernel,
+               const luisa::compute::ShaderOption &option, const DxilTarget &target,
+               const DxilUniformPlan &uniforms, DxilResourcePlan &resources,
+               DxilRasterStage *raster_stage = nullptr,
+               const DxilNormalizeResult *normalized = nullptr) noexcept {
+    auto profiling = is_compilation_profiling_enabled() || option.time_trace;
+    luisa::Clock clock;
+    // -----------------------------------------------------------------------
+    // 3b. Exact minimum shader model (plan 00 §3.1)
+    // -----------------------------------------------------------------------
+    auto shader_model = target.min_shader_model;
+    auto model_diagnostic = luisa::string{};
+    if (!select_required_shader_model(kernel, module, target, resources,
+                                      shader_model, model_diagnostic)) {
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "target",
+                               std::move(model_diagnostic));
+        return;
+    }
+    if (raster_stage) {
+        shader_model.kind = raster_stage->info.vertex() ? luisa::dxil::ShaderKind::Vertex :
+                                                         luisa::dxil::ShaderKind::Pixel;
+    }
+    result.shader_model = shader_model;
+    if (profiling) { result.timings.analyze_ms += clock.toc(); }
+
+    // -----------------------------------------------------------------------
+    // 4. Emission + build + validation
+    // -----------------------------------------------------------------------
+    luisa::dxil::BuildResult build_result;
+    const bool collect_stats = !option.stats_file_path.empty();
+    const auto cost_profile = target.profile;
+    luisa::optional<luisa::dxil::WaveSize> emitted_wave_size;
+    DxilTargetFeatureMask emitted_features{DxilTargetFeatureMask::None};
+    vstd::vector<std::pair<vstd::string, luisa::compute::Type const *>> printers;
+    luisa::string pre_opt_ir;
+    auto dumping_artifacts = luisa::compute::detail::dump_enabled();
+    {
+        if (profiling) { clock.tic(); }
+        DxilCodegenContext context{kernel, module, *xir_kernel, option, target,
+                                   shader_model, uniforms, resources, raster_stage};
+        auto emitted = context.emit();
+        if (profiling) { result.timings.emit_ms = clock.toc(); }
+        emitted_wave_size = context.wave_size();
+        emitted_features = context.required_target_features();
+        printers = context.take_printers();
+        if (!emitted) {
+            for (auto &&diagnostic : context.diagnostics()) {
+                append_dxil_diagnostic(result, diagnostic.severity, diagnostic.stage,
+                                       diagnostic.message);
+            }
+            if (dumping_artifacts) {
+                if (auto path = dump_dxil_ir_text(
+                        context.builder().dump_pre_opt_ir(),
+                        kernel.name(), kernel.hash(), "emit");
+                    !path.empty()) {
+                    append_dxil_diagnostic(
+                        result, DxilDiagnosticSeverity::Info, "emit",
+                        luisa::format("failing pre-emission DXIL IR dumped to '{}'",
+                                      path));
+                }
+            }
+            return;
+        }
+        luisa::dxil::BuildOptions build_options;
+        build_options.opt_level = resolve_dxil_opt_level(option.enable_driver_optimization);
+        // DXIL shares the unary intrinsic declaration between ordinary math
+        // and quad derivatives. Sinking that call past divergent control flow
+        // would change the lanes participating in the derivative.
+        build_options.no_sink = raster_stage && raster_stage->info.protect_quad_operations;
+        build_options.debug_name = kernel.name().empty() ?
+                                       luisa::string{"luisa_dxil"} :
+                                       luisa::string{kernel.name()};
+        if (build_options.opt_level >= luisa::dxil::OptLevel::O2) {
+            auto large_threshold = resolve_dxil_large_shader_threshold();
+            auto inst_count = count_module_instructions(module);
+            if (inst_count >= large_threshold) {
+                build_options.enable_generic_loop_unroll = false;
+                build_options.aggressive_opt_max_iterations =
+                    std::min(build_options.aggressive_opt_max_iterations, 2u);
+            }
+        }
+        if (collect_stats) {
+            build_options.collect_cost_metrics = true;
+            build_options.cost_options.enable_fast_math = option.enable_fast_math;
+        }
+        if (profiling) { clock.tic(); }
+        build_result = context.builder().build(build_options);
+        if (profiling) { result.timings.builder_build_ms = clock.toc(); }
+        if (!build_result.ok() && dumping_artifacts) {
+            pre_opt_ir = context.builder().dump_pre_opt_ir();
+        }
+    }
+    if (!build_result.ok()) {
+        append_dxil_builder_diagnostics(result, "build", build_result.diagnostics);
+        if (build_result.diagnostics.messages.empty()) {
+            append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "build",
+                                   "the DXIL builder produced no container");
+        }
+        if (auto path = dump_dxil_ir_text(
+                pre_opt_ir, kernel.name(), kernel.hash(), "build");
+            !path.empty()) {
+            append_dxil_diagnostic(
+                result, DxilDiagnosticSeverity::Info, "build",
+                luisa::format("failing pre-optimization DXIL IR dumped to '{}'",
+                              path));
+        }
+        static_cast<void>(dump_dxil_assembly(
+            luisa::span<const std::byte>{build_result.bitcode_bytes.data(),
+                                         build_result.bitcode_bytes.size()},
+            kernel.name(), kernel.hash(), "build", result));
+        return;
+    }
+    if (profiling) { clock.tic(); }
+    auto validation = luisa::dxil::Builder::validate(build_result.container_bytes);
+    if (profiling) { result.timings.validate_ms = clock.toc(); }
+    if (!validation.valid) {
+        append_dxil_builder_diagnostics(result, "validate", validation.diagnostics);
+        if (validation.diagnostics.messages.empty()) {
+            append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "validate",
+                                   "the produced DXIL container did not validate");
+        }
+        // The rejected container is exactly what a validator bug report needs, so
+        // dump its disassembly before the fail-closed return.
+        static_cast<void>(dump_dxil_assembly(
+            luisa::span<const std::byte>{build_result.container_bytes.data(),
+                                         build_result.container_bytes.size()},
+            kernel.name(), kernel.hash(), "validate", result));
+        return;
+    }
+    if (resources.has_printers && printers.empty()) {
+        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "codegen",
+                               "internal error: the resource plan reserved the printer UAVs "
+                               "but the emitted shader registered no printer; the printer "
+                               "contract is broken");
+        static_cast<void>(dump_dxil_assembly(
+            luisa::span<const std::byte>{build_result.container_bytes.data(),
+                                         build_result.container_bytes.size()},
+            kernel.name(), kernel.hash(), "codegen", result));
+        return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Assemble the immutable result
+    // -----------------------------------------------------------------------
+    auto hash = build_result.shader_hash.data();
+    std::copy(hash.begin(), hash.end(), result.shader_hash.begin());
+    if (is_source_dump_enabled() || is_dxil_dump_enabled() ||
+        luisa::compute::detail::shader_manifest_enabled()) {
+        auto disassembly = luisa::dxil::Builder::disassemble(build_result.container_bytes);
+        if (disassembly.succeeded) {
+            result.disassembly = std::move(disassembly.text);
+        } else {
+            append_dxil_builder_diagnostics(result, "disassemble", disassembly.diagnostics);
+        }
+    }
+    result.dxil_container = std::move(build_result.container_bytes);
+    result.use_buffer_bindless =
+        resources.uses_bindless_heap(DxilResourceKind::BindlessBufferHeap);
+    result.use_tex2d_bindless =
+        resources.uses_bindless_heap(DxilResourceKind::BindlessTexture2DHeap);
+    result.use_tex3d_bindless =
+        resources.uses_bindless_heap(DxilResourceKind::BindlessTexture3DHeap);
+    result.properties = std::move(resources.properties);
+    result.printers = std::move(printers);
+    result.argument_usages = std::move(resources.argument_usages);
+    result.type_md5 = std::move(resources.type_md5);
+    result.validation_count = static_cast<uint32_t>(uniforms.validation_word_count);
+    result.required_target_features = emitted_features;
+    result.wave_size = emitted_wave_size;
+    if (resources.bindless_count() != 0u) {
+        result.required_target_features |= DxilTargetFeatureMask::Bindless;
+    }
+    if (collect_stats) {
+        lc::cost::KernelStatsReport report;
+        report.kernel_name = kernel.name();
+        report.kernel_hash = kernel.hash();
+        report.block_size = kernel.block_size();
+        report.backend = "dxil";
+        report.route = "dx_dxil_xir";
+        report.target_desc = shader_model_desc(shader_model);
+        report.enable_fast_math = option.enable_fast_math;
+        report.enable_debug_info = option.enable_debug_info;
+        report.profile = cost_profile;
+        if (normalized != nullptr) {
+            report.stages = normalized->xir_stages;
+            report.pass_trace = normalized->pass_trace;
+        } else {
+            report.stages.emplace_back(lc::cost::make_xir_stage_report(
+                "xir_post_opt", module, cost_profile, option.enable_fast_math));
+        }
+        report.stages.emplace_back(map_dxil_cost_to_stage_report(
+            "dxil_pre_opt", build_result.pre_opt_cost, cost_profile));
+        report.stages.emplace_back(map_dxil_cost_to_stage_report(
+            "dxil_post_opt", build_result.post_opt_cost, cost_profile));
+        result.cost_report = report;
+        if (!raster_stage) static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
+            report, option.stats_file_path));
+    }
+}
 // Validate + emit an already normalized module. Both public entries funnel
 // through this function, so the *only* difference between them is whether AST
 // normalization ran first.
@@ -249,6 +450,7 @@ void compile_dxil_xir_impl(DxilResult &result,
     // -----------------------------------------------------------------------
     // 1. AST/XIR ABI agreement
     // -----------------------------------------------------------------------
+    luisa::Clock analysis;
     auto abi = validate_dxil_xir_kernel_abi(kernel, module, target);
     if (!abi.succeeded()) {
         append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "abi", abi.diagnostic);
@@ -308,246 +510,18 @@ if (option.enable_debug_info || module_has_direct_size_query(module) ||
                                "the XIR module has no kernel definition");
         return;
     }
-    // -----------------------------------------------------------------------
-    // 3b. Exact minimum shader model (plan 00 §3.1)
-    // -----------------------------------------------------------------------
-    // The model is computed from the *reachable* XIR and the frozen descriptor plan
-    // before the builder exists, so a plain binary32 kernel on an SM 6.9 device stays
-    // a `cs_6_5` module and never inherits a requirement from an unrelated AST
-    // builtin bit or from the device maximum.
-    auto shader_model = target.min_shader_model;
-    auto model_diagnostic = luisa::string{};
-    if (!select_required_shader_model(kernel, module, target, resources,
-                                      shader_model, model_diagnostic)) {
-        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "target",
-                               std::move(model_diagnostic));
-        return;
-    }
-    result.shader_model = shader_model;
-    auto profiling = is_compilation_profiling_enabled() || option.time_trace;
-    luisa::Clock clock;
-    result.timings.analyze_ms = profiling ? clock.toc() : 0.0;
-
-    // -----------------------------------------------------------------------
-    // 4. Emission + build + validation
-    // -----------------------------------------------------------------------
-    luisa::dxil::BuildResult build_result;
-    const bool collect_stats = !option.stats_file_path.empty();
-    const auto cost_profile = target.profile;
-    // The resolved wave size and the target requirements the emitted module really
-    // depends on are reported by the emission context, so a failed compile still
-    // describes what it decided before it stopped.
-    luisa::optional<luisa::dxil::WaveSize> emitted_wave_size;
-    DxilTargetFeatureMask emitted_features{DxilTargetFeatureMask::None};
-    // M4a: the deterministic printer table the emission produced (one entry per print
-    // site, in emission order, plus the OOB report at slot 0 when applicable).
-    vstd::vector<std::pair<vstd::string, luisa::compute::Type const *>> printers;
-    // Raw pre-optimization IR of this emission, captured while the builder context
-    // is still alive. The builder's own optimize/legalize stage can reject the
-    // module, and then no container and no disassembly exist: this text is the
-    // only failing artifact a dump can write, so it has to be taken before the
-    // context goes out of scope. It is captured only when some artifact dump could
-    // actually be written, and it never influences the compile.
-    luisa::string pre_opt_ir;
-    auto dumping_artifacts = luisa::compute::detail::dump_enabled();
-    {
-        if (profiling) { clock.tic(); }
-        DxilCodegenContext context{kernel, module, *xir_kernel, option, target,
-                                   shader_model, uniforms, resources};
-        auto emitted = context.emit();
-        if (profiling) { result.timings.emit_ms = clock.toc(); }
-        emitted_wave_size = context.wave_size();
-        emitted_features = context.required_target_features();
-        printers = context.take_printers();
-        if (!emitted) {
-            for (auto &&diagnostic : context.diagnostics()) {
-                append_dxil_diagnostic(result, diagnostic.severity, diagnostic.stage,
-                                       diagnostic.message);
-            }
-            // Emission failures have no module to disassemble yet, but the
-            // partially emitted IR is exactly what a rejected lowering must be
-            // diagnosed from. The builder context is still alive here.
-            if (dumping_artifacts) {
-                if (auto path = dump_dxil_ir_text(
-                        context.builder().dump_pre_opt_ir(),
-                        kernel.name(), kernel.hash(), "emit");
-                    !path.empty()) {
-                    append_dxil_diagnostic(
-                        result, DxilDiagnosticSeverity::Info, "emit",
-                        luisa::format("failing pre-emission DXIL IR dumped to '{}'",
-                                      path));
-                }
-            }
-            return;
-        }
-        luisa::dxil::BuildOptions build_options;
-        // `LUISA_DXIL_OPT_LEVEL` wins; otherwise the caller's bounded-compilation
-        // escape hatch (`enable_driver_optimization == false`) resolves to O0.
-        build_options.opt_level = resolve_dxil_opt_level(option.enable_driver_optimization);
-        build_options.debug_name = kernel.name().empty() ?
-                                       luisa::string{"luisa_dxil"} :
-                                       luisa::string{kernel.name()};
-        // Megakernel policy (plan 01 §6): a module whose instruction count
-        // reaches the threshold is compiled with a bounded pipeline. Generic
-        // LLVM unrolling is quadratic in the module size and the aggressive
-        // fixed point multiplies the whole pipeline, so on a large kernel they
-        // dominate the compile without improving the emitted code; the
-        // DXIL-aware `DxilLoopUnroll` still honors every explicit unroll hint.
-        // The threshold and its opt-out come from the resolved native policy, so
-        // the decision is part of the cache identity (`compute_cache_policy_hash`).
-        if (build_options.opt_level >= luisa::dxil::OptLevel::O2) {
-            auto large_threshold = resolve_dxil_large_shader_threshold();
-            auto inst_count = count_module_instructions(module);
-            if (inst_count >= large_threshold) {
-                build_options.enable_generic_loop_unroll = false;
-                build_options.aggressive_opt_max_iterations =
-                    std::min(build_options.aggressive_opt_max_iterations, 2u);
-            }
-        }
-        if (collect_stats) {
-            build_options.collect_cost_metrics = true;
-            build_options.cost_options.enable_fast_math = option.enable_fast_math;
-        }
-        if (profiling) { clock.tic(); }
-        build_result = context.builder().build(build_options);
-        if (profiling) { result.timings.builder_build_ms = clock.toc(); }
-        // `dump_pre_opt_ir()` serializes the whole module, so it is captured only
-        // when the build failed and a dump could actually be written: the success
-        // path must not pay for a full IR print it never consumes. The builder
-        // keeps its module alive after `build()`, so this still runs while the
-        // context is in scope and describes the IR the pipeline rejected.
-        if (!build_result.ok() && dumping_artifacts) {
-            pre_opt_ir = context.builder().dump_pre_opt_ir();
-        }
-    }
-    if (!build_result.ok()) {
-        append_dxil_builder_diagnostics(result, "build", build_result.diagnostics);
-        if (build_result.diagnostics.messages.empty()) {
-            append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "build",
-                                   "the DXIL builder produced no container");
-        }
-        // On-error dumps require `LUISA_DUMP_SOURCE` to be set; the helpers
-        // gate through `dump_enabled()` and report the written path through a
-        // diagnostic. `LUISA_DUMP_ON_ERROR=0` can only suppress. A failed build
-        // has no container, so the pre-optimization IR (and the raw bitcode,
-        // when the builder got that far) is what gets written.
-        if (auto path = dump_dxil_ir_text(
-                pre_opt_ir, kernel.name(), kernel.hash(), "build");
-            !path.empty()) {
-            append_dxil_diagnostic(
-                result, DxilDiagnosticSeverity::Info, "build",
-                luisa::format("failing pre-optimization DXIL IR dumped to '{}'",
-                              path));
-        }
-        static_cast<void>(dump_dxil_assembly(
-            luisa::span<const std::byte>{build_result.bitcode_bytes.data(),
-                                         build_result.bitcode_bytes.size()},
-            kernel.name(), kernel.hash(), "build", result));
-        return;
-    }
-    if (profiling) { clock.tic(); }
-    auto validation = luisa::dxil::Builder::validate(build_result.container_bytes);
-    if (profiling) { result.timings.validate_ms = clock.toc(); }
-    if (!validation.valid) {
-        append_dxil_builder_diagnostics(result, "validate", validation.diagnostics);
-        if (validation.diagnostics.messages.empty()) {
-            append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "validate",
-                                   "the produced DXIL container did not validate");
-        }
-        // The rejected container is exactly what a validator bug report needs, so
-        // dump its disassembly before the fail-closed return.
-        static_cast<void>(dump_dxil_assembly(
-            luisa::span<const std::byte>{build_result.container_bytes.data(),
-                                         build_result.container_bytes.size()},
-            kernel.name(), kernel.hash(), "validate", result));
-        return;
-    }
-    // Fail closed on a printer contract violation: the resource plan reserved the two
-    // printer UAVs, so the emission must have registered at least one printer.
-    // Anything else would bind `_printCounter`/`_printBuffer` for a shader that never
-    // writes them and silently lose a device-side report.
-    if (resources.has_printers && printers.empty()) {
-        append_dxil_diagnostic(result, DxilDiagnosticSeverity::Error, "codegen",
-                               "internal error: the resource plan reserved the printer UAVs "
-                               "but the emitted shader registered no printer; the printer "
-                               "contract is broken");
-        static_cast<void>(dump_dxil_assembly(
-            luisa::span<const std::byte>{build_result.container_bytes.data(),
-                                         build_result.container_bytes.size()},
-            kernel.name(), kernel.hash(), "codegen", result));
-        return;
-    }
-
-    // -----------------------------------------------------------------------
-    // 5. Assemble the immutable result
-    // -----------------------------------------------------------------------
-    auto hash = build_result.shader_hash.data();
-    std::copy(hash.begin(), hash.end(), result.shader_hash.begin());
-    if (is_source_dump_enabled() || is_dxil_dump_enabled() ||
-        luisa::compute::detail::shader_manifest_enabled()) {
-        auto disassembly = luisa::dxil::Builder::disassemble(build_result.container_bytes);
-        if (disassembly.succeeded) {
-            result.disassembly = std::move(disassembly.text);
-        } else {
-            append_dxil_builder_diagnostics(result, "disassemble", disassembly.diagnostics);
-        }
-    }
-    result.dxil_container = std::move(build_result.container_bytes);
-    // The three `use_*_bindless` flags are exactly `bindless_count()`: the DX
-    // dispatch path pushes one `DescriptorHeapView(device->global_heap)` per flag
-    // (`CommandBuffer.cpp`), in the buffer/2D/3D order of the property list.
-    result.use_buffer_bindless =
-        resources.uses_bindless_heap(DxilResourceKind::BindlessBufferHeap);
-    result.use_tex2d_bindless =
-        resources.uses_bindless_heap(DxilResourceKind::BindlessTexture2DHeap);
-    result.use_tex3d_bindless =
-        resources.uses_bindless_heap(DxilResourceKind::BindlessTexture3DHeap);
-    result.properties = std::move(resources.properties);
-    result.printers = std::move(printers);
-    result.argument_usages = std::move(resources.argument_usages);
-    result.type_md5 = std::move(resources.type_md5);
-    result.validation_count = static_cast<uint32_t>(uniforms.validation_word_count);
-    result.required_target_features = emitted_features;
-    // The emission context is the authority on the wave-size metadata it really
-    // emitted (a kernel-declared `allowed_warp_size()` overrides the device
-    // default), so its value replaces the pre-emission target snapshot.
-    result.wave_size = emitted_wave_size;
-    if (resources.bindless_count() != 0u) {
-        result.required_target_features |= DxilTargetFeatureMask::Bindless;
-    }
-    if (resources.uses_sampler_heap) {
-        // A sampler heap is a plain descriptor table on every shader model; it
-        // carries no additional device requirement.
-    }
-    if (collect_stats) {
-        lc::cost::KernelStatsReport report;
-        report.kernel_name = kernel.name();
-        report.kernel_hash = kernel.hash();
-        report.block_size = kernel.block_size();
-        report.backend = "dxil";
-        report.route = "dx_dxil_xir";
-        report.target_desc = shader_model_desc(shader_model);
-        report.enable_fast_math = option.enable_fast_math;
-        report.enable_debug_info = option.enable_debug_info;
-        report.profile = cost_profile;
-        if (normalized != nullptr) {
-            report.stages = normalized->xir_stages;
-            report.pass_trace = normalized->pass_trace;
-        } else {
-            report.stages.emplace_back(lc::cost::make_xir_stage_report(
-                "xir_post_opt", module, cost_profile, option.enable_fast_math));
-        }
-        report.stages.emplace_back(map_dxil_cost_to_stage_report(
-            "dxil_pre_opt", build_result.pre_opt_cost, cost_profile));
-        report.stages.emplace_back(map_dxil_cost_to_stage_report(
-            "dxil_post_opt", build_result.post_opt_cost, cost_profile));
-        result.cost_report = report;
-        static_cast<void>(lc::cost::write_kernel_stats_report_to_file(
-            report, option.stats_file_path));
-    }
+    if (is_compilation_profiling_enabled() || option.time_trace) { result.timings.analyze_ms = analysis.toc(); }
+    emit_dxil(result, kernel, module, xir_kernel, option, target, uniforms, resources, nullptr, normalized);
 }
 
 }// namespace
+
+void build_raster_stage(DxilResult &result, DxilRasterStage &stage, const xir::Module *module,
+                        const luisa::compute::ShaderOption &option, const DxilTarget &target,
+                        const DxilUniformPlan &uniforms, DxilResourcePlan &resources, const DxilNormalizeResult *normalized) noexcept {
+    auto function = stage.info.plan->function(stage.info.stage);
+    emit_dxil(result, function, module, stage.info.entry, option, target, uniforms, resources, &stage, normalized);
+}
 
 bool DxilResult::has_errors() const noexcept {
     for (auto &&diagnostic : diagnostics) {

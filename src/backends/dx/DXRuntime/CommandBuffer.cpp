@@ -285,23 +285,16 @@ void CommandBufferBuilder::upload(BufferView const &buffer, void const *src) {
         buffer.byteSize);
 }
 void CommandBufferBuilder::copy_texture(
-    TextureBase const *source, uint sourceSlice, uint sourceMipLevel,
-    TextureBase const *dest, uint destSlice, uint destMipLevel) {
-    if (source->Dimension() == TextureDimension::Tex2D) sourceSlice = 0;
-    if (dest->Dimension() == TextureDimension::Tex2D) destSlice = 0;
-    D3D12_TEXTURE_COPY_LOCATION sourceLocation;
-    sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    sourceLocation.SubresourceIndex = sourceSlice * source->Mip() + sourceMipLevel;
-    D3D12_TEXTURE_COPY_LOCATION destLocation;
-    destLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    destLocation.SubresourceIndex = destSlice * dest->Mip() + destMipLevel;
-    sourceLocation.pResource = source->GetResource();
-    destLocation.pResource = dest->GetResource();
-    _cb->_cmd_list->CopyTextureRegion(
-        &destLocation,
-        0, 0, 0,
-        &sourceLocation,
-        nullptr);
+    TextureBase const *source, uint sourceMipLevel, uint3 src,
+    TextureBase const *dest, uint destMipLevel, uint3 dst, uint3 size) {
+    D3D12_TEXTURE_COPY_LOCATION sourceLocation{source->GetResource(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    sourceLocation.SubresourceIndex = sourceMipLevel;
+    D3D12_TEXTURE_COPY_LOCATION destLocation{dest->GetResource(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    destLocation.SubresourceIndex = destMipLevel;
+    auto end = src + size;
+    D3D12_BOX box{src.x, src.y, src.z, end.x, end.y, end.z};
+    _cb->_cmd_list->CopyTextureRegion(&destLocation, dst.x, dst.y, dst.z, &sourceLocation,
+                                     source->is_full_mip(sourceMipLevel, src, size) ? nullptr : &box);
 }
 BufferView CommandBufferBuilder::get_temp_buffer(size_t size, size_t align) {
     return _cb->get_alloc()->get_temp_default_buffer(size, align);

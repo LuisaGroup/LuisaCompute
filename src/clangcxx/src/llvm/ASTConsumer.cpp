@@ -243,16 +243,20 @@ struct ExprTranslator : public clang::RecursiveASTVisitor<ExprTranslator> {
 
     const luisa::compute::Expression *TraverseAPMatrix(const APValue &APV, const luisa::compute::Type *lcType) {
         const APValue &VEC_ARRAY = APV.getStructField(0).getStructField(0);
-        auto Y = VEC_ARRAY.getArraySize();
-        auto X = (Y == 3) ? 4 : Y;
-        const luisa::compute::Type *VecTypeLUT[] = {nullptr, nullptr, Type::of<float2>(), Type::of<float3>(), Type::of<float4>()};
-        auto lcMatrix = LC_Local(fb, lcType, Usage::NONE);
-        for (uint32_t y = 0; y < Y; y++) {
-            fb->assign(
-                fb->access(VecTypeLUT[X], lcMatrix, fb->literal(Type::of<uint32_t>(), y)),
-                TraverseAPVector(VEC_ARRAY.getArrayInitializedElt(y), VecTypeLUT[X]));
+        auto dim = lcType->dimension();
+        const CallOp make_matrix[] = {CallOp::MAKE_FLOAT2X2, CallOp::MAKE_FLOAT3X3, CallOp::MAKE_FLOAT4X4};
+        luisa::fixed_vector<const luisa::compute::Expression *, 16u> elements;
+        for (auto col = 0u; col < dim; ++col) {
+            const auto &vector = VEC_ARRAY.getArrayInitializedElt(col);
+            const auto &components = vector.getStructField(0).getUnionValue().getStructField(0);
+            // float3x3 stores padding in its physical columns. Shader matrix
+            // operations consume the three logical components of each column.
+            for (auto row = 0u; row < dim; ++row) {
+                auto value = components.getArrayInitializedElt(row).getFloat().convertToFloat();
+                elements.emplace_back(fb->literal(Type::of<float>(), value));
+            }
         }
-        return lcMatrix;
+        return fb->call(lcType, make_matrix[dim - 2u], elements);
     }
 
     const luisa::compute::Expression *TraverseAPVector(const APValue &APV, const luisa::compute::Type *lcType) {

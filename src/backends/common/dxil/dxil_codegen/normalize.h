@@ -59,6 +59,7 @@ struct DxilNormalizeResult {
 [[nodiscard]] DxilNormalizeResult
 normalize_ast_to_dxil_xir(luisa::compute::Function kernel,
                           const luisa::compute::ShaderOption &option,
-                          const DxilTarget &target) noexcept;
+                          const DxilTarget &target,
+                          luisa::optional<luisa::compute::xir::RasterStage> stage = luisa::nullopt) noexcept;
 
 }// namespace lc::dxil

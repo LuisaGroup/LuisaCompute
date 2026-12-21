@@ -709,15 +709,24 @@ enum struct CallOp : uint32_t {
     DOT4X8_U, // (uint a, uint b, uint acc): uint
     DOT4X8_SU,// (uint a, uint b, int acc): int
     // Appended to preserve the numeric values of all existing public ops.
+    // Cyclic trig: sine/cosine of an angle expressed in *turns* (cycles of
+    // 2*pi), i.e. sin(2*pi*x) and cos(2*pi*x). These are portable operations
+    // with a portable lowering: a backend evaluates sin/cos(2*pi*x) in the
+    // element type, and a target with a native 2pi form (CUDA 13.5+
+    // __sin2pif/__cos2pif/__sincos2pif, PTX sin.approx.2pi.f32) may use that
+    // form instead. Both are approximations with target-dependent numerics.
+    //
+    // SINCOS_2PI returns both values from one trigonometric call, which is why
+    // its result is a float2 {sin, cos} instead of a single value.
+    SIN_2PI, // (floatN x) -> floatN ; sin(2*pi*x)
+    COS_2PI, // (floatN x) -> floatN ; cos(2*pi*x)
+    SINCOS_2PI, // (float x) -> float2 ; {sin(2*pi*x), cos(2*pi*x)}
     // CUDA-only device operations (CUDA 13.5+ device intrinsics / PTX).
     // The CUDA AST backend lowers them to the device library (or inline PTX);
     // the CUDA XIR-to-LLVM path rejects them explicitly, and every other
     // backend/dialect rejects them as CUDA-only (fail closed, never degrade).
     // Naming rule (see the CUDA-only block above): an operation that only the
     // CUDA backend can lower must be named `CUDA_<NAME>`.
-    CUDA_SIN_2PI,      // (floatN x) -> floatN ; sin(2*pi*x), CUDA 13.5+ __sin2pif
-    CUDA_COS_2PI,      // (floatN x) -> floatN ; cos(2*pi*x), CUDA 13.5+ __cos2pif
-    CUDA_SINCOS_2PI,   // (float x) -> float2 ; {sin(2*pi*x), cos(2*pi*x)}, CUDA 13.5+ __sincos2pif
     CUDA_PREFETCH_L2,  // (uint64 device_addr) -> void ; inline PTX prefetch.global.L2
     CUDA_SET_MAX_NREG, // (uint count_imm, bool increase_imm) -> void ; sm_90+ setmaxnreg.inc/dec, count multiple of 8 in [24, 256]
 };

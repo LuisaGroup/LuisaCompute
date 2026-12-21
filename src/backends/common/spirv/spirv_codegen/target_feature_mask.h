@@ -14,6 +14,21 @@ namespace lc::spirv {
 // values from its bool-field order.
 using SpirvTargetFeatureMask = uint64_t;
 
+// The shared 64-bit ABI has only two unused bits and is also part of
+// compute cache identities. Graphics stages extend it in the raster section.
+using SpirvRasterFeatureMask = uint32_t;
+namespace raster_feature {
+inline constexpr SpirvRasterFeatureMask kFragmentShaderBarycentric = 1u << 0u;
+inline constexpr SpirvRasterFeatureMask kGeometryShader = 1u << 1u;
+inline constexpr SpirvRasterFeatureMask kSampleRateShading = 1u << 2u;
+inline constexpr SpirvRasterFeatureMask kVertexPipelineStoresAndAtomics = 1u << 3u;
+inline constexpr SpirvRasterFeatureMask kFragmentStoresAndAtomics = 1u << 4u;
+inline constexpr SpirvRasterFeatureMask kShaderDemoteToHelperInvocation = 1u << 5u;
+inline constexpr auto kCapabilityMask = kFragmentShaderBarycentric | kGeometryShader | kSampleRateShading |
+                                        kShaderDemoteToHelperInvocation;
+inline constexpr auto kKnownMask = kCapabilityMask | kVertexPipelineStoresAndAtomics | kFragmentStoresAndAtomics;
+}// namespace raster_feature
+
 namespace target_feature {
 
 inline constexpr SpirvTargetFeatureMask sampled_image_array_dynamic_indexing = 0x0000000000000001ull;
