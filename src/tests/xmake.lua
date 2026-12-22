@@ -665,6 +665,18 @@ test_proj("test_vk_shader_compile_pool", "unit/runtime/test_vk_shader_compile_po
     -- (roofline, vectorization, cp.async pipelining, launch overhead); run with
     -- `xmake run benchmark_part2_verify <backend> [--csv out.csv]`.
     test_proj("benchmark_part2_verify", "benchmark/benchmark_part2_verify.cpp")
+-- Common paired A/B optimization benchmark harness + self-tests:
+-- `xmake run benchmark_ab_harness <backend> [--case all] [--json out.json]`.
+test_proj("benchmark_ab_harness", "benchmark/benchmark_ab_harness.cpp")
+-- Document-sourced optimization verification suite (11 paired A/B cases; see
+-- .agents/skills/lc_optimize/doc_optimization_ab_reference.md); run with
+-- `xmake run benchmark_doc_optimizations <backend> [--case NAME] [--json out.json]`.
+test_proj("benchmark_doc_optimizations", {
+    "benchmark/benchmark_doc_optimizations.cpp",
+    "benchmark/doc_opt_memory.cpp",
+    "benchmark/doc_opt_compute.cpp",
+    "benchmark/doc_opt_control.cpp",
+})
 -- cuda-backend dispatch vs. CUDA kernels launched through the Vulkan runtime
 -- (VK_NV_cuda_kernel_launch) with the reorder pass on/off; run with
 -- `xmake run benchmark_cuda_vs_vk_cuda_reorder vk`. It needs both the vk and the

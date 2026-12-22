@@ -571,6 +571,17 @@ target_link_libraries(benchmark_command_reorder_host PRIVATE luisa-compute-ext-v
 # (roofline, vectorization, cp.async pipelining, launch overhead):
 # benchmark_part2_verify <backend> [--csv f.csv]
 luisa_compute_add_test(benchmark_part2_verify benchmark/benchmark_part2_verify.cpp)
+# Common paired A/B optimization benchmark harness + self-tests (GPU harness, not CTest-registered):
+luisa_compute_add_test(benchmark_ab_harness benchmark/benchmark_ab_harness.cpp)
+# Document-sourced optimization verification suite (11 paired A/B cases; see
+# .agents/skills/lc_optimize/doc_optimization_ab_reference.md);
+# not CTest-registered (needs a GPU device):
+# benchmark_doc_optimizations <backend> [--case NAME] [--quick] [--json out.json]
+luisa_compute_add_test(benchmark_doc_optimizations benchmark/benchmark_doc_optimizations.cpp)
+target_sources(benchmark_doc_optimizations PRIVATE
+        benchmark/doc_opt_memory.cpp
+        benchmark/doc_opt_compute.cpp
+        benchmark/doc_opt_control.cpp)
 # Plan P5.1: cold/warm create benchmark for ordered parallel shader compilation.
 # Needs a GPU device, so it is not CTest-registered:
 #   benchmark_vk_shader_compile vk [--shaders N] [--workers 0|1|N] [--rounds R]

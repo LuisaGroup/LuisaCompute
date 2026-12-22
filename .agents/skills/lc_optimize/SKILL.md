@@ -1717,3 +1717,41 @@ There is no general DSL cluster-dimension launch API; sm_90+ kernels have an imp
 5. Check numerical semantics per backend: reduction order, packed decode, `dot2add` rounding, fast math, and fully masked/nonfinite inputs.
 6. Verify synchronization with stress/repeat runs: split-barrier pairing, PDL all-thread waits, mbarrier arrival+transaction counts, graph lifetime/update rules.
 7. Benchmark operator and complete request separately using §25/§26.1. Record route and fallback counters. A successful compile or synthetic parity run is not a performance result.
+
+---
+
+## 28. Document-Corpus Optimization Verification (Measured on RTX 4080 SUPER, cuda/vk/dx)
+
+Eleven optimization techniques from the downloaded vendor/community corpus (`optimize_content/OPTIMIZATION_CANDIDATES.md`) were implemented and A/B-tested with the paired interleaved harness (`src/tests/common/ab_bench.h`, suite `src/tests/benchmark/benchmark_doc_optimizations.cpp` + `doc_opt_{memory,compute,control}.cpp`; warmup 5, 21 paired samples, shared auto-batch, 5% threshold + paired bootstrap 95% CI, pre/post FP64 or bit-exact oracles, ragged tails, and NaN canaries). **Full code snippets, NCU counters, and boundaries: [doc_optimization_ab_reference.md](doc_optimization_ab_reference.md).**
+
+| Technique (case) | cuda | vk | dx | Verdict (cuda) |
+|---|---|---|---|---|
+| 4×4 register tile in shared-tiled SGEMM (`reg_tile_gemm`) | **3.52×** | **3.66×** | **3.99×** | IMPROVED (+71.6%) |
+| Warp-aggregated hot-bin atomics (`warp_aggregated_atomics`) | **29.36×** | 1.00× | **25.79×** | IMPROVED (+96.6%) |
+| Elementwise chain fusion, 3→1 kernels (`fused_elementwise_chain`) | **2.13×** | **2.10×** | **2.11×** | IMPROVED (+53.1%) |
+| Algebraic symmetry removes divergent SFU arms (`branchless_select`) | **1.74×** | **1.39×** | **1.54×** | IMPROVED (+42.4%) |
+| SoA vs `float3` AoS (`soa_vs_float3_aos`) | **1.33×** | **1.31×** | **1.33×** | IMPROVED (+24.6%) |
+| `Kernel3D` IDs vs runtime int div/mod (`runtime_div_mod_elimination`) | **1.22×** | **1.09×** | **1.10×** | IMPROVED (+18.0%) |
+| Shared stride +1 padding (`smem_bank_padding`) | **1.11×** | **1.13×** | **1.14×** | IMPROVED (+9.9%) |
+| Manual 4-accumulator ILP (`ilp_multi_accumulator_dot`) | 0.92× | 1.00× | 0.95× | **REGRESSED** (−9.0%) |
+| `dot4x8` vs manual int8 unpack (`packed_dp4a_int8_dot`) | 1.00× | 1.00× | 1.01× | NEUTRAL |
+| `Constant<T>` LUT vs `Buffer<T>` (`constant_lut_vs_global`) | 1.00× | 1.03× | 1.03× | NEUTRAL (see trap below) |
+| `prefetch_l2` streaming stencil (`l2_prefetch_stream`, CUDA-only) | 0.98× | — | — | NEUTRAL (−2.2%) |
+
+### 28.1 Proven Rules (apply with the stated boundary)
+
+1. **Register-tile GEMM (4×4 outer product/thread)** after shared-memory staging: cuts shared loads/FMA ~4× and lifts FMA-pipe activity 3.1× (5.7% → 17.8% NCU) even as occupancy drops 66.8% → 40.8% (40 regs, 8.7 KB smem). Pad shared strides in both arms and guard ragged M/N/K.
+2. **Aggregate same-address warp atomics**: `$if (warp_active_all_equal(bin))` → `warp_active_sum(v)` → `warp_is_first_active_lane()` commits one `fetch_add`, with a `$else` per-lane fallback for divergent bins. Cuts L2 atomic sectors 32× (8.39M → 262k). Bit-exact for integers; NVIDIA's Vulkan driver already auto-aggregates (VK 1.00×), CUDA/DX gain 26–29×.
+3. **Fuse elementwise chains in registers**: `bias → tanh → scale+residual` in one pass moves 4 B/element instead of 8 B and drops 2 launches (~2.1× on all backends). Keep identical op order for near-bitwise parity.
+4. **Eliminate divergent SFU work algebraically, not just with `ite`**: a plain `ite` still evaluates both costly arms. When arms are mirror images (`±x`), hoisting `abs(x)` + `sin(a)cos(a) = 0.5*sin(2a)` removes divergence AND halves MUFU ops (1.74× CUDA) — but only pays when SFU work exceeds the memory roof (single-term fast-math transcendentals are already if-converted and DRAM/L2-bound → NEUTRAL).
+5. **Prefer SoA over `float3` AoS**: `luisa::float3` is `alignas(16)` (16 B, `basic_types.h:38-47`), not 12 B. AoS `p + v*dt` moves 48 B/particle vs 36 B for 3-plane SoA → 1.33× at the same ~598 GB/s DRAM roof (48/36 ratio). Padding to `float4` AoS alone saves nothing.
+6. **Use `Kernel2D/3D` `dispatch_id()` instead of runtime integer `%`/`/`**: runtime kernel-argument extents emit ~20-instruction `div.u32` sequences on CUDA. Hardware IDs + IMAD give +22% CUDA (DXC already magic-multiplies; +9–10% DX/VK). Pass runtime extents as kernel args when testing this — host `constexpr` captures constant-fold for free.
+7. **Pad shared tiles by +1 (or XOR-swizzle) on column/transposed access**: stride 32→33 cut NCU shared-load bank conflicts 164× (16.29M → 99.5k) and raised memory SOL 60.4% → 76.6%; end-to-end gain is +10–14% because 104 MB DRAM traffic caps the transpose.
+
+### 28.2 Conditioned / Rejected Priors & Harness Lessons
+
+- **Manual multi-accumulator ILP regressed CUDA (−9.0%) and DX (−5.1%)**: NVVM already unrolls a serial `$for` dot loop 4×; a hand-written 4-accumulator loop got unrolled again (33 → 117 PTX instrs/iter, 26 → 40 regs). Check `--artifact-dir` PTX/SASS before hand-unrolling.
+- **`dot4x8` (`dp4a`) matched manual byte-unpack**: NVVM auto-folds sign-extended shift/mask int8 dots into `dp4a.s32.s32`, and a streaming dot (AI ≈ 0.5 FLOP/B) is bandwidth-bound. Use `dot4x8` for clarity/compute-bound GEMM inner loops, not expecting a streaming win.
+- **`Constant<T>` regresses 2–3× on L2-resident divergent per-lane LUT indices** (CUDA 0.015 → 0.042 ms; VK/DX likewise): constant banks serialize 32 distinct addresses/warp, while a 1 KiB `Buffer<T>` stays L1-resident. Neutral when DRAM-bound. Reserve `Constant<T>` for warp-uniform scalars/tables.
+- **`prefetch_l2` does not help high-occupancy Ada streams**: −2% at 8-stride lookahead; −16.9% REGRESSED at 32 strides (L2 thrash). Hardware prefetch + TLP already saturate ~527 GB/s. CUDA-only.
+- **Harness gotchas**: `.dispatch(n)` takes total threads; CUDA AST early-returns threads past `dispatch_size`, so `sync_block()`/`Shared<T>` kernels must launch whole-block multiples (`make_grid_split`) and guard `i < n` inside. On CUDA, `warp_active_sum` lowers to `__activemask + fns.b32 + shfl.sync` (~24–28 regs): wrapping a 1-element/thread DRAM-bound block reduction regressed 36%, whereas warp-per-row reduction with zero barriers/shared memory improved **3.13× CUDA / 2.66× VK / 3.13× DX** (`benchmark_ab_harness`). Multi-kernel arms (unfused chain) time all dispatches of the arm inside one `run_ab` lambda.
