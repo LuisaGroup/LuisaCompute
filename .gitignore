@@ -315,7 +315,8 @@ CTestTestfile.cmake
 _deps
 
 .*cache
-
+/*cache*/
+/*plan*
 CMakeSettings.json
 
 **/__pycache__/**
