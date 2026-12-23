@@ -310,7 +310,8 @@ add_executable(benchmark_binary_file_stream benchmark/benchmark_binary_file_stre
 target_compile_features(benchmark_binary_file_stream PRIVATE cxx_std_20)
 target_link_libraries(benchmark_binary_file_stream PRIVATE luisa-compute-core)
 luisa_compute_add_test(test_type               unit/core/test_type.cpp               LABELS "unit;unit_core")
-luisa_compute_add_test(test_stl_containers     unit/core/test_stl_containers.cpp     LABELS "unit;unit_core")
+luisa_compute_add_test(test_stl_containers unit/core/test_stl_containers.cpp LABELS "unit;unit_core")
+luisa_compute_add_test(test_eastl_upstream unit/core/test_eastl_upstream.cpp LABELS "unit;unit_core")
 foreach (_map_rejection IN ITEMS mutable const)
     add_test(NAME test_map_at_reject_${_map_rejection}
             COMMAND ${CMAKE_COMMAND}
