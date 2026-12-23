@@ -658,10 +658,19 @@ llvm::Value *HIPCodegenLLVMImpl::_translate_resource_query_inst(IB &b, FunctionC
                         b.getInt32Ty()),
                     llvm_shift);
                 llvm::SmallVector<llvm::Value *, 3u> llvm_sizes;
-                llvm_sizes.emplace_back(b.CreateUIToFP(
-                    llvm_width, b.getFloatTy()));
-                llvm_sizes.emplace_back(b.CreateUIToFP(
-                    llvm_height, b.getFloatTy()));
+                // Direct texture gradients are expressed at mip zero, even
+                // for a view that starts at a coarser level. Scale the
+                // actual view dimensions back by 2^base before computing
+                // rho; the descriptor lookup applies the base separately.
+                const auto gradient_extent = [&](llvm::Value *view_size) {
+                    auto extent = b.CreateSelect(
+                        b.CreateICmpUGT(view_size, b.getInt32(1u)),
+                        view_size, b.getInt32(1u));
+                    return b.CreateUIToFP(b.CreateShl(extent, llvm_shift),
+                                         b.getFloatTy());
+                };
+                llvm_sizes.emplace_back(gradient_extent(llvm_width));
+                llvm_sizes.emplace_back(gradient_extent(llvm_height));
                 if (!is_2d) {
                     auto llvm_size_z_ptr = b.CreateInBoundsGEP(
                         b.getInt8Ty(), llvm_descriptor,
@@ -673,8 +682,7 @@ llvm::Value *HIPCodegenLLVMImpl::_translate_resource_query_inst(IB &b, FunctionC
                         b.CreateTrunc(
                             llvm_size_z, b.getInt32Ty()),
                         llvm_shift);
-                    llvm_sizes.emplace_back(b.CreateUIToFP(
-                        llvm_depth, b.getFloatTy()));
+                    llvm_sizes.emplace_back(gradient_extent(llvm_depth));
                 }
                 auto llvm_rho_x2 = static_cast<llvm::Value *>(
                     llvm::ConstantFP::get(b.getFloatTy(), 0.0));

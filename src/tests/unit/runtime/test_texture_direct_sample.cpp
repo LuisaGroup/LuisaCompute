@@ -468,7 +468,7 @@ void test_texture_direct_sample(Device &device) {
         }
 
         auto out2 = device.create_buffer<float4>(14u);
-        auto out3 = device.create_buffer<float4>(10u);
+        auto out3 = device.create_buffer<float4>(11u);
 
         Kernel1D k_mips = [&](ImageFloat i0, ImageFloat iv1,
                               VolumeFloat v0, VolumeFloat vv1,
@@ -504,11 +504,13 @@ void test_texture_direct_sample(Device &device) {
             // 3D view(1)
             o3.write(8u, tex3d_sample_static(vv1, uvw, SamplerFilter::LINEAR_LINEAR, SamplerAddress::EDGE));
             o3.write(9u, tex3d_sample_level_static(vv1, uvw, 1.0f, SamplerFilter::LINEAR_LINEAR, SamplerAddress::EDGE));
+            // The z gradient alone selects physical mip 2 from view(1).
+            o3.write(10u, tex3d_sample_grad_static(vv1, uvw, make_float3(0.0f, 0.0f, 0.5f), make_float3(0.0f), SamplerFilter::LINEAR_LINEAR, SamplerAddress::EDGE));
         };
 
         auto s_mips = device.compile(k_mips);
         std::array<float4, 14u> h2{};
-        std::array<float4, 10u> h3{};
+        std::array<float4, 11u> h3{};
         stream << s_mips(img, img.view(1u), vol, vol.view(1u), out2, out3).dispatch(1u)
                << out2.copy_to(h2.data())
                << out3.copy_to(h3.data())
@@ -540,6 +542,7 @@ void test_texture_direct_sample(Device &device) {
         expect(max_error(h3[7u], mip3_colors[2u]) < tol);
         expect(max_error(h3[8u], mip3_colors[1u]) < tol);
         expect(max_error(h3[9u], mip3_colors[2u]) < tol);
+        expect(max_error(h3[10u], mip3_colors[2u]) < tol);
     }
 
     // 4. BC1, BYTE4_SRGB, BC7_SRGB hardware decompression & sRGB decode (sample-only!)
@@ -553,8 +556,10 @@ void test_texture_direct_sample(Device &device) {
         for (size_t i = 0u; i < 16u; ++i) {
             srgb_bytes[i * 4u + 0u] = 128u;
             srgb_bytes[i * 4u + 1u] = 64u;
-            srgb_bytes[i * 4u + 2u] = 255u;
-            srgb_bytes[i * 4u + 3u] = 255u;
+            // A half-black, half-white edge distinguishes interpolation
+            // of linear values (0.5) from a post-filter decode (~0.214).
+            srgb_bytes[i * 4u + 2u] = (i % 4u < 2u) ? 0u : 255u;
+            srgb_bytes[i * 4u + 3u] = 128u;
         }
 
         auto bc7_srgb_img = device.create_image<float>(PixelStorage::BC7_SRGB, make_uint2(4u, 4u));
@@ -578,7 +583,7 @@ void test_texture_direct_sample(Device &device) {
                << synchronize();
 
         expect(max_error(h_out[0u], make_float4(1.0f, 0.0f, 0.0f, 1.0f)) < 1.0e-2f);
-        const float4 srgb_expected{srgb_u8_to_linear(128u), srgb_u8_to_linear(64u), 1.0f, 1.0f};
+        const float4 srgb_expected{srgb_u8_to_linear(128u), srgb_u8_to_linear(64u), 0.5f, 128.f / 255.f};
         expect(max_error(h_out[1u], srgb_expected) < 1.0e-2f);
         const float4 bc7_expected{srgb_u8_to_linear(128u), srgb_u8_to_linear(64u), 0.0f, 254.0f / 255.0f};
         expect(max_error(h_out[2u], bc7_expected) < 1.5e-2f);
