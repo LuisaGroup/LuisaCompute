@@ -12,6 +12,7 @@
 #include <luisa/core/binary_io.h>
 #include <luisa/core/string_scratch.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/host_profiler.h>
 #include <luisa/core/stl/hash.h>
 #include <luisa/runtime/rhi/sampler.h>
 #include <luisa/runtime/bindless_array.h>
@@ -1119,6 +1120,7 @@ void CUDADevice::set_stream_log_callback(uint64_t stream_handle, const StreamLog
 }
 
 void CUDADevice::dispatch(uint64_t stream_handle, CommandList &&list) noexcept {
+    auto _hp = host_profiler::zone("luisa.cuda.device.dispatch");
     if (!list.empty()) {
         with_handle([stream = reinterpret_cast<CUDAStream *>(stream_handle),
                      list = std::move(list)]() mutable noexcept {
@@ -1331,6 +1333,7 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
     // try disk cache (bypassed when cost statistics were requested so the
     // report is emitted for a warm cache too)
     auto ptx = [&] {
+        auto _hp_cache = host_profiler::zone("luisa.cuda.shader_cache_lookup");
         if (collect_stats) { return luisa::vector<std::byte>{}; }
         luisa::unique_ptr<BinaryStream> ptx_stream;
         luisa::unique_ptr<BinaryStream> metadata_stream;
@@ -1367,6 +1370,7 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
     // LLVM codegen is deliberately lazy: cached code must be checked before
     // translating AST to XIR and running the LLVM optimization pipeline.
     if (ptx.empty() && generate_ptx) {
+        auto _hp_codegen = host_profiler::zone("luisa.cuda.shader_codegen");
         luisa::string generated = generate_ptx(expected_metadata);
         LUISA_ASSERT(expected_metadata.ray_query_payload_count >= 2u &&
                          expected_metadata.ray_query_payload_count <= 32u,
@@ -1395,8 +1399,11 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
                 src_dump_path = _io->write_shader_source(src_name, src_data);
             }
         }
-                  luisa::string src_filename{luisa::to_string(src_dump_path)};
-        ptx = _compiler->compile(source, src_filename, nvrtc_options, &expected_metadata);
+        luisa::string src_filename{luisa::to_string(src_dump_path)};
+        {
+            auto _hp_compile = host_profiler::zone("luisa.cuda.shader_compile");
+            ptx = _compiler->compile(source, src_filename, nvrtc_options, &expected_metadata);
+        }
         if (!ptx.empty()) {
             luisa::span ptx_data{
                 reinterpret_cast<const std::byte *>(ptx.data()), ptx.size()};
@@ -1467,7 +1474,10 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
     }
 
     // create the shader object
-    auto p = with_handle([&]() noexcept -> CUDAShader * {
+    CUDAShader *p = nullptr;
+    {
+        auto _hp_module = host_profiler::zone("luisa.cuda.shader_module_load");
+        p = with_handle([&]() noexcept -> CUDAShader * {
         if (expected_metadata.kind == CUDAShaderMetadata::Kind::RAY_TRACING) {
             return new_with_allocator<CUDAShaderOptiX>(
                 handle().optix_context(), std::move(ptx),
@@ -1483,9 +1493,10 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
             expected_metadata.entry_name.empty() ? "kernel_main" :
                                                    expected_metadata.entry_name.c_str(),
             expected_metadata, std::move(bound_arguments),
-            option.enable_cache || uses_user_path,
-            launch_attributes);
-    });
+                  option.enable_cache || uses_user_path,
+                  launch_attributes);
+        });
+    }
     if (collect_stats) {
         if (p != nullptr && p->is_native()) {
             record_cuda_live_function_stats(
@@ -1507,6 +1518,7 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
 }
 
 ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
+    auto _hp = host_profiler::zone("luisa.cuda.create_shader");
     if (kernel.allowed_warp_size().value_or(32) != 32) [[unlikely]] {
         LUISA_ERROR("CUDA backend only support warp size 32.");
     }

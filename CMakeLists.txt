@@ -47,6 +47,7 @@ option(LUISA_COMPUTE_ENABLE_PACKAGE_DISTRIBUTION
 
 set(_LUISA_COMPUTE_DEFAULT_DEVELOPER_FEATURES ON)
 set(_LUISA_COMPUTE_DEFAULT_BUILD_TESTS ${LUISA_COMPUTE_MASTER_PROJECT})
+option(LUISA_COMPUTE_ENABLE_TRACY "Enable host profiling via Tracy (builds luisa-tracy shared library)" OFF)
 if (LUISA_COMPUTE_ENABLE_PACKAGE_DISTRIBUTION)
     # The fallback backend has additional toolchain/runtime distribution
     # requirements. It remains opt-in for a binary SDK while the native GPU
@@ -315,13 +316,15 @@ endif ()
 
 if (LUISA_COMPUTE_ENABLE_DSL)
     target_compile_definitions(luisa-compute-include INTERFACE LUISA_ENABLE_DSL=1)
-
-# Strict XIR closure: XIR is the single intermediate representation of every backend
-# in this tree and no AST-only code path is left, so a CMake build is always a strict
-# XIR build. The umbrella header (`include/luisa/luisa-compute.h`), the device
-# configuration extensions (`dx_config_ext.h`) and the tests switch on this
-# definition, and `cmake/tests/package/main.cpp` asserts that it is exported.
-target_compile_definitions(luisa-compute-include INTERFACE LUISA_ENABLE_XIR=1)
+    # Strict XIR closure: XIR is the single intermediate representation of every backend
+    # in this tree and no AST-only code path is left, so a CMake build is always a strict
+    # XIR build. The umbrella header (`include/luisa/luisa-compute.h`), the device
+    # configuration extensions (`dx_config_ext.h`) and the tests switch on this
+    # definition, and `cmake/tests/package/main.cpp` asserts that it is exported.
+    target_compile_definitions(luisa-compute-include INTERFACE LUISA_ENABLE_XIR=1)
+endif ()
+if (LUISA_COMPUTE_ENABLE_TRACY)
+    target_compile_definitions(luisa-compute-include INTERFACE LUISA_ENABLE_TRACY=1)
 endif ()
 
 install(TARGETS luisa-compute-include

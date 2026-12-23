@@ -6,6 +6,7 @@
 #include <luisa/runtime/rtx/opacity_micromap.h>
 #include <luisa/runtime/rtx/triangle.h>
 #include <luisa/core/stl/string.h>
+#include <luisa/core/host_profiler.h>
 
 namespace luisa {
 class BinaryIO;
@@ -362,6 +363,7 @@ public:
     template<size_t N, typename... Args>
     [[nodiscard]] auto compile(const Kernel<N, Args...> &kernel,
                                const ShaderOption &option = {}) noexcept {
+        auto _hp = luisa::host_profiler::zone("luisa.device.compile");
         return _create<Shader<N, Args...>>(kernel.function()->function(), option);
     }
 
@@ -426,6 +428,7 @@ public:
 
     template<size_t N, typename... Args>
     [[nodiscard]] auto load_shader(luisa::string_view shader_name) noexcept {
+        auto _hp = luisa::host_profiler::zone("luisa.device.load_shader");
         return _create<Shader<N, Args...>>(shader_name);
     }
 

@@ -827,8 +827,14 @@ endif ()
 # luisa-compute-ext INTERFACE target: luisa-compute-core links that umbrella,
 # while luisa-ext-dxil-builder links luisa-compute-core PUBLIC, which would be a
 # cycle (same reasoning as glslang above).  Consumers link it explicitly.
-if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER)
-    add_subdirectory(dxil_builder)
-    luisa_compute_install_extension(luisa-compute-ext-dxil-builder
-            INCLUDE dxil_builder/include/dxil_builder)
-endif ()
+  if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER)
+      add_subdirectory(dxil_builder)
+      luisa_compute_install_extension(luisa-compute-ext-dxil-builder
+              INCLUDE dxil_builder/include/dxil_builder)
+  endif ()
+  # Optional host profiling (Tracy) shared library. Deliberately not attached to
+  # the luisa-compute-ext interface and never linked by core/backends: core
+  # resolves the Tracy C API dynamically at runtime.
+  if (LUISA_COMPUTE_ENABLE_TRACY)
+      include(${CMAKE_CURRENT_SOURCE_DIR}/tracy.cmake)
+  endif ()

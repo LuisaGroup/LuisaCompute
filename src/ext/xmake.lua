@@ -354,8 +354,16 @@ end
 -- C++20 luisa::dxil::Builder facade).  Included while the `lc-rename-ext`
 -- rule is still active; its two targets opt out of the automatic
 -- "luisa-ext-lc-*" basename and set their own names in on_load.
-if has_config("lc_enable_dxil_builder") then
-    includes("dxil_builder")
-end
+  if has_config("lc_enable_dxil_builder") then
+      includes("dxil_builder")
+  end
 
-table.remove(_config_rules, rename_rule_idx)
+  table.remove(_config_rules, rename_rule_idx)
+
+  -- Optional host profiling (Tracy) shared library. Defined outside the
+  -- lc-rename-ext rule so the target keeps the name/output luisa-tracy and is
+  -- never renamed to luisa-ext-*. Nothing links it: luisa-core resolves the
+  -- Tracy C API dynamically at runtime.
+  if has_config("lc_enable_tracy") then
+      includes("tracy.xmake.lua")
+  end

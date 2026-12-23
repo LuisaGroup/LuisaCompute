@@ -1,4 +1,5 @@
 #include <luisa/core/clock.h>
+#include <luisa/core/host_profiler.h>
 #include <luisa/core/binary_io.h>
 #include "../common/subprocess.h"
 #include "cuda_error.h"
@@ -246,8 +247,8 @@ inline auto query_nvrtc_version(const char *exe_path) {
 luisa::vector<std::byte> CUDACompiler::compile(const luisa::string &src, const luisa::string &src_filename,
                                                luisa::span<const char *const> options,
                                                const CUDAShaderMetadata *metadata,
-                                               luisa::string *error) const noexcept {
-
+                                                 luisa::string *error) const noexcept {
+    auto _hp = host_profiler::zone("luisa.cuda.nvrtc_compile");
     Clock clk;
 
 #ifndef NDEBUG

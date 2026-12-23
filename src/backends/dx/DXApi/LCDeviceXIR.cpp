@@ -16,6 +16,7 @@
 #include <Resource/FeatureCheck.h>
 #include <Shader/ComputeShader.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/host_profiler.h>
 #include <luisa/core/stl/hash.h>
 #include <luisa/core/clock.h>
 #include <luisa/vstl/md5.h>
@@ -173,6 +174,7 @@ lc::dxil::DxilTarget native_dxil_target(Device *device) noexcept {
 }// namespace detail
 
 ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
+    auto _hp = host_profiler::zone("luisa.dx.create_shader");
     // CUDA-only launch attributes (cluster dimensions, portable cluster size
     // mode, shared-memory mode, dynamic shared memory) have no DirectX lowering;
     // fail closed with the attribute name instead of silently dropping them.
@@ -217,7 +219,10 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
         // AOT: compile, then persist the v8 native artifact. No device object is
         // created, so this works in a headless process with no GPU and no DXC.
         auto compile_clock = Clock{};
-        auto result = lc::dxil::compile_dxil(kernel, option, target);
+        auto result = [&] {
+            auto _hp_dxil = host_profiler::zone("luisa.dx.dxil_compile");
+            return lc::dxil::compile_dxil(kernel, option, target);
+        }();
         if (result.succeeded()) {
             ComputeShader::record_native_dxil_manifest(
                 kernel, result, shader_label, option.name, kernel.block_size(),
@@ -258,20 +263,26 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
             cache_type = CacheType::ByteCode;
         }
     }
-    auto res = ComputeShader::compile_native_dxil(
-        native_device.file_io,
-        native_device.profiler,
-        &native_device,
-        kernel,
-        [&]() { return lc::dxil::compile_dxil(kernel, option, target); },
-        cache_md5,
-        lc::shader_abi::binding_to_arg(kernel.bound_arguments()),
-        kernel.block_size(),
-        file_name,
-        cache_type,
-        !option.stats_file_path.empty(),
-        option.stats_file_path,
-        shader_label);
+    auto res = [&] {
+        auto _hp_native = host_profiler::zone("luisa.dx.shader_native_dxil");
+        return ComputeShader::compile_native_dxil(
+            native_device.file_io,
+            native_device.profiler,
+            &native_device,
+            kernel,
+            [&]() {
+                auto _hp_dxil = host_profiler::zone("luisa.dx.dxil_compile");
+                return lc::dxil::compile_dxil(kernel, option, target);
+            },
+            cache_md5,
+            lc::shader_abi::binding_to_arg(kernel.bound_arguments()),
+            kernel.block_size(),
+            file_name,
+            cache_type,
+            !option.stats_file_path.empty(),
+            option.stats_file_path,
+            shader_label);
+    }();
     info.block_size = kernel.block_size();
     info.handle = reinterpret_cast<uint64>(res);
     info.native_handle = res->pso();
@@ -281,6 +292,7 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
 ShaderCreationInfo LCDevice::load_shader(
     vstd::string_view file_name,
     vstd::span<Type const *const> types) noexcept {
+        auto _hp = host_profiler::zone("luisa.dx.load_shader");
     // Reads back a v8 native artifact written by the AOT path. The artifact is
     // validated against this device's shader model and feature mask, so a file
     // built for a different target is reported as invalid instead of being handed

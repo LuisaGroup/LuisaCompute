@@ -20,6 +20,7 @@
 #include <luisa/ast/op.h>
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/host_profiler.h>
 #include <luisa/core/stl/string.h>
 #include <luisa/core/stl/memory.h>
 #include "../common/shader_cost/cost_report_serializer.h"
@@ -4849,10 +4850,12 @@ void Device::destroy_stream(uint64_t handle) noexcept {
     delete stream;
 }
 void Device::synchronize_stream(uint64_t stream_handle) noexcept {
+    auto _hp = host_profiler::zone("luisa.vk.device.synchronize_stream");
     reinterpret_cast<Stream *>(stream_handle)->sync();
 }
 void Device::dispatch(
     uint64_t stream_handle, CommandList &&list) noexcept {
+    auto _hp = host_profiler::zone("luisa.vk.device.dispatch");
     reinterpret_cast<Stream *>(stream_handle)->dispatch(list.commands(), list.steal_callbacks(), list.presents(), _inqueue_limit);
 }
 
@@ -6193,6 +6196,7 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     luisa::string native_disassembly_path;
     std::vector<uint32_t> indirect_spirv;
     auto compile_native_spirv = [&] {
+        auto _hp = host_profiler::zone("luisa.vk.spirv_codegen");
         Clock codegen_clock;
         auto variants =
             lc::spirv::SpirvCodegenEntry::compile_spirv_dispatch_variants(
@@ -6288,6 +6292,7 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     // the copy of the bytes happens under the lock - decoding, validating and code
     // generation all run outside it, so a slow kernel cannot serialize the cache.
     auto read_cached_artifact = [&] {
+        auto _hp = host_profiler::zone("luisa.vk.shader_cache");
         std::lock_guard cache_lock{_shader_cache_mtx};
         return ShaderSerializer::read_shader_artifact(
             serde_type, _binary_io, shader_name);
@@ -6611,6 +6616,7 @@ ShaderCreationInfo Device::_publish_compute_shader(
             this, prepared.artifact_name, prepared.pso_seed_name);
     }
     if (prepared.write_artifact) {
+        auto _hp = host_profiler::zone("luisa.vk.shader_cache");
         std::lock_guard cache_lock{_shader_cache_mtx};
         ShaderSerializer::write_bytecode_artifact(
             prepared.artifact_type, _binary_io,
@@ -6679,6 +6685,7 @@ ShaderCreationInfo Device::_publish_compute_shader(
 }
 
 ShaderCreationInfo Device::create_shader(const ShaderOption &option, Function kernel) noexcept {
+    auto _hp = host_profiler::zone("luisa.vk.create_shader");
     // CUDA-only launch attributes (cluster dimensions, portable cluster size
     // mode, shared-memory mode, dynamic shared memory) have no Vulkan lowering;
     // fail closed with the attribute name instead of silently dropping them.

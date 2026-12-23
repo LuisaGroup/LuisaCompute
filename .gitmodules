@@ -53,3 +53,6 @@
 [submodule "src/ext/optix"]
 	path = src/ext/optix
 	url = https://github.com/NVIDIA/optix-dev.git
+[submodule "src/ext/tracy"]
+	path = src/ext/tracy
+	url = https://github.com/wolfpld/tracy.git

@@ -3,6 +3,7 @@
 #include <luisa/runtime/command_list.h>
 #include <luisa/runtime/swapchain.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/host_profiler.h>
 
 namespace luisa::compute {
 
@@ -31,6 +32,7 @@ void CommandList::clear() noexcept {
 }
 
 CommandList &CommandList::append(luisa::unique_ptr<Command> &&cmd) noexcept {
+    auto _hp = host_profiler::zone("luisa.cmdlist.append");
     if (cmd) {
         if (cmd->tag() == Command::Tag::EAccelBuildCommand) {
             _has_placed_accel |= static_cast<AccelBuildCommand *>(cmd.get())->placement() != nullptr;
@@ -49,6 +51,7 @@ CommandList &CommandList::add_callback(luisa::move_only_function<void()> &&callb
 }
 
 CommandList &CommandList::add_range(CommandList &&cmdlist) noexcept {
+    auto _hp = host_profiler::zone("luisa.cmdlist.add_range");
     if (cmdlist.empty()) [[unlikely]] { return *this; }
     _has_placed_accel |= cmdlist._has_placed_accel;
     // move commands into this command list
@@ -101,6 +104,9 @@ CommandList CommandList::create(size_t reserved_command_size, size_t reserved_ca
 CommandList::CommandList() noexcept = default;
 
 CommandList::Commit CommandList::commit() noexcept {
+    auto _hp = host_profiler::zone("luisa.cmdlist.commit");
+    host_profiler::plot_int("luisa.cmdlist.commands",
+                            static_cast<std::int64_t>(_commands.size()));
     _committed = true;
     return Commit{std::move(*this)};
 }

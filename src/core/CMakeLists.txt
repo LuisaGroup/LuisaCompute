@@ -9,15 +9,20 @@ set(LUISA_COMPUTE_CORE_SOURCES
         binary_io.cpp
         blob.cpp
         dynamic_module.cpp
-        first_fit.cpp
-        logging.cpp
+          first_fit.cpp
+          host_profiler.cpp
+          logging.cpp
         platform.cpp
         pool.cpp
         string_scratch.cpp)
 
 find_package(Threads REQUIRED)
 add_library(luisa-compute-core ${LUISA_COMPUTE_CORE_STL_SOURCES} ${LUISA_COMPUTE_CORE_SOURCES})
-target_compile_definitions(luisa-compute-core PRIVATE LUISA_CORE_EXPORT_DLL=1)
+  target_compile_definitions(luisa-compute-core PRIVATE LUISA_CORE_EXPORT_DLL=1)
+  if (LUISA_COMPUTE_ENABLE_TRACY)
+      target_include_directories(luisa-compute-core SYSTEM PRIVATE
+              ${CMAKE_CURRENT_SOURCE_DIR}/../ext/tracy/public)
+  endif ()
 if (WIN32 AND LUISA_COMPUTE_DISABLE_WIN_MESSAGE_BOX)
     target_compile_definitions(luisa-compute-core PUBLIC LUISA_DISABLE_WIN_MESSAGE_BOX)
     if (MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")

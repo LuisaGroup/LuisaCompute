@@ -2,6 +2,7 @@
 
 #include <luisa/core/logging.h>
 #include <luisa/core/magic_enum.h>
+#include <luisa/core/host_profiler.h>
 #include <luisa/runtime/device.h>
 #include <luisa/runtime/stream.h>
 #include "rtx/accel_build_interface.h"
@@ -9,10 +10,14 @@
 namespace luisa::compute {
 
 Stream Device::create_stream(StreamTag stream_tag) noexcept {
+    auto _hp = host_profiler::zone("luisa.device.create_stream");
     return _create<Stream>(stream_tag);
 }
 
 void Stream::_dispatch(CommandList &&list) noexcept {
+    auto _hp = host_profiler::zone("luisa.stream.submit");
+    host_profiler::plot_int("luisa.stream.batch_commands",
+                            static_cast<std::int64_t>(list.commands().size()));
     _check_is_valid();
     if (!list.empty()) {
 #ifndef NDEBUG
@@ -73,6 +78,7 @@ Stream::Delegate Stream::operator<<(luisa::unique_ptr<Command> &&cmd) noexcept {
 }
 
 void Stream::_synchronize() noexcept {
+    auto _hp = host_profiler::zone("luisa.stream.synchronize");
     _check_is_valid();
     device()->synchronize_stream(handle());
 }
@@ -99,6 +105,7 @@ Stream::Delegate::~Delegate() noexcept {
 }
 
 void Stream::Delegate::_commit() noexcept {
+    auto _hp = host_profiler::zone("luisa.stream.delegate_commit");
     if (_stream != nullptr && !_command_list.empty()) {
         *_stream << _command_list.commit();
     }

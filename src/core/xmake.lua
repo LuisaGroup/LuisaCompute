@@ -54,11 +54,17 @@ on_load(function(target)
             public = true
         })
     end
-    if has_config("lc_enable_dsl") then
-        target:add("defines", "LUISA_ENABLE_DSL", {
-            public = true
-        })
-    end
+      if has_config("lc_enable_dsl") then
+          target:add("defines", "LUISA_ENABLE_DSL", {
+              public = true
+          })
+      end
+      if has_config("lc_enable_tracy") then
+          target:add("defines", "LUISA_ENABLE_TRACY=1", {
+              public = true
+          })
+          target:add("sysincludedirs", rela("../ext/tracy/public"))
+      end
     if has_config("lc_use_system_stl") then
         target:add("defines", "LUISA_USE_SYSTEM_STL", "_ENABLE_EXTENDED_ALIGNED_STORAGE", {
             public = true

@@ -36,6 +36,7 @@
 #include <luisa/ast/function_builder.h>
 #include <Resource/DepthBuffer.h>
 #include <luisa/core/clock.h>
+#include <luisa/core/host_profiler.h>
 #include "../../common/backend_print_code.h"
 #include "../../common/device_memory_info_win32.h"
 #include "../../common/env_flag.h"
@@ -440,6 +441,7 @@ void LCDevice::synchronize_stream(uint64 stream_handle) noexcept {
     }
 }
 void LCDevice::dispatch(uint64 stream_handle, CommandList &&list) noexcept {
+    auto _hp = host_profiler::zone("luisa.dx.device.dispatch");
     auto queue = reinterpret_cast<CmdQueueBase *>(stream_handle);
     switch (queue->tag()) {
         case CmdQueueTag::MainCmd: {

@@ -1,4 +1,5 @@
 #include <luisa/core/logging.h>
+#include <luisa/core/host_profiler.h>
 #include <luisa/runtime/device.h>
 #include <luisa/runtime/event.h>
 
@@ -6,11 +7,13 @@ namespace luisa::compute {
 
 void Event::Signal::operator()(DeviceInterface *device,
                                uint64_t stream_handle) const && noexcept {
+    auto _hp = host_profiler::zone("luisa.stream.signal_event");
     device->signal_event(handle, stream_handle, fence);
 }
 
 void Event::Wait::operator()(DeviceInterface *device,
                              uint64_t stream_handle) const && noexcept {
+    auto _hp = host_profiler::zone("luisa.stream.wait_event");
     device->wait_event(handle, stream_handle, fence);
 }
 
@@ -60,6 +63,7 @@ Event &Event::operator=(Event const &rhs) noexcept {
 }
 
 void Event::synchronize(uint64_t fence) const noexcept {
+    auto _hp = host_profiler::zone("luisa.event.synchronize");
     _check_is_valid();
     if (fence == std::numeric_limits<uint64_t>::max()) { fence = last_fence(); }
     device()->synchronize_event(handle(), fence);
@@ -144,6 +148,7 @@ bool TimelineEvent::is_completed(uint64_t fence) const noexcept {
 }
 
 void TimelineEvent::synchronize(uint64_t fence) const noexcept {
+    auto _hp = host_profiler::zone("luisa.event.synchronize");
     _check_is_valid();
     device()->synchronize_event(handle(), fence);
 }

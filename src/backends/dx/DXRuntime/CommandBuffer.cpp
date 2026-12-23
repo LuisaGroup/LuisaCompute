@@ -8,6 +8,7 @@
 #endif
 #include <Resource/SparseTexture.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/host_profiler.h>
 namespace lc::dx {
 CommandBuffer::CommandBuffer(CommandBuffer &&v)
     : _cmd_list(std::move(v._cmd_list)),
@@ -61,6 +62,7 @@ void CommandBufferBuilder::dispatch_compute(
     size_t captured_begin,
     size_t captured_end,
     vstd::span<const uint8_t> captured_is_dynamic) {
+        auto _hp = host_profiler::zone("luisa.dx.record.dispatch");
     auto calc = [](uint disp, uint thd) {
         return (disp + thd - 1) / thd;
     };
@@ -98,6 +100,7 @@ void CommandBufferBuilder::dispatch_compute(
     size_t captured_begin,
     size_t captured_end,
     vstd::span<const uint8_t> captured_is_dynamic) {
+        auto _hp = host_profiler::zone("luisa.dx.record.dispatch");
     auto c = _cb->_cmd_list.Get();
     if (cs->root_sig() != _bound_compute_root_sig) {
         c->SetComputeRootSignature(cs->root_sig());
@@ -152,6 +155,7 @@ void CommandBufferBuilder::dispatch_compute_indirect(
     size_t captured_begin,
     size_t captured_end,
     vstd::span<const uint8_t> captured_is_dynamic) {
+        auto _hp = host_profiler::zone("luisa.dx.record.dispatch_indirect");
     auto c = _cb->_cmd_list.Get();
     auto res = indirectBuffer.GetResource();
     size_t byteSize = indirectBuffer.GetByteSize();

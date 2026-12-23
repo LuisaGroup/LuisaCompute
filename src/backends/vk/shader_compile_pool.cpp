@@ -7,6 +7,7 @@
 
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/host_profiler.h>
 
 #include "device.h"
 
@@ -271,6 +272,7 @@ luisa::compute::VulkanShaderCompileStatus ShaderCompilePool::compile(
     luisa::span<const luisa::compute::VulkanShaderCompileRequest> requests,
     luisa::vector<luisa::compute::VulkanShaderCompileResult> &results,
     uint32_t worker_count) noexcept {
+    auto _hp = host_profiler::zone("luisa.vk.shader_compile_pool");
     results.clear();
     results.resize(requests.size());
     if (requests.empty()) { return luisa::compute::VulkanShaderCompileStatus::INVALID_ARGUMENT; }

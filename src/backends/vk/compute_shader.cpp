@@ -25,6 +25,7 @@
 #endif
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/host_profiler.h>
 #ifndef LC_NO_HLSL_BUILTIN
 #include "../common/hlsl/shader_compiler.h"
 #endif
@@ -91,6 +92,7 @@ PipelineRef *ComputeShader::_create_pipeline(
     Device *device, luisa::span<const uint32_t> code,
     bool capture_pipeline_stats, vstd::string_view label,
     bool indirect) const noexcept {
+    auto _hp = host_profiler::zone("luisa.vk.pipeline_create");
     auto profile =
         luisa::compute::detail::env_flag("LUISA_VULKAN_PROFILE_COMPILATION");
     Clock phase_clock;
@@ -234,6 +236,7 @@ ComputeShader *ComputeShader::compile(
     bool bypass_cache_read,
     lc::cost::KernelStatsReport *stats_out,
     vstd::function<void(vstd::span<const uint32_t>, double)> spirv_observer) {
+    auto _hp = host_profiler::zone("luisa.vk.compute_shader_compile");
 
     auto required_spirv_features =
         device->enabled_spirv_artifact_features();

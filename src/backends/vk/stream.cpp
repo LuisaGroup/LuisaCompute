@@ -5,6 +5,7 @@
 #include "compute_shader.h"
 #include "bindless_array.h"
 #include <luisa/core/logging.h>
+#include <luisa/core/host_profiler.h>
 #include <vulkan/vk_enum_string_helper.h>
 #include "log.h"
 #include <cstdlib>
@@ -2678,6 +2679,7 @@ void Stream::unregister_pending_compaction(Blas *blas) noexcept {
 uint64_t Stream::execute_immediate(
     luisa::move_only_function<void(CommandBuffer &)> &&fn,
     bool wait_after) {
+    auto _hp = host_profiler::zone("luisa.vk.stream.execute_immediate");
     uint64_t fence = 0u;
     {
         std::lock_guard lck{_dispatch_mtx};
@@ -2730,6 +2732,7 @@ void Stream::remove_resource_state(Resource const *resource) noexcept {
 
 bool Stream::_execute_external_command_buffer(
     VkCommandBuffer command_buffer) noexcept {
+    auto _hp = host_profiler::zone("luisa.vk.stream.external_command_buffer");
     auto config_ext = device()->config_ext();
     if (config_ext == nullptr) { return false; }
     std::lock_guard queue_lock{*_queue_mtx};
@@ -2737,6 +2740,7 @@ bool Stream::_execute_external_command_buffer(
 }
 
 void Stream::_throttle_in_flight() {
+    auto _hp = host_profiler::zone("luisa.vk.stream.throttle");
     auto plan = detail::plan_in_flight_throttle(
         _evt.last_fence(), device()->max_frames_in_flight());
     if (!plan.enter) { return; }
@@ -2774,6 +2778,7 @@ void Stream::present(
     uint mip,
     Swapchain *swapchain,
     bool inqueue_limit) {
+    auto _hp = host_profiler::zone("luisa.vk.stream.present");
     std::lock_guard lck{_dispatch_mtx};
     _flush_pending_waits();
     _temp_desc.clear();
@@ -2935,6 +2940,7 @@ void Stream::present(
     }
 }
 void Stream::_wait_host_retired_fence(uint64_t target) noexcept {
+    auto _hp = host_profiler::zone("luisa.vk.stream.wait_host_fence");
     if (_host_retired_fence.load(std::memory_order_acquire) >= target) {
         return;
     }
@@ -2958,6 +2964,7 @@ void Stream::dispatch(
     luisa::vector<luisa::move_only_function<void()>> &&callbacks,
     vstd::span<const SwapchainPresent> presents,
     bool inqueue_limit) {
+    auto _hp = host_profiler::zone("luisa.vk.stream.dispatch");
     std::lock_guard lck{_dispatch_mtx};
     auto wait_if_upload_overlaps = [&](vstd::span<const luisa::unique_ptr<Command>> sub_cmds) {
         auto const retired = _host_retired_fence.load(std::memory_order_acquire);
@@ -3059,6 +3066,7 @@ uint64_t Stream::_dispatch_chunk(
     luisa::vector<luisa::move_only_function<void()>> &&callbacks,
     vstd::span<const SwapchainPresent> presents,
     bool inqueue_limit) {
+    auto _hp = host_profiler::zone("luisa.vk.stream.dispatch_chunk");
     PresentCommand present_cmd;
     luisa::fixed_vector<VkSwapchainKHR, 1> vk_swapchains;
     _temp_desc.clear();
@@ -3497,6 +3505,7 @@ CommandBuffer Stream::_begin_batch_record(
 }
 
 void Stream::_finish_batch_record(CommandBuffer &cmdbuffer) {
+    auto _hp = host_profiler::zone("luisa.vk.stream.finish_record");
     if (device()->config_ext()) {
         // Bindless updates have now advanced the encoded descriptor map. Expand
         // the after-state against this final snapshot, whereas the before-state in
@@ -3557,6 +3566,7 @@ detail::RecordedBatch Stream::record_replay_batch(
 
 uint64_t Stream::submit_recorded(VkCommandBuffer command_buffer,
                                 bool inqueue_limit) {
+    auto _hp = host_profiler::zone("luisa.vk.stream.submit_recorded");
     std::lock_guard lck{_dispatch_mtx};
     _flush_pending_waits();
     _temp_desc.clear();
@@ -4036,6 +4046,7 @@ void Stream::_flush_pending_waits() {
     _pending_waits.clear();
 }
 void Stream::sync() {
+    auto _hp = host_profiler::zone("luisa.vk.stream.sync");
     vstd::vector<EventWaitEntry> dangling_waits;
     {
         std::lock_guard lck{_dispatch_mtx};
@@ -4197,6 +4208,7 @@ CommandBuffer::CommandBuffer(CommandBuffer &&rhs) noexcept
 }
 
 void Stream::signal(Event *event, uint64_t value) {
+    auto _hp = host_profiler::zone("luisa.vk.stream.event_signal");
     std::lock_guard lck{_dispatch_mtx};
     if (device()->config_ext() == nullptr && !_pending_waits.empty()) {
         auto fence_plan = detail::plan_timeline_value_increment(
@@ -4233,6 +4245,7 @@ void Stream::signal(Event *event, uint64_t value) {
     _notify_retirement_thread();
 }
 void Stream::wait(Event *event, uint64_t value) {
+    auto _hp = host_profiler::zone("luisa.vk.stream.event_wait");
     std::lock_guard lck{_dispatch_mtx};
     if (device()->config_ext() != nullptr) {
         event->_wait(*this, value);

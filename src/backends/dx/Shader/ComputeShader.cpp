@@ -8,6 +8,7 @@
 #endif
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
+#include <luisa/core/host_profiler.h>
 #include <luisa/vstl/md5.h>
 #include "../../common/backend_print_code.h"
 #include "../../common/env_flag.h"
@@ -211,6 +212,7 @@ ComputeShader *ComputeShader::compile_native_dxil(
         luisa::compute::detail::shader_manifest_enabled() &&
         kernel.builder() != nullptr;
     if (!fileName.empty() && !bypass_cache_read && !record_manifest) {
+        auto _hp_cache = host_profiler::zone("luisa.dx.shader_cache");
         // Cached path: the artifact is validated against the device's shader model
         // and feature mask, so an artifact built for a newer target is rejected
         // here (and rebuilt) instead of being handed to `CreateComputePipelineState`.
@@ -299,6 +301,7 @@ ComputeShader *ComputeShader::compile_native_dxil(
     vstd::vector<std::byte> root_sig_bytes;
     if (!fileName.empty()) {
         // `SerializeNative` produces the artifact and hands back the exact
+        auto _hp_cache = host_profiler::zone("luisa.dx.shader_cache");
         // root-signature bytes it embedded.
         auto serialized = ShaderSerializer::SerializeNative(
             metadata,
@@ -344,6 +347,7 @@ ComputeShader *ComputeShader::compile_native_dxil(
         profiler->before_compile_shader_cache(fileName, fileName);
     }
     Clock pso_clock;
+    auto _hp_pipeline = host_profiler::zone("luisa.dx.pipeline_create");
     ComPtr<ID3D12RootSignature> root_sig;
     ThrowIfFailed(device->device->CreateRootSignature(
         0,

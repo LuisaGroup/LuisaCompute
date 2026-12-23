@@ -118,6 +118,11 @@ option("lc_enable_dxil_builder", {
     description = "Enable the lightweight cross-platform DXIL builder (src/ext/dxil_builder).",
     showmenu = true
 })
+-- enable host profiling via Tracy (builds the shared luisa-tracy library;
+-- disabled by default so normal builds remain zero-overhead)
+option("lc_enable_tracy", {default = false,
+    description = "Enable host profiling via Tracy (builds luisa-tracy shared library; default OFF).",
+    showmenu = true})
 -- enable GUI module
 option("lc_enable_gui", {default = true})
 -- enable ImGui integration for GUI

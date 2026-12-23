@@ -6,6 +6,7 @@
 #include <nvtx3/nvToolsExtCuda.h>
 
 #include <luisa/core/logging.h>
+#include <luisa/core/host_profiler.h>
 
 #include "cuda_error.h"
 #include "cuda_callback_context.h"
@@ -268,9 +269,13 @@ CUDAStream::~CUDAStream() noexcept {
 }
 
 void CUDAStream::synchronize() noexcept {
+    auto _hp = host_profiler::zone("luisa.cuda.stream.synchronize");
     auto ticket = _current_ticket.load();
     auto dl_seq = _host_download_seq.load(std::memory_order_acquire);
-    LUISA_CHECK_CUDA(cuStreamSynchronize(_stream));
+    {
+        auto _hp_sync = host_profiler::zone("luisa.cuda.stream.driver_sync");
+        LUISA_CHECK_CUDA(cuStreamSynchronize(_stream));
+    }
     flush_diagnostic_launch_trace(_stream);
     // A drained stream holds no predecessor at all: whatever the next launch
     // enters is not the kernel that just retired.
@@ -304,6 +309,7 @@ void CUDAStream::synchronize() noexcept {
 }
 
 void CUDAStream::callback(CUDAStream::CallbackContainer &&callbacks) noexcept {
+    auto _hp = host_profiler::zone("luisa.cuda.stream.callback");
     if (!callbacks.empty()) {
         // Payload before completion: the host stages of already submitted
         // direct-storage downloads publish bytes that a user callback is allowed
@@ -504,6 +510,7 @@ bool CUDAStream::sync_if_overlapping_host_download(
 }
 
 void CUDAStream::signal(CUDAEvent *event, uint64_t value) noexcept {
+    auto _hp = host_profiler::zone("luisa.cuda.stream.event_signal");
     std::scoped_lock lock{_dispatch_mutex};
     // Payload before state: the host stages of already submitted downloads must be
     // complete before the event that covers their bytes may be signalled.  There
@@ -518,6 +525,7 @@ void CUDAStream::signal(CUDAEvent *event, uint64_t value) noexcept {
 }
 
 void CUDAStream::wait(CUDAEvent *event, uint64_t value) noexcept {
+    auto _hp = host_profiler::zone("luisa.cuda.stream.event_wait");
     event->wait(_stream, value);
     // A semaphore wait is not a kernel launch, and the launch attribute is only
     // documented against the previous kernel of the stream.
@@ -539,34 +547,49 @@ void CUDAStream::set_log_callback(LogCallback callback) noexcept {
 }
 
 void CUDAStream::dispatch_dstorage(DStorageCommandList &&command_list) noexcept {
+    auto _hp = host_profiler::zone("luisa.cuda.stream.dispatch_dstorage");
     _reclaim_staging(false);
     CUDACommandEncoder encoder{this};
     auto commands = command_list.steal_commands();
     auto callbacks = command_list.steal_callbacks();
     {
         std::scoped_lock lock{_dispatch_mutex};
-        encoder.seed_pdl_predecessor(pdl_predecessor_is_kernel());
-        for (auto &command : commands) { encoder.encode_dstorage(command); }
-        note_pdl_predecessor(encoder.pdl_predecessor_is_kernel());
-        encoder.commit(std::move(callbacks));
+        {
+            auto _hp_record = host_profiler::zone("luisa.cuda.stream.record");
+            encoder.seed_pdl_predecessor(pdl_predecessor_is_kernel());
+            for (auto &command : commands) { encoder.encode_dstorage(command); }
+            note_pdl_predecessor(encoder.pdl_predecessor_is_kernel());
+        }
+        {
+            auto _hp_commit = host_profiler::zone("luisa.cuda.stream.commit");
+            encoder.commit(std::move(callbacks));
+        }
     }
 }
 
 void CUDAStream::dispatch(CommandList &&command_list) noexcept {
+    auto _hp = host_profiler::zone("luisa.cuda.stream.dispatch");
     _reclaim_staging(false);
     CUDACommandEncoder encoder{this};
     auto commands = command_list.steal_commands();
     auto callbacks = command_list.steal_callbacks();
+    host_profiler::plot_int("luisa.cuda.batch_commands", static_cast<std::int64_t>(commands.size()));
     {
         std::scoped_lock lock{_dispatch_mutex};
-        // The launch policy of the first grid of this submission sees the state
-        // the stream is in right now; every command then advances it.
-        encoder.seed_pdl_predecessor(pdl_predecessor_is_kernel());
-        for (auto &cmd : commands) { encoder.visit_command(cmd.get()); }
-        // Stored *before* commit(): commit() may record a staging event or a host
-        // callback, and both make the stream's last operation a non-kernel one.
-        note_pdl_predecessor(encoder.pdl_predecessor_is_kernel());
-        encoder.commit(std::move(callbacks));
+        {
+            auto _hp_record = host_profiler::zone("luisa.cuda.stream.record");
+            // The launch policy of the first grid of this submission sees the state
+            // the stream is in right now; every command then advances it.
+            encoder.seed_pdl_predecessor(pdl_predecessor_is_kernel());
+            for (auto &cmd : commands) { encoder.visit_command(cmd.get()); }
+            // Stored *before* commit(): commit() may record a staging event or a host
+            // callback, and both make the stream's last operation a non-kernel one.
+            note_pdl_predecessor(encoder.pdl_predecessor_is_kernel());
+        }
+        {
+            auto _hp_commit = host_profiler::zone("luisa.cuda.stream.commit");
+            encoder.commit(std::move(callbacks));
+        }
     }
 }
 
