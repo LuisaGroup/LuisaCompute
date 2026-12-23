@@ -103,6 +103,7 @@ namespace {
         case PixelFormat::RG8UInt: [[fallthrough]];
         case PixelFormat::RG8UNorm: [[fallthrough]];
         case PixelFormat::RGBA8UInt: [[fallthrough]];
+        case PixelFormat::RGBA8SRGB: [[fallthrough]];
         case PixelFormat::RGBA8UNorm: return HIP_AD_FORMAT_UNSIGNED_INT8;
         case PixelFormat::R16SInt: [[fallthrough]];
         case PixelFormat::RG16SInt: [[fallthrough]];
@@ -156,10 +157,11 @@ namespace {
         case PixelFormat::BC7SRGB: return 4u;
         case PixelFormat::R10G10B10A2UInt: [[fallthrough]];
         case PixelFormat::R10G10B10A2UNorm: return 1u;
-        case PixelFormat::R11G11B10F: [[fallthrough]];
-        case PixelFormat::RGBA8SRGB: LUISA_ERROR_WITH_LOCATION(
-            "HIPTexture does not support special formats "
-            "R11G11B10F and sRGB RGBA8 as array formats.");
+        // Color transfer is a property of the sampling descriptor. The
+        // backing allocation and copies use the four original byte lanes.
+        case PixelFormat::RGBA8SRGB: return 4u;
+        case PixelFormat::R11G11B10F: LUISA_ERROR_WITH_LOCATION(
+            "HIPTexture does not support R11G11B10F as an array format.");
         default: break;
     }
     return pixel_format_channel_count(format);
@@ -175,6 +177,7 @@ namespace {
         case PixelFormat::RG8UNorm: return HIP_RES_VIEW_FORMAT_UINT_2X8;
         case PixelFormat::RGBA8SInt: return HIP_RES_VIEW_FORMAT_SINT_4X8;
         case PixelFormat::RGBA8UInt: return HIP_RES_VIEW_FORMAT_UINT_4X8;
+        case PixelFormat::RGBA8SRGB: [[fallthrough]];
         case PixelFormat::RGBA8UNorm: return HIP_RES_VIEW_FORMAT_UINT_4X8;
         case PixelFormat::R16SInt: return HIP_RES_VIEW_FORMAT_SINT_1X16;
         case PixelFormat::R16UInt: return HIP_RES_VIEW_FORMAT_UINT_1X16;
@@ -415,6 +418,7 @@ void patch_bc_image_descriptor(
     return format == PixelFormat::R8UNorm ||
            format == PixelFormat::RG8UNorm ||
            format == PixelFormat::RGBA8UNorm ||
+           format == PixelFormat::RGBA8SRGB ||
            format == PixelFormat::R16UNorm ||
            format == PixelFormat::RG16UNorm ||
            format == PixelFormat::RGBA16UNorm ||
