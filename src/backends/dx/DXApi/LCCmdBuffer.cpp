@@ -2025,7 +2025,7 @@ void LCCmdBuffer::_execute_chunk(
     luisa::vector<luisa::move_only_function<void()>> &&funcs,
     vstd::span<const SwapchainPresent> presents,
     size_t max_alloc) {
-        auto _hp = host_profiler::zone("luisa.dx.stream.execute_chunk");
+        auto _hp = luisa::host_profiler::zone("luisa.dx.stream.execute_chunk");
     if (!commands.empty()) {
         luisa::fixed_vector<HostByteRange, 8u> upload_ranges;
         for (auto &&command : commands) {
@@ -2446,7 +2446,7 @@ void LCCmdBuffer::Execute(
     luisa::vector<luisa::move_only_function<void()>> &&funcs,
     vstd::span<const SwapchainPresent> presents,
     size_t max_alloc) {
-        auto _hp = host_profiler::zone("luisa.dx.stream.execute");
+        auto _hp = luisa::host_profiler::zone("luisa.dx.stream.execute");
     if (commands.empty()) {
         _execute_chunk(commands, std::move(funcs), presents, max_alloc);
         return;
@@ -2465,7 +2465,7 @@ void LCCmdBuffer::Execute(
     }
 }
 void LCCmdBuffer::Sync() {
-    auto _hp = host_profiler::zone("luisa.dx.stream.sync");
+    auto _hp = luisa::host_profiler::zone("luisa.dx.stream.sync");
     queue.complete();
     std::lock_guard dl_lck{_host_download_mtx};
     _pending_host_downloads.clear();

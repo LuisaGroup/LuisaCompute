@@ -15,7 +15,16 @@
 #include <cstdint>
 
 #include "vk_shader_capabilities.h"
+// X11 defines None as 0L. The planner must also be usable after X11 headers
+// without removing or changing the macro for its callers.
+#define None 0L
 #include "vk_cooperative_vector_plan.h"
+static_assert(None == 0L);
+#undef None
+
+static_assert(static_cast<uint8_t>(lc::vk::detail::CooperativeVectorExtension::Disabled) == 0u);
+static_assert(static_cast<uint8_t>(lc::vk::detail::CooperativeVectorExtension::NV) == 1u);
+static_assert(static_cast<uint8_t>(lc::vk::detail::CooperativeVectorExtension::EXT) == 2u);
 
 using namespace boost::ut;
 using namespace boost::ut::literals;
@@ -496,7 +505,7 @@ int main(int argc, char *argv[]) {
         // Neither supported.
         {
             constexpr auto plan = plan_cooperative_vector({});
-            expect(plan.selected_extension == CooperativeVectorExtension::None);
+            expect(plan.selected_extension == CooperativeVectorExtension::Disabled);
             expect(plan.selected_extension_name() == nullptr);
             expect(!plan.nv_physical_support && !plan.nv_enabled);
             expect(!plan.ext_physical_support && !plan.ext_enabled);
@@ -566,7 +575,7 @@ int main(int argc, char *argv[]) {
                 input.replicated_composites_enabled = false;
             }
             const auto plan = plan_cooperative_vector(input);
-            expect(plan.selected_extension == CooperativeVectorExtension::None);
+            expect(plan.selected_extension == CooperativeVectorExtension::Disabled);
             expect(!plan.nv_enabled && !plan.ext_enabled);
             expect(plan.nv_physical_support && plan.ext_physical_support);
             expect(!plan.any_enabled());
@@ -577,7 +586,7 @@ int main(int argc, char *argv[]) {
             input.nv_compute_stage_supported = false;
             input.ext_compute_stage_supported = false;
             const auto plan = plan_cooperative_vector(input);
-            expect(plan.selected_extension == CooperativeVectorExtension::None);
+            expect(plan.selected_extension == CooperativeVectorExtension::Disabled);
             expect(!plan.nv_physical_support && !plan.ext_physical_support);
             expect(eq(plan.ext_max_components, 0u));
         }
@@ -586,7 +595,7 @@ int main(int argc, char *argv[]) {
             auto input = all_supported;
             input.is_imported_device = true;
             const auto plan = plan_cooperative_vector(input);
-            expect(plan.selected_extension == CooperativeVectorExtension::None);
+            expect(plan.selected_extension == CooperativeVectorExtension::Disabled);
             expect(plan.selected_extension_name() == nullptr);
             expect(!plan.nv_physical_support && !plan.nv_enabled);
             expect(!plan.ext_physical_support && !plan.ext_enabled);

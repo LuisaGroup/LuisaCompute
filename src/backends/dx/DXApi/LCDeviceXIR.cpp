@@ -174,7 +174,7 @@ lc::dxil::DxilTarget native_dxil_target(Device *device) noexcept {
 }// namespace detail
 
 ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
-    auto _hp = host_profiler::zone("luisa.dx.create_shader");
+    auto _hp = luisa::host_profiler::zone("luisa.dx.create_shader");
     // CUDA-only launch attributes (cluster dimensions, portable cluster size
     // mode, shared-memory mode, dynamic shared memory) have no DirectX lowering;
     // fail closed with the attribute name instead of silently dropping them.
@@ -220,7 +220,7 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
         // created, so this works in a headless process with no GPU and no DXC.
         auto compile_clock = Clock{};
         auto result = [&] {
-            auto _hp_dxil = host_profiler::zone("luisa.dx.dxil_compile");
+            auto _hp_dxil = luisa::host_profiler::zone("luisa.dx.dxil_compile");
             return lc::dxil::compile_dxil(kernel, option, target);
         }();
         if (result.succeeded()) {
@@ -264,14 +264,14 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
         }
     }
     auto res = [&] {
-        auto _hp_native = host_profiler::zone("luisa.dx.shader_native_dxil");
+        auto _hp_native = luisa::host_profiler::zone("luisa.dx.shader_native_dxil");
         return ComputeShader::compile_native_dxil(
             native_device.file_io,
             native_device.profiler,
             &native_device,
             kernel,
             [&]() {
-                auto _hp_dxil = host_profiler::zone("luisa.dx.dxil_compile");
+                auto _hp_dxil = luisa::host_profiler::zone("luisa.dx.dxil_compile");
                 return lc::dxil::compile_dxil(kernel, option, target);
             },
             cache_md5,
@@ -292,7 +292,7 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
 ShaderCreationInfo LCDevice::load_shader(
     vstd::string_view file_name,
     vstd::span<Type const *const> types) noexcept {
-        auto _hp = host_profiler::zone("luisa.dx.load_shader");
+        auto _hp = luisa::host_profiler::zone("luisa.dx.load_shader");
     // Reads back a v8 native artifact written by the AOT path. The artifact is
     // validated against this device's shader model and feature mask, so a file
     // built for a different target is reported as invalid instead of being handed

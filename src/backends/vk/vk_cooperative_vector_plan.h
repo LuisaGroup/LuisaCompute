@@ -13,7 +13,7 @@ inline constexpr auto kCooperativeVectorExtensionEXT = "VK_EXT_cooperative_vecto
 // features with distinct SPIR-V capabilities and instruction encodings. The
 // backend selects at most one of them for a logical device.
 enum class CooperativeVectorExtension : uint8_t {
-    None,
+    Disabled,
     NV,
     EXT,
 };
@@ -21,7 +21,7 @@ enum class CooperativeVectorExtension : uint8_t {
 [[nodiscard]] constexpr const char *
 cooperative_vector_extension_name(CooperativeVectorExtension extension) noexcept {
     switch (extension) {
-        case CooperativeVectorExtension::None: return nullptr;
+        case CooperativeVectorExtension::Disabled: return nullptr;
         case CooperativeVectorExtension::NV: return kCooperativeVectorExtensionNV;
         case CooperativeVectorExtension::EXT: return kCooperativeVectorExtensionEXT;
     }
@@ -70,7 +70,7 @@ struct CooperativeVectorPlanInput {
 };
 
 struct CooperativeVectorPlan {
-    CooperativeVectorExtension selected_extension{CooperativeVectorExtension::None};
+    CooperativeVectorExtension selected_extension{CooperativeVectorExtension::Disabled};
 
     bool nv_physical_support{false};
     bool nv_enabled{false};

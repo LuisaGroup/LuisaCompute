@@ -441,7 +441,7 @@ void LCDevice::synchronize_stream(uint64 stream_handle) noexcept {
     }
 }
 void LCDevice::dispatch(uint64 stream_handle, CommandList &&list) noexcept {
-    auto _hp = host_profiler::zone("luisa.dx.device.dispatch");
+    auto _hp = luisa::host_profiler::zone("luisa.dx.device.dispatch");
     auto queue = reinterpret_cast<CmdQueueBase *>(stream_handle);
     switch (queue->tag()) {
         case CmdQueueTag::MainCmd: {

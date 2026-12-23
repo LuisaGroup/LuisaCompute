@@ -171,7 +171,7 @@ void CommandQueue::_execute_thread() {
 void CommandQueue::force_sync(
     AllocatorPtr &alloc,
     CommandBuffer &cb) {
-        auto _hp = host_profiler::zone("luisa.dx.queue.force_sync");
+        auto _hp = luisa::host_profiler::zone("luisa.dx.queue.force_sync");
     cb._close();
     complete();
     auto curFrame = ++_last_frame;
@@ -263,7 +263,7 @@ uint64_t CommandQueue::signal() {
     return curFrame;
 }
 uint64_t CommandQueue::execute(AllocatorPtr &&alloc, vstd::vector<vstd::function<void()>> &&callbacks, luisa::span<std::pair<IDXGISwapChain *, bool>> swapChains, bool cmdlist_is_empty) {
-    auto _hp = host_profiler::zone("luisa.dx.queue.execute");
+    auto _hp = luisa::host_profiler::zone("luisa.dx.queue.execute");
     auto curFrame = ++_last_frame;
     alloc->execute(this, _cmd_fence.Get(), curFrame, swapChains, cmdlist_is_empty);
     if (cmdlist_is_empty) {
@@ -294,7 +294,7 @@ uint64_t CommandQueue::execute(AllocatorPtr &&alloc, vstd::vector<vstd::function
 }
 
 void CommandQueue::complete(uint64_t fence) {
-    auto _hp = host_profiler::zone("luisa.dx.queue.complete");
+    auto _hp = luisa::host_profiler::zone("luisa.dx.queue.complete");
     for (;;) {
         if (_executed_frame.load(std::memory_order_acquire) >= fence) {
             return;
